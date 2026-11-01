@@ -9,6 +9,8 @@ authority every agent already talks to, so that exactly one of two racing agents
 including when the two agents are on entirely different machines with no shared memory, no shared
 filesystem, and no way to phone each other directly.
 
+Namespace details belong to [coord-refs.mjs](../../scripts/coord/coord-refs.mjs) (`CLAIM_PREFIX`, `LEGACY_CLAIM_PREFIX`, `claimRefCandidates`, `coordRefCandidates`). Read holder status with `node scripts/claim-plan.mjs status <id>`; raw ref existence cannot establish a held claim. The sections below explain why.
+
 ## The lock is a git ref, and the push is the mutex
 
 A claim is a named reference in the shared remote repository. Acquiring the claim means pushing a

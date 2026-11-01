@@ -1,22 +1,41 @@
-# Thin-orchestrator doctrine — heavy model decides, cheap subagents touch files
+# Claude-lane orchestrator doctrine (thin orchestrator) — Opus decides, cheap workers touch files
 
-**Canonical source for this doctrine.** Lifted from the retired `orchestrated-execution` skill
-(2026-07-05, plan 1373 D6) when that skill folded from an invokable peer into a shared reference.
-Cited by `orchestrate` (the autonomous drain orchestrator) and by any plan executed under
-`execModel: fable` — the mode a heavy model (Fable/Opus) runs in whenever a plan's judgment is
-interleaved with its execution, rather than fully front-loaded (contrast: `execModel: sonnet`, which
-runs through `batch-train`'s deterministic conductor instead — no doctrine needed there because no
-judgment is left to protect). **A second trigger since plan 3341 (operator ruling 2026-08-20):
-`execModel: sol`** binds the SAME doctrine, with one substitution — the cheap workers that touch
-files are `codex exec` dispatches (Sol, `gpt-6-sol`) instead of Sonnet subagents, and the heavy
-decision layer is an Opus session. `sol` differs from `fable` in WHY a plan lands here: it is
-elected by MECHANICAL eligibility rather than judgment shape, on whatever cadence the executor-lane
-toggle currently sets (`scripts/exec-model-default.json`, read with `node scripts/exec-model-default.mjs`
-— the project `docs/coord/plan-lanes.md` § Executor lanes and model allocation carries the live value and its
-history) for any plan whose criterion is statable now and is not on the coord-spine hard gate — see
-rule 4's carve-out below for the consequence. Any legacy reference to an
-"orchestrated-execution skill" — old plan bodies, runbooks, drain messages — means THIS file; there
-is no invokable skill to search for (plan 1559 closed the stale-reference residue).
+**Canonical source for this doctrine; the ONE doctrine file for the Claude lane.** Lifted from the
+retired `orchestrated-execution` skill (2026-07-05, plan 1373 D6) when that skill folded into a shared
+reference; any legacy reference to an "orchestrated-execution skill" means THIS file.
+
+Lane vocabulary, normalization history, orchestration/worker allocation and bulk-item model policy belong to [Model allocation & spec-pass](../../../../docs/runbooks/plans-workflow.md#model-allocation--spec-pass-plan-1292). Current lane names are [KNOWN_EXEC_LANES](../../../../scripts/coord/exec-model-default-lib.mjs); the default is [exec-model-default.json](../../../../scripts/exec-model-default.json) `defaultLane`, read with `node scripts/exec-model-default.mjs`. This file owns the dispatch contract below, not a second model/default inventory.
+
+Under either lane, obey the workflow's bulk-worker pin and calibration requirements; a heavier bulk model needs the spec-pass reason. The alternate-vendor lane uses its CLI workers for hard writes under this same doctrine.
+
+## The dispatch rule (which mode this plan runs in)
+
+`scripts/coord/claude-lane-dispatch.mjs` → `claudeLaneDispatch({ body })` returns one of two verdicts;
+the drain's pick JSON and `claim-plan acquire`'s doctrine print both carry it.
+
+- **`whole-plan-worker`:** the plan body carries `## Execution notes for the drain` (the spec-pass
+  front-loaded every call) AND names no coord-spine path. The orchestrator MAY hand the whole plan to
+  ONE Sonnet worker through the deterministic conductor (`batch-train`'s car model); no judgment is left
+  to protect, so the orchestrator-side rules below have nothing to guard. A worker that hits a judgment
+  fork parks it back; that is reported as mis-spec telemetry.
+  Working such a plan inline is also allowed, unless it is bulk-shaped (many independent items): then
+  dispatch, the zero-dispatch tripwire flags inline work there.
+- **`orchestrator-held`:** otherwise. The Opus session holds the judgment and works inline or dispatches
+  task by task, under every rule below.
+- **Coord-spine hard gate (plan 1704)** is this run-time refusal: a plan touching `COORD_SPINE_PATHS`
+  (battery-lock, excl-lock, coord-edit) is never handed whole to a Sonnet helper,
+  whatever its execution notes say. Spec-pass still never elects `sol` for a spine plan.
+
+The orchestrator records its inline-vs-dispatch choice in the plan's run notes.
+
+> **Keep-in-sync note (plan 1627, extended by plan 2694):** a condensed copy of the mode test +
+> rules 1–4 + § "Bug-fix burndown" + § "Self-yield contract" + the model-pin rule prints at claim
+> time from the project `scripts/claim-plan.mjs` (`acquire` on a Claude-lane or `execModel: sol` plan).
+> When editing any of those here, update that printed block in the same change — the claim-time print
+> is the only copy a plan-executing session reliably sees. **That print is the ONLY sanctioned
+> restatement** (it must stand alone in a sibling repo where this file may not exist); every other
+> surface points here. The yield-chain cap's number lives in § "Self-yield contract" and in that
+> print — nowhere else.
 
 ## Overview
 
@@ -30,30 +49,22 @@ performance at 46% of the price** (https://x.com/ClaudeDevs/status/2074606063509
 https://github.com/anthropics/claude-cookbooks/blob/main/managed_agents/CMA_plan_big_execute_small.ipynb;
 docs https://platform.claude.com/docs/en/managed-agents/multi-agent).
 
-> **Keep-in-sync note (plan 1627, extended by plan 2694):** a condensed copy of the mode test +
-> rules 1–4 + § "Bug-fix burndown" + § "Self-yield contract" + the model-pin rule prints at claim
-> time from the project `scripts/claim-plan.mjs` (`acquire` on an `execModel: fable` or `execModel: sol`
-> plan). When editing any of those here, update that printed block in the same change — the claim-time print
-> is the only copy a plan-executing session reliably sees. **That print is the ONLY sanctioned
-> restatement** (it must stand alone in a sibling repo where this file may not exist); every other
-> surface points here. The yield-chain cap's number lives in § "Self-yield contract" and in that
-> print — nowhere else.
-
 ## Inline vs orchestrated — size the mode to the plan
 
-`execModel: fable` says WHO makes the calls (a heavy model), not HOW MANY subagents to spawn.
+The Claude lane says WHO makes the calls (an Opus session), not HOW MANY subagents to spawn.
 Pick the mode by whether there is bulk to protect the orchestrator's context from. `execModel: sol`
 picks its mode the same way — the only difference is that the delegated workers are `codex exec`
-dispatches rather than Sonnet subagents (§ Overview above).
+dispatches rather than Sonnet subagents. (A `whole-plan-worker` verdict skips this test: § The
+dispatch rule.)
 
-- **Small plan (~1 day, one surface, judgment dense at every step) → execute INLINE.** The heavy
+- **Small plan (~1 day, one surface, judgment dense at every step) → execute INLINE.** The Opus
   session just does the work itself. Dispatching Sonnet workers here adds spin-up latency and
   prompt overhead with no bulk to amortize — and the judgment IS the work, so there is nothing to
   delegate. Precedent: plan 1532 (session 1418, 2026-07-07) ran a one-day schema-axis plan fully
   inline and it was the right call. Rule 3 (write each decision into the plan body as it is made)
   and the mandatory review gate still bind; rules 1–2 simply have no bulk to apply to.
 - **Real bulk (multi-file sweeps, many independent workers, corpus passes) → orchestrate.** The
-  rules below exist for this mode. Precedent: plan 1251 (session 1264, 2026-07-02) — Fable
+  rules below exist for this mode. Precedent: plan 1251 (session 1264, 2026-07-02) — a heavy
   decision layer over 8 Sonnet workers.
 - **The sizing is re-checked MID-FLIGHT, not just at plan start (plan 2694).** This test fires
   once, before work begins; the classic miss is a burndown that starts as "one worker fixes the
@@ -63,26 +74,20 @@ dispatches rather than Sonnet subagents (§ Overview above).
 
 ## Rules
 
-1. **Never bulk-read or bulk-edit yourself.** Subagents (explicit `model: "sonnet"` on every call —
+1. **Never bulk-read or bulk-edit yourself.** Subagents (explicit `model` pin on every call, `sonnet` by default —
    never inherited) do the reads, searches, and edits; you consume conclusions and decide.
 2. **Verify through gates, not eyes.** Tests, build, the review fan-out — never by reading subagent
-   diffs. The moment you read diffs to trust them, you pay double and the mode is pointless. No gate
-   covers the risk? Add the gate — cheaper and permanent. **When a worker's diff changes what a
-   shared function returns, stamps, or filters, run `python -X utf8 backend/scripts/_select_tests.py
---changed-file <path to a file listing the changed repo-relative paths>` before trusting its green
-   report.** `SUBSET <n> test files` means run every file it lists. `FULL <reason>` means you may not
-   narrow by judgment at all — queue the full suite (`node scripts/queued-run.mjs <cmd…>`), or say
-   plainly in your report that you did not and that green is therefore unverified; guessing at
-   "related tests" yourself is exactly the gap this closes. A changed `scripts/**` `.mjs` module has
-   no such selector — run its name-paired `*.test.mjs` plus every `*.test.mjs` that greps for the
-   changed symbol. Observed, not theoretical: plan 3858 (2026-09-11) left two tests red through four
-   rounds where each worker picked "related" tests by judgment and reported green.
+   diffs. The moment you read diffs to trust them, you pay double and the mode is pointless. No test
+   covers the risk? Add the test — cheaper and permanent. **Before the one foreground push, run
+   `node scripts/project/push-preview.mjs --run`.** It lists and runs exactly the name-paired
+   tests the push will run; a red never blocks the push: fix it now or file a plan.
 3. **Write each decision into the plan body as it is made** (edit-plan / same-session commit). The
    session dying must lose nothing: the refined plan is the durable artifact, the orchestrator context
    is disposable.
-4. **Downgrade tripwire:** three consecutive delegations that needed no judgment call from you → the
-   plan was mis-routed. Set `execModel: sonnet`, hand it back to the drain, stop paying heavy-model
-   prices on mechanical work. **Carve-out for `execModel: sol` (plan 3341, reaffirmed by plan 3461):**
+4. **Mis-spec tripwire:** three consecutive delegations that needed no judgment call from you → the
+   plan should have carried `## Execution notes for the drain` (and so earned `whole-plan-worker`).
+   Record that in the plan's run notes as spec-pass telemetry, and finish the plan; there is no
+   re-stamp, because the lane is already `claude`. **Carve-out for `execModel: sol` (plan 3341, reaffirmed by plan 3461):**
    this tripwire does NOT apply — a mechanical-looking stretch of delegations is the POINT of the sol
    lane, not evidence of mis-routing (a sol plan is stamped precisely BECAUSE the work is
    mechanical, whether that stamp came from the executor-lane default in `scripts/exec-model-default.json`
@@ -94,19 +99,20 @@ dispatches rather than Sonnet subagents (§ Overview above).
    finding set keeps Sol, no round limit. Rule text: `docs/coord/plan-lanes.md` § Executor lanes
    and model allocation.
 5. **Zero-dispatch tripwire (mirror of rule 4; plan 1747).** Rule 4 catches over-delegation; the
-   opposite failure — a bulk-shaped `execModel: fable` plan that never delegates at all — is caught
+   opposite failure — a bulk-shaped Claude-lane plan that never delegates at all — is caught
    deterministically by a WARN-only Stop hook (`scripts/hooks/bulk-fable-zero-dispatch-tripwire-stop.mjs`).
-   It fires when a session on a standard `worktree-<id>-<slug>` branch is executing a fable plan whose
+   It fires when a session on a standard `worktree-<id>-<slug>` branch is executing a Claude-lane plan whose
    `summary`/H1 matches bulk-shape language ("batch", digit+item/record/holdout/battery, "corpus",
    "sweep"), has crossed ~40 inline Bash/Read/Edit/Write ops, and has made zero Agent/Task dispatches —
    mirroring the plan-1629 finding on plans 1707 and 1674. Advisory only (a `systemMessage`, never a
-   block); does not fire on batch-train branches or non-fable sessions. (Detection-quality and
-   efficiency refinements tracked in the project plans 1753/1754.) **Carve-out for `execModel: sol` (plan
-   3341, decided this session):** this tripwire stays fable-ONLY and deliberately never fires on a
+   block); does not fire on batch-train branches or `sol` sessions. (Detection quality: a
+   structured `bulkShaped: true` stamp wins over the prose heuristic, plan 1753; efficiency: the per-Stop
+   transcript tally is incremental, plan 1754.) **Carve-out for `execModel: sol` (plan
+   3341, decided this session):** this tripwire stays Claude-lane-ONLY and deliberately never fires on a
    `sol` plan. A `sol` plan's cheap workers are `codex exec` dispatches, not Task/Agent subagents, so
    zero Sonnet-subagent dispatches is the EXPECTED steady state on that lane — admitting `sol` here
    would fire the tripwire on every `sol` plan that ran exactly as intended. That lane's escape valve
-   is the rework cap (rule 4's carve-out above), not this hook.
+   is the rework cap (rule 4's carve-out above), not this hook. In a cloud drain, start a Sol writer with exactly `node scripts/sol-run.mjs --cloud --model <SOL_EXECUTOR_MODEL> --cwd <worktree> --prompt-file <abs path> --log <abs path>`, as its OWN Bash call with nothing chained before or after (no `cd … &&`, no `;`, no pipe, no leading env assignment); `--cloud` forces `danger-full-access` and refuses every other flag (`--sandbox` and `--fake-child` included), and that prefix is allow-listed in `.claude/settings.json` (plan 4456), so it skips the auto-mode classifier that refuses a hand-typed `codex exec` writer. Never hand-type a `codex exec` writer in the cloud.
 
 ## Worker sizing & checkpoint commits (operator ruling 2026-08-01, plan 2683)
 
@@ -222,7 +228,7 @@ green or a bound is spent.
 - **The numbers are defaults, not physics.** 20 min / 5 fixes are the pinned starting values;
   tune them per dispatch when the work's shape justifies it. The CONTRACT — declared budget, WIP
   commit, compact handoff, fresh re-dispatch — is what binds.
-- **Do not conflate it with the session-level window wip-push** (an inline fable plan pushing WIP
+- **Do not conflate it with the session-level window wip-push** (an inline Claude-lane plan pushing WIP
   because the 5-hour usage window closed, `docs/coord/local-drain-loop.md` § Modification 2).
   That is an orchestrator saving its own run; this is one dispatched worker bounding its own
   context. Both can be in play at once and neither implies the other.
@@ -242,8 +248,8 @@ green or a bound is spent.
 
 - Letting subagents inherit the orchestrator's model — pass `model` explicitly on every dispatch.
   Claude Code's `Task`/`Agent` dispatches and `Workflow` `agent()` stages ALL inherit the session
-  model unless overridden, so in a Fable session an unpinned dispatch is silently a Fable worker
-  at Fable prices (observed: the plan-1592 session's unpinned Explore agent, 2026-07-08).
+  model unless overridden, so in an Opus session an unpinned dispatch is silently an Opus worker
+  at Opus prices (observed: the plan-1592 session's unpinned Explore agent, 2026-07-08).
 - Delegating the _judgment_ along with the bulk work: the subagent reports findings, the orchestrator
   decides. If a subagent prompt contains "decide whether…", reconsider it.
 - Holding scope debates in conversation instead of amending the plan body (that's just spec-pass done

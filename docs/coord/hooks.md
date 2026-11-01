@@ -110,39 +110,40 @@ sustain exactly because it is scoped to what a given agent actually did.
 
 Diff-scoping decides _which lines_ a gate judges. A second axis decides _when_ a heavy gate runs at
 all, and it matters as soon as the full test suites take minutes rather than seconds and several
-agents push to one trunk many times a day. Running every heavy suite on every intermediate push is
-where most of the gate cost goes, and almost none of it buys safety, because the only push that must
-be proven is the one that merges. The tiering that follows from that:
+agents push to one trunk many times a day. Running heavy suites again and again, on every push and
+again at the merge, is where most of the gate cost goes, and almost none of it buys safety. The
+tiering that follows from that:
 
-- **Cheap gates run on every push, unchanged.** A floor of lints and type-checks costing seconds is
-  never worth tiering.
-- **A heavy suite splits by selection size.** Each push still runs the _selected subset_ — the tests
-  that exercise what this push actually changed — so an agent gets immediate feedback on its own
-  edit. A large or full selection defers from the push to the merge step's own preflight.
-- **The merge step's preflight runs the full heavy suites, once per merge**, before the item enters
-  the landing queue. It is fail-closed (the merge program runs it directly and cannot proceed past a
-  red), it sits off the landing-queue mutex so a slow suite never holds the queue head, and a proof
-  cache keeps it to one run per merge rather than one per re-invocation (see
-  [`land-spine.md`](land-spine.md) § The once-per-land proof cache).
-- **The tiering is scoped to the execution environment, not applied uniformly.** On a shared machine
-  where several sessions contend for one set of cores and a human is waiting, heavy suites defer. In
-  a single-session sandbox — one agent per machine, nobody waiting, nothing contended — they keep
-  running in full on every push, which also preserves whatever platform coverage that sandbox
-  provides and the shared machine does not.
+- **Cheap data and routing guards run on every push and can refuse it.** A small, named floor of
+  checks costing seconds (the data written through its seam, nothing pushed to the trunk from the
+  shared checkout, no shared-knowledge page on a work branch) stays blocking. Lints and type-checks
+  run too, but only print.
+- **A push runs the tests paired by name with the files its own commits changed, once.** A changed
+  module runs its own test file, and a changed test runs itself; there is no import closure, no cap
+  and no smoke set. The run has one wall clock on a shared machine; whatever has not finished is
+  reported "not run, assumed green". A red is printed with two choices, fix it now or file a work
+  item, and the push completes: a test never refuses a push.
+- **The merge runs no tests.** It is a merge plus readiness checks. A test that has run on a branch
+  has run; the trunk moving under it is not a reason to run it again.
+- **Whole suites run on a schedule, as the backstop.** A full run once a day on a clean checkout is
+  the catch for what a name-paired selection cannot see: a break two imports away, and two branches
+  that are green alone and red together. A red day pools its reds into one work item; it never
+  freezes merges.
+- **No new blocking step without the owner's yes.** A step that can stop a push, a merge or a
+  deploy on a test result or a wall clock is added only by an explicit decision for that step; the
+  hook's own test lists the blocking guards by name, so adding one is a visible change.
 
 Two alternatives look simpler and are worse. **Marking "this push is a merge" with an environment
-flag** so the push hook knows when to run the heavy tiers makes the default state "flag absent ⇒ skip
-verification", so any failure to propagate the flag silently skips verification on exactly the push
-that matters — fail-open on the one push where it must not be. **Demoting heavy suites to a periodic
-schedule** (nightly, weekly) saves the same time but lets an unverified change rest on the trunk
-until the schedule runs; merge-time verification saves the time without that window. A periodic full
-run is still worth keeping as a backstop for what a narrowed selection could miss, provided a red run
-reports a finding and never freezes merges.
+flag** so the push hook knows when to run heavier tiers makes the default state "flag absent ⇒ skip",
+so any failure to propagate the flag silently changes what runs on exactly the push that matters.
+**Moving the paired tests themselves to a periodic schedule** (nightly, weekly) would let an
+untested change rest on the trunk until the schedule runs; running them once at the author's push
+keeps the feedback where the author can act on it, and the periodic full run stays the backstop,
+provided a red run reports a finding and never freezes merges.
 
-The cost, stated plainly: an intermediate push no longer surfaces a defect outside its own selected
-subset, so a break that the third work-in-progress push would have shown now surfaces at merge
-time instead. The preflight runs before the queue, so that red costs only the merging agent's own
-time, never another agent's queue slot. And measure before tiering: a gate that emits no outcome
+The cost, stated plainly: a defect outside a push's own name-paired tests, and a clash between two
+branches, reaches the trunk and surfaces in the next scheduled run instead of at the merge. That
+backstop only protects anything while the scheduled run actually goes green on a healthy trunk. And measure before tiering: a gate that emits no outcome
 telemetry can only be judged on cost, never on "it has never caught anything", because nothing
 recorded what it caught.
 

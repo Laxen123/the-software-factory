@@ -50,9 +50,9 @@
 //   node scripts/drain-status.mjs clear <slug>       # delete the status branch (drain finished)
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { git, errSummary, lsRemoteTimed, parseFlags } from './coord-git.mjs';
 import { coordinationSessionId } from './coord-session-id.mjs';
@@ -88,6 +88,62 @@ export function statusBranchFor(slug) {
 
 export function statusRefFor(slug) {
   return `refs/heads/${statusBranchFor(slug)}`;
+}
+
+export function parseGateWalls(raw, branch) {
+  // No run id/start marker exists. Ignore other branches and land/deploy records, then walk
+  // backwards from the newest push record with at most 30 minutes between consecutive records.
+  // This tolerates long gates and gaps within a run (cloud chunks are capped at 600 seconds),
+  // while separating older attempts; rapid retries can coalesce because the log cannot distinguish
+  // them. The newest record per gate wins, including an unknown duration hiding an older value.
+  const records = [];
+  for (const line of String(raw).split('\n')) {
+    const [timestamp, ...tokens] = line.trim().split(/\s+/);
+    const at = Date.parse(timestamp);
+    const fields = Object.fromEntries(tokens.map((token) => token.split('=')));
+    if (
+      !Number.isFinite(at) ||
+      fields.branch !== branch ||
+      !fields.gate ||
+      (fields.phase && fields.phase !== 'push')
+    )
+      continue;
+    records.push({ at, ...fields });
+  }
+  if (!records.length) return null;
+  const latest = records.at(-1);
+  let previousAt = latest.at;
+  const walls = new Map();
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record = records[i];
+    const gap = previousAt - record.at;
+    if (gap < 0 || gap > 30 * 60 * 1000) break;
+    previousAt = record.at;
+    if (!walls.has(record.gate)) {
+      const seconds = /^\d+$/.test(record.dur_s ?? '') ? Number(record.dur_s) : NaN;
+      walls.set(record.gate, Number.isFinite(seconds) && seconds <= 86400 ? seconds : null);
+    }
+  }
+  const gateWalls = Object.fromEntries([...walls].filter(([, seconds]) => seconds !== null));
+  return Object.keys(gateWalls).length
+    ? { gateWalls, gateWallsAt: new Date(latest.at).toISOString() }
+    : null;
+}
+
+function readGateWalls(mainDir, branch, telemetryLogPath, _git) {
+  try {
+    const checkoutBranch = _git(mainDir, ['rev-parse', '--abbrev-ref', 'HEAD']).trim() || branch;
+    const logPath =
+      telemetryLogPath ??
+      resolve(
+        mainDir,
+        _git(mainDir, ['rev-parse', '--git-common-dir']).trim(),
+        'gate-outcome-telemetry.log',
+      );
+    return parseGateWalls(readFileSync(logPath, 'utf8'), checkoutBranch);
+  } catch {
+    return null; // Telemetry is advisory; a heartbeat must publish even without it.
+  }
 }
 
 // Parse `git ls-remote` output into the status heads it carries. Deliberately tolerant of the
@@ -208,10 +264,16 @@ function assertGitSeamHonoursEnv(mainDir, _git) {
   }
 }
 
-export function writeDrainStatus(mainDir, slug, fields = {}, { _git = git } = {}) {
+export function writeDrainStatus(
+  mainDir,
+  slug,
+  fields = {},
+  { _git = git, telemetryLogPath } = {},
+) {
   const payload = buildStatusPayload({ slug, ...fields });
   const path = statusPathFor(slug);
   assertGitSeamHonoursEnv(mainDir, _git);
+  Object.assign(payload, readGateWalls(mainDir, fields.branch, telemetryLogPath, _git));
   const scratch = mkdtempSync(join(tmpdir(), 'drain-status-'));
   try {
     const base = resolveStatusBase(mainDir, slug, _git);
@@ -351,32 +413,16 @@ export function countHeldCommits(mainDir, branch, { _exec = execFileSync } = {})
 const CLI_SPEC = {
   label: 'drain-status',
   subcommand: true,
-  // requireValues: a bare `--blocked-on` (its value accidentally omitted) must REFUSE, not fall
-  // through to the `null` default and publish a heartbeat naming no gate — an unattended drain
-  // writing a status that says nothing is the very state this plan exists to remove.
-  requireValues: true,
+  strict: {
+    requireValues: true,
+    refuseFlagValues: 'long',
+    domains: { 'held-commits': { int: true, min: 0 } },
+  },
   value: ['repo', 'plan', 'branch', 'blocked-on', 'held-commits', 'session', 'note'],
 };
 
-// `requireValues` alone does not cover the shape that actually bites here: `--blocked-on --session
-// cse_x` is a MISSING value, but the shared parser happily consumes the next token, so the run
-// published `blockedOn: "--session"` — a heartbeat naming a gate that does not exist, written by an
-// unattended drain with nobody watching. Checked at THIS boundary rather than in `parse-flags.mjs`,
-// whose consume-the-next-token semantics other callers may rely on.
-export function assertNoFlagShapedValues(flags) {
-  for (const [name, value] of Object.entries(flags)) {
-    if (typeof value === 'string' && value.startsWith('--')) {
-      throw new Error(
-        `drain-status: --${name} was given the flag-shaped value "${value}" — its real value is ` +
-          'missing. Refusing rather than publishing a heartbeat that names it as the gate.',
-      );
-    }
-  }
-}
-
 export function main(argv = process.argv.slice(2)) {
   const { cmd, positionals, flags } = parseFlags(argv, CLI_SPEC);
-  assertNoFlagShapedValues(flags);
   const positional = positionals[0];
   const mainDir = flags.repo || process.cwd();
 

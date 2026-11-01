@@ -11,7 +11,7 @@
 // push order on origin = queue order (the next-plan-id reserve-by-push idea).
 // No fs, no child_process, no git — total functions only (done-worktree-lib model).
 
-import { ageMinutes } from './landing-lock.mjs';
+import { ageMinutes } from './excl-lock.mjs';
 // same pipe-table parsing the board uses — one copy (review fix, plan 504)
 import { cellsOf, isSeparator, splitBoard, landingRows } from './board-lib.mjs';
 // plan 3450 review round 2 (G4): the repository-wide slug grammar, REUSED rather than
@@ -35,60 +35,6 @@ export const AUDIT_END = '<!-- AUDIT-END -->';
 // keeping a crashed head from wedging the fleet for hours.
 export const DEFAULT_STEAL_STALE_MIN = 45;
 
-// plan 2266: `pid` is APPENDED as the last column (never inserted mid-row) so a
-// pre-2266 reader's positional cells[0..5] reads are untouched — only a NEW trailing
-// cell exists for it to ignore. Stamped by markHeadAcquired (done-worktree.mjs) at
-// head-acquisition, riding the existing heartbeat command; absent on older entries
-// (parses to null) and on any entry a pre-2266 session's renderQueue re-renders.
-//
-// plan 2275: `state` is the next trailing-append column (same back-compat trick).
-// Values: '' (normal) | 'HOLDING' (the head seamed out at LAND_BLOCKED_HOLDING —
-// parked on rework, provably NOT inside the merge window) | 'IN_LAND' (plan 2414: the
-// head reached position 1 and is inside the merge/gate window — see IN_LAND_STATE
-// below). Stamped/cleared only by the done-worktree spine via `landing-queue.mjs
-// mark-holding` / `mark-in-land`; HOLDING keys the bounded overtake (overtakeVerdict
-// below), IN_LAND keys demote's liveness-backed immunity (demoteVerdict below). The
-// two values share one column deliberately — they are mutually exclusive head phases
-// (parked-off-spine vs actively-in-the-merge-window), and a stamp of one always
-// overwrites the other. A pre-2275/pre-2414 session's renderQueue drops the cell —
-// fail-safe: a lost stamp only ever REFUSES an overtake/demote-immunity, never enables
-// one.
-//
-// plan 2331: `reapArmedIso` is the next trailing-append column — the arm-then-fire
-// grace start for the auto-reap verb (reapVerdict below). '' / absent → null (not
-// armed). Stamped only on the current head by the CLI's reap arm pass; cleared
-// (never carried) by heartbeatEntry / requeueEntry / setEntryState below, so a
-// fresh residency (or a resumed HOLDING head) never inherits a stale arm.
-//
-// plan 2328: `priority` is the next trailing-append column (same back-compat trick).
-// '⚡' → true (a priority land — enqueue inserted it at the front block, see
-// insertPriorityEntry); '' / absent → false (a normal FIFO append, and every
-// pre-2328 entry). Fed by done-worktree from the plan's `priority: high`
-// frontmatter at enqueue time. A pre-2328 session's renderQueue drops the cell —
-// fail-safe: a lost stamp only ever demotes the entry to NORMAL insertion class
-// for future inserts around it, never corrupts ordering already in place.
-// plan 2485: `progressIso` is the next trailing-append column — the LAND-PROGRESS
-// stamp, deliberately a SECOND cell rather than a re-use of `heartbeatIso`. The two
-// answer different questions, and the demote gate needs the second one:
-//   heartbeatIso — "some process associated with this entry is alive". Refreshed by
-//     EVERY heartbeat caller, including the plan-1805 pre-convergence rounds and the
-//     plan-2085 near-head self-arm, whose interval (SELF_ARM_HEARTBEAT_SEC =
-//     DEFAULT_DEMOTE_STALE_MIN * 60 / 3) is DERIVED FROM the demote threshold — so an
-//     alive session's entry is structurally guaranteed to read fresh forever.
-//   progressIso — "the land spine completed a step that moves this entry toward merge".
-//     Stamped ONLY by done-worktree's per-completed-step and head-acquisition heartbeat
-//     calls (`landing-queue.mjs heartbeat --progress`); never by a watcher tick, a
-//     near-head self-arm, or a pre-convergence rebase round.
-// That split is what makes a head that is ALIVE BUT NOT CONVERGING visible to the
-// convergence axis (DEFAULT_CONVERGE_STALE_MIN below) — the failure mode plan 1682's
-// liveness-only gate can never fire on. A pre-2485 session's renderQueue drops the cell
-// — fail-safe in the established direction: an absent stamp parses to null and the
-// convergence axis REFUSES (degrading exactly to pre-2485 behaviour), never fires on a
-// head whose progress it cannot read.
-// plan 3814 review fix (F4): exported so reconcile-board.mjs can require the parsed queue
-// content to actually CONTAIN this row before trusting the parse — parseQueue itself returns
-// `entries: []` without throwing when both sentinel pairs survive but the header/data rows are
-// gone, which otherwise reads as a verified, genuinely-empty queue.
 export const HEADER =
   '| slug | lane | session | host | enqueued | heartbeat | pid | state | reap-armed | priority | progress |';
 const SEPARATOR = '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |';
@@ -112,10 +58,6 @@ export const MIN_QUEUE_ROW_CELLS = 6;
 // verifier settled on). A data row's first cell is a plan slug (`<id>-<desc>`), never this word.
 const HEADER_FIRST_CELL = cellsOf(HEADER)[0];
 
-// plan 3973 T3: the ONLY content the master-side `docs/handoff/landing-queue.md` carries after
-// the cut-over — a pointer at the ref. Any reader that finds a NON-tombstone master doc beside a
-// live ref fails loudly and names the heal (landing-queue-ref.mjs `migrateNeededMessage`), so an
-// old-code session writing the retired transport is caught, never silently merged.
 export const QUEUE_TOMBSTONE =
   '<!-- landing-queue: moved to refs/heads/coord/landing-queue (plan 3973); read it with ' +
   '`node scripts/landing-queue.mjs status`, never edit this file -->\n';
@@ -250,33 +192,6 @@ function replaceRegion(content, start, end, inner) {
   return content.slice(0, s) + body + content.slice(e);
 }
 
-// ── plan 2482: single-owner audit-line grammar ─────────────────────────────────────
-// The seven append-only audit line templates below are each written from exactly one
-// place (four here — applyDemote, which owns BOTH demote templates, plus
-// applySteal/applyOvertake/the reap apply further down
-// — plus requeueAuditLine/reenterAuditLine, which replace what used to be two inline
-// template strings in landing-queue.mjs). Before this, every READER of these lines
-// (this file's own demoteAuditCount/overtakeAuditCount, plus
-// mine-sonnet-lane-executor-telemetry.mjs's mineQueueContention) derived its own regex
-// set independently of the writers and of each other, so a wording change to any
-// template could silently zero an un-updated reader's count (plan 2482's motivating
-// incident: mineQueueContention had drifted to have no steal case at all). This is now
-// the one parser every reader goes through.
-//
-// `slug` is always the entry the event happened TO (the demoted/reaped/requeued/
-// re-entered head, the steal VICTIM, the overtaken HOLDING head) — never the actor
-// (demoter/stealer/overtaker/waiter), which the demote/steal/overtake templates also
-// name in the line. Binding the wrong party to `slug` is exactly the trap a naive
-// regex falls into (the SAME trap land-duration-lib.mjs's still-unmerged private
-// parser was written to avoid); the actor is available separately as `actor` for a
-// caller that wants it. Unmatched lines return `null` — a line that matches no verb
-// template must be distinguishable from a matched one, not silently skipped as if it
-// were an empty result.
-// Every regex ends `(.*)$` — a captured-but-usually-empty trailing group, matching
-// RX_AUDIT_STEAL/RX_AUDIT_REQUEUE's existing convention — rather than a bare `$`, so a
-// future template extension (a trailing note, the same shape steal/requeue already
-// carry) degrades to "the new suffix is ignored" instead of "the whole line stops
-// matching and the reader's count silently drops to zero" (review [1], plan 2482).
 const RX_AUDIT_DEMOTE = /^- (\S+) — auto-demote: (\S+) → tail \(([^)]*)\) by (\S+)(.*)$/;
 // plan 3000: the OPERATOR-OVERRIDE demote gets its OWN template and verb, deliberately not a
 // suffix on the auto-demote line. Execution note 4 requires the two counters to stay
@@ -288,7 +203,7 @@ const RX_AUDIT_DEMOTE = /^- (\S+) — auto-demote: (\S+) → tail \(([^)]*)\) by
 const RX_AUDIT_OPERATOR_DEMOTE =
   /^- (\S+) — operator-demote: (\S+) → tail \(([^)]*)\) by (\S+)(.*)$/;
 const RX_AUDIT_STEAL = /^- (\S+) — (\S+) stole the head slot from (\S+) \(heartbeat ([^)]*)\)(.*)$/;
-const RX_AUDIT_OVERTAKE = /^- (\S+) — overtake: (\S+) past HOLDING head (\S+) → position 2(.*)$/;
+
 const RX_AUDIT_REAP = /^- (\S+) — reap: (\S+) removed by (\S+) \(heartbeat ([^)]*)\)(.*)$/;
 const RX_AUDIT_REQUEUE = /^- (\S+) — (\S+) requeued to tail(.*)$/;
 // plan 2170's preserved-position re-entry (below) is READ-ONLY history since plan 2517
@@ -316,9 +231,6 @@ export function parseAuditLine(line) {
   }
   if ((m = RX_AUDIT_STEAL.exec(t))) {
     return { verb: 'steal', iso: m[1], slug: m[3], actor: m[2], detail: m[4], note: m[5] };
-  }
-  if ((m = RX_AUDIT_OVERTAKE.exec(t))) {
-    return { verb: 'overtake', iso: m[1], slug: m[3], actor: m[2] };
   }
   if ((m = RX_AUDIT_REAP.exec(t))) {
     return { verb: 'reap', iso: m[1], slug: m[2], actor: m[3], detail: m[4] };
@@ -402,6 +314,20 @@ export function insertPriorityEntry(entries, entry) {
   if (!entries.length) return [entry];
   const idx = frontBlockEnd(entries);
   return [...entries.slice(0, idx), entry, ...entries.slice(idx)];
+}
+
+export function promoteEntry(entries, slug) {
+  const idx = entries.findIndex((e) => e.slug === slug);
+  if (idx === -1) return entries;
+  if (idx < frontBlockEnd(entries)) return entries; // head or already in the front block
+  const existing = entries[idx];
+  const rest = [...entries.slice(0, idx), ...entries.slice(idx + 1)];
+  return insertPriorityEntry(rest, { ...existing, priority: true });
+}
+
+/** Writer for the promote audit line (plan 4395 F4). `position` is the 1-based post-promote slot. */
+export function promoteAuditLine(nowIso, slug, position, by) {
+  return `- ${nowIso} — promote: ${slug} → position ${position} by ${by}`;
 }
 
 export function dequeueEntry(entries, slug) {
@@ -538,24 +464,6 @@ export function requeueEntry(entries, slug, nowIso, fallback = null) {
   // that entry came from parseQueue, so a row that trips this guard is a queue ALREADY
   // corrupt, and moving it to the tail would only re-render the corruption.
   assertWritableSlug(existing.slug);
-  // review 2275 F2: a moved entry is by definition no longer the parked head, so the
-  // plan-2275 `state` cell is CLEARED here, not carried — a HOLDING stamp surviving a
-  // requeue/demote would make the entry falsely overtake-eligible when it later cycles
-  // back to head as a normal, actively-progressing land. plan 2331: `reapArmedIso` is
-  // cleared for the identical reason — a moved entry is "no longer head" by definition,
-  // so a stale arm must never survive to its next residency at head.
-  // plan 2328 (sonnet-review CONFIRMED finding): `priority` is cleared too — a
-  // requeue/demote is an explicit standing-revoking verb (the entry earned the tail),
-  // and a ⚡ flag riding to the back would wedge overtakeVerdict's leapfrog guard
-  // forever ("would leapfrog X" naming an entry with no front-block standing left).
-  // The operator's frontmatter stamp is untouched — the plan's next REAL enqueue
-  // (done-worktree re-reads the stamp) re-enters the front block.
-  // plan 2485: `progressIso` is cleared for the same "no longer head" reason — a moved
-  // entry starts a FRESH residency, and a progress stamp from the residency it just lost
-  // would either credit the new one with work it has not done or (once stale) make it
-  // convergence-demotable the instant it next reaches the head, before its spine has had
-  // any chance to stamp. Cleared → the axis abstains until the new residency's
-  // head-acquisition stamp lands, which is the fail-safe direction.
   const entry = {
     ...existing,
     enqueuedIso: nowIso,
@@ -602,7 +510,7 @@ export function headOf(entries) {
 // The ONE eligibility skeleton for both head-displacement verbs (steal / demote):
 // head-exists, caller-is-head, verb-specific membership, then the heartbeat-staleness
 // math (stale > staleMin, or unparseable — corrupt can't be proven healthy, consistent
-// with landing-lock's lockVerdict). Factored per review 1682 [3]: twin hand-rolled
+// with the retired seed lock's lockVerdict). Factored per review 1682 [3]: twin hand-rolled
 // skeletons on a coord-mutex surface are exactly where an F-008-class hole gets fixed
 // in one verb and stays live in the other. Verb layers (holder-gone confirmation,
 // starvation cap) stay in the callers. `membership(entries, caller)` returns a refusal
@@ -881,38 +789,8 @@ export const DEMOTE_CAP_WINDOW_MIN = 24 * 60;
 // immune — so the worst case is one extra requeue of a head that really was working.
 export const DEFAULT_CONVERGE_STALE_MIN = 45;
 
-// The IN_LAND head's LONGER convergence leash, and the one deliberate deviation from plan
-// 2485's literal acceptance invariant 1 ("the same head inside IN_LAND … never [becomes
-// eligible]"). Taken literally, a blanket IN_LAND exemption makes this whole axis a NO-OP,
-// and that is provable from the state lifecycle rather than a matter of taste:
-// `markHeadAcquired` (done-worktree.mjs) stamps IN_LAND at HEAD-ACQUISITION — the same
-// instant the head starts its tenure — and nothing clears it while the entry stays at
-// position 1 (only `requeueEntry`, which moves the entry to the tail, and `mark-holding on`,
-// which swaps in HOLDING). So essentially EVERY long-tenured head is IN_LAND for its whole
-// tenure, exemption included, and the measured failure class would remain invisible.
-//
-// What invariant 1 is really protecting is a head that is genuinely inside the merge/gate
-// window, and a bounded leash protects that better than an unconditional exemption — which
-// is exactly the reasoning plan 2414 already applied when it REFUSED to make the IN_LAND
-// immunity unconditional ("an unconditional IN_LAND immunity would re-create the exact
-// wedge the demote exists to break"). Plan 2414 bounded it by heartbeat age; that bound
-// cannot expire here, because the self-arm refreshes the heartbeat every
-// DEFAULT_DEMOTE_STALE_MIN/3 minutes. Bounding it by PROGRESS instead restores the leash
-// plan 2414 intended.
-//
-// 90 min = 2x DEFAULT_CONVERGE_STALE_MIN, i.e. ~3.8x the measured max whole-phase tip→merge
-// (23m23s, n=297) — the merge window is where the longest legitimate single steps live, so
-// it earns the wider bound, and a healthy battery stamps progress at each completed step
-// regardless. Still 2.7x tighter than the worst measured non-converging hold (4.09h, 24
-// waiters) and 7.6x tighter than the window max (11.40h). The 🟢 LANDING board-row immunity
-// stays ABSOLUTE and unbounded (the CLI gate, untouched) — that is the real merge-window
-// guard for a 🟥 land, and invariant 1's second clause holds exactly as written.
 export const IN_LAND_CONVERGE_STALE_MIN = 90;
 
-// The three `staleAxis` sentinels a head-displacement verdict can carry, named rather than
-// spelled as bare string literals at each comparison site (review [8] — the same reason
-// IN_LAND_STATE / HOLDING_STATE / UNKNOWN_SESSION are constants in this file: a typo'd
-// literal in a `!==` comparison silently inverts a gate instead of failing loudly).
 export const HEARTBEAT_AXIS = 'heartbeat';
 export const CONVERGE_AXIS = 'converge';
 // plan 3000: the operator-override "axis". It is not a staleness measurement at all — it
@@ -948,45 +826,11 @@ export function normalizeOverrideReason(reason) {
     : oneLine;
 }
 
-// The convergence half of demote's staleness question, kept beside ageIsFresh as its twin:
-// `null` = the axis ABSTAINS (no verdict), a string = the head is provably not converging
-// and that string is the human-readable why.
-//
-// The bound is PER HEAD PHASE, and `convergenceBoundFor` below is its SINGLE OWNER — every
-// consumer (the gate, the audit-line writer, the waiter-side pre-check) resolves the bound
-// through it rather than re-deriving the phase ternary. Review [4]/[5]: two hand-copied
-// copies that "currently agree by coincidence, not by construction" is exactly how a future
-// third phase tier ends up gating on one threshold while the cross-session audit trail
-// records another.
-//
-// Abstains — deliberately, in the fail-safe direction — when:
-//   - the effective bound is not a usable positive number (a caller opting out entirely);
-//   - the head is stamped HOLDING. That head is parked OFF-spine on rework by design and is
-//     demote-immune by design (plan 2275); its recourse is the bounded overtake, and plan
-//     2485's boundary lists the 2275 surface as do-not-touch. Not-converging is precisely
-//     what HOLDING already declares, so re-deciding it here would only duplicate — and
-//     could contradict — an adjudication that already has an owner.
-//   - `progressIso` is absent/unparseable — a pre-2485 row, an entry a pre-2485 session's
-//     renderQueue re-rendered, or a residency whose spine has not stamped yet. "I cannot
-//     read this head's progress" must never read as "this head is not progressing".
-//     (Note the deliberate ASYMMETRY with ageIsFresh, where an unparseable heartbeat is
-//     never fresh: there, a corrupt stamp cannot prove a head HEALTHY and the conservative
-//     answer is to allow displacement; here, a missing stamp cannot prove a head STUCK and
-//     the conservative answer is to refuse it. Both directions protect the head that is
-//     genuinely landing.)
-//
-// The IN_LAND leash is a MULTIPLE of the caller's own bound, not a fixed constant that
-// overrides it (review [1]): an operator who passes `--converge-min 0` to take the axis out
-// of the picture mid-incident must have it disabled for EVERY head phase — and an IN_LAND
-// head is the phase where that escape hatch is most likely to be needed. A fixed 90 would
-// have silently ignored the override on exactly that head. Scaling instead keeps the
-// documented defaults intact (45 → 90) while making every override apply uniformly.
 export const IN_LAND_CONVERGE_MULTIPLIER = 2;
 
 /** The effective convergence bound in minutes for this head phase; `null` = axis abstains. */
 export function convergenceBoundFor(head, convergeMin = DEFAULT_CONVERGE_STALE_MIN) {
   if (!head) return null;
-  if (head.state === HOLDING_STATE) return null;
   if (!Number.isFinite(convergeMin) || convergeMin <= 0) return null;
   return head.state === IN_LAND_STATE ? convergeMin * IN_LAND_CONVERGE_MULTIPLIER : convergeMin;
 }
@@ -1111,24 +955,6 @@ export function operatorDemoteAuditCount(
   );
 }
 
-// plan 2414: the free-lane liveness token. A 🟥 land's ONLY "actively mid-land" demote
-// immunity is the 🟢 LANDING board row (`slugHoldsLandingRow`, the CLI's own gate on
-// top of this verdict) — but `done-worktree.mjs` never sets that row for a 🟩 land (the
-// lanes comment: "free (no seed) → NO landing-lock, NO 🟢 LANDING row"), so the entire
-// free lane was demote-eligible on heartbeat age alone the moment a long gate-phase
-// battery (tests, prettier, coord-drift, review checks) outlived the last spine
-// heartbeat — even though nothing heartbeats DURING that phase by design (the waiting
-// session's landing-queue-watch owns the heartbeat only while queued and exits at
-// head-arrival, plan 2085). IN_LAND is the lane-agnostic liveness token that closes
-// that gap: the spine stamps it at head-acquisition (`markHeadAcquired`, mirroring the
-// plan-2275 HOLDING stamp) and it is cleared, structurally, by every seam/exit — a
-// dequeue removes the entry outright, a requeue/demote nulls `state` unconditionally
-// (`requeueEntry` above), and a LAND_BLOCKED_HOLDING seam overwrites it with
-// HOLDING_STATE in the same trailing-state column (`mark-holding on`) — so there is no
-// separate "clear" verb to forget. The immunity below is deliberately liveness-BACKED,
-// not unconditional (an unconditional IN_LAND immunity would re-create the exact wedge
-// the demote exists to break: a killed process leaves the stamp forever) — see
-// `holderPidAlive` below.
 export const IN_LAND_STATE = 'IN_LAND';
 
 // The CLI's own sentinel for "no --session supplied" (cmdEnqueue/cmdRequeue/cmdReenter,
@@ -1495,160 +1321,50 @@ export function applyDemote(entries, demoter, nowIso, ageMin, staleMin, opts = {
   };
 }
 
-// ── plan 2275: bounded overtake of a LAND_BLOCKED_HOLDING head ─────────────────────
-// The fourth head-state in the recovery taxonomy, and the gap the first three leave
-// open: steal = head GONE (removes it), demote = head live but OFF-SPINE (moves it to
-// tail; a 🟢 LANDING row makes it demote-immune), and a LAND_BLOCKED_HOLDING head is
-// live, ON-SPINE, holding queue slot + landing-lock + LANDING row while its session
-// reworks a conflict OUT of the spine — demote-immune BY DESIGN, so every waiter
-// wedges behind it (~1h11m / 40% of the 2233 land, recurring on busy 🟥 days).
-//
-// Overtake lets ONE qualified 🟩 waiter past such a head via an atomic REORDER —
-// overtaker → position 1, holder → position 2 (NEVER the tail: it resumes the moment
-// the overtaker dequeues). The single-lander invariant is untouched: at all times
-// exactly one entry occupies position 1, and only position 1 enters the merge window.
-// `state === HOLDING` ⇒ the head is provably NOT in the merge window (the stamp is
-// written only by the seam emit, after the merge attempt aborted; the resume path
-// clears it — via a position-1-verdicted mark-holding off — before re-entering the
-// merge, so an overtake/resume race settles on coordWrite CAS ordering: whichever
-// commits first wins, the loser's in-mutate re-verdict refuses cleanly).
-//
-// v1 admits 🟩 free-lane overtakers only: a 🟩 land never acquires the landing-lock
-// and holds no 🟢 LANDING row, so the holder's retained lock + row stay uncontended.
-// (A scope-disjoint 🟥 overtaker needs concurrent LANDING-row semantics — explicitly
-// deferred, see the plan's Non-goals.) The CLI layers the path-disjointness probe
-// (overtaker diff ∩ holder diff = ∅) on top — IO, not here.
-export const HOLDING_STATE = 'HOLDING';
-// Starvation cap (the 2233 failure loop this plan's own spec names): past this many
-// overtakes of one holder inside the window, waiters hold until it resumes — every
-// overtake advances master and stales the holder's replay target, so unbounded
-// overtaking recreates exactly the staleness spiral plan 2274 hardened against.
-export const OVERTAKE_CAP = 2;
-export const OVERTAKE_CAP_WINDOW_MIN = 24 * 60;
-
-// Set/clear the trailing `state` cell for `slug` only; absent slug → unchanged.
-// `state` is HOLDING_STATE or null (clear). Pure twin of heartbeatEntry. plan 2331:
-// either direction ALSO clears `reapArmedIso` — a state transition (parking at
-// LAND_BLOCKED_HOLDING, or resuming from it) is exactly a "this entry's head-relevant
-// status just changed" event, so a stale arm from before the transition must never
-// carry through it (belt-and-suspenders alongside reapVerdict's own HOLDING gate below).
 export function setEntryState(entries, slug, state) {
   return entries.map((e) =>
     e.slug === slug ? { ...e, state: state ?? null, reapArmedIso: null } : e,
   );
 }
 
-// Count prior overtakes past `headSlug` inside the rolling window (auditCountWithin
-// above). Matched via parseAuditLine's exact `slug` field, so a slug that prefixes
-// another slug can never false-count (the fallbackMarker net stays bounded on both
-// sides — `… ${headSlug} →` — for the same reason, on the rare corrupted-line path).
-export function overtakeAuditCount(
-  auditLines,
-  headSlug,
-  nowMs,
-  windowMin = OVERTAKE_CAP_WINDOW_MIN,
-) {
-  return auditCountWithin(
-    auditLines,
-    { verb: 'overtake', slug: headSlug, fallbackMarker: `past HOLDING head ${headSlug} →` },
-    nowMs,
-    windowMin,
+// plan 4338: AT_HEAD — the entry is at position 1 but has not yet taken the head inside the
+// merge path (that is IN_LAND, stamped by markHeadAcquired). Before this state existed, a cloud
+// land sitting at position 1 while it caught up with master in 480 s chunks carried a null state
+// AND a null progressIso, so the convergence axis abstained on it and the only clocks that could
+// move it were the plan-1682 heartbeat demote and the plan-1528 hold-time requeue — both of which
+// fired on live, working sessions (2026-09-28: 16 requeues + 5 demotes, every session alive).
+//
+// It is deliberately NOT IN_LAND (session decision S2): IN_LAND keeps its merge-window meaning and
+// its 2x convergence leash, and every IN_LAND immunity (the demote/reap liveness gates) stays keyed
+// on it alone. AT_HEAD is read everywhere else exactly like a null state — the one thing it
+// changes is that the entry now has a progress baseline, so a head that stops moving is demotable
+// on the plain DEFAULT_CONVERGE_STALE_MIN bound.
+export const AT_HEAD_STATE = 'AT_HEAD';
+
+// Pure: stamp `slug` AT_HEAD when — and only when — it is the head. A non-head or absent slug is
+// returned UNCHANGED (never a throw: the caller is a best-effort liveness path, and the entry
+// having moved since the caller's own status read is an ordinary race, not an error).
+//   - arriving (state empty): state → AT_HEAD and progressIso → now. That is the residency's
+//     progress BASELINE, set on the transition rather than "if absent" so a progress stamp carried
+//     from a deep-queue phase can never make a just-arrived head look stale.
+//   - already AT_HEAD / IN_LAND: the state is kept (never downgrade IN_LAND), and progressIso moves only when `progress` is
+//     true (a chunk that proved gate work, session decision S1).
+// Always refreshes heartbeatIso and clears reapArmedIso, like every other head-status write.
+export function stampAtHead(entries, slug, nowIso, { progress = false } = {}) {
+  const head = headOf(entries);
+  if (!head || head.slug !== slug) return entries;
+  const arriving = !head.state;
+  return entries.map((e, i) =>
+    i === 0
+      ? {
+          ...e,
+          heartbeatIso: nowIso,
+          reapArmedIso: null,
+          ...(arriving ? { state: AT_HEAD_STATE } : {}),
+          ...(arriving || progress ? { progressIso: nowIso } : {}),
+        }
+      : e,
   );
-}
-
-// Overtake eligibility — deterministic queue math only. Deliberately NOT built on
-// headDisplacementVerdict: overtake is STATE-keyed (head parked at HOLDING), never
-// staleness-keyed — a holding head's heartbeat age is irrelevant (holds legitimately
-// run an hour+), and wiring in the staleness skeleton would invite exactly the wrong
-// eligibility. The CLI layers the path-disjointness probe (IO) on top, pre-verdict
-// AND re-verdict inside the mutate (the steal/demote pattern).
-export function overtakeVerdict({
-  entries,
-  auditLines = [],
-  overtaker,
-  nowMs,
-  cap = OVERTAKE_CAP,
-}) {
-  const head = headOf(entries);
-  if (!head) return { ok: false, reason: 'queue is empty — nothing to overtake' };
-  if (head.slug === overtaker) {
-    return { ok: false, reason: `${overtaker} is already head of the queue` };
-  }
-  const pos = positionOf(entries, overtaker);
-  if (pos < 2) {
-    return {
-      ok: false,
-      reason: `${overtaker} is not queued — only a queued waiter may overtake`,
-    };
-  }
-  const me = entries[pos - 1];
-  if (me.lane !== '🟩') {
-    return {
-      ok: false,
-      reason:
-        `${overtaker} is ${me.lane} — only a 🟩 free-lane land may overtake (v1: a 🟥 overtaker ` +
-        `would need a concurrent 🟢 LANDING row + scoped-lock coexistence the design defers)`,
-    };
-  }
-  if (head.state !== HOLDING_STATE) {
-    return {
-      ok: false,
-      reason:
-        `head ${head.slug} is not parked at LAND_BLOCKED_HOLDING (state: ${head.state ?? '—'}) — ` +
-        `an active head is never overtakable (two lands would race the master ref)`,
-      head,
-    };
-  }
-  // plan 2328: an overtake must never SILENTLY leapfrog a priority entry — the front
-  // block (entries between the head and this overtaker carrying the ⚡ stamp) was put
-  // ahead of every normal waiter on purpose, and an overtake that jumps it would undo
-  // exactly the ordering the priority insert bought. Refuse LOUDLY, naming the entry:
-  // the priority waiter (if 🟩) is the one that may overtake; otherwise everyone holds
-  // behind the parked head, the pre-2275 behaviour. An overtaker with no priority
-  // entry ahead of it (typically itself the first entry behind the head) is untouched.
-  // Deliberately the RAW range, not frontBlockEnd (review 2328): a ⚡ flag can only
-  // sit mid-queue by being DISPLACED through no verb of its own — applyOvertake's
-  // reorder parks the holder at position 2, pushing former front-block ⚡ entries
-  // behind it — and such an entry keeps its precedence claim. The one path that
-  // genuinely revokes standing (requeue/demote to the tail) CLEARS the flag in
-  // requeueEntry, so a stale ⚡ cannot wedge this guard.
-  const leapfrogged = entries.slice(1, pos - 1).find((e) => e.priority);
-  if (leapfrogged) {
-    return {
-      ok: false,
-      reason:
-        `${overtaker} would leapfrog the priority (⚡) entry ${leapfrogged.slug} queued ahead of it — ` +
-        `priority waiters keep their front-block ordering (plan 2328); only the frontmost eligible ` +
-        `waiter may overtake`,
-      head,
-    };
-  }
-  const prior = overtakeAuditCount(auditLines, head.slug, nowMs);
-  if (prior >= cap) {
-    return {
-      ok: false,
-      reason:
-        `holding head ${head.slug} already overtaken ${prior}× in ${OVERTAKE_CAP_WINDOW_MIN / 60}h — ` +
-        `starvation cap (every overtake stales its replay target; the 2233 loop); waiters hold`,
-      head,
-    };
-  }
-  return { ok: true, head };
-}
-
-// Reorder on a verified overtake: overtaker → index 0, holder → index 1, everyone
-// else keeps relative order behind them. Intermediate waiters lose no progress —
-// they were wedged behind the HOLDING head regardless, and regain their exact
-// relative order behind it once the overtaker dequeues. Audit line format is the
-// contract overtakeAuditCount matches on — change them together.
-export function applyOvertake(entries, overtaker, nowIso) {
-  const head = headOf(entries);
-  const me = entries.find((e) => e.slug === overtaker);
-  const rest = entries.filter((e) => e !== head && e !== me);
-  return {
-    entries: [me, head, ...rest],
-    auditLine: `- ${nowIso} — overtake: ${overtaker} past HOLDING head ${head.slug} → position 2`,
-  };
 }
 
 // ── plan 2331: auto-reap a dead head (mechanical dequeue, no human confirm) ────────
@@ -1679,14 +1395,11 @@ export function applyOvertake(entries, overtaker, nowIso) {
 // LATER verdict fires only once `reapArmedIso` is old enough (>= graceMin) AND the
 // verdict still otherwise holds. heartbeatEntry/requeueEntry/setEntryState above all
 // clear `reapArmedIso` on any event that means "this entry's head-relevant status
-// just changed" — a fresh residency (or a resumed HOLDING head) never inherits a
+// just changed" — a fresh residency never inherits a
 // stale arm from a previous one.
 export const DEFAULT_REAP_STALE_MIN = 45;
 export const DEFAULT_REAP_GRACE_MIN = 10;
 
-// Deliberately built on headDisplacementVerdict (unlike overtakeVerdict, which is
-// state-keyed and explicitly opts out) — reap IS staleness-keyed, exactly like
-// steal/demote, just with a non-destructive remedy and an added grace layer on top.
 export function reapVerdict({
   entries,
   waiter,
@@ -1716,28 +1429,6 @@ export function reapVerdict({
   if (selfRefusal) {
     return { ok: false, reason: selfRefusal, head, ageMin };
   }
-  // A HOLDING head is provably off the merge critical path but STILL a live, on-spine
-  // residency (plan 2275) — never reap-eligible regardless of heartbeat age; `overtake`
-  // is the recourse for a waiter wedged behind it, never reap (belt-and-suspenders
-  // alongside the CLI's own board 🟢 LANDING gate — a LAND_BLOCKED_HOLDING head keeps
-  // its board row, but this checks the queue doc's OWN state cell too).
-  if (head.state === HOLDING_STATE) {
-    return {
-      ok: false,
-      reason:
-        `head ${head.slug} is parked at LAND_BLOCKED_HOLDING (state: HOLDING) — not reap-eligible; ` +
-        `\`overtake\` (a 🟩 waiter) or waiting for it to resume is the recourse, never reap`,
-      head,
-      ageMin,
-    };
-  }
-  // plan 2414 (review fix): an IN_LAND head is never reap-eligible either, and
-  // deliberately unconditionally (unlike demoteVerdict's liveness-bounded immunity) —
-  // reap only ever REMOVES the head (never moves it like demote), so the destructive
-  // action needs the SAFER recourse. `demote` (liveness-bounded, reversible) is correct
-  // for a merely-stale-but-possibly-alive in-land head; a genuinely dead same-host head
-  // remains reachable via the mechanical `steal` path (plan 2266), which independently
-  // proves pid death before removing anything.
   if (head.state === IN_LAND_STATE) {
     return {
       ok: false,
@@ -1797,29 +1488,6 @@ export function applyReap(entries, waiter, nowIso, ageMin, armAgeMin) {
   };
 }
 
-// ── plan 2334: the HEARTBEAT-AGE twin of stealLocallyEligible (plan 2280) ──────────
-// Both staleness-keyed waiter verbs — demote (plan 1682) and reap (plan 2331) — refuse a
-// head whose heartbeat is still FRESH; that is headDisplacementVerdict's very first age
-// gate, and since this plan taught `landing-queue.mjs status <slug> --json` to expose
-// `headHeartbeatIso`, it is knowable from the payload a waiter's poll tick ALREADY paid
-// for. So a waiter can skip spawning `landing-queue.mjs demote|reap` — and the `git fetch
-// origin master` inside it — on a head it can already see is fresh, exactly the
-// spawn-avoidance plan 2280 gave the mechanical steal and plan 2275 gave overtake.
-//
-// Deliberately NOT implemented by calling demoteVerdict/reapVerdict with a synthetic
-// two-entry array: each layers gates whose inputs are NOT in the payload (demote's
-// starvation cap needs the audit trail; reap's arm-then-fire grace needs `reapArmedIso`),
-// so a synthetic call would refuse for a MISSING-INPUT reason and the caller would skip a
-// spawn it must make — a silent hole in exactly the verb the pre-check was added for.
-// Mirroring only the payload-knowable age gate keeps every unknown failing OPEN (spawn,
-// let the CLI decide), which is the safe direction: an unnecessary spawn costs one
-// subprocess, a skipped one costs a wedged FIFO head.
-//
-// Drift protection is `ageIsFresh` — the SAME comparison headDisplacementVerdict's own age
-// gate calls, not a copy of it (review [2] caught the earlier draft claiming a shared
-// comparison while hand-rolling a second `ageMin <= staleMin`) — plus the constants
-// themselves (DEFAULT_DEMOTE_STALE_MIN / DEFAULT_REAP_STALE_MIN, never a hand-copied 15/45).
-// So neither the boundary minute nor the threshold can diverge from the real gate.
 export function headHeartbeatLocallyFresh({ headHeartbeatIso, nowMs, staleMin }) {
   // An UNPARSEABLE/absent heartbeat is never "fresh" (a pre-2334 status payload has no field
   // at all → undefined → not fresh → spawn) — ageIsFresh owns that rule for both callers.
@@ -1831,7 +1499,7 @@ export function headHeartbeatLocallyFresh({ headHeartbeatIso, nowMs, staleMin })
 // non-converging head's heartbeat is fresh by definition, so a liveness-only pre-check
 // returns false and the waiter never spawns the CLI that would have demoted it. The
 // convergence half reuses `convergenceStaleReason` itself (not a hand-rolled second
-// comparison), so the boundary minute and the IN_LAND/HOLDING/absent-stamp abstentions
+// comparison), so the boundary minute and the IN_LAND/absent-stamp abstentions
 // cannot drift from the real verdict — the same drift-protection rule the heartbeat half
 // follows via `ageIsFresh`. `headState`/`headProgressIso` come from the status payload;
 // absent (a pre-2485 payload) → the axis abstains → falls back to the pre-2485 answer.
@@ -1853,23 +1521,6 @@ export function demoteLocallyEligible({
   );
 }
 
-// plan 2334 review [1]: overtake's local pre-check gets the same EXPORTED, unit-tested home
-// as its three siblings instead of staying inline in done-worktree's verb table — otherwise
-// the one row without a lib predicate is the row a future payload-knowable gate has nowhere
-// to land in, which is the very asymmetry the ladder unification exists to remove.
-// Its two payload-knowable preconditions (overtakeVerdict + the CLI's own gates hold the
-// real ones — the verdict re-run inside the mutate, the path-disjointness probe, the
-// 2-per-holder/24h cap): a 🟥 waiter is never overtake-eligible, and the head must actually
-// be parked (state cell HOLDING) — the exact inverse of reapLocallyEligible's state gate,
-// which is what keeps the two verbs from ever both firing on one head.
-export function overtakeLocallyEligible({ lane, headState }) {
-  return lane === 'free' && headState === HOLDING_STATE;
-}
-
-// reap's three payload-knowable refusals: the HOLDING state cell (overtake is that
-// head's recourse, never reap — reapVerdict's own belt-and-suspenders gate), the
-// IN_LAND state cell (plan 2414 — demote/steal are that head's recourse instead), and
-// the age gate.
 export function reapLocallyEligible({
   headState,
   headHeartbeatIso,
@@ -1878,7 +1529,7 @@ export function reapLocallyEligible({
 }) {
   // plan 2414: mirrors reapVerdict's own unconditional IN_LAND refusal (spawn-avoidance
   // only — reapVerdict is the authoritative gate either way).
-  if (headState === HOLDING_STATE || headState === IN_LAND_STATE) return false;
+  if (headState === IN_LAND_STATE) return false;
   return !headHeartbeatLocallyFresh({ headHeartbeatIso, nowMs, staleMin });
 }
 
@@ -1957,7 +1608,7 @@ export function reservedSlugRefusal(slug) {
  *   • requeueEntry        — the move-to-tail, whose `fallback` path invents a row for an
  *                           entry that vanished mid-flight (and which applyDemote rides)
  * Every other writer (heartbeatEntry, setEntryState, armReapEntry, decorateWithHeartbeatRefs,
- * applySteal / applyOvertake / applyReap) only ever matches an EXISTING entry by slug and
+ * applySteal / applyReap) only ever matches an EXISTING entry by slug and
  * rewrites other cells, or removes/reorders rows — none can introduce a new slug string, so
  * none needs the guard. withGhostWaiter is verdict-only: its row is never persisted, and it
  * carries its own collision refusal instead.
@@ -1994,4 +1645,63 @@ export function withGhostWaiter(entries, ghost = SWEEP_CALLER) {
       progressIso: null,
     },
   ];
+}
+
+function normalizeOverlapPath(raw) {
+  return String(raw ?? '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '');
+}
+
+function splitOverlapPaths(paths) {
+  const files = new Set();
+  const dirs = new Set();
+  for (const raw of paths) {
+    const p = normalizeOverlapPath(raw);
+    if (!p) continue;
+    (p.endsWith('/') ? dirs : files).add(p);
+  }
+  return { files, dirs };
+}
+
+function underAnyDir(path, dirs) {
+  if (dirs.size === 0) return false;
+  for (let i = path.indexOf('/'); i !== -1; i = path.indexOf('/', i + 1)) {
+    if (dirs.has(path.slice(0, i + 1))) return true;
+  }
+  return false;
+}
+
+export function isCoordinationOnlyPath(path, prefixes) {
+  const p = normalizeOverlapPath(path);
+  if (!p) return false;
+  return prefixes.some((root) => {
+    // plan 4454: `**/<basename>` matches any path whose final segment is exactly <basename>
+    // (a root-level file included).
+    if (root.startsWith('**/')) {
+      const base = root.slice(3);
+      return p === base || p.endsWith(`/${base}`);
+    }
+    return root.endsWith('/') ? p.startsWith(root) : p === root;
+  });
+}
+
+export function sharedChangedPaths(pathsA, pathsB, prefixes) {
+  if (!Array.isArray(prefixes)) {
+    throw new Error(
+      'sharedChangedPaths: prefixes must be an array of coordination-only path prefixes',
+    );
+  }
+  const a = splitOverlapPaths(pathsA);
+  const b = splitOverlapPaths(pathsB);
+  const hits = new Set();
+  for (const y of b.files) if (a.files.has(y) || underAnyDir(y, a.dirs)) hits.add(y);
+  for (const x of a.files) if (underAnyDir(x, b.dirs)) hits.add(x);
+  for (const dx of a.dirs)
+    for (const dy of b.dirs) {
+      if (dx === dy || dy.startsWith(dx)) hits.add(dy);
+      else if (dx.startsWith(dy)) hits.add(dx);
+    }
+  return [...hits].filter((p) => !isCoordinationOnlyPath(p, prefixes)).sort();
 }

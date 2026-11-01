@@ -2,11 +2,14 @@
 // NEW-FILE JUSTIFICATION: the name-pair of a genuinely new module (plan 4096 T1).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { importOptional, isMissingModule } from './optional-import.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 function sandbox() {
   const dir = mkdtempSync(join(tmpdir(), 'optional-import-'));

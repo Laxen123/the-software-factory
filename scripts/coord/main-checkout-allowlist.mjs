@@ -18,7 +18,9 @@
 //              runbook PAGES (plan 2692 — `docs/runbooks/**.md` only: prose with (dangling-ok: classification glob, not a literal path)
 //              no lock/race hazard, and a stale runbook actively misleads sessions
 //              reading it as ground truth; the committed .sh under runbooks stays
-//              'other', see the DOC_RX note).
+//              'other', see the DOC_RX note), and the other committed PROSE that operator
+//              rulings land on master the same turn (plan 5079: CLAUDE.md, docs/coord/**,
+//              project pipeline and feature docs, output/reports/**).
 //   'config' — harness config editable on master but NEVER auto-pushed by a
 //              background hook (a half-edited settings.json / hook would break
 //              every session): .claude/settings.json and settings.local.json. Tier 1
@@ -27,8 +29,8 @@
 //              scripts/hooks/**, so a hook is now ordinary review-gated app source and
 //              classifies 'other' — edited in a worktree like every other scripts/ module,
 //              never directly on the shared main checkout.
-//   'other'  — everything else (app code, arbitrary docs like docs/research/**,
-//              CLAUDE.md, docs/runbooks/*.sh): Tier 1 DENIES on master, Tier 2 stashes. (dangling-ok: classification glob, not a literal path)
+//   'other'  — everything else (app code, data like backend/data/**, arbitrary docs like
+//              docs/research/**, docs/runbooks/*.sh): Tier 1 DENIES on master, Tier 2 stashes. (dangling-ok: classification glob, not a literal path)
 //
 // Related but deliberately NOT identical to worktree-guard.sh's ALLOWED_RE, the
 // PUSH-side allowlist: the two answer different questions and are not enforced equal by
@@ -52,6 +54,19 @@ export const DOC_RX = [
   /^docs\/INDEX\.md$/,
   /^wiki\//,
   /^WIKI\.md$/,
+  // plan 5079: prose that operator rulings put on master the same turn. Classing CLAUDE.md as
+  // 'other' made an unpushed ruling commit read as a SEED/CODE remnant to assertLandable and
+  // held up every other session's land. backend/data/** stays 'other' (data, not prose), and so
+  // does everything under output/reports/ that is not a prose or image page: a script there (any
+  // extension or none, a .ts.txt harness included), and a .txt/.json/.csv a later run may read as
+  // a frozen input, are not prose.
+  /^CLAUDE\.md$/,
+  /^docs\/coord\/.*\.md$/,
+  /^docs\/PIPELINE\.md$/,
+  // plan 5400 Group B: country notes are prose; a script there (docs/countries/x.mjs) stays 'other'. (dangling-ok: illustrative script path for the extension check)
+  /^docs\/countries\/[^/]+\.md$/,
+  /^docs\/FEATURES\.md$/,
+  /^output\/reports\/.*\.(?:md|html|png|jpe?g)$/,
 ];
 
 // settings.local.json: tracked-but-personal config that is BOTH editable on master
@@ -61,7 +76,12 @@ export const SETTINGS_LOCAL_RX = /^\.claude\/settings\.local\.json$/;
 
 // 'config' — editable on master. Stash-only when auto-parked by a hook, EXCEPT
 // settings.local.json which is also commit-safe (see isCommitSafe).
-export const CONFIG_RX = [/^\.claude\/settings\.json$/, SETTINGS_LOCAL_RX];
+// scripts/account-state.json is coord's own fleet-state flip (plan 5400 Group B).
+export const CONFIG_RX = [
+  /^\.claude\/settings\.json$/,
+  SETTINGS_LOCAL_RX,
+  /^scripts\/account-state\.json$/,
+];
 
 // Live pipeline artefacts belong to the job writing them, not to the session editor whose
 // loose work the Stop hook protects. This classification is deliberately separate from the
@@ -97,12 +117,23 @@ export function isJobOutput(relPath, prefixes) {
   return jobOutputRxFor(prefixes).some((rx) => rx.test(p));
 }
 
-// 'doc' | 'config' | 'other' for a repo-relative path.
-export function classifyAllowlist(relPath) {
+// 'doc' | 'config' | 'other' for a repo-relative path. `configPaths` is project data (exact
+// repo-relative files, coord.config.json `mainCheckoutConfigPaths`) the CALLER loads and passes
+// in, because this leaf imports nothing; a listed file classes 'config'. Default none.
+export function classifyAllowlist(relPath, { configPaths = [] } = {}) {
   const p = normalizeRel(relPath);
   if (DOC_RX.some((rx) => rx.test(p))) return 'doc';
   if (CONFIG_RX.some((rx) => rx.test(p))) return 'config';
+  if (configPaths.some((c) => normalizeRel(c) === p)) return 'config';
   return 'other';
+}
+
+// Split paths by class: { doc, config, other }. Paths stay as given (a trailing-space name is
+// not trimmed into a doc path).
+export function splitByClass(paths, { configPaths = [] } = {}) {
+  const out = { doc: [], config: [], other: [] };
+  for (const p of paths || []) out[classifyAllowlist(p, { configPaths })].push(p);
+  return out;
 }
 
 // Commit-safe: idle dirt the Tier-2 Stop auto-park hook may auto-commit + push to
@@ -116,10 +147,4 @@ export function classifyAllowlist(relPath) {
 export function isCommitSafe(relPath) {
   const p = normalizeRel(relPath);
   return DOC_RX.some((rx) => rx.test(p)) || SETTINGS_LOCAL_RX.test(p);
-}
-
-// Tier 1 gate: may this repo-relative path be EDITED directly on the main
-// checkout? (doc + config are allowlisted; 'other' is not.)
-export function isAllowlistedForMainEdit(relPath) {
-  return classifyAllowlist(relPath) !== 'other';
 }

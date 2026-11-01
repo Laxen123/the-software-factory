@@ -11,7 +11,7 @@ import {
   checkWorktreeCoordDocStale,
   formatStaleWorktreeCoordDocMessage,
 } from './drift-attribution-lib.mjs';
-import { fakeExec } from '../fake-git-exec.mjs';
+import { fakeExec } from './fake-git-exec.mjs';
 
 const PATHSPECS = ['docs/some-input.md', 'scripts/some-generator.mjs'];
 

@@ -5,14 +5,6 @@
 // (compare-and-swap) push. Sibling of queue-heartbeat-ref.mjs, which owns the per-slug liveness
 // stamp on `refs/heads/coord/queue-heartbeat/<slug>`.
 //
-// WHY A REF AND NOT A MASTER COMMIT. Measured 2026-09-12 over 7 days: 1,358 of master's 7,920
-// commits were `coord(queue): …` bookkeeping — every enqueue, dequeue, mark-holding, requeue —
-// and every one of them moved the tip every in-flight branch had to rebase past (plan 3941's
-// 23-commit branch replayed six times at the queue head in one day). The queue is transient
-// FIFO state, not source history; archived plan 1011 proposed this move in 2026-06 and shipped
-// only its baseline tool. Off master, a queue write is one object push on a ref nothing rebases
-// onto.
-//
 // WHY CAS AND NOT THE HEARTBEAT'S FORCE PUSH. The heartbeat ref has ONE writer per slug, so
 // last-write-wins is correct there. The queue doc has MANY writers (every session's verbs), and
 // a forced push would silently drop a sibling's enqueue that landed between our read and our
@@ -51,16 +43,10 @@ import {
   sleepSync,
   lsRemoteTimed,
 } from './coord-git.mjs';
-import { loadCoordConfig } from './coord-config.mjs';
 // coord-refs.mjs is the ONE authority for coordination ref names (plan 3756) — never hand-build.
 import { coordRef, COORD_PREFIX } from './coord-refs.mjs';
 import { classifyPushResult } from './claim-plan-lib.mjs';
-import {
-  initialQueueDoc,
-  isQueueTombstone,
-  parseQueue,
-  renderQueueRow,
-} from './landing-queue-lib.mjs';
+import { initialQueueDoc, parseQueue } from './landing-queue-lib.mjs';
 
 /** The queue document's ref on origin (branch-shaped: the proxy-safe namespace, plan 3756). */
 export const QUEUE_REF = coordRef('landing-queue');
@@ -256,75 +242,6 @@ export function readQueueRef(
   return { ...readDocAtSha(mainDir, tip.sha, { gitImpl }), fetched, masterFetched };
 }
 
-// ── The master doc (the pre-3973 transport) ─────────────────────────────────────────────────
-// Read ONLY for two transitional purposes: seeding the ref the first time (plan 3973 D3) and the
-// loud-fail check that catches an old-code session still writing the master doc (D4). FOUR-state:
-// 'tombstone' (the cut-over pointer — the normal post-3973 state), 'present' (a real queue table:
-// pre-cut-over, or an old-code writer), 'absent' (PROVEN: the path does not exist at a resolvable
-// origin/master, or this repo has no origin/master at all — a fresh test repo), 'fault' (the read
-// itself failed: a corrupt/unreadable object, a git failure that is not an answer).
-//
-// ABSENT and FAULT must never collapse (plan 3973 review, keys ee6e2a / bf9290 / a23b64): with
-// the ref also absent, a faulted master read swallowed as "no master doc" makes the next WRITE
-// bootstrap the ref from an empty document and silently drop every waiter the master doc still
-// carried. The same rule the ref's own tri-state read follows, applied to the retired transport.
-export function readMasterQueueDoc(mainDir, { gitImpl = coordGit } = {}) {
-  let rel;
-  try {
-    rel = loadCoordConfig(mainDir).paths.queueFile;
-  } catch (error) {
-    // `loadCoordConfig` returns the DEFAULTS for a repo with no `coord.config.json` at all — it
-    // throws only when the file exists and could not be read, parsed or validated. That is a
-    // FAULT, not "this repo configures no queue file": collapsing it to absent, with the ref
-    // absent too, lets the next write bootstrap an empty queue over every master-side waiter
-    // (plan 3973 review round 2, keys 597d2e / 738e52).
-    return { state: 'fault', error, configFailed: true };
-  }
-  // `ls-tree` first: it is silent and exit-0 on an absent path (the same reason the pinned
-  // snapshot in landing-queue.mjs probes with it), where a bare `show` prints `fatal:`.
-  let listed;
-  try {
-    listed = gitImpl(mainDir, ['ls-tree', 'origin/master', '--', rel], QUIET);
-  } catch (error) {
-    // The ONE ls-tree failure that is an answer rather than a fault: this checkout has no
-    // origin/master to read (a fresh repo before its first push). Anything else — a broken
-    // object store, a git that could not run — is a fault the caller must honour.
-    try {
-      gitImpl(mainDir, ['rev-parse', '--verify', '--quiet', 'origin/master'], QUIET);
-    } catch {
-      return { state: 'absent', rel };
-    }
-    return { state: 'fault', error, rel };
-  }
-  if (!String(listed || '').trim()) return { state: 'absent', rel };
-  let raw;
-  try {
-    raw = gitImpl(mainDir, ['show', `origin/master:${rel}`], QUIET);
-  } catch (error) {
-    // ls-tree just proved the path IS there, so a failed show is unreadable content, never
-    // "no queue doc" — the exact collapse that let an empty bootstrap discard live waiters.
-    return { state: 'fault', error, rel };
-  }
-  return isQueueTombstone(raw) ? { state: 'tombstone', rel } : { state: 'present', raw, rel };
-}
-
-const masterReadFault = (master) =>
-  Object.assign(
-    new Error(
-      master.configFailed
-        ? `landing-queue-ref: coord.config.json could not be read (` +
-            `${String(master.error?.message ?? master.error).trim()}), so the pre-3973 queue doc's ` +
-            `path at origin/master is unknown — it may still carry queue entries, so this read ` +
-            `refuses rather than treat it as absent. Fix coord.config.json and retry.`
-        : `landing-queue-ref: the pre-3973 queue doc${master.rel ? ` (${master.rel})` : ''} at ` +
-            `origin/master could not be read (` +
-            `${String(master.error?.message ?? master.error).trim()}) — it may still carry queue ` +
-            `entries, so this read refuses rather than treat it as absent. Fix the object store / ` +
-            `connectivity to origin and retry.`,
-    ),
-    { cause: master.error },
-  );
-
 // A queue document that does not PARSE is a fault, never an empty queue (plan 3973 review round
 // 2, key fb32a3): with the master doc tombstoned the D4 comparison never runs, so nothing else
 // looks at the text — a reader would judge a queue it could not read and a writer would overwrite
@@ -339,19 +256,6 @@ const queueDocFault = (error, where, inspect) =>
     { cause: error },
   );
 
-// THE validation point (plan 3973 review round 3, keys d38ef3 / db4f11 / 7b7642 / c9d223 /
-// 79758c / d836ca / 603f09 / 4d7903). EVERY document `readQueueDoc` can hand back — the freshly
-// fetched ref, the cached tracking ref after a failed fetch, and the pre-cut-over master
-// fallback — passes through here exactly once, and the parse it produces is returned to the
-// caller so nothing re-parses the same text. Two ways to fail, one verdict:
-//   - the sentinels are missing (`parseQueue` throws), or
-//   - the sentinels survived while the TABLE HEADER did not. That text parses to `entries: []`,
-//     which is byte-for-byte the answer an empty queue gives: a reader would report "nobody is
-//     queued" and the next mutation would rewrite the doc from that empty list, dropping every
-//     waiting land. A corrupt document is a fault on every transport, not just the ref's.
-// Exported (plan 3973 review round 4, key 4ba3a8) so `migrate`'s own direct reads of the master
-// document meet the SAME check instead of a bare `parseQueue` that accepts a headerless table —
-// one validator, not a second parser with a weaker rule.
 export function validateQueueDoc(doc, where, inspect) {
   let parsed;
   try {
@@ -387,180 +291,15 @@ const unreadable = (fault, { fetched = false } = {}) => ({
   fault,
 });
 
-// The loud-fail message (plan 3973 D4). A non-tombstone master doc beside a live ref that is not
-// BYTE-IDENTICAL to it means an old-code session wrote the queue where nobody reads it any more;
-// the difference is reconciled by ONE bounded heal, never silently merged by a reader.
-export function migrateNeededMessage(rel, divergence = {}) {
-  const {
-    unparseable = false,
-    masterOnly = [],
-    refOnly = [],
-    changed = [],
-    masterOnlyAudit = 0,
-    refOnlyAudit = 0,
-    orderDiffers = false,
-    auditOrderDiffers = false,
-  } = divergence;
-  const plural = (n, one, many) => (n === 1 ? one : many);
-  const what = unparseable
-    ? 'a table this code cannot parse'
-    : [
-        masterOnly.length
-          ? `${plural(masterOnly.length, 'entry', 'entries')} ${masterOnly.join(', ')} the ref lacks`
-          : '',
-        refOnly.length
-          ? `${plural(refOnly.length, 'entry', 'entries')} ${refOnly.join(', ')} the ref has and it lacks`
-          : '',
-        changed.length
-          ? `${plural(changed.length, 'a changed row', `${changed.length} changed rows`)} (${changed.join(', ')})`
-          : '',
-        masterOnlyAudit ? `${masterOnlyAudit} audit line(s) the ref lacks` : '',
-        refOnlyAudit ? `${refOnlyAudit} audit line(s) the ref has and it lacks` : '',
-        !masterOnly.length && !refOnly.length && !changed.length && orderDiffers
-          ? 'a different row order'
-          : '',
-        // The audit region diverges by ORDER alone too, and that is the whole difference when
-        // both `…OnlyAudit` counts are zero — without this clause the refusal fell through to
-        // the bare "it differs" (plan 3973 review round 3, key 35e276).
-        !masterOnlyAudit && !refOnlyAudit && auditOrderDiffers
-          ? 'a different audit-line order'
-          : '',
-      ]
-        .filter(Boolean)
-        .join(', ');
-  return (
-    `the landing queue lives on ${QUEUE_REF} (plan 3973), but ${rel} on origin/master still ` +
-    `carries a queue table that does not match the ref's doc — ${what || 'it differs'} — so an ` +
-    `old-code session wrote it there. Run \`node scripts/landing-queue.mjs migrate\` to fold it ` +
-    `into the ref and re-tombstone the master doc; until then the two queues cannot be ` +
-    `reconciled and this read refuses.`
-  );
-}
-
-// How the master doc differs from the ref's doc — the D4 trigger. Takes the two PARSES, not the
-// two texts (plan 3973 review round 4, keys c57dab / 4c907e): both callers already hold a parse
-// that went through `validateQueueDoc`, and re-parsing here both duplicated that O(n) work and
-// let a document the validator would have refused reach the comparison as an innocuous empty
-// queue. `masterParsed: null` means the master document did not validate — it cannot be proven
-// equal, so it diverges by definition. The EOL normalization this used to do before parsing is
-// gone with the raw text: `parseQueue` trims every cell and every audit line, so a CRLF document
-// and its LF twin produce identical parses (the round-3 CRLF case still asserts it).
-//
-// The test is BYTE-IDENTITY of both regions: every serialized row (all eleven columns) and every
-// audit line, in BOTH directions. The old "a subset is harmless" carve-out is gone (plan 3973
-// review, keys 0ad6b9 / 78d384 / 987e1d / bc0fc5 / acb542): it made an old-code dequeue, an
-// old-code heartbeat, an old-code state flip and a reorder all invisible — precisely the writes
-// that leave a phantom head, a stale liveness stamp or the wrong FIFO order behind after
-// `migrate` tombstones master. The per-difference breakdown exists only to word the refusal;
-// `diverged` is the verdict, and it is the OR of EVERY axis below — never of the order flags
-// alone, which is what let a changed row ride in on the row-order flag (round 4, keys bfd914 /
-// 90e33f / 96d4e9).
-export function masterDocDivergence(masterParsed, refParsed) {
-  const empty = {
-    masterOnly: [],
-    refOnly: [],
-    changed: [],
-    masterOnlyAudit: 0,
-    refOnlyAudit: 0,
-    orderDiffers: false,
-    auditOrderDiffers: false,
-    unparseable: false,
-    error: null,
-  };
-  if (!masterParsed) return { ...empty, diverged: true, unparseable: true };
-  const m = masterParsed;
-  const r = refParsed ?? { entries: [], auditLines: [] };
-  const mBySlug = new Map(m.entries.map((e) => [e.slug, renderQueueRow(e)]));
-  const rBySlug = new Map(r.entries.map((e) => [e.slug, renderQueueRow(e)]));
-  const mAudit = new Set(m.auditLines);
-  const rAudit = new Set(r.auditLines);
-  const masterOnly = [...mBySlug.keys()].filter((s) => !rBySlug.has(s));
-  const refOnly = [...rBySlug.keys()].filter((s) => !mBySlug.has(s));
-  const changed = [...mBySlug.keys()].filter(
-    (s) => rBySlug.has(s) && rBySlug.get(s) !== mBySlug.get(s),
-  );
-  const masterOnlyAudit = m.auditLines.filter((l) => !rAudit.has(l)).length;
-  const refOnlyAudit = r.auditLines.filter((l) => !mAudit.has(l)).length;
-  // One order flag PER REGION, both reported (plan 3973 review round 3, keys 35e276 / 9e10de):
-  // the rows and the audit lines each diverge by sequence alone, and `migrate` warns about
-  // whichever of the two it is about to discard with the tombstone. ORDER is the sequence of the
-  // items BOTH sides carry — row identity is the slug, audit-line identity is the line itself —
-  // so a changed heartbeat cell reports as a changed ROW and an appended audit line as an
-  // audit-line the other side lacks, neither of them as a reorder the operator should undo with
-  // `overtake`/`demote` (round 4, keys bfd914 / 90e33f / 96d4e9 / 00891a / cad6ef).
-  const orderDiffers =
-    m.entries
-      .map((e) => e.slug)
-      .filter((s) => rBySlug.has(s))
-      .join('\n') !==
-    r.entries
-      .map((e) => e.slug)
-      .filter((s) => mBySlug.has(s))
-      .join('\n');
-  const auditOrderDiffers =
-    m.auditLines.filter((l) => rAudit.has(l)).join('\n') !==
-    r.auditLines.filter((l) => mAudit.has(l)).join('\n');
-  return {
-    ...empty,
-    diverged:
-      masterOnly.length > 0 ||
-      refOnly.length > 0 ||
-      changed.length > 0 ||
-      masterOnlyAudit > 0 ||
-      refOnlyAudit > 0 ||
-      orderDiffers ||
-      auditOrderDiffers,
-    masterOnly,
-    refOnly,
-    changed,
-    masterOnlyAudit,
-    refOnlyAudit,
-    orderDiffers,
-    auditOrderDiffers,
-  };
-}
-
-// ── THE accessor ────────────────────────────────────────────────────────────────────────────
-// Every reader of the queue document goes through this (plan 3973 T1). Returns
-//   { doc, parsed, sha, source, fetched, fault }
-//   doc      the document text, always a VALIDATED queue doc (initialQueueDoc() when empty) —
-//            every source passes through `validateQueueDoc` above, so a malformed or headerless
-//            document is a `fault` with a synthesized empty doc, never data
-//   parsed   that validation's own parse, so a caller never parses the same text twice
-//   sha      the ref commit the doc came from (null when it came from elsewhere)
-//   source   'ref'        the ref, freshened (or the local tracking ref when fetch: false)
-//            'ref-cached' the local tracking ref, because this call's fetch FAILED
-//            'master'     the ref is absent; the doc is origin/master's (pre-cut-over) table,
-//                         from which the first write bootstraps the ref (D3)
-//            'empty'      the ref is absent and there is no master table: a fresh queue
-//            'none'       nothing readable — `doc` is a synthesized empty queue, which a
-//                         reporter must say is empty because NOTHING COULD BE READ
-//   fetched  false whenever the RETURNED DOC did not come from a fetch that succeeded — the
-//            fetch was attempted and failed, or none was asked for (`fetch: false` and the
-//            `fetchIfAbsent` fetch never fired, because the tracking ref was already there), or
-//            the answer rests on the master read — the pre-cut-over table, or the `empty` verdict
-//            its tombstone/absence gives — and it was origin/master's fetch that failed; either
-//            way the doc may be arbitrarily stale, and a reporter must SAY so rather than
-//            present it as the queue
-//   fault    an Error when the read cannot be trusted: the ref unreadable, or the D4 loud-fail
-//            (a non-tombstone master doc beside a live ref — see migrateNeededMessage)
-// `loudFail` defaults to `fetch`: the fetching readers (the verbs, the watcher via `status`,
-// reconcile-board) carry the D4 check; the no-fetch hot-path readers (redgreen's statusline
-// tick, session-priority's spawn path) skip its two extra git spawns — they are fail-open
-// reporters, and the next fetching reader refuses for everyone anyway. `loudFail: false` is also
-// what the heal itself (`migrate`) passes.
 export function readQueueDoc(
   mainDir,
-  { fetch = true, fetchIfAbsent = false, gitImpl = coordGit, loudFail = fetch } = {},
+  { fetch = true, fetchIfAbsent = false, gitImpl = coordGit } = {},
 ) {
   const r = readQueueRef(mainDir, { fetch, fetchIfAbsent, gitImpl });
   // What the READ actually did, not what was asked for: a `fetch: false` reader that took the
   // `fetchIfAbsent` fetch did freshen the ref, and one that did not is looking at a tracking ref
   // of unknown age. The statusline keys its "may be stale" marking off exactly this.
   const freshened = r.fetched === true;
-  // …and the master doc's own freshness, which is NOT the ref's: the master fallback below is a
-  // different document on a different ref, so it reports `fetched` from this flag alone.
-  const masterFresh = r.masterFetched === true;
   let parsed = null;
   if (r.state === 'fault' && r.fetchFailed) {
     // Degrade to the cached tracking ref for the doc, but say the fetch failed: a reporter shows
@@ -599,80 +338,17 @@ export function readQueueDoc(
     if (v.fault) return unreadable(v.fault, { fetched: freshened });
     parsed = v.parsed;
   }
-  // The master doc is consulted only where it can change the answer: the seed view for an
-  // absent ref (D3), and the D4 check when this reader carries it.
-  const master =
-    r.state === 'absent' || loudFail
-      ? readMasterQueueDoc(mainDir, { gitImpl })
-      : { state: 'skipped' };
   if (r.state === 'absent') {
-    // A master doc that could not be READ is not an empty queue: with the ref absent too, the
-    // next write would bootstrap from this document, so an unreadable one must refuse instead
-    // of seeding a queue that silently loses every waiter (key ee6e2a).
-    //
-    // …but only for a reader that CARRIES the loud fail, symmetrically with the ref-present
-    // branch below (plan 3973 review round 2, key 288fc9). `loudFail: false` is the heal's own
-    // flag: `migrate` read origin/master's doc itself, folds THAT copy, and tombstones it in the
-    // same coordWrite — so a transient failure of the accessor's SECOND, redundant master read
-    // must not abort the one bounded heal every other reader's refusal points at.
-    if (master.state === 'fault' && loudFail) {
-      return unreadable(masterReadFault(master), { fetched: freshened });
-    }
-    if (master.state === 'present') {
-      // The pre-cut-over table is a queue document like any other: it goes through the SAME
-      // validation (a corrupt one must not read as an empty queue and seed the ref from it),
-      // and its `fetched` is the MASTER fetch's outcome, never the ref probe's — the ref's
-      // absence being proven says nothing about how old this checkout's origin/master is.
-      const v = validateQueueDoc(
-        master.raw,
-        `the pre-3973 queue doc (${master.rel}) at origin/master`,
-        `git show origin/master:${master.rel}`,
-      );
-      if (v.fault) return unreadable(v.fault, { fetched: masterFresh });
-      return {
-        doc: master.raw,
-        parsed: v.parsed,
-        sha: null,
-        source: 'master',
-        fetched: masterFresh,
-        fault: null,
-      };
-    }
-    // "There is no queue anywhere" rests on the MASTER read as much as on the ref probe: the
-    // tombstone (or the absent path) was read off this checkout's origin/master, so when that
-    // fetch failed the answer may be a snapshot predating every waiter the live master doc
-    // carries. Reporting it fresh is what let a write bootstrap an empty ref over them (plan
-    // 3973 review round 4, keys b96256 / 7ed479 / 714a0e).
     return {
       doc: initialQueueDoc(),
       parsed: EMPTY_PARSE,
       sha: null,
       source: 'empty',
-      fetched: freshened && masterFresh,
+      fetched: freshened,
       fault: null,
     };
   }
-  let fault = null;
-  if (loudFail && master.state === 'fault') {
-    // The D4 check could not be answered — the master doc may be a live old-code queue. A
-    // reader that carries the check refuses rather than pass it vacuously.
-    fault = masterReadFault(master);
-  } else if (loudFail && master.state === 'present') {
-    // The master side of the comparison is a queue document like any other, so it meets the one
-    // validation point too (plan 3973 review round 4, key 4c907e): a headerless master table
-    // parses to `entries: []`, and without this it compared EQUAL to an empty ref and passed the
-    // check silently — after which `migrate` would tombstone it and drop its waiter. A document
-    // that does not validate cannot be proven equal, so it is reported as divergence-unparseable
-    // and the refusal names the same heal. Both sides pass their already-validated parse in.
-    const v = validateQueueDoc(
-      master.raw,
-      `the pre-3973 queue doc (${master.rel}) at origin/master`,
-      `git show origin/master:${master.rel}`,
-    );
-    const divergence = masterDocDivergence(v.parsed, parsed);
-    if (divergence.diverged) fault = new Error(migrateNeededMessage(master.rel, divergence));
-  }
-  return { doc: r.doc, parsed, sha: r.sha, source: 'ref', fetched: freshened, fault };
+  return { doc: r.doc, parsed, sha: r.sha, source: 'ref', fetched: freshened, fault: null };
 }
 
 // ── Writes ──────────────────────────────────────────────────────────────────────────────────
@@ -741,18 +417,6 @@ export function jitteredSleep(sleep = sleepSync) {
   sleep(200 + Math.floor(Math.random() * 600));
 }
 
-// The bounded read → transform → CAS loop every queue verb writes through (plan 3973 D2).
-//   mutate(doc, { queueSha, attempt, source }) returns the NEW doc text (or the same text /
-//   null for "no change"). It is RE-RUN on every attempt against the freshened doc — that
-//   re-run is what makes concurrent writes commute — so it must be a pure function of its input.
-// Returns { sha, attempts, unchanged, bootstrapped }; throws after the last attempt, or at once
-// on a read fault (the verb must not write over a queue it could not read).
-//   - An ABSENT ref is materialized by the first write (even from an unchanged doc), so the next
-//     reader pays no master-doc fallback — EXCEPT while origin/master still carries the
-//     pre-3973 table, where only `migrate` (which passes `loudFail: false` and tombstones the
-//     master doc in the same motion) may seed it. See the refusal in the loop.
-//   - A present ref with an unchanged doc is a no-op: no commit, `sha` = the tip read — the
-//     twin of coordWrite's empty-diff short-circuit, which dequeue's idempotency relied on.
 export function mutateQueueRef(
   mainDir,
   {
@@ -761,7 +425,6 @@ export function mutateQueueRef(
     attempts = QUEUE_CAS_ATTEMPTS,
     gitImpl = coordGit,
     sleep = jitteredSleep,
-    loudFail = true,
     commitMessage = (attempt) =>
       `${message}\n\n${QUEUE_ATTEMPT_TRAILER}: ${attempt}\nCoord-Write: landing-queue`,
   },
@@ -769,7 +432,7 @@ export function mutateQueueRef(
   if (typeof mutate !== 'function') throw new Error('landing-queue-ref: mutate required');
   let last = null;
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    const view = readQueueDoc(mainDir, { fetch: true, gitImpl, loudFail });
+    const view = readQueueDoc(mainDir, { fetch: true, gitImpl });
     if (view.fault) {
       throw Object.assign(
         new Error(`landing-queue-ref: cannot write the queue — ${view.fault.message}`),
@@ -785,23 +448,6 @@ export function mutateQueueRef(
           `landing-queue-ref: cannot write the queue — the queue document (source ` +
             `${view.source}) could not be fetched from origin, so it may be stale. Fix ` +
             `connectivity to origin and retry.`,
-        ),
-        { refusal: true },
-      );
-    }
-    if (view.source === 'master' && loudFail) {
-      // The ref does not exist yet and origin/master still carries the pre-3973 TABLE. Seeding
-      // the ref from it here would be a split brain one write later: the ref would carry this
-      // write, the master doc would not, and the D4 identity check would then refuse for every
-      // reader until someone healed it. Only `migrate` may cross that line, because it seeds
-      // and TOMBSTONES the master doc in one motion — which is why it, and only it, disarms the
-      // loud fail (plan 3973 review, keys 0ad6b9 / 324e39).
-      throw Object.assign(
-        new Error(
-          `landing-queue-ref: cannot write the queue — ${QUEUE_REF} has never been written and ` +
-            `the pre-3973 queue table on origin/master is still the live document. Run ` +
-            `\`node scripts/landing-queue.mjs migrate\` to seed the ref from it and tombstone ` +
-            `the master doc; until then this write would leave two divergent queues.`,
         ),
         { refusal: true },
       );

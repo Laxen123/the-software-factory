@@ -12,7 +12,7 @@
 // queues, which other live sessions own — same rule as push-queue-status.test.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -26,6 +26,9 @@ import {
   MAINTENANCE_OPS,
   IMMEDIATE_WINDOW_S,
 } from './git-maintenance-guard.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // The expiry resolver is git-backed; the classification cases pin it to a deterministic stub so
 // they stay hermetic (no spawn, no clock). NOW_S is the injected "now"; the stub answers the

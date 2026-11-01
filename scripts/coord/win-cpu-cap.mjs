@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_CPU_CAP_PERCENT } from './cpu-budget.mjs';
 import { pwshExe, pwshCandidates } from './pwsh-exec.mjs';
 import { scriptsFileFrom } from './scripts-anchor.mjs';
+import { isCloudSession } from './session-env.mjs';
 
 export const CPU_CAP_JOB_NAME = String.raw`Local\vetapp-heavy`;
 export { DEFAULT_CPU_CAP_PERCENT };
@@ -50,7 +51,7 @@ export function applyWindowsCpuCap(
     warn = (message) => console.error(message),
   } = {},
 ) {
-  if (platform !== 'win32' || env.CLAUDE_CODE_REMOTE === 'true') {
+  if (platform !== 'win32' || isCloudSession(env)) {
     return false;
   }
   const pid = Number(target?.pid);

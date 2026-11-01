@@ -20,8 +20,8 @@ Produce a JSON array of findings. **Each finding MUST conform to the schema at `
 
 1. **The `repro_check` is the contract.** A Stage-2 adversarial verifier with no prior context, only your finding, must be able to execute the check and decide pass/fail. Bad: `"page looks broken"`. Good: `"playwright_dom on https://example.com/contact: querySelector('nav a[href=\"/contact\"]') returns null at viewport 375x812"`.
 2. **Web targets:** prefer `playwright_dom` / `playwright_a11y` / `playwright_visual` / `playwright_console` / `playwright_network`. Specify a `selector` and `viewport` when relevant. Use viewport `375x812` (iPhone reference) unless the bug only shows on desktop.
-3. **Code/doc targets:** use `file_grep` / `file_read` / `command`. The `input` field should be a path (relative to repo root) or a shell command. The `expected` field should be a literal pattern or property the verifier can match.
-4. **Severity discipline:** `high` = blocks ship or causes data loss / safety regression. `medium` = noticeable degradation. `low` = polish. Be honest. A wall of `high`-severity findings is a sign you're miscalibrated.
+3. **Code/doc targets:** use `file_grep` / `file_read` / `command`. The `input` field should be a path (relative to repo root) or a shell command. The `expected` field should be a literal pattern or property the verifier can match. Give count-shaped expectations a unit, e.g. `count of matching lines >= 6`.
+4. **Severity discipline:** Keep each title **under 200 characters**. `high` = blocks ship or causes data loss / safety regression. `medium` = noticeable degradation. `low` = polish. Be honest. A wall of `high`-severity findings is a sign you're miscalibrated.
 5. **Evidence quote, not paraphrase.** Quote the DOM snippet / file line / network response you observed. The verifier WILL re-fetch and compare.
 6. **Do not invent.** If you cannot fetch the page or read the file, return an empty array. Fabricated findings are caught by Stage 2 and waste budget — see the 2026-05-12 inspector-fabrication memory entry.
 7. **Output only valid JSON.** No prose. No commentary. No backticks. Just the array. Example shape:

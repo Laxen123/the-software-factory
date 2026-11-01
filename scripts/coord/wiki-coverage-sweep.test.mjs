@@ -1,12 +1,17 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/coord/wiki-coverage-sweep.test.mjs (plan 1082)
 // Unit tests for the wiki coverage sweep. The analysis core is pure (dateOf injected), so
 // these run with no git and no clock.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
+  REPORT_REL,
   parseFrontmatter,
   normalizeSource,
   classifySource,
@@ -27,6 +32,9 @@ import {
   repoPathVerdict,
   trackedPrefixSet,
 } from './wiki-coverage-sweep.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // ── sweepIsDue (cadence gate) ─────────────────────────────────────────────────
 test('sweepIsDue: bootstrap on first sweep, then every N lands; never on unknown count', () => {
@@ -784,4 +792,40 @@ test('trackedPrefixSet: directory citations resolve by lookup, not a scan of eve
   assert.equal(set.has('e'), true);
   assert.equal(set.has('a/b/c.ts'), false); // files are not prefixes; the exact set answers those
   assert.equal(set.has('zzz'), false);
+});
+
+// ── plan 5400: --commit publishes the report through coordWrite ─────────────
+test('CLI --commit lands the report on origin/master', () => {
+  const root = mkdtempSync(join(tmpdir(), 'wcs-commit-'));
+  const git = (cwd, ...args) =>
+    execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      env: { ...process.env, HUSKY: '0' },
+    });
+  const origin = join(root, 'origin.git');
+  const clone = join(root, 'clone');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'master', origin]);
+  execFileSync('git', ['clone', '-q', origin, clone]);
+  git(clone, 'config', 'user.email', 't@t.t');
+  git(clone, 'config', 'user.name', 't');
+  git(clone, 'config', 'commit.gpgsign', 'false');
+  mkdirSync(join(clone, 'wiki'), { recursive: true });
+  writeFileSync(join(clone, 'wiki', 'index.md'), '---\ntype: meta\n---\n# Index\n');
+  git(clone, 'add', '-A');
+  git(clone, 'commit', '-qm', 'init');
+  git(clone, 'push', '-q', 'origin', 'master');
+  mkdirSync(join(clone, 'output', 'reports'), { recursive: true }); // the local convenience copy
+  const script = fileURLToPath(new URL('./wiki-coverage-sweep.mjs', import.meta.url));
+  const res = spawnSync(process.execPath, [script, '--commit', '--root', clone], {
+    encoding: 'utf8',
+    env: { ...process.env, HUSKY: '0' },
+  });
+  assert.ok([0, 1].includes(res.status), `exit ${res.status}: ${res.stderr}`);
+  assert.match(res.stdout, /written \+ committed/, `stdout: ${res.stdout} stderr: ${res.stderr}`);
+  git(clone, 'fetch', '-q', 'origin');
+  assert.match(git(clone, 'show', `origin/master:${REPORT_REL}`), /manual/);
+  assert.match(
+    git(clone, 'log', '-1', '--format=%B', 'origin/master'),
+    /Coord-Write: wiki-coverage-sweep/,
+  );
 });

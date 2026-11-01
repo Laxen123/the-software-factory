@@ -13,7 +13,7 @@
 //     land that timed out waiting cannot unlock a prep that is still running.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, existsSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hostname } from 'node:os';
@@ -35,6 +35,9 @@ import {
   processStartToken,
   holderIdentity,
 } from './worktree-lock.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'wtlock-'));
 const lockIn = (dir) => worktreeLockPath(dir, '2473-Infra-x');
@@ -305,29 +308,30 @@ test('terminate: falls back to the bare pid where process groups do not exist', 
 // ── win32 tree-kill (plan 2515) ─────────────────────────────────────
 // On win32 there are no process groups, so a bare pid-kill orphans any git grandchild the prep is
 // blocked in (e.g. `git push --force-with-lease`) — the exact racing-writer bug this module exists
-// to exclude. The win32 arm must tree-kill via `taskkill /T` instead of ever attempting the
-// POSIX group-kill (which does not exist there).
+// to exclude. The win32 arm must tree-kill via kill-tree.mjs `killProcessTreeByPid` (taskkill /T,
+// plan 5383) instead of ever attempting the POSIX group-kill (which does not exist there).
 
-test('terminate: win32 tree-kills via taskkill /T and never attempts a group kill', () => {
+test('terminate: win32 tree-kills via killProcessTreeByPid and never attempts a group kill', () => {
   const calls = [];
   const ok = terminateWorktreeLockHolder({ pid: 4242, host: hostname() }, 'SIGTERM', {
     _platform: 'win32',
-    _execFileSync: (cmd, args) => calls.push([cmd, args]),
+    _killTreeByPid: (pid, opts) => {
+      calls.push([pid, opts.platform]);
+      return { ok: true };
+    },
     _kill: () => {
-      throw new Error('should not be called — taskkill succeeded');
+      throw new Error('should not be called — the tree-kill succeeded');
     },
   });
   assert.equal(ok, true);
-  assert.deepEqual(calls, [['taskkill', ['/PID', '4242', '/T', '/F']]]);
+  assert.deepEqual(calls, [[4242, 'win32']]);
 });
 
-test('terminate: win32 falls back to bare _kill(pid) when taskkill throws', () => {
+test('terminate: win32 falls back to bare _kill(pid) when the tree-kill fails', () => {
   const killCalls = [];
   const ok = terminateWorktreeLockHolder({ pid: 4242, host: hostname() }, 'SIGKILL', {
     _platform: 'win32',
-    _execFileSync: () => {
-      throw new Error('taskkill: process not found');
-    },
+    _killTreeByPid: () => ({ ok: false }),
     _kill: (pid, sig) => killCalls.push([pid, sig]),
   });
   assert.equal(ok, true);
@@ -335,12 +339,10 @@ test('terminate: win32 falls back to bare _kill(pid) when taskkill throws', () =
   assert.deepEqual(killCalls, [[4242, 'SIGKILL']]);
 });
 
-test('terminate: win32 returns false only when both taskkill AND the bare-pid fallback fail', () => {
+test('terminate: win32 returns false only when both the tree-kill AND the bare-pid fallback fail', () => {
   const ok = terminateWorktreeLockHolder({ pid: 4242, host: hostname() }, 'SIGTERM', {
     _platform: 'win32',
-    _execFileSync: () => {
-      throw new Error('taskkill: process not found');
-    },
+    _killTreeByPid: () => ({ ok: false }),
     _kill: () => {
       throw new Error('ESRCH');
     },
@@ -709,7 +711,7 @@ test('plan 2738 terminate: REFUSES to signal a recycled pid — never kill a str
   assert.equal(
     terminateWorktreeLockHolder(entry, 'SIGTERM', {
       _kill: spy,
-      _execFileSync: spy,
+      _killTreeByPid: spy,
       _holderIdentity: () => 'RECYCLED',
     }),
     false,

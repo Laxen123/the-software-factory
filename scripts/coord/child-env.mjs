@@ -1,3 +1,4 @@
+import { execFileSync, spawnSync } from 'node:child_process';
 // scripts/coord/child-env.mjs — what a spawned child must NOT inherit from this process (plan 2604).
 //
 // A LEAF module on purpose: it imports nothing from the repo, so the two places that actually
@@ -47,16 +48,15 @@
 // away from being handled correctly.
 //
 // Checked and deliberately NOT listed, because each has a real child consumer:
-// `PREPUSH_FULL_BATTERY` / `PREPUSH_FULL_PYTEST` / `PREPUSH_NO_BATTERY_CACHE` (read by
-// scripts/hooks/pre-push.sh in the hook child), `DONE_WORKTREE_AUTHORIZED` (push-side guards),
-// and the `DW_FAKE_*` test seams (injected explicitly by tests).
+// `DONE_WORKTREE_AUTHORIZED` (push-side guards) and the `DW_FAKE_*` test seams (injected
+// explicitly by tests).
 export const CHILD_ENV_STRIP = [];
 
 // git exports GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE into every hook subprocess, so anything
 // that spawns git against a DIFFERENT repo than the ambient one must drop them or the child
 // silently targets the wrong repo. Named here because the scrub loop had drifted into four
-// independently-maintained copies (lock-path.mjs, test-helpers/clean-git-env.mjs,
-// pass-cache-kernel.mjs, and pre-push.sh) — precisely the plan-1678 failure mode
+// independently-maintained copies (lock-path.mjs, test-helpers/clean-git-env.mjs, a since-deleted
+// cache module, and pre-push.sh) — precisely the plan-1678 failure mode
 // clean-git-env.mjs's own header warns about, where a hardening reaches one copy and not the rest.
 // Case handling now lives in ONE place, so fixing it fixes every caller.
 export const GIT_ENV_PREFIXES = ['GIT_'];
@@ -91,7 +91,7 @@ export function spawnEnv(...layers) {
 // (GIT_SSH_COMMAND, GIT_ASKPASS, GIT_HTTP_PROXY/GIT_HTTPS_PROXY, GIT_CONFIG_GLOBAL, the
 // GIT_CONFIG_COUNT/GIT_CONFIG_KEY_*/GIT_CONFIG_VALUE_* proxy-injection trio, …), so it is only
 // correct for a child that does local, network-free git reads — its existing callers
-// (lock-path.mjs, pass-cache-kernel.mjs) all are. A child that must also reach the NETWORK wants
+// (lock-path.mjs) all are. A child that must also reach the NETWORK wants
 // [[gitRepoIsolatedEnv]] instead, which drops only the vars that rebind which repository a git
 // command acts on and leaves transport/credentials alone (gpt-review.mjs plan 3503 review round
 // 3 — this function's blanket strip broke exactly that child; see GIT_REPO_SELECTOR_VARS below).
@@ -160,11 +160,28 @@ export const GIT_REPO_SELECTOR_VARS = Object.freeze([
 // Use this, not gitIsolatedEnv, for a child that must push, pull, or fetch: gitIsolatedEnv's
 // blanket `GIT_*` strip takes transport and credential-injection variables down along with the
 // repo selectors (see GIT_REPO_SELECTOR_VARS above for the incident this fixes). gitIsolatedEnv
-// stays correct — and unchanged — for its existing callers (lock-path.mjs, pass-cache-kernel.mjs):
+// stays correct — and unchanged — for its existing callers (lock-path.mjs):
 // they do local, network-free git reads, where dropping transport variables costs nothing and
 // narrowing the drop list would be unnecessary churn on code that isn't broken.
+// In-place boundary scrub for CLI entrypoints and scratch-repo test helpers (plan 4876).
+export function scrubGitRepoSelectors(env = process.env) {
+  const names = new Set(GIT_REPO_SELECTOR_VARS);
+  for (const key of Object.keys(env)) {
+    if (names.has(key.toUpperCase())) delete env[key];
+  }
+  return env;
+}
+
 export function gitRepoIsolatedEnv(settings = {}) {
   return Object.assign(childEnv(process.env, { names: GIT_REPO_SELECTOR_VARS }), settings);
+}
+
+// The current checkout's root, including when running in a worktree.
+export function currentCheckoutRoot() {
+  return execFileSync('git', ['rev-parse', '--show-toplevel'], {
+    encoding: 'utf8',
+    env: gitRepoIsolatedEnv(),
+  }).trim();
 }
 
 // The parent env as a child should see it. Pure — the spawn seams stay assertable without
@@ -189,4 +206,49 @@ export function childEnv(parentEnv = process.env, { prefixes = [], names = [] } 
     if (drop.has(K) || dropPrefixes.some((p) => K.startsWith(p))) delete out[k];
   }
   return out;
+}
+
+// plan 810: On this Windows host (`credential.helper=manager`, Git Credential Manager) an
+// ephemeral `git fetch`/`push`/`ls-remote` can pop an INTERACTIVE GUI credential dialog even
+// while a valid token is cached. The done-worktree spine runs non-interactively, so the dialog
+// is cancelled → `fatal: User cancelled dialog` → `Authentication failed` → the spine crashes
+// mid-merge (observed twice on plan 774, 2026-06-18). Pass this env to EVERY git child the spine
+// spawns: `GCM_INTERACTIVE=never` tells GCM to never prompt (use the stored token or fail) and
+// `GIT_TERMINAL_PROMPT=0` disables git's own terminal prompt. A valid cached token is then used
+// silently; a genuinely-absent/expired one fails FAST with a clear non-interactive error instead
+// of a GUI hang that crashes the land. (Probed empirically: GIT_TERMINAL_PROMPT alone still let
+// GCM hang on a re-prompt — both vars are needed.) Single source of truth, imported by the
+// done-worktree spine and land-lib so every git spawn carries it.
+export const GIT_NONINTERACTIVE_ENV = { GCM_INTERACTIVE: 'never', GIT_TERMINAL_PROMPT: '0' };
+
+// plan 844 / 850: a large-data land (the multi-page render store, 11k+ changed files) makes
+// `git diff --name-only` / `git show --name-only` / `git ls-files` etc. exceed execFileSync's
+// 1MB default stdout buffer → ENOBUFS, crashing the spine mid-land. 512 MB is the single,
+// generous value every git/child runner in the landing toolchain uses — imported across the
+// spine scripts so there is ONE place to bump it. A caller can still override per-call via opts.
+export const GIT_MAXBUFFER = 512 * 1024 * 1024;
+
+function gitOptions({ input, timeout, nonInteractive = false, env, stdio } = {}) {
+  return {
+    encoding: 'utf8',
+    maxBuffer: GIT_MAXBUFFER,
+    input,
+    timeout,
+    stdio,
+    env: gitRepoIsolatedEnv({ ...env, ...(nonInteractive ? GIT_NONINTERACTIVE_ENV : {}) }),
+  };
+}
+
+/** Run git with isolated repository selection; throw on a non-zero exit. */
+export function gitExec(dir, args, opts = {}) {
+  // coord-git-repo-selector-waiver: isolated seam via gitOptions()/gitRepoIsolatedEnv(); env + maxBuffer tested in coord-git.test.mjs.
+  return execFileSync('git', [...(dir == null ? [] : ['-C', dir]), ...args], gitOptions(opts));
+}
+
+/** Return git's exit status and channels; only a spawn error throws. */
+export function gitSpawn(dir, args, opts = {}) {
+  // coord-git-repo-selector-waiver: isolated seam via gitOptions()/gitRepoIsolatedEnv(); env + maxBuffer tested in coord-git.test.mjs.
+  const result = spawnSync('git', [...(dir == null ? [] : ['-C', dir]), ...args], gitOptions(opts));
+  if (result.error) throw result.error;
+  return result;
 }

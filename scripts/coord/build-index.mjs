@@ -1,9 +1,8 @@
 #!/usr/bin/env node
+import { currentPlanIo } from './plan-reader-io.mjs';
+// Only the SPECS region is stored. Plan and archive lists are rendered on read.
 // scripts/build-index.mjs
-// Generate docs/INDEX.md's active plan-bullet region from per-plan metadata.
-// INDEX is derived data — the plan FILE is the single source of truth — so no
-// session ever hand-edits the bullet list again (plan 249). A plan move becomes
-// "git mv + re-run this", and INDEX↔plans drift becomes structurally impossible.
+// Maintain the stored spec list; render current active and archive plans on read.
 //
 // Source of plan paths: `git ls-files` (NOT a filesystem walk). An untracked
 // foreign plan another session dropped in ready/ is therefore INVISIBLE here —
@@ -11,13 +10,9 @@
 // lint flip relies on).
 //
 // Usage:
-//   node scripts/build-index.mjs            # rewrite docs/INDEX.md in place
-//   node scripts/build-index.mjs --check    # exit 1 (no write) if INDEX would change
-//   node scripts/build-index.mjs --print    # write the regenerated INDEX to stdout
-//
-// Only the region between the INDEX:PLANS-START / INDEX:PLANS-END sentinels is
-// owned here. The prose conventions above them and the archive narrative below
-// them are preserved verbatim.
+//   node scripts/build-index.mjs            # update SPECS; retire old plan block
+//   node scripts/build-index.mjs --check    # SPECS freshness + active filenames
+//   node scripts/build-index.mjs --print    # full read-only plan/archive view
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -27,8 +22,13 @@ import {
   parsePlanMeta,
   parseSpecMeta,
   renderPlansBlock,
+  renderArchiveBlock,
+  staticPlanIndex,
+  PLAN_LIST_COMMAND,
+  readFrontmatterScalar,
+  ARCHIVE_FOLDER,
+  PARKED_FOLDER,
   renderSpecsBlock,
-  splicePlansBlock,
   spliceSpecsBlock,
   SPECS_PREFIX,
   STATUS_ORDER,
@@ -37,13 +37,13 @@ import {
   planRelFor,
 } from './build-index-lib.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
-import { GIT_MAXBUFFER, git, coordWrite } from './coord-git.mjs';
+import { GIT_MAXBUFFER } from './coord-git.mjs';
+import { ioFromDir } from './tree-io.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 
 const REPO_ROOT = repoRootFrom(dirname(fileURLToPath(import.meta.url)));
 const INDEX_REL = 'docs/INDEX.md';
-const INDEX_PATH = join(REPO_ROOT, INDEX_REL);
 const PLANS_PREFIX = 'docs/superpowers/plans/';
 
 // PLAN_FILENAME_RX is imported from build-index-lib.mjs (plan 1945) — the single
@@ -85,7 +85,26 @@ function statusAndBasename(relPath) {
 // unit-testable without mutating the real repo's git index: `lsFiles` → the tracked
 // plan paths (default `gitLsPlans`); `readFile(rel)` → that path's content (default
 // reads REPO_ROOT/rel), throwing an ENOENT-coded error for a tracked-but-missing path.
-export function collectPlans({
+export function collectPlans(options = {}) {
+  if (!options.lsFiles && !options.readFile && !options.loadConfig) {
+    const io = currentPlanIo(REPO_ROOT);
+    return collectPlansLegacy({
+      lsFiles: () =>
+        io
+          .list(PLANS_PREFIX.replace(/\/$/, ''), { recursive: true })
+          .filter((p) => p.endsWith('.md')),
+      readFile: (rel) => {
+        const text = io.read(rel);
+        if (text === null) throw new Error(`Missing snapshot plan: ${rel}`);
+        return text;
+      },
+      loadConfig: () => io.config(),
+    });
+  }
+  return collectPlansLegacy(options);
+}
+
+function collectPlansLegacy({
   lsFiles = gitLsPlans,
   readFile = (rel) => readFileSync(join(REPO_ROOT, rel), 'utf8'),
   // plan 924: a `loadConfig` seam alongside lsFiles/readFile so an in-process caller
@@ -229,20 +248,46 @@ export function collectSpecs({
 // seams, and coord.config.json from mainDir (NOT the module REPO_ROOT, which is this
 // file's own checkout and can differ from the main checkout when imported from a linked
 // worktree). Returns the full regenerated INDEX text.
-export function regenerateIndex(mainDir) {
-  const split = (out) =>
-    out
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-  const readFile = (rel) => readFileSync(join(mainDir, rel), 'utf8');
-  const { plans, errors } = collectPlans({
-    lsFiles: () => split(git(mainDir, ['ls-files', `${PLANS_PREFIX}*.md`])),
+export function regenerateIndex(mainDir, { io = currentPlanIo(mainDir) } = {}) {
+  return regenerateIndexContent(io);
+}
+
+// plan 5400 Phase 2 step A: the same regen over ANY `io` (tree-io.mjs) — a checkout on disk
+// (`ioFromDir`, what regenerateIndex passes), a commit with no working tree (`ioFromReader` over a
+// coordWrite `mutate`'s reader), or that reader with the write's own pending changes layered on
+// (`overlayIo`). Pure: returns the new INDEX text and writes nothing. The plan and spec sets are
+// the tracked `.md` files under each prefix (`git ls-files <prefix>*.md`, whose `*` crosses `/`,
+// is exactly a recursive listing filtered to `.md`); config is `io.config()` unless `config` is
+// given. A tracked path the io cannot read is the plan-651 half-staged-rename skip, as before.
+export function regenerateIndexContent(io, { config } = {}) {
+  const mdUnder = (prefix) =>
+    io.list(prefix.replace(/\/$/, ''), { recursive: true }).filter((p) => p.endsWith('.md'));
+  const planPaths = mdUnder(PLANS_PREFIX);
+  const specPaths = mdUnder(SPECS_PREFIX);
+  // Warm a tree reader's blob cache in one spawn: the active plans collectPlans will read, every
+  // spec, and INDEX itself (archive plans are skipped by folder before any read).
+  io.prefetch?.([
+    INDEX_REL,
+    ...planPaths.filter((rel) => STATUS_ORDER.includes(statusAndBasename(rel).status)),
+    ...specPaths,
+  ]);
+  const readFile = (rel) => {
+    const content = io.read(rel);
+    if (content === null) {
+      const e = new Error(`ENOENT: no such file or directory, '${rel}'`);
+      e.code = 'ENOENT';
+      throw e;
+    }
+    return content;
+  };
+  const cfg = config ?? io.config();
+  const { errors } = collectPlans({
+    lsFiles: () => planPaths,
     readFile,
-    loadConfig: () => loadCoordConfig(mainDir),
+    loadConfig: () => cfg,
   });
   // plan 1945 (sonnet-review finding): this in-process regen (claim-plan.mjs,
-  // move-plan.mjs, stamp-lib.mjs all call it, alongside healIndexDrift/indexIsCurrent
+  // move-plan.mjs, stamp-lib.mjs all call it, alongside indexIsCurrent
   // below) used to silently omit a bad-filename ACTIVE plan just like the pre-1945
   // CLI did. Not thrown here — these callers run for an UNRELATED plan's write, and
   // throwing would crash that write over a stray file elsewhere in the tree (the
@@ -251,15 +296,57 @@ export function regenerateIndex(mainDir) {
   // push) is what actually blocks a push until the file is renamed; this is a loud
   // diagnostic for whoever is watching this process's stderr in the meantime.
   for (const e of errors) console.error(`build-index: ERROR ${e}`);
-  const { specs } = collectSpecs({
-    lsFiles: () => split(git(mainDir, ['ls-files', `${SPECS_PREFIX}*.md`])),
+  const { specs } = collectSpecs({ lsFiles: () => specPaths, readFile });
+  const current = readFile(INDEX_REL);
+  return staticPlanIndex(spliceSpecsBlock(current, renderSpecsBlock(specs)));
+}
+
+// Full ephemeral view, including the historical ledger's sole surviving rows.
+export function renderIndexContent(io) {
+  const paths = io
+    .list(PLANS_PREFIX.replace(/\/$/, ''), { recursive: true })
+    .filter((p) => p.endsWith('.md'));
+  const specPaths = io
+    .list(SPECS_PREFIX.replace(/\/$/, ''), { recursive: true })
+    .filter((p) => p.endsWith('.md'));
+  io.prefetch?.([INDEX_REL, 'docs/PLANS-INDEX.md', ...paths, ...specPaths]);
+  const readFile = (rel) => {
+    const content = io.read(rel);
+    if (content === null) throw Object.assign(new Error(`missing ${rel}`), { code: 'ENOENT' });
+    return content;
+  };
+  const { plans, warnings, errors } = collectPlans({
+    lsFiles: () => paths,
     readFile,
+    loadConfig: () => io.config(),
   });
-  const current = readFileSync(join(mainDir, INDEX_REL), 'utf8');
-  return spliceSpecsBlock(
-    splicePlansBlock(current, renderPlansBlock(plans)),
-    renderSpecsBlock(specs),
-  );
+  const { specs, warnings: specWarnings } = collectSpecs({ lsFiles: () => specPaths, readFile });
+  for (const warning of [...warnings, ...specWarnings])
+    console.error(`build-index: WARN ${warning}`);
+  for (const error of errors) console.error(`build-index: ERROR ${error}`);
+  const archived = [];
+  const nonArchived = [];
+  for (const rel of paths) {
+    const { status, basename } = statusAndBasename(rel);
+    if (STATUS_ORDER.includes(status) || status === PARKED_FOLDER) nonArchived.push(basename);
+    if (status !== ARCHIVE_FOLDER || basename === 'README.md') continue;
+    const content = io.read(rel);
+    if (content === null) continue;
+    archived.push({
+      basename,
+      ...Object.fromEntries(
+        ['archivedAt', 'mergedSha', 'archiveNote'].map((key) => [
+          key,
+          readFrontmatterScalar(content, key),
+        ]),
+      ),
+    });
+  }
+  const current = staticPlanIndex(spliceSpecsBlock(readFile(INDEX_REL), renderSpecsBlock(specs)));
+  const lists = `${renderPlansBlock(plans)}\n\n${renderArchiveBlock(archived, io.read('docs/PLANS-INDEX.md') ?? '', nonArchived)}`;
+  return current.includes(PLAN_LIST_COMMAND)
+    ? current.replace(PLAN_LIST_COMMAND, lists)
+    : `${current.trimEnd()}\n\n${lists}\n`;
 }
 
 // Is mainDir's on-disk docs/INDEX.md already consistent with its tracked plan/spec set?
@@ -268,53 +355,46 @@ export function indexIsCurrent(mainDir) {
   return readFileSync(join(mainDir, INDEX_REL), 'utf8') === regenerateIndex(mainDir);
 }
 
-// Idempotently regenerate + commit docs/INDEX.md through coordWrite until it is
-// consistent with the committed plan/spec set, bounded by `attempts`. The all-caller
-// backstop for the microsecond residual that survives in-process regen: even if a
-// parallel coord process clobbers the working-tree INDEX in the regen→commit window so
-// a move commits a STALE INDEX, this re-commits the correct one before the caller
-// proceeds. coordWrite's no-op short-circuit makes the already-consistent case (the
-// common one) a ZERO-commit no-op. It converges because, once the rename is committed,
-// `git ls-files` stably reports the plan in its real folder and the regen→add are
-// consecutive in-process git calls (no child spawn). `label` names the triggering
-// operation for the commit/throw messages; `deps` injects indexIsCurrent/coordWrite for
-// unit tests. Returns { healed, attempts }; throws if it never converges.
-export function healIndexDrift(mainDir, { label, attempts = 5 } = {}, deps = {}) {
-  const isCurrent = deps.indexIsCurrent || (() => indexIsCurrent(mainDir));
-  const write = deps.coordWrite || coordWrite;
-  for (let i = 0; i < attempts; i++) {
-    if (isCurrent()) return { healed: i > 0, attempts: i };
-    write(mainDir, {
-      relPaths: [INDEX_REL],
-      mutate: () => writeFileSync(join(mainDir, INDEX_REL), regenerateIndex(mainDir)),
-      message: `docs(plans): heal INDEX repath drift after ${label}`,
-      tool: 'index',
-    });
-  }
-  if (!isCurrent())
-    throw new Error(
-      `docs/INDEX.md still drifted for ${label} after ${attempts} heal attempts. ` +
-        `Repair manually: \`node scripts/build-index.mjs\` then \`node scripts/coord-edit.mjs --paths docs/INDEX.md --message "heal INDEX drift"\`.`,
-    );
-  return { healed: true, attempts };
-}
-
-export function main() {
-  const args = process.argv.slice(2);
+export function main({
+  root = REPO_ROOT,
+  argv = process.argv.slice(2),
+  io = currentPlanIo(root),
+} = {}) {
+  const args = argv;
   const check = args.includes('--check');
   const print = args.includes('--print');
 
-  const { plans, warnings: planWarnings, errors } = collectPlans();
-  const { specs, warnings: specWarnings } = collectSpecs();
+  if (print && !check) {
+    process.stdout.write(renderIndexContent(io));
+    return 0;
+  }
+  const tracked = (prefix) =>
+    io.list(prefix.replace(/\/$/, ''), { recursive: true }).filter((p) => p.endsWith('.md'));
+  const readFile = (rel) => {
+    const content = io.read(rel);
+    if (content === null) throw Object.assign(new Error(`missing ${rel}`), { code: 'ENOENT' });
+    return content;
+  };
+  const {
+    plans,
+    warnings: planWarnings,
+    errors,
+  } = collectPlans({
+    lsFiles: () => tracked(PLANS_PREFIX),
+    readFile,
+    loadConfig: () => io.config(),
+  });
+  const { specs, warnings: specWarnings } = collectSpecs({
+    lsFiles: () => tracked(SPECS_PREFIX),
+    readFile,
+  });
   const warnings = [...planWarnings, ...specWarnings];
-  const current = readFileSync(INDEX_PATH, 'utf8');
+  const indexPath = join(root, INDEX_REL);
+  const current = readFileSync(indexPath, 'utf8');
   // Splice both generated regions; they live in disjoint parts of the file
   // (specs above "## Plans", plans between the INDEX:PLANS sentinels), so order
   // is irrelevant.
-  const next = spliceSpecsBlock(
-    splicePlansBlock(current, renderPlansBlock(plans)),
-    renderSpecsBlock(specs),
-  );
+  const next = staticPlanIndex(spliceSpecsBlock(current, renderSpecsBlock(specs)));
 
   for (const w of warnings) console.error(`build-index: WARN ${w}`);
   for (const e of errors) console.error(`build-index: ERROR ${e}`);
@@ -339,7 +419,7 @@ export function main() {
   }
 
   if (print) {
-    process.stdout.write(next);
+    process.stdout.write(renderIndexContent(io));
     return 0;
   }
   if (check) {
@@ -355,7 +435,7 @@ export function main() {
     return 0;
   }
   if (next !== current) {
-    writeFileSync(INDEX_PATH, next);
+    writeFileSync(indexPath, next);
     console.log(
       `build-index: regenerated docs/INDEX.md (${plans.length} active plans, ${specs.length} specs, ${warnings.length} warnings).`,
     );

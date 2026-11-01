@@ -5,7 +5,7 @@
 // WHY THIS EXISTS, AND WHY IT IS SMALL. The shared `.git` is the object store every
 // `.claude/worktrees/*` linked worktree reads and writes (that IS a linked worktree:
 // git-dir != git-common-dir, common-dir is MAIN's `.git`). Every other machine-global
-// operation here is serialized by a named lock — the landing mutex, the battery-lock, the
+// operation here is serialized by a named lock — the battery-lock, the
 // test queue, the install mutex, per-plan claim refs — but `git gc` / `repack` / `prune`
 // had none. Plan 2361 Task 0 specifies a `git gc` on this checkout as a routine prerequisite
 // and is `loop: afk`, i.e. an unattended drain worker is the intended executor.

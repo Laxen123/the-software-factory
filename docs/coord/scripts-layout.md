@@ -121,8 +121,21 @@ project-specific vocabulary — and `scripts/project/` is the adopting project's
 depend on `coord/` freely. The direction is one-way: a non-test module under `scripts/coord/` may
 import **only** `scripts/coord/**` and `node:` builtins. A bare package specifier (`'zod'`,
 `'vitest'`) is legal from a core module only when it appears in `COORD_BARE_IMPORT_ALLOWLIST` (in
-`scripts/assert-scripts-self-contained.mjs`). The list **starts empty**, and every addition needs a
+`scripts/assert-scripts-self-contained.mjs`). The list contains **acorn and prettier**, and each is admitted only when loaded lazily: a dynamic `import()` or require-style load inside a function body that is not immediately invoked, or inside a try block with a catch, decided from the acorn AST (a load at module top level, even inside a top-level `if` block or an immediately invoked function, runs at load time and is refused; without acorn, or for a file it cannot parse, the gate cannot verify laziness, treats every dynamic or require-style load as lazy and prints a notice), and every addition needs a
 one-line reason written right there — the same "nothing to grandfather" stance Rule 1 takes.
+
+### Parser exception and graph vocabulary (plan 4499)
+
+`acorn` is the parser `COORD_BARE_IMPORT_ALLOWLIST` entry (the other is lazily loaded `prettier`, plan 5072), declared as a root devDependency and
+loaded lazily only by `scripts/coord/module-graph.mjs`. AST module edges cover static and
+side-effect imports, `export … from`, literal `import()` (including comment-wrapped arguments and
+expression-free templates), `new URL(<literal>, import.meta.url)`, `importOptional`, and fully
+literal `join`/`resolve` path builds. Load or parse failure never supplies a narrowed proof:
+battery keys fall back to whole-tree or UNCACHEABLE, and gate entry proofs become UNCACHEABLE.
+`closure()` itself keeps literal edges by default; cache callers opt into `widenUnresolved`.
+
+A checkout whose `node_modules` predates this dependency needs an install. On the main checkout,
+run `node scripts/install-main.mjs` to obtain acorn; until then cache handling is conservative.
 
 ### Why
 
@@ -157,11 +170,11 @@ from `scripts/coord/` is unaffected.
 
 ### The three layers
 
-| Layer                | What lives there                                                | May import                                 |
-| -------------------- | --------------------------------------------------------------- | ------------------------------------------ |
-| `scripts/coord/**`   | the generic coordination core, lifted out as-is                 | `scripts/coord/**` + `node:` builtins only |
-| `scripts/project/**` | the adopting project's own registries, plugins and tools        | anything under `scripts/`                  |
-| `scripts/*.mjs`      | path-invoked command entry points, and anything not yet layered | anything under `scripts/`                  |
+| Layer                | What lives there                                                | May import                                                             |
+| -------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `scripts/coord/**`   | the generic coordination core, lifted out as-is                 | `scripts/coord/**` + `node:` builtins + allowlisted acorn and prettier |
+| `scripts/project/**` | the adopting project's own registries, plugins and tools        | anything under `scripts/`                                              |
+| `scripts/*.mjs`      | path-invoked command entry points, and anything not yet layered | anything under `scripts/`                                              |
 
 A module that is BOTH a library and a command invoked by path does not choose: the library moves to
 `scripts/coord/`, and a three-line path-compat shim stays at `scripts/<name>.mjs` importing and
@@ -185,12 +198,10 @@ and none of them fails loudly:
    `scripts/coord/scripts-anchor.mjs`, which anchor on the `scripts/` directory NAME. Never a marker
    file and never an existence probe: the isolated scaffold copies only the `scripts/` tree, so
    there is no configuration file and no `.git` to find there.
-3. **An ASSET the import graph cannot see.** A test reporter resolved with
-   `new URL('./reporter.mjs', import.meta.url)` is loaded by the test runner, never imported, so the
-   graph never links the two and a move separates them — after which every run that attaches the
-   reporter fails to START. Same class: a spawned sibling command, a committed data or script file
-   beside the tools. Sweep for `new URL('./…')`, for `join(<own dir>, '<literal>')`, and for a spawn
-   path built from the module's own directory.
+3. **An ASSET outside the module graph's supported forms.** Literal module-relative
+   `new URL` and literal path builds now contribute AST edges. Computed spawn paths and other
+   unresolved assets still need inspection; import-boundary lint does not prove they travel with
+   a moved module. Sweep asset reads and command paths when moving tools.
 4. **The module's PATH written as prose or as a command string** — a document line, a hook's
    `node scripts/<name>.mjs` invocation, a module's own header comment, an error message telling the
    reader what to run. `node scripts/coord/module-graph.mjs census` covers the invocation half; the
@@ -220,7 +231,8 @@ same basename lives there — the common case after a move — so the fix is usu
 ## The gate
 
 All four rules are one mechanical gate: **`scripts/assert-scripts-self-contained.mjs`**, wired into
-the pre-push hook (`scripts/hooks/pre-push-core.sh`) through `run_range_guard`. Run it by hand any
+the push runner (`scripts/coord/push-guards-runner.mjs`) through a print row in
+`coord.config.json` `prePush.steps[]`. Run it by hand any
 time:
 
 ```bash
@@ -229,7 +241,7 @@ node scripts/assert-scripts-self-contained.mjs      # one clean line, or every o
 
 How it differs from the neighbouring diff-scoped gates:
 
-- **It scans the working tree, not a committed diff, and has no allowlist.** There is nothing to
+- **It scans the working tree, not a committed diff, and has no relative-import allowlist.** There is nothing to
   grandfather — the tree was at zero violations when the gate landed — and a few hundred file reads
   are cheaper than the diff they would replace, so it always reports ground truth and a violation
   cannot hide behind a stale range.

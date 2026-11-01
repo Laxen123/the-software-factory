@@ -1,0 +1,11 @@
+{
+  "_comment": "Rule 5 of scripts/coord/assert-scripts-self-contained.mjs: entry names are path-invoked command entry points that stay at the scripts/ root; grandfathered names are root modules not yet moved under scripts/coord or scripts/project. New code goes under those folders.",
+  "entry": [
+    "battery-lock.mjs",
+    "cloud-land.mjs",
+    "coord-edit.mjs",
+    "landing-queue-watch.mjs",
+    "record-wiki.mjs"
+  ],
+  "grandfathered": []
+}

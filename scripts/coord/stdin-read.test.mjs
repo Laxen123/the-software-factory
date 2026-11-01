@@ -8,7 +8,7 @@
 // returned early with no output, no marker, and no trace at all.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -17,6 +17,9 @@ import {
   appendStdinDiagnostic,
   STDIN_DIAGNOSTIC_LOG,
 } from './stdin-read.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 function errno(code) {
   const err = new Error(`${code}: fake stdin failure`);

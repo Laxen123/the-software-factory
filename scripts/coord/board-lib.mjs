@@ -1,3 +1,5 @@
+import { PLAN_FOLDER_ALT, PLAN_TAG_SOURCE } from './build-index-lib.mjs';
+import { claimedIdOfBasename } from './plan-id-index.mjs';
 // scripts/coord/board-lib.mjs
 // Pure, git-free board (the coordination board file) parsing + row mutation.
 // Rows are a markdown table between BOARD-START / BOARD-END sentinels.
@@ -226,12 +228,12 @@ function rowIndexOrAbsent(lines, slug, tolerateAbsent) {
 // sibling's concurrent close-out removing the row FIRST is a benign, idempotent-intent race —
 // not a real error. The default (false) preserves the original hard-throw contract for any other
 // caller that wants strict "this row must exist" semantics.
-export function setRowState(content, slug, state, { tolerateAbsent = false } = {}) {
+export function setRowState(content, slug, state, { tolerateAbsent = false, intentClaims } = {}) {
   return withBody(content, (lines) => {
     const idx = rowIndexOrAbsent(lines, slug, tolerateAbsent);
     if (idx === -1) return; // absent + tolerated — idempotent no-op, mirrors dequeueEntry
     const cells = cellsOf(lines[idx]);
-    cells[2] = state;
+    applyState(cells, state, intentClaims);
     lines[idx] = `| ${cells.join(' | ')} |`;
   });
 }
@@ -242,21 +244,60 @@ export function setRowState(content, slug, state, { tolerateAbsent = false } = {
 // wrong-column write the moment the table gains a column.
 const ROW_CELL_INDEX = { tip: 1, state: 2, planClaim: 3, touched: 4, resume: 5 };
 
-function applyFields(lines, idx, fields) {
+// The writer and projection share the raw row identity, independent of plan resolution.
+export function intentClaimIds(cells) {
+  const planClaim = cells[3].replace(/\s*<!-- intent-claim:[^>]* -->/g, '');
+  const ids = new Set(
+    [...planClaim.matchAll(/\d+-[^\s`)]+?\.md/g)]
+      .map(([basename]) => claimedIdOfBasename(basename))
+      .filter(Boolean),
+  );
+  const slugId = claimedIdOfBasename(cells[0]);
+  if (slugId) ids.add(slugId);
+  return [...ids].sort();
+}
+
+// Claim observations are pinned by callers before any fresh-base retry.
+function applyState(cells, state, intentClaims) {
+  cells[2] = state;
+  cells[3] = cells[3].replace(/\s*<!-- intent-claim:[^>]* -->/g, '');
+  if (state !== PAUSED_STATE || !intentClaims) return;
+  if (intentClaims.fault) {
+    cells[3] += ' <!-- intent-claim:? -->';
+    return;
+  }
+  const pairs = intentClaimIds(cells).flatMap((id) => {
+    const sha = intentClaims instanceof Map ? intentClaims.get(id) : intentClaims[id];
+    return [`${id}=${sha || 'none'}`];
+  });
+  cells[3] += ` <!-- intent-claim:${pairs.join(',') || '?'} -->`;
+}
+
+function applyFields(lines, idx, fields, { intentClaims } = {}) {
   const cells = cellsOf(lines[idx]);
+  const marker = /<!-- intent-claim:[^>]* -->/.exec(cells[3])?.[0];
   for (const [k, v] of Object.entries(fields)) {
     if (v === undefined || v === null) continue;
     cells[ROW_CELL_INDEX[k]] = v;
+  }
+  if (fields.state !== undefined && fields.state !== null)
+    applyState(cells, fields.state, intentClaims);
+  else if (fields.planClaim !== undefined && fields.planClaim !== null) {
+    const preserved =
+      marker ||
+      (cells[2] === PAUSED_STATE && intentClaims?.fault ? '<!-- intent-claim:? -->' : null);
+    if (preserved)
+      cells[3] = cells[3].replace(/\s*<!-- intent-claim:[^>]* -->/g, '') + ` ${preserved}`;
   }
   lines[idx] = `| ${cells.join(' | ')} |`;
 }
 
 // Update named cells of an existing row. fields: {tip,state,planClaim,touched,resume} (any subset).
-export function updateRow(content, slug, fields) {
+export function updateRow(content, slug, fields, opts = {}) {
   return withBody(content, (lines) => {
     const idx = findRowLineIndex(lines, slug);
     if (idx === -1) throw new Error(`board-lib: row not found for slug "${slug}"`);
-    applyFields(lines, idx, fields);
+    applyFields(lines, idx, fields, opts);
   });
 }
 
@@ -270,7 +311,7 @@ export function updateRow(content, slug, fields) {
 // same row). Exported so `claim-plan.mjs`'s `projectClaim` can apply a takeover's row
 // demotions against a line array it already split once, without re-parsing board content
 // `updateRows` (content-level) would otherwise re-split via `withBody`.
-export function updateRowsLines(lines, slugs, fields) {
+export function updateRowsLines(lines, slugs, fields, opts = {}) {
   const updated = [];
   const absent = [];
   const indexBySlug = new Map();
@@ -286,7 +327,7 @@ export function updateRowsLines(lines, slugs, fields) {
       absent.push(slug);
       continue;
     }
-    applyFields(lines, idx, fields);
+    applyFields(lines, idx, fields, opts);
     updated.push(slug);
   }
   return { updated, absent };
@@ -307,10 +348,10 @@ export function updateRowsLines(lines, slugs, fields) {
 // plan 2512: thin content-level wrapper over updateRowsLines — the O(n) single-pass slug
 // resolution now lives there so a caller already holding a split line array (projectClaim's
 // applyMutations) can call it directly instead of paying withBody's re-split.
-export function updateRows(content, slugs, fields) {
+export function updateRows(content, slugs, fields, opts = {}) {
   let result;
   const next = withBody(content, (lines) => {
-    result = updateRowsLines(lines, slugs, fields);
+    result = updateRowsLines(lines, slugs, fields, opts);
   });
   return { content: next, updated: result.updated, absent: result.absent };
 }
@@ -318,8 +359,10 @@ export function updateRows(content, slugs, fields) {
 // plan 2512: the Lines-level core of upsertRow below — mutates `lines` in place so a caller
 // that already split the board once (projectClaim's applyMutations) can upsert without paying
 // a second splitBoard + withBody re-split. Insert-or-replace by slug, same shape as before.
-export function upsertRowLines(lines, row) {
-  const rendered = renderRow(row);
+export function upsertRowLines(lines, row, { intentClaims } = {}) {
+  const cells = [row.slug, row.tip, row.state, row.planClaim, row.touched, row.resume];
+  applyState(cells, row.state, intentClaims);
+  const rendered = `| ${cells.join(' | ')} |`;
   const idx = findRowLineIndex(lines, row.slug);
   if (idx !== -1) {
     lines[idx] = rendered;
@@ -332,8 +375,8 @@ export function upsertRowLines(lines, row) {
 }
 
 // Insert a new row before BOARD-END; if a row with this slug exists, replace it (idempotent).
-export function upsertRow(content, row) {
-  return withBody(content, (lines) => upsertRowLines(lines, row));
+export function upsertRow(content, row, opts = {}) {
+  return withBody(content, (lines) => upsertRowLines(lines, row, opts));
 }
 
 // `tolerateAbsent` (F-018): make a single-slug `remove` a no-op success when the row is already
@@ -381,7 +424,7 @@ export const LANDING_STATE = '🟢 LANDING';
 // plan 2394: the demote target `claim-plan acquire --resume` writes into a dead holder's
 // stale row. Exported (and re-used by board.mjs's STATE_ALIASES) so the rendered state
 // string has ONE definition — a hand-copied `'⏸ PAUSED'` in a second writer that drifts by
-// one character produces a row `lint-board`/`landingRows`-style column-exact matching no
+// one character produces a row `landingRows`-style column-exact matching no
 // longer recognises.
 export const PAUSED_STATE = '⏸ PAUSED';
 
@@ -421,7 +464,7 @@ export function stampLanding(content, slug, iso, { tolerateAbsent = false } = {}
     const idx = rowIndexOrAbsent(lines, slug, tolerateAbsent);
     if (idx === -1) return; // absent + tolerated — idempotent no-op (F-018)
     const cells = cellsOf(lines[idx]);
-    cells[2] = LANDING_STATE;
+    applyState(cells, LANDING_STATE);
     const base = cells[4].replace(/\s*·?\s*landing@\S+/g, '').trim();
     cells[4] = base ? `${base} · landing@${iso}` : `landing@${iso}`;
     lines[idx] = `| ${cells.join(' | ')} |`;
@@ -542,4 +585,68 @@ export function landingInfo(content, slug, nowMs) {
   const t = Date.parse(iso);
   if (Number.isNaN(t)) return { landing: true, iso, ageMin: null };
   return { landing: true, iso, ageMin: Math.max(0, Math.round((nowMs - t) / 60000)) };
+}
+
+/** Import/replay session metadata by stable row key, preserving untouched siblings. */
+export function boardSessionMetadata(content, previous = {}, { owner = null, before = null } = {}) {
+  const rows = [...dataRowsOf(splitBoard(content).body.split('\n'))];
+  const oldRows =
+    before == null
+      ? new Map()
+      : new Map(
+          [...dataRowsOf(splitBoard(before).body.split('\n'))].map(({ cells }) => [
+            cells[0],
+            cells.join(' | '),
+          ]),
+        );
+  return Object.fromEntries(
+    rows.map(({ cells }) => {
+      const slug = cells[0];
+      const changed = !oldRows.has(slug) || oldRows.get(slug) !== cells.join(' | ');
+      return [
+        slug,
+        {
+          ...previous[slug],
+          slug,
+          host: /host[=\s]+`?([^`\s·,)]+)/i.exec(cells[3])?.[1] ?? previous[slug]?.host ?? null,
+          ownerSessionUuid: changed && owner ? owner : (previous[slug]?.ownerSessionUuid ?? null),
+          paused: cells[2] === PAUSED_STATE,
+          landing: cells[2] === LANDING_STATE,
+          landingAt: /landing@(\S+)/.exec(cells[4] || '')?.[1] ?? null,
+          touched: cells[4],
+          resume: cells[5],
+          planClaim: cells[3],
+          tip: cells[1],
+        },
+      ];
+    }),
+  );
+}
+
+/** Format a projected table without changing the surrounding document. */
+export function formatBoardRows(content, rows) {
+  const { head, tail } = splitBoard(content);
+  return `${head}\n| Worktree | Branch tip | State | Plan / claim | Last touched | Resume |\n|---|---|---|---|---|---|\n${rows.map((r) => `| ${r.join(' | ')} |`).join('\n')}\n${tail}`;
+}
+
+// Plan references in board metadata; parsing is independent of rendered-view validation.
+const PLAN_REF_RX = new RegExp(
+  '(?:((?:' +
+    PLAN_FOLDER_ALT +
+    ')(?:\\/[a-z0-9-]+)?)\\/)?(' +
+    PLAN_TAG_SOURCE +
+    '[^\\s`)]+?\\.md|\\d{4}-\\d{2}-\\d{2}-[^\\s`)]+?\\.md)',
+  'g',
+);
+
+export function extractPlanRefs(cellText) {
+  const refs = [];
+  let m;
+  PLAN_REF_RX.lastIndex = 0;
+  while ((m = PLAN_REF_RX.exec(cellText)) !== null) {
+    const subfolder = m[1] || null;
+    const filename = m[2];
+    refs.push({ subfolder, filename, full: subfolder ? `${subfolder}/${filename}` : filename });
+  }
+  return refs;
 }

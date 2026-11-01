@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { gitExec } from './child-env.mjs';
+import { commitOnEmptyTree } from './coord-refs.mjs';
 // scripts/coord/queue-heartbeat-ref.mjs (plan 2603)
 // The landing queue's liveness heartbeat, moved OFF the coord-write spine and onto a git
 // ref: refs/coord/queue-heartbeat/<slug>.
@@ -14,7 +16,7 @@
 // session can judge a queue head dead and recover the slot, and queue heads include
 // cross-HOST cloud sessions (`host=vm`). Every non-committed cross-session mechanism in
 // this repo is same-host BY CONSTRUCTION — lock-path.mjs's resolveCommonDirPath
-// rendezvous on one machine's `.git` common dir (landing-lock.mjs's header says so
+// rendezvous on one machine's `.git` common dir (battery-lock.mjs's header says so
 // outright), and both pid probes (mechanicalHolderGoneVerdict, demoteHolderPidAlive)
 // refuse unless head.host === probingHost. A common-dir file, or inferring liveness from
 // a holder pid, would silently disable slot recovery for exactly the heads that cannot
@@ -45,7 +47,6 @@
 // normal `git gc` reaps the unreachable ones on its usual expiry, and the CURRENT stamp is
 // always ref-reachable, so it is never a prune candidate.
 
-import { execFileSync } from 'node:child_process';
 // plan 2656 (review finding on 2603): readHeartbeatRefs' own fetch had no lock-retry —
 // every OTHER origin-touching read in this feature (landing-queue.mjs's readFresh) rides
 // gitWithLockRetry, so the one bare fetch turned routine shared-.git lock contention
@@ -54,7 +55,6 @@ import { execFileSync } from 'node:child_process';
 import { gitWithLockRetry } from './coord-git.mjs';
 // coord-refs.mjs imports nothing, so this adds no new cross-tree edge (plan 3756).
 import { coordRef, legacyCoordRef } from './coord-refs.mjs';
-import { gitRepoIsolatedEnv } from './child-env.mjs';
 
 // plan 3756: branch-shaped, because the cloud sandbox's mandatory proxy 403s `refs/coord/*`.
 // A drain that cannot write its heartbeat is judged not-live at the landing-queue head and
@@ -99,14 +99,7 @@ export function heartbeatRefFor(slug) {
 }
 
 function git(mainDir, args, input = undefined) {
-  return execFileSync('git', ['-C', mainDir, ...args], {
-    encoding: 'utf8',
-    // plan 4135: gitRepoIsolatedEnv(), not gitIsolatedEnv() — this helper pushes ref
-    // updates over the network (below), so only the repo-selector vars are dropped,
-    // never transport/credential vars.
-    env: gitRepoIsolatedEnv(),
-    ...(input !== undefined ? { input } : {}),
-  });
+  return gitExec(mainDir, args, { input });
 }
 
 // The stamp rides the commit SUBJECT as compact JSON rather than the committer date:
@@ -163,8 +156,9 @@ export function readLocalHeartbeatRef(mainDir, slug) {
 export function writeHeartbeatRef(mainDir, slug, { ts, progressIso = null }) {
   const ref = heartbeatRefFor(slug);
   if (progressIso == null) progressIso = readLocalHeartbeatRef(mainDir, slug)?.progressIso ?? null;
-  const tree = git(mainDir, ['mktree'], '').trim();
-  const commit = git(mainDir, ['commit-tree', tree, '-m', encodeStamp({ ts, progressIso })]).trim();
+  const commit = commitOnEmptyTree((args, input) => git(mainDir, args, input), {
+    message: encodeStamp({ ts, progressIso }),
+  });
   // Local ref first so an offline session still has its own stamp, then publish. Forced:
   // only this entry's owner writes its ref, so last-write-wins is the correct rule and a
   // non-fast-forward (parentless commits share no history) is expected, not a conflict.

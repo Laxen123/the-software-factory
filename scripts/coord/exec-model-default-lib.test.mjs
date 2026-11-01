@@ -6,19 +6,24 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   EXEC_MODEL_DEFAULT_PATH,
   KNOWN_EXEC_LANES,
+  READABLE_EXEC_LANES,
+  canonicalExecLane,
   execModelDefaultLane,
   isCalendarDate,
   readExecModelDefault,
 } from './exec-model-default-lib.mjs';
-import { main, renderExecModelDefault, writeExecModelDefault } from '../exec-model-default.mjs';
+import { main, renderExecModelDefault, writeExecModelDefault } from './exec-model-default.mjs';
 import { EXEC_LANE_TABLE } from './claim-plan-lib.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 /** A disposable toggle file, so the real write path is exercised without touching the repo's own. */
 function withTempToggle(fn) {
@@ -51,10 +56,9 @@ test('the committed toggle is well-formed and names a known lane', () => {
   assert.equal(execModelDefaultLane(), defaultLane);
 });
 
-// exec-model-default-lib.mjs keeps KNOWN_EXEC_LANES as a local literal rather than importing
-// claim-plan-lib.mjs (which would drag a large graph into every plan write — see that
-// module's comment). This assertion is what makes the duplication safe: the two vocabularies
-// cannot diverge without a red test here.
+// exec-model-default-lib.mjs DERIVES KNOWN_EXEC_LANES from the dependency-free exec-lanes.mjs
+// leaf (plan 5364, reversing plan 4551 D2); this pins that the derivation still agrees with the
+// table claim-plan-lib re-exports.
 test('KNOWN_EXEC_LANES agrees with claim-plan-lib’s EXEC_LANE_TABLE', () => {
   assert.deepEqual([...KNOWN_EXEC_LANES].sort(), Object.keys(EXEC_LANE_TABLE).sort());
 });
@@ -112,6 +116,7 @@ test('the reader refuses every malformed toggle shape', () => {
       ['not json at all', /not valid JSON/],
       [JSON.stringify({ since: '2026-09-03', ruling: 'x' }), /defaultLane/],
       [JSON.stringify({ defaultLane: 'opus', since: '2026-09-03', ruling: 'x' }), /defaultLane/],
+      [JSON.stringify({ defaultLane: ' ', since: '2026-09-03', ruling: 'x' }), /defaultLane/],
       [JSON.stringify({ defaultLane: 'sol', ruling: 'x' }), /since/],
       [JSON.stringify({ defaultLane: 'sol', since: '3 Sept', ruling: 'x' }), /since/],
       // Shape-only validation used to pass these; a `since` nobody can place on a calendar
@@ -252,7 +257,7 @@ test('isCalendarDate separates real dates from date-shaped strings', () => {
 test('set flips the lane and records the ruling and date', () => {
   withTempToggle((path) => {
     writeExecModelDefault(
-      { defaultLane: 'sonnet', since: '2020-01-01', ruling: 'old ruling' },
+      { defaultLane: 'claude', since: '2020-01-01', ruling: 'old ruling' },
       path,
     );
     const before = new Date().toISOString().slice(0, 10);
@@ -288,4 +293,38 @@ test('set refuses an unreadable toggle unless --repair is given', () => {
     assert.equal(readExecModelDefault(path).defaultLane, 'sol');
     assert.equal(readExecModelDefault(path).ruling, 'repairing');
   });
+});
+
+// ── plan 4551: the claude-lane canonicalizer ────────────────────────────────────────────────
+
+test('the canonical lanes are claude and sol', () => {
+  assert.deepEqual([...KNOWN_EXEC_LANES], ['claude', 'sol']);
+  assert.deepEqual([...READABLE_EXEC_LANES].sort(), ['claude', 'sol']);
+  assert.ok(Object.isFrozen(KNOWN_EXEC_LANES));
+});
+
+test('canonicalExecLane maps every readable value to its canonical lane', () => {
+  for (const blank of [null, undefined, '', '   '])
+    assert.equal(canonicalExecLane(blank), 'claude');
+  for (const v of ['claude', ' Claude ']) {
+    assert.equal(canonicalExecLane(v), 'claude', JSON.stringify(v));
+  }
+  for (const v of ['sol', ' SOL ']) assert.equal(canonicalExecLane(v), 'sol', JSON.stringify(v));
+});
+
+test('canonicalExecLane THROWS on anything else, prototype names included', () => {
+  for (const bad of [
+    'opus',
+    'sonet',
+    'sonnet',
+    'fable',
+    'luna',
+    'constructor',
+    'toString',
+    '__proto__',
+    'hasOwnProperty',
+  ]) {
+    assert.throws(() => canonicalExecLane(bad), /unrecognized execModel/, bad);
+  }
+  assert.throws(() => canonicalExecLane('opus'), /claude \/ sol/);
 });

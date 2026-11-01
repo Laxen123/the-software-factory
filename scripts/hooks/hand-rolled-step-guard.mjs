@@ -18,13 +18,11 @@
 // docs/handoff/infra-debt.md, NOT implemented here). Any future candidate an
 // owning script could handle belongs in that script, not in this file.
 //
-// SEVEN pinned patterns (deliberately narrow — see § Tight patterns below):
+// FIVE pinned patterns (deliberately narrow — see § Tight patterns below):
 //   1. heavy-test-unqueued  — a whole-suite / whole-directory test run not
 //                             wrapped in scripts/queued-run.mjs
 //   2. bare-main-install    — a bare `pnpm install` in the MAIN checkout
 //   3. seed-corpus-walk     — a WILDCARD walk over the seed record shards
-//   4. env-walk-up          — a `dotenv` import (there is no dotenv in this
-//                             workspace; the hand-rolled form throws)
 //   5. stale-lock-rm        — an `rm` of a git LOCK file (plan 3752): the
 //                             blind form a session reaches for on a crash
 //                             leftover, where clear-stale-worktree-lock.mjs
@@ -38,13 +36,6 @@
 //                             into it in the SAME write — a hand mint skips
 //                             that half entirely, leaving the findings
 //                             undispositioned.
-//   7. prettier-hand-check  — a hand-run `prettier --check`/`--write`
-//                             (plan 4211): can silently examine ZERO files
-//                             and still report success (an ignored path, or
-//                             any path under another checkout's ignore
-//                             files), where node scripts/prettier-check.mjs
-//                             checks per file via prettier's Node API and
-//                             never prints a false clean.
 //
 // § Pattern 5 is the one that cost real time rather than risk. 2026-09-05 an
 // unattended cloud drain hand-rolled `GD=…; rm -f "$GD"/index.lock …` and sat
@@ -103,9 +94,7 @@
 // suite); a glob must sit ON the seed path, in the same token; a WORKTREE
 // install never fires (worktree installs are lock-free by design, per
 // docs/coord/worktrees.md § The install lock); a segment that merely
-// PRINTS or COMMITS text (`echo`, `printf`, `git commit`) runs nothing at all;
-// and a SEARCHER (`grep`/`rg`/…) hunting for dotenv usage is auditing it, not
-// importing it.
+// PRINTS or COMMITS text (`echo`, `printf`, `git commit`) runs nothing at all.
 //
 // § Quoted spans are prose, not invocations — worktree-guard.sh's plan-496
 // lesson, enforced two ways for two jobs:
@@ -156,11 +145,18 @@
 //
 // Fails OPEN on any parse/IO error — a tool hook must never break the turn.
 
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFiringLog } from './lib/loader-common.mjs';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { injectionEnvelope, readStdin, runHookCli } from './lib/loader-common.mjs';
+import {
+  segmentSpans,
+  stripQuotes,
+  GIT_VALUE_FLAGS,
+  durationToSeconds,
+} from './lib/shell-segments.mjs';
 import { loadCoordConfig } from '../coord/coord-config.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -191,117 +187,9 @@ function stripEscapes(s) {
   return out;
 }
 
-// ONE left-to-right pass, PRESERVING LENGTH so an index into the blanked text
-// addresses the same character in the raw text. It blanks two things:
-//   • the CONTENT of every quoted span, so a `&&` inside a sentence is not a
-//     separator;
-//   • a backslash-escaped SEPARATOR, which is a literal character — `printf
-//     foo\; pnpm test` was being torn into two segments and the invented one
-//     drew a false heavy-test warning (review round 8).
-// A single scan is what makes the second one CORRECT: the round-8 regex form
-// had no backslash parity, so `cd <path>\\;pnpm test` — a real separator after
-// an escaped backslash — was swallowed and the whole command went unwarned
-// (review round 9). Escapes are only special OUTSIDE quotes here, matching the
-// tokenizer, and only a separator gets blanked: blanking every `\X` pair would
-// eat the backslashes in every Windows path this repo's commands carry.
-export function blankQuotedSpans(cmd) {
-  const s = String(cmd);
-  let out = '';
-  let quote = null;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (c === '\\' && i + 1 < s.length) {
-      const next = s[i + 1];
-      if (quote) out += '  ';
-      // A backslash-escaped NEWLINE is a line continuation: blanking both
-      // characters joins the halves, so `rm -f \<newline>  .git/index.lock`
-      // stays one command once newlines became separators (plan 3752).
-      else out += '&|;()\n\r'.includes(next) ? '  ' : c + next;
-      i++;
-      continue;
-    }
-    if (quote) {
-      out += c === quote ? c : ' ';
-      if (c === quote) quote = null;
-      continue;
-    }
-    if (c === '"' || c === "'") {
-      quote = c;
-      out += c;
-      continue;
-    }
-    out += c;
-  }
-  return out;
-}
-
-// A HEREDOC BODY is data the shell writes, not commands it runs, so it must not
-// yield segments — otherwise a `cat <<EOF … pnpm install … EOF` that WRITES a
-// runbook line reads as an install (a false positive newline-splitting would
-// have introduced, plan 3752). Length-preserving like every other blanking pass:
-// body characters become spaces, the newlines stay, so the body collapses into
-// empty segments that segmentPairs filters out. Runs BEFORE quote blanking,
-// because a quoted delimiter (`<<'EOF'`) would otherwise have its own name
-// blanked away before this pass could read it.
-const HEREDOC_OPEN_RE = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/g;
-
-export function blankHeredocBodies(cmd) {
-  const s = String(cmd);
-  const re = new RegExp(HEREDOC_OPEN_RE.source, 'g');
-  const blank = (from, to) => s.slice(from, to).replace(/[^\n\r]/g, ' ');
-  let out = '';
-  let cursor = 0; // everything before this is already decided
-  let m;
-  while ((m = re.exec(s))) {
-    if (m.index < cursor) continue; // an opener INSIDE a body is body text
-    const bodyStart = s.indexOf('\n', m.index + m[0].length);
-    if (bodyStart < 0) break; // no body at all — nothing to blank
-    // The terminator is the delimiter ALONE on its line (leading whitespace is
-    // allowed: `<<-` strips tabs, and being generous here can only blank more
-    // body, never less command).
-    const end = new RegExp(`^[ \\t]*${m[2]}[ \\t]*\\r?$`, 'm');
-    const rest = s.slice(bodyStart + 1);
-    const hit = rest.match(end);
-    // An UNTERMINATED heredoc runs to the end of the command — the shape a
-    // truncated or still-being-typed script has.
-    const bodyEnd = hit ? bodyStart + 1 + hit.index : s.length;
-    out += s.slice(cursor, bodyStart + 1) + blank(bodyStart + 1, bodyEnd);
-    cursor = bodyEnd;
-  }
-  return out + s.slice(cursor);
-}
-
-// `&&` and `||` first so the single-char class never splits them in half. The
-// bare `&` (background) and the subshell parens are separators too — a review
-// round found both missing, and each one silently glued two commands into a
-// segment that then matched neither. A NEWLINE is a separator for the same
-// reason it is one in the shell (plan 3752) — without it a multi-line script was
-// ONE segment, and its first line decided the fate of every line below it.
-const SEPARATOR_RE = /&&|\|\||[;|&()\n\r]/g;
-
-// Split into shell segments on the BLANKED text, returning both views of each.
-// Blanking once here is the ONLY place it happens per evaluation.
+// The five consumers retain the raw/scan pair contract over shared raw spans.
 function segmentPairs(cmd) {
-  const raw = String(cmd);
-  const blanked = blankQuotedSpans(blankHeredocBodies(raw));
-  const out = [];
-  const re = new RegExp(SEPARATOR_RE.source, 'g');
-  let last = 0;
-  let m;
-  while ((m = re.exec(blanked))) {
-    out.push({ raw: raw.slice(last, m.index), scan: blanked.slice(last, m.index) });
-    last = m.index + m[0].length;
-  }
-  out.push({ raw: raw.slice(last), scan: blanked.slice(last) });
-  return out.filter((s) => s.scan.trim());
-}
-
-function stripQuotes(tok) {
-  const t = String(tok).trim();
-  if (t.length >= 2 && ((t[0] === '"' && t.at(-1) === '"') || (t[0] === "'" && t.at(-1) === "'"))) {
-    return t.slice(1, -1);
-  }
-  return t;
+  return segmentSpans(cmd).map(({ raw, scan }) => ({ raw, scan }));
 }
 
 // QUOTE-AWARE tokenizer, run over the RAW segment: a quoted span is ONE token,
@@ -451,8 +339,6 @@ const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 // The leading `+` sits OUTSIDE the alternation: strtod parses a sign before
 // INF/INFINITY too, so `timeout +inf <cmd>` is launchable and must not be a
 // hole (review round 4 — e043d6).
-const TIMEOUT_DURATION_RE =
-  /^\+?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[iI][nN][fF](?:[iI][nN][iI][tT][yY])?)[smhd]?$/;
 
 // Shell CONTROL KEYWORDS are transparent: the word after `then` / `do` / `else`
 // IS a command, not an argument. Segments split on `;`, so `if true; then rm -f
@@ -504,7 +390,7 @@ function prefixOk(toks, upTo) {
     // branch above, so a value-taking timeout option's own value (`-k 30`) is
     // explained by THAT branch and never mistaken for the awaited duration —
     // only a bare token with no dash-flag in front of it can consume the slot.
-    if (timeoutAwaitingDuration && TIMEOUT_DURATION_RE.test(t)) {
+    if (timeoutAwaitingDuration && durationToSeconds(t) !== null) {
       timeoutAwaitingDuration = false;
       continue;
     }
@@ -749,11 +635,6 @@ function configuredSeedShardTreeRel(repoRoot) {
 const PATHISH_RE = /\.json$|[\\/]/i;
 const GLOB_RE = /[*?]/;
 
-// The three dotenv import shapes. NOT a bare `\bdotenv\b`: a command that
-// merely names the word must stay silent.
-const DOTENV_RE =
-  /require\(\s*['"]dotenv['"]|import\s+[^;\n]*['"]dotenv['"]|import\s+dotenv(?=\s|$)|from\s+['"]dotenv['"]|from\s+dotenv\s+import/;
-
 // A segment whose job is to PRINT or RECORD text, not to run anything. Its
 // arguments are prose by definition, so no pattern may fire inside it.
 // Recognised at COMMAND POSITION, so a wrapper or an env assignment in front
@@ -769,15 +650,6 @@ const GIT_RE = /(?:^|[\\/])git(?:\.exe)?$/i;
 // as an unknown option, so the only thing it could ever match is a command no
 // shell would run — a parser branch whose test asserted an impossible input
 // (review round 7).
-const GIT_VALUE_FLAGS = new Set([
-  '-C',
-  '-c',
-  '--git-dir',
-  '--work-tree',
-  '--namespace',
-  '--exec-path',
-  '--config-env',
-]);
 
 function gitSubcommand(toks, gitIndex) {
   for (let j = gitIndex + 1; j < toks.length; j++) {
@@ -805,13 +677,6 @@ function isGitCommitSegment(raw) {
 // quoted span to one token, which is the same protection blanking gave and more
 // precise); whole-segment REGEXES still read the blanked view.
 const isProseSegment = ({ raw }) => atCommandPosition(raw, PROSE_CMD_RE) || isGitCommitSegment(raw);
-
-// A segment whose job is to SEARCH text. An audit hunting for banned dotenv
-// usage quotes the very import shape it is looking for; warning that it is
-// "hand-rolling an env walk-up" is pure noise. Deliberately NOT applied to the
-// seed pattern — a grep walking the whole shard corpus IS the hand-rolled walk
-// that pattern exists to name.
-const SEARCHER_RE = /^\s*(?:git\s+)?(?:grep|rg|ripgrep|ag|ack|findstr|select-string)\b/i;
 
 // `rm` at command position, basename-matched like GIT_RE so a path-qualified
 // `/bin/rm` still counts.
@@ -860,12 +725,6 @@ const PATTERNS = {
     doc: "your project's `CLAUDE.md` — the seed source-of-truth rule: read/write ONLY through the seam",
     exempt: ['_pp_census_corpus', 'seed-io'],
   },
-  'env-walk-up': {
-    what: 'This looks like a hand-rolled env walk-up. There is no dotenv in this workspace — the import throws.',
-    tool: "the project's own env loader (Node) / its Python twin — never a second hand-rolled walk-up",
-    doc: "your project's `CLAUDE.md` § Secrets / env",
-    exempt: ['hobby-env.mjs', '_load_env'],
-  },
   'stale-lock-rm': {
     what: 'This looks like a hand-rolled rm of a stale git lock file.',
     tool: 'node scripts/clear-stale-worktree-lock.mjs   (removes a lock only when provably idle, never one a live op holds; from MAIN it sweeps every worktree — for a MAIN-checkout wedge the tool is node scripts/heal-main.mjs). Both forms are allow-listed, so they auto-approve where a raw rm cannot.',
@@ -877,12 +736,6 @@ const PATTERNS = {
     tool: 'the review-findings parking tool (project-side): mints the follow-up plan from the recorded review sidecar AND dispositions every parked finding into it, in one write',
     doc: 'docs/coord/review.md § The calibration ladder',
     exempt: ['park-review-findings.mjs'],
-  },
-  'prettier-hand-check': {
-    what: "This looks like a hand-run prettier --check/--write, which can silently examine ZERO of the files it was asked about and still report success (an ignored path exits 0; a path under another checkout's ignore files — e.g. a worktree path checked from the main checkout — is swallowed the same way).",
-    tool: 'node scripts/prettier-check.mjs <paths…> [--allow-ignored]   (per-file prettier Node-API wrapper — reports IGNORED/CLEAN/DIRTY/MISSING per file, never a false clean)',
-    doc: 'docs/runbooks/cloud-drain-landing.md (the hand-run prettier note)',
-    exempt: ['prettier-check.mjs'],
   },
 };
 
@@ -969,14 +822,6 @@ function isSeedWalkSegment(seg, { dir, seedRoot }) {
   });
 }
 
-// DOTENV_RE reads the RAW segment — every shape it matches IS a quoted string.
-function isEnvWalkSegment(seg) {
-  const { raw, scan } = seg;
-  if (exemptIn(seg, 'env-walk-up')) return false;
-  if (SEARCHER_RE.test(scan)) return false;
-  return DOTENV_RE.test(raw);
-}
-
 // A hand-minted review-debt follow-up plan: `next-plan-id.mjs claim` naming a `--slug
 // review-debt-*` (plan 3967). Read directly off the TOKEN LIST rather than through
 // commandTokenIndex/prefixOk's wrapper-chain machinery — `node` is not itself a recognized
@@ -1015,36 +860,6 @@ function isStaleLockRmSegment(seg) {
   // scope call the deny does. No variables here: a per-segment detector cannot
   // see an earlier line's assignment, and a lock BASENAME is already enough.
   return lockTargetsIn(seg, new Map()).length > 0;
-}
-
-// A hand-run `prettier --check`/`--write` (plan 4211): prettier's CLI can silently examine ZERO
-// of the files it was asked about and still print the success sentence with exit 0 — an ignored
-// path is swallowed with no warning, and any path under ANOTHER checkout's ignore files (a
-// `.claude/worktrees/<slug>/…` file checked from the MAIN checkout, whose own
-// `.gitignore`/`.prettierignore` swallow it) is silently skipped too. The automated land/push
-// gates are unaffected (repo/worktree-root cwd, relative paths); this pattern is for the hand-run
-// shape only. Five spellings recognised: bare `prettier`, `npx prettier`, `pnpm exec prettier`,
-// `pnpm prettier`, and `node node_modules/prettier/bin/prettier.cjs` — the first four share one
-// command-position lookup (`npx`/`pnpm`/`exec` are already WRAPPERS, so prefixOk's chain already
-// carries them to a bare `prettier` token); the fifth is `node` at command position followed by a
-// token naming that exact bin path.
-const PRETTIER_RE = /(?:^|[\\/])prettier(?:\.cmd|\.exe)?$/i;
-const PRETTIER_NODE_RE = /(?:^|[\\/])node(?:\.exe)?$/i;
-const PRETTIER_CJS_PATH_RE = /(?:^|[\\/])node_modules[\\/]prettier[\\/]bin[\\/]prettier\.cjs$/i;
-// Only `--check`/`--write` matter — a bare `prettier <file>` with neither flag only echoes the
-// formatted file to stdout and asserts nothing, so it is not the false-green shape this warns
-// about.
-const PRETTIER_CHECK_OR_WRITE_RE = /(?:^|\s)(?:--check|--write)(?=[\s=]|$)/;
-
-function isPrettierHandRunSegment(seg) {
-  if (exemptIn(seg, 'prettier-hand-check')) return false;
-  const { raw } = seg;
-  if (atCommandPosition(raw, PRETTIER_RE)) return PRETTIER_CHECK_OR_WRITE_RE.test(raw);
-  const nodeAt = commandTokenIndex(raw, PRETTIER_NODE_RE);
-  if (nodeAt < 0) return false;
-  const target = stripQuotes(normTokensOf(raw)[nodeAt + 1] ?? '').replace(/\\/g, '/');
-  if (!PRETTIER_CJS_PATH_RE.test(target)) return false;
-  return PRETTIER_CHECK_OR_WRITE_RE.test(raw);
 }
 
 // ── the stale-lock classifier, shared with worktree-guard.sh ─────────────────
@@ -1150,10 +965,8 @@ const DETECTORS = {
   'heavy-test-unqueued': isHeavyTestSegment,
   'bare-main-install': isInstallSegment,
   'seed-corpus-walk': isSeedWalkSegment,
-  'env-walk-up': isEnvWalkSegment,
   'stale-lock-rm': isStaleLockRmSegment,
   'review-debt-hand-mint': isReviewDebtHandMintSegment,
-  'prettier-hand-check': isPrettierHandRunSegment,
 };
 
 // Returns the pattern keys this command trips, in PATTERNS order. `[]` = silent.
@@ -1219,8 +1032,7 @@ export function logFirings(
 ) {
   if (!hits.length) return;
   try {
-    mkdirSync(dirname(logPath), { recursive: true });
-    appendFileSync(logPath, hits.map((k) => `${now.toISOString()} ${k}\n`).join(''));
+    appendFiringLog({ logPath, lines: hits.map((k) => `${now.toISOString()} ${k}\n`).join('') });
   } catch {
     /* best-effort measurement; never breaks the turn */
   }

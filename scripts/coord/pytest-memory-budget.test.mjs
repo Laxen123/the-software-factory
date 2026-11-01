@@ -5,16 +5,21 @@
 // scripts/**-module-layout import-boundary rule rather than folded into test-queue.test.mjs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  BATTERY_PER_WORKER_BYTES,
   DEFAULT_BUDGET_PATH,
   findScriptsFile,
   loadPytestMemoryBudget,
+  memoryDivisor,
   memoryWorkerBudget,
 } from './pytest-memory-budget.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const FIXTURE_PEAK_BYTES = 3_656_278_016;
 
@@ -160,6 +165,144 @@ test('loadPytestMemoryBudget: a file WITH controllerPeakBytes carries it through
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// plan 4248 T4: perWorkerAggregateBytes is OPTIONAL on the committed file — an old measurement
+// (before T4 existed) carries no such key at all, and loadPytestMemoryBudget must keep loading it
+// exactly as before (the pre-existing controllerPeakBytes-normalizes-to-0 tests above already pin
+// that shape for THAT key; these pin the analogous contract for the new one).
+test('loadPytestMemoryBudget: a valid perWorkerAggregateBytes is carried through unchanged', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pytest-memory-budget-test-'));
+  try {
+    const file = join(dir, 'fixture.json');
+    writeFileSync(
+      file,
+      JSON.stringify({ perWorkerPeakBytes: FIXTURE_PEAK_BYTES, perWorkerAggregateBytes: 987_654 }),
+    );
+    const budget = loadPytestMemoryBudget(file);
+    assert.equal(budget.perWorkerAggregateBytes, 987_654);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('loadPytestMemoryBudget: a missing, non-numeric, or <=0 perWorkerAggregateBytes normalizes to null', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pytest-memory-budget-test-'));
+  try {
+    const file = join(dir, 'fixture.json');
+    // missing entirely (the shape every file committed before plan 4248 T4 has)
+    writeFileSync(file, JSON.stringify({ perWorkerPeakBytes: FIXTURE_PEAK_BYTES }));
+    assert.equal(loadPytestMemoryBudget(file).perWorkerAggregateBytes, null);
+
+    writeFileSync(
+      file,
+      JSON.stringify({
+        perWorkerPeakBytes: FIXTURE_PEAK_BYTES,
+        perWorkerAggregateBytes: 'not-a-number',
+      }),
+    );
+    assert.equal(loadPytestMemoryBudget(file).perWorkerAggregateBytes, null);
+
+    writeFileSync(
+      file,
+      JSON.stringify({ perWorkerPeakBytes: FIXTURE_PEAK_BYTES, perWorkerAggregateBytes: 0 }),
+    );
+    assert.equal(loadPytestMemoryBudget(file).perWorkerAggregateBytes, null);
+
+    writeFileSync(
+      file,
+      JSON.stringify({ perWorkerPeakBytes: FIXTURE_PEAK_BYTES, perWorkerAggregateBytes: -1 }),
+    );
+    assert.equal(loadPytestMemoryBudget(file).perWorkerAggregateBytes, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('loadPytestMemoryBudget: an old-shape file (no aggregate key at all) loads exactly as before', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pytest-memory-budget-test-'));
+  try {
+    const file = join(dir, 'fixture.json');
+    writeFileSync(
+      file,
+      JSON.stringify({
+        perWorkerPeakBytes: FIXTURE_PEAK_BYTES,
+        controllerPeakBytes: 314_572_800,
+        machine: 'OLD-HOST',
+        workers: 9,
+      }),
+    );
+    const budget = loadPytestMemoryBudget(file, { hostname: 'OLD-HOST', totalMemoryBytes: 1 });
+    assert.equal(budget.perWorkerPeakBytes, FIXTURE_PEAK_BYTES);
+    assert.equal(budget.controllerPeakBytes, 314_572_800);
+    assert.equal(budget.workers, 9);
+    assert.equal(budget.perWorkerAggregateBytes, null, 'no aggregate key -> null, never a crash');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// memoryDivisor (plan 4248 T4): the ONE choice of what each worker is charged, shared by every
+// budget caller. Prefers the aggregate figure when usable; falls back to the max-single figure
+// (per-worker peak + a fixed controller term) when the aggregate is absent or unusable; returns
+// null for a budget with no usable divisor at all — the CPU-only fallback path.
+// Review fix (plan 4248): `perWorkerAggregateBytes` is WORKER-ONLY (the controller subtree is
+// excluded before the sum is divided by the worker count — see measure-pytest-memory.mjs's
+// `workerAggregatePeakBytes`), so the aggregate branch charges the controller's own peak as an
+// ADDITIONAL term, exactly like the max-single branch — never 0.
+test('memoryDivisor: prefers the aggregate figure, charging controllerPeakBytes as an additional fixed term', () => {
+  const budget = {
+    perWorkerPeakBytes: 3_656_278_016,
+    controllerPeakBytes: 314_572_800,
+    perWorkerAggregateBytes: 4_100_000_000,
+  };
+  const divisor = memoryDivisor(budget);
+  assert.deepEqual(divisor, {
+    perWorkerBytes: 4_100_000_000,
+    controllerBytes: 314_572_800,
+    source: 'aggregate',
+  });
+});
+
+test('memoryDivisor: falls back to max-single (perWorkerPeakBytes + controllerPeakBytes) when the aggregate is absent', () => {
+  const budget = {
+    perWorkerPeakBytes: 3_656_278_016,
+    controllerPeakBytes: 314_572_800,
+    perWorkerAggregateBytes: null,
+  };
+  const divisor = memoryDivisor(budget);
+  assert.deepEqual(divisor, {
+    perWorkerBytes: 3_656_278_016,
+    controllerBytes: 314_572_800,
+    source: 'max-single',
+  });
+});
+
+test('memoryDivisor: falls back to max-single when the aggregate is present but unusable (<=0 / non-finite)', () => {
+  for (const perWorkerAggregateBytes of [0, -1, Number.NaN, undefined]) {
+    const budget = {
+      perWorkerPeakBytes: 3_656_278_016,
+      controllerPeakBytes: 0,
+      perWorkerAggregateBytes,
+    };
+    const divisor = memoryDivisor(budget);
+    assert.equal(divisor.source, 'max-single');
+    assert.equal(divisor.perWorkerBytes, 3_656_278_016);
+  }
+});
+
+test('memoryDivisor: a controllerPeakBytes missing entirely on the max-single branch normalizes to 0', () => {
+  const divisor = memoryDivisor({ perWorkerPeakBytes: 3_656_278_016 });
+  assert.equal(divisor.controllerBytes, 0);
+  assert.equal(divisor.source, 'max-single');
+});
+
+test('memoryDivisor: null or an unusable budget (no usable perWorkerPeakBytes either) returns null', () => {
+  assert.equal(memoryDivisor(null), null);
+  assert.equal(memoryDivisor(undefined), null);
+  assert.equal(memoryDivisor({}), null);
+  assert.equal(memoryDivisor({ perWorkerPeakBytes: 0 }), null);
+  assert.equal(memoryDivisor({ perWorkerPeakBytes: Number.NaN }), null);
 });
 
 // Review fix (3065e4, plan 3954): the committed figure is measured on ONE host at ONE point in
@@ -352,4 +495,14 @@ test('findScriptsFile: resolves against the REAL isolated-plan-repo.mjs fixture,
   } finally {
     repo.cleanup();
   }
+});
+
+// plan 4421: the scripts battery's own per-file charge — a `node --test` file, not a pytest worker.
+// Pinned as a sane figure (positive, well under the pytest per-worker charge it replaced for the
+// battery, and big enough that a 16 GB box with 9 GB free still runs at least 3 files), never as a
+// literal, so retuning the estimate cannot red a suite that is testing the relationship.
+test('BATTERY_PER_WORKER_BYTES: a positive per-file charge well below the pytest per-worker figure', () => {
+  assert.ok(Number.isSafeInteger(BATTERY_PER_WORKER_BYTES) && BATTERY_PER_WORKER_BYTES > 0);
+  assert.ok(BATTERY_PER_WORKER_BYTES < FIXTURE_PEAK_BYTES);
+  assert.ok(memoryWorkerBudget(9_000_000_000, BATTERY_PER_WORKER_BYTES) >= 3);
 });

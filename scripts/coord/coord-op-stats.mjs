@@ -8,13 +8,15 @@
 // `openCoordOps`/`reportInterruptedOps` already trust.
 //
 // ── What `release` means (answered here, per T0's brief) ─────────────────────────────────────
-// `withCoordLock` (coord-git.mjs:2850-2919) journals a `start` line when the coord-write lock is
-// acquired, and a bare `release` line when the inner fn calls `ctx.release()` to hand the lock
-// back EARLY (coordWrite drops it after its commit so the push + verify round-trip runs
-// unserialized — coord-git.mjs:2894-2908). If the op later needs the lock again (the non-ff
-// rollback path), it calls `ctx.reacquire()`, which re-acquires the SAME lockPath under the SAME
-// token and journals a FRESH `start` line for that token (coord-git.mjs:2909-2914, comment: "re-
-// opens the entry for heal-main's openCoordOps fold"). So one logical op can journal
+// History since plan 5400: coordWrite no longer takes the coord-write lock and `withCoordLock` no
+// longer hands out `ctx.release()` / `ctx.reacquire()`, so nothing writes a `release` line now.
+// The fold below still reads journals written before that. Then: `withCoordLock` journaled a
+// `start` line when the coord-write lock was acquired, and a bare `release` line when the inner
+// fn called `ctx.release()` to hand the lock back EARLY (the disk coordWrite dropped it after its
+// commit so the push + verify round-trip ran unserialized). If the op later needed the lock again
+// (the non-ff rollback path), it called `ctx.reacquire()`, which re-acquired the SAME lockPath
+// under the SAME token and journaled a FRESH `start` line for that token ("re-opens the entry for
+// heal-main's openCoordOps fold"). So one logical op can journal
 // `start → release → start → done`, and `release` is NOT a terminal close in the sense `done` /
 // `error` / `healed` are — it is a mid-op "lock handed back, more coming" marker. `openCoordOps`
 // (heal-main.mjs:628-635) treats it exactly like any other non-start phase: it closes the
@@ -38,7 +40,7 @@
 //
 // ── The `release` column is NOT churn (plan 4136 E2) ──────────────────────────────────────────
 // `release` looks alarming read as a raw count (e.g. 125 releases vs 18 `done`s) because every
-// lever-1-wired tool (coordWrite's early hand-back — see "What `release` means" above) journals
+// lever-1-wired tool (the pre-5400 coordWrite's early hand-back — see "What `release` means" above) journals
 // AT LEAST one `release` on its way to a `done`, so `release` and `done` are not two competing
 // outcomes to compare — they are two DIFFERENT axes: `release` counts mid-op lock handoffs,
 // `done` counts ops that finished successfully. Measured against a real journal, ~90% of ops
@@ -87,7 +89,7 @@ export function parseJournalText(text) {
   return { entries, badLines };
 }
 
-// plan 4087 T4 (review key 328vcu): nearest-rank, matching scripts/land-duration-lib.mjs's
+// plan 4087 T4 (review key 328vcu): nearest-rank, matching scripts/coord/land-duration-lib.mjs's
 // `percentile()` — the repo's one other percentile-over-durations helper — rather than the
 // floor-based rank this function used before. Not literally IMPORTED: this module's contract
 // (see file header — READ-ONLY, node builtins plus coordOpJournalPath only) deliberately keeps
@@ -195,7 +197,7 @@ export function collectJournalEntries(
 const CLOSE_REASONS = ['done', 'error', 'healed', 'release'];
 
 // plan 4136 E2: which close phases end a logical OP (see the "ops" fold in computeCoordOpStats).
-// `release` deliberately excluded — it is coordWrite's mid-op lock handoff, not the op's own
+// `release` deliberately excluded — it was the pre-5400 coordWrite's mid-op lock handoff, not the op's own
 // terminal outcome (see the file header's "release is NOT churn" section); a `start` that follows
 // a `release` reopens the SAME op rather than starting a new one. `healed` is listed for forward-compat only,
 // mirroring CLOSE_REASONS: today heal-main journals it TOKENLESS (heal-main.mjs), so it never

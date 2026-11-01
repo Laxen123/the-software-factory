@@ -1,8 +1,10 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/claim-plan.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, existsSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { rmSync, writeFileSync, readFileSync, mkdirSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,22 +17,21 @@ import {
   planStatus,
   mintSessionNumber,
   mirrorLegacyCounter,
-  runClaimProjectionRetryLoop,
   COORD_PUSH_TIMEOUT_MS,
   doAcquire,
   doAcquireBatch,
   doDerail,
+  projectClaim,
   projectDerail,
   activePathFor,
   writeSessionEntryExclusive,
-  regenIndexContent,
-  indexIsCurrent,
-  healIndexDriftAfterMove,
   classifyTakeoverRows,
   classifyTakeoverRowsLines,
   takeoverSupersededResume,
   freshenOriginOnce,
   gcProbeRefs,
+  rebindWorktreeOwnerOnTakeover,
+  claimDoctrineNotice,
 } from './claim-plan.mjs';
 for (const name of [
   'COORD_SESSION_ID',
@@ -42,7 +43,7 @@ for (const name of [
   delete process.env[name];
 import { parseClaimMessage, refForPlan } from './claim-plan-lib.mjs';
 import {
-  CLAIM_GLOBS,
+  CLAIM_GLOB,
   claimRef,
   legacyClaimRef,
   coordRef,
@@ -56,14 +57,158 @@ import {
   INDEX_SPECS_END,
   ARCHIVE_FOLDER,
 } from './build-index-lib.mjs';
-import { splitBoard } from './board-lib.mjs';
+import { cellsOf, splitBoard } from './board-lib.mjs';
 import { releaseClaim } from './release-claim.mjs';
-import { editClaimHolderError } from '../edit-plan.mjs';
+import { editClaimHolderError } from './edit-plan.mjs';
 import { claimHolderError } from './move-plan.mjs';
-import { COORD_CHECKOUT_TIMEOUT } from './coord-git.mjs';
 import { MUTATION_BANNER_LABEL } from './build-index-lib.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+import { ioFromDir } from './tree-io.mjs';
+// front-door-ok: fixture activation uses the documented public import API, also called by the production CLI.
+import { importPlanStore, readPlanSnapshot } from './plan-store-ref.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const CLAIM_PLAN_CLI = fileURLToPath(new URL('./claim-plan.mjs', import.meta.url));
+
+test('plan-store batch resumes one support publication and activates every member atomically', () => {
+  const r = makeRepoWithPlans([
+    { basename: '9501-Infra-first.md' },
+    { basename: '9502-Infra-second.md' },
+  ]);
+  try {
+    importPlanStore(r.dir, {
+      ready: true,
+      codeLandSha: r.g('rev-parse', 'HEAD').trim(),
+      owner: 'fixture-batch-owner',
+    });
+    const hook = join(r.origin, 'hooks', 'pre-receive');
+    writeFileSync(
+      hook,
+      '#!/bin/sh\nwhile read old new ref; do\nif [ "$ref" = "refs/heads/coord/plans" ]; then echo "fixture plans refusal" >&2; exit 1; fi\ndone\n',
+      { mode: 0o755 },
+    );
+    withCoordIdentityEnv({ COORD_SESSION_ID: 'fixture-batch-owner' }, () => {
+      const ids = ['9501', '9502'],
+        slug = 'batch-2026-10-28-ref-recovery';
+      assert.throws(
+        () => doAcquireBatch(r.dir, ids, { slug, host: 'H', date: '2026-10-28' }),
+        (error) => error.projectionPartial === true,
+      );
+      const pending = readPlanSnapshot(r.dir);
+      for (const id of ids) {
+        assert.equal(pending.readPlan(id).statusFolder, 'ready');
+        assert.equal(
+          parseClaimMessage(readHolder(r.dir, id).body).sessionUuid,
+          'fixture-batch-owner',
+        );
+      }
+      const manifestPath = `docs/superpowers/batches/${slug}/manifest.json`;
+      const manifest = pending.io.read(manifestPath);
+      const sessions = pending.io
+        .list('docs/handoff/sessions', { recursive: true })
+        .filter((p) => p.endsWith('.md'));
+      assert.equal(sessions.length, 1);
+      rmSync(hook);
+      const result = doAcquireBatch(r.dir, ids, { slug, 'resume-projection': true });
+      assert.equal(result.projected, true);
+      const done = readPlanSnapshot(r.dir);
+      for (const id of ids) assert.equal(done.readPlan(id).statusFolder, 'in-progress');
+      assert.equal(
+        done.io.read(manifestPath),
+        manifest,
+        'resume retains original manifest and its creation date',
+      );
+      assert.deepEqual(
+        done.io.list('docs/handoff/sessions', { recursive: true }).filter((p) => p.endsWith('.md')),
+        sessions,
+      );
+      writeFileSync(
+        hook,
+        '#!/bin/sh\nwhile read old new ref; do\nif [ "$ref" = "refs/heads/master" ]; then echo "fixture support refusal" >&2; exit 1; fi\ndone\n',
+        { mode: 0o755 },
+      );
+      assert.throws(
+        () => doDerail(r.dir, '9501'),
+        (error) =>
+          error.projectionPartial === true && /re-run claim-plan derail/.test(error.message),
+      );
+      const partialDerail = readPlanSnapshot(r.dir);
+      assert.equal(JSON.parse(partialDerail.io.read(manifestPath)).members.includes('9501'), true);
+      assert.doesNotMatch(partialDerail.io.read('docs/handoff/board.md'), /\| 9501-Infra-first \|/);
+      assert.ok(readHolder(r.dir, '9501'), 'claim survives a partially completed derail');
+      rmSync(hook);
+      doDerail(r.dir, '9501');
+      const derailed = readPlanSnapshot(r.dir);
+      assert.deepEqual(JSON.parse(derailed.io.read(manifestPath)).members, ['9502']);
+      assert.equal(readHolder(r.dir, '9501'), null);
+      assert.ok(readHolder(r.dir, '9502'), 'the other member retains its claim');
+    });
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('plan-store claim resumes its session-first partial publication without releasing ownership or duplicating the session', () => {
+  const r = makeRepoWithPlan({ full: true });
+  try {
+    importPlanStore(r.dir, {
+      ready: true,
+      codeLandSha: r.g('rev-parse', 'HEAD').trim(),
+      owner: 'fixture-owner',
+    });
+    const hook = join(r.origin, 'hooks', 'pre-receive');
+    writeFileSync(
+      hook,
+      '#!/bin/sh\nwhile read old new ref; do\n  if [ "$ref" = "refs/heads/coord/plans" ]; then echo "fixture refuses plans publication" >&2; exit 1; fi\ndone\n',
+      { mode: 0o755 },
+    );
+    withCoordIdentityEnv({ COORD_SESSION_ID: 'fixture-owner' }, () => {
+      assert.throws(
+        () =>
+          doAcquire(r.dir, '050-Infra-foo', {
+            slug: '050-Infra-foo',
+            host: 'H',
+            date: '2026-10-28',
+          }),
+        (error) => error.projectionPartial === true && /retained/.test(error.message),
+      );
+      assert.equal(parseClaimMessage(readHolder(r.dir, '050').body).sessionUuid, 'fixture-owner');
+      const pending = readPlanSnapshot(r.dir);
+      assert.equal(pending.readPlan('050').statusFolder, 'ready');
+      const sessions = pending.io
+        .list('docs/handoff/sessions', { recursive: true })
+        .filter((p) => /session-\d+\.md$/.test(p));
+      assert.equal(sessions.length, 1);
+      assert.match(pending.io.read(sessions[0]), /Claim-Projection:/);
+      rmSync(hook);
+      const resumed = doAcquire(r.dir, '050-Infra-foo', {
+        slug: '050-Infra-foo',
+        'resume-projection': true,
+      });
+      assert.equal(resumed.projected, true);
+      assert.equal(resumed.sessionNum, 1);
+      const done = readPlanSnapshot(r.dir);
+      assert.equal(done.readPlan('050').statusFolder, 'in-progress');
+      assert.match(done.io.read('docs/handoff/board.md'), /🔄 ACTIVE/);
+      assert.deepEqual(
+        done.io
+          .list('docs/handoff/sessions', { recursive: true })
+          .filter((p) => /session-\d+\.md$/.test(p)),
+        sessions,
+      );
+      assert.equal(
+        r
+          .g('log', 'origin/master', '--format=%s')
+          .split('\n')
+          .filter((s) => /project 050-Infra-foo/.test(s)).length,
+        1,
+      );
+    });
+  } finally {
+    r.cleanup();
+  }
+});
 
 // plan 4071 D3: GATE1_PIPELINE_FIELDS was removed from claim-plan-lib.mjs — the historical
 // Gate-1 field list now lives in coord.config.json's `land.specReviewGatedFields[]`, and
@@ -112,7 +257,7 @@ function makeBareOrigin() {
     origin,
     // plan 3756: sweeps BOTH claim namespaces, so a test asserting "the claim ref exists"
     // keeps meaning that regardless of which namespace the spine is writing to.
-    lsClaims: () => g('ls-remote', origin, ...CLAIM_GLOBS),
+    lsClaims: () => g('ls-remote', origin, CLAIM_GLOB),
     cleanup: () => {
       rmSync(dir, { recursive: true, force: true });
       rmSync(origin, { recursive: true, force: true });
@@ -440,10 +585,10 @@ test('plan 3756: releasing a claim a rival already re-acquired is REFUSED, not c
   }
 });
 
-test('plan 3756: a LEGACY claim still reads as held, and blocks a new-namespace acquire', () => {
-  // The dual-read window. A session running pre-flip code holds refs/claims/<id> and cannot
-  // see the branch-shaped ref at all, so the new code must yield to it rather than both
-  // believing they hold the plan.
+test('plan 3756: a LEGACY claim blocks a new-namespace acquire (plan 5364: but no reader sees it as held)', () => {
+  // A session running pre-flip code holds refs/claims/<id> and cannot see the branch-shaped ref
+  // at all, so acquireRef still yields to it rather than both believing they hold the plan.
+  // Plan 5364 retired the legacy READERS (origin holds none): readHolder no longer answers for it.
   const { dir, cleanup } = makeBareOrigin();
   try {
     const tree = execFileSync('git', ['-C', dir, 'mktree'], { input: '', encoding: 'utf8' }).trim();
@@ -456,10 +601,7 @@ test('plan 3756: a LEGACY claim still reads as held, and blocks a new-namespace 
       encoding: 'utf8',
     });
 
-    const holder = readHolder(dir, '365');
-    assert.ok(holder, 'a pre-flip claim must still read as held');
-    assert.equal(holder.ref, legacyClaimRef('365'));
-    assert.match(holder.body, /session=OLD/);
+    assert.equal(readHolder(dir, '365'), null, 'the legacy namespace is no longer a read path');
 
     const mine = acquireRef(dir, {
       planId: '365',
@@ -468,7 +610,7 @@ test('plan 3756: a LEGACY claim still reads as held, and blocks a new-namespace 
     assert.equal(mine.won, false, 'must not win over a live legacy claim');
     assert.equal(mine.lost, true);
     // and having yielded, it left no live claim of its own behind
-    assert.equal(readHolder(dir, '365').ref, legacyClaimRef('365'));
+    assert.equal(readHolder(dir, '365'), null);
   } finally {
     cleanup();
   }
@@ -505,7 +647,7 @@ test('plan 3756: heldClaimsMap THROWS on an unreadable origin — it never fails
   assert.throws(() => heldClaimsMap('/fake', { _git: boom }), /could not read the claim namespace/);
 });
 
-test('plan 3756: heldClaimsMap still sees a pre-flip legacy claim', () => {
+test('plan 5364: heldClaimsMap no longer reads the pre-flip legacy namespace', () => {
   const { dir, cleanup } = makeBareOrigin();
   try {
     const tree = execFileSync('git', ['-C', dir, 'mktree'], { input: '', encoding: 'utf8' }).trim();
@@ -518,12 +660,7 @@ test('plan 3756: heldClaimsMap still sees a pre-flip legacy claim', () => {
       encoding: 'utf8',
     });
     const map = heldClaimsMap(dir);
-    assert.deepEqual(Object.keys(map), ['369']);
-    assert.equal(
-      map['369'].ref,
-      legacyClaimRef('369'),
-      'reported at the ref that actually holds it',
-    );
+    assert.deepEqual(Object.keys(map), []);
   } finally {
     cleanup();
   }
@@ -641,6 +778,7 @@ test('doAcquire: result carries execModel:fable from the plan frontmatter', () =
     });
     assert.equal(r.won, true);
     assert.equal(r.execModel, 'fable');
+    assert.equal(r.dispatch, null, 'retired raw metadata carries no dispatch doctrine');
   } finally {
     cleanup();
   }
@@ -663,6 +801,7 @@ test('doAcquire: execModel is null with no resolvable plan file, "sonnet" when f
       'lock-only': true,
     });
     assert.equal(r.execModel, 'sonnet');
+    assert.equal(r.dispatch, null, 'retired raw metadata carries no dispatch doctrine');
     assert.equal(r.frontmatterUnreadable, false);
   } finally {
     cleanup();
@@ -704,9 +843,159 @@ test('doAcquire: fenced frontmatter that fails to parse stage -> frontmatterUnre
     });
     assert.equal(r.execModel, null);
     assert.equal(r.frontmatterUnreadable, true); // CLI warns instead of silently skipping the block
+    assert.equal(r.dispatch, null, 'no dispatch verdict off an untrusted frontmatter');
   } finally {
     cleanup();
   }
+});
+
+// --- plan 4551: the claude lane's run-time dispatch verdict at acquire ------------------------
+
+// seedPlanOnOrigin with a BODY below the frontmatter (the dispatch rule reads the body for
+// "## Execution notes for the drain" and for coord spine paths).
+function seedPlanWithBodyOnOrigin(dir, folder, basename, fmLines, bodyText) {
+  const rel = `docs/superpowers/plans/${folder}/${basename}`;
+  const abs = join(dir, ...rel.split('/'));
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, ['---', ...fmLines, '---', '', `# ${basename}`, '', bodyText, ''].join('\n'));
+  execFileSync('git', ['-C', dir, 'add', '--', rel], { encoding: 'utf8' });
+  execFileSync('git', ['-C', dir, 'commit', '-qm', `seed ${basename}`], { encoding: 'utf8' });
+  execFileSync('git', ['-C', dir, 'push', '-q', 'origin', 'master'], { encoding: 'utf8' });
+  return rel;
+}
+
+const NOTES = '## Execution notes for the drain\n\n- Every call is made; edit as written.';
+
+test('doAcquire (plan 4551): a claude-lane plan carries its dispatch verdict — execution notes, no spine -> whole-plan-worker', () => {
+  const { dir, cleanup } = makeBareOrigin();
+  try {
+    seedPlanWithBodyOnOrigin(
+      dir,
+      'ready',
+      '480-Infra-notes-plan.md',
+      ['summary: "x"', 'stage: specced', 'specReview: abc1234', 'execModel: claude'],
+      `Touches \`scripts/x.mjs\`.\n\n${NOTES}`,
+    );
+    const r = doAcquire(dir, '480-Infra-notes-plan', {
+      slug: '480-Infra-notes-plan',
+      'lock-only': true,
+    });
+    assert.equal(r.won, true);
+    assert.equal(r.dispatch.mode, 'whole-plan-worker');
+  } finally {
+    cleanup();
+  }
+});
+
+test('doAcquire (plan 4551): a spine plan WITH execution notes stays orchestrator-held (plan-1704 hard gate)', () => {
+  const { dir, cleanup } = makeBareOrigin();
+  try {
+    seedPlanWithBodyOnOrigin(
+      dir,
+      'ready',
+      '481-Coord-spine-plan.md',
+      ['summary: "x"', 'stage: specced', 'specReview: abc1234', 'execModel: claude'],
+      `Edits \`scripts/coord/battery-lock.mjs\`.\n\n${NOTES}`,
+    );
+    const r = doAcquire(dir, '481-Coord-spine-plan', {
+      slug: '481-Coord-spine-plan',
+      'lock-only': true,
+    });
+    assert.equal(r.dispatch.mode, 'orchestrator-held');
+    assert.match(r.dispatch.reason, /battery-lock\.mjs/);
+  } finally {
+    cleanup();
+  }
+});
+
+test('doAcquire (plan 4551): an unstamped plan with no execution notes is claude-lane orchestrator-held; a sol plan carries no verdict', () => {
+  const { dir, cleanup } = makeBareOrigin();
+  try {
+    seedPlanWithBodyOnOrigin(
+      dir,
+      'ready',
+      '482-Infra-plain-plan.md',
+      ['summary: "x"', 'stage: specced', 'specReview: abc1234'],
+      'Body with no notes.',
+    );
+    const plain = doAcquire(dir, '482-Infra-plain-plan', {
+      slug: '482-Infra-plain-plan',
+      'lock-only': true,
+    });
+    assert.equal(plain.dispatch.mode, 'orchestrator-held');
+    seedPlanWithBodyOnOrigin(
+      dir,
+      'ready',
+      '483-SOL-Infra-sol-plan.md',
+      ['summary: "x"', 'stage: specced', 'specReview: abc1234', 'execModel: sol'],
+      NOTES,
+    );
+    const sol = doAcquire(dir, '483-SOL-Infra-sol-plan', {
+      slug: '483-SOL-Infra-sol-plan',
+      'lock-only': true,
+    });
+    assert.equal(sol.execModel, 'sol');
+    assert.equal(sol.dispatch, null);
+  } finally {
+    cleanup();
+  }
+});
+
+// The claim-time doctrine print (claimDoctrineNotice, the text `claim-plan acquire` writes to
+// stderr): current Claude and unstamped readable plans get the Claude block and dispatch
+// verdict; retired stamps get no doctrine, and Sol gets its own notice.
+test('claimDoctrineNotice (plan 4551): current and absent claude stamps print the claude block with the dispatch verdict line', () => {
+  const dispatch = { mode: 'whole-plan-worker', reason: 'has notes, no spine' };
+  for (const execModel of ['claude', null]) {
+    const out = claimDoctrineNotice({ execModel, frontmatterUnreadable: false, dispatch });
+    assert.match(out, /claim-plan: CLAUDE lane - the Claude-lane orchestrator doctrine applies/);
+    assert.match(
+      out,
+      /^ {2}dispatch: whole-plan-worker — has notes, no spine$/m,
+      String(execModel),
+    );
+    assert.match(out, /4\. Mis-spec tripwire/);
+    assert.doesNotMatch(out, /set execModel sonnet|execModel FABLE/);
+  }
+  for (const execModel of ['sonnet', 'fable']) {
+    assert.equal(claimDoctrineNotice({ execModel, frontmatterUnreadable: false, dispatch }), null);
+  }
+  const held = claimDoctrineNotice({
+    execModel: 'claude',
+    frontmatterUnreadable: false,
+    dispatch: { mode: 'orchestrator-held', reason: 'names coord spine path x' },
+  });
+  assert.match(held, /^ {2}dispatch: orchestrator-held — names coord spine path x$/m);
+});
+
+test('claimDoctrineNotice (plan 4551): a sol plan prints the sol notice and no dispatch line', () => {
+  const out = claimDoctrineNotice({
+    execModel: 'sol',
+    frontmatterUnreadable: false,
+    dispatch: null,
+  });
+  assert.match(out, /claim-plan: execModel SOL/);
+  assert.doesNotMatch(out, /dispatch: /);
+});
+
+test('claimDoctrineNotice (plan 4551): an UNREADABLE frontmatter never reads as the claude lane — it prints the NOTE (projected) or nothing', () => {
+  const note = claimDoctrineNotice({
+    execModel: null,
+    frontmatterUnreadable: true,
+    projected: true,
+  });
+  assert.match(note, /claim-plan: NOTE - the plan frontmatter could not be read/);
+  assert.match(note, /every claude \/ sol plan/);
+  assert.doesNotMatch(note, /CLAUDE lane/);
+  assert.equal(
+    claimDoctrineNotice({ execModel: null, frontmatterUnreadable: true, projected: false }),
+    null,
+  );
+  assert.equal(
+    claimDoctrineNotice({ execModel: 'opus', frontmatterUnreadable: false }),
+    null,
+    'an unrecognized execModel degrades to no notice, never a crash',
+  );
 });
 
 // ───────────────────── plan 2395: Gate-2 reads origin/master, not mainDir's stale index ──────
@@ -750,8 +1039,8 @@ test("plan 2395: Gate-2 read resolves via origin/master even when mainDir's own 
     ]);
 
     // `dir`'s OWN index/working tree never saw the file — the OLD `git ls-files`-based
-    // activePathFor(dir, …) finds nothing here, which is exactly the bug (plan 2395).
-    assert.throws(() => activePathFor(dir, '470'), /no claimable plan file/);
+    // activePathFor(ioFromDir(dir), …) finds nothing here, which is exactly the bug (plan 2395).
+    assert.throws(() => activePathFor(ioFromDir(dir), '470'), /no claimable plan file/);
 
     const r = doAcquire(dir, '470-Infra-stale-index', {
       slug: '470-Infra-stale-index',
@@ -759,6 +1048,7 @@ test("plan 2395: Gate-2 read resolves via origin/master even when mainDir's own 
     });
     assert.equal(r.won, true);
     assert.equal(r.execModel, 'fable');
+    assert.equal(r.dispatch, null, 'retired raw metadata carries no dispatch doctrine');
     assert.equal(r.frontmatterUnreadable, false);
   } finally {
     if (coordDir) rmSync(coordDir, { recursive: true, force: true });
@@ -777,7 +1067,7 @@ test('plan 2395: Gate-2 stub refusal FIRES for a stage:stub plan in that same st
       'stage: stub',
     ]);
 
-    assert.throws(() => activePathFor(dir, '471'), /no claimable plan file/);
+    assert.throws(() => activePathFor(ioFromDir(dir), '471'), /no claimable plan file/);
     assert.throws(
       () =>
         doAcquire(dir, '471-Infra-stale-stub', {
@@ -1040,7 +1330,7 @@ test('activePathFor: finds a plan in ready/', () => {
   const { dir, cleanup } = makeBareOrigin();
   try {
     const rel = seedPlan(dir, 'ready', '450-Other-x.md');
-    assert.equal(activePathFor(dir, '450'), rel);
+    assert.equal(activePathFor(ioFromDir(dir), '450'), rel);
   } finally {
     cleanup();
   }
@@ -1050,7 +1340,7 @@ test('activePathFor: finds a plan in pending-approval/ (plan 1371 default mint t
   const { dir, cleanup } = makeBareOrigin();
   try {
     const rel = seedPlan(dir, 'pending-approval', '455-Infra-draft.md');
-    assert.equal(activePathFor(dir, '455'), rel);
+    assert.equal(activePathFor(ioFromDir(dir), '455'), rel);
   } finally {
     cleanup();
   }
@@ -1068,7 +1358,7 @@ test('activePathFor: finds a plan inside a category subfolder (plan 2678)', () =
   const { dir, cleanup } = makeBareOrigin();
   try {
     const rel = seedPlan(dir, 'ready/infra', '457-Infra-nested.md');
-    assert.equal(activePathFor(dir, '457'), rel);
+    assert.equal(activePathFor(ioFromDir(dir), '457'), rel);
   } finally {
     cleanup();
   }
@@ -1081,7 +1371,7 @@ test('activePathFor: an id does not match a longer id sharing its digit prefix',
   const { dir, cleanup } = makeBareOrigin();
   try {
     seedPlan(dir, 'ready', '4580-Infra-longer.md');
-    assert.throws(() => activePathFor(dir, '458'), /no claimable plan file/);
+    assert.throws(() => activePathFor(ioFromDir(dir), '458'), /no claimable plan file/);
   } finally {
     cleanup();
   }
@@ -1091,7 +1381,7 @@ test('activePathFor: does NOT find a plan in drafting/ (retired by plan 1371)', 
   const { dir, cleanup } = makeBareOrigin();
   try {
     seedPlan(dir, 'drafting', '456-Infra-orphan.md');
-    assert.throws(() => activePathFor(dir, '456'), /no claimable plan file/);
+    assert.throws(() => activePathFor(ioFromDir(dir), '456'), /no claimable plan file/);
   } finally {
     cleanup();
   }
@@ -1101,7 +1391,7 @@ test('activePathFor: finds a plan parked in waiting-operator/ (resume support)',
   const { dir, cleanup } = makeBareOrigin();
   try {
     const rel = seedPlan(dir, 'waiting-operator', '451-DQ-y.md');
-    assert.equal(activePathFor(dir, '451'), rel);
+    assert.equal(activePathFor(ioFromDir(dir), '451'), rel);
   } finally {
     cleanup();
   }
@@ -1112,7 +1402,7 @@ test('activePathFor: ready/ wins precedence over a waiting-*/ copy of the same i
   try {
     const readyRel = seedPlan(dir, 'ready', '452-x.md');
     seedPlan(dir, 'waiting-date', '452-x.md');
-    assert.equal(activePathFor(dir, '452'), readyRel);
+    assert.equal(activePathFor(ioFromDir(dir), '452'), readyRel);
   } finally {
     cleanup();
   }
@@ -1122,7 +1412,7 @@ test('activePathFor: a plan only in in-progress/ is NOT claimable (throws)', () 
   const { dir, cleanup } = makeBareOrigin();
   try {
     seedPlan(dir, 'in-progress', '453-x.md');
-    assert.throws(() => activePathFor(dir, '453'), /no claimable plan file/);
+    assert.throws(() => activePathFor(ioFromDir(dir), '453'), /no claimable plan file/);
   } finally {
     cleanup();
   }
@@ -1132,7 +1422,7 @@ test('activePathFor: a plan only in archive/ is NOT claimable (throws)', () => {
   const { dir, cleanup } = makeBareOrigin();
   try {
     seedPlan(dir, 'archive', '454-x.md');
-    assert.throws(() => activePathFor(dir, '454'), /no claimable plan file/);
+    assert.throws(() => activePathFor(ioFromDir(dir), '454'), /no claimable plan file/);
   } finally {
     cleanup();
   }
@@ -1146,7 +1436,7 @@ test('activePathFor: a plan only in parked/ is NOT claimable (throws)', () => {
   const { dir, cleanup } = makeBareOrigin();
   try {
     seedPlan(dir, 'parked', '457-x.md');
-    assert.throws(() => activePathFor(dir, '457'), /no claimable plan file/);
+    assert.throws(() => activePathFor(ioFromDir(dir), '457'), /no claimable plan file/);
   } finally {
     cleanup();
   }
@@ -1162,7 +1452,7 @@ test('plan 2353: activePathFor with includeInProgress FINDS a plan only in in-pr
   try {
     seedPlan(dir, 'in-progress', '2353-x.md');
     assert.equal(
-      activePathFor(dir, '2353', { includeInProgress: true }),
+      activePathFor(ioFromDir(dir), '2353', { includeInProgress: true }),
       'docs/superpowers/plans/in-progress/2353-x.md',
     );
   } finally {
@@ -1176,7 +1466,7 @@ test('plan 2353: in-progress/ is searched LAST — a ready/ copy still wins (a r
     seedPlan(dir, 'in-progress', '2353-x.md');
     seedPlan(dir, 'ready', '2353-x.md');
     assert.equal(
-      activePathFor(dir, '2353', { includeInProgress: true }),
+      activePathFor(ioFromDir(dir), '2353', { includeInProgress: true }),
       'docs/superpowers/plans/ready/2353-x.md',
     );
   } finally {
@@ -1188,11 +1478,11 @@ test('plan 2353: the default refusal POINTS AT --resume (the takeover dead-end t
   const { dir, cleanup } = makeBareOrigin();
   try {
     seedPlan(dir, 'in-progress', '2353-x.md');
-    assert.throws(() => activePathFor(dir, '2353'), /acquire --resume/);
+    assert.throws(() => activePathFor(ioFromDir(dir), '2353'), /acquire --resume/);
     // …and the opt-in path's own failure message must NOT dangle the flag hint at a caller
     // that already passed it.
     assert.throws(
-      () => activePathFor(dir, '999', { includeInProgress: true }),
+      () => activePathFor(ioFromDir(dir), '999', { includeInProgress: true }),
       (e) => /in-progress\//.test(e.message) && !/acquire --resume/.test(e.message),
     );
   } finally {
@@ -1203,7 +1493,7 @@ test('plan 2353: the default refusal POINTS AT --resume (the takeover dead-end t
 test('activePathFor: throws for an unknown plan id', () => {
   const { dir, cleanup } = makeBareOrigin();
   try {
-    assert.throws(() => activePathFor(dir, '999'), /no claimable plan file/);
+    assert.throws(() => activePathFor(ioFromDir(dir), '999'), /no claimable plan file/);
   } finally {
     cleanup();
   }
@@ -1334,7 +1624,7 @@ function makeRepoWithPlan({
     origin,
     // plan 3756: sweeps BOTH claim namespaces, so a test asserting "the claim ref exists"
     // keeps meaning that regardless of which namespace the spine is writing to.
-    lsClaims: () => g('ls-remote', origin, ...CLAIM_GLOBS),
+    lsClaims: () => g('ls-remote', origin, CLAIM_GLOB),
     cleanup: () => {
       rmSync(dir, { recursive: true, force: true });
       rmSync(origin, { recursive: true, force: true });
@@ -1358,7 +1648,10 @@ test('doAcquire: projects the WHOLE claim as ONE atomic commit on origin (plan 9
     const board = r.g('show', 'origin/master:docs/handoff/board.md');
     assert.match(board, /050-Infra-foo/);
     assert.match(board, /🔄 ACTIVE/);
-    assert.match(r.g('show', 'origin/master:docs/INDEX.md'), /in-progress\/050-Infra-foo\.md/);
+    assert.equal(
+      r.g('show', 'origin/master:docs/INDEX.md'),
+      r.g('show', 'origin/master^:docs/INDEX.md'),
+    );
     assert.match(tree, /docs\/handoff\/sessions\/.*session-\d/, 'session entry written');
     // (c) … in ONE commit (atomic — the half-pushed orphan window is gone)
     const subjects = r.g('log', 'origin/master', '--format=%s').trim().split('\n');
@@ -1391,11 +1684,10 @@ test('doAcquire: projects the WHOLE claim as ONE atomic commit on origin (plan 9
 // VERDICT (2026-09-22): DID NOT REPRODUCE. This test PASSES on the code it was written
 // against — a rejected master push makes doAcquire throw, release the claim ref, and leave
 // the plan in ready/. The ledger line is retired as ALREADY-FIXED and this test is kept as
-// the standing proof. ONE SHAPE REMAINS UNTESTED and is deliberately not claimed as covered:
-// a push whose transport reports SUCCESS while origin silently did not update. There is no
-// injectable git seam reaching runClaimProjectionRetryLoop or withCoordCheckout, so it could
-// not be constructed. If the real 2026-09-06 incident was that shape, this test does not
-// rule it out; see plan 4087 S9.
+// the standing proof. The other shape — a push whose transport reports SUCCESS while origin
+// silently did not update — is covered by the plan-4249 pushurl-decoy test further down (plan
+// 5400 Phase 2 step B: the projection is a coordWrite now, whose post-push verify throws
+// `pushUnverified`).
 test('plan 4087 T4-A: a REJECTED master push never reports projected:true (ledger line does NOT reproduce)', () => {
   const r = makeRepoWithPlan({ full: true });
   try {
@@ -1685,7 +1977,7 @@ test('plan 2353: --resume + --lock-only is REFUSED before the ref is acquired (c
 // finds the demoted row first — the same column-vs-substring trap board-lib's landingRows
 // documents.
 function boardRowFor(board, slug) {
-  return board.split('\n').find((l) => l.trim().startsWith(`| ${slug} |`));
+  return board.split('\n').find((line) => cellsOf(line)?.[0] === slug);
 }
 
 // plan 2394 UPDATED this test. It previously pinned the plan-2353 print-only behaviour
@@ -1731,6 +2023,11 @@ test('plan 2394: a takeover under a NEW slug DEMOTES the dead holder’s row to 
     // whole point of the plan.
     const oldRow = boardRowFor(board, '050-Infra-foo-oldslug');
     assert.match(oldRow, /⏸ PAUSED/, 'the dead holder’s row is demoted');
+    assert.match(
+      oldRow,
+      /<!-- intent-claim:050=[a-f0-9]+ -->/,
+      'F1: takeover projection also stamps its PAUSED write',
+    );
     assert.match(
       oldRow,
       /superseded by `050-Infra-foo-newslug` \(takeover \d{4}-\d{2}-\d{2}\)/,
@@ -1923,10 +2220,11 @@ test('plan 2394: a LIVE batch-member row for the same plan id is NOT demoted by 
     r.g('fetch', '-q', 'origin', 'master');
     const board = r.g('show', 'origin/master:docs/handoff/board.md');
     const memberRow = boardRowFor(board, '050-Infra-foo-member');
-    assert.equal(
-      memberRow.trim(),
-      ROW_2394.batch,
-      'the batch member row is byte-identical — state, resume cell and all',
+    assert.ok(memberRow, 'the live batch member row is still on the board');
+    assert.deepEqual(
+      cellsOf(memberRow),
+      cellsOf(ROW_2394.batch),
+      'every batch member cell survives unchanged, including state, claim and resume',
     );
     assert.match(
       boardRowFor(board, '050-Infra-foo-oldslug'),
@@ -1963,10 +2261,12 @@ test('plan 2394: a 🟢 LANDING row for the same plan id is NOT demoted (that ro
 
     r.g('fetch', '-q', 'origin', 'master');
     const board = r.g('show', 'origin/master:docs/handoff/board.md');
-    assert.equal(
-      boardRowFor(board, '050-Infra-foo-landing').trim(),
-      ROW_2394.landing,
-      'the mid-land row survives byte-identical — dropping 🟢 LANDING would free the mutex a sibling shard preflight reads',
+    const landingRow = boardRowFor(board, '050-Infra-foo-landing');
+    assert.ok(landingRow, 'the mid-land row is still on the board');
+    assert.deepEqual(
+      cellsOf(landingRow),
+      cellsOf(ROW_2394.landing),
+      'every mid-land cell survives unchanged — dropping 🟢 LANDING would free the mutex a sibling shard preflight reads',
     );
   } finally {
     r.cleanup();
@@ -2569,193 +2869,6 @@ test('mint-session CLI: returns a monotonic session number from the CAS counter'
   }
 });
 
-// ───────────────────── plan 924: INDEX-repath drift heal ─────────────────────
-// The claim's move-plan step can commit a plan-file rename together with a STALE
-// docs/INDEX.md (a sibling coord process overwrote the working-tree INDEX in the
-// window between move-plan's build-index write and its commit), leaving the file in
-// in-progress/ but its bullet in ready/ — which then wedged the next cut-worktree push
-// on lint-plan-index --check. healIndexDriftAfterMove must idempotently repair that.
-
-// A bare origin + working clone carrying ONE committed plan and a docs/INDEX.md whose
-// generated PLANS bullet points at `bulletFolder/` while the file actually lives in
-// `planFolder/`. When the two differ, the INDEX is drifted exactly as the incident left it.
-function makeRepoWithIndex({
-  planFolder = 'in-progress',
-  bulletFolder = 'ready',
-  seedBanner = false,
-} = {}) {
-  const origin = mkdtempSync(join(tmpdir(), 'idx-origin-'));
-  execFileSync('git', ['init', '--bare', '-q', '-b', 'master', origin]);
-  const dir = mkdtempSync(join(tmpdir(), 'idx-work-'));
-  const g = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
-  g('init', '-q', '-b', 'master');
-  g('config', 'user.email', 't@t.t');
-  g('config', 'user.name', 'T');
-  g('config', 'commit.gpgsign', 'false');
-  g('config', 'core.autocrlf', 'false');
-  g('remote', 'add', 'origin', origin);
-
-  const basename = '855-Infra-x.md';
-  const planRel = `docs/superpowers/plans/${planFolder}/${basename}`;
-  const planAbs = join(dir, ...planRel.split('/'));
-  mkdirSync(dirname(planAbs), { recursive: true });
-  writeFileSync(
-    planAbs,
-    [
-      '---',
-      'summary: "Demo plan for the heal test"',
-      '---',
-      '',
-      `# ${basename}`,
-      '',
-      ...(seedBanner ? [sw('> 🟥 **SEED-WRITE: yes** — touches seed.'), ''] : []),
-      'Body.',
-      '',
-    ].join('\n'),
-  );
-
-  const bullet = `- 🟩 Demo plan for the heal test → \`${bulletFolder}/${basename}\``;
-  const indexAbs = join(dir, 'docs', 'INDEX.md');
-  writeFileSync(
-    indexAbs,
-    [
-      '# Index',
-      '',
-      INDEX_SPECS_START,
-      '',
-      '**Active** (`docs/superpowers/specs/`)',
-      '',
-      '**Archive** (`docs/superpowers/specs/archive/`)',
-      '',
-      INDEX_SPECS_END,
-      '',
-      '## Plans',
-      '',
-      INDEX_PLANS_START,
-      '',
-      `**${bulletFolder}/**`,
-      '',
-      bullet,
-      '',
-      INDEX_PLANS_END,
-      '',
-      'Moved to `docs/superpowers/plans/archive/` — older plans live here.',
-      '',
-    ].join('\n'),
-  );
-  g('add', '-A');
-  g('commit', '-qm', 'seed plan + index');
-  g('push', '-q', 'origin', 'master');
-  return {
-    dir,
-    g,
-    planRel,
-    indexAbs,
-    head: () => g('rev-parse', 'HEAD').trim(),
-    cleanup: () => {
-      rmSync(dir, { recursive: true, force: true });
-      rmSync(origin, { recursive: true, force: true });
-    },
-  };
-}
-
-test('regenIndexContent + indexIsCurrent: detect a bullet whose folder ≠ the file folder', () => {
-  const r = makeRepoWithIndex({ planFolder: 'in-progress', bulletFolder: 'ready' });
-  try {
-    // the file is tracked in in-progress/ but the INDEX bullet still says ready/ → drifted
-    assert.equal(indexIsCurrent(r.dir), false);
-    const regen = regenIndexContent(r.dir);
-    assert.match(regen, /\*\*in-progress\/\*\*/, 'regen places the bullet under in-progress/');
-    assert.match(regen, /→ `in-progress\/855-Infra-x\.md`/);
-    assert.doesNotMatch(regen, /→ `ready\/855-Infra-x\.md`/, 'no stale ready/ bullet survives');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('regenIndexContent: reads seedLane from mainDir, not build-index REPO_ROOT (review Bug 1)', () => {
-  // A config-less mainDir has seedLane=false → readSeedMarker forces 🟩 for EVERY plan,
-  // even one carrying a `🟥 SEED-WRITE: yes` banner. If the seed marker were instead read
-  // from build-index.mjs's own REPO_ROOT (the live vetapp checkout, seedLane=true), the
-  // banner would render 🟥. Asserting 🟩 proves the loadConfig seam reads mainDir's config.
-  const r = makeRepoWithIndex({
-    planFolder: 'in-progress',
-    bulletFolder: 'in-progress',
-    seedBanner: true,
-  });
-  try {
-    const regen = regenIndexContent(r.dir);
-    assert.match(
-      regen,
-      /^- 🟩 .*→ `in-progress\/855-Infra-x\.md`$/m,
-      'marker forced 🟩 by mainDir config',
-    );
-    assert.doesNotMatch(regen, /^- 🟥 /m, 'no 🟥 — REPO_ROOT seedLane was NOT used');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('healIndexDriftAfterMove: repairs the drifted bullet and commits the fix', () => {
-  const r = makeRepoWithIndex({ planFolder: 'in-progress', bulletFolder: 'ready' });
-  try {
-    const before = r.head();
-    const res = healIndexDriftAfterMove(r.dir, { planId: '855' });
-    assert.equal(res.healed, true);
-    assert.equal(indexIsCurrent(r.dir), true, 'INDEX is consistent after heal');
-    const idx = readFileSync(r.indexAbs, 'utf8');
-    assert.match(idx, /→ `in-progress\/855-Infra-x\.md`/, 'bullet now points at in-progress/');
-    assert.doesNotMatch(idx, /→ `ready\/855-Infra-x\.md`/);
-    assert.notEqual(r.head(), before, 'a heal commit was made');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('healIndexDriftAfterMove: no-op (zero commits) when INDEX is already consistent', () => {
-  const r = makeRepoWithIndex({ planFolder: 'in-progress', bulletFolder: 'ready' });
-  try {
-    // First make it consistent by writing the canonical regen + committing, so the heal
-    // entry-check sees a clean INDEX and must NOT commit again.
-    writeFileSync(r.indexAbs, regenIndexContent(r.dir));
-    r.g('commit', '-qam', 'normalize index');
-    assert.equal(indexIsCurrent(r.dir), true);
-    const before = r.head();
-    const res = healIndexDriftAfterMove(r.dir, { planId: '855' });
-    assert.equal(res.healed, false, 'nothing to heal');
-    assert.equal(res.attempts, 0);
-    assert.equal(r.head(), before, 'no commit was made on an already-consistent INDEX');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('healIndexDriftAfterMove: throws after exhausting attempts if INDEX never converges', () => {
-  const r = makeRepoWithIndex({ planFolder: 'in-progress', bulletFolder: 'ready' });
-  try {
-    // Inject a coordWrite that never actually fixes anything, so isCurrent stays false:
-    // proves the bounded loop surfaces a clear error instead of looping forever.
-    let calls = 0;
-    assert.throws(
-      () =>
-        healIndexDriftAfterMove(
-          r.dir,
-          { planId: '855', attempts: 3 },
-          {
-            indexIsCurrent: () => false,
-            coordWrite: () => {
-              calls++;
-            },
-          },
-        ),
-      /still drifted for plan 855 after 3 heal attempts/,
-    );
-    assert.equal(calls, 3, 'attempted exactly the bounded number of heals');
-  } finally {
-    r.cleanup();
-  }
-});
-
 // plan 958 — planStatus: a read-only holder report with a deterministic youAreHolder.
 test('planStatus: an unheld plan reports { held:false }', () => {
   const r = makeBareOrigin();
@@ -2840,7 +2953,7 @@ function makeRepoWithPlans(planSpecs) {
       folder = 'ready',
       basename,
       stage = 'specced',
-      execModel = 'sonnet',
+      execModel = 'claude',
       seedWrite = 'NO',
       // plan 2426: a Blocked-by line to gate on, and an archive/ ✅ COMPLETED stamp so a
       // blocker can be made genuinely SHIPPED (archive presence alone never clears one).
@@ -2921,7 +3034,7 @@ function makeRepoWithPlans(planSpecs) {
     origin,
     // plan 3756: sweeps BOTH claim namespaces, so a test asserting "the claim ref exists"
     // keeps meaning that regardless of which namespace the spine is writing to.
-    lsClaims: () => g('ls-remote', origin, ...CLAIM_GLOBS),
+    lsClaims: () => g('ls-remote', origin, CLAIM_GLOB),
     cleanup: () => {
       rmSync(dir, { recursive: true, force: true });
       rmSync(origin, { recursive: true, force: true });
@@ -3217,10 +3330,10 @@ test('doAcquireBatch: rejects mixed SEED-WRITE banners (no --force), no ref acqu
   }
 });
 
-test('doAcquireBatch: --force bypasses execModel/seed-write mismatch (both members specced) and still projects', () => {
+test('doAcquireBatch: --force bypasses a SEED-WRITE banner mismatch (both members specced, claude lane) and still projects', () => {
   const r = makeRepoWithPlans([
     { basename: '1362-DQ-a.md', seedWrite: 'NO' },
-    { basename: '1365-Infra-b.md', execModel: 'fable', seedWrite: 'YES' },
+    { basename: '1365-Infra-b.md', seedWrite: 'YES' },
   ]);
   try {
     const res = doAcquireBatch(r.dir, ['1362', '1365'], {
@@ -3233,6 +3346,66 @@ test('doAcquireBatch: --force bypasses execModel/seed-write mismatch (both membe
     r.cleanup();
   }
 });
+
+for (const lanes of [
+  ['sol', 'sol'],
+  ['sol', 'claude'],
+  ['claude', 'sol'],
+  ['claude', 'claude'],
+]) {
+  test(`CLI batch: admits ${lanes.join('+')} without force`, () => {
+    const r = makeRepoWithPlans([
+      { basename: '1362-DQ-a.md', execModel: lanes[0] },
+      { basename: '1365-Infra-b.md', execModel: lanes[1] },
+    ]);
+    try {
+      const result = spawnSync(
+        process.execPath,
+        [CLAIM_PLAN_CLI, 'batch', '1362', '1365', '--slug', 'batch-5451-test'],
+        {
+          cwd: r.dir,
+          encoding: 'utf8',
+          env: { ...process.env, COORD_SESSION_ID: '5451-fixture' },
+        },
+      );
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.equal(parseClaimMessage(readHolder(r.dir, '1362').body).sessionUuid, '5451-fixture');
+      assert.equal(parseClaimMessage(readHolder(r.dir, '1365').body).sessionUuid, '5451-fixture');
+    } finally {
+      r.cleanup();
+    }
+  });
+}
+
+for (const force of [false, true]) {
+  test(`CLI batch: unknown lane refuses before any claim, force=${force}`, () => {
+    const r = makeRepoWithPlans([
+      { basename: '1362-DQ-a.md', execModel: 'sol' },
+      { basename: '1365-Infra-b.md', execModel: 'typo' },
+    ]);
+    try {
+      const result = spawnSync(
+        process.execPath,
+        [
+          CLAIM_PLAN_CLI,
+          'batch',
+          '1362',
+          '1365',
+          '--slug',
+          'batch-5451-unknown',
+          ...(force ? ['--force'] : []),
+        ],
+        { cwd: r.dir, encoding: 'utf8', env: { ...process.env, COORD_SESSION_ID: '5451-fixture' } },
+      );
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /unrecognized execModel/);
+      assert.equal(readHolder(r.dir, '1362'), null);
+      assert.equal(readHolder(r.dir, '1365'), null);
+    } finally {
+      r.cleanup();
+    }
+  });
+}
 
 // plan 1427 Gate 2: --force USED TO also bypass a stub-stage member — that was a
 // batch-shaped escape hatch around the exact self-pickup bypass Gate 2 closes for
@@ -3330,7 +3503,7 @@ test('plan 2536: doAcquireBatch eligibility gate reads member bodies AND coord.c
   try {
     // `dir`'s own on-disk tree has NO coord.config.json and NEVER saw either member file —
     // under the pre-2536 bug, doAcquireBatch would read loadCoordConfig(dir) (seedLane=false,
-    // forcing 🟩 regardless of the banner below) and activePathFor(dir, …) (which would not
+    // forcing 🟩 regardless of the banner below) and activePathFor(ioFromDir(dir), …) (which would not
     // even resolve these members, since dir's own tree never had them).
     assert.equal(existsSync(join(dir, 'coord.config.json')), false);
 
@@ -3353,7 +3526,7 @@ test('plan 2536: doAcquireBatch eligibility gate reads member bodies AND coord.c
             // narrowing this test targets. "specced" + a lingering specReview:
             // exempt-mechanical is the unusual-but-schema-legal combination that reaches it.
             'stage: specced',
-            'execModel: sonnet',
+            'execModel: claude',
             'specReview: exempt-mechanical',
             '---',
             '',
@@ -3372,7 +3545,7 @@ test('plan 2536: doAcquireBatch eligibility gate reads member bodies AND coord.c
             '---',
             'summary: "y"',
             'stage: specced',
-            'execModel: sonnet',
+            'execModel: claude',
             '---',
             '',
             '# 2537-Infra-batch-b.md',
@@ -3426,7 +3599,7 @@ test('plan 2536: a batch member with a STALE local mainDir copy is judged agains
         '---',
         'summary: "x"',
         'stage: specced',
-        'execModel: sonnet',
+        'execModel: claude',
         '---',
         '',
         '# 2536-Infra-batch-stale.md',
@@ -3445,7 +3618,7 @@ test('plan 2536: a batch member with a STALE local mainDir copy is judged agains
         '---',
         'summary: "y"',
         'stage: specced',
-        'execModel: sonnet',
+        'execModel: claude',
         '---',
         '',
         '# 2537-Infra-batch-stale-b.md',
@@ -3481,7 +3654,7 @@ test('plan 2536: a batch member with a STALE local mainDir copy is judged agains
             // checkBatchEligibility's outer stage gate doesn't refuse before the
             // exempt-mechanical narrowing this test targets ever runs.
             'stage: specced',
-            'execModel: sonnet',
+            'execModel: claude',
             'specReview: exempt-mechanical',
             '---',
             '',
@@ -3845,7 +4018,7 @@ test('activePathFor: finds a plan parked in waiting-grill/ (plan 2034)', () => {
   const { dir, cleanup } = makeBareOrigin();
   try {
     const rel = seedPlan(dir, 'waiting-grill', '458-Infra-grillme.md');
-    assert.equal(activePathFor(dir, '458'), rel);
+    assert.equal(activePathFor(ioFromDir(dir), '458'), rel);
   } finally {
     cleanup();
   }
@@ -4365,14 +4538,6 @@ test('plan 3554 rework F2: failed-push verification caps ls-remote', () => {
 // plan 4087 T2 (S3): CLAIM_READ_TIMEOUT_MS retired — every former site now shares the ONE
 // derived cap, either via lsRemoteTimed's own default or by calling derivedReadTimeoutMs(mainDir)
 // directly for the fetch-shaped calls lsRemoteTimed's ls-remote-only shape cannot cover.
-test('plan 4087 T2 (S3): CLAIM_READ_TIMEOUT_MS no longer exists as a module constant (source check)', () => {
-  const src = readFileSync(new URL('./claim-plan.mjs', import.meta.url), 'utf8');
-  assert.doesNotMatch(
-    src,
-    /CLAIM_READ_TIMEOUT_MS/,
-    'every former site must route through the shared derived cap, never a second hardcoded constant',
-  );
-});
 
 // plan 4087 T2 (S3): the ONE retry with a doubled cap, at the read whose failure used to make
 // `acquireRef` throw a hard "push failed AND verification failed" error instead of degrading to
@@ -4580,212 +4745,137 @@ test('plan 4136 E5 (1s9uvj1): counter push timeout -> verifyRemoteRef says ours 
   assert.equal(mintSessionNumber('/fake', { gitImpl }), 1);
 });
 
-// runClaimProjectionRetryLoop's push-timeout branch, driven directly (plan 4136 E5 exported it
-// for exactly this — see its own header comment on why no injectable seam previously reached
-// it). `applyMutations` is a no-op: the projection commit/board/index logic belongs to
-// projectClaim/projectBatchClaim/projectDerail, all out of scope here. Each test below builds
-// its own inline `gitImpl` — `symbolic-ref` always fails (masterPushSpec falls back to
-// 'HEAD:master' deterministically, without a real repo) and `rev-parse HEAD` stands in for
-// "the commit this attempt tried to push".
+// plan 5400 Phase 2 step B: the claim projection is ONE coordWrite (no disposable checkout, no
+// private push/reset loop — the plan-4136/4249 push-timeout tests of runClaimProjectionRetryLoop
+// retired with that loop). These drive the REAL projection through its front doors (doAcquire,
+// projectClaim) against a scratch origin.
 
-test('plan 4136 E5 (149q8uz): projection push timeout, origin master == our commit -> success, no second push', () => {
-  const masterSha = 'd'.repeat(40);
-  let pushAttempt = 0;
-  const calls = [];
-  const gitImpl = (_dir, args) => {
-    calls.push(args[0]);
-    if (args[0] === 'symbolic-ref') throw new Error('detached HEAD (fixture)');
-    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return `${masterSha}\n`;
-    if (args[0] === 'push') {
-      pushAttempt += 1;
-      throw etimedout('projection push ETIMEDOUT');
-    }
-    if (args[0] === 'ls-remote') return `${masterSha}\trefs/heads/master\n`; // landed despite the kill
-    throw new Error(`unexpected git call: ${args.join(' ')}`);
-  };
-  let onSuccessCalls = 0;
-  runClaimProjectionRetryLoop(
-    '/fake',
-    {},
-    {
-      applyMutations: () => {},
-      onSuccess: () => {
-        onSuccessCalls += 1;
-      },
-      buildBlockedError: (lastErr) => new Error(`blocked: ${lastErr?.message}`),
-      gitImpl,
-    },
+// A one-shot pre-push hook in `dir`: the FIRST push from that repo (the projection's lease push —
+// acquireRef's ref push runs before it, so the hook skips any push not aimed at master) first
+// lands a SIBLING commit on origin/master that adds a brand-new ready/ plan. The projection's
+// lease is then stale, the primitive re-fetches and re-runs the whole projection on the sibling's
+// tip — so BOTH authoritative plan files must survive on origin/master. Claim projection
+// leaves the generated INDEX unchanged; the separate index builder owns its regeneration.
+function installSiblingLandsFirstHook(r, siblingRel, siblingBody) {
+  const marker = join(r.dir, '.git', 'sibling-landed');
+  const script = join(r.dir, '.git', 'sibling-lands-first.mjs');
+  writeFileSync(
+    script,
+    [
+      "import { execFileSync } from 'node:child_process';",
+      "import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';",
+      "import { tmpdir } from 'node:os';",
+      "import { dirname, join } from 'node:path';",
+      `const marker = ${JSON.stringify(marker)};`,
+      'if (existsSync(marker)) process.exit(0);',
+      "const refs = readFileSync(0, 'utf8');",
+      'if (!/ refs\\/heads\\/master /.test(refs)) process.exit(0);',
+      "writeFileSync(marker, '1');",
+      "const sib = mkdtempSync(join(tmpdir(), 'claim-sibling-'));",
+      "const g = (...a) => execFileSync('git', ['-C', sib, ...a], { encoding: 'utf8' });",
+      `execFileSync('git', ['clone', '-q', ${JSON.stringify(r.origin)}, sib]);`,
+      "g('config', 'user.email', 's@s.s');",
+      "g('config', 'user.name', 'S');",
+      "g('config', 'commit.gpgsign', 'false');",
+      `const rel = ${JSON.stringify(siblingRel)};`,
+      'mkdirSync(dirname(join(sib, rel)), { recursive: true });',
+      `writeFileSync(join(sib, rel), ${JSON.stringify(siblingBody)});`,
+      "g('add', '--', rel);",
+      "g('commit', '-qm', 'sibling: add a ready plan');",
+      "g('push', '-q', 'origin', 'HEAD:master');",
+      '',
+    ].join('\n'),
   );
-  assert.equal(pushAttempt, 1, 'exactly one push — a verified-landed timeout must never re-push');
-  assert.equal(onSuccessCalls, 1);
-});
+  const hook = join(r.dir, '.git', 'hooks', 'pre-push');
+  mkdirSync(dirname(hook), { recursive: true });
+  writeFileSync(
+    hook,
+    `#!/bin/sh\n'${process.execPath.replace(/\\/g, '/')}' '${script.replace(/\\/g, '/')}'\n`,
+    { mode: 0o755 },
+  );
+}
 
-test('plan 4136 E5 (149q8uz): projection push timeout, origin master is a genuinely FOREIGN sha (not an ancestor) -> retries and succeeds on attempt 2', () => {
-  const masterSha1 = 'd'.repeat(40);
-  const masterSha2 = 'e'.repeat(40);
-  const foreignSha = 'f'.repeat(40);
-  let pushAttempt = 0;
-  let revParseCalls = 0;
-  const resetCalls = [];
-  const mergeBaseCalls = [];
-  const gitImpl = (_dir, args) => {
-    if (args[0] === 'symbolic-ref') throw new Error('detached HEAD (fixture)');
-    if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
-      revParseCalls += 1;
-      // attempt 1 builds masterSha1; the loop's reset --hard + re-apply (attempt 2) builds a
-      // fresh commit, masterSha2 — a real reset would also change what HEAD resolves to.
-      return `${revParseCalls === 1 ? masterSha1 : masterSha2}\n`;
-    }
-    if (args[0] === 'push') {
-      pushAttempt += 1;
-      if (pushAttempt === 1) throw etimedout('projection push ETIMEDOUT');
-      return ''; // attempt 2's push succeeds outright
-    }
-    if (args[0] === 'ls-remote') return `${foreignSha}\trefs/heads/master\n`; // NOT ours -> ancestry check
-    if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
-      mergeBaseCalls.push(args);
-      // foreignSha shares no history with masterSha1 — git's own exit code for "not an
-      // ancestor" is 1 (distinct from every other merge-base failure, which this loop must
-      // fail closed on instead — see the sibling-descendant test below for that positive case).
-      const e = new Error(`fatal: no ancestor relationship between ${args[2]} and ${args[3]}`);
-      e.status = 1;
-      throw e;
-    }
-    if (['fetch', 'reset', 'clean'].includes(args[0])) {
-      resetCalls.push(args[0]);
-      return '';
-    }
-    throw new Error(`unexpected git call: ${args.join(' ')}`);
-  };
-  let onSuccessCalls = 0;
-  const applyMutationsCalls = [];
-  runClaimProjectionRetryLoop(
-    '/fake',
-    {},
-    {
-      applyMutations: () => applyMutationsCalls.push(1),
-      onSuccess: () => {
-        onSuccessCalls += 1;
-      },
-      buildBlockedError: (lastErr) => new Error(`blocked: ${lastErr?.message}`),
-      gitImpl,
-    },
-  );
-  assert.equal(pushAttempt, 2, 'a genuinely-not-landed timeout must be retried, not swallowed');
-  assert.equal(mergeBaseCalls.length, 1, 'the ancestry check must actually run once');
-  assert.deepEqual(
-    resetCalls,
-    ['fetch', 'fetch', 'reset', 'clean'],
-    'the ancestry-check fetch runs once (verification), then the SAME reset-hard-and-reapply ' +
-      'step any other recoverable push failure gets',
-  );
-  assert.equal(applyMutationsCalls.length, 2, 'applyMutations re-runs on the retried attempt');
-  assert.equal(onSuccessCalls, 1);
-});
-
-test('plan 4136 E5 (149q8uz): projection push timeout, origin master is a DESCENDANT of our commit (sibling pushed on top) -> success, no second push, no reset', () => {
-  const localCommit = 'd'.repeat(40);
-  const siblingSha = 'e'.repeat(40); // a sibling's commit, pushed on top of ours, after our push landed
-  let pushAttempt = 0;
-  const mergeBaseCalls = [];
-  const resetCalls = [];
-  const gitImpl = (_dir, args) => {
-    if (args[0] === 'symbolic-ref') throw new Error('detached HEAD (fixture)');
-    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return `${localCommit}\n`;
-    if (args[0] === 'push') {
-      pushAttempt += 1;
-      throw etimedout('projection push ETIMEDOUT');
-    }
-    // origin/master now points at the sibling's commit, not ours -> plain sha equality (the
-    // 'ours' fast path) says "not landed". It DID land: the sibling built on top of it.
-    if (args[0] === 'ls-remote') return `${siblingSha}\trefs/heads/master\n`;
-    if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
-      mergeBaseCalls.push(args);
-      return ''; // exit 0: localCommit IS an ancestor of siblingSha
-    }
-    if (['fetch', 'reset', 'clean'].includes(args[0])) {
-      resetCalls.push(args[0]);
-      return '';
-    }
-    throw new Error(`unexpected git call: ${args.join(' ')}`);
-  };
-  let onSuccessCalls = 0;
-  runClaimProjectionRetryLoop(
-    '/fake',
-    {},
-    {
-      applyMutations: () => {},
-      onSuccess: () => {
-        onSuccessCalls += 1;
-      },
-      buildBlockedError: () => new Error('must not reach the blocked-after-N-attempts path'),
-      gitImpl,
-    },
-  );
-  assert.equal(pushAttempt, 1, 'a verified-landed-via-ancestry timeout must never re-push');
-  assert.equal(mergeBaseCalls.length, 1);
-  assert.deepEqual(
-    mergeBaseCalls[0],
-    ['merge-base', '--is-ancestor', localCommit, siblingSha],
-    "must test whether OUR commit is an ancestor of ORIGIN's tip, in that order",
-  );
-  assert.deepEqual(
-    resetCalls,
-    ['fetch'],
-    'only the ancestry-check fetch runs — the top-of-loop reset --hard + re-apply must never ' +
-      'fire for an attempt this loop treats as landed',
-  );
-  assert.equal(onSuccessCalls, 1);
-});
-
-test('plan 4136 E5 (149q8uz): projection push timeout, verification read itself fails -> the ORIGINAL timeout propagates', () => {
-  const masterSha = 'd'.repeat(40);
-  const verifyReadError = new Error('ls-remote: permission denied');
-  let pushAttempt = 0;
-  const gitImpl = (_dir, args) => {
-    if (args[0] === 'symbolic-ref') throw new Error('detached HEAD (fixture)');
-    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return `${masterSha}\n`;
-    if (args[0] === 'push') {
-      pushAttempt += 1;
-      throw etimedout('projection push ETIMEDOUT');
-    }
-    if (args[0] === 'ls-remote') throw verifyReadError;
-    throw new Error(`unexpected git call: ${args.join(' ')}`);
-  };
-  assert.throws(
-    () =>
-      runClaimProjectionRetryLoop(
-        '/fake',
-        {},
-        {
-          applyMutations: () => {},
-          onSuccess: () => {
-            throw new Error('onSuccess must never run when the push never verifiably landed');
-          },
-          buildBlockedError: () => new Error('must not reach the blocked-after-N-attempts path'),
-          gitImpl,
-        },
+test('plan 5400: a sibling landing mid-projection is absorbed — ONE projection commit on its tip, both plan files survive and INDEX is unchanged', () => {
+  const r = makeRepoWithPlan({ full: true });
+  try {
+    const siblingRel = 'docs/superpowers/plans/ready/061-Infra-sibling.md';
+    const siblingBody = [
+      '---',
+      'summary: "Sibling plan"',
+      '---',
+      '',
+      '# 061',
+      '',
+      'Body.',
+      '',
+    ].join('\n');
+    const originalPlan = r.g('show', `HEAD:${r.planRel}`);
+    installSiblingLandsFirstHook(r, siblingRel, siblingBody);
+    const res = doAcquire(r.dir, '050-Infra-foo', { slug: '050-Infra-foo', host: 'H' });
+    assert.equal(res.won, true);
+    assert.equal(res.projected, true);
+    r.g('fetch', '-q', 'origin', 'master');
+    const subjects = r.g('log', 'origin/master', '--format=%s').trim().split('\n');
+    assert.match(subjects[0], /chore\(claim\): project 050-Infra-foo/);
+    assert.equal(subjects[1], 'sibling: add a ready plan', 'the projection sits ON the sibling');
+    assert.equal(subjects.filter((s) => /project 050-Infra-foo/.test(s)).length, 1);
+    const projectedPlan = r.g(
+      'show',
+      'origin/master:docs/superpowers/plans/in-progress/050-Infra-foo.md',
+    );
+    assert.match(projectedPlan, /^\*\*Status:\*\* 🔄 IN PROGRESS/m);
+    assert.ok(
+      projectedPlan.includes(
+        `**Previous status:** ${originalPlan.match(/^\*\*Status:\*\* (.*)$/m)[1]}\n`,
       ),
-    (error) => {
-      // boundedGit wraps the raw ETIMEDOUT into the named COORD_CHECKOUT_TIMEOUT seam before
-      // this loop ever sees it — that wrapped error (not the read failure) is what must
-      // propagate, with the original ETIMEDOUT preserved as .cause (boundedGit's own contract).
-      assert.equal(
-        error.code,
-        COORD_CHECKOUT_TIMEOUT,
-        'the propagated error must be the ORIGINAL push timeout (COORD_CHECKOUT_TIMEOUT), never the read failure',
-      );
-      assert.equal(error.cause?.code, 'ETIMEDOUT');
-      assert.match(error.cause?.message, /projection push ETIMEDOUT/);
-      assert.notEqual(
-        error,
-        verifyReadError,
-        'must not propagate the verification read failure itself',
-      );
-      return true;
-    },
-  );
-  assert.equal(pushAttempt, 1, 'a fail-closed verification failure must not be retried');
+      'claim records the original status',
+    );
+    assert.equal(
+      projectedPlan.replace(/^\*\*(?:Status|Previous status):\*\*.*\n/gm, '').trimEnd(),
+      originalPlan.replace(/^\*\*Status:\*\*.*\n/m, '').trimEnd(),
+      'claim preserves the original plan content outside the status transition',
+    );
+    assert.equal(r.g('ls-tree', '--name-only', 'origin/master', '--', r.planRel), '');
+    assert.equal(r.g('show', `origin/master:${siblingRel}`), siblingBody);
+    assert.equal(
+      r.g('show', 'origin/master:docs/INDEX.md'),
+      r.g('show', 'origin/master^:docs/INDEX.md'),
+      'claim projection leaves INDEX unchanged from the sibling tip',
+    );
+    assert.match(r.g('log', '-1', '--format=%B', 'origin/master'), /Coord-Write: claim-plan/);
+    assert.equal(existsSync(join(r.dir, '.claude', 'coord-worktree')), false);
+  } finally {
+    r.cleanup();
+  }
+});
+
+// plan 4249 (kept across plan 5400): a push git reports as successful while origin never received
+// the commit must throw `pushUnverified`, never report the claim projected. The push is
+// redirected (remote.origin.pushurl) to a decoy clone; the fetch url stays the real origin.
+test('plan 4249: a projection push that "succeeds" but never reached origin throws pushUnverified', () => {
+  const r = makeRepoWithPlan({ full: true });
+  const decoy = mkdtempSync(join(tmpdir(), 'claim-decoy-'));
+  try {
+    execFileSync('git', ['clone', '-q', '--bare', r.origin, decoy]);
+    r.g('config', 'remote.origin.pushurl', decoy);
+    const before = r.g('ls-remote', r.origin, 'refs/heads/master').trim();
+    assert.throws(
+      () =>
+        projectClaim(r.dir, {
+          planId: '050',
+          slug: '050-Infra-foo',
+          sessionNum: 1,
+          host: 'H',
+          date: '2026-10-27',
+          seedWrite: 'no',
+        }),
+      (e) => e.pushUnverified === true,
+    );
+    assert.equal(r.g('ls-remote', r.origin, 'refs/heads/master').trim(), before);
+  } finally {
+    r.cleanup();
+    rmSync(decoy, { recursive: true, force: true });
+  }
 });
 
 // --- gcProbeRefs (plan 3812) ------------------------------------------------------
@@ -4939,3 +5029,167 @@ test('gcProbeRefs: default remote stays "origin" when the option is omitted', ()
   const pushCall = calls.find((c) => c[0] === 'push');
   assert.ok(pushCall.includes('origin'));
 });
+
+// plan 4324: acquire moves the plan into in-progress/, so a waiting-blocked/ source's generated
+// blockedBy/blockedReason frontmatter mirror is stripped in the same projection write (the
+// Blocked-by LINE itself follows its own 2426 rules — kept verbatim here under --blocked-ok).
+test('plan 4324: acquire from waiting-blocked/ strips the blockedBy/blockedReason mirror', () => {
+  const r = makeRepoWithPlans([
+    openBlocker,
+    {
+      folder: 'waiting-blocked',
+      basename: '2358-Coord-x.md',
+      bodyExtra: BLOCKED_BY_2357,
+      // the fixture writes execModel as the last frontmatter line; ride the mirror keys in on it
+      execModel:
+        'sonnet\nblockedBy: ["[[2357-Pipe-blocker]]"]\nblockedReason: "plan 2357 — must land first."',
+    },
+  ]);
+  try {
+    const res = doAcquire(r.dir, '2358', {
+      slug: '2358-Coord-x',
+      host: 'H',
+      'blocked-ok': 'plan 4324 test — operator 2026-09-28',
+    });
+    assert.equal(res.won, true);
+    r.g('fetch', '-q', 'origin', 'master');
+    const body = r.g('show', 'origin/master:docs/superpowers/plans/in-progress/2358-Coord-x.md');
+    assert.match(body, /🔄 IN PROGRESS/);
+    assert.doesNotMatch(
+      body,
+      /^blocked(By|Reason):/m,
+      'the mirror does not ride into in-progress/',
+    );
+    assert.match(body, /^execModel: sonnet$/m, 'sibling frontmatter keys survive');
+  } finally {
+    r.cleanup();
+  }
+});
+
+// --- plan 4502 S6: a --resume TAKEOVER rebinds the worktree's .owner -------------------------
+// Before this, only cut-worktree wrote `.owner`, so a dead holder's trust-on-first-write binding
+// survived the takeover and worktree-owner-guard denied every write the NEW holder made.
+test("plan 4502 S6: acquire --resume releases the prior holder's .owner binding (takenOverFrom kept)", () => {
+  const r = makeRepoWithPlan({ folder: 'in-progress', full: true });
+  try {
+    const wt = join(r.dir, '.claude', 'worktrees', '050-Infra-foo');
+    mkdirSync(wt, { recursive: true });
+    writeFileSync(
+      join(wt, '.owner'),
+      JSON.stringify({ host: 'H0', createdAt: '2026-10-01', sessionUuid: 'sess-DEAD' }),
+    );
+    const res = doAcquire(r.dir, '050-Infra-foo', {
+      slug: '050-Infra-foo',
+      host: 'H',
+      resume: true,
+    });
+    assert.equal(res.resumed, true);
+    assert.equal(res.ownerRebind, 'rebound');
+    const owner = JSON.parse(readFileSync(join(wt, '.owner'), 'utf8'));
+    assert.equal(owner.sessionUuid, null, 'the next first write re-binds the worktree');
+    assert.equal(owner.takenOverFrom, 'sess-DEAD');
+    assert.equal(owner.host, 'H0', 'the rest of the marker is preserved');
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('plan 4502 S6: rebindWorktreeOwnerOnTakeover — absent and already-unbound markers are left alone', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rebind-owner-'));
+  try {
+    assert.deepEqual(rebindWorktreeOwnerOnTakeover(dir, '050-Infra-foo'), { action: 'absent' });
+    const wt = join(dir, '.claude', 'worktrees', '050-Infra-foo');
+    mkdirSync(wt, { recursive: true });
+    const unbound = JSON.stringify({ host: 'H', sessionUuid: null });
+    writeFileSync(join(wt, '.owner'), unbound);
+    assert.deepEqual(rebindWorktreeOwnerOnTakeover(dir, '050-Infra-foo'), { action: 'unbound' });
+    assert.equal(readFileSync(join(wt, '.owner'), 'utf8'), unbound, 'untouched');
+    writeFileSync(join(wt, '.owner'), JSON.stringify({ sessionUuid: 'sess-A' }));
+    const res = rebindWorktreeOwnerOnTakeover(dir, '050-Infra-foo', {
+      now: () => new Date('2026-10-04T00:00:00Z'),
+    });
+    assert.deepEqual(res, { action: 'rebound', previous: 'sess-A' });
+    assert.deepEqual(JSON.parse(readFileSync(join(wt, '.owner'), 'utf8')), {
+      sessionUuid: null,
+      takenOverFrom: 'sess-A',
+      reboundAt: '2026-10-04T00:00:00.000Z',
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Plan 5394: no repository or claim write is needed to reject malformed argv.
+test('strict argv: claim-plan refuses contradictory modes and malformed authorization notes', () => {
+  for (const [args, message] of [
+    [['acquire', '050', '--resume', '--lock-only'], /--resume.*--lock-only.*mutually exclusive/],
+    ...['stub-ok', 'blocked-ok', 'override-batch-solo'].flatMap((flag) => [
+      [['acquire', '050', `--${flag}`, '--force'], new RegExp(`invalid --${flag}`)],
+      [['acquire', '050', `--${flag}`, '  '], new RegExp(`--${flag}.*missing its value`)],
+      [['acquire', '050', `--${flag}`], new RegExp(`--${flag}.*missing its value`)],
+    ]),
+  ]) {
+    const result = spawnSync(process.execPath, [CLAIM_PLAN_CLI, ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, message);
+  }
+});
+
+test('R3-5: resume without demotions does not inspect unrelated claim refs', () => {
+  const r = makeRepoWithPlan({ folder: 'in-progress', full: true });
+  const errors = [];
+  const previous = console.error;
+  try {
+    const sha = r.g('commit-tree', r.g('mktree').trim(), '-m', 'unreadable unrelated claim').trim();
+    r.g('update-ref', claimRef('999'), sha);
+    r.g('push', '-q', 'origin', claimRef('999'));
+    console.error = (...args) => errors.push(args.join(' '));
+    const result = projectClaim(r.dir, {
+      planId: '050',
+      slug: '050-Infra-foo',
+      sessionNum: 1,
+      host: 'H',
+      date: '2026-10-28',
+      seedWrite: 'no',
+      resume: true,
+    });
+    assert.deepEqual(result.demotedRowSlugs, []);
+    assert.deepEqual(
+      errors.filter((line) => line.includes('PAUSED intent unavailable')),
+      [],
+    );
+  } finally {
+    console.error = previous;
+    r.cleanup();
+  }
+});
+
+for (const remote of ['false', 'true'])
+  test(`5529: acquire cloud=${remote} resets only a local counter`, () => {
+    const r = makeRepoWithPlan({
+      full: true,
+      frontmatterLines: [
+        'summary: Foo plan',
+        'stage: specced',
+        'specReview: abc1234',
+        'cloudHandbacks: 2',
+      ],
+      bodyExtra: '## Cloud hand-backs\n\n- now session ready/ — needs local work\n',
+    });
+    const previous = process.env.CLAUDE_CODE_REMOTE;
+    try {
+      process.env.CLAUDE_CODE_REMOTE = remote;
+      const result = doAcquire(r.dir, '050-Infra-foo', { slug: '050-Infra-foo', host: 'H' });
+      assert.equal(result.won, true);
+      assert.equal(result.projected, true);
+      r.g('fetch', '-q', 'origin', 'master');
+      const body = r.g('show', 'origin/master:docs/superpowers/plans/in-progress/050-Infra-foo.md');
+      if (remote === 'true') assert.match(body, /cloudHandbacks: 2/);
+      else assert.doesNotMatch(body, /cloudHandbacks:/);
+      assert.match(body, /now session ready\/ — needs local work/);
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CODE_REMOTE;
+      else process.env.CLAUDE_CODE_REMOTE = previous;
+      r.cleanup();
+    }
+  });

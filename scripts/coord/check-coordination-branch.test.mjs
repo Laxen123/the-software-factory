@@ -1,22 +1,27 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/check-coordination-branch.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  classifyDetachedMain,
   shouldBlock,
   classifyBlock,
   isMainCheckout,
   COORDINATION_RX,
   coordinationRx,
+  projectionFilter,
   WIKI_RX,
 } from './check-coordination-branch.mjs';
 import { derivePaths } from './coord-config.mjs';
 import { classifyAllowlist } from './main-checkout-allowlist.mjs';
 import { withEnvVar } from '../test-helpers/with-env-var.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // ── plan 1279: non-worktree branches block HAND coord/wiki commits ────────────────────
 // The sanctioned writers all commit with HUSKY=0 (the hook never runs for them), so a
@@ -28,6 +33,15 @@ test('master staging a coordination file IS blocked (plan 1279 — hand commit)'
   const res = classifyBlock('master', ['docs/INDEX.md', 'backend/src/x.ts'], {});
   assert.equal(res.mode, 'main');
   assert.deepEqual(res.hits, ['docs/INDEX.md']);
+});
+
+test('default exported classifiers block the configured board addition on master without opts', () => {
+  const staged = [{ path: 'docs/handoff/board.md', status: 'A' }];
+  assert.deepEqual(classifyBlock('master', staged, {}), {
+    mode: 'projection',
+    hits: ['docs/handoff/board.md'],
+  });
+  assert.equal(shouldBlock('master', staged, {}), true);
 });
 
 test('master staging a wiki page or WIKI.md IS blocked (route via wiki-commit.mjs)', () => {
@@ -84,7 +98,7 @@ test('linked worktree on a non-worktree-named branch: wiki allowed, coord still 
 // ── plan 205 block (worktree branches) — unchanged semantics ──────────────────────────
 
 test('worktree branch staging a coordination file IS blocked', () => {
-  assert.equal(shouldBlock('worktree-205-x', ['handoff-board.md'], {}), true);
+  assert.equal(shouldBlock('worktree-205-x', ['docs/handoff/board.md'], {}), true);
   assert.equal(shouldBlock('worktree-205-x', ['docs/INDEX.md'], {}), true);
   assert.equal(shouldBlock('worktree-205-x', ['docs/superpowers/plans/ready/9.md'], {}), true);
   assert.equal(
@@ -92,6 +106,35 @@ test('worktree branch staging a coordination file IS blocked', () => {
     true,
   );
   assert.equal(classifyBlock('worktree-205-x', ['docs/INDEX.md'], {}).mode, 'worktree');
+});
+
+test('projection adds/edits/copy and rename targets block on every branch; deletions and support docs pass', () => {
+  for (const branch of ['worktree-205-x', 'master', 'HEAD', 'staging-oddname']) {
+    for (const path of [
+      'docs/superpowers/plans/ready/9.md',
+      'docs/superpowers/plans/ready/.md',
+      'docs/superpowers/plans/ready/line\nbreak.md',
+      'docs/handoff/board.md',
+    ]) {
+      for (const status of ['A', 'M', 'C100', 'R100']) {
+        const res = classifyBlock(branch, [{ path, status }], { BOARD_GUARD_OVERRIDE: '1' });
+        assert.equal(res?.mode, 'projection', `${branch}: ${status} ${path}`);
+        assert.deepEqual(res.hits, [path]);
+      }
+      assert.equal(shouldBlock(branch, [{ path, status: 'D' }], {}), false);
+    }
+    for (const path of [
+      'docs/superpowers/plans/FOG.md',
+      'docs/superpowers/plans/_dashboard.base',
+      'docs/superpowers/plans/readme.md',
+      'docs/superpowers/plans/ready/data.json',
+      'docs/superpowers/plans/unknown/9.md',
+      'docs/superpowers/plans/ready/9.md\n',
+      'docs/handoff/board.md.bak',
+    ]) {
+      assert.equal(shouldBlock(branch, [path], {}), false, `${branch}: ${path}`);
+    }
+  }
 });
 
 test('worktree branch staging only code is allowed', () => {
@@ -130,11 +173,11 @@ test('WIKI_RX agrees with main-checkout-allowlist DOC_RX (both classify wiki as 
 // rx that main() + pre-yield-guard's guard() actually build from loadCoordConfig.
 test('coordinationRx(docs/handoff) matches the relocated coordination paths', () => {
   const rx = coordinationRx(derivePaths('docs/handoff'));
-  assert.equal(rx.test('docs/handoff/board.md'), true);
+  assert.equal(rx.test('docs/handoff/board.md'), false);
   assert.equal(rx.test('docs/handoff/current.md'), true);
   assert.equal(rx.test('docs/handoff/sessions/2026-06-20-session-1.md'), true);
   assert.equal(rx.test('docs/INDEX.md'), true);
-  assert.equal(rx.test('docs/superpowers/plans/ready/9.md'), true);
+  assert.equal(rx.test('docs/superpowers/plans/ready/9.md'), false);
   // legacy root names are NOT the configured layout — must not match
   assert.equal(rx.test('handoff-board.md'), false);
   assert.equal(rx.test('handoff.md'), false);
@@ -143,9 +186,40 @@ test('coordinationRx(docs/handoff) matches the relocated coordination paths', ()
 
 test('shouldBlock uses the passed rx (docs/handoff layout) on a worktree branch', () => {
   const rx = coordinationRx(derivePaths('docs/handoff'));
-  assert.equal(shouldBlock('worktree-857-x', ['docs/handoff/board.md'], {}, rx), true);
+  const opts = {
+    isProjection: projectionFilter({
+      paths: derivePaths('docs/handoff'),
+      lanes: { ready: 'ready' },
+    }),
+  };
+  assert.equal(shouldBlock('worktree-857-x', ['docs/handoff/board.md'], {}, rx, opts), true);
   assert.equal(shouldBlock('worktree-857-x', ['docs/handoff/sessions/x.md'], {}, rx), true);
   assert.equal(shouldBlock('worktree-857-x', ['backend/src/x.ts'], {}, rx), false);
+});
+
+test('projection boundary follows configured lanes, plans root and board path', () => {
+  const opts = {
+    isProjection: projectionFilter({
+      paths: derivePaths('custom/handoff'),
+      planStore: { plansRoot: 'custom/plans' },
+      lanes: { ready: 'go', archive: 'history', order: ['ready'] },
+    }),
+  };
+  for (const path of [
+    'custom/handoff/board.md',
+    'custom/plans/go/nested/9.md',
+    'custom/plans/history/old.md',
+  ]) {
+    assert.equal(classifyBlock('master', [path], {}, COORDINATION_RX, opts)?.mode, 'projection');
+  }
+  for (const path of [
+    'custom/plans/ready/9.md',
+    'custom/plans/FOG.md',
+    'custom/plans/go/data.json',
+    'custom/handoff/board.md.bak',
+  ]) {
+    assert.equal(shouldBlock('master', [path], {}, COORDINATION_RX, opts), false, path);
+  }
 });
 
 test('backslash-normalised staged paths still match (Windows porcelain)', () => {
@@ -367,7 +441,7 @@ test('filterMergeInheritedPaths: an ambient GIT_DIR cannot redirect the rev/merg
 // index, which does not carry the pathspec commit's staged content. So a pathspec commit of a
 // guarded coord path, made while the default index holds only an unguarded file, read as carrying
 // nothing guarded and slipped the guard — exactly the scenario reproduced below.
-function makeHookRepo(branchName) {
+function makeHookRepo(branchName, { trackedProjections = [] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ccb-idx-'));
   const g = (...a) =>
     execFileSync('git', ['-C', dir, '-c', 'user.email=t@t.t', '-c', 'user.name=t', ...a], {
@@ -375,7 +449,11 @@ function makeHookRepo(branchName) {
     }).trim();
   execFileSync('git', ['init', '-q', '-b', branchName, dir], { stdio: 'ignore' });
   writeFileSync(join(dir, 'unguarded.txt'), 'a\n');
-  g('add', 'unguarded.txt');
+  for (const path of trackedProjections) {
+    mkdirSync(join(dir, path, '..'), { recursive: true });
+    writeFileSync(join(dir, path), 'legacy projection\n');
+  }
+  g('add', '.');
   g('commit', '-qm', 'init');
   // The hook runs THIS worktree's own check-coordination-branch.mjs — the exact invocation
   // `.husky/pre-commit`'s first line makes (`node scripts/check-coordination-branch.mjs`),
@@ -390,8 +468,157 @@ function makeHookRepo(branchName) {
   return { dir, g };
 }
 
+test('real pre-commit hook refuses force-added projections on worktree/master/MAIN; untracking and support docs commit', () => {
+  const legacy = 'docs/superpowers/plans/ready/legacy.md';
+  const root = makeHookRepo('master', { trackedProjections: [legacy, 'docs/handoff/board.md'] });
+  try {
+    const linked = join(root.dir, 'linked');
+    root.g('worktree', 'add', '-q', '-b', 'worktree-5450-projections', linked);
+    const g = (...args) => root.g('-C', linked, ...args);
+    const commit = (cwd = linked, extraEnv = {}) =>
+      spawnSync(
+        'git',
+        [
+          '-C',
+          cwd,
+          '-c',
+          'user.email=t@t.t',
+          '-c',
+          'user.name=t',
+          'commit',
+          '-m',
+          'projection check',
+        ],
+        { encoding: 'utf8', env: { ...process.env, BOARD_GUARD_OVERRIDE: '', ...extraEnv } },
+      );
+
+    writeFileSync(
+      join(linked, '.gitignore'),
+      '/docs/superpowers/plans/*/\n/docs/handoff/board.md\n',
+    );
+    g('add', '.gitignore');
+    g('commit', '-qm', 'ignore generated views');
+    const projection = 'docs/superpowers/plans/ready/5450-hook check.md';
+    writeFileSync(join(linked, projection), 'force-added view\n');
+    for (const branch of ['worktree-5450-projections', 'master']) {
+      if (branch === 'master') {
+        root.g('checkout', '--detach', '-q');
+        g('switch', '-q', 'master');
+      }
+      g('add', '-f', projection);
+      const refused = commit();
+      assert.notEqual(refused.status, 0, `${branch}: ${refused.stdout}${refused.stderr}`);
+      const message = refused.stdout + refused.stderr;
+      assert.match(message, /plan projection guard/);
+      assert.ok(message.includes(projection), message);
+      assert.match(message, /authoritative on the plans ref/);
+      for (const tool of [
+        'edit-plan.mjs',
+        'move-plan.mjs',
+        'board.mjs',
+        'git rm --cached <path>',
+      ]) {
+        assert.ok(message.includes(tool), message);
+      }
+      g('rm', '--cached', projection);
+    }
+
+    // Real rename/copy targets must not evade the guard's staged-set reader.
+    const renamed = 'docs/superpowers/plans/ready/renamed.md';
+    g('mv', 'unguarded.txt', renamed);
+    assert.match(commit().stderr, /plan projection guard/);
+    g('reset', '-q', 'HEAD', '--', 'unguarded.txt', renamed);
+    g('restore', 'unguarded.txt');
+    writeFileSync(join(linked, projection), 'a\n'); // copy of unguarded.txt
+    g('add', '-f', projection);
+    assert.match(commit().stderr, /plan projection guard/);
+    g('rm', '--cached', projection);
+    writeFileSync(join(linked, legacy), 'edited plan\n');
+    g('add', '-f', legacy);
+    assert.match(commit().stderr, /plan projection guard/);
+    g('restore', '--staged', legacy);
+
+    // Both modified and newly force-added board views are projections.
+    writeFileSync(join(linked, 'docs/handoff/board.md'), 'edited board\n');
+    g('add', '-f', 'docs/handoff/board.md');
+    assert.match(commit().stderr, /plan projection guard/);
+    g('restore', '--staged', 'docs/handoff/board.md');
+    g('rm', '--cached', legacy, 'docs/handoff/board.md');
+    for (const name of ['FOG.md', '_dashboard.base', 'other.txt']) {
+      writeFileSync(join(linked, 'docs/superpowers/plans', name), 'support\n');
+      g('add', `docs/superpowers/plans/${name}`);
+    }
+    const cleanupCommit = commit();
+    assert.equal(cleanupCommit.status, 0, cleanupCommit.stdout + cleanupCommit.stderr);
+    assert.equal(g('ls-files', legacy, 'docs/handoff/board.md'), '');
+    g('add', '-f', 'docs/handoff/board.md');
+    assert.match(commit().stderr, /plan projection guard/);
+    g('rm', '--cached', 'docs/handoff/board.md');
+
+    // MAIN still refuses ordinary hand commits, but projection-specific guidance
+    // takes precedence there, even under the existing coord/wiki override.
+    mkdirSync(join(root.dir, 'docs/superpowers/plans/ready'), { recursive: true });
+    writeFileSync(join(root.dir, projection), 'MAIN force-added view\n');
+    root.g('add', '-f', projection);
+    for (const override of ['', '1']) {
+      const refused = commit(root.dir, { BOARD_GUARD_OVERRIDE: override });
+      assert.notEqual(refused.status, 0);
+      assert.match(refused.stderr, /plan projection guard/);
+    }
+  } finally {
+    rmSync(root.dir, { recursive: true, force: true });
+  }
+});
+
+test('pre-commit hook: attached and detached MAIN refuse ordinary hand commits; linked worktrees remain allowed', () => {
+  const { dir, g } = makeHookRepo('master');
+  try {
+    writeFileSync(join(dir, 'unguarded.txt'), 'manual edit\n');
+    g('add', 'unguarded.txt');
+    const commit = (cwd, override) => {
+      const env = { ...process.env };
+      delete env.BOARD_GUARD_OVERRIDE;
+      if (override) env.BOARD_GUARD_OVERRIDE = '1';
+      return spawnSync(
+        'git',
+        ['-C', cwd, '-c', 'user.email=t@t.t', '-c', 'user.name=t', 'commit', '-m', 'hand commit'],
+        { encoding: 'utf8', env },
+      );
+    };
+    const attached = commit(dir);
+    assert.notEqual(
+      attached.status,
+      0,
+      'ordinary paths must not create local-only attached MAIN commits',
+    );
+    assert.match(attached.stderr + attached.stdout, /push-master\.mjs <paths/);
+    g('checkout', '--detach', '-q');
+    const refused = commit(dir);
+    assert.notEqual(
+      refused.status,
+      0,
+      'ordinary paths must not create local-only detached MAIN commits',
+    );
+    assert.match(refused.stderr + refused.stdout, /push-master\.mjs <paths/);
+
+    const linked = join(dir, 'linked');
+    g('worktree', 'add', '--detach', '-q', linked, 'HEAD');
+    writeFileSync(join(linked, 'unguarded.txt'), 'linked edit\n');
+    execFileSync('git', ['-C', linked, 'add', 'unguarded.txt']);
+    const allowed = commit(linked);
+    assert.equal(allowed.status, 0, allowed.stderr + allowed.stdout);
+    const deliberate = commit(dir, true);
+    assert.equal(deliberate.status, 0, deliberate.stderr + deliberate.stdout);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('pre-commit hook: a PATHSPEC commit of a guarded coord path is BLOCKED even while the default index holds only an unguarded file (plan 4135, group c)', () => {
-  const { dir, g } = makeHookRepo('worktree-4135-idx-test');
+  const root = makeHookRepo('master');
+  const dir = join(root.dir, 'linked');
+  root.g('worktree', 'add', '-q', '-b', 'worktree-4135-idx-test', dir);
+  const g = (...args) => root.g('-C', dir, ...args);
   try {
     // Stage a change into the DEFAULT index — a mis-read (GIT_INDEX_FILE stripped, no
     // re-admission) would see exactly this and nothing else.
@@ -404,8 +631,8 @@ test('pre-commit hook: a PATHSPEC commit of a guarded coord path is BLOCKED even
     // own `diff --cached` still shows only unguarded.txt (verified empirically: an
     // intent-to-add path is invisible to `diff --cached`, exactly the asymmetry this test
     // exploits), which is exactly "the default index holds only an unguarded file".
-    mkdirSync(join(dir, 'docs/superpowers/plans/ready'), { recursive: true });
-    const guardedRel = 'docs/superpowers/plans/ready/9999-Test-guard.md';
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    const guardedRel = 'docs/INDEX.md';
     writeFileSync(join(dir, guardedRel), 'x\n');
     g('add', '-N', guardedRel);
 
@@ -438,170 +665,6 @@ test('pre-commit hook: a PATHSPEC commit of a guarded coord path is BLOCKED even
       'the block must actually be the coordination guard firing, not an unrelated failure',
     );
   } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// ── plan 2391: detached MAIN checkout silently swallows commits ────────────────
-// The guard is scoped to the main checkout because the land spine's legitimate
-// detached-HEAD `HEAD:master` push runs from an EPHEMERAL done-worktree — a LINKED
-// worktree — per .husky/pre-push's seed-gate comment. So `mainCheckout && detached`
-// has no legitimate steady state and a plain refuse cannot break the land path.
-
-test('classifyDetachedMain: refuses a commit on the DETACHED main checkout', async () => {
-  const { classifyDetachedMain } = await import('./check-coordination-branch.mjs');
-  // `rev-parse --abbrev-ref HEAD` is the literal "HEAD" exactly when detached.
-  const res = classifyDetachedMain('HEAD', {}, { mainCheckout: true });
-  assert.equal(res?.mode, 'detached-main');
-});
-
-test('classifyDetachedMain: attached main checkout is allowed', async () => {
-  const { classifyDetachedMain } = await import('./check-coordination-branch.mjs');
-  assert.equal(classifyDetachedMain('master', {}, { mainCheckout: true }), null);
-  assert.equal(classifyDetachedMain('worktree-2391-x', {}, { mainCheckout: true }), null);
-});
-
-test('classifyDetachedMain: detached LINKED worktree is allowed (the land push)', async () => {
-  const { classifyDetachedMain } = await import('./check-coordination-branch.mjs');
-  assert.equal(
-    classifyDetachedMain('HEAD', {}, { mainCheckout: false }),
-    null,
-    'the done-worktree land push detaches on purpose and must not be blocked',
-  );
-});
-
-test('classifyDetachedMain: override escapes', async () => {
-  const { classifyDetachedMain } = await import('./check-coordination-branch.mjs');
-  assert.equal(
-    classifyDetachedMain('HEAD', { BOARD_GUARD_OVERRIDE: '1' }, { mainCheckout: true }),
-    null,
-  );
-});
-
-test('formatDetachedMainMessage: names the recovery path and tolerates a missing ref', async () => {
-  const { formatDetachedMainMessage } = await import('./check-coordination-branch.mjs');
-  const out = formatDetachedMainMessage('abc123', null).join('\n');
-  assert.match(out, /cherry-pick/, 'must tell the operator how to recover a lost commit');
-  assert.match(out, /git checkout master/, 'must tell the operator how to reattach');
-  assert.match(out, /unreadable/, 'a missing master ref degrades, it does not throw');
-});
-
-// The REPRODUCE the plan asks for: prove the hazard is real against a temp repo
-// (never the shared checkout) — a commit made on a detached HEAD leaves the tip
-// after a pull --rebase, while refs/heads/master never advanced.
-test('reproduce: a commit on a detached HEAD is lost by pull --rebase (temp repo)', () => {
-  const root = mkdtempSync(join(tmpdir(), 'ccb-detach-'));
-  const g = (dir, ...a) =>
-    execFileSync('git', ['-C', dir, '-c', 'user.email=t@t.t', '-c', 'user.name=t', ...a], {
-      encoding: 'utf8',
-    }).trim();
-  try {
-    // An "origin" the clone can pull from.
-    const originDir = join(root, 'origin');
-    execFileSync('git', ['init', '-q', '-b', 'master', originDir], { stdio: 'ignore' });
-    writeFileSync(join(originDir, 'f.txt'), 'a\n');
-    g(originDir, 'add', 'f.txt');
-    g(originDir, 'commit', '-qm', 'init');
-
-    const cloneDir = join(root, 'clone');
-    execFileSync('git', ['clone', '-q', originDir, cloneDir], { stdio: 'ignore' });
-
-    // Detach the clone at its current tip — the accidental state plan 2391 describes.
-    const tip = g(cloneDir, 'rev-parse', 'HEAD');
-    g(cloneDir, 'checkout', '-q', '--detach', tip);
-    assert.equal(
-      g(cloneDir, 'rev-parse', '--abbrev-ref', 'HEAD'),
-      'HEAD',
-      'precondition: detached',
-    );
-
-    // Commit real work on the detached HEAD.
-    writeFileSync(join(cloneDir, 'precious.txt'), 'work that must not vanish\n');
-    g(cloneDir, 'add', 'precious.txt');
-    g(cloneDir, 'commit', '-qm', 'docs: precious');
-    const lost = g(cloneDir, 'rev-parse', 'HEAD');
-
-    // origin moves on, as a peer session's push would.
-    writeFileSync(join(originDir, 'other.txt'), 'peer\n');
-    g(originDir, 'add', 'other.txt');
-    g(originDir, 'commit', '-qm', 'peer commit');
-
-    g(cloneDir, 'fetch', '-q', 'origin');
-    // The retry loop the incident ran. It succeeds, and that is the problem.
-    g(cloneDir, 'rebase', '-q', 'origin/master');
-    g(cloneDir, 'checkout', '-q', 'master');
-    g(cloneDir, 'merge', '-q', '--ff-only', 'origin/master');
-
-    // The commit is NOT in the branch's history, though the object still exists.
-    const inMaster = g(cloneDir, 'log', '--format=%s', 'master').split('\n');
-    assert.ok(
-      !inMaster.includes('docs: precious'),
-      'reproduce failed to reproduce: the work should be absent from master',
-    );
-    assert.equal(g(cloneDir, 'cat-file', '-t', lost), 'commit', 'object survives — recoverable');
-
-    // And the guard would have refused that commit before it was ever made.
-    assert.equal(classifyDetachedMain('HEAD', {}, { mainCheckout: true })?.mode, 'detached-main');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-// ── plan 2391 review (finding koku0o): PreToolUse hook ↔ pre-commit guard parity ──────
-// The hook's own header promises "the SAME classification ... zero drift". These assert the
-// detached-MAIN refuse actually reached it, and that it stayed PATH-independent (the whole
-// point: on a detached main checkout every commit is lossy, not only a coord one).
-
-function makeDetachedRepo() {
-  const dir = mkdtempSync(join(tmpdir(), 'ccb-hook-'));
-  const g = (...a) =>
-    execFileSync('git', ['-C', dir, '-c', 'user.email=t@t.t', '-c', 'user.name=t', ...a], {
-      encoding: 'utf8',
-    }).trim();
-  execFileSync('git', ['init', '-q', '-b', 'master', dir], { stdio: 'ignore' });
-  writeFileSync(join(dir, 'f.txt'), 'a\n');
-  g('add', 'f.txt');
-  g('commit', '-qm', 'init');
-  return { dir, g };
-}
-
-test('PreToolUse hook: refuses a `git commit` on a DETACHED main checkout (no coord path needed)', async () => {
-  const hook = await import('../hooks/coord-write-guard-pretooluse.mjs');
-  const { dir, g } = makeDetachedRepo();
-  try {
-    g('checkout', '-q', '--detach', g('rev-parse', 'HEAD'));
-    const hit = hook.evaluate(
-      `git -C ${dir} commit -m "docs: anything at all"`,
-      {},
-      {
-        repoRoot: dir,
-      },
-    );
-    assert.ok(hit, 'the hook must intercept a commit on a detached main checkout');
-    assert.equal(hit.res.mode, 'detached-main');
-    const msg = hook.formatHitMessage(hit);
-    assert.match(msg, /detached-HEAD guard \(plan 2391\)/);
-    assert.match(msg, /SILENTLY LOST/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('PreToolUse hook: an ATTACHED main checkout is untouched, and the override escapes', async () => {
-  const hook = await import('../hooks/coord-write-guard-pretooluse.mjs');
-  const { dir, g } = makeDetachedRepo();
-  try {
-    assert.equal(hook.evaluate(`git -C ${dir} commit -m "x"`, {}, { repoRoot: dir }), null);
-    g('checkout', '-q', '--detach', g('rev-parse', 'HEAD'));
-    assert.equal(
-      hook.evaluate(`BOARD_GUARD_OVERRIDE=1 git -C ${dir} commit -m "x"`, {}, { repoRoot: dir })
-        ?.res?.mode,
-      undefined,
-      'the documented override must still escape the detached refuse',
-    );
-    // A bare `git add` is not lossy — only the commit is — so it must NOT be blocked.
-    assert.equal(hook.evaluate(`git -C ${dir} add f.txt`, {}, { repoRoot: dir }), null);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(root.dir, { recursive: true, force: true });
   }
 });

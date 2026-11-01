@@ -1,8 +1,8 @@
-# the-machinery
+# the-software-factory
 
 ## What is this?
 
-the-machinery is a coordination layer that lets many Claude Code sessions work on one repository
+the-software-factory is a coordination layer that lets many Claude Code sessions work on one repository
 at the same time without stepping on each other. It turns the repository into a work queue.
 Each piece of work is a plan file. A session claims a plan, works on it in its own git
 worktree, gets the change reviewed, and lands it on the main branch in turn. Everything is
@@ -160,6 +160,16 @@ Worth deciding before your first plan:
 None of these block a first local plan — they matter once you run a cloud drain, or want a
 different plan-body banner or lane names.
 
+**Plan authority is an explicit migration.** Adoption ships `scripts/plan-store-ref.mjs`
+but does not create or activate its ref. Until the whole ref exists, current reads use the
+legacy master tree. Once ready, plans and full board metadata use `refs/heads/coord/plans`;
+sessions and batch support keep their master destination. Failed fetches, incomplete stores
+and missing records never fall back to legacy files. Use `plan-store-ref.mjs status`, `list`
+and `read <id/path>` for source-pinned JSON; explicit historical reads stay historical.
+The MAIN plan/board folders become a read-only view: `plan-store-ref.mjs refresh --main`
+preserves staged/local edits. See `docs/coord/plan-lanes.md` before importing an existing
+corpus; copying the kit is not evidence that the host cutover tail is complete.
+
 **7. Verify it works.** From the kit checkout:
 
 ```
@@ -186,24 +196,26 @@ node scripts/done-worktree.mjs <slug>
 machine. If that is all you need, skip this step.
 
 If you want Claude Code cloud sessions (claude.ai/code) to pick up and land plans for you,
-connect this repository first:
+follow [`docs/coord/cloud-setup.md`](docs/coord/cloud-setup.md). It is a step-by-step guide for
+someone who has never used claude.ai/code. In short:
 
-1. From [claude.ai/code](https://claude.ai/code), install and authorize the Claude GitHub
-   app for this repository — this is what lets a cloud session clone it and push branches
-   back. If you are unsure which control does this, look for the step that connects a
-   specific GitHub repository to Claude Code, not a whole account.
-2. Create a cloud environment for this repository from the same site.
-3. In that environment's variables, set what the kit's cloud path actually reads:
-   - The variable named by `gitPatEnvVar` in `coord.config.json` (`GIT_PUSH_TOKEN` by
-     default) — a GitHub token with push access to this repo. Anthropic's cloud git proxy
-     blocks the coordination refs a cloud session needs to push (a plan claim, its
-     release); `scripts/coord/ensure-coord-reroute.mjs` reads this token at push time to
-     reroute around that block. Without it, a cloud session can still push an ordinary
-     branch but can never claim or land a plan.
-   - Optionally, the variable named by `codexAuthEnvVar` (`CODEX_LOGIN_B64` by default) —
-     a base64-encoded Codex/ChatGPT login, only if you want `/gpt-review`'s codex lane to
-     work in the cloud too. Without it, a cloud review falls back to `/sonnet-review`
-     instead.
+1. From [claude.ai/code](https://claude.ai/code), install the Claude GitHub app on this
+   repository only, so a cloud session can clone it and push branches back.
+2. Create a cloud environment and pick its network level (Trusted or Full). The guide maps
+   each level to the kit's `cloudEnv` rungs.
+3. Put the tokens in a local `drain.env` (start from `drain.env.example`; the kit ignores it in
+   git). That file is the ONE master copy of the cloud tokens. It holds:
+   - the variable named by `gitPatEnvVar` in `coord.config.json` (`GIT_PUSH_TOKEN` by
+     default): a fine-grained GitHub token for this repo with Contents read and write. Anthropic's
+     cloud git proxy blocks the coordination refs a claim and a land need;
+     `scripts/coord/ensure-coord-reroute.mjs` uses this token to push them straight to GitHub.
+     Without it, a cloud session can push an ordinary branch but can never claim or land a plan.
+   - optionally the variable named by `codexAuthEnvVar` (`CODEX_LOGIN_B64` by default), only
+     for `/gpt-review`'s codex lane in the cloud. Without it, a cloud review uses `/sonnet-review`.
+4. Copy the file into the environment with `node scripts/coord/sync-cloud-env.mjs --env <envId>`
+   (a dry run), then the same command with `--apply`. It prints key names only, never a value.
+   Never paste a token into a Claude session, and never commit it.
+5. Create a scheduled routine whose prompt points at a prompt file committed in the repo.
 
 If a plan's work genuinely spans more than this one repository, register the extra repo as
 a row in `coord.config.json`'s `cloudRepos` array first — `scripts/coord/cloud-repos-lib.mjs`
@@ -216,4 +228,4 @@ MIT — see `LICENSE`.
 
 ---
 
-extracted from the project at a04bd7693d74f37164ca9652712b9edbf7795f7b on 2026-09-27
+extracted from the project at 0bae4dd2b86a3305a0e19d6b763b34cf835d689e on 2026-11-01

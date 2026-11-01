@@ -15,7 +15,25 @@
 //
 // The TAG CONTRACT is read from the ledger's own header — every backticked `[tag]` token above
 // `## Entries` — so the header stays the one place the allowed list lives. A ledger whose header
-// names no tags (grammar-debt.md) gets every check except the tag ones.
+// names no tags (grammar-debt.md) gets every check except the tag ones. A header whose declared
+// tags are ALL stage numbers (`N[.N...]`, e.g. pipeline-debt.md's `[6.3]` `[6.5.5]` `[6.7]` `[6]`)
+// is STAGE-NUMBERED: the header only backticks a few examples ("spans several"), so an entry tag
+// is checked against the real stage headings of the project's stage-map doc (`PIPELINE_DOC`,
+// PIPELINE.md) instead of that literal list (plan 4335 task 3) — see `isStageTagOnContract`.
+// "Real heading" is decided by a LOCAL COPY of the project's own stage-heading grammar (its
+// `STAGE_HEADING_RES`; see `parsePipelineStageNumbers` below) rather than importing the project's
+// parser (`extractStageHeadings`): this file lives under `scripts/coord/`, the generic core, and
+// Rule 3 of `docs/coord/scripts-layout.md` (`scripts/assert-scripts-self-contained.mjs`) forbids
+// a non-test module there from importing anything outside `scripts/coord/**` and `node:`
+// builtins — the stage-map parser is project-layer, not core (plan 4335 review round 2, the push
+// this local copy replaced an import with was refused). The project's parser stays the ONE OWNER
+// of the heading grammar itself; this copy is pinned to it by a parity test that reads
+// the real PIPELINE.md and asserts the two parsers agree, so the two cannot silently drift —
+// a lettered sub-stage heading (`**6.6.7b The twin question …**`) counts as real here exactly
+// when PIPELINE.md's own lint would also recognise it as a heading (plan 4335 review round 1,
+// findings 67e5aa/1e1c8b) — a bare declared first segment (`[6]`) is likewise only on-contract
+// when PIPELINE.md carries that stage as a real heading (`### Stage 6 — …`), never
+// unconditionally (finding 51df2c).
 //
 // Usage:
 //   node scripts/coord/infra-debt-report.mjs [--ledger <path>] [--json]
@@ -25,13 +43,16 @@
 //   … --no-sweep-date-ok    a header with no last-sweep date is not by itself a reason (grammar-debt.md)
 // `--check` prints one verdict line (`INFRA-DEBT: OK …` / `INFRA-DEBT: SWEEP DUE …`) plus the
 // reasons, and ALWAYS exits 0 — it is a warning for board-pass, never a gate.
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve, basename, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const DEFAULT_LEDGER = join(REPO_ROOT, 'docs', 'handoff', 'infra-debt.md');
+// The stage-number contract source for a stage-numbered ledger (task 3) — same repo-root
+// resolution `--ledger` uses, never a hard-coded stage list (PIPELINE.md renumbers).
+export const PIPELINE_DOC = join(REPO_ROOT, 'docs', 'PIPELINE.md');
 export const DEFAULT_MAX_SWEEP_AGE_DAYS = 21;
 // Near-duplicate CANDIDATES (a human confirms each): token-set Jaccard at or above this, over slugs of at least
 // NEAR_DUP_MIN_TOKENS meaningful tokens (shorter slugs collide on vocabulary, not on subject).
@@ -77,6 +98,73 @@ function splitHeader(lines) {
 export function parseAllowedTags(headerText) {
   const tags = [...headerText.matchAll(/`\[([^\]`\n]+)\]`/g)].map((m) => m[1]);
   return tags.length > 0 ? [...new Set(tags)] : null;
+}
+
+// A stage number, and nothing else — `6`, `6.4`, `6.6.7`, never a lettered offshoot (`6.6.7b`) or a
+// word tag (`pipeline`). Used ONLY to decide whether a ledger's HEADER declares an all-numeric tag
+// contract (`isStageNumberedContract`) — the header's own backticked examples never carry a
+// lettered sub-stage, so that detector stays this narrower, letters-never shape on purpose.
+const STAGE_TAG_RX = /^\d+(?:\.\d+)*$/;
+// An ENTRY's tag may additionally carry the single lowercase letter PIPELINE.md's own heading
+// grammar allows on a final segment (`6.6.7b`, `6.6.6c` — see the project parser's
+// `STAGE_HEADING_RES`), because a lettered sub-stage is a real heading a defect can live under,
+// same as its numeric siblings (plan 4335 review round 1, finding 67e5aa/1e1c8b).
+const ENTRY_STAGE_TAG_RX = /^\d+(?:\.\d+)*[a-z]?$/;
+
+/** Whether a header's declared tags are ALL stage numbers — the pipeline-debt.md shape (task 3). */
+export function isStageNumberedContract(allowedTags) {
+  return !!allowedTags && allowedTags.length > 0 && allowedTags.every((t) => STAGE_TAG_RX.test(t));
+}
+
+// A LOCAL COPY of the project stage-map parser's `STAGE_HEADING_RES` — the top-level
+// `### Stage N — …` form and the bold sub-stage lead (`**N.N… [a-z]? …**`, lettered offshoots
+// included, e.g. `**6.6.7b …**`). Copied rather than imported because this module lives under
+// `scripts/coord/`, the generic core, and Rule 3 (`docs/coord/scripts-layout.md`,
+// `scripts/assert-scripts-self-contained.mjs`) forbids a non-test coord module from importing
+// outside `scripts/coord/**` + `node:` builtins — that parser is project-layer. It remains the
+// ONE OWNER of this grammar; a parity test reads the real PIPELINE.md and asserts this copy
+// agrees with the project's `extractStageHeadings`, so the two cannot silently drift apart. Order matters: the `### Stage` form is tried first, same as `STAGE_HEADING_RES`.
+const LOCAL_STAGE_HEADING_RES = [
+  /^###\s+Stage\s+(\d+(?:\.\d+)*[a-z]?)\b/,
+  /^\*\*(\d+\.\d[\d.]*[a-z]?)\s/,
+];
+
+/**
+ * Every stage/sub-stage id PIPELINE.md (`PIPELINE_DOC`) declares as a real heading, via the local copy of
+ * the doc's own heading parser (`LOCAL_STAGE_HEADING_RES`, above) rather than an import — so
+ * this set stays parity-tested against what PIPELINE.md's own drift-lint recognises, and it
+ * already carries both the top-level `### Stage 6 — …` form (id `6`) and a lettered offshoot
+ * (`**6.6.7b The twin question …**`, id `6.6.7b`) as their own entries.
+ */
+export function parsePipelineStageNumbers(pipelineText) {
+  if (!pipelineText) return new Set();
+  const ids = new Set();
+  for (const line of String(pipelineText).split('\n')) {
+    for (const re of LOCAL_STAGE_HEADING_RES) {
+      const m = line.match(re);
+      if (m) {
+        ids.add(m[1]);
+        break;
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * A stage-numbered ledger checks each entry tag against PIPELINE.md (`PIPELINE_DOC`) instead of the header's
+ * literal (example-only) tag list: on-contract iff the tag has the `N[.N...][a-z]?` shape (a real
+ * stage id, letter offshoot included), its first segment is one of the header's declared first
+ * segments (`6` for pipeline-debt.md), AND the full tag is a real PIPELINE.md stage heading id —
+ * including the bare declared segment itself (`[6]`, declared for an entry that "spans several"
+ * sub-stages, per the header): it is on-contract only when PIPELINE.md carries that stage as a
+ * real heading too (`### Stage 6 — …`), never unconditionally (plan 4335 review round 1, finding
+ * 51df2c).
+ */
+export function isStageTagOnContract(tag, declaredFirstSegments, pipelineStageNumbers) {
+  if (!ENTRY_STAGE_TAG_RX.test(tag)) return false;
+  if (!declaredFirstSegments.has(tag.split('.')[0])) return false;
+  return pipelineStageNumbers.has(tag);
 }
 
 export function parseLastSweep(headerText) {
@@ -218,6 +306,10 @@ export function buildReport(
     now = new Date(),
     maxSweepAgeDays = DEFAULT_MAX_SWEEP_AGE_DAYS,
     sweepDateOptional = false,
+    // The PIPELINE.md (`PIPELINE_DOC`) text — only consulted when the header's own declared tags are ALL
+    // stage numbers (see `isStageNumberedContract`); an infra-debt.md/grammar-debt.md ledger never
+    // reads this, so its report stays byte-identical with or without it.
+    pipelineText = null,
   } = {},
 ) {
   const parsed = parseLedger(text);
@@ -226,13 +318,22 @@ export function buildReport(
     .filter((e) => !e.date)
     .map((e) => ({ line: e.line, text: e.raw.slice(0, 120) }));
   const allowed = parsed.allowedTags ? new Set(parsed.allowedTags) : null;
+  const stageNumbered = isStageNumberedContract(parsed.allowedTags);
+  const declaredFirstSegments = stageNumbered
+    ? new Set(parsed.allowedTags.map((t) => t.split('.')[0]))
+    : null;
+  const pipelineStageNumbers = stageNumbered ? parsePipelineStageNumbers(pipelineText) : null;
   const offContractTags = [];
   const untagged = [];
   if (allowed) {
     for (const e of dated) {
       if (e.tags.length === 0) untagged.push({ line: e.line, date: e.date, slug: e.slug });
-      for (const t of e.tags)
-        if (!allowed.has(t)) offContractTags.push({ line: e.line, tag: t, slug: e.slug });
+      for (const t of e.tags) {
+        const onContract = stageNumbered
+          ? isStageTagOnContract(t, declaredFirstSegments, pipelineStageNumbers)
+          : allowed.has(t);
+        if (!onContract) offContractTags.push({ line: e.line, tag: t, slug: e.slug });
+      }
     }
   }
   const inversions = [];
@@ -379,7 +480,13 @@ const USAGE =
  * board-pass run from any checkout reads `origin/master`'s ledger rather than a stale local copy.
  */
 export function readLedger(ledgerPath, ref, { repoRoot = REPO_ROOT, git = execFileSync } = {}) {
-  if (!ref) return existsSync(ledgerPath) ? readFileSync(ledgerPath, 'utf8') : null;
+  if (!ref) {
+    try {
+      return readFileSync(ledgerPath, 'utf8');
+    } catch {
+      return null;
+    }
+  }
   const rel = relative(repoRoot, ledgerPath).split(sep).join('/');
   try {
     return git('git', ['-C', repoRoot, 'show', `${ref}:${rel}`], {
@@ -409,16 +516,37 @@ export function main(
   }
   const text = readLedger(opts.ledger, opts.ref, { git });
   if (text === null) {
-    const where = opts.ref ? `${opts.ref}:${opts.ledger}` : opts.ledger;
+    const ledgerRel = relative(REPO_ROOT, opts.ledger).split(sep).join('/');
+    const where = opts.ref ? `${opts.ref}:${ledgerRel}` : opts.ledger;
     process.stderr.write(`infra-debt-report: no ledger at ${where}\n`);
     return 2;
+  }
+  const name = basename(opts.ledger);
+  // PIPELINE.md is only read for a stage-numbered ledger (task 3) — an infra-debt.md/grammar-debt.md
+  // run never touches it, so `git` (and any --ref lookup) is called exactly as before for those.
+  const stageNumbered = isStageNumberedContract(parseLedger(text).allowedTags);
+  let pipelineText = null;
+  if (stageNumbered) {
+    pipelineText = readLedger(PIPELINE_DOC, opts.ref, { git });
+    // A stage-numbered ledger with no readable PIPELINE.md must not silently fall back to
+    // treating every tag as off-contract (an empty pipelineStageNumbers set would do exactly
+    // that) — report the real cause and bail, same shape as the missing-ledger case above (plan
+    // 4335 review round 1, finding 9abb79/3b715d).
+    if (pipelineText === null) {
+      const pipelineRel = relative(REPO_ROOT, PIPELINE_DOC).split(sep).join('/');
+      const pipelineWhere = opts.ref ? `${opts.ref}:${pipelineRel}` : PIPELINE_DOC;
+      process.stderr.write(
+        `infra-debt-report: no ${pipelineRel} at ${pipelineWhere} (needed for the stage-numbered tag contract of ${name})\n`,
+      );
+      return 2;
+    }
   }
   const report = buildReport(text, {
     now,
     maxSweepAgeDays: opts.maxSweepAgeDays,
     sweepDateOptional: opts.sweepDateOptional,
+    pipelineText,
   });
-  const name = basename(opts.ledger);
   if (opts.json) write(JSON.stringify({ ledger: name, ...report }, null, 2) + '\n');
   else if (opts.check) write(formatCheck(report, name) + '\n');
   else write(formatText(report, name) + '\n');

@@ -5,6 +5,15 @@ description: Use when continuing, executing, or starting work on a written plan 
 
 # pickup-plan — claim a plan, work in isolation, close the loop
 
+**Current plan reads:** use `node scripts/plan-store-ref.mjs list --repo <checkout>`
+(or `read <id-or-exact-path> --repo <checkout>`) and the read-only renderers below.
+The returned snapshot owns current lifecycle/body and board state; the familiar
+plan folders and board file are rendered views with ignore rules (plan 5450).
+Their existing tracked copies remain until the store reader supports retirement.
+Keep support documents, SPECS, frozen PLANS-INDEX and session history tracked.
+Never stage/force-add a projection or substitute an on-disk copy after an authority fault. Explicit historical Git/source evidence
+keeps its specified commit. Continue using the existing writer commands for edits.
+
 The point of this skill is the **lock**, not the worktree. Multiple Claude sessions can run against the same repo concurrently. Without an explicit claim in `handoff.md` (and pushed to origin), two sessions can pick up the same plan and silently double-work. The handoff entry pushed BEFORE the worktree is created is the lock that `/state` surfaces.
 
 ## Lazy-loaded references
@@ -104,13 +113,13 @@ node scripts/claim-plan.mjs acquire <plan-id|basename> --slug <slug> --seed-writ
 ```
 
 - `{"won":false,…}` → another session holds it. **STOP, unconditionally. Never reinterpret this as your own resume.** The JSON `holder` names the session/host/time; pick another plan and write nothing. Three traps that make a held plan feel like yours: (1) the CAS-minted session NUMBER is independent of your session TITLE, so "a session-N claim exists on plan X" means _a_ session holds it, not that _you_ do; (2) a fresh claim whose `host` matches your OWN machine is a LIVE sibling, not you (the 6h-stale gate detects crashes, not concurrency); (3) the projected board / INDEX / `in-progress/` state is what a sibling's claim looks like, never proof it is yours. To treat work as YOUR resume you must POSITIVELY own it: you ran `acquire` THIS session and got `{won:true}`, or `claim-plan.mjs status <id>` reports `youAreHolder: true` (plan 958). Belt-and-suspenders since plan 958: the `worktree-owner-guard` PreToolUse hook physically blocks a write into a worktree a different session owns, so even a mis-read here can't corrupt the holder's work.
-- `{"won":true,…}` → you own the lock. The tool ALREADY minted your session number (CAS counter — no 329/330/331 scramble) and projected the claim onto master via the race-safe tools: board ACTIVE row, body Status flip + `git mv` to `in-progress/`, INDEX repath, and a session-entry stub. **Steps 2 and 5 are DONE — skip to step 6** (create the worktree). Flesh out the session-entry stub at completion (step 10).
+- `{"won":true,…}` → you own the lock. The tool ALREADY minted your session number (CAS counter — no 329/330/331 scramble) and projected the claim onto master via the race-safe tools: board ACTIVE row, body Status flip + `git mv` to `in-progress/`, and a session-entry stub. **Steps 2 and 5 are DONE — skip to step 6** (create the worktree). Flesh out the session-entry stub at completion (step 10).
 
 `release-claim.mjs` frees the ref on land (wired into `done-worktree`) or abandon; `reconcile-board.mjs` reports ref↔board drift. Model: `docs/coord/claims.md`.
 
 **No-script fallback** (sibling subprojects / no `scripts/claim-plan.mjs`): use the manual steps 2 + 5 below — the optimistic board-row claim with the GATE probe.
 
-**⚠️ Resuming a `waiting-*/` or ⏸ PAUSED plan (operator override).** (Not to be confused with the `parked/` FOLDER — a `parked/` plan is un-parked via `move-plan` first, never claimed in place.) The full `acquire` above handles a waiting-lane resume **directly — no `--lock-only`, no manual projection.** It resolves the plan via `activePathFor`, which searches **every claimable folder** (`ready/`, `pending-approval/`, and all `waiting-{blocked,operator,grill,date,trip}/`) — there is no `ready/`-only restriction (the old `readyPathFor`-throws-on-waiting behavior is gone). On `{won:true}` it projects exactly as a fresh claim: git-mv to `in-progress/`, body Status → `🔄 IN PROGRESS` (auto-stamping an `**Override:**` note recording the `waiting-*/` gate it satisfied), board ACTIVE row, INDEX repath, and a session-entry stub. So run the **same `acquire`** as for a `ready/` plan; steps 2 + 5 are then DONE — skip to step 6.
+**⚠️ Resuming a `waiting-*/` or ⏸ PAUSED plan (operator override).** (Not to be confused with the `parked/` FOLDER — a `parked/` plan is un-parked via `move-plan` first, never claimed in place.) The full `acquire` above handles a waiting-lane resume **directly — no `--lock-only`, no manual projection.** It resolves the plan via `activePathFor`, which searches **every claimable folder** (`ready/`, `pending-approval/`, and all `waiting-{blocked,operator,grill,date,trip}/`) — there is no `ready/`-only restriction (the old `readyPathFor`-throws-on-waiting behavior is gone). On `{won:true}` it projects exactly as a fresh claim: git-mv to `in-progress/`, body Status → `🔄 IN PROGRESS` (auto-stamping an `**Override:**` note recording the `waiting-*/` gate it satisfied), board ACTIVE row, and a session-entry stub. So run the **same `acquire`** as for a `ready/` plan; steps 2 + 5 are then DONE — skip to step 6.
 
 The one thing `acquire` does NOT do is judge whether the gate may be bypassed — it claims unconditionally. So for a `waiting-operator/` (or any gated) plan, **confirm the operator green-light yourself BEFORE running `acquire`** — that human judgment is the whole reason the plan was parked. The auto-stamped `**Override:**` note is generic; if the specific reason matters for the audit trail, enrich it afterward with `scripts/edit-plan.mjs`.
 
@@ -121,7 +130,7 @@ The one thing `acquire` does NOT do is judge whether the gate may be bypassed �
 **⚠️ TAKING OVER a plan already in `in-progress/` (a dead holder) — use `--resume`, never `--lock-only` (plan 2353, 2026-07-25).** A plain `acquire` cannot resolve an `in-progress/` plan (that refusal is deliberate: a free claim ref on an in-progress plan means the holder died, and only an explicit takeover should proceed) — worse, it WINS the ref-CAS and then rolls it back, so the failure is not a clean up-front refusal. The takeover is two deliberate steps:
 
 1. **Confirm the holder is actually dead, then free the ref yourself:** `node scripts/release-claim.mjs release <id> --force`. This is deliberately NOT part of `--resume` — the "is it really dead?" call is operator judgment (a cloud session's environment can be gone while its claim looks fresh; check `claim-plan.mjs status <id>` and, for a cloud holder, the session's own event log via `/cloud-stalls`).
-2. `node scripts/claim-plan.mjs acquire <id> --slug <slug> --seed-write … --resume` — projects the takeover through the SAME atomic sanctioned path a fresh claim uses (board ACTIVE row, INDEX regen, a `**Takeover:**` line in the plan body, and the new session-entry stub), skipping only the `git mv`. Steps 2 + 5 are then DONE — skip to step 6.
+2. `node scripts/claim-plan.mjs acquire <id> --slug <slug> --seed-write … --resume` — projects the takeover through the SAME atomic sanctioned path a fresh claim uses (board ACTIVE row, a `**Takeover:**` line in the plan body, and the new session-entry stub), skipping only the `git mv`. Steps 2 + 5 are then DONE — skip to step 6.
 
 `--resume` and `--lock-only` are mutually exclusive and `acquire` refuses both together. If your takeover slug differs from the dead holder's, `--resume` adds a row for the NEW slug and **demotes the superseded row to `⏸ PAUSED` inside the SAME projection commit** (plan 2394), stamping its Resume cell `superseded by <new-slug> (takeover <date>)` — nothing to do by hand. The row is never removed or renamed, so the old worktree still survives its own teardown. **Two classes are deliberately spared** and still print the `board.mjs set-state <slug> PAUSED` line for you: a row carrying a `` · batch=`…` `` marker (a LIVE batch member, plan 1364 — demoting it would detach it from a running train) and a `🟢 LANDING` row (that row IS the cross-session land mutex). If one of those is genuinely stale, confirm it is dead and demote it yourself.
 
@@ -181,7 +190,7 @@ If the filename no longer describes the work, rename NOW — before slug derivat
 git mv docs/superpowers/plans/<old>.md docs/superpowers/plans/<new>.md
 ```
 
-Keep the `NNN-PX-` prefix verbatim — only the descriptive part changes. Renaming NNN means a new plan, not a rename. In the same commit, update: plan body H1 (if it spells the title), `docs/INDEX.md` entry, in-body cross-refs, and `grep -r '<old-slug>' docs/superpowers/plans/` hits in sibling plans.
+Keep the `NNN-PX-` prefix verbatim — only the descriptive part changes. Renaming NNN means a new plan, not a rename. In the same commit, update: plan body H1 (if it spells the title), in-body cross-refs, and `grep -r '<old-slug>' docs/superpowers/plans/` hits in sibling plans.
 
 When NOT to rename: cosmetic preference, existing handoff/Issue/chat references point at the old name, or the scope is actually _different_ (that's "wrong plan" — STOP and surface).
 
@@ -204,11 +213,11 @@ Multi-PC operators need this so `/state` from another machine can distinguish "l
 hostname     # cross-platform; on Windows PowerShell, $env:COMPUTERNAME also works
 ```
 
-### 5. Claim atomically — handoff entry + board row + plan body flip + git mv + index pointer
+### 5. Claim atomically — handoff entry + board row + plan body flip + git mv
 
 > **Superseded by Gate 0** when `scripts/claim-plan.mjs` exists — `acquire` does this projection behind the ref lock. The body below is the no-script fallback.
 
-All five must land in ONE commit. The folder location, the plan-body status line, the board row, the per-session entry, and the INDEX pointer are all read by different readers (folder = `/state`, body = direct opens, board = first-glance, INDEX = navigation) — drift between them is exactly what this skill exists to prevent.
+All claim records must land in ONE commit. The folder location, the plan-body status line, the board row and the per-session entry are all read by different readers (folder = `/state`, body = direct opens, board = first-glance) — drift between them is exactly what this skill exists to prevent.
 
 **5.0. GATE probe — BEFORE any 5a-5e edits.** Run against the _clean_ working tree to detect a parallel session mid-flight on the shared paths. After your own edits, the regex can't distinguish your unstaged hunks from theirs, so the probe MUST run at the gate.
 
@@ -288,18 +297,12 @@ git mv docs/superpowers/plans/<plan-file>.md docs/superpowers/plans/in-progress/
 # Or from a waiting-*/ subfolder if it's an operator override
 ```
 
-**5e. Update the INDEX active bullet.** If `scripts/index.mjs` exists (the project post-plan-206), it owns the atomic INDEX edit — the bullet was added when the plan was filed (in `ready/`), so claiming just repaths it:
-
-```bash
-node scripts/index.mjs move <plan-basename>.md in-progress/<plan-basename>.md
-```
-
-(For a brand-new plan with no existing bullet, use `node scripts/index.mjs add "- 🟥/🟩 …blurb… → \`in-progress/<plan-file>.md\`"`.) Because `index.mjs`commits + pushes`docs/INDEX.md`itself, **step 5f must NOT stage`docs/INDEX.md`**. Fallback (no index.mjs): hand-edit the bullet's path token in `docs/INDEX.md` and stage it in 5f.
+**5e. Read the plan view.** Plan lists render from the records with `node scripts/build-index.mjs --print` (plan 5401 Phase 1). There is no stored active INDEX bullet to add or repath. `docs/INDEX.md` keeps the SPECS region and static navigation; `docs/PLANS-INDEX.md` is frozen history.
 
 **5f. Lint-check BEFORE staging, then commit + push to master — BEFORE creating the worktree:**
 
 ```bash
-# (1) Catch INDEX.md drift NOW, not at the pre-push hook
+# (1) Validate plan records before publication
 node scripts/lint-plan-index.mjs --check   # if absent, skip — projects without it just rely on the hook
 # (2) Stage by EXPLICIT path — NEVER `git add <dir>`. Step 5d's `git mv` already staged the
 # plan-file rename; a broad `git add docs/superpowers/plans` would ADDITIONALLY consume a parallel
@@ -310,8 +313,7 @@ node scripts/lint-plan-index.mjs --check   # if absent, skip — projects withou
 # (+ the plan rename, already staged by 5d's git mv):
 #   - post-plan-205 (5a wrote docs/handoff/sessions/<file>): stage that NEW file, by name.
 #   - legacy (5a prepended to handoff.md): stage handoff.md.
-# If you used `index.mjs` in 5e, the INDEX bullet is ALREADY committed — do NOT re-stage `docs/INDEX.md`.
-# Fallback (no index.mjs): add `git add docs/INDEX.md` before the commit.
+# Plan lists render on read; no INDEX plan-list change is staged.
 git add docs/handoff/sessions/YYYY-MM-DD-session-<N>.md   # post-plan-205; OR `handoff.md` (legacy)
 # [ -f docs/handoff/board.md ] && git add docs/handoff/board.md   # ← manual-fallback ONLY (board.mjs absent; legacy: handoff-board.md)
 git commit -m "handoff: claim <plan-slug> (session N) — picking up <plan title>"
@@ -331,7 +333,7 @@ If `scripts/cut-worktree.mjs` exists (the project, plan 871), it owns this — o
 node scripts/cut-worktree.mjs <slug>          # fetch origin master → worktree add origin/master → push -u
 ```
 
-Since plan 3956 the cut is **SPARSE by default**: the worktree leaves the six heavy stores under `backend/data/data-pipeline` (`render-store`, `render-archive`, `render-fingerprints`, `batches`, `prompt-bench`, `llm-runs` — 87,000 of the repo's 131,000 tracked files, 3.7 GB) off disk unless the plan's class keeps it dense — a 🟥 / MAYBE / missing SEED-WRITE banner, a `Pipe`/`DQ` category, a body naming one of those stores / `data-pipeline` / `weekly-price-sweep`, an unresolvable plan file (batch slug), or an explicit `--dense`. The cut prints which rule decided it (`worktree add` ~45 s instead of ~7 min; `status` ~0.4 s instead of ~6 s). A sparse worktree that turns out to need a store **widens in place, never re-cuts**: `node scripts/cut-worktree.mjs <slug> --widen` — the pytest and price-trust gates do this by themselves. Detail: the project `docs/coord/worktrees.md` § Sparse checkouts as the default.
+`cut-worktree` creates sparse worktrees by default according to [coord.config.json](../../../coord.config.json) `planWorktreeExcludedPaths` and its dense-plan rules. Read the cut's printed decision; widen an existing tree with `node scripts/cut-worktree.mjs <slug> --widen`, never re-cut. See [branch hygiene](../../../docs/runbooks/branch-hygiene.md#plan-worktrees-are-sparse-and-the-shared-checkout-runs-gits-big-repo-mode-plan-3956-2026-09-12) for project details and [sparse checkout mechanics](../../../docs/coord/worktrees.md#sparse-checkouts-as-the-default).
 
 Fallback (no `cut-worktree.mjs` — sibling subprojects):
 
@@ -373,11 +375,12 @@ Skip the whole `pnpm install` only when the plan is provably pure-Python / pure-
 
 If the project keeps a synthesis wiki (the project: `wiki/`, an Obsidian vault of subject pages), read the plan's SUBJECT page(s) IN FULL before the first edit. Derive the subject from the plan's category / slug / touched files and open the matching page — e.g. a data-pipeline plan reads `wiki/entities/inspectors/price-inspector.md`; a chain plan reads its chain page. That synthesis is what the seed / runbooks / code can't hold, and reading it here (not `hot.md` / `index` alone) is the difference between working from current truth and re-deriving it. Skip only if the project keeps no such vault.
 
-### 8.6. `execModel: fable` plans — the acquire output's doctrine block is BINDING
+### 8.6. Claude-lane plans — the acquire output's doctrine block is BINDING
 
-When the claimed plan's frontmatter says `execModel: fable`, `claim-plan.mjs acquire` prints a
-thin-orchestrator doctrine block after its WON line (plan 1627) — the inline-vs-orchestrate mode
-test, rules 1–4, and the explicit-`model`-pin rule. That block is not decoration: it governs the
+When the claimed plan is on the Claude lane (`execModel: claude`, a legacy `sonnet`/`fable` stamp, or
+none; plan 4551), `claim-plan.mjs acquire` prints the Claude-lane doctrine block after its WON line
+(plan 1627) — the dispatch verdict (`whole-plan-worker` or `orchestrator-held`), the
+inline-vs-orchestrate mode test, rules 1–4, and the explicit-`model`-pin rule. That block is not decoration: it governs the
 execution that follows. In particular, corpus/bulk-shaped plans delegate their bulk reads/edits to
 pinned Sonnet workers (read-only research/bulk-read dispatches are pre-authorized — no operator
 pause); only small judgment-dense plans run inline. Full doctrine:
@@ -387,7 +390,7 @@ pause); only small judgment-dense plans run inline. Full doctrine:
 ### 8.7. `execModel: sol` plans — Sol writes, an Opus session orchestrates
 
 When the claimed plan's frontmatter says `execModel: sol` (plan 3341, operator ruling 2026-08-20),
-the SAME thin-orchestrator doctrine that governs `execModel: fable` above binds, with one
+the SAME Claude-lane doctrine that governs § 8.6 above binds, with one
 substitution: the cheap workers that touch files are `codex exec` dispatches, not Sonnet subagents.
 The mode test, never-bulk-read/edit-yourself, verify-through-gates, and writing each decision into
 the plan body as it happens all apply unchanged. Review is still `/gpt-review`, same as any other
@@ -439,22 +442,19 @@ why the claim is released rather than held: `docs/coord/plan-lanes.md` § Park v
 
 The handoff entry lives on master, NOT the worktree branch. Editing the worktree's copy writes to the wrong branch and hides updates from `/state` readers until merge.
 
-**Primary pattern — commit from the worktree using `git -C`** (avoids fragile `cd` math). Edit the SAME entry from step 5a in place:
+**Primary pattern — publish through the coordination tools.** MAIN is a detached fast-forward mirror (plan 5440); never stage or commit its handoff files. Edit the SAME entry from step 5a in place:
 
 - **post-plan-205:** edit `"$MAIN/docs/handoff/sessions/YYYY-MM-DD-session-<N>.md"` (this session's own file).
 - **legacy:** edit `"$MAIN/handoff.md"` (the block from step 5a).
 
 ```bash
-MAIN=$(git worktree list --porcelain | awk '/^worktree/ {print $2; exit}')
-# edit the session entry — flip Status, add Finished/What shipped/Carry-forward/Files touched
-git -C "$MAIN" add docs/handoff/sessions/YYYY-MM-DD-session-<N>.md   # post-plan-205; OR `handoff.md` (legacy)
-git -C "$MAIN" commit -m "handoff: complete <plan-slug> (session N) — <one-line summary>"
-git -C "$MAIN" push origin master
+# After editing this session's entry in MAIN, publish only that explicit path.
+node scripts/coord-edit.mjs --paths docs/handoff/sessions/YYYY-MM-DD-session-<N>.md --message "handoff: <plan-slug> — <one-line summary>"
 ```
 
 Update the same handoff entry from step 5a — don't write a new one. Set:
 
-- **Status:** ✅ COMPLETED (or ⏸ PAUSED with a Resume condition)
+- **Status:** ready for land, or ⏸ PAUSED with a Resume condition. The land seals ✅ COMPLETED into its merge commit.
 - **Finished:** YYYY-MM-DD HH:MM
 - **What shipped:** concrete bullets — commits, seed deltas, services deployed, metric changes
 - **What's left:** if partial, what's NOT done and why
@@ -491,7 +491,7 @@ This table is the catalog — every row above is an incident that actually happe
 - "It's just a small plan, I don't need a worktree" → Then you don't need this skill — do it on master.
 - "I'll merge to master without telling the operator" → Worktree branches stage by default per parent CLAUDE.md. Merge needs approval.
 - "The plan looks claimed but the session probably crashed" → Surface it. Don't silently take over. Step 2's gate exists for this.
-- "There's an uncommitted/foreign plan doc in `plans/` I didn't write — I should reconcile or redo something" → No (plan 249). An uncommitted or foreign doc in `plans/` is **never** a redo-or-reconcile signal. Derive what's claimed/done from committed `docs/handoff/board.md` + the generated `docs/INDEX.md` + your own claim. `docs/INDEX.md`'s active region is generated by `scripts/build-index.mjs` from `git ls-files`, and the pre-push lint is regenerate-and-diff, so an untracked foreign plan doc is invisible — it can't gate your push or your reasoning. Ignore working-tree dirt you didn't create.
+- "There's an uncommitted/foreign plan doc in `plans/` I didn't write — I should reconcile or redo something" → No (plan 249). An uncommitted or foreign doc in `plans/` is **never** a redo-or-reconcile signal. Derive what's claimed/done from the authoritative board snapshot + the rendered plan list + your own claim. `scripts/build-index.mjs --print` and the plan lints read authoritative records, so a local plan projection is invisible — it can't gate your push or your reasoning. Ignore working-tree dirt you didn't create.
 
 ## Example CLAIM entry
 

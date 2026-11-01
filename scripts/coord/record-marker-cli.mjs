@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { gitExec } from './child-env.mjs';
 // scripts/coord/record-marker-cli.mjs  (plan 2042)
 // The ONE record-CLI protocol behind the three sha-pinned marker writers —
 // scripts/record-review.mjs (plan 337), record-wiki.mjs (plan 1074) and
@@ -15,19 +16,17 @@
 // (MARKER_FAMILIES + parseMarkerAny/parseMarkerCurrent/upsertMarker) — this module owns
 // only the CLI protocol around them.
 
-import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync, rmSync, lstatSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, writeFileSync, rmSync, lstatSync, mkdirSync } from 'node:fs';
+import { join, dirname } from 'node:path';
 import {
   resolveMain,
-  pushMasterWithRebase,
   gitWithLockRetry,
   commitSubjectAtHead,
   isNothingToCommit,
   errText,
-  GIT_MAXBUFFER,
-  withCoordCheckout,
   coordWrite,
+  treeReaderAt,
+  git as coordGit,
 } from './coord-git.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
 import { slugFromBranch } from './redgreen-lib.mjs';
@@ -48,9 +47,11 @@ import {
   grepOrNoMatch,
   markerLineIdentity,
   markerIdentityUnchanged,
+  isFsPathAbsentError,
 } from './review-markers.mjs';
 import {
   rangePatchId,
+  cleanCatchUp,
   rangePatchIdOnce,
   rangePatchIdOnceWithFetch,
   fetchOriginBeforePatchId,
@@ -59,12 +60,7 @@ import { isDirty } from './pre-yield-guard.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 
 export function git(args, opts = {}) {
-  return execFileSync('git', args, {
-    encoding: 'utf8',
-    maxBuffer: GIT_MAXBUFFER, // plan 850: uniform spine maxBuffer
-    env: gitRepoIsolatedEnv(),
-    ...opts,
-  });
+  return gitExec(null, args, opts);
 }
 
 // plan 2891 review round 2: does ANYTHING exist at this path — including a dangling symlink,
@@ -139,6 +135,109 @@ export function openWriteJournal(dir, relPaths) {
   };
 }
 
+// plan 5400 Phase 2 step B: the record/repin hooks read a TREE, not a directory. A tree is the
+// one thing a hook needs to judge and build a write:
+//
+//   readText(rel) → utf8 string | null   (null: genuinely absent; any other failure THROWS, so a
+//                                         dangling link or EACCES is never read as "no file")
+//   repoDir, ref                         → the repo and the git ref whose tree this is, which is
+//                                         what the `git grep` / `git show` session-entry
+//                                         resolution runs against ('HEAD' on disk, the tip sha
+//                                         for a coordWrite reader)
+//   label                                → what error text names instead of a checkout path
+//
+// `diskTree(dir)` is the --dry / --no-push view of a checkout (HEAD + its working copy);
+// `readerTree(repoDir, reader)` is the routed view of the exact origin/master commit a
+// coordWrite attempt is about to build on. Hooks return `{ path: content | null }` change maps
+// and never write; runRecordFlow publishes the map (routed) or writes it to MAIN (--no-push).
+export function diskTree(dir) {
+  return {
+    kind: 'disk',
+    repoDir: dir,
+    ref: 'HEAD',
+    label: dir,
+    readText(rel) {
+      const abs = join(dir, rel);
+      try {
+        return readFileSync(abs, 'utf8');
+      } catch (e) {
+        if (isFsPathAbsentError(e, () => lstatSync(abs))) return null;
+        throw e;
+      }
+    },
+  };
+}
+
+export function readerTree(repoDir, reader) {
+  return {
+    kind: 'tree',
+    repoDir,
+    ref: reader.sha,
+    label: `origin/master@${String(reader.sha).slice(0, 9)}`,
+    readText: (rel) => reader.read(rel),
+  };
+}
+
+export const isTree = (x) =>
+  Boolean(x) && typeof x === 'object' && typeof x.readText === 'function';
+
+// `tree` with a pending change map layered on top (a carried marker/sidecar the next read in the
+// same attempt must see). `repoDir`/`ref` stay the base's, so session-entry resolution still
+// judges the tip, not the pending writes.
+export function overlayTree(tree, changes) {
+  return {
+    ...tree,
+    readText: (rel) => (rel in changes ? changes[rel] : tree.readText(rel)),
+  };
+}
+
+// The text of `rel` in `tree`, or the ENOENT-coded error a missing file would have thrown from
+// readFileSync (pickMarkerSourceEntry reads that as "could not read this entry").
+export function requireText(tree, rel) {
+  const text = tree.readText(rel);
+  if (text === null) {
+    throw Object.assign(new Error(`${rel} not found in ${tree.label}`), { code: 'ENOENT' });
+  }
+  return text;
+}
+
+// Write a change map into the checkout `dir` (the --no-push path): null deletes. All-or-nothing
+// on a write failure — the touched paths are journalled first and restored on any throw.
+export function writeChangesToDisk(dir, changes) {
+  const rels = Object.keys(changes);
+  const journal = openWriteJournal(dir, rels);
+  try {
+    for (const rel of rels) {
+      const abs = join(dir, rel);
+      if (changes[rel] === null) {
+        rmSync(abs, { force: true });
+        continue;
+      }
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, changes[rel]);
+    }
+  } catch (e) {
+    journal.rollback();
+    throw e;
+  }
+}
+
+// The freshest origin/master tip as a tree: the pre-publish view the record/repin flows run their
+// refusal checks against (what the old coord-checkout `prepare`/`gate` read). The publish itself
+// re-reads the tip on every attempt.
+export function originTipTree(MAIN) {
+  const env = { HUSKY: '0' };
+  gitWithLockRetry(
+    MAIN,
+    ['fetch', '--quiet', 'origin', '+refs/heads/master:refs/remotes/origin/master'],
+    { env },
+  );
+  const tip = String(
+    coordGit(MAIN, ['rev-parse', '--verify', 'refs/remotes/origin/master^{commit}'], { env }),
+  ).trim();
+  return readerTree(MAIN, treeReaderAt(MAIN, tip));
+}
+
 // The session entry OWNING the slug — shared resolver with done-worktree.mjs
 // (done-worktree-lib.resolveSessionEntry): `*.md` entries only, the frozen pre-205 archive
 // excluded, the anchored `**Branch:**` ownership line preferred over a bare mention, and an
@@ -181,7 +280,24 @@ export function findSessionFile(dir, slug, paths, tool = 'record', opts = {}) {
 // the per-family marker walk, newest first, including the candidates the resolver dropped as halt
 // states. Review round 2 (ae1b7d): the ref walk is the ONE shared resolveSessionChainOverRefs
 // done-worktree also drives. Null on no entry / ambiguity / owner conflict.
-export function findSessionEntryChain(dir, slug, paths, tool = 'record', { refs = ['HEAD'] } = {}) {
+export function findSessionEntryChain(dir, slug, paths, tool = 'record', opts = {}) {
+  // plan 5400: a tree resolves against ITS ref in its repo (a coordWrite reader's tip sha, or
+  // HEAD for a checkout) — no working tree is read.
+  if (isTree(dir)) {
+    return findSessionEntryChain(dir.repoDir, slug, paths, tool, {
+      refs: opts.refs ?? [dir.ref],
+    });
+  }
+  const { refs = ['HEAD'] } = opts;
+  // `git grep -l <sha>` prefixes hits with `<sha>:`; the resolver's ranking strips only the
+  // HEAD/origin/master prefixes, so a sha ref's own prefix is stripped here.
+  const stripRef = (ref, out) =>
+    /^[0-9a-f]{40}$/.test(ref)
+      ? String(out)
+          .split('\n')
+          .map((l) => (l.startsWith(`${ref}:`) ? l.slice(ref.length + 1) : l))
+          .join('\n')
+      : out;
   return resolveSessionChainOverRefs({
     refs,
     slug,
@@ -193,18 +309,21 @@ export function findSessionEntryChain(dir, slug, paths, tool = 'record', { refs 
     // review round 3 (41f896): only "no match" or a missing ref is an empty answer; any other grep
     // failure throws, and the shared chain resolver refuses on it with git's reason.
     grepFor: (ref) => (pattern, pathspec, mode) =>
-      grepOrNoMatch(() =>
-        git([
-          '-C',
-          dir,
-          'grep',
-          '-l',
-          mode === 'regex' ? '-E' : '-F',
-          pattern,
-          ref,
-          '--',
-          ...pathspec,
-        ]),
+      stripRef(
+        ref,
+        grepOrNoMatch(() =>
+          git([
+            '-C',
+            dir,
+            'grep',
+            '-l',
+            mode === 'regex' ? '-E' : '-F',
+            pattern,
+            ref,
+            '--',
+            ...pathspec,
+          ]),
+        ),
       ),
     readEntryFor: (ref) => (p) => git(['-C', dir, 'show', `${ref}:${p}`]),
   });
@@ -220,7 +339,9 @@ export function findSessionEntryChain(dir, slug, paths, tool = 'record', { refs 
 export function resolveMarkerSource(dir, slug, paths, family, tool, { refs, read } = {}) {
   const chain = findSessionEntryChain(dir, slug, paths, tool, refs ? { refs } : {});
   if (!chain) return null;
-  const reader = read || ((p) => [readFileSync(join(dir, p), 'utf8')]);
+  const reader =
+    read ||
+    (isTree(dir) ? (p) => [requireText(dir, p)] : (p) => [readFileSync(join(dir, p), 'utf8')]);
   const src = pickMarkerSourceEntry(family, slug, chain.entries, reader, {
     anchored: chain.anchored,
   });
@@ -321,12 +442,21 @@ export function readSessionCandidates(MAIN, sf, { strict = false } = {}) {
 // beats stale wherever it sits. With no current marker anywhere, the first PARSEABLE one wins —
 // unchanged from before, so a genuinely stale branch reports exactly what it used to.
 // `headPatchId` may be the memoized thunk every caller already holds.
-export function pickFreshestMarker(family, candidates, headSha, headPatchId = null) {
+// plan 4415 review dcf66c: `deltaCarry` (optional) is the live-check carry predicate, so a
+// candidate the land would carry counts as current here too.
+export function pickFreshestMarker(
+  family,
+  candidates,
+  headSha,
+  headPatchId = null,
+  deltaCarry = null,
+) {
   let firstParseable = null;
   for (const content of candidates) {
     const marker = parseMarkerAny(family, content);
     if (!marker) continue;
-    if (markerIdentityMatch(marker.sha, marker.patchId, headSha, headPatchId)) return marker;
+    if (markerIdentityMatch(marker.sha, marker.patchId, headSha, headPatchId, null, deltaCarry))
+      return marker;
     if (!firstParseable) firstParseable = marker;
   }
   return firstParseable;
@@ -412,8 +542,8 @@ export function parseDetailArg(argv) {
 // merge-base with origin/master are patch-id-identical carry the same reviewed content (a pure
 // re-sha). Shared by every family's repin gate and record-review's re-record disposition carry
 // so they can't drift (review 1775 [4]). Local git only over the ambient worktree —
-// deliberately NO fetch here: the routed record path was just freshened by
-// resolveCoordCheckout, repin freshens the ref itself BEFORE any lock, and a stale
+// deliberately NO fetch here: the routed record path fetches inside coordWrite's
+// publish, repin freshens the ref itself BEFORE any lock, and a stale
 // origin/master only ever refuses MORE (the diff would swallow master commits), never
 // accepts more. An in-lock fetch would also expose the shared coord-write lock to a hung
 // Windows GCM credential dialog (review 1775 [0] — the plan-810/774 class).
@@ -427,13 +557,25 @@ export function patchIdenticalDecision(oldSha, newSha, newPatchId = undefined) {
     headSha: newSha,
     oldPatchId: rangePatchId('.', oldSha),
     newPatchId: newPatchId === undefined ? rangePatchId('.', newSha) : newPatchId,
+    // plan 4338 R3: lazy — computed only when the range patch-ids differ.
+    catchUp: () => cleanCatchUp('.', oldSha, newSha),
   });
 }
 
 // Commit marker path(s) under MAIN — the local (--no-push) commit engine every family's
 // commit*Marker wrapper delegates to. Since plan 1286 this is ONLY the --no-push
 // (offline/test) path — the default record/disposition/repin flows route through
-// withCoordCheckout + coordWrite (atomic marker+push, no MAIN commit, no MAIN rebase).
+// coordWrite (atomic marker+push, no MAIN commit, no MAIN rebase).
+// plan 5400: commitMarkerCommit is the --no-push (local, offline/test) engine only; the default
+// (pushing) record path is coordWrite in runRecordFlow. The old default (a rebase of the shared
+// MAIN) went with the deleted rebase-push helper, so a push through this engine must be injected.
+function noPushOnlyEngine() {
+  throw new Error(
+    'record-marker: commitMarkerCommit has no default push (plan 5400) - pass noPush: true, or inject _push. ' +
+      'The landing path is coordWrite in runRecordFlow.',
+  );
+}
+
 // plan 980: the add + commit route through gitWithLockRetry (the same wrapper coordWrite
 // uses), so an index.lock / transient index-write retries instead of crashing (which
 // would mis-seam the land REVIEW_NEEDED/WIKI_CHECKPOINT). The no-op probe uses
@@ -452,7 +594,7 @@ export function commitMarkerCommit(
     noPush = false,
     _git = git,
     _gitRetry = gitWithLockRetry,
-    _push = pushMasterWithRebase,
+    _push = noPushOnlyEngine,
     retryOpts = {},
   } = {},
 ) {
@@ -514,19 +656,21 @@ export function makeCommitMarker(scope, { verdictKey = 'verdict' } = {}) {
 
 // The dry / --no-push / routed-default trichotomy every record-style write shares.
 // hooks:
-//   prepare(dir)        → { code } (refusal, returned verbatim) | payload ({ sf, … })
-//   mutateIn(dir, p)    → write the marker (+ any extras) into `dir`; MUST be idempotent
-//                         against coordWrite's freshen-and-retry (re-read the freshened
-//                         file each attempt — the session entry / sidecar is single-owner
-//                         per worktree, so a re-merge against the same inputs is stable)
-//   relPaths(p)         → paths to commit (default [p.sf])
+//   prepare(tree)       → { code } (refusal, returned verbatim) | payload ({ sf, … })
+//   mutate(tree, p)     → the `{ path: content | null }` change map for ONE attempt, computed
+//                         from `tree` and writing nothing (plan 5400). MUST be idempotent: the
+//                         routed publish re-runs it on every attempt against the exact tip it
+//                         lands on (re-read the tip's file each attempt — the session entry /
+//                         sidecar is single-owner per worktree, so a re-merge against the same
+//                         inputs is stable). `{}` = nothing to write (reported as a no-op).
+//   relPaths(p)         → paths the publish declares (the sparse-cone check; default [p.sf])
 //   commitMessage(p)    → commit subject
 //   dryLine(p)          → the [dry] preview line
 //   report(res, p)      → final console line + exit code
 export function runRecordFlow({ tool, MAIN, dry, noPush }, hooks) {
   const relPaths = hooks.relPaths || ((p) => [p.sf]);
   if (dry) {
-    const p = hooks.prepare(MAIN);
+    const p = hooks.prepare(diskTree(MAIN));
     if (p.code !== undefined) return p.code;
     console.log(hooks.dryLine(p));
     return 0;
@@ -535,44 +679,41 @@ export function runRecordFlow({ tool, MAIN, dry, noPush }, hooks) {
     // Local-only escape hatch (offline / tests): write + pathspec-commit on MAIN, no push.
     // Leaves MAIN's local master one commit ahead — heal-main / the next sanctioned push
     // carries it. The DEFAULT path below never touches MAIN.
-    const p = hooks.prepare(MAIN);
+    const tree = diskTree(MAIN);
+    const p = hooks.prepare(tree);
     if (p.code !== undefined) return p.code;
-    // plan 4021 review round 2 (27dc8a): the same contract coordWrite applies — an ARRAY returned by
-    // mutateIn is the authoritative path list for this write (a carried sidecar the declared list
-    // could not know about), an empty one is a clean no-op, anything else keeps the declared list.
-    const written = hooks.mutateIn(MAIN, p);
-    if (Array.isArray(written) && written.length === 0) return hooks.report({ noop: true }, p);
-    const res = commitMarkerCommit(MAIN, Array.isArray(written) ? written : relPaths(p), {
+    if (!hooks.mutate)
+      throw new Error(`${tool}: runRecordFlow needs the hook's mutate(tree, p) form`);
+    // The change map's keys are the authoritative path list for this write (a carried sidecar the
+    // declared list could not know about, plan 4021 review round 2 27dc8a); an empty map is a clean no-op.
+    const changes = hooks.mutate(tree, p);
+    const paths = Object.keys(changes);
+    if (paths.length) writeChangesToDisk(MAIN, changes);
+    if (!paths.length) return hooks.report({ noop: true }, p);
+    const res = commitMarkerCommit(MAIN, paths, {
       commitMsg: hooks.commitMessage(p),
       noPush: true,
     });
     return hooks.report(res, p);
   }
-  // plan 1286 (extended to every family by 1312 / 2033): the DEFAULT path runs the whole
-  // write against the DISPOSABLE coord-checkout under the coord-write lock
-  // (withCoordCheckout + coordWrite) — never the shared MAIN checkout. That makes
-  // marker+push ATOMIC (coordWrite rolls the commit back scoped on a failed push — no
-  // committed-but-unpushed "already recorded" confusion), and no retry ever rebases MAIN
-  // (the transient-detached-HEAD class every sibling saw).
-  return withCoordCheckout(
-    MAIN,
-    // plan 2393 lever 1: `lockCtx` hands the coord lock back after coordWrite's commit so the push
-    // + verify run unserialized. Safe — `hooks.report` is console output only, so coordWrite is the
-    // last mutation of the coord-checkout here.
-    (cdir, lockCtx) => {
-      const p = hooks.prepare(cdir);
-      if (p.code !== undefined) return p.code;
-      const res = coordWrite(cdir, {
-        relPaths: relPaths(p),
-        mutate: () => hooks.mutateIn(cdir, p),
-        message: hooks.commitMessage(p),
-        tool,
-        lockCtx,
-      });
-      return hooks.report(res, p);
-    },
-    { tool },
-  );
+  // plan 1286 (every family by 1312 / 2033), rebuilt for plan 5400: the DEFAULT path computes the
+  // whole write as blobs against origin/master and publishes it with coordWrite — never the
+  // shared MAIN checkout, no working tree, no coord-write lock. Marker+push is ATOMIC (one lease
+  // push of one commit; a failed push leaves nothing behind), and no retry ever rebases MAIN.
+  // `prepare` runs ONCE against the freshest tip for the refusal codes and the commit subject (the
+  // old pre-lock coord-checkout pass); `mutate` re-runs on every publish attempt.
+  if (!hooks.mutate) {
+    throw new Error(`${tool}: the routed record path needs the hook's mutate(tree, p) form`);
+  }
+  const p = hooks.prepare(originTipTree(MAIN));
+  if (p.code !== undefined) return p.code;
+  const res = coordWrite(MAIN, {
+    relPaths: relPaths(p),
+    mutate: (reader) => hooks.mutate(readerTree(MAIN, reader), p),
+    message: hooks.commitMessage(p),
+    tool,
+  });
+  return hooks.report(res, p);
 }
 
 // plan 1528 A1: mechanically re-pin a STALE marker (and any sha-pinned extras) to the
@@ -660,7 +801,7 @@ export function runRepinFlow(desc, argv) {
   };
 
   // Best-effort ref freshen FIRST — skipped under --no-fetch, the spine path: its
-  // repinShaPinnedMarkers fetches ONCE for all three families instead of once per
+  // repinAndReprove fetches ONCE for all four families instead of once per
   // subprocess (plan 2042), so the speculative no-marker case exits fetch-free there. A
   // STANDALONE repin keeps the pre-refactor fetch-BEFORE-pre-gate order (review 2042 [0]):
   // the pre-gate reads origin/master, and a marker recorded via the routed coord-checkout
@@ -716,7 +857,12 @@ export function runRepinFlow(desc, argv) {
     const marker = parseMarkerAny(fam, src.contents[0] ?? '');
     const pcode = markerPreCheck(marker, carryFrom ?? sf, src.halted);
     if (pcode !== undefined) return { code: pcode };
-    const d = patchIdenticalDecision(marker.sha, sha, headPatchId());
+    // plan 4668: review supplies its no-logic carry; other families keep the patch-id gate.
+    const d = (desc.patchIdenticalDecision ?? patchIdenticalDecision)(
+      marker.sha,
+      sha,
+      headPatchId(),
+    );
     if (!d.repin) {
       console.error(
         `${rtool}: REFUSED — ${d.why} (marker ${verdictOf(marker)} @ ${marker.sha.slice(0, 9)}, HEAD ${sha.slice(0, 9)})`,
@@ -743,27 +889,27 @@ export function runRepinFlow(desc, argv) {
     return { sf, marker, extra, carryFrom, identity };
   };
 
-  // Rewrite the marker (+ any sha-pinned extras) carrying verdict/detail verbatim with
-  // only the sha re-pinned. Returns the rel paths written.
+  // Rewrite the marker (+ any sha-pinned extras) carrying verdict/detail unchanged with
+  // only the sha re-pinned. Returns the `{ path: content }` change map for this attempt; it
+  // writes nothing (plan 5400), so a throw anywhere leaves no half-applied re-pin to roll back.
   //
   // plan 2743: the re-pin also STAMPS HEAD's range patch-id, which is what migrates a
   // legacy sha-only marker forward. Reaching here means the gate proved the patch-ids
   // identical, so this is the same content the review covered — and once the token is on
   // the line, the pre-check above short-circuits every LATER rebase of this branch, so a
   // marker can take this (commit-emitting) path at most once. Forward-only, no backfill.
-  const applyTo = (dir, sf, marker, identity) => {
-    const abs = join(dir, sf);
+  const applyTo = (tree, sf, marker, identity) => {
     // plan 4021 review round 2 (47c8b1/877e1b/755889/bf23ed/781252): the marker source is
-    // re-derived from the tree THIS attempt writes, not reused from gate time. A freshen-and-retry
-    // can change an entry's owner (the picker halts), let a sibling carry first (no fallback left,
-    // nothing to carry), or change the marker itself — which refuses, because the patch-id gate
-    // only ever approved the marker it read.
-    const fresh = resolveMarkerSource(dir, slug, cfg.paths, fam, rtool);
+    // re-derived from the tree THIS attempt writes, not reused from gate time. A retry on a newer
+    // tip can change an entry's owner (the picker halts), let a sibling carry first (no fallback
+    // left, nothing to carry), or change the marker itself — which refuses, because the patch-id
+    // gate only ever approved the marker it read.
+    const fresh = resolveMarkerSource(tree, slug, cfg.paths, fam, rtool);
     if (!fresh || fresh.src.halted || fresh.sf !== sf) {
       throw new Error(
         fresh?.src.halted
           ? markerSourceHaltMessage(rtool, fresh.src.halted)
-          : `${rtool}: the newest owned session entry is no longer ${sf} in ${dir} — nothing written; re-run.`,
+          : `${rtool}: the newest owned session entry is no longer ${sf} in ${tree.label} — nothing written; re-run.`,
       );
     }
     const carryFrom = fresh.src.fallback ? fresh.src.path : null;
@@ -780,79 +926,54 @@ export function runRepinFlow(desc, argv) {
         `${rtool}: the ${fam.label}: marker changed since the re-pin gate read ${verdictOf(marker)} @ ${marker.sha.slice(0, 9)} — nothing written; re-run.`,
       );
     }
-    // ── plan 2891 T6: a WRITE JOURNAL, not a marker-only rollback ────────────────────────────
-    //
-    // plan 2844 review [b797d0]/[0de93e]/[bca8b5]/[fa12e7] established the rollback: applyExtras
-    // can THROW (review's apply-time re-assert of the malformed-sidecar refusal probeExtras
-    // already gates on, for a sidecar that goes bad BETWEEN gate and apply), the marker is
-    // written FIRST, and an un-restored throw leaves a half-applied re-pin — on the --no-push
-    // path that write lands in MAIN's working tree with no commit following, so the marker reads
-    // re-pinned while its sidecar is untouched, committable later by accident, and a retry sees
-    // the marker as already current.
-    //
-    // What that rollback covered was the MARKER only. A family whose applyExtras mutates its
-    // extra files and THEN fails left those mutations behind — and a file it CREATED before
-    // failing was not even a candidate for restoration. Unreachable today (record-review is the
-    // one family implementing the hook, and it validates before it writes), so this is
-    // defence-in-depth: the family DECLARES up front, via `extraJournalPaths`, every path its
-    // applyExtras may touch; we snapshot each one BEFORE the first write and restore the lot on
-    // any throw — content for a file that existed, deletion for one that did not.
-    //
-    // Bytes, not text: a journal that round-tripped through a string decode could not promise to
-    // restore the file it read. A path we cannot snapshot for a reason OTHER than absence is
-    // marked unrestorable and left ALONE on rollback — guessing at content we never read is how
-    // a rollback becomes the corruption. (The concurrent-writer worry is bounded by the same
-    // thing that bounds every write here: the routed path owns a disposable coord-checkout under
-    // the coord lock, and coordWrite's assertCleanOutsidePathspec has already refused if anyone
-    // else left dirt on these paths; the --no-push path writes MAIN's tree, which is the
-    // caller's own.)
-    const journal = openWriteJournal(dir, [
-      sf,
-      ...(desc.extraJournalPaths ? desc.extraJournalPaths(sf) : []),
-    ]);
-    const rollback = () => journal.rollback();
-    // The marker's pre-write text comes from the journal's OWN snapshot rather than a second
-    // readFileSync: two reads of the same file can observe different content, and the upsert
-    // must be computed from exactly the bytes the rollback would restore.
-    let before = journal.bytesAt(0)?.toString('utf8');
-    if (before === undefined) {
+    // plan 5400: the old write journal (plan 2891 T6) existed to undo a half-applied disk write
+    // when applyExtras threw after the marker was written. The change map is only returned once
+    // every step has run, so there is nothing to undo: a throw here discards the attempt whole.
+    let before = tree.readText(sf);
+    if (before === null) {
       throw new Error(
-        `${rtool}: cannot read ${sf} in ${dir} — the session entry must exist to re-pin its marker.`,
+        `${rtool}: cannot read ${sf} in ${tree.label} — the session entry must exist to re-pin its marker.`,
       );
     }
+    // plan 4021 (review fb94f6): the carry joins the same change map — the family's extras are
+    // computed against `sf`, which is exactly where carryExtras writes.
+    const changes = {};
+    // a family hook's extras are a `{ path: content }` map; anything else is a hook bug and must
+    // refuse here rather than be dropped (an Object.assign of a number or array would not throw)
+    const asMap = (what, out) => {
+      if (out === null || typeof out !== 'object' || Array.isArray(out)) {
+        throw new Error(`${rtool}: ${what} must return a { path: content } map`);
+      }
+      return out;
+    };
+    if (carryFrom) {
+      before = carryMarkerForward(fam, rtool, slug, sf, carryFrom, before, fresh.src.contents[0]);
+      if (desc.carryExtras) {
+        Object.assign(changes, asMap('carryExtras', desc.carryExtras(tree, carryFrom, sf, slug)));
+      }
+    }
+    // review round 2 (998229/59ba2e): re-pin IN PLACE — only sha + patch-id move, so a carried
+    // (or any) marker keeps its review-round / scope / past-cap tokens.
+    const repinned = repinMarkerLine(fam, before, sha, headPatchId());
+    if (repinned === null) {
+      throw new Error(
+        `${rtool}: ${sf} carries no ${fam.label}: marker to re-pin in ${tree.label}.`,
+      );
+    }
+    changes[sf] = repinned;
     // plan 2838: the family's extras get the SLUG too — the review sidecar needs it both to
     // stamp its owner on a legacy record and to refuse a re-pin onto a stranger's (review [6]).
-    //
-    // The MARKER WRITE ITSELF is inside the guard (plan 2891 review round 1, CONFIRMED): it used
-    // to sit outside, so an ENOSPC/EIO thrown DURING that write — after the file had already
-    // been truncated — left a partial marker in MAIN's tree with no rollback, which is exactly
-    // the half-applied state this block exists to prevent. The rel-path list is inside for the
-    // same reason (re-review [angle-A]): `[sf, ...extras]` throws its own TypeError when a
-    // family returns a non-iterable, and that throw outside the guard would skip the rollback
-    // too. One `try` covers the marker write, the family's throw, and our use of its return.
-    try {
-      // plan 4021 (review fb94f6): the carry runs INSIDE the same journal — the family's extra
-      // journal paths are declared against `sf`, which is exactly where carryExtras writes.
-      const carried = [];
-      if (carryFrom) {
-        before = carryMarkerForward(fam, rtool, slug, sf, carryFrom, before, fresh.src.contents[0]);
-        if (desc.carryExtras) carried.push(...desc.carryExtras(dir, carryFrom, sf, slug));
-      }
-      // review round 2 (998229/59ba2e): re-pin IN PLACE — only sha + patch-id move, so a carried
-      // (or any) marker keeps its review-round / scope / past-cap tokens.
-      const repinned = repinMarkerLine(fam, before, sha, headPatchId());
-      if (repinned === null) {
-        throw new Error(`${rtool}: ${sf} carries no ${fam.label}: marker to re-pin in ${dir}.`);
-      }
-      writeFileSync(abs, repinned);
-      const extras = desc.applyExtras
-        ? desc.applyExtras(dir, sf, marker, sha, headPatchId(), slug)
-        : [];
-      return [...new Set([sf, ...carried, ...extras])];
-    } catch (e) {
-      rollback();
-      throw e;
+    // They read the tree WITH the carry applied, so a carried sidecar is the one that is re-pinned.
+    if (desc.applyExtras) {
+      Object.assign(
+        changes,
+        asMap(
+          'applyExtras',
+          desc.applyExtras(overlayTree(tree, changes), sf, marker, sha, headPatchId(), slug),
+        ),
+      );
     }
+    return changes;
   };
 
   const carriedNote = (g) => (g.carryFrom ? ` (carried forward from ${g.carryFrom})` : '');
@@ -862,7 +983,7 @@ export function runRepinFlow(desc, argv) {
     `chore(${desc.scope}): re-pin ${verdictOf(marker)} ${marker.sha.slice(0, 9)} → ${sha.slice(0, 9)} for ${slug} (patch-id-identical rebase, plan 1528)`;
 
   if (dry) {
-    const g = gate(MAIN);
+    const g = gate(diskTree(MAIN));
     if (g.code !== undefined) return g.code;
     console.log(
       `[dry] ${rtool}: would re-pin ${verdictOf(g.marker)} ${g.marker.sha.slice(0, 9)} → ${sha.slice(0, 9)} in ${g.sf}${carriedNote(g)}`,
@@ -871,10 +992,15 @@ export function runRepinFlow(desc, argv) {
   }
 
   if (noPush) {
-    const g = gate(MAIN);
+    const tree = diskTree(MAIN);
+    const g = gate(tree);
     if (g.code !== undefined) return g.code;
-    const paths = applyTo(MAIN, g.sf, g.marker, g.identity);
-    const res = commitMarkerCommit(MAIN, paths, { commitMsg: message(g.marker), noPush: true });
+    const changes = applyTo(tree, g.sf, g.marker, g.identity);
+    writeChangesToDisk(MAIN, changes);
+    const res = commitMarkerCommit(MAIN, Object.keys(changes), {
+      commitMsg: message(g.marker),
+      noPush: true,
+    });
     // Success line only on a real write (review 2042 [1] — a concurrent re-pin can make
     // this a no-op between gate() and the commit; don't claim a write that didn't happen).
     if (!res.noop)
@@ -884,36 +1010,26 @@ export function runRepinFlow(desc, argv) {
     return 0;
   }
 
-  return withCoordCheckout(
-    MAIN,
-    // plan 2393 lever 1: same seam as the record path above — only a console line follows.
-    (cdir, lockCtx) => {
-      const g = gate(cdir);
-      if (g.code !== undefined) return g.code;
-      const relPaths = desc.repinRelPaths ? desc.repinRelPaths(g) : [g.sf];
-      coordWrite(cdir, {
-        // The DECLARED list, fixed at gate time: it is what coordWrite's foreign-dirt
-        // pre-check measures against, and the fallback for a family whose mutate returns
-        // nothing. plan 2891 T2/T5 item (2): it is no longer what gets STAGED — `applyTo`
-        // returns the paths this attempt actually wrote, against the FRESHENED tree, and
-        // coordWrite stages those. A sidecar that appeared (or vanished) inside the retry
-        // window used to be missed (or `git add`-ed while absent, failing the whole write)
-        // because the gate-time list could not know about it.
-        relPaths,
-        lockCtx,
-        // Idempotent under coordWrite's freshen-and-retry: the upsert re-reads the freshened
-        // session file each attempt; any extra re-pin is deterministic for (marker, sha).
-        mutate: () => applyTo(cdir, g.sf, g.marker, g.identity),
-        message: message(g.marker),
-        tool: desc.tool,
-      });
-      console.log(
-        `${rtool}: re-pinned ${verdictOf(g.marker)} ${g.marker.sha.slice(0, 9)} → @ ${sha.slice(0, 9)} in ${g.sf}${carriedNote(g)} + pushed`,
-      );
-      return 0;
-    },
-    { tool: desc.tool },
+  // The gate runs ONCE against the freshest origin tip (the refusal codes and the commit subject,
+  // as the old pre-lock coord-checkout pass did); the publish then re-runs applyTo on every attempt.
+  const g = gate(originTipTree(MAIN));
+  if (g.code !== undefined) return g.code;
+  coordWrite(MAIN, {
+    // The DECLARED list, fixed at gate time: what the sparse-cone check measures. plan 2891 T2/T5
+    // item (2): it is not what gets PUBLISHED — `applyTo` returns the paths this attempt actually
+    // wrote, against the tip it lands on, so a sidecar that appeared (or vanished) inside the
+    // retry window is neither missed nor written while absent.
+    relPaths: desc.repinRelPaths ? desc.repinRelPaths(g) : [g.sf],
+    // Idempotent under the publish retry: the upsert re-reads the tip's session file each attempt;
+    // any extra re-pin is deterministic for (marker, sha).
+    mutate: (reader) => applyTo(readerTree(MAIN, reader), g.sf, g.marker, g.identity),
+    message: message(g.marker),
+    tool: desc.tool,
+  });
+  console.log(
+    `${rtool}: re-pinned ${verdictOf(g.marker)} ${g.marker.sha.slice(0, 9)} → @ ${sha.slice(0, 9)} in ${g.sf}${carriedNote(g)} + pushed`,
   );
+  return 0;
 }
 
 // The whole record-CLI main() for the SIMPLE (marker-only) families — wiki and
@@ -952,7 +1068,7 @@ export function runRecordMain(desc, argv) {
   // memoized thunk, resolved at the write below) so every refusal that precedes the write still
   // costs nothing — `git diff | git patch-id` over a whole branch is the most expensive call in
   // this module, and a rejected invocation writes nothing. Memoized rather than called inline
-  // because mutateIn is re-run by coordWrite's freshen-and-retry.
+  // because mutate is re-run by the publish retry.
   // plan 3447: the fetch-before-patch-id policy rides INSIDE that thunk (review findings
   // d52c68 / 11ea1e) — this shared flow backs record-wiki and record-conclusion, so without it
   // those two families stamped a patch-id against a never-refreshed origin/master and then read
@@ -963,22 +1079,18 @@ export function runRecordMain(desc, argv) {
   return runRecordFlow(
     { tool: desc.tool, MAIN, dry, noPush },
     {
-      // Resolve the session file against the GIVEN checkout dir, so the routed
-      // (coord-checkout) and --no-push/--dry (MAIN) paths share one resolver. Resolving
-      // against the FRESHENED coord-checkout (not stale MAIN) is what lets the DEFAULT
-      // path see a claim session entry that only just landed on origin.
-      prepare: (dir) => {
-        const sf = findSessionFile(dir, slug, cfg.paths, desc.tool);
+      // Resolve the session file against the GIVEN tree, so the routed (origin tip) and
+      // --no-push/--dry (MAIN) paths share one resolver. Resolving against the freshest origin
+      // tip (not stale MAIN) is what lets the DEFAULT path see a claim session entry that only
+      // just landed on origin.
+      prepare: (tree) => {
+        const sf = findSessionFile(tree, slug, cfg.paths, desc.tool);
         if (!sf) return { code: noSessionEntry(desc.tool, slug, cfg.paths) };
         return { sf };
       },
-      mutateIn: (dir, p) => {
-        const abs = join(dir, p.sf);
-        writeFileSync(
-          abs,
-          upsertMarker(fam, readFileSync(abs, 'utf8'), verdict, sha, detail, headPatchId()),
-        );
-      },
+      mutate: (tree, p) => ({
+        [p.sf]: upsertMarker(fam, requireText(tree, p.sf), verdict, sha, detail, headPatchId()),
+      }),
       commitMessage: () =>
         `chore(${desc.scope}): record ${verdict} @ ${sha.slice(0, 9)} for ${slug}${detailTail}`,
       dryLine: (p) =>

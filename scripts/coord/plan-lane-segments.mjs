@@ -1,37 +1,7 @@
-// scripts/coord/plan-lane-segments.mjs — the plan-basename exec-model marker vocabulary
-// (`FABLE-`/`SOL-`), extracted to a dependency-free LEAF module (plan 3341 code-review
-// follow-up).
-//
-// WHY a separate leaf: this vocabulary used to live only in
-// lint-filename-execmodel-drift.mjs, which imports `readFrontmatterScalar` /
-// `resolveLintChangeScope` FROM build-index-lib.mjs. build-index-lib.mjs needs the SAME
-// marker vocabulary to build its own basename-parsing regex —
-// `EVIDENCE_FLOOR_BASENAME_RX` — but build-index-lib.mjs importing FROM
-// lint-filename-execmodel-drift.mjs would be a genuine two-file import cycle
-// (lint-filename-execmodel-drift.mjs → build-index-lib.mjs → lint-filename-execmodel-drift.mjs).
-// Before this module existed, that cycle made the grammar fall back to a hand-written
-// `(FABLE-)?` alternation that never learned about `SOL-` — a live fail-open: a plan whose
-// category embeds the marker (`000-SOL-Pipe-slug.md`) mis-parsed as category "SOL"
-// (ungated) instead of "Pipe" (gated).
-//
-// Zero imports, by design: this module carries only the marker facts and the pure
-// predicates/fragments derived from them, so ANY module in this repo — including
-// lint-filename-execmodel-drift.mjs itself — can depend on it with no risk of a cycle.
-// A fourth segment-bearing lane is ONE new row in MARKERS below and nothing else
-// changes anywhere in this file.
-//
-// SINGLE-SOURCE (plan 3341 delta-review follow-up, keys 1a6a94/2efcd2/caed7c): every
-// marker string is spelled out exactly ONCE in this file — in MARKERS below. Before
-// this fix, hasFableSegment/hasSolSegment each hardcoded their own `^\d{3,}-FABLE-` /
-// `^\d{3,}-SOL-` regex literal, duplicating the SAME marker string MARKERS/
-// LANE_MARKER_ALTERNATION already carried — a rename at one site (say, LANE_SEGMENTS'
-// `marker` field) would leave the id-position regexes still matching the OLD literal:
-// filename validation would accept the new marker while title-stripping and drift
-// detection silently stopped recognising it. Every regex below (the two segment
-// predicates AND the alternation fragment) is now BUILT from MARKERS via
-// escapeRegExpLiteral + segmentRxFor, so a rename or a new lane is one edit to MARKERS
-// and nothing else in this module (or anywhere downstream of LANE_SEGMENTS /
-// LANE_MARKER_ALTERNATION) can disagree with it.
+// Legacy plan-basename markers, retained only for parsing existing names and category inputs.
+// Plan 5395: execModel frontmatter is the lane authority; writers add no marker.
+
+import { EXEC_LANE_NAMES } from './exec-lanes.mjs';
 
 // Escape a literal string for safe embedding in regex source — the one place a marker
 // string turns into regex syntax in this module. Every marker today is plain word
@@ -46,10 +16,22 @@ function escapeRegExpLiteral(s) {
 // single place a marker string is spelled out — every regex, predicate, and derived
 // export in this module (LANE_SEGMENTS, LANE_MARKER_ALTERNATION, hasFableSegment,
 // hasSolSegment) is generated FROM this list.
-const MARKERS = Object.freeze([
-  { lane: 'fable', marker: 'FABLE-' },
-  { lane: 'sol', marker: 'SOL-' },
-]);
+// `legacy: true` = readable forever, never written (a writer adds no marker for that lane).
+//
+// plan 5364: the LANE of each row comes from the lane table (exec-lanes.mjs), not a retyped
+// name — MARKER_BY_LANE is keyed by table lane, and a lane with no segment simply has no row.
+// The marker STRINGS are not lane names (the claude lane's is the legacy `FABLE-`), so they
+// stay spelled here, once.
+const MARKER_BY_LANE = {
+  claude: { marker: 'FABLE-', legacy: true },
+  sol: { marker: 'SOL-', legacy: false },
+};
+const MARKERS = Object.freeze(
+  EXEC_LANE_NAMES.filter((lane) => Object.hasOwn(MARKER_BY_LANE, lane)).map((lane) => ({
+    lane,
+    ...MARKER_BY_LANE[lane],
+  })),
+);
 
 // A segment sits directly after the numeric id, mirroring the id-parse lookahead
 // `/^(\d{3,})-(?=[A-Za-z])/` (build-index-lib.mjs's planIdOf) — every marker starts
@@ -95,19 +77,19 @@ function segmentTestFor(marker) {
 // comment above. `hasFableSegment`/`hasSolSegment` below look their rows up BY LANE, so
 // they are unaffected by this ordering; only positional/`find` access depends on it.
 export const LANE_SEGMENTS = Object.freeze(
-  markerRowsLongestFirst(MARKERS).map(({ lane, marker }) =>
-    Object.freeze({ lane, marker, test: segmentTestFor(marker) }),
+  markerRowsLongestFirst(MARKERS).map(({ lane, marker, legacy }) =>
+    Object.freeze({ lane, marker, legacy, test: segmentTestFor(marker) }),
   ),
 );
 
-// hasFableSegment/hasSolSegment stay named exports (every existing importer across the
-// repo — lint-filename-execmodel-drift.mjs, batches-view.mjs, done-worktree.mjs —
-// references them by name) but are now DERIVED from LANE_SEGMENTS (itself derived from
+// hasFableSegment/hasSolSegment stay named exports for legacy basename readers,
+// but are now DERIVED from LANE_SEGMENTS (itself derived from
 // MARKERS) rather than each hand-typing its own `^\d{3,}-FABLE-`/`^\d{3,}-SOL-` literal.
 // Mutually exclusive by construction: both predicates test the identical anchored
 // position for a DIFFERENT literal, so whatever text actually sits there can match at
 // most one of them.
-export const hasFableSegment = LANE_SEGMENTS.find((s) => s.lane === 'fable').test;
+// `FABLE-` is the legacy claude-lane marker: it is legal on any claude-lane plan, never required.
+export const hasFableSegment = LANE_SEGMENTS.find((s) => s.marker === 'FABLE-').test;
 export const hasSolSegment = LANE_SEGMENTS.find((s) => s.lane === 'sol').test;
 
 // Sort markers LONGEST-FIRST — critical because regex alternation (`A|B`) matches the

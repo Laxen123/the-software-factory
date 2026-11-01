@@ -3,6 +3,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   setStatusLine,
+  preserveStoredStatus,
+  renderPlanStatus,
+  lifecyclePlanStatus,
   dropBlockedBy,
   stampPromotedStatus,
   statusTokenForStage,
@@ -772,4 +775,101 @@ test('grillQuestionsSection: returns the raw section text, or "" when the body c
   assert.match(section, /2\. two/);
   assert.ok(!section.includes('## Next'));
   assert.equal(grillQuestionsSection('# T\n\nno such section\n'), '');
+});
+
+// plan 4502 S2: the close-out promoter's provenance — the promoted Status line names the land
+// that cleared the plan, so a drain or the operator can re-check it after the Blocked-by line
+// (its only previous trace) is dropped.
+test('plan 4502: stampPromotedStatus with unblockedBy names the unblocking land as `unblocked-by: <id> @ <sha>`', () => {
+  const c = [
+    BANNER,
+    '',
+    '**Status:** ⏳ WAITING — blocked.',
+    '**Blocked-by:** plan 3945',
+    '',
+    '# T',
+  ].join('\n');
+  const out = stampPromotedStatus(c, {
+    target: 'ready',
+    fromStatus: 'waiting-blocked',
+    date: '2026-10-04',
+    unblockedBy: { id: '3945', sha: '20adcd3ec24' },
+  });
+  assert.match(
+    out,
+    /\*\*Status:\*\* 📋 READY — re-filed waiting-blocked→ready 2026-10-04 \(unblocked-by: 3945 @ 20adcd3ec24\)\./,
+  );
+  assert.ok(!out.includes('**Blocked-by:**'));
+  // idempotent: a re-stamp with the same inputs is byte-identical
+  assert.equal(
+    stampPromotedStatus(out, {
+      target: 'ready',
+      fromStatus: 'waiting-blocked',
+      date: '2026-10-04',
+      unblockedBy: { id: '3945', sha: '20adcd3ec24' },
+    }),
+    out,
+  );
+});
+
+test('stampHeartbeatRun resets live cloud-land state on re-file (plan 4828)', () => {
+  const body =
+    HEARTBEAT_BODY.replace(
+      'heartbeat: 7',
+      'heartbeat: 7\nlandCloudExec: true\nadoptBranch: worktree-old\nlandBounces: 2',
+    ) +
+    '\n## Cloud-land hand-off 2026-07-11\nHand-off text.\n## Cloud-land bounce 2026-07-11\nBounce text.\n';
+  const args = {
+    runDate: '2026-07-11',
+    nextDate: '2026-07-18',
+    sessionN: '1400',
+    mergeSha: 'abc1234',
+  };
+  const out = stampHeartbeatRun(body, args);
+  assert.doesNotMatch(out, /^(?:landCloudExec|adoptBranch|landBounces):/m);
+  assert.doesNotMatch(out, /^## Cloud-land (?:hand-off|bounce)/m);
+  assert.ok(
+    out.endsWith(
+      '\n## Past cloud-land hand-off 2026-07-11\nHand-off text.\n## Past cloud-land bounce 2026-07-11\nBounce text.\n',
+    ),
+  );
+  assert.match(out, /^\*\*Blocked-by:\*\* 2026-07-18 weekly cadence/m);
+  assert.match(out, /^\*\*Trip-date:\*\* 2026-07-18/m);
+  assert.match(
+    out,
+    /WAITING-DATE — parked until 2026-07-18\. Last run: 2026-07-11 \(session 1400, landed `abc1234`\)/,
+  );
+  assert.equal(stampHeartbeatRun(out, args), out);
+});
+
+test('Status is a read overlay; lifecycle writers retain the historical block and policy lane', () => {
+  const before =
+    '---\nlane: fast\nsummary: "**Status:** decoy"\n---\n# Plan\n\n**Status:** 📋 READY — historical.\n**Previous status:** preserved history\n\nBody\n';
+  const next = before
+    .replace('📋 READY — historical.', '✅ COMPLETED — now.')
+    .replace('Body', 'Changed body');
+  assert.equal(preserveStoredStatus(before, next), before.replace('Body', 'Changed body'));
+  const rendered = renderPlanStatus(before, '⏸ PAUSED');
+  assert.match(rendered, /lane: fast/);
+  assert.match(rendered, /summary: "\*\*Status:\*\* decoy"/);
+  assert.match(rendered, /Status:\*\* ⏸ PAUSED\n\*\*Previous status:\*\* preserved history/);
+  assert.equal(before.includes('historical.'), true);
+  assert.equal(
+    preserveStoredStatus('# No status\n', '# No status\n\n**Status:** READY'),
+    '# No status\n\n',
+  );
+});
+
+test('Status preservation retains new explicit override history without replacing prior annotations', () => {
+  const old = '# Plan\n\n**Status:** READY\n**Previous status:** old history\n';
+  const rewritten =
+    '# Plan\n\n**Status:** IN PROGRESS\n**Previous status:** READY\n**Override:** operator pickup\n';
+  const stored = preserveStoredStatus(old, rewritten);
+  assert.equal(stored, old.trimEnd() + '\n**Override:** operator pickup\n');
+  assert.equal(preserveStoredStatus(stored, rewritten), stored);
+});
+
+test('lifecycle labels honor configured waiting folder names', () => {
+  assert.equal(lifecyclePlanStatus('frozen', 'archive', { waitingBlocked: 'frozen' }), '⏸ FROZEN');
+  assert.equal(lifecyclePlanStatus('archive'), '✅ COMPLETED');
 });

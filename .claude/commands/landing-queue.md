@@ -4,6 +4,14 @@ description: Show the plan-504 landing queue as a quick human-readable FIFO tabl
 
 # /landing-queue
 
+**Current plan reads:** use `node scripts/plan-store-ref.mjs list --repo <checkout>`
+(or `read <id-or-exact-path> --repo <checkout>`) and the read-only renderers below.
+The returned snapshot owns current lifecycle/body and board state; the familiar
+plan folders and board file are rendered views. Never substitute their tracked or
+on-disk copies after an authority fault. Explicit historical Git/source evidence
+keeps its specified commit. Continue using the existing writer commands for edits.
+
+
 Render the cross-session landing queue (the plan-504 FIFO ordering layer for `done-worktree` lands) as a scannable table, instead of the raw one-line-per-entry `status` output.
 
 User invocation: `$ARGUMENTS`
@@ -39,7 +47,7 @@ This step is **read-only**. The renderer only spawns `status --json`; it perform
 If `$ARGUMENTS` is empty, stop after Step 1. Otherwise, the head slot holds the land mutex until it dequeues — a head whose session has died blocks everyone behind it. Probe whether the head (`# 1`) is a **live land** or a **stale head**:
 
 1. **Heartbeat age** — `node scripts/landing-queue.mjs status <head-slug> --json` already showed it's head; the raw `status` line shows its `heartbeat=` ISO. A heartbeat equal to its enqueue time (never bumped) is a soft staleness signal. **Do NOT run `heartbeat` yourself** — that resets the staleness clock and masks a dead head.
-2. **Board row** — search `handoff-board.md` for the head slug. `🟢 LANDING` = actively mid-merge (healthy). `🔄 ACTIVE` / `⏸ PAUSED` while at the head of the queue is suspicious (enqueued to land but not landing).
+2. **Board row** — search the configured `boardFile` ([coord-config.mjs](../../scripts/coord/coord-config.mjs)), consumed by [in-progress-board.mjs](../../scripts/project/in-progress-board.mjs); in this repo it is [docs/handoff/board.md](../../docs/handoff/board.md). Find the head slug. `🟢 LANDING` = actively mid-merge (healthy). `🔄 ACTIVE` / `⏸ PAUSED` while at the head of the queue is suspicious (enqueued to land but not landing).
 3. **Plan folder** — `docs/superpowers/plans/in-progress/<slug>.md` present (not yet landed) vs `archive/<slug>.md` (already landed → orphan queue entry the next queue op self-heals).
 4. **Branch merged** — `git merge-base --is-ancestor worktree-<slug> origin/master` (exit 0 = merged).
 5. **Commit recency** — `git show -s --format="%cr" worktree-<slug>` (last commit age) and the head of the branch.
@@ -48,9 +56,9 @@ Report a one-line verdict: **live land** (board `🟢 LANDING` and/or recent com
 
 ## Sleeping until your turn (a waiting land session)
 
-This command is the human *viewer*. A **session** waiting for its own land slot (it enqueued, isn't head, and the spine seamed `QUEUE_WAIT`) should not poll in-context — launch `node scripts/landing-queue-watch.mjs <slug>` via Bash `run_in_background: true` and end the turn. The watcher polls `status` in a detached process at zero token cost and exits at head (exit 0; 3 GONE / 4 TIMEOUT), re-invoking the session to re-run `done-worktree <slug>`. Pattern + the `ScheduleWakeup` dead-man fallback: `docs/coord/landing-queue.md` (plan 968).
+This command is the human *viewer*. A **session** waiting for its own land slot (it enqueued, isn't head, and the spine seamed `QUEUE_WAIT`) should not poll in-context — launch `node scripts/landing-queue-watch.mjs <slug>` via Bash `run_in_background: true` and end the turn. The watcher polls `status` in a detached process at zero token cost and exits at head (exit 0; 3 GONE / 4 TIMEOUT), re-invoking the session to re-run `done-worktree <slug>`. Pattern + the `ScheduleWakeup` dead-man fallback: [landing queue procedure](../../docs/coord/landing-queue.md) (plan 968).
 
-**The flagless command above IS the keep-hot one (plan 2551).** The watcher rebases your branch onto each new `origin/master` and re-validates the gates during the wait, so you reach head HOT and fast-path past the rebase + gate battery inside the head slot. Do not add `--keep-hot` (accepted, but a no-op), and never put `--pure-poll` in a wait recipe — that opt-out exists for read-only observation of a queue you must not mutate, and a land that waits cold arrives at head needing the full battery, blows the plan-1528 8-min head cap, and is requeued to the tail.
+**The watcher only waits (plan 5282, 2026-10-26).** A land is a merge that runs no tests, so nothing needs warming: the watcher no longer rebases your branch or re-validates gates during the wait (the keep-hot pass of plans 972 and 2551 is gone). Never put `--pure-poll` in a wait recipe — that opt-out exists for read-only observation of a queue you must not mutate.
 
 ## Rules
 

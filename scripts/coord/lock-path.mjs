@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // scripts/coord/lock-path.mjs — the shared git-common-dir lock-path resolution behind
-// `landing-lock.mjs`, `battery-lock.mjs`, and `worktree-lock.mjs` (plan 2478).
+// `battery-lock.mjs` and `worktree-lock.mjs` (plan 2478; the retired same-PC seed lock was a third until plan 5398).
 //
 // WHY: all three locks independently resolve their lockfile to the same rendezvous — the
 // SHARED `.git` common dir (`git rev-parse --git-common-dir`, absolutised) — so every worktree

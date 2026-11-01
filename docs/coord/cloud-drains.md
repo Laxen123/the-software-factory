@@ -1,5 +1,10 @@
 # Running with nobody watching
 
+**Cloud push and land coverage (plan 5282, 2026-10-26):** a cloud push runs the same name-paired
+tests of its own commits' files as a local one, once, with no wall clock, and never fails on a red;
+the land runs no tests at all (`docs/coord/land-spine.md`). The daily full-suite routine supplies
+the backstop for everything a push cannot see.
+
 An agent session running unattended — on a schedule, in a sandbox, with no human reading its output
 as it works — cannot ask for help mid-task. If it takes an action that would normally pause for a
 human's yes, there is no one there to click yes: the session simply sits, silent, until whatever
@@ -151,11 +156,15 @@ renumbered or reused for a different meaning.
    from the repository a drain checks out.
 5. **Machine-wide state on a human's own workstation** — local resource mutexes, machine-wide
    telemetry, the human's running dev servers or parallel local sessions.
+   A thin keyed store or stored pass run with its shared R2 copy (plan 5210) is not machine-local, so a plan whose only #5 reason is the stored-input proof is not `false` on that ground.
 6. **Human-as-oracle.** A decision the item explicitly routes to a human, or an action needing that
    human's own credentials or logged-in accounts. **Front-load first:** if the human's input depends
    only on a cheap read-only computation, the review pass computes it and asks (or parks) with the
    result attached, and the routed mid-run decision disappears. `false` under #6 is for exchanges
    that genuinely depend on mid-implementation state.
+   A mid-run approval of a committed proposal, declared as an approval gate and applied by an
+   allow-listed tool from a committed approval record, is a park, not human-as-oracle; #6 still
+   covers live back-and-forth, the human's own accounts, and decisions that change what gets built.
 7. **Work that writes under `.claude/**`** — settings, commands, workflows. The harness raises a
 safety ask with no approver in an unattended run, and the session freezes until its window dies
 (observed freezes ran for hours). Do not rely on remembering this one: the stamp tool REFUSES a
@@ -177,7 +186,11 @@ routed through `node scripts/apply-workflow-file.mjs`, a tool call that raises n
    parked on exactly this: a staging build-command update refused as "Modify Shared Resources").
    Where the repository ships a narrowly scoped tool for such a change and allow-lists exactly that
    tool in the committed `.claude/settings.json`, an item whose only live-infra step goes through it
-   stays `true`; the project's own staging runbook names the instance (plan 4261). Do NOT weaken the
+   stays `true`; the project's own staging runbook names the instance (plan 4261).
+   Extension made 2026-10-25, not a reading of the old text: this allow-listed-tool clause also
+   keeps an item `true` for a data write from a committed approval record through
+   `node scripts/approval-gate.mjs apply <plan> --gate <id>`.
+   Do NOT weaken the
    classifier to route around this — it blocking these writes is correct, and the attended lane is
    the design. Three facts about the classifier worth budgeting for: delegated authority does not
    clear it (only a direct human instruction naming that exact action does — design around it, or
@@ -193,7 +206,7 @@ that maps to no number is not a reason, and the item is `true`.
 **Never valid `false` reasons**, each over-applied once and corrected:
 
 - "Judgment work" or heavy-model reasoning — the heavy unattended lane exists for exactly that.
-- Writes to the shared authoritative dataset — the scoped landing mutex covers an unattended land
+- Writes to the shared authoritative dataset — the landing-queue head plus the refused stale push cover an unattended land
   like any other.
 - Plain HTTP fetches — unattended environments have egress.
 - "Validation needs live multi-session machinery" — check the item's OWN acceptance criteria;
@@ -398,53 +411,24 @@ without a trace — is strictly worse in every case: it either wastes the whole 
 budget on a wall it cannot climb, or it destroys the visibility this entire document exists to
 preserve.
 
-## Chunking a job that is too big for one foreground window
+## A job too big for one foreground window
 
-An unattended session's foreground calls are capped at some fixed wall-clock limit, and the heaviest
-verification or build steps can genuinely run longer than that cap even when everything is healthy —
-the job is not stuck, it is just long. Treating an overrun as a failure and forcing a full hand-off
-every time would waste the escape hatch on a routine, expected case. The better answer is for the
-check itself to **chunk under a shared deadline**: run for as much of the window as it safely can,
-record exactly how much of the work is provably done, and — instead of failing outright — report
-plainly that it needs another pass, naming what already succeeded. The unattended session's response
-to that report is mechanical: push the same, unchanged commit again, which resumes exactly where the
-previous pass stopped rather than restarting from zero. A handful of such rounds converging cleanly
-is normal; only a check that is not actually making progress across rounds is a real problem, worth
-escalating through the normal escape hatch instead of repeating forever.
+An unattended session's foreground calls are capped at a fixed wall-clock limit. The push and the
+land are kept small enough to fit inside it: the land is a merge and runs no tests, and the push
+runs only the tests paired with the files its own commits changed. A push whose tests still do not
+finish inside one call is handed back through the escape hatch above, never backgrounded and never
+re-pushed blind.
 
-The details that make this safe rather than a loop:
-
-- **Three outcomes, told apart by a marker line, not by prose.** A chunked round prints a
-  machine-readable marker naming the outcome and the gate (for example
-  `MARKER prepush-outcome=CHUNKED gate=<gate>`) followed by a plain instruction to re-push the SAME
-  commit — no rebase, no hook bypass, no diagnosis, because a content-keyed ledger already recorded
-  what that round proved. A genuinely failing check prints no marker at all; its absence is the
-  third state.
-- **Non-convergence is bounded in code.** Each chunked round is scored against the ledger: two
-  consecutive rounds that bank ZERO new units of work on the same content print a different marker
-  (`NON_CONVERGENT`) and an explicit STOP — do not push the same commit again, it will bank nothing.
-  Isolate or fix the one unit that cannot finish inside a single window, or raise the window for one
-  push if the work is healthy but too big, then push a DIFFERENT commit. The tally is keyed on a hash
-  of the check's own input closure, never on the commit id: a commit that changes the check's inputs
-  starts a fresh tally, while an unrelated commit keeps the old one — otherwise a stuck check could be
-  laundered back to "chunked" by a commit that never touched the unit causing it.
-- **The same loop runs at land time**, through the landing spine rather than the push hook: the land
-  reports a chunked seam and the session re-invokes the same land. A chunk-resume is progress, never a
-  proof — it does not count as the check having passed.
-- **The deadline is anchored at process start, not at the first chunked step.** A land spends real
-  time on earlier phases (preflight, a build, other gates) before its first chunkable check; a
-  deadline stamped only when that check starts leaves those phases uncounted, and the window can then
-  expire AFTER the tool's own hard cap has already killed the call, so the chunk report never speaks.
-  The shared budget covers everything up to and including the chunked checks, deliberately leaving
-  headroom under the hard cap for the bookkeeping that follows. Earlier phases derive their own
-  timeouts from what is left of the same budget and report "chunked" instead of "failed" when they
-  run out, and a phase that retires nothing twice on the same commit reports non-convergence naming
-  the real cause — the phases before it are eating the window, or the check cannot fit inside one.
 - **The binding instruction lives in the unattended prompt itself.** If the prompt's hard-limits
   paragraph says "hand the job back when it overruns one foreground call" and overrides any
-  conflicting instruction elsewhere, then a chunking rule written only in a separate doc is, by
-  construction, overridden. State the chunk-and-repeat rule inside the prompt, ahead of the hand-back
-  rule, and narrow the hand-back to an overrun with NO chunk report.
+  conflicting instruction elsewhere, then a rule written only in a separate doc is, by
+  construction, overridden. Anything the session must do differently on an overrun belongs inside
+  the prompt, ahead of the hand-back rule.
+
+History: until 2026-10-26 the heaviest checks chunked under a shared per-call deadline, printed a
+`CHUNKED` or `NON_CONVERGENT` marker, and the session re-pushed or re-invoked the land to resume
+them from a ledger. That loop, its markers and its ledgers were deleted with the land's tests
+(plan 5282).
 
 ## The hard limit: never end a turn with live background work
 
@@ -482,16 +466,15 @@ stake has to be trivially distinguishable from every other kind of failure.
 
 ## Common mistakes
 
-| Mistake                                                                                    | Why it bites                                                                                                                             |
-| ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Defaulting new work to "may not run unattended" until proven safe                          | The wrong-exclusion failure is silent and permanent — an exiled task just sits, invisibly, in a lane nobody attends to.                  |
-| Re-deriving eligibility from a prose description of the work item, per firing              | A hand-rolled check mis-fires both ways: it picks work it cannot actually do, and it skips work over an incidental word match.           |
-| Staking a marker only once the work is finished                                            | Protects nothing — the collision window is between two sessions both _deciding_ to take a unit, not between two sessions finishing it.   |
-| Treating a staking collision as an error to retry                                          | It is information ("someone already has this"), not a fault — retrying past it duplicates work the marker exists to prevent.             |
-| Going quiet instead of publishing a heartbeat when a push is rejected                      | A blocked, still-working session becomes indistinguishable from one that never started, and its claim gets reclaimed out from under it.  |
-| Releasing a claim or moving a work item's status before writing the hand-off note          | Opens a window where the item looks freely available with no note yet describing that real work already exists on a branch.              |
-| Backgrounding a job the session cannot finish in one foreground call                       | Nothing is watching a background job in an unattended session — it will never be noticed if it fails, because no one is there to notice. |
-| Treating a routine multi-round chunked verification as a failure requiring a full hand-off | Wastes the escape hatch on an expected case — chunking exists precisely so a long, healthy job does not need one.                        |
+| Mistake                                                                           | Why it bites                                                                                                                             |
+| --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Defaulting new work to "may not run unattended" until proven safe                 | The wrong-exclusion failure is silent and permanent — an exiled task just sits, invisibly, in a lane nobody attends to.                  |
+| Re-deriving eligibility from a prose description of the work item, per firing     | A hand-rolled check mis-fires both ways: it picks work it cannot actually do, and it skips work over an incidental word match.           |
+| Staking a marker only once the work is finished                                   | Protects nothing — the collision window is between two sessions both _deciding_ to take a unit, not between two sessions finishing it.   |
+| Treating a staking collision as an error to retry                                 | It is information ("someone already has this"), not a fault — retrying past it duplicates work the marker exists to prevent.             |
+| Going quiet instead of publishing a heartbeat when a push is rejected             | A blocked, still-working session becomes indistinguishable from one that never started, and its claim gets reclaimed out from under it.  |
+| Releasing a claim or moving a work item's status before writing the hand-off note | Opens a window where the item looks freely available with no note yet describing that real work already exists on a branch.              |
+| Backgrounding a job the session cannot finish in one foreground call              | Nothing is watching a background job in an unattended session — it will never be noticed if it fails, because no one is there to notice. |
 
 ## Costs and limits
 
@@ -514,3 +497,7 @@ delegated worker rather than a whole unattended session; `review.md` for what an
 session's own review step must and must not skip; `landing-queue.md` and `land-spine.md` for the
 deterministic merge path an unattended session lands through; `claims.md` for the general
 claim/release mechanics the marker convention here specializes.
+
+To set up the cloud side itself (connecting the repository, creating environments and choosing
+their network level, the token file and its sync script, and scheduled routines), read
+[`cloud-setup.md`](cloud-setup.md).

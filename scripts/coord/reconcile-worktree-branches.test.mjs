@@ -1,9 +1,11 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/coord/reconcile-worktree-branches.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { claimRef, legacyClaimRef } from './coord-refs.mjs';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -21,6 +23,9 @@ import {
   staleClaimRemediation,
   buildReport,
 } from './reconcile-worktree-branches.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // plan 338 (see coord-git.test.mjs): git exports GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE /
 // GIT_OBJECT_DIRECTORY / GIT_COMMON_DIR / GIT_NAMESPACE into hook subprocesses — clear them so
@@ -379,7 +384,7 @@ test('buildReport: judges a local+remote drain seed from the remote tip', () => 
 //     - a worktree DIR husk (.claude/worktrees/9007-test-husk — no .git, unregistered)
 //     - a MERGED branch (worktree-9001-x, tip == master, no protecting plan)
 //     - a DIVERGED-ARCHIVED branch (worktree-9002-x, an extra commit + plan 9002 in archive/)
-//     - a local-only STALE CLAIM ref (refs/claims/9003, plan 9003 in archive/)
+//     - a local-only STALE CLAIM ref (coord/claims/9003, plan 9003 in archive/)
 //   DO-NOT-TOUCH (one of each guard mechanism):
 //     - a `staging` branch (merged into master) — never even enumerated (not `worktree-*`)
 //     - worktree-9004-x: merged, but plan 9004 holds a LIVE claim ref on origin
@@ -435,7 +440,7 @@ function makeFixtureRepo() {
 
   // DO-NOT-TOUCH: worktree-9004-x — merged, protected by a LIVE origin claim ref (no plan file).
   g('push', '-q', 'origin', `${masterSha}:refs/heads/worktree-9004-x`);
-  g('push', '-q', 'origin', `${masterSha}:refs/claims/9004`);
+  g('push', '-q', 'origin', `${masterSha}:${claimRef('9004')}`);
 
   // DO-NOT-TOUCH: worktree-9005-x — merged, protected by its plan being parked in in-progress/
   // AND by a REGISTERED linked worktree checked out onto it.
@@ -455,9 +460,9 @@ function makeFixtureRepo() {
   g('fetch', '-q', 'origin');
 
   // KILL: refs/claims/9003 — LOCAL-ONLY (never pushed to origin), plan 9003 is archived.
-  g('update-ref', 'refs/claims/9003', masterSha);
+  g('update-ref', claimRef('9003'), masterSha);
   // DO-NOT-TOUCH: refs/claims/9006 — LOCAL-ONLY too, but plan 9006 is NOT archived (ready/).
-  g('update-ref', 'refs/claims/9006', masterSha);
+  g('update-ref', claimRef('9006'), masterSha);
 
   // KILL: a worktree DIR husk — a bare directory with no .git pointer and no admin entry.
   const huskDir = join(mainDir, '.claude', 'worktrees', '9007-test-husk');
@@ -544,11 +549,9 @@ test('buildReport: end-to-end fixture — exactly the four kill items, none of t
     );
     assert.equal(report.divergedArchivedBranches[0].remediation, null);
     assert.ok(
-      // plan 3756: the remediation must name the ref that ACTUALLY exists locally. This
-      // fixture's stale ref is in the RETIRED namespace, so deriving the name from the plan id
-      // would hand the operator a delete of a ref that is not there — a no-op that leaves the
-      // debris behind and reports success.
-      report.staleClaimRefs[0].remediation.includes(`git update-ref -d ${legacyClaimRef('9003')}`),
+      // plan 3756: the remediation must name the ref that ACTUALLY exists locally (plan 5364:
+      // always the branch-shaped namespace now; the retired one is no longer listed).
+      report.staleClaimRefs[0].remediation.includes(`git update-ref -d ${claimRef('9003')}`),
     );
 
     // The 9005 worktree dir is genuinely registered (has both signals) — sanity-check the

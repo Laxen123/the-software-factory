@@ -1,59 +1,28 @@
-// scripts/coord/land/close-out.mjs — plan 3961 T3.1: the land spine's close-out phase, moved
-// out of scripts/done-worktree.mjs behaviour-identical (parity proven by this migration's
-// parity-test suite against committed goldens, plus the full legacy test suite, both unchanged
-// by this move).
-//
-// WHAT THIS MODULE OWNS. The close-out phase of the file header's five-phase landing sequence:
-// idempotent board-row removal (single-plan and batch), the plan-file archive move (or a
-// plan-1329 heartbeat re-file to waiting-date/), the ONE close-out commit + push (single-plan and
-// batch), waiting-blocked/ promotion of newly-unblocked dependents, `→ open new plan`
-// carry-forward minting, and post-push verification that every removed board row / archived plan
-// actually reached origin/master (plan 1508). It is generic — no project-specific vocabulary
-// anywhere in this file. One comment below names a real drain-run.mjs function whose own name
-// contains a listed word; it carries the gate's `core-noun-ok:` waiver with the reason.
-//
-// HOW THIS MODULE REACHES THE REST OF THE WORLD. A non-test module under scripts/coord/ may
-// import only scripts/coord/** and node: builtins (Rule 3,
-// docs/coord/scripts-layout.md) — so every one of the ~25 plain scripts/*.mjs modules
-// this code used to reach directly is instead read off the bound dependency container,
-// `landDeps()` (scripts/coord/land/deps.mjs), AT CALL TIME, inside each function — never at
-// module top level. The container is bound once, by done-worktree.mjs's own `bindLandDeps({…})`
-// call, before any land runs; reading it at module load here (rather than inside each function)
-// would run before that bind and throw. `D` (this module's convention: `const D = landDeps();`
-// as the first line of every function that needs it) is the same one-letter binding every other
-// scripts/coord/land/*.mjs core module uses for the same reason.
-//
-// THE `spine` GROUP. A handful of functions Block A calls are NOT here, deliberately: `emitSeam`
-// (process.exit + spine-wide mutex/queue mutation), `coordStep` (closes over private
-// module-level test-fakery state), `findSessionFile` (closes over a private memoization
-// cache), `tryStep` (shared with teardown/resume, not close-out's alone), `resolvePlanRelForSlug`
-// (a small pure helper with an outside, non-close-out spine call site), and — close-out-only by
-// call count but outside this move's audited contiguous block — `gateProbe`, `hasStagedChanges`,
-// `closeOutCommitAtHead`, and `regenIndex`. `pushMaster` specifically cannot move at all:
-// the legacy module's own test suite source-inspects it by literal text
-// (`source.indexOf('function pushMaster(MAIN)')`). All of these stay in done-worktree.mjs and
-// reach this module's callers through `D.spine.*`, exactly like `D.L.*` / `D.coordGit.*` / etc.
-// `dequeueQueueIfHeld` — a T3.1-era member of this same NOT-here list — moved to
-// scripts/coord/land/queue.mjs at plan 3961 T3.3 and is imported directly below (a
-// sibling-core-module reach, needing no container): it never actually closed over the
-// test-fakery state coordStep does, so it was misdescribed here even before it moved.
-//
-// EXPORTS. `closeOut`, `readBoardFile`, `resolveBatchLandingRow`, and
-// `recoverBatchStateFromPriorSidecar` are called by the spine itself (runCloseOutIsolated /
-// phaseCloseOut / phasePreflight in done-worktree.mjs) as well as by tests. `archiveBatchMembers`,
-// `archiveBatchFolder`, `boardRemoveIdempotentBatch`, `boardHasRow`, `spineCarryForwardBody`,
-// `verifyCloseOutOnOrigin`, and `promoteWaitingBlocked` have no spine caller outside this module —
-// they are exported ONLY because the legacy module's own test suite imports them directly (a
-// deliberate, temporary re-export from done-worktree.mjs; T4 moves those test cases into this
-// module's own close-out.test.mjs and drops it). Everything else here is module-private.
-//
-// A PURE MOVE. Every moved function is byte-identical to its done-worktree.mjs original apart
-// from the mechanical container-access rewrites (`L.foo(` → `D.L.foo(`, `DRY` → `D.env.DRY`,
-// `emitSeam(` → `D.spine.emitSeam(`, and so on) — no renames, no reordering, no incidental
-// fixes. Every comment moved with its function; they carry the plan history that explains the
-// code.
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+// Archive/repark, board, session and dependent routing share the close-out tree IO seam.
+// Normal lands seal this overlay into the merge; legacy recovery publishes it via coordWrite.
+import { PLAN_PATH_RX } from '../build-index-lib.mjs';
+import { mkdirSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  writeFileSync,
+  pendingCloseOut,
+  closeOutConfig,
+  ensureDestination,
+  removeStaleCopies,
+  closeOutGit,
+  closeOutRun,
+  closeOutSession,
+  closeOutManifest,
+  syncCloseOutAdopt,
+  withCloseOutTree,
+  closeOutChanges,
+} from './close-out-io.mjs';
+import { git, coordWrite } from '../coord-git.mjs';
+import { currentPlanIo, readPlanSnapshot, planStoreWrite } from '../plan-store-ref.mjs';
+import { boardViewIo } from '../board-view.mjs';
 import { landDeps } from './deps.mjs';
+import { stampArchiveMetadata } from '../plan-archive-meta.mjs';
 // plan 3961 T3.3: dequeueQueueIfHeld moved to queue.mjs the same move that took it out of the
 // `spine` group above — a sibling-core-module import, no container needed.
 import { dequeueQueueIfHeld } from './queue.mjs';
@@ -72,14 +41,9 @@ export const CONTAINER_READS = Object.freeze({
     'carryForwardMints',
     'classifyBlocked',
     'classifyCarryForwards',
-    'idempotentArchiveIndex',
-    'isArchiveSessionPath',
     'isMvBadSource',
-    'isNothingToCommit',
     'isRowAbsentError',
     'nextHeartbeatDate',
-    'planIdForSlug',
-    'planIdInTree',
     'planSummary',
     'readHeartbeatDays',
     'rowSlugFromIndex',
@@ -87,41 +51,38 @@ export const CONTAINER_READS = Object.freeze({
     'statusAlreadyCompleted',
   ]),
   atomicWrite: Object.freeze(['atomicWriteTextSync']),
-  batchPaths: Object.freeze([
-    'batchMdRel',
-    'newManifestRel',
-    'resolveManifestRel',
-    'stampBatchStatus',
-  ]),
+  batchPaths: Object.freeze(['batchMdRel', 'newManifestRel', 'stampBatchStatus']),
   blockedByLib: Object.freeze([
+    'DELIVERY_KEY',
     'makeArchiveIsShipped',
+    'makeArchiveIsUndelivered',
+    'readDeliveryFact',
     'rewriteFirstBlockedByLine',
+    'stripBlockedByMirror',
     'tailOnlyBlockedByLines',
+    'withDeliveryFact',
   ]),
   boardLib: Object.freeze([
     'findRowLineIndex',
+    'removeRows',
     'rowKeysForPlan',
     'rowSlugsForPlanIdLines',
     'splitBoard',
   ]),
   buildIndexLib: Object.freeze([
-    'ARCHIVE_FOLDER',
     'MUTATION_BANNER_FLAG',
     'READY_FOLDER',
     'WAITING_BLOCKED_FOLDER',
-    'WAITING_DATE_FOLDER',
     'assertEvidenceFloorOk',
     'cloudExecUnstampedWarning',
     'isWaitingFolder',
     'specReviewGateError',
   ]),
-  coordConfig: Object.freeze(['loadCoordConfig']),
-  coordGit: Object.freeze(['deleteStaleArchiveDups', 'ensureMvDestDir']),
-  drainRun: Object.freeze(['carryForwardSlug']),
+  drainRun: Object.freeze(['carryForwardSlug', 'readOperatorSpendCeilingUsd']),
+  dry: Object.freeze(['heartbeatDays']),
   env: Object.freeze(['DRY']),
-  execModelStamp: Object.freeze(['ensureExecModelForExemptMechanical', 'stampedRelForExecModel']),
-  indexLib: Object.freeze(['clampOverlongArchiveBullets']),
-  planAdoptBranch: Object.freeze(['syncAdoptBranchStamp']),
+  execModelStamp: Object.freeze(['ensureExecModelForExemptMechanical']),
+  lintPlanIndex: Object.freeze(['findInheritedPremisesViolations']),
   planBodyState: Object.freeze([
     'setStatusLine',
     'setUnblock',
@@ -130,52 +91,43 @@ export const CONTAINER_READS = Object.freeze({
     'stampPromotedStatus',
     'stampWaitingOperatorStatus',
   ]),
-  planCostBanner: Object.freeze(['readyCostBannerError']),
-  queueDrain: Object.freeze(['originExecutedPlanIds']),
-  spawn: Object.freeze(['gitMain', 'node', 'run']),
-  spine: Object.freeze([
-    'closeOutCommitAtHead',
-    'coordStep',
-    'emitSeam',
-    'findSessionFile',
-    'gateProbe',
-    'hasStagedChanges',
-    'pushMaster',
-    'regenIndex',
-    'resolvePlanRelForSlug',
-    'tryStep',
-  ]),
+  planCostBanner: Object.freeze(['promotionSpendHold', 'readyCostBannerError']),
+  queueDrain: Object.freeze(['originExecutedPlanIds', 'readCloudExecStamp']),
+  spawn: Object.freeze(['node', 'run']),
+  spine: Object.freeze(['emitSeam', 'landDeliveryFact', 'resolvePlanRelForSlug', 'tryStep']),
 });
 
-// plan 1364 review R2 (R2-2): the shared idempotent board-remove shape — swallow ONLY the
-// benign "row not found" (L.isRowAbsentError), rethrow anything else. Parameterized on the
-// row-slug list + coordStep log label so both boardRemoveIdempotent (single-plan, one slug)
-// and boardRemoveIdempotentBatch (N slugs) drive the exact same try/catch instead of two
-// hand-duplicated copies.
 function boardRemoveIdempotentRows(state, rowSlugs, label) {
   const D = landDeps();
   try {
-    D.spine.coordStep(state, () => D.spawn.node('board.mjs', 'remove', ...rowSlugs), label);
+    const overlay = pendingCloseOut();
+    if (overlay) {
+      const path = overlay.io().config().paths.boardFile;
+      overlay.changes[path] = D.boardLib.removeRows(overlay.io().read(path), rowSlugs).content;
+    } else D.spawn.node('board.mjs', 'remove', ...rowSlugs);
   } catch (e) {
     if (!D.L.isRowAbsentError(`${e.stderr || ''}${e.stdout || ''}${e.message || ''}`)) throw e;
   }
 }
 
-// plan 651: remove the board row idempotently. On a partial-run re-run the row is
-// already gone (board.mjs remove self-pushes, so a crash AFTER it leaves origin
-// row-less) and a second `board.mjs remove` throws `board-lib: row not found`. That is
-// a benign already-removed, NOT a real failure — swallow ONLY it (mirrors
-// releaseMutexIfHeld's set-state guard), rethrow anything else. DRY's node() never
-// throws, so the greppable trace is unchanged.
-//
-// plan 665 G3 / plan 793: retry on a sibling's transient foreign-dirt — in --wait mode AND
-// (via coordStep) unconditionally once the merge has landed, so the post-merge board-remove
-// can't hard-crash and strand the queue head (the 2026-06-18 session-718 crash origin). A
-// genuine row-absent error is NOT foreign-dirt, so coordRetry propagates it to the catch
-// inside boardRemoveIdempotentRows (benign already-removed); a coordContention exhaustion
-// propagates to main()'s seam.
-function boardRemoveIdempotent(state) {
-  boardRemoveIdempotentRows(state, [state.slug], `board remove ${state.slug}`);
+// plan 4695 D3: does MAIN's board file (the finish tree, just reset to origin/master) still carry
+// any supplied row key? Fails TOWARD removing: DRY, an unreadable board or any parse error answers true, so
+// the idempotent remove above runs exactly as it did before this check existed.
+export function boardRowPresent(MAIN, slug) {
+  const D = landDeps();
+  if (D.env.DRY) return true;
+  try {
+    const { paths } = closeOutConfig(MAIN);
+    const content = pendingCloseOut()
+      ? readFileSync(`${MAIN}/${paths.boardFile}`, 'utf8')
+      : currentPlanIo(MAIN).read(paths.boardFile);
+    const lines = content.split('\n');
+    return (Array.isArray(slug) ? slug : [slug]).some(
+      (key) => D.boardLib.findRowLineIndex(lines, key) >= 0,
+    );
+  } catch {
+    return true;
+  }
 }
 
 // plan 651: stage the plan-file move to `dest` idempotently across whatever partial
@@ -195,13 +147,13 @@ function movePlanFileIdempotent(MAIN, src, dest) {
   // "bad source". src === dest means the file is already where it belongs: idempotent no-op.
   if (src === dest) return;
   if (D.env.DRY) {
-    D.spawn.gitMain(MAIN, ['mv', src, dest]);
+    closeOutGit(MAIN, ['mv', src, dest]);
     return;
   }
   const action = D.L.archivePlanAction(src, existsSync(`${MAIN}/${src}`));
   if (action === 'restore-move') {
     // tracked-but-missing working file: restore the committed content, then move it.
-    D.spawn.gitMain(MAIN, ['checkout', 'HEAD', '--', src]);
+    closeOutGit(MAIN, ['checkout', 'HEAD', '--', src]);
   }
   if (action === 'move' || action === 'restore-move') {
     // plan 1452/1475 (item 2): git mv does NOT create the destination directory, and git cannot
@@ -210,10 +162,10 @@ function movePlanFileIdempotent(MAIN, src, dest) {
     // until the first file lands. coord-git's shared ensureMvDestDir mkdirs it (recursive,
     // idempotent) against the SAME tree the mv runs in — DRY already returned above, so this
     // branch is real-git only.
-    D.coordGit.ensureMvDestDir(MAIN, dest);
+    ensureDestination(MAIN, dest);
     // -f tolerates a leftover untracked dest copy from a crashed prior run.
     try {
-      D.spawn.gitMain(MAIN, ['mv', '-f', src, dest]);
+      closeOutGit(MAIN, ['mv', '-f', src, dest]);
     } catch (e) {
       // plan 960: `git mv` can rename the working-tree file (src→dest on disk) and THEN fail the
       // index write with the transient `unable to write new index file`. gitMain's retried
@@ -229,8 +181,8 @@ function movePlanFileIdempotent(MAIN, src, dest) {
 }
 
 // plan 1508: verify the close-out ACTUALLY reached origin before the spine may report SUCCESS /
-// closedOut:true. `board.mjs remove` pushes through its OWN disposable coord-checkout
-// (withCoordCheckout resolves a SEPARATE clone directory) — a different process/tree from the
+// closedOut:true. `board.mjs remove` publishes through its OWN coordWrite (objects pushed straight
+// to origin; until plan 5400 a SEPARATE disposable clone directory) — a different process from the
 // close-out archive commit's pushMaster(MAIN) above, so a local git success on MAIN proves
 // nothing about whether THAT push actually landed on origin. Plan 1384's land reported
 // SUCCESS/closedOut:true while its board-row-removal push silently never reached origin for
@@ -259,143 +211,6 @@ function movePlanFileIdempotent(MAIN, src, dest) {
 // failure closeOutUnverified" shape (fetch / board show / board parse / ls-tree, below) factored
 // into one wrapper — a future tag/message change edits ONE place instead of 4 near-identical
 // try/catch blocks.
-function readOrUnverified(state, desc, fn) {
-  try {
-    return fn();
-  } catch (e) {
-    throw closeOutUnverifiedError(state, `could not ${desc} (${e.message || e}).`);
-  }
-}
-
-export function verifyCloseOutOnOrigin(MAIN, state) {
-  const D = landDeps();
-  if (D.env.DRY) return;
-  const { paths } = D.coordConfig.loadCoordConfig(MAIN);
-  // plan 1508 review fix (delta-review bugs 1+2): a batch retry whose manifest is already gone
-  // (main()'s isBranchAlreadyLanded reentry) recovers its check-set from a PRIOR run's sidecar
-  // (recoverBatchStateFromPriorSidecar). If that recovery found NOTHING usable — no sidecar at
-  // all, because a prior writeResultSidecar write itself failed (best-effort, swallows errors) —
-  // we have NO idea what to verify. FAIL CLOSED here rather than silently falling through to
-  // empty rowSlugs/dispositions, which would make every check below trivially pass — the exact
-  // plan-1384 bug, reproduced through this exact gap. `recovered` is set ONLY by
-  // recoverBatchStateFromPriorSidecar (undefined on a normal, non-retry batch/single-plan run —
-  // never mistaken for this failure signal).
-  if (state.batch && state.batch.recovered === false) {
-    throw closeOutUnverifiedError(
-      state,
-      `this is a retry whose batch manifest is already gone (a prior close-out's archive commit ` +
-        `already reached origin) but no usable prior result sidecar was found at ` +
-        `.scratch/done-worktree-${state.slug}.result.json to recover which board row(s) / ` +
-        `archived plan(s) this land still needs to verify — cannot safely assume nothing is ` +
-        `left. Manually check ${paths.boardFile} and docs/superpowers/plans/archive/ on ` +
-        `origin/master for this batch's members before re-invoking.`,
-    );
-  }
-  readOrUnverified(state, 'fetch origin/master to verify the close-out', () =>
-    D.spawn.run('git', ['-C', MAIN, 'fetch', 'origin', 'master']),
-  );
-  const boardContent = readOrUnverified(
-    state,
-    `read ${paths.boardFile} at origin/master to verify the close-out`,
-    () => D.spawn.run('git', ['-C', MAIN, 'show', `origin/master:${paths.boardFile}`]),
-  );
-  // plan 1508 review fix (F2): parse the board directly via splitBoard/findRowLineIndex — NOT
-  // boardHasRow, whose catch-to-false is the right default for ITS other callers (fail toward
-  // "no LANDING representative" / "not held"), but wrong here: a PARSE failure means we CANNOT
-  // verify, not "the row is confirmed absent". A parse failure must throw closeOutUnverified,
-  // never silently pass the leftover-row check.
-  const boardLines = readOrUnverified(
-    state,
-    `parse ${paths.boardFile} at origin/master to verify board-row removal`,
-    () => D.boardLib.splitBoard(boardContent).body.split('\n'),
-  );
-  const rowSlugs = state.batch ? state.batch.rowSlugs || [] : [state.slug];
-  const leftoverRows = rowSlugs.filter((s) => D.boardLib.findRowLineIndex(boardLines, s) !== -1);
-
-  // plan 1508 review fix (F4): a fresh POST-push read of origin — do NOT switch to the memoized
-  // _planTreeCache/planTreeListing, which would read a PRE-push snapshot.
-  const lsPlans = readOrUnverified(
-    state,
-    'list docs/superpowers/plans at origin/master to verify the archive move',
-    () =>
-      D.spawn.run('git', [
-        '-C',
-        MAIN,
-        'ls-tree',
-        '-r',
-        '--name-only',
-        'origin/master',
-        '--',
-        'docs/superpowers/plans',
-      ]),
-  );
-
-  // Batch: every member archiveBatchMembers dispositioned 'archived' / 'already-archived' must
-  // sit in archive/ on origin (a 'reparked-skipped' member was deliberately NOT removed/archived
-  // — not checked); each disposition carries the manifest member's numeric id. Single-plan:
-  // state.planArchived, expected under waiting-date/ for a heartbeat re-file, else archive/; its
-  // id is parsed off the archived basename via the SAME shared L.planIdForSlug direct-match
-  // (mirrors closeOutSingle's own planId resolution — a basename and a modern plan slug share
-  // the identical leading-digit shape, so reusing it here can't drift into a 3rd hand-rolled
-  // regex). Presence is tested with the SAME L.planIdInTree basename-prefix matcher
-  // record-review.mjs's advisory probe and this spine's own land-gate already use, so this check
-  // can never quietly diverge into a different notion of "the plan exists" than the rest of the
-  // spine — a hand-rolled exact-string check was the F4 finding here. A legacy date-prefixed
-  // basename (no numeric id) falls back to an exact basename match, scoped to the same directory.
-  const expectDir =
-    !state.batch && state.heartbeatReparked
-      ? D.buildIndexLib.WAITING_DATE_FOLDER
-      : D.buildIndexLib.ARCHIVE_FOLDER;
-  const checks = state.batch
-    ? (state.batch.dispositions || [])
-        .filter((d) => d.disposition === 'archived' || d.disposition === 'already-archived')
-        .map((d) => ({ id: d.id != null ? String(d.id) : null, base: d.path.split('/').pop() }))
-    : state.planArchived
-      ? [{ id: D.L.planIdForSlug(state.planArchived, ''), base: state.planArchived }]
-      : [];
-  const dirPrefix = `docs/superpowers/plans/${expectDir}/`;
-  // plan 1508 review fix (cleanup 4): split lsPlans ONCE into an array; derive both the
-  // planIdInTree string view AND the exact-basename-fallback array from that SAME array, instead
-  // of re-splitting a joined string per check inside landedInDir.
-  const dirLines = lsPlans.split('\n').filter((p) => p.startsWith(dirPrefix));
-  const dirListing = dirLines.join('\n');
-  const landedInDir = (c) =>
-    c.id
-      ? D.L.planIdInTree(dirListing, c.id)
-      : dirLines.some((p) => p.trim() && p.split('/').pop() === c.base);
-  const missing = checks.filter((c) => !landedInDir(c)).map((c) => c.base);
-
-  if (leftoverRows.length || missing.length) {
-    throw closeOutUnverifiedError(
-      state,
-      `the local land believes it removed board row(s) [${rowSlugs.join(', ') || '(none)'}] and ` +
-        `archived plan(s) [${checks.map((c) => c.base).join(', ') || '(none)'}], but origin/master still shows` +
-        `${leftoverRows.length ? ` LEFTOVER board row(s) [${leftoverRows.join(', ')}]` : ''}` +
-        `${leftoverRows.length && missing.length ? ' AND' : ''}` +
-        `${missing.length ? ` MISSING archive file(s) [${missing.join(', ')}] under docs/superpowers/plans/${expectDir}/` : ''}.`,
-    );
-  }
-}
-
-// plan 1508 review fix (F1, delta-review bugs 1+2, then a 3rd-round tightening): pure recovery
-// of a batch's dispositions/rowSlugs when the manifest is already gone (main()'s
-// isBranchAlreadyLanded reentry branch) — see verifyCloseOutOnOrigin's call-site comment for the
-// full "why" (the plan-1384 bug reproduced on a retry). `prior` is whatever
-// readResultSidecar(MAIN, slug) returned (null when absent/unparseable — writeResultSidecar is
-// best-effort and can silently fail to write). Accepts a prior sidecar for this slug carrying
-// non-empty batch data for ANY FAILURE code (CRASH / CLOSEOUT_UNVERIFIED / a seam / …) —
-// writeResultSidecar runs on EVERY exit path, so a generic CRASH that happened AFTER
-// closeOutBatch captured rowSlugs carries perfectly valid data too; gating on
-// code === 'CLOSEOUT_UNVERIFIED' (round 1) discarded exactly that case. But a `code === 'SUCCESS'`
-// sidecar is REFUSED even if it carries rowSlugs: `.scratch/` is gitignored and never purged, so
-// a reused/long-lived slug could carry a STALE completed-run sidecar from an unrelated earlier
-// close-out — accepting it on a retry path would verify the WRONG batch's rows (round 2's
-// too-loose "any code" widening). A completed run has nothing left to retry, so SUCCESS is
-// inconsistent-by-definition on this path — treat it exactly like "no sidecar". `recovered: false`
-// (no sidecar, empty batch data, or a SUCCESS-coded one) is the caller's signal to fail closed
-// rather than run its checks against empty arrays; `recovered` is never set on a normal
-// (non-retry) batch/single-plan run, so it can never be mistaken for "verified clean". No git/fs
-// of its own — pure, directly testable.
 export function recoverBatchStateFromPriorSidecar(prior) {
   const usable = prior && prior.code !== 'SUCCESS' ? prior.batch : null;
   const rowSlugs = (usable && usable.rowSlugs) || [];
@@ -411,19 +226,95 @@ export function recoverBatchStateFromPriorSidecar(prior) {
 // Tag the error so main()'s catch can record CLOSEOUT_UNVERIFIED instead of the generic CRASH
 // label, and carry a uniform recovery instruction (this is a bookkeeping-only gap — the merge
 // already reached origin — re-invoking is safe/idempotent; a hand-merge is NEVER the recovery).
-function closeOutUnverifiedError(state, detail) {
-  const err = new Error(
-    `done-worktree: close-out UNVERIFIED on origin/master for "${state.slug}" — ${detail} ` +
-      `The merge already reached origin (mergeSha ${state.mergeSha}) — this is a bookkeeping-only ` +
-      `gap; re-invoke done-worktree to retry the close-out push. Do NOT hand-merge.`,
-  );
-  err.closeOutUnverified = true;
-  return err;
+let _preResolvedExecutedPlanIds;
+
+export function closeOut(MAIN, state, carryForwards, { executedPlanIds } = {}) {
+  _preResolvedExecutedPlanIds = executedPlanIds;
+  try {
+    closeOutBody(MAIN, state, carryForwards);
+  } finally {
+    _preResolvedExecutedPlanIds = undefined;
+  }
 }
 
-export function closeOut(MAIN, state, carryForwards) {
+function closeOutBody(MAIN, state, carryForwards) {
   const D = landDeps();
-  D.spine.gateProbe(MAIN, state);
+  if (!D.env.DRY) {
+    const snapshot = readPlanSnapshot(MAIN);
+    if (snapshot.source === 'plans') {
+      if (!/^[a-f0-9]{40,64}$/.test(state.mergeSha || '')) {
+        throw new Error(
+          'done-worktree: plan-store close-out requires a confirmed master merge SHA',
+        );
+      }
+      git(MAIN, ['merge-base', '--is-ancestor', state.mergeSha, snapshot.policySha]);
+      // The code merge and its master-only overlay are already proven. Never hold the
+      // landing slot while the independent plan authority completes or is retried.
+      dequeueQueueIfHeld(state);
+      if (state.queued && !state.dequeued && !state.requeuedToTail) {
+        throw new Error(
+          'done-worktree: release the post-merge landing slot before retrying plan-store close-out',
+        );
+      }
+      const key = `land:${state.slug}:${state.mergeSha}`;
+      const receipt = { key, value: { slug: state.slug, mergeSha: state.mergeSha } };
+      let result;
+      let recovered;
+      let before;
+      result = planStoreWrite(MAIN, {
+        tool: 'done-worktree',
+        message: `docs(plans): finish close-out ${state.slug}`,
+        receipt,
+        mutate(reader) {
+          recovered = structuredClone(state.planStoreCloseOutBase || state);
+          delete recovered.planStoreCloseOutBase;
+          recovered.mergeSha = state.mergeSha;
+          delete recovered.deliveryCandidateSha;
+          before = structuredClone(recovered);
+          const changes = closeOutChanges(MAIN, reader, () => {
+            if (recovered.batch) closeOutBatch(MAIN, recovered);
+            else closeOutSingle(MAIN, recovered);
+          });
+          return Object.fromEntries(
+            Object.entries(changes).filter(([path]) => snapshot.ownsPath(path)),
+          );
+        },
+      });
+      const verified = readPlanSnapshot(MAIN, { plansSha: result.sha });
+      if (JSON.stringify(verified.manifest.receipts[key]) !== JSON.stringify(receipt.value)) {
+        throw new Error(
+          `done-worktree: plan-store close-out receipt not verified for ${state.slug}`,
+        );
+      }
+      if (recovered) {
+        // Copy only algorithm effects; retain post-merge queue/delivery state from the spine.
+        for (const [field, value] of Object.entries(recovered)) {
+          if (JSON.stringify(value) !== JSON.stringify(before[field])) state[field] = value;
+        }
+      }
+      state.planStoreCloseOut = { sha: result.sha, key, mergeSha: state.mergeSha };
+      delete state.planStoreCloseOutBase;
+      state.closeOutSealed = true;
+    }
+  }
+  // Only recovery of pre-sealing lands needs a standalone bookkeeping publication.
+  if (!D.env.DRY && !state.closeOutSealed) {
+    const snapshot = structuredClone(state);
+    let recovered;
+    coordWrite(MAIN, {
+      tool: 'done-worktree',
+      message: `docs(plans): recover close-out ${state.slug}`,
+      mutate: (reader) => {
+        recovered = structuredClone(snapshot);
+        return closeOutChanges(MAIN, reader, () => {
+          if (recovered.batch) closeOutBatch(MAIN, recovered);
+          else closeOutSingle(MAIN, recovered);
+        });
+      },
+    });
+    Object.assign(state, recovered);
+    state.closeOutSealed = true;
+  }
 
   // carry-forward gate: any ambiguous bullet with no --decision → seam, UNLESS
   // --carryforward-defer (the autonomous drain) is set, in which case we proceed and mint
@@ -441,82 +332,67 @@ export function closeOut(MAIN, state, carryForwards) {
     );
   }
 
-  // plan 1364 Ship 3: a batch land archives N members (board rows, plan files, session/INDEX
-  // narrative) in ONE close-out instead of the single-plan flow below. Additive branch — the
-  // single-plan path from here to the close-out commit is UNCHANGED.
-  if (state.batch) {
-    closeOutBatch(MAIN, state);
-  } else {
-    closeOutSingle(MAIN, state);
-  }
-
-  // plan 793: release the same-PC O_EXCL landing-lock UNCONDITIONALLY by slug (shared tail —
-  // see the single-plan comment below for the full "why unconditional" rationale; identical for
-  // batch mode since `state.slug` is the BATCH slug for the whole spine's lifetime, batch or not).
-  try {
-    D.spawn.node('landing-lock.mjs', 'release', state.slug);
-    state.landingReleased = true;
-  } catch (e) {
-    (state.teardownErrors ||= []).push(`landing-lock release ${state.slug}: ${e.message || e}`);
-  }
+  // plan 4670 S3: normally already done by releaseSlotAfterMerge right after the merge push;
+  // this call is the retry for a dequeue that failed there (and the only one on a re-invoke that
+  // resumes straight into close-out).
   dequeueQueueIfHeld(state);
   mintCarryForwards(MAIN, state, cf.auto);
   if (state.carryforwardDefer && cf.ask.length) {
     mintCarryForwardItems(MAIN, state, D.L.ambiguousCarryForwardMints(cf.ask));
   }
-  // plan 1508: only NOW — after every close-out push above has run — verify on origin/master
-  // that they actually landed. A throw here leaves state.closedOut false (landFullyCompleted
-  // stays false too), so main()'s catch can never fall into the teardown-error/SUCCESS tolerance.
-  verifyCloseOutOnOrigin(MAIN, state);
   state.closedOut = true;
-}
-
-// plan 665 G1.3: last-resort belt, shared by BOTH close-out paths (single + batch — plan 1364
-// review R1 F7 dedup). `idempotentArchiveIndex` already clamps via clampArchiveNote, but the
-// spine runs the WORKTREE's copy of these scripts — a worktree cut BEFORE the clamp landed
-// (the 2026-06-15 646 land) writes an over-CAP bullet anyway. Hard-cap it HERE, before the
-// close-out commit, so the pre-push lint-index-brevity can never REJECT the close-out push
-// AFTER the merge already landed (merge + board-remove + dequeue done → an orphan worktree +
-// half-archived master is the poison-pill this prevents). A non-empty `fixed` means the
-// primary clamp didn't fire — surfaced as a WARNING, never a halt (the land must complete).
-// No-op (and never called) under DRY — both callers gate on `!DRY` already.
-function beltClampArchiveBullets(MAIN) {
-  const D = landDeps();
-  const indexAbs = `${MAIN}/docs/INDEX.md`;
-  const belt = D.indexLib.clampOverlongArchiveBullets(readFileSync(indexAbs, 'utf8'));
-  if (belt.fixed.length) {
-    writeFileSync(indexAbs, belt.content);
-    process.stderr.write(
-      `done-worktree: WARNING — hard-capped ${belt.fixed.length} over-CAP archive bullet(s) at the ` +
-        `G1.3 belt (${belt.fixed.map((f) => `${f.slug} ${f.before}→${f.after}`).join(', ')}). ` +
-        `The primary clampArchiveNote did not fire — this worktree's scripts likely predate the clamp. ` +
-        `Land proceeds; investigate the archive-write path.\n`,
-    );
-  }
-  return belt;
 }
 
 // plan 1364 review R2 (R2-3): the shared archive-note prefix — both closeOutSingle and
 // closeOutBatch build the string "archived DATE (session N), merged SHA."; closeOutBatch
 // appends its own trailing "— batch <slug> (N members)." tag after calling this. Extracted so
-// the two note-building sites can't drift on the shared shape. Plan 3971: the row is
-// prefix-only now — the plan's summary lives in the archived plan file, the INDEX row
-// is a pointer — so this takes no summary argument.
+// the two note-building sites can't drift on the shared shape. The note is stored in the
+// archived plan's frontmatter; its summary stays separate.
 function archiveNotePrefix(state) {
-  return `archived ${state.date} (session ${state.sessionN ?? '?'}), merged \`${state.mergeSha}\`.`;
+  return `archived ${state.date} (session ${state.sessionN ?? '?'}), ${state.deliveryCandidateSha ? 'reviewed branch tip' : 'merged'} \`${state.mergeSha}\`.`;
+}
+
+function archiveMetadata(state) {
+  return {
+    archivedAt: state.date,
+    // A sealed close-out records its reviewed branch tip; legacy recovery records the merge.
+    mergedSha: state.mergeSha,
+    archiveNote:
+      archiveNotePrefix(state) +
+      (state.batch?.manifest
+        ? ` — batch ${state.slug} (${state.batch.manifest.members.length} members).`
+        : ''),
+  };
 }
 
 // The single-plan close-out (steps 3-15 of the original closeOut, extracted verbatim under
 // plan 1364 Ship 3 so the batch branch above can sit beside it without duplicating the shared
-// tail — landing-lock release / dequeue / carry-forward minting / `state.closedOut = true`,
+// tail — LANDING row release / dequeue / carry-forward minting / `state.closedOut = true`,
 // all now hoisted into closeOut itself). Behavior is BYTE-FOR-BYTE identical to before this
 // extraction; only the enclosing function boundary moved.
 function closeOutSingle(MAIN, state) {
   const D = landDeps();
   // SUCCESS: remove the board row outright (the lane's mutex marker), self-pushed.
   // Idempotent (plan 651): a re-run after a partial close-out finds the row already
-  // gone — `row not found` is a benign no-op, not a crash.
-  boardRemoveIdempotent(state);
+  // gone — `row not found` is a benign no-op, not a crash. plan 4670 S3: an exclusive-lane land's
+  // row (its 🟢 LANDING row) was already removed with the slot release after the merge push.
+  // plan 4695 D3: skip the coord round trip when origin's board no longer carries the row (a
+  // redo attempt after attempt 1 already removed it, or a slot release did). One file read.
+  // plan 5385: the numeric identity survives case and SOL-segment drift.
+  const planId = (state.slug.match(/^(\d{3,})-(?![0-9])/) || [])[1];
+  let boardLines = [];
+  if (!D.env.DRY) {
+    try {
+      boardLines = D.boardLib.splitBoard(readBoardFile(MAIN).content).body.split('\n');
+    } catch {
+      // Keep the basename fallback when the board cannot be read.
+    }
+  }
+  const keys = D.boardLib
+    .rowKeysForPlan(boardLines, planId, state.slug)
+    .filter((key) => key !== state.landingRowRemoved);
+  if (keys.length && boardRowPresent(MAIN, keys))
+    boardRemoveIdempotentRows(state, keys, `board remove ${state.slug}`);
 
   // plan 822: resolve the plan file by its numeric ID (case-free), NOT the claimed slug.
   // The slug can lowercase the `NNN-PX-` category tag (`811-infra-…`) while the tracked file
@@ -527,10 +403,9 @@ function closeOutSingle(MAIN, state) {
   // keeps the mv + add in case-lockstep — exactly what move-plan.mjs already does.
   // Modern-vs-legacy slug resolution now lives in resolvePlanRelForSlug (shared with
   // planPriorityFor — review 2328 reuse extraction); the plan-822 rationale is on it.
-  const planId = (state.slug.match(/^(\d{3,})-(?![0-9])/) || [])[1];
   const lsPlans = D.env.DRY
     ? ''
-    : D.spawn.run('git', ['-C', MAIN, 'ls-files', 'docs/superpowers/plans']);
+    : closeOutRun('git', ['-C', MAIN, 'ls-files', 'docs/superpowers/plans']);
   // null = the file is already in archive/ (a partial-crash re-run) → movePlanFileIdempotent no-ops
   // idempotently below. In --dry-run keep the deterministic in-progress/ fixture.
   // Both exclude archive/ → null when the plan is not in a LIVE status folder.
@@ -576,7 +451,7 @@ function closeOutSingle(MAIN, state) {
   // on what counts as a valid heartbeat — and so `readHeartbeatDays` stays the single source of
   // truth (it already returns null-or-positive-int, so no follow-on re-check is needed).
   const heartbeatDays = D.env.DRY
-    ? D.L.readHeartbeatDays(`---\nheartbeat: ${process.env.DW_FAKE_HEARTBEAT_DAYS ?? ''}\n---\n`)
+    ? D.L.readHeartbeatDays('---\nheartbeat: ' + (D.dry.heartbeatDays() ?? '') + '\n---\n')
     : src && existsSync(`${MAIN}/${src}`)
       ? D.L.readHeartbeatDays(readFileSync(`${MAIN}/${src}`, 'utf8'))
       : null;
@@ -587,14 +462,8 @@ function closeOutSingle(MAIN, state) {
   if (heartbeat) state.heartbeatReparked = base;
 
   // ── ATOMIC CLOSE-OUT MOVE (plan 399; heartbeat re-file plan 1329) ─────
-  // The plan-file `git mv` AND the docs/INDEX.md mutation land in ONE close-out
-  // commit/push — never two separate pushes. Before plan 399, the INDEX archive
-  // SELF-PUSHED via `index.mjs archive` BEFORE the `git mv`, so a failed / raced
-  // close-out push froze origin half-archived (INDEX says archived, file still tracked
-  // in in-progress/) → lint-plan-index rejected every re-push and recovery was manual
-  // (plan 396, session 343). Now: move the file (staged) → regenerate INDEX from
-  // ls-files (which already reflects the staged move) → stage + commit + push together,
-  // so origin/master is self-consistent at every observable point.
+  // The plan move, archive metadata, dependent moves and bookkeeping land in the same
+  // close-out overlay. Plan lists are built on read and the historical archive ledger is frozen.
   //
   // Bug A (plan 367): resolve the plan's ACTUAL status folder — it is NOT always
   // in-progress/ (a drain operator-checkpoint block lands from waiting-operator/).
@@ -616,7 +485,7 @@ function closeOutSingle(MAIN, state) {
   // folder), not archive-specific, so it runs on the heartbeat re-file too; it only removes
   // UNtracked dups, so the freshly-tracked waiting-date/ copy is never touched.
   if (!D.env.DRY && base) {
-    D.coordGit.deleteStaleArchiveDups(MAIN, base);
+    removeStaleCopies(MAIN, base);
   }
 
   // Resolve the session file + number up-front — a heartbeat body stamp records the
@@ -624,8 +493,8 @@ function closeOutSingle(MAIN, state) {
   // doesn't use it, but sharing the resolution keeps one code path (plan 427: sessionN
   // ← the resolved session-file name; the board row that also carried it was removed
   // above). DRY leaves sessionN null so the dry-run note is byte-for-byte unchanged.
-  const closeCfg = D.coordConfig.loadCoordConfig(MAIN);
-  const sf = D.spine.findSessionFile(MAIN, state.slug, closeCfg.handoffLayout);
+  const closeCfg = closeOutConfig(MAIN);
+  const sf = closeOutSession(MAIN, state.slug, closeCfg.handoffLayout);
   state.sessionN = D.L.sessionNumFromSessionFile(sf);
 
   // Body stamp on the moved file at `dest` (re-staged into the one close-out commit;
@@ -657,28 +526,21 @@ function closeOutSingle(MAIN, state) {
             }),
           );
         }
-      } else if (!D.L.statusAlreadyCompleted(body)) {
-        writeFileSync(
-          planAbs,
-          D.planBodyState.stampArchivedStatus(body, { date: state.date, via: 'done-worktree' }),
-        );
+      } else {
+        const archived = D.L.statusAlreadyCompleted(body)
+          ? body
+          : D.planBodyState.stampArchivedStatus(body, { date: state.date, via: 'done-worktree' });
+        writeFileSync(planAbs, stampArchiveMetadata(archived, archiveMetadata(state)));
       }
     }
+    // plan 4502 S1: record the land's delivery fact on the archived body BEFORE the promoter
+    // below reads it — a heartbeat re-file never archives, so it records none.
+    if (!heartbeat) recordDeliveryFact(MAIN, planAbs, state);
   }
 
   // 6b: promote any waiting-blocked/ dependents whose only blocker was this plan. A
   // heartbeat never archives, so nothing is unblocked BY it — skip (no promotions).
   const promotedMoves = heartbeat ? [] : promoteWaitingBlocked(MAIN, base, state);
-
-  // flip the session entry to ✅ COMPLETED (deterministic; edited on $MAIN's copy).
-  // Kept tight against the INDEX write so the docs/INDEX.md edit→commit window is as
-  // small as possible: docs/INDEX.md is one of gateProbe's shared-path sentinels, so a
-  // crash that leaves it dirty would make a retry's gateProbe (or a parallel free-lane
-  // session) STOP — keeping the dirty window to write→regen→add→commit minimises that
-  // exposure (recovery if it crashes: `git -C <MAIN> checkout -- docs/INDEX.md`, then
-  // re-invoke; the archive/re-file is regenerated deterministically).
-  if (sf && !D.env.DRY) flipSessionCompleted(MAIN, sf, state);
-  else if (!sf && !D.env.DRY) reportUnflippedSessionEntry(state); // plan 2891 T7
 
   // plan 427: populate the summary the archive note + commit subject interpolate (from
   // the moved plan's frontmatter, now at `dest`). DRY leaves it null → dry-run note
@@ -687,105 +549,6 @@ function closeOutSingle(MAIN, state) {
     const planAbs = `${MAIN}/${dest}`;
     if (existsSync(planAbs)) state.summary = D.L.planSummary(readFileSync(planAbs, 'utf8'));
   }
-
-  // ATOMIC INDEX: a normal land writes the archive narrative line LOCALLY (idempotent
-  // for a re-run), then regenerates the active region from ls-files. A HEARTBEAT writes
-  // NO narrative line — the plan stays in a LIVE folder (waiting-date/), so regenIndex
-  // simply repaths its existing active bullet and nothing enters the archive narrative
-  // (the whole point of plan 1329: no archive note → no archive-consistency trip).
-  if (!D.env.DRY && !heartbeat) {
-    const note = archiveNotePrefix(state);
-    const indexAbs = `${MAIN}/docs/INDEX.md`;
-    writeFileSync(indexAbs, D.L.idempotentArchiveIndex(readFileSync(indexAbs, 'utf8'), base, note));
-  }
-  D.spine.regenIndex(MAIN);
-
-  // plan 665 G1.3 belt — only meaningful when an archive note was written (a heartbeat
-  // writes none). shared helper, plan 1364 review R1 F7.
-  if (!D.env.DRY && !heartbeat) beltClampArchiveBullets(MAIN);
-
-  // close-out commit (session flip + archive rename + INDEX + promotions) + push.
-  // NOTE (plan 406): the carry-forward `→ open new plan` plans are NOT staged here.
-  // They are minted AFTER this commit via `next-plan-id.mjs claim` (mintCarryForwards
-  // below), which self-commits + self-pushes each new plan file (+ its INDEX bullet)
-  // race-safely — so by the time `state.newPlans` is populated the files are already
-  // on master, nothing left to stage. (The earlier `ready/${p}` staging assumed a
-  // locally-written untracked file, which the race-safe claim path doesn't produce.)
-  const stage = [sf, dest, 'docs/INDEX.md', ...promotedMoves].filter(Boolean);
-  // Bug #2 (plan 378): the commit MUST be pathspec-scoped. A bare `git commit`
-  // sweeps the WHOLE staged index — on the shared .git a sibling session's staged
-  // file would be swept into THIS master push (the pushMaster doc-comment's
-  // "explicit pathspec" safety premise was false until now). The pathspec also
-  // has to carry the rename OLD-paths: the close-out `git mv src dest` and each
-  // promotion `git mv rel dest` stage a deletion at the source that is NOT in
-  // `stage`; omit it and the deletion is stranded (left uncommitted).
-  const renameOldPaths = [src, ...(state.promotedOldPaths || [])].filter(Boolean);
-  const commitPaths = [...stage, ...renameOldPaths];
-  D.spawn.gitMain(MAIN, ['add', ...stage]);
-  // plan 651: a fully-completed-then-interrupted re-run (e.g. a crash during teardown
-  // AFTER the close-out already committed+pushed) re-reaches here with everything already
-  // on origin/master — every step above no-op'd, so `git add` staged nothing and a bare
-  // `git commit` would exit 1 "nothing to commit" → gitMain rethrows → the re-run crashes
-  // before the teardown that still needed finishing. Skip the commit+push when nothing in
-  // the close-out pathspec is staged; the lock release + mint + teardown below still run.
-  // DRY always commits so the greppable spine-test trace is unchanged.
-  if (D.env.DRY || D.spine.hasStagedChanges(MAIN, commitPaths)) {
-    // The close-out commit edits docs/INDEX.md's GENERATED region (regenIndex drops
-    // the archived plan's bullet), so the plan-421 lint-coord-trailer guard requires
-    // a `Coord-Write:` trailer here — closeOut IS a sanctioned coord write, like
-    // move-plan. Without it the pre-push hook (pushMaster does NOT set HUSKY=0)
-    // rejects every landing — including this plan's own.
-    // plan 983: run the COMMIT with HUSKY=0 so the pre-commit lint-staged does NOT run
-    // mid-commit ("Updating Git index again"), which on the shared .git WIDENS the window
-    // between this commit's HEAD-read and its ref-write where a sibling can move HEAD and
-    // trip `cannot lock ref 'HEAD'` (the 2026-06-22 plan-977 land crash). The plan files +
-    // INDEX are .prettierignore'd so lint-staged was pure overhead here anyway; the same
-    // `HUSKY=0`-on-commit that coordWrite already uses. The PUSH (pushMaster) keeps husky,
-    // so the pre-PUSH lint-coord-trailer / lint-plan-index guards still run — the trailer
-    // above satisfies them. gitMain also now RETRIES the ref-lock race as a backstop.
-    try {
-      D.spawn.gitMain(
-        MAIN,
-        [
-          'commit',
-          '-m',
-          `docs(plans): done ${state.slug} — ${D.L.clampSubject(state.summary) ?? 'closed via spine'}`,
-          '-m',
-          `${D.coordGit.COORD_TRAILER}: done-worktree`, // second -m → own paragraph → guard's ^Coord-Write: line
-          '--',
-          ...commitPaths,
-        ],
-        { env: { HUSKY: '0' } },
-      );
-    } catch (e) {
-      // plan 960: gitMain retries a transient `unable to write new index file`. But git's
-      // "repository has been updated, but …" means the commit object + ref move ALREADY happened
-      // before the index write failed — so the retried `git commit` finds nothing staged and
-      // reports "nothing to commit". That is NOT a failure: the close-out commit landed (locally;
-      // it was never pushed — the pre-960 throw unwound before pushMaster). Tolerate it ONLY once
-      // closeOutCommitAtHead CONFIRMS the close-out commit is genuinely at HEAD (the authoritative
-      // half-land signal — NOT merely "nothing staged", which a hypothetical staged drain could
-      // also produce, silently pushing a land missing its archive/INDEX commit). DRY trusts the
-      // injected signal. Then fall through to pushMaster to publish the locally-created commit;
-      // anything else (real hook/auth failure, exhaustion, a never-landed commit) surfaces honestly.
-      const msg = `${e.stderr || ''}${e.message || ''}`;
-      if (
-        !(
-          D.L.isNothingToCommit(msg) &&
-          (D.env.DRY || D.spine.closeOutCommitAtHead(MAIN, state.slug))
-        )
-      )
-        throw e;
-    }
-    D.spine.pushMaster(MAIN); // non-ff retry; releases the cross-PC mutex (mergeSha stays the merge commit)
-  }
-  // NOTE: the refs/claims/<id> lock is released in main() the MOMENT the merge
-  // lands (releaseClaimAfterMerge) — NOT here — so a close-out push failure or
-  // crash can never orphan it (plan 399). By the time control reaches this point
-  // the claim is already released.
-  // plan 1364 Ship 3: the landing-lock release / FIFO dequeue / carry-forward minting /
-  // `state.closedOut = true` tail that used to end HERE is now shared with the batch branch —
-  // hoisted into the enclosing closeOut() (see above), unchanged in behavior.
 }
 
 // plan 1455 review-fix: rowSlugFromIndex moved to done-worktree-lib.mjs (next to its sole input
@@ -821,12 +584,15 @@ export function boardHasRow(boardContent, slug) {
 // which had each hand-rolled the same loadCoordConfig+readFileSync try/catch.
 export function readBoardFile(MAIN) {
   const D = landDeps();
-  const rel = D.coordConfig.loadCoordConfig(MAIN).paths.boardFile;
+  const rel = closeOutConfig(MAIN).paths.boardFile;
   let content = '';
   try {
-    content = readFileSync(`${MAIN}/${rel}`, 'utf8');
-  } catch {
-    // missing/unreadable board → ''
+    content = pendingCloseOut()
+      ? (pendingCloseOut().io().boardView?.().content ?? readFileSync(`${MAIN}/${rel}`, 'utf8'))
+      : currentPlanIo(MAIN).read(rel) || '';
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    // Proven absent metadata is the only empty-board case.
   }
   return { rel, content };
 }
@@ -875,28 +641,6 @@ export function resolveBatchLandingRow(members, planIndex, boardContent) {
   return { landingRowSlug, staleMembers };
 }
 
-// plan 1364 Ship 3: batch analogue of boardRemoveIdempotent. ONE multi-remove coordWrite
-// (`board.mjs remove <slug1> <slug2> …`) instead of N single-slug calls — one commit for the
-// whole batch's board cleanup. board.mjs's multi-remove (board-lib.removeRows) never throws
-// "row not found" — it removes whichever rows are present and tolerates the rest (a batch
-// close-out re-invoke after a partial prior run finds some/all rows already gone) — so this
-// wrapper only needs coordStep's retry-on-foreign-dirt / coordContention-propagation, the SAME
-// choke point every other bookkeeping shell-out in this file uses. `rowSlugs` is the list of
-// board row slugs (basename-derived, NOT plan ids — see closeOutBatch) for every member still
-// resolvable; a member that resolves to nothing (genuinely missing plan file) contributes no
-// row slug — its ARCHIVE_UNRESOLVED seam fires later, in the archive loop.
-// plan 1364 review R1 (F2, CONFIRMED): board.mjs's tolerant multi-remove (removeRows) only
-// engages when MORE than one slug is passed on the CLI — exactly ONE remaining member routes
-// to board.mjs's single-slug branch (the original `removeRow`, which THROWS on an
-// already-removed row). A 2-member batch close-out that halts mid-run (e.g. one member trips
-// ARCHIVE_UNRESOLVED right after both board rows were already removed+committed) then has
-// exactly one resolvable row slug on re-invoke — crashing here instead of completing the
-// halt-recovery cleanly. Mirror boardRemoveIdempotent's (single-plan) own fix via the SHARED
-// boardRemoveIdempotentRows helper (plan 1364 review R2, R2-2): swallow ONLY the benign "row
-// not found" via the SAME isRowAbsentError semantic, rethrow anything else. board.mjs's own
-// external contract is UNCHANGED — a bare `board.mjs remove <slug>` from any OTHER caller
-// still throws on an unknown slug; this catch lives here, in the caller, not there.
-// Exported for a direct real-git-fixture test (mirrors archiveBatchMembers).
 export function boardRemoveIdempotentBatch(state, rowSlugs) {
   if (!rowSlugs.length) return;
   boardRemoveIdempotentRows(
@@ -927,6 +671,7 @@ export function archiveBatchMembers(MAIN, state, lsPlans, planIndex) {
   const archivedBases = [];
   const archivedSrcs = [];
   const promotedMoves = [];
+  const factPaths = [];
 
   for (const id of state.batch.manifest.members) {
     const rec = index.get(String(id));
@@ -962,19 +707,20 @@ export function archiveBatchMembers(MAIN, state, lsPlans, planIndex) {
       // batch-detection guard (plan 1329) REFUSES the land before the merge if any member is a
       // heartbeat. So the single-plan closeOutSingle re-file branch is the only heartbeat path.
       movePlanFileIdempotent(MAIN, src, arch);
-      D.coordGit.deleteStaleArchiveDups(MAIN, base);
+      removeStaleCopies(MAIN, base);
       const planAbs = `${MAIN}/${arch}`;
       if (existsSync(planAbs)) {
         // plan 3971 review r1 (D): the note built below no longer folds in a per-member
         // summary (archiveNotePrefix(state) is prefix-only) — `body` is read for the
         // ✅ COMPLETED stamp only now.
         const body = readFileSync(planAbs, 'utf8');
-        if (!D.L.statusAlreadyCompleted(body)) {
-          writeFileSync(
-            planAbs,
-            D.planBodyState.stampArchivedStatus(body, { date: state.date, via: 'done-worktree' }),
-          );
-        }
+        const archived = D.L.statusAlreadyCompleted(body)
+          ? body
+          : D.planBodyState.stampArchivedStatus(body, { date: state.date, via: 'done-worktree' });
+        writeFileSync(planAbs, stampArchiveMetadata(archived, archiveMetadata(state)));
+        // plan 4502 S1: same as the single-plan path, but judged on THIS member's own commits
+        // (the train shares one merge — a sibling's write must never satisfy this member).
+        recordDeliveryFact(MAIN, planAbs, state, { memberId: id });
       }
       const moves = promoteWaitingBlocked(MAIN, base, state);
       promotedMoves.push(...moves);
@@ -989,6 +735,22 @@ export function archiveBatchMembers(MAIN, state, lsPlans, planIndex) {
     // genuinely missing. resolvedRel distinguishes them, exactly like the single-plan path.
     const archivedRel = rec ? rec.archived : null;
     if (archivedRel) {
+      // plan 4502 review: a re-run after a crash between THIS land's archive move of the member
+      // and its delivery record must still record the fact and route its dependents. Scoped to
+      // THIS land's own uncommitted archive (absent from HEAD): a member archived by an EARLIER
+      // land (plan 4246's landed-member shape) is never re-judged against this train's merge.
+      const archivedAbs = `${MAIN}/${archivedRel}`;
+      if (!pathAtHead(MAIN, archivedRel) && existsSync(archivedAbs)) {
+        writeFileSync(
+          archivedAbs,
+          stampArchiveMetadata(readFileSync(archivedAbs, 'utf8'), archiveMetadata(state)),
+        );
+        const hadFact = D.blockedByLib.readDeliveryFact(readFileSync(archivedAbs, 'utf8')) !== null;
+        if (!hadFact && recordDeliveryFact(MAIN, archivedAbs, state, { memberId: id }) !== null) {
+          factPaths.push(archivedRel);
+        }
+        promotedMoves.push(...promoteWaitingBlocked(MAIN, archivedRel.split('/').pop(), state));
+      }
       dispositions.push({ id, disposition: 'already-archived', path: archivedRel });
       continue;
     }
@@ -1001,13 +763,29 @@ export function archiveBatchMembers(MAIN, state, lsPlans, planIndex) {
     );
   }
 
-  return { dispositions, archivedBases, archivedSrcs, promotedMoves };
+  return { dispositions, archivedBases, archivedSrcs, promotedMoves, factPaths };
+}
+
+// plan 4502 review: is `rel` committed at MAIN's HEAD? `ls-tree` prints nothing for an absent
+// path and only THROWS on a real git failure — which reads as "at HEAD" (skip the recovery), so
+// an operational error can never make this land re-judge an earlier land's archive.
+function pathAtHead(MAIN, rel) {
+  const D = landDeps();
+  try {
+    return (
+      String(
+        closeOutRun('git', ['-C', MAIN, 'ls-tree', '--name-only', 'HEAD', '--', rel]),
+      ).trim() !== ''
+    );
+  } catch {
+    return true;
+  }
 }
 
 // plan 1364 Ship 3: the batch close-out — the batch analogue of closeOutSingle above. Every
 // manifest member is resolved, archived (or dispositioned already-archived / reparked-skipped),
 // its waiting-blocked/ dependents promoted (via archiveBatchMembers), ALL folded into ONE
-// close-out commit (one INDEX regen, one manifest delete). Exported (mirrors the
+// close-out commit (one manifest delete). Exported (mirrors the
 // promoteWaitingBlocked idiom) so a real-git-fixture test can call it directly without driving
 // the whole spine.
 // plan 1467 archive-on-land (plan 1455 review-fix): stamp a landed batch's batch.md status→landed
@@ -1028,8 +806,8 @@ export function archiveBatchFolder(MAIN, slug) {
     D.batchPaths.stampBatchStatus(readFileSync(`${MAIN}/${src}`, 'utf8'), 'landed'),
   );
   const dest = `${D.batchPaths.batchArchiveDirRel(slug)}/batch.md`;
-  D.coordGit.ensureMvDestDir(MAIN, dest);
-  D.spawn.gitMain(MAIN, ['mv', '-f', src, dest]);
+  ensureDestination(MAIN, dest);
+  closeOutGit(MAIN, ['mv', '-f', src, dest]);
   return { movedNew: dest, movedOld: src };
 }
 
@@ -1037,7 +815,7 @@ function closeOutBatch(MAIN, state) {
   const D = landDeps();
   // `state.batch.manifest === null` means a PRIOR successful close-out commit already deleted
   // the manifest (see main()'s batch detection, which only allows this when the branch is
-  // ALREADY LANDED) — every member is archived, every board row gone, INDEX/session already
+  // ALREADY LANDED) — every member is archived, every board row gone, session already
   // updated. Nothing left to stage; idempotent no-op so a bare re-invoke that crashed only
   // during TEARDOWN can still reach it cleanly.
   if (!state.batch.manifest) {
@@ -1047,18 +825,11 @@ function closeOutBatch(MAIN, state) {
 
   const lsPlans = D.env.DRY
     ? ''
-    : D.spawn.run('git', ['-C', MAIN, 'ls-files', 'docs/superpowers/plans']);
+    : closeOutRun('git', ['-C', MAIN, 'ls-files', 'docs/superpowers/plans']);
   // plan 1364 review R1 (F6): ONE pass over lsPlans building an id→path index, shared by
   // BOTH rowSlugOf (below) and archiveBatchMembers — replaces up to 4 independent
   // resolvePlanRelById re-scans of the full plans listing PER MEMBER with exactly one.
   const planIndex = D.env.DRY ? null : D.L.buildPlanIdIndex(lsPlans, state.batch.manifest.members);
-  // Board row slugs are basename-derived (claim-plan.mjs batch's `rowSlug`), NOT plan ids —
-  // resolve each member's CURRENT basename (live folder, else archive/) to recover it.
-  // plan 1801: ALSO collect each member's planId-keyed board rows — a member renamed while
-  // claimed (the execModel Infra↔FABLE stamp) has a row still carrying its claim-time slug,
-  // which a basename-only removal misses (tolerant remove → silent orphan row that
-  // verifyCloseOutOnOrigin, checking only these slugs, would never catch). Union both keys;
-  // removeRows tolerates whichever are absent.
   const rowSlugOf = (id) => D.L.rowSlugFromIndex(planIndex, id);
   // Parse the board ONCE, not per member (review-fix): rowKeysForPlan works on the pre-split
   // lines, mirroring resolveBatchLandingRow's one-time split. Unparseable board → no planId
@@ -1080,12 +851,14 @@ function closeOutBatch(MAIN, state) {
           ),
         ),
       ];
-  // plan 1508: stash the exact row-slug list this close-out believes it removed — closeOut()'s
-  // post-push verifyCloseOutOnOrigin reuses it (recomputing from a possibly-already-deleted
-  // manifest would not work; this runs BEFORE the manifest is git-rm'd below).
   state.batch.rowSlugs = rowSlugs;
 
-  boardRemoveIdempotentBatch(state, rowSlugs);
+  // plan 4670 S3 / plan 5385: skip the LANDING row already removed with the dequeue.
+  // Multi-row removal tolerates absent keys, so the other members still get removed.
+  boardRemoveIdempotentBatch(
+    state,
+    rowSlugs.filter((r) => r !== state.landingRowRemoved),
+  );
 
   if (D.env.DRY) {
     // Minimal deterministic dry fixture (mirrors the single-plan DRY path's fixed
@@ -1094,7 +867,7 @@ function closeOutBatch(MAIN, state) {
     // behavior is covered by the real-git closeOutBatch tests, not the dry trace.
     const archivedBases = state.batch.manifest.members.map((id) => `${id}-Batch-member.md`);
     for (const base of archivedBases) {
-      D.spawn.gitMain(MAIN, [
+      closeOutGit(MAIN, [
         'mv',
         `docs/superpowers/plans/in-progress/${base}`,
         `docs/superpowers/plans/archive/${base}`,
@@ -1105,67 +878,34 @@ function closeOutBatch(MAIN, state) {
       id,
       disposition: 'archived',
     }));
-    D.spine.regenIndex(MAIN);
-    const sf = D.spine.findSessionFile(
-      MAIN,
-      state.slug,
-      D.coordConfig.loadCoordConfig(MAIN).handoffLayout,
-    );
+    const sf = closeOutSession(MAIN, state.slug, closeOutConfig(MAIN).handoffLayout);
     state.sessionN = D.L.sessionNumFromSessionFile(sf);
     // plan 1467: manifest now lives in the batch folder; the DRY fixture has no files on
     // disk (resolveManifestRel would find none), so name the new canonical path for the trace.
-    D.spawn.gitMain(MAIN, ['rm', D.batchPaths.newManifestRel(state.slug)]);
-    D.spawn.gitMain(MAIN, [
-      'commit',
-      '-m',
-      `docs(plans): done ${state.slug} — batch close-out (${archivedBases.length} members)`,
-      '-m',
-      `${D.coordGit.COORD_TRAILER}: done-worktree`,
-    ]);
-    D.spine.pushMaster(MAIN);
+    closeOutGit(MAIN, ['rm', D.batchPaths.newManifestRel(state.slug)]);
+
     return;
   }
 
+  const batchSession = closeOutSession(MAIN, state.slug, closeOutConfig(MAIN).handoffLayout);
+  state.sessionN = D.L.sessionNumFromSessionFile(batchSession);
   const batchResult = archiveBatchMembers(MAIN, state, lsPlans, planIndex);
-  const { dispositions, archivedBases, archivedSrcs, promotedMoves } = batchResult;
+  const { dispositions, archivedBases, archivedSrcs, promotedMoves, factPaths = [] } = batchResult;
   state.batch.dispositions = dispositions;
   state.planArchived = archivedBases.length ? archivedBases.join(', ') : null;
 
-  // ONE session-entry flip for the whole batch — found via state.slug (the BATCH slug), which
-  // batchSessionEntryStub's header + Branch line both carry, so the SAME findSessionFile grep
-  // that resolves a single plan's entry resolves the batch's one shared stub.
-  const closeCfg = D.coordConfig.loadCoordConfig(MAIN);
-  const sf = D.spine.findSessionFile(MAIN, state.slug, closeCfg.handoffLayout);
-  if (sf) flipSessionCompleted(MAIN, sf, state);
-  else reportUnflippedSessionEntry(state); // plan 2891 T7 — same hand-off as the single-plan path
+  // Session history remains unchanged; resolve its number for archive provenance only.
+  const closeCfg = closeOutConfig(MAIN);
+  const sf = closeOutSession(MAIN, state.slug, closeCfg.handoffLayout);
   state.sessionN = D.L.sessionNumFromSessionFile(sf);
-
-  // ONE INDEX narrative line PER archived member, ONE regen. Plan 3971: the note is
-  // prefix-only (archiveNotePrefix(state) — no per-member summary; the archived plan file
-  // is where that lives now) with the trailing `— batch <slug> (N members)` tag kept so the
-  // batch grouping is still visible from the INDEX row alone.
-  const indexAbs = `${MAIN}/docs/INDEX.md`;
-  let indexTxt = readFileSync(indexAbs, 'utf8');
-  for (const base of archivedBases) {
-    const note =
-      `${archiveNotePrefix(state)} — batch ${state.slug} ` +
-      `(${state.batch.manifest.members.length} members).`;
-    indexTxt = D.L.idempotentArchiveIndex(indexTxt, base, note);
-  }
-  writeFileSync(indexAbs, indexTxt);
-  D.spine.regenIndex(MAIN);
-
-  // plan 665 G1.3 belt — same hard-cap-over-CAP-bullets backstop as the single-plan path
-  // (shared helper, plan 1364 review R1 F7).
-  beltClampArchiveBullets(MAIN);
 
   // Delete the manifest in the SAME close-out commit (idempotent: absent → nothing to stage).
   // plan 1467: resolve the live path (new folder manifest, or a grandfathered legacy one) so
   // the delete targets wherever the manifest actually is; rel === null ⇒ already gone.
-  const { rel: manifestRel } = D.batchPaths.resolveManifestRel(MAIN, state.slug);
+  const { rel: manifestRel } = closeOutManifest(MAIN, state.slug);
   let manifestStaged = false;
   if (manifestRel) {
-    D.spawn.gitMain(MAIN, ['rm', '--', manifestRel]);
+    closeOutGit(MAIN, ['rm', '--', manifestRel]);
     manifestStaged = true;
   }
 
@@ -1179,57 +919,13 @@ function closeOutBatch(MAIN, state) {
     MAIN,
     state.slug,
   );
-
-  const archivedArchPaths = archivedBases.map((b) => `docs/superpowers/plans/archive/${b}`);
-  const stage = [
-    sf,
-    ...archivedArchPaths,
-    'docs/INDEX.md',
-    ...promotedMoves,
-    batchMdMovedNew,
-  ].filter(Boolean);
-  // The pathspec also carries the rename OLD-paths (each archived `git mv` + each promotion
-  // `git mv` + the batch.md archive `git mv` stages a deletion at the source, not present in
-  // `stage`) AND the manifest's own path (already staged as a deletion by `git rm` above, not by
-  // `git add`).
-  const renameOldPaths = [
-    ...archivedSrcs,
-    ...(state.promotedOldPaths || []),
-    ...(manifestStaged ? [manifestRel] : []),
-    batchMdMovedOld,
-  ].filter(Boolean);
-  const commitPaths = [...stage, ...renameOldPaths];
-  D.spawn.gitMain(MAIN, ['add', ...stage]);
-  // Idempotent re-invoke tolerance — same "nothing staged" skip as the single-plan path.
-  if (D.spine.hasStagedChanges(MAIN, commitPaths)) {
-    const archivedCount = dispositions.filter((d) => d.disposition === 'archived').length;
-    try {
-      D.spawn.gitMain(
-        MAIN,
-        [
-          'commit',
-          '-m',
-          `docs(plans): done ${state.slug} — batch close-out (${archivedCount} archived, ${state.batch.manifest.members.length} members)`,
-          '-m',
-          `${D.coordGit.COORD_TRAILER}: done-worktree`,
-          '--',
-          ...commitPaths,
-        ],
-        { env: { HUSKY: '0' } },
-      );
-    } catch (e) {
-      const msg = `${e.stderr || ''}${e.message || ''}`;
-      if (!(D.L.isNothingToCommit(msg) && D.spine.closeOutCommitAtHead(MAIN, state.slug))) throw e;
-    }
-    D.spine.pushMaster(MAIN);
-  }
 }
 
 // Mint each `→ open new plan` carry-forward bullet as a real plan via the SAME
 // race-safe two-step the drain uses (plan 388): `next-plan-id.mjs claim` reserves
 // an id + writes the file to pending-approval/ (the default — and, since plan 1419,
 // ONLY — mint target; no `--ready` flag is ever passed here, plan 1371 D2 forbids an
-// unspecced `--ready` mint) + adds the INDEX bullet + commits + pushes. EVERY mint
+// unspecced `--ready` mint) + commits + pushes. EVERY mint
 // rests in pending-approval/ now — a legacy `(ready)` bullet token no longer parks
 // the stub anywhere else or skips anything; it only earns a one-line land-report
 // warning (state.legacyReadyMints) that the flag is retired. next-plan-id.mjs
@@ -1355,8 +1051,7 @@ function mintCarryForwardItems(MAIN, state, mints) {
 // The minted stub body. Mirrors the drain's renderCarryForwardPlanBody (plan 388)
 // core-noun-ok: names a drain-run.mjs function this module cannot rename from core
 // but is local so the spine owns its own provenance prose. `summary:` frontmatter is
-// the EXACT `--blurb` passed to claim (the INDEX bullet is derived from it — they
-// must match or build-index --check breaks). Carries parseable mutation (under the
+// the EXACT `--blurb` passed to claim. Carries parseable mutation (under the
 // configured banner label, not a hardcoded name) + $0 Cost banners (so a later
 // `move-plan <id> ready` release stays lint-clean) and an honest
 // pending-approval/ Status line + trip-condition. Plan 1419: EVERY carry-forward
@@ -1415,13 +1110,106 @@ export function spineCarryForwardBody(blurb, item, state) {
 // remains) → surfaced in the report, not moved. Returns the staged ready/ paths
 // (folded into the close-out commit). plan 569: the prior full-filename grep +
 // `Blocked-by-plan:` regex never matched a real plan, so this never fired (484).
-export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } = {}) {
+// plan 4502 S1: record the land's DELIVERY FACT (frontmatter `delivery:
+// delivered|not-delivered|unverified`)
+// on the just-archived plan body at `planAbs`, derived from the land diff by the project-supplied
+// `spine.landDeliveryFact` (core default: null = no fact, the legacy meaning). It runs after the
+// merge sha is known and BEFORE promoteWaitingBlocked, whose `isShipped` predicate
+// (blocked-by-lib's makeArchiveIsShipped) reads the fact back off this same working-tree file —
+// that predicate stays the ONE shipped gate; nothing here decides promotion.
+//
+// Write-once (withDeliveryFact keeps an existing fact), so a close-out re-run after a partial
+// crash never re-judges it. Best-effort by contract, like every other body write in this phase:
+// the merge has already landed, so a failure here WARNS rather than stranding the close-out —
+// but FAILS CLOSED for this run: the plan id lands on `state.deliveryFactFailed`, which
+// promoteWaitingBlocked reads as "not shipped" (its dependents stay held, never promoted on an
+// unrecorded fact). Exported for the real-git-fixture tests.
+// `memberId` is set for a batch member: the whole train shares ONE merge, so the project must
+// judge the member on its own commits, never on a sibling's.
+export function recordDeliveryFact(MAIN, planAbs, state, { memberId = null } = {}) {
+  const D = landDeps();
+  if (D.env.DRY || !existsSync(planAbs)) return null;
+  try {
+    const body = readFileSync(planAbs, 'utf8');
+    const existing = D.blockedByLib.readDeliveryFact(body);
+    if (existing !== null) return existing;
+    const fact = D.spine.landDeliveryFact({
+      MAIN,
+      body,
+      mergeSha: state.deliveryCandidateSha || state.mergeSha,
+      memberId,
+    });
+    const next = D.blockedByLib.withDeliveryFact(body, fact);
+    if (next !== body) writeFileSync(planAbs, next);
+    const base = planAbs.split(/[\\/]/).pop();
+    const deliveryKey = D.blockedByLib.DELIVERY_KEY;
+    const recorded = D.blockedByLib.readDeliveryFact(next);
+    if (recorded === 'not-delivered' || recorded === 'unverified') {
+      (state.undelivered ||= []).push(base);
+      process.stderr.write(
+        `done-worktree: WARNING — ${base} archived without proof of its promised work (recorded ` +
+          `\`${deliveryKey}: ${recorded}\` from the land diff of ` +
+          `${state.mergeSha}); its waiting-blocked/ dependents will NOT auto-promote on it.\n`,
+      );
+    }
+    return recorded;
+  } catch (e) {
+    const id = (planAbs
+      .split(/[\\/]/)
+      .pop()
+      .match(/^(\d{3,})/) || [])[1];
+    if (id) (state.deliveryFactFailed ||= []).push(id);
+    process.stderr.write(
+      `done-worktree: WARNING — could not record the delivery fact on ${planAbs}; its ` +
+        `dependents are held this land (not promoted): ${e.message || e}\n`,
+    );
+    return null;
+  }
+}
+
+// plan 4695 D3: the once-per-pass origin read behind the adoptBranch sync, extracted so a caller
+// can hand in a map resolved before the close-out's race window. `preResolved !== undefined` is used
+// as-is (null included: "origin unreadable, strip nothing"); otherwise `resolve` runs lazily, at
+// most once, and a throw reads as null with a warning. Never throws.
+export function makeAdoptBranchLsRemote(resolve, preResolved) {
+  let resolved = preResolved !== undefined;
+  let map = resolved ? preResolved : null;
+  return () => {
+    if (!resolved) {
+      resolved = true;
+      try {
+        map = resolve();
+      } catch (e) {
+        map = null;
+        process.stderr.write(
+          `done-worktree: WARNING — could not read origin's execution branches for the ` +
+            `adoptBranch sync (${e.message || e}); promoted plans keep their stamps as-is.\n`,
+        );
+      }
+    }
+    return map;
+  };
+}
+
+export function promoteWaitingBlocked(
+  MAIN,
+  archivedBase,
+  state,
+  { writeText, readCeiling, executedPlanIds = _preResolvedExecutedPlanIds } = {},
+) {
   const D = landDeps();
   // plan 3961 T3.1: the default can no longer sit in the parameter list itself — default
   // parameter expressions evaluate before the function body runs, and `D` (from `landDeps()`)
   // does not exist yet at that point. Resolved here instead, immediately after `D` is bound;
   // behavior is unchanged (a caller-supplied `writeText` still wins, exactly as before).
-  if (writeText === undefined) writeText = D.atomicWrite.atomicWriteTextSync;
+  if (writeText === undefined)
+    writeText = pendingCloseOut() ? writeFileSync : D.atomicWrite.atomicWriteTextSync;
+  // plan 4534: lazy once-per-pass ceiling read, including a failed read.
+  readCeiling ??= D.drainRun.readOperatorSpendCeilingUsd;
+  let ceilingRead = false;
+  let ceiling;
+  let ceilingError;
+  let ceilingFailed = false;
   if (D.env.DRY) return [];
   // `\d{3,}` throughout this fn so a 4-digit plan id (1000+) is parsed in full, not
   // truncated to its first 3 digits — else landing a 4-digit plan computes a wrong
@@ -1433,8 +1221,7 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
   // `git mv … archive/` was staged above, so statusOf(archivedId) === 'archive' here.
   let tracked;
   try {
-    tracked = D.spawn
-      .run('git', ['-C', MAIN, 'ls-files', 'docs/superpowers/plans'])
+    tracked = closeOutRun('git', ['-C', MAIN, 'ls-files', 'docs/superpowers/plans'])
       .split('\n')
       .filter(Boolean);
   } catch {
@@ -1445,10 +1232,7 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
   // content lazily read (via isShipped below) without a second corpus scan.
   const relById = new Map();
   for (const rel of tracked) {
-    // `(?=[A-Za-z])`: only an `NNN-Category-…` plan mints an id key, so a legacy full-date
-    // plan (`2026-05-17-…`) does not create a phantom "2026" key that would ground a bare
-    // year in a Blocked-by line as a real blocker (plan 1002).
-    const m = rel.match(/^docs\/superpowers\/plans\/([^/]+)\/(\d{3,})-(?=[A-Za-z])[^/]*\.md$/);
+    const m = rel.match(PLAN_PATH_RX);
     if (m) {
       statusMap.set(m[2], m[1]);
       relById.set(m[2], rel);
@@ -1462,6 +1246,18 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
   const isShipped = D.blockedByLib.makeArchiveIsShipped(relById, (rel) =>
     readFileSync(`${MAIN}/${rel}`, 'utf8'),
   );
+  // plan 4502 S1: an archive recorded `delivery: not-delivered|unverified` is NOT shipped (isShipped above
+  // already says so — it stays the one gate). This twin only ROUTES: a dependent whose every
+  // remaining blocker is such an archive has nothing left that could ever clear it, so it is
+  // parked for the operator instead of sleeping in waiting-blocked/ forever.
+  const isUndeliveredOnDisk = D.blockedByLib.makeArchiveIsUndelivered(relById, (rel) =>
+    readFileSync(`${MAIN}/${rel}`, 'utf8'),
+  );
+  // plan 4502 review: a blocker whose fact this land FAILED to record (recordDeliveryFact's
+  // fail-closed list) reads as not shipped and undelivered for this pass.
+  const factFailed = new Set(state.deliveryFactFailed || []);
+  const isShippedOrHeld = (id) => !factFailed.has(id) && isShipped(id);
+  const isUndelivered = (id) => factFailed.has(id) || isUndeliveredOnDisk(id);
 
   const candidates = tracked.filter(
     (r) => r.startsWith('docs/superpowers/plans/waiting-blocked/') && /\/\d{3,}-[^/]*\.md$/.test(r),
@@ -1479,23 +1275,10 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
   // origin once. Shared with syncAdoptBranchStamp through its ONE `lsRemote` seam (round-2
   // finding 14 removed the second `branchMap` input). A throw can never reach the spine:
   // `null` propagates as "origin unreadable", which STRIPS NOTHING.
-  let adoptBranchMap = null;
-  let adoptBranchResolved = false;
-  const adoptBranchLsRemote = () => {
-    if (!adoptBranchResolved) {
-      adoptBranchResolved = true;
-      try {
-        adoptBranchMap = D.queueDrain.originExecutedPlanIds(MAIN);
-      } catch (e) {
-        adoptBranchMap = null;
-        process.stderr.write(
-          `done-worktree: WARNING — could not read origin's execution branches for the ` +
-            `adoptBranch sync (${e.message || e}); promoted plans keep their stamps as-is.\n`,
-        );
-      }
-    }
-    return adoptBranchMap;
-  };
+  const adoptBranchLsRemote = makeAdoptBranchLsRemote(
+    () => D.queueDrain.originExecutedPlanIds(MAIN),
+    executedPlanIds,
+  );
 
   const moved = [];
   for (const rel of candidates) {
@@ -1518,10 +1301,71 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
           `${tailSkipped.join('; ')}\n`,
       );
     }
-    const c = D.L.classifyBlocked(body, statusOf, selfId, isShipped);
+    const c = D.L.classifyBlocked(body, statusOf, selfId, isShippedOrHeld);
     // only act on a plan whose dependency set actually INCLUDES the plan we just
     // archived — otherwise an unrelated land would re-promote it on every pass.
     if (!c.ids.includes(archivedId)) continue;
+    // plan 4502 S1: every still-open blocker is an archive whose land did NOT deliver its
+    // promised work. Never ready/ (nor pending-approval/ — a spec-pass cannot supply the missing
+    // work either): waiting-operator/, naming each such blocker and the missing fact, under the
+    // `hold` axis with `unblock: decision` (reopen the blocker, or rule the dependent unblocked).
+    const undeliveredIds =
+      c.kind === 'blocked' &&
+      c.openIds.length > 0 &&
+      c.openIds.every((id) => statusOf(id) === 'archive' && isUndelivered(id))
+        ? c.openIds
+        : null;
+    if (undeliveredIds) {
+      const named = undeliveredIds.join(', ');
+      const deliveryKey = D.blockedByLib.DELIVERY_KEY;
+      const reason =
+        `[axis: hold] blocker ${named} archived without proof of its promised work ` +
+        `(\`${deliveryKey}: not-delivered|unverified\`, recorded from its land diff)`;
+      const opDest = `docs/superpowers/plans/waiting-operator/${baseName}`;
+      D.spine.tryStep(state, `park ${baseName} in waiting-operator (undelivered blocker)`, () => {
+        // Same move idiom, body-first ordering and mirror strip as the banner/evidence arm below
+        // (its comments carry the why: plain `git mv` so a tracked duplicate fails loudly, the
+        // body computed before the move so a throw moves nothing).
+        const newBody = D.blockedByLib.stripBlockedByMirror(
+          D.planBodyState.setUnblock(
+            D.planBodyState.stampWaitingOperatorStatus(
+              D.blockedByLib.rewriteFirstBlockedByLine(
+                body,
+                () =>
+                  `**Blocked-by:** ${reason} — plan ${archivedId} landed ${state.date} ` +
+                  `(\`${state.mergeSha}\`)`,
+              ),
+              {
+                date: state.date,
+                reason: `blocker ${named} archived without proof of its promised work`,
+              },
+            ),
+            'decision',
+          ),
+        );
+        if (!D.env.DRY) ensureDestination(MAIN, opDest);
+        closeOutGit(MAIN, ['mv', rel, opDest]);
+        if (!D.env.DRY) {
+          try {
+            writeText(`${MAIN}/${opDest}`, newBody);
+          } catch (e) {
+            process.stderr.write(
+              `done-worktree: WARNING — moved ${baseName} to waiting-operator/ but could not ` +
+                `rewrite its Blocked-by line (the stale line and its blockedBy/blockedReason ` +
+                `mirror may survive; stamp-blocked-by.mjs --check reports it): ${e.message || e}\n`,
+            );
+          }
+        }
+        moved.push(opDest);
+        (state.promotedOldPaths ||= []).push(rel);
+        (state.promotedToOperator ||= []).push(baseName);
+        process.stderr.write(
+          `done-worktree: WARNING — moved ${baseName} from waiting-blocked/ to waiting-operator/ ` +
+            `instead of promoting it: blocker ${named} archived without proof of its promised work.\n`,
+        );
+      });
+      continue;
+    }
     // plan 3975 ruling (operator, 2026-09-12): "unblocked" is kind 'review' OR
     // 'promotable' — both mean every named plan-blocker is archived-and-shipped
     // (classifyBlocked's own doc). Neither kind sleeps in waiting-blocked/ any longer;
@@ -1564,25 +1408,32 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
         // the move (same as the sibling ready/ arm, and for the same reason: it must land
         // at `paDest`, which the pathspec-scoped close-out commit already names) — only a
         // genuine disk-write failure can still fall in that post-move window.
-        const newBody = D.planBodyState.setStatusLine(
-          D.blockedByLib.rewriteFirstBlockedByLine(
-            body,
-            (oldLine) =>
-              `~~${oldLine}~~ CLEARED ${state.date} — last plan-blocker ${archivedId} ` +
-              `landed (\`${state.mergeSha}\`); awaiting spec-pass`,
+        //
+        // plan 4324: the plan is leaving waiting-blocked/, so its blockedBy/blockedReason
+        // frontmatter mirror is stripped in the same write (the shared authority, never a
+        // hand-rolled key delete).
+        const newBody = D.blockedByLib.stripBlockedByMirror(
+          D.planBodyState.setStatusLine(
+            D.blockedByLib.rewriteFirstBlockedByLine(
+              body,
+              (oldLine) =>
+                `~~${oldLine}~~ CLEARED ${state.date} — last plan-blocker ${archivedId} ` +
+                `landed (\`${state.mergeSha}\`); awaiting spec-pass`,
+            ),
+            `**Status:** 📋 STUB — re-filed waiting-blocked→pending-approval ${state.date} ` +
+              `(last plan-blocker ${archivedId} landed).`,
           ),
-          `**Status:** 📋 STUB — re-filed waiting-blocked→pending-approval ${state.date} ` +
-            `(last plan-blocker ${archivedId} landed).`,
         );
-        if (!D.env.DRY) D.coordGit.ensureMvDestDir(MAIN, paDest);
-        D.spawn.gitMain(MAIN, ['mv', rel, paDest]);
+        if (!D.env.DRY) ensureDestination(MAIN, paDest);
+        closeOutGit(MAIN, ['mv', rel, paDest]);
         if (!D.env.DRY) {
           try {
             writeText(`${MAIN}/${paDest}`, newBody);
           } catch (e) {
             process.stderr.write(
               `done-worktree: WARNING — moved ${baseName} to pending-approval/ but could not ` +
-                `rewrite its Blocked-by line (stale line may survive): ${e.message || e}\n`,
+                `rewrite its Blocked-by line (the stale line and its blockedBy/blockedReason ` +
+                `mirror may survive; stamp-blocked-by.mjs --check reports it): ${e.message || e}\n`,
             );
           }
         }
@@ -1640,13 +1491,46 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
         D.buildIndexLib.READY_FOLDER,
         body,
         baseName,
-        D.coordConfig.loadCoordConfig(MAIN).planCategories.evidenceGated,
+        closeOutConfig(MAIN).planCategories.evidenceGated,
         'done-worktree',
       );
     } catch (e) {
       evidenceErr = e.message || String(e);
     }
-    if (bannerErr || evidenceErr) {
+    // Reach the finder through the container to keep heavy coord imports out of the land core.
+    const [premisesViolation] = D.lintPlanIndex.findInheritedPremisesViolations([
+      { path: `docs/superpowers/plans/${D.buildIndexLib.READY_FOLDER}/${baseName}`, content: body },
+    ]);
+    const premisesErr = premisesViolation ? premisesViolation.trim() : null;
+    let spendHold = null;
+    if (!bannerErr) {
+      try {
+        if (D.queueDrain.readCloudExecStamp(body) === 'true') {
+          if (!ceilingRead) {
+            ceilingRead = true;
+            try {
+              ceiling = readCeiling(MAIN);
+            } catch (e) {
+              ceilingFailed = true;
+              ceilingError = e;
+            }
+          }
+          if (ceilingFailed) {
+            process.stderr.write(
+              `done-worktree: WARNING — spend check failed for ${baseName}; no spend hold applied: ${ceilingError?.message || String(ceilingError)}\n`,
+            );
+          } else {
+            spendHold = D.planCostBanner.promotionSpendHold(baseName, body, ceiling);
+          }
+        }
+      } catch (e) {
+        // plan 4534 S3: never abort a land; the drain still guards runtime spend.
+        process.stderr.write(
+          `done-worktree: WARNING — spend check failed for ${baseName}; no spend hold applied: ${e?.message || String(e)}\n`,
+        );
+      }
+    }
+    if (bannerErr || evidenceErr || premisesErr || spendHold) {
       // plan 3975 ruling: either ready/-gate failing on a SPECCED plan is an operator
       // matter, not a reason to leave it asleep in waiting-blocked/ — park it in
       // waiting-operator/ instead, naming the failed gate right in the Blocked-by line
@@ -1658,9 +1542,18 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
             `ready/: ${evidenceErr}\n`,
         );
       // Review fix F5: name EVERY failed gate, not just whichever was checked first.
+      if (premisesErr)
+        process.stderr.write(
+          `done-worktree: WARNING — NOT auto-promoting ${baseName}: ${premisesErr}\n`,
+        );
       const gateParts = [];
+      if (premisesErr) gateParts.push(premisesErr);
       if (bannerErr) gateParts.push('missing a parseable 💰 Cost forecast banner');
       if (evidenceErr) gateParts.push('evidence: latent (evidence-floor gate)');
+      if (spendHold)
+        gateParts.unshift(
+          `[axis: money] cloud-executable plan forecast over the $${ceiling} spend ceiling (${spendHold.text}); last plan-blocker ${archivedId} landed ${state.date} — operator go for the spend`,
+        );
       const gateText = gateParts.join(' AND ');
       // Review fix F1 (the strongest signal, 7 of 22 findings): move-plan.mjs
       // HARD-REFUSES a waiting-operator/ target with no `unblock: manual|decision`
@@ -1672,7 +1565,7 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
       // for the evidence-floor gate, a genuine judgment call (fold to a line vs. upgrade
       // the class) — and `decision` DOMINATES when both gates fail, since the judgment
       // call is the harder of the two holds.
-      const unblockValue = evidenceErr ? 'decision' : 'manual';
+      const unblockValue = evidenceErr || spendHold ? 'decision' : 'manual';
       const opDest = `docs/superpowers/plans/waiting-operator/${baseName}`;
       D.spine.tryStep(state, `park ${baseName} in waiting-operator`, () => {
         // Review round 2: this arm deliberately matches the sibling ready/ arm's move
@@ -1699,26 +1592,31 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
         // and for the same reason: it must land at `opDest`, which the pathspec-scoped
         // close-out commit already names) — only a genuine disk-write failure can still
         // fall in that post-move window.
-        const newBody = D.planBodyState.setUnblock(
-          D.planBodyState.stampWaitingOperatorStatus(
-            D.blockedByLib.rewriteFirstBlockedByLine(
-              body,
-              () =>
-                `**Blocked-by:** ${gateText} (last plan-blocker ${archivedId} landed ${state.date})`,
+        //
+        // plan 4324: leaving waiting-blocked/ → strip the blockedBy/blockedReason mirror.
+        const newBody = D.blockedByLib.stripBlockedByMirror(
+          D.planBodyState.setUnblock(
+            D.planBodyState.stampWaitingOperatorStatus(
+              D.blockedByLib.rewriteFirstBlockedByLine(body, () =>
+                spendHold
+                  ? `**Blocked-by:** ${gateText}`
+                  : `**Blocked-by:** ${gateText} (last plan-blocker ${archivedId} landed ${state.date})`,
+              ),
+              { date: state.date, reason: gateText },
             ),
-            { date: state.date, reason: gateText },
+            unblockValue,
           ),
-          unblockValue,
         );
-        if (!D.env.DRY) D.coordGit.ensureMvDestDir(MAIN, opDest);
-        D.spawn.gitMain(MAIN, ['mv', rel, opDest]);
+        if (!D.env.DRY) ensureDestination(MAIN, opDest);
+        closeOutGit(MAIN, ['mv', rel, opDest]);
         if (!D.env.DRY) {
           try {
             writeText(`${MAIN}/${opDest}`, newBody);
           } catch (e) {
             process.stderr.write(
               `done-worktree: WARNING — moved ${baseName} to waiting-operator/ but could not ` +
-                `rewrite its Blocked-by line (stale line may survive): ${e.message || e}\n`,
+                `rewrite its Blocked-by line (the stale line and its blockedBy/blockedReason ` +
+                `mirror may survive; stamp-blocked-by.mjs --check reports it): ${e.message || e}\n`,
             );
           }
         }
@@ -1746,26 +1644,16 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
     if (cloudExecWarn) process.stderr.write(`done-worktree: WARNING — ${cloudExecWarn}\n`);
     // plan 3468: writer 3 of 3 into ready/ must apply plan 3461's Sol-default ruling too;
     // plan 3463 closed the two interactive writers, while this close-out path still let an
-    // exempt-mechanical plan enter ready/ without either half of the body/filename pairing.
+    // exempt-mechanical plan enter ready/ without an execModel frontmatter stamp.
     const promotedBody = D.execModelStamp.ensureExecModelForExemptMechanical(body);
-    const unstampedDest = `docs/superpowers/plans/ready/${baseName}`;
-    let dest = unstampedDest;
-    try {
-      dest = D.execModelStamp.stampedRelForExecModel(unstampedDest, promotedBody) || unstampedDest;
-    } catch (e) {
-      process.stderr.write(
-        `done-worktree: WARNING — could not stamp the promoted filename for ${baseName}; ` +
-          `using its unstamped ready/ destination (${e.message || e}).\n`,
-      );
-    }
-    baseName = dest.split('/').pop();
+    const dest = `docs/superpowers/plans/ready/${baseName}`;
     D.spine.tryStep(state, `promote ${baseName}`, () => {
       // plan 1452/1475 (item 2): git mv does NOT create the destination directory; a status lane
       // with zero files in it (a fresh sibling's ready/) is absent from the checkout. coord-git's
       // shared ensureMvDestDir mkdirs it first (recursive, idempotent) — no-op in DRY mode since
       // gitMain's own DRY branch never touches the real filesystem there.
-      if (!D.env.DRY) D.coordGit.ensureMvDestDir(MAIN, dest);
-      D.spawn.gitMain(MAIN, ['mv', rel, dest]);
+      if (!D.env.DRY) ensureDestination(MAIN, dest);
+      closeOutGit(MAIN, ['mv', rel, dest]);
       // plan 2378 step 4: apply the SAME body treatment move-plan's promote path applies
       // (plan-body-state's stampPromotedStatus → dropBlockedBy + a promoted Status line).
       // Until now this close-out promoter re-filed a waiting-blocked/ dependent as a pure
@@ -1795,43 +1683,27 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
           // and on the same file: a plain write opens O_TRUNC, so an ENOSPC/EIO partway through
           // leaves a TORN plan body — and the catch below only WARNS, so the close-out commit a
           // few lines later stages that truncated body and lands a corrupted plan in ready/.
+          //
+          // plan 4324: leaving waiting-blocked/ → strip the blockedBy/blockedReason mirror in
+          // the same atomic write.
           writeText(
             `${MAIN}/${dest}`,
-            D.planBodyState.stampPromotedStatus(promotedBody, {
-              target: D.buildIndexLib.READY_FOLDER,
-              fromStatus: D.buildIndexLib.WAITING_BLOCKED_FOLDER,
-              date: state.date,
-            }),
+            D.blockedByLib.stripBlockedByMirror(
+              D.planBodyState.stampPromotedStatus(promotedBody, {
+                target: D.buildIndexLib.READY_FOLDER,
+                fromStatus: D.buildIndexLib.WAITING_BLOCKED_FOLDER,
+                date: state.date,
+                // plan 4502 S2: name the land that cleared it, so it can be re-checked.
+                unblockedBy: { id: archivedId, sha: state.mergeSha },
+              }),
+            ),
           );
         } catch (e) {
-          if (dest !== unstampedDest && promotedBody !== body) {
-            try {
-              // A stamp invented alongside the exempt-mechanical backfill promises bytes that
-              // only this failed rewrite would have delivered, so restore the honest unstamped
-              // name. When the body already carried an explicit lane, however, the stamp merely
-              // caught the filename up to those existing bytes and must survive a later status
-              // rewrite failure; rolling that case back would create the very drift we avoid.
-              movePlanFileIdempotent(MAIN, dest, unstampedDest);
-              dest = unstampedDest;
-              baseName = dest.split('/').pop();
-              process.stderr.write(
-                `done-worktree: WARNING — promoted-body rewrite failed, so ${baseName} was ` +
-                  `promoted under its unstamped name and still needs its execModel stamp: ` +
-                  `${e.message || e}\n`,
-              );
-            } catch (recoveryError) {
-              process.stderr.write(
-                `done-worktree: WARNING — promoted ${baseName} to ready/ but could not rewrite ` +
-                  `its body or restore its unstamped name; it still needs its execModel stamp: ` +
-                  `${e.message || e}; recovery failed: ${recoveryError.message || recoveryError}\n`,
-              );
-            }
-          } else {
-            process.stderr.write(
-              `done-worktree: WARNING — promoted ${baseName} to ready/ but could not rewrite its ` +
-                `body (stale Blocked-by line may survive): ${e.message || e}\n`,
-            );
-          }
+          process.stderr.write(
+            `done-worktree: WARNING — promoted ${baseName} to ready/ but could not rewrite its ` +
+              `body (the stale Blocked-by line and its blockedBy/blockedReason mirror may survive; ` +
+              `stamp-blocked-by.mjs --check reports it): ${e.message || e}\n`,
+          );
         }
         // plan 3111: writer 3 of 3 into ready/. Bring the promoted plan's `adoptBranch:` stamp
         // into agreement with what origin carries, in the same close-out commit that promotes it —
@@ -1849,7 +1721,7 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
         // Ordering: AFTER the stampPromotedStatus write, because both mutate the same file and the
         // authority reads it from disk.
         try {
-          const adopt = D.planAdoptBranch.syncAdoptBranchStamp(MAIN, dest, {
+          const adopt = syncCloseOutAdopt(MAIN, dest, {
             lsRemote: adoptBranchLsRemote,
           });
           if (adopt.action !== 'noop')
@@ -1863,12 +1735,8 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
           );
         }
       }
-      // plan 399: do NOT self-push the bullet repath via `index.mjs move` here —
-      // that lands an INDEX whose bullet points to ready/ while the file move is
-      // still only staged for the (later) close-out commit, the SAME half-state
-      // bug class as the archive. The single regenIndex() pass below rebuilds the
-      // whole active region from ls-files (which already reflects this staged mv),
-      // so the promotion lands atomically inside the close-out commit instead.
+      // Dependent promotions share the close-out overlay with the archive.
+      // Plan lists are built on read from their final locations.
       moved.push(dest);
       // `git mv` also stages the deletion of the OLD path (`rel`); the pathspec-
       // scoped close-out commit must name it too or the deletion is stranded
@@ -1880,59 +1748,46 @@ export function promoteWaitingBlocked(MAIN, archivedBase, state, { writeText } =
   return moved;
 }
 
-// plan 2891 T7: the close-out guards its session-entry flip with `if (sf)`, so an entry that
-// findSessionFile could not resolve — an AMBIGUOUS legacy match, where several entries mention
-// the slug and none carries the anchored `**Branch:**` line — archives and pushes while the
-// handoff entry stays 🔄 IN PROGRESS. Keeping the skip is SETTLED (spec-pass 2026-08-05): halting
-// a close-out on bookkeeping is the wrong trade, and flipping a stranger's entry is the very
-// corruption plan 2838's refusal exists to prevent (session 555 once marked an unrelated archived
-// plan ✅ COMPLETED that way).
-//
-// What was missing is the hand-off. findSessionFile has already PRINTED the candidate list by the
-// time we get here; this adds the one thing that block did not carry — the exact command that
-// finishes the job. The edit still LANDS through the sanctioned coord path, never a hand commit:
-// docs/handoff/** is coord-write-only, and coord-edit.mjs is precisely the tool for a
-// hand-AUTHORED edit to a shared doc (it captures the working-tree change and replays it onto the
-// freshened base under coordWrite's contract). An operator who reaches for `git commit` instead
-// gets their hunks swept into some sibling coord tool's commit — which is why the command is
-// spelled out rather than left as "fix it up yourself".
-function reportUnflippedSessionEntry(state) {
-  process.stdout.write(
-    `done-worktree: the session entry for "${state.slug}" could not be resolved (see the block ` +
-      `above), so its **Status:** line was NOT flipped — the land itself is complete. To finish ` +
-      `the bookkeeping, edit the entry in the MAIN checkout and land it with coord-edit (never a ` +
-      `raw git commit — docs/handoff/** is coord-write-only):\n` +
-      `  1. set the **Status:** line of the entry that owns this slug to:\n` +
-      `     **Status:** ✅ COMPLETED — closed via done-worktree on ${state.date} from host \`${state.host}\`.\n` +
-      `  2. node scripts/coord-edit.mjs --paths <that-entry-path> --message "docs(handoff): flip ${state.slug} session entry to COMPLETED"\n` +
-      `While there, add a \`**Branch:** \\\`worktree-${state.slug}\\\`\` line to that entry so the ` +
-      `resolver can never be ambiguous about it again.\n`,
-  );
-}
-
-function flipSessionCompleted(MAIN, relPath, state) {
+// Called once per merge attempt, after project recovery and before final tree formatting.
+export function sealCloseOutMergeTree(
+  { MAIN, tree, base, head },
+  state,
+  { readSnapshot = readPlanSnapshot } = {},
+) {
   const D = landDeps();
-  // plan 642: hard guard (belt-and-suspenders for the resolver fix). NEVER write
-  // status into the frozen pre-205 archive — even if findSessionFile ever regresses.
-  // The 738 KB pre-205 history under the sessions archive once won the
-  // lexical hits[last] and this flip falsely marked an unrelated archived plan
-  // ✅ COMPLETED (134 land, session 555). Throw loudly rather than corrupt history.
-  const { paths } = D.coordConfig.loadCoordConfig(MAIN);
-  if (D.L.isArchiveSessionPath(relPath, paths)) {
-    throw new Error(
-      `done-worktree: refusing to flip session status under ${paths.sessionsDir}/archive/ (${relPath}) — frozen history must never be written. ` +
-        `This should be unreachable (findSessionFile excludes the archive); if you hit it, findSessionFile has regressed. ` +
-        `The board row + plan git mv are already staged on master — re-run the land after fixing the resolver to finish the close-out.`,
-    );
-  }
-  const abs = `${MAIN}/${relPath}`;
-  let txt = readFileSync(abs, 'utf8');
-  // plan 651: idempotent — a partial-run re-run finds the entry already ✅ COMPLETED;
-  // skip the rewrite so the re-run neither churns the file nor re-dates the close.
-  if (D.L.statusAlreadyCompleted(txt)) return;
-  txt = txt.replace(
-    /^\*\*Status:\*\*.*$/m,
-    `**Status:** ✅ COMPLETED — closed via done-worktree on ${state.date} from host \`${state.host}\`.`,
+  const candidate = git(MAIN, [
+    'commit-tree',
+    tree,
+    '-p',
+    base,
+    ...(head !== base ? ['-p', head] : []),
+    '-m',
+    'Close-out delivery proof candidate',
+  ]).trim();
+  const attempt = structuredClone(state);
+  delete attempt.planStoreCloseOutBase;
+  const snapshot = readSnapshot(MAIN, { policyRef: candidate });
+  const externalPlans = snapshot.source === 'plans';
+  if (snapshot.manifest?.phase2Complete)
+    snapshot.io.boardView = boardViewIo(MAIN, snapshot).boardView;
+  const closeOutBase = structuredClone(attempt);
+  attempt.mergeSha = head; // stable provenance: the reviewed branch tip, never the candidate object
+  attempt.deliveryCandidateSha = candidate;
+  const sealed = withCloseOutTree(
+    MAIN,
+    tree,
+    () => {
+      if (attempt.batch) closeOutBatch(MAIN, attempt);
+      else closeOutSingle(MAIN, attempt);
+    },
+    externalPlans
+      ? { reader: snapshot.reader, includePath: (path) => !snapshot.ownsPath(path) }
+      : {},
   );
-  writeFileSync(abs, txt);
+  delete attempt.deliveryCandidateSha;
+  delete attempt.mergeSha;
+  Object.assign(state, attempt);
+  state.closeOutSealed = true;
+  if (externalPlans) state.planStoreCloseOutBase = closeOutBase;
+  return sealed;
 }

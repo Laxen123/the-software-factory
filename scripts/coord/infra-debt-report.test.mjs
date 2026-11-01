@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -17,7 +17,13 @@ import {
   findDuplicateClusters,
   formatCheck,
   main,
+  parsePipelineStageNumbers,
+  isStageTagOnContract,
+  isStageNumberedContract,
 } from './infra-debt-report.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const NOW = new Date('2026-09-25T12:00:00Z');
 
@@ -40,6 +46,42 @@ const CLEAN = [
   '  continuation line that is not an entry',
   '- 2026-09-23 [coord] `gamma-ref-leak` — body',
 ];
+
+// pipeline-debt.md's real header shape (plan 4335 task 3): every declared tag is a stage number,
+// `[6]` included for an entry that "spans several" sub-stages — a fixture, not the live file.
+function stageLedger({ sweep = '2026-09-20', entries }) {
+  return [
+    '# Stage 6 data-pipeline rolling debt list',
+    '',
+    `The tag is the Stage 6 sub-stage the defect lives in, in \`docs/PIPELINE.md\` numbering (for ` +
+      `example \`[6.3]\`, \`[6.5.5]\`, \`[6.7]\`), or \`[6]\` when it spans several. Last sweep ${sweep}.`,
+    '',
+    '## Entries',
+    '',
+    ...entries,
+    '',
+  ].join('\n');
+}
+
+// A small PIPELINE.md fixture in the real heading shapes `extractStageHeadings`
+// (scripts/lint-pipeline-doc.mjs) actually parses — the top-level `### Stage 6 — …` form (id
+// `6`), the bold sub-stage form (`**6.4 …**`, `**6.4.1 — …**`), and the lettered offshoot
+// (`**6.6.7b …**`) — since plan 4335 review round 1 replaced this module's own private heading
+// parser with that one, this fixture mirrors what the real doc gives it rather than a shape the
+// real parser never produces.
+const PIPELINE_FIXTURE = [
+  '# The 10 stages',
+  '',
+  '### Stage 6 — Price (parallel track) [LIVE]',
+  '**6.1 Price-page attribution inspector.** [LIVE] body',
+  '**6.3 Render + live-of-record capture.** [LIVE] body',
+  '**6.4 Extraction.** [LIVE] body',
+  '**6.4.1 — the per-service catalog gate.** [LIVE] body',
+  '**6.5 The assembly.** [LIVE] body',
+  '**6.6.7b The twin question.** [LIVE] body',
+  '**6.7 Apply.** [LIVE] body',
+  '**7.1 Some other stage entirely.** [LIVE] body',
+].join('\n');
 
 test('a clean ledger reports no sweep due', () => {
   const r = buildReport(ledger({ entries: CLEAN }), { now: NOW });
@@ -391,4 +433,146 @@ test('a relative --ledger resolves against the repo root, so --ref finds it from
   );
   assert.equal(code, 0);
   assert.deepEqual(seen, ['origin/master:docs/handoff/grammar-debt.md']);
+});
+
+// --- plan 4335 task 3: a stage-numbered ledger's tag contract is PIPELINE.md, not the header's
+// example-only literal list. ---
+
+test('isStageNumberedContract: true only when every declared tag is a bare stage number', () => {
+  assert.equal(isStageNumberedContract(['6.3', '6.5.5', '6.7', '6']), true);
+  assert.equal(
+    isStageNumberedContract(['pipeline', 'land', 'coord']),
+    false,
+    'infra-debt.md shape',
+  );
+  assert.equal(isStageNumberedContract(null), false, 'grammar-debt.md shape (no declared tags)');
+  assert.equal(isStageNumberedContract([]), false);
+});
+
+test('parsePipelineStageNumbers reads every real heading id — top-level, bold sub-stage, AND a lettered offshoot (plan 4335 review round 1: now backed by extractStageHeadings)', () => {
+  const numbers = parsePipelineStageNumbers(PIPELINE_FIXTURE);
+  assert.ok(numbers.has('6'), 'the ### Stage 6 top-level heading');
+  assert.ok(numbers.has('6.4'));
+  assert.ok(numbers.has('6.4.1'));
+  assert.ok(numbers.has('6.6.7b'), 'a real lettered sub-stage heading');
+  assert.ok(numbers.has('7.1'));
+  assert.ok(!numbers.has('6.99'));
+  assert.ok(!numbers.has('6.6.7z'), 'a lettered id that is not a real heading stays off');
+  assert.deepEqual(parsePipelineStageNumbers(null), new Set());
+});
+
+test('isStageTagOnContract: real sub-stage on, unknown sub-stage/undeclared-segment/non-numeric off, bare declared stage on ONLY when PIPELINE.md carries it, lettered offshoot on only when real (plan 4335 review round 1)', () => {
+  const declared = new Set(['6']);
+  const stages = parsePipelineStageNumbers(PIPELINE_FIXTURE);
+  assert.equal(isStageTagOnContract('6.4', declared, stages), true);
+  assert.equal(isStageTagOnContract('6.99', declared, stages), false, 'no such stage');
+  assert.equal(isStageTagOnContract('7.1', declared, stages), false, 'first segment not declared');
+  assert.equal(
+    isStageTagOnContract('pipeline', declared, stages),
+    false,
+    'not a stage number at all',
+  );
+  assert.equal(
+    isStageTagOnContract('6', declared, stages),
+    true,
+    'bare declared stage on-contract because PIPELINE.md carries ### Stage 6 as a real heading',
+  );
+  assert.equal(
+    isStageTagOnContract('6.6.7b', declared, stages),
+    true,
+    'a real lettered sub-stage heading is on-contract',
+  );
+  assert.equal(
+    isStageTagOnContract('6.6.7z', declared, stages),
+    false,
+    'a lettered offshoot that is not a real PIPELINE.md heading is off-contract',
+  );
+});
+
+test('isStageTagOnContract: a bare declared stage is off-contract when PIPELINE.md does not carry it as a heading (finding 51df2c)', () => {
+  const declared = new Set(['6']);
+  // No `### Stage 6` line in this fixture — unlike PIPELINE_FIXTURE above.
+  const stagesWithoutBareSix = parsePipelineStageNumbers(
+    ['# The 10 stages', '', '**6.4 Extraction.** [LIVE] body'].join('\n'),
+  );
+  assert.equal(isStageTagOnContract('6', declared, stagesWithoutBareSix), false);
+});
+
+test('buildReport on a stage-numbered ledger (pipeline-debt.md shape): [6.4]/[6]/[6.6.7b] on-contract, [6.99]/[7.1]/[pipeline]/[6.6.7z] off', () => {
+  const text = stageLedger({
+    entries: [
+      '- 2026-09-24 [6.4] `real-sub-stage` — body',
+      '- 2026-09-23 [6.99] `no-such-sub-stage` — body',
+      '- 2026-09-22 [7.1] `undeclared-first-segment` — body',
+      '- 2026-09-21 [pipeline] `not-a-stage-number` — body',
+      '- 2026-09-20 [6] `bare-declared-stage` — body',
+      '- 2026-09-19 [6.6.7b] `real-lettered-sub-stage` — body',
+      '- 2026-09-18 [6.6.7z] `fake-lettered-sub-stage` — body',
+    ],
+  });
+  const r = buildReport(text, { now: NOW, pipelineText: PIPELINE_FIXTURE });
+  assert.deepEqual(r.allowedTags, ['6.3', '6.5.5', '6.7', '6'], 'header examples, parsed as-is');
+  assert.deepEqual(
+    r.offContractTags.map((x) => x.tag),
+    ['6.99', '7.1', 'pipeline', '6.6.7z'],
+  );
+  assert.deepEqual(r.untagged, []);
+});
+
+test('main: a stage-numbered ledger only reads PIPELINE.md when it is stage-numbered (infra-debt.md untouched)', () => {
+  const calls = [];
+  const git = (cmd, args) => {
+    calls.push(args.at(-1));
+    if (args.at(-1).endsWith('PIPELINE.md')) return PIPELINE_FIXTURE;
+    return stageLedger({
+      entries: ['- 2026-09-24 [6.4] `real-sub-stage` — body', '- 2026-09-23 [6] `spans` — body'],
+    });
+  };
+  const out = [];
+  const code = main(
+    ['--check', '--ref', 'origin/master', '--ledger', 'docs/handoff/pipeline-debt.md'],
+    { write: (s) => out.push(s), now: NOW, git },
+  );
+  assert.equal(code, 0);
+  assert.equal(calls.length, 2, 'ledger, then PIPELINE.md');
+  assert.equal(calls[0], 'origin/master:docs/handoff/pipeline-debt.md');
+  assert.ok(calls[1].endsWith('origin/master:docs/PIPELINE.md'));
+  assert.match(out.join(''), /^INFRA-DEBT: OK/);
+
+  // infra-debt.md (word tags): the existing --ref test already pins `calls.length === 1` for it —
+  // this just re-confirms a non-stage-numbered ledger never triggers the second read.
+  const calls2 = [];
+  const git2 = (cmd, args) => {
+    calls2.push(args.at(-1));
+    return ledger({ entries: CLEAN });
+  };
+  main(['--check', '--ref', 'origin/master'], { write: () => {}, now: NOW, git: git2 });
+  assert.equal(calls2.length, 1);
+});
+
+test('main: a stage-numbered ledger whose PIPELINE.md cannot be read exits 2 with the real cause, never a false off-contract verdict (plan 4335 review round 1, finding 9abb79/3b715d)', () => {
+  const git = (cmd, args) => {
+    if (args.at(-1).endsWith('PIPELINE.md')) throw new Error('bad ref');
+    return stageLedger({ entries: ['- 2026-09-24 [6.4] `real-sub-stage` — body'] });
+  };
+  const errs = [];
+  const origStderrWrite = process.stderr.write;
+  process.stderr.write = (s) => {
+    errs.push(s);
+    return true;
+  };
+  let code;
+  try {
+    code = main(
+      ['--check', '--ref', 'origin/master', '--ledger', 'docs/handoff/pipeline-debt.md'],
+      { write: () => {}, now: NOW, git },
+    );
+  } finally {
+    process.stderr.write = origStderrWrite;
+  }
+  assert.equal(code, 2);
+  assert.match(
+    errs.join(''),
+    /^infra-debt-report: no docs\/PIPELINE\.md at .*\(needed for the stage-numbered tag contract of pipeline-debt\.md\)/,
+  );
 });

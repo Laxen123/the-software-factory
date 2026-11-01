@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { gitExec } from './child-env.mjs';
 // scripts/coord/review-diff-scope.mjs — the ONE source of truth for which paths a code
 // review's finder diff leaves out (plan 3093).
 //
@@ -61,12 +62,10 @@
 // existing contract already treats `cwd` as the repo root — every git call below runs
 // unqualified, relying on it).
 
-import { execFileSync } from 'node:child_process';
 import { writeFileSync, appendFileSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { GIT_MAXBUFFER } from './coord-git.mjs';
-import { gitRepoIsolatedEnv } from './child-env.mjs';
+
 import { loadCoordConfig } from './coord-config.mjs';
 
 // The CORE generic excludes — apply to ANY project, never vetapp-specific (plan 4071 T2):
@@ -272,17 +271,7 @@ export function excludedNote(excludedCount, excludes = CORE_REVIEW_DIFF_EXCLUDES
 }
 
 function runGit(args, cwd) {
-  // GIT_MAXBUFFER, not Node's 1 MB default: without it the `--name-only` call dies ENOBUFS
-  // on the PATH LIST alone — plan 2840's corpus re-render changes ~6,100 paths, ~800 KB of
-  // names, and the review could not run at all. The failure surfaces as a transport error,
-  // which routes to the /sonnet-review fallback instead of naming the size limit. (Rationale
-  // carried over from scripts/gpt-review.mjs, whose inline calls this replaced.)
-  return execFileSync('git', args, {
-    cwd,
-    encoding: 'utf8',
-    maxBuffer: GIT_MAXBUFFER,
-    env: gitRepoIsolatedEnv(),
-  });
+  return gitExec(cwd, args);
 }
 
 function nameOnly(targets, cwd) {

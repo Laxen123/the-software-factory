@@ -123,6 +123,6 @@ fi
 # proceeds).
 short_owner=$(printf '%s' "$bound" | cut -c1-8)
 short_self=$(printf '%s' "$SESSION" | cut -c1-8)
-reason="worktree-owner-guard: '${slug}' is owned by a DIFFERENT live session (owner=${short_owner}, you=${short_self}). A parallel session holds this plan worktree, so do NOT write into it. Go read-only and surface to the operator, or cut your own worktree. Ownership is bound trust-on-first-write via .claude/worktrees/${slug}/.owner (plan 958)."
+reason="worktree-owner-guard: '${slug}' is owned by a DIFFERENT live session (owner=${short_owner}, you=${short_self}). A parallel session holds this plan worktree, so do NOT write into it. Go read-only and surface to the operator, or cut your own worktree. Ownership is bound trust-on-first-write via .claude/worktrees/${slug}/.owner (plan 958). If you legitimately TOOK OVER this plan from a dead holder, claim it with node scripts/claim-plan.mjs acquire <id> --slug ${slug} --resume, which releases this binding so your first write re-binds it (plan 4502)."
 node -e 'process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:process.argv[1]}}))' "$reason"
 exit 0

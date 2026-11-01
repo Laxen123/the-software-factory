@@ -58,13 +58,15 @@
 // push — which matters, because a force push is a shape we have never probed through
 // the proxy.
 //
-// DUAL READ
-// ---------
-// Live sessions held 14 legacy `refs/claims/*` locks when this landed. Readers honour
-// BOTH namespaces (`claimRefCandidates`, `CLAIM_GLOBS`, `planIdFromClaimRef`) for the
-// migration window, and `releaseStrategyFor()` releases each ref the way its OWN
-// namespace expects — legacy by delete, branch-shaped by tombstone. Retiring the
-// legacy half is a follow-up, once no legacy ref has been seen for a full drain cycle.
+// LEGACY HALF (retired, plan 5364)
+// ---------------------------------
+// Live sessions held 14 legacy `refs/claims/*` locks when this landed, and readers honoured
+// both namespaces for the migration window. Origin now holds zero `refs/claims/*` refs
+// (checked 2026-10-27), so the claim READERS (`claimRefCandidates`, the claim glob,
+// `planIdFromClaimRef`, the ls-remote parser) read the branch-shaped namespace only. What
+// stays is the NAME side: `legacyClaimRef` / `LEGACY_CLAIM_PREFIX` (acquire's yield-to-legacy
+// race check, test fixtures), `isCoordRef` / `isLegacyCoordRef`, and `releaseStrategyFor()`'s
+// delete branch, which `spec-sweep-lock` still releases its legacy `refs/coord/*` lock through.
 
 // ---------------------------------------------------------------------------
 // Namespaces
@@ -72,6 +74,8 @@
 
 /** Branch-shaped coordination namespace — the one the proxy passes. */
 export const COORD_PREFIX = 'refs/heads/coord/';
+/** Authoritative plan records and their complete board metadata (plan 5448). */
+export const PLANS_REF = `${COORD_PREFIX}plans`;
 /** Pre-plan-3756 coordination namespace. Read-only after the flip; still released-from. */
 export const LEGACY_COORD_PREFIX = 'refs/coord/';
 
@@ -79,9 +83,6 @@ export const CLAIM_PREFIX = `${COORD_PREFIX}claims/`;
 export const LEGACY_CLAIM_PREFIX = 'refs/claims/';
 
 export const CLAIM_GLOB = `${CLAIM_PREFIX}*`;
-export const LEGACY_CLAIM_GLOB = `${LEGACY_CLAIM_PREFIX}*`;
-/** Every glob a claim READER must sweep during the dual-read window, new namespace first. */
-export const CLAIM_GLOBS = Object.freeze([CLAIM_GLOB, LEGACY_CLAIM_GLOB]);
 
 /**
  * Throwaway per-run coordination-probe namespace (plan 3812; the probe CLI is project-side).
@@ -124,11 +125,12 @@ export function legacyClaimRef(idOrName) {
 }
 
 /**
- * Every ref name a reader must try for one plan, in precedence order (new first).
- * A reader that finds a HELD tip at either name must treat the plan as claimed.
+ * Every ref name a reader must try for one plan. One element since plan 5364 retired the
+ * legacy-namespace read; kept as a function so each reader's loop and ls-remote argument
+ * list keep one named source for "the refs that can hold this plan".
  */
 export function claimRefCandidates(idOrName) {
-  return [claimRef(idOrName), legacyClaimRef(idOrName)];
+  return [claimRef(idOrName)];
 }
 
 /** A named non-claim coordination ref (`session-counter`, `spec-sweep-lock`, …). */
@@ -155,32 +157,24 @@ function stripSlashes(name) {
 // ---------------------------------------------------------------------------
 
 /**
- * The plan id carried by a claim ref in EITHER namespace, or null if `ref` is not a
- * claim ref at all. Leading zeros are normalised away so `refs/claims/0365` and
- * `refs/claims/365` name one plan (reconcile-drain-markers.mjs relied on doing this
- * itself; the canonicalisation belongs here).
+ * The plan id carried by a claim ref, or null if `ref` is not a claim ref at all. Leading
+ * zeros are normalised away so `coord/claims/0365` and `coord/claims/365` name one plan
+ * (reconcile-drain-markers.mjs relied on doing this itself; the canonicalisation belongs here).
  */
 export function planIdFromClaimRef(ref) {
   const s = String(ref ?? '');
-  for (const prefix of [CLAIM_PREFIX, LEGACY_CLAIM_PREFIX]) {
-    if (!s.startsWith(prefix)) continue;
-    const rest = s.slice(prefix.length);
-    if (!/^\d{3,}$/.test(rest)) return null;
-    return rest.replace(/^0+(?=\d)/, '');
-  }
-  return null;
+  if (!s.startsWith(CLAIM_PREFIX)) return null;
+  const rest = s.slice(CLAIM_PREFIX.length);
+  if (!/^\d{3,}$/.test(rest)) return null;
+  return rest.replace(/^0+(?=\d)/, '');
 }
 
 /**
  * Is `ref` a coordination ref — i.e. one whose push carries no branch content and must
  * therefore SKIP the push-gate battery?
  *
- * This predicate is duplicated as a shell `case` pattern in scripts/hooks/pre-push.sh
- * (a shell script and a JS module cannot share one literal). Adding or renaming a
- * coordination namespace must update BOTH or the two layers silently disagree about
- * what counts as a coord-only push — and after plan 3756 that disagreement is expensive
- * in a new way: a claim ref is now a BRANCH ref, so a pre-push hook that fails to
- * recognise it runs the full gate battery on every single claim acquire.
+ * The push-guards runner imports this predicate so coordination-only pushes use
+ * the same namespaces as the coordination writers.
  */
 export function isCoordRef(ref) {
   const s = String(ref ?? '');
@@ -276,23 +270,38 @@ export function releaseStrategyFor(ref) {
   return isLegacyCoordRef(ref) ? 'delete' : 'tombstone';
 }
 
-/**
- * Parse `git ls-remote` output covering EITHER claim namespace into { '<id>': '<sha>' }.
- * The new namespace wins when a plan somehow has a ref in both (only possible mid-
- * migration, and the new one is the live lock by construction).
- */
-export function parseClaimLsRemote(out) {
-  const map = {};
-  const legacy = {};
+// `git ls-remote origin 'refs/heads/coord/claims/*'` -> [{ sha, ref, raw, id }] — the ONE parser
+// of that output (plan 5364). `raw` is the ref suffix as origin spells it; `id` is the canonical
+// plan id, or null for a suffix planIdFromClaimRef rejects (the raw is kept so a caller can still
+// hand it onward). Refs outside CLAIM_PREFIX (the retired legacy `refs/claims/*` included) are skipped.
+export function parseClaimLsRemoteEntries(out) {
+  const entries = [];
   for (const line of String(out ?? '').split('\n')) {
     const parts = line.trim().split(/\s+/u);
     if (parts.length < 2) continue;
     const [sha, ref] = parts;
-    const id = planIdFromClaimRef(ref);
-    if (!id) continue;
-    if (ref.startsWith(CLAIM_PREFIX)) map[id] = sha;
-    else legacy[id] = sha;
+    if (!ref.startsWith(CLAIM_PREFIX)) continue;
+    entries.push({ sha, ref, raw: ref.slice(CLAIM_PREFIX.length), id: planIdFromClaimRef(ref) });
   }
-  for (const [id, sha] of Object.entries(legacy)) if (!(id in map)) map[id] = sha;
+  return entries;
+}
+
+// The same output -> { '<id>': '<sha>' }, keyed by canonical id (unparseable suffixes skipped).
+export function parseClaimLsRemote(out) {
+  const map = {};
+  for (const { sha, id } of parseClaimLsRemoteEntries(out)) {
+    if (id !== null) map[id] = sha;
+  }
   return map;
+}
+
+/** SHA-1 empty tree for local comparisons; commits still materialize their own tree. */
+export const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+
+/** Build a message-only commit through the caller's injected git runner. */
+export function commitOnEmptyTree(run, { parent, message }) {
+  const tree = String(run(['mktree'], '')).trim();
+  return String(
+    run(['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', message]),
+  ).trim();
 }

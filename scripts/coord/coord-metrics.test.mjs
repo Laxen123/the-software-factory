@@ -148,7 +148,7 @@ test('plan 2473: the fold still drops non-head-land events', () => {
 // --- appendJsonl (plan 2198 — the shared journal writer) -----------------------
 
 import { appendJsonl } from './coord-metrics.mjs';
-import { mkdtempSync, readFileSync as rfs, writeFileSync as wfs, existsSync as exs } from 'node:fs';
+import { readFileSync as rfs, writeFileSync as wfs, existsSync as exs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join as pjoin } from 'node:path';
 
@@ -189,6 +189,9 @@ test('appendJsonl: NEVER throws — a failing append returns false', () => {
 
 // --- plan 2473 review [8]: rotateIfOver, the extracted rotation primitive ------
 import { rotateIfOver } from './coord-metrics.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 test('rotateIfOver: rotates once past the ceiling, bounding the file at ~2x on disk', () => {
   const dir = mkdtempSync(pjoin(tmpdir(), 'rot-'));

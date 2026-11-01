@@ -8,6 +8,9 @@ What the orchestrator slash command (`.claude/commands/audit-with-verification.m
 docs/superpowers/audit-harness/
 ├── schemas/
 │   └── finding.schema.json        # JSONSchema — the Stage-1 → Stage-2 contract
+├── tools/
+│   ├── prefilter.py               # Schema-backed Stage 1.5 CLI
+│   └── test_prefilter.py          # Paired malformed-record/schema-authority regressions
 └── templates/
     ├── reviewer-prompt.md         # Stage-1 reviewer (parallel, N=4 default)
     ├── verifier-web-prompt.md     # Stage-2 verifier — URL targets, Playwright MCP
@@ -19,7 +22,7 @@ docs/superpowers/audit-harness/
 
 1. **Reviewers are untrusted.** Their `evidence` field is informational only — the verifier always re-observes. This is the core safety property; without it, Stage 2 is just a Sonnet rubber-stamp.
 2. **Verifier never patches a finding.** If the reviewer's `repro_check.input` is wrong (typo in selector, wrong file path), the verdict is `rejected` or `ambiguous` — not "verified after fixing the selector." Patching would silently launder reviewer error.
-3. **`repro_check` is the contract.** Findings without a coherent `repro_check` are dropped before Stage 2 by the orchestrator (logged as `pre_filter_reason`). This forces reviewers to commit to a testable claim.
+3. **`repro_check` is the contract.** Findings without a coherent `repro_check` are dropped before Stage 2 by `tools/prefilter.py`, using schema-backed validation followed by coherence checks (logged as `pre_filter_reason`). This forces reviewers to commit to a testable claim.
 4. **Reviewer fabrication is a known failure mode.** Agents sometimes quote content from URLs that don't resolve. The Web verifier's first action is `browser_navigate`; if that fails, verdict is `ambiguous` regardless of the reviewer's "evidence".
 
 ## Editing prompts
@@ -42,3 +45,14 @@ Three calibration issues found and fixed in this run:
 2. Add a branch to the relevant verifier template explaining how the verifier executes it.
 3. Update `reviewer-prompt.md` so reviewers know the new type exists.
 4. Update the runbook's failure-modes section if the new type has a distinctive failure mode.
+
+## Running Stage 1.5
+
+Install the existing dependency set with `python3 -m pip install -r backend/scripts/requirements.txt` (includes jsonschema 4.x). From the repository root:
+
+```bash
+python3 -I docs/superpowers/audit-harness/tools/prefilter.py <reviewers-dir> <out-findings.jsonl>
+python3 -I -m pytest docs/superpowers/audit-harness/tools/test_prefilter.py -q
+```
+
+The tool loads the schema relative to itself, derives the title cap, truncates and tags over-cap string titles, then validates before adding orchestration metadata. Dependency or schema setup failures are fatal. See the runbook for output and coherence rules.

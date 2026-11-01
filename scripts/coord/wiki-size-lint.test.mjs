@@ -6,7 +6,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import {
@@ -36,7 +36,12 @@ import {
   isFoldable,
   aboveFoldBody,
   ADVISORY_KINDS,
+  summarizeMarkers,
+  formatReport,
 } from './wiki-size-lint.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const REC_PAGE = 'wiki/entities/records/rec-001.md';
 
@@ -115,20 +120,19 @@ test('exempt pages never warn or fail, whatever their size', () => {
   }
 });
 
-test('per-record pages are injected (file-derived): >16 KB fails, 8–16 KB warns, ≤8 KB clean', () => {
+test('per-record pages are injected (file-derived): over 8 KB warns (never fails), ≤8 KB clean', () => {
   const { root, cleanup } = makeRepo();
   try {
     page(root, 'wiki/entities/records/rec-001.md', { size: INJECTED_FAIL + 1 });
     page(root, 'wiki/entities/records/rec-002.md', { size: INJECTED_WARN + 1 });
     page(root, 'wiki/entities/records/rec-003.md', { size: 2 * KB });
     const res = lintWikiSizes(root);
+    assert.deepEqual(res.failures, [], 'plan 4403: no head size is ever a failure');
     assert.deepEqual(
-      res.failures.map((f) => f.rel),
-      ['wiki/entities/records/rec-001.md'],
-    );
-    assert.deepEqual(
-      sizeWarns(res.warns).map((w) => w.rel),
-      ['wiki/entities/records/rec-002.md'],
+      sizeWarns(res.warns)
+        .map((w) => w.rel)
+        .sort(),
+      ['wiki/entities/records/rec-001.md', 'wiki/entities/records/rec-002.md'],
     );
   } finally {
     cleanup();
@@ -164,9 +168,10 @@ test('a file: value inside a registry comment does not register a page', () => {
   const { root, cleanup } = makeRepo();
   try {
     mkdirSync(join(root, 'scripts', 'hooks'), { recursive: true });
+    mkdirSync(join(root, 'scripts', 'project'), { recursive: true });
     writeFileSync(join(root, 'scripts', 'hooks', 'fake-loader.mjs'), 'export const X = 1;\n');
     writeFileSync(
-      join(root, 'scripts', 'wiki-chain-registry.mjs'),
+      join(root, 'scripts', 'project', 'wiki-chain-registry.mjs'),
       "// example entry: { file: 'commented-example.md' }\n" +
         "export const CHAINS = [{ file: 'real.md' }];\n",
     );
@@ -241,9 +246,10 @@ test('a .md named only in a registry COMMENT is not injected', () => {
   const { root, cleanup } = makeRepo();
   try {
     mkdirSync(join(root, 'scripts', 'hooks'), { recursive: true });
+    mkdirSync(join(root, 'scripts', 'project'), { recursive: true });
     writeFileSync(join(root, 'scripts', 'hooks', 'fake-loader.mjs'), 'export const X = 1;\n');
     writeFileSync(
-      join(root, 'scripts', 'wiki-chain-registry.mjs'),
+      join(root, 'scripts', 'project', 'wiki-chain-registry.mjs'),
       '// see wiki/entities/services/mentioned-in-a-comment.md for the rationale\n' +
         "export const CHAINS = [{ file: 'registered.md' }];\n",
     );
@@ -262,7 +268,7 @@ test('a .md named only in a registry COMMENT is not injected', () => {
 // wiki-commit.mjs (which owns CHAIN_REGISTRY_REL) imports THIS module — reusing it directly
 // would close an import cycle. The duplication is pinned here instead.
 test('the lint path for the chain registry matches wiki-commit CHAIN_REGISTRY_REL', async () => {
-  const { CHAIN_REGISTRY_REL } = await import('../wiki-commit.mjs');
+  const { CHAIN_REGISTRY_REL } = await import('./wiki-commit.mjs');
   assert.equal(CHAIN_REGISTRY_REL_FOR_LINT, CHAIN_REGISTRY_REL);
 });
 
@@ -273,9 +279,10 @@ test('an unreadable loader-data module is not silently skipped', () => {
   const { root, cleanup } = makeRepo();
   try {
     mkdirSync(join(root, 'scripts', 'hooks'), { recursive: true });
+    mkdirSync(join(root, 'scripts', 'project'), { recursive: true });
     writeFileSync(join(root, 'scripts', 'hooks', 'fake-loader.mjs'), 'export const X = 1;\n');
     // A DIRECTORY where the registry module is expected: readFileSync throws EISDIR, not ENOENT.
-    mkdirSync(join(root, 'scripts', 'wiki-chain-registry.mjs'), { recursive: true });
+    mkdirSync(join(root, 'scripts', 'project', 'wiki-chain-registry.mjs'), { recursive: true });
     assert.throws(() => collectHookReferencedBasenames(root), /EISDIR|EPERM|EACCES/);
   } finally {
     cleanup();
@@ -290,10 +297,11 @@ test('a page named ONLY in the chain registry is injected', () => {
   const { root, cleanup } = makeRepo();
   try {
     mkdirSync(join(root, 'scripts', 'hooks'), { recursive: true });
+    mkdirSync(join(root, 'scripts', 'project'), { recursive: true });
     // A hook that names nothing, so the registry is the only possible source.
     writeFileSync(join(root, 'scripts', 'hooks', 'fake-loader.mjs'), 'export const X = 1;\n');
     writeFileSync(
-      join(root, 'scripts', 'wiki-chain-registry.mjs'),
+      join(root, 'scripts', 'project', 'wiki-chain-registry.mjs'),
       "export const CHAINS = [{ rx: /anicura/i, file: 'anicura.md' }];\n",
     );
     page(root, 'wiki/entities/chains/anicura.md', { size: INJECTED_FAIL + 1 });
@@ -304,10 +312,10 @@ test('a page named ONLY in the chain registry is injected', () => {
 
     const res = lintWikiSizes(root);
     assert.equal(byRel(res, 'wiki/entities/chains/anicura.md').cls, 'injected');
-    assert.deepEqual(
-      res.failures.map((f) => f.rel),
-      ['wiki/entities/chains/anicura.md'],
-      'an over-cap registry-driven page FAILS, where before this it only warned',
+    assert.deepEqual(res.failures, [], 'plan 4403: an over-cap registry page warns, never fails');
+    assert.ok(
+      sizeWarns(res.warns).some((w) => w.rel === 'wiki/entities/chains/anicura.md' && w.nearCap),
+      'the over-cap registry-driven page carries the injected NEAR-CAP warn',
     );
     // A sibling the registry does not name stays pull — the widening is registry-keyed,
     // not "every chains/** page is injected".
@@ -347,18 +355,14 @@ test('a page named in a hook source is injected; an unnamed sibling is pull', ()
     assert.ok(basenames.has('chaina.md'));
     assert.ok(basenames.has('price-inspector.md'));
     const res = lintWikiSizes(root);
-    assert.deepEqual(res.failures.map((f) => f.rel).sort(), [
-      'wiki/entities/chains/chaina.md',
-      'wiki/entities/inspectors/price-inspector.md',
-    ]);
-    // unregistered chains page → pull class → same size only WARNS (plan 2618: the injected
-    // cap now equals the pull warn, so an over-cap fixture crosses both lines — the
-    // discrimination is fail-vs-warn, not fail-vs-clean)
+    assert.deepEqual(res.failures, []);
+    // plan 4403: every over-cap page now warns; the injected ones carry the NEAR-CAP shape
+    // (`cap`), the unregistered pull page the plain pull-budget shape (no `cap`).
     assert.equal(byRel(res, 'wiki/entities/chains/unregistered.md').cls, 'pull');
-    assert.deepEqual(
-      sizeWarns(res.warns).map((w) => w.rel),
-      ['wiki/entities/chains/unregistered.md'],
-    );
+    const warned = Object.fromEntries(sizeWarns(res.warns).map((w) => [w.rel, w]));
+    assert.ok(warned['wiki/entities/chains/chaina.md'].cap);
+    assert.ok(warned['wiki/entities/inspectors/price-inspector.md'].cap);
+    assert.equal(warned['wiki/entities/chains/unregistered.md'].cap, undefined);
   } finally {
     cleanup();
   }
@@ -380,37 +384,59 @@ test('non-empty aliases:/triggerPaths: frontmatter makes an entities page inject
       frontmatter: 'triggerPaths:\n  - backend/scripts/booking',
     });
     const res = lintWikiSizes(root);
-    assert.deepEqual(
-      res.failures.map((f) => f.rel),
-      ['wiki/entities/platforms/acme-cloud.md'],
-    );
-    // waived.md classifies pull, so its over-cap size warns instead of failing (plan 2618:
-    // injected cap == pull warn — see the hook-source test's comment)
+    assert.deepEqual(res.failures, []);
+    // waived.md classifies pull: it warns on the pull budget, without the injected `cap`.
     assert.equal(byRel(res, 'wiki/entities/platforms/waived.md').cls, 'pull');
-    assert.deepEqual(
-      sizeWarns(res.warns)
-        .map((w) => w.rel)
-        .sort(),
-      ['wiki/entities/inspectors/booking-inspector.md', 'wiki/entities/platforms/waived.md'],
-    );
+    assert.equal(byRel(res, 'wiki/entities/platforms/acme-cloud.md').cls, 'injected');
+    const warns = sizeWarns(res.warns);
+    assert.deepEqual(warns.map((w) => w.rel).sort(), [
+      'wiki/entities/inspectors/booking-inspector.md',
+      'wiki/entities/platforms/acme-cloud.md',
+      'wiki/entities/platforms/waived.md',
+    ]);
+    assert.ok(warns.find((w) => w.rel.endsWith('acme-cloud.md')).cap);
+    assert.equal(warns.find((w) => w.rel.endsWith('waived.md')).cap, undefined);
   } finally {
     cleanup();
   }
 });
 
-test('aliases: frontmatter OUTSIDE wiki/entities/ never makes a page injected (concepts stay pull)', () => {
+test('concept aliases or triggerPaths opt into injection and fold rules; empty or absent lists stay pull', () => {
   const { root, cleanup } = makeRepo();
   try {
-    page(root, 'wiki/concepts/pricing-modes.md', {
-      size: INJECTED_FAIL + 1, // over-cap: would FAIL if misclassified injected
-      frontmatter: "aliases: ['pricing modes']",
-    });
+    for (const [name, frontmatter] of [
+      ['aliased', "aliases: ['pricing modes']"],
+      ['waived', 'aliases: []'],
+      ['unaliased', ''],
+      ['path-only', "triggerPaths: ['scripts/']"],
+    ]) {
+      page(root, `wiki/concepts/${name}.md`, { size: INJECTED_FAIL + 1, frontmatter });
+    }
     const res = lintWikiSizes(root);
-    assert.equal(byRel(res, 'wiki/concepts/pricing-modes.md').cls, 'pull');
     assert.equal(res.failures.length, 0);
-    // plan 2618: injected cap == pull warn, so the same size warns as pull (never fails)
-    assert.equal(res.warns.length, 1);
-    assert.equal(res.warns[0].cls, 'pull');
+    assert.equal(byRel(res, 'wiki/concepts/aliased.md').cls, 'injected');
+    assert.equal(byRel(res, 'wiki/concepts/path-only.md').cls, 'injected');
+    for (const name of ['waived', 'unaliased']) {
+      assert.equal(byRel(res, `wiki/concepts/${name}.md`).cls, 'pull');
+    }
+    for (const kind of ['foldHead', 'unfolded']) {
+      assert.deepEqual(
+        res.warns.filter((w) => w.kind === kind).map((w) => w.rel),
+        ['wiki/concepts/aliased.md', 'wiki/concepts/path-only.md'],
+      );
+    }
+    assert.equal(isFoldable('wiki/concepts/aliased-appendix.md', "aliases: ['detail']"), false);
+    assert.equal(
+      isFoldable('wiki/concepts/path-only-appendix.md', "triggerPaths: ['scripts/']"),
+      false,
+    );
+    assert.equal(
+      classifyPage('wiki/meta/example.md', {
+        frontmatter: "aliases: ['example']",
+        hookBasenames: new Set(),
+      }),
+      'pull',
+    );
   } finally {
     cleanup();
   }
@@ -442,17 +468,17 @@ test('classifyPage precedence: exempt beats entities rules', () => {
 // plan 1362 (D1) — checkPages scopes the SAME budgets/classification lintWikiSizes uses
 // to just the given pages, so wiki-commit.mjs can check exactly what it's about to
 // commit without re-walking the whole vault.
-test('checkPages: an over-cap injected page fails; an unlisted sibling page is ignored', () => {
+test('checkPages: an over-cap injected page WARNS (never fails); an unlisted sibling page is ignored', () => {
   const { root, cleanup } = makeRepo();
   try {
     page(root, 'wiki/entities/records/rec-001.md', { size: INJECTED_FAIL + 1 });
     page(root, 'wiki/entities/records/rec-002.md', { size: INJECTED_FAIL + 1 }); // not passed
     const { fails, warns } = checkPages(root, ['wiki/entities/records/rec-001.md']);
+    assert.deepEqual(fails, [], 'plan 4403: no edit is refused on head size');
     assert.deepEqual(
-      fails.map((f) => f.rel),
-      ['wiki/entities/records/rec-001.md'],
+      sizeWarns(warns).map((w) => [w.rel, w.nearCap, w.overCap]),
+      [['wiki/entities/records/rec-001.md', true, true]],
     );
-    assert.equal(sizeWarns(warns).length, 0);
   } finally {
     cleanup();
   }
@@ -491,7 +517,7 @@ test('checkPages: an under-cap page is clean (no fail, no warn); a missing path 
 // plan 1398 (item 2) — classifyAndBucketPage is the single shared classify-bucket core both
 // lintWikiSizes and checkPages now call; test it directly so the bucketing rules have one
 // exercised source instead of only being verified transitively through both callers.
-test('classifyAndBucketPage: buckets fail/warn/clean and returns null for an unreadable page', () => {
+test('classifyAndBucketPage: buckets warn (even over 32 KB)/clean, fails only on updated:, null for an unreadable page', () => {
   const { root, cleanup } = makeRepo();
   try {
     page(root, 'wiki/entities/records/rec-fail.md', { size: INJECTED_FAIL + 1 });
@@ -504,8 +530,19 @@ test('classifyAndBucketPage: buckets fail/warn/clean and returns null for an unr
       hookBasenames,
       RECORD_DIR,
     );
-    assert.equal(fail.bucket, 'fail');
-    assert.equal(fail.page.limit, INJECTED_FAIL);
+    assert.equal(fail.bucket, 'warn', 'plan 4403: an over-cap head is a warning');
+    assert.equal(fail.page.overCap, true);
+    page(root, 'wiki/entities/records/rec-updated.md', {
+      size: 2 * KB,
+      frontmatter: `updated: ${'u'.repeat(UPDATED_MAX + 1)}`,
+    });
+    const updatedFail = classifyAndBucketPage(
+      root,
+      'wiki/entities/records/rec-updated.md',
+      hookBasenames,
+      RECORD_DIR,
+    );
+    assert.equal(updatedFail.bucket, 'fail', 'the updated: length rule is still a fail');
     const warn = classifyAndBucketPage(
       root,
       'wiki/entities/records/rec-warn.md',
@@ -693,7 +730,7 @@ test('fold budgets: LF/CRLF frontmatter with closing-fence whitespace uses the s
   }
 });
 
-test('fold budgets: a head over 32 KB fails and NEAR-CAP measures the head', () => {
+test('fold budgets: a head over 32 KB warns (accepted) and NEAR-CAP measures the head', () => {
   const { root, cleanup } = makeRepo();
   try {
     const overRel = 'wiki/entities/records/rec-over-head.md';
@@ -707,9 +744,10 @@ test('fold budgets: a head over 32 KB fails and NEAR-CAP measures the head', () 
       writeFileSync(abs, `${'h'.repeat(headBytes - 1)}\n<!-- fold -->\ntail`);
     }
     const result = checkPages(root, [overRel, nearRel]);
-    assert.equal(result.fails.length, 1);
-    assert.equal(result.fails[0].rel, overRel);
-    assert.equal(result.fails[0].size, INJECTED_FAIL + 1);
+    assert.equal(result.fails.length, 0, 'plan 4403: a 32 KB+ head is accepted with a warning');
+    const over = result.warns.find((w) => w.rel === overRel && w.nearCap);
+    assert.ok(over && over.overCap);
+    assert.equal(over.size, INJECTED_FAIL + 1);
     const near = result.warns.find((w) => w.rel === nearRel && w.nearCap);
     assert.ok(near);
     assert.equal(near.size, INJECTED_NEAR_CAP);
@@ -821,7 +859,8 @@ for (const [label, numLines, expectFail] of [
       const hookBasenames = collectHookReferencedBasenames(root);
       const result = classifyAndBucketPage(root, rel, hookBasenames, RECORD_DIR);
       assert.equal(result.page.cls, 'injected');
-      assert.equal(result.bucket === 'fail', expectFail);
+      assert.notEqual(result.bucket, 'fail', 'plan 4403: head size never fails');
+      assert.equal(Boolean(result.page.overCap), expectFail);
       assert.equal(
         result.page.size,
         lfBody.length,
@@ -878,8 +917,11 @@ test('checkPages: an explicit hookBasenames override is honored (not re-derived)
     const overridden = checkPages(root, ['wiki/entities/chains/unregistered.md'], {
       hookBasenames: new Set(['unregistered.md']),
     });
-    assert.equal(overridden.fails.length, 1);
-    assert.equal(overridden.fails[0].rel, 'wiki/entities/chains/unregistered.md');
+    // plan 4403: an over-cap injected head warns now (it used to fail) — the override is
+    // visible as the injected-only NEAR-CAP shape, which a pull-classified page never carries.
+    assert.equal(overridden.fails.length, 0);
+    assert.ok(overridden.warns.some((w) => w.nearCap && w.rel.endsWith('unregistered.md')));
+    assert.ok(!auto.warns.some((w) => w.nearCap));
   } finally {
     cleanup();
   }
@@ -937,14 +979,17 @@ test('NEAR-CAP: one byte below the band is an ordinary 8 KB warn, not near-cap',
   }
 });
 
-test('NEAR-CAP: over the cap still FAILS — the band never softens the hard refusal', () => {
+test('NEAR-CAP: over the cap WARNS and is accepted — no edit is refused on size (plan 4403)', () => {
   const { root, cleanup } = makeRepo();
   try {
     page(root, 'wiki/entities/records/rec-001.md', { size: INJECTED_FAIL + 1 });
     const { fails, warns } = checkPages(root, ['wiki/entities/records/rec-001.md']);
-    assert.equal(fails.length, 1);
-    assert.equal(fails[0].limit, INJECTED_FAIL);
-    assert.equal(sizeWarns(warns).length, 0, 'a fail is not also reported as a warn');
+    assert.equal(fails.length, 0);
+    const over = sizeWarns(warns);
+    assert.equal(over.length, 1);
+    assert.equal(over[0].overCap, true);
+    assert.equal(over[0].cap, INJECTED_FAIL);
+    assert.match(formatBudgetWarning(over[0]).message, /OVER the 32\.0 KB soft ceiling/);
   } finally {
     cleanup();
   }
@@ -978,8 +1023,10 @@ test('formatBudgetWarning: near-cap names the headroom in bytes; a plain warn do
     nearCap: true,
   });
   assert.equal(near.severity, 'NEAR-CAP');
-  assert.match(near.message, /24 bytes of headroom left/);
-  assert.match(near.message, /REFUSED/);
+  assert.match(near.message, /≥90% of the 32\.0 KB soft ceiling/);
+  assert.match(near.message, /no edit is refused on size/);
+  assert.match(near.message, /first 8\.0 KB/);
+  assert.doesNotMatch(near.message, /REFUSED|NOW/);
 
   const plain = formatBudgetWarning({
     rel: 'wiki/entities/chains/x.md',
@@ -1064,17 +1111,19 @@ test('updated: exactly at the cap passes; exempt pages skip the rule entirely', 
   }
 });
 
-test('a size FAIL outranks the updated: fail — one fail per page, biggest problem first', () => {
+test('an updated: fail is the only fail for an over-cap head, and the size warn rides beside it (plan 4403)', () => {
   const { root, cleanup } = makeRepo();
   try {
     page(root, REC_PAGE, {
       size: INJECTED_FAIL + 1,
       frontmatter: `updated: ${'h'.repeat(UPDATED_MAX + 1)}`,
     });
-    const { fails } = checkPages(root, ['wiki/entities/records/rec-001.md']);
+    const { fails, warns } = checkPages(root, ['wiki/entities/records/rec-001.md']);
     assert.equal(fails.length, 1);
-    assert.equal(fails[0].kind, undefined);
-    assert.equal(fails[0].limit, INJECTED_FAIL);
+    assert.equal(fails[0].kind, 'updated');
+    const over = sizeWarns(warns);
+    assert.equal(over.length, 1, 'fixing the updated: fail must not hide the size warning');
+    assert.equal(over[0].overCap, true);
   } finally {
     cleanup();
   }
@@ -1160,8 +1209,14 @@ test('the long-line advisory rides BESIDE the size bucket — a near-cap page re
     // padding lines and no marker, an over-bound above-fold body too — so all three ride
     // together. That every advisory reports independently of the size bucket IS this test's
     // point, so the fold advisory is asserted here rather than filtered out.
-    assert.equal(warns.length, 3);
-    assert.deepEqual(warns.map((w) => w.kind ?? 'size').sort(), ['foldHead', 'longLine', 'size']);
+    // plan 4403: and, over 8 KB with no marker, the new unfolded advisory rides too.
+    assert.equal(warns.length, 4);
+    assert.deepEqual(warns.map((w) => w.kind ?? 'size').sort(), [
+      'foldHead',
+      'longLine',
+      'size',
+      'unfolded',
+    ]);
     assert.equal(sizeWarns(warns).length, 1, 'ADVISORY_KINDS leaves exactly the size bucket');
   } finally {
     cleanup();
@@ -1435,5 +1490,110 @@ test('plan 4172 review 498d8a: an UNREADABLE coord.config.json fails the lint lo
     assert.throws(() => checkPages(root, ['wiki/entities/records/rec-001.md']));
   } finally {
     cleanup();
+  }
+});
+
+// ── plan 4403: unfolded advisory, warn-only 32 KB, injected-bytes report ─────
+
+test('plan 4403: an injected page over 8 KB with NO fold warns UNFOLDED; a folded one does not', () => {
+  const { root, cleanup } = makeRepo();
+  try {
+    page(root, 'wiki/entities/records/rec-unfolded.md', { size: INJECTED_WARN + 1 });
+    const folded = 'wiki/entities/records/rec-folded.md';
+    const abs = join(root, ...folded.split('/'));
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, `${'h'.repeat(INJECTED_WARN + 1)}\n<!-- fold -->\ntail`);
+    page(root, 'wiki/entities/records/rec-small.md', { size: 2 * KB });
+    const { warns, fails } = checkPages(root, [
+      'wiki/entities/records/rec-unfolded.md',
+      folded,
+      'wiki/entities/records/rec-small.md',
+    ]);
+    assert.equal(fails.length, 0);
+    const unfolded = warns.filter((w) => w.kind === 'unfolded');
+    assert.deepEqual(
+      unfolded.map((w) => w.rel),
+      ['wiki/entities/records/rec-unfolded.md'],
+    );
+    const { severity, message } = formatBudgetWarning(unfolded[0]);
+    assert.equal(severity, 'UNFOLDED');
+    assert.match(message, /no `<!-- fold -->` marker/);
+    assert.ok(ADVISORY_KINDS.has('unfolded'), 'it rides beside the size verdict, never as one');
+  } finally {
+    cleanup();
+  }
+});
+
+test('plan 4403: a 40 KB head is accepted at the full-tree walk too (warn, zero failures)', () => {
+  const { root, cleanup } = makeRepo();
+  try {
+    page(root, 'wiki/entities/records/rec-huge.md', { size: 40 * KB });
+    const res = lintWikiSizes(root);
+    assert.equal(res.failures.length, 0);
+    assert.ok(res.warns.some((w) => w.nearCap && w.overCap));
+  } finally {
+    cleanup();
+  }
+});
+
+test('plan 4403: summarizeMarkers sums loads and bytes per page per day; legacy markers count as loads', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vetapp-markers-'));
+  try {
+    const now = Date.parse('2026-10-01T12:00:00Z');
+    const put = (session, key, body, mtime) => {
+      const dir = join(root, session);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, key), body);
+      if (mtime) utimesSync(join(dir, key), mtime / 1000, mtime / 1000);
+    };
+    const meta = (hook, bytes, at) => JSON.stringify({ hook, bytes, at });
+    put('s1', 'svg', meta('chain-wiki', 8000, '2026-10-01T08:00:00Z'));
+    put('s2', 'svg', meta('chain-wiki', 7000, '2026-10-01T09:00:00Z'));
+    put('s3', 'svg', meta('chain-wiki', 500, '2026-09-30T09:00:00Z'));
+    put('s1', 'legacy', '1', Date.parse('2026-10-01T10:00:00Z'));
+    put('s9', 'ancient', meta('x', 1, '2026-01-01T00:00:00Z'));
+    writeFileSync(join(root, 'seed-rows-cache.json'), '{}'); // a non-session file at the root
+    const rows = summarizeMarkers([root, join(root, 'no-such-root')], { days: 30, now });
+    assert.deepEqual(
+      rows.map((r) => [r.day, r.key, r.loads, r.bytes]),
+      [
+        ['2026-10-01', 'svg', 2, 15000],
+        ['2026-10-01', 'legacy', 1, 0],
+        ['2026-09-30', 'svg', 1, 500],
+      ],
+    );
+    const text = formatReport(rows);
+    assert.match(text, /day\s+page\s+hook\s+loads\s+bytes/);
+    assert.match(text, /total: 4 load\(s\), 15500 bytes/);
+    assert.match(formatReport([]), /no loader markers found/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('plan 4403 F5: summarizeMarkers keeps one row per day + hook + page (hooks never merge)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vetapp-markers-hook-'));
+  try {
+    const now = Date.parse('2026-10-01T12:00:00Z');
+    const put = (session, key, hook, bytes) => {
+      const dir = join(root, session);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, key), JSON.stringify({ hook, bytes, at: '2026-10-01T08:00:00Z' }));
+    };
+    put('s1', 'anicura', 'chain-wiki', 8000);
+    put('s2', 'anicura', 'subject-wiki', 3000);
+    put('s3', 'anicura', 'chain-wiki', 1000);
+    const rows = summarizeMarkers([root], { days: 30, now });
+    assert.deepEqual(
+      rows.map((r) => [r.hook, r.key, r.loads, r.bytes]),
+      [
+        ['chain-wiki', 'anicura', 2, 9000],
+        ['subject-wiki', 'anicura', 1, 3000],
+      ],
+    );
+    assert.match(formatReport(rows), /chain-wiki/);
+    assert.match(formatReport(rows), /subject-wiki/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

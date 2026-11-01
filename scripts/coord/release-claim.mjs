@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { commitOnEmptyTree } from './coord-refs.mjs';
 // scripts/release-claim.mjs — free a refs/claims/<id> lock on land or abandon (plan 368).
 //
 // Deleting the claim ref (`git push origin :refs/claims/<id>`) is the release. Called
@@ -6,11 +7,11 @@
 // claim. Owner-checked (the claim commit records the claimant's session uuid) so one
 // session can't free another's lock — unless --force. Idempotent and exit-0 on every
 // path: a close-out must NEVER be blocked by a release (a leaked ref is healed by
-// reconcile-board, the same "best-effort teardown" posture as landing-lock release).
+// reconcile-board, the same "best-effort teardown" posture as the LANDING row release).
 
 import { pathToFileURL } from 'node:url';
 import { hostname } from 'node:os';
-import { git, resolveMain, isStaleInfo, isNonFastForward } from './coord-git.mjs';
+import { errText, git, resolveMain, isStaleInfo, isNonFastForward } from './coord-git.mjs';
 import { refForPlan, planIdOf, parseClaimMessage } from './claim-plan-lib.mjs';
 import { buildTombstoneMessage, releaseStrategyFor } from './coord-refs.mjs';
 import { readHolder } from './claim-plan.mjs';
@@ -38,20 +39,21 @@ export function releaseDecision({ holder, sessionUuid, force = false }) {
 // Best-effort like every other path here: a close-out must never be blocked by a release.
 function releaseByTombstone(mainDir, { planId, ref, holderSha, holder, reason }) {
   try {
-    const tree = git(mainDir, ['mktree'], { input: '' }).trim();
     const msg = buildTombstoneMessage({
       planId: planIdOf(planId),
-      sessionUuid: process.env.CLAUDE_CODE_SESSION_ID || 'unknown',
+      sessionUuid: coordinationSessionId() || 'unknown', // plan 5364: host-neutral owner id
       host: hostname(),
       iso: new Date().toISOString(),
       reason,
     });
-    const tomb = git(mainDir, ['commit-tree', tree, '-p', holderSha, '-m', msg]).trim();
+    const tomb = commitOnEmptyTree((args, input) => git(mainDir, args, { input }), {
+      parent: holderSha,
+      message: msg,
+    });
     git(mainDir, ['push', 'origin', `${tomb}:${ref}`], { env: HUSKY0 });
     return { released: true, reason, holder };
   } catch (e) {
-    const out = `${e.stdout || ''}${e.stderr || ''}${e.message || ''}`;
-    if (isNonFastForward(e) || /non-fast-forward|fetch first|\[rejected\]/i.test(out)) {
+    if (isNonFastForward(e)) {
       // The tip moved under us. Re-read rather than guessing from the rejection text: a
       // sibling that already released it means our goal state holds, while a genuine
       // re-acquire must be reported as RACED and never folded into "released".
@@ -105,7 +107,7 @@ export function releaseClaim(
       env: HUSKY0,
     });
   } catch (e) {
-    const out = `${e.stdout || ''}${e.stderr || ''}${e.message || ''}`;
+    const out = errText(e);
     // The ref vanished between our read and our delete (a sibling released it) →
     // the desired end-state (unheld) holds, so treat as released.
     if (/remote ref does not exist|does not exist|deletion of/i.test(out)) {

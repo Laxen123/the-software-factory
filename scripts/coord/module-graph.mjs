@@ -20,15 +20,16 @@
 // about the shape of a CLI main-guard, and nothing about vetapp. Every vetapp-specific input —
 // which directories to treat as census surfaces, which seeds to close over — arrives as a
 // PARAMETER from the caller, per plan 4061's operator decision 2 (cut every core→project edge by
-// parameter passing, no function relocations). That keeps it Rule-3 clean: `node:` builtins only.
+// parameter passing, no function relocations). That keeps it Rule-3 clean: `node:` builtins and the allow-listed lazy parser.
 //
 // WHAT COUNTS AS A COMMAND ENTRY POINT. Session 4138 established the two-axis test and plan 4061
 // inherits it verbatim: a module is a command entry point when it carries a CLI main-guard AND
 // some file outside the plans corpus really invokes it as `node scripts/<name>.mjs`. A mere
 // mention in prose is not an invocation — that distinction is what clears `coord-git.mjs`,
 // `coord-refs.mjs` and `excl-lock.mjs` to move freely despite matching a naive census grep.
-import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { basename, join, dirname, resolve, relative, sep } from 'node:path';
+import { createRequire } from 'node:module';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, join, dirname, resolve, relative, sep, posix, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -176,36 +177,210 @@ export function moduleFiles(scriptsDir = SCRIPTS_DIR) {
   return walk(scriptsDir, (p) => isMjs(p) && !isTest(p)).sort();
 }
 
-// Static-import, re-export and dynamic-import specifiers. Deliberately syntactic: the graph must
-// be buildable without executing a single module (several of these acquire locks or push refs on
-// import-time side effects, so an import-based walk is not an option).
-// The side-effect import and the `… from '…'` import are SEPARATE patterns rather than one with an
-// optional clause. Folding them together needs a lazy `[\s\S]*?` for the clause, and that crosses
-// statement boundaries: `import './register.mjs';` followed anywhere later by a `… from '…'` gets
-// swallowed into one bogus match and its specifier is LOST — a silently MISSING GRAPH EDGE, which
-// shrinks the closure and drops a module out of step 4's move set.
-//
-// Tightening the clause to a negated class instead (`[^'";]*?`) fixes that but breaks a multi-line
-// import whose clause carries a comment containing an apostrophe or a semicolon — measured here as
-// 15 edges lost against the real tree, i.e. trading one silent-miss class for another. Split, both
-// are exact: pattern 1 fires only when a quote immediately follows `import`, so it cannot be
-// swallowed; pattern 2 requires a `from` and may over-span harmlessly, since whatever it captures
-// is a real specifier of the same file and specifiers are de-duplicated per module.
 import { stripJs } from './strip-js.mjs';
 export { stripJs } from './strip-js.mjs';
 
-// The statement anchor is `(?:^|\n|;)\s*`, not `(?:^|\n)\s*`: a second import following a
-// semicolon on the SAME line is still a statement, and anchoring only at a line start silently
-// dropped its edge. Prettier never emits that shape here, but a measurement tool must not depend
-// on the tree happening to be prettier-clean. These run over `stripJs(src, {blankStrings:false})`
-// — comments gone, string CONTENTS kept, because the specifier itself is a string.
+let parser;
+let parserLoaded = false;
 
-const SPEC_RX = [
-  /(?:^|[\n;])\s*import\s+['"]([^'"]+)['"]/g,
-  /(?:^|[\n;])\s*import\s[\s\S]*?\sfrom\s+['"]([^'"]+)['"]/g,
-  /(?:^|[\n;])\s*export\s+(?:\*|\{[^}]*\})\s+from\s+['"]([^'"]+)['"]/g,
-  /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-];
+// plan 4499: imports stay cheap; a missing parser is uncertainty, never an empty closure.
+function resolveModuleParser(requireFrom) {
+  try {
+    return requireFrom(import.meta.url)('acorn');
+  } catch {
+    // plan 4499: older installs can still carry the parser through eslint (plan 3958).
+  }
+  try {
+    const frontend = requireFrom(join(REPO_ROOT, 'frontend', 'package.json'));
+    const eslint = requireFrom(frontend.resolve('eslint/package.json'));
+    const espree = requireFrom(eslint.resolve('espree/package.json'));
+    return espree('acorn');
+  } catch {
+    return null;
+  }
+}
+
+export function getModuleParser({ loadAcorn, requireFrom } = {}) {
+  if (loadAcorn) {
+    try {
+      return loadAcorn() ?? null;
+    } catch {
+      return null;
+    }
+  }
+  if (requireFrom) return resolveModuleParser(requireFrom);
+  if (!parserLoaded) {
+    parserLoaded = true;
+    try {
+      parser = resolveModuleParser(createRequire);
+    } catch {
+      parser = null;
+    }
+  }
+  return parser;
+}
+
+const literalString = (node) => {
+  if (node?.type === 'Literal' && typeof node.value === 'string') return node.value;
+  if (node?.type === 'TemplateLiteral' && node.expressions.length === 0)
+    return node.quasis[0].value.cooked;
+  return null;
+};
+// plan 4499: URL identity suffixes do not name separate repository files.
+const fileReference = (spec) => spec.split(/[?#]/, 1)[0];
+
+const memberNamed = (node, name) =>
+  node?.type === 'MemberExpression' &&
+  ((!node.computed && node.property.name === name) || literalString(node.property) === name);
+const importMetaMember = (node, name) =>
+  memberNamed(node, name) &&
+  node.object?.type === 'MetaProperty' &&
+  node.object.meta.name === 'import' &&
+  node.object.property.name === 'meta';
+const callNamed = (node, name) =>
+  node?.type === 'CallExpression' &&
+  (node.callee?.name === name ||
+    (node.callee?.object?.name === 'path' && memberNamed(node.callee, name)));
+const selfDirExpression = (node) =>
+  importMetaMember(node, 'dirname') ||
+  (callNamed(node, 'dirname') &&
+    callNamed(node.arguments[0], 'fileURLToPath') &&
+    importMetaMember(node.arguments[0].arguments[0], 'url'));
+
+export function walkAst(node, visit, optional = false) {
+  if (!node || typeof node.type !== 'string') return;
+  visit(node, optional);
+  const seam = node.type === 'CallExpression' && node.callee?.name === 'importOptional';
+  for (const [key, value] of Object.entries(node)) {
+    if (key === 'start' || key === 'end') continue;
+    const nestedOptional = optional || (seam && key === 'arguments');
+    if (Array.isArray(value)) for (const child of value) walkAst(child, visit, nestedOptional);
+    else if (value && typeof value === 'object') walkAst(value, visit, nestedOptional);
+  }
+}
+
+// Shared AST verdict for graph edges and the battery selector. No regex fallback on parse failure.
+export function moduleReferences(source, options = {}) {
+  const acorn = getModuleParser(options);
+  if (!acorn) return { specs: [], optional: [], paths: [], reason: 'parser-unavailable' };
+  let ast;
+  try {
+    ast =
+      options.ast ??
+      acorn.parse(source, {
+        ecmaVersion: 'latest',
+        sourceType: 'module',
+        allowHashBang: true,
+        allowAwaitOutsideFunction: true,
+      });
+  } catch {
+    return { specs: [], optional: [], paths: [], reason: 'parse-error' };
+  }
+  const names = new Set(options.selfDirNames ?? []);
+  const transformed = new Set();
+  walkAst(ast, (node) => {
+    if (node.type !== 'VariableDeclarator' || node.id.type !== 'Identifier') return;
+    if (selfDirExpression(node.init)) names.add(node.id.name);
+    else if (
+      node.init &&
+      /import\.meta|fileURLToPath/.test(source.slice(node.init.start, node.init.end))
+    )
+      transformed.add(node.id.name);
+  });
+  for (const name of transformed) names.delete(name);
+  const specs = new Set();
+  const required = new Set();
+  const paths = [];
+  let reason = null;
+  const add = (spec, optional) => {
+    spec = fileReference(spec);
+    if (!spec) return;
+    specs.add(spec);
+    if (!optional) required.add(spec);
+  };
+  walkAst(ast, (node, optional) => {
+    if (node.type === 'TemplateLiteral' && node.expressions.length) {
+      const tail = node.quasis.at(-1).value.cooked ?? '';
+      const head = node.quasis[0].value.cooked ?? '';
+      const selfDir =
+        node.expressions.length === 1 &&
+        (selfDirExpression(node.expressions[0]) ||
+          names.has(node.expressions[0].name) ||
+          node.expressions[0].name === '__dirname');
+      if (selfDir && head === '' && /^\/[A-Za-z0-9._/-]+\.mjs$/.test(tail)) {
+        add(`.${tail}`, optional);
+        paths.push({ path: tail.slice(1), selfDir: true });
+      } else if (/scripts\/((?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.mjs)$/.test(tail)) {
+        paths.push({ path: tail.slice(tail.indexOf('scripts/')), selfDir: false });
+      } else if (
+        node.expressions.length === 1 &&
+        head === '' &&
+        /^\/[A-Za-z0-9._/-]+\.mjs$/.test(tail)
+      ) {
+        // A known basename in an unknown directory follows every home in the supplied tree.
+        paths.push({ path: tail.slice(1), selfDir: false, unknownDir: true });
+      } else if (
+        node.quasis.every((q) => /^[A-Za-z0-9._/-]*$/.test(q.value.cooked ?? '')) &&
+        node.quasis.some((q) => /\.mjs/.test(q.value.cooked ?? ''))
+      )
+        reason ??= 'template-path';
+    } else if (node.type === 'BinaryExpression' && node.operator === '+') {
+      const pathPart = (part) => {
+        const text = literalString(part);
+        return (
+          text !== null &&
+          /^[A-Za-z0-9._/-]+$/.test(text) &&
+          (/^(?:scripts\/|\.\.?\/)/.test(text) || /\.mjs$/.test(text))
+        );
+      };
+      if (pathPart(node.left) || pathPart(node.right)) reason ??= 'concat-path';
+    }
+    if (
+      node.type === 'ImportDeclaration' ||
+      node.type === 'ExportNamedDeclaration' ||
+      node.type === 'ExportAllDeclaration'
+    ) {
+      if (node.source) add(literalString(node.source), false);
+    } else if (node.type === 'ImportExpression' || callNamed(node, 'require')) {
+      const arg = node.type === 'ImportExpression' ? node.source : node.arguments[0];
+      const spec = literalString(arg);
+      if (spec !== null) add(spec, optional);
+      else reason ??= 'dynamic-import';
+    } else if (
+      node.type === 'NewExpression' &&
+      node.callee.name === 'URL' &&
+      importMetaMember(node.arguments[1], 'url')
+    ) {
+      const spec = literalString(node.arguments[0]);
+      if (spec !== null) add(spec, optional);
+      else reason ??= 'dynamic-url';
+    } else if (callNamed(node, 'join') || callNamed(node, 'resolve')) {
+      const args = node.arguments;
+      const selfDir =
+        selfDirExpression(args[0]) ||
+        (args[0]?.type === 'Identifier' &&
+          (names.has(args[0].name) || args[0].name === '__dirname'));
+      const parts = (selfDir ? args.slice(1) : args).map(literalString);
+      if (parts.length && parts.every((part) => part !== null)) {
+        const joined = join(...parts)
+          .split(sep)
+          .join('/');
+        const path = parts[0].startsWith('.') && !joined.startsWith('.') ? `./${joined}` : joined;
+        if (path.endsWith('.mjs')) {
+          paths.push({ path, selfDir });
+          if (selfDir || path.startsWith('.'))
+            add(path.startsWith('.') ? path : `./${path}`, optional);
+        }
+      } else if (selfDir) reason ??= 'dynamic-join-segment';
+    }
+  });
+  return {
+    specs: [...specs],
+    optional: [...specs].filter((spec) => !required.has(spec)),
+    paths,
+    reason,
+  };
+}
 
 // ── WHY THE DETECTORS BELOW ARE DELIBERATELY ONE-SIDED ────────────────────────────────────────
 //
@@ -227,110 +402,22 @@ const SPEC_RX = [
 //                  transform; a false negative only re-exports something already exported, a no-op.
 //   commandCensus  OVER-inclusive by shape (literal + constructed), and whatever it over-counts
 //                  surfaces in `unresolved`, which callers already check.
-//   specifiersOf   stays PRECISE (two-mask, keyword-validated) rather than one-sided: a graph is
-//                  the one consumer where a spurious edge is not free — it would permanently
-//                  inflate the closure every later run reports. Its residual risk is a scanner
-//                  desync, which regex- and template-lexing has now made rare.
+//   specifiersOf   uses the parser verdict instead of these scanner masks (plan 4499).
 
-/**
- * Raw specifiers a module names, in source order (duplicates kept out).
- *
- * Two masks, because an import statement straddles the code/string boundary: the KEYWORD must be
- * real code, while the SPECIFIER is by definition a string literal. `stripJs` preserves length
- * exactly (every branch emits one output char per input char), so offsets align between the two
- * masks and a match found in one is validated against the other. Without that check, an
- * `import x from './y.mjs'` written inside a comment or a template registers as an edge.
- */
-export function specifiersOf(file, src = readFileSync(file, 'utf8')) {
-  return scanSpecifiers(src).specs;
+/** Raw module specifiers, in source order, without duplicates. */
+export function specifiersOf(file, src = readFileSync(file, 'utf8'), options = {}) {
+  const result = moduleReferences(src, options);
+  if (result.reason === 'parse-error' || result.reason === 'parser-unavailable')
+    throw new Error(`module-graph: ${file}: ${result.reason}`);
+  return result.specs;
 }
 
-/**
- * Specifiers this module names ONLY inside an `importOptional(…)` call (plan 4096 T1's seam,
- * `scripts/coord/optional-import.mjs`): the `new URL('<lit>', import.meta.url)` first argument
- * and/or the `() => import('<lit>')` loader. Such an edge is OPTIONAL — the importer boots when
- * the target is absent — so a caller asking "what must ship with this module?" may skip it
- * (`closure(…, graph, { skipOptional: true })`).
- *
- * Conservative in the one direction that matters: a specifier that ALSO appears as an ordinary
- * import anywhere else in the file is NOT optional (it is required regardless of the seam), and
- * a call written inside a comment or string does not count (same two-mask validation as
- * `specifiersOf`). A loader that is not written inline — `importOptional(url, loadFn)` — leaves its
- * `import()` outside the call, so that edge stays required. Returned in source order.
- */
-export function optionalSpecifiersOf(file, src = readFileSync(file, 'utf8')) {
-  return scanSpecifiers(src).optional;
-}
-
-// A CALL of the seam, not its declaration (`function importOptional(` in optional-import.mjs).
-const OPTIONAL_CALL_RX = /(?<!\bfunction\s{1,20})\bimportOptional\s*\(/g;
-// The two argument shapes the seam's call site uses (optional-import.mjs § THE CALL SHAPE).
-const OPTIONAL_ARG_RX = [
-  /\bnew\s+URL\s*\(\s*['"]([^'"]+)['"]/g,
-  /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-];
-
-/** [start, end) offsets of every `importOptional(…)` call's argument list, on the code-only mask. */
-function optionalCallSpans(codeOnly) {
-  const spans = [];
-  OPTIONAL_CALL_RX.lastIndex = 0;
-  let m;
-  while ((m = OPTIONAL_CALL_RX.exec(codeOnly)) !== null) {
-    const open = m.index + m[0].length - 1;
-    // Strings, comments and regex literals are blanked on this mask, so a paren inside one
-    // cannot unbalance the count. An unclosed call (a scanner desync) yields no span: required.
-    let depth = 0;
-    for (let i = open; i < codeOnly.length; i += 1) {
-      const ch = codeOnly[i];
-      if (ch === '(') depth += 1;
-      else if (ch === ')') {
-        depth -= 1;
-        if (depth === 0) {
-          spans.push([open, i + 1]);
-          break;
-        }
-      }
-    }
-  }
-  return spans;
-}
-
-// One pass over the two masks for both `specifiersOf` (unchanged behaviour: same patterns, same
-// order, same de-duplication) and `optionalSpecifiersOf`.
-function scanSpecifiers(src) {
-  const withStrings = stripJs(src, { blankStrings: false }); // comments gone, strings kept
-  const codeOnly = stripJs(src, { blankStrings: true }); // comments AND strings gone
-  const spans = /\bimportOptional\b/.test(codeOnly) ? optionalCallSpans(codeOnly) : [];
-  const inSpan = (pos) => spans.some(([a, b]) => pos >= a && pos < b);
-  const found = new Set();
-  const required = new Set();
-  for (const rx of SPEC_RX) {
-    rx.lastIndex = 0;
-    let m;
-    while ((m = rx.exec(withStrings)) !== null) {
-      const span = codeOnly.slice(m.index, m.index + m[0].length);
-      // The keyword survived the code-only mask ⇒ this really is a statement, not prose.
-      if (/\b(?:import|export)\b/.test(span)) {
-        found.add(m[1]);
-        // Position of the captured specifier itself (the match may start at a preceding `\n`/`;`).
-        if (!inSpan(m.index + m[0].lastIndexOf(m[1]))) required.add(m[1]);
-      }
-    }
-  }
-  const optional = new Set();
-  for (const [a, b] of spans) {
-    const argsText = withStrings.slice(a, b);
-    const argsCode = codeOnly.slice(a, b);
-    for (const rx of OPTIONAL_ARG_RX) {
-      rx.lastIndex = 0;
-      let m;
-      while ((m = rx.exec(argsText)) !== null) {
-        if (!/\b(?:new|import)\b/.test(argsCode.slice(m.index, m.index + m[0].length))) continue;
-        if (!required.has(m[1])) optional.add(m[1]);
-      }
-    }
-  }
-  return { specs: [...found], optional: [...optional] };
+/** Only edges reached through importOptional, with ordinary imports taking precedence. */
+export function optionalSpecifiersOf(file, src = readFileSync(file, 'utf8'), options = {}) {
+  const result = moduleReferences(src, options);
+  if (result.reason === 'parse-error' || result.reason === 'parser-unavailable')
+    throw new Error(`module-graph: ${file}: ${result.reason}`);
+  return result.optional;
 }
 
 /**
@@ -339,6 +426,8 @@ function scanSpecifiers(src) {
  * reported by `assert-scripts-self-contained.mjs`, not by this asset).
  */
 export function resolveLocal(fromFile, spec, scriptsDir = SCRIPTS_DIR) {
+  spec = fileReference(spec);
+  if (!spec) return fromFile;
   if (!spec.startsWith('.')) return null;
   const abs = resolve(dirname(fromFile), spec);
   const rel = relative(scriptsDir, abs);
@@ -357,23 +446,47 @@ export function resolveLocal(fromFile, spec, scriptsDir = SCRIPTS_DIR) {
  * test importing across the boundary is explicitly allowed by the guard.
  */
 //
-// Each node also carries `optional: Set<abs>` — the subset of `imports` reached ONLY through an
+// Each node also carries `unresolved: string|null` (plan 4499) and `optional: Set<abs>` — the subset of `imports` reached ONLY through an
 // `importOptional(…)` call (see `optionalSpecifiersOf`). `imports` and `edges` are unchanged by it:
 // every existing consumer (the pass-cache among them) still sees an optional edge as an edge.
 // A target counts as optional only when EVERY specifier resolving to it is optional, so two
 // spellings of one module — one optional, one plain — leave it required.
-export function buildGraph(scriptsDir = SCRIPTS_DIR) {
-  const files = moduleFiles(scriptsDir);
-  const nodes = new Map(files.map((f) => [f, { imports: new Set(), optional: new Set() }]));
+export function buildGraph(scriptsDir = SCRIPTS_DIR, options = {}) {
+  const files = options.sources
+    ? [...options.sources.keys()].filter((p) => p.endsWith('.mjs') && !isTest(p)).sort()
+    : moduleFiles(scriptsDir);
+  const nodes = new Map(
+    files.map((f) => [f, { imports: new Set(), optional: new Set(), unresolved: null }]),
+  );
   let edges = 0;
   for (const f of files) {
-    const src = readFileSync(f, 'utf8');
-    const { specs, optional } = scanSpecifiers(src);
+    const src = options.sources ? options.sources.get(f) : readFileSync(f, 'utf8');
+    const { specs, optional, paths, reason } = moduleReferences(src, options);
+    if (reason === 'parse-error' || reason === 'parser-unavailable')
+      throw new Error(`module-graph: ${f}: ${reason}`);
+    nodes.get(f).unresolved = reason;
+    for (const { path, selfDir, unknownDir } of paths) {
+      if (selfDir) continue; // already a module-relative specifier
+      const targets = unknownDir
+        ? files.filter((target) => basename(target) === basename(path))
+        : path.startsWith('scripts/')
+          ? [resolve(scriptsDir, path.slice(8))]
+          : [];
+      for (const target of targets) {
+        if (!nodes.has(target) || nodes.get(f).imports.has(target)) continue;
+        nodes.get(f).imports.add(target);
+        edges += 1;
+      }
+    }
     const optionalSpecs = new Set(optional);
     const requiredTargets = new Set();
     const optionalTargets = new Set();
     for (const spec of specs) {
-      const target = resolveLocal(f, spec, scriptsDir);
+      const target = options.sources
+        ? spec.startsWith('.')
+          ? resolve(dirname(f), spec)
+          : null
+        : resolveLocal(f, spec, scriptsDir);
       if (!target || isTest(target) || !nodes.has(target)) continue;
       if (!nodes.get(f).imports.has(target)) edges += 1;
       nodes.get(f).imports.add(target);
@@ -382,6 +495,316 @@ export function buildGraph(scriptsDir = SCRIPTS_DIR) {
     for (const t of optionalTargets) if (!requiredTargets.has(t)) nodes.get(f).optional.add(t);
   }
   return { nodes, edges };
+}
+
+// The two join-idiom shapes that mean "this test reads the REAL repo tree" — the SINGLE
+// definition shared by the EXTERNAL_TREE_PREFIXES guard in select-battery-tests.test.mjs and by
+// battery-pass-cache's per-selection prefix attribution (plan 2279). Capture group 1 is the
+// first real-tree ARGUMENT. realTreeReadPaths expands further quoted arguments so segment-wise
+// and slash-joined paths have the same full-prefix coverage check.
+// Shared so the guard and the attribution scan can never drift: a new
+// idiom added here widens BOTH in lockstep (a guard-only widening would silently un-key a prefix
+// a real test reads). Safe to share as /g regexes — every consumer uses matchAll, which never
+// mutates lastIndex.
+// `$` is legal in a JS identifier and means end-of-input in a pattern, so every name that reaches
+// an alternation is escaped (/gpt-review round 3, finding 9fa123). Declared here because
+// REAL_TREE_JOIN_IDIOMS below is built with it at module load; `selfDirAlternation` uses the same
+// one further down.
+const escapeForRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// The repo-root binding names, spelled ONCE. Both consumers derive from this list: the idioms
+// below, and the basename fallback's REPO_ROOT_ALT — which excludes these bindings because a join
+// against one of them is already resolved exactly. Spelling the vocabulary twice meant a name
+// added for one consumer silently widened neither the other's regex nor its exclusion
+// (/gpt-review round 4, 2ecec3; round 3's 86dde8 closed the same drift one seam at a time).
+export const REPO_ROOT_BINDING_NAMES = Object.freeze(['REPO', 'REPO_ROOT', 'ROOT', 'repoRoot']);
+export const REPO_ROOT_NAME_ALT = REPO_ROOT_BINDING_NAMES.map(escapeForRegExp).join('|');
+
+const STATIC_JOIN_PART = '[\'"`]([^\'"`$]+)[\'"`]';
+const STATIC_TRAVERSAL_PART = '[\'"`]\\.\\.[\'"`]';
+export const REAL_TREE_JOIN_IDIOMS = Object.freeze([
+  new RegExp(`\\bjoin\\(\\s*(?:${REPO_ROOT_NAME_ALT})\\s*,\\s*${STATIC_JOIN_PART}`, 'g'),
+  new RegExp(
+    `\\bjoin\\(\\s*(?:${REPO_ROOT_NAME_ALT}|HERE)\\s*,\\s*${STATIC_TRAVERSAL_PART}\\s*,\\s*${STATIC_JOIN_PART}`,
+    'g',
+  ),
+]);
+
+// Expand consecutive quoted join arguments so a segment-wise spelling has the same full path
+// as a slash-joined literal. A variable argument ends the known prefix conservatively.
+export function realTreeReadPaths(src, testPath = null) {
+  const paths = [];
+  // The shared JS scanner knows regex literals and nested template interpolation. One pass
+  // leaves static path strings intact for matching; the other blanks them so a join written
+  // inside a fixture string cannot masquerade as executable code.
+  const withStrings = stripJs(src, { blankStrings: false });
+  const codeOnly = stripJs(src, { blankStrings: true });
+  for (const [idiomIndex, idiom] of REAL_TREE_JOIN_IDIOMS.entries()) {
+    for (const m of withStrings.matchAll(idiom)) {
+      if (codeOnly[m.index] === ' ') continue;
+      const parts = [m[1]];
+      let at = m.index + m[0].length;
+      while (at < src.length) {
+        const separator = /^\s*,\s*/.exec(src.slice(at));
+        if (!separator) break;
+        at += separator[0].length;
+        const quote = src[at];
+        if (!'\'"`'.includes(quote)) break;
+        at++;
+        let value = '';
+        while (at < src.length && src[at] !== quote) {
+          if (src[at] === '\\' && at + 1 < src.length) at++;
+          value += src[at++];
+        }
+        if (src[at] !== quote) break;
+        at++;
+        parts.push(value);
+      }
+      let path = parts.join('/').replaceAll('\\', '/');
+      // HERE is the test file's own directory, while the second idiom already consumes
+      // one '..' argument. Resolve that known base so a nested test reading scripts/hooks/
+      // is covered by the scripts gate. Other traversal captures still fail closed.
+      if (idiomIndex === 1 && testPath && /^join\(\s*HERE\b/.test(m[0])) {
+        path = posix.normalize(posix.join(posix.dirname(`scripts/${testPath}`), '..', path));
+      }
+      paths.push({ path, viaDotDot: idiomIndex === 1 });
+    }
+  }
+  return paths;
+}
+
+// plan 4868 S10a: an ABSOLUTE literal path under one of these roots is the host's, never a tracked
+// repo file (repo reads are repo-relative here), so it is not a repository input. Any other absolute
+// path still widens.
+const NON_REPO_ABSOLUTE_ROOT = /^\/(?:proc|sys|dev|tmp)(?:\/|$)(?!.*\.\.)/;
+// 4868 review r1 (893d75): ...but only when the checkout is not itself under that root. The path is
+// resolved against the checkout (its spelled and its real location) first: a read of
+// `/tmp/<checkout>/…` is a repository read and widens; a template literal whose HEAD alone is known
+// (`/tmp/${x}`) is excused only when the checkout does not live under that host root at all.
+// 4868 review r2 (3a2a3d): compare SEGMENTS, never a string prefix: `..cache` is a child.
+const insideDir = (outer, inner) => {
+  const rel = relative(outer, inner);
+  return rel === '' || (rel.split(/[\\/]/)[0] !== '..' && !isAbsolute(rel));
+};
+const checkoutRootsMemo = new Map();
+function checkoutRoots(repoRoot) {
+  if (!checkoutRootsMemo.has(repoRoot)) {
+    const roots = [resolve(repoRoot)];
+    try {
+      roots.push(realpathSync(repoRoot));
+    } catch {
+      /* a root that does not exist on this box has only its spelled form */
+    }
+    checkoutRootsMemo.set(repoRoot, roots);
+  }
+  return checkoutRootsMemo.get(repoRoot);
+}
+function hostOnlyPath(p, { prefixOnly = false, repoRoot = REPO_ROOT } = {}) {
+  if (typeof p !== 'string' || !NON_REPO_ABSOLUTE_ROOT.test(p)) return false;
+  const roots = checkoutRoots(repoRoot);
+  if (prefixOnly) {
+    const hostDir = resolve(/^\/[^/]+/.exec(p)[0]);
+    return !roots.some((root) => insideDir(hostDir, root));
+  }
+  const target = resolve(p);
+  return !roots.some((root) => insideDir(root, target));
+}
+// plan 4868 S10b: an inline marker on the read call's line asserts the author READ the code and the
+// path cannot be a tracked repo file (a tmp file, a lock under the git dir, a .scratch sidecar).
+// The reason is mandatory; a bare marker is not honoured.
+const NON_REPO_READ_MARKER = /\/\/\s*module-graph:\s*non-repo-read\s+\S/;
+const lineOf = (source, at) => {
+  const end = source.indexOf('\n', at);
+  return source.slice(source.lastIndexOf('\n', at - 1) + 1, end < 0 ? undefined : end);
+};
+
+// plan 4499: file reads need content coverage even when they are not module edges.
+export function repositoryReadInputs(source, modulePath, options = {}) {
+  const acorn = getModuleParser(options);
+  if (!acorn) return { paths: [], unresolved: true };
+  let ast;
+  try {
+    ast = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true });
+  } catch {
+    return { paths: [], unresolved: true };
+  }
+  const readNames = new Set([
+    'readFileSync',
+    'readFile',
+    'readdirSync',
+    'readdir',
+    'existsSync',
+    'statSync',
+    'stat',
+    'lstatSync',
+    'lstat',
+    'openSync',
+    'open',
+    'accessSync',
+    'access',
+    'readlinkSync',
+    'readlink',
+    'realpathSync',
+    'realpath',
+    'createReadStream',
+  ]);
+  const bindings = new Map();
+  const counts = new Map();
+  const reassigned = new Set();
+  const readerAliases = new Set();
+  const bind = (pattern) => {
+    if (!pattern) return;
+    if (pattern.type === 'Identifier')
+      counts.set(pattern.name, (counts.get(pattern.name) ?? 0) + 1);
+    else if (pattern.type === 'ObjectPattern')
+      for (const p of pattern.properties) bind(p.value ?? p.argument);
+    else if (pattern.type === 'ArrayPattern') for (const p of pattern.elements) bind(p);
+    else if (pattern.type === 'AssignmentPattern') bind(pattern.left);
+    else if (pattern.type === 'RestElement') bind(pattern.argument);
+  };
+  const readerMember = (n) =>
+    n?.type === 'MemberExpression' && readNames.has(n.property?.name ?? n.property?.value);
+  walkAst(ast, (n) => {
+    if (n.type.startsWith('Import') && n.local) {
+      bind(n.local);
+      if (n.type === 'ImportSpecifier' && readNames.has(n.imported.name))
+        readNames.add(n.local.name);
+    }
+    if (n.type === 'VariableDeclarator') {
+      bind(n.id);
+      if (n.id.type === 'Identifier') {
+        bindings.set(n.id.name, n.init);
+        if (readerMember(n.init)) readerAliases.add(n.id.name);
+      } else if (n.id.type === 'ObjectPattern') {
+        for (const p of n.id.properties)
+          if (readNames.has(p.key?.name) && p.value?.type === 'Identifier')
+            readerAliases.add(p.value.name);
+      }
+    }
+    if (/^(FunctionDeclaration|FunctionExpression|ArrowFunctionExpression)$/.test(n.type)) {
+      bind(n.id);
+      for (const p of n.params) bind(p);
+    }
+    if (n.type === 'ClassDeclaration' || n.type === 'ClassExpression') bind(n.id);
+    if (n.type === 'CatchClause') bind(n.param);
+    if (n.type === 'AssignmentExpression' && n.left.type === 'Identifier') {
+      reassigned.add(n.left.name);
+      if (readerMember(n.right) || readNames.has(n.right.name)) readerAliases.add(n.left.name);
+    }
+    if (n.type === 'UpdateExpression' && n.argument.type === 'Identifier')
+      reassigned.add(n.argument.name);
+  });
+  const ambiguous = (name) => (counts.get(name) ?? 0) > 1 || reassigned.has(name);
+  const moduleDir = dirname(modulePath).split(sep).join('/');
+  const repoNames = new Set([
+    'ROOT',
+    'REPO_ROOT',
+    'repoRoot',
+    '_ROOT',
+    'CHECKOUT',
+    'root',
+    'rootDir',
+  ]);
+  const value = (n, seen = new Set()) => {
+    if (!n) return null;
+    const literal = literalString(n);
+    if (literal !== null) return literal;
+    if (n.type === 'Identifier') {
+      if (ambiguous(n.name)) return null;
+      if (repoNames.has(n.name)) return '';
+      if (n.name === '__dirname' || n.name === 'HERE') return moduleDir;
+      if (seen.has(n.name)) return null;
+      return value(bindings.get(n.name), new Set([...seen, n.name]));
+    }
+    if (selfDirExpression(n)) return moduleDir;
+    if (
+      n.type === 'NewExpression' &&
+      n.callee.name === 'URL' &&
+      importMetaMember(n.arguments[1], 'url')
+    ) {
+      const p = literalString(n.arguments[0]);
+      return p === null
+        ? null
+        : fileReference(p)
+          ? join(moduleDir, fileReference(p)).split(sep).join('/')
+          : modulePath;
+    }
+    if (callNamed(n, 'join') || callNamed(n, 'resolve')) {
+      const parts = n.arguments.map((arg) => value(arg, seen));
+      return parts.some((p) => p === null)
+        ? null
+        : join(...parts)
+            .split(sep)
+            .join('/');
+    }
+    return null;
+  };
+  const paths = new Set();
+  let unresolved = false;
+  walkAst(ast, (n) => {
+    const spec =
+      n.type === 'ImportDeclaration' ||
+      n.type === 'ExportNamedDeclaration' ||
+      n.type === 'ExportAllDeclaration'
+        ? literalString(n.source)
+        : n.type === 'ImportExpression'
+          ? literalString(n.source)
+          : callNamed(n, 'require')
+            ? literalString(n.arguments[0])
+            : null;
+    if (spec !== null) {
+      const path = fileReference(spec);
+      if (!path && /^[?#]/.test(spec)) paths.add(modulePath);
+      else if (path.startsWith('.')) paths.add(join(moduleDir, path).split(sep).join('/'));
+    }
+    if (
+      n.type === 'NewExpression' &&
+      n.callee.name === 'URL' &&
+      importMetaMember(n.arguments[1], 'url')
+    ) {
+      const p = value(n);
+      if (p === null) unresolved = true;
+      else paths.add(p);
+    }
+    if (n.type !== 'CallExpression') return;
+    const name = n.callee.type === 'Identifier' ? n.callee.name : n.callee.property?.name;
+    let readName = name;
+    const seenNames = new Set();
+    while (
+      !readNames.has(readName) &&
+      bindings.get(readName)?.type === 'Identifier' &&
+      !seenNames.has(readName)
+    ) {
+      seenNames.add(readName);
+      readName = bindings.get(readName).name;
+    }
+    const markedNonRepo = () => NON_REPO_READ_MARKER.test(lineOf(source, n.start));
+    if ([name, readName, ...seenNames].some((n) => readerAliases.has(n))) {
+      if (!markedNonRepo()) unresolved = true;
+      return;
+    }
+    if (!readNames.has(readName)) return;
+    if ([name, readName, n.callee.object?.name, ...seenNames].some(ambiguous)) {
+      if (!markedNonRepo()) unresolved = true;
+      return;
+    }
+    // Descriptor reads (stdin) are not repository inputs.
+    if (n.arguments[0]?.type === 'Literal' && typeof n.arguments[0].value === 'number') return;
+    const arg = n.arguments[0];
+    const head = arg?.type === 'TemplateLiteral' ? arg.quasis[0]?.value.cooked : null;
+    const hostRoot = options.repoRoot ?? REPO_ROOT;
+    if (hostOnlyPath(head, { prefixOnly: true, repoRoot: hostRoot })) return;
+    const p = value(arg);
+    if (hostOnlyPath(p, { repoRoot: hostRoot })) return;
+    if (p === null || !p || p.startsWith('/') || p.split('/').includes('..')) {
+      if (!markedNonRepo()) unresolved = true;
+    } else paths.add(p.replace(/^\.\//, ''));
+  });
+  for (const { path } of realTreeReadPaths(source, modulePath.replace(/^scripts\//, ''))) {
+    if (!path || path.split('/').includes('..')) unresolved = true;
+    else paths.add(path);
+  }
+  return { paths: [...paths].sort(), unresolved };
 }
 
 /** Reverse index: abs path -> Set of modules importing it (the fan-in the move tables quote). */
@@ -396,11 +819,11 @@ export function fanIn(graph) {
  *
  * `{ skipOptional: true }` (plan 4096) follows only REQUIRED edges — an `importOptional(…)` edge
  * (a node's `optional` set) is not walked, which answers "what must ship for this to boot?". The
- * default follows every edge, byte-identical to the behaviour before the option existed. An
- * option on `closure` rather than a second function: the walk is the same, only the edge filter
- * differs, and a hand-built graph without `optional` sets degrades to the full closure.
+ * default follows every resolved edge. `{ widenUnresolved: true }` (plan 4499) widens to the
+ * whole tree on uncertainty for proof consumers; shipping consumers keep literal semantics.
+ * A hand-built graph without `optional` sets degrades to the full closure.
  */
-export function closure(seeds, graph, { skipOptional = false } = {}) {
+export function closure(seeds, graph, { skipOptional = false, widenUnresolved = false } = {}) {
   const seen = new Set();
   const stack = [...seeds];
   while (stack.length) {
@@ -408,6 +831,9 @@ export function closure(seeds, graph, { skipOptional = false } = {}) {
     if (!f || seen.has(f)) continue;
     seen.add(f);
     const node = graph.nodes.get(f);
+    // plan 4499: an unresolved edge can reach any module; keep measurement edges literal.
+    if (widenUnresolved && node?.unresolved)
+      return new Set([...seen, ...graph.nodes.keys(), ...stack]);
     const skip = skipOptional ? node?.optional : null;
     for (const t of node?.imports ?? []) if (!seen.has(t) && !skip?.has(t)) stack.push(t);
   }
@@ -646,7 +1072,7 @@ export function main(argv = process.argv.slice(2)) {
     const names = [...census.keys()].sort();
     const unresolved = names.filter((n) => {
       try {
-        return !statSync(join(SCRIPTS_DIR, `${n}.mjs`)).isFile();
+        return !statSync(join(SCRIPTS_DIR, [n, 'mjs'].join('.'))).isFile();
       } catch {
         return true;
       }

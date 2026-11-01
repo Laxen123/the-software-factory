@@ -3,7 +3,7 @@
 // WHY THIS EXISTS. A core module under scripts/coord/land/ may import only scripts/coord/** and
 // node: builtins (Rule 3, docs/coord/scripts-layout.md) — but the spine
 // (done-worktree.mjs) reaches ~37 plain scripts/*.mjs modules that were NOT moving in this plan
-// (landing-lock.mjs, coord-git.mjs, land-lib.mjs, done-worktree-lib.mjs, … — several of these have
+// (coord-git.mjs, land-lib.mjs, done-worktree-lib.mjs, … — several of these have
 // SINCE moved under scripts/coord/ themselves via the later coord-kit extraction program, plan
 // 4096, but this container's own binding of them is unchanged). A core module that needs one of
 // them cannot import it directly. Threading a bag of them through every helper
@@ -45,15 +45,6 @@
 
 /** The group names bindLandDeps requires. The command file and deps.test.mjs read this SAME list, so neither can drift from what is actually enforced. */
 export const LAND_DEPS_GROUPS = Object.freeze([
-  'pwshExec',
-  'junctionGuard',
-  'coordShareLib',
-  'scriptsBattery',
-  'testQueue',
-  'killTree',
-  'lockPath',
-  'batteryLedger',
-  'batteryLock',
   'coordGit',
   'ensureCoordReroute',
   'sweepDeferredWorktrees',
@@ -63,145 +54,33 @@ export const LAND_DEPS_GROUPS = Object.freeze([
   'batchPaths',
   'boardLib',
   'redgreenLib',
-  'readPlanStamps',
-  'selectBatteryTests',
-  'gatePassCache',
   'buildIndexLib',
+  'lintPlanIndex',
   'assertNoLandedReversion',
   'landLib',
   'L',
-  'diskHeadroom',
   'worktreePorcelain',
-  'spawnDetachedWorktreeChild',
   'reconcileWorktreeBranches',
   'landingQueueLib',
   'landingQueueRef',
-  'indexLib',
   'planBodyState',
+  // plan 4534: close-out reads drainRun.readOperatorSpendCeilingUsd lazily.
   'drainRun',
-  'coordMetrics',
-  'landingLock',
-  'landingQueueWatch',
   'planCostBanner',
   'planAdoptBranch',
+  // plan 4534: queueDrain.readCloudExecStamp and planCostBanner.promotionSpendHold
+  // are supplied by the real module namespaces and checked by CONTAINER_READS.
   'queueDrain',
   'atomicWrite',
   'execModelStamp',
-  'preRebaseMainGuard',
-  'worktreeLock',
   'coordSessionId',
   // Two synthetic groups: the command file's own spawn primitives (they reach the do-not-edit
   // scripts by name, so they stay in the command file) and the argv-derived boot-time flags.
   'spawn',
   'env',
-  // plan 3961 T3.1: a third synthetic group — the command file's own primitives that stay in the
-  // command file because they own process-wide state, close over private module-level state, are
-  // shared with a non-close-out caller, or are pinned there by a done-worktree.test.mjs SOURCE
-  // TEXT assertion — mirroring how scripts/project/*.mjs already receive shared spine primitives
-  // (spineBag()). `emitSeam` calls process.exit and mutates spine-wide mutex/queue state directly;
-  // `coordStep`/`dequeueQueueIfHeld` close over private module-level test-fakery state
-  // (`_fakeForeignDirt`); `findSessionFile` closes over a private memoization cache
-  // (`_sessionFileCache`); `tryStep` is shared with teardown/resume, not close-out's alone;
-  // `resolvePlanRelForSlug` is a small pure helper with an outside (queue-priority) spine call
-  // site. `gateProbe`, `hasStagedChanges`, `closeOutCommitAtHead` and `regenIndex` are, by call-
-  // count, close-out-only — but sit outside the T3.1 close-out.mjs move's audited contiguous
-  // block, and `pushMaster` stays too (not moved by this plan's T3 order to date) — plan 3961
-  // T3.4 update: the "pushMaster specifically CANNOT move" claim this comment used to make here
-  // is STALE and was WRONG even when T3.1 wrote it. done-worktree.test.mjs's own pin
-  // (`landFnStart(allLandSource(), 'pushMaster(MAIN)')`) resolves against the concatenation of
-  // every land-spine file, not against done-worktree.mjs specifically (T3.1c's own
-  // generalization, landed before this comment was corrected) — see landFnStart's own header
-  // comment, which already documents this. `pushMaster` is simply UNMOVED, like every other name
-  // in this list, not unmovable. None of these move to a core module: they are added here so a
-  // core module can still call them, at call time, without importing done-worktree.mjs.
-  //
-  // plan 3961 T3.3b: three more, added ahead of the queue.mjs carve so its moved code can reach
-  // them. `stepLog` closes over the private module-level `_stepPhases`/`_stepLogT0` timing
-  // state; `worktreeHeadSha` reads the private `let dryMidPassTip` the DRY hooks write, and
-  // `originMasterTip` is its pairing sibling (both stay together for the same reason). A fourth,
-  // `worktreeLockFor`, joined here too at T3.3b (for queue.mjs's dispatchLandPrep to reach it)
-  // and LEFT again at T3.4: that move carved worktreeLockFor itself into head-lock.mjs, so
-  // queue.mjs now imports it from there directly (a sibling-core-module reach, no container
-  // needed) instead of through this group.
-  //
-  // plan 3961 T3.3: ten more, added for the queue.mjs carve — none for a private-state reason,
-  // each simply because it has a call site OUTSIDE that move's cluster too, so it cannot move
-  // with it: `readResultSidecar` (tryReclaimStrandedLandLock's own staleness-reclaim status
-  // read, plus two main() call sites); `nowIso` (read at two unrelated spine sites besides
-  // queueEnqueueAndGate's own enq()); `logSyncSkipped` / `repinAndReprove` / `tryRebase` /
-  // `trySkipSync` / `worktreeMutationKind` (preQueueFreshen's own sync/rebase helpers — every one
-  // is ALSO the at-head rebase's own machinery, called from main() well outside this cluster); and
-  // `landingBoardSlug` (releaseHeadTenureAfterRequeue's board-row-slug resolver, ALSO called by
-  // releaseMutexIfHeld's own board-demote and by main()'s LANDING stamp). `dequeueQueueIfHeld`
-  // — a T3.1-era member of this group — moved WITH the queue.mjs carve instead of staying: its
-  // only outside caller besides this move's own cluster is this file's own
-  // releaseHeldSlotBestEffort/emitSeam/main (now reached via the plain done-worktree.mjs import
-  // of queue.mjs) and close-out.mjs (which imports it directly, a sibling-to-sibling reach that
-  // needs no container) — so it is REMOVED from this group. `attemptPreconverge` /
-  // `preconvergeProbe` — added here at T3.3 because queueEnqueueAndGate calls both directly and
-  // preconvergeProbe closes over the private module-level `_preconvergeCache` — LEFT again at
-  // T3.4b: that move carved both, and the cache they share, into queue-probe.mjs (the cache's
-  // ONLY reader/writer anywhere in the spine was preconvergeProbe itself, so the private binding
-  // moved WITH its sole accessor instead of needing a cross-module reach); queue.mjs now imports
-  // both from there directly instead.
-  //
-  // plan 3961 T3.4b: five more, added for the queue-probe.mjs carve — none for a private-state
-  // reason, each simply because it has a call site OUTSIDE that move's cluster too, so it cannot
-  // move with it: `landSpecMarker` (unstackSpeculativeBase's own read/clear, but ALSO
-  // read/written by `clearSpeculativeStackForPrep` and `attemptSpeculativeStack`, both prep-gates
-  // territory, not yet carved); `restoreOffSpeculativeBase` (unstackSpeculativeBase's
-  // reset-vs-rebase primitive, shared with `clearSpeculativeStackForPrep`'s own prep-side undo);
-  // `isAncestor` (called by unstackSpeculativeBase here, but ALSO by the DETACHED-worktree
-  // recovery helper, `clearSpeculativeStackForPrep`, and `attemptSpeculativeStack`); and
-  // `worktreeMutationInProgress` / `attachmentRefusal` (both called by attemptPreconverge, now
-  // queue-probe.mjs's, but each has its own OTHER call site in the at-head/prep-gates flow too).
-  // `attemptSpeculativeStack` itself — D9's row for this move — does NOT move: it reads the
-  // spine-private `let lastHeadRefError`, the same class of blocker as T3.4's
-  // `_retainedEntryHeartbeatDisarm`.
-  //
-  // plan 3961 T3.5: one more, added for the gates-runner.mjs carve (Zone C — the proof/
-  // cache/registry-lookup machinery). `landRegistries` is registry BOOT wiring (T3.8's, alongside
-  // `spineBag()`), not a gate implementation, so it stays behind; runPrepGates (now
-  // gates-runner.mjs's) reaches it through the container instead of importing it. (T3.5 also
-  // added `armDryMidPassTip`/`headShaAfterGate`/`prepPassEndSha` here — all three LEFT again at
-  // T3.6, see below.)
-  //
-  // plan 3961 T3.6: `worktreeHeadSha` and `originMasterTip` LEAVE this group — both moved to
-  // scripts/coord/land/rebase-sync.mjs, along with the private `let dryMidPassTip` they/their
-  // arm* hooks share, giving the whole worktree-HEAD-reading cluster a single home instead of
-  // three separate carves each reaching back into the spine for a slice of it. `trySkipSync` /
-  // `tryRebase` / `worktreeMutationKind` / `logSyncSkipped` (T3.3 additions) and `armDryMidPassTip`
-  // / `headShaAfterGate` / `prepPassEndSha` (T3.5 additions) LEAVE too — all seven moved to
-  // rebase-sync.mjs alongside the cluster above, for the same reason each was added here in the
-  // first place (a call site outside its own carve's cluster) rather than any private-state
-  // hazard of its own. `landSpecMarker` and `isAncestor` (T3.4b additions) LEAVE for the same
-  // reason. Every sibling core module that used to read one of these twelve via `D.spine.*` now
-  // imports it from rebase-sync.mjs directly instead (a sibling-core-module reach, no container
-  // needed — see each importer's own updated import lines). `repinAndReprove` (a T3.3 addition)
-  // and `attachmentRefusal` (a T3.4b addition) do NOT move with this group: T3.6 found each
-  // blocked by its own dependency this map did not anticipate — `repinAndReprove`'s private
-  // helper reads a module-private `let` written by a not-yet-carved phasePreflight helper and
-  // calls three other not-yet-carved, multi-use functions; `attachmentRefusal` reads the
-  // spine-private `let lastHeadRefError`, whose other readers/writers are large, not-yet-carved
-  // functions with nothing to do with the worktree-HEAD cluster. Both stay `spine` members,
-  // unaffected; see T3.6's own execution report for the full reasoning.
-  //
-  // plan 3961 T3.5 (Zone D): three more, added for the same carve's scripts-battery/build/prettier
-  // half — see gates-runner.mjs's own header, THE `spine` GROUP paragraph, for the full reasoning.
-  // `toPosixPath` is a module-top-level alias done-worktree.test.mjs pins by exact declaration
-  // text (rewriting its RHS to a container read would break that pin, and Rule 3 forbids a bare
-  // import of its source module here). `BATTERY_LOCK_ACQUIRE_TIMEOUT_MS` (and the small derivation
-  // chain feeding it) is read by that same test as a plain NUMBER in arithmetic/comparisons, so it
-  // cannot become a call-time function either. `clearNoStartRoundFor` is a T2.2 chunk-cap/no-start
-  // bag member called DIRECTLY, by name, from two of the moved functions — the one place in this
-  // whole plan where a core module calls BACK into the spine, rather than the spine calling
-  // forward into a core module. Its three siblings moved WITH this carve instead:
-  // `chunkGateStartDecision`/`noStartGateResult` stay `spine` members regardless (T3.4 put them
-  // there for head-lock.mjs's own direct call, unrelated to this move), now resolving through the
-  // plain import of them gates-runner.mjs itself carries; `recordNoProgressRound`/
-  // `activeChunkWallVar` needed no `spine` membership even before this move (no caller outside
-  // the moved cluster) and still need none now that the cluster is a core module instead of the
-  // spine.
+  // plan 5362: the DRY-run fakes (dry-adapters.mjs's dryGroup) — the one reader of every
+  // DW_FAKE_* / DW_TEST_THROW variable; inert (every member answers "unfaked") on a real land.
+  'dry',
   'spine',
 ]);
 
@@ -314,8 +193,8 @@ export function requireDeps(group, names, where) {
 //   1. CORE-READ, PROJECT-SUPPLIED GROUPS (PROJECT_GROUP_DEFAULTS). A group some core module reads
 //      but only a project can fill. It is in LAND_DEPS_GROUPS, and it has a core default here, so
 //      the container still binds — and still passes the plan-4066 member net — with no plugin.
-//      Today there is one: `scriptsBattery`, the `scripts/*.test.mjs` battery the core's
-//      scripts-battery gate reads (in this repo the plugin fills it with nightly-windows-suite.mjs).
+//      Today there is none: plan 5282 retired the only one (`scriptsBattery`, read by the land's
+//      deleted scripts-battery gate).
 //   2. PROJECT-SUPPLIED `spine` MEMBERS (PROJECT_SPINE_DEFAULTS). Same idea, one member at a time,
 //      inside the synthetic `spine` group.
 //   3. PROJECT-PRIVATE GROUPS. Any other name the plugin chooses, read only by the project's own
@@ -328,31 +207,16 @@ export function requireDeps(group, names, where) {
 // What a plugin may NOT do is REPLACE a group the core binds (every other LAND_DEPS_GROUPS name,
 // or any group the command file passes) — withProjectGroups refuses that by name.
 //
-// Each default is the honest answer for a checkout with no project layer, never a guess that
-// would let a real gate silently under-run: no battery targets, no worktree-branch commit guard,
-// no pre-gate interlude. The two that can only be reached through a project gate (the battery cap
-// and the changed-record cohort) THROW, naming the missing layer, instead of inventing a number or
-// a cohort.
+// Each default is the honest answer for a checkout with no project layer, never a guess: no
+// worktree-branch commit guard, no delivery fact.
 //
 // A default carries every member the core reads (container-manifest.mjs's net asserts the bound
 // container, defaults included, so a default missing a member fails the boot — never a quiet
 // `undefined`), and container-manifest.test.mjs pins that against the manifests directly.
-const noProjectLayer = (what) => () => {
-  throw new Error(
-    `deps.mjs: ${what} is supplied only by a project layer (scripts/project/land-plugin.mjs), ` +
-      `and none is loaded in this checkout — the core reached a project-only path (plan 4096 T1)`,
-  );
-};
-
 /** Core-read groups only a project supplies, keyed by group name — see this block's header. */
 export const PROJECT_GROUP_DEFAULTS = Object.freeze({
-  // The scripts battery's roster, file enumeration and whole-run cap. No project → no battery: no
-  // targets, and a cap that refuses to be computed.
-  scriptsBattery: Object.freeze({
-    BATTERIES: Object.freeze([]),
-    listScriptsTestFiles: () => [],
-    batteryRunCapMs: noProjectLayer('scriptsBattery.batteryRunCapMs'),
-  }),
+  // plan 5282: empty. The one entry it held (`scriptsBattery`, the land's scripts-battery roster)
+  // left with the land's test run; the mechanism stays for the next core-read, project-filled group.
 });
 
 /** Container group names a plugin may never use (see withProjectGroups). */
@@ -360,14 +224,11 @@ const RESERVED_GROUP_NAMES = new Set(['__proto__']);
 
 /** `spine` members the core reads but only a project can implement — see this block's header. */
 export const PROJECT_SPINE_DEFAULTS = Object.freeze({
-  freeMemoryReading: () => 'free memory unknown (no project layer)',
-  runNodeDepsPreflight: () => {},
-  preflightInterlude: null,
-  wikiDiffOnWorktreeBranch: () => null,
-  WIKI_DIFF_RETRY_EXHAUSTED: Symbol('wikiDiffRetryExhausted (core default: never returned)'),
-  LEDGER_FILES_ON_WORKTREE_BRANCH: Object.freeze([]),
+  recoverMergeTree: () => null,
   SWEEP_CHECKPOINT_PATHSPEC: Object.freeze([]),
-  changedPriceClinics: noProjectLayer('spine.changedPriceClinics'),
+  // plan 4502 S1: the land delivery fact close-out records on an archived plan. No project layer
+  // → no fact (null), which is the legacy meaning (the archive counts as shipped), never a guess.
+  landDeliveryFact: () => null,
 });
 
 const isPlainGroup = (g) => g !== null && typeof g === 'object' && !Array.isArray(g);

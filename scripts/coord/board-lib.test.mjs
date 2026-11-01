@@ -1,8 +1,27 @@
 // scripts/board-lib.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+
+test('plan references retain category paths, dated names and multiple members', () => {
+  assert.deepEqual(
+    extractPlanRefs('`ready/infra/5450-Coord-cleanup.md` and `archive/2026-05-20-old.md`'),
+    [
+      {
+        subfolder: 'ready/infra',
+        filename: '5450-Coord-cleanup.md',
+        full: 'ready/infra/5450-Coord-cleanup.md',
+      },
+      { subfolder: 'archive', filename: '2026-05-20-old.md', full: 'archive/2026-05-20-old.md' },
+    ],
+  );
+  assert.deepEqual(extractPlanRefs('operator prose without a filename'), []);
+});
 import {
+  extractPlanRefs,
   splitBoard,
+  intentClaimIds,
+  boardSessionMetadata,
+  formatBoardRows,
   findRowLineIndex,
   renderRow,
   setRowState,
@@ -93,7 +112,7 @@ test('findRowLineIndex locates a row by slug (cell 0), ignoring header/separator
   assert.equal(findRowLineIndex(lines, 'Worktree'), -1);
 });
 
-test('setRowState changes only the State cell of the named row', () => {
+test('setRowState changes the named row state and leaves siblings untouched', () => {
   const out = setRowState(SAMPLE, 'alpha', '🟢 LANDING');
   assert.ok(out.includes('| alpha | `aaa1111` | 🟢 LANDING |'));
   assert.ok(out.includes('| beta | `bbb2222` | ⏸ PAUSED |')); // untouched
@@ -770,4 +789,102 @@ test('landingRowReapVerdict: staleMin is overridable and the boundary moves with
     staleMin: 5,
   });
   assert.equal(custom.stale, true, '10m old with staleMin:5 is past threshold');
+});
+
+test('session metadata replay preserves untouched sibling identity and explicit pause/landing intent', () => {
+  const original =
+    '<!-- BOARD-START -->\n| Worktree | Branch tip | State | Plan / claim | Last touched | Resume |\n|---|---|---|---|---|---|\n| one | tip | ⏸ PAUSED | host=`alpha` | day | resume |\n| two | tip | 🟢 LANDING | batch=`batch-a` | day landing@2026-10-28T01:00:00Z | keep |\n<!-- BOARD-END -->';
+  const imported = boardSessionMetadata(original);
+  assert.equal(imported.one.paused, true);
+  assert.equal(imported.one.host, 'alpha');
+  assert.equal(imported.two.landingAt, '2026-10-28T01:00:00Z');
+  const updated = updateRow(original, 'one', { resume: 'new' });
+  const replayed = boardSessionMetadata(updated, imported, { before: original, owner: 'owner-a' });
+  assert.deepEqual(replayed.two, imported.two);
+  assert.deepEqual(
+    boardSessionMetadata(updated, replayed, { before: updated, owner: 'owner-b' }),
+    replayed,
+  );
+  assert.match(
+    formatBoardRows(original, [['one', 'tip', '⏸ PAUSED', 'claim', 'day', 'new']]),
+    /one \| tip \| ⏸ PAUSED/,
+  );
+});
+
+test('PAUSED binds live claim commits; retries use pinned input and other states strip it', () => {
+  const intentClaims = new Map([
+    ['123', 'abc'],
+    ['456', 'def'],
+  ]);
+  const base = updateRow(SAMPLE, 'alpha', {
+    planClaim: '`in-progress/123-Test-One.md` `in-progress/456-Test-Two.md`',
+  });
+  const write = (text) => setRowState(text, 'alpha', '⏸ PAUSED', { intentClaims });
+  const paused = write(base);
+  assert.match(paused, /<!-- intent-claim:123=abc,456=def -->/);
+  assert.match(
+    write(updateRow(base, 'beta', { resume: 'fresh base' })),
+    /intent-claim:123=abc,456=def/,
+  );
+  assert.match(
+    updateRow(paused, 'alpha', { planClaim: 'new plan reference' }),
+    /new plan reference <!-- intent-claim:123=abc,456=def -->/,
+  );
+  assert.doesNotMatch(setRowState(paused, 'alpha', '🔄 ACTIVE'), /intent-claim:/);
+  assert.doesNotMatch(
+    setRowState(paused, 'alpha', '🟢 LANDING', { intentClaims }),
+    /intent-claim:/,
+  );
+  assert.match(
+    setRowState(base, 'alpha', '⏸ PAUSED', { intentClaims: new Map() }),
+    /intent-claim:123=none,456=none/,
+  );
+});
+
+test('faulted planClaim-only update stamps unknown on markerless PAUSED and retains prior markers', () => {
+  for (const update of [
+    (text, fields, opts) => updateRow(text, 'beta', fields, opts),
+    (text, fields, opts) => updateRows(text, ['beta'], fields, opts).content,
+  ]) {
+    const opts = { intentClaims: { fault: true } };
+    const fields = { planClaim: '`in-progress/101-Other-y.md`' };
+    assert.match(
+      update(SAMPLE, fields, opts),
+      /`in-progress\/101-Other-y.md` <!-- intent-claim:\? -->/,
+    );
+    const prior = setRowState(SAMPLE, 'beta', '⏸ PAUSED', {
+      intentClaims: new Map([['101', 'abc']]),
+    });
+    assert.match(update(prior, fields, opts), /<!-- intent-claim:101=abc -->/);
+    assert.doesNotMatch(update(prior, fields, opts), /intent-claim:\?/);
+  }
+});
+
+test('F2: planClaim-only update keeps claim A with healthy claim B', () => {
+  for (const update of [
+    (text, fields, opts) => updateRow(text, 'beta', fields, opts),
+    (text, fields, opts) => updateRows(text, ['beta'], fields, opts).content,
+  ]) {
+    const fields = { planClaim: '`in-progress/101-Other-y.md`' };
+    const prior = setRowState(SAMPLE, 'beta', '⏸ PAUSED', {
+      intentClaims: new Map([['101', 'claimA']]),
+    });
+    const opts = { intentClaims: new Map([['101', 'claimB']]) };
+    assert.match(update(prior, fields, opts), /intent-claim:101=claimA/);
+    assert.doesNotMatch(update(SAMPLE, fields, opts), /intent-claim:/);
+  }
+});
+
+test('intentClaimIds shares sorted unique writer ids and ignores old intent markers', () => {
+  const cells = [
+    '003-Coord-row',
+    'tip',
+    '⏸ PAUSED',
+    '`archive/024-Missing.md` `archive/001-2026-05-21-something.md` ' +
+      '`in-progress/024-Duplicate.md` `2026-05-21-legacy.md` ' +
+      '<!-- intent-claim:999-Fake.md=old -->',
+  ];
+  const before = [...cells];
+  assert.deepEqual(intentClaimIds(cells), ['001', '003', '024']);
+  assert.deepEqual(cells, before);
 });

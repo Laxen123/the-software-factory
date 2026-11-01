@@ -7,14 +7,14 @@
 > into the stub.
 
 This command IS `/orchestrate` with THREE modifications: (1) the Step-2 pick excludes plans the
-unattended drains can take and merges BOTH oracle lanes (the default mechanical lane and the heavy
-lane); (2) a heavy-lane or `sol`-lane pick is executed by THIS session inline, under the
-thin-orchestrator doctrine, instead of being dispatched to a worker; (3) a runnable execution batch
-is taken as one train. **Read [`orchestrator-loop.md`](orchestrator-loop.md) now and follow it
+unattended drains can take (the Claude-lane oracle, with `sol` plans folded in); (2) an
+orchestrator-held Claude-lane pick or a `sol`-lane pick is executed by THIS session inline, under
+the thin-orchestrator doctrine, instead of being dispatched whole to a worker; (3) a runnable
+execution batch is taken as one train. **Read [`orchestrator-loop.md`](orchestrator-loop.md) now and follow it
 exactly** — the same operating contract, bootstrap, pace check, claim/verify/land steps, parking,
 window stop, guardrails, and the same journal (`.scratch/orchestrator-state.json`: a `/local-drain`
 run and an `/orchestrate` run are the same run, resumed). Everything below overrides ONLY Step 2
-and, for heavy-lane, `sol`-lane and batch picks, Steps 3–4.
+and, for inline, `sol`-lane and batch picks, Steps 3–4.
 
 The concept behind the inline lane is [`subagents.md`](subagents.md) § The thin-orchestrator
 doctrine; the lane stamps are [`plan-lanes.md`](plan-lanes.md) § Executor lanes and model
@@ -29,26 +29,23 @@ INTERSECTS with the local-only filter and the merged pool; it never widens eithe
 
 Scheduled unattended drains can only take plans stamped `cloudExec: true`
 ([`cloud-drains.md`](cloud-drains.md) § The autonomy axis; the roster is the `/ready-plans`
-command), in BOTH lanes — the unattended mechanical drain and the unattended heavy drain each
-require the stamp. A live local session is the scarce resource: spend it on the plans ONLY it can
-run, and leave every unattended-eligible plan to the scheduled drains. Before this command had a
-heavy lane, a heavy-lane plan without the stamp had no drain at all — it waited for someone to pick
-it up by hand.
+command); the unattended Claude-lane drain requires the stamp. A live local session is the scarce
+resource: spend it on the plans ONLY it can run, and leave every unattended-eligible plan to the
+scheduled drains.
 
-## Modification 1 — Step 2 (pick) runs the merged two-lane oracle
+## Modification 1 — Step 2 (pick) runs the local-only filter
 
 At EVERY Step-2 iteration, instead of the bare `node scripts/queue-drain.mjs`, run:
 
 ```bash
 git pull --ff-only
-node scripts/coord/local-drain-filter.mjs
+node scripts/queue-drain.mjs --local
 ```
 
-The filter runs BOTH oracles (`queue-drain.mjs` for the default lane and with `--lane fable`) and
-partitions their `eligible[]` by the plan file's `cloudExec:` stamp. A plan is unattended-eligible
+The filter runs the oracle (`queue-drain.mjs`, `--lane claude`; `sonnet` and `fable` are accepted
+aliases for the same pool) and partitions its `eligible[]` by the plan file's `cloudExec:` stamp. A plan is unattended-eligible
 if and only if it is stamped `cloudExec: true` — the unattended oracles' primary gate. `false`,
-unset, or no frontmatter at all means only a local session can run it. The filter applies to both
-lanes.
+unset, or no frontmatter at all means only a local session can run it.
 
 **Never inline this read again.** An earlier version was an inline script whose stamp read sliced a
 fixed number of leading BYTES from each plan file; since plan frontmatter leads with a
@@ -69,7 +66,7 @@ The JSON on stdout carries these buckets, plus a `warnings[]` list (also echoed 
 | `skippedBatches[]`              | The oracle's own withheld trains, each with the member that withheld it                                                  | Never; report it                      |
 
 Pick from `localOnly[]` only, value-ranked exactly as `/orchestrate` Step 2 says (unblockers first,
-then cheap high-confidence wins, then window fit) across BOTH lanes — no forced lane preference. The
+then cheap high-confidence wins, then window fit). The
 stamp each entry carries is what the end-of-run "unstamped" list is built from. A non-empty
 `unreadable[]`, or any `warnings[]` line, is a defect to report in the run summary — never shrugged
 off as queue churn. Re-run the filter on every iteration: the queue shifts as sessions land, stamp
@@ -82,12 +79,11 @@ NOT enough:** the oracle and the stamp reads consume the WORKING TREE, so a stal
 plans other sessions already claimed or re-filed, and hides the lane moves the remote already
 carries.
 
-**Heavy-model gate on the heavy lane.** Pick a `lane: "fable"` entry ONLY if the running session's
-own model is heavy-tier. A cheap-tier session skips every heavy-lane entry, drains the mechanical
-lane as normal, and notes ONCE in the end-of-run summary: "heavy lane skipped — session model below
-the heavy gate; N plans waiting". Never dispatch a heavy-lane plan to a worker as a workaround:
-`execModel: fable` means the heavy model's OWN context makes the judgment calls, not a briefed
-worker's.
+**Heavy-model gate.** The Claude lane is orchestrated by an Opus-class session, so pick a
+`lane: "claude"` entry ONLY if the running session's own model is heavy-tier. A cheap-tier session
+skips every entry and notes ONCE in the end-of-run summary: "session model below the heavy gate;
+N plans waiting". Never dispatch an `orchestrator-held` plan whole to a worker as a workaround:
+the heavy model's OWN context makes those judgment calls, not a briefed worker's.
 
 **`localBatches[]` — if a train is runnable you MUST take it.** The filter also partitions the
 oracles' runnable batches, in both lanes, so every host × lane combination has an automated batch
@@ -110,10 +106,9 @@ A batch whose members DISAGREE about `cloudExec` is offered here anyway, with a
 is excluded before the batch gate), so withholding it locally too would leave it unexecutable
 everywhere. Report the warning and take the train.
 
-**`execModel: sol` plans appear here too**, folded into whichever lane's bucket they were picked up
-under — the oracle admits them lane-agnostically under both runs, and there is no separate
-`sol` value for `--lane`. Execute a claimed `sol` pick per Modification 2, exactly like a heavy-lane
-pick, with one substitution: the cheap workers are `codex exec` dispatches. (The one environment
+**`execModel: sol` plans appear here too**, folded into the same bucket — the oracle admits them
+lane-agnostically, and there is no separate `sol` value for `--lane`. Execute a claimed `sol` pick
+per Modification 2, exactly like an orchestrator-held Claude-lane pick, with one substitution: the cheap workers are `codex exec` dispatches. (The one environment
 that refuses `sol` — an unattended sandbox with no route to the codex API endpoint — is irrelevant
 here, since this is the LOCAL drain.)
 
@@ -122,14 +117,18 @@ widen.** Report "local-only queue empty; N unattended-eligible plans left for th
 and proceed to `/orchestrate` Step 7. Never fall back to draining unattended-eligible plans under this
 command. The same holds for `droppedCloudEligibleBatches[]`.
 
-## Modification 2 — a heavy-lane or sol-lane pick executes INLINE (thin-orchestrator)
+## Modification 2 — an orchestrator-held or sol-lane pick executes INLINE (thin-orchestrator)
 
-A `lane: "sonnet"` pick follows `/orchestrate` Steps 3–4 unchanged — claim, cut, dispatch a
-cheap-tier worker, verify the diff, fix-now-triage its findings, land — which means it INHERITS that
-step's budget + yield block and its triage-then-fresh-worker-per-cluster `fix` path. This file copies
-neither, so edit them in [`orchestrator-loop.md`](orchestrator-loop.md) only. A `lane: "fable"` pick,
-and a `sol` pick claimed under either oracle run, replaces the worker dispatch with inline execution,
-per `coord/skills/pickup-plan/SKILL.md` § 8.7 (the shared thin-orchestrator recipe for both lanes):
+A `lane: "claude"` pick carries the dispatch verdict of `scripts/coord/claude-lane-dispatch.mjs`
+(`claudeLaneDispatch`) in its pick JSON and the claim print. A `whole-plan-worker` verdict (the body
+carries `## Execution notes for the drain` and names no coord-spine path) follows `/orchestrate`
+Steps 3–4 unchanged — claim, cut, dispatch one cheap-tier worker, verify the diff, fix-now-triage
+its findings, land — which means it INHERITS that step's budget + yield block and its
+triage-then-fresh-worker-per-cluster `fix` path. This file copies neither, so edit them in
+[`orchestrator-loop.md`](orchestrator-loop.md) only. An `orchestrator-held` pick, and a `sol` pick,
+replaces the whole-plan worker dispatch with inline execution, per
+`coord/skills/pickup-plan/SKILL.md` § 8.7 (the shared thin-orchestrator recipe). Record which path
+you took, inline or dispatched, in the journal entry:
 
 1. **Claim and cut with the same deterministic tools** — never by hand:
 
@@ -177,14 +176,14 @@ per `coord/skills/pickup-plan/SKILL.md` § 8.7 (the shared thin-orchestrator rec
 
 4. **Land deterministically:** `node scripts/done-worktree.mjs <slug>` — NEVER the deploy flag, and
    never a detached `--wait`. Record the land in the journal (`plans_landed` and `pending_deploy`)
-   with a `lane: "fable"` (or `lane: "sol"`) note on the entry.
+   with a `lane: "claude"` (or `lane: "sol"`) note on the entry.
 
-5. **Concurrency.** While a heavy-lane plan is mid-execution inline, do NOT start new mechanical-lane
+5. **Concurrency.** While a plan is mid-execution inline, do NOT start new whole-plan worker
    dispatches. Workers dispatched earlier may keep running; fold their completions when the brain is
-   next free (after the heavy-lane plan lands or parks).
+   next free (after the inline plan lands or parks).
 
-6. **Window accounting.** An inline heavy-lane plan burns THIS session's context and usage, not a
-   worker's. Run the Step-1 pace check before every pick, and do not start a heavy-lane plan the
+6. **Window accounting.** An inline plan burns THIS session's context and usage, not a
+   worker's. Run the Step-1 pace check before every pick, and do not start an inline plan the
    remaining window cannot finish. If the window closes mid-plan anyway, push the branch as work in
    progress and park with a handoff note in the plan body (per `/orchestrate` Steps 5–6) — never
    leave it dangling. **This session-level work-in-progress push is NOT the worker self-yield
@@ -208,20 +207,9 @@ The batch claim is all-or-release across every member's claim reference (one per
 If the batch claim loses a race, fall back to a single-plan pick from `localOnly[]`. Then cut ONE
 worktree with `node scripts/cut-worktree.mjs <batch-slug>` and run the members back to back in it.
 
-**Which conductor drives the train depends on the lane, and the two are not interchangeable:**
+**One train; dispatch by each member’s canonical lane first.** Invoke `batch-train` as part of this iteration. Read each member’s frontmatter through `resolveExecLane`: Sol always gets a fresh Opus car (`model: "opus"`) using `pickup-plan` § 8.7 Sol substitution, even with execution notes. Claude keeps its dispatch verdict (Sonnet for whole-plan-worker, Opus otherwise). All-Sol and mixed trains use the same composition test. Every car carries its member’s full scope, the other members’ files as forbidden, and the verbatim self-yield block. Only the conductor claims, cuts the shared worktree, reviews, releases and lands. Finish each car and all its writer processes before starting the next. Pass the parent’s actual coordination identity only into bounded child command trees per `coord/skills/codex-runtime.md`, never copy a remote holder identity. Record a Sol fallback per member; switching lanes never resets the at-most-two fix-attempt or self-yield budgets, and the solo unlimited-changing-findings allowance does not apply in a train. Derail when the remaining attempts cannot complete the member.
 
-- **`lane: "sonnet"`** — the mechanical train. Invoke the `batch-train` skill YOURSELF as part of this
-  drain iteration (this is the automated path; nobody needs to hand-invoke `/batch-train`): a fresh
-  cheap-tier subagent per car, each with a `## SCOPE — DO NOT EXCEED` block naming every OTHER
-  member's files as forbidden. A car still red after ONE fix attempt derails.
-- **`lane: "fable"`** — the heavy conductor, behind the same heavy-model gate as a single heavy-lane
-  pick. `batch-train` does NOT apply. Run each car yourself under the thin-orchestrator doctrine
-  (inline when judgment-dense, pinned cheap-tier workers when bulky), writing each judgment call into
-  that member's OWN plan body with `node scripts/edit-plan.mjs` as you make it. The derail rule
-  relaxes to a bounded second fix attempt — you are the tier the mechanical train's one-attempt cap
-  exists to defer to — but a car still red after two attempts derails like any other.
-
-Either way: order the members by risk (shakiest last, unless another member depends on it), prefix
+Order the members by risk (shakiest last, unless another member depends on it), prefix
 every commit subject with `<id>: `, keep each member's commits contiguous, push after every commit,
 and run the gates each car's diff touches between cars. Derail a member with
 `node scripts/move-plan.mjs <id> <matching waiting-* lane>` followed by
@@ -244,8 +232,11 @@ heavy model does not upgrade "I could guess" into authority it does not have.
   the plan FILE is malformed (no leading `---` block): report it as such, not as ordinary stamping
   debt. The stamping rubric itself: [`cloud-drains.md`](cloud-drains.md) § The cloudExec stamping
   rubric.
-- The eligibility authority stays `scripts/queue-drain.mjs` (default lane plus `--lane fable`) plus
+- The eligibility authority stays `scripts/queue-drain.mjs` (`--lane claude`) plus
   the plan file's `cloudExec:` stamp. If a verdict looks wrong, that is a stamping question for a
   review pass — never restamp or hand-edit frontmatter from this drain.
-- `/orchestrate` itself stays single-lane (the mechanical lane plus lane-agnostic `sol` picks); the
-  inline heavy lane is a `/local-drain` override.
+- `/orchestrate` itself dispatches whole-plan workers for `whole-plan-worker` verdicts and runs
+  lane-agnostic `sol` picks inline; inline execution of an `orchestrator-held` Claude-lane pick is a
+  `/local-drain` override.
+
+History: until 2026-10-06 (plan 4551) the Claude lane was two lanes, `sonnet` and `fable`.

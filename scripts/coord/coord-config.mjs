@@ -4,12 +4,6 @@ import { readFileSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { git } from './coord-git.mjs';
-// plan 3961 T1: the extension-point roster lives with the registry that defines it, so this
-// validator never carries a second copy of the five names that could drift from it. Importing
-// INTO scripts/coord/ is fine — Rule 3 binds what a coord module may import, not who may import
-// one (done-worktree-lib.mjs already imports scripts/coord/review-markers.mjs the same way).
-import { EXTENSION_POINTS, isExtensionPoint } from './land/registry.mjs';
-
 // Project-AGNOSTIC defaults: a config-less repo has NO seed lane (every plan
 // merges freely, no LANDING mutex), a single handoff.md (no sessions/ split),
 // and the legacy root-scattered handoff layout (handoffDir=null).
@@ -20,9 +14,9 @@ import { EXTENSION_POINTS, isExtensionPoint } from './land/registry.mjs';
 // layout (pre-flip repos + siblings): the monolith seedLaneFile alone decides.
 // derivedShardDirs / derivedGlobalFiles (plan 1867): record-sharded DERIVED-DATA
 // roots (vetapp: render-fingerprints + render-store) whose per-record paths join
-// the landing-lock scope exactly like seed shards, and shared append-only data
+// the seed-write scope (the lane decision) exactly like seed shards, and shared append-only data
 // files (the observations *.jsonl) that are global-on-touch. Empty = plan-1300
-// behavior (derived data invisible to the mutex) — siblings without a price
+// behavior (derived data invisible to the scope) — siblings without a price
 // pipeline never set these.
 // ── plan 3960 (coord-core step 2): the vetapp constants the core still hardcoded ─────────────
 // Six more keys. Five default to TODAY's vetapp value so a checkout whose coord.config.json
@@ -57,7 +51,7 @@ const DEFAULT_DEPLOY_SERVICES = Object.freeze([]);
 const DEFAULT_SHARD_ID_PATTERN = null;
 
 // scopeMaxKeys — SCOPE_MAX_CLINICS (plan 1867): past this many ids in one land's scope set the
-// landing-lock mutex collapses the scope to {global:true} instead of carrying it as data.
+// scope collapses to {global:true} instead of carrying it as data.
 const DEFAULT_SCOPE_MAX_KEYS = 500;
 
 // operatorSpendCeilingUsd — the operator's own per-plan drain spend ceiling (plan 4069 task 5
@@ -108,29 +102,29 @@ const DEFAULT_LANES = Object.freeze({
   ]),
 });
 
-// land.localTimeoutSeconds — THE one local-land timeout number (plan 3452; operator ruling
-// 2026-08-24: "I don't want random choices for the timeout"). land.worldClaimFields[] — the
+// land.localTimeoutSeconds — THE one local-land timeout number (plan 3452: never a number sized
+// by eye). plan 5282: 1800 s — a land is a merge plus four non-test checks now, so 30 minutes is
+// ample, and a hung merge still needs a kill. land.worldClaimFields[] — the
 // CONCLUSION_REVIEW landSeam's guarded field list (plan 3961 T2.6/D2): the seam's MECHANISM (an
 // established world-claim may not be overwritten without a fresh adversarial-review verdict) is
 // generic over sharded record files, but WHICH fields count as a world claim is project
-// vocabulary. Default EMPTY — same posture as deployServices (R1) and plugins (T1): an empty list
+// vocabulary. Default EMPTY — same posture as deployServices (R1): an empty list
 // makes the seam a permanent no-op (findWorldClaimFlips pushes no flip, and the deletion branch's
 // `.some()` is false), so a config-less repo gets no conclusion-review gate at all rather than
 // inheriting vetapp's five fields.
 //
 // land.gateRoster IS GONE (plan 3961 T2.7a). The once-per-land gate roster used to be restated
 // here as a literal list, three of whose five names were vetapp gate names — exactly the kind of
-// project noun this config seam exists to stop a generic core from defaulting. It is now DERIVED
-// from the land-gates registry: exactly the registered prepGates whose stage is 'preflight', in
-// registry order (`landGateRosterFromRegistry`, done-worktree.mjs). See normalizeLand below for
-// the refusal that keeps a stale `land.gateRoster` key from silently doing nothing.
+// project noun this config seam exists to stop a generic core from defaulting. Plan 5282 then
+// removed the land's test gates altogether (a land is a merge plus data checks), so there is no
+// roster to derive any more. See normalizeLand below for the refusal that keeps a stale
+// `land.gateRoster` key from silently doing nothing.
 //
 // land.coordinationOnlyPathPrefixes[] (plan 3961 T2.7b): the plan-3972 `masterDeltaIsCoordinationOnly`
 // skip's path-prefix allowlist. The CORE default is the four generic coordination roots every
 // repo using this spine's plan/handoff machinery shares; `wiki/log.md` is NOT one of them — a
 // wiki vault is project content this generic core has no opinion about, so a config-less repo's
-// list omits it (same empty/absent-by-default posture as worldClaimFields/deployServices/
-// plugins). vetapp's own coord.config.json ADDS `wiki/log.md` back (the append-only wiki-page
+// list omits it (same empty/absent-by-default posture as worldClaimFields/deployServices). vetapp's own coord.config.json ADDS `wiki/log.md` back (the append-only wiki-page
 // ledger line really does ride along with pure coordination bookkeeping there).
 //
 // land.worktreeMemoryReclaimScript (plan 3961 T2.7b): the teardown step-2 pwsh script path that
@@ -150,16 +144,19 @@ const DEFAULT_LANES = Object.freeze({
 // byte-identity. CORE default EMPTY, same posture as worldClaimFields: a config-less repo's Gate
 // 1/2 pipeline-field check is a permanent no-op.
 //
-// land.buildCommand (plan 3961 review fix round): the `build` preflight gate (registered
-// unconditionally in gates-core.mjs — every project gets the GATE, not every project has a
-// build) used to spell `pnpm --filter @vetapp/frontend build` directly in the generic core
-// (scripts/coord/land/gates-runner.mjs) — exactly the project-noun coupling this whole plan
-// exists to remove. CORE default `null` — a config-less repo has no build step and the gate
-// no-ops to a real green rather than failing or being silently absent. A non-null value is
+// land.buildCommand (plan 3961 review fix round): the project's production build command, which
+// used to be spelled as `pnpm --filter @vetapp/frontend build` directly in the generic core —
+// exactly the project-noun coupling this whole plan exists to remove. Plan 5282 removed the
+// build from the land; the daily full-suite routine (battery-definitions.mjs) and the staging
+// deploy (railway-staging.mjs) still read it. CORE default `null` — a config-less repo has no
+// build step and those readers skip it rather than failing. A non-null value is
 // `{ command, args }`, mirroring execFileSync's own (file, args) split, so the WHOLE invocation
 // is expressible — not just a package name — for a project that doesn't build with pnpm at all.
+// plan 5282: land.syncSkipLintInputPrefixes / land.syncSkipKeyedDataPaths (the at-head sync-skip
+// verdict's inputs) are RETIRED with the sync itself; a coord.config.json still carrying them is
+// ignored, never an error.
 const DEFAULT_LAND = Object.freeze({
-  localTimeoutSeconds: 14400,
+  localTimeoutSeconds: 1800,
   worldClaimFields: Object.freeze([]),
   specReviewGatedFields: Object.freeze([]),
   coordinationOnlyPathPrefixes: Object.freeze([
@@ -168,36 +165,19 @@ const DEFAULT_LAND = Object.freeze({
     'docs/superpowers/batches/',
     '.drain-status/',
     'docs/INDEX.md',
+    'docs/PLANS-INDEX.md',
   ]),
+  // overlapIgnorePaths[] (plan 4376): paths (a trailing `/` = directory prefix; `**/<basename>` =
+  // every file with that exact basename at any depth, plan 4454) the drain's
+  // overlap-in-flight claim filter never counts as shared, ON TOP of coordinationOnlyPathPrefixes.
+  // A SEPARATE key on purpose: coordinationOnlyPathPrefixes also feeds the landing-queue overtake
+  // probe and the master-delta skip, and ignored-for-overlap documentation (vetapp: docs/ and wiki/;
+  // two plans editing the same doc is no reason to run them one after the other) is not a
+  // coordination file. CORE default EMPTY.
+  overlapIgnorePaths: Object.freeze([]),
   worktreeMemoryReclaimScript: null,
   buildCommand: null,
-  // typecheckCommands[] (scripts/hooks/pre-push-core.sh's typecheck gates, plan 4096 T5): the
-  // per-project compile gates the push battery runs, as DATA. Default EMPTY: a config-less repo
-  // has no workspace the core could name, so the gate prints one line saying no typecheck is
-  // configured and passes — the same empty-core-default posture deployServices[] (plan 3960 R1)
-  // and the plan-4071 keys above already carry. Row shape + the word-splitting contract the
-  // `command` string must satisfy: scripts/coord/land-typecheck-rows.mjs's header.
-  typecheckCommands: Object.freeze([]),
 });
-
-// plugins.* — plan 3961 T1: which modules contribute entries to each land extension point,
-// as repo-relative module paths (`{"prepGates": ["scripts/project/land-gates.mjs"]}`). Each
-// named module default-exports an ARRAY of registry entries; scripts/coord/land/registry.mjs
-// owns the entry shape and the five point names.
-//
-// The default is EMPTY, and that is the whole contract for a config-less repo: it registers no
-// project gates, no project seams, no project post-merge or close-out steps, and still lands on
-// the core defaults alone. Same posture as deployServices (plan 3960 R1) and for the same reason
-// — the generic core must not inherit any project's steps by default.
-//
-// This key holds PATHS only. Actually importing them lives in the top-level land-plugins loader
-// (loadLandPlugins), NOT here, for two reasons: `await import()` is async and cannot happen
-// inside the sync normalizeConfig, and — the load-bearing one — a dynamic import with a computed
-// specifier makes select-battery-tests.mjs's closure analysis unresolvable, which would widen the
-// battery pass-cache to the full tree for every module that imports this one. That is nearly the
-// whole tree. See land-plugins.mjs's own header; scripts/coord/battery-pass-cache.test.mjs is what
-// catches a regression of it.
-const DEFAULT_PLUGINS = Object.freeze({});
 
 // jobOutputPrefixes[] (plan 3962 P1): repo-relative path prefixes (each ending in "/") that name
 // a live JOB's output tree — data a background pipeline writes, never loose session work. Read by
@@ -214,14 +194,15 @@ const DEFAULT_PLUGINS = Object.freeze({});
 // generic default (wiki/, .husky/, node_modules/, …) always applies; this key adds project-only
 // entries on top — vetapp's is `backend/` (its data-pipeline stores + backend test fixtures no
 // scripts/*.mjs file imports). Default EMPTY: a config-less repo widens nothing.
-// dataDependencyMap (plan 3962 P1): project ADDITIONS to
-// scripts/select-battery-tests.mjs's own DATA_DEPENDENCY_MAP (test-basename -> glob[] rows for
-// battery tests whose true inputs are DATA the import-closure selector cannot see at all — see
-// that module's own header). Default EMPTY object: a config-less repo's battery selection widens
-// on no project-specific data class. vetapp's row is the former 'wiki-loader-coverage.test.mjs'
-// entry, reproduced exactly.
+// dataDependencyMap (plan 4499): compatibility input for injected legacy profiles.
+// loadCoordConfig derives the declared view from scripts/coord/battery-test-map.json.
 export const DEFAULT_JOB_OUTPUT_PREFIXES = Object.freeze([]);
 export const DEFAULT_EXTERNAL_TREE_PREFIXES = Object.freeze([]);
+// mainCheckoutConfigPaths[] (plan 5400 Group B): exact repo-relative FILES that class 'config' in
+// main-checkout-allowlist.mjs (editable on master; push-master, the main-tree guard, assertLandable
+// and the clean guard admit them). Project vocabulary stays out of the coord layer (Rule 3): the
+// CALLER loads this and passes it to classifyAllowlist/splitByClass. Default EMPTY.
+export const DEFAULT_MAIN_CHECKOUT_CONFIG_PATHS = Object.freeze([]);
 export const DEFAULT_DATA_DEPENDENCY_MAP = Object.freeze({});
 
 // gitPatEnvVar / codexAuthEnvVar (plan 3958): the env var NAMES two coord tools read a secret
@@ -232,6 +213,23 @@ export const DEFAULT_DATA_DEPENDENCY_MAP = Object.freeze({});
 // defaults below are plain, unclaimed names; a project sets its own in coord.config.json.
 export const DEFAULT_GIT_PAT_ENV_VAR = 'GIT_PUSH_TOKEN';
 export const DEFAULT_CODEX_AUTH_ENV_VAR = 'CODEX_LOGIN_B64';
+
+// cloudEnvFile (plan 4491): the repo-relative path of the LOCAL env file that is the one master
+// copy of a cloud environment's variables (the values gitPatEnvVar / codexAuthEnvVar name). Read
+// by scripts/coord/sync-cloud-env.mjs, which copies it into a claude.ai cloud environment's
+// variables box and refuses to run while the file is tracked or not git-ignored. Not a secret
+// itself — only where the secrets live. Generic default: `drain.env` at the repo root, which the
+// kit's .gitignore template ignores and `drain.env.example` documents.
+export const DEFAULT_CLOUD_ENV_FILE = 'drain.env';
+
+// codexAccountEnvFile (plan 5588): the path of a LOCAL env file whose CODEX_ACCOUNT line picks which
+// local Codex account every Codex spawn uses (resolveCodexAccount, scripts/coord/codex-transport.mjs).
+// Resolved against the MAIN checkout (not a worktree), so a sibling file above the repo is "../x".
+// Only that one key is ever read from it. Default null = no file, so the switch comes from the
+// process environment alone. Unlike cloudEnvFile this does NOT soft-degrade: only null or an absent
+// key means "no switch file". A blank string or any non-string value throws, because reading a
+// malformed value as "no switch" would quietly bill the default account.
+export const DEFAULT_CODEX_ACCOUNT_ENV_FILE = null;
 
 // cloudRepos[] (plan 3962 P1; consumed directly by scripts/coord/cloud-repos-lib.mjs since plan
 // 3958): the EXTRA-repo registry (which repos besides this one a cloud drain may clone, and
@@ -266,7 +264,7 @@ export const DEFAULT_WIKI_SUBJECT_PATTERNS = Object.freeze([]);
 // INSIDE a core module's own executable code. This block is where those literals land: one
 // repeated shape (empty core default, vetapp row in coord.config.json, byte-identity test), the
 // same posture operator ruling R1 (plan 3960) set for deployServices/worldClaimFields/
-// derivedShardDirs/plugins. Every key below is a LEAF value only — no consumer is wired to read
+// derivedShardDirs. Every key below is a LEAF value only — no consumer is wired to read
 // any of them yet (that is wave 2/3's job); a `{}`/`[]`/`null` default here must never be assumed
 // non-empty by a module that imports it.
 
@@ -279,9 +277,6 @@ export const DEFAULT_WIKI_SUBJECT_PATTERNS = Object.freeze([]);
 // module's own generic exclude list (`output`, `pnpm-lock.yaml` stay in the module — they apply
 // to any project). Default EMPTY: a config-less repo's review diff widens on no project-specific
 // data-artifact path.
-// batteryScopedPrefixes[] (battery-pass-cache.mjs SCOPED_PREFIXES): project ADDITIONS to that
-// module's own generic `wiki/` scoped-prefix (which always applies). Default EMPTY: a
-// config-less repo's battery cache key is unscoped by no project-specific real-tree prefix.
 // localHostDenylist[] (cloud-checkout-preflight.mjs LOCAL_HOST_DENYLIST, plan 4071 D4): known
 // OPERATOR machine hostnames — a belt-on-top-of-env-var-guard backstop against running a
 // destructive cloud-checkout-preflight recovery on a real local machine. Default EMPTY: a
@@ -294,7 +289,6 @@ export const DEFAULT_WIKI_SUBJECT_PATTERNS = Object.freeze([]);
 export const DEFAULT_COORD_CHECKOUT_EXCLUDED_TOP_LEVEL = Object.freeze([]);
 export const DEFAULT_PLAN_WORKTREE_EXCLUDED_PATHS = Object.freeze([]);
 export const DEFAULT_REVIEW_DIFF_EXCLUDES = Object.freeze([]);
-export const DEFAULT_BATTERY_SCOPED_PREFIXES = Object.freeze([]);
 export const DEFAULT_LOCAL_HOST_DENYLIST = Object.freeze([]);
 
 // planCategories.allowlist[] / planCategories.evidenceGated[] (build-index-lib.mjs
@@ -323,36 +317,17 @@ const DEFAULT_PLAN_NAMING = Object.freeze({
   stageTokens: Object.freeze({ category: null, tokens: Object.freeze([]) }),
 });
 
-// pytestSelector.{prefix,script} (battery-ledger.mjs PYTEST_SELECTOR_PREFIX + the
-// `backend/scripts/_select_tests.py` spawn path inside runPytestSelector, plan 4071 E-A): the
-// land-tier pytest selector script and the one path prefix it maps. Default BOTH null: a
-// config-less repo has no pytest selector script, and runPytestSelector's own contract already
-// degrades a missing/failing script to `null` ("run everything") — the safe direction — rather
-// than throwing on an absent path.
-const DEFAULT_PYTEST_SELECTOR = Object.freeze({ prefix: null, script: null });
-
-// gates{} (gate-pass-cache.mjs's whole GATES registry, plan 4071 T4/D5 — the big one): every
-// pre-push gate's `desc` (the human-readable command), `paths` (its content-cache-key closure),
-// and optionally `envUncacheable` (gitignored env paths that force the gate uncacheable) / `probe`
-// (a NAME — JSON cannot carry a function — naming a core-provided probe, e.g.
-// `"mobile-required"`) / `probeScript` (the probe's own watched-diff script path). Default EMPTY
-// `{}`: a config-less repo caches NO gate — every consumer must degrade to "not cacheable" for an
-// absent name, never crash or assume a gate name exists (T4's own import-time-crash hazard, E-B).
-// Shape/type validation only here — whether a `probe` name corresponds to an actual core-provided
-// probe function, and whether `probeScript` exists on disk, are wave-3's business (D5), not this
-// seam's.
-const DEFAULT_GATES = Object.freeze({});
+// directTests (plan 4392 D4): the per-suite runner SMOKE set. `smoke` maps a suite name (e.g.
+// `scripts-battery`) to the two or three cheap files that prove that suite's runner still
+// collects and runs; select-battery-tests.mjs adds them in the runner-config case (D3). NO smoke
+// files by default: only a project that names its own cheap files gets a runner smoke set.
+const DEFAULT_DIRECT_TESTS = Object.freeze({ smoke: Object.freeze({}) });
 
 // ── plan 4172: the project-vocabulary literals the shipped core still hardcoded ─────────────────
 // Six keys, every one with a CORE default of `null` = "not configured", following seedShardDir's
 // own null-means-none contract (plan 4071). A config-less repo gets the generic behaviour; vetapp's
 // own values live as explicit rows in vetapp's coord.config.json.
 //
-// legacyScopeKeys — landing-lock scope keys that mean the SAME thing as `shards` (a record-id
-//   list). Read-both window for the plan-4172 wire rename: normalizeScope reads each legacy key as
-//   `shards`, and a holder entry is written with every legacy key mirrored beside `shards`, so a
-//   landing-lock copy on an older branch (which knows only the legacy key) still reads a new holder
-//   instead of throwing "malformed scope". null = no legacy key (a fresh project never had one).
 // wikiRecordDir — the wiki directory whose pages a file-derived loader injects per record (vetapp:
 //   the per-record entity pages). wiki-size-lint.mjs classifies a page under it as 'injected'.
 // worktreeExcludeBasenames — extra directory basenames cut-worktree.mjs keeps out of a sparse plan
@@ -363,19 +338,123 @@ const DEFAULT_GATES = Object.freeze({});
 //   generic deny words (a project word that is also a common word in the project's language).
 // bulkItemNouns — extra nouns the bulk-work tripwire hook reads as "a counted batch of items"
 //   (digit + … + noun), beside its generic items/holdouts/battery.
-const DEFAULT_LEGACY_SCOPE_KEYS = null;
 const DEFAULT_WIKI_RECORD_DIR = null;
 const DEFAULT_WORKTREE_EXCLUDE_BASENAMES = null;
 const DEFAULT_SWEEP_CHECKPOINT_PATTERN = null;
 const DEFAULT_WIKI_ALIAS_DENY = null;
 const DEFAULT_BULK_ITEM_NOUNS = null;
 
+// guard-table is the runner's fail-closed loader check, never a configurable row.
+// The later pin is ['guard-table', ...steps.filter(block).map(name)]: 17 names.
+// Missing tables stay null for unrelated legacy config callers; loadPrePushConfig refuses them.
+export const DEFAULT_PRE_PUSH = Object.freeze({
+  steps: [
+    {
+      name: 'push-preflight',
+      mode: 'block',
+      argv: ['node', 'scripts/compute-push-diff.mjs', '--preflight'],
+      refs: 'any',
+      args: 'refs-stdin',
+      owner: 'core',
+    },
+    {
+      name: 'main-tree-push-guard',
+      mode: 'block',
+      argv: ['node', 'scripts/hooks/main-tree-push-guard.mjs'],
+      refs: 'master',
+      args: 'refs-stdin',
+      owner: 'core',
+      remoteUrl: true,
+      refuseOn: [3],
+      skipEnv: 'MAIN_TREE_CODE_PUSH_AUTHORIZED',
+    },
+    {
+      name: 'wiki-ledger-on-branch',
+      mode: 'block',
+      argv: ['node', 'scripts/hooks/wiki-ledger-on-branch.mjs'],
+      refs: 'worktree',
+      args: 'refs-stdin',
+      owner: 'core',
+    },
+    {
+      name: 'lint-plan-cost-forecast',
+      mode: 'block',
+      argv: ['node', 'scripts/lint-plan-cost-forecast.mjs'],
+      refs: 'any',
+      args: 'none',
+      owner: 'core',
+    },
+    {
+      name: 'lint-plan-index',
+      mode: 'print',
+      argv: ['node', 'scripts/lint-plan-index.mjs'],
+      refs: 'any',
+      args: 'none',
+      owner: 'core',
+    },
+    {
+      name: 'assert-posix-path-assertions',
+      mode: 'print',
+      argv: ['node', 'scripts/assert-posix-path-assertions.mjs'],
+      refs: 'any',
+      args: 'ranges',
+      owner: 'core',
+    },
+    {
+      name: 'assert-scripts-self-contained',
+      mode: 'print',
+      argv: ['node', 'scripts/assert-scripts-self-contained.mjs'],
+      refs: 'any',
+      args: 'ranges',
+      owner: 'core',
+    },
+    {
+      name: 'assert-lock-free-git-polls',
+      mode: 'print',
+      argv: ['node', 'scripts/assert-lock-free-git-polls.mjs'],
+      refs: 'any',
+      args: 'ranges',
+      owner: 'core',
+    },
+    {
+      name: 'lint-plan-priority',
+      mode: 'print',
+      argv: ['node', 'scripts/lint-plan-priority.mjs'],
+      refs: 'any',
+      args: 'changed-stdin',
+      owner: 'core',
+      changed:
+        '^(docs/superpowers/plans/|scripts/(lint-plan-priority|read-plan-stamps|build-index-lib)\\.mjs)',
+    },
+    {
+      name: 'wiki-size-lint',
+      mode: 'print',
+      argv: ['node', 'scripts/coord/wiki-size-lint.mjs'],
+      refs: 'any',
+      args: 'none',
+      owner: 'core',
+      changed: '^wiki/',
+    },
+    {
+      name: 'wiki-log-lint',
+      mode: 'print',
+      argv: ['node', 'scripts/coord/wiki-log-lint.mjs'],
+      refs: 'any',
+      args: 'none',
+      owner: 'core',
+      changed: '^wiki/log\\.md$',
+    },
+  ],
+});
+
 export const DEFAULTS = {
+  prePush: null, // Legacy config callers may omit it; the push loader never defaults it.
   seedLaneFile: null,
   seedShardDir: null,
   derivedShardDirs: [],
   derivedGlobalFiles: [],
   jobOutputPrefixes: DEFAULT_JOB_OUTPUT_PREFIXES,
+  mainCheckoutConfigPaths: DEFAULT_MAIN_CHECKOUT_CONFIG_PATHS,
   externalTreePrefixes: DEFAULT_EXTERNAL_TREE_PREFIXES,
   dataDependencyMap: DEFAULT_DATA_DEPENDENCY_MAP,
   cloudRepos: DEFAULT_CLOUD_REPOS,
@@ -389,19 +468,19 @@ export const DEFAULTS = {
   mutationBanner: DEFAULT_MUTATION_BANNER,
   lanes: DEFAULT_LANES,
   land: DEFAULT_LAND,
-  plugins: DEFAULT_PLUGINS,
   coordCheckoutExcludedTopLevel: DEFAULT_COORD_CHECKOUT_EXCLUDED_TOP_LEVEL,
   planWorktreeExcludedPaths: DEFAULT_PLAN_WORKTREE_EXCLUDED_PATHS,
   reviewDiffExcludes: DEFAULT_REVIEW_DIFF_EXCLUDES,
-  batteryScopedPrefixes: DEFAULT_BATTERY_SCOPED_PREFIXES,
   localHostDenylist: DEFAULT_LOCAL_HOST_DENYLIST,
   planCategories: DEFAULT_PLAN_CATEGORIES,
   planNaming: DEFAULT_PLAN_NAMING,
-  pytestSelector: DEFAULT_PYTEST_SELECTOR,
-  gates: DEFAULT_GATES,
+  directTests: DEFAULT_DIRECT_TESTS,
   gitPatEnvVar: DEFAULT_GIT_PAT_ENV_VAR,
   codexAuthEnvVar: DEFAULT_CODEX_AUTH_ENV_VAR,
-  legacyScopeKeys: DEFAULT_LEGACY_SCOPE_KEYS,
+  cloudEnvFile: DEFAULT_CLOUD_ENV_FILE,
+  codexAccountEnvFile: DEFAULT_CODEX_ACCOUNT_ENV_FILE,
+  // Optional home-directory name; null keeps the usage broadcaster's neutral default.
+  usageBroadcastStateDir: null,
   wikiRecordDir: DEFAULT_WIKI_RECORD_DIR,
   worktreeExcludeBasenames: DEFAULT_WORKTREE_EXCLUDE_BASENAMES,
   sweepCheckpointPattern: DEFAULT_SWEEP_CHECKPOINT_PATTERN,
@@ -427,6 +506,22 @@ function normalizeNullablePath(raw, key) {
   if (typeof raw !== 'string' || !raw.trim())
     throw new Error(`coord-config: ${key} must be null or a non-empty string`);
   return raw.replace(/\\/g, '/');
+}
+
+function normalizeUsageBroadcastStateDir(raw) {
+  if (raw == null) return null;
+  if (
+    typeof raw !== 'string' ||
+    !raw.trim() ||
+    raw === '.' ||
+    raw === '..' ||
+    /[\\/:\0]/.test(raw)
+  ) {
+    throw new Error(
+      'coord-config: usageBroadcastStateDir must be null or a directory name under home',
+    );
+  }
+  return raw;
 }
 
 function normalizeNullablePattern(raw, key) {
@@ -700,6 +795,28 @@ function normalizeEnvVarName(value, fallback, key) {
   return trimmed;
 }
 
+// cloudEnvFile: same soft-degrade posture as gitPatEnvVar above — a missing, blank or non-string
+// value falls back to the generic default rather than throwing, so a typo cannot refuse an
+// unrelated coord command's startup. Backslashes are folded to "/" (a Windows-typed path) and
+// surrounding whitespace is trimmed; the path stays repo-relative (or absolute) as written.
+function normalizeCloudEnvFile(value) {
+  if (typeof value !== 'string' || !value.trim()) return DEFAULT_CLOUD_ENV_FILE;
+  return value.trim().replace(/\\/g, '/');
+}
+
+// codexAccountEnvFile: null/absent = not configured; a non-blank string = the path; anything else
+// is a config error (loud, never read as "no switch").
+function normalizeCodexAccountEnvFile(value) {
+  if (value == null) return DEFAULT_CODEX_ACCOUNT_ENV_FILE;
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(
+      'coord-config: codexAccountEnvFile must be null or a non-empty path string ' +
+        `(got ${JSON.stringify(value)})`,
+    );
+  }
+  return value.trim().replace(/\\/g, '/');
+}
+
 function normalizeMutationBanner(raw) {
   const merged = { ...DEFAULT_MUTATION_BANNER, ...(raw || {}) };
   if (typeof merged.label !== 'string' || !merged.label.trim()) {
@@ -733,9 +850,8 @@ function normalizeLand(raw) {
       `coord-config: land must be an object (got ${Array.isArray(raw) ? 'an array' : typeof raw})`,
     );
   }
-  // plan 3961 T2.7a: land.gateRoster is no longer a config key at all — the once-per-land roster
-  // is derived from the land-gates registry (the registered preflight-stage prepGates, in
-  // registry order; see landGateRosterFromRegistry in done-worktree.mjs). A config that still
+  // plan 3961 T2.7a: land.gateRoster is no longer a config key at all (and since plan 5282 a land
+  // runs no test gate, so there is no roster to configure). A config that still
   // sets it is refused rather than silently ignored: before this change a wrong or stale
   // land.gateRoster quietly changed which gate names the once-per-land proof recognized, so a
   // key this validator now drops without a word would fail in exactly that same silent way.
@@ -752,24 +868,10 @@ function normalizeLand(raw) {
     worldClaimFields,
     specReviewGatedFields,
     coordinationOnlyPathPrefixes,
+    overlapIgnorePaths,
     worktreeMemoryReclaimScript,
     buildCommand,
-    typecheckCommands,
   } = merged;
-  // Shape only. The per-row contract — required fields, the regex, the positive integer cap, and
-  // the word-splitting safety the hook's unquoted expansion demands — is validated by the one
-  // consumer, scripts/coord/land-typecheck-rows.mjs, which THROWS (exit 2) rather than dropping a
-  // row. Keeping it there avoids two copies of the same rules drifting apart, and the hook treats
-  // that non-zero exit as a hard push failure, so a malformed row can never read as "no typecheck
-  // configured" and pass. What must be caught HERE is the shape that would make the consumer's own
-  // `?? []` fall back to empty and silently disable every gate: a non-array.
-  if (!Array.isArray(typecheckCommands)) {
-    throw new Error(
-      'coord-config: land.typecheckCommands must be an array (got ' +
-        (typecheckCommands === null ? 'null' : typeof typecheckCommands) +
-        ')',
-    );
-  }
   if (!Number.isSafeInteger(localTimeoutSeconds) || localTimeoutSeconds <= 0) {
     throw new Error('coord-config: land.localTimeoutSeconds must be a positive integer (seconds)');
   }
@@ -820,6 +922,32 @@ function normalizeLand(raw) {
     }
     seenPrefixes.add(p);
   }
+  if (!Array.isArray(overlapIgnorePaths)) {
+    throw new Error('coord-config: land.overlapIgnorePaths must be an array of paths');
+  }
+  const seenIgnores = new Set();
+  for (const p of overlapIgnorePaths) {
+    if (typeof p !== 'string' || !p.trim()) {
+      throw new Error('coord-config: land.overlapIgnorePaths has an empty/non-string entry');
+    }
+    if (seenIgnores.has(p)) {
+      throw new Error(`coord-config: land.overlapIgnorePaths lists "${p}" more than once`);
+    }
+    if (p.startsWith('**/')) {
+      const base = p.slice(3);
+      if (!base || base.includes('/') || base.includes('*')) {
+        throw new Error(
+          `coord-config: land.overlapIgnorePaths entry "${p}" must be **/<basename> with a non-empty basename containing no "/" or "*"`,
+        );
+      }
+    } else if (p.includes('*')) {
+      // Only a leading `**/<basename>` is a pattern; any other `*` would silently match literally.
+      throw new Error(
+        `coord-config: land.overlapIgnorePaths entry "${p}" has a "*" outside a leading "**/<basename>" — only that pattern shape is supported`,
+      );
+    }
+    seenIgnores.add(p);
+  }
   if (
     worktreeMemoryReclaimScript !== null &&
     (typeof worktreeMemoryReclaimScript !== 'string' || !worktreeMemoryReclaimScript.trim())
@@ -868,102 +996,13 @@ function normalizeLand(raw) {
     worldClaimFields: [...worldClaimFields],
     specReviewGatedFields: [...specReviewGatedFields],
     coordinationOnlyPathPrefixes: [...coordinationOnlyPathPrefixes],
+    overlapIgnorePaths: [...overlapIgnorePaths],
     worktreeMemoryReclaimScript,
     buildCommand:
       buildCommand === null
         ? null
         : { command: buildCommand.command, args: [...buildCommand.args] },
-    typecheckCommands: typecheckCommands.map((r) => ({ ...r })),
   };
-}
-
-// plan 3961 T1: plugins is `{ <extension point>: [<repo-relative module path>, …] }`.
-//
-// Shape and PATH SAFETY only — whether the file exists, loads, or exports the right thing is
-// the top-level land-plugins loader's business (and registry.mjs's, for the entries themselves). Three refusals
-// beyond the obvious type checks, each closing a way a wrong value would otherwise fail late and
-// unhelpfully:
-//
-//   - an unknown point name. `{"prepGate": […]}` (singular) would otherwise be a plugin list
-//     nothing ever reads — a registered gate that silently never runs, which on the land spine
-//     is the failure mode with no symptom. The error names the five valid points.
-//   - an absolute path or one escaping the repo (`/etc/x.mjs`, `../../x.mjs`, a Windows drive
-//     path, a URL). A coord.config.json is committed repo content and its plugin paths are
-//     resolved against the repo root; anything reaching outside it is a config error, not a
-//     capability this key is meant to offer.
-//   - a duplicate path within one point. Importing the same module twice would register every
-//     one of its entries twice, which buildRegistry then refuses as duplicate NAMES — a correct
-//     refusal with a misleading message. Catch it here, where the cause is visible.
-function normalizePlugins(raw) {
-  if (raw === undefined || raw === null) return { ...DEFAULT_PLUGINS };
-  if (typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error(
-      'coord-config: plugins must be an object keyed by extension point ' +
-        `(one of: ${EXTENSION_POINTS.join(', ')})`,
-    );
-  }
-  const out = {};
-  for (const [point, list] of Object.entries(raw)) {
-    if (!isExtensionPoint(point)) {
-      throw new Error(
-        `coord-config: plugins names "${point}", which is not a land extension point ` +
-          `(expected one of: ${EXTENSION_POINTS.join(', ')})`,
-      );
-    }
-    if (!Array.isArray(list)) {
-      throw new Error(`coord-config: plugins.${point} must be an array of module paths`);
-    }
-    const seen = new Set();
-    const paths = [];
-    for (const entry of list) {
-      if (typeof entry !== 'string' || !entry.trim()) {
-        throw new Error(`coord-config: plugins.${point} has an empty/non-string entry`);
-      }
-      const posix = entry.replace(/\\/g, '/').trim();
-      if (
-        posix.startsWith('/') ||
-        /^[A-Za-z]:\//.test(posix) ||
-        /^[a-z][a-z0-9+.-]*:/i.test(posix) ||
-        posix === '..' ||
-        posix.startsWith('../') ||
-        posix.split('/').includes('..')
-      ) {
-        throw new Error(
-          `coord-config: plugins.${point} entry ${JSON.stringify(entry)} must be a ` +
-            'repo-relative path inside the repo (no absolute path, no "..", no URL)',
-        );
-      }
-      // Canonicalize before the duplicate check (review round 1, findings 9ae61a/cecd6a/d48193/
-      // 915306): "./scripts/<name>.mjs", "scripts/./<name>.mjs" and "scripts/<name>.mjs" all resolve to the same
-      // module, so a raw-string comparison let two spellings of one path through and the module
-      // registered every one of its entries twice. Lexical only, and that is enough here — the
-      // ".." and absolute forms are already refused above, so the only segments left to fold are
-      // "." and empty ones from a doubled slash.
-      const canonical = posix
-        .split('/')
-        .filter((seg, i) => seg !== '.' && (seg !== '' || i === 0))
-        .join('/');
-      // Canonicalization can EMPTY a path that passed the non-empty check above (review round 2,
-      // finding 56655b): "." and "./" fold to "". An empty plugin path would resolve to the repo
-      // root and fail far away from its cause, so refuse it here.
-      if (!canonical) {
-        throw new Error(
-          `coord-config: plugins.${point} entry ${JSON.stringify(entry)} canonicalizes to an ` +
-            'empty path — it must name a module file inside the repo',
-        );
-      }
-      if (seen.has(canonical)) {
-        throw new Error(
-          `coord-config: plugins.${point} lists ${JSON.stringify(canonical)} twice — every entry ` +
-            'in that module would register twice',
-        );
-      }
-      seen.add(canonical);
-      paths.push(canonical);
-    }
-    out[point] = paths;
-  }
-  return out;
 }
 
 // plan 4071 D1: allowlist core default `[]` means ALLOW ALL, not "reject everything" — the
@@ -1072,80 +1111,32 @@ function normalizePlanNaming(raw) {
   };
 }
 
-// plan 4071 E-A: both null ⇒ a config-less repo has no pytest selector script; runPytestSelector's
-// own contract already degrades a missing/failing script to `null` ("run everything"), so this
-// default costs nothing to consumers written to that contract.
-function normalizePytestSelector(raw) {
-  if (raw === undefined || raw === null) return { ...DEFAULT_PYTEST_SELECTOR };
+// plan 4392 D4: `smoke` must map each suite name to an array of non-empty repo-relative paths.
+export function normalizeDirectTests(raw) {
+  if (raw === undefined || raw === null) return { smoke: {} };
   if (typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('coord-config: pytestSelector must be an object');
+    throw new Error('coord-config: directTests must be an object');
   }
-  const merged = { ...DEFAULT_PYTEST_SELECTOR, ...raw };
-  if (merged.prefix !== null && (typeof merged.prefix !== 'string' || !merged.prefix.trim())) {
-    throw new Error('coord-config: pytestSelector.prefix must be null or a non-empty string');
+  const rawSmoke = raw.smoke ?? {};
+  if (typeof rawSmoke !== 'object' || Array.isArray(rawSmoke)) {
+    throw new Error('coord-config: directTests.smoke must be an object keyed by suite name');
   }
-  if (merged.script !== null && (typeof merged.script !== 'string' || !merged.script.trim())) {
-    throw new Error('coord-config: pytestSelector.script must be null or a non-empty string');
-  }
-  return { prefix: merged.prefix, script: merged.script };
-}
-
-// plan 4071 T4/D5: shape/type validation only — a `probe` value's correspondence to an actual
-// core-provided probe function, and `probeScript`'s existence on disk, are the wave-3 consumer's
-// business, not this seam's. `{}` degrades to "no gate is cacheable" everywhere a consumer reads
-// this key correctly (T4's own import-time-crash hazard, E-B, is exactly the failure mode this
-// shape exists to make impossible to write by accident).
-function normalizeGates(raw) {
-  if (raw === undefined || raw === null) return {};
-  if (typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('coord-config: gates must be an object keyed by gate name');
-  }
-  const out = {};
-  for (const [name, entry] of Object.entries(raw)) {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      throw new Error(`coord-config: gates["${name}"] must be an object`);
+  const smoke = {};
+  for (const [suite, files] of Object.entries(rawSmoke)) {
+    if (!suite.trim()) throw new Error('coord-config: directTests.smoke has an empty suite name');
+    if (!Array.isArray(files)) {
+      throw new Error(`coord-config: directTests.smoke["${suite}"] must be an array of paths`);
     }
-    if (typeof entry.desc !== 'string' || !entry.desc.trim()) {
-      throw new Error(`coord-config: gates["${name}"] is missing a non-empty "desc"`);
-    }
-    if (!Array.isArray(entry.paths)) {
-      throw new Error(`coord-config: gates["${name}"].paths must be an array of paths`);
-    }
-    const paths = entry.paths.map((p) => {
-      if (typeof p !== 'string' || !p.trim()) {
-        throw new Error(`coord-config: gates["${name}"].paths has an empty/non-string entry`);
+    smoke[suite] = files.map((f) => {
+      if (typeof f !== 'string' || !f.trim()) {
+        throw new Error(
+          `coord-config: directTests.smoke["${suite}"] has an empty/non-string entry`,
+        );
       }
-      return p;
+      return f.trim().replace(/\\/g, '/');
     });
-    const outEntry = { desc: entry.desc, paths };
-    if (entry.envUncacheable !== undefined) {
-      if (!Array.isArray(entry.envUncacheable)) {
-        throw new Error(`coord-config: gates["${name}"].envUncacheable must be an array of paths`);
-      }
-      outEntry.envUncacheable = entry.envUncacheable.map((p) => {
-        if (typeof p !== 'string' || !p.trim()) {
-          throw new Error(
-            `coord-config: gates["${name}"].envUncacheable has an empty/non-string entry`,
-          );
-        }
-        return p;
-      });
-    }
-    if (entry.probe !== undefined) {
-      if (typeof entry.probe !== 'string' || !entry.probe.trim()) {
-        throw new Error(`coord-config: gates["${name}"].probe must be a non-empty string`);
-      }
-      outEntry.probe = entry.probe;
-    }
-    if (entry.probeScript !== undefined) {
-      if (typeof entry.probeScript !== 'string' || !entry.probeScript.trim()) {
-        throw new Error(`coord-config: gates["${name}"].probeScript must be a non-empty string`);
-      }
-      outEntry.probeScript = entry.probeScript;
-    }
-    out[name] = outEntry;
   }
-  return out;
+  return { smoke };
 }
 
 // lanes.order names WHICH of the named keys render, and in what order; archive/parked are
@@ -1261,6 +1252,20 @@ export function normalizeConfig(raw) {
       }`,
     );
   }
+  // Plan 5361: the operator retired the loader on 2026-10-27. Configured entries
+  // must fail loudly rather than silently skip steps; legacy empty objects still load.
+  if (
+    raw != null &&
+    Object.hasOwn(raw, 'plugins') &&
+    (raw.plugins === null ||
+      typeof raw.plugins !== 'object' ||
+      Array.isArray(raw.plugins) ||
+      Object.keys(raw.plugins).length > 0)
+  ) {
+    throw new Error(
+      'coord-config: plugins was retired by plan 5361; remove the key from coord.config.json',
+    );
+  }
   const merged = { ...DEFAULTS, ...(raw || {}) };
   if (!VALID_LAYOUTS.has(merged.handoffLayout)) {
     throw new Error(
@@ -1270,7 +1275,7 @@ export function normalizeConfig(raw) {
   const seedLaneFile = merged.seedLaneFile ?? null;
   // Normalize to POSIX + no trailing slash (matched against git diff paths). A defined-but-
   // empty value is a config ERROR, not "no shard dir": silently collapsing "" to null would
-  // drop shard-only diffs out of the seed lane and skip the LANDING mutex entirely (plan-1300
+  // drop shard-only diffs out of the seed lane and skip the LANDING row entirely (plan-1300
   // review finding 4) — fail loudly instead.
   if (merged.seedShardDir != null && !String(merged.seedShardDir).trim()) {
     throw new Error(
@@ -1304,7 +1309,7 @@ export function normalizeConfig(raw) {
   // config-authoring bug). Splitting normList's own check to share this one would change its
   // error TEXT for every existing normList consumer (derivedShardDirs, derivedGlobalFiles,
   // jobOutputPrefixes, externalTreePrefixes, coordCheckoutExcludedTopLevel,
-  // planWorktreeExcludedPaths, reviewDiffExcludes, batteryScopedPrefixes) for no reason those
+  // planWorktreeExcludedPaths, reviewDiffExcludes) for no reason those
   // keys need — so this stays its own small, single-purpose check instead.
   const assertStringEntries = (key, raw) => {
     for (const entry of raw) {
@@ -1322,6 +1327,7 @@ export function normalizeConfig(raw) {
   // the trailing "/" was there specifically to exclude.
   const jobOutputPrefixes = normList('jobOutputPrefixes', false);
   const externalTreePrefixes = normList('externalTreePrefixes', false);
+  const mainCheckoutConfigPaths = normList('mainCheckoutConfigPaths', false);
   const dataDependencyMap = normalizeDataDependencyMap(merged.dataDependencyMap);
   const paths = derivePaths(merged.handoffDir);
   const deployServices = normalizeDeployServices(merged.deployServices);
@@ -1333,18 +1339,16 @@ export function normalizeConfig(raw) {
   const mutationBanner = normalizeMutationBanner(merged.mutationBanner);
   const lanes = normalizeLanes(merged.lanes);
   const land = normalizeLand(merged.land);
-  const plugins = normalizePlugins(merged.plugins);
   // plan 4071: simple repo-relative-path/token lists, same normList shape as
   // derivedShardDirs/derivedGlobalFiles/jobOutputPrefixes/externalTreePrefixes above.
   // coordCheckoutExcludedTopLevel/planWorktreeExcludedPaths/reviewDiffExcludes name directory-ish
-  // paths (trailing slash stripped, like derivedShardDirs); batteryScopedPrefixes/
-  // localHostDenylist are matched by prefix/exact-string and must NOT have a trailing slash
+  // paths (trailing slash stripped, like derivedShardDirs);
+  // localHostDenylist is matched by exact string and must NOT have a trailing slash
   // stripped (same reasoning as jobOutputPrefixes/externalTreePrefixes above — a stripped
   // "backend/" would prefix-match a sibling "backend-x/" it was meant to exclude).
   const coordCheckoutExcludedTopLevel = normList('coordCheckoutExcludedTopLevel', true);
   const planWorktreeExcludedPaths = normList('planWorktreeExcludedPaths', true);
   const reviewDiffExcludes = normList('reviewDiffExcludes', true);
-  const batteryScopedPrefixes = normList('batteryScopedPrefixes', false);
   // localHostDenylist is a HOSTNAME list, not a path list, so it is normalized here
   // BESPOKE rather than through the shared `normList` above (plan 4071 review round 2, key
   // 94827c): normList's loud-fail-on-empty posture is right for a path/exclude list (a
@@ -1374,8 +1378,8 @@ export function normalizeConfig(raw) {
     .filter((h) => h !== '');
   const planCategories = normalizePlanCategories(merged.planCategories);
   const planNaming = normalizePlanNaming(merged.planNaming);
-  const pytestSelector = normalizePytestSelector(merged.pytestSelector);
-  const gates = normalizeGates(merged.gates);
+  const directTests = normalizeDirectTests(merged.directTests);
+
   const gitPatEnvVar = normalizeEnvVarName(
     merged.gitPatEnvVar,
     DEFAULT_GIT_PAT_ENV_VAR,
@@ -1386,12 +1390,14 @@ export function normalizeConfig(raw) {
     DEFAULT_CODEX_AUTH_ENV_VAR,
     'codexAuthEnvVar',
   );
+  const cloudEnvFile = normalizeCloudEnvFile(merged.cloudEnvFile);
   return {
     seedLaneFile,
     seedShardDir,
     derivedShardDirs,
     derivedGlobalFiles,
     jobOutputPrefixes,
+    mainCheckoutConfigPaths,
     externalTreePrefixes,
     dataDependencyMap,
     cloudRepos,
@@ -1404,19 +1410,19 @@ export function normalizeConfig(raw) {
     mutationBanner,
     lanes,
     land,
-    plugins,
+    prePush: raw?.prePush === undefined ? null : validatePrePushConfig(merged.prePush),
     coordCheckoutExcludedTopLevel,
     planWorktreeExcludedPaths,
     reviewDiffExcludes,
-    batteryScopedPrefixes,
     localHostDenylist,
     planCategories,
     planNaming,
-    pytestSelector,
-    gates,
+    directTests,
     gitPatEnvVar,
     codexAuthEnvVar,
-    legacyScopeKeys: normalizeNullableTokenList(merged.legacyScopeKeys, 'legacyScopeKeys'),
+    cloudEnvFile,
+    codexAccountEnvFile: normalizeCodexAccountEnvFile(merged.codexAccountEnvFile),
+    usageBroadcastStateDir: normalizeUsageBroadcastStateDir(merged.usageBroadcastStateDir),
     wikiRecordDir: normalizeNullablePath(merged.wikiRecordDir, 'wikiRecordDir'),
     worktreeExcludeBasenames: normalizeNullableTokenList(
       merged.worktreeExcludeBasenames,
@@ -1446,7 +1452,21 @@ export function normalizeConfig(raw) {
 export function loadCoordConfig(repoRoot) {
   const p = join(repoRoot, 'coord.config.json');
   const raw = existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) : null;
-  return normalizeConfig(raw);
+  const config = normalizeConfig(raw);
+  const mapPath = join(repoRoot, 'scripts', 'coord', 'battery-test-map.json');
+  if (existsSync(mapPath)) {
+    try {
+      const map = loadBatteryTestMap(join(repoRoot, 'scripts'));
+      config.dataDependencyMap = {
+        ...(map.dataDependencies ?? {}),
+        ...config.dataDependencyMap,
+      };
+    } catch (e) {
+      // A test-selection declaration must not break unrelated coordination callers.
+      config.batteryTestMapError = e.message;
+    }
+  }
+  return config;
 }
 
 // Plan 2502: doAcquire's Gate 2 resolves the plan body fresh against origin/master (plan
@@ -1510,4 +1530,192 @@ export function configDirCandidates() {
 /** IO (reads env): the resolved config dir — $CLAUDE_CONFIG_DIR if set, else ~/.claude. */
 export function resolveConfigDir() {
   return configDirCandidates()[0];
+}
+
+// plan 4499: one loader for declared battery and gate data inputs.
+export const BATTERY_TEST_MAP_REL = 'coord/battery-test-map.json';
+const MAP_TEST_RX = /^scripts\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.test\.mjs$/;
+const isStringArray = (v) => Array.isArray(v) && v.every((s) => typeof s === 'string' && s);
+const SAFE_PATH_RX = /^[A-Za-z0-9._\-/[\]]+$/;
+export function validateBatteryTestMap(map) {
+  if (!map || typeof map !== 'object' || Array.isArray(map))
+    throw new Error('battery-test-map: top level must be an object');
+  const groups = map.groups ?? {};
+  if (typeof groups !== 'object' || Array.isArray(groups))
+    throw new Error('battery-test-map: "groups" must be an object');
+  for (const [name, g] of Object.entries(groups)) {
+    if (!g || !isStringArray(g.tests) || g.tests.length === 0)
+      throw new Error(`battery-test-map: group "${name}" needs a non-empty "tests" list`);
+    for (const t of g.tests)
+      if (!MAP_TEST_RX.test(t))
+        throw new Error(`battery-test-map: group "${name}" names a non-test path ${t}`);
+  }
+  if (!map.paths || typeof map.paths !== 'object' || Array.isArray(map.paths))
+    throw new Error('battery-test-map: "paths" must be an object');
+  for (const [key, e] of Object.entries(map.paths)) {
+    if (!key || key.startsWith('/') || key.includes('..') || !SAFE_PATH_RX.test(key))
+      throw new Error(`battery-test-map: path key ${JSON.stringify(key)} is not repo-relative`);
+    if (!e || typeof e !== 'object') throw new Error(`battery-test-map: entry "${key}" is empty`);
+    if (typeof e.why !== 'string' || !e.why.trim())
+      throw new Error(`battery-test-map: entry "${key}" needs a "why" naming its evidence`);
+    for (const field of ['tests', 'groups', 'viaModules'])
+      if (e[field] !== undefined && !isStringArray(e[field]))
+        throw new Error(`battery-test-map: entry "${key}".${field} must be a list of strings`);
+    const n = (e.tests?.length ?? 0) + (e.groups?.length ?? 0) + (e.viaModules?.length ?? 0);
+    if (n === 0) throw new Error(`battery-test-map: entry "${key}" selects nothing`);
+    for (const t of e.tests ?? [])
+      if (!MAP_TEST_RX.test(t))
+        throw new Error(`battery-test-map: entry "${key}" names a non-test path ${t}`);
+    for (const g of e.groups ?? [])
+      if (!Object.hasOwn(groups, g))
+        throw new Error(`battery-test-map: entry "${key}" names an unknown group "${g}"`);
+    for (const m of e.viaModules ?? [])
+      if (
+        !/^scripts\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.mjs$/.test(m) ||
+        m.endsWith('.test.mjs')
+      )
+        throw new Error(`battery-test-map: entry "${key}" viaModule ${m} is not a scripts/ module`);
+  }
+  const data = normalizeDataDependencyMap(map.dataDependencies ?? {});
+  assertValidDataDependencyMap(data);
+  for (const [test] of Object.entries(data)) {
+    if (!MAP_TEST_RX.test(['scripts', test].join('/')))
+      throw new Error(`battery-test-map: dataDependencies names a non-test path ${test}`);
+  }
+  return map;
+}
+
+// Read + parse + shape-check the map for the tree `scriptsDir` names — the SAME tree the test list
+// and reader describe (cwd-relative `scripts` by default, like makeReadSource), so a copied tree
+// reads its own copy. Throws on any trouble.
+export function loadBatteryTestMap(scriptsDir, { readFile = readFileSync } = {}) {
+  return validateBatteryTestMap(
+    JSON.parse(readFile(join(scriptsDir, BATTERY_TEST_MAP_REL), 'utf8')),
+  );
+}
+
+export function declaredDataPaths(map, tests = [], modules = []) {
+  const out = new Set();
+  for (const t of tests)
+    for (const p of map.dataDependencies?.[t.replace(/^scripts\//, '')] ?? []) out.add(p);
+  const selected = new Set(tests);
+  const reached = new Set(modules);
+  for (const [p, e] of Object.entries(map.paths)) {
+    const targets = [...(e.tests ?? []), ...(e.groups ?? []).flatMap((g) => map.groups[g].tests)];
+    if (targets.some((t) => selected.has(t)) || (e.viaModules ?? []).some((m) => reached.has(m)))
+      out.add(p.endsWith('/') ? p + '**' : p);
+  }
+  return [...out];
+}
+
+export function assertValidDataDependencyMap(map) {
+  for (const [test, globs] of Object.entries(map)) {
+    for (const glob of globs) {
+      const base = glob.endsWith('/**') ? glob.slice(0, -3) : glob;
+      if (/[?*\[\]{}]/.test(base))
+        throw new Error(`select-battery-tests: unsupported data dependency glob ${glob}`);
+      if (glob.endsWith('/')) {
+        throw new Error(
+          `select-battery-tests: DATA_DEPENDENCY_MAP['${test}'] has a bare-prefix glob ` +
+            `${JSON.stringify(glob)} — matchesDataGlob only recognizes an exact path or a ` +
+            `'<dir>/**' recursive suffix, so this entry would silently match nothing. Use ` +
+            `${JSON.stringify(`${glob.slice(0, -1)}/**`)} instead.`,
+        );
+      }
+    }
+  }
+}
+
+/** Validate the complete table; no missing/empty-table fallback is safe for a push. */
+export function validatePrePushConfig(raw) {
+  const fail = (message) => {
+    throw new Error(`prePush.steps: ${message}`);
+  };
+  if (
+    !raw ||
+    typeof raw !== 'object' ||
+    Array.isArray(raw) ||
+    !Array.isArray(raw.steps) ||
+    !raw.steps.length
+  )
+    fail('requires a non-empty steps array');
+  const names = new Set();
+  const keys = new Set([
+    'name',
+    'mode',
+    'argv',
+    'refs',
+    'changed',
+    'args',
+    'remoteUrl',
+    'refuseOn',
+    'skipEnv',
+    'owner',
+  ]);
+  const steps = raw.steps.map((row) => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) fail('row must be an object');
+    for (const key of Object.keys(row)) if (!keys.has(key)) fail(`unknown row key ${key}`);
+    if (
+      typeof row.name !== 'string' ||
+      !/^[a-z0-9][a-z0-9-]*$/.test(row.name) ||
+      names.has(row.name) ||
+      row.name === 'guard-table'
+    )
+      fail('invalid, reserved or duplicate name');
+    names.add(row.name);
+    if (
+      !['block', 'print'].includes(row.mode) ||
+      !['any', 'master', 'worktree'].includes(row.refs) ||
+      !['none', 'ranges', 'changed-stdin', 'refs-stdin'].includes(row.args) ||
+      !['core', 'project'].includes(row.owner)
+    )
+      fail(`${row.name}: invalid mode, refs, args or owner`);
+    if (
+      !Array.isArray(row.argv) ||
+      !row.argv.length ||
+      row.argv.some((a) => typeof a !== 'string' || !a || /[\0\r\n]/.test(a))
+    )
+      fail(`${row.name}: argv must be a non-empty string array`);
+    if (row.changed !== undefined) {
+      if (typeof row.changed !== 'string' || !row.changed)
+        fail(`${row.name}: changed must be a regex string`);
+      try {
+        new RegExp(row.changed);
+      } catch {
+        fail(`${row.name}: invalid changed regex`);
+      }
+    }
+    if (row.remoteUrl !== undefined && row.remoteUrl !== true)
+      fail(`${row.name}: remoteUrl must be true`);
+    if (
+      row.skipEnv !== undefined &&
+      (typeof row.skipEnv !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(row.skipEnv))
+    )
+      fail(`${row.name}: invalid skipEnv`);
+    if (
+      row.refuseOn !== undefined &&
+      (!Array.isArray(row.refuseOn) ||
+        !row.refuseOn.length ||
+        row.refuseOn.some((n) => !Number.isInteger(n) || n < 1 || n > 255))
+    )
+      fail(`${row.name}: refuseOn must list nonzero exit codes`);
+    return {
+      ...row,
+      argv: [...row.argv],
+      ...(row.refuseOn ? { refuseOn: [...row.refuseOn] } : {}),
+    };
+  });
+  return { steps };
+}
+
+/** Fail-closed IO seam for the future push runner; deliberately bypasses legacy defaults. */
+export function loadPrePushConfig(repoRoot, configPath = join(repoRoot, 'coord.config.json')) {
+  try {
+    return {
+      ok: true,
+      ...validatePrePushConfig(JSON.parse(readFileSync(configPath, 'utf8')).prePush),
+    };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
 }

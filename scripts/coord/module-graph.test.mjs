@@ -8,16 +8,10 @@
 // Two successive shape-matching regexes each missed one live spelling during this plan's own
 // execution, so all four in-tree spellings are pinned here as fixtures.
 import { test } from 'node:test';
+import { unresolvedScriptRefReason } from './select-battery-tests.mjs';
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import {
-  mkdtempSync,
-  mkdirSync,
-  writeFileSync,
-  rmSync,
-  readFileSync,
-  statSync,
-  existsSync,
-} from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, basename, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,6 +21,8 @@ const { seeds: SEEDS } = JSON.parse(
 );
 
 import {
+  moduleReferences,
+  getModuleParser,
   buildGraph,
   closure,
   fanIn,
@@ -42,6 +38,9 @@ import {
   SCRIPTS_DIR,
   stripJs,
 } from './module-graph.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 function scratchTree(files) {
   const root = mkdtempSync(join(tmpdir(), 'module-graph-'));
@@ -326,7 +325,7 @@ test('a commented-out importOptional call does not make an edge optional', () =>
   assert.deepEqual(specifiersOf('m.mjs', src), ['./plugin.mjs']);
 });
 
-test('the real done-worktree.mjs required closure contains no scripts/project/**', (t) => {
+test('the real done-worktree.mjs resolved required edges contain no scripts/project/**', (t) => {
   // plan 3958: scripts/project/ is vetapp's own gate/plugin tree and does not ship in the
   // public coord-kit at all (a core-only checkout — the same "importOptional returns null
   // ONLY when the file itself is absent" shape done-worktree.mjs's own header documents for
@@ -337,7 +336,12 @@ test('the real done-worktree.mjs required closure contains no scripts/project/**
     t.skip('scripts/project/land-plugin.mjs is absent — core-only checkout, nothing to scope');
     return;
   }
-  const g = buildGraph();
+  const measured = buildGraph();
+  // This is the architecture check on resolved edges; unknown edges widen separately below.
+  const g = {
+    ...measured,
+    nodes: new Map([...measured.nodes].map(([f, node]) => [f, { ...node, unresolved: null }])),
+  };
   const entry = join(SCRIPTS_DIR, 'done-worktree.mjs');
   const projectDir = join(SCRIPTS_DIR, 'project') + sep;
   const inProject = (set) => [...set].filter((p) => p.startsWith(projectDir));
@@ -861,7 +865,12 @@ test('no scripts/ module still uses the basename endsWith guard form', () => {
 // tree. The tree at large still holds ~88 guarded, invoked commands that export no entry point;
 // splitting those is not this plan's scope and asserting it here would be a standing red.
 test('every guarded, invoked command in step 4 move closure exports an entry point', () => {
-  const graph = buildGraph();
+  const measured = buildGraph();
+  // The move inventory checks resolved edges, not the conservative cache closure (plan 4499).
+  const graph = {
+    ...measured,
+    nodes: new Map([...measured.nodes].map(([f, node]) => [f, { ...node, unresolved: null }])),
+  };
   // A seed row names where the module was WHEN THE TABLE WAS WRITTEN, plus the destination the
   // move takes it to. Once plan 3962's Phase 2 has actually moved it, the origin path holds a
   // three-line shim (or nothing at all) and the real module is at the destination — so resolve
@@ -902,4 +911,399 @@ test('every guarded, invoked command in step 4 move closure exports an entry poi
     if (!exportsEntry(f)) missing.push(name);
   }
   assert.deepEqual(missing.sort(), [], 'add `export` to the entry point (plan 4061 T2)');
+});
+
+// plan 4499: parser edges must survive comments, wrapping and literal templates.
+for (const [name, source] of [
+  ['commented import', "import(/* c */ './x.mjs')"],
+  ['wrapped import', "import(\n  './x.mjs'\n)"],
+  ['template import', 'import(`./x.mjs`)'],
+  ['URL read', "new URL('./x.mjs', import.meta.url)"],
+  ['literal path build', "path.join('./', 'x.mjs')"],
+]) {
+  test(`plan 4499: ${name} produces an edge`, () => {
+    assert.deepEqual(specifiersOf('fixture.mjs', source), ['./x.mjs']);
+  });
+}
+
+test('plan 4499: re-exports and prose are pinned', () => {
+  assert.deepEqual(
+    specifiersOf('fixture.mjs', "export * from './y.mjs'; export { a } from './y.mjs';"),
+    ['./y.mjs'],
+  );
+  assert.deepEqual(
+    specifiersOf('fixture.mjs', "// import './x.mjs';\nconst text = `import('./x.mjs')`;"),
+    [],
+  );
+});
+
+test('plan 4499: an unavailable parser refuses a partial graph', () => {
+  const root = scratchTree({ 'scripts/a.mjs': "import './x.mjs';", 'scripts/x.mjs': '' });
+  try {
+    assert.throws(
+      () =>
+        buildGraph(join(root, 'scripts'), {
+          loadAcorn: () => {
+            throw new Error('unavailable');
+          },
+        }),
+      /parser-unavailable/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('plan 4499: a parse failure refuses a partial graph', () => {
+  const root = scratchTree({
+    'scripts/a.mjs': "import './x.mjs'; const broken = ;",
+    'scripts/x.mjs': '',
+  });
+  try {
+    assert.throws(() => buildGraph(join(root, 'scripts')), /parse-error/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const [name, source] of [
+  ['computed template path', 'const target = `./${name}.mjs`;'],
+  ['multiline concatenated scripts path', "const target = 'scripts/' + /* c */\n name + '.mjs';"],
+]) {
+  test(`plan 4499: AST ${name} is unresolved`, () => {
+    assert.ok(moduleReferences(source).reason);
+  });
+}
+
+test('plan 4499: AST follows a self-dir template with a literal basename', () => {
+  assert.deepEqual(
+    moduleReferences('const HERE = import.meta.dirname; const target = `${HERE}/x.mjs`;').specs,
+    ['./x.mjs'],
+  );
+});
+
+test('plan 4499: unresolved closure stays literal unless widening is requested', () => {
+  const root = scratchTree({
+    'scripts/a.mjs': 'import(someVar);',
+    'scripts/x.mjs': '',
+    'scripts/y.mjs': '',
+  });
+  try {
+    const graph = buildGraph(join(root, 'scripts'));
+    assert.equal(graph.edges, 0);
+    assert.equal(graph.nodes.get(join(root, 'scripts/a.mjs')).unresolved, 'dynamic-import');
+    for (const skipOptional of [false, true]) {
+      assert.deepEqual(
+        [...closure([join(root, 'scripts/a.mjs')], graph, { skipOptional })],
+        [join(root, 'scripts/a.mjs')],
+      );
+      assert.deepEqual(
+        [
+          ...closure([join(root, 'scripts/a.mjs')], graph, { skipOptional, widenUnresolved: true }),
+        ].sort(),
+        [...graph.nodes.keys()].sort(),
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('plan 4499: importing graph and selector does not load acorn', () => {
+  const child = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      [
+        "import Module from 'node:module';",
+        "import assert from 'node:assert/strict';",
+        'let loads = 0; const original = Module._load;',
+        "Module._load = function(spec, ...args) { if (spec === 'acorn') loads += 1; return original.call(this, spec, ...args); };",
+        "const graph = await import('./scripts/coord/module-graph.mjs');",
+        "await import('./scripts/coord/select-battery-tests.mjs');",
+        'assert.equal(loads, 0);',
+        'assert.equal(graph.moduleReferences("import \'./x.mjs\';").reason, null);',
+        'assert.equal(loads, 1);',
+      ].join('\n'),
+    ],
+    { cwd: dirname(SCRIPTS_DIR), encoding: 'utf8' },
+  );
+  assert.equal(child.status, 0, child.stderr);
+});
+
+test('plan 4499: prompt dispatcher call shape keeps project loaders optional through unresolved dependencies', () => {
+  const root = scratchTree({
+    'scripts/hooks/prompt-wiki-dispatch.mjs': `
+      import './subject-wiki-loader.mjs';
+      export async function loadProjectLoaders({ stderr = defaultStderr } = {}) {
+        try {
+          const mod = await importOptional(
+            new URL('../project/prompt-loaders.mjs', import.meta.url),
+            () => import('../project/prompt-loaders.mjs'),
+          );
+          return mod?.PROJECT_PROMPT_LOADERS ?? [];
+        } catch (err) {
+          stderr(err.message);
+          return [];
+        }
+      }
+    `,
+    'scripts/hooks/subject-wiki-loader.mjs': 'import(computed);',
+    'scripts/project/prompt-loaders.mjs': '',
+  });
+  try {
+    const entry = join(root, 'scripts/hooks/prompt-wiki-dispatch.mjs');
+    const project = join(root, 'scripts/project/prompt-loaders.mjs');
+    const source = readFileSync(entry, 'utf8');
+    assert.ok(specifiersOf(entry, source).includes('../project/prompt-loaders.mjs'));
+    assert.deepEqual(optionalSpecifiersOf(entry, source), ['../project/prompt-loaders.mjs']);
+    const graph = buildGraph(join(root, 'scripts'));
+    assert.ok(graph.nodes.get(entry).optional.has(project));
+    assert.ok(closure([entry], graph).has(project));
+    assert.equal(closure([entry], graph, { skipOptional: true }).has(project), false);
+    assert.ok(closure([entry], graph, { skipOptional: true, widenUnresolved: true }).has(project));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('plan 4499: literal repository data reads resolve; computed reads remain uncertain', async () => {
+  const { repositoryReadInputs } = await import('./module-graph.mjs');
+  assert.deepEqual(
+    repositoryReadInputs(
+      "readFileSync(join(ROOT, 'scripts/coord/input.json'));",
+      'scripts/coord/test.mjs',
+    ),
+    { paths: ['scripts/coord/input.json'], unresolved: false },
+  );
+  assert.deepEqual(
+    repositoryReadInputs(
+      "readFileSync(new URL('./input.json', import.meta.url));",
+      'scripts/coord/test.mjs',
+    ),
+    { paths: ['scripts/coord/input.json'], unresolved: false },
+  );
+  assert.equal(
+    repositoryReadInputs('readFileSync(join(ROOT, prefix, name));', 'scripts/coord/test.mjs')
+      .unresolved,
+    true,
+  );
+  assert.equal(repositoryReadInputs('export const =;', 'scripts/coord/test.mjs').unresolved, true);
+});
+
+test('plan 4499: a graph can read one committed snapshot without disk members', () => {
+  const root = scratchTree({ 'entry.mjs': "import './disk-only.mjs';", 'disk-only.mjs': '' });
+  try {
+    const entry = join(root, 'entry.mjs');
+    const committed = join(root, 'committed.mjs');
+    const sources = new Map([
+      [entry, "import './committed.mjs';"],
+      [committed, 'export const x = 1;'],
+    ]);
+    const graph = buildGraph(root, { sources });
+    assert.deepEqual([...closure([entry], graph)].sort(), [entry, committed].sort());
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('plan 4499: non-module require and URL inputs participate in repository reads', async () => {
+  const { repositoryReadInputs } = await import('./module-graph.mjs');
+  const src =
+    "const config = require('./input.json'); const file = new URL('./runner.sh', import.meta.url);";
+  assert.deepEqual(repositoryReadInputs(src, 'scripts/coord/entry.mjs'), {
+    paths: ['scripts/coord/input.json', 'scripts/coord/runner.sh'],
+    unresolved: false,
+  });
+});
+
+test('plan 4499: aliased reads and file-presence probes cover their literal inputs', async () => {
+  const { repositoryReadInputs } = await import('./module-graph.mjs');
+  const src =
+    "import { readFileSync as read } from 'node:fs'; read('scripts/input.json'); existsSync('scripts/optional.json');";
+  assert.deepEqual(repositoryReadInputs(src, 'scripts/entry.mjs'), {
+    paths: ['scripts/input.json', 'scripts/optional.json'],
+    unresolved: false,
+  });
+});
+
+test('plan 4499: parser resolution falls back through frontend eslint and espree', () => {
+  const calls = [];
+  const acorn = { parse() {} };
+  const requireFrom = (from) => {
+    calls.push(String(from));
+    const req = (name) => {
+      if (name === 'acorn' && from === '/espree/package.json') return acorn;
+      throw new Error('missing');
+    };
+    req.resolve = (name) => '/' + name;
+    return req;
+  };
+  assert.equal(getModuleParser({ requireFrom }), acorn);
+  // `join` yields backslashes on Windows; compare on POSIX separators.
+  assert.ok(calls.some((from) => from.replaceAll('\\', '/').endsWith('/frontend/package.json')));
+});
+
+for (const [shape, source] of Object.entries({
+  'namespace reader alias':
+    "import * as fs from 'node:fs'; const read = fs.readFileSync; read('scripts/data.json');",
+  'destructured reader rename':
+    "import * as fs from 'node:fs'; const {readFileSync: read} = fs; read('scripts/data.json');",
+  'reassigned reader': "let read = computed; read = fs.readFileSync; read('scripts/data.json');",
+  'shadowed input':
+    "function a(){const p = computed(); readFileSync(p)} function b(){const p = 'scripts/x.json'}",
+  'shadowed root': "function a(root){readFileSync(join(root, 'x.json'))} function b(root){}",
+  'reassigned input': "let p = 'scripts/x.json'; p = computed(); readFileSync(p);",
+}))
+  test('plan 4499: repository reads refuse ' + shape, async () => {
+    const { repositoryReadInputs } = await import('./module-graph.mjs');
+    assert.equal(repositoryReadInputs(source, 'scripts/entry.mjs').unresolved, true);
+  });
+
+test('plan 4499: repository reads share legacy prefixes without resolving dynamic suffixes', async () => {
+  const { repositoryReadInputs } = await import('./module-graph.mjs');
+  assert.deepEqual(
+    repositoryReadInputs("readFileSync(join(ROOT, 'backend', name));", 'scripts/entry.mjs'),
+    { paths: ['backend'], unresolved: true },
+  );
+});
+
+test('plan 4499: a shadowed namespace reader cannot prove an input', async () => {
+  const { repositoryReadInputs } = await import('./module-graph.mjs');
+  assert.equal(
+    repositoryReadInputs(
+      "import * as fs from 'node:fs'; function f(fs){fs.readFileSync('scripts/x.json')}",
+      'scripts/entry.mjs',
+    ).unresolved,
+    true,
+  );
+});
+
+test('plan 4499: shared repository discovery refuses legacy traversal prefixes', async () => {
+  const { repositoryReadInputs } = await import('./module-graph.mjs');
+  assert.equal(
+    repositoryReadInputs("const target = join(ROOT, '../outside.json');", 'scripts/entry.mjs')
+      .unresolved,
+    true,
+  );
+});
+
+for (const name of ['coord/land/battery-env-scrub.mjs']) {
+  test(`plan 4499: real ${name} has no unresolved module reference`, () => {
+    assert.equal(unresolvedScriptRefReason(readFileSync(join(SCRIPTS_DIR, name), 'utf8')), null);
+  });
+}
+
+test('plan 4499: query and hash references key file content, including the scrub self URL', async () => {
+  const { repositoryReadInputs } = await import('./module-graph.mjs');
+  const src = `
+    import('./worker.mjs?run#once');
+    export const PRELOAD = new URL('?scrub', import.meta.url).href;
+    new URL('#scrub', import.meta.url);
+    readFileSync(new URL('./input.json?run#once', import.meta.url));
+    readFileSync('scripts/input.json?run#once');
+  `;
+  assert.deepEqual(moduleReferences(src).specs, ['./worker.mjs', './input.json']);
+  assert.deepEqual(repositoryReadInputs(src, 'scripts/coord/land/battery-env-scrub.mjs'), {
+    paths: [
+      'scripts/coord/land/battery-env-scrub.mjs',
+      'scripts/coord/land/input.json',
+      'scripts/coord/land/worker.mjs',
+      'scripts/input.json?run#once',
+    ],
+    unresolved: false,
+  });
+});
+
+for (const suffix of ['#old', '?old'])
+  test('plan 4499: filesystem reads preserve filename suffix ' + suffix, async () => {
+    const { repositoryReadInputs } = await import('./module-graph.mjs');
+    const path = 'scripts/data' + suffix + '.json';
+    assert.deepEqual(
+      repositoryReadInputs(
+        `readFileSync('${path}'); readFileSync(join(ROOT, 'scripts', 'data${suffix}.json'));`,
+        'scripts/entry.mjs',
+      ),
+      { paths: [path], unresolved: false },
+    );
+  });
+
+test('moduleReferences uses options.ast without parsing and matches ordinary parsing', () => {
+  const source =
+    "import './one.mjs'; importOptional('./two.mjs'); new URL('./data.json', import.meta.url);";
+  const expected = moduleReferences(source);
+  const ast = getModuleParser().parse(source, { ecmaVersion: 'latest', sourceType: 'module' });
+  let parses = 0;
+  const result = moduleReferences(source, {
+    ast,
+    loadAcorn: () => ({
+      parse() {
+        parses++;
+        throw new Error('must reuse AST');
+      },
+    }),
+  });
+  assert.deepEqual(result, expected);
+  assert.equal(parses, 0);
+});
+
+test('plan 4868 S10: host-absolute reads and marked non-repo reads do not widen; other unknown reads still do', async () => {
+  const { repositoryReadInputs } = await import('./module-graph.mjs');
+  const unresolved = (src) => repositoryReadInputs(src, 'scripts/coord/test.mjs').unresolved;
+  // S10a: a literal or template literal under /proc, /sys, /dev, /tmp is not a repository input.
+  assert.equal(unresolved("readdirSync('/proc');"), false);
+  assert.equal(unresolved('readFileSync(`/proc/${pid}/stat`, "latin1");'), false);
+  assert.equal(unresolved("existsSync('/sys/class/net');"), false);
+  assert.equal(unresolved("const p = '/dev/null'; readFileSync(p);"), false);
+  // any other absolute or variable path still widens
+  assert.equal(unresolved("readFileSync('/etc/passwd');"), true);
+  assert.equal(unresolved('readFileSync(`/home/${user}/x`);'), true);
+  assert.equal(unresolved('readFileSync(somePath);'), true);
+  assert.equal(unresolved("readFileSync('/proc/../etc/passwd');"), true);
+  // S10b: the inline marker needs a reason, and only covers the call's own line
+  assert.equal(
+    unresolved('readFileSync(lockPath); // module-graph: non-repo-read lock under the git dir'),
+    false,
+  );
+  assert.equal(unresolved('readFileSync(lockPath); // module-graph: non-repo-read'), true);
+  assert.equal(
+    unresolved('// module-graph: non-repo-read lock under the git dir\nreadFileSync(lockPath);'),
+    true,
+  );
+  assert.equal(
+    unresolved('openSync(tmp, "w"); // module-graph: non-repo-read tmp file\nreadFileSync(other);'),
+    true,
+  );
+});
+
+// 4868 review r1 (893d75): a host root excuses a path only when the path cannot be inside the
+// checkout. A checkout living under /tmp makes `/tmp/<checkout>/…` a repository read, which must
+// widen; a template head under the checkout's own host root cannot be proved outside it either.
+test('plan 4868 r1: a host-root path inside the checkout is never excused', async () => {
+  const { repositoryReadInputs } = await import('./module-graph.mjs');
+  const under = (src, repoRoot) =>
+    repositoryReadInputs(src, 'scripts/coord/test.mjs', { repoRoot }).unresolved;
+  const tmpCheckout = '/tmp/vetapp';
+  assert.equal(under("readFileSync('/tmp/vetapp/backend/data/x.json');", tmpCheckout), true);
+  assert.equal(under("readdirSync('/tmp/vetapp');", tmpCheckout), true);
+  assert.equal(under('readFileSync(`/tmp/${name}`);', tmpCheckout), true);
+  // Outside the checkout it is still the host's.
+  assert.equal(under("readFileSync('/tmp/other/x.json');", tmpCheckout), false);
+  assert.equal(under("readdirSync('/proc');", tmpCheckout), false);
+  assert.equal(under('readFileSync(`/proc/${pid}/stat`);', tmpCheckout), false);
+  // A checkout elsewhere keeps the S10a excuse for /tmp, literal and template alike.
+  assert.equal(under("readFileSync('/tmp/vetapp/backend/data/x.json');", '/srv/vetapp'), false);
+  assert.equal(under('readFileSync(`/tmp/${name}`);', '/srv/vetapp'), false);
+});
+
+// 4868 review r2 (3a2a3d): containment compares path SEGMENTS. A checkout whose first component
+// under the host root starts with `..` (`/tmp/..vetapp`) is inside `/tmp`, not outside it, so a
+// template head under /tmp cannot be proved outside the checkout.
+test('plan 4868 r2: a `..`-prefixed name is a child, not a parent step', async () => {
+  const { repositoryReadInputs } = await import('./module-graph.mjs');
+  const under = (src, repoRoot) =>
+    repositoryReadInputs(src, 'scripts/coord/test.mjs', { repoRoot }).unresolved;
+  assert.equal(under('readFileSync(`/tmp/${name}`);', '/tmp/..vetapp'), true);
+  assert.equal(under('readFileSync(`/tmp/${name}`);', '/srv/..vetapp'), false);
 });

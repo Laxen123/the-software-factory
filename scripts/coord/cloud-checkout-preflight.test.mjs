@@ -1,26 +1,37 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/cloud-checkout-preflight.test.mjs  (plan 2049)
-// Fixture tests for the cloud-only stale-master preflight. The load-bearing case is
-// abort-without-reset when the backup push fails: the backup-push-BEFORE-reset ordering
-// is the safety property that makes a mis-fired run recoverable, so it gets a test that
-// proves a failed push leaves local master byte-identical and still diverged.
+// Fixture tests for the cloud-only checkout preflight. Since plan 5440 it retains local
+// commits instead of resetting them, and since plan 5454 it detaches a clean, 0-ahead
+// claude/* harness branch while every other named branch is still refused untouched.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import net from 'node:net';
 import {
-  main,
+  main as preflightMain,
   OPT_IN_FLAG,
   CLOUD_SIGNAL_ENV,
   UNSHALLOW_TIMEOUT_ENV,
   DEEPEN_START,
   DEEPEN_FLOOR,
   DEEPEN_TOTAL_BUDGET_MS,
+  clearStaleShallowLock,
+  gitProcessAlive,
 } from './cloud-checkout-preflight.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
+import { PLANS_REF } from './coord-refs.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
+
+// Pin the environment for every preflight fixture, independent of the test runner's Node.
+const main = (options) =>
+  preflightMain({ nodeVersion: '24.22.0', enginesRange: '>=24.10.0', ...options });
 
 // plan 4071 D4: LOCAL_HOST_DENYLIST was removed from cloud-checkout-preflight.mjs — the
 // historical guard-3 hostname list now lives in coord.config.json's `localHostDenylist[]`
@@ -101,7 +112,7 @@ function addLocalCommit(s, name = 'stale.txt') {
   s.work.g('commit', '-qm', `stale ${name}`);
 }
 
-const sha = (s, ref = 'master') => s.work.g('rev-parse', ref).trim();
+const sha = (s, ref = 'HEAD') => s.work.g('rev-parse', ref).trim();
 
 // Swap console.error for the duration of `fn`, returning [result, capturedLines] — the
 // next-plan-id.test.mjs pattern (buildClaimOps's --blurb-mismatch WARN test).
@@ -286,160 +297,62 @@ test('refuses when a LIVE linked worktree exists (not a disposable-checkout shap
   }
 });
 
-test('a PRUNABLE worktree entry (orphaned metadata, dir gone) does not block the repair', () => {
+test('cloud mirror retains local-only commits and dirt instead of resetting', () => {
   const s = makeRepo();
   try {
-    s.work.g('worktree', 'add', '-q', join(s.root, 'wt'), '-b', 'wt-branch');
-    rmSync(join(s.root, 'wt'), { recursive: true, force: true });
     addLocalCommit(s);
     advanceOrigin(s);
-    const code = run(s);
-    assert.equal(code, 0, 'orphaned worktree metadata must not trip guard 4');
-    assert.ok(s.lsOrigin().includes('backup/stale-local-master-'), 'repair must proceed');
-    assert.equal(sha(s), sha(s, 'origin/master'));
-  } finally {
-    s.cleanup();
-  }
-});
-
-// ── clean no-ops ───────────────────────────────────────────────────────────────────────
-test('clean checkout at origin/master: exit 0, nothing mutated, no backup pushed', () => {
-  const s = makeRepo();
-  try {
     const before = sha(s);
     const code = run(s);
-    assert.equal(code, 0);
+    assert.equal(code, 1);
     assert.equal(sha(s), before);
     assert.ok(!s.lsOrigin().includes('backup/'));
   } finally {
     s.cleanup();
   }
 });
-
-test('behind-only master is CLEAN for this preflight (exit 0, no reset, no backup)', () => {
+test('clean cloud mirror detaches and removes retained local master', () => {
   const s = makeRepo();
   try {
-    advanceOrigin(s);
     const before = sha(s);
-    const code = run(s);
-    assert.equal(code, 0);
-    assert.equal(sha(s), before, 'behind-only must not be touched (heal-main territory)');
-    assert.ok(!s.lsOrigin().includes('backup/'));
+    assert.equal(run(s), 0);
+    assert.equal(sha(s), before);
+    assert.equal(hasRef(s, 'refs/heads/master'), false);
   } finally {
     s.cleanup();
   }
 });
 
-// ── the load-bearing test: abort WITHOUT reset when the backup push fails ──────────────
-test('failed backup push aborts WITHOUT resetting — master keeps its stale commits', () => {
-  const s = makeRepo();
+// ── plan 5454 (restores plan 3813's intent): HEAD attached to a cloud harness branch ─────
+const isDetached = (s) => {
   try {
-    addLocalCommit(s);
-    advanceOrigin(s);
-    const before = sha(s);
-    // Fetch works (url), push dies (pushurl) — simulates a proxy/credential push failure.
-    s.work.g('config', 'remote.origin.pushurl', join(s.root, 'nonexistent.git'));
-    const code = run(s);
-    assert.notEqual(code, 0, 'failed backup push must be a non-zero exit');
-    assert.equal(sha(s), before, 'master must be untouched after a failed backup push');
-    assert.ok(!s.lsOrigin().includes('backup/'), 'no backup ref may exist on origin');
-    // Still diverged — a rerun after the push problem is fixed still has work to do.
-    const counts = s.work.g('rev-list', '--left-right', '--count', 'origin/master...master');
-    assert.match(counts.trim(), /^\d+\s+[1-9]\d*$/, 'ahead count must still be non-zero');
-  } finally {
-    s.cleanup();
+    s.work.g('symbolic-ref', '-q', 'HEAD');
+    return false;
+  } catch {
+    return true;
   }
-});
+};
 
-test('the backup push skips git hooks (HUSKY=0) — a gate-style pre-push cannot block the repair', () => {
-  const s = makeRepo();
-  try {
-    addLocalCommit(s);
-    advanceOrigin(s);
-    const staleTip = sha(s);
-    const hook = join(s.work.dir, '.git', 'hooks', 'pre-push');
-    writeFileSync(hook, '#!/bin/sh\n[ "$HUSKY" = "0" ] || exit 1\nexit 0\n', { mode: 0o755 });
-    const code = run(s);
-    assert.equal(code, 0, 'the repair must survive a gate-style pre-push hook');
-    assert.ok(
-      s.lsOrigin().includes('refs/heads/backup/stale-local-master-'),
-      'the backup ref must still reach origin with hooks installed',
-    );
-    assert.equal(sha(s), sha(s, 'origin/master'), 'local master must equal origin/master');
-    assert.notEqual(staleTip, sha(s), 'the stale tip must actually have been discarded');
-  } finally {
-    s.cleanup();
-  }
-});
-
-// ── the repair paths ───────────────────────────────────────────────────────────────────
-test('diverged master: backup branch pushed with pre-reset tip, then master == origin/master', () => {
-  const s = makeRepo();
-  try {
-    addLocalCommit(s);
-    advanceOrigin(s);
-    const staleTip = sha(s);
-    const code = run(s);
-    assert.equal(code, 0);
-    const backupLine = s
-      .lsOrigin()
-      .split('\n')
-      .find((l) => l.includes('refs/heads/backup/stale-local-master-'));
-    assert.ok(backupLine, 'a backup/stale-local-master-* ref must exist on origin');
-    assert.equal(backupLine.split('\t')[0], staleTip, 'backup must hold the pre-reset tip');
-    assert.equal(sha(s), sha(s, 'origin/master'), 'local master must equal origin/master');
-    assert.equal(s.work.g('status', '--porcelain').trim(), '', 'tree must be clean');
-  } finally {
-    s.cleanup();
-  }
-});
-
-test('ahead-only master (no upstream advance) is also backed up then reset', () => {
-  const s = makeRepo();
-  try {
-    addLocalCommit(s);
-    const staleTip = sha(s);
-    const code = run(s);
-    assert.equal(code, 0);
-    assert.ok(s.lsOrigin().includes('backup/stale-local-master-'));
-    assert.notEqual(sha(s), staleTip);
-    assert.equal(sha(s), sha(s, 'origin/master'));
-  } finally {
-    s.cleanup();
-  }
-});
-
-test('detached HEAD + diverged master: repaired to attached master at origin/master', () => {
-  const s = makeRepo();
-  try {
-    addLocalCommit(s);
-    advanceOrigin(s);
-    s.work.g('checkout', '-q', '--detach', 'HEAD');
-    const code = run(s);
-    assert.equal(code, 0);
-    assert.equal(s.work.g('rev-parse', '--abbrev-ref', 'HEAD').trim(), 'master');
-    assert.equal(sha(s), sha(s, 'origin/master'));
-  } finally {
-    s.cleanup();
-  }
-});
-
-// ── the third state (plan 3813): HEAD attached to a NAMED non-master branch ────────────
-test('harness branch, 0 unique commits, clean tree: reattaches to master and prints fixed', () => {
+test('plan 5454: clean claude/* harness branch 3 behind origin is detached at origin/master, ref kept', () => {
   const s = makeRepo();
   try {
     checkoutNewBranch(s, 'claude/x');
-    const before = sha(s, 'master');
+    const branchTip = sha(s, 'claude/x');
+    advanceOrigin(s, 'u1.txt');
+    advanceOrigin(s, 'u2.txt');
+    advanceOrigin(s, 'u3.txt');
     const [code, logLines] = captureLog(() => run(s));
-    assert.equal(code, 0, 'a clean harness branch with no unique commits must not be refused');
+    assert.equal(code, 0, 'a clean, 0-ahead harness branch must not be refused');
+    assert.ok(isDetached(s), 'HEAD must end detached');
+    assert.equal(sha(s), sha(s, 'refs/remotes/origin/master'), 'HEAD must sit at origin/master');
     assert.equal(
-      s.work.g('rev-parse', '--abbrev-ref', 'HEAD').trim(),
-      'master',
-      'HEAD must end reattached to master',
+      s.work.g('rev-list', '--count', 'claude/x..HEAD').trim(),
+      '3',
+      'fixture: the branch was 3 behind',
     );
-    assert.equal(sha(s, 'master'), before, 'master itself must be untouched (already clean)');
+    assert.equal(sha(s, 'refs/heads/claude/x'), branchTip, 'the branch ref must be kept as is');
     assert.ok(
-      logLines.some((l) => l.includes('fixed [claude/x]')),
+      logLines.some((l) => l.includes('claude/x')),
       `must name the branch left behind; got: ${logLines.join('\n')}`,
     );
   } finally {
@@ -447,7 +360,7 @@ test('harness branch, 0 unique commits, clean tree: reattaches to master and pri
   }
 });
 
-test('harness branch with a UNIQUE commit refuses (non-zero) and leaves the branch untouched', () => {
+test('plan 5454: claude/* harness branch with a unique commit is refused and left untouched', () => {
   const s = makeRepo();
   try {
     checkoutNewBranch(s, 'claude/y');
@@ -456,293 +369,95 @@ test('harness branch with a UNIQUE commit refuses (non-zero) and leaves the bran
     s.work.g('commit', '-qm', 'unique to claude/y');
     const before = sha(s, 'claude/y');
     const [code, errLines] = captureErr(() => run(s));
-    assert.notEqual(code, 0, 'a unique commit on the branch must never be silently discarded');
-    assert.equal(
-      s.work.g('rev-parse', '--abbrev-ref', 'HEAD').trim(),
-      'claude/y',
-      'HEAD must stay on the branch — never silently switched away from real commits',
-    );
-    assert.equal(sha(s, 'claude/y'), before, 'the branch tip must be untouched');
+    assert.equal(code, 1, 'a unique commit on the branch must never be switched away from');
+    assert.equal(s.work.g('symbolic-ref', '--short', 'HEAD').trim(), 'claude/y');
+    assert.equal(sha(s, 'claude/y'), before);
     const joined = errLines.join('\n');
-    assert.match(
-      joined,
-      /claude\/y/,
-      `the branch name must be named in the refusal; got: ${joined}`,
-    );
-    assert.match(
-      joined,
-      /1\b/,
-      `the unique-commit count must appear in the refusal; got: ${joined}`,
-    );
+    assert.match(joined, /claude\/y/, `refusal must name the branch; got: ${joined}`);
+    assert.match(joined, /1 commit/, `refusal must name the unique-commit count; got: ${joined}`);
   } finally {
     s.cleanup();
   }
 });
 
-test('a dirty tree on a non-master branch refuses, even with 0 unique commits', () => {
+test('plan 5454: dirty claude/* harness branch is refused and its dirt is byte-identical', () => {
   const s = makeRepo();
   try {
     checkoutNewBranch(s, 'claude/z');
+    advanceOrigin(s);
     writeFileSync(join(s.work.dir, 'base.txt'), 'dirtied\n');
+    writeFileSync(join(s.work.dir, 'loose.txt'), 'untracked\n');
+    const status = s.work.g('status', '--porcelain', '--untracked-files=normal');
+    const before = sha(s);
     const [code, errLines] = captureErr(() => run(s));
-    assert.notEqual(code, 0, 'a dirty tree on a non-master branch must refuse');
-    assert.equal(
-      s.work.g('rev-parse', '--abbrev-ref', 'HEAD').trim(),
-      'claude/z',
-      'HEAD must stay on the dirty branch',
-    );
-    const joined = errLines.join('\n');
-    assert.match(
-      joined,
-      /claude\/z/,
-      `the branch name must be named in the refusal; got: ${joined}`,
-    );
-    assert.match(joined, /DIRTY/, `the dirt must be named in the refusal; got: ${joined}`);
+    assert.equal(code, 1, 'a dirty tree on a harness branch must be refused');
+    assert.equal(s.work.g('symbolic-ref', '--short', 'HEAD').trim(), 'claude/z');
+    assert.equal(sha(s), before);
+    assert.equal(s.work.g('status', '--porcelain', '--untracked-files=normal'), status);
+    assert.equal(readFileSync(join(s.work.dir, 'base.txt'), 'utf8'), 'dirtied\n');
+    assert.equal(readFileSync(join(s.work.dir, 'loose.txt'), 'utf8'), 'untracked\n');
+    assert.match(errLines.join('\n'), /DIRTY/);
   } finally {
     s.cleanup();
   }
 });
 
-// ── review regressions (plan 3813, /gpt-review round 1) ───────────────────────────────
-// The motivating boot shape is NOT "local master == origin/master". A cloud container boots
-// with local master far BEHIND origin/master (1719 commits, measured 2026-09-08) while the
-// harness branch sits exactly AT origin/master. Judged against the stale local master ref,
-// those are 1719 commits "unique" to the branch and the preflight REFUSES — the opposite of
-// the repair. The baseline must be the fetched origin/master.
-test('harness branch at origin/master while LOCAL master trails: reattaches, does not refuse', () => {
+test('plan 5454: clean claude/* harness branch with a diverged local master is refused before any switch', () => {
   const s = makeRepo();
   try {
-    advanceOrigin(s); // origin/master moves; work's local master stays behind
-    s.work.g('fetch', '-q', 'origin');
-    s.work.g('checkout', '-q', '-b', 'claude/behind', 'origin/master');
-    assert.ok(
-      Number(s.work.g('rev-list', '--count', 'master..claude/behind').trim()) > 0,
-      'fixture precondition: the branch must look "ahead" of the STALE local master',
-    );
-    assert.equal(
-      s.work.g('rev-list', '--count', 'origin/master..claude/behind').trim(),
-      '0',
-      'fixture precondition: the branch adds nothing over the real baseline',
-    );
-    const [code, logLines] = captureLog(() => run(s));
-    assert.equal(code, 0, 'a clean harness branch at origin/master must not be refused');
-    assert.equal(
-      s.work.g('rev-parse', '--abbrev-ref', 'HEAD').trim(),
-      'master',
-      'HEAD must end reattached to master',
-    );
-    assert.ok(
-      logLines.some((l) => l.includes('fixed [claude/behind]')),
-      `must name the branch left behind; got: ${logLines.join('\n')}`,
-    );
-  } finally {
-    s.cleanup();
-  }
-});
-
-// The no-local-master early return used to sit ABOVE the HEAD check, so a checkout with no
-// local master at all reported success while still wedged off master for every coord tool.
-test('no local master + HEAD on a harness branch: still reattaches instead of exiting 0 off master', () => {
-  const s = makeRepo();
-  try {
-    s.work.g('checkout', '-q', '-b', 'claude/nomaster', 'master');
-    s.work.g('branch', '-q', '-D', 'master');
-    assert.throws(
-      () => s.work.g('rev-parse', '-q', '--verify', 'refs/heads/master^{commit}'),
-      'fixture precondition: local master must be absent',
-    );
-    const [code, logLines] = captureLog(() => run(s));
-    assert.equal(code, 0, 'the repair is available here — nothing on the branch to lose');
-    assert.equal(
-      s.work.g('rev-parse', '--abbrev-ref', 'HEAD').trim(),
-      'master',
-      'HEAD must end on master, not merely report success',
-    );
-    assert.equal(
-      sha(s, 'master'),
-      sha(s, 'origin/master'),
-      'the recreated master must sit at the fetched baseline',
-    );
-    assert.ok(
-      logLines.some((l) => l.includes('fixed [claude/nomaster]')),
-      `must name the branch left behind; got: ${logLines.join('\n')}`,
-    );
-  } finally {
-    s.cleanup();
-  }
-});
-
-// `git status --porcelain` alone inherits status.showUntrackedFiles; a checkout configured
-// with `no` would report an untracked-carrying tree as clean and get switched away from it.
-test('untracked dirt is seen even under status.showUntrackedFiles=no', () => {
-  const s = makeRepo();
-  try {
-    s.work.g('checkout', '-q', '-b', 'claude/hidden', 'master');
-    s.work.g('config', 'status.showUntrackedFiles', 'no');
-    writeFileSync(join(s.work.dir, 'untracked.txt'), 'untracked\n');
-    assert.equal(
-      s.work.g('status', '--porcelain').trim(),
-      '',
-      'fixture precondition: the config must hide the dirt from a bare porcelain call',
-    );
-    const [code, errLines] = captureErr(() => run(s));
-    assert.notEqual(code, 0, 'hidden untracked dirt must still refuse');
-    assert.equal(
-      s.work.g('rev-parse', '--abbrev-ref', 'HEAD').trim(),
-      'claude/hidden',
-      'HEAD must stay put — the untracked file belongs to this branch checkout',
-    );
-    assert.match(errLines.join('\n'), /DIRTY/, 'the refusal must name the dirt');
-  } finally {
-    s.cleanup();
-  }
-});
-
-// ── review regressions (plan 3813, /gpt-review round 2) ───────────────────────────────
-// Reattaching is only half the repair: handing the drain back the same stale master the
-// container booted with leaves every following command reading an old checkout.
-test('reattaching also fast-forwards a behind local master up to origin/master', () => {
-  const s = makeRepo();
-  try {
-    advanceOrigin(s);
-    s.work.g('fetch', '-q', 'origin');
-    s.work.g('checkout', '-q', '-b', 'claude/ff', 'origin/master');
-    const staleMaster = sha(s, 'master');
-    const baseline = sha(s, 'origin/master');
-    assert.notEqual(staleMaster, baseline, 'fixture precondition: local master must trail');
-    assert.equal(run(s), 0);
-    assert.equal(s.work.g('rev-parse', '--abbrev-ref', 'HEAD').trim(), 'master');
-    assert.equal(
-      sha(s, 'master'),
-      baseline,
-      'local master must end AT the fetched baseline, not at the stale tip it booted with',
-    );
-  } finally {
-    s.cleanup();
-  }
-});
-
-// --ff-only is the safety property: a master carrying its own commits must NOT be
-// fast-forwarded away here — that belongs to the backup-then-reset path alone.
-test('reattach never ff-discards a local master carrying its own commits', () => {
-  const s = makeRepo();
-  try {
-    advanceOrigin(s);
-    s.work.g('fetch', '-q', 'origin');
-    addLocalCommit(s); // master is now diverged: its own commit + behind origin
-    const localTip = sha(s, 'master');
-    s.work.g('checkout', '-q', '-b', 'claude/diverged', 'origin/master');
-    run(s);
-    assert.ok(
-      s.work.g('log', '--format=%H', 'master').includes(localTip.slice(0, 40)) ||
-        s.lsOrigin().includes(localTip),
-      'the local-only commit must be preserved — on master, or backed up to origin',
-    );
-  } finally {
-    s.cleanup();
-  }
-});
-
-// A refusal is only useful if the command it prints actually runs.
-test('the refusal remedy names a runnable command when there is no local master', () => {
-  const s = makeRepo();
-  try {
-    s.work.g('checkout', '-q', '-b', 'claude/nomaster-dirty', 'master');
-    s.work.g('branch', '-q', '-D', 'master');
-    writeFileSync(join(s.work.dir, 'dirt.txt'), 'dirt\n');
+    s.work.g('switch', '-q', 'master');
+    writeFileSync(join(s.work.dir, 'local-only.txt'), 'local\n');
     s.work.g('add', '-A');
+    s.work.g('commit', '-qm', 'local master only');
+    const masterBefore = sha(s, 'refs/heads/master');
+    s.work.g('switch', '-q', '-c', 'claude/w', 'refs/remotes/origin/master');
+    const before = sha(s);
     const [code, errLines] = captureErr(() => run(s));
-    assert.notEqual(code, 0, 'a dirty tree must still refuse');
-    const joined = errLines.join('\n');
-    assert.match(
-      joined,
-      /checkout -B master origin\/master/,
-      `remedy must be runnable without a local master; got: ${joined}`,
+    assert.equal(code, 1, 'a diverged local master must be refused');
+    assert.equal(
+      s.work.g('symbolic-ref', '--short', 'HEAD').trim(),
+      'claude/w',
+      'HEAD must stay on the branch',
     );
+    assert.equal(sha(s), before);
+    assert.equal(sha(s, 'refs/heads/master'), masterBefore, 'local master must be untouched');
+    assert.match(errLines.join('\n'), /local master/);
   } finally {
     s.cleanup();
   }
 });
 
-// ── review regressions (plan 3813, /gpt-review round 3) ───────────────────────────────
-// A ff that COULD have happened but failed operationally (a stale index.lock from a
-// crashed container is the motivating shape) must abort — swallowed, it leaves master
-// stale and the ahead===0 path then reports CLEAN over an old checkout.
-test('an operational fast-forward failure aborts loudly instead of reporting CLEAN', () => {
+test('plan 5454: a non-harness branch (operator-work) is still refused even when clean', () => {
   const s = makeRepo();
   try {
+    checkoutNewBranch(s, 'operator-work');
+    const before = sha(s);
+    const [code] = captureErr(() => run(s));
+    assert.equal(code, 1);
+    assert.equal(s.work.g('symbolic-ref', '--short', 'HEAD').trim(), 'operator-work');
+    assert.equal(sha(s), before);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5454: no local master + clean claude/* harness branch still detaches', () => {
+  const s = makeRepo();
+  try {
+    checkoutNewBranch(s, 'claude/nomaster');
+    s.work.g('branch', '-q', '-D', 'master');
     advanceOrigin(s);
-    s.work.g('fetch', '-q', 'origin');
-    s.work.g('checkout', '-q', '-b', 'claude/locked', 'origin/master');
-    const staleMaster = sha(s, 'master');
-    // A stale `refs/heads/master.lock` — git's own crashed-process residue, and the one
-    // injection that isolates THIS step: the reattaching checkout does not write that ref
-    // (it succeeds), master stays a strict ancestor of origin/master (the ff is genuinely
-    // possible), and only the ff itself fails. An index.lock would abort the earlier
-    // checkout instead and never reach the branch under test.
-    const refLock = join(s.work.dir, '.git', 'refs', 'heads', 'master.lock');
-    mkdirSync(dirname(refLock), { recursive: true });
-    writeFileSync(refLock, '');
-    const [code, errLines] = captureErr(() => run(s));
-    assert.notEqual(code, 0, 'a swallowed ff failure would report success over a stale master');
-    assert.equal(sha(s, 'master'), staleMaster, 'master must be left exactly as it was');
-    assert.match(errLines.join('\n'), /fast-forward/i, 'the abort must name what failed');
-  } finally {
-    s.cleanup();
-  }
-});
-
-// The printed remedy is copied by hand into a shell; this project's own checkouts sit
-// under `98 Hobby/`, so an unquoted path is re-tokenized and the command fails.
-test('the refusal quotes the checkout path so a path with spaces stays one argument', () => {
-  const s = makeRepo();
-  try {
-    s.work.g('checkout', '-q', '-b', 'claude/spaced', 'master');
-    writeFileSync(join(s.work.dir, 'dirt.txt'), 'dirt\n');
-    s.work.g('add', '-A');
-    // Move the checkout to a path that ACTUALLY contains a space (asserting the quoting
-    // against a space-free path would prove nothing). The clone's origin URL is an
-    // absolute path under `root`, which the rename does not touch, so the repo keeps
-    // working from its new location.
-    const spaced = join(s.root, 'work with space');
-    renameSync(s.work.dir, spaced);
-    const esc = spaced.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const [code, errLines] = captureErr(() => run(s, { dir: spaced }));
-    assert.notEqual(code, 0);
-    const joined = errLines.join('\n');
-    assert.ok(joined.includes(' '), 'fixture precondition: the path under test has a space');
-    assert.match(
-      joined,
-      new RegExp(`git -C "${esc}"`),
-      `every emitted git -C must quote the path; got: ${joined}`,
-    );
-    assert.doesNotMatch(
-      joined,
-      new RegExp(`git -C ${esc}[^"]`),
-      `no unquoted git -C may remain; got: ${joined}`,
-    );
-  } finally {
-    s.cleanup();
-  }
-});
-
-test('idempotent: a second run on a repaired checkout is a clean no-op', () => {
-  const s = makeRepo();
-  try {
-    addLocalCommit(s);
-    advanceOrigin(s);
+    const branchTip = sha(s, 'claude/nomaster');
     assert.equal(run(s), 0);
-    const backupCount = (s.lsOrigin().match(/backup\/stale-local-master-/g) || []).length;
-    assert.equal(run(s), 0);
-    const backupCount2 = (s.lsOrigin().match(/backup\/stale-local-master-/g) || []).length;
-    assert.equal(backupCount2, backupCount, 'second run must not push another backup');
+    assert.ok(isDetached(s), 'HEAD must end detached');
+    assert.equal(sha(s), sha(s, 'refs/remotes/origin/master'));
+    assert.equal(sha(s, 'refs/heads/claude/nomaster'), branchTip);
+    assert.equal(hasRef(s, 'refs/heads/master'), false);
   } finally {
     s.cleanup();
   }
 });
 
-// ── shallow-clone guard (plan 3274; cumulative-deepen repair, plan 4189) — a separate
-// axis from the stale-master path above
 test('shallow clone is detected and unshallowed via the default --deepen seam; an old-base merge-base then resolves', () => {
   const s = makeShallowRepo();
   try {
@@ -872,6 +587,151 @@ test('plan 4221: the default-seam repair leaves a non-shallow blob:none partial 
   }
 });
 
+const plansTrackingRef = PLANS_REF.replace(/^refs\/heads\//, 'refs/remotes/origin/');
+const missingObjects = (s, ref) =>
+  s.work
+    .g('rev-list', '--objects', '--missing=print', ref)
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('?'));
+
+function addPartialPlans(s, { fetch = true } = {}) {
+  s.seed.g('checkout', '-q', '--orphan', 'plans-fixture');
+  s.seed.g('rm', '-q', '-rf', '.');
+  writeFileSync(join(s.seed.dir, 'plan.txt'), 'historical plan only\n');
+  s.seed.g('add', '-A');
+  s.seed.g('commit', '-qm', 'old plan');
+  writeFileSync(join(s.seed.dir, 'plan.txt'), 'current plan\n');
+  s.seed.g('commit', '-qam', 'current plan');
+  s.seed.g('push', '-q', 'origin', `HEAD:${PLANS_REF}`);
+  s.seed.g('checkout', '-q', 'master');
+  if (fetch) {
+    s.work.g('fetch', '-q', '--filter=blob:none', 'origin', `+${PLANS_REF}:${plansTrackingRef}`);
+    assert.ok(missingObjects(s, `${plansTrackingRef}^{tree}`).length > 0);
+  }
+}
+
+test('plan 5528: hydrates only the plans tip tree and leaves source and plans history lazy', () => {
+  const s = makeShallowRepo();
+  try {
+    addPartialPlans(s, { fetch: false });
+    s.work.g('config', 'remote.origin.fetch', '+refs/heads/master:refs/remotes/origin/master');
+    assert.equal(s.work.g('for-each-ref', '--format=%(objectname)', plansTrackingRef).trim(), '');
+    const [code, lines] = captureLog(() => run(s));
+    assert.equal(code, 0);
+    assert.match(
+      s.work.g('for-each-ref', '--format=%(objectname)', plansTrackingRef).trim(),
+      /^[0-9a-f]{40}$/,
+      'preflight must fetch the plans remote-tracking ref in a master-only clone',
+    );
+    assert.equal(missingObjects(s, `${plansTrackingRef}^{tree}`).length, 0);
+    assert.equal(s.work.g('config', 'remote.origin.partialclonefilter').trim(), 'blob:none');
+    assert.ok(missingObjects(s, 'origin/master').length > 0);
+    assert.ok(missingObjects(s, plansTrackingRef).length > 0, 'plans history stays lazy');
+    assert.match(
+      lines.join('\n'),
+      /hydrate: fetched 1 coord\/plans blobs in [\d.]+s \(0 still missing\)/,
+    );
+    const [again, cleanLines] = captureLog(() => run(s));
+    assert.equal(again, 0, 'clean checkout fast path also hydrates');
+    assert.match(cleanLines.join('\n'), /hydrate: nothing to do/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5528: hydration fetch failure warns and preserves successful exit', () => {
+  const s = makeShallowRepo();
+  try {
+    addPartialPlans(s);
+    const [code, lines] = captureErr(() =>
+      run(s, {
+        hydrateFetch: () => {
+          throw new Error('simulated object-fetch timeout');
+        },
+      }),
+    );
+    assert.equal(code, 0);
+    assert.match(
+      lines.join('\n'),
+      /hydrate: WARNING.*simulated object-fetch timeout.*lazy fetching/,
+    );
+    assert.ok(missingObjects(s, `${plansTrackingRef}^{tree}`).length > 0);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5528: full clone fetches plans without becoming a partial clone', () => {
+  const s = makeRepo();
+  try {
+    const assertUnset = (key) =>
+      assert.throws(
+        () => s.work.g('config', '--get', key),
+        (e) => e.status === 1 && e.stdout === '',
+        `${key} must remain unset in a full clone`,
+      );
+    assert.equal(isShallow(s), false);
+    assertUnset('remote.origin.promisor');
+    assertUnset('remote.origin.partialclonefilter');
+    s.work.g('push', '-q', 'origin', `HEAD:${PLANS_REF}`);
+    s.work.g('config', 'remote.origin.fetch', '+refs/heads/master:refs/remotes/origin/master');
+    s.work.g('update-ref', '-d', plansTrackingRef);
+    assert.equal(hasRef(s, plansTrackingRef), false);
+    const [code, lines] = captureLog(() =>
+      run(s, {
+        hydrateFetch: () => assert.fail('full clone must not fetch objects'),
+      }),
+    );
+    assert.equal(code, 0);
+    assertUnset('remote.origin.promisor');
+    assertUnset('remote.origin.partialclonefilter');
+    assert.equal(hasRef(s, plansTrackingRef), true);
+    assert.match(lines.join('\n'), /hydrate: nothing to do/);
+    s.work.g('push', '-q', 'origin', `:${PLANS_REF}`);
+    const [absentCode, absentLines] = captureLog(() => run(s));
+    assert.equal(absentCode, 0);
+    assert.match(absentLines.join('\n'), /hydrate: skipped \(coord\/plans absent on origin\)/);
+    const [failedCode, failedLines] = captureErr(() =>
+      run(s, {
+        hydrateRefFetch: () => {
+          throw new Error('simulated ref-fetch timeout');
+        },
+      }),
+    );
+    assert.equal(failedCode, 0);
+    assert.match(failedLines.join('\n'), /hydrate: WARNING.*simulated ref-fetch timeout/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5528: total hydration budget is bounded and fails open', () => {
+  const s = makeShallowRepo();
+  try {
+    addPartialPlans(s);
+    let clock = 0;
+    const [code, lines] = captureErr(() =>
+      run(s, {
+        env: { ...CLOUD_ENV, CLOUD_CHECKOUT_HYDRATE_TIMEOUT_MS: '50' },
+        now: () => clock,
+        hydrateRefFetch: (refspec, { timeoutMs }) => {
+          assert.equal(refspec, `+${PLANS_REF}:${plansTrackingRef}`);
+          assert.equal(timeoutMs, 50, 'ref fetch shares the hydration budget');
+          clock = 10;
+        },
+        hydrateFetch: (_ids, { timeoutMs }) => {
+          assert.equal(timeoutMs, 40, 'chunk timeout is capped by the remaining total budget');
+          clock = 50;
+        },
+      }),
+    );
+    assert.equal(code, 0);
+    assert.match(lines.join('\n'), /hydrate: WARNING.*budget exhausted \(50ms\)/);
+  } finally {
+    s.cleanup();
+  }
+});
+
 // A master-only fetch cannot clear a boundary that origin itself can no longer deepen —
 // here a branch fetched shallow, then deleted on origin and pruned there (the shape a
 // reaped coord/probes/* ref leaves behind). origin/master's history is still whole, so
@@ -945,7 +805,7 @@ test('injected fake: a round TIMES OUT then the halved retry completes and repai
       // The halved retry "completes" — simulate a full unshallow by removing the shallow
       // marker file, exactly what a real `git fetch --deepen`/`--unshallow` that reaches
       // the roots does.
-      rmSync(shallowPath, { force: true });
+      s.work.g('fetch', '--unshallow', 'origin');
     };
     const [code, logLines] = captureLog(() => run(s, { deepenFetch: fakeDeepenFetch }));
     assert.equal(code, 0, 'a halved retry that completes must repair the clone');
@@ -1333,12 +1193,8 @@ test('readLocalHostDenylist (main default) drops a whitespace-only config entry 
     );
     const before = sha(s);
     const code = main({ argv: OK_ARGS, dir: s.work.dir, host: 'ANY-HOST-AT-ALL', env: CLOUD_ENV });
-    assert.equal(
-      code,
-      0,
-      'a whitespace-only denylist entry must not refuse guard 3 for an unrelated host',
-    );
-    assert.notEqual(sha(s), before, 'guard 3 passing must let the repair actually run');
+    assert.equal(code, 1, 'mirror must preserve local commits after guard 3 passes');
+    assert.equal(sha(s), before, 'local-only commits must remain intact');
   } finally {
     s.cleanup();
   }
@@ -1351,9 +1207,143 @@ test('the empty-list default-deny survives case normalization (an empty localHos
     advanceOrigin(s);
     const before = sha(s);
     const code = run(s, { host: 'ANY-HOST-AT-ALL', localHostDenylist: [] });
-    assert.equal(code, 0, 'an empty denylist must never refuse guard 3 for any host');
-    assert.notEqual(sha(s), before, 'guard 3 passing must let the repair actually run');
+    assert.equal(code, 1, 'host passes; local-only commits must be retained');
+    assert.equal(sha(s), before, 'local-only commits must remain intact');
   } finally {
     s.cleanup();
   }
+});
+
+// ── plan 4808: stale .git/shallow.lock clear (liveness + fs injected, never the real /proc) ──
+const LOCK_LINE = 'cleared stale .git/shallow.lock (no live git process)';
+function lockSeams(s, { alive }) {
+  const lock = join(s.work.dir, '.git', 'shallow.lock');
+  writeFileSync(lock, '');
+  const calls = [];
+  return {
+    lock,
+    calls,
+    seams: {
+      exists: (p) => p.replaceAll('\\', '/').endsWith('.git/shallow.lock'),
+      unlink: (p) => {
+        calls.push(p);
+        rmSync(lock, { force: true });
+      },
+      gitAlive: () => alive,
+    },
+  };
+}
+
+test('plan 4808: stale shallow.lock + no live git -> cleared, logged, run proceeds', () => {
+  const s = makeRepo();
+  try {
+    const l = lockSeams(s, { alive: false });
+    const [code, lines] = captureLog(() => run(s, { shallowLockSeams: l.seams }));
+    assert.equal(code, 0);
+    assert.ok(l.calls.length >= 1, 'unlink must run before the fetch');
+    assert.ok(
+      lines.some((x) => x.includes(LOCK_LINE)),
+      'logs the one-line clear',
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 4808: shallow lock + a LIVE git process -> lock left in place, no clear line', () => {
+  const s = makeRepo();
+  try {
+    const l = lockSeams(s, { alive: true });
+    const [, lines] = captureLog(() => run(s, { shallowLockSeams: l.seams }));
+    assert.equal(l.calls.length, 0);
+    assert.equal(readFileSync(l.lock, 'utf8'), '');
+    assert.ok(!lines.some((x) => x.includes(LOCK_LINE)));
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 4808: unsatisfied guards (no cloud signal / no opt-in) never touch the lock', () => {
+  const s = makeRepo();
+  try {
+    const l = lockSeams(s, { alive: false });
+    assert.equal(run(s, { env: {}, shallowLockSeams: l.seams }), 2);
+    assert.equal(run(s, { argv: [], shallowLockSeams: l.seams }), 2);
+    assert.equal(l.calls.length, 0);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 4808: clearStaleShallowLock unit seams + gitProcessAlive is conservative off Linux', () => {
+  const logs = [];
+  assert.equal(
+    clearStaleShallowLock({
+      gitDir: '/g',
+      exists: () => false,
+      unlink: () => assert.fail(),
+      gitAlive: () => false,
+    }),
+    false,
+  );
+  assert.equal(
+    clearStaleShallowLock({
+      gitDir: '/g',
+      exists: () => true,
+      unlink: () => {},
+      gitAlive: () => false,
+      log: (m) => logs.push(m),
+    }),
+    true,
+  );
+  assert.deepEqual(logs, [LOCK_LINE]);
+  assert.equal(gitProcessAlive({ platform: 'win32' }), true);
+});
+
+test('plan 4808: gitProcessAlive reads numeric /proc entries and finds a live git', () => {
+  // A fake /proc: numeric pid dirs with a `comm` file, plus a non-pid entry that must be skipped.
+  const proc = mkdtempSync(join(tmpdir(), 'fake-proc-'));
+  try {
+    const pid = (n, comm) => {
+      mkdirSync(join(proc, n));
+      writeFileSync(join(proc, n, 'comm'), `${comm}\n`);
+    };
+    pid('1', 'node');
+    mkdirSync(join(proc, 'self'));
+    assert.equal(gitProcessAlive({ platform: 'linux', procDir: proc }), false);
+    pid('4242', 'git');
+    assert.equal(gitProcessAlive({ platform: 'linux', procDir: proc }), true);
+  } finally {
+    rmSync(proc, { recursive: true, force: true });
+  }
+});
+
+test('wrong Node fails before guards, config reads and git work', () => {
+  const [code, lines] = captureLog(() =>
+    main({
+      nodeVersion: '22.22.0',
+      argv: [],
+      dir: 'not-a-checkout',
+    }),
+  );
+  assert.equal(code, 1);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /NODE-ENGINES: FAIL.*22\.22\.0.*>=24\.10\.0/);
+  assert.match(lines[0], /scripts\/cloud-env-setup\.sh/);
+});
+
+test('sufficient Node reports PASS and proceeds to the opt-in guard', () => {
+  const [result, lines] = captureLog(() =>
+    captureErr(() =>
+      main({
+        nodeVersion: '24.10.0',
+        argv: [],
+        dir: 'not-a-checkout',
+        localHostDenylist: [],
+      }),
+    ),
+  );
+  assert.equal(result[0], 2);
+  assert.match(lines[0], /NODE-ENGINES: PASS/);
+  assert.match(result[1].join(' '), /REFUSED.*missing/);
 });

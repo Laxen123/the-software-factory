@@ -119,12 +119,13 @@ export function renderTable(entries, head, { nowMs = Date.now(), localHostDenyli
   return renderBox(headers, rows, { centerCols: [0] });
 }
 
-export function main() {
+export function main({
+  readStatus = () =>
+    execFileSync(process.execPath, [STATUS_SCRIPT, 'status', '--json'], { encoding: 'utf8' }),
+} = {}) {
   let json;
   try {
-    json = execFileSync(process.execPath, [STATUS_SCRIPT, 'status', '--json'], {
-      encoding: 'utf8',
-    });
+    json = readStatus();
   } catch (e) {
     console.error('landing-queue-board: could not read queue status:', e.message);
     return 5;
@@ -138,6 +139,10 @@ export function main() {
     return 5;
   }
 
+  if (data.readFault) {
+    console.error(`landing-queue-board: queue state unknown: ${data.readFault}`);
+    return 5;
+  }
   const entries = data.entries ?? [];
   if (!entries.length) {
     console.log('Landing queue: empty');

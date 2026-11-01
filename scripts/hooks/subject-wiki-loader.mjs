@@ -26,22 +26,19 @@
 // toStopEntries are the Stop-driver contract (wiki-loaders-stop.mjs); main() runs only
 // when invoked directly.
 
+import { makeWikiLoader } from './lib/make-wiki-loader.mjs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
-  runHookCli,
-  markerDirFor,
-  alreadyInjected,
-  markInjected,
+  runIfMain,
+  unmarkInjected,
+  sentBytes,
   norm,
   phraseHit,
   parseInlineList,
   scanEntityPages,
   subjectPageDirs,
   CACHE_ROOTS,
-  injectionEnvelope,
-  parseSessionId,
-  isRelayedAgentTurn,
   renderPageBlocks,
 } from './lib/loader-common.mjs';
 import { loadCoordConfig } from '../coord/coord-config.mjs';
@@ -138,57 +135,36 @@ export function matchSubjects(text, index = buildSubjectIndex()) {
 // already-injected → mark (shared root keyed by slug). No cap (the subject set is small
 // and bounded). Returns { shown, overflow } with shown = [{ slug, label, body, rel }].
 // Used by both main() (prompt-side) and wiki-loaders-stop.mjs (assistant-side).
-export function selectFresh(text, sessionId) {
-  const markerDir = markerDirFor(CACHE_ROOT, sessionId);
-  const shown = [];
-  for (const { slug, rel, body } of matchSubjects(text)) {
-    if (alreadyInjected(markerDir, slug)) continue;
-    markInjected(markerDir, slug);
-    shown.push({ slug, label: slug, body, rel });
-  }
-  return { shown, overflow: 0 };
-}
+export const { selectFresh, toStopEntries, evaluateHook } = makeWikiLoader({
+  hook: 'subject-wiki',
+  cacheRoot: CACHE_ROOT,
+  match: matchSubjects,
+  idOf: (m) => m.slug,
+  prepare: ({ slug, rel, body }) => ({ slug, label: slug, body, rel }),
+  bytes: (m) => sentBytes(m.body, false),
+  stopEntry: (m) => ({ key: m.slug, label: m.label, path: m.rel }),
+  render: (shown, overflow, markerDir) => {
+    const labels = shown.map((s) => s.label).join(', ');
+    const plural = shown.length > 1 ? 's' : '';
+    const header =
+      `[subject-wiki loader] The prompt names ${shown.length} subject${plural} ` +
+      `we keep a wiki page for: ${labels}. Injected once per session; treat as canonical subject ` +
+      `knowledge and reconcile against it (+ the code) before answering. Write back to the page ` +
+      `(and wiki/log.md) if you learn something durable.\n`;
+    const blocks = renderPageBlocks(
+      shown.map((page) => ({
+        ...page,
+        hasFrontmatter: false,
+        unmark: () => unmarkInjected(markerDir, page.slug),
+      })),
+    );
 
-// Map shown pages → uniform Stop entries { key, label, path } for the batched Stop
-// injection. `path` makes the Stop driver emit a Read-pointer; deliberately NO `block`
-// (the driver discards it for path-bearing entries — plan 1330 review).
-export function toStopEntries(shown) {
-  return (shown || []).map((s) => ({
-    key: s.slug,
-    label: s.label,
-    path: s.rel,
-  }));
-}
-
-// The hook's whole outcome as DATA (plan 4238): the injection envelope it would print,
-// or undefined for silence. Marker/dedup side effects happen here exactly as before the fold.
-// The in-process UserPromptSubmit dispatcher (prompt-wiki-dispatch.mjs) calls this; the
-// CLI below is a thin wrapper that prints it.
-export function evaluateHook(payload) {
-  const prompt = String(payload?.prompt ?? '');
-  if (!prompt || isRelayedAgentTurn(prompt)) return;
-
-  const { shown } = selectFresh(prompt, parseSessionId(payload));
-  if (shown.length === 0) return; // nothing fresh → empty stdout
-
-  const labels = shown.map((s) => s.label).join(', ');
-  const plural = shown.length > 1 ? 's' : '';
-  const header =
-    `[subject-wiki loader] The prompt names ${shown.length} subject${plural} ` +
-    `we keep a wiki page for: ${labels}. Injected once per session; treat as canonical subject ` +
-    `knowledge and reconcile against it (+ the code) before answering. Write back to the page ` +
-    `(and wiki/log.md) if you learn something durable.\n`;
-  const blocks = renderPageBlocks(shown.map((page) => ({ ...page, hasFrontmatter: false })));
-
-  return injectionEnvelope(header + blocks, `📄 subject-wiki: loaded ${labels} (once per session)`);
-}
+    return {
+      additionalContext: header + blocks,
+      systemMessage: `📄 subject-wiki: loaded ${labels} (once per session)`,
+    };
+  },
+});
 
 // Run main() only when invoked directly, so importing for tests never reads stdin.
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  try {
-    await runHookCli(evaluateHook);
-  } catch {
-    // fail open — a prompt hook must never break the turn
-  }
-  process.exit(0);
-}
+await runIfMain(import.meta.url, evaluateHook);

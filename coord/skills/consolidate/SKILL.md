@@ -5,6 +5,13 @@ description: Use for a COLD quick-fold — merging two or more open plans into o
 
 # consolidate — cold quick-fold entry (fold mechanics live in `references/fold-procedure.md`)
 
+**Current plan reads:** use `node scripts/plan-store-ref.mjs list --repo <checkout>`
+(or `read <id-or-exact-path> --repo <checkout>`) and the read-only renderers below.
+The returned snapshot owns current lifecycle/body and board state; the familiar
+plan folders and board file are rendered views. Never substitute their tracked or
+on-disk copies after an authority fault. Explicit historical Git/source evidence
+keeps its specified commit. Continue using the existing writer commands for edits.
+
 **Narrow remaining scope (plan 1373 D2).** board-pass Phase 2 now executes an approved fold in-skill,
 reusing its own Phase 1 analysis — no separate consolidate invocation needed for that path. This skill
 survives ONLY for the **cold** case: an operator (or you) spots overlapping plans mid-session, with no
@@ -144,13 +151,13 @@ graduate back (they return only as a fresh mint if the goal itself is redrawn).
 
 ## Common mistakes
 
-| Mistake                                                                                              | Why it bites                                                                                                                                               |
-| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Mint/archive without showing a proposal first                                                        | You archived never-executed plans on a guess. The confirm gate is the skill's reason to exist.                                                             |
-| Re-run a fold a board-pass already proposed                                                          | Phase 2 executes it in-skill off the Phase-1 analysis — a separate consolidate invocation re-derives the same reconciliation for nothing.                  |
-| Body-merge a group that's coupled only by land overlap                                               | If each member is still a coherent standalone unit and all are `specced`+`sonnet`+same mutex class, that's a `batch-train` candidate, not a fold (step 2). |
-| Fold a claimed / `in-progress` / disjoint plan                                                       | Only unclaimed plans in an eligible folder that actually collide. Surface the rest; don't silently absorb them.                                            |
-| Restate the mint/archive/supersede commands here instead of following `references/fold-procedure.md` | That file is the single source; a second copy is exactly the drift this split was meant to prevent.                                                        |
+| Mistake                                                                                              | Why it bites                                                                                                                                                  |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Mint/archive without showing a proposal first                                                        | You archived never-executed plans on a guess. The confirm gate is the skill's reason to exist.                                                                |
+| Re-run a fold a board-pass already proposed                                                          | Phase 2 executes it in-skill off the Phase-1 analysis — a separate consolidate invocation re-derives the same reconciliation for nothing.                     |
+| Body-merge a group that's coupled only by land overlap                                               | If each member is still a coherent standalone unit and all are `specced`+Claude lane+same mutex class, that's a `batch-train` candidate, not a fold (step 2). |
+| Fold a claimed / `in-progress` / disjoint plan                                                       | Only unclaimed plans in an eligible folder that actually collide. Surface the rest; don't silently absorb them.                                               |
+| Restate the mint/archive/supersede commands here instead of following `references/fold-procedure.md` | That file is the single source; a second copy is exactly the drift this split was meant to prevent.                                                           |
 
 ## Red flags — STOP
 

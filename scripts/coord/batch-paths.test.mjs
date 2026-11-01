@@ -1,7 +1,9 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/batch-paths.test.mjs (plan 1467) — the batch-folder ABI helper.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,6 +34,9 @@ import {
   dissolvedBatchReason,
   readBatchRosterLiveness,
 } from './batch-paths.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 function tmpRepo() {
   const root = mkdtempSync(join(tmpdir(), 'batch-paths-'));
@@ -911,4 +916,17 @@ test('parseBatchManifest: absent / empty / garbage / non-object / empty-members 
   assert.equal(parseBatchManifest('null'), null);
   assert.equal(parseBatchManifest(JSON.stringify({ slug: 'batch-x' })), null); // no members
   assert.equal(parseBatchManifest(JSON.stringify({ slug: 'batch-x', members: [] })), null);
+});
+
+test('parseBatchMd: CRLF preserves every key and keeps metadata out of theme', () => {
+  const text =
+    '---\r\nslug: train\r\nlane: claude\r\nmembers: [015, 0365]\r\ngate: x\r\nstatus: approved\r\n---\r\nTheme\r\n';
+  assert.deepEqual(parseBatchMd(text), {
+    slug: 'train',
+    lane: 'claude',
+    members: ['015', '0365'],
+    gate: 'x',
+    status: 'approved',
+    theme: 'Theme',
+  });
 });

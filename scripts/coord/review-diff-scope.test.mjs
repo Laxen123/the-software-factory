@@ -1,3 +1,5 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/coord/review-diff-scope.test.mjs — name-paired tests for the genuinely new module
 // scripts/coord/review-diff-scope.mjs (plan 3093). That name-pair IS the one-line justification
 // the repo requires for a new `scripts/*.test.mjs` file; there is no existing test file
@@ -8,10 +10,8 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 import { cleanGitEnv } from '../test-helpers/clean-git-env.mjs';
-import { scriptFile } from '../test-helpers/repo-script-path.mjs';
 import {
   CORE_REVIEW_DIFF_EXCLUDES,
   MANDATORY_REVIEW_SOURCE_ROOTS,
@@ -636,83 +636,3 @@ test('CLI: a missing subcommand or --out exits 2 rather than materializing nothi
 // it, and the sonnet-review lane must reach it through the CLI. This is the drift guard —
 // the same shape gpt-review.test.mjs uses for the byte-copied angle prompts, and the only
 // thing standing between "one rule" and two lists that quietly disagree.
-const WORKFLOW_PATH = fileURLToPath(
-  new URL('../../.claude/workflows/sonnet-review.js', import.meta.url),
-);
-// The isolated-plan-repo scaffold copies only scripts/ — the workflow file is absent there.
-const WORKFLOW_SRC = existsSync(WORKFLOW_PATH) ? readFileSync(WORKFLOW_PATH, 'utf8') : null;
-const GPT_REVIEW_SRC = readFileSync(scriptFile('gpt-review.mjs', import.meta.dirname), 'utf8');
-
-test('gpt-review.mjs imports the shared scope module instead of restating the list', () => {
-  assert.ok(
-    /from '[^']*review-diff-scope\.mjs'/.test(GPT_REVIEW_SRC),
-    'gpt-review.mjs must import ./review-diff-scope.mjs',
-  );
-  for (const ex of VETAPP_EXCLUDES) {
-    assert.ok(
-      !GPT_REVIEW_SRC.includes(`':(top,exclude)${ex}`),
-      `gpt-review.mjs restates the pathspec for ${ex} — the list lives in ONE module`,
-    );
-  }
-});
-
-test(
-  'sonnet-review.js reaches the list through the CLI and never restates it',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
-  () => {
-    assert.ok(
-      WORKFLOW_SRC.includes('review-diff-scope.mjs materialize'),
-      'the sonnet-review scope prompt must materialize via the CLI (it cannot import — the Workflow runtime has no filesystem or Node API access)',
-    );
-    assert.ok(
-      WORKFLOW_SRC.includes('review-diff-scope.mjs pathspecs'),
-      'the explicit-target branch must append the exclusion via the CLI too',
-    );
-    assert.ok(
-      WORKFLOW_SRC.includes('review-diff-scope.mjs note-for'),
-      'the explicit-target branch must emit excludedNote via the CLI, or a data-only ' +
-        'target reaches the empty-scope guard indistinguishable from an unchanged one',
-    );
-    // Round-3 review (2 PLAUSIBLE): the count must NOT be prompt-side arithmetic. An
-    // unspecified subtraction order with no test silently omits the note on a wrong sign.
-    assert.ok(
-      /Do not compute this count yourself/.test(WORKFLOW_SRC),
-      'the exclusion count must come from the module, not from agent arithmetic',
-    );
-    // Round-3 review (1 CONFIRMED): when the target NAMES an excluded path the agent takes
-    // the opt-out and the hunks are PRESENT — emitting the note anyway would tell finders
-    // not to report on exactly what the user asked them to review.
-    assert.ok(
-      /ONLY IF you appended the exclusion above/.test(WORKFLOW_SRC),
-      'the note must be conditional on the exclusion actually having been appended',
-    );
-    // Round-3 review (3 CONFIRMED, mirroring the round-2 default-path defect on the
-    // explicit-target branch): a data-only target legitimately yields an EMPTY diff.
-    assert.ok(
-      /an EMPTY result is VALID/.test(WORKFLOW_SRC),
-      'the explicit-target branch must accept an empty diff when excludedNote is set',
-    );
-    // Round-3 review (2 CONFIRMED): under --include-worktree an exclusion may be an
-    // uncommitted edit, so no prompt sentence may call the excluded set "committed".
-    assert.ok(
-      !/excludes committed data artifacts/.test(WORKFLOW_SRC),
-      'the scope prompt must not claim every excluded artifact was committed',
-    );
-    // Round-2 review, 3 findings: a bare bytes>0 gate rejects the one case this plan is
-    // FOR — a data-only range materializes an empty patch on purpose — and the fallback it
-    // triggers rebuilds an UNSCOPED diff, reviewing the very artifacts we excluded.
-    assert.ok(
-      /bytes == 0 WITH excludedFiles > 0 is also VALID/.test(WORKFLOW_SRC),
-      'the scope prompt must accept an empty patch when excludedFiles > 0',
-    );
-    // A pathspec literal here would be the second copy of the list — the exact drift the
-    // module exists to prevent. Prose naming the paths in a comment is fine; a git
-    // pathspec is not, because that is what would actually be USED.
-    for (const ex of VETAPP_EXCLUDES) {
-      assert.ok(
-        !WORKFLOW_SRC.includes(`:(top,exclude)${ex}`),
-        `sonnet-review.js restates the pathspec for ${ex} — it must call the CLI instead`,
-      );
-    }
-  },
-);

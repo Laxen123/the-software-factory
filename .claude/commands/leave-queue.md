@@ -20,7 +20,7 @@ User invocation: `$ARGUMENTS`
 
 ## Step 2 — one safety check, then dequeue
 
-**Do NOT dequeue a land that is actively mid-merge.** If a `done-worktree` spine invocation for this slug is running right now, or the board shows this slug (or, for a batch, a member row) as `🟢 LANDING`, stop and report — the spine owns the slot and dequeues it itself. A `LAND_BLOCKED_HOLDING` 🟥 seam also keeps its slot on purpose (hold-through-conflict); releasing it needs an explicit operator go-ahead.
+**Do NOT dequeue a land that is actively mid-merge.** If a `done-worktree` spine invocation for this slug is running right now, or the board shows this slug (or, for a batch, a member row) as `🟢 LANDING`, stop and report — the spine owns the slot and dequeues it itself. Never dequeue a `🟢 LANDING` slot. The one `LAND_BLOCKED` that keeps its slot is a merge push that lost its race on every retry at the head; its own session re-invokes the land bare, and releasing that slot needs an explicit operator go-ahead. A conflict `LAND_BLOCKED` has already released its slot (plan 5282, 2026-10-26: the old hold-through-conflict state is gone).
 
 Otherwise run it from any checkout (worktree included — the tool routes through the coord checkout):
 

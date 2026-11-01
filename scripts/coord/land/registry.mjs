@@ -1,11 +1,10 @@
 // scripts/coord/land/registry.mjs — plan 3961 T1: the land spine's extension-point registry.
 //
-// WHAT THIS IS. The land spine interleaves generic "land a branch" steps with project-only ones
-// (a UI-verification gate, a slow per-file test gate, a data-trust gate, a domain-specific landing-lock,
-// a documentation-coverage checkpoint, the deploy trigger). This module is the seam that lets the
-// generic half stop knowing about the project half: a step declares itself as an ENTRY in one of
-// five registries, the spine runs each registry in order, and which entries exist is a property
-// of the repo's configuration rather than of the spine's source.
+// WHAT THIS IS. The land spine interleaves generic "land a branch" steps with project-only ones (a
+// data-provenance seam, a documentation-coverage checkpoint, the deploy trigger). This module is
+// the seam that lets the generic half stop knowing about the project half: a step declares itself
+// as an ENTRY in one of the registries, the spine runs each registry in order, and which entries
+// exist is a property of the repo's configuration rather than of the spine's source.
 //
 // It is deliberately PURE — no fs, no child_process, no git, and (Rule 3,
 // docs/coord/scripts-layout.md) no import of anything at all. Every function here is a
@@ -13,148 +12,39 @@
 // these runners; that is what makes the registry testable without a git sandbox and what keeps a
 // public extraction of scripts/coord/ able to load this file on its own.
 //
-// ── THE FIVE EXTENSION POINTS ─────────────────────────────────────────────────────────────────
-// Four come from the plan's § Design table; `contextExtras` is the fifth, added here for the
-// project pieces that table does not cover (a domain-lane resolution, a domain-gate view hoist,
-// a domain-specific landing-lock). Those are not gates or seams — they are domain-specific
-// CONTEXT the spine computes and hands to gates — and the alternative to an extension point for
-// them is pushing domain vocabulary into the core, which is the thing this split exists to stop.
-// See the plan's § Appendix "Boundary read-off for T1-T3".
-//
-//   prepGates[]      { name, order, applies(diff, ctx), run(ctx) -> {ok, seam, detail},
-//                      select(diff, ctx)?, reclassify(classification, result, ctx)?,
-//                      provesGate(result)?, seams?, lifecycle+step (preflight stage only), ... }
+// ── THE FOUR EXTENSION POINTS ─────────────────────────────────────────────────────────────────
 //   landSeams[]      { name, order, check(ctx) -> {ok, seam, message} }
 //   contextExtras[]  { name, order, run(ctx) -> object | null }   merged into ctx
 //   postMerge[]      { name, order, run(ctx) }                    after the merge is on origin
 //   closeOutExtras[] { name, order, run(ctx) }                    after archive/board/INDEX
 //
+// plan 5282: the fifth point, `prepGates` (the land's test gates and their stage/lifecycle/
+// chunking fields), is deleted with the gates — a land runs no tests. A configuration naming it is
+// refused as an unknown point, never silently ignored.
+//
 // ── WHY EVERY ENTRY CARRIES AN EXPLICIT `order` ───────────────────────────────────────────────
-// The § Design table does not list one; it is added here because without it the registry cannot
-// do its job. A project gate frequently belongs BETWEEN two core gates (a project's data-trust
-// gate runs before the core build gate; its UI-verification and per-file-test gates run between the core
-// build and the core second heavy gate), and the whole point of the split is that the core does
-// not know those gates exist — so it cannot place them, and registration order alone would force
-// the core to enumerate its extenders. An explicit sort key is the smallest thing that lets each
-// side declare only its own position.
-//
-// The values are FLOATS, and today's values are exactly the spine's own inline step labels
-// (`2.5`, `2.55`, `2.59`, `2.6`, `2.66`, `2.661`, `2.662`, `2.67`, `2.672`, `2.68`). That is a
-// deliberate reuse of vocabulary a reader of done-worktree.mjs and of
-// docs/coord/land-spine.md already has, and it is why a fractional key is
-// the right shape: `2.661` sits between `2.66` and `2.67` with nothing renumbered, which is
-// precisely the insertion the spine's own history keeps performing.
-//
-// A CAVEAT worth stating, because those runbooks state the opposite about the labels and both
-// statements are true at their own scope: the spine's step numbers are documented as "names, not
-// execution order", and ACROSS the whole spine they genuinely are not ordered — the cheap
-// paperwork seams (2.67, 2.672, 2.68) run BEFORE the slow gates (2.59, 2.6, 2.66, 2.661, 2.662)
-// since plan 3499, so a single numeric sort over all ten would reorder the spine. WITHIN each
-// registry, though, today's labels do sort correctly: seams run 2.5, 2.55, 2.67, 2.672, 2.68 and
-// gates run 2.59, 2.6, 2.66, 2.661, 2.662, each ascending. Splitting gates from seams is exactly
-// what removes the interleaving that made the labels unsortable. So the numbers are usable as
-// keys HERE without contradicting the runbook — but they are keys because each entry declares
-// one, never because a label is parsed, and a future reordering changes the key rather than
-// the label's meaning.
+// A project entry frequently belongs BETWEEN two core entries, and the whole point of the split is
+// that the core does not know those entries exist — so it cannot place them, and registration
+// order alone would force the core to enumerate its extenders. An explicit sort key is the
+// smallest thing that lets each side declare only its own position. The values are FLOATS reusing
+// the spine's own step labels (`2.5`, `2.55`, `2.67`, `2.672`, `2.68`, `2.69`), so a new
+// entry slots between two existing ones with nothing renumbered. They are keys because each entry
+// declares one, never because a label is parsed.
 
 /**
- * The five extension points, in the order the spine runs them across a land.
- *
- * landSeams come BEFORE prepGates, which is easy to get backwards (review round 1, finding
- * 2040f1 — this list had it wrong): since plan 3499 the cheap paperwork seams (2.5, 2.55, 2.67,
- * 2.672, 2.68) all run BEFORE the slow preflight gates (2.59, 2.6, 2.66, 2.661, 2.662), so the
- * spine stops on a missing review marker or an open finding without first paying for a build.
- * Nothing dispatches off this order today — buildRegistries builds every point regardless — so
- * it is documentation, which is exactly why it has to be right.
+ * The extension points, in the order the spine runs them across a land. Nothing dispatches off this
+ * order — buildRegistries builds every point regardless — so it is documentation.
  */
 export const EXTENSION_POINTS = Object.freeze([
   'contextExtras',
   'landSeams',
-  'prepGates',
   'postMerge',
   'closeOutExtras',
 ]);
 
-/**
- * Where in the spine a prepGate runs. NOT every prepGate runs at the same point, which the
- * § Design table does not say and the § Appendix's own read-off does:
- *
- *   preflight   — inside phasePreflight, pre-queue. build (2.6), a second heavy gate (2.662), and
- *                 a project's data-trust (2.59) / UI-verification (2.66) / per-file-test (2.661) gates.
- *   lane-merge  — inside phaseLaneMerge, AFTER the rebase, because that is what it inspects:
- *                 the prettier-drift check (3b.5) cannot run earlier and mean anything.
- *   deploy-wall — only behind `--deploy`, in phaseDeployCheck's mandatory pre-deploy battery.
- *                 a project's locale-copy gate runs here and NOWHERE else.
- *
- * This is a field rather than something the spine infers, for the same reason `order` is: the
- * alternative is the core hardcoding which gate NAMES run where, and a locale-copy gate is a
- * project-specific gate — so that would put project knowledge back in the core, which is the
- * coupling this split exists to remove. Default 'preflight' (the common case).
- */
-export const PREP_GATE_STAGES = Object.freeze(['preflight', 'lane-merge', 'deploy-wall']);
-
-/**
- * How much machinery the preflight driver wraps around a gate's own step (plan 4056).
- *
- *   generic — the driver hands the step a prepared `runPrepGateLifecycle` runner as its second
- *             argument, already closed over this registry and this entry's name. The step calls
- *             it with its own options bag and reads the outcome.
- *   custom  — the driver hands the step `null`. The gate owns its whole protocol, because the
- *             shared lifecycle has no slot for it: today that means a fixed multi-way outcome
- *             precedence and a partial-proof recording (plan 4042 D-M14 measured what adopting
- *             the lifecycle would cost such a gate and ruled the hooks out).
- *
- * The driver DISPATCHES off this, which is the whole point of the field: a declaration the
- * driver does not act on would be a label, and this registry's own history (D-M17, and the two
- * fields plan 4042 deleted) is that a label reads as a supported capability and is worse than
- * nothing. NO DEFAULT — an entry that runs at preflight says which it is.
- */
-export const PREP_GATE_LIFECYCLES = Object.freeze(['generic', 'custom']);
-
 // Per-point shape: which function keys are required, and which are optional. Kept as data so the
 // validator, the error messages and the tests all read one description instead of three.
 const POINT_SHAPES = Object.freeze({
-  prepGates: Object.freeze({
-    required: ['run'],
-    optional: [
-      'applies',
-      'cacheKey',
-      'passCacheGate',
-      'chunkable',
-      'stage',
-      'prepPass',
-      // plan 4042 (D-M7/D-M8/D-M9): the generic gate lifecycle's two named hooks for the variance
-      // the measured contract found genuine — a scoped-vs-full selection, and a
-      // red-into-a-different-verdict reclassification — plus the `seams` metadata below. Both are
-      // OPTIONAL with a stated default (see normalizeEntry's own validation and the lifecycle's
-      // own header for exactly what "no hook declared" means at each).
-      //
-      // plan 4042 (D-M14, 2026-09-17): `remainder` and `invalidatedBy` were declared here by the
-      // same change and are GONE again, having been declared and never implemented — the
-      // lifecycle called neither, and a read-only survey of the gates they were declared FOR
-      // established that the declared shapes were wrong anyway (the one real remainder narrows to
-      // a domain-entity id list, which a `remainder(provenSha, ctx)` signature cannot express).
-      // A declared field with no implementation and no adopter is worse than an absent one: it
-      // reads as a supported capability. If a later pass needs either, it arrives WITH its
-      // adopter, in the same change, shaped by that adopter.
-      'select',
-      'reclassify',
-      // plan 4042 (D-M12): does a run() that comes back green actually prove this gate's
-      // subject, or is it a success that verified nothing (a configured escape hatch that
-      // executed nothing)? Optional, defaulting to always-true (see the lifecycle's own
-      // `withUnprovenClassification`), so an entry that never has this shape of green declares
-      // nothing and keeps classifying exactly as it does today.
-      'provesGate',
-      'seams',
-      // plan 4056 (the gate fold): the entry's own preflight STEP, and the declaration of which
-      // machinery surrounds it. Listed as optional HERE because this table is per-POINT, and
-      // these two are per-STAGE: the conditional check below requires them on a preflight-stage
-      // entry and refuses them on any other. See that check for why the condition is mechanical
-      // rather than a convention.
-      'lifecycle',
-      'step',
-    ],
-  }),
   // plan 4056 (the seam fold): three optional fields that let ONE generic driver run a seam
   // end to end, instead of each seam's own bespoke wrapper re-spelling the same seven-step
   // shape (an applicability guard, a marker lookup deliberately outside the `--resume` guard,
@@ -187,7 +77,7 @@ const POINT_SHAPES = Object.freeze({
   closeOutExtras: Object.freeze({ required: ['run'], optional: ['applies'] }),
 });
 
-/** Pure: is `p` one of the five names? Exported so a config validator need not re-list them. */
+/** Pure: is `p` one of the extension point names? Exported so a config validator need not re-list them. */
 export function isExtensionPoint(p) {
   return EXTENSION_POINTS.includes(p);
 }
@@ -249,70 +139,9 @@ export function normalizeEntry(point, entry, where = 'unknown') {
     }
   }
   for (const key of shape.optional) {
-    // Three optional keys are values rather than functions: `chunkable`/`prepPass` (boolean),
-    // `stage` (one of PREP_GATE_STAGES) and `passCacheGate` (a string — see its own note below).
+    // An absent optional key is fine; a present one must have its declared type.
     if (entry[key] === undefined) continue;
-    if (key === 'chunkable' || key === 'prepPass') {
-      if (typeof entry[key] !== 'boolean') {
-        throw new Error(
-          `land-registry: ${point} entry "${name}" (${where}) has a non-boolean "${key}"`,
-        );
-      }
-      continue;
-    }
-    if (key === 'stage') {
-      if (!PREP_GATE_STAGES.includes(entry[key])) {
-        throw new Error(
-          `land-registry: ${point} entry "${name}" (${where}) has stage ` +
-            `${JSON.stringify(entry[key])} — expected one of: ${PREP_GATE_STAGES.join(', ')}`,
-        );
-      }
-      continue;
-    }
-    // plan 3961 T3.5b: `passCacheGate` names WHICH entry of the host's own content-cache registry
-    // (e.g. scripts/gate-pass-cache.mjs's `GATES`) this once-per-land gate is keyed against — a
-    // plain string, unlike `cacheKey` (a function; a different, still-unwired extension point).
-    // This module cannot know or validate the host's cache-gate names (Rule 3: a coord/ module
-    // imports only coord/** and node: builtins) — only that a HOST that declares one means it, so
-    // a typo becomes an error here instead of a silently-never-cached gate three files away.
-    if (key === 'passCacheGate') {
-      if (typeof entry[key] !== 'string' || !entry[key].trim()) {
-        throw new Error(
-          `land-registry: ${point} entry "${name}" (${where}) has a non-string "${key}"`,
-        );
-      }
-      continue;
-    }
-    // plan 4042 (D-M7): the entry owns its OWN seam names — the runner emits whichever of
-    // these three the gate's own outcome selects, never a hardcoded SEAM link. The exit code
-    // for each stays where it already lives (the host's SEAM/EXIT enum, keyed by the seam code
-    // this names) — see the gate lifecycle's own header for why a code is enough here.
-    if (key === 'seams') {
-      const seams = entry[key];
-      if (!seams || typeof seams !== 'object' || Array.isArray(seams)) {
-        throw new Error(
-          `land-registry: ${point} entry "${name}" (${where}) has a non-object "seams"`,
-        );
-      }
-      const seamSlots = new Set(['failed', 'chunked', 'starved']);
-      const unknownSlots = Object.keys(seams).filter((k) => !seamSlots.has(k));
-      if (unknownSlots.length) {
-        throw new Error(
-          `land-registry: ${point} entry "${name}" (${where}) has unknown seams key(s) ` +
-            `${unknownSlots.join(', ')} — valid keys: ${[...seamSlots].join(', ')}`,
-        );
-      }
-      for (const slot of seamSlots) {
-        if (seams[slot] === undefined) continue;
-        if (typeof seams[slot] !== 'string' || !seams[slot].trim()) {
-          throw new Error(
-            `land-registry: ${point} entry "${name}" (${where}) has a non-string seams.${slot}`,
-          );
-        }
-      }
-      continue;
-    }
-    // plan 4056: a landSeam's `--resume` code. Same reasoning as `passCacheGate` above — this
+    // plan 4056: a landSeam's `--resume` code. This
     // module cannot know the host's SEAM enum (Rule 3), only that a host declaring one means it,
     // so a non-string is an error here rather than a seam whose resume valve silently never
     // matches.
@@ -360,60 +189,9 @@ export function normalizeEntry(point, entry, where = 'unknown') {
       }
       continue;
     }
-    // plan 4056: the gate fold's `lifecycle` is an enum, not a function. Validated by VALUE here
-    // and by STAGE below — the two halves answer different questions ("is this a lifecycle we
-    // know?" vs "may this entry carry one at all?").
-    if (key === 'lifecycle') {
-      if (!PREP_GATE_LIFECYCLES.includes(entry[key])) {
-        throw new Error(
-          `land-registry: ${point} entry "${name}" (${where}) has lifecycle ` +
-            `${JSON.stringify(entry[key])} — expected one of: ${PREP_GATE_LIFECYCLES.join(', ')}`,
-        );
-      }
-      continue;
-    }
     if (typeof entry[key] !== 'function') {
       throw new Error(
         `land-registry: ${point} entry "${name}" (${where}) has a non-function "${key}"`,
-      );
-    }
-  }
-  // plan 4056 (the gate fold, D-4056-12): `lifecycle` and `step` are REQUIRED on a
-  // preflight-stage prepGate and REFUSED on every other stage.
-  //
-  // Scoped rather than universal because the preflight driver is the only thing that reads them:
-  // a lane-merge gate is driven from the post-rebase step and a deploy-wall gate from the deploy
-  // wall's own table, and neither looks at a `step`. Requiring one there would register a field
-  // nothing calls — the D-M17 shape ("a declaration nothing checks is not a contract") this
-  // module already deleted two fields for, and the exact fig leaf `lifecycle` exists to avoid.
-  //
-  // Scoped MECHANICALLY rather than by convention, because an unstated condition is the other
-  // half of the same defect: a preflight entry that simply forgot both fields would otherwise be
-  // a gate the driver skips in silence, which this module's header calls the failure mode with no
-  // symptom. Both directions are errors naming the entry.
-  if (point === 'prepGates') {
-    const stage = entry.stage ?? 'preflight';
-    const declared = ['lifecycle', 'step'].filter((k) => entry[k] !== undefined);
-    if (stage === 'preflight') {
-      for (const key of ['lifecycle', 'step']) {
-        if (entry[key] === undefined) {
-          throw new Error(
-            `land-registry: prepGates entry "${name}" (${where}) runs at stage "preflight" and ` +
-              `must declare "${key}" — the preflight driver executes registered entries, so a ` +
-              `gate that declares no step is one it silently never runs`,
-          );
-        }
-      }
-      // A `step` that is PRESENT but not a function needs no check here: it is an ordinary
-      // optional key, so the loop above already refused it ("has a non-function step"), naming
-      // the entry. What this block adds is the part that loop cannot see — presence/absence
-      // conditioned on the stage.
-    } else if (declared.length) {
-      throw new Error(
-        `land-registry: prepGates entry "${name}" (${where}) runs at stage ` +
-          `${JSON.stringify(stage)} and must NOT declare ${declared.join('/')} — only the ` +
-          `preflight driver reads them, so an entry at this stage would be declaring a ` +
-          `capability nothing calls`,
       );
     }
   }
@@ -436,9 +214,9 @@ export function normalizeEntry(point, entry, where = 'unknown') {
  *
  * Sort is by `order` ascending, with registration index as a STABLE tiebreak so two entries
  * sharing a key keep the order their source listed them in (deterministic, and a golden over the
- * phase trace therefore cannot flap). Duplicate NAMES are refused outright — two gates called
- * `build` make every by-name consumer (`gatesProven`'s roster, the resume seams, the telemetry
- * rows) ambiguous, and silently keeping one of them is how a gate stops running.
+ * phase trace therefore cannot flap). Duplicate NAMES are refused outright — two entries sharing
+ * a name make every by-name consumer (the resume seams, landSeamCheck) ambiguous, and silently
+ * keeping one of them is how a seam stops running.
  */
 export function buildRegistry(point, sources = []) {
   shapeFor(point);
@@ -466,8 +244,8 @@ export function buildRegistry(point, sources = []) {
     if (seen.has(e.name)) {
       throw new Error(
         `land-registry: ${point} has two entries named "${e.name}" ` +
-          `(${seen.get(e.name)} and ${e.where}) — names are how gatesProven, --resume and the ` +
-          `gate telemetry address an entry, so they must be unique`,
+          `(${seen.get(e.name)} and ${e.where}) — names are how --resume and every by-name lookup ` +
+          `address an entry, so they must be unique`,
       );
     }
     seen.set(e.name, e.where);
@@ -479,7 +257,7 @@ export function buildRegistry(point, sources = []) {
 }
 
 /**
- * Pure: build all five registries at once. `sources` maps a point name to an array of
+ * Pure: build every registry at once. `sources` maps a point name to an array of
  * `{ where, entries }` records — typically the core's own entries followed by each configured
  * plugin module's. A point with no source is an EMPTY registry, never an error: a config-less
  * repo registers nothing and still lands.
@@ -496,91 +274,6 @@ export function buildRegistries(sources = {}) {
   const out = {};
   for (const point of EXTENSION_POINTS) out[point] = buildRegistry(point, sources[point] ?? []);
   return Object.freeze(out);
-}
-
-/** The stage a prepGate runs at, defaulting to 'preflight' when the entry declares none. */
-export function prepGateStage(gate) {
-  return gate.stage ?? 'preflight';
-}
-
-/**
- * Does this prepGate ALSO run in the `--prep` pre-pass, or only at land time?
- *
- * A third axis beside `stage` and `order`, and a genuinely separate question from either: `stage`
- * says WHERE in a land a gate runs, `prepPass` says whether the out-of-band pre-pass — which
- * proves the slow gates while a branch waits for the FIFO head, so the land itself can skip them —
- * covers this gate at all. Today exactly one preflight-stage gate declines: a project's
- * data-trust gate (2.59) has no prep counterpart and is land-only, which
- * `PREP_GATE_TO_LAND_GATE`'s own comment in done-worktree-lib.mjs already records in prose.
- *
- * It is a registry field rather than a list the pre-pass keeps, for the reason every other field
- * here is: the alternative is a second roster somewhere else that has to be kept in step with this
- * one by hand, and "a gate that runs at land but not at prep, with nothing to catch it" is exactly
- * the divergence this plan's T1d exists to close. DEFAULT TRUE — a gate says nothing and is
- * covered by both passes, so declining is the deliberate act, not the accident.
- *
- * SCOPE, because the default reads as a stronger claim than it is (gpt-review ebfa7d): the `--prep`
- * pre-pass runs PREFLIGHT-stage gates and nothing else — it proves the slow pre-queue gates while a
- * branch waits for the FIFO head, and a lane-merge gate (prettier-drift inspects the POST-rebase
- * tree) or a deploy-wall gate (a locale-copy gate runs only behind `--deploy`) has no meaning there. So
- * this axis distinguishes a PREFLIGHT gate that is nonetheless land-only; on a gate of any other
- * stage the default `true` is not a claim that the pre-pass runs it, and `stage` already keeps it
- * out. That is why selectPrepGates takes `stage` and `prepPassOnly` as separate, composable
- * options rather than folding one into the other.
- */
-export function prepGateRunsInPrepPass(gate) {
-  return gate.prepPass !== false;
-}
-
-/**
- * Pure: which prepGates apply to this land, in order.
- *
- * An entry with no `applies` always applies. Pass `{ prepPassOnly: true }` to drop the gates that
- * decline the `--prep` pre-pass — see prepGateRunsInPrepPass. It is an option rather than a
- * caller-side `.filter()` so the pre-pass and the land read their roster through ONE function and
- * cannot drift in how they spell the question.
- *
- * Pass `{ stage }` to take only the gates that run at
- * one point in the spine — phasePreflight asks for 'preflight', phaseLaneMerge for 'lane-merge',
- * and the `--deploy` wall for 'deploy-wall'. Omitting it returns every stage.
- *
- * The once-per-land `gatesProven` ROSTER (which gate NAMES a sidecar may legitimately carry,
- * plan 3961 T2.7a) is NOT built by calling this with `stage` omitted — it wants preflight-stage
- * names only, and it wants them regardless of whether today's diff would trigger each one, since a
- * proof already banked on disk by an earlier invocation must stay recognized even when the current
- * diff does not re-trigger that gate. `entryApplies` filtering is therefore wrong for a roster and
- * right for a run: done-worktree.mjs's `landGateRosterFromRegistry` reads `registry.prepGates`
- * directly and filters on `prepGateStage(g) === 'preflight'` alone, bypassing this function.
- *
- * Selection is separated from RUNNING on purpose: the spine runs each gate itself because a
- * gate's surroundings (chunk budget, the gatesProven capture-before/re-read-after proof, the
- * cloud-only disk prune, per-gate telemetry) differ enough that a single generic runner would
- * have to re-grow all of it. What the registry owns is membership, stage and order; what the
- * spine owns is how a gate is run.
- */
-export function selectPrepGates(gates, diff, ctx, { stage = null, prepPassOnly = false } = {}) {
-  // Same refusal shape as the stage check below, for the same reason: a caller passing a
-  // truthy-but-not-boolean `prepPassOnly` (a string, say) has a bug, and silently treating it as
-  // `true` would drop gates without a word.
-  if (typeof prepPassOnly !== 'boolean') {
-    throw new Error(
-      `land-registry: selectPrepGates: prepPassOnly must be a boolean (got ` +
-        `${JSON.stringify(prepPassOnly)})`,
-    );
-  }
-  // An unknown stage is REFUSED rather than matching nothing (review round 1, finding 2212df).
-  // A typo at a spine call site would otherwise return an empty list — every gate silently
-  // skipped, which this module's header calls out as the failure mode with no symptom.
-  if (stage !== null && stage !== undefined && !PREP_GATE_STAGES.includes(stage)) {
-    throw new Error(
-      `land-registry: selectPrepGates: unknown stage ${JSON.stringify(stage)} — expected one of: ` +
-        `${PREP_GATE_STAGES.join(', ')} (or null/omitted for every stage)`,
-    );
-  }
-  return gates
-    .filter((g) => stage === null || stage === undefined || prepGateStage(g) === stage)
-    .filter((g) => !prepPassOnly || prepGateRunsInPrepPass(g))
-    .filter((g) => entryApplies(g, diff, ctx, 'prepGates entry'));
 }
 
 // Both synchronous runners below refuse a thenable return. They are sync on purpose — the spine's

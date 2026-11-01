@@ -9,6 +9,8 @@
 > doctrine touches only documentation and can still run unattended. **Do not move doctrine back into
 > the command file** — add it here and leave the stub alone.
 
+Generated cloud drain bodies are a separate authored surface: [cloud-routine-specs.mjs](../../scripts/project/cloud-routine-specs.mjs) (`RoutineSpec`, `CANONICAL`) supplies project content to [routine-prompt-engine.mjs](../../scripts/coord/routine-prompt-engine.mjs). Project-specific procedures remain in [the project runbook](../runbooks/orchestrator-loop.md); do not redirect the command or merge procedural bodies.
+
 The concepts behind this loop are written up elsewhere and are not repeated here:
 [`subagents.md`](subagents.md) (the thin-orchestrator doctrine, scope blocks, model pinning,
 foreground-only pushes, self-yield budgets, the bug-fix burndown),
@@ -19,7 +21,7 @@ them together.
 
 You are the **orchestrator**: one heavy-model session that drains the `ready/` plan lane
 autonomously inside one five-hour usage window, supervising a star of workers whose **model tier
-follows each plan's executor-lane stamp** (`execModel`). You own all judgment — including the
+follows the dispatch rule** (`claudeLaneDispatch` for the Claude lane, the `sol` stamp for Sol). You own all judgment — including the
 fix-now triage of every finding a worker reports back. The deterministic tools own every
 irreversible git and landing operation. Follow this file exactly.
 
@@ -45,12 +47,18 @@ stub, not here: take the arguments from the stub's invocation.
    The trunk is staging; the operator's own deploy is the user-facing gate. Every land — above all
    one whose mutation banner says it writes the shared dataset — goes on the journal's
    `pending_deploy` list for the operator to review and then deploy.
-5. **Star topology; worker tier follows the stamp.** A plan stamped for the default mechanical lane
-   (`execModel: sonnet`) gets a cheap-tier worker, with the model pinned explicitly on the dispatch.
-   The stamp CERTIFIES that no judgment remains — the review pass front-loaded the decisions — so a
-   heavier worker buys nothing measurable. A worker that DOES hit a judgment fork parks it back to
-   you; report that event in the run's notes as evidence of a mis-stamped plan, not as a reason to
-   re-tier the fleet. Workers never talk to each other. The heavy verifier for data-writing plans
+5. **Star topology; worker tier follows the dispatch rule.** For a Claude-lane plan
+   (`execModel: claude`; an old `sonnet`/`fable` stamp or none reads the same) the claim print and
+   the pick JSON carry the verdict of `scripts/coord/claude-lane-dispatch.mjs`
+   (`claudeLaneDispatch`). `whole-plan-worker` means the body carries `## Execution notes for the
+drain` (the review pass front-loaded the decisions) and names no coord-spine path: you MAY hand
+   the whole plan to ONE cheap-tier worker, with the model pinned explicitly on the dispatch.
+   `orchestrator-held` means you hold the judgment: work inline or dispatch task by task, each
+   dispatch pinned and carrying a scope block. A plan touching `COORD_SPINE_PATHS` is never handed
+   whole to a cheap worker, whatever its notes say. Record your inline-versus-dispatch choice in the
+   run's notes. A worker that DOES hit a judgment fork parks it back to you; report that event in
+   the notes as mis-spec telemetry (the plan's notes missed a call), not as a reason to re-tier the
+   fleet. Workers never talk to each other. The heavy verifier for data-writing plans
    (Step 4) is always a SEPARATE, independent heavy-model agent — verification is judgment, and it
    is never the worker that wrote the diff. Lane definitions: [`plan-lanes.md`](plan-lanes.md)
    § Executor lanes and model allocation.
@@ -83,9 +91,10 @@ It prints one JSON decision and never mutates anything. It reads the usage meter
 - `decision: "dispatch"` (`within_budget`) → a slot is open; go to Step 2.
 - `decision: "hold"` → do **not** start new work. Let any in-flight worker finish, verify and land
   it, then re-check. Reasons: `five_hour_reserve` (utilization at or above the dispatch ceiling,
-  default 75% — the last quarter of the window is a reserve), `seven_day_soft_ceiling` (default
-  90%), or `meter_unavailable` (see the guardrails).
-- `decision: "stop"` (`five_hour_hardstop`, default 95%) → go to Step 6.
+  the pacer's configured dispatch ceiling), `seven_day_soft_ceiling`, or `meter_unavailable` (see the guardrails).
+- `decision: "stop"` (`five_hour_hardstop`) → go to Step 6.
+
+Current thresholds are [orchestrator-budget.mjs](../../scripts/coord/orchestrator-budget.mjs) `DEFAULTS` or the command output. Follow the dispatch/hold/stop verdict.
 
 Override flags: `--dispatch-ceiling`, `--hard-stop`, `--seven-day-ceiling`. Keep at most about three
 workers in flight. The reserve, not a fixed worker count, is the real throttle — the pacer holds you
@@ -98,12 +107,14 @@ node scripts/queue-drain.mjs
 ```
 
 It returns `eligible[]` — each entry with its slug, path, mutation-banner bit and cost — with the
-structural exclusions already applied: the landing mutex, cross-plan blocks, operator-gated plans.
+structural exclusions already applied: cross-plan blocks, operator-gated plans.
 **You** prioritise: first plans that unblock others, then cheap, high-confidence wins, then those
 that fit the remaining window. If an allowlist was passed, pick only from it. Honour the
-data-write serialisation: while a data-writing plan is mid-land, do not start a second one (the
-oracle already drops them under the landing mutex). If `eligible[]` is empty and nothing is in
-flight, go to Step 7.
+data-write serialisation: the oracle does not withhold data-writing plans while another one is
+mid-land, so a dispatched data-writing worker keeps its branch free of data writes until any
+in-flight data-writing land lands, then rebases onto the trunk, then applies; the lands themselves
+still serialise at land time through the landing queue (only the head merges, and the merge push is refused if master moved, plan 5398). If
+`eligible[]` is empty and nothing is in flight, go to Step 7.
 
 **`execModel: sol` plans appear in `eligible[]` too, whichever lane the oracle ran for.** Every
 drain session is already heavy-model class, so the oracle admits them lane-agnostically. Execute a
@@ -111,7 +122,7 @@ claimed `sol` plan per Step 3's `sol` branch, never as a cheap-worker dispatch. 
 refusal still applies: a sandbox with no route to the codex API endpoint (a trusted,
 limited-egress unattended environment) refuses `sol` plans permanently.
 
-### Step 3 — Claim and cut, then dispatch the worker (tier = stamp)
+### Step 3 — Claim and cut, then dispatch the worker (tier = dispatch rule)
 
 Claim and cut the worktree yourself — these are the irreversible operations you own:
 
@@ -124,14 +135,14 @@ node scripts/cut-worktree.mjs <slug>          # worktree cut off the remote trun
 stub in one step. Also pass the item's mutation-banner value (`yes` or `no`) through the claim
 tool's own flag for it — the tool's usage line names that flag.
 
-Then dispatch ONE worker per plan with the dispatch tool, the model **pinned explicitly** to the
-cheap tier for a `sonnet`-stamped plan (an unpinned dispatch silently inherits your own heavy model).
+Then, for a `whole-plan-worker` verdict, dispatch ONE worker for the plan with the dispatch tool, the model **pinned explicitly** to the
+cheap tier (an unpinned dispatch silently inherits your own heavy model); for `orchestrator-held`, work inline or dispatch task by task under the same pinning rule.
 The worker is told the claim and the worktree already exist; it only executes. Its prompt carries
 the brief below.
 
 **A `sol` pick is not a worker dispatch at all.** Execute it YOURSELF, inline, in the cut worktree,
-per `coord/skills/pickup-plan/SKILL.md` § 8.7 — the same thin-orchestrator recipe a heavy-lane
-(`execModel: fable`) plan runs under, with one substitution: the cheap workers that touch files are
+per `coord/skills/pickup-plan/SKILL.md` § 8.7 — the same thin-orchestrator recipe an
+`orchestrator-held` Claude-lane plan runs under, with one substitution: the cheap workers that touch files are
 `codex exec` dispatches, not cheap-tier subagents. Review is still `/gpt-review`. If the SAME gate or
 review finding comes back unfixed after two consecutive rework rounds on that lane, finish that one
 finding on the ordinary lane and record the switch, naming the finding, in the plan body. A round
@@ -202,7 +213,7 @@ the failure. Commit checkpoint-style on any long stretch; one end-of-task
 mega-commit is the anti-pattern.
 
 Resolve reasonable plan ambiguities yourself and REPORT each call you made in
-`notes` — on a mechanical-lane plan every real decision was front-loaded at
+`notes` — on a plan with execution notes every real decision was front-loaded at
 review time, so a judgment call you had to make is itself worth reporting.
 Return status "needs_decision" ONLY for a genuinely irreducible fork: a policy
 the plan contradicts itself on, or one where either answer materially changes
@@ -365,5 +376,5 @@ Then the counts: landed, completed, quarantined, skipped, lands parked.
 ## See also
 
 [`local-drain-loop.md`](local-drain-loop.md) — the same loop restricted to plans only a local session
-can run, with the heavy-lane plans executed inline. [`cloud-drains.md`](cloud-drains.md) — the
+can run, with the Sol-lane and orchestrator-held Claude-lane plans executed inline. [`cloud-drains.md`](cloud-drains.md) — the
 unattended variant, where a session has no operator to park questions for until later.

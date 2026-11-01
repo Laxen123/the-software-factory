@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { gitExec } from './child-env.mjs';
 // scripts/coord/assert-no-landed-reversion.mjs (plan 2274 Fix 2; rule REFORMULATED by plan 2585)
 //
 // THE INCIDENT. Plan 2233's LAND_BLOCKED_HOLDING recovery (2026-07-22) hit a REBASE_CONFLICT
@@ -53,8 +54,12 @@
 // boilerplate coincidence cannot accumulate a finding. Measured on the real incident
 // (masterRef=a67a4906046d, branchRef=343467e2b7): 810 files changed, 3 past the removal floor,
 // one of them a seed shard the exclusion below drops, and _places_geo.py reports 347 removed /
-// 290 attributed to [2249, 2255, 2219, 2254] — the exact four plans the heal commit names,
-// derived from content alone. Whole probe: ~276 ms.
+// 283 attributed to [2249 (262), 2255 (18), 2254 (3)] — three of the four plans the heal commit
+// names, derived from content alone. Whole probe: ~1 s.
+// (Re-measured 2026-10-08, plan 4641, identical with the batched and the per-file walk. The
+// plan-2585 figure was 290 attributed to all four, [2249, 2255, 2219, 2254]; the drift predates
+// plan 4641 and most likely comes from plan 3246's `--first-parent` walk. The fixture test
+// `acceptance 2` still pins the four-plan shape.)
 //
 // WHAT THIS DELIBERATELY DOES NOT COVER (named, not tuned away):
 //   - Removals under MIN_ATTRIBUTED_LINES. Deletion alone cannot be flagged (every refactor
@@ -66,8 +71,8 @@
 //     derivedGlobalFiles). A shard is re-`json.dump`ed in full by every apply, so a legitimate
 //     re-apply always removes lines another plan added — the same prototype run above flagged
 //     clinic-2126.json (-46, 29 attributed to plan 2205) for precisely that reason. Those
-//     trees have their own control: the plan-1300/1867 SCOPED LANDING MUTEX serialises
-//     overlapping clinic shard-sets and forces rebase-then-re-apply. Including them here would
+//     trees have their own control: the single merging queue head (plan 504; the plan-1300/1867 scoped
+//     lock was retired by plan 5398) merges one land at a time and a stale push is refused. Including them here would
 //     only manufacture the false-positive class this rule exists to end.
 //   - A branch that deliberately deletes another plan's recently-landed code. That IS reported,
 //     by design — the message names the culprit plans so the removal can be read and confirmed as
@@ -272,7 +277,7 @@ import { pathToFileURL } from 'node:url';
 import { readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { GIT_MAXBUFFER } from './coord-git.mjs';
-import { gitRepoIsolatedEnv } from './child-env.mjs';
+
 import { loadCoordConfig } from './coord-config.mjs';
 import { escapeRegex } from './build-index-lib.mjs';
 
@@ -301,6 +306,12 @@ export const ATTRIBUTION_HISTORY_DEPTH = 150;
 // removal spread thinly across a dozen plans is a fact about the diff's SIZE, which the
 // `drops N lines` count already carries.
 export const MAX_RENDERED_PLANS = 5;
+// plan 4641 (fix-now round): how many FILES any printed report or step-log line names before it
+// summarises the rest as a count. Same render-only status as MAX_RENDERED_PLANS. Twenty because a
+// real reversion names one to a handful of files; past that the report is describing a
+// mass-deletion land, where the per-plan summary (MAX_RENDERED_SUMMARY_PLANS) is what is read.
+export const MAX_RENDERED_FILES = 20;
+export const MAX_RENDERED_SUMMARY_PLANS = 10;
 // Lines shorter than this (after trim) are ignored on BOTH sides of the intersection: `}`,
 // `)`, `};`, blanks and other boilerplate repeat across unrelated commits, and counting them
 // would let coincidence alone accumulate past MIN_ATTRIBUTED_LINES.
@@ -308,7 +319,7 @@ export const MIN_SIGNIFICANT_LINE_LENGTH = 3;
 
 // plan 2585: the generated, whole-file-rewritten data trees this rule cannot speak about (see
 // the header's "does not cover" list). Sourced from the SAME coord.config.json keys the
-// landing mutex scopes on, so the exclusion can never drift from what the mutex protects. A
+// seed scope reads (seedScopeOf), so the exclusion can never drift from what counts as seed data. A
 // config-less repo declares none of them and gets a regex that matches nothing.
 const MATCHES_NOTHING = /(?!)/;
 export function buildGeneratedDataRx(config) {
@@ -723,52 +734,275 @@ export const ATTRIBUTION_LOG_FORMAT = '--format=%x00%H%x1f%s';
 // here rather than by the caller, since only attributable commits can ever contribute.
 // Pure; malformed/empty input yields [].
 export function parseAttributionLog(out) {
-  const records = String(out || '').split(LOG_RECORD_SEP);
   const history = [];
-  for (const record of records) {
+  for (const { sha, subject, patch } of splitLogRecords(out)) {
+    if (!authoringPlanId(subject)) continue;
+    history.push(historyEntryFromPatch(sha, subject, patch));
+  }
+  return history;
+}
+
+// Split a `git log --format=<SEP>%H%x1f%s …` stream into its commit records. Shared by the
+// per-file parse above and the batched walk below (plan 4641) so both read records the same way.
+// Pure; a record without the \x1f headline separator, or without a sha, is skipped.
+//
+// plan 4641: a record starts at a NUL that is FOLLOWED BY a hex sha and \x1f — not at every NUL.
+// A raw NUL is legal inside a text patch when it sits past git's 8,000-byte binary sniff
+// (scripts/coord/done-worktree-lib.mjs carries one in a string literal), and splitting on every NUL cut
+// that commit's patch short at the byte. In the per-file walk that silently dropped the rest of
+// one file's patch for one commit; in the batched walk it dropped every OTHER candidate's block
+// that git printed after it — measured on the 7696f1c6514 land, where plan 3130's merge lost
+// its done-worktree.mjs block.
+const LOG_RECORD_START_RX = /\0(?=[0-9a-f]{4,64}\x1f)/;
+export function splitLogRecords(out) {
+  const records = [];
+  for (const record of String(out || '').split(LOG_RECORD_START_RX)) {
     if (!record.trim()) continue;
     const nl = record.indexOf('\n');
     const headline = nl === -1 ? record : record.slice(0, nl);
     const sep = headline.indexOf('\x1f');
     if (sep === -1) continue;
     const sha = headline.slice(0, sep).trim();
-    const subject = headline.slice(sep + 1);
-    if (!sha || !authoringPlanId(subject)) continue;
-    const added = new Set();
-    // plan 3246 CLASS 1 (variant): is this commit's patch for the path a pure FILE CREATION
-    // (`--- /dev/null`)? diffLineSets records that as `oldPath === null`. A creation is a
-    // WEAKER authorship claim than a modification — a delete-then-re-add, a restore, or a
-    // relocation re-adds text somebody else wrote — so attributeRemovals credits it only the
-    // lines no modifying commit in the walk accounts for. A genuinely new file has no such
-    // commit, so its creator is still named. See that function for the ordering rule.
-    let entries = 0;
-    let creations = 0;
-    for (const entry of diffLineSets(nl === -1 ? '' : record.slice(nl + 1)).values()) {
-      entries++;
-      if (entry.oldPath === null) creations++;
-      for (const line of entry.added) added.add(line);
-    }
-    history.push({ sha, subject, added, fileCreation: entries > 0 && creations === entries });
+    if (!sha) continue;
+    records.push({
+      sha,
+      subject: headline.slice(sep + 1),
+      patch: nl === -1 ? '' : record.slice(nl + 1),
+    });
   }
-  return history;
+  return records;
+}
+
+// ONE commit's patch for ONE file (or, in the per-file walk, the commit's whole pathspec-limited
+// patch, which is the same thing) as the { sha, subject, added, fileCreation } entry
+// attributeRemovals consumes. Factored out by plan 4641 so the batched walk builds each per-file
+// entry with exactly the code the per-file walk always used.
+export function historyEntryFromPatch(sha, subject, patch) {
+  const added = new Set();
+  // plan 3246 CLASS 1 (variant): is this commit's patch for the path a pure FILE CREATION
+  // (`--- /dev/null`)? diffLineSets records that as `oldPath === null`. A creation is a
+  // WEAKER authorship claim than a modification — a delete-then-re-add, a restore, or a
+  // relocation re-adds text somebody else wrote — so attributeRemovals credits it only the
+  // lines no modifying commit in the walk accounts for. A genuinely new file has no such
+  // commit, so its creator is still named. See that function for the ordering rule.
+  let entries = 0;
+  let creations = 0;
+  for (const entry of diffLineSets(patch).values()) {
+    entries++;
+    if (entry.oldPath === null) creations++;
+    for (const line of entry.added) added.add(line);
+  }
+  return { sha, subject, added, fileCreation: entries > 0 && creations === entries };
+}
+
+// --- plan 4641: the BATCHED attribution walk ------------------------------------------------
+//
+// THE PROBLEM. The per-file walk (attributionHistoryFor, below) is one `git log -p -n 150`
+// subprocess per candidate. For a file with fewer than 150 commits that walk cannot stop early:
+// it traverses ALL of master's first-parent history (~98k commits on 2026-10-08) to prove there
+// is nothing older. Measured on plan 4606's branch (6,179 candidates, all untracked per-run
+// data files): ~3.1 s per file on this Windows box, ~5.5 hours for the check, holding the
+// one-at-a-time landing queue the whole time.
+//
+// THE FIX, three phases, each ONE git call (or one per bounded group):
+//   A. ONE cheap `--name-only` walk over a handful of collapsed DIRECTORY pathspecs
+//      (walkPathspecs) finds, for every candidate, the commits that touch it — exactly the
+//      commit set its own per-file walk would list, capped at ATTRIBUTION_HISTORY_DEPTH per
+//      file. Directory prefixes, not the literal file list: git matches every tree entry
+//      against every pathspec item, so 6,179 literal items made the same walk take 100 s; 1,605
+//      parent dirs took 27 s; one collapsed prefix takes ~3 s.
+//   B. Per GROUP of candidates (bounded by command-line length, so it also bounds memory):
+//      one `git diff -U0` for the group's removed-line sets, then ONE
+//      `git log --no-walk --stdin -p` over exactly the commits phase A named for that group,
+//      with the group's literal paths as pathspec. --no-walk means no history traversal at all,
+//      so the literal pathspec list costs nothing here. The patch is split per file and each
+//      (commit, file) pair is kept only when that commit is within THAT file's own depth.
+//   C. attributeRemovals, unchanged, per file.
+//
+// SAME ATTRIBUTION, by construction. A commit is in a file's per-file walk iff the file differs
+// from that commit's first parent; phase A lists a name under a commit iff exactly that holds
+// (`--first-parent --full-history --diff-merges=first-parent`). Each per-file entry is built by
+// historyEntryFromPatch from that file's own blocks, which is the record the per-file walk
+// parsed. `--no-renames` mirrors the per-file walk too: with a ONE-path pathspec git can never
+// pair a rename (the other side is outside the pathspec — that is why `--follow` exists), so
+// the per-file `-M` never paired one either, while a MANY-path pathspec would.
+//
+// Two deliberate deviations, both toward correctness: the batched calls pass
+// `--literal-pathspecs` (the per-file walk let a Next.js `[slug]` path glob-match its siblings
+// and merged their history in) and `core.quotePath=false` (the per-file walk's default quoting
+// turned a non-ASCII path's `--- "a/…"` header into a content line). Candidates the batch cannot
+// key unambiguously — a RENAME (two names) or a path git would still quote (`"`, `\`, control
+// characters) — take the per-file path, unchanged.
+//
+// THE BUDGET (plan 4641, design item 2). This check is ADVISORY (plan 3832), so a slow report is
+// the only way it can hurt a land. ATTRIBUTION_BUDGET_MS bounds the attribution phases: once it
+// is spent, every candidate not yet attributed is returned as `unsound: 'budget-exhausted'` and
+// unsoundWarnBlock says plainly how many files went unchecked. It never fails a land and never
+// manufactures a finding.
+
+// Wall-clock budget for the attribution phases (merge-tree + numstat run before it and are not
+// counted). Measured on plan 4606's 6,179-candidate branch: the whole check takes ~35 s on this
+// box (see plan 4641's execution log), so the budget only bites on a pathological land.
+export const ATTRIBUTION_BUDGET_MS = 60_000;
+// How many directory pathspecs phase A's walk may carry before deep prefixes collapse into
+// their parents. See the phase-A cost note above.
+export const MAX_WALK_PATHSPECS = 8;
+// Max characters of literal paths one group's `git diff` puts on its command line. Windows caps a
+// whole command line at 32,767 characters; this leaves room for git's own arguments.
+export const PATHSPEC_GROUP_CHARS = 24_000;
+// A path git quotes even under core.quotePath=false. Such a candidate cannot be keyed from the
+// batched patch's headers, so it takes the per-file walk instead.
+const NEEDS_GIT_QUOTING_RX = /["\\\x00-\x1f\x7f]/;
+
+// Collapse a list of file paths into at most `max` pathspecs for phase A's walk: each file's
+// parent directory (a repo-root file stands for itself), deepest prefixes folded into their
+// parents until the list fits. Never collapses past a top-level directory — an empty pathspec
+// would be the whole repo. Pure.
+export function walkPathspecs(paths, max = MAX_WALK_PATHSPECS) {
+  const parentOf = (p) => {
+    const i = p.lastIndexOf('/');
+    return i === -1 ? null : p.slice(0, i);
+  };
+  const depthOf = (p) => p.split('/').length;
+  const prune = (items) => {
+    const set = new Set(items);
+    return [...set]
+      .filter((it) => {
+        for (let up = parentOf(it); up !== null; up = parentOf(up)) if (set.has(up)) return false;
+        return true;
+      })
+      .sort();
+  };
+  let items = prune((paths || []).map((p) => parentOf(p) ?? p));
+  while (items.length > max) {
+    const deepest = Math.max(...items.map(depthOf));
+    if (deepest <= 1) break;
+    items = prune(items.map((it) => (depthOf(it) === deepest ? parentOf(it) : it)));
+  }
+  return items;
+}
+
+// Parse phase A's `git log --name-only --format=<SEP>%H%x1f%s` into, per WANTED path, its
+// commits newest-first capped at `depth` (the per-file `-n` bound), plus each sha's subject.
+// Pure.
+export function parseNameOnlyWalk(out, wanted, depth = ATTRIBUTION_HISTORY_DEPTH) {
+  const commitsByPath = new Map();
+  const subjects = new Map();
+  for (const { sha, subject, patch } of splitLogRecords(out)) {
+    for (const name of patch.split('\n')) {
+      if (!name || !wanted.has(name)) continue;
+      let list = commitsByPath.get(name);
+      if (!list) commitsByPath.set(name, (list = []));
+      if (list.length >= depth || list[list.length - 1] === sha) continue;
+      list.push(sha);
+      subjects.set(sha, subject);
+    }
+  }
+  return { commitsByPath, subjects };
+}
+
+// Split one commit's multi-file patch into per-path text, keyed by path. Only blocks whose
+// `diff --git a/P b/P` header names the SAME path on both sides are kept — under --no-renames
+// every block has that shape, and it is what makes a path containing " b/" or spaces
+// unambiguous. Pure.
+export function patchBlocksByPath(patch) {
+  const out = new Map();
+  const PREFIX = 'diff --git a/';
+  for (const block of String(patch || '').split(/(?=^diff --git )/m)) {
+    if (!block.startsWith(PREFIX)) continue;
+    const nl = block.indexOf('\n');
+    const rest = (nl === -1 ? block : block.slice(0, nl)).slice(PREFIX.length);
+    const len = (rest.length - ' b/'.length) / 2;
+    if (!Number.isInteger(len) || len <= 0) continue;
+    const path = rest.slice(0, len);
+    if (rest.slice(len) !== ` b/${path}`) continue;
+    out.set(path, (out.get(path) || '') + block);
+  }
+  return out;
+}
+
+// Group candidates so each group's literal paths fit one command line. Pure.
+export function groupByPathspecChars(candidates, maxChars = PATHSPEC_GROUP_CHARS) {
+  const groups = [];
+  let cur = [];
+  let chars = 0;
+  for (const c of candidates) {
+    const cost = c.path.length + 1;
+    if (cur.length && chars + cost > maxChars) {
+      groups.push(cur);
+      cur = [];
+      chars = 0;
+    }
+    cur.push(c);
+    chars += cost;
+  }
+  if (cur.length) groups.push(cur);
+  return groups;
+}
+
+// Phase B's history half: for each path in `paths`, its [{ sha, subject, added, fileCreation }]
+// history newest-first — attributable commits only, exactly as parseAttributionLog returns it
+// for the per-file walk — built from ONE --no-walk patch over the commits phase A named.
+// `runBatch(args, opts)` is detectLandedReversion's batched git runner (BATCH_GIT_FLAGS + runGit).
+function batchedHistories(runBatch, paths, walk, gitOpts) {
+  const needed = new Map();
+  const shas = new Set();
+  for (const p of paths) {
+    const list = walk.commitsByPath.get(p) || [];
+    needed.set(p, new Set(list));
+    for (const sha of list) shas.add(sha);
+  }
+  const blocks = new Map(paths.map((p) => [p, new Map()]));
+  if (shas.size) {
+    const out = runBatch(
+      [
+        'log',
+        '--no-walk=unsorted',
+        '--stdin',
+        // same reasons as attributionHistoryFor: git's own patch format, and the first-parent
+        // diff for a land merge (the plan-id carrier, review F4).
+        '--no-ext-diff',
+        '-p',
+        '-U0',
+        '--no-renames',
+        '--diff-merges=first-parent',
+        ATTRIBUTION_LOG_FORMAT,
+      ],
+      { ...gitOpts, input: `${[...shas].join('\n')}\n--\n${paths.join('\n')}\n` },
+    );
+    for (const { sha, patch } of splitLogRecords(out)) {
+      for (const [path, text] of patchBlocksByPath(patch)) {
+        if (needed.get(path)?.has(sha)) blocks.get(path).set(sha, text);
+      }
+    }
+  }
+  const histories = new Map();
+  for (const p of paths) {
+    const history = [];
+    for (const sha of walk.commitsByPath.get(p) || []) {
+      const subject = walk.subjects.get(sha) ?? '';
+      if (!authoringPlanId(subject)) continue;
+      history.push(historyEntryFromPatch(sha, subject, blocks.get(p).get(sha) || ''));
+    }
+    histories.set(p, history);
+  }
+  return histories;
 }
 
 // --- IO ----------------------------------------------------------------------
 
-function git(wtPath, args) {
-  return execFileSync('git', ['-C', wtPath, ...args], {
-    encoding: 'utf8',
-    // plan 844/850's shared cap — a land can carry a corpus-scale diff (the >500-clinic
-    // rebaseline shape), and a smaller cap here would silently fail-open exactly when the
-    // check matters most. The merge-tree call itself needs no cap (it prints one OID).
-    maxBuffer: GIT_MAXBUFFER,
-    // plan 4096: an ambient GIT_DIR/GIT_WORK_TREE could otherwise override the explicit
-    // `-C wtPath` above and redirect this read at the wrong repo (see
-    // scripts/coord/child-env.mjs gitRepoIsolatedEnv()). This is a local, network-free read
-    // (merge-tree / log / diff against an already-checked-out worktree), so the repo-selector
-    // strip is enough — no transport/credential vars to preserve.
-    env: gitRepoIsolatedEnv(),
-  });
+function git(wtPath, args, { input, timeout } = {}) {
+  return gitExec(wtPath, args, { input, timeout });
+}
+
+// plan 4641: the batched calls read paths back out of git's output, so they turn off path
+// quoting, and they hand git file lists as LITERAL pathspecs (see the batched-walk header).
+// `runGit` is the underlying runner — `git` itself, or a test's injected one.
+const BATCH_GIT_FLAGS = ['-c', 'core.quotePath=false', '--literal-pathspecs'];
+
+// Did this execFileSync failure come from its `timeout` (the budget), rather than from git?
+function isTimeoutError(err) {
+  return err?.code === 'ETIMEDOUT' || (err?.killed === true && Boolean(err?.signal));
 }
 
 // The tree the land would actually produce. `base` (mainly for tests, and threaded by
@@ -860,95 +1094,158 @@ export function ownPlanIds(wtPath, masterRef, branchRef) {
 // The attribution history walk, factored out of detectLandedReversion (plan 3210) so
 // --explain's display-only successor pairing can walk the SAME commits the real detector
 // attributes against, rather than a second, driftable re-implementation of these exact flags.
-function attributionHistoryFor(wtPath, masterRef, path) {
+// plan 4641: `runGit` / `gitOpts` let detectLandedReversion pass its injected runner and the
+// remaining budget as a timeout; --explain omits both.
+function attributionHistoryFor(wtPath, masterRef, path, { runGit = git, gitOpts } = {}) {
   return parseAttributionLog(
-    git(wtPath, [
-      'log',
-      // review (plan 2908 r3): the patch this parses must be git's OWN format — a
-      // user-configured `diff.external` would substitute a third-party tool's output and
-      // silently yield zero attributed lines. Same reason as the two `git diff` calls above.
-      '--no-ext-diff',
-      '-p',
-      '-U0',
-      '-M',
-      // plan 3246 CLASS 1 — walk master's own MAINLINE, not everything reachable from it.
-      //
-      // The measured firing (fixture F1 below; real culprits bd6656e29 on plan 2853's land and
-      // f0f7392fa on plan 2875's) is a FRESHEN merge — `Merge origin/master into worktree-<id>`,
-      // whose FIRST parent is the BRANCH and whose second is master. Its first-parent patch is
-      // therefore everything MASTER added since that branch forked, and `authoringPlanId` reads
-      // the branch's own id out of the merge subject: the walk credits master's work to the
-      // branch's (innocent) plan. Because such a merge is NEWER than the commits that really
-      // authored those lines, attributeRemovals's newest-wins rule hands it the whole block and
-      // the real authors vanish from the refusal. Replayed 2026-08-16: 40 of 80 dropped lines
-      // credited to plan 2404, which had never touched the file.
-      //
-      // A freshen merge is reachable from master (its branch landed) but is NOT on master's
-      // first-parent chain. `--first-parent` walks exactly that chain, which is the honest
-      // record of "what master gained, and when": a direct push, or a land merge whose
-      // first-parent patch IS the landed branch's whole contribution for this path.
-      //
-      // This does NOT revert the first-parent DIFF design (the plan-3246 bound, and F4 below):
-      // land merges stay in the walk and keep supplying the plan id — on a land merge the merge
-      // subject is still the only plan-id carrier, and `--first-parent` keeps merges that
-      // changed the path relative to their first parent, which is precisely those. What it drops
-      // is off-mainline bookkeeping: a branch's internal commits and its freshen merges. No
-      // attribution is LOST by that — a branch's own lines reach master through its land merge,
-      // which names the same plan, so the culprit is still named, just by the commit that
-      // actually put the lines on master.
-      '--first-parent',
-      // Review finding F4: `--full-history` is what land-lib.mjs's own attributeConflict
-      // passes, and for the same reason — default history simplification can prune the
-      // landing MERGE for a path, and on a land merge only the merge subject carries the
-      // plan id. Without it a whole plan can be invisible to attribution.
-      '--full-history',
-      // …and with merges kept, they must still produce a patch: `git log -p` shows nothing
-      // for a merge by default, which would silently drop exactly the commits --full-history
-      // was added to keep. First-parent is the same diff the previous per-commit
-      // `git diff <sha>^ <sha>` produced.
-      '--diff-merges=first-parent',
-      ATTRIBUTION_LOG_FORMAT,
-      '-n',
-      String(ATTRIBUTION_HISTORY_DEPTH),
-      masterRef,
-      '--',
-      path,
-    ]),
+    runGit(
+      wtPath,
+      [
+        'log',
+        // review (plan 2908 r3): the patch this parses must be git's OWN format — a
+        // user-configured `diff.external` would substitute a third-party tool's output and
+        // silently yield zero attributed lines. Same reason as the two `git diff` calls above.
+        '--no-ext-diff',
+        '-p',
+        '-U0',
+        '-M',
+        // plan 3246 CLASS 1 — walk master's own MAINLINE, not everything reachable from it.
+        //
+        // The measured firing (fixture F1 below; real culprits bd6656e29 on plan 2853's land and
+        // f0f7392fa on plan 2875's) is a FRESHEN merge — `Merge origin/master into worktree-<id>`,
+        // whose FIRST parent is the BRANCH and whose second is master. Its first-parent patch is
+        // therefore everything MASTER added since that branch forked, and `authoringPlanId` reads
+        // the branch's own id out of the merge subject: the walk credits master's work to the
+        // branch's (innocent) plan. Because such a merge is NEWER than the commits that really
+        // authored those lines, attributeRemovals's newest-wins rule hands it the whole block and
+        // the real authors vanish from the refusal. Replayed 2026-08-16: 40 of 80 dropped lines
+        // credited to plan 2404, which had never touched the file.
+        //
+        // A freshen merge is reachable from master (its branch landed) but is NOT on master's
+        // first-parent chain. `--first-parent` walks exactly that chain, which is the honest
+        // record of "what master gained, and when": a direct push, or a land merge whose
+        // first-parent patch IS the landed branch's whole contribution for this path.
+        //
+        // This does NOT revert the first-parent DIFF design (the plan-3246 bound, and F4 below):
+        // land merges stay in the walk and keep supplying the plan id — on a land merge the merge
+        // subject is still the only plan-id carrier, and `--first-parent` keeps merges that
+        // changed the path relative to their first parent, which is precisely those. What it drops
+        // is off-mainline bookkeeping: a branch's internal commits and its freshen merges. No
+        // attribution is LOST by that — a branch's own lines reach master through its land merge,
+        // which names the same plan, so the culprit is still named, just by the commit that
+        // actually put the lines on master.
+        '--first-parent',
+        // Review finding F4: `--full-history` is what land-lib.mjs's own attributeConflict
+        // passes, and for the same reason — default history simplification can prune the
+        // landing MERGE for a path, and on a land merge only the merge subject carries the
+        // plan id. Without it a whole plan can be invisible to attribution.
+        '--full-history',
+        // …and with merges kept, they must still produce a patch: `git log -p` shows nothing
+        // for a merge by default, which would silently drop exactly the commits --full-history
+        // was added to keep. First-parent is the same diff the previous per-commit
+        // `git diff <sha>^ <sha>` produced.
+        '--diff-merges=first-parent',
+        ATTRIBUTION_LOG_FORMAT,
+        '-n',
+        String(ATTRIBUTION_HISTORY_DEPTH),
+        masterRef,
+        '--',
+        path,
+      ],
+      gitOpts,
+    ),
   );
 }
 
 // The end-to-end probe. Fail-open — ANY git failure returns [] rather than throwing, so a
 // diagnostic step never itself takes down an otherwise-good land.
+//
+// plan 4641 opts: `budgetMs` (default ATTRIBUTION_BUDGET_MS) bounds the attribution phases;
+// `now` (default Date.now) is the clock it is measured on, injectable so a test can spend the
+// budget without waiting; `groupChars` (default PATHSPEC_GROUP_CHARS) sizes phase B's groups;
+// `batch: false` forces every candidate through the per-file walk (the reference the batched
+// walk is tested against). Every candidate the budget leaves unattributed comes back as
+// `{ path, oldPath, removedLines, unsound: 'budget-exhausted' }`, and one whose attribution git
+// calls failed outright as `unsound: 'attribution-failed'` — see unsoundWarnBlock. `runGit`
+// (default: this module's `git`) runs every attribution-phase git call as
+// `runGit(wtPath, args, { input?, timeout? })`, so a test can inject a timeout or a failure.
 export function detectLandedReversion(
   wtPath,
-  { base, masterRef = 'origin/master', branchRef = 'HEAD' } = {},
+  {
+    base,
+    masterRef = 'origin/master',
+    branchRef = 'HEAD',
+    budgetMs = ATTRIBUTION_BUDGET_MS,
+    now = Date.now,
+    groupChars = PATHSPEC_GROUP_CHARS,
+    batch = true,
+    runGit = git,
+    log = console.log,
+  } = {},
 ) {
   try {
     const tree = mergedTreeOid(wtPath, masterRef, branchRef, { base });
     if (!tree) return [];
     const dataRx = generatedDataRxFor(wtPath);
     // Cheap first pass: only files that actually LOSE enough lines can ever be a finding, so
-    // the expensive per-file attribution walk below runs on (normally) zero files.
+    // the expensive attribution walk below runs on (normally) zero files.
     const candidates = [];
+    let skippedGeneratedData = 0;
     for (const row of parseNumstatZ(
       git(wtPath, ['diff', '--no-ext-diff', '--numstat', '-M', '-z', masterRef, tree]),
     )) {
+      // Count all generated-data rows with deleted lines, including partial edits and rows
+      // below the attribution floor, using the same config-driven exclusion as the walk.
+      if (isGeneratedDataPath(row.path, dataRx)) {
+        if (row.deleted > 0) skippedGeneratedData++;
+        continue;
+      }
       if (row.deleted < MIN_ATTRIBUTED_LINES) continue;
-      if (isGeneratedDataPath(row.path, dataRx)) continue;
       candidates.push({ path: row.path, oldPath: row.oldPath, removedLines: row.deleted });
+    }
+    if (skippedGeneratedData) {
+      log(
+        `landed-reversion: skipped ${skippedGeneratedData} generated-data path(s) (coord.config)`,
+      );
     }
     if (!candidates.length) return [];
     const own = ownPlanIds(wtPath, masterRef, branchRef);
     // plan 2908 T1/E2: shallow-ness is a property of the WHOLE checkout, so it is resolved once,
     // outside the loop.
     const shallow = isShallowRepo(wtPath);
-    const findings = [];
-    for (const c of candidates) {
-      const { masterPath, pathspec } = renamePathsFor(c);
-      const sets = diffLineSets(
-        git(wtPath, ['diff', '--no-ext-diff', '-U0', '-M', masterRef, tree, '--', ...pathspec]),
-      );
-      const entry = sets.get(c.path);
+
+    // plan 4641: the budget clock starts here — everything above is the candidate rule itself.
+    const startedAt = now();
+    const remaining = () => budgetMs - (now() - startedAt);
+    // A git call inside the budget may run at most what is left of it (never less than 1 s, so
+    // a nearly-spent budget still gets a real attempt rather than an instant kill).
+    // An unbounded budget (the CLI's) sets no timeout at all.
+    const gitOpts = () => {
+      const left = remaining();
+      return Number.isFinite(left) ? { timeout: Math.max(1000, Math.ceil(left)) } : {};
+    };
+
+    // One result slot per candidate, in numstat order, so the batched and per-file paths
+    // report findings in the same order the per-file loop always did.
+    const results = new Array(candidates.length).fill(null);
+    const unchecked = new Set();
+    const findingFor = (c, removed, reformatted, history) => {
+      const { attributed, plans } = attributeRemovals(removed, history, own);
+      if (attributed < MIN_ATTRIBUTED_LINES) return null;
+      return {
+        path: c.path,
+        oldPath: c.oldPath,
+        removedLines: c.removedLines,
+        attributed,
+        plans,
+        // Only when non-zero, so the finding shape every existing caller and test deepEquals
+        // against is byte-identical on a file with no reformatting (plan 3246).
+        ...(reformatted ? { reformatted } : {}),
+      };
+    };
+    // The removal floor, shared by both paths. Returns null when the file is not a candidate
+    // after all, else what attribution needs.
+    const netRemoval = (entry) => {
       // plan 3246 CLASS 2: count only lines this land genuinely takes off master — a row the
       // branch merely re-padded is still there. Applied BEFORE the floor, because the whole
       // firing is a file whose real removal count is zero.
@@ -958,37 +1255,176 @@ export function detectLandedReversion(
         removedRaw: entry?.removedRaw,
         addedRaw: entry?.addedRaw,
       });
-      if (!removed.size || removed.size < MIN_ATTRIBUTED_LINES) continue;
-      // plan 2908 T1/E2: on a SHALLOW history the attribution walk below cannot be
-      // trusted — the graft boundary commit appears to have added every file in the repo, so it
-      // swallows whatever the walk should have found and confidently misattributes it to
-      // whatever plan that boundary commit happens to name. Report the removal as UNSOUND
-      // instead of running (and trusting) that walk: no plan ids, no `attributed` — the signal
-      // is preserved as a fact ("this much was removed, we cannot judge it"), never a confident
-      // accusation.
-      if (shallow) {
-        findings.push({
-          path: c.path,
-          oldPath: c.oldPath,
-          removedLines: c.removedLines,
-          unsound: 'shallow-history',
-        });
+      if (!removed.size || removed.size < MIN_ATTRIBUTED_LINES) return null;
+      return { removed, reformatted };
+    };
+    // plan 2908 T1/E2: on a SHALLOW history the attribution walk cannot be trusted — the graft
+    // boundary commit appears to have added every file in the repo, so it swallows whatever the
+    // walk should have found and confidently misattributes it to whatever plan that boundary
+    // commit happens to name. Report the removal as UNSOUND instead of running (and trusting)
+    // that walk: no plan ids, no `attributed` — the signal is preserved as a fact ("this much
+    // was removed, we cannot judge it"), never a confident accusation.
+    const shallowFinding = (c) => ({
+      path: c.path,
+      oldPath: c.oldPath,
+      removedLines: c.removedLines,
+      unsound: 'shallow-history',
+    });
+
+    const indexed = candidates.map((c, i) => ({ ...c, i }));
+    const batchable = batch
+      ? indexed.filter((c) => !c.oldPath && !NEEDS_GIT_QUOTING_RX.test(c.path))
+      : [];
+    const batchedIdx = new Set(batchable.map((c) => c.i));
+    const solo = indexed.filter((c) => !batchedIdx.has(c.i));
+    // plan 4641 review round 1: fail-open is PER GROUP, not per run. A batched group whose git
+    // call fails for any reason other than the budget is retried file by file below, and a file
+    // whose own per-file call then fails too is reported `unsound: 'attribution-failed'` —
+    // either way every OTHER group's findings survive, where a rethrow to the outer catch used
+    // to discard them all.
+    const failed = new Set();
+    const runBatch = (args, opts) => runGit(wtPath, [...BATCH_GIT_FLAGS, ...args], opts);
+
+    // --- batched path (plan 4641) ---
+    if (batchable.length) {
+      // Phase A — skipped on a shallow clone, which attributes nothing anyway.
+      let walk = null;
+      let walkTimedOut = false;
+      if (!shallow && remaining() > 0) {
+        try {
+          walk = parseNameOnlyWalk(
+            runBatch(
+              [
+                'log',
+                '--first-parent',
+                '--full-history',
+                '--diff-merges=first-parent',
+                '--no-renames',
+                '--name-only',
+                ATTRIBUTION_LOG_FORMAT,
+                masterRef,
+                '--',
+                ...walkPathspecs(batchable.map((c) => c.path)),
+              ],
+              gitOpts(),
+            ),
+            new Set(batchable.map((c) => c.path)),
+          );
+        } catch (err) {
+          // A spent budget leaves the walk null (every group below reports unchecked); any
+          // other failure sends every batched file to the per-file walk instead.
+          if (isTimeoutError(err)) walkTimedOut = true;
+        }
+      }
+      for (const group of groupByPathspecChars(batchable, groupChars)) {
+        if (walkTimedOut || remaining() <= 0) {
+          for (const c of group) unchecked.add(c.i);
+          continue;
+        }
+        if (!shallow && !walk) {
+          solo.push(...group); // phase A failed outright: per-file walk for these files
+          continue;
+        }
+        // Phase B, removed half: every file here is modified or deleted (a rename went to
+        // `solo`), so `--no-renames` over many paths equals the per-file `-M` over one.
+        let sets;
+        try {
+          sets = diffLineSets(
+            runBatch(
+              [
+                'diff',
+                '--no-ext-diff',
+                '-U0',
+                '--no-renames',
+                masterRef,
+                tree,
+                '--',
+                ...group.map((c) => c.path),
+              ],
+              gitOpts(),
+            ),
+          );
+        } catch (err) {
+          // No removed sets, so no floor: the whole group is unchecked (budget) or retried.
+          if (isTimeoutError(err)) for (const c of group) unchecked.add(c.i);
+          else solo.push(...group);
+          continue;
+        }
+        const survivors = [];
+        for (const c of group) {
+          const net = netRemoval(sets.get(c.path));
+          if (!net) continue;
+          if (shallow) results[c.i] = shallowFinding(c);
+          else survivors.push({ c, ...net });
+        }
+        if (!survivors.length) continue;
+        // Phase B, history half, then phase C. plan 4641 review round 1: only the files that
+        // cleared the removal floor are at stake here, so only THEY are reported unchecked or
+        // retried when this call fails — a file the floor already dropped is no finding either way.
+        let histories;
+        try {
+          histories = batchedHistories(
+            runBatch,
+            survivors.map((s) => s.c.path),
+            walk,
+            gitOpts(),
+          );
+        } catch (err) {
+          if (isTimeoutError(err)) for (const s of survivors) unchecked.add(s.c.i);
+          else solo.push(...survivors.map((s) => s.c));
+          continue;
+        }
+        for (const { c, removed, reformatted } of survivors) {
+          results[c.i] = findingFor(c, removed, reformatted, histories.get(c.path));
+        }
+      }
+    }
+
+    // --- per-file path: renames, paths git would quote, everything when `batch: false`, and
+    // any batched file whose group's git call failed. plan 4641 review round 1: each call here
+    // carries the remaining budget as its timeout too, exactly like the batched calls, so one
+    // slow file cannot overrun the budget that is only re-checked between files.
+    for (const c of solo) {
+      if (remaining() <= 0) {
+        unchecked.add(c.i);
         continue;
       }
-      const history = attributionHistoryFor(wtPath, masterRef, masterPath);
-      const { attributed, plans } = attributeRemovals(removed, history, own);
-      if (attributed >= MIN_ATTRIBUTED_LINES) {
-        findings.push({
-          path: c.path,
-          oldPath: c.oldPath,
-          removedLines: c.removedLines,
-          attributed,
-          plans,
-          // Only when non-zero, so the finding shape every existing caller and test deepEquals
-          // against is byte-identical on a file with no reformatting (plan 3246).
-          ...(reformatted ? { reformatted } : {}),
+      try {
+        const { masterPath, pathspec } = renamePathsFor(c);
+        const sets = diffLineSets(
+          runGit(
+            wtPath,
+            ['diff', '--no-ext-diff', '-U0', '-M', masterRef, tree, '--', ...pathspec],
+            gitOpts(),
+          ),
+        );
+        const net = netRemoval(sets.get(c.path));
+        if (!net) continue;
+        if (shallow) {
+          results[c.i] = shallowFinding(c);
+          continue;
+        }
+        const history = attributionHistoryFor(wtPath, masterRef, masterPath, {
+          runGit,
+          gitOpts: gitOpts(),
         });
+        results[c.i] = findingFor(c, net.removed, net.reformatted, history);
+      } catch (err) {
+        results[c.i] = null;
+        (isTimeoutError(err) ? unchecked : failed).add(c.i);
       }
+    }
+
+    const findings = [];
+    for (const c of indexed) {
+      const unsound = unchecked.has(c.i)
+        ? 'budget-exhausted'
+        : failed.has(c.i)
+          ? 'attribution-failed'
+          : null;
+      if (unsound) {
+        findings.push({ path: c.path, oldPath: c.oldPath, removedLines: c.removedLines, unsound });
+      } else if (results[c.i]) findings.push(results[c.i]);
     }
     return findings;
   } catch {
@@ -1040,17 +1476,7 @@ function siblingTestTargetFor(findingPath, wtPath) {
   const path = String(findingPath || '');
   let candidate = null;
   if (path.startsWith('scripts/') && path.endsWith('.mjs') && !path.endsWith('.test.mjs')) {
-    // CONCATENATED, deliberately — NOT the equivalent `` `${path.slice(…)}.test.mjs` ``.
-    // `unresolvedScriptRefReason` (select-battery-tests.mjs) classifies an interpolation followed
-    // by a `.mjs` basename as `template-path` and, unable to resolve it, widens the battery
-    // pass-cache key for THIS file from its own import closure to the whole `scripts/` tree —
-    // sound but a real cache-hit-rate regression, and pinned by "the pass-cache own-closure
-    // selection NARROWS on real sources" in battery-pass-cache.test.mjs (which is exactly how the
-    // template form was caught here: the land-time battery, not review). `+ '.test.mjs'` leaves no
-    // `${…}`-then-basename residue, and does not trip CONCAT_PATH_RX either — that rule keys on a
-    // bare `'.mjs'` literal, not a longer suffix. Same trap, same fix as the `mainFile` spelling
-    // in done-worktree.mjs; see its comment for the fuller account.
-    candidate = path.slice(0, -'.mjs'.length) + '.test.mjs';
+    candidate = path.slice(0, -'.mjs'.length) + '.test.mjs'; // test-proof: not-a-module-ref computes a paired test name for comparison, not a module path
   } else if (path.startsWith('backend/scripts/') && path.endsWith('.py')) {
     // Review finding [3]: this repo's real `test_<name>.py` siblings use UNDERSCORES even for a
     // hyphenated script (`apply-homepage-verdicts.py` -> `test_apply_homepage_verdicts.py`) — a
@@ -1218,9 +1644,18 @@ export function culpritTestEvidence(wtPath, findings, { runner } = {}) {
 // (c) — until plan 3832 — stated the R1 release path plus a ready-to-run
 // `--allow-landed-reversion` invocation. That half is GONE with the halt it released: there is
 // no exit for tests-green to change any more, because this renderer's output is a report.
+//
+// plan 4641 (fix-now round): the FILE list is capped too. Plan 4606's mass-deletion land produced
+// 4,421 findings and a 1.6 MB report, printed to the land log. Past MAX_RENDERED_FILES findings
+// the report shows the first MAX_RENDERED_FILES rows, says how many more files there are, and
+// adds one summary line per culprit plan (files and attributed lines across ALL findings,
+// capped at MAX_RENDERED_SUMMARY_PLANS). At or under the cap the output is byte-identical to
+// before. Render-only: the findings array is untouched for programmatic callers.
 export function reversionPreflightReason(findings, { masterRef = 'origin/master', evidence } = {}) {
   const evByPath = new Map((evidence || []).map((e) => [e.path, e]));
-  const lines = (findings || [])
+  const allFindings = findings || [];
+  const lines = allFindings
+    .slice(0, MAX_RENDERED_FILES)
     .map((f) => {
       // plan 2917 T3′: cap the named culprits. The attribution walk can legitimately spread a
       // large stale-copy restore across many plans (the incident named four; a whole-file
@@ -1267,6 +1702,7 @@ export function reversionPreflightReason(findings, { masterRef = 'origin/master'
         `to it.`
       );
     })
+    .concat(fileOverflowSummary(allFindings))
     .join('\n');
   return (
     `landed-work-reversion lint (plan 2274, rule reformulated by plan 2585; ADVISORY since plan ` +
@@ -1303,10 +1739,138 @@ export function reversionPreflightReason(findings, { masterRef = 'origin/master'
 // the SAME run, so naming different refs for it is a drift of exactly the kind this function was
 // shared to prevent. The default reproduces the pre-2917 string byte-for-byte, so the shallow
 // downgrade plan 2908 shipped is unchanged for every caller that omits the opt.
+//
+// plan 4641: a `budget-exhausted` finding is a second kind of "could not judge" — the attribution
+// walk ran out of its time budget before reaching the file. It gets its own paragraph (the
+// shallow wording would name the wrong cause), with the file list capped at
+// MAX_RENDERED_FILES because a budget only runs out on a land with thousands of candidates.
+// A call carrying only shallow findings renders byte-identically to before.
+// The shallow paragraph's file list takes the same cap (byte-identical at or under it).
 export function unsoundWarnBlock(findings, { masterRef = 'origin/master' } = {}) {
-  const rows = (findings || [])
-    .map((f) => `  - ${f.path} (${f.removedLines ?? '?'} lines removed from ${masterRef})`)
-    .join('\n');
+  const all = findings || [];
+  const overBudget = all.filter((f) => f.unsound === 'budget-exhausted');
+  const gitFailed = all.filter((f) => f.unsound === 'attribution-failed');
+  const shallow = all.filter(
+    (f) => f.unsound !== 'budget-exhausted' && f.unsound !== 'attribution-failed',
+  );
+  const blocks = [];
+  if (shallow.length) blocks.push(shallowWarnBlock(shallow, masterRef));
+  if (overBudget.length) blocks.push(budgetWarnBlock(overBudget, masterRef));
+  if (gitFailed.length) blocks.push(failedWarnBlock(gitFailed, masterRef));
+  return blocks.join('\n');
+}
+
+// plan 4641 review round 1: the third "could not judge" kind — a file whose attribution git
+// calls failed outright (not on the budget) even when retried on its own. Fail-open, so the land
+// goes ahead; the paragraph exists so that failure is not read as a clean verdict.
+function failedWarnBlock(findings, masterRef) {
+  const shown = removedRows(findings, masterRef);
+  return (
+    `landed-work-reversion lint: could NOT check ${findings.length} candidate file(s) — a git ` +
+    `call failed while attributing them (fail-open, plan 4641). These files have NO verdict, ` +
+    `which is not the same as a clean one. Nothing here blocks the land (plan 3832).\n` +
+    `${shown.join('\n')}\n` +
+    `To retry them, run \`node scripts/coord/assert-no-landed-reversion.mjs <worktree>\`.`
+  );
+}
+
+// One `  - <path> (N lines removed from <ref>)` row per file, capped at MAX_RENDERED_FILES with an
+// "… and N more files" row. Shared by both "could not judge" paragraphs.
+function removedRows(findings, masterRef) {
+  const shown = findings
+    .slice(0, MAX_RENDERED_FILES)
+    .map((f) => `  - ${f.path} (${f.removedLines ?? '?'} lines removed from ${masterRef})`);
+  const omitted = findings.length - shown.length;
+  if (omitted > 0) shown.push(moreFilesRow(omitted));
+  return shown;
+}
+
+function moreFilesRow(omitted) {
+  return `  - … and ${omitted} more file${omitted === 1 ? '' : 's'}`;
+}
+
+// reversionPreflightReason's overflow tail: [] at or under MAX_RENDERED_FILES, else the
+// "… and N more files" row plus one line naming the culprit plans across ALL findings.
+function fileOverflowSummary(findings) {
+  const omitted = findings.length - MAX_RENDERED_FILES;
+  if (omitted <= 0) return [];
+  const byPlan = new Map();
+  for (const f of findings) {
+    for (const p of f.plans || []) {
+      const e = byPlan.get(p.id) || { id: p.id, files: 0, lines: 0 };
+      e.files++;
+      e.lines += p.lines || 0;
+      byPlan.set(p.id, e);
+    }
+  }
+  const ranked = [...byPlan.values()].sort((a, b) => b.files - a.files || b.lines - a.lines);
+  const out = [moreFilesRow(omitted)];
+  if (ranked.length) {
+    const head = ranked
+      .slice(0, MAX_RENDERED_SUMMARY_PLANS)
+      .map((e) => `plan ${e.id} (${e.files} file${e.files === 1 ? '' : 's'}, ${e.lines} lines)`)
+      .join(', ');
+    const rest = ranked.length - Math.min(ranked.length, MAX_RENDERED_SUMMARY_PLANS);
+    out.push(
+      `  Culprit plans across all ${findings.length} files: ${head}` +
+        (rest ? ` (+${rest} more plan${rest === 1 ? '' : 's'})` : ''),
+    );
+  }
+  return out;
+}
+
+// plan 4641 (fix-now round): the done-worktree step-log lines for one run's findings, one line
+// per kind — shallow clone, budget spent, sound — each naming its REAL cause and at most
+// MAX_RENDERED_FILES paths. lane-merge.mjs used to label every unsound finding "shallow clone"
+// and join every path into the line (4,421 of them on plan 4606's land). Pure.
+const STEPLOG_LABEL = {
+  'shallow-history': 'landed-reversion advisory UNSOUND (shallow clone, no culprits nameable)',
+  'budget-exhausted':
+    'landed-reversion advisory UNCHECKED (time budget spent before these files, no verdict)',
+  'attribution-failed': 'landed-reversion advisory UNCHECKED (a git call failed, no verdict)',
+  sound: 'landed-reversion advisory (not a halt)',
+};
+// Unsound kinds first, then sound: the order lane-merge always logged them in. An unsound
+// reason this table does not know sorts between the known unsound kinds and the sound line.
+const STEPLOG_ORDER = [
+  'shallow-history',
+  'budget-exhausted',
+  'attribution-failed',
+  '(other unsound)',
+  'sound',
+];
+export function reversionStepLogEntries(findings) {
+  const groups = new Map();
+  for (const f of findings || []) {
+    const kind = !f.unsound ? 'sound' : f.unsound;
+    if (!groups.has(kind)) groups.set(kind, []);
+    groups.get(kind).push(f.path);
+  }
+  const rank = (kind) => STEPLOG_ORDER.indexOf(kind in STEPLOG_LABEL ? kind : '(other unsound)');
+  return [...groups.entries()]
+    .sort(([a], [b]) => rank(a) - rank(b))
+    .map(([kind, paths]) => {
+      const label = STEPLOG_LABEL[kind] || `landed-reversion advisory UNSOUND (${kind})`;
+      const shown = paths.slice(0, MAX_RENDERED_FILES).join(', ');
+      const more = paths.length - Math.min(paths.length, MAX_RENDERED_FILES);
+      return `${label}: ${paths.length} file(s) — ${shown}${more ? ` (+${more} more)` : ''}`;
+    });
+}
+
+function budgetWarnBlock(findings, masterRef) {
+  const shown = removedRows(findings, masterRef);
+  return (
+    `landed-work-reversion lint: did NOT check ${findings.length} candidate file(s) — the ` +
+    `attribution walk spent its time budget before reaching them (plan 4641). These files have ` +
+    `NO verdict, which is not the same as a clean one. Nothing here blocks the land (plan 3832).\n` +
+    `${shown.join('\n')}\n` +
+    `To check them, run \`node scripts/coord/assert-no-landed-reversion.mjs <worktree>\`, which ` +
+    `has no time budget.`
+  );
+}
+
+function shallowWarnBlock(findings, masterRef) {
+  const rows = removedRows(findings || [], masterRef).join('\n');
   return (
     `landed-work-reversion lint: could NOT judge ${(findings || []).length} file(s) — this is a ` +
     `SHALLOW clone, so the attribution walk would name whichever plan the graft boundary commit ` +
@@ -1547,7 +2111,9 @@ export async function main(argv) {
     return 0;
   }
 
-  const findings = detectLandedReversion(wtPath, { masterRef });
+  // plan 4641: a deliberate manual probe has no landing queue behind it, so it runs unbudgeted —
+  // it is where unsoundWarnBlock sends an operator whose land ran out of budget.
+  const findings = detectLandedReversion(wtPath, { masterRef, budgetMs: Infinity });
   // plan 2908 T1/E2 (review db9384): the CLI splits exactly as done-worktree's preflight does —
   // an unsound finding is a WARN on stderr, never a non-zero exit. Exiting 1 on "cannot judge"
   // would recreate, in the standalone entry point, the cry-wolf habit plan 2908 set out to end

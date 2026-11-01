@@ -1,7 +1,7 @@
 // scripts/coord/parse-flags.mjs — the ONE shared value-aware flag parser (plan 1769), extracted
 // from coord-git.mjs by plan 1777 so ADOPTED coord files can import it. coord-git.mjs
 // re-exports it, so every pre-1777 vetapp importer is unchanged; the extraction exists
-// because siblings adopt some parseFlags CONSUMERS (landing-lock.mjs, stamp-exec-model.mjs
+// because siblings adopt some parseFlags CONSUMERS (stamp-exec-model.mjs
 // — see coord.config.json) while their coord-git.mjs is a deliberately slim local shim that
 // is NOT byte-synced. Import rule: an ADOPTED file imports parseFlags from HERE (this file
 // is itself adopted, so the import resolves in every sibling); vetapp-only files may keep
@@ -64,7 +64,20 @@
 // through to a silent default — the next-plan-id silent-peek regression (review 1777 [1]).
 // The rest of argv parses normally. `cmd` is undefined only when argv holds nothing but
 // leading booleans.
-export function parseFlags(argv, spec = {}) {
+// Opt-in strict grammar (plan 5394): subcommands[name] declares min/max, choices
+// (an array of allowed values per positional index), value/boolean/multi/optional names,
+// and may override strict rules below. Non-subcommand arity uses positionals:{min,max}.
+// defaultCommand selects the grammar for an omitted cmd (without changing returned cmd).
+// domains[name]: {pattern, oneOf, int:true | seconds:true, min, max}; numeric domains
+// VALIDATE ONLY, retaining strings. aliases[name] canonicalises before oneOf validation.
+// required:[name], exclusive:[[name]], requires:{name:name|[name]} constrain presence.
+// requireValues validates every value/multi occurrence; list:[name] splits comma values,
+// trims and drops empties. refuseFlagValues: true rejects next-token values starting
+// with '-' after trimming; 'long' rejects only '--', accepting '- note' and '-5'.
+// Joined '=' values escape both refusal modes. retired:{'--flag'|'verb':hint} supplies
+// retirement errors. usage (or spec.usage) appends one usage line to every strict error.
+// Legacy parsing is unchanged.
+function parseFlagsUnchecked(argv, spec = {}) {
   const {
     label = 'args',
     value = [],
@@ -124,7 +137,7 @@ export function parseFlags(argv, spec = {}) {
       i++;
     }
     const cmd = argv[i]; // verbatim — may be flag-shaped or undefined; see the doc block above
-    const rest = parseFlags(argv.slice(cmd === undefined ? i : i + 1), {
+    const rest = parseFlagsUnchecked(argv.slice(cmd === undefined ? i : i + 1), {
       ...spec,
       subcommand: false,
     });
@@ -189,10 +202,171 @@ export function parseFlags(argv, spec = {}) {
         throw new Error(`${label}: flag --${name} takes no value (got "${a}")`);
       flags[name] = true;
     } else {
+      const retired = spec.strict?.retired?.[`--${name}`];
+      if (retired !== undefined) throw new Error(`${label}: --${name} is retired: ${retired}`);
       throw new Error(`${label}: ${unknownFlagMsg(a)}`);
     }
   }
   return { positionals, flags };
+}
+
+function strictError(spec, what) {
+  const usage = spec.strict?.usage ?? spec.usage;
+  return new Error(`${spec.label ?? 'args'}: ${what}${usage ? `. usage: ${usage}` : ''}`);
+}
+
+export function parseFlags(argv, spec = {}) {
+  if (!spec.strict) return parseFlagsUnchecked(argv, spec);
+  const kinds = ['value', 'boolean', 'multi', 'optional'];
+  const grammar = { ...spec, requireValues: false };
+  for (const kind of kinds) {
+    grammar[kind] = [
+      ...new Set([
+        ...(spec[kind] ?? []),
+        ...Object.values(spec.strict.subcommands ?? {}).flatMap((cmd) => cmd[kind] ?? []),
+      ]),
+    ];
+  }
+  let result;
+  try {
+    result = parseFlagsUnchecked(argv, grammar);
+  } catch (error) {
+    const prefix = `${spec.label ?? 'args'}: `;
+    const what = error.message.startsWith(prefix)
+      ? error.message.slice(prefix.length)
+      : error.message;
+    throw strictError(spec, what);
+  }
+  validateStrict(argv, spec, grammar, result);
+  return result;
+}
+
+function validateStrict(argv, spec, grammar, result) {
+  const fail = (what) => {
+    throw strictError(spec, what);
+  };
+  const { cmd, positionals, flags } = result;
+  let rules = spec.strict;
+  const retired = rules.retired ?? {};
+  for (const verb of [cmd, ...positionals]) {
+    if (verb !== undefined && Object.hasOwn(retired, verb))
+      fail(`${verb} is retired: ${retired[verb]}`);
+  }
+  for (const name of Object.keys(flags)) {
+    const flag = `--${name}`;
+    if (Object.hasOwn(retired, flag)) fail(`${flag} is retired: ${retired[flag]}`);
+  }
+  if (spec.subcommand && rules.subcommands) {
+    // Missing command preserves callers' existing default-command convention.
+    const name = cmd ?? rules.defaultCommand;
+    const command = Object.hasOwn(rules.subcommands, name) ? rules.subcommands[name] : undefined;
+    if (!command) fail(`unknown command ${JSON.stringify(cmd)}`);
+    rules = { ...rules, ...command, positionals: command.positionals ?? command };
+    const allowed = new Set(
+      ['value', 'boolean', 'multi', 'optional'].flatMap((kind) => command[kind] ?? []),
+    );
+    for (const name of Object.keys(flags)) {
+      if (!allowed.has(name))
+        fail(`flag --${name} is not allowed for ${cmd ?? rules.defaultCommand}`);
+    }
+  }
+  const arity = rules.positionals ?? {};
+  if (positionals.length < (arity.min ?? 0))
+    fail(`expected at least ${arity.min} positional arguments`);
+  if (positionals.length > (arity.max ?? Infinity))
+    fail(`expected at most ${arity.max} positional arguments`);
+  for (const [index, choices] of Object.entries(arity.choices ?? {})) {
+    if (positionals[index] !== undefined && !choices.includes(positionals[index]))
+      fail(
+        `invalid positional ${Number(index) + 1} ${JSON.stringify(positionals[index])}. One of: ${choices.join(', ')}`,
+      );
+  }
+  // Inspect occurrences, not just the merged result: repeats must not hide missing values.
+  let start = 0;
+  if (spec.subcommand) {
+    while (start < argv.length) {
+      const token = argv[start];
+      const name = token.startsWith('--') ? token.slice(2) : spec.alias?.[token.slice(1)];
+      if (!(grammar.boolean ?? []).includes(name)) break;
+      start++;
+    }
+    if (start < argv.length) start++;
+  }
+  for (let i = start; i < argv.length; i++) {
+    const token = argv[i];
+    if (!token.startsWith('-') || token === '-') continue;
+    const eq = token.startsWith('--') ? token.indexOf('=') : -1;
+    const name = token.startsWith('--')
+      ? token.slice(2, eq < 0 ? undefined : eq)
+      : spec.alias?.[token.slice(1)];
+    const values = [];
+    if ((grammar.value ?? []).includes(name)) {
+      values.push(eq < 0 ? argv[++i] : token.slice(eq + 1));
+    } else if ((grammar.multi ?? []).includes(name)) {
+      if (eq >= 0) values.push(token.slice(eq + 1));
+      while (i + 1 < argv.length && !argv[i + 1].startsWith('--')) values.push(argv[++i]);
+    } else continue;
+    if (rules.requireValues ?? spec.requireValues) {
+      if (!values.length || values.some((value) => value === undefined || !value.trim()))
+        fail(`flag --${name} is missing its value`);
+    }
+    if (rules.refuseFlagValues) {
+      for (const value of eq < 0 ? values : values.slice(1)) {
+        if (value?.trim().startsWith(rules.refuseFlagValues === 'long' ? '--' : '-'))
+          fail(`--${name} was given the flag-shaped value "${value}" — its real value is missing`);
+      }
+    }
+  }
+  for (const name of rules.required ?? [])
+    if (!Object.hasOwn(flags, name)) fail(`missing required flag --${name}`);
+  for (const group of rules.exclusive ?? []) {
+    if (group.filter((name) => Object.hasOwn(flags, name)).length > 1)
+      fail(`flags ${group.map((name) => `--${name}`).join(', ')} are mutually exclusive`);
+  }
+  for (const [name, needs] of Object.entries(rules.requires ?? {})) {
+    if (Object.hasOwn(flags, name))
+      for (const need of [needs].flat()) {
+        if (!Object.hasOwn(flags, need)) fail(`flag --${name} requires --${need}`);
+      }
+  }
+  for (const name of rules.list ?? []) {
+    if (Object.hasOwn(flags, name))
+      flags[name] = [flags[name]]
+        .flat()
+        .flatMap((v) => String(v).split(','))
+        .map((v) => v.trim())
+        .filter(Boolean);
+  }
+  for (const [name, domain] of Object.entries(rules.domains ?? {})) {
+    if (!Object.hasOwn(flags, name)) continue;
+    const validate = (raw) => {
+      const aliases = rules.aliases?.[name];
+      const value = aliases && Object.hasOwn(aliases, raw) ? aliases[raw] : raw;
+      if (domain.pattern) {
+        const pattern = new RegExp(domain.pattern.source, domain.pattern.flags);
+        if (!pattern.test(value)) fail(`invalid --${name} ${JSON.stringify(value)}`);
+      }
+      if (domain.oneOf) {
+        try {
+          assertOneOf(value, domain.oneOf, { label: `--${name}` });
+        } catch (error) {
+          fail(error.message);
+        }
+      }
+      if (domain.int || domain.seconds) {
+        const valid = domain.int
+          ? /^[+-]?\d+$/.test(value)
+          : /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value);
+        const number = Number(value);
+        if (!valid || !Number.isFinite(number) || (domain.int && !Number.isSafeInteger(number)))
+          fail(`--${name} must be ${domain.int ? 'an integer' : 'seconds'}`);
+        if (number < (domain.min ?? -Infinity) || number > (domain.max ?? Infinity))
+          fail(`--${name} is outside min/max bounds`);
+      }
+      return value;
+    };
+    flags[name] = Array.isArray(flags[name]) ? flags[name].map(validate) : validate(flags[name]);
+  }
 }
 
 // plan 2514: the shared closed-vocabulary CLI-flag validator — one throw shape for every

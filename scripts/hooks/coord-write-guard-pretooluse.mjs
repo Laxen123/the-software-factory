@@ -1,24 +1,18 @@
 #!/usr/bin/env node
+import { stripQuotes } from './lib/shell-segments.mjs';
 // scripts/hooks/coord-write-guard-pretooluse.mjs — PreToolUse hook (plan 1655).
 //
 // Proactive twin of scripts/check-coordination-branch.mjs's husky pre-commit
 // guard: intercepts a `git add`/`git commit` touching a guarded coordination
-// path (docs/handoff/**, docs/INDEX.md, docs/superpowers/plans/**, wiki/**,
+// path (session/rolling handoff, docs/INDEX.md, wiki/**,
 // WIKI.md) BEFORE the Bash tool call even runs, importing the SAME
-// classification (coordinationRx/WIKI_RX/classifyBlock/classifyDetachedMain/
-// isMainCheckout/filterMergeInheritedPaths) and messages (formatBlockMessage,
-// formatDetachedMainMessage) as the real guard — zero drift, and the
+// classification (coordinationRx/WIKI_RX/classifyBlock/
+// isMainCheckout/filterMergeInheritedPaths) and messages (formatBlockMessage) as the real guard — zero drift, and the
 // sanctioned-tools cheat sheet reaches the model before it wastes a round-trip
 // on a doomed `git commit`, instead of only after husky rejects it (the
 // plan-1542 landing-session detour this hook exists to shorten).
 //
-// TWO refuses, both mirrored from the pre-commit guard:
-//   - the coordination/wiki PATH block (classifyBlock), and
-//   - the plan-2391 DETACHED-MAIN block (classifyDetachedMain), which is
-//     path-INDEPENDENT: on a detached main checkout every commit is silently
-//     lost by the next `pull --rebase`, whatever it touches. Mirroring it here
-//     is what keeps the "zero drift" claim above true (plan-2391 review
-//     finding koku0o: the guard grew the refuse and this hook did not).
+// The coordination/wiki path block (classifyBlock) mirrors the pre-commit guard.
 //
 // Scope: only `git add` / `git commit`. NOT `git push`/`merge` — those are
 // already covered by worktree-guard.sh, and by the time a push happens the
@@ -65,15 +59,13 @@ import { fileURLToPath } from 'node:url';
 import {
   coordinationRx,
   classifyBlock,
-  classifyDetachedMain,
-  formatDetachedMainMessage,
   isMainCheckout,
   filterMergeInheritedPaths,
   formatBlockMessage,
 } from '../coord/check-coordination-branch.mjs';
 import { normalizeRel } from '../coord/main-checkout-allowlist.mjs';
 import { loadCoordConfig } from '../coord/coord-config.mjs';
-import { denyEnvelope, runHookCli } from './lib/loader-common.mjs';
+import { denyEnvelope, runIfMain } from './lib/loader-common.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, '..', '..');
@@ -104,14 +96,6 @@ const GIT_COMMIT_RE = new RegExp(`git\\s+${DASH_C}commit\\b`);
 // let "...BOARD_GUARD_OVERRIDE=1..." embedded in a quoted commit MESSAGE
 // silently disarm the guard).
 const OVERRIDE_RE = /(^|[;&|(])\s*BOARD_GUARD_OVERRIDE=1(?=\s|$)/;
-
-function stripQuotes(tok) {
-  const t = tok.trim();
-  if (t.length >= 2 && ((t[0] === '"' && t.at(-1) === '"') || (t[0] === "'" && t.at(-1) === "'"))) {
-    return t.slice(1, -1);
-  }
-  return t;
-}
 
 // Repo-relative, forward-slashed path for classifyBlock's anchors. An
 // ABSOLUTE token (or a relative one that resolves outside `repoRoot` once
@@ -296,30 +280,6 @@ export function evaluate(cmd, env = process.env, { repoRoot = REPO_ROOT } = {}) 
   if (branchRaw == null) return null; // not a git repo / rev-parse can't resolve HEAD — allow
   const branch = branchRaw.trim();
 
-  // plan 2391 review (finding koku0o): this hook's header promises the SAME classification as
-  // scripts/check-coordination-branch.mjs, "zero drift". The pre-commit guard gained an
-  // unconditional detached-MAIN refuse; without mirroring it here the hook stopped refusing a
-  // doomed commit proactively — the exact wasted round-trip it exists to shorten. Note it is
-  // deliberately PATH-INDEPENDENT (mirroring the real guard's own ordering, where the refuse
-  // comes BEFORE the staged-set scan): on a detached main checkout ANY commit is lossy, not
-  // only one touching a coordination path. Scoped to `git commit` — a bare `git add` stages
-  // nothing lossy, and blocking it would be noise.
-  if (GIT_COMMIT_RE.test(scanCmd)) {
-    const detached = classifyDetachedMain(branch, effectiveEnv, {
-      mainCheckout: isMainCheckout(cwd),
-    });
-    if (detached) {
-      const readRef = (ref) => {
-        const out = git(['rev-parse', '--verify', '--quiet', ref], cwd, { nullOnError: true });
-        return out ? out.trim() || null : null;
-      };
-      return {
-        res: { ...detached, headSha: readRef('HEAD'), masterSha: readRef('refs/heads/master') },
-        branch,
-      };
-    }
-  }
-
   const paths = candidatePaths(scanCmd, cwd, repoRoot);
   if (paths.length === 0) return null;
   const rx = coordinationRx(loadCoordConfig(repoRoot).paths);
@@ -335,9 +295,7 @@ export function evaluate(cmd, env = process.env, { repoRoot = REPO_ROOT } = {}) 
 // One message per block MODE, both single-sourced from check-coordination-branch.mjs so the
 // PreToolUse text and the husky rejection text stay byte-identical (plan 2391 finding koku0o).
 export function formatHitMessage(hit) {
-  return hit.res.mode === 'detached-main'
-    ? formatDetachedMainMessage(hit.res.headSha, hit.res.masterSha).join('\n')
-    : formatBlockMessage(hit.res, hit.branch).join('\n');
+  return formatBlockMessage(hit.res, hit.branch).join('\n');
 }
 
 // The hook's whole outcome as DATA (plan 4238): the deny envelope it would print, or
@@ -353,11 +311,4 @@ export function evaluateHook(payload) {
   return denyEnvelope(formatHitMessage(hit));
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  try {
-    await runHookCli(evaluateHook);
-  } catch {
-    // fail open — a tool hook must never break the turn
-  }
-  process.exit(0);
-}
+await runIfMain(import.meta.url, evaluateHook);

@@ -1,25 +1,12 @@
-// scripts/lint-plan-index.test.mjs (plan 1371 D7)
-// Pure-core tests for findStageFolderViolations — the stage/folder invariant added to
-// lint-plan-index.mjs: pending-approval/ must hold ONLY `stage: stub` plans. The other
-// two lint-plan-index checks (build-index --check, archive-consistency) shell out to a
-// real git repo and are exercised only indirectly (via the coord pre-push suite); this
-// new check is deliberately pure (entries in, violation strings out) so it can be pinned
-// here without spinning up a scratch repo.
+// The exported record checks are also called by board-write-gate. Path and
+// attribution checks run through the CLI in a self-contained fixture repository.
 import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import {
-  findStageFolderViolations,
-  findInheritedPremisesViolations,
-  boundArchiveRegion,
-  checkIndexStale,
-  findNestingViolations,
-  findDuplicateIdViolations,
-  checkDuplicateIdInvariant,
-  GRANDFATHERED_DUPLICATE_ID_PATHS,
-} from './lint-plan-index.mjs';
+import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { findStageFolderViolations, findInheritedPremisesViolations } from './lint-plan-index.mjs';
+import { makeIsolatedRepo } from '../test-helpers/isolated-plan-repo.mjs';
 
 // ── findInheritedPremisesViolations (plan 3943) ────────────────────────────
 // Pure core, same in/out shape as findStageFolderViolations above: a `program:` child in
@@ -53,7 +40,7 @@ test('findInheritedPremisesViolations: the section satisfies it (heading anywher
     ...PROGRAM_CHILD,
     '## Inherited premises',
     '',
-    '- phase_judges runs before phase_apply (run-batch.py:17917 / :17961).',
+    '- phase_judges runs before phase_apply (thin/lib_thin_run.py:17917 / :17961).',
     '',
   ].join('\n');
   assert.deepEqual(
@@ -146,7 +133,7 @@ test('findInheritedPremisesViolations [review-2]: a section whose ONLY content i
     '## Inherited premises',
     '',
     '```md',
-    '- phase_judges runs before phase_apply (run-batch.py:17917 / :17961).',
+    '- phase_judges runs before phase_apply (thin/lib_thin_run.py:17917 / :17961).',
     '```',
     '',
   ].join('\n');
@@ -163,7 +150,7 @@ test('findInheritedPremisesViolations [review-2]: a real premise line PLUS a fen
     ...PROGRAM_CHILD,
     '## Inherited premises',
     '',
-    '- phase_judges runs before phase_apply (run-batch.py:17917 / :17961).',
+    '- phase_judges runs before phase_apply (thin/lib_thin_run.py:17917 / :17961).',
     '',
     '```md',
     '(an illustration of the shape)',
@@ -306,279 +293,6 @@ test('findStageFolderViolations: multiple violations across multiple entries are
   assert.ok(v.some((m) => m.includes('508-Other-c.md')));
 });
 
-// --- findNestingViolations (plan 2678, category-subfolder nesting) -----------
-// Pure over a repo-relative path list — no fixture repo needed. A plan sits flat
-// under its status folder, or ONE level down in a lowercase [a-z0-9-]+ category
-// folder; two levels of nesting, an uppercase category, or ANY category under the
-// flat-only archive/ are each a lint failure. Without this check the rule would be
-// documentation only — an illegal path would still enumerate (classifyPlanRel makes
-// it VISIBLE, never skips it) into INDEX bullets / board refs nobody validated.
-
-test('findNestingViolations: a flat corpus is clean', () => {
-  const paths = [
-    'docs/superpowers/plans/ready/900-Infra-a.md',
-    'docs/superpowers/plans/in-progress/901-Infra-b.md',
-  ];
-  assert.deepEqual(findNestingViolations(paths), []);
-});
-
-test('findNestingViolations: a legal one-level category folder is clean', () => {
-  const paths = ['docs/superpowers/plans/ready/infra/902-Infra-c.md'];
-  assert.deepEqual(findNestingViolations(paths), []);
-});
-
-test('findNestingViolations: two levels of category nesting is EXACTLY one violation matching /EXACTLY one/', () => {
-  const paths = ['docs/superpowers/plans/ready/infra/sub/903-Infra-d.md'];
-  const v = findNestingViolations(paths);
-  assert.equal(v.length, 1);
-  assert.match(v[0], /EXACTLY one/);
-});
-
-test('findNestingViolations: an uppercase category folder is a violation matching /lowercase/', () => {
-  const paths = ['docs/superpowers/plans/ready/Infra/904-Infra-e.md'];
-  const v = findNestingViolations(paths);
-  assert.equal(v.length, 1);
-  assert.match(v[0], /lowercase/);
-});
-
-test('findNestingViolations: a category folder under the flat-only archive/ is a violation matching /stays FLAT/', () => {
-  const paths = ['docs/superpowers/plans/archive/infra/905-Infra-f.md'];
-  const v = findNestingViolations(paths);
-  assert.equal(v.length, 1);
-  assert.match(v[0], /stays FLAT/);
-});
-
-// --- driftIsInherited (plan 1650, layer 2) -----------------------------------
-// Attribution is exact: a non-master branch whose own commits (merge-base with
-// origin/master → HEAD) touched NONE of the generated-INDEX inputs, with a clean
-// working tree over them, carries any found violation verbatim from master —
-// inherited, tolerated with a WARN. Master, detached HEAD, an input-touching
-// branch, local working-tree dirt, and every git failure stay STRICT
-// (fail-closed). Driven through the _exec seam; each fake asserts the git calls
-// it expects so a reordering of the plumbing shows up here.
-
-import { driftIsInherited, INDEX_INPUT_PATHSPECS } from './lint-plan-index.mjs';
-import { fakeExec } from '../fake-git-exec.mjs';
-
-test('driftIsInherited: worktree branch, inputs untouched + clean tree → inherited (true)', () => {
-  const _exec = fakeExec({
-    'rev-parse': 'worktree-1650-x\n',
-    'merge-base': 'abc123\n',
-    diff: '', // exit 0 ⇔ untouched
-    status: '', // clean working tree over the pathspecs
-  });
-  assert.equal(driftIsInherited({ _exec }), true);
-  assert.ok(
-    _exec.calls.some((c) => c.includes('diff --quiet abc123 HEAD --')),
-    'attribution must diff merge-base..HEAD over the input pathspecs',
-  );
-  assert.ok(
-    !_exec.calls.some((c) => c.startsWith('fetch')),
-    'no network fetch — a stale local origin/master only moves the answer toward strict',
-  );
-});
-
-test('plan 1650 review [0]: INDEX_INPUT_PATHSPECS pins the GENERATOR code, not just the data', () => {
-  for (const gen of [
-    'scripts/build-index.mjs',
-    'scripts/coord/build-index-lib.mjs',
-    'scripts/lint-plan-index.mjs',
-    // plan 1664 review [0]/[1]: the git-attribution engine itself, extracted out of this
-    // file, must stay an input — a branch weakening it must not grade its own change.
-    'scripts/coord/drift-attribution-lib.mjs',
-    'coord.config.json',
-    'docs/INDEX.md',
-  ]) {
-    assert.ok(
-      INDEX_INPUT_PATHSPECS.includes(gen),
-      `${gen} must be an attribution input — a branch changing generation semantics owns its drift`,
-    );
-  }
-});
-
-test('plan 1650 review [1]/[2]: local working-tree dirt over the inputs → strict (false)', () => {
-  const _exec = fakeExec({
-    'rev-parse': 'worktree-1650-x\n',
-    'merge-base': 'abc123\n',
-    diff: '',
-    status: ' M docs/superpowers/plans/pending-approval/999-DQ-x.md\n', // uncommitted local edit
-  });
-  assert.equal(driftIsInherited({ _exec }), false);
-});
-
-test('driftIsInherited: branch touched a plan-doc input → strict (false)', () => {
-  const _exec = fakeExec({
-    'rev-parse': 'worktree-1650-x\n',
-    'merge-base': 'abc123\n',
-    diff: () => {
-      const e = new Error('exit 1');
-      e.status = 1;
-      throw e;
-    },
-  });
-  assert.equal(driftIsInherited({ _exec }), false);
-});
-
-test('driftIsInherited: master stays strict — a master push can heal in the same motion', () => {
-  const _exec = fakeExec({ 'rev-parse': 'master\n' });
-  assert.equal(driftIsInherited({ _exec }), false);
-  assert.equal(_exec.calls.length, 1, 'must short-circuit before any other git call');
-});
-
-test('driftIsInherited: detached HEAD stays strict', () => {
-  const _exec = fakeExec({ 'rev-parse': 'HEAD\n' });
-  assert.equal(driftIsInherited({ _exec }), false);
-});
-
-test('driftIsInherited: unresolvable origin/master (no merge-base) → strict, fail-closed', () => {
-  const _exec = fakeExec({
-    'rev-parse': 'worktree-1650-x\n',
-    'merge-base': () => {
-      throw new Error('fatal: no merge base');
-    },
-  });
-  assert.equal(driftIsInherited({ _exec }), false);
-});
-
-test('driftIsInherited: rev-parse failure → strict', () => {
-  const _exec = fakeExec({
-    'rev-parse': () => {
-      throw new Error('not a git repo');
-    },
-  });
-  assert.equal(driftIsInherited({ _exec }), false);
-});
-
-// plan 1669: driftIsInherited's own `env` default is `{}`, never `process.env` — every
-// test above calls `driftIsInherited({ _exec })` with no `env`, so this pins that the
-// wrapper does NOT fall back to reading the ambient process environment (which
-// `.husky/pre-push` may have populated with COORD_DRIFT_BRANCH/COORD_DRIFT_BASE for the
-// shared rev-parse/merge-base optimization) — only main()'s real call site opts in.
-test('driftIsInherited: env threads through to the shared core, skipping its rev-parse/merge-base', () => {
-  const _exec = fakeExec({
-    diff: '',
-    status: '',
-    // no rev-parse/merge-base handlers — calling either would throw here
-  });
-  assert.equal(
-    driftIsInherited({
-      _exec,
-      env: { COORD_DRIFT_BRANCH: 'worktree-1669-x', COORD_DRIFT_BASE: 'abc123' },
-    }),
-    true,
-  );
-  assert.equal(_exec.calls.length, 2, 'only diff + status — rev-parse/merge-base came from env');
-});
-
-// --- checkArchiveConsistency return shape (plan 1650 review [1]) --------------
-// The untracked-on-disk strand (245-DQ class) is flagged out-of-band so main() can
-// refuse to tolerate it: it lives only in THIS working tree (gitignored — invisible
-// to git diff AND git status), so it can never be "inherited master drift".
-
-import { checkArchiveConsistency } from './lint-plan-index.mjs';
-
-test('checkArchiveConsistency returns { code, untrackedStrand } (object, not a bare int)', () => {
-  const res = checkArchiveConsistency();
-  assert.equal(typeof res, 'object');
-  assert.ok('code' in res && 'untrackedStrand' in res);
-});
-
-// --- boundArchiveRegion (plan 2052 R2) -----------------------------------------
-// The archive-narrative region's real shape today: a paragraph anchor, some
-// `- \`name.md\`` bullet lines, zero interior headings, until `## Reference` far
-// below — this is the parity case (byte-identical to the old level-blind
-// `region.search(/\n#{1,6} /)` for any input that never mixes heading levels).
-// `afterPlansEnd` + `fromIndex` are passed SEPARATELY (never pre-sliced) so
-// nextHeadingBoundary's fence-tracking always sees the text's true start —
-// review finding, plan 2052.
-
-test('boundArchiveRegion: parity — bounds at the next heading of level <= 2, real-shape input', () => {
-  const region =
-    'Moved to `docs/superpowers/plans/archive/`:\n\n- `100-Other-x.md`\n- `200-Other-y.md`\n\n## Reference\n\nmore stuff\n';
-  assert.equal(boundArchiveRegion(region, 0), region.slice(0, region.indexOf('## Reference')));
-});
-
-test('boundArchiveRegion: no interior heading at all — returns the region unchanged', () => {
-  const region = 'Moved to `docs/superpowers/plans/archive/`:\n\n- `100-Other-x.md`\n';
-  assert.equal(boundArchiveRegion(region, 0), region);
-});
-
-// The live fence hazard (plan 2052 R1), transplanted into the archive-narrative shape:
-// a stray fenced block whose interior "# comment" line must not be misread as an H1
-// terminator (dependencies.md carries exactly this shape in its own ## Dependencies
-// section — see build-index-lib.test.mjs for the primitive-level version of this case).
-test('boundArchiveRegion: a "#"-line inside a fence does not terminate the region early', () => {
-  const region =
-    'Moved to `docs/superpowers/plans/archive/`:\n\n- `100-Other-x.md`\n\n```notes\n# not a heading\n```\n\n## Reference\n\nmore\n';
-  assert.equal(boundArchiveRegion(region, 0), region.slice(0, region.indexOf('## Reference')));
-});
-
-// The pre-slicing bug this signature exists to prevent (review finding, plan 2052): a
-// fence opened BEFORE the intro paragraph (inside the generated Plans-bullet region) and
-// closed AFTER it, inside the archive narrative itself. Passing a pre-sliced substring
-// starting at the intro paragraph would never see the fence open, then misread its close
-// delimiter as re-opening a fence — silently swallowing the real "## Reference" boundary.
-test('boundArchiveRegion: a fence opened BEFORE fromIndex and closed after it is tracked correctly', () => {
-  const afterPlansEnd =
-    '```stray\nMoved to `docs/superpowers/plans/archive/`:\n\n- `100-Other-x.md`\n```\n\n## Reference\n\nmore\n';
-  const fromIndex = afterPlansEnd.indexOf('Moved to');
-  // The fence is still open at fromIndex, so the intro line + bullet are fenced content —
-  // the boundary must land on the REAL "## Reference", not misfire on the closing "```".
-  assert.equal(
-    boundArchiveRegion(afterPlansEnd, fromIndex),
-    afterPlansEnd.slice(fromIndex, afterPlansEnd.indexOf('## Reference')),
-  );
-});
-
-// --- push telemetry (plan 1731) -----------------------------------------------
-// makeInheritedDriftChecker builds the SAME memoized, telemetry-marking lazy wrapper
-// main() uses over inheritedDrift() — pinned here as a pure unit test (injectable
-// computeFn/env) so the "mark 'index' exactly once, at the point of consulting
-// attribution, regardless of outcome" contract doesn't need an end-to-end git-repo
-// drive of main() (which shells out to build-index --check + real git).
-
-import { makeInheritedDriftChecker } from './lint-plan-index.mjs';
-
-test('plan 1731: makeInheritedDriftChecker marks the "index" hit exactly once despite repeated (memoized) calls', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'lint-index-telem-'));
-  const hitsFile = join(dir, 'hits.txt');
-  try {
-    const check = makeInheritedDriftChecker(() => true, {
-      COORD_PUSH_TELEMETRY_HITS_FILE: hitsFile,
-    });
-    assert.equal(check(), true);
-    assert.equal(check(), true);
-    assert.equal(check(), true);
-    assert.equal(readFileSync(hitsFile, 'utf8'), 'index\n', 'exactly one marker line, not three');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('plan 1731: makeInheritedDriftChecker marks the hit even when the outcome resolves STRICT (false)', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'lint-index-telem-'));
-  const hitsFile = join(dir, 'hits.txt');
-  try {
-    const check = makeInheritedDriftChecker(() => false, {
-      COORD_PUSH_TELEMETRY_HITS_FILE: hitsFile,
-    });
-    assert.equal(check(), false);
-    assert.equal(
-      readFileSync(hitsFile, 'utf8'),
-      'index\n',
-      'a strict (non-inherited) outcome is still a "hit" — attribution was consulted',
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('plan 1731: makeInheritedDriftChecker is a complete no-op on telemetry when the env var is absent', () => {
-  const check = makeInheritedDriftChecker(() => true, {});
-  assert.doesNotThrow(() => check());
-  assert.equal(check(), true, 'the underlying memoized computation is unaffected');
-});
-
 // plan 2034 (R4a): waiting-grill/ admits BOTH stages — a plan can be parked for
 // grilling before spec-pass (stub) or after (specced, when execution surfaced new
 // operator questions). The stage/folder invariant is pending-approval-scoped by
@@ -604,112 +318,216 @@ test('findStageFolderViolations: a stub plan in waiting-grill/ never flags (plan
   assert.deepEqual(findStageFolderViolations(entries), []);
 });
 
-// --- checkIndexStale (plan 2099 — self-diagnosing a stale worktree checkout) --------
-// The full attribution matrix (master/HEAD/rev-parse-fail/etc.) is pinned once in
-// drift-attribution-lib.test.mjs's checkWorktreeCoordDocStale suite; these tests confirm
-// THIS gate's wrapper reads its OWN worktree copy of docs/INDEX.md off disk (unlike
-// lint-board.mjs's checkBoardStale, which takes the already-read content as a param —
-// neither of lint-plan-index.mjs's two call sites already holds the raw text in hand)
-// and diffs it against origin/master's copy through the same fakeExec seam.
-
-function withIndexFile(content, fn) {
-  const dir = mkdtempSync(join(tmpdir(), 'lint-index-stale-'));
-  try {
-    mkdirSync(join(dir, 'docs'), { recursive: true });
-    writeFileSync(join(dir, 'docs', 'INDEX.md'), content);
-    return fn(dir);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+function fixture(options = {}) {
+  const repo = makeIsolatedRepo({
+    prefix: 'lint-plan-records',
+    basename: '900-Coord-example.md',
+    body: '---\nstage: specced\n---\n\n# Example\n',
+    ...options,
+  });
+  const generated = spawnSync(process.execPath, [repo.toolPath('build-index.mjs')], {
+    cwd: repo.dir,
+    encoding: 'utf8',
+    env: process.env,
+  });
+  assert.equal(generated.status, 0, generated.stderr);
+  return repo;
 }
 
-test('checkIndexStale: worktree docs/INDEX.md differs from origin/master → stale', () => {
-  withIndexFile('stale local INDEX\n', (dir) => {
-    const _exec = fakeExec({
-      'rev-parse': 'worktree-2099-x\n',
-      show: 'fresh master INDEX\n',
-      'rev-list': '5\n',
-    });
-    const result = checkIndexStale({ repoRoot: dir, _exec });
-    assert.deepEqual(result, { stale: true, commitsBehind: 5 });
+function lint(repo, ...args) {
+  // Current plan readers consume published authority. Publish only staged plan
+  // fixtures; working-tree/spec edits remain inputs to their separate doc checks.
+  if (repo.g('diff', '--cached', '--name-only', '--', 'docs/superpowers/plans').trim()) {
+    repo.g('commit', '-qm', 'publish plan fixture');
+    repo.g('push', '-q', 'origin', 'HEAD:master');
+  }
+  // Pre-push may export attribution for the real checkout; fixtures own their refs.
+  const env = { ...process.env };
+  delete env.COORD_DRIFT_BRANCH;
+  delete env.COORD_DRIFT_BASE;
+  const result = spawnSync(process.execPath, [repo.toolPath('lint-plan-index.mjs'), ...args], {
+    cwd: repo.dir,
+    encoding: 'utf8',
+    env,
   });
-});
+  return { code: result.status ?? 1, stdout: result.stdout || '', stderr: result.stderr || '' };
+}
 
-test('checkIndexStale: worktree docs/INDEX.md matches origin/master → not stale', () => {
-  withIndexFile('same content\n', (dir) => {
-    const _exec = fakeExec({
-      'rev-parse': 'worktree-2099-x\n',
-      show: 'same content\n',
-      'rev-list': '0\n',
-    });
-    const result = checkIndexStale({ repoRoot: dir, _exec });
-    assert.deepEqual(result, { stale: false, commitsBehind: null });
-  });
-});
+function addPlan(repo, rel, content = '# Example\n') {
+  const path = join(repo.dir, rel);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+  repo.g('add', rel);
+}
 
-test('checkIndexStale: master branch never diagnosed as stale', () => {
-  withIndexFile('anything\n', (dir) => {
-    const _exec = fakeExec({ 'rev-parse': 'master\n' });
-    const result = checkIndexStale({ repoRoot: dir, _exec });
-    assert.deepEqual(result, { stale: false, commitsBehind: null });
-  });
-});
-
-test('checkIndexStale: missing docs/INDEX.md on disk → not stale, fails safe (no crash)', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'lint-index-stale-missing-'));
+test('CLI ignores active INDEX and frozen ledger drift and never changes either file', () => {
+  const repo = fixture();
   try {
-    const _exec = fakeExec({});
-    const result = checkIndexStale({ repoRoot: dir, _exec });
-    assert.deepEqual(result, { stale: false, commitsBehind: null });
-    assert.equal(_exec.calls.length, 0, 'never shells out once the local read already failed');
+    const index =
+      readFileSync(join(repo.dir, 'docs/INDEX.md'), 'utf8') +
+      '\n<!-- INDEX:PLANS-START -->\nObsolete active plan copy.\n<!-- INDEX:PLANS-END -->\n';
+    const ledger =
+      '<!-- INDEX:PLANS-END -->\nMoved to `docs/superpowers/plans/archive/`:\n\n- `900-Coord-example.md` — historical entry.\n';
+    writeFileSync(join(repo.dir, 'docs/INDEX.md'), index);
+    writeFileSync(join(repo.dir, 'docs/PLANS-INDEX.md'), ledger);
+    // An unrelated untracked, invalid plan from another session stays invisible.
+    writeFileSync(
+      join(repo.dir, 'docs/superpowers/plans/pending-approval/901-Coord-foreign.md'),
+      '---\nstage: specced\n---\n',
+    );
+    for (const args of [[], ['--skip-generated-freshness']]) {
+      const result = lint(repo, ...args);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(readFileSync(join(repo.dir, 'docs/INDEX.md'), 'utf8'), index);
+      assert.equal(readFileSync(join(repo.dir, 'docs/PLANS-INDEX.md'), 'utf8'), ledger);
+    }
+    rmSync(join(repo.dir, 'docs/INDEX.md'));
+    rmSync(join(repo.dir, 'docs/PLANS-INDEX.md'));
+    const result = lint(repo, '--skip-generated-freshness');
+    assert.equal(result.code, 0, result.stderr);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    repo.cleanup();
   }
 });
 
-// ── plan 4237 T4: the same-id invariant ──────────────────────────────────────────────────────
-
-test('plan 4237 T4: two plan files sharing an id are flagged; distinct ids, non-plan names and a 4-digit prefix are not', () => {
-  const P = 'docs/superpowers/plans';
-  assert.equal(
-    findDuplicateIdViolations([`${P}/ready/900-Infra-a.md`, `${P}/archive/900-DQ-b.md`], {
-      waivedPaths: [],
-    }).length,
-    1,
-  );
-  assert.deepEqual(
-    findDuplicateIdViolations(
-      [
-        `${P}/ready/900-Infra-a.md`,
-        `${P}/ready/9000-Infra-b.md`, // a longer id sharing the prefix is a different id
-        `${P}/archive/900-addendum-notes.md`, // not plan-shaped (lowercase tag)
-        `${P}/archive/2026-05-17-legacy.md`, // dated legacy name, claims no id
-      ],
-      { waivedPaths: [] },
-    ),
-    [],
-  );
+test('CLI checks SPECS freshness and active filenames without comparing active plan lists', () => {
+  const repo = fixture();
+  try {
+    addPlan(repo, 'docs/superpowers/specs/example.md', '# Example specification\n');
+    const stale = lint(repo);
+    assert.equal(stale.code, 1, stale.stderr);
+    assert.match(stale.stderr, /SPECS.*STALE/);
+    assert.equal(lint(repo, '--skip-generated-freshness').code, 0);
+    repo.g('rm', '-f', 'docs/superpowers/specs/example.md');
+    addPlan(repo, 'docs/superpowers/plans/ready/901-lowercase-bad.md');
+    const invalid = lint(repo);
+    assert.equal(invalid.code, 1, invalid.stderr);
+    assert.match(invalid.stderr, /filename fails PLAN_FILENAME_RX/);
+  } finally {
+    repo.cleanup();
+  }
 });
 
-test('plan 4237 T4: the grandfathered 4232 pair passes, but a THIRD 4232 file is still a duplicate', () => {
-  const P = 'docs/superpowers/plans';
-  const pair = [
-    `${P}/archive/4232-Pipe-stage6-shared-service-tag-meaning.md`,
-    `${P}/waiting-operator/4232-FABLE-Coord-cloud-drains-as-cloud-sessions-spend-promo-credit.md`,
+test('CLI ignores missing/unreadable local projections but reports an authority fetch fault', () => {
+  const repo = fixture();
+  try {
+    const path = join(repo.dir, repo.srcRel);
+    rmSync(path);
+    assert.equal(lint(repo, '--skip-generated-freshness').code, 0);
+    mkdirSync(path);
+    const unreadable = lint(repo, '--skip-generated-freshness');
+    assert.equal(unreadable.code, 0, unreadable.stderr);
+    rmSync(path, { recursive: true });
+    repo.g('remote', 'set-url', 'origin', join(repo.dir, 'missing-origin.git'));
+    const failedGit = lint(repo, '--skip-generated-freshness');
+    assert.notEqual(failedGit.code, 0);
+    assert.match(failedGit.stderr, /fetch|repository|remote/i);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('CLI retains plan record, file list, nesting and duplicate-id validation', async (t) => {
+  const cases = [
+    [
+      'stage/folder',
+      'pending-approval/901-Coord-staged.md',
+      '---\nstage: specced\n---\n',
+      /stage\/folder/,
+    ],
+    [
+      'program premises',
+      'ready/901-Coord-child.md',
+      '---\nprogram: example\n---\n# Child\n',
+      /inherited-premises/,
+    ],
+    [
+      'shallow file',
+      'ready/901-Coord-files.md',
+      '# Files\n\n## Files this plan changes\n\n- `backend/`\n',
+      /files-this-plan-changes/,
+    ],
+    [
+      'glob file',
+      'ready/901-Coord-files.md',
+      '# Files\n\n## Files this plan changes\n\n- `scripts/*.mjs`\n',
+      /files-this-plan-changes/,
+    ],
+    [
+      'empty file list',
+      'ready/901-Coord-files.md',
+      '# Files\n\n## Files this plan changes\n\n',
+      /files-this-plan-changes/,
+    ],
+    ['deep category', 'ready/infra/sub/901-Coord-deep.md', '# Deep\n', /EXACTLY one/],
+    ['uppercase category', 'ready/Infra/901-Coord-case.md', '# Case\n', /lowercase/],
+    ['archive category', 'archive/infra/901-Coord-old.md', '# Old\n', /stays FLAT/],
+    ['duplicate id', 'archive/900-Coord-copy.md', '# Copy\n', /duplicate plan id/],
   ];
-  assert.deepEqual(findDuplicateIdViolations(pair), []);
-  const three = findDuplicateIdViolations([...pair, `${P}/ready/4232-Infra-new.md`]);
-  assert.equal(three.length, 1);
-  assert.match(three[0], /plan id 4232 is carried by 2 files/);
-  assert.ok(GRANDFATHERED_DUPLICATE_ID_PATHS.includes(pair[0]));
-  // review 98b87e/d933f5: a COPY of the waived basename in another folder is not waived
-  const copy = findDuplicateIdViolations([
-    ...pair,
-    `${P}/ready/4232-Pipe-stage6-shared-service-tag-meaning.md`,
-  ]);
-  assert.equal(copy.length, 1, 'the waiver covers the archived path only');
+  const repo = fixture();
+  try {
+    for (const [name, rel, body, expected] of cases) {
+      await t.test(name, () => {
+        const path = `docs/superpowers/plans/${rel}`;
+        addPlan(repo, path, body);
+        try {
+          const result = lint(repo);
+          assert.equal(result.code, 1, result.stderr);
+          assert.match(result.stderr, expected);
+        } finally {
+          repo.g('rm', '-f', path);
+        }
+      });
+    }
+    addPlan(
+      repo,
+      'docs/superpowers/plans/ready/infra/901-Coord-valid.md',
+      '# Valid\n\n## Files this plan changes\n\n- `scripts/example.mjs`\n',
+    );
+    addPlan(repo, 'docs/superpowers/plans/ready/9000-Coord-distinct.md');
+    addPlan(repo, 'docs/superpowers/plans/archive/900-addendum-notes.md');
+    addPlan(repo, 'docs/superpowers/plans/archive/4232-Pipe-stage6-shared-service-tag-meaning.md');
+    addPlan(repo, 'docs/superpowers/plans/waiting-operator/4232-Coord-existing.md');
+    const result = lint(repo);
+    assert.equal(result.code, 0, result.stderr);
+    const third = 'docs/superpowers/plans/ready/4232-Coord-third.md';
+    addPlan(repo, third);
+    assert.equal(lint(repo).code, 1, 'the archive waiver never admits a third matching id');
+    repo.g('rm', '-f', third);
+    addPlan(repo, 'docs/superpowers/plans/ready/4232-Pipe-stage6-shared-service-tag-meaning.md');
+    assert.equal(lint(repo).code, 1, 'copying a waived basename outside archive is not waived');
+  } finally {
+    repo.cleanup();
+  }
 });
 
-test('plan 4237 T4: the real tracked plan tree has no unwaived duplicate id', () => {
-  assert.equal(checkDuplicateIdInvariant(), 0);
+test('CLI tolerates inherited record drift until Phase 4 but rejects local record changes', () => {
+  const repo = fixture({ startFolder: 'pending-approval' });
+  try {
+    assert.equal(lint(repo).code, 1, 'master keeps strict record validation');
+    repo.g('checkout', '-qb', 'worktree-inherited');
+    const hits = join(repo.dir, 'hits.txt');
+    // Documented telemetry output is checked through the CLI environment seam.
+    const prior = process.env.COORD_PUSH_TELEMETRY_HITS_FILE;
+    process.env.COORD_PUSH_TELEMETRY_HITS_FILE = hits;
+    try {
+      const inherited = lint(repo);
+      assert.equal(inherited.code, 0, inherited.stderr);
+      assert.match(inherited.stderr, /inherited master drift/);
+      assert.equal(readFileSync(hits, 'utf8'), 'index\n');
+    } finally {
+      if (prior === undefined) delete process.env.COORD_PUSH_TELEMETRY_HITS_FILE;
+      else process.env.COORD_PUSH_TELEMETRY_HITS_FILE = prior;
+    }
+    writeFileSync(
+      join(repo.dir, 'docs/INDEX.md'),
+      readFileSync(join(repo.dir, 'docs/INDEX.md'), 'utf8') + '\nOrdinary navigation edit\n',
+    );
+    assert.equal(lint(repo).code, 0, 'INDEX edits do not own record drift');
+    writeFileSync(join(repo.dir, repo.srcRel), '---\nstage: specced\n---\n# Local change\n');
+    const local = lint(repo);
+    assert.equal(local.code, 1, 'dirty legacy plan inputs still prevent inherited-drift tolerance');
+  } finally {
+    repo.cleanup();
+  }
 });

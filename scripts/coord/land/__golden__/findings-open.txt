@@ -1,7 +1,5 @@
 EXIT 28
 --- stdout ---
-DRY git -C <dry:demo-slug> rev-parse origin/master
-DRY git -C <dry:demo-slug> rev-parse HEAD
 DRY git -C <dry:demo-slug> rev-parse HEAD
 done-worktree: review seam cleared — verdict BUGS-FOUND, provenance undeclared
 HANDOFF:FINDINGS_OPEN
@@ -14,17 +12,9 @@ HANDOFF:FINDINGS_OPEN
     "main": "<main>",
     "wtPath": "<dry:demo-slug>",
     "landId": "<uuid>",
-    "prepDispatched": false,
-    "prepDispatchedSpeculative": false,
-    "syncSkipped": false,
-    "syncSkipSites": {
-      "preQueue": false,
-      "atHead": false
-    },
-    "worktreeLock": null,
     "lane": "free",
-    "landingClaimed": false,
-    "landingReleased": false,
+    "landingRowSet": false,
+    "landingRowReleased": false,
     "queued": false,
     "dequeued": false,
     "claimReleased": false,
@@ -53,9 +43,6 @@ HANDOFF:FINDINGS_OPEN
     "host": "<host>",
     "session": "<session>",
     "batch": null,
-    "landGateId": "<uuid>",
-    "gatesProven": {},
-    "landGate": null,
     "seedScope": null,
     "preflightTip": null
   }

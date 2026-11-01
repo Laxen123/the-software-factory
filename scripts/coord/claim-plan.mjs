@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { isCloudSession } from './session-env.mjs';
+import { resetCloudHandbacks } from './cloud-land-lib.mjs';
+import { commitOnEmptyTree } from './coord-refs.mjs';
 // scripts/claim-plan.mjs — atomic ref-CAS plan-claim lock (plan 368).
 //
 // A claim is a git ref (`refs/heads/coord/claims/<plan-id>` since plan 3756 — branch-shaped,
@@ -16,35 +19,28 @@
 // the first push at it is rejected non-ff, and the acquire fast-forwards over the tombstone
 // instead — see `acquireRef` for why that keeps exactly one winner.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
   git,
-  gitWithLockRetry,
-  boundedGitWithLockRetry,
   boundedGit,
-  COORD_CHECKOUT_TIMEOUT,
   resolveMain,
   parseFlags,
   isNonFastForward,
-  withCoordCheckout,
-  masterPushSpec,
-  sleepSync,
-  backoffMs,
+  coordWrite,
   errText,
-  isMvBadSource,
-  isNothingToCommit,
-  isPathspecNoMatch,
-  isTransientIndexWrite,
-  isRefLockRace,
   readRemoteRefCommit,
   lsRemoteTimed,
   derivedReadTimeoutMs,
-  LOCK_RX,
+  COORD_PUSH_TIMEOUT_MS,
 } from './coord-git.mjs';
+import { asIo, isIo, ioFromReader } from './tree-io.mjs';
+import { currentPlanIo, readPlanSnapshot, planStoreWrite } from './plan-store-ref.mjs';
+import { boardViewIo, readIntentClaims } from './board-view.mjs';
+import { formatContents } from './format-transform.mjs';
 import { loadCoordConfig, loadCoordConfigAtOrigin, configDirCandidates } from './coord-config.mjs';
 import {
   STATUS_ORDER,
@@ -54,6 +50,7 @@ import {
   readFrontmatterScalar,
   isHighPriorityTier,
   idClaimPattern,
+  claimedIdOfBasename,
 } from './build-index-lib.mjs';
 import {
   upsertRow,
@@ -68,12 +65,8 @@ import {
   LANDING_STATE,
   PAUSED_STATE,
 } from './board-lib.mjs';
-// The in-process INDEX helpers were promoted to the shared build-index module (plan 926)
-// so move-plan can reuse them at the source; claim-plan re-exports the legacy names below
-// (regenIndexContent/indexIsCurrent) for its callers + tests, and wraps healIndexDrift.
-import { healIndexDrift, regenerateIndex } from './build-index.mjs';
-export { regenerateIndex as regenIndexContent, indexIsCurrent } from './build-index.mjs';
-import { extractPlanRefs } from './lint-board.mjs';
+
+import { extractPlanRefs } from './board-lib.mjs';
 import {
   refForPlan,
   planIdOf,
@@ -96,17 +89,17 @@ import {
   resolveExecLane,
   EXEC_LANE_TABLE,
 } from './claim-plan-lib.mjs';
+// plan 4551: the claude lane's run-time dispatch verdict, printed with the doctrine at acquire.
+import { claudeLaneDispatch } from './claude-lane-dispatch.mjs';
 // plan 2426: the write-time board gate, wired into the TWO claim paths plan 2378's own
-// review fan-out found unwired. Both project a folder-crossing `git mv` into `in-progress/`
-// under the same HUSKY=0 coord-checkout push that runs no git hooks, so without this they
-// were the highest-traffic un-gated plan writes in the repo. `ForPending` (not the on-disk
-// `assertBoardInvariants`) because a refusal here must leave the tree untouched — see that
-// function's header.
+// review fan-out found unwired. Both project a folder-crossing move into `in-progress/`
+// through a coord publish that runs no git hooks, so without this they were the
+// highest-traffic un-gated plan writes in the repo. `ForPending` judges the pending body
+// before anything is published — see that function's header.
 import {
   assertBoardInvariantsForPending,
   blockedViewFor,
   loadCorpusView,
-  BoardInvariantError,
 } from './board-write-gate.mjs';
 import { worktreePathFor } from './cut-worktree.mjs';
 // plan 3959 T2: imported directly from scripts/coord/plan-id-index.mjs (moved there from
@@ -118,7 +111,7 @@ import {
   batchMdRel,
   stampBatchStatus,
   renderBatchMd,
-  resolveManifestRel,
+  legacyManifestRel,
   BATCHES_DIR_REL,
   LEGACY_BATCH_MANIFEST_DIR_REL,
   RESERVED_BATCH_DIRS,
@@ -142,39 +135,37 @@ import {
   buildTombstoneMessage,
   releaseStrategyFor,
   planIdFromClaimRef,
-  parseClaimLsRemote,
   CLAIM_PREFIX,
   CLAIM_GLOB,
-  LEGACY_CLAIM_GLOB,
   PROBE_GLOB,
   isProbeRef,
 } from './coord-refs.mjs';
 import { coordinationSessionId } from './coord-session-id.mjs';
+// plan 4324: a claim moves the plan into in-progress/, never waiting-blocked/, so the
+// generated blockedBy/blockedReason frontmatter mirror is stripped by the ONE shared authority.
+import { stripBlockedByMirror } from './blocked-by-lib.mjs';
 
 const COUNTER_REF = coordRef('session-counter');
 // The pre-3756 counter. Read-only: `mintSessionNumber` seeds the new ref from it the first
 // time, so session numbers stay globally monotonic across the namespace move.
 const LEGACY_COUNTER_REF = legacyCoordRef('session-counter');
 const PLANS_PREFIX = 'docs/superpowers/plans';
-const INDEX_REL = 'docs/INDEX.md';
 
 const HUSKY0 = { ...process.env, HUSKY: '0' }; // ref pushes carry no branch diff → no hook
 
 // plan 4136 E5: measured deadline for the three coord `git push` sites this file runs
 // uncapped (4087 review findings 1g1m81 mirror / 1s9uvj1 counter / 149q8uz projection). The
-// coord-op journal's own push samples (n=109) read p50 4.2s, p95 10.1s, p99 23.2s, max 26.4s —
-// 120s sits well above the observed max with room for a slow network hop, without letting a
-// genuinely wedged push hang the claim spine forever.
+// number is coord-git.mjs's COORD_PUSH_TIMEOUT_MS (plan 5400 carried it into the publish
+// primitive), imported rather than copied and re-exported for this file's callers.
 //
-// Deliberately NOT `derivedReadTimeoutMs`'s 90s ceiling (COORD_CHECKOUT_GIT_TIMEOUT_MS), even
-// though that cap is also derived from the same journal: that cap bounds a LOCAL read/reset
-// against the disposable checkout (fetch/reset/clean — plan 4087 T1), a fundamentally different
-// failure surface than a push that must cross the network to origin. And a killed push is
-// AMBIGUOUS in a way a killed local git op is not — the object may have landed on origin before
-// the kill signal reached this client (the same ambiguity `verifyRemoteRef`'s plan-3554 note
-// already documents for the claim-ref push) — so every site below pairs this cap with a
-// verification read rather than trusting the exit code alone.
-export const COORD_PUSH_TIMEOUT_MS = 120_000;
+// Deliberately NOT `derivedReadTimeoutMs`'s 90s ceiling (COORD_CHECKOUT_GIT_TIMEOUT_MS): that
+// cap bounds a LOCAL read, a fundamentally different failure surface than a push that must
+// cross the network to origin. And a killed push is AMBIGUOUS in a way a killed local git op is
+// not — the object may have landed on origin before the kill signal reached this client (the
+// same ambiguity `verifyRemoteRef`'s plan-3554 note already documents for the claim-ref push) —
+// so every site below pairs this cap with a verification read rather than trusting the exit
+// code alone.
+export { COORD_PUSH_TIMEOUT_MS };
 
 // The body of a commit object as printed by `git cat-file commit <sha>` — the
 // header block is separated from the message by the first blank line.
@@ -222,8 +213,9 @@ function verifyRemoteRef(mainDir, ref, expectedSha, { gitImpl = git } = {}) {
 export function acquireRef(mainDir, { planId, message, gitImpl = git, _reclaim = true }) {
   const ref = refForPlan(planId);
   const legacyRef = legacyClaimRef(planId);
-  const tree = gitImpl(mainDir, ['mktree'], { input: '' }).trim(); // empty tree object
-  const commit = gitImpl(mainDir, ['commit-tree', tree, '-m', message]).trim(); // parentless, unique
+  const commit = commitOnEmptyTree((args, input) => gitImpl(mainDir, args, { input }), {
+    message: message,
+  });
   try {
     gitImpl(mainDir, ['push', 'origin', `${commit}:${ref}`], { env: HUSKY0 });
     // plan 3756 — the one legacy race worth closing. A session running PRE-flip code claims
@@ -237,7 +229,7 @@ export function acquireRef(mainDir, { planId, message, gitImpl = git, _reclaim =
     }
     return { won: true, ref, sha: commit };
   } catch (e) {
-    const stderr = `${e.stdout || ''}${e.stderr || ''}${e.message || ''}`;
+    const stderr = errText(e);
     const r = classifyPushResult({ ok: false, stderr });
     // plan 3756 — a non-ff rejection no longer means "someone holds this".
     //
@@ -316,15 +308,17 @@ export function releaseOwnClaimRef(mainDir, planId, claimSha, { reason = null } 
     // only while origin still points at ours. A rival who re-acquired in our window moved
     // the tip, our push is rejected non-ff, and we correctly report failure instead of
     // clobbering their claim — the same property `--force-with-lease` gave the delete.
-    const tree = git(mainDir, ['mktree'], { input: '' }).trim();
     const msg = buildTombstoneMessage({
       planId: planIdOf(planId),
-      sessionUuid: process.env.CLAUDE_CODE_SESSION_ID || 'unknown',
+      sessionUuid: coordinationSessionId() || 'unknown', // plan 5364: host-neutral owner id
       host: hostname(),
       iso: new Date().toISOString(),
       reason,
     });
-    const tomb = git(mainDir, ['commit-tree', tree, '-p', claimSha, '-m', msg]).trim();
+    const tomb = commitOnEmptyTree((args, input) => git(mainDir, args, { input }), {
+      parent: claimSha,
+      message: msg,
+    });
     git(mainDir, ['push', 'origin', `${tomb}:${ref}`], { env: HUSKY0 });
     return true;
   } catch {
@@ -350,8 +344,10 @@ function reclaimOverTombstone(mainDir, { planId, message, gitImpl, ref, legacyRe
   // Not a tombstone on OUR ref → a live holder, or a legacy ref we must not chain onto.
   if (!tip || tip.ref !== ref || claimIsHeld(tip.body)) return null;
   try {
-    const tree = gitImpl(mainDir, ['mktree'], { input: '' }).trim();
-    const commit = gitImpl(mainDir, ['commit-tree', tree, '-p', tip.sha, '-m', message]).trim();
+    const commit = commitOnEmptyTree((args, input) => gitImpl(mainDir, args, { input }), {
+      parent: tip.sha,
+      message: message,
+    });
     gitImpl(mainDir, ['push', 'origin', `${commit}:${ref}`], { env: HUSKY0 });
     if (legacyRef !== ref && legacyHolds(mainDir, legacyRef, { gitImpl })) {
       releaseOwnClaimRef(mainDir, planId, commit, { reason: 'yielded to a legacy claim' });
@@ -374,8 +370,8 @@ function reclaimOverTombstone(mainDir, { planId, message, gitImpl, ref, legacyRe
 //
 // So this resolves the tips, in ONE extra network call for the whole namespace rather than a
 // fetch per ref: mirror the claim namespace into a private remote-tracking snapshot, then read
-// every subject locally with a single `for-each-ref`. The legacy namespace needs no such work —
-// nothing ever tombstones there, so existence is still holding.
+// every subject locally with a single `for-each-ref`. (The legacy `refs/claims/*` read that used
+// to follow was retired in plan 5364: origin holds none.)
 //
 // `subject` is git's FOLDED one-line rendering of the claim commit, not its body — enough to
 // tell held from released, but not to parse the holder's session/host/iso off. A caller that
@@ -386,7 +382,10 @@ function reclaimOverTombstone(mainDir, { planId, message, gitImpl, ref, legacyRe
 // `refs/remotes/origin/` — a sweep must never disturb the tracking refs real branch tooling
 // reads, and `--prune` here would then be dangerous rather than merely tidy.
 const CLAIM_SNAPSHOT_PREFIX = 'refs/remotes/claim-snapshot/';
-export function heldClaimsMap(mainDir, { _git = git } = {}) {
+export function heldClaimsMap(
+  mainDir,
+  { _git = git, includeReleased = false, includePayload = false } = {},
+) {
   const held = {};
   try {
     _git(
@@ -397,6 +396,27 @@ export function heldClaimsMap(mainDir, { _git = git } = {}) {
       // unreachable origin must fail fast rather than hang a board render.
       { timeout: derivedReadTimeoutMs(mainDir) },
     );
+    if (includePayload) {
+      // Board consumers need host/session identity and tombstones from the SAME tip.
+      // One Git read supplies immutable messages and ids, with no per-plan ref re-probe.
+      const out = _git(mainDir, [
+        'for-each-ref',
+        '--format=%(refname)%00%(objectname)%00%(contents)%1e',
+        CLAIM_SNAPSHOT_PREFIX,
+      ]);
+      for (const row of String(out)
+        .split('\x1e')
+        .map((s) => s.trim())
+        .filter(Boolean)) {
+        const [snapRef, sha, body] = row.split('\0');
+        const holder = parseClaimMessage(body);
+        if (!holder || snapRef !== CLAIM_SNAPSHOT_PREFIX + holder.planId)
+          throw new Error(`unreadable claim record at ${sha}`);
+        if (!includeReleased && holder.released) continue;
+        held[holder.planId] = { ...holder, sha, ref: refForPlan(holder.planId) };
+      }
+      return held;
+    }
     const out = _git(mainDir, [
       'for-each-ref',
       '--format=%(refname)%09%(objectname)%09%(contents:subject)',
@@ -413,25 +433,11 @@ export function heldClaimsMap(mainDir, { _git = git } = {}) {
       held[id] = { sha, ref: `${CLAIM_PREFIX}${id}`, subject };
     }
   } catch (e) {
-    // plan 3756 review: do NOT swallow this. Falling through would return a map containing only
-    // legacy claims, and every caller reads a missing id as "this plan is FREE" — the unsafe
+    // plan 3756 review: do NOT swallow this. Falling through would return an empty map,
+    // and every caller reads a missing id as "this plan is FREE" — the unsafe
     // direction, which is how you get two sessions on one plan or a claimed branch deleted. An
     // unreadable origin is an ERROR, and each caller decides how to degrade safely.
     throw new Error(`claim-plan: could not read the claim namespace from origin: ${e.message}`);
-  }
-  try {
-    // plan 4087 T2 (S3): this was a hand-rolled `_git(..., ['ls-remote', ...])` that never
-    // touched lsRemoteTimed at all — the exact gap the 2026-09-11 ledger line
-    // (`claim-plan-5s-read-cap-kills-acquire-under-machine-load`) names: changing
-    // lsRemoteTimed's own default alone would not have reached this read. Routed through it
-    // now, so this shares the ONE derived cap with every other ls-remote in the spine instead
-    // of carrying a second, independent one.
-    const ls = lsRemoteTimed(mainDir, LEGACY_CLAIM_GLOB, { _git });
-    for (const [id, sha] of Object.entries(parseClaimLsRemote(ls))) {
-      if (!(id in held)) held[id] = { sha, ref: legacyClaimRef(id), subject: null };
-    }
-  } catch (e) {
-    throw new Error(`claim-plan: could not read the legacy claim namespace: ${e.message}`);
   }
   return held;
 }
@@ -522,7 +528,7 @@ export function gcProbeRefs(mainDir, { apply = false, remote = 'origin', _git = 
   return { reaped, failed, candidates, applied: true };
 }
 
-// plan 3756: the tip of a plan's claim ref in EITHER namespace, tombstone or not, plus the
+// plan 3756: the tip of a plan's claim ref, tombstone or not, plus the
 // ref it was found on. The unfiltered twin of `readHolder` below — for the readers that
 // deliberately want to see a RELEASED claim (the reap chore; reconcile-board's orphan
 // report, which would otherwise invite an operator to force-release a ref nobody holds).
@@ -577,9 +583,7 @@ function readRemoteRefCommitWith(mainDir, ref, gitImpl) {
 // would ever be claimable twice. Filtering HERE makes all of those sites correct unchanged,
 // and makes it impossible to half-apply the rule across the spine.
 //
-// It also walks both namespaces, so a pre-flip `refs/claims/<id>` still reads as held for as
-// long as any session holds one. The returned `ref` says which namespace answered — release
-// needs it, since the two release differently.
+// (Plan 5364: it no longer walks the pre-flip `refs/claims/<id>` namespace; origin holds none.)
 export function readHolder(mainDir, planId) {
   for (const ref of claimRefCandidates(planId)) {
     const h = readRemoteRefCommit(mainDir, ref);
@@ -664,15 +668,10 @@ export function mirrorLegacyCounter(mainDir, n, { gitImpl = git } = {}) {
     // our seed), and pushing our smaller value would hand its next session a number already
     // used. Monotonic or nothing.
     if (nextSessionNumber(commitBody(mainDir, oldSha, { gitImpl })) > n) return;
-    const tree = gitImpl(mainDir, ['mktree'], { input: '' }).trim();
-    const commit = gitImpl(mainDir, [
-      'commit-tree',
-      tree,
-      '-p',
-      oldSha,
-      '-m',
-      `session=${n}\nnonce=${randomUUID()}`,
-    ]).trim();
+    const commit = commitOnEmptyTree((args, input) => gitImpl(mainDir, args, { input }), {
+      parent: oldSha,
+      message: `session=${n}\nnonce=${randomUUID()}`,
+    });
     // plan 4136 E5 (finding 1g1m81): capped at COORD_PUSH_TIMEOUT_MS — this push was
     // previously unbounded, and "best-effort" above is a try/catch, which catches a THROW,
     // not a hang. A timeout here needs no verification of its own: it throws the same
@@ -723,10 +722,10 @@ export function mintSessionNumber(mainDir, { maxAttempts = 8, gitImpl = git } = 
       legacyMsg = commitBody(mainDir, legacyLs.split('\t')[0], { gitImpl });
     }
     const n = Math.max(nextSessionNumber(oldMsg), nextSessionNumber(legacyMsg));
-    const tree = gitImpl(mainDir, ['mktree'], { input: '' }).trim();
-    const args = ['commit-tree', tree, '-m', `session=${n}\nnonce=${randomUUID()}`];
-    if (oldSha) args.splice(2, 0, '-p', oldSha); // parent = old tip → FF when uncontended
-    const commit = gitImpl(mainDir, args).trim();
+    const commit = commitOnEmptyTree((args, input) => gitImpl(mainDir, args, { input }), {
+      parent: oldSha,
+      message: `session=${n}\nnonce=${randomUUID()}`,
+    });
     try {
       // plan 4136 E5 (finding 1s9uvj1): capped at COORD_PUSH_TIMEOUT_MS. A timeout raises a
       // COORD_CHECKOUT_TIMEOUT-shaped error whose message never matches isNonFastForward's
@@ -790,7 +789,13 @@ const CLAIMABLE_FOLDERS = STATUS_ORDER.filter((s) => s !== IN_PROGRESS_FOLDER);
 // `--lock-only` + a hand-rolled projection — whose session-entry file has no sanctioned
 // writer at all (`coord-edit.mjs` refuses untracked paths, the plan-1279 pre-commit guard
 // blocks the hand commit), leaving `BOARD_GUARD_OVERRIDE=1` as the sole escape.
-export function activePathFor(mainDir, planId, { includeInProgress = false } = {}) {
+//
+// plan 5400 Phase 2 step B: `dirOrIo` is a checkout directory (the listing is that checkout's
+// `git ls-files`, unchanged — cut-worktree and edit-plan still pass a dir) or an io (tree-io.mjs:
+// the projections pass `ioFromReader` over the tip they publish onto; the listing is that tree's
+// tracked `.md` blobs under the folder, which is what the `<folder>/*.md` pathspec matched).
+export function activePathFor(dirOrIo, planId, { includeInProgress = false } = {}) {
+  if (!isIo(dirOrIo)) dirOrIo = currentPlanIo(dirOrIo);
   // plan 2678: enumerate the folder RECURSIVELY, then match on the BASENAME — the way
   // resolvePlanAtOrigin below already does. The old pathspec `<folder>/<id>-*.md` looked
   // recursive but is not: a git glob crosses `/` only when a `*` PRECEDES the literal, so
@@ -800,13 +805,19 @@ export function activePathFor(mainDir, planId, { includeInProgress = false } = {
   // `git ls-tree -r` + a basename match) found it fine. Matching by basename with the
   // shared idClaimPattern also drops the old pathspec's accidental prefix matches.
   const idRx = new RegExp(`^${idClaimPattern(planId)}`, 'u');
+  const listFolder = isIo(dirOrIo)
+    ? (folder) =>
+        dirOrIo
+          .list(`${PLANS_PREFIX}/${folder}`, { recursive: true })
+          .filter((rel) => rel.endsWith('.md'))
+    : (folder) =>
+        git(dirOrIo, ['ls-files', `${PLANS_PREFIX}/${folder}/*.md`])
+          .trim()
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean);
   for (const folder of claimableSearchFolders(includeInProgress)) {
-    const out = git(mainDir, ['ls-files', `${PLANS_PREFIX}/${folder}/*.md`]).trim();
-    const first = out
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .find((rel) => idRx.test(rel.split('/').pop()));
+    const first = listFolder(folder).find((rel) => idRx.test(rel.split('/').pop()));
     if (first) return first;
   }
   throw noClaimableFileError(planId, includeInProgress);
@@ -835,7 +846,7 @@ function noClaimableFileError(planId, includeInProgress, { onOrigin = false } = 
 // WITHOUT ever touching mainDir's working tree — so a plan moved or minted moments earlier
 // is invisible here, and doAcquire's Gate-2 frontmatter read silently degrades to
 // `frontmatterUnreadable: true` right when the plan-1627 thin-orchestrator doctrine block
-// (gated on execModel === 'fable') most needs to fire. Mirrors edit-plan.mjs's
+// (then gated on the fable lane; every lane since plan 4551) most needs to fire. Mirrors edit-plan.mjs's
 // lsPlansAtRef/readBlobAtRef precedent in spirit (object-store reads, no working-tree state
 // needed) — but pins the resolution to ONE `git rev-parse origin/master` sha up front and
 // resolves both the folder-search listing AND (via readAtOrigin below) the content read
@@ -849,7 +860,7 @@ function noClaimableFileError(planId, includeInProgress, { onOrigin = false } = 
 // only matter for a genuinely separate clone/container, which pays its own `git fetch
 // origin` earlier in its own routine. Scoped to doAcquire's two mainDir gate-read call sites
 // (the Gate-2 frontmatter read + the slug-hint path) ONLY — NOT a replacement for
-// activePathFor itself, whose other callers (projectClaim's `cdir` resolution, the batch
+// activePathFor itself, whose other callers (projectClaim's tip-io resolution, the batch
 // eligibility gate) are unaffected by this bug and must not change (plan 2353 review finding
 // [3]). Listing is scoped PER FOLDER (not the whole plans tree) so a `ready/`-folder hit
 // never pays for enumerating the (much larger, ever-growing) `archive/` tree it can never
@@ -902,7 +913,7 @@ function findPlanPathAtSha(mainDir, sha, planId, includeInProgress, getListing) 
     const listing = listFolder(sha, folder);
     if (!listing) continue; // folder absent from this tree
     const match = listing.find(
-      (p) => p.split('/').pop().startsWith(`${planId}-`) && p.endsWith('.md'),
+      (p) => claimedIdOfBasename(p.split('/').pop()) === String(planId) && p.endsWith('.md'),
     );
     if (match) return match;
   }
@@ -910,9 +921,14 @@ function findPlanPathAtSha(mainDir, sha, planId, includeInProgress, getListing) 
 }
 
 function resolvePlanAtOrigin(mainDir, planId, { includeInProgress = false } = {}) {
+  const snapshot = readPlanSnapshot(mainDir);
+  if (snapshot.source === 'plans') {
+    const path = activePathFor(snapshot.io, planId, { includeInProgress });
+    return { path, sha: snapshot.policySha, content: snapshot.io.read(path), snapshot };
+  }
   const sha = git(mainDir, ['rev-parse', 'origin/master']).trim();
   const match = findPlanPathAtSha(mainDir, sha, planId, includeInProgress);
-  if (match) return { path: match, sha };
+  if (match) return { path: match, sha, snapshot };
   throw noClaimableFileError(planId, includeInProgress, { onOrigin: true });
 }
 
@@ -1057,159 +1073,227 @@ export function writeSessionEntryExclusive(
   );
 }
 
-// Heal an INDEX repath drift a claim's move-plan step can leave under parallel contention
-// (plan 924). Thin planId-labelled wrapper over the generalised healIndexDrift (plan 926,
-// promoted to build-index.mjs). Now LARGELY REDUNDANT — move-plan itself heals at the source
-// for ALL its callers, so by the time projectClaim's step 2.5 runs this the INDEX is already
-// consistent — but kept as a cheap, idempotent (no-op when clean) claim-path backstop. The
-// `deps` seam (indexIsCurrent/coordWrite) is forwarded for claim-plan.test.
-export function healIndexDriftAfterMove(mainDir, { planId, attempts = 5 } = {}, deps = {}) {
-  return healIndexDrift(mainDir, { label: `plan ${planId}`, attempts }, deps);
-}
-
-// plan 1364 review R1 (F5, CONFIRMED): the reset-hard-and-reapply retry loop below was
-// copy-pasted VERBATIM between projectClaim and projectBatchClaim (the projectBatchClaim
-// comment even said "Copies its exact shape") — same ATTEMPTS/backoff schedule, same
-// recoverable-error classification set. Two copies drift silently: a future fix to the
-// recoverable-error set applied to one path and not the other leaves the other with stale
-// retry behavior, with no test catching the divergence. Factored into ONE shared helper both
-// projectors call with an `applyMutations` callback — behavior is byte-identical to before.
+// plan 1364 review R1 (F5): projectClaim, projectBatchClaim and projectDerail used to share ONE
+// hand-rolled reset-hard-and-reapply push loop (runClaimProjectionRetryLoop) so the three could
+// not drift on its retry schedule or recoverable-error set. plan 5400 Phase 2 step B retired that
+// loop: each projector is now ONE coordWrite, whose `mutate(reader)` computes the whole
+// projection from the exact origin/master tip it lands on and is RE-RUN from scratch on the newer
+// tip after a lease rejection. There is no working tree, index, `git mv`, reset or rollback left
+// to get wrong, and the retry budget is the primitive's (PUBLISH_ATTEMPTS). The cap is kept as a
+// name so the three "blocked after N attempts" messages stay as they were.
 const CLAIM_PROJECTION_ATTEMPTS = 8;
 
-// Run `applyMutations()` (git-mv/write/add/commit against the freshly-reset `cdir`) then push
-// master; on a recoverable git race, reset the disposable tree --hard to the fresh origin tip
-// and re-apply from scratch (no partial-state cleanup needed — the tree holds only discardable
-// work). `onSuccess()` runs once the push lands and its return value becomes this function's
-// return (the caller derives its own result from the same successful-attempt closure).
-// `buildBlockedError(lastErr)` builds the caller-specific "blocked after N attempts" error once
-// the retry budget is exhausted (a NORMAL, expected outcome under real contention, not a bug).
-// `gitImpl` defaults to the real `git` (all three production callers use the default — none
-// pass it); exported so claim-plan.test.mjs can drive the push-timeout branch directly with a
-// fake `_git`-shaped function, since there was previously no injectable git seam reaching this
-// loop at all (see the plan-4087-T4-A test's own header note on that gap).
-export function runClaimProjectionRetryLoop(
-  cdir,
-  env,
-  { applyMutations, onSuccess, buildBlockedError, gitImpl = git },
+// Run one claim-family projection through coordWrite. `mutate(reader)` returns the
+// `{ path: content | null }` map (a rename is a delete plus a create; `{}` is a no-op). A
+// contention exhaustion is rethrown as the caller's own "blocked after N attempts" error (a
+// NORMAL, expected outcome under real contention, not a bug); anything else (a board-gate
+// refusal, a mutate throw, a hook/auth/push-unverified failure) surfaces unchanged, so the caller
+// releases the claim ref exactly as before.
+function publishClaimProjection(
+  mainDir,
+  {
+    message,
+    mutate,
+    buildBlockedError,
+    supportFirst = true,
+    resumeInstruction = 'resume this projection using --resume-projection',
+  },
 ) {
-  let lastErr;
-  for (let attempt = 0; attempt < CLAIM_PROJECTION_ATTEMPTS; attempt++) {
-    if (attempt > 0) {
-      // Re-freshen the disposable tree to the new origin tip and re-apply (no scoped rollback
-      // needed — the tree holds only our discardable work; reset --hard heals any half-op).
-      // plan 4087 T1/S7: bounded — the SAME primitive resolveCoordCheckout's own fetch/reset/clean
-      // uses (coord-git.mjs's boundedGitWithLockRetry), not a second inline timeout+reap copy.
-      // Wrapping only resolveCoordCheckout would leave THIS loop — up to CLAIM_PROJECTION_ATTEMPTS
-      // (8) unbounded resets per acquire, the exact path the 2026-09-01/09-06 ledger incidents are
-      // about — with no deadline at all.
-      //
-      // `_git: gitImpl` (default `git`, same default boundedGitWithLockRetry itself already
-      // uses) so a test driving the push-timeout retry path through `gitImpl` also drives this
-      // reset-and-reapply step — no separate real-git-repo fixture needed for that case.
-      boundedGitWithLockRetry(cdir, ['fetch', '--quiet', 'origin', 'master'], {
-        env,
-        _git: gitImpl,
-      });
-      boundedGitWithLockRetry(cdir, ['reset', '--hard', 'origin/master'], { env, _git: gitImpl });
-      boundedGitWithLockRetry(cdir, ['clean', '-fd'], { env, _git: gitImpl });
-    }
-    try {
-      applyMutations();
-      // plan 4136 E5 (finding 149q8uz): capped at COORD_PUSH_TIMEOUT_MS — this master push was
-      // previously the last unbounded coord push in the file. Unlike the mirror/counter sites
-      // above, a stuck projection push cannot simply be swallowed: it carries the whole
-      // flip+move+board+session commit this attempt built, so a kill needs its own
-      // "did it land" answer before the loop can decide whether to retry.
-      try {
-        boundedGit(cdir, ['push', 'origin', masterPushSpec(cdir, env, { _git: gitImpl })], {
-          env,
-          timeoutMs: COORD_PUSH_TIMEOUT_MS,
-          _git: gitImpl,
-        });
-      } catch (pushErr) {
-        if (pushErr?.code !== COORD_CHECKOUT_TIMEOUT) throw pushErr;
-        // A killed push is ambiguous — the object may have landed on origin before the kill
-        // reached this client (the same ambiguity verifyRemoteRef's plan-3554 note documents
-        // for the claim-ref push). Ask origin what refs/heads/master is now and compare
-        // against the commit this attempt tried to push.
-        const localCommit = gitImpl(cdir, ['rev-parse', 'HEAD'], { env }).trim();
-        let verification;
-        try {
-          verification = verifyRemoteRef(cdir, 'refs/heads/master', localCommit, { gitImpl });
-        } catch {
-          // The verification read itself failed too: fail closed by rethrowing the ORIGINAL
-          // timeout, never the read failure — this is the one non-recoverable path below, so
-          // the caller releases the claim rather than silently retrying into the unknown.
-          throw pushErr;
-        }
-        if (verification.verdict !== 'ours') {
-          // master is a SHARED, fast-moving ref: origin's tip not bit-for-bit equalling our
-          // commit does NOT by itself mean our push failed to land — a sibling may have pushed
-          // ON TOP of it in the gap between the kill and this read (unlike a claim ref, which
-          // only this session's own retries ever move). Before concluding "not landed", ask
-          // whether our commit is an ANCESTOR of whatever origin/master points at now.
-          let landed = false;
-          if (verification.sha) {
-            try {
-              boundedGitWithLockRetry(cdir, ['fetch', '--quiet', 'origin', 'master'], {
-                env,
-                _git: gitImpl,
-              });
-              gitImpl(cdir, ['merge-base', '--is-ancestor', localCommit, verification.sha], {
-                env,
-              });
-              landed = true; // exit 0: our commit IS an ancestor of (or equal to) origin's tip
-            } catch (ancestryErr) {
-              if (ancestryErr?.status !== 1) {
-                // Anything other than merge-base's own "not an ancestor" exit code (1) — the
-                // fetch failed, or merge-base itself errored (e.g. a genuinely unknown object)
-                // — is NOT an answer to "did it land". Fail closed on the ORIGINAL timeout,
-                // never this check's own error, exactly like a failed verification read above.
-                throw pushErr;
+  let masterPublished = null;
+  let plansPublished = null;
+  let supportAttempt = null;
+  try {
+    const snapshot = readPlanSnapshot(mainDir);
+    if (snapshot.source === 'plans') {
+      if (snapshot.manifest.phase2Complete)
+        snapshot.io.boardView = boardViewIo(mainDir, snapshot).boardView;
+      // Validate the complete transition before publishing either destination. Session/batch
+      // support is first; the authoritative plan+board transition is last and replayable.
+      const preview = mutate(snapshot.reader) || {};
+      const owns = snapshot.ownsPath;
+      const support = Object.fromEntries(Object.entries(preview).filter(([p]) => !owns(p)));
+      const original = Object.fromEntries(
+        Object.keys(support).map((p) => [p, snapshot.reader.read(p)]),
+      );
+      const publishSupport = () => {
+        if (!Object.keys(support).length) return;
+        supportAttempt = { original };
+        masterPublished = coordWrite(mainDir, {
+          tool: 'claim-plan',
+          message,
+          relPaths: Object.keys(support),
+          mutate(reader) {
+            const expected = {
+              ...support,
+              ...formatContents(mainDir, {
+                tree: reader.sha,
+                contents: Object.fromEntries(
+                  Object.entries(support).filter(([, value]) => typeof value === 'string'),
+                ),
+              }),
+            };
+            for (const p of Object.keys(support)) {
+              const actual = reader.read(p);
+              if (actual !== original[p] && actual !== expected[p]) {
+                throw new Error(
+                  `claim-plan: support path changed before projection: ${p}; preserving its current content`,
+                );
               }
-              // exit 1: genuinely not an ancestor — not landed, handled below.
             }
-          }
-          if (!landed) {
-            // Not landed (a foreign, non-descendant sha, or no master ref at all) —
-            // recoverable exactly like a non-ff: let the next attempt's reset --hard +
-            // re-apply retry it, with the same backoff any other recoverable push failure gets.
-            lastErr = pushErr;
-            sleepSync(backoffMs(attempt));
-            continue;
-          }
-        }
-        // Landed despite the timeout (verified 'ours', or our commit verified an ancestor of a
-        // sibling's push on top of it) — treat this attempt as a success, no second push.
+            return support;
+          },
+        });
+        supportAttempt = null;
+      };
+      const publishPlans = () =>
+        planStoreWrite(mainDir, {
+          tool: 'claim-plan',
+          message,
+          attempts: CLAIM_PROJECTION_ATTEMPTS,
+          mutate(reader) {
+            // Replays see fresh plans, while support inputs retain their validated pre-image.
+            // This preserves session suffix selection and batch derail semantics after step one.
+            const projected =
+              mutate({
+                ...reader,
+                read: (p) => (p in original ? original[p] : reader.read(p)),
+                exists: (p) => (p in original ? original[p] !== null : reader.exists(p)),
+              }) || {};
+            return Object.fromEntries(Object.entries(projected).filter(([p]) => owns(p)));
+          },
+        });
+      // A claim publishes its recoverable session first. A derail removes the board row
+      // first: if support then fails, its unchanged manifest makes ordinary retry sufficient.
+      if (supportFirst) publishSupport();
+      plansPublished = publishPlans();
+      if (!supportFirst) publishSupport();
+      return plansPublished;
+    }
+    return coordWrite(mainDir, {
+      tool: 'claim-plan',
+      message,
+      mutate,
+      attempts: CLAIM_PROJECTION_ATTEMPTS,
+    });
+  } catch (e) {
+    let ambiguousSupport = false;
+    if (supportAttempt) {
+      try {
+        const current = readPlanSnapshot(mainDir);
+        ambiguousSupport = Object.entries(supportAttempt.original).some(
+          ([p, text]) => current.reader.read(p) !== text,
+        );
+      } catch {
+        ambiguousSupport = true;
       }
-      return onSuccess();
-    } catch (e) {
-      // Recoverable by the next attempt's reset --hard + re-apply: a non-ff (origin advanced), OR a
-      // transient git race on this shared-.git Windows host — index.lock contention, the
-      // index-write half-{move,land} (`bad source` / `nothing to commit` / `pathspec did not match`
-      // that gitWithLockRetry's inner retry can't undo once the disk-rename/commit half-happened),
-      // or a ref-lock CAS race. A genuine error (auth, hook, a real bug) is NOT in these classes and
-      // surfaces immediately (the caller releases the ref).
-      // plan 2426: a board-gate refusal is DETERMINISTIC — re-applying it against a fresher
-      // origin tip would refuse identically, so it must never burn the retry budget (and
-      // must never be mistaken for contention by the text-matching classification below).
-      // Surface it immediately; the caller releases the claim ref.
-      if (e instanceof BoardInvariantError) throw e;
-      const out = errText(e);
-      const recoverable =
-        isNonFastForward(e) ||
-        isMvBadSource(out) ||
-        isNothingToCommit(out) ||
-        isPathspecNoMatch(out) ||
-        isTransientIndexWrite(out) ||
-        isRefLockRace(out) ||
-        LOCK_RX.test(out);
-      if (!recoverable) throw e;
-      lastErr = e;
-      sleepSync(backoffMs(attempt));
+    }
+    if (masterPublished || plansPublished || e.publishedSha || ambiguousSupport) {
+      e.projectionPartial = true;
+      e.masterPublishedSha = masterPublished?.sha ?? null;
+      e.message += ` The claim is retained; ${resumeInstruction}.`;
+      throw e;
+    }
+    if (e?.coordWriteExhausted) throw buildBlockedError(e.cause || e);
+    throw e;
+  }
+}
+
+// The first free session-entry candidate in `io` (plan 871 NO-CLOBBER: a present candidate can
+// only be a sibling's already-landed entry, so skip to the next suffix, never overwrite it).
+function firstFreeSessionEntry(io, candidates) {
+  return candidates.find((rel) => !io.exists(rel));
+}
+
+// The first publication carries enough input to finish the missing destination after a
+// crash. It is attached to the existing session record, not another lock or coordination ref.
+const projectionMarker = (receipt) =>
+  receipt
+    ? `\n<!-- Claim-Projection:${Buffer.from(JSON.stringify(receipt)).toString('base64')} -->\n`
+    : '';
+
+function resumeClaimProjection(mainDir, planIds, slug, deps = {}) {
+  const identity = coordinationSessionId();
+  const holders = planIds.map((id) => (deps.readHolder || readHolder)(mainDir, id));
+  if (!identity || holders.some((h) => !h || parseClaimMessage(h.body)?.sessionUuid !== identity)) {
+    throw new Error(
+      'claim-plan: projection resume requires every claim to be held by this session',
+    );
+  }
+  const snapshot = readPlanSnapshot(mainDir);
+  const entries = snapshot.io
+    .list(snapshot.io.config().paths.sessionsDir, { recursive: true })
+    .filter((p) => p.endsWith('.md'));
+  snapshot.io.prefetch?.(entries);
+  const matches = [];
+  for (const path of entries) {
+    const text = snapshot.io.read(path) || '';
+    for (const match of text.matchAll(/<!-- Claim-Projection:([A-Za-z0-9+/=]+) -->/g)) {
+      let receipt;
+      try {
+        receipt = JSON.parse(Buffer.from(match[1], 'base64').toString('utf8'));
+      } catch {
+        continue;
+      }
+      if (
+        receipt.owner !== identity ||
+        receipt.slug !== slug ||
+        JSON.stringify(receipt.planIds) !== JSON.stringify(planIds)
+      )
+        continue;
+      if (!planIds.every((id, i) => receipt.claimShas?.[id] === holders[i].sha)) continue;
+      matches.push({ path, receipt });
     }
   }
-  throw buildBlockedError(lastErr);
+  if (matches.length !== 1)
+    throw new Error(
+      `claim-plan: expected one matching partial projection receipt, found ${matches.length}`,
+    );
+  const { path, receipt } = matches[0];
+  const options = { ...receipt.options, projectionReceipt: receipt, resumeEntryRel: path };
+  if (receipt.batch) {
+    const projected = (deps.projectBatchClaim || projectBatchClaim)(mainDir, {
+      ...options,
+      resumeProjection: true,
+    });
+    return {
+      won: true,
+      batch: true,
+      slug,
+      sessionNum: options.sessionNum,
+      projected: true,
+      modelId: options.modelId,
+      dispatchMode: options.dispatchMode,
+      members: projected.map((m) => ({
+        planId: m.planId,
+        claimSha: receipt.claimShas[m.planId],
+        path: m.dstRel,
+      })),
+    };
+  }
+  const projected = (deps.projectClaim || projectClaim)(mainDir, { ...options, resume: true });
+  return {
+    won: true,
+    planId: planIds[0],
+    slug,
+    sessionNum: options.sessionNum,
+    claimSha: holders[0].sha,
+    projected: true,
+    ...projected,
+    modelId: options.modelId,
+    dispatchMode: options.dispatchMode,
+  };
+}
+
+// A tracked file the projection must read (the plan body, the board). Absent is an error with
+// the same ENOENT shape the old checkout read (`readFileSync`) threw.
+function readRequired(io, rel) {
+  const content = io.read(rel);
+  if (content === null) {
+    const e = new Error(`ENOENT: no such file or directory, '${rel}'`);
+    e.code = 'ENOENT';
+    throw e;
+  }
+  return content;
 }
 
 // plan 2394: given the board a takeover is about to write into, split the OTHER rows carrying
@@ -1287,16 +1371,15 @@ export function takeoverSupersededResume(slug, date) {
 }
 
 // Project a WON claim into the human-readable coordination docs as ONE atomic commit (plan 989):
-// body Status flip + git mv ready|waiting → in-progress + INDEX regen + board ACTIVE row +
-// session-entry stub, all staged and committed together in the DISPOSABLE coord-checkout, pushed
-// once. There is no half-state — on a non-ff (or a transient git race) the disposable tree is reset
-// --hard to the fresh tip and the whole set re-applied, so it either lands WHOLE or not at all. This
-// replaced the pre-989 three-separate-pushes orchestration (move-plan → board.mjs → session entry),
-// whose mid-way failure left an ORPHANED half-claim requiring manual `moved`-flag recovery (the
-// dead `rollbackProjection` helper this comment used to point at — removed, plan 1313 F-009, as
-// self-documented unreachable dead code). The refs/claims/<id> ref (acquired by doAcquire BEFORE
-// this) is the cross-PC mutex; the coord-write lock serializes the disposable checkout.
-// Returns the new in-progress rel path.
+// body Status flip + move ready|waiting → in-progress + INDEX regen + board ACTIVE row +
+// session-entry stub, published together as one commit (plan 5400 Phase 2 step B: coordWrite,
+// built from blobs against the origin/master tip, no checkout). There is no half-state — a sibling
+// landing first is a lease rejection and the whole set is recomputed on the newer tip, so it
+// either lands WHOLE or not at all. This replaced the pre-989 three-separate-pushes orchestration
+// (move-plan → board.mjs → session entry), whose mid-way failure left an ORPHANED half-claim
+// requiring manual `moved`-flag recovery (the dead `rollbackProjection` helper this comment used to
+// point at — removed, plan 1313 F-009, as self-documented unreachable dead code). The
+// refs/claims/<id> ref (acquired by doAcquire BEFORE this) is the cross-PC mutex.
 // plan 2353: `resume` enables the TAKEOVER projection — the plan is already in
 // `in-progress/` (a dead holder's claim, released by the operator first), so the folder
 // move must NOT happen while everything else must. Note the mv-skip is derived from where
@@ -1322,172 +1405,173 @@ export function projectClaim(
     overrideBatchSolo = null,
     modelId,
     dispatchMode,
+    projectionReceipt = null,
+    resumeEntryRel = null,
   },
 ) {
   const cfg = loadCoordConfig(mainDir);
-  const env = { ...process.env, HUSKY: '0' };
-  let resultRel;
-  let resumed = false;
-  // plan 2394: reassigned WHOLESALE (never appended to) on every applyMutations attempt — the
-  // retry loop resets the disposable tree and replays the mutations against a freshened board,
-  // so an accumulating array would report rows the final commit never touched.
-  let demotedRowSlugs = [];
-  let keptRows = [];
   // Normalized ONCE here so the board cell and the session stub can never read a
   // different modelId/dispatchMode pair for the same claim (plan 2460 Phase 2). Callers
   // that already normalized (doAcquire) pass through unchanged; a caller/test that
   // passes neither field still gets an explicit interactive/unlabeled arm.
   const provenance = normalizeExecutorProvenance({ modelId, dispatchMode });
-  // plan 989: project the ENTIRE claim — body Status flip + git mv (ready|waiting → in-progress) +
-  // INDEX regen + board ACTIVE row + session-entry stub — as ONE atomic commit in the DISPOSABLE
-  // coord-checkout, pushed once. This replaces the old THREE-separate-pushes orchestration
-  // (move-plan → board.mjs → session entry), whose mid-way failure left an ORPHANED half-claim — a
-  // plan committed at in-progress/ with NO board row / claim ref (the 2026-06-22 pickup crash that
-  // motivated this plan, and the entire `moved`-flag manual-recovery dance it forced — the dead
-  // `rollbackProjection` helper that dance needed was removed as unreachable, plan 1313 F-009).
-  // With a single commit there is no half-state: on a non-ff the disposable tree is reset --hard to
-  // the fresh tip and the whole projection re-applied, so it either lands WHOLE or not at all. MAIN
-  // is never touched, so a sibling's transient coord dirt — or a session's own uncommitted code
-  // edit — can never block a claim (the foreign-dirt refusal class is gone here). The
-  // refs/claims/<id> ref the caller acquired BEFORE this remains the cross-PC mutex.
-  withCoordCheckout(mainDir, (cdir) => {
-    // Resolve the plan's CURRENT path FRESH in the coord-checkout (ready/ or a waiting-*/ gate). The
-    // REAL on-disk basename keeps the source casing — the board cell + git mv must use it verbatim
-    // (the bare `--slug` can arrive lowercased and render a cell the board lint cannot match — the
-    // plan-819 incident).
-    const srcRel = activePathFor(cdir, planId, { includeInProgress: resume });
-    const realBasename = srcRel.split('/').pop();
-    const srcFolder = srcRel.slice(`${PLANS_PREFIX}/`.length).split('/')[0];
-    const dstRel = `${PLANS_PREFIX}/${IN_PROGRESS_FOLDER}/${realBasename}`;
-    // A takeover: the plan is ALREADY at dstRel, so there is no rename to stage.
-    resumed = srcFolder === IN_PROGRESS_FOLDER;
-
-    // Build + pre-validate the board "Plan / claim" cell BEFORE any mutation — a cell with no
-    // lint-valid plan ref would poison the board, so reject the whole acquire cleanly here (the
-    // caller releases the ref). The destination is in-progress/ by construction, so the cell's
-    // subfolder can never drift.
-    // plan 2328: surface a `priority: high` stamp on the board row's marker (⚡ prefix,
-    // matching the INDEX bullet). Read fresh from the coord-checkout copy — the same
-    // provenance the cell's other fields come from. plan 2520: routed through the ONE
-    // shared tier reader — stays a `high`-only flag, byte-identical to before; a
-    // `medium`/`low` stamp only feeds queue-drain's sort, never this board marker.
-    const priority = isHighPriorityTier(readFileSync(join(cdir, srcRel), 'utf8'));
-    const planClaimCell = boardPlanClaimCell({
-      slug,
-      planRef: `${IN_PROGRESS_FOLDER}/${realBasename}`,
-      sessionNum,
-      host,
-      seedWrite,
-      seedLane: cfg.seedLane,
-      priority,
-      modelId: provenance.modelId,
-      dispatchMode: provenance.dispatchMode,
-    });
-    if (extractPlanRefs(planClaimCell).length === 0) {
-      throw new Error(
-        `claim-plan: refusing to project — the board "Plan / claim" cell carries no lint-valid plan ` +
-          `ref (would poison the board). Cell: ${planClaimCell}`,
+  const touched = `${date} ${new Date().toISOString().slice(11, 16)}`;
+  const boardRel = cfg.paths.boardFile;
+  // plan 2459 Task 2: an --override-batch-solo claim gets a suffix naming the note in
+  // the human-readable coord-doc commit message (the audit trail humans/board-passes
+  // read) — the machine-parsed ref-CAS claim message itself (buildClaimMessage) stays
+  // untouched, a 4-line lock contract this project() step never widens.
+  const batchOverrideSuffix = overrideBatchSolo
+    ? ` — OVERRIDE batch-solo: "${overrideBatchSolo}"`
+    : '';
+  const message =
+    `chore(claim): project ${slug} (session ${sessionNum}) — flip+move+board+session` +
+    `${batchOverrideSuffix} [ref-CAS ${planId}]`;
+  // plan 2394: reassigned WHOLESALE (never appended to) on every mutate attempt — a lease
+  // rejection re-runs the projection against a newer board, so an accumulating value would
+  // report rows the published commit never touched.
+  // Pin lazily on the first demotion; fresh-base replays reuse this observation.
+  let intentClaims;
+  let result;
+  // plan 989: project the ENTIRE claim — body Status flip + folder move (ready|waiting →
+  // in-progress) + INDEX regen + board ACTIVE row + session-entry stub — as ONE atomic commit. This
+  // replaces the old THREE-separate-pushes orchestration (move-plan → board.mjs → session entry),
+  // whose mid-way failure left an ORPHANED half-claim — a plan committed at in-progress/ with NO
+  // board row / claim ref (the 2026-06-22 pickup crash that motivated plan 989). plan 5400 Phase 2
+  // step B: the commit is built from blobs against the origin/master tip (coordWrite) — no
+  // checkout, so MAIN is never touched and a sibling's transient coord dirt, or a session's own
+  // uncommitted code edit, can never block a claim. The refs/claims/<id> ref the caller acquired
+  // BEFORE this remains the cross-PC mutex.
+  publishClaimProjection(mainDir, {
+    message,
+    buildBlockedError: (lastErr) => {
+      const err = new Error(
+        `claim-plan: claim projection for ${planId} blocked after ${CLAIM_PROJECTION_ATTEMPTS} ` +
+          `attempts — origin/master kept advancing. NORMAL transient contention; re-run the acquire.`,
       );
-    }
+      err.cause = lastErr;
+      return err;
+    },
+    mutate: (reader) => {
+      const io = ioFromReader(reader);
+      // Resolve the plan's CURRENT path FRESH on the tip (ready/ or a waiting-*/ gate). The REAL
+      // basename keeps the source casing — the board cell + the move must use it verbatim (the
+      // bare `--slug` can arrive lowercased and render a cell the board lint cannot match — the
+      // plan-819 incident).
+      const srcRel = activePathFor(io, planId, { includeInProgress: resume });
+      const realBasename = srcRel.split('/').pop();
+      const srcFolder = srcRel.slice(`${PLANS_PREFIX}/`.length).split('/')[0];
+      const dstRel = `${PLANS_PREFIX}/${IN_PROGRESS_FOLDER}/${realBasename}`;
+      // A takeover: the plan is ALREADY at dstRel, so there is no rename.
+      const resumed = srcFolder === IN_PROGRESS_FOLDER;
+      const rawBody = readRequired(io, srcRel);
+      const srcBody = isCloudSession() ? rawBody : resetCloudHandbacks(rawBody);
 
-    // Deterministic session-entry path: a CAS-unique sessionNum means the first FREE candidate is
-    // ours. The coord-checkout is freshly reset to origin/master, so a present candidate can only be
-    // a sibling's already-landed entry — skip to the next suffix, never clobber.
-    const candidates = sessionEntryCandidates(date, sessionNum, cfg.handoffLayout, cfg.paths);
-    const entryRel = candidates.find((rel) => !existsSync(join(cdir, rel)));
-    if (!entryRel) {
-      // Preserve the plan-871 NO-CLOBBER invariant: never overwrite a sibling's landed entry. With a
-      // CAS-unique sessionNum this is unreachable; if it ever fires, surface (the caller releases the
-      // ref) rather than clobber the first candidate.
-      throw new Error(
-        `claim-plan: every session-entry candidate for ${date}-session-${sessionNum} is already ` +
-          `taken — refusing to clobber. Resolve the pileup manually.`,
-      );
-    }
-    const touched = `${date} ${new Date().toISOString().slice(11, 16)}`;
-    const stub = sessionEntryStub({
-      planId,
-      slug,
-      realBasename,
-      sessionNum,
-      host,
-      date,
-      seedWrite,
-      seedLane: cfg.seedLane,
-      modelId: provenance.modelId,
-      dispatchMode: provenance.dispatchMode,
-    });
-    const boardRel = cfg.paths.boardFile;
-    // plan 2459 Task 2: an --override-batch-solo claim gets a suffix naming the note in
-    // the human-readable coord-doc commit message (the audit trail humans/board-passes
-    // read) — the machine-parsed ref-CAS claim message itself (buildClaimMessage) stays
-    // untouched, a 4-line lock contract this project() step never widens.
-    const batchOverrideSuffix = overrideBatchSolo
-      ? ` — OVERRIDE batch-solo: "${overrideBatchSolo}"`
-      : '';
-    const message =
-      `chore(claim): project ${slug} (session ${sessionNum}) — flip+move+board+session` +
-      `${batchOverrideSuffix} [ref-CAS ${planId}]`;
+      // Build + pre-validate the board "Plan / claim" cell BEFORE anything else — a cell with no
+      // lint-valid plan ref would poison the board, so reject the whole acquire cleanly here (the
+      // caller releases the ref). The destination is in-progress/ by construction, so the cell's
+      // subfolder can never drift.
+      // plan 2328: surface a `priority: high` stamp on the board row's marker (⚡ prefix,
+      // matching the INDEX bullet), read from the same tip copy the cell's other fields come
+      // from. plan 2520: routed through the ONE shared tier reader — a `high`-only flag; a
+      // `medium`/`low` stamp only feeds queue-drain's sort, never this board marker.
+      const priority = isHighPriorityTier(srcBody);
+      const planClaimCell = boardPlanClaimCell({
+        slug,
+        planRef: `${IN_PROGRESS_FOLDER}/${realBasename}`,
+        sessionNum,
+        host,
+        seedWrite,
+        seedLane: cfg.seedLane,
+        priority,
+        modelId: provenance.modelId,
+        dispatchMode: provenance.dispatchMode,
+      });
+      if (extractPlanRefs(planClaimCell).length === 0) {
+        throw new Error(
+          `claim-plan: refusing to project — the board "Plan / claim" cell carries no lint-valid plan ` +
+            `ref (would poison the board). Cell: ${planClaimCell}`,
+        );
+      }
 
-    // Apply ALL mutations to the disposable tree, then ONE commit by explicit pathspec. Follows
-    // move-plan's rename discipline: NEVER `git add <srcRel>` (gone from disk after the mv → fatal
-    // "pathspec did not match"); stage the WRITES and let `git commit -- srcRel dstRel …` re-derive
-    // the rename's deletion side from the mv-staged index.
-    const applyMutations = () => {
-      // 1. flip Status, then git mv (carries the flipped body + stages the rename).
+      // Deterministic session-entry path: a CAS-unique sessionNum means the first FREE candidate
+      // on the tip is ours.
+      const entryRel =
+        resumeEntryRel ||
+        firstFreeSessionEntry(
+          io,
+          sessionEntryCandidates(date, sessionNum, cfg.handoffLayout, cfg.paths),
+        );
+      if (!entryRel) {
+        // Preserve the plan-871 NO-CLOBBER invariant: never overwrite a sibling's landed entry.
+        // With a CAS-unique sessionNum this is unreachable; if it ever fires, surface (the
+        // caller releases the ref) rather than clobber the first candidate.
+        throw new Error(
+          `claim-plan: every session-entry candidate for ${date}-session-${sessionNum} is already ` +
+            `taken — refusing to clobber. Resolve the pileup manually.`,
+        );
+      }
+      const stub = resumeEntryRel
+        ? readRequired(io, resumeEntryRel)
+        : sessionEntryStub({
+            planId,
+            slug,
+            realBasename,
+            sessionNum,
+            host,
+            date,
+            seedWrite,
+            seedLane: cfg.seedLane,
+            modelId: provenance.modelId,
+            dispatchMode: provenance.dispatchMode,
+          }) + projectionMarker(projectionReceipt);
+
+      // 1. flip Status, judged by the board gate at its in-progress/ DESTINATION.
       //
-      // plan 2426: the body transform and the board gate BOTH run before the first write,
-      // against the freshly-reset coord-checkout. Order matters and is load-bearing:
+      // plan 2426: the body transform and the board gate BOTH run before anything is
+      // returned. Order matters and is load-bearing:
       //   (a) flipStatusToInProgress drops a STALE Blocked-by line (blockedView),
       //   (b) the gate then judges what (a) produced, at the in-progress/ DESTINATION.
-      // So a dead line is silently cleaned and only a genuinely LIVE one can refuse the
-      // claim — which is the whole Q1/Q2 ruling in two statements. Running the gate here,
-      // before any writeFileSync/git mv, means a refusal leaves the disposable tree exactly
-      // as origin/master left it: no half-applied rename to compensate for.
-      const corpus = loadCorpusView(cdir, [dstRel]);
-      const flipped = flipStatusToInProgress(readFileSync(join(cdir, srcRel), 'utf8'), {
-        host,
-        slug,
-        date,
-        srcFolder,
-        stubOk,
-        blockedOk,
-        overrideBatchSolo,
-        blockedView: blockedViewFor(corpus, realBasename),
-      });
-      assertBoardInvariantsForPending(cdir, [{ path: dstRel, content: flipped }], {
+      // So a dead line is silently cleaned and only a genuinely LIVE one can refuse the claim —
+      // which is the whole Q1/Q2 ruling in two statements. A refusal throws out of `mutate`,
+      // so nothing is published.
+      const corpus = loadCorpusView(io, [dstRel]);
+      // plan 4324: the destination is in-progress/, so the blockedBy/blockedReason mirror a
+      // waiting-blocked/ source carried is stripped in this same projection write.
+      const flipped = stripBlockedByMirror(
+        flipStatusToInProgress(srcBody, {
+          host,
+          slug,
+          date,
+          srcFolder,
+          stubOk,
+          blockedOk,
+          overrideBatchSolo,
+          blockedView: blockedViewFor(corpus, realBasename),
+        }),
+      );
+      assertBoardInvariantsForPending(io, [{ path: dstRel, content: flipped }], {
         tool: 'claim-plan acquire',
         // The operator's explicit `--blocked-ok "<note>"` is the ONLY thing that waives the
         // live-Blocked-by refusal; the note itself is already recorded as an **Override:**
         // line in `flipped` above, so the claim carries its own audit trail.
         allowLiveBlockedBy: Boolean(blockedOk),
-        // Hand the gate the corpus we just built: same `cdir`, same mutation, so rebuilding
-        // it inside would re-shell `git ls-files` over the whole plan corpus for nothing —
-        // and would open the door to the drop and the refusal judging DIFFERENT views.
+        // Hand the gate the corpus we just built: same tip, same mutation, so rebuilding it
+        // inside would re-read the whole plan corpus for nothing — and would open the door to
+        // the drop and the refusal judging DIFFERENT views.
         corpus,
       });
-      writeFileSync(join(cdir, srcRel), flipped);
-      // `git mv` does NOT create missing parent dirs — in-progress/ always exists in the real repo,
-      // but a minimal origin (a test, or a never-yet-used in-progress/) may lack it.
-      mkdirSync(dirname(join(cdir, dstRel)), { recursive: true });
-      // plan 2353: on a resume srcRel IS dstRel — `git mv x x` fails ("can not move directory
-      // into itself"/"destination exists"), and there is no rename to stage. The Status flip
-      // written above is the whole file mutation; the `git add` below stages it.
-      if (!resumed) gitWithLockRetry(cdir, ['mv', srcRel, dstRel], { env });
-      // 2. INDEX — regenerated AFTER the mv is staged, so the bullet repaths to in-progress/.
-      writeFileSync(join(cdir, INDEX_REL), regenerateIndex(cdir));
-      // 3. board ACTIVE row (idempotent upsert against the freshened board).
+      // plan 2353: on a resume srcRel IS dstRel — there is no rename, the flip is the whole
+      // file change. Otherwise a rename is a delete plus a create.
+      const changes = {};
+      if (!resumed) changes[srcRel] = null;
+      changes[dstRel] = flipped;
+
+      // 2. board ACTIVE row (idempotent upsert against the tip's board).
       //
       // plan 2512: the board is split ONCE here (via withBody, below) and the SAME line array
-      // is threaded through the classify + upsert + demote steps — pre-2512 this ran
-      // classifyTakeoverRows (its own splitBoard, via rowsForPlanId) then upsertRow (its own
-      // withBody split) then updateRows (a THIRD split, of upsertRow's already-reassembled
-      // output) — up to CLAIM_PROJECTION_ATTEMPTS re-runs of that per acquire under contention.
-      // Deliberately NOT hoisted above the retry loop: `boardPath` is re-read FRESH on every
-      // attempt (the loop resets cdir --hard to the new origin tip before re-applying), so the
-      // split has to stay inside applyMutations or it would replay stale lines.
-      const boardPath = join(cdir, boardRel);
-      const boardBefore = readFileSync(boardPath, 'utf8');
+      // is threaded through the classify + upsert + demote steps.
+      const boardBefore = readRequired(io, boardRel);
       let classified = { demote: [], kept: [] };
       const boardNext = withBody(boardBefore, (lines) => {
         // A takeover whose slug differs from the dead holder's leaves the ORIGINAL row behind:
@@ -1496,11 +1580,11 @@ export function projectClaim(
         // rows here instead, inside this same atomic projection commit, because the unattended
         // callers `--resume` exists for never read that hint (see classifyTakeoverRowsLines
         // above for the full rationale and for the two row classes it deliberately spares).
-        // Classify BEFORE the upsert mutates `lines` — it reads every OTHER row for this plan
-        // id, and skips `slug`'s own row itself, so mutation order between the two is
-        // immaterial, but matching the pre-2512 read-then-write order keeps the diff minimal.
         if (resumed) {
-          classified = classifyTakeoverRowsLines(lines, { planId, slug });
+          const live = reader.io?.boardView?.().content;
+          classified = live
+            ? classifyTakeoverRows(live, { planId, slug })
+            : classifyTakeoverRowsLines(lines, { planId, slug });
         }
         upsertRowLines(lines, {
           slug,
@@ -1511,205 +1595,208 @@ export function projectClaim(
           resume: '—',
         });
         if (classified.demote.length) {
+          intentClaims ??= readIntentClaims(mainDir);
           // Tolerant multi-row update (board-lib.updateRowsLines): the slugs come from the very
           // content being written, so absence is unreachable here — but a tolerant call keeps a
-          // freshened-base replay from ever aborting a whole claim over one row a sibling
-          // removed mid-retry. The claim cell is left ALONE: it still points at the plan, which
+          // newer-tip replay from ever aborting a whole claim over one row a sibling removed
+          // between attempts. The claim cell is left ALONE: it still points at the plan, which
           // has not moved, and rewriting it would risk poisoning the row for lint-board.
-          updateRowsLines(lines, classified.demote, {
-            state: PAUSED_STATE,
-            resume: takeoverSupersededResume(slug, date),
-          });
+          updateRowsLines(
+            lines,
+            classified.demote,
+            {
+              state: PAUSED_STATE,
+              resume: takeoverSupersededResume(slug, date),
+            },
+            { intentClaims },
+          );
         }
       });
-      demotedRowSlugs = classified.demote;
-      keptRows = classified.kept;
-      writeFileSync(boardPath, boardNext);
-      // 4. session-entry stub (its dir — docs/handoff/sessions/ — may be absent in a minimal origin).
-      mkdirSync(dirname(join(cdir, entryRel)), { recursive: true });
-      writeFileSync(join(cdir, entryRel), stub);
-      gitWithLockRetry(cdir, ['add', '--', dstRel, INDEX_REL, boardRel, entryRel], { env });
-      // plan 2353: on a resume srcRel === dstRel, so the pathspec would repeat it. Harmless to
-      // git, but dedupe so the commit's pathspec reads honestly (and a future `--` consumer
-      // can't double-count it).
-      const commitPaths = [...new Set([srcRel, dstRel, INDEX_REL, boardRel, entryRel])];
-      gitWithLockRetry(cdir, ['commit', '-m', message, '--', ...commitPaths], { env });
-    };
-
-    runClaimProjectionRetryLoop(cdir, env, {
-      applyMutations,
-      onSuccess: () => {
-        resultRel = dstRel;
-      },
-      buildBlockedError: (lastErr) => {
-        const err = new Error(
-          `claim-plan: claim projection for ${planId} blocked after ${CLAIM_PROJECTION_ATTEMPTS} ` +
-            `attempts — origin/master kept advancing. NORMAL transient contention; re-run the acquire.`,
-        );
-        err.cause = lastErr;
-        return err;
-      },
-    });
+      changes[boardRel] = boardNext;
+      // 3. session-entry stub.
+      changes[entryRel] = stub;
+      result = {
+        dstRel,
+        resumed,
+        demotedRowSlugs: classified.demote,
+        keptRows: classified.kept,
+      };
+      return changes;
+    },
   });
-  return { dstRel: resultRel, resumed, demotedRowSlugs, keptRows };
+  return result;
 }
 
 // plan 1364 Ship 1: project a WON BATCH claim as ONE atomic commit — the batch analogue
-// of projectClaim above. Shares its exact shape (one withCoordCheckout, build + PRE-
-// VALIDATE every mutation BEFORE any mutation runs, one commit, the same 8-attempt
-// reset-hard-and-reapply retry loop — factored into runClaimProjectionRetryLoop, plan 1364
-// review R1 F5, so the two projectors can no longer drift apart on it) but fans the
-// body-flip/git-mv/board-row step out over every member, while the INDEX regen +
-// session-entry stub + batch manifest happen ONCE for the whole batch. Returns
-// [{ planId, dstRel }] in the same order as `planIds`.
+// of projectClaim above. Same shape (one coordWrite, build + PRE-VALIDATE every member
+// before anything is returned, one commit) but fans the body-flip/move/board-row step out over
+// every member, while the INDEX regen + session-entry stub + batch manifest happen ONCE for the
+// whole batch. Returns [{ planId, dstRel }] in the same order as `planIds`.
 export function projectBatchClaim(
   mainDir,
-  { planIds, slug, sessionNum, host, date, stubOk = null, blockedOk = null, modelId, dispatchMode },
+  {
+    planIds,
+    slug,
+    sessionNum,
+    host,
+    date,
+    stubOk = null,
+    blockedOk = null,
+    modelId,
+    dispatchMode,
+    projectionReceipt = null,
+    resumeEntryRel = null,
+    resumeProjection = false,
+  },
 ) {
   const cfg = loadCoordConfig(mainDir);
-  const env = { ...process.env, HUSKY: '0' };
-  let resultMembers;
   // Same one-normalization-per-projection discipline as projectClaim above (plan 2460
   // Phase 2) — every member's board cell and the ONE batch session stub share this pair.
   const provenance = normalizeExecutorProvenance({ modelId, dispatchMode });
-  withCoordCheckout(mainDir, (cdir) => {
-    // Resolve + pre-validate EVERY member BEFORE any mutation — a single invalid board
-    // cell aborts the WHOLE batch cleanly here (the caller releases every ref), exactly
-    // like projectClaim's single-plan pre-validation.
-    const memberInfos = planIds.map((planId) => {
-      const srcRel = activePathFor(cdir, planId);
-      const realBasename = srcRel.split('/').pop();
-      const srcFolder = srcRel.slice(`${PLANS_PREFIX}/`.length).split('/')[0];
-      const dstRel = `${PLANS_PREFIX}/${IN_PROGRESS_FOLDER}/${realBasename}`;
-      const rowSlug = realBasename.replace(/\.md$/, '');
-      const bodyForMarker = readFileSync(join(cdir, srcRel), 'utf8');
-      const seedWrite =
-        readSeedMarker(bodyForMarker, { seedLane: cfg.seedLane }) === '🟥' ? 'yes' : 'no';
-      const planClaimCell = boardBatchPlanClaimCell({
-        batchSlug: slug,
-        slug: rowSlug,
-        planRef: `${IN_PROGRESS_FOLDER}/${realBasename}`,
+  const touched = `${date} ${new Date().toISOString().slice(11, 16)}`;
+  const boardRel = cfg.paths.boardFile;
+  // plan 1467: the manifest lands in the batch FOLDER (was docs/handoff/batches/<slug>.json),
+  // alongside batch.md. The folder's batch.md is STAMPED status: claimed (a pre-existing roster
+  // entry) or CREATED at claim (an ad-hoc batch with no roster row) — replacing the old
+  // "claiming session hand-deletes its proposed.md row" maintenance contract.
+  const manifestRel = newManifestRel(slug);
+  const batchMdRelPath = batchMdRel(slug);
+  const manifestContent =
+    JSON.stringify(
+      {
+        slug,
         sessionNum,
         host,
-        seedWrite,
-        seedLane: cfg.seedLane,
-        // plan 2328: per-member ⚡ marker (a batch LAND is priority if ANY member is —
-        // done-worktree's feed-through — but each board ROW shows its own plan's stamp).
-        // plan 2520: routed through the ONE shared tier reader — `high`-only, unchanged.
-        priority: isHighPriorityTier(bodyForMarker),
-        modelId: provenance.modelId,
-        dispatchMode: provenance.dispatchMode,
-      });
-      if (extractPlanRefs(planClaimCell).length === 0) {
-        throw new Error(
-          `claim-plan batch: refusing to project — the board "Plan / claim" cell for plan ${planId} ` +
-            `carries no lint-valid plan ref (would poison the board). Cell: ${planClaimCell}`,
-        );
-      }
-      return { planId, srcRel, realBasename, srcFolder, dstRel, rowSlug, planClaimCell, seedWrite };
-    });
-
-    // ONE session-entry stub for the whole batch — same first-FREE-candidate discipline
-    // as the single-plan path (plan 871): resolved ONCE, before the retry loop, since a
-    // CAS-unique sessionNum means the first free candidate is deterministically ours.
-    const candidates = sessionEntryCandidates(date, sessionNum, cfg.handoffLayout, cfg.paths);
-    const entryRel = candidates.find((rel) => !existsSync(join(cdir, rel)));
-    if (!entryRel) {
-      throw new Error(
-        `claim-plan batch: every session-entry candidate for ${date}-session-${sessionNum} is ` +
-          `already taken — refusing to clobber. Resolve the pileup manually.`,
+        created: new Date().toISOString(),
+        members: planIds.map(String),
+      },
+      null,
+      2,
+    ) + '\n';
+  const message =
+    `chore(claim): project batch ${slug} (session ${sessionNum}) — ${planIds.length} members: ` +
+    `${planIds.join(', ')} [ref-CAS batch]`;
+  let resultMembers;
+  publishClaimProjection(mainDir, {
+    message,
+    buildBlockedError: (lastErr) => {
+      const err = new Error(
+        `claim-plan: batch projection for ${slug} blocked after ${CLAIM_PROJECTION_ATTEMPTS} ` +
+          `attempts — origin/master kept advancing. NORMAL transient contention; re-run the batch acquire.`,
       );
-    }
-    const touched = `${date} ${new Date().toISOString().slice(11, 16)}`;
-    const stub = batchSessionEntryStub({
-      members: memberInfos,
-      slug,
-      sessionNum,
-      host,
-      date,
-      modelId: provenance.modelId,
-      dispatchMode: provenance.dispatchMode,
-    });
-    const boardRel = cfg.paths.boardFile;
-    // plan 1467: the manifest now lands in the batch FOLDER (was docs/handoff/batches/<slug>.json),
-    // alongside batch.md. The folder's batch.md is STAMPED status: claimed (a pre-existing roster
-    // entry) or CREATED at claim (an ad-hoc batch with no roster row) — replacing the old
-    // "claiming session hand-deletes its proposed.md row" maintenance contract.
-    const manifestRel = newManifestRel(slug);
-    const batchMdRelPath = batchMdRel(slug);
-    // Lane = 🟥 iff any member seed-writes (mirrors the per-member seedWrite banner) — only used
-    // when synthesizing an ad-hoc batch.md; a pre-existing one already carries its lane.
-    const adHocLane = memberInfos.some((m) => m.seedWrite === 'yes') ? '🟥' : '🟩';
-    const manifestContent =
-      JSON.stringify(
-        {
-          slug,
+      err.cause = lastErr;
+      return err;
+    },
+    mutate: (reader) => {
+      const io = ioFromReader(reader);
+      // Resolve + pre-validate EVERY member BEFORE anything is built — a single invalid board
+      // cell aborts the WHOLE batch cleanly here (the caller releases every ref), exactly like
+      // projectClaim's single-plan pre-validation.
+      const memberInfos = planIds.map((planId) => {
+        const srcRel = activePathFor(io, planId, { includeInProgress: resumeProjection });
+        const realBasename = srcRel.split('/').pop();
+        const srcFolder = srcRel.slice(`${PLANS_PREFIX}/`.length).split('/')[0];
+        const dstRel = `${PLANS_PREFIX}/${IN_PROGRESS_FOLDER}/${realBasename}`;
+        const rowSlug = realBasename.replace(/\.md$/, '');
+        const body = readRequired(io, srcRel);
+        const seedWrite = readSeedMarker(body, { seedLane: cfg.seedLane }) === '🟥' ? 'yes' : 'no';
+        const planClaimCell = boardBatchPlanClaimCell({
+          batchSlug: slug,
+          slug: rowSlug,
+          planRef: `${IN_PROGRESS_FOLDER}/${realBasename}`,
           sessionNum,
           host,
-          created: new Date().toISOString(),
-          members: planIds.map(String),
-        },
-        null,
-        2,
-      ) + '\n';
-    const message =
-      `chore(claim): project batch ${slug} (session ${sessionNum}) — ${planIds.length} members: ` +
-      `${planIds.join(', ')} [ref-CAS batch]`;
+          seedWrite,
+          seedLane: cfg.seedLane,
+          // plan 2328: per-member ⚡ marker (a batch LAND is priority if ANY member is —
+          // done-worktree's feed-through — but each board ROW shows its own plan's stamp).
+          // plan 2520: routed through the ONE shared tier reader — `high`-only, unchanged.
+          priority: isHighPriorityTier(body),
+          modelId: provenance.modelId,
+          dispatchMode: provenance.dispatchMode,
+        });
+        if (extractPlanRefs(planClaimCell).length === 0) {
+          throw new Error(
+            `claim-plan batch: refusing to project — the board "Plan / claim" cell for plan ${planId} ` +
+              `carries no lint-valid plan ref (would poison the board). Cell: ${planClaimCell}`,
+          );
+        }
+        return {
+          planId,
+          srcRel,
+          realBasename,
+          srcFolder,
+          dstRel,
+          rowSlug,
+          planClaimCell,
+          seedWrite,
+          body,
+        };
+      });
 
-    const applyMutations = () => {
-      // Follows move-plan / projectClaim's rename discipline: NEVER `git add <srcRel>` — it
-      // is gone from disk after the mv, so `git add` fatals "pathspec did not match" (the
-      // 1364 review finding). `addPaths` only ever names paths that EXIST on disk (the mv
-      // destination + plain writes); `commitPaths` additionally names every `srcRel` so the
-      // final `git commit -- <pathspec>` re-derives each rename's deletion side from the
-      // mv-staged index.
-      const addPaths = [];
-      const commitPaths = [];
-      // plan 2426: flip + gate EVERY member before mutating ANY of them — the same
-      // all-or-nothing discipline the pre-validation above already applies to board cells,
-      // so one blocked member refuses the whole batch with nothing half-written. (Doing it
-      // per-member inside the mutation loop would leave earlier members' renames staged
-      // when a later one refused.) The corpus view is built once and shared: every member
-      // is judged against the SAME post-mutation picture of the plan corpus.
+      // ONE session-entry stub for the whole batch — same first-FREE-candidate discipline as the
+      // single-plan path (plan 871).
+      const entryRel =
+        resumeEntryRel ||
+        firstFreeSessionEntry(
+          io,
+          sessionEntryCandidates(date, sessionNum, cfg.handoffLayout, cfg.paths),
+        );
+      if (!entryRel) {
+        throw new Error(
+          `claim-plan batch: every session-entry candidate for ${date}-session-${sessionNum} is ` +
+            `already taken — refusing to clobber. Resolve the pileup manually.`,
+        );
+      }
+      const stub = resumeEntryRel
+        ? readRequired(io, resumeEntryRel)
+        : batchSessionEntryStub({
+            members: memberInfos,
+            slug,
+            sessionNum,
+            host,
+            date,
+            modelId: provenance.modelId,
+            dispatchMode: provenance.dispatchMode,
+          }) + projectionMarker(projectionReceipt);
+      // Lane = 🟥 iff any member seed-writes (mirrors the per-member seedWrite banner) — only
+      // used when synthesizing an ad-hoc batch.md; a pre-existing one already carries its lane.
+      const adHocLane = memberInfos.some((m) => m.seedWrite === 'yes') ? '🟥' : '🟩';
+
+      // plan 2426: flip + gate EVERY member before building ANY change — one blocked member
+      // refuses the whole batch with nothing published. The corpus view is built once and
+      // shared: every member is judged against the SAME picture of the plan corpus.
       const corpus = loadCorpusView(
-        cdir,
+        io,
         memberInfos.map((m) => m.dstRel),
       );
-      const flippedByPlan = new Map();
+      const changes = {};
       for (const m of memberInfos) {
-        const flipped = flipStatusToInProgress(readFileSync(join(cdir, m.srcRel), 'utf8'), {
-          host,
-          slug,
-          date,
-          srcFolder: m.srcFolder,
-          stubOk,
-          blockedOk,
-          blockedView: blockedViewFor(corpus, m.realBasename),
-        });
-        assertBoardInvariantsForPending(cdir, [{ path: m.dstRel, content: flipped }], {
+        // plan 4324: same in-progress/ destination → strip the blockedBy/blockedReason mirror.
+        const flipped = stripBlockedByMirror(
+          flipStatusToInProgress(m.body, {
+            host,
+            slug,
+            date,
+            srcFolder: m.srcFolder,
+            stubOk,
+            blockedOk,
+            blockedView: blockedViewFor(corpus, m.realBasename),
+          }),
+        );
+        assertBoardInvariantsForPending(io, [{ path: m.dstRel, content: flipped }], {
           tool: `claim-plan batch (member ${m.planId})`,
           allowLiveBlockedBy: Boolean(blockedOk),
           // ONE corpus for the whole batch — without this passthrough an N-member claim
-          // would re-shell `git ls-files` over every tracked plan N+1 times.
+          // would re-read every tracked plan N+1 times.
           corpus,
         });
-        flippedByPlan.set(m.planId, flipped);
+        // 1. flip Status + move (a rename is a delete plus a create).
+        changes[m.srcRel] = null;
+        changes[m.dstRel] = flipped;
       }
-      for (const m of memberInfos) {
-        // 1. flip Status, then git mv (carries the flipped body + stages the rename).
-        writeFileSync(join(cdir, m.srcRel), flippedByPlan.get(m.planId));
-        mkdirSync(dirname(join(cdir, m.dstRel)), { recursive: true });
-        gitWithLockRetry(cdir, ['mv', m.srcRel, m.dstRel], { env });
-        addPaths.push(m.dstRel);
-        commitPaths.push(m.srcRel, m.dstRel);
-      }
-      // 2. INDEX — regenerated AFTER every member's mv is staged.
-      writeFileSync(join(cdir, INDEX_REL), regenerateIndex(cdir));
-      addPaths.push(INDEX_REL);
-      commitPaths.push(INDEX_REL);
-      // 3. board ACTIVE rows — one per member, each an idempotent upsert.
-      const boardPath = join(cdir, boardRel);
-      let boardContent = readFileSync(boardPath, 'utf8');
+      // 2. board ACTIVE rows — one per member, each an idempotent upsert.
+      let boardContent = readRequired(io, boardRel);
       for (const m of memberInfos) {
         boardContent = upsertRow(boardContent, {
           slug: m.rowSlug,
@@ -1720,57 +1807,40 @@ export function projectBatchClaim(
           resume: '—',
         });
       }
-      writeFileSync(boardPath, boardContent);
-      addPaths.push(boardRel);
-      commitPaths.push(boardRel);
-      // 4. ONE session-entry stub for the whole batch.
-      mkdirSync(dirname(join(cdir, entryRel)), { recursive: true });
-      writeFileSync(join(cdir, entryRel), stub);
-      addPaths.push(entryRel);
-      commitPaths.push(entryRel);
-      // 5. the batch manifest (write-once — the manifest basename IS the batch slug, so
-      // a re-run of this same batch would collide here rather than silently duplicate).
-      mkdirSync(dirname(join(cdir, manifestRel)), { recursive: true });
-      writeFileSync(join(cdir, manifestRel), manifestContent);
-      addPaths.push(manifestRel);
-      commitPaths.push(manifestRel);
-      // 6. batch.md status: claimed (plan 1467). A pre-existing roster entry is STAMPED in place
+      changes[boardRel] = boardContent;
+      // 3. ONE session-entry stub for the whole batch.
+      changes[entryRel] = stub;
+      // 4. the batch manifest (write-once — the manifest basename IS the batch slug).
+      const priorManifest = resumeEntryRel ? io.read(manifestRel) : null;
+      if (priorManifest !== null) {
+        const parsed = JSON.parse(priorManifest);
+        if (
+          parsed.slug !== slug ||
+          parsed.sessionNum !== sessionNum ||
+          JSON.stringify(parsed.members) !== JSON.stringify(planIds.map(String))
+        ) {
+          throw new Error(`claim-plan: partial batch manifest changed: ${manifestRel}`);
+        }
+      }
+      changes[manifestRel] = priorManifest ?? manifestContent;
+      // 5. batch.md status: claimed (plan 1467). A pre-existing roster entry is STAMPED in place
       // (lane/members/theme preserved); an ad-hoc batch with no folder gets one synthesized. Read
-      // fresh each retry-loop attempt (the loop reset-hards to origin/master before re-applying).
-      const batchMdAbs = join(cdir, batchMdRelPath);
-      const batchMd = existsSync(batchMdAbs)
-        ? stampBatchStatus(readFileSync(batchMdAbs, 'utf8'), 'claimed')
-        : renderBatchMd({
-            slug,
-            lane: adHocLane,
-            members: planIds.map(String),
-            gate: null,
-            status: 'claimed',
-            theme: `Ad-hoc batch (no pre-existing roster entry) — claimed session ${sessionNum}.`,
-          });
-      mkdirSync(dirname(batchMdAbs), { recursive: true });
-      writeFileSync(batchMdAbs, batchMd);
-      addPaths.push(batchMdRelPath);
-      commitPaths.push(batchMdRelPath);
-
-      gitWithLockRetry(cdir, ['add', '--', ...addPaths], { env });
-      gitWithLockRetry(cdir, ['commit', '-m', message, '--', ...commitPaths], { env });
-    };
-
-    runClaimProjectionRetryLoop(cdir, env, {
-      applyMutations,
-      onSuccess: () => {
-        resultMembers = memberInfos.map((m) => ({ planId: m.planId, dstRel: m.dstRel }));
-      },
-      buildBlockedError: (lastErr) => {
-        const err = new Error(
-          `claim-plan: batch projection for ${slug} blocked after ${CLAIM_PROJECTION_ATTEMPTS} ` +
-            `attempts — origin/master kept advancing. NORMAL transient contention; re-run the batch acquire.`,
-        );
-        err.cause = lastErr;
-        return err;
-      },
-    });
+      // from the tip each attempt.
+      const existingBatchMd = io.read(batchMdRelPath);
+      changes[batchMdRelPath] =
+        existingBatchMd !== null
+          ? stampBatchStatus(existingBatchMd, 'claimed')
+          : renderBatchMd({
+              slug,
+              lane: adHocLane,
+              members: planIds.map(String),
+              gate: null,
+              status: 'claimed',
+              theme: `Ad-hoc batch (no pre-existing roster entry) — claimed session ${sessionNum}.`,
+            });
+      resultMembers = memberInfos.map((m) => ({ planId: m.planId, dstRel: m.dstRel }));
+      return changes;
+    },
   });
   return resultMembers;
 }
@@ -1789,15 +1859,12 @@ export function projectBatchClaim(
 // --seed-write's own value. Returns the note unchanged so callers can assign through it.
 function assertAuthorizationNote(value, { cmd, flag }) {
   if (value === undefined) return value;
-  if (String(value).startsWith('-')) {
+  try {
+    parseFlags([cmd, `--${flag}=${value}`], CLAIM_SPEC);
+  } catch (error) {
     throw new Error(
-      `claim-plan ${cmd}: --${flag} requires a non-flag authorization note (got "${value}", ` +
-        `which looks like it swallowed the following flag).`,
-    );
-  }
-  if (!String(value).trim()) {
-    throw new Error(
-      `claim-plan ${cmd}: --${flag} "<authorization note>" must be a non-empty note.`,
+      `claim-plan ${cmd}: --${flag} requires a non-flag authorization note; ` +
+        `--${flag} "<authorization note>" must be a non-empty note. ${error.message}`,
     );
   }
   return value;
@@ -1855,17 +1922,20 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
   // very footgun --resume exists to retire. Accepting both would silently honour
   // --lock-only and leave the operator believing they got a projection.
   const resume = flags.resume === true;
-  if (resume && flags['lock-only'] === true) {
-    throw new Error(
-      'claim-plan acquire: --resume and --lock-only are mutually exclusive — --resume exists to ' +
-        'PROJECT a takeover (board row + Status takeover note + session-entry stub), which is ' +
-        'exactly what --lock-only skips.',
-    );
-  }
+  parseFlags(
+    [
+      'acquire',
+      ...['resume', 'lock-only'].filter((name) => flags[name] === true).map((name) => `--${name}`),
+    ],
+    CLAIM_SPEC,
+  );
   // F-004 (plan 1313 coord audit): reject a slug outside the shared ASCII charset BEFORE it can
   // ever reach the worktree-teardown PowerShell `-like` kill command (an apostrophe breaks out
   // of the single-quoted context) or a filename. See assertSlugCharset's doc comment.
   assertSlugCharset(slug, 'slug');
+  if (flags['resume-projection'] === true) {
+    return resumeClaimProjection(mainDir, [planId], slug, deps);
+  }
   // plan 2891 T5 item (3): freshen origin ONCE, here — AFTER the cheap argument validation
   // above (a malformed invocation must not pay a network round-trip to be told so) and BEFORE
   // the first `origin/master` resolution below, which is the slug-prefix hint's own
@@ -1924,11 +1994,14 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
   });
   let gateContent = null;
   let gateSha = null;
+  let gateSnapshot = null;
   try {
     const resolved = resolvePlanAtOrigin(mainDir, planId, { includeInProgress: resume });
-    gateContent = readAtOrigin(mainDir, resolved.sha, resolved.path);
+    gateContent = resolved.content ?? readAtOrigin(mainDir, resolved.sha, resolved.path);
     gateSha = resolved.sha;
-  } catch {
+    gateSnapshot = resolved.snapshot;
+  } catch (error) {
+    if (error.code) throw error;
     /* unresolved — NEITHER eligibility gate below can evaluate (both are `gateContent !== null`
        guarded); downstream resolution surfaces its own, accurate "cannot resolve" error */
   }
@@ -1977,11 +2050,18 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
     const heldSlug = findRunnableBatchForPlan(join(mainDir, BATCHES_DIR_REL), planId, {
       at: { repoRoot: mainDir, ref: gateSha },
       archivedIds: () =>
-        readArchivedPlanIds({
-          repoRoot: mainDir,
-          ref: gateSha,
-          archiveRel: `${PLANS_PREFIX}/${ARCHIVE_FOLDER}`,
-        }),
+        gateSnapshot?.source === 'plans'
+          ? new Set(
+              gateSnapshot.io
+                .list(`${PLANS_PREFIX}/${ARCHIVE_FOLDER}`, { recursive: true })
+                .map((p) => claimedIdOfBasename(p.split('/').pop()))
+                .filter(Boolean),
+            )
+          : readArchivedPlanIds({
+              repoRoot: mainDir,
+              ref: gateSha,
+              archiveRel: `${PLANS_PREFIX}/${ARCHIVE_FOLDER}`,
+            }),
     });
     const batchGate = checkBatchSoloClaimGate(planId, heldSlug, {
       overrideNote: overrideBatchSolo,
@@ -1991,9 +2071,9 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
   // plan 1627: surface the plan's execModel in the result so the CLI can print the
   // thin-orchestrator doctrine block at the exact claim moment (the one deterministic
   // seat every claim passes through, regardless of which skill or session shape drove it).
-  // execModel null means "no execModel key" (the normal case for non-fable plans);
-  // frontmatterUnreadable distinguishes the rare "gate read itself failed" case so the
-  // CLI can warn on THAT alone without crying wolf on every routine claim (review r2).
+  // execModel null means "no execModel key" (an unstamped plan, which reads as the claude lane
+  // since plan 4551); frontmatterUnreadable distinguishes the rare "gate read itself failed"
+  // case so the CLI can warn on THAT alone without crying wolf on every routine claim (review r2).
   // frontmatterUnreadable is ALSO set when the file opens a `---` fence but `stage:`
   // parses empty — a fenced plan always carries stage (plan 1292), so an empty parse
   // there means the fence/keys are malformed and execModel:null can't be trusted
@@ -2004,6 +2084,19 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
   const execModel = gateContent
     ? readFrontmatterScalar(gateContent, 'execModel').toLowerCase() || null
     : null;
+  // plan 4551: the claude lane's run-time dispatch verdict (claude-lane-dispatch.mjs), read off
+  // the SAME gate content, so the CLI prints it with the doctrine. Null when the body was not
+  // readable or the plan is not in the claude lane (sol, or an unrecognized value).
+  let dispatch = null;
+  if (gateContent !== null && !frontmatterUnreadable) {
+    let laneHasDispatchVerdict = false;
+    try {
+      laneHasDispatchVerdict = resolveExecLane(execModel).dispatchVerdict;
+    } catch {
+      laneHasDispatchVerdict = false; // unrecognized execModel: no verdict (the oracle refuses it elsewhere)
+    }
+    if (laneHasDispatchVerdict) dispatch = claudeLaneDispatch({ body: gateContent });
+  }
   const seedWrite = (flags['seed-write'] || 'no').toLowerCase();
   const host = flags.host || hostname();
   // plan 2844 review [6dd84a]/[d69c41]/[0c6427]: `'date' in flags`, never `flags.date || …`.
@@ -2074,6 +2167,7 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
     claimSha: a.sha,
     execModel,
     frontmatterUnreadable,
+    dispatch,
     modelId,
     dispatchMode,
   };
@@ -2082,23 +2176,35 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
     return { ...resultBase, projected: false };
   }
   const project = deps.projectClaim || projectClaim;
+  const projectOptions = {
+    planId,
+    slug,
+    sessionNum,
+    host,
+    date,
+    seedWrite,
+    stubOk: stubOk || null,
+    blockedOk: blockedOk || null,
+    resume,
+    overrideBatchSolo: overrideBatchSolo || null,
+    modelId,
+    dispatchMode,
+  };
+  const projectionReceipt = {
+    owner: sessionUuid,
+    slug,
+    planIds: [planId],
+    claimShas: { [planId]: a.sha },
+    options: projectOptions,
+  };
   let projection;
   try {
     projection = project(mainDir, {
-      planId,
-      slug,
-      sessionNum,
-      host,
-      date,
-      seedWrite,
-      stubOk: stubOk || null,
-      blockedOk: blockedOk || null,
-      resume,
-      overrideBatchSolo: overrideBatchSolo || null,
-      modelId,
-      dispatchMode,
+      ...projectOptions,
+      projectionReceipt: gateSnapshot?.source === 'plans' ? projectionReceipt : null,
     });
   } catch (e) {
+    if (e.projectionPartial) throw e;
     // We hold refs/claims/<id> but the projection (git mv / INDEX repath / board /
     // session entry) aborted partway, leaving the lock held with no visible claim.
     // Release the just-won ref — symmetry with the session-counter rollback above —
@@ -2115,7 +2221,68 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
   // than silently report `resumed:false` — a plausible-looking "fresh claim" result that would
   // mask exactly the contract plan 2353 introduced (review finding [4]) and plan 2394 widened.
   const { resumed, demotedRowSlugs, keptRows } = projection;
-  return { ...resultBase, projected: true, resumed, demotedRowSlugs, keptRows };
+  // plan 4502 S6: a TAKEOVER (`--resume` that really resumed an in-progress plan) must also
+  // hand over the worktree's trust-on-first-write `.owner` binding. Before this, only
+  // cut-worktree ever wrote `.owner`, so the dead prior holder's sessionUuid stayed bound and
+  // worktree-owner-guard denied every write the NEW holder made into the very worktree its
+  // claim now covers. Best-effort (the claim is already won and projected): a failure only
+  // leaves the old binding, which the guard's deny text now names `--resume` for.
+  let ownerRebind = null;
+  if (resumed) {
+    try {
+      ownerRebind = (deps.rebindWorktreeOwner || rebindWorktreeOwnerOnTakeover)(mainDir, slug);
+      if (ownerRebind?.action === 'rebound') {
+        process.stderr.write(
+          `claim-plan: takeover — unbound ${worktreePathFor(slug)}/.owner from the prior ` +
+            `holder (${String(ownerRebind.previous).slice(0, 8)}); your first write re-binds it.\n`,
+        );
+      }
+    } catch (e) {
+      process.stderr.write(
+        `claim-plan: WARNING — takeover could not rebind ${worktreePathFor(slug)}/.owner ` +
+          `(the prior holder's binding stays; worktree-owner-guard may deny writes): ${e.message || e}\n`,
+      );
+    }
+  }
+  return {
+    ...resultBase,
+    projected: true,
+    resumed,
+    demotedRowSlugs,
+    keptRows,
+    ...(ownerRebind ? { ownerRebind: ownerRebind.action } : {}),
+  };
+}
+
+/**
+ * plan 4502 S6: on a `--resume` takeover, release the worktree's `.owner` binding so
+ * worktree-owner-guard's trust-on-first-write re-binds it to the session that now holds the
+ * claim. The binding is NULLED rather than set to this process's session id: the guard compares
+ * against the harness `session_id` its hook payload carries, which a Bash child cannot reliably
+ * name for every runtime (Claude / Codex / Grok identities differ — coord-session-id.mjs), while
+ * a null binding is exactly the state cut-worktree leaves for the first writer. The prior holder
+ * is kept as `takenOverFrom` (cut-worktree's `--adopt` provenance key).
+ * @returns {{action:'absent'|'unbound'|'rebound', previous?:string}}
+ */
+export function rebindWorktreeOwnerOnTakeover(mainDir, slug, { now = () => new Date() } = {}) {
+  const ownerAbs = join(mainDir, worktreePathFor(slug), '.owner');
+  if (!existsSync(ownerAbs)) return { action: 'absent' };
+  let owner = {};
+  try {
+    owner = JSON.parse(readFileSync(ownerAbs, 'utf8'));
+  } catch {
+    owner = {}; // unparseable reads as unbound to the guard too — rewrite it clean below
+  }
+  const previous = owner && owner.sessionUuid != null ? String(owner.sessionUuid) : null;
+  if (previous === null) return { action: 'unbound' };
+  const next = {
+    ...owner,
+    sessionUuid: null,
+    takenOverFrom: previous,
+    reboundAt: now().toISOString(),
+  };
+  writeFileSync(ownerAbs, `${JSON.stringify(next)}\n`);
+  return { action: 'rebound', previous };
 }
 
 // --- CLI: batch (plan 1364 Ship 1) --------------------------------------------
@@ -2141,6 +2308,8 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
   assertSlugCharset(slug, 'slug');
 
   const planIds = (ids || []).map((x) => planIdOf(x));
+  if (flags['resume-projection'] === true)
+    return resumeClaimProjection(mainDir, planIds, slug, deps);
   const force = flags.force === true;
   const host = flags.host || hostname();
   // plan 2844 review: same `'date' in flags` discrimination as doAcquire above — a `||`
@@ -2150,7 +2319,7 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
   // --date site — without it the batch path mints the same malformed session-entry names.
   assertSessionEntryDate(date, { cmd: 'batch' });
   // plan 1427 Gate 2: the ONLY thing that bypasses the batch stage:"specced"
-  // requirement — --force keeps bypassing execModel/seed-write homogeneity but no
+  // requirement — --force keeps bypassing seed-write homogeneity but no
   // longer bypasses stage (see checkBatchEligibility's doc comment).
   const stubOk = assertAuthorizationNote(flags['stub-ok'], { cmd: 'batch', flag: 'stub-ok' });
   // plan 2426 (operator ruling Q1, applied UNIFORMLY to acquire AND batch). ONE note covers
@@ -2180,13 +2349,23 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
   // batch's whole eligibility judgement (every member's body AND coord.config.json) hangs off
   // this one sha, so it must be resolved from a ref this container has actually refreshed.
   (deps.freshenOrigin || freshenOriginOnce)(mainDir);
-  const originSha = git(mainDir, ['rev-parse', 'origin/master']).trim();
+  const planSnapshot = readPlanSnapshot(mainDir);
+  const originSha = planSnapshot.policySha;
   // plan 2561: one shared, cached listing function for the whole batch — every member is
   // resolved against the SAME originSha, so each claimableSearchFolders() folder only needs
   // listing once, not once per member.
   const memberListing = makeFolderListing(mainDir, { cache: new Map() });
   const members = planIds.map((id) => {
-    const resolvedPath = resolveMemberPathAtOriginSha(mainDir, originSha, id, memberListing);
+    const resolvedPath =
+      planSnapshot.source === 'plans'
+        ? (() => {
+            try {
+              return activePathFor(planSnapshot.io, id);
+            } catch {
+              return null;
+            }
+          })()
+        : resolveMemberPathAtOriginSha(mainDir, originSha, id, memberListing);
     // sonnet-review finding (2026-07-27): readAtOrigin (git show) can throw for a reason
     // unrelated to genuine unresolution (a transient git I/O hiccup) even after ls-tree found
     // a matching path — mirror doAcquire's single-plan Gate 2 (line ~1222-1229), which wraps
@@ -2201,7 +2380,10 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
     let content = null;
     if (resolvedPath) {
       try {
-        content = readAtOrigin(mainDir, originSha, resolvedPath);
+        content =
+          planSnapshot.source === 'plans'
+            ? planSnapshot.io.read(resolvedPath)
+            : readAtOrigin(mainDir, originSha, resolvedPath);
         path = resolvedPath;
       } catch {
         /* unresolved — checkBatchEligibility's `path === null` handling reports it */
@@ -2315,19 +2497,32 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
   }
 
   let projected;
+  const projectOptions = {
+    planIds,
+    slug,
+    sessionNum,
+    host,
+    date,
+    stubOk: stubOk || null,
+    blockedOk: blockedOk || null,
+    modelId,
+    dispatchMode,
+  };
+  const projectionReceipt = {
+    batch: true,
+    owner: sessionUuid,
+    slug,
+    planIds,
+    claimShas: Object.fromEntries(won.map((w) => [w.planId, w.sha])),
+    options: projectOptions,
+  };
   try {
     projected = project(mainDir, {
-      planIds,
-      slug,
-      sessionNum,
-      host,
-      date,
-      stubOk: stubOk || null,
-      blockedOk: blockedOk || null,
-      modelId,
-      dispatchMode,
+      ...projectOptions,
+      projectionReceipt: planSnapshot.source === 'plans' ? projectionReceipt : null,
     });
   } catch (e) {
+    if (e.projectionPartial) throw e;
     releaseAll(won);
     throw e;
   }
@@ -2368,44 +2563,58 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
 // step — folding a hardcoded destination in here would presume it (and duplicate move-plan's
 // git-mv/INDEX machinery this op has no need to touch).
 
-// Every batch slug that currently has a manifest on disk (new folder layout OR the grandfathered
-// legacy path). Enumerated from the two batch dirs; resolveManifestRel then picks the live path
-// per slug (new-first/legacy-second) so this stays correct across plan 1467's migration.
-function candidateBatchSlugs(cdir) {
+// Every batch slug that currently has a manifest in the tree (new folder layout OR the
+// grandfathered legacy path). Enumerated from the two batch dirs; resolveManifestRelIn then picks
+// the live path per slug (new-first/legacy-second) so this stays correct across plan 1467's
+// migration. `dirOrIo`: a checkout directory or an io (tree-io.mjs).
+function candidateBatchSlugs(dirOrIo) {
+  const io = asIo(dirOrIo);
   const slugs = new Set();
-  const newDir = join(cdir, BATCHES_DIR_REL);
-  if (existsSync(newDir)) {
-    for (const e of readdirSync(newDir, { withFileTypes: true })) {
-      // Exclude reserved subdirs (archive/) — same exclusion batches-view's loadBatchFolders uses,
-      // so a landed batch archived under batches/archive/<slug>/ is never re-enumerated as live.
-      if (e.isDirectory() && !RESERVED_BATCH_DIRS.has(e.name)) slugs.add(e.name);
-    }
+  // A tree has no empty directories: a batch folder exists iff it holds a file. Reserved subdirs
+  // (archive/) are excluded — same exclusion batches-view's loadBatchFolders uses, so a landed
+  // batch archived under batches/archive/<slug>/ is never re-enumerated as live.
+  for (const rel of io.list(BATCHES_DIR_REL, { recursive: true })) {
+    const rest = rel.slice(BATCHES_DIR_REL.length + 1);
+    const slash = rest.indexOf('/');
+    if (slash < 0) continue; // a loose file directly under batches/ is not a batch folder
+    const name = rest.slice(0, slash);
+    if (!RESERVED_BATCH_DIRS.has(name)) slugs.add(name);
   }
-  const legacyDir = join(cdir, LEGACY_BATCH_MANIFEST_DIR_REL);
-  if (existsSync(legacyDir)) {
-    for (const f of readdirSync(legacyDir)) {
-      if (f.endsWith('.json')) slugs.add(f.replace(/\.json$/, ''));
-    }
+  for (const rel of io.list(LEGACY_BATCH_MANIFEST_DIR_REL)) {
+    const f = rel.slice(LEGACY_BATCH_MANIFEST_DIR_REL.length + 1);
+    if (f.endsWith('.json')) slugs.add(f.replace(/\.json$/, ''));
   }
   return [...slugs];
+}
+
+// batch-paths' resolveManifestRel read through an io: the new-folder manifest first, then the
+// grandfathered legacy path.
+function resolveManifestRelIn(io, slug) {
+  const primary = newManifestRel(slug);
+  if (io.exists(primary)) return { rel: primary, legacy: false };
+  const legacy = legacyManifestRel(slug);
+  if (io.exists(legacy)) return { rel: legacy, legacy: true };
+  return { rel: null, legacy: false };
 }
 
 // Every batch manifest currently LISTING `planId` as a member. Normally 0 (already derailed /
 // never batched) or exactly 1; >1 is manifest corruption (a plan belongs to at most one batch)
 // and the caller refuses rather than guess. Returns [{ slug, rel, manifest }].
-function findBatchManifestsForMember(cdir, planId) {
+// plan 5400 Phase 2 step B: `dirOrIo` is a checkout directory or an io (tree-io.mjs).
+function findBatchManifestsForMember(dirOrIo, planId) {
+  const io = asIo(dirOrIo);
   const id = String(planId);
   const out = [];
-  for (const slug of candidateBatchSlugs(cdir)) {
-    const { rel } = resolveManifestRel(cdir, slug);
+  for (const slug of candidateBatchSlugs(io)) {
+    const { rel } = resolveManifestRelIn(io, slug);
     if (!rel) continue;
     let manifest;
     try {
-      manifest = JSON.parse(readFileSync(join(cdir, rel), 'utf8'));
+      manifest = JSON.parse(io.read(rel));
     } catch {
       continue; // a corrupt manifest is not this member's problem to fix — skip it
     }
-    if (Array.isArray(manifest.members) && manifest.members.map(String).includes(id)) {
+    if (manifest && Array.isArray(manifest.members) && manifest.members.map(String).includes(id)) {
       out.push({ slug, rel, manifest });
     }
   }
@@ -2413,43 +2622,74 @@ function findBatchManifestsForMember(cdir, planId) {
 }
 
 // The board ACTIVE row slug for a batch member = its plan BASENAME (claim-plan.mjs batch's
-// `rowSlug`), stable across the git mv a mid-train re-park does. Resolve it from the plan file's
+// `rowSlug`), stable across the move a mid-train re-park does. Resolve it from the plan file's
 // CURRENT location (live status folder preferred, archive/ as a last resort), NOT from the id.
 // null when no plan file resolves (the caller then skips the board step — a manifest-only drop).
-function resolveRowSlugForMember(cdir, planId) {
+function resolveRowSlugForMember(io, planId) {
   // Reuse the shared id→path index + basename resolver (done-worktree-lib) instead of a hand-rolled
   // scan — same live-preferred/archive-fallback + `.md`-stripped-basename semantics done-worktree's
   // close-out uses, so a derailed member's board-row slug can never be derived differently here.
   return rowSlugFromIndex(
-    buildPlanIdIndex(git(cdir, ['ls-files', PLANS_PREFIX]), [planId]),
+    buildPlanIdIndex(io.list(PLANS_PREFIX, { recursive: true }).join('\n'), [planId]),
     planId,
   );
 }
 
-// Project a derail into the coord docs as ONE atomic commit in the disposable coord-checkout:
-// drop the id from its batch manifest's members + remove its board row, pushed once (reusing
-// projectClaim's exact reset-hard-and-reapply retry loop, so a non-ff / transient git race is
-// re-applied from the fresh tip, never a half-write). Idempotent: a re-run after a prior
-// successful derail finds the id in NO manifest, applies no mutation, and the loop's push is a
-// harmless up-to-date. Returns { slug, manifestRel, rowSlug, removedRowSlugs, changed, dissolved }
-// — rowSlug is the first row actually removed (else the basename-derived slug, for reporting);
-// removedRowSlugs lists every row dropped (>1 only under a planId-keyed rename desync, plan 1801).
+// Project a derail into the coord docs as ONE atomic commit: drop the id from its batch manifest's
+// members + remove its board row (plan 5400 Phase 2 step B: one coordWrite, recomputed on a
+// newer tip after a lease rejection, never a half-write). Idempotent: a re-run after a prior
+// successful derail finds the id in NO manifest and publishes nothing. Returns { slug,
+// manifestRel, rowSlug, removedRowSlugs, changed, dissolved } — rowSlug is the first row actually
+// removed (else the basename-derived slug, for reporting); removedRowSlugs lists every row dropped
+// (>1 only under a planId-keyed rename desync, plan 1801).
+//
+// The commit subject names what the tip says (which batch; drop vs DISSOLVE), and a publish takes
+// its message before `mutate` runs. So the subject is settled first: a pass whose `mutate` finds a
+// different subject than the one it was given throws DERAIL_SUBJECT_MOVED (nothing published) and
+// the publish re-runs with the subject that tip calls for. The first pass is that probe (it has no
+// subject yet); a second mismatch only happens when a sibling changed the batch between the two.
+const DERAIL_SUBJECT_MOVED = 'DERAIL_SUBJECT_MOVED';
+const DERAIL_SUBJECT_TRIES = 4;
 export function projectDerail(mainDir, { planId }) {
-  const env = { ...process.env, HUSKY: '0' };
-  const result = {
-    slug: null,
-    manifestRel: null,
-    rowSlug: null,
-    removedRowSlugs: [],
-    changed: false,
-    dissolved: false,
-  };
-  withCoordCheckout(mainDir, (cdir) => {
-    const applyMutations = () => {
-      // Re-resolve FRESH each attempt — the retry loop reset-hards the disposable tree to the
-      // current origin/master before re-applying, so a sibling that advanced master (or even
-      // derailed this same member first) is reflected here.
-      const matches = findBatchManifestsForMember(cdir, planId);
+  let subject = null;
+  for (let pass = 1; ; pass++) {
+    try {
+      return projectDerailOnce(mainDir, { planId, subject });
+    } catch (e) {
+      if (e?.code !== DERAIL_SUBJECT_MOVED || pass >= DERAIL_SUBJECT_TRIES) throw e;
+      subject = e.subject;
+    }
+  }
+}
+
+function projectDerailOnce(mainDir, { planId, subject }) {
+  let result;
+  publishClaimProjection(mainDir, {
+    supportFirst: false,
+    resumeInstruction: `re-run claim-plan derail ${planId}`,
+    // Unused unless `mutate` computes exactly this subject (see projectDerail above).
+    message: subject || `chore(derail): drop ${planId} [ref-CAS derail]`,
+    buildBlockedError: (lastErr) => {
+      const err = new Error(
+        `claim-plan: derail projection for ${planId} blocked after ${CLAIM_PROJECTION_ATTEMPTS} ` +
+          `attempts — origin/master kept advancing. NORMAL transient contention; re-run derail.`,
+      );
+      err.cause = lastErr;
+      return err;
+    },
+    mutate: (reader) => {
+      // Re-resolved FRESH each attempt against the tip it publishes onto, so a sibling that
+      // advanced master (or even derailed this same member first) is reflected here.
+      const io = ioFromReader(reader);
+      result = {
+        slug: null,
+        manifestRel: null,
+        rowSlug: null,
+        removedRowSlugs: [],
+        changed: false,
+        dissolved: false,
+      };
+      const matches = findBatchManifestsForMember(io, planId);
       if (matches.length > 1) {
         throw new Error(
           `claim-plan derail: plan ${planId} is listed in ${matches.length} batch manifests ` +
@@ -2459,17 +2699,15 @@ export function projectDerail(mainDir, { planId }) {
       }
       if (matches.length === 0) {
         // Idempotent no-op: the member is absent from every manifest (a re-run after a prior
-        // successful derail, or the plan was never batched). No projection; the loop's push is a
-        // harmless up-to-date. doDerail still (idempotently) releases the claim ref afterwards.
-        result.changed = false;
-        return;
+        // successful derail, or the plan was never batched). Nothing is published. doDerail
+        // still (idempotently) releases the claim ref afterwards.
+        return {};
       }
       const { slug, rel, manifest } = matches[0];
       result.slug = slug;
       result.manifestRel = rel;
       const nextMembers = manifest.members.map(String).filter((m) => m !== String(planId));
-      const addPaths = [];
-      const commitPaths = [];
+      const changes = {};
       let message;
       if (nextMembers.length === 0) {
         // Derailing the LAST surviving member DISSOLVES the batch. Writing a `members: []` manifest
@@ -2479,25 +2717,22 @@ export function projectDerail(mainDir, { planId }) {
         // manifest) and, for a new-format batch, its batch.md so the folder drops out of the roster.
         // Unlike Fix 2's archive-on-LAND, a dissolved batch produced no land — nothing is preserved;
         // each derailed member's plan file is re-parked individually by the conductor's move-plan step.
-        gitWithLockRetry(cdir, ['rm', '--', rel], { env });
-        commitPaths.push(rel);
+        changes[rel] = null;
         const mdRel = batchMdRel(slug);
-        if (existsSync(join(cdir, mdRel))) {
-          gitWithLockRetry(cdir, ['rm', '--', mdRel], { env });
-          commitPaths.push(mdRel);
-        }
+        if (io.exists(mdRel)) changes[mdRel] = null;
         result.dissolved = true;
         message =
           `chore(derail): drop ${planId} — DISSOLVES batch ${slug} (last surviving member) — ` +
           `manifest+folder removed [ref-CAS derail]`;
       } else {
-        writeFileSync(
-          join(cdir, rel),
-          JSON.stringify({ ...manifest, members: nextMembers }, null, 2) + '\n',
-        );
-        addPaths.push(rel);
-        commitPaths.push(rel);
+        changes[rel] = JSON.stringify({ ...manifest, members: nextMembers }, null, 2) + '\n';
         message = `chore(derail): drop ${planId} from batch ${slug} — manifest+board reconcile [ref-CAS derail]`;
+      }
+      if (message !== subject) {
+        throw Object.assign(new Error(`claim-plan derail: commit subject is now "${message}"`), {
+          code: DERAIL_SUBJECT_MOVED,
+          subject: message,
+        });
       }
       // Remove the member's board ACTIVE row — keyed by the STABLE planId, not only the
       // slug freshly derived from the plan's CURRENT basename (plan 1801): a plan renamed
@@ -2507,10 +2742,9 @@ export function projectDerail(mainDir, { planId }) {
       // renamed case; the basename-derived slug covers legacy bare (id-less) row slugs.
       // Tolerant multi-remove: a conductor that already removed the row by hand (the
       // pre-derail batch-train step) makes this an idempotent no-op, not a crash.
-      const currentSlug = resolveRowSlugForMember(cdir, planId);
-      const boardRel = loadCoordConfig(cdir).paths.boardFile;
-      const boardPath = join(cdir, boardRel);
-      const boardContent = readFileSync(boardPath, 'utf8');
+      const currentSlug = resolveRowSlugForMember(io, planId);
+      const boardRel = io.config().paths.boardFile;
+      const boardContent = readRequired(io, boardRel);
       // Fail-closed lines split (mirrors board-lib's rowSlugsForPlanId): an unparseable board
       // yields no planId keys, and removeRows below then throws loudly on the real content.
       let boardLines;
@@ -2526,29 +2760,12 @@ export function projectDerail(mainDir, { planId }) {
         result.removedRowSlugs = removed;
         if (removed.length) {
           result.rowSlug = removed[0];
-          writeFileSync(boardPath, nextBoard);
-          addPaths.push(boardRel);
-          commitPaths.push(boardRel);
+          changes[boardRel] = nextBoard;
         }
       }
-      // In the dissolve path the manifest+batch.md deletions are already staged by `git rm`; only a
-      // board modification (if any) needs `git add`. Skip an empty add so `git add --` never no-ops noisily.
-      if (addPaths.length) gitWithLockRetry(cdir, ['add', '--', ...addPaths], { env });
-      gitWithLockRetry(cdir, ['commit', '-m', message, '--', ...commitPaths], { env });
       result.changed = true;
-    };
-    runClaimProjectionRetryLoop(cdir, env, {
-      applyMutations,
-      onSuccess: () => {},
-      buildBlockedError: (lastErr) => {
-        const err = new Error(
-          `claim-plan: derail projection for ${planId} blocked after ${CLAIM_PROJECTION_ATTEMPTS} ` +
-            `attempts — origin/master kept advancing. NORMAL transient contention; re-run derail.`,
-        );
-        err.cause = lastErr;
-        return err;
-      },
-    });
+      return changes;
+    },
   });
   return result;
 }
@@ -2578,6 +2795,188 @@ export function doDerail(mainDir, idOrName, flags = {}, deps = {}) {
   return { planId, ...projection, released };
 }
 
+// plan 1627 / 4551: the doctrine notice `claim-plan acquire` prints on a successful claim, as a
+// pure function of the acquire result (exported so the dispatch-verdict line is testable without
+// a live claim). Returns the text to print, or null when there is nothing to say.
+export function claimDoctrineNotice(result) {
+  // plan 1627: a plan runs under the thin-orchestrator doctrine, and nothing else in the
+  // execution path surfaces it (it lives in a batch-train reference a plan-executing session
+  // never loads). The claim is the one deterministic moment every pickup passes through —
+  // print the doctrine here, binding for what follows. Since plan 4551 that is EVERY
+  // Claude-lane plan (an unstamped plan and a legacy `sonnet` / `fable` stamp included) plus
+  // `sol`. The claude block below is a CONDENSED COPY of thin-orchestrator.md § "The dispatch
+  // rule" + § "Inline vs orchestrated" + § Rules + § "Bug-fix burndown" + § "Self-yield
+  // contract" (plan 2694) + § Common mistakes (model inheritance) — that file (see
+  // doctrinePath) is the canonical source and carries a matching keep-in-sync note; edit BOTH
+  // together.
+  //
+  // plan 3341: gated on the resolver's `thinOrchestrator` flag rather than a bespoke lane
+  // check, because `sol` sets it too and needs its OWN short notice (never a duplicate of the
+  // whole doctrine text — see the sol branch below). resolveExecLane THROWS on an unrecognized
+  // execModel — deliberately, elsewhere, to fail loud at a gate — but this print runs AFTER
+  // the claim already succeeded, so a bad value here must degrade to "no notice", never crash
+  // the claim's own success path.
+  //
+  // plan 4551: an absent execModel now READS as the claude lane, so an UNREADABLE frontmatter
+  // (execModel null because the read failed, not because the key is absent) must not resolve
+  // to it — that case is the frontmatterUnreadable note below, not a claude-lane doctrine
+  // print with no dispatch verdict behind it.
+  let execLane = null;
+  const laneUnknown = Boolean(result.frontmatterUnreadable) && result.execModel == null;
+  if (!laneUnknown) {
+    try {
+      execLane = resolveExecLane(result.execModel);
+    } catch {
+      // Unrecognized execModel: fall through — queue-drain.mjs's oracle is where a bad
+      // value is REFUSED; claim-plan only ever prints about it.
+    }
+  }
+  if (execLane && execLane.thinOrchestrator) {
+    // Resolve the doctrine pointer through the skills junction layer rather than a
+    // hardcoded repo location — this script is synced byte-identical to sibling repos
+    // and must print a pointer that resolves wherever it runs. Try the active config
+    // dir first (CLAUDE_CONFIG_DIR — the operator runs several accounts, each
+    // chaining its own skills/ junction), then ~/.claude, and VALIDATE with existsSync
+    // so a missing/stale junction prints an honest fallback, never a dead path (review r2).
+    const doctrineRel = ['skills', 'batch-train', 'references', 'thin-orchestrator.md'];
+    const doctrinePath =
+      configDirCandidates()
+        .map((base) => join(base, ...doctrineRel))
+        .find((p) => existsSync(p)) ||
+      // Last resort when no junction resolves: the repo-relative form, which resolves
+      // on any checkout of this repo (plan 4071 T1 — a hardcoded operator-machine
+      // absolute path here could never resolve anywhere else this script is synced).
+      // Canonical master moved INTO vetapp by plan 2468 (the sibling
+      // Hobby\coord\skills\ tree no longer exists) — plan 2694 corrected this
+      // pointer, which had gone stale and named a dead directory.
+      'coord/skills/batch-train/references/thin-orchestrator.md';
+    if (execLane.claimNotice === 'claude-doctrine') {
+      // plan 4551: the run-time dispatch verdict leads the block — it decides whether the
+      // orchestrator may hand the whole plan to one Sonnet worker at all.
+      const dispatch = result.dispatch;
+      const dispatchLine = dispatch
+        ? `dispatch: ${dispatch.mode} — ${dispatch.reason}`
+        : 'dispatch: unknown — the plan body was not readable at claim time; treat it as ' +
+          'orchestrator-held.';
+      return [
+        '',
+        'claim-plan: CLAUDE lane - the Claude-lane orchestrator doctrine applies to this execution',
+        '(an Opus session decides, cheap workers touch files):',
+        `  ${dispatchLine}`,
+        '  whole-plan-worker: you MAY hand the whole plan to ONE Sonnet worker; it parks any',
+        '  judgment fork back to you. orchestrator-held: you hold the judgment - work inline or',
+        '  dispatch task by task under the rules below. A plan naming a coord spine path is',
+        '  always orchestrator-held (plan-1704 hard gate).',
+        '  Mode test: small judgment-dense plan (~1 day, one surface) -> work INLINE; real bulk',
+        '  (multi-file sweeps, corpus passes, many independent workers) -> Sonnet workers do the',
+        '  bulk (Haiku 5.5 subagents, model pinned haiku, for many independent items).',
+        '  1. Never bulk-read or bulk-edit yourself - workers read/search/edit; you consume conclusions and decide.',
+        '  2. Verify through gates (tests / build / review fan-out), never by reading worker diffs.',
+        '  3. Write each decision into the plan body AS IT IS MADE (scripts/edit-plan.mjs) - the refined plan',
+        '     is the durable artifact; the orchestrator context is disposable.',
+        '  4. Mis-spec tripwire: three consecutive delegations needing no judgment call -> the plan',
+        '     should have carried "## Execution notes for the drain"; record that in the run notes as',
+        '     spec-pass telemetry and finish the plan (no re-stamp - the lane is already claude).',
+        '  Bug-fix burndown: TRIAGE the failures into root-cause clusters FIRST (N failures are often 1',
+        '  bug), then one scoped worker per cluster over DISJOINT write-sets - targeted test runs per',
+        '  worker, exactly ONE queued full-suite verify at the end. Never fan out on a raw failure list.',
+        '  Self-yield: every fix-loop dispatch declares a budget (default 20 min or 5 root-cause fixes,',
+        '  whichever first) INSIDE the prompt text; on breach the worker commits WIP + leaves the tree',
+        '  clean, returns a compact handoff, and STOPS - you verify its push reached origin (per the repo',
+        '  push-retry rule, never an invented push shape), then dispatch a FRESH worker with that handoff.',
+        '  A yield is a success, but cap the chain at 3 in a row, then park.',
+        '  Pin `model` EXPLICITLY on every Task/Agent/Workflow dispatch (sonnet unless the task',
+        '  genuinely needs more) - an unpinned dispatch inherits the session model, i.e. an Opus worker.',
+        `  Full doctrine: ${doctrinePath}`,
+      ].join('\n');
+    } else if (execLane.claimNotice === 'codex-substitution') {
+      // plan 3341: the sol lane's OWN short notice — never a second copy of the claude-lane
+      // doctrine text above. It is the substitution note plus the two things unique to
+      // sol (the operator ruling on WHO orchestrates, and the repeated-finding rework rule); everything
+      // else in the doctrine (never bulk-read/edit, verify via gates, write decisions
+      // into the plan body) is unchanged and not repeated here.
+      return [
+        '',
+        'claim-plan: execModel SOL - Sol (gpt-6.1-sol, via `codex exec`) writes the code; the',
+        'Claude-side orchestrator is OPUS - this is an operator ruling, not a preference.',
+        '  The Claude-lane orchestrator doctrine DOES apply, with ONE substitution: the cheap',
+        '  workers that touch files are `codex exec` dispatches, not Sonnet subagents - the',
+        '  orchestrator still never bulk-reads or bulk-edits itself, and still verifies through',
+        '  gates rather than by reading diffs.',
+        '  Proven dispatch shape: `codex exec -m gpt-6.1-sol -s workspace-write`, cwd = the',
+        '  worktree, prompt = the plan body + the standard SCOPE - DO NOT EXCEED block. Scope-',
+        '  check the returned diff yourself and revert anything out-of-bounds.',
+        '  Review lane: /gpt-review (an explicit operator ruling - cross-vendor review diversity',
+        '  is NOT required here).',
+        '  Rework rule (operator ruling 2026-08-29, replacing the fixed 2-round cap): keep Sol',
+        '  while a rework round shrinks or changes the finding set - no round limit. Only when',
+        '  the SAME gate/review finding (same file, location, defect class) comes back unfixed',
+        '  after two consecutive Sol rework rounds, finish THAT finding on the normal Claude',
+        '  lane and RECORD the switch in the plan body naming the finding - the lane must',
+        '  never block real work.',
+        '  Unlike the claude lane\'s rule 4, "three consecutive delegations needing no judgment',
+        '  call" is NOT a mis-spec signal here - sol is chosen for mechanical work, not judgment',
+        "  density; the repeated-finding rework rule above is this lane's escape valve instead.",
+        `  Full doctrine: ${doctrinePath}`,
+      ].join('\n');
+    }
+  } else if (result.frontmatterUnreadable && result.projected) {
+    // Fail VISIBLY, not open: the Gate-2 frontmatter read is best-effort (gateContent can
+    // still come back null while the claim itself succeeds), so an unreadable frontmatter
+    // must not silently skip the doctrine block above. This fires ONLY on a failed read —
+    // a readable plan that simply has no execModel key reads as the claude lane and gets the
+    // claude block above (plan 4551), never this note (review r2: no crying wolf). Since plan
+    // 2395 resolves this read against
+    // origin/master (not the main checkout's index), a "just moved/minted" plan no longer
+    // hits this path — a genuine hit now means the read against origin/master itself
+    // failed (a real git error, or a plan id that resolves nowhere).
+    // plan 3341 review (finding d35b75): named the lanes off EXEC_LANE_TABLE's own
+    // `thinOrchestrator` flag rather than a hardcoded list — this sentence must name every
+    // lane the doctrine applies to, and a hardcoded list silently goes stale the moment a
+    // lane's flag changes. Since plan 4551 that is every lane (claude and sol).
+    const thinOrchestratorLanes = Object.values(EXEC_LANE_TABLE)
+      .filter((entry) => entry.thinOrchestrator)
+      .map((entry) => entry.lane);
+    return (
+      'claim-plan: NOTE - the plan frontmatter could not be read from origin/master at gate ' +
+      'time, so execModel and the dispatch verdict are unknown. The thin-orchestrator ' +
+      `doctrine applies to every ${thinOrchestratorLanes.join(' / ')} plan - check the ` +
+      'claimed plan body (its execModel, and whether it carries "## Execution notes for the ' +
+      'drain") before starting work; until then treat it as orchestrator-held.'
+    );
+  }
+  return null;
+}
+
+const CLAIM_SPEC = {
+  label: 'claim-plan',
+  subcommand: true,
+  value: [
+    'slug',
+    'seed-write',
+    'host',
+    'date',
+    'stub-ok',
+    'blocked-ok',
+    'category',
+    'override-batch-solo',
+    'model-id',
+    'dispatch-mode',
+  ],
+  boolean: ['lock-only', 'force', 'resume', 'resume-projection'],
+  strict: {
+    usage: 'claim-plan acquire|batch|derail|status|mint-session [arguments] [flags]',
+    requireValues: true,
+    exclusive: [['resume', 'lock-only']],
+    domains: Object.fromEntries(
+      ['stub-ok', 'blocked-ok', 'override-batch-solo'].map((name) => [
+        name,
+        { pattern: /^(?!\s*$)(?!-)/ },
+      ]),
+    ),
+  },
+};
+
 export async function main() {
   // plan 1777: the shared spec'd parser (coord-git parseFlags, plan 1769) replaces the
   // value-only parseArgs + its --lock-only/--force argv pre-strip. Both are real booleans
@@ -2587,23 +2986,7 @@ export async function main() {
   // (advertised in the usage string) even though nothing reads it today.
   // `subcommand: true` semantics live in parse-flags.mjs's header; here it keeps
   // --lock-only/--force position-independent (`--force derail <id>` → cmd='derail').
-  const { cmd, positionals, flags } = parseFlags(process.argv.slice(2), {
-    label: 'claim-plan',
-    subcommand: true,
-    value: [
-      'slug',
-      'seed-write',
-      'host',
-      'date',
-      'stub-ok',
-      'blocked-ok',
-      'category',
-      'override-batch-solo',
-      'model-id',
-      'dispatch-mode',
-    ],
-    boolean: ['lock-only', 'force', 'resume'],
-  });
+  const { cmd, positionals, flags } = parseFlags(process.argv.slice(2), CLAIM_SPEC);
   // `mint-session`: hand back the next race-safe global session number from the CAS counter,
   // so a non-pickup writer (an ad-hoc `handoff`) names its entry file without the
   // filesystem-max+1 TOCTOU that caused the 775b/777b collisions (plan 871).
@@ -2731,133 +3114,8 @@ export async function main() {
         ].join('\n'),
       );
     }
-    // plan 1627: an execModel:fable plan runs under the thin-orchestrator doctrine, and
-    // nothing else in the execution path surfaces it (it lives in a batch-train reference
-    // a plan-executing session never loads). The claim is the one deterministic moment
-    // every pickup passes through — print the doctrine here, binding for what follows.
-    // The block below is a CONDENSED COPY of thin-orchestrator.md § "Inline vs orchestrated"
-    // + § Rules + § "Bug-fix burndown" + § "Self-yield contract" (plan 2694)
-    // + § Common mistakes (model inheritance) — that file (see doctrinePath) is
-    // the canonical source and carries a matching keep-in-sync note; edit BOTH together.
-    //
-    // plan 3341: gated on the resolver's `thinOrchestrator` flag rather than a bespoke
-    // `=== 'fable'` check, because `sol` sets it too and needs its OWN short notice printed
-    // alongside the doctrine (never a duplicate of the whole doctrine text — see the sol
-    // branch below). resolveExecLane THROWS on an unrecognized execModel — deliberately,
-    // elsewhere, to fail loud at a gate — but this print runs AFTER the claim already
-    // succeeded, so a bad value here must degrade to "no notice" (same as the
-    // frontmatterUnreadable branch below already treats "unknown" as legitimate), never
-    // crash the claim's own success path.
-    let execLane = null;
-    try {
-      execLane = resolveExecLane(result.execModel);
-    } catch {
-      // Unrecognized execModel: fall through — queue-drain.mjs's oracle is where a bad
-      // value is REFUSED (site 1 of this same plan); claim-plan only ever prints about it.
-    }
-    if (execLane && execLane.thinOrchestrator) {
-      // Resolve the doctrine pointer through the skills junction layer rather than a
-      // hardcoded repo location — this script is synced byte-identical to sibling repos
-      // and must print a pointer that resolves wherever it runs. Try the active config
-      // dir first (CLAUDE_CONFIG_DIR — the operator runs several accounts, each
-      // chaining its own skills/ junction), then ~/.claude, and VALIDATE with existsSync
-      // so a missing/stale junction prints an honest fallback, never a dead path (review r2).
-      const doctrineRel = ['skills', 'batch-train', 'references', 'thin-orchestrator.md'];
-      const doctrinePath =
-        configDirCandidates()
-          .map((base) => join(base, ...doctrineRel))
-          .find((p) => existsSync(p)) ||
-        // Last resort when no junction resolves: the repo-relative form, which resolves
-        // on any checkout of this repo (plan 4071 T1 — a hardcoded operator-machine
-        // absolute path here could never resolve anywhere else this script is synced).
-        // Canonical master moved INTO vetapp by plan 2468 (the sibling
-        // Hobby\coord\skills\ tree no longer exists) — plan 2694 corrected this
-        // pointer, which had gone stale and named a dead directory.
-        'coord/skills/batch-train/references/thin-orchestrator.md';
-      if (execLane.lane === 'fable') {
-        console.error(
-          [
-            '',
-            'claim-plan: execModel FABLE - the thin-orchestrator doctrine applies to this execution',
-            '(heavy model decides, cheap subagents touch files):',
-            '  Mode test: small judgment-dense plan (~1 day, one surface) -> work INLINE; real bulk',
-            '  (multi-file sweeps, corpus passes, many independent workers) -> Sonnet workers do the bulk.',
-            '  1. Never bulk-read or bulk-edit yourself - workers read/search/edit; you consume conclusions and decide.',
-            '  2. Verify through gates (tests / build / review fan-out), never by reading worker diffs.',
-            '  3. Write each decision into the plan body AS IT IS MADE (scripts/edit-plan.mjs) - the refined plan',
-            '     is the durable artifact; the orchestrator context is disposable.',
-            '  4. Three consecutive delegations needing no judgment call -> mis-routed: set execModel sonnet,',
-            '     hand it back to the drain.',
-            '  Bug-fix burndown: TRIAGE the failures into root-cause clusters FIRST (N failures are often 1',
-            '  bug), then one scoped worker per cluster over DISJOINT write-sets - targeted test runs per',
-            '  worker, exactly ONE queued full-suite verify at the end. Never fan out on a raw failure list.',
-            '  Self-yield: every fix-loop dispatch declares a budget (default 20 min or 5 root-cause fixes,',
-            '  whichever first) INSIDE the prompt text; on breach the worker commits WIP + leaves the tree',
-            '  clean, returns a compact handoff, and STOPS - you verify its push reached origin (per the repo',
-            '  push-retry rule, never an invented push shape), then dispatch a FRESH worker with that handoff.',
-            '  A yield is a success, but cap the chain at 3 in a row, then park.',
-            '  Pin `model` EXPLICITLY on every Task/Agent/Workflow dispatch (sonnet/haiku unless the task',
-            '  genuinely needs more) - an unpinned dispatch inherits the session model, i.e. a Fable worker.',
-            `  Full doctrine: ${doctrinePath}`,
-          ].join('\n'),
-        );
-      } else if (execLane.lane === 'sol') {
-        // plan 3341: the sol lane's OWN short notice — never a second copy of the fable
-        // doctrine text above. It is the substitution note plus the two things unique to
-        // sol (the operator ruling on WHO orchestrates, and the repeated-finding rework rule); everything
-        // else in the doctrine (never bulk-read/edit, verify via gates, write decisions
-        // into the plan body) is unchanged and not repeated here.
-        console.error(
-          [
-            '',
-            'claim-plan: execModel SOL - Sol (gpt-6-sol, via `codex exec`) writes the code; the',
-            'Claude-side orchestrator is OPUS - this is an operator ruling, not a preference.',
-            '  The thin-orchestrator doctrine above DOES apply, with ONE substitution: the cheap',
-            '  workers that touch files are `codex exec` dispatches, not Sonnet subagents - the',
-            '  orchestrator still never bulk-reads or bulk-edits itself, and still verifies through',
-            '  gates rather than by reading diffs.',
-            '  Proven dispatch shape: `codex exec -m gpt-6-sol -s workspace-write`, cwd = the',
-            '  worktree, prompt = the plan body + the standard SCOPE - DO NOT EXCEED block. Scope-',
-            '  check the returned diff yourself and revert anything out-of-bounds.',
-            '  Review lane: /gpt-review (an explicit operator ruling - cross-vendor review diversity',
-            '  is NOT required here).',
-            '  Rework rule (operator ruling 2026-08-29, replacing the fixed 2-round cap): keep Sol',
-            '  while a rework round shrinks or changes the finding set - no round limit. Only when',
-            '  the SAME gate/review finding (same file, location, defect class) comes back unfixed',
-            '  after two consecutive Sol rework rounds, finish THAT finding on the normal Claude',
-            '  lane and RECORD the switch in the plan body naming the finding - the lane must',
-            '  never block real work.',
-            '  Unlike fable rule 4 above, "three consecutive delegations needing no judgment call" is',
-            '  NOT a mis-route signal here - sol is opt-in by operator choice, not by judgment',
-            "  density; the repeated-finding rework rule above is this lane's escape valve instead.",
-            `  Full doctrine: ${doctrinePath}`,
-          ].join('\n'),
-        );
-      }
-    } else if (result.frontmatterUnreadable && result.projected) {
-      // Fail VISIBLY, not open: the Gate-2 frontmatter read is best-effort (gateContent can
-      // still come back null while the claim itself succeeds), so an unreadable frontmatter
-      // must not silently skip the doctrine block above. This fires ONLY on a failed read —
-      // a readable plan that simply has no execModel key (the normal non-fable case) prints
-      // nothing (review r2: no crying wolf). Since plan 2395 resolves this read against
-      // origin/master (not the main checkout's index), a "just moved/minted" plan no longer
-      // hits this path — a genuine hit now means the read against origin/master itself
-      // failed (a real git error, or a plan id that resolves nowhere).
-      // plan 3341 review (finding d35b75): named the lanes off EXEC_LANE_TABLE's own
-      // `thinOrchestrator` flag rather than hardcoding "fable" — this sentence must name
-      // every lane the doctrine applies to, and a hardcoded list silently goes stale the
-      // moment a lane's flag changes (exactly this message going stale is what happened
-      // when `sol` was added but this wording wasn't updated to mention it).
-      const thinOrchestratorLanes = Object.values(EXEC_LANE_TABLE)
-        .filter((entry) => entry.thinOrchestrator)
-        .map((entry) => entry.lane);
-      console.error(
-        'claim-plan: NOTE - the plan frontmatter could not be read from origin/master at gate ' +
-          'time, so execModel is unknown. If the plan file says ' +
-          `${thinOrchestratorLanes.map((l) => `\`execModel: ${l}\``).join(' or ')}, the ` +
-          'thin-orchestrator doctrine applies - check the claimed plan body before starting work.',
-      );
-    }
+    const doctrineNotice = claimDoctrineNotice(result);
+    if (doctrineNotice) console.error(doctrineNotice);
   }
   return 0;
 }

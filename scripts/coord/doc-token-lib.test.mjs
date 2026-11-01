@@ -1,3 +1,5 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/coord/doc-token-lib.test.mjs (plan 3958, S2 follow-up)
 //
 // Name-pair for scripts/coord/doc-token-lib.mjs — the five generic path-token helpers
@@ -10,7 +12,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -20,6 +22,9 @@ import {
   splitSpanWords,
   trimToken,
 } from './doc-token-lib.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 function withFixture(body) {
   const root = mkdtempSync(join(tmpdir(), 'doc-token-lib-'));
@@ -79,8 +84,7 @@ test('globMatches honours a trailing slash as "must be a directory"', () => {
 
 test('globMatches escapes regex metachars in a wildcard segment (the `?` hole)', () => {
   withFixture((root) => {
-    // `?` must be a LITERAL. coord-share-lib's globToRegExp omits it from its escape class,
-    // which would let `report*?.md` match `reportx.md` — silently widening a drift check.
+    // `?` must be literal: `report*?.md` must not match `reportx.md`.
     writeFileSync(join(root, 'docs', 'reportx.md'), '');
     assert.equal(globMatches('docs/report*?.md', root), false, '`?` must not act as a quantifier');
   });

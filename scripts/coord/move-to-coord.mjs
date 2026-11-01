@@ -112,13 +112,18 @@ function pairedTestPath(oldAbs) {
 export function planMove({
   modules,
   shims = [],
+  layer = 'coord',
   scriptsDir = SCRIPTS_DIR,
   repoRoot = REPO_ROOT,
 } = {}) {
   if (!Array.isArray(modules) || modules.length === 0) {
     throw new RefusalError('move-to-coord: no modules given');
   }
+  if (!['coord', 'project'].includes(layer)) {
+    throw new RefusalError('--layer must be coord or project');
+  }
   const coordDir = join(scriptsDir, 'coord');
+  const destinationDir = join(scriptsDir, layer);
   const seenModules = new Set();
   const targetsUsed = new Map(); // absolute new path -> the source that claimed it
   const moves = []; // { oldAbs, newAbs, testMove: { oldAbs, newAbs } | null }
@@ -146,13 +151,13 @@ export function planMove({
     if (!existsSync(oldAbs)) {
       throw new RefusalError(`module not found: ${modRel}`);
     }
-    const newAbs = join(coordDir, basename(oldAbs));
+    const newAbs = join(destinationDir, basename(oldAbs));
     claimTarget(newAbs, modRel);
 
     let testMove = null;
     const oldTestAbs = pairedTestPath(oldAbs);
     if (existsSync(oldTestAbs)) {
-      const newTestAbs = join(coordDir, basename(oldTestAbs));
+      const newTestAbs = join(destinationDir, basename(oldTestAbs));
       claimTarget(newTestAbs, `${modRel} (paired test)`);
       testMove = { oldAbs: oldTestAbs, newAbs: newTestAbs };
       oldToNew.set(oldTestAbs, newTestAbs);
@@ -165,7 +170,7 @@ export function planMove({
   // Refuse a batch that would leave a moved module importing outside scripts/coord/** — that
   // is exactly the Rule 3 violation the caller's batch ordering was supposed to prevent, and
   // writing the move anyway would land a module that breaks the very next push's gate.
-  for (const mv of moves) {
+  for (const mv of layer === 'coord' ? moves : []) {
     const src = readFileSync(mv.oldAbs, 'utf8');
     for (const spec of specifiersOf(mv.oldAbs, src)) {
       const target = resolveLocal(mv.oldAbs, spec, scriptsDir);
@@ -231,8 +236,14 @@ export function planMove({
       // along with its module) still needs its import of an untouched sibling rewritten, since
       // its own directory just changed even though that sibling's did not.
       const newTargetAbs = oldToNew.get(target) ?? target;
-      const newSpecifier = relSpecifier(dirname(destAbs), newTargetAbs);
-      if (newSpecifier === span.specifier) continue; // neither end's relative path changed
+      // A `?query` / `#hash` suffix (a cache-bust like `./deploy.mjs?fresh`) is not part of the
+      // path: compare and recompute the bare path, then re-append the suffix verbatim.
+      const suffixAt = span.specifier.search(/[?#]/);
+      const suffix = suffixAt === -1 ? '' : span.specifier.slice(suffixAt);
+      const barePath = suffixAt === -1 ? span.specifier : span.specifier.slice(0, suffixAt);
+      const newBare = relSpecifier(dirname(destAbs), newTargetAbs);
+      if (newBare === barePath) continue; // neither end's relative path changed
+      const newSpecifier = newBare + suffix;
       out = out.slice(0, span.start) + newSpecifier + out.slice(span.end);
       changes.unshift({ old: span.specifier, new: newSpecifier });
     }
@@ -241,7 +252,16 @@ export function planMove({
     }
   }
 
-  return { moves, shims: shimPlans, rewrites, scriptsDir, repoRoot, coordDir };
+  return {
+    moves,
+    shims: shimPlans,
+    rewrites,
+    scriptsDir,
+    repoRoot,
+    coordDir,
+    destinationDir,
+    layer,
+  };
 }
 
 function gitMv(repoRoot, oldAbs, newAbs) {
@@ -254,19 +274,19 @@ function gitMv(repoRoot, oldAbs, newAbs) {
 
 // A module whose CLI guard does more than call `main` exports `cliMain` instead, so the guard and
 // the shim run the SAME function and the two invocation paths cannot diverge (the shape that
-// silently disabled select-battery-tests.mjs's --data-triggered mode). Prefer it when present.
+// silently disabled select-battery-tests.mjs's former data-triggered mode). Prefer it when present.
 function entryExportName(src) {
   return /^export\s+(?:async\s+)?function\s+cliMain\b/m.test(src) ? 'cliMain' : 'main';
 }
 
-function shimSource(name, entry = 'main') {
+function shimSource(name, entry = 'main', layer = 'coord') {
   return (
     `#!/usr/bin/env node\n` +
     `// scripts/${name}.mjs — path-compat shim: the real module moved to\n` +
-    `// scripts/coord/${name}.mjs (move-to-coord.mjs, vetapp plan 3962). Re-exports its entry\n` +
+    `// scripts/${layer}/${name}.mjs (move-to-coord.mjs, vetapp plan 3962). Re-exports its entry\n` +
     `// point so any hook, skill, runbook or allow-list still invoking this path by name keeps\n` +
     `// working unchanged.\n` +
-    `import { ${entry} as main } from './coord/${name}.mjs';\n\n` +
+    `import { ${entry} as main } from './${layer}/${name}.mjs';\n\n` +
     `try {\n` +
     `  // ASSIGN ONLY A NUMBER. Two entry-point contracts are live in this tree: a \`main\` that\n` +
     `  // RETURNS its exit code, and one that sets \`process.exitCode\` itself and returns undefined.\n` +
@@ -299,7 +319,7 @@ function summarize(plan) {
 export function applyMove(plan, { dryRun = true } = {}) {
   if (dryRun) return summarize(plan);
 
-  mkdirSync(plan.coordDir, { recursive: true });
+  mkdirSync(plan.destinationDir, { recursive: true });
   for (const mv of plan.moves) {
     gitMv(plan.repoRoot, mv.oldAbs, mv.newAbs);
     if (mv.testMove) gitMv(plan.repoRoot, mv.testMove.oldAbs, mv.testMove.newAbs);
@@ -312,7 +332,7 @@ export function applyMove(plan, { dryRun = true } = {}) {
   for (const sp of plan.shims) {
     writeFileSync(
       sp.shimAbs,
-      shimSource(sp.name, entryExportName(readFileSync(sp.coordAbs, 'utf8'))),
+      shimSource(sp.name, entryExportName(readFileSync(sp.coordAbs, 'utf8')), plan.layer),
       'utf8',
     );
   }
@@ -337,6 +357,9 @@ export function formatPlanReport(plan) {
   }
   for (const sp of plan.shims) {
     lines.push(`  SHIM  scripts/${sp.name}.mjs -> ${relative(plan.repoRoot, sp.coordAbs)}`);
+    if (plan.layer === 'project') {
+      lines.push(`        imports './project/${sp.name}.mjs'`);
+    }
   }
   lines.push(`move-to-coord: ${plan.rewrites.length} importer(s) touched`);
   for (const rw of plan.rewrites) {
@@ -352,6 +375,7 @@ export function formatPlanReport(plan) {
 export function parseArgs(argv) {
   const modules = [];
   const shims = [];
+  let layer = 'coord';
   let manifestPath = null;
   let apply = false;
   let explicitDryRun = false;
@@ -359,7 +383,12 @@ export function parseArgs(argv) {
     const a = argv[i];
     if (a === '--apply') apply = true;
     else if (a === '--dry-run') explicitDryRun = true;
-    else if (a === '--manifest') manifestPath = argv[(i += 1)];
+    else if (a === '--layer') {
+      layer = argv[(i += 1)];
+      if (!['coord', 'project'].includes(layer)) {
+        throw new RefusalError('--layer must be coord or project');
+      }
+    } else if (a === '--manifest') manifestPath = argv[(i += 1)];
     else if (a === '--shim') {
       while (argv[i + 1] && !argv[i + 1].startsWith('--')) shims.push(argv[(i += 1)]);
     } else if (!a.startsWith('--')) modules.push(a);
@@ -371,7 +400,7 @@ export function parseArgs(argv) {
     if (Array.isArray(manifest.shims)) shims.push(...manifest.shims);
   }
   // --dry-run always wins over --apply, so a mistaken combination of both is the safe reading.
-  return { modules, shims, apply: apply && !explicitDryRun };
+  return { modules, shims, layer, apply: apply && !explicitDryRun };
 }
 
 export function main(argv = process.argv.slice(2)) {
@@ -384,7 +413,7 @@ export function main(argv = process.argv.slice(2)) {
   }
   let plan;
   try {
-    plan = planMove({ modules: parsed.modules, shims: parsed.shims });
+    plan = planMove({ modules: parsed.modules, shims: parsed.shims, layer: parsed.layer });
   } catch (e) {
     if (e instanceof RefusalError) {
       console.error(`move-to-coord: refused — ${e.message}`);

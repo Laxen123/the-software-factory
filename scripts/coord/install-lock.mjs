@@ -16,7 +16,7 @@
 // ceiling differ enough that a shared module would just be an extra indirection over ~150 lines.
 //
 // RENDEZVOUS: the lockfile lives in the SHARED `.git` common dir (`git rev-parse --git-common-dir`),
-// exactly like `battery-lock.mjs` / `landing-lock.mjs` — every worktree of the one clone sees the
+// exactly like `battery-lock.mjs` — every worktree of the one clone sees the
 // same file, and it is never git-tracked nor swept by `git clean -fdx`.
 //
 // KEYED BY INSTALL ROOT: unlike battery-lock (one lock for the whole clone), a pnpm install can
@@ -28,7 +28,7 @@
 // drive letter) while installs against different roots get different, non-contending lock files in
 // the SAME shared `.git` common dir.
 //
-// STALENESS BY AGE, NOT PID (the `landing-lock.mjs` / `battery-lock.mjs` convention, generalized
+// STALENESS BY AGE, NOT PID (the `battery-lock.mjs` convention, generalized
 // again here for consistency): a crashed installer leaves a lockfile no later process can attribute
 // to a pid. DEFAULT_STALE_MIN = 15: a `pnpm install` against this monorepo's ~640-entry virtual
 // store legitimately runs low-single-digit minutes warm and a handful more stone cold (a fresh
@@ -87,7 +87,7 @@ export function safeCwd() {
     return SCRIPT_DIR;
   }
 }
-// The file-level O_EXCL create/reap/release mechanism, shared with battery-lock.mjs/landing-lock.mjs
+// The file-level O_EXCL create/reap/release mechanism, shared with battery-lock.mjs
 // (plan 1678) — see scripts/coord/excl-lock.mjs for the extraction rationale. This file's OWN identity
 // model (single-holder, token-owned, age-staled, root-keyed) is NOT part of that shared module.
 import {
@@ -95,11 +95,11 @@ import {
   readExclusive,
   reapStaleExclusive,
   releaseOwned,
+  // `ageMinutes` and `parseLockArgs` are the shared lock helpers (excl-lock, plan 5398) — the
+  // same reuse battery-lock.mjs relies on, so a fix to either helper never drifts between copies.
+  ageMinutes,
+  parseLockArgs,
 } from './excl-lock.mjs';
-// `ageMinutes` and `parseLockArgs` are landing-lock's, imported rather than re-implemented — the
-// same reuse battery-lock.mjs already relies on, so a fix to either helper never silently drifts
-// between three hand-copied versions of the same logic.
-import { ageMinutes, parseLockArgs } from './landing-lock.mjs';
 // `numericFlag`/`assertFlagValue` are battery-lock's — imported rather than copy-pasted a second
 // time (review finding [11]: this file used to carry a byte-identical fork of both). Both are
 // re-exported verbatim: review finding [3] (delta round) folded the `numericFlag('')` bug fix
@@ -110,7 +110,7 @@ import { numericFlag, assertFlagValue } from './battery-lock.mjs';
 
 export { ageMinutes, parseLockArgs, assertFlagValue, numericFlag };
 
-// This CLI's own flag surface (`--root`; no `--scope`/`--wait` — those are landing-lock's).
+// This CLI's own flag surface (`--root`; no `--scope`/`--wait` flags).
 export const INSTALL_ARG_SPEC = Object.freeze({
   label: 'install-lock',
   value: Object.freeze(['root', 'label', 'stale-min', 'timeout-sec', 'poll-sec', 'token']),
@@ -289,7 +289,7 @@ export function requireRootIfNeeded(root, needsRoot) {
 // the real acquire path, never an ambient bypass: production callers never set this env var).
 // The actual GIT_*-scrubbed `rev-parse --git-common-dir` + isAbsolute/resolve algorithm is the
 // shared `resolveCommonDirPath` helper (scripts/coord/lock-path.mjs, plan 2478 — also used by
-// battery-lock.mjs/landing-lock.mjs/worktree-lock.mjs); this file's own layer above it is only the
+// battery-lock.mjs/worktree-lock.mjs); this file's own layer above it is only the
 // anchor choice below (`probeCwd`) and the friendly error wrap around it.
 //
 // Review finding [3]: the probe is anchored at `installRoot` — NOT the process's own cwd — so

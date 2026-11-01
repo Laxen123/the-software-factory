@@ -5,6 +5,16 @@ description: Use when the operator asks for the batch roster, "/batches", "show 
 
 # /batches — read-only view of the proposed batch roster
 
+**Current plan reads:** use `node scripts/plan-store-ref.mjs list --repo <checkout>`
+(or `read <id-or-exact-path> --repo <checkout>`) and the read-only renderers below.
+The shared board-view seam pins plan records, claim tips and queue observations;
+release tombstones are unclaimed, and a queue head alone is not LANDING. Batch
+members and the ready roster reuse one plan IO snapshot for this invocation.
+The returned snapshot owns current lifecycle/body and board state; the familiar
+plan folders and board file are rendered views. Never substitute their tracked or
+on-disk copies after an authority fault. Explicit historical Git/source evidence
+keeps its specified commit. Continue using the existing writer commands for edits.
+
 Render the batch roster — since plan 1467 each batch is a FOLDER `docs/superpowers/batches/<slug>/batch.md`
 (the operator-approved roster a `board-pass` Phase 1 sweep maintains, plan 1364/1373/1467), plus the ONE
 global `docs/superpowers/batches/dependencies.md`; the renderer falls back to the retired `proposed.md`
@@ -30,27 +40,26 @@ inconsistency flagged to the operator.
    path):
 
    ```
-   Proposed batches: <N> (<M> flagged ⚠) (<X> 🟣 fable-lane).
+   Proposed batches: <N> (<M> flagged ⚠).
    ┌────────────┬──────┬─────────┬───────┬──────────────┬──────┐
    │ Batch slug │ Lane │ Members │ Model │ Dependencies │ Flag │
    ├────────────┼──────┼─────────┼───────┼──────────────┼──────┤
-   │ ...        │ 🟩/🟥│ ...     │ 🟢/🟣 │ ...          │ ...  │
+   │ ...        │ 🟩/🟥│ ...     │ 🟣    │ ...          │ ...  │
    └────────────┴──────┴─────────┴───────┴──────────────┴──────┘
    ```
 
-   Each parenthesised count is omitted when it is zero, so a clean all-sonnet board prints the
-   bare `Proposed batches: <N>.` The two counts are SEPARATE on purpose (plan 2556): `flagged ⚠`
-   is the warning axis (drift), `🟣 fable-lane` is a routing label for trains that are runnable
-   but need a heavy conductor rather than `batch-train`.
+   The parenthesised count is omitted when it is zero, so a clean board prints the
+   bare `Proposed batches: <N>.` (Until 2026-10-06, plan 4551, a second `🟣 fable-lane` count marked
+   trains that needed a heavy conductor; with one Claude lane every train runs under `batch-train`.)
 
-   plus a "Fable lane" list (singles that never batch — see below), a "Not batched" list
+   plus a "Not batched" list
    (`ready/` singles the last sweep considered and declined to group), and — since plan 1496
    (operator ask 2026-07-06) — a **"Ready plans by category"** section: every plan currently in
    `ready/` (LIVE-scanned from the plans tree, not the roster doc), grouped by its filename
    category prefix (DQ / UI / Infra / Reuse / Fix / Other / …), one line per plan:
 
    ```
-   Ready plans by category (<N> total, <M> 🟣 fable; cost = spend beyond the executing session):
+   Ready plans by category (<N> total; cost = spend beyond the executing session):
      DQ (13):
        1015 🟣 <plan H1 title = what it does> — <💰 cost-forecast line, condensed> [in <batch-slug>]
        ...
@@ -70,12 +79,7 @@ inconsistency flagged to the operator.
 - **Lane** — 🟩 free (merges without a mutex) / 🟥 seed (serializes against overlapping-shard seed
   lands) — the same lane semantics as everywhere else in the coord tooling.
 - **Members** — the plan ids riding this batch.
-- **Model** — one 🟢 (sonnet) or 🟣 (fable) icon per member, in member order, read LIVE from each
-  member's current frontmatter (`execModel:` or a `FABLE-` filename segment) — never from a value
-  cached in the batch.md, which would drift the moment a plan gets re-stamped. **No 🔶 (sol) ever
-  appears here** — batch eligibility requires `execModel: sonnet` (plan 3341), so `sol` never
-  reaches a roster row; a 🔶 showing up anywhere in these views is a drifted member, not a third
-  valid icon for this column.
+- **Model** — each member’s live lane icon (🟣 Claude, 🔶 Sol), in member order, derived from frontmatter through the lane table. All-Sol and mixed trains are eligible; an absent stamp reads as Claude.
 - **Dependencies** — edges from `dependencies.md`'s `## Dependencies` block that mention this batch or any
   of its members: `blocked-by` / `overlaps` / `order-after`, rendered verbatim with an optional reason
   (e.g. a colliding data shard). `—` if none.
@@ -83,31 +87,18 @@ inconsistency flagged to the operator.
 
 ## The lane label, and the flag that matters
 
-- **🟣 fable(<ids>)** — a member's effective execModel is `fable`. This is a **routing label, not
-  an error**: the row is a fable CO-EXECUTION GROUP and it is claimable, just not by
-  `batch-train` (a Sonnet-only mechanical conductor, which is why the distinction is worth
-  keeping). Its executors, since plan 2556: a heavy local session via `/local-drain`
-  (Modification 3 — the batch arrives in the filter's `localBatches[]`), or the `fable-full`
-  cloud routine, whose "Fable batch" section runs each car under the thin-orchestrator doctrine
-  with a relaxed derail rule. Before 2556 neither existed, the flag rendered as `⚠ fable(...)`,
-  and the row genuinely WAS unclaimable — the plan-2459 runnable-batch hold blocked every member
-  from every drain while nothing could take the train. Don't "fix" a fable row by dropping the
-  member; that's a board-pass call, not this skill's.
+- **✖ refused(<reason>)** — an unknown or non-batchable member lane, read exactly as the claim gate reads it. Known batchable lanes can combine freely.
 - **⚠ drift(<ids>)** — a member's _current_ plan folder (checked live against the actual
   `docs/superpowers/plans/*/` tree, not the roster's snapshot) is anything other than `ready/`. The
-  roster's own contract is "every member is ready + specced, and all members share ONE lane";
+  roster's own contract is "every member is ready + specced, and all members have known batchable lanes";
   anything else means the member was claimed (→ `in-progress/`), re-parked (→ a `waiting-*/`),
   already landed (→ `archive/`), or is simply missing since the roster was last written. A drifted
   batch is stale — the fix is another `board-pass` sweep to reconcile the roster, not a hand-edit
-  here. **Note the lane clause is HOMOGENEITY, not sonnet-only** (plan 2556): an all-fable roster is
-  a legitimate runnable batch, and only a MIXED-lane roster is a defect — `checkBatchEligibility`
-  refuses that one at claim time. Drift is about the FOLDER, never about the lane; a 🟣 row is not
-  drifted.
+  here. Drift is about the FOLDER, never about the lane; a 🟣 row is not drifted.
 
-A batch with no ⚠ flag and an all-🟢 model column is claimable by `batch-train` right now; one with
-a 🟣 label and no ⚠ is equally claimable, by the fable executors named above. Both cases carry one
+A batch with no ⚠ flag is claimable by `batch-train` right now. It carries one
 frontmatter check the view does NOT render: a member stamped `loop: hitl` (plan 1668) makes the
-batch genuinely unclaimable in EITHER lane — a hitl plan needs a live operator exchange, and no
+batch genuinely unclaimable — a hitl plan needs a live operator exchange, and no
 conductor, mechanical or heavy, can supply one unattended. `batches-view.mjs` has no hitl flag and
 `claim-plan.mjs batch` does not check the key — the exclusion lives in the board-pass sweep and
 batch-train's own eligibility step, so verify member frontmatter when in doubt. An absent `loop:`
@@ -121,7 +112,7 @@ key is unconstrained (stamp is forward-only).
   wrote.
 - **`scripts/batches-view.mjs`** (the project repo) is the parser + table renderer — the actual
   markdown-to-table logic, the live member re-resolution (via `move-plan.mjs`'s `lsPlans`/
-  `resolvePlanRel`/`statusOf`), the fable/drift flag computation, and the box-drawing. This skill is
+  `resolvePlanRel`/`statusOf`), the drift flag computation, and the box-drawing. This skill is
   just the operator-facing entry point that invokes it and presents the result; read that script's
   header comment for the exact `## Dependencies` block grammar and the flag-computation rules if you
   need more detail than this file restates.
@@ -135,5 +126,5 @@ key is unconstrained (stamp is forward-only).
 - **No fabrication.** Every line traces to `batches-view.mjs`'s actual output. If the script errors or
   no batch folders exist, report that verbatim (the script already degrades gracefully — no roster
   prints a "nothing proposed" line, not a crash) rather than guessing the roster.
-- Runs from the the project repo root (or wherever the coord tooling's `canonicalRepoRoot()` resolves it) —
+- Runs from the the project repo root (or wherever the coord tooling's `currentCheckoutRoot()` resolves it) —
   no worktree needed, no model-tier requirement.

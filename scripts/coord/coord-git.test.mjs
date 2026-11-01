@@ -1,9 +1,11 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/coord-git.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { computeCoordOpStats } from './coord-op-stats.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 import {
-  mkdtempSync,
   mkdirSync,
   rmSync,
   writeFileSync,
@@ -18,7 +20,7 @@ import {
   statSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname, basename } from 'node:path';
+import { join, dirname, basename, relative } from 'node:path';
 import {
   parseArgs,
   parseFlags,
@@ -28,29 +30,21 @@ import {
   invalidateIndexLockPath,
   waitForIndexLock,
   gitWithLockRetry,
-  gitMoveCommit,
   isNonFastForward,
   isMultiBranchFastForward,
   ffMasterFromOrigin,
-  isForeignDirtRefusal,
-  pushMasterWithRebase,
-  replayMismatches,
   LOCK_FREE_READ_ENV,
   coordWrite,
+  isPermanentPushRefusal,
   coordErrorReason,
   assertPushReachedOrigin,
-  assertNoopReachedOrigin,
   COORD_TRAILER,
   backoffMs,
-  retryOnForeignDirt,
-  retryTransientCoordDirt,
-  isCoordDocPath,
-  parseForeignDirtPaths,
-  classifyForeignDirt,
-  coordRetry,
   git,
   GIT_NONINTERACTIVE_ENV,
   clearStaleIndexLock,
+  clearStaleIndexLockDetailed,
+  defaultGitProcessProbe,
   STALE_LOCK_MS,
   isTransientIndexWrite,
   isNothingToCommit,
@@ -62,23 +56,13 @@ import {
   METADATA_HEAL_HINT,
   LOCK_RX,
   commitSubjectAtHead,
-  commitNonceAtHead,
-  abortRebaseAndDiagnose,
   readTrackedFileFresh,
   rebaseOwnerToken,
-  selfRebaseOwnerToken,
   readCoordOpJournal,
   resolveMain,
   masterPushSpec,
   worktreeAdminRoot,
-  coordLockPath,
   coordOpJournalPath,
-  coordCheckoutPath,
-  acquireCoordLock,
-  releaseCoordLock,
-  reclaimStaleLock,
-  resolveCoordCheckout,
-  ensureCoordSparseCheckout,
   ensureSparseCheckout,
   ensurePlanSparseCheckout,
   sparseConeDirs,
@@ -86,15 +70,11 @@ import {
   widenPlanWorktree,
   planNarrowBlockers,
   narrowPlanWorktree,
-  COORD_SPARSE_MARKER,
   PLAN_SPARSE_MARKER,
   readSparseState,
   assertCoordPathInCone,
   topLevelSegment,
-  withCoordCheckout,
-  withCoordLock,
   COORD_FALLBACK_IDENTITY,
-  probeIdentityFallbackEnv,
   deleteStaleArchiveDups,
   resolveGuardRanges,
   errText,
@@ -105,8 +85,6 @@ import {
   derivedReadTimeoutMs,
   readCoordOpJournalForStats,
   sweepWorktreeIndexLocks,
-  healOwnWorktreeIndexLock,
-  WORKTREE_LOCK_STALE_MS,
   DEAD_SEED_MIN_AGE_MS,
   deadSeedVerdict,
   boundedGitWithLockRetry,
@@ -117,6 +95,11 @@ import {
   journalCoordOp,
   coordOpJournalArchiveRegex,
   stripInheritedRepoSelectors,
+  PUSH_RETRY_BACKOFF,
+  pushRetryDelayMs,
+  publishToRef,
+  publishToMaster,
+  treeReaderAt,
 } from './coord-git.mjs';
 // plan 4071 T2: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL / PLAN_WORKTREE_EXCLUDED_PATHS are no longer
 // coord-git.mjs module constants -- they are coord.config.json's `coordCheckoutExcludedTopLevel` /
@@ -127,16 +110,18 @@ import {
 // values are exactly what vetapp's real coord.config.json held at the time of this change — kept
 // as a snapshot for realistic path shapes, not re-derived — and `makeConeRepo()`'s synthetic
 // fixture writes the same two constants into its own coord.config.json so
-// `resolveCoordCheckout`/`coordWrite`'s self-resolution (from the repo root they already receive)
+// `coordWrite`'s self-resolution (from the repo root it already receives)
 // sees the identical list. loadCoordConfig/repoRootFrom stay imported for the one test below that
 // exercises loadCoordConfig's own freshness contract against THIS repo's real root — portable
 // because it asserts array freshness, not content (see that test's own comment).
 import { loadCoordConfig } from './coord-config.mjs';
+import { ioFromDir } from './tree-io.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 // plan 2465 review fix: shared with clear-stale-worktree-lock.test.mjs — one fixture, not two.
-import { makeRepoWithWorktree as makeRepoWithWorktreeLock } from '../test-helpers/worktree-lock-repo.mjs';
 import { withEnvVar } from '../test-helpers/with-env-var.mjs';
-import { injectTransientOnFirst as injectTransientGit } from '../test-helpers/inject-transient-git.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const COORD_CHECKOUT_EXCLUDED_TOP_LEVEL = ['backend', 'frontend'];
 const PLAN_WORKTREE_EXCLUDED_PATHS = [
@@ -315,9 +300,9 @@ test('resolveGuardRanges: no argv + unresolvable origin/master → null (caller 
   assert.equal(resolveGuardRanges('/repo', [], { _git: fake }), null);
 });
 
-// ── plan 1398 (item 4): clampedAgeMs — the ONE shared lock-age helper acquireCoordLock and
-// landing-lock's corruptFileAgeMinutes both now call, so their stale/corrupt-file-age
-// semantics can never silently diverge. ────────────────────────────────────────────────
+// ── plan 1398 (item 4): clampedAgeMs — shared stale-file clock-skew handling
+// calls (the retired seed lock's corruptFileAgeMinutes shared it until plan 5398), so the
+// stale/corrupt-file-age semantics have one home. ────────────────────────────────────────────────
 
 test('clampedAgeMs: a past reference yields the plain positive age', () => {
   assert.equal(clampedAgeMs(10_000, 4_000), 6_000);
@@ -370,13 +355,13 @@ function makeRepo() {
   return { dir, g, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-// plan 2493: worktreeAdminRoot/coordLockPath/coordOpJournalPath used to resolve the common dir
+// plan 2493: worktreeAdminRoot/coordOpJournalPath used to resolve the common dir
 // via the UNSCRUBBED git() helper (`isAbsolute(common) ? common : resolve(mainDir, common)`)
 // instead of the shared resolveCommonDirPath (lock-path.mjs, plan 2478/2489) -- a poisoned
 // GIT_DIR (a git hook exports it into every child, sometimes pointing at a worktree gitdir
 // mid-operation) could redirect all three onto a FOREIGN repo's common dir. This pins the
 // migration: each must resolve under mainDir's own common dir regardless of a poisoned GIT_DIR.
-test('worktreeAdminRoot / coordLockPath / coordOpJournalPath: a poisoned GIT_DIR is ignored', () => {
+test('worktreeAdminRoot / coordOpJournalPath: a poisoned GIT_DIR is ignored', () => {
   const repo = makeRepo();
   const foreign = makeRepo();
   try {
@@ -384,10 +369,6 @@ test('worktreeAdminRoot / coordLockPath / coordOpJournalPath: a poisoned GIT_DIR
       assert.equal(
         worktreeAdminRoot(repo.dir).replaceAll('\\', '/'),
         join(repo.dir, '.git', 'worktrees').replaceAll('\\', '/'),
-      );
-      assert.equal(
-        coordLockPath(repo.dir).replaceAll('\\', '/'),
-        join(repo.dir, '.git', 'coord-write.lock').replaceAll('\\', '/'),
       );
       assert.equal(
         coordOpJournalPath(repo.dir).replaceAll('\\', '/'),
@@ -916,7 +897,7 @@ test('indexLockPath goes stale across a same-path worktree remove+recreate; inva
 
     // Simulate the crash-recovery recreate: the working dir is gone, but the admin dir under
     // .git/worktrees/<name>/ still carries debris from an incomplete removal (the same shape
-    // resolveCoordCheckout's own comment documents) — git refuses to reuse that admin name and
+    // the retired coord checkout's recreate path once documented) — git refuses to reuse that admin name and
     // auto-suffixes a new one on the next `worktree add` at the identical outer path.
     rmSync(wtDir, { recursive: true, force: true });
     try {
@@ -929,7 +910,7 @@ test('indexLockPath goes stale across a same-path worktree remove+recreate; inva
     execFileSync('git', ['-C', mainDir, 'worktree', 'prune'], { stdio: 'ignore' });
     // `remove`+`prune` above fully clear a clean removal (registration AND the admin dir both
     // gone) — recreate the admin dir with leftover debris by hand to simulate the INTERRUPTED
-    // removal shape resolveCoordCheckout's own comment documents, so the re-add below cannot
+    // removal shape, so the re-add below cannot
     // reuse the old admin name and must auto-suffix a new one.
     mkdirSync(firstAdmin, { recursive: true });
     writeFileSync(join(firstAdmin, 'leftover-debris'), 'x');
@@ -1010,7 +991,10 @@ test('clearStaleIndexLock removes a lock whose mtime is older than the threshold
     const lock = indexLockPath(r.dir);
     writeFileSync(lock, '');
     ageFile(lock, 60_000); // 60s idle
-    assert.equal(clearStaleIndexLock(r.dir, { staleMs: 30_000 }), true);
+    assert.equal(
+      clearStaleIndexLock(r.dir, { staleMs: 30_000, probe: () => ({ live: false }) }),
+      true,
+    );
     assert.equal(existsSync(lock), false, 'the stale lock should be removed');
   } finally {
     r.cleanup();
@@ -1022,7 +1006,10 @@ test('clearStaleIndexLock leaves a FRESH lock alone (a live op may hold it)', ()
   try {
     const lock = indexLockPath(r.dir);
     writeFileSync(lock, ''); // just created → mtime ~now
-    assert.equal(clearStaleIndexLock(r.dir, { staleMs: 30_000 }), false);
+    assert.equal(
+      clearStaleIndexLock(r.dir, { staleMs: 30_000, probe: () => ({ live: false }) }),
+      false,
+    );
     assert.equal(existsSync(lock), true, 'a fresh lock must not be removed');
   } finally {
     r.cleanup();
@@ -1032,7 +1019,10 @@ test('clearStaleIndexLock leaves a FRESH lock alone (a live op may hold it)', ()
 test('clearStaleIndexLock returns false when there is no lock', () => {
   const r = makeRepo();
   try {
-    assert.equal(clearStaleIndexLock(r.dir, { staleMs: 30_000 }), false);
+    assert.equal(
+      clearStaleIndexLock(r.dir, { staleMs: 30_000, probe: () => ({ live: false }) }),
+      false,
+    );
   } finally {
     r.cleanup();
   }
@@ -1057,7 +1047,7 @@ test('sweepWorktreeIndexLocks: outcome is "fresh" for a lock idle under staleMs,
   const r = makeRepo();
   try {
     const lockPath = plantFakeWorktreeLock(r.dir, 'wt1', 0);
-    const [s] = sweepWorktreeIndexLocks(r.dir, { staleMs: 30_000 });
+    const [s] = sweepWorktreeIndexLocks(r.dir, { staleMs: 30_000, probe: () => ({ live: false }) });
     assert.equal(s.removed, false);
     assert.equal(s.outcome, 'fresh');
     assert.equal(existsSync(lockPath), true, 'a fresh lock must not be removed');
@@ -1070,7 +1060,7 @@ test('sweepWorktreeIndexLocks: outcome is "removed" for a stale lock that was ac
   const r = makeRepo();
   try {
     const lockPath = plantFakeWorktreeLock(r.dir, 'wt1', 60_000);
-    const [s] = sweepWorktreeIndexLocks(r.dir, { staleMs: 30_000 });
+    const [s] = sweepWorktreeIndexLocks(r.dir, { staleMs: 30_000, probe: () => ({ live: false }) });
     assert.equal(s.removed, true);
     assert.equal(s.outcome, 'removed');
     assert.equal(existsSync(lockPath), false);
@@ -1096,78 +1086,6 @@ test('STALE_LOCK_MS is the documented conservative 30s default', () => {
   assert.equal(STALE_LOCK_MS, 30_000);
 });
 
-// --- plan 2465: healOwnWorktreeIndexLock (the land-spine worktree-private heal) ----------
-// Real repo + REAL linked worktree fixture — shared with clear-stale-worktree-lock.test.mjs
-// (test-helpers/worktree-lock-repo.mjs, plan 2465 review fix: one copy, not two).
-
-test('healOwnWorktreeIndexLock: clears a stale worktree lock idle past the 30s spine floor', () => {
-  const r = makeRepoWithWorktreeLock();
-  try {
-    writeFileSync(r.wtLock, '');
-    ageFile(r.wtLock, 28 * 60 * 1000); // the plan-2432 incident: 28 min idle
-    assert.equal(healOwnWorktreeIndexLock(r.wtDir, r.mainDir), true);
-    assert.equal(existsSync(r.wtLock), false, 'the stale worktree lock is cleared');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('healOwnWorktreeIndexLock: leaves a lock idle < 30s in place even though the raw CLI 3s default would clear it', () => {
-  const r = makeRepoWithWorktreeLock();
-  try {
-    assert.ok(
-      WORKTREE_LOCK_STALE_MS < 30_000,
-      'sanity: the raw CLI default is below the spine floor',
-    );
-    writeFileSync(r.wtLock, '');
-    ageFile(r.wtLock, 5_000); // past the CLI's raw 3s default, well under the spine's 30s floor
-    assert.equal(healOwnWorktreeIndexLock(r.wtDir, r.mainDir), false);
-    assert.equal(
-      existsSync(r.wtLock),
-      true,
-      'a sub-gate lock must not be stomped — a live op may hold it',
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('healOwnWorktreeIndexLock: no-op when no lock is present', () => {
-  const r = makeRepoWithWorktreeLock();
-  try {
-    assert.equal(healOwnWorktreeIndexLock(r.wtDir, r.mainDir), false);
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('healOwnWorktreeIndexLock: never touches the shared MAIN index.lock', () => {
-  const r = makeRepoWithWorktreeLock();
-  try {
-    writeFileSync(r.mainLock, '');
-    ageFile(r.mainLock, 60_000);
-    writeFileSync(r.wtLock, '');
-    ageFile(r.wtLock, 60_000);
-    healOwnWorktreeIndexLock(r.wtDir, r.mainDir);
-    assert.equal(existsSync(r.wtLock), false, 'the worktree lock is cleared');
-    assert.equal(existsSync(r.mainLock), true, 'the shared main index.lock is never touched');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('healOwnWorktreeIndexLock: an unresolvable worktree path is a safe no-op (never throws)', () => {
-  const r = makeRepoWithWorktreeLock();
-  try {
-    assert.equal(
-      healOwnWorktreeIndexLock(join(r.mainDir, '..', 'does-not-exist'), r.mainDir),
-      false,
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
 test('waitForIndexLock clears an ownerless stale lock and returns true', () => {
   const r = makeRepo();
   try {
@@ -1175,7 +1093,15 @@ test('waitForIndexLock clears an ownerless stale lock and returns true', () => {
     writeFileSync(lock, '');
     ageFile(lock, 60_000);
     // a stale lock present from the first poll: must be cleared, not waited out
-    assert.equal(waitForIndexLock(r.dir, { attempts: 4, delayMs: 25, staleMs: 30_000 }), true);
+    assert.equal(
+      waitForIndexLock(r.dir, {
+        attempts: 4,
+        delayMs: 25,
+        staleMs: 30_000,
+        probe: () => ({ live: false }),
+      }),
+      true,
+    );
     assert.equal(existsSync(lock), false);
   } finally {
     r.cleanup();
@@ -1278,51 +1204,29 @@ test('gitWithLockRetry rethrows non-lock git failures untouched', () => {
   }
 });
 
+test('sleepSync clamps NaN, negative and infinite durations to zero', (t) => {
+  const durations = [];
+  t.mock.method(Atomics, 'wait', (_array, _index, _value, ms) => {
+    durations.push(ms);
+    return 'timed-out';
+  });
+  sleepSync(NaN);
+  sleepSync(-1);
+  sleepSync(Infinity);
+  sleepSync(25);
+  assert.deepEqual(durations, [0, 0, 0, 25]);
+  t.mock.restoreAll();
+  assert.equal(sleepSync(NaN), undefined);
+});
+
 test('sleepSync blocks for roughly the requested duration', () => {
   const t0 = Date.now();
   sleepSync(60);
   assert.ok(Date.now() - t0 >= 50, 'sleepSync should block ~60ms');
 });
 
-// --- gitMoveCommit (rename-commit foot-gun guard, plan 363) -------------------
-// The pass-3 Defect 2: `git add <renamed-from-path>` after a `git mv` fatals
-// ("pathspec did not match" — the source is gone from disk) and half-applies the
-// move (a bare rename commits, the content edits are dropped). gitMoveCommit is
-// the one true move primitive: `git mv` + `git commit -- from to` (pathspec),
-// NEVER `git add <from>`. These tests prove it commits a rename whose source no
-// longer exists on disk and carries a working-tree edit into the rename.
-
-test('gitMoveCommit commits a rename whose source is gone from disk (never git add <from>)', () => {
-  const r = makeRepo();
-  try {
-    gitMoveCommit(r.dir, 'f.txt', 'g.txt', 'move f→g');
-    assert.equal(existsSync(join(r.dir, 'f.txt')), false, 'source removed from disk');
-    assert.equal(existsSync(join(r.dir, 'g.txt')), true, 'destination present');
-    // A half-applied move would leave the deletion or the addition uncommitted.
-    assert.equal(r.g('status', '--porcelain').trim(), '', 'tree fully committed, nothing dangling');
-    assert.match(r.g('log', '-1', '--format=%s'), /move f→g/);
-    assert.equal(r.g('show', 'HEAD:g.txt'), 'one\n', 'content preserved at the new path');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('gitMoveCommit carries a working-tree content edit into the committed rename (no half-apply)', () => {
-  const r = makeRepo();
-  try {
-    writeFileSync(join(r.dir, 'f.txt'), 'EDITED\n'); // unstaged edit BEFORE the move
-    gitMoveCommit(r.dir, 'f.txt', 'g.txt', 'move f→g with edit');
-    assert.equal(r.g('status', '--porcelain').trim(), '', 'nothing left uncommitted');
-    assert.equal(r.g('show', 'HEAD:g.txt'), 'EDITED\n', 'the edit rode along into the rename');
-    assert.equal(existsSync(join(r.dir, 'f.txt')), false);
-  } finally {
-    r.cleanup();
-  }
-});
-
 // --- ensureMvDestDir (plan 1452/1475 item 2: mkdir-before-git-mv guard) -------
-// The ONE definition the four coord git-mv call sites route through: gitMoveCommit's
-// primitive + done-worktree's movePlanFileIdempotent/promoteWaitingBlocked + move-plan.
+// The ONE definition the coord git-mv call sites route through (the land close-out today).
 
 test('ensureMvDestDir creates the destination parent dir (recursive) when absent', () => {
   const r = makeRepo();
@@ -1361,21 +1265,6 @@ test('ensureMvDestDir honours an absolute dest verbatim', () => {
   try {
     ensureMvDestDir(r.dir, join(r.dir, 'abs', 'lane', 'g.txt'));
     assert.equal(existsSync(join(r.dir, 'abs', 'lane')), true);
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('plan 1475 (item 2): gitMoveCommit creates a missing destination lane before the mv', () => {
-  const r = makeRepo();
-  try {
-    // `lane/` does not exist yet — pre-1475 the bare `git mv` fataled "destination directory
-    // does not exist" (the empty-lane failure plan 1452 fixed at the OTHER call sites but not here).
-    gitMoveCommit(r.dir, 'f.txt', 'lane/g.txt', 'move into a fresh lane');
-    assert.equal(existsSync(join(r.dir, 'lane', 'g.txt')), true, 'destination present in new lane');
-    assert.equal(existsSync(join(r.dir, 'f.txt')), false, 'source removed');
-    assert.equal(r.g('status', '--porcelain').trim(), '', 'tree fully committed');
-    assert.equal(r.g('show', 'HEAD:lane/g.txt'), 'one\n', 'content preserved at the new path');
   } finally {
     r.cleanup();
   }
@@ -1661,7 +1550,7 @@ test('lsRemoteTimed allows a custom timeout override', () => {
   assert.deepEqual(seen, { timeout: 1234 });
 });
 
-// --- isNonFastForward / pushMasterWithRebase (divergence tolerance) -----------
+// --- isNonFastForward (divergence tolerance) -----------------------------------
 
 test('isNonFastForward recognises reject + ff-abort wording, not other errors', () => {
   assert.equal(
@@ -1681,22 +1570,6 @@ test('isNonFastForward recognises reject + ff-abort wording, not other errors', 
     false,
   );
   assert.equal(isNonFastForward({}), false);
-});
-
-test('makePushFn and stamp-lib route ff-abort wording through isNonFastForward', () => {
-  const coordSource = readFileSync(new URL('./coord-git.mjs', import.meta.url), 'utf8');
-  const makePushFnSource = coordSource.slice(coordSource.indexOf('export function makePushFn'));
-  assert.match(makePushFnSource, /if \(isNonFastForward\(e\)\)/);
-  assert.doesNotMatch(makePushFnSource, /\/non-fast-forward\|fetch first\|rejected\/i/);
-
-  const stampSource = readFileSync(new URL('./stamp-lib.mjs', import.meta.url), 'utf8');
-  assert.match(stampSource, /if \(isNonFastForward\(e\)\)/);
-  assert.doesNotMatch(stampSource, /\/non-fast-forward\|fetch first\|rejected\/i/);
-
-  assert.equal(
-    isNonFastForward({ stderr: 'fatal: Not possible to fast-forward, aborting.' }),
-    true,
-  );
 });
 
 // --- plan 868: the FETCH_HEAD multi-branch race classifier + resilient ff-sync ---
@@ -1721,7 +1594,7 @@ test('isMultiBranchFastForward recognises the multi-branch race, not other error
 
 test('isNonFastForward does NOT match the multi-branch race (the two are distinct)', () => {
   // the regression that left it unretried: the multi-branch error is not a non-ff, so
-  // neither isNonFastForward nor withRetry/pushMasterWithRebase ever caught it.
+  // neither isNonFastForward nor withRetry ever caught it.
   assert.equal(
     isNonFastForward({ stderr: 'fatal: Cannot fast-forward to multiple branches.' }),
     false,
@@ -1789,34 +1662,8 @@ test('ffMasterFromOrigin: fast-forwards local master to a diverged origin (real 
   }
 });
 
-test('isForeignDirtRefusal recognises the assertCleanOutsidePathspec refusal, not other errors', () => {
-  // The real message, as it reaches a caller via a board.mjs subprocess (plan 618).
-  assert.equal(
-    isForeignDirtRefusal({
-      stderr:
-        'coordWrite(board): refusing to run — the main checkout has uncommitted changes to ' +
-        "tracked file(s) OUTSIDE this tool's pathspec:\n  M handoff/sessions/x.md",
-    }),
-    true,
-  );
-  assert.equal(
-    isForeignDirtRefusal({
-      message: "refusing to run … OUTSIDE this tool's pathspec",
-    }),
-    true,
-  );
-  // A non-ff rejection is a DIFFERENT, separately-retried condition — not foreign dirt.
-  assert.equal(
-    isForeignDirtRefusal({ stderr: '! [rejected]        master -> master (fetch first)' }),
-    false,
-  );
-  assert.equal(isForeignDirtRefusal({}), false);
-});
-
-// Bare origin + two clones (A = a parallel session, B = our drain). A pushes
-// after B is already committed → B's push is non-ff → pushMasterWithRebase must
-// fetch+rebase and land B's commit without losing A's. This is the exact wedge
-// that killed pass-3 (origin diverged mid-iteration).
+// Bare origin + two clones (A = a parallel session, B = our drain), so one clone can advance
+// origin while the other is behind (the pass-3 wedge: origin diverged mid-iteration).
 function makeOriginAndClones() {
   const root = mkdtempSync(join(tmpdir(), 'coord-git-rebase-'));
   const origin = join(root, 'origin.git');
@@ -1842,47 +1689,6 @@ function makeOriginAndClones() {
   const B = clone('B');
   return { root, A, B, commit, log, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
-
-test('pushMasterWithRebase: lands our commit onto a diverged origin (rebase-retry)', () => {
-  const s = makeOriginAndClones();
-  try {
-    // B commits locally...
-    s.commit(s.B, 'b.txt', 'B-change');
-    // ...then A pushes first, so B is now behind origin (its push will be non-ff).
-    s.commit(s.A, 'a.txt', 'A-change');
-    execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
-
-    pushMasterWithRebase(s.B); // must fetch + rebase + push, not throw
-
-    const log = s.log(s.B);
-    assert.match(log, /A-change/, "origin must keep the parallel session's commit");
-    assert.match(log, /B-change/, 'origin must gain our rebased commit');
-  } finally {
-    s.cleanup();
-  }
-});
-
-test('pushMasterWithRebase: no-op fast-forward push when origin has not moved', () => {
-  const s = makeOriginAndClones();
-  try {
-    s.commit(s.B, 'b.txt', 'B-only');
-    pushMasterWithRebase(s.B); // clean ff — succeeds first try
-    assert.match(s.log(s.B), /B-only/);
-  } finally {
-    s.cleanup();
-  }
-});
-
-test('pushMasterWithRebase: throws (not a non-ff) when origin is unreachable', () => {
-  const s = makeOriginAndClones();
-  try {
-    s.commit(s.B, 'b.txt', 'B-change');
-    rmSync(join(s.root, 'origin.git'), { recursive: true, force: true }); // kill origin
-    assert.throws(() => pushMasterWithRebase(s.B, { retries: 1 }));
-  } finally {
-    s.cleanup();
-  }
-});
 
 // --- coordWrite (the single sanctioned shared-doc write path, plan 421) --------
 // Bare origin + a working clone (`dir`) seeded with a master branch, plus a
@@ -1926,162 +1732,6 @@ test('backoffMs returns 50–100% of the capped exponential', () => {
   }
 });
 
-test('coordWrite: commits the pathspec with a Coord-Write trailer and pushes', () => {
-  const { dir, origin, cleanup } = makeBareOrigin();
-  try {
-    coordWrite(dir, {
-      relPaths: ['f.txt'],
-      mutate: () => writeFileSync(join(dir, 'f.txt'), 'hello\n'),
-      message: 'test: write f',
-      tool: 'unit',
-    });
-    const log = execFileSync('git', ['-C', dir, 'log', '-1', '--format=%B'], { encoding: 'utf8' });
-    assert.match(log, new RegExp(`${COORD_TRAILER}: unit`));
-    const remote = execFileSync('git', ['-C', dir, 'ls-remote', origin, 'refs/heads/master'], {
-      encoding: 'utf8',
-    });
-    assert.ok(remote.trim().length > 0);
-  } finally {
-    cleanup();
-  }
-});
-
-test('coordWrite: a sibling commit landed on origin between read and push is absorbed silently (re-mutate on fresh base, no throw)', () => {
-  const { dir, origin, cleanup } = makeBareOrigin();
-  try {
-    // simulate a sibling: a SECOND clone pushes an unrelated file to origin/master
-    const sib = cloneOf(origin);
-    writeFileSync(join(sib, 'sibling.txt'), 'theirs\n');
-    execFileSync('git', ['-C', sib, 'add', 'sibling.txt']);
-    execFileSync('git', ['-C', sib, 'commit', '-qm', 'sibling']);
-    execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
-    // our coordWrite must NOT throw — it freshens onto the sibling tip and lands
-    coordWrite(dir, {
-      relPaths: ['ours.txt'],
-      mutate: () => writeFileSync(join(dir, 'ours.txt'), 'ours\n'),
-      message: 'test: write ours',
-      tool: 'unit',
-    });
-    // final origin tree has BOTH files
-    execFileSync('git', ['-C', dir, 'fetch', '-q', 'origin', 'master']);
-    const tree = execFileSync('git', ['-C', dir, 'ls-tree', '--name-only', 'origin/master'], {
-      encoding: 'utf8',
-    });
-    assert.match(tree, /sibling\.txt/);
-    assert.match(tree, /ours\.txt/);
-  } finally {
-    cleanup();
-  }
-});
-
-test('coordWrite: mutate is re-run on each attempt so generated content reflects the fresh tip', () => {
-  // mutate writes the CURRENT origin/master short-sha into the file; after a sibling
-  // lands, the re-run must capture the NEW sha (proves re-mutate, not stale first-run).
-  const { dir, origin, cleanup } = makeBareOrigin();
-  try {
-    const sib = cloneOf(origin);
-    let pushedSibling = false;
-    coordWrite(dir, {
-      relPaths: ['gen.txt'],
-      mutate: () => {
-        if (!pushedSibling) {
-          writeFileSync(join(sib, 's.txt'), 'x\n');
-          execFileSync('git', ['-C', sib, 'add', 's.txt']);
-          execFileSync('git', ['-C', sib, 'commit', '-qm', 's']);
-          execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
-          pushedSibling = true; // force exactly one non-ff on the first push
-        }
-        const head = execFileSync('git', ['-C', dir, 'rev-parse', '--short', 'HEAD'], {
-          encoding: 'utf8',
-        }).trim();
-        writeFileSync(join(dir, 'gen.txt'), head + '\n');
-      },
-      message: 'test: gen',
-      tool: 'unit',
-    });
-    // first push rejects (sibling landed during mutate); retry re-mutates on the fresh
-    // base, so gen.txt's recorded HEAD reflects the post-merge tip — assert the file is
-    // non-empty and the push ultimately succeeded.
-    const committed = readFileSync(join(dir, 'gen.txt'), 'utf8').trim();
-    assert.ok(committed.length >= 7);
-  } finally {
-    cleanup();
-  }
-});
-
-// Mixed relPaths (a NEW file + an EXISTING tracked file) recovering from a non-ff —
-// this is next-plan-id's exact shape ([new plan file, docs/INDEX.md]). After the
-// undone commit, `reset --soft` keeps the new file STAGED, so revertPathsToHead's
-// `restore --source=HEAD` matches it (removes it) and reverts the existing file —
-// the worktree is left clean for the next attempt's `merge --ff-only`. A buggy
-// revert that left the existing file dirty would wedge every retry on a stale base
-// and exhaust the budget (coordWrite would throw). Asserts both edits land.
-test('coordWrite: mixed new+existing relPaths recover from a non-ff and both land (no wedge)', () => {
-  const { dir, origin, cleanup } = makeBareOrigin();
-  try {
-    // seed an EXISTING tracked file on origin
-    writeFileSync(join(dir, 'existing.txt'), 'orig\n');
-    execFileSync('git', ['-C', dir, 'add', 'existing.txt']);
-    execFileSync('git', ['-C', dir, 'commit', '-qm', 'add existing']);
-    execFileSync('git', ['-C', dir, 'push', '-q', 'origin', 'master']);
-    const sib = cloneOf(origin);
-    let pushedSibling = false;
-    coordWrite(dir, {
-      relPaths: ['newfile.txt', 'existing.txt'],
-      mutate: () => {
-        if (!pushedSibling) {
-          writeFileSync(join(sib, 'sib.txt'), 's\n');
-          execFileSync('git', ['-C', sib, 'add', 'sib.txt']);
-          execFileSync('git', ['-C', sib, 'commit', '-qm', 's']);
-          execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
-          pushedSibling = true; // force exactly one non-ff on the first push
-        }
-        writeFileSync(join(dir, 'newfile.txt'), 'NEW\n'); // new path
-        writeFileSync(join(dir, 'existing.txt'), 'EDITED\n'); // idempotent edit of an in-HEAD path
-      },
-      message: 'test: mixed',
-      tool: 'unit',
-      attempts: 8,
-    });
-    execFileSync('git', ['-C', dir, 'fetch', '-q', 'origin', 'master']);
-    const tree = execFileSync('git', ['-C', dir, 'ls-tree', '--name-only', 'origin/master'], {
-      encoding: 'utf8',
-    });
-    assert.match(tree, /newfile\.txt/, 'the new file must land');
-    assert.match(tree, /sib\.txt/, "the sibling's file must survive");
-    const existing = execFileSync('git', ['-C', dir, 'show', 'origin/master:existing.txt'], {
-      encoding: 'utf8',
-    });
-    assert.equal(
-      existing,
-      'EDITED\n',
-      'the in-HEAD file edit must land (revert left it clean for the retry)',
-    );
-  } finally {
-    cleanup();
-  }
-});
-
-// A mutate that yields content IDENTICAL to the freshened base (a no-op: the
-// desired state already exists — a sibling applied an equivalent edit, or it's a
-// redundant set-state) must NOT crash on an empty `git commit`. coordWrite detects
-// nothing-staged and returns cleanly (noop:true) instead of throwing.
-test('coordWrite: a no-op mutate (content already matches the base) returns cleanly, no empty-commit crash', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    // base.txt already exists with 'base\n'; mutate writes the SAME content → nothing staged
-    const res = coordWrite(dir, {
-      relPaths: ['base.txt'],
-      mutate: () => writeFileSync(join(dir, 'base.txt'), 'base\n'),
-      message: 'test: noop',
-      tool: 'unit',
-    });
-    assert.equal(res.noop, true, 'a no-op write should report noop');
-  } finally {
-    cleanup();
-  }
-});
-
 // --- plan 1578: coordWrite verifies the push actually reached origin -----------
 // A real bare origin + a real clone (makeBareOrigin), but the `push` verb itself is faked to
 // report success WITHOUT actually contacting origin — everything else (commit, ls-remote,
@@ -2103,7 +1753,7 @@ test('coordWrite: throws (pushUnverified) when the push locally "succeeds" but n
       () =>
         coordWrite(dir, {
           relPaths: ['f.txt'],
-          mutate: () => writeFileSync(join(dir, 'f.txt'), 'hello\n'),
+          mutate: () => ({ 'f.txt': 'hello\n' }),
           message: 'test: write f',
           tool: 'unit',
           _git: fakePushGit(origin),
@@ -2119,10 +1769,16 @@ test('coordWrite: throws (pushUnverified) when the push locally "succeeds" but n
       encoding: 'utf8',
     });
     const remoteSha = tree.split('\t')[0].trim();
+    // plan 5400: no local commit is made any more, so the checkout stays on the base it read;
+    // origin still sits on that same base — it never received a commit carrying f.txt.
     const localSha = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], {
       encoding: 'utf8',
     }).trim();
-    assert.notEqual(remoteSha, localSha, 'origin must NOT have our commit — the push was faked');
+    assert.equal(remoteSha, localSha, 'origin is still at the base — the push was faked');
+    assert.throws(
+      () => execFileSync('git', ['--git-dir', origin, 'cat-file', '-e', 'master:f.txt']),
+      'origin must NOT carry f.txt',
+    );
   } finally {
     cleanup();
   }
@@ -2131,14 +1787,14 @@ test('coordWrite: throws (pushUnverified) when the push locally "succeeds" but n
 test('assertPushReachedOrigin: passes silently when the push genuinely reached origin', () => {
   const { dir, cleanup } = makeBareOrigin();
   try {
-    coordWrite(dir, {
+    const res = coordWrite(dir, {
       relPaths: ['ok.txt'],
-      mutate: () => writeFileSync(join(dir, 'ok.txt'), 'fine\n'),
+      mutate: () => ({ 'ok.txt': 'fine\n' }),
       message: 'test: real push',
       tool: 'unit',
     });
     // no throw ⇒ the verify passed; sanity-check origin genuinely has the file
-    const tree = execFileSync('git', ['-C', dir, 'ls-tree', '--name-only', 'HEAD'], {
+    const tree = execFileSync('git', ['-C', dir, 'ls-tree', '--name-only', `${res.sha}`], {
       encoding: 'utf8',
     });
     assert.match(tree, /ok\.txt/);
@@ -2207,233 +1863,1051 @@ test('plan 2580: assertPushReachedOrigin honors a custom label, and defaults to 
   }
 });
 
-// --- plan 2580: assertNoopReachedOrigin — Gap 3 of plan 2572, unit-level -------------------
-// Proves a no-op against origin BEFORE a caller reports {noop:true}. The property tested is
-// deliberately about the PATHS, not about HEAD: "does origin already carry the content we are
-// about to report as landed" (review 2026-07-28, finding 1 — see the regression test below for
-// why HEAD-containment was the wrong question).
-test('plan 2580: assertNoopReachedOrigin returns silently when origin already carries our content', () => {
+// --- plan 5400 S14: foreign dirt no longer refuses a coordWrite --------------
+// Pre-5400 (plan 487) a tracked edit outside the pathspec refused the write, because the write
+// committed in the checkout and its freshen could fight the edit. coordWrite now publishes through
+// publishToMaster, which never reads the working tree outside the attempt's own paths, so foreign
+// dirt is simply left alone: the write lands and the edit survives byte for byte.
+function seedTracked(dir, name, body) {
+  writeFileSync(join(dir, name), body);
+  execFileSync('git', ['-C', dir, 'add', name]);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', `add ${name}`]);
+  execFileSync('git', ['-C', dir, 'push', '-q', 'origin', 'master']);
+}
+
+// --- plan 5400 Phase 1: publishToRef / publishToMaster (object-level publish) --------------
+// Each case runs against makeBareOrigin's real bare origin + clone. The clone's working tree and
+// index are snapshotted around every publish: the primitive may only write objects and refs.
+function treeSnapshot(dir) {
+  const idx = execFileSync('git', ['-C', dir, 'rev-parse', '--git-path', 'index'], {
+    encoding: 'utf8',
+  }).trim();
+  const idxAbs = idx.match(/^([A-Za-z]:|\/)/) ? idx : join(dir, idx);
+  return {
+    status: execFileSync(
+      'git',
+      ['--no-optional-locks', '-C', dir, 'status', '--porcelain', '--untracked-files=all'],
+      {
+        encoding: 'utf8',
+      },
+    ),
+    head: execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }),
+    index: readFileSync(idxAbs).toString('base64'),
+    indexMtime: statSync(idxAbs).mtimeMs,
+  };
+}
+const originTip = (origin) =>
+  execFileSync('git', ['--git-dir', origin, 'rev-parse', 'master'], { encoding: 'utf8' }).trim();
+const originShow = (origin, p) =>
+  execFileSync('git', ['--git-dir', origin, 'show', `master:${p}`], { encoding: 'utf8' });
+const pubHeadOf = (dir) =>
+  execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+function sibPush(origin, name, body) {
+  const sib = cloneOf(origin);
+  writeFileSync(join(sib, name), body);
+  execFileSync('git', ['-C', sib, 'add', name]);
+  execFileSync('git', ['-C', sib, 'commit', '-qm', `sib ${name}`]);
+  execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
+  return originTip(origin);
+}
+
+// Plan 5540: exercise journal evidence through the public publish and journal-reader seams.
+test('publishToRef: journal tokens pair into a completed done duration in coord-op-stats', () => {
   const { dir, cleanup } = makeBareOrigin();
+  const tool = 'unit-journal-stats';
   try {
-    // makeBareOrigin's fixture already pushed base.txt to origin — the ordinary case.
-    assert.doesNotThrow(() =>
-      assertNoopReachedOrigin(dir, 'master', { ...process.env }, { relPaths: ['base.txt'] }),
+    const result = publishToRef({
+      repoDir: dir,
+      ref: 'master',
+      changes: { 'new.txt': 'published\n' },
+      base: pubHeadOf(dir),
+      message: 'test: journal stats pairing',
+      tool,
+    });
+    assert.equal(result.ok, true);
+    const entries = readCoordOpJournal(dir);
+    const { tools, summary } = computeCoordOpStats(entries);
+    assert.equal(summary.doneSampleCount, 1);
+    const bucket = tools.find((entry) => entry.tool === tool);
+    assert.equal(bucket.closedBy.done, 1);
+    assert.equal(bucket.doneSampleCount, 1);
+    assert.ok(Number.isFinite(bucket.p95DoneMs));
+    assert.ok(bucket.p95DoneMs >= 0);
+    const lines = entries.filter((entry) => entry.tool === tool);
+    assert.deepEqual(
+      lines.map((entry) => entry.phase),
+      ['start', 'done'],
     );
+    assert.equal(typeof lines[0].token, 'string');
+    assert.ok(lines[0].token.length > 0);
+    assert.equal(lines[0].token, lines[1].token);
   } finally {
     cleanup();
   }
 });
 
-test('plan 2580: assertNoopReachedOrigin throws when origin does NOT carry our content for the paths', () => {
+for (const kind of ['write', 'empty', 'identical', 'expected-tip', 'conflict', 'throw']) {
+  test(`publishToRef: journals one start and one terminal entry for ${kind}`, () => {
+    const { dir, origin, cleanup } = makeBareOrigin();
+    const tool = `unit-journal-${kind}`;
+    try {
+      const base = pubHeadOf(dir);
+      const originalError = new Error('mutation failed');
+      if (kind === 'conflict') sibPush(origin, 'base.txt', 'sibling\n');
+      const opts = {
+        repoDir: dir,
+        ref: 'master',
+        message: 'test: journal publish',
+        tool,
+        base,
+        ...(kind === 'write' ? { changes: { 'new.txt': 'published\n' } } : {}),
+        ...(kind === 'identical' ? { changes: { 'base.txt': 'base\n' } } : {}),
+        ...(kind === 'empty' ? { mutate: () => ({}) } : {}),
+        ...(kind === 'expected-tip' ? { expectedTip: null } : {}),
+        ...(kind === 'conflict' ? { changes: { 'base.txt': 'ours\n' } } : {}),
+        ...(kind === 'throw'
+          ? {
+              mutate: () => {
+                throw originalError;
+              },
+            }
+          : {}),
+      };
+      if (kind === 'throw') {
+        assert.throws(
+          () => publishToRef(opts),
+          (err) => err === originalError,
+        );
+      } else {
+        const res = publishToRef(opts);
+        assert.equal(res.ok, !['expected-tip', 'conflict'].includes(kind));
+        if (['empty', 'identical'].includes(kind)) assert.equal(res.noop, true);
+        if (kind === 'expected-tip') assert.equal(res.refused, 'expected-tip');
+        if (kind === 'conflict') assert.deepEqual(res.conflict, ['base.txt']);
+      }
+      const entries = readCoordOpJournal(dir).filter((entry) => entry.tool === tool);
+      const failed = ['expected-tip', 'conflict', 'throw'].includes(kind);
+      assert.deepEqual(
+        entries.map((entry) => entry.phase),
+        ['start', failed ? 'error' : 'done'],
+      );
+      for (const entry of entries) {
+        assert.equal(entry.tool, tool);
+        assert.equal(entry.ref, 'master');
+        assert.equal('waitMs' in entry, false);
+      }
+      const terminal = entries[1];
+      assert.equal(typeof terminal.attempts, 'number');
+      assert.ok(terminal.attempts >= 1);
+      assert.equal(typeof terminal.durationMs, 'number');
+      assert.ok(terminal.durationMs >= 0);
+      if (failed) assert.equal(terminal.errorClass, kind === 'throw' ? 'other' : kind);
+    } finally {
+      cleanup();
+    }
+  });
+}
+
+test('publishToRef: journals pushUnverified when origin verification fails', () => {
   const { dir, cleanup } = makeBareOrigin();
+  const tool = 'unit-journal-unverified';
   try {
-    writeFileSync(join(dir, 'local-only.txt'), 'x\n');
-    execFileSync('git', ['-C', dir, 'add', 'local-only.txt']);
-    execFileSync('git', ['-C', dir, 'commit', '-qm', 'never pushed']);
     assert.throws(
       () =>
-        assertNoopReachedOrigin(
-          dir,
-          'master',
-          { ...process.env },
-          { relPaths: ['local-only.txt'], label: 'coordEditApply' },
-        ),
-      (e) => {
-        assert.equal(e.pushUnverified, true, 'must be the pushUnverified class, not a silent pass');
-        assert.match(e.message, /^coordEditApply: refusing to report a no-op/);
-        return true;
-      },
+        publishToRef({
+          repoDir: dir,
+          ref: 'master',
+          changes: { 'new.txt': 'published\n' },
+          base: pubHeadOf(dir),
+          message: 'test: unverified publish',
+          tool,
+          _git: (cwd, args, opts) => {
+            if (args[0] === 'ls-remote') throw new Error('verification unavailable');
+            return git(cwd, args, opts);
+          },
+        }),
+      (err) => err.pushUnverified === true,
     );
+    const entries = readCoordOpJournal(dir).filter((entry) => entry.tool === tool);
+    assert.deepEqual(
+      entries.map((entry) => entry.phase),
+      ['start', 'error'],
+    );
+    assert.equal(entries[1].errorClass, 'pushUnverified');
+    assert.equal(entries[0].token, entries[1].token);
   } finally {
     cleanup();
   }
 });
 
-// REGRESSION (review 2026-07-28, finding 1). The first cut of this guard asked "is HEAD an
-// ancestor of origin/master", which is a STRICTER question than the one that matters: it also
-// fails whenever the checkout happens to carry local commits touching OTHER paths. The sharpest
-// real instance is done-worktree's DETACHED finish worktree, whose HEAD is the not-yet-pushed
-// merge commit — every coord no-op there would have started throwing a hard pushUnverified error
-// on a path that had always succeeded locally. Comparing the PATHS is immune to that.
-test('plan 2580: assertNoopReachedOrigin ignores unrelated unpushed commits (no false alarm)', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    // An unpushed local commit touching a path we are NOT asking about.
-    writeFileSync(join(dir, 'unrelated.txt'), 'local work\n');
-    execFileSync('git', ['-C', dir, 'add', 'unrelated.txt']);
-    execFileSync('git', ['-C', dir, 'commit', '-qm', 'unrelated unpushed work']);
-    // base.txt is byte-identical to origin's copy, so this IS a genuine no-op for base.txt —
-    // HEAD being ahead of origin is none of this guard's business.
-    assert.doesNotThrow(() =>
-      assertNoopReachedOrigin(dir, 'master', { ...process.env }, { relPaths: ['base.txt'] }),
-    );
-  } finally {
-    cleanup();
-  }
-});
-
-test('plan 2580: assertNoopReachedOrigin returns silently when the repo has no origin remote at all', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'coord-git-noop-noorigin-'));
-  try {
-    execFileSync('git', ['init', '-q', '-b', 'master', dir]);
-    execFileSync('git', ['-C', dir, 'config', 'user.email', 't@t.t']);
-    execFileSync('git', ['-C', dir, 'config', 'user.name', 'T']);
-    writeFileSync(join(dir, 'f.txt'), 'x\n');
-    execFileSync('git', ['-C', dir, 'add', 'f.txt']);
-    execFileSync('git', ['-C', dir, 'commit', '-qm', 'init']);
-    // No `origin` remote configured at all — nothing to verify against, and a real land here
-    // would fail at the push, so this is unit-test/scratch territory, not the shared coord
-    // checkout the guard is protecting.
-    assert.doesNotThrow(() =>
-      assertNoopReachedOrigin(dir, 'master', { ...process.env }, { relPaths: ['f.txt'] }),
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// --- plan 487: refuse to freshen over a foreign uncommitted edit -------------
-// The freshen is `git fetch` + `git merge --ff-only origin/master` (coord-git.mjs,
-// the top of coordWrite's loop). It is NON-destructive — git ABORTS rather than
-// discarding a dirty file — but that abort is SWALLOWED by the catch, so a parallel
-// session editing a plan body directly in the shared main checkout gets no signal
-// that a coord op is about to fight its uncommitted edit (and coordWrite then either
-// proceeds on a stale base or burns its whole retry budget with a misleading "origin
-// kept advancing" error). The guard fails LOUD and EARLY instead, naming the file.
-test('coordWrite: refuses loudly when the main checkout has an UNSTAGED edit OUTSIDE its pathspec', () => {
+test('publishToRef: an unwritable journal never fails the publish', () => {
   const { dir, origin, cleanup } = makeBareOrigin();
   try {
-    // a tracked "plan body", committed + pushed
-    writeFileSync(join(dir, 'plan.md'), 'original\n');
-    execFileSync('git', ['-C', dir, 'add', 'plan.md']);
-    execFileSync('git', ['-C', dir, 'commit', '-qm', 'add plan']);
-    execFileSync('git', ['-C', dir, 'push', '-q', 'origin', 'master']);
-    // a session leaves an UNCOMMITTED edit to plan.md (the 2026-06-09 478 scope note)
-    writeFileSync(join(dir, 'plan.md'), 'original\nUNCOMMITTED SCOPE NOTE\n');
-    // a coordWrite for a DIFFERENT file must refuse, not freshen over the edit
-    assert.throws(
-      () =>
-        coordWrite(dir, {
-          relPaths: ['board.md'],
-          mutate: () => writeFileSync(join(dir, 'board.md'), 'row\n'),
-          message: 'test: board row',
-          tool: 'board',
-        }),
-      /OUTSIDE this tool's pathspec[\s\S]*plan\.md/,
-      'coordWrite must refuse when a foreign uncommitted edit is present',
-    );
-    // the foreign edit survives untouched, and nothing of ours was written/pushed
-    assert.equal(readFileSync(join(dir, 'plan.md'), 'utf8'), 'original\nUNCOMMITTED SCOPE NOTE\n');
-    assert.equal(existsSync(join(dir, 'board.md')), false, 'mutate must not have run');
-    const tree = execFileSync('git', ['-C', dir, 'ls-tree', '--name-only', 'origin/master'], {
+    mkdirSync(coordOpJournalPath(dir));
+    const res = publishToRef({
+      repoDir: dir,
+      ref: 'master',
+      changes: { 'new.txt': 'published\n' },
+      base: pubHeadOf(dir),
+      message: 'test: unwritable journal',
+      tool: 'unit-journal-unwritable',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(originShow(origin, 'new.txt'), 'published\n');
+  } finally {
+    cleanup();
+  }
+});
+
+test('publishToMaster: clean write lands with the Coord-Write trailer; working tree and index untouched', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    writeFileSync(join(dir, 'dirty.txt'), 'untracked dirt\n');
+    writeFileSync(join(dir, 'base.txt'), 'base\nlocal unstaged\n');
+    const before = treeSnapshot(dir);
+    const base = pubHeadOf(dir);
+    const res = publishToMaster({
+      repoDir: dir,
+      changes: { 'docs/new.md': 'hello\n' },
+      base,
+      message: 'test: publish',
+      tool: 'unit-publish',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.attempts, 1);
+    assert.deepEqual(res.merged, []);
+    assert.deepEqual(res.formatted, []);
+    assert.equal(originTip(origin), res.sha);
+    assert.equal(originShow(origin, 'docs/new.md'), 'hello\n');
+    assert.equal(originShow(origin, 'base.txt'), 'base\n', 'unstaged local edit never published');
+    const body = execFileSync('git', ['--git-dir', origin, 'log', '-1', '--format=%B', 'master'], {
       encoding: 'utf8',
     });
-    assert.doesNotMatch(tree, /board\.md/, 'nothing pushed when refusing');
+    assert.match(body, /^test: publish/);
+    assert.match(body, new RegExp(`^${COORD_TRAILER}: unit-publish$`, 'm'));
+    const parent = execFileSync('git', ['--git-dir', origin, 'rev-parse', 'master^'], {
+      encoding: 'utf8',
+    }).trim();
+    assert.equal(parent, base, 'the commit sits directly on the tip it read');
+    assert.deepEqual(treeSnapshot(dir), before, 'working tree, HEAD and index are untouched');
   } finally {
     cleanup();
   }
 });
 
-test('coordWrite: refuses on a STAGED edit outside the pathspec too (staged or unstaged both count)', () => {
-  const { dir, cleanup } = makeBareOrigin();
+test('publishToMaster: identical content is a noop (no push, sha = tip)', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
   try {
-    writeFileSync(join(dir, 'plan.md'), 'original\n');
-    execFileSync('git', ['-C', dir, 'add', 'plan.md']);
-    execFileSync('git', ['-C', dir, 'commit', '-qm', 'add plan']);
-    execFileSync('git', ['-C', dir, 'push', '-q', 'origin', 'master']);
-    // edit AND stage plan.md (status `M ` in the index column) — still foreign
-    writeFileSync(join(dir, 'plan.md'), 'staged change\n');
-    execFileSync('git', ['-C', dir, 'add', 'plan.md']);
-    assert.throws(
-      () =>
-        coordWrite(dir, {
-          relPaths: ['board.md'],
-          mutate: () => writeFileSync(join(dir, 'board.md'), 'row\n'),
-          message: 'test: board row',
-          tool: 'board',
-        }),
-      /plan\.md/,
-    );
-    // the staged edit survives and nothing of ours ran (same invariant as the unstaged case)
-    assert.equal(readFileSync(join(dir, 'plan.md'), 'utf8'), 'staged change\n');
-    assert.equal(existsSync(join(dir, 'board.md')), false, 'mutate must not have run');
-  } finally {
-    cleanup();
-  }
-});
-
-// The guard is a temporary STOP, not a permanent wedge: once the blocking edit is
-// committed (the documented recovery), the very next coordWrite for the same pathspec
-// proceeds normally. Pins that the refusal does not poison the tool on that file.
-test('coordWrite: proceeds once the blocking edit is committed (guard is a stop, not a wedge)', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    writeFileSync(join(dir, 'plan.md'), 'original\n');
-    execFileSync('git', ['-C', dir, 'add', 'plan.md']);
-    execFileSync('git', ['-C', dir, 'commit', '-qm', 'add plan']);
-    execFileSync('git', ['-C', dir, 'push', '-q', 'origin', 'master']);
-    // foreign uncommitted edit → first attempt refuses
-    writeFileSync(join(dir, 'plan.md'), 'original\nNOTE\n');
-    const args = {
-      relPaths: ['board.md'],
-      mutate: () => writeFileSync(join(dir, 'board.md'), 'row\n'),
-      message: 'test: board row',
-      tool: 'board',
-    };
-    assert.throws(() => coordWrite(dir, args), /plan\.md/);
-    // commit the blocking edit (the recovery the error message prescribes), then re-run
-    execFileSync('git', ['-C', dir, 'add', 'plan.md']);
-    execFileSync('git', ['-C', dir, 'commit', '-qm', 'commit the note']);
-    const res = coordWrite(dir, args);
-    assert.ok(res.attempts >= 1, 'the write should now complete');
-    assert.equal(readFileSync(join(dir, 'board.md'), 'utf8'), 'row\n');
-  } finally {
-    cleanup();
-  }
-});
-
-// A staged rename whose paths are BOTH foreign must be caught — the guard checks both
-// sides of an "orig -> dest" entry, not just the destination (R1-F2 from the review).
-test('coordWrite: a staged rename of a foreign file is caught (both rename sides checked)', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    writeFileSync(join(dir, 'a.md'), 'aaa\n');
-    execFileSync('git', ['-C', dir, 'add', 'a.md']);
-    execFileSync('git', ['-C', dir, 'commit', '-qm', 'add a']);
-    execFileSync('git', ['-C', dir, 'push', '-q', 'origin', 'master']);
-    // stage a rename a.md -> b.md (porcelain "R  a.md -> b.md") — both sides foreign
-    execFileSync('git', ['-C', dir, 'mv', 'a.md', 'b.md']);
-    assert.throws(
-      () =>
-        coordWrite(dir, {
-          relPaths: ['board.md'],
-          mutate: () => writeFileSync(join(dir, 'board.md'), 'row\n'),
-          message: 'test: board row',
-          tool: 'board',
-        }),
-      /a\.md|b\.md/,
-    );
-  } finally {
-    cleanup();
-  }
-});
-
-// An UNTRACKED file outside the pathspec is NOT foreign dirt: it is not an "edit",
-// and a fast-forward aborts rather than overwriting it (mirrors the pickup-plan GATE
-// probe, which tolerates `??`). The guard uses `--untracked-files=no` so a stray
-// scratch file never wedges a legitimate coord write.
-test('coordWrite: an untracked file outside the pathspec does NOT block the write', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    writeFileSync(join(dir, 'scratch.tmp'), 'junk\n'); // untracked, not gitignored
-    const res = coordWrite(dir, {
-      relPaths: ['t.txt'],
-      mutate: () => writeFileSync(join(dir, 't.txt'), 'ok\n'),
-      message: 'test: write t',
-      tool: 'unit',
+    const tip = originTip(origin);
+    const res = publishToMaster({
+      repoDir: dir,
+      changes: { 'base.txt': 'base\n' },
+      base: tip,
+      message: 'test: noop',
+      tool: 'unit-publish',
     });
-    assert.ok(res.attempts >= 1, 'the write should complete');
-    assert.equal(readFileSync(join(dir, 't.txt'), 'utf8'), 'ok\n');
+    assert.deepEqual(
+      { ok: res.ok, noop: res.noop, sha: res.sha },
+      { ok: true, noop: true, sha: tip },
+    );
+    assert.equal(originTip(origin), tip);
+  } finally {
+    cleanup();
+  }
+});
+
+test('publishToMaster: clean 3-way merge when the tip moved a different region of the same file', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    const lines = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`);
+    seedTracked(dir, 'shared.md', lines.join('\n') + '\n');
+    const base = pubHeadOf(dir);
+    // a sibling edits the TOP of the file after our read
+    const sib = cloneOf(origin);
+    const theirs = [...lines];
+    theirs[0] = 'line 1 SIBLING';
+    writeFileSync(join(sib, 'shared.md'), theirs.join('\n') + '\n');
+    execFileSync('git', ['-C', sib, 'commit', '-qam', 'sib top']);
+    execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
+    // we edit the BOTTOM, from the old base
+    const ours = [...lines];
+    ours[11] = 'line 12 OURS';
+    const before = treeSnapshot(dir);
+    const res = publishToMaster({
+      repoDir: dir,
+      changes: { 'shared.md': ours.join('\n') + '\n' },
+      base,
+      message: 'test: merge',
+      tool: 'unit-publish',
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.merged, ['shared.md']);
+    const final = originShow(origin, 'shared.md');
+    assert.match(final, /^line 1 SIBLING$/m);
+    assert.match(final, /^line 12 OURS$/m);
+    assert.deepEqual(treeSnapshot(dir), before);
+  } finally {
+    cleanup();
+  }
+});
+
+// Review round 1, finding A: push-master's path mode hands publishToMaster raw disk bytes, which
+// are CRLF on a Windows checkout. The merge must run on the repo-form (eol-converted) caller
+// content, so a merged result never carries CRLF into the repo. autocrlf is pinned off so only
+// .gitattributes converts, as on a Linux box.
+test('publishToMaster: CRLF caller content merged over a moved tip publishes LF only', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    execFileSync('git', ['-C', dir, 'config', 'core.autocrlf', 'false']);
+    seedTracked(dir, '.gitattributes', '* text=auto eol=lf\n');
+    const lines = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`);
+    seedTracked(dir, 'shared.md', lines.join('\n') + '\n');
+    const base = pubHeadOf(dir);
+    const theirs = [...lines];
+    theirs[0] = 'line 1 SIBLING';
+    sibPush(origin, 'shared.md', theirs.join('\n') + '\n');
+    const ours = [...lines];
+    ours[11] = 'line 12 OURS';
+    const res = publishToMaster({
+      repoDir: dir,
+      changes: {
+        'shared.md': Buffer.from(ours.join('\r\n') + '\r\n'),
+        'docs/fresh.md': 'a\r\nb\r\n',
+      },
+      base,
+      message: 'test: crlf merge',
+      tool: 'unit-publish',
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.merged, ['shared.md']);
+    const final = originShow(origin, 'shared.md');
+    assert.ok(!final.includes('\r'), 'the merged blob is LF only');
+    assert.match(final, /^line 1 SIBLING$/m);
+    assert.match(final, /^line 12 OURS$/m);
+    assert.equal(originShow(origin, 'docs/fresh.md'), 'a\nb\n', 'an unmerged path is LF too');
+  } finally {
+    cleanup();
+  }
+});
+
+test('publishToMaster: a conflicting edit pushes nothing and leaves origin unchanged', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    seedTracked(dir, 'shared.md', 'one\ntwo\nthree\n');
+    const base = pubHeadOf(dir);
+    const sib = cloneOf(origin);
+    writeFileSync(join(sib, 'shared.md'), 'one\nTWO-SIBLING\nthree\n');
+    execFileSync('git', ['-C', sib, 'commit', '-qam', 'sib']);
+    execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
+    const tipBefore = originTip(origin);
+    const before = treeSnapshot(dir);
+    const res = publishToMaster({
+      repoDir: dir,
+      changes: { 'shared.md': 'one\nTWO-OURS\nthree\n', 'other.md': 'clean\n' },
+      base,
+      message: 'test: conflict',
+      tool: 'unit-publish',
+    });
+    assert.equal(res.ok, false);
+    assert.deepEqual(res.conflict, ['shared.md']);
+    assert.equal(originTip(origin), tipBefore, 'origin unchanged');
+    assert.deepEqual(treeSnapshot(dir), before);
+  } finally {
+    cleanup();
+  }
+});
+
+test('publishToMaster: a sibling push between fetch and push is a CAS reject, rebuilt on the new tip', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    const base = pubHeadOf(dir);
+    let pushes = 0;
+    let sibTip;
+    const racing = (d, args, opts) => {
+      if (args[0] === 'push' && pushes++ === 0) sibTip = sibPush(origin, 'sib.txt', 'sib\n');
+      return git(d, args, opts);
+    };
+    const before = treeSnapshot(dir);
+    const res = publishToMaster({
+      repoDir: dir,
+      changes: { 'ours.txt': 'ours\n' },
+      base,
+      message: 'test: cas',
+      tool: 'unit-publish',
+      _git: racing,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.attempts, 2, 'one lease rejection, one rebuild');
+    assert.equal(pushes, 2);
+    assert.equal(originShow(origin, 'sib.txt'), 'sib\n', "the sibling's commit survives");
+    assert.equal(originShow(origin, 'ours.txt'), 'ours\n');
+    const parent = execFileSync('git', ['--git-dir', origin, 'rev-parse', 'master^'], {
+      encoding: 'utf8',
+    }).trim();
+    assert.equal(parent, sibTip, 'rebuilt directly on the sibling tip (fast-forward, no rewrite)');
+    assert.deepEqual(treeSnapshot(dir), before);
+  } finally {
+    cleanup();
+  }
+});
+
+test('publishToMaster: a CAS reject that never clears exhausts with .publishExhausted', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    const tip = originTip(origin);
+    const nonFf = (d, args, opts) => {
+      if (args[0] === 'push') {
+        const e = new Error('push rejected');
+        e.stderr = '! [rejected]        master -> master (stale info)';
+        throw e;
+      }
+      return git(d, args, opts);
+    };
+    assert.throws(
+      () =>
+        publishToMaster({
+          repoDir: dir,
+          changes: { 'x.txt': 'x\n' },
+          base: tip,
+          message: 'test: exhaust',
+          tool: 'unit-publish',
+          attempts: 2,
+          _git: nonFf,
+        }),
+      (e) => e.publishExhausted === true && /stale info/.test(errText(e.cause)),
+    );
+    assert.equal(originTip(origin), tip);
+  } finally {
+    cleanup();
+  }
+});
+
+test('publishToMaster: a non-lease push error throws straight out (no retry)', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    let pushes = 0;
+    const denied = (d, args, opts) => {
+      if (args[0] === 'push') {
+        pushes++;
+        const e = new Error('auth');
+        e.stderr = 'fatal: Authentication failed';
+        throw e;
+      }
+      return git(d, args, opts);
+    };
+    assert.throws(
+      () =>
+        publishToMaster({
+          repoDir: dir,
+          changes: { 'x.txt': 'x\n' },
+          base: originTip(origin),
+          message: 'test: auth',
+          tool: 'unit-publish',
+          _git: denied,
+        }),
+      /auth/,
+    );
+    assert.equal(pushes, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test('publishToMaster: null deletes a path; a delete whose tip blob moved is a conflict', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    seedTracked(dir, 'gone.md', 'bye\n');
+    seedTracked(dir, 'kept.md', 'v1\n');
+    const base = pubHeadOf(dir);
+    const before = treeSnapshot(dir);
+    const ok = publishToMaster({
+      repoDir: dir,
+      changes: { 'gone.md': null },
+      base,
+      message: 'test: delete',
+      tool: 'unit-publish',
+    });
+    assert.equal(ok.ok, true);
+    const names = execFileSync('git', ['--git-dir', origin, 'ls-tree', '--name-only', 'master'], {
+      encoding: 'utf8',
+    });
+    assert.doesNotMatch(names, /gone\.md/);
+    assert.match(names, /kept\.md/);
+    // a sibling edits kept.md; our delete of it from the old base must conflict
+    sibPush(origin, 'kept.md', 'v2\n');
+    const tip = originTip(origin);
+    const bad = publishToMaster({
+      repoDir: dir,
+      changes: { 'kept.md': null },
+      base,
+      message: 'test: delete conflict',
+      tool: 'unit-publish',
+    });
+    assert.deepEqual(bad.conflict, ['kept.md']);
+    assert.equal(originTip(origin), tip);
+    assert.deepEqual(treeSnapshot(dir), before);
+  } finally {
+    cleanup();
+  }
+});
+
+test('publishToMaster: expectedTip that differs from the fetched tip refuses without pushing', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    const base = pubHeadOf(dir);
+    const tip = sibPush(origin, 'sib.txt', 's\n');
+    let pushed = false;
+    const spy = (d, args, opts) => {
+      if (args[0] === 'push') pushed = true;
+      return git(d, args, opts);
+    };
+    const res = publishToMaster({
+      repoDir: dir,
+      changes: { 'ours.txt': 'ours\n' },
+      base,
+      expectedTip: base,
+      message: 'test: expected',
+      tool: 'unit-publish',
+      _git: spy,
+    });
+    assert.deepEqual(
+      { ok: res.ok, refused: res.refused, tip: res.tip },
+      { ok: false, refused: 'expected-tip', tip },
+    );
+    assert.equal(pushed, false);
+    assert.equal(originTip(origin), tip);
+  } finally {
+    cleanup();
+  }
+});
+
+test('publishToRef: mutate(treeReader) re-runs on every attempt against the tip being built', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    let pushes = 0;
+    const racing = (d, args, opts) => {
+      if (args[0] === 'push' && pushes++ === 0) sibPush(origin, 'sib.txt', 'sib\n');
+      return git(d, args, opts);
+    };
+    const seen = [];
+    const res = publishToRef({
+      repoDir: dir,
+      ref: 'master',
+      mutate: (reader) => {
+        seen.push(reader.tip);
+        const names = ['base.txt', 'sib.txt'].filter((p) => reader.read(p) !== null);
+        return { 'gen.txt': names.join(',') + '\n' };
+      },
+      message: 'test: generated',
+      tool: 'unit-publish',
+      _git: racing,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(seen.length, 2);
+    assert.notEqual(seen[0], seen[1]);
+    assert.equal(originShow(origin, 'gen.txt'), 'base.txt,sib.txt\n', 'regenerated on the new tip');
+  } finally {
+    cleanup();
+  }
+});
+
+test('publishToRef: changes without a base are refused up front', () => {
+  assert.throws(
+    () =>
+      publishToRef({
+        repoDir: '.',
+        ref: 'master',
+        changes: { 'a.txt': 'a' },
+        message: 'm',
+        tool: 't',
+      }),
+    /base/,
+  );
+});
+
+test('coordWrite: an explicit record ref preserves source bytes and create-only CAS cannot overwrite it', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    const master = originTip(origin);
+    const text = '# Unformatted source\n\n-   exact   spacing\n';
+    const first = coordWrite(dir, {
+      ref: 'coord/plans',
+      expectedTip: null,
+      preserveFormatting: true,
+      mutate: () => ({ 'records/001.md': text }),
+      message: 'test: import record',
+      tool: 'unit-plan-store',
+    });
+    const read = (...args) =>
+      execFileSync('git', ['--git-dir', origin, ...args], { encoding: 'utf8' });
+    assert.equal(read('show', 'refs/heads/coord/plans:records/001.md'), text);
+    assert.equal(originTip(origin), master, 'record publication leaves master unchanged');
+    const refused = publishToRef({
+      repoDir: dir,
+      ref: 'coord/plans',
+      expectedTip: null,
+      preserveFormatting: true,
+      mutate: () => ({ 'records/001.md': 'replacement\n' }),
+      message: 'test: competing import',
+      tool: 'unit-plan-store',
+    });
+    assert.equal(refused.refused, 'expected-tip');
+    assert.equal(refused.tip, first.sha);
+    assert.equal(read('show', 'refs/heads/coord/plans:records/001.md'), text);
+  } finally {
+    cleanup();
+  }
+});
+
+// --- plan 5400 Phase 2 step A: treeReaderAt + coordWrite (pure-blob coord write) ----------
+function commitFiles(dir, files, msg = 'seed tree') {
+  for (const [rel, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, rel)), { recursive: true });
+    writeFileSync(join(dir, rel), body);
+  }
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', msg]);
+  execFileSync('git', ['-C', dir, 'push', '-q', 'origin', 'master']);
+  return pubHeadOf(dir);
+}
+
+test('treeReaderAt: read, readBuffer, missing path, exists, list flat and recursive', () => {
+  const { dir, cleanup } = makeBareOrigin();
+  try {
+    const sha = commitFiles(dir, {
+      'docs/a.md': 'alpha\n',
+      'docs/sub/b.md': 'beta\n',
+      'docs/sub/deep/c.txt': 'gamma\n',
+    });
+    // the working tree moves on; the reader is pinned to the commit
+    writeFileSync(join(dir, 'docs/a.md'), 'CHANGED ON DISK\n');
+    const r = treeReaderAt(dir, sha);
+    assert.equal(r.sha, sha);
+    assert.equal(r.read('docs/a.md'), 'alpha\n');
+    assert.ok(Buffer.isBuffer(r.readBuffer('docs/sub/b.md')));
+    assert.equal(r.readBuffer('docs/sub/b.md').toString('utf8'), 'beta\n');
+    assert.equal(r.read('docs/nope.md'), null);
+    assert.equal(r.read('docs/sub'), null, 'a directory is not readable content');
+    assert.equal(r.exists('docs/a.md'), true);
+    assert.equal(r.exists('docs/sub'), true, 'a tree exists');
+    assert.equal(r.exists('docs/nope.md'), false);
+    assert.equal(r.exists('./docs\\a.md'), true, 'paths are normalized');
+    assert.deepEqual(r.list('docs'), ['docs/a.md'], 'flat: blobs directly under the dir');
+    assert.deepEqual(r.list('docs/', { recursive: true }), [
+      'docs/a.md',
+      'docs/sub/b.md',
+      'docs/sub/deep/c.txt',
+    ]);
+    assert.deepEqual(r.list('', {}).sort(), ['base.txt']);
+    assert.deepEqual(r.list('absent', { recursive: true }), []);
+    // prefetch warms many blobs in one spawn and agrees with the per-path read
+    let spawns = 0;
+    const counting = (d, args, opts) => {
+      spawns++;
+      return git(d, args, opts);
+    };
+    const r2 = treeReaderAt(dir, sha, { _git: counting });
+    r2.prefetch(['docs/a.md', 'docs/sub/b.md', 'docs/missing.md']);
+    assert.equal(spawns, 1);
+    assert.equal(r2.read('docs/a.md'), 'alpha\n');
+    assert.equal(r2.read('docs/sub/b.md'), 'beta\n');
+    assert.equal(r2.read('docs/missing.md'), null);
+    assert.equal(spawns, 1, 'served from the cache');
+    // a null commit is an empty tree
+    const empty = treeReaderAt(dir, null);
+    assert.equal(empty.read('docs/a.md'), null);
+    assert.deepEqual(empty.list('docs', { recursive: true }), []);
+  } finally {
+    cleanup();
+  }
+});
+
+test('coordWrite: clean write lands from content alone; working tree, HEAD and index untouched', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    writeFileSync(join(dir, 'dirt.txt'), 'untracked\n');
+    const before = treeSnapshot(dir);
+    const seen = [];
+    const res = coordWrite(dir, {
+      mutate: (reader) => {
+        seen.push(reader.tip);
+        return { 'docs/board.md': `base was: ${reader.read('base.txt')}` };
+      },
+      message: 'docs(board): pure write',
+      tool: 'unit-coord-publish',
+    });
+    assert.equal(res.attempts, 1);
+    assert.equal(res.noop, undefined);
+    assert.equal(originTip(origin), res.sha);
+    assert.equal(seen[0], before.head.trim(), 'mutate saw the origin tip');
+    assert.equal(originShow(origin, 'docs/board.md'), 'base was: base\n');
+    const body = execFileSync('git', ['--git-dir', origin, 'log', '-1', '--format=%B', 'master'], {
+      encoding: 'utf8',
+    });
+    assert.match(body, new RegExp(`^${COORD_TRAILER}: unit-coord-publish$`, 'm'));
+    assert.deepEqual(treeSnapshot(dir), before);
+  } finally {
+    cleanup();
+  }
+});
+
+test('coordWrite: a multi-file write with a delete lands as one commit', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    commitFiles(dir, { 'docs/old.md': 'old\n', 'docs/keep.md': 'keep\n' });
+    const tip = originTip(origin);
+    const res = coordWrite(dir, {
+      mutate: (reader) => ({
+        'docs/old.md': null,
+        'docs/new.md': reader.read('docs/old.md'),
+        'docs/keep.md': 'kept, edited\n',
+      }),
+      message: 'docs: rename + edit',
+      tool: 'unit-coord-publish',
+      relPaths: ['docs/old.md', 'docs/new.md', 'docs/keep.md'],
+    });
+    assert.equal(
+      execFileSync('git', ['--git-dir', origin, 'rev-parse', 'master^'], {
+        encoding: 'utf8',
+      }).trim(),
+      tip,
+      'one commit on the tip',
+    );
+    const names = execFileSync(
+      'git',
+      ['--git-dir', origin, 'ls-tree', '-r', '--name-only', 'master'],
+      { encoding: 'utf8' },
+    );
+    assert.doesNotMatch(names, /docs\/old\.md/);
+    assert.equal(originShow(origin, 'docs/new.md'), 'old\n');
+    assert.equal(originShow(origin, 'docs/keep.md'), 'kept, edited\n');
+    assert.equal(res.sha, originTip(origin));
+  } finally {
+    cleanup();
+  }
+});
+
+test('coordWrite: an empty map and identical content are no-ops (nothing pushed, sha = tip)', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    const tip = originTip(origin);
+    let pushed = false;
+    const spy = (d, args, opts) => {
+      if (args[0] === 'push') pushed = true;
+      return git(d, args, opts);
+    };
+    for (const mutate of [() => ({}), () => undefined, () => ({ 'base.txt': 'base\n' })]) {
+      const res = coordWrite(dir, { mutate, message: 'm', tool: 'unit-noop', _git: spy });
+      assert.deepEqual(res, { attempts: 1, noop: true, sha: tip });
+    }
+    assert.equal(pushed, false);
+    assert.equal(originTip(origin), tip);
+  } finally {
+    cleanup();
+  }
+});
+
+test('coordWrite: a sibling push between fetch and push re-runs mutate on the new tip (sees its content)', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    let pushes = 0;
+    const racing = (d, args, opts) => {
+      if (args[0] === 'push' && pushes++ === 0) sibPush(origin, 'sib.txt', 'sibling content\n');
+      return git(d, args, opts);
+    };
+    const views = [];
+    const res = coordWrite(dir, {
+      mutate: (reader) => {
+        views.push({ tip: reader.tip, sib: reader.read('sib.txt') });
+        return { 'gen.md': `sib=${reader.read('sib.txt') ?? 'none\n'}` };
+      },
+      message: 'docs: generated',
+      tool: 'unit-coord-publish',
+      _git: racing,
+    });
+    assert.equal(res.attempts, 2);
+    assert.equal(views.length, 2);
+    assert.equal(views[0].sib, null);
+    assert.equal(views[1].sib, 'sibling content\n', "the re-run sees the sibling's content");
+    assert.notEqual(views[0].tip, views[1].tip);
+    assert.equal(originShow(origin, 'gen.md'), 'sib=sibling content\n');
+    assert.equal(originShow(origin, 'sib.txt'), 'sibling content\n', 'the sibling commit survives');
+  } finally {
+    cleanup();
+  }
+});
+
+test('coordWrite: exhaustion is marked coordWriteExhausted and classifies as exhausted-nonff', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    const tip = originTip(origin);
+    const nonFf = (d, args, opts) => {
+      if (args[0] === 'push') {
+        const e = new Error('push rejected');
+        e.stderr = '! [rejected]        master -> master (stale info)';
+        throw e;
+      }
+      return git(d, args, opts);
+    };
+    let threw;
+    try {
+      coordWrite(dir, {
+        mutate: () => ({ 'x.md': 'x\n' }),
+        message: 'm',
+        tool: 'unit-exhaust',
+        attempts: 2,
+        _git: nonFf,
+      });
+    } catch (e) {
+      threw = e;
+    }
+    assert.ok(threw);
+    assert.equal(threw.coordWriteExhausted, true);
+    assert.match(threw.message, /kept advancing/);
+    assert.equal(coordErrorReason(threw), 'exhausted-nonff');
+    assert.equal(originTip(origin), tip);
+  } finally {
+    cleanup();
+  }
+});
+
+test('coordWrite: a path outside the sparse cone is refused (relPaths up front, mutate output per attempt)', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    writeFileSync(
+      join(dir, 'coord.config.json'),
+      JSON.stringify({ coordCheckoutExcludedTopLevel: ['backend'] }),
+    );
+    const tip = originTip(origin);
+    let ran = false;
+    assert.throws(
+      () =>
+        coordWrite(dir, {
+          relPaths: ['backend/x.json'],
+          mutate: () => {
+            ran = true;
+            return {};
+          },
+          message: 'm',
+          tool: 'unit-cone',
+        }),
+      /sparse cone/,
+    );
+    assert.equal(ran, false, 'refused before any fetch or mutate');
+    assert.throws(
+      () =>
+        coordWrite(dir, {
+          mutate: () => ({ 'docs/ok.md': 'ok\n', 'backend/x.json': '{}' }),
+          message: 'm',
+          tool: 'unit-cone',
+        }),
+      /sparse cone/,
+    );
+    assert.equal(originTip(origin), tip, 'nothing pushed');
+  } finally {
+    cleanup();
+  }
+});
+
+// ── plan 5400 Step C: three primitive fixes ──────────────────────────────────────────────────
+// (1) A PERMANENT push refusal throws at once with git's message, never retried as contention.
+test('coordWrite: a pre-receive hook decline throws at once with git’s message, never as contention', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    const hook = join(origin, 'hooks', 'pre-receive');
+    writeFileSync(hook, '#!/bin/sh\necho "refused by policy" >&2\nexit 1\n');
+    try {
+      execFileSync('chmod', ['+x', hook]);
+    } catch {
+      /* Windows: Git for Windows runs the hook through sh without the bit */
+    }
+    const tip = originTip(origin);
+    let pushes = 0;
+    const counting = (d, args, opts) => {
+      if (args[0] === 'push') pushes++;
+      return git(d, args, opts);
+    };
+    let threw;
+    try {
+      coordWrite(dir, {
+        mutate: () => ({ 'x.md': 'x\n' }),
+        message: 'm',
+        tool: 'unit-refused',
+        attempts: 5,
+        _git: counting,
+      });
+    } catch (e) {
+      threw = e;
+    }
+    assert.ok(threw, 'the publish must throw');
+    assert.equal(threw.pushRefused, true, 'tagged as a permanent refusal');
+    assert.equal(threw.coordWriteExhausted, undefined, 'never classified as contention');
+    assert.doesNotMatch(threw.message, /kept advancing|transient contention/i);
+    assert.match(threw.message, /pre-receive hook declined/, "git's own message is carried");
+    assert.equal(pushes, 1, 'not retried');
+    assert.equal(coordErrorReason(threw), 'push-refused');
+    assert.equal(originTip(origin), tip, 'nothing landed');
+  } finally {
+    cleanup();
+  }
+});
+
+test('isPermanentPushRefusal: hook, protection and auth refusals are permanent; lease and race rejections are not', () => {
+  for (const stderr of [
+    ' ! [remote rejected] master -> master (pre-receive hook declined)',
+    ' ! [remote rejected] master -> master (protected branch hook declined)',
+    'remote: Permission to o/r.git denied to someone.\nfatal: unable to access',
+    'fatal: Authentication failed for https://example.invalid/r.git',
+    'fatal: could not read Username for https://example.invalid: terminal prompts disabled',
+  ])
+    assert.equal(isPermanentPushRefusal({ stderr }), true, stderr);
+  for (const stderr of [
+    ' ! [rejected]        master -> master (stale info)',
+    ' ! [rejected]        master -> master (fetch first)',
+    ' ! [rejected]        master -> master (non-fast-forward)',
+    " ! [remote rejected] master -> master (cannot lock ref 'refs/heads/master': is at a but expected b)",
+    ' ! [remote rejected] master -> master (failed to update ref)',
+    'fatal: unable to access: Could not resolve host',
+  ])
+    assert.equal(isPermanentPushRefusal({ stderr }), false, stderr);
+});
+
+// (2) The push is time-bounded; a killed push is ambiguous, so origin is asked.
+test('coordWrite: a push that times out is checked against origin — landed is success, else a clear timeout error', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    const timeout = () =>
+      Object.assign(new Error('spawnSync git ETIMEDOUT'), { code: 'ETIMEDOUT', pid: 424242 });
+    const reaped = [];
+    // (a) the push hangs and is killed BEFORE reaching origin: a clear timeout error
+    const tip = originTip(origin);
+    const seenTimeouts = [];
+    const neverLands = (d, args, opts) => {
+      if (args[0] === 'push') {
+        seenTimeouts.push(opts?.timeout);
+        throw timeout();
+      }
+      return git(d, args, opts);
+    };
+    let threw;
+    try {
+      coordWrite(dir, {
+        mutate: () => ({ 'a.md': 'a\n' }),
+        message: 'm',
+        tool: 'unit-timeout',
+        attempts: 3,
+        pushTimeoutMs: 4321,
+        _killTree: (proc) => reaped.push(proc),
+        _git: neverLands,
+      });
+    } catch (e) {
+      threw = e;
+    }
+    assert.ok(threw, 'an unlanded timed-out push must throw');
+    assert.equal(threw.pushTimeout, true);
+    assert.match(threw.message, /did not finish within 4s/);
+    assert.match(threw.message, /origin does not carry it/);
+    assert.equal(coordErrorReason(threw), 'push-timeout');
+    assert.deepEqual(seenTimeouts, [4321], 'the bound reaches the push, and it is not retried');
+    assert.equal(originTip(origin), tip, 'nothing landed');
+    assert.equal(reaped.length, 1, 'the hung push tree was reaped');
+
+    // (b) the push reached origin, THEN the client was killed: the publish succeeded
+    const landsThenTimesOut = (d, args, opts) => {
+      if (args[0] === 'push') {
+        git(d, args, { ...opts, timeout: undefined });
+        throw timeout();
+      }
+      return git(d, args, opts);
+    };
+    const res = coordWrite(dir, {
+      mutate: () => ({ 'b.md': 'b\n' }),
+      message: 'm',
+      tool: 'unit-timeout',
+      _killTree: (proc) => reaped.push(proc),
+      _git: landsThenTimesOut,
+    });
+    assert.ok(res.sha && !res.noop, 'success, with the published sha');
+    assert.equal(originTip(origin), res.sha, 'origin carries the commit the killed push sent');
+    assert.equal(
+      execFileSync('git', ['--git-dir', origin, 'show', 'master:b.md'], { encoding: 'utf8' }),
+      'b\n',
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+// (3) coordWrite reads only the cone key from coord.config.json: an unrelated malformed field
+// never blocks a write, an unreadable config or a malformed cone key refuses it (fail closed).
+test('coordWrite: an unrelated malformed coord.config.json field does not abort the publish; a broken cone key refuses', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    writeFileSync(
+      join(dir, 'coord.config.json'),
+      JSON.stringify({
+        coordCheckoutExcludedTopLevel: ['backend'],
+        seedLane: 42,
+        deployServices: 'x',
+      }),
+    );
+    const res = coordWrite(dir, {
+      mutate: () => ({ 'docs/ok.md': 'ok\n' }),
+      message: 'm',
+      tool: 'unit-config',
+    });
+    assert.equal(originTip(origin), res.sha, 'published despite the malformed unrelated fields');
+    // the cone key itself still applies
+    assert.throws(
+      () =>
+        coordWrite(dir, {
+          relPaths: ['backend/x.json'],
+          mutate: () => ({}),
+          message: 'm',
+          tool: 't',
+        }),
+      /sparse cone/,
+    );
+    // the cone is a safety check: an unparseable config, or a malformed cone key, refuses the
+    // write (fail closed) and publishes nothing
+    const write = (path) =>
+      coordWrite(dir, {
+        mutate: () => ({ [path]: path.endsWith('.json') ? '{}\n' : 'x\n' }),
+        message: 'm',
+        tool: 'unit-config',
+      });
+    for (const [body, why] of [
+      ['{ not json', /cannot be read or parsed/],
+      [JSON.stringify({ coordCheckoutExcludedTopLevel: 'backend' }), /not a list/],
+      ['null', /not a JSON object/],
+      ['[]', /not a JSON object/],
+      ['7', /not a JSON object/],
+      [JSON.stringify({ coordCheckoutExcludedTopLevel: ['backend', 7] }), /not a list/],
+      [JSON.stringify({ coordCheckoutExcludedTopLevel: ['backend', ' '] }), /not a list/],
+    ]) {
+      writeFileSync(join(dir, 'coord.config.json'), body);
+      const before = originTip(origin);
+      assert.throws(() => write('backend/sneak.json'), why, body);
+      assert.throws(() => write('docs/two.md'), why, body);
+      assert.equal(originTip(origin), before, `nothing published under ${body}`);
+    }
+    // a config that exists but cannot be read (here: a directory, EISDIR) refuses too
+    rmSync(join(dir, 'coord.config.json'));
+    mkdirSync(join(dir, 'coord.config.json'));
+    const beforeDir = originTip(origin);
+    assert.throws(() => write('backend/sneak.json'), /refusing the write/);
+    assert.equal(originTip(origin), beforeDir, 'nothing published under an unreadable config');
+    rmSync(join(dir, 'coord.config.json'), { recursive: true });
+    // a missing config, a config without the key, or a null key is the empty core default
+    // (loadCoordConfig's `merged[key] ?? []`): no excludes
+    const res2 = write('backend/no-config.json');
+    assert.equal(originTip(origin), res2.sha, 'no config: nothing excluded');
+    writeFileSync(join(dir, 'coord.config.json'), '{"seedLane": 42}');
+    const res3 = write('backend/no-key.json');
+    assert.equal(originTip(origin), res3.sha, 'no key: nothing excluded');
+    writeFileSync(join(dir, 'coord.config.json'), '{"coordCheckoutExcludedTopLevel": null}');
+    const res4 = write('backend/null-key.json');
+    assert.equal(originTip(origin), res4.sha, 'null key: nothing excluded');
   } finally {
     cleanup();
   }
@@ -2442,9 +2916,9 @@ test('coordWrite: an untracked file outside the pathspec does NOT block the writ
 // Task 6 dogfood: the automated form of the manual two-terminal race. TWO real
 // OS processes (coordWrite is synchronous, so genuine concurrency needs separate
 // processes), each its OWN clone of one origin, both coordWrite an idempotent
-// upsert into the SAME file at the same instant. Neither may throw; the loser
-// must rebase silently and BOTH lines must end up on origin (no lost write).
-test('coordWrite: two concurrent writers to the same file both land (silent rebase-retry, no lost write)', async () => {
+// upsert into the SAME file at the same instant. Neither may throw; the loser's lease is
+// rejected and its mutate re-runs on the new tip, so BOTH lines end up on origin.
+test('coordWrite: two concurrent writers to the same file both land (lease retry re-runs mutate, no lost write)', async () => {
   const { origin, dir, cleanup } = makeBareOrigin(); // dir = writer A's clone
   try {
     const B = cloneOf(origin); // writer B's clone
@@ -2454,19 +2928,16 @@ test('coordWrite: two concurrent writers to the same file both land (silent reba
     writeFileSync(
       fixture,
       [
-        "import { readFileSync, writeFileSync, existsSync } from 'node:fs';",
-        "import { join } from 'node:path';",
         'const { coordWrite } = await import(process.env.CW_MOD);',
         'const dir = process.env.CW_DIR, line = process.env.CW_LINE;',
         'coordWrite(dir, {',
         "  relPaths: ['shared.txt'],",
-        '  mutate: () => {',
-        "    const p = join(dir, 'shared.txt');",
-        "    const cur = existsSync(p) ? readFileSync(p, 'utf8') : '';",
+        '  mutate: (reader) => {',
+        "    const cur = reader.read('shared.txt') || '';",
         "    const lines = cur.split('\\n').filter(Boolean);",
         '    if (!lines.includes(line)) lines.push(line);',
         '    lines.sort();',
-        "    writeFileSync(p, lines.join('\\n') + '\\n');",
+        "    return { 'shared.txt': lines.join('\\n') + '\\n' };",
         '  },',
         "  message: 'race ' + line, tool: 'race', attempts: 25,",
         '});',
@@ -2496,369 +2967,10 @@ test('coordWrite: two concurrent writers to the same file both land (silent reba
   }
 });
 
-// ── plan 989: coord-write lock + disposable coord-checkout (isolate coord writes from MAIN) ──
-
-test('acquireCoordLock: O_EXCL mutual exclusion — a fresh foreign holder is BUSY → times out (coordContention)', () => {
-  const root = mkdtempSync(join(tmpdir(), 'coord-lock-'));
-  const lockPath = join(root, 'coord-write.lock');
-  try {
-    assert.equal(
-      acquireCoordLock(lockPath, 'tok-A', { sleep: () => {}, now: () => 1000 }),
-      'tok-A',
-    );
-    // a DIFFERENT token cannot acquire while A holds a FRESH lock → BUSY → deadline → throw
-    assert.throws(
-      () => acquireCoordLock(lockPath, 'tok-B', { sleep: () => {}, now: () => 1000, timeoutMs: 0 }),
-      (e) => e.coordContention === true && /coord-write lock held by tok-A/.test(e.message),
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('acquireCoordLock/releaseCoordLock: owner release frees it; a foreign release is a no-op', () => {
-  const root = mkdtempSync(join(tmpdir(), 'coord-lock-'));
-  const lockPath = join(root, 'coord-write.lock');
-  try {
-    acquireCoordLock(lockPath, 'mine', { now: () => 0 });
-    releaseCoordLock(lockPath, 'other'); // foreign — must NOT remove
-    assert.ok(existsSync(lockPath), 'foreign release left the lock intact');
-    releaseCoordLock(lockPath, 'mine'); // owner — removes
-    assert.ok(!existsSync(lockPath), 'owner release removed the lock');
-    // freed → a new token acquires cleanly
-    assert.equal(acquireCoordLock(lockPath, 'next', { now: () => 0 }), 'next');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('acquireCoordLock: reclaims a holder older than staleMs (a crashed op never self-clears)', () => {
-  const root = mkdtempSync(join(tmpdir(), 'coord-lock-'));
-  const lockPath = join(root, 'coord-write.lock');
-  try {
-    acquireCoordLock(lockPath, 'crashed', { now: () => 0 }); // iso stamped at t=0
-    // a live op far past the stale threshold reclaims the orphaned lock instead of wedging forever
-    assert.equal(
-      acquireCoordLock(lockPath, 'live', { sleep: () => {}, now: () => 100_000, staleMs: 1000 }),
-      'live',
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('acquireCoordLock: an empty/unparseable lock at the deadline throws coordContention, not a TypeError', () => {
-  const root = mkdtempSync(join(tmpdir(), 'coord-lock-'));
-  const lockPath = join(root, 'coord-write.lock');
-  try {
-    writeFileSync(lockPath, ''); // the O_EXCL-create-before-JSON-write window, frozen empty
-    assert.throws(
-      // fresh mtime ⇒ BUSY (not reclaimed); timeoutMs:0 ⇒ immediate deadline. holder is null here —
-      // the error message must not deref holder.token (the pre-fix TypeError).
-      () => acquireCoordLock(lockPath, 'tok', { sleep: () => {}, timeoutMs: 0 }),
-      (e) => e.coordContention === true && /empty\/unparseable/.test(e.message),
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('acquireCoordLock: a future-dated holder (cross-host clock skew) is NOT reclaimed — treated as live', () => {
-  const root = mkdtempSync(join(tmpdir(), 'coord-lock-'));
-  const lockPath = join(root, 'coord-write.lock');
-  try {
-    // a live sibling on a host whose clock is ahead stamps an iso in OUR future → negative age.
-    writeFileSync(
-      lockPath,
-      JSON.stringify({
-        token: 'live',
-        pid: 1,
-        host: 'B',
-        iso: new Date(Date.now() + 60_000).toISOString(),
-      }),
-    );
-    assert.throws(
-      () => acquireCoordLock(lockPath, 'mine', { sleep: () => {}, timeoutMs: 0 }),
-      (e) => e.coordContention === true,
-    );
-    assert.ok(existsSync(lockPath), 'the future-dated (skewed) live lock must NOT be reclaimed');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('acquireCoordLock: F-005 — the empty-lock age fallback uses the INJECTED clock, not wall-clock Date.now()', () => {
-  const root = mkdtempSync(join(tmpdir(), 'coord-lock-'));
-  const lockPath = join(root, 'coord-write.lock');
-  try {
-    writeFileSync(lockPath, ''); // the O_EXCL-create-before-JSON-write window, frozen empty
-    // A constant clock far in the future relative to the file's REAL mtime. If the reclaim math
-    // used the real Date.now() (the pre-fix bug) instead of this injected `now`, the age would
-    // read near-zero (fresh) and the lock would never be reclaimed; with timeoutMs:0 the deadline
-    // check (`now() >= deadline`, also injected) would then throw immediately instead of acquiring.
-    const farFuture = Date.now() + 10_000_000;
-    assert.equal(
-      acquireCoordLock(lockPath, 'mine', {
-        sleep: () => {},
-        now: () => farFuture,
-        staleMs: 1000,
-        timeoutMs: 0,
-      }),
-      'mine',
-      'the injected far-future clock must be used to age the empty lock, reclaiming it',
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('reclaimStaleLock: F-006 — a re-read mismatch means a racing reclaimer already acted; does NOT unlink', () => {
-  const root = mkdtempSync(join(tmpdir(), 'coord-lock-'));
-  const lockPath = join(root, 'coord-write.lock');
-  try {
-    writeFileSync(lockPath, 'holder-B-fresh-json'); // a racing reclaimer already replaced it
-    const reclaimed = reclaimStaleLock(lockPath, 'holder-A-stale-json'); // captured BEFORE the race
-    assert.equal(reclaimed, false, 'must not blindly unlink a lock that changed under us');
-    assert.equal(
-      readFileSync(lockPath, 'utf8'),
-      'holder-B-fresh-json',
-      "the racing reclaimer's fresh lock survives untouched",
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('reclaimStaleLock: removes the file when its content is unchanged since the staleness read', () => {
-  const root = mkdtempSync(join(tmpdir(), 'coord-lock-'));
-  const lockPath = join(root, 'coord-write.lock');
-  try {
-    writeFileSync(lockPath, 'holder-A-stale-json');
-    assert.equal(reclaimStaleLock(lockPath, 'holder-A-stale-json'), true);
-    assert.ok(!existsSync(lockPath));
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('reclaimStaleLock: an already-vanished lock is a harmless no-op (both sides null)', () => {
-  const root = mkdtempSync(join(tmpdir(), 'coord-lock-'));
-  const lockPath = join(root, 'coord-write.lock'); // never created
-  try {
-    assert.equal(reclaimStaleLock(lockPath, null), false);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('acquireCoordLock: F-006 — two concurrent stale-reclaimers never both end up holding the lock', () => {
-  const root = mkdtempSync(join(tmpdir(), 'coord-lock-'));
-  const lockPath = join(root, 'coord-write.lock');
-  try {
-    // A crashed holder, long stale relative to the shared injected clock below.
-    writeFileSync(
-      lockPath,
-      JSON.stringify({ token: 'crashed', pid: 1, host: 'H', iso: new Date(0).toISOString() }),
-    );
-    let bRan = false;
-    // Intercepts A's reclaim step: right when A is about to reclaim the stale holder it just
-    // read, let waiter B run to COMPLETION first — B reads the SAME stale holder, reclaims it
-    // (via the real reclaimStaleLock), and creates its own fresh lock. This simulates the exact
-    // race window F-006 closes. A's reclaim call then runs the REAL reclaimStaleLock with A's
-    // now-stale `capturedRaw`, which must detect B's fresh lock underneath it and decline to
-    // remove it — proving the pre-fix "blind unlink" regression is closed.
-    const spy = (path, capturedRaw) => {
-      if (!bRan) {
-        bRan = true;
-        const bToken = acquireCoordLock(lockPath, 'B', {
-          sleep: () => {},
-          now: () => 999_999,
-          staleMs: 1000,
-        });
-        assert.equal(bToken, 'B', 'waiter B must win the race and acquire cleanly');
-      }
-      return reclaimStaleLock(path, capturedRaw);
-    };
-    let aThrew = false;
-    try {
-      acquireCoordLock(lockPath, 'A', {
-        sleep: () => {},
-        now: () => 999_999,
-        staleMs: 1000,
-        timeoutMs: 0,
-        _reclaimStaleLock: spy,
-      });
-    } catch {
-      aThrew = true; // A legitimately fails to acquire once B has already taken it — expected
-    }
-    assert.equal(aThrew, true, 'A must not silently succeed after B already holds the lock');
-    // The decisive assertion: the lock file holds EXACTLY B's holder — never A's (which the
-    // pre-fix unconditional unlink would have clobbered B's fresh lock to install), and never a
-    // corrupt/merged state.
-    const finalHolder = JSON.parse(readFileSync(lockPath, 'utf8'));
-    assert.equal(
-      finalHolder.token,
-      'B',
-      "B's fresh lock (created first) must survive A's stale reclaim of the OLD holder",
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('withCoordCheckout: a coord write lands on origin, MAIN tracked tree UNTOUCHED (plan 989)', () => {
-  const { dir, origin, cleanup } = makeBareOrigin();
-  const saved = process.env.COORD_MAIN_DIR;
-  delete process.env.COORD_MAIN_DIR;
-  try {
-    const cdirSeen = withCoordCheckout(dir, (cdir) => {
-      assert.notEqual(cdir, dir, 'the write runs in the coord-checkout, never the MAIN tree');
-      assert.equal(cdir, coordCheckoutPath(dir));
-      coordWrite(cdir, {
-        relPaths: ['c.txt'],
-        mutate: () => writeFileSync(join(cdir, 'c.txt'), 'coord\n'),
-        message: 'test: coord write via checkout',
-        tool: 'unit',
-      });
-      return cdir;
-    });
-    // landed on origin/master
-    const tree = execFileSync('git', ['-C', origin, 'ls-tree', '-r', '--name-only', 'master'], {
-      encoding: 'utf8',
-    });
-    assert.match(tree, /(^|\n)c\.txt(\n|$)/, 'c.txt must be on origin/master');
-    // MAIN's TRACKED working tree is clean — the write never touched it (the coord-checkout dir is
-    // untracked noise here; in the real repo .claude/coord-worktree/ is gitignored)
-    const status = execFileSync(
-      'git',
-      ['-C', dir, 'status', '--porcelain', '--untracked-files=no'],
-      { encoding: 'utf8' },
-    ).trim();
-    assert.equal(status, '', 'MAIN tracked tree must be untouched by a coord write');
-    assert.ok(!existsSync(join(dir, 'c.txt')), 'the coord doc must NOT appear in the MAIN tree');
-    // the coord-write lock was released (finally)
-    assert.ok(!existsSync(coordLockPath(dir)), 'coord-write lock released after the op');
-    // crash-mid-op recovery: dirty the coord-checkout, then a fresh resolve resets it clean
-    writeFileSync(join(cdirSeen, 'leftover.txt'), 'crash residue\n');
-    writeFileSync(join(cdirSeen, 'c.txt'), 'half-written\n');
-    const cdir2 = resolveCoordCheckout(dir);
-    assert.ok(!existsSync(join(cdir2, 'leftover.txt')), 'reset --hard + clean drops crash residue');
-    const status2 = execFileSync('git', ['-C', cdir2, 'status', '--porcelain'], {
-      encoding: 'utf8',
-    }).trim();
-    assert.equal(status2, '', 'coord-checkout is a clean disposable tree at op start');
-  } finally {
-    if (saved !== undefined) process.env.COORD_MAIN_DIR = saved;
-    cleanup();
-  }
-});
-
-test('resolveCoordCheckout: a registered-but-corrupt coord-worktree (truncated HEAD) self-heals (plan 1606)', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    const cdir = resolveCoordCheckout(dir); // first use: creates + registers the coord-worktree
-    assert.ok(existsSync(cdir), 'coord-worktree created on first use');
-    // Corrupt the worktree's internal HEAD exactly like the plan-1606 discovery incident: truncated
-    // to 0 bytes by an interrupted git op (the fork()-crash class already documented for
-    // index.lock, hitting HEAD instead). isRegisteredWorktree + existsSync BOTH still pass here —
-    // this is the gap isWorktreeLive exists to catch.
-    const gitDir = execFileSync('git', ['-C', cdir, 'rev-parse', '--absolute-git-dir'], {
-      encoding: 'utf8',
-    }).trim();
-    const headPath = join(gitDir, 'HEAD');
-    assert.ok(existsSync(headPath), 'precondition: HEAD exists before corruption');
-    writeFileSync(headPath, '');
-    // Sanity on the fixture: the corruption actually breaks ordinary git ops in that dir.
-    assert.throws(() =>
-      execFileSync('git', ['-C', cdir, 'rev-parse', '--git-dir'], { encoding: 'utf8' }),
-    );
-    // resolveCoordCheckout must self-heal (prune + re-add fresh), not fatal on the corrupt dir.
-    const healed = resolveCoordCheckout(dir);
-    assert.equal(healed, cdir, 'same disposable path, freshly recreated');
-    const status = execFileSync('git', ['-C', healed, 'status', '--porcelain'], {
-      encoding: 'utf8',
-    }).trim();
-    assert.equal(status, '', 'healed coord-checkout is a clean tree at origin/master');
-    // isWorktreeLive must be a pure fs check: a git-subprocess probe here would run through git()'s
-    // per-dir identity-fallback cache and poison it on a corrupt worktree (makeBareOrigin configures
-    // a real identity, shared across worktrees of the same clone) — proving the cache is untouched
-    // is the direct regression check for that bug.
-    assert.equal(
-      probeIdentityFallbackEnv(healed),
-      null,
-      'healing a corrupt worktree must never poison the identity-fallback cache for its path',
-    );
-  } finally {
-    cleanup();
-  }
-});
-
-test('resolveCoordCheckout: a transient rmSync EBUSY on the recreate path is retried, not thrown uncaught (plan 1621)', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    const cdir = resolveCoordCheckout(dir); // first use: creates + registers the coord-worktree
-    assert.ok(existsSync(cdir), 'coord-worktree created on first use');
-    // Force the recreate branch exactly like the plan-1606 corrupt-HEAD test.
-    const gitDir = execFileSync('git', ['-C', cdir, 'rev-parse', '--absolute-git-dir'], {
-      encoding: 'utf8',
-    }).trim();
-    writeFileSync(join(gitDir, 'HEAD'), '');
-    // Injected rm seam: mimics a Windows-held file handle (a killed process still holding
-    // .git/worktrees/<name>/) — throws EBUSY once, then delegates to the real rmSync.
-    let calls = 0;
-    const flakyRmSync = (p, opts) => {
-      calls++;
-      if (calls === 1) {
-        const e = new Error(`EBUSY: resource busy or locked, rmdir '${p}'`);
-        e.code = 'EBUSY';
-        throw e;
-      }
-      return rmSync(p, opts);
-    };
-    const healed = resolveCoordCheckout(dir, { _rmSync: flakyRmSync });
-    assert.equal(healed, cdir, 'same disposable path, freshly recreated after the transient EBUSY');
-    assert.ok(calls >= 2, 'the flaky rmSync must have been retried at least once');
-    const status = execFileSync('git', ['-C', healed, 'status', '--porcelain'], {
-      encoding: 'utf8',
-    }).trim();
-    assert.equal(status, '', 'healed coord-checkout is a clean tree at origin/master');
-  } finally {
-    cleanup();
-  }
-});
-
-test('resolveCoordCheckout: an rmSync EBUSY that never clears exhausts to the wrapped "failed after retries" error (plan 1621)', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    const cdir = resolveCoordCheckout(dir);
-    const gitDir = execFileSync('git', ['-C', cdir, 'rev-parse', '--absolute-git-dir'], {
-      encoding: 'utf8',
-    }).trim();
-    writeFileSync(join(gitDir, 'HEAD'), '');
-    const alwaysBusyRmSync = () => {
-      const e = new Error("EBUSY: resource busy or locked, rmdir 'x'");
-      e.code = 'EBUSY';
-      throw e;
-    };
-    assert.throws(
-      () => resolveCoordCheckout(dir, { _rmSync: alwaysBusyRmSync }),
-      /rmSync.*failed after retries/,
-      'exhausting all 6 recreate attempts on an rmSync-only failure must name rmSync as the ' +
-        'cause (review fix), not misattribute it to `git worktree add`, which was never reached',
-    );
-  } finally {
-    cleanup();
-  }
-});
-
-// ── plan 4087 T1: a bounded deadline on every coord-checkout git child ───────────────────────
-// boundedGitWithLockRetry is the ONE shared primitive resolveCoordCheckout (this file) and
-// claim-plan.mjs's runClaimProjectionRetryLoop both call for their fetch/reset/clean trio — see
-// its own header comment in coord-git.mjs for the full mechanism. Two fast, deterministic unit
-// tests against an injected `_git` first (no real process, no real timing), then one real
-// end-to-end test with an actual hung child process for the "no orphan left" acceptance criterion
-// (a wall-clock-timing assertion would violate the repo's ambient-load rule, so that test asserts
-// event identity — the seam shape, the released lock, the confirmed-dead pid — never elapsed time).
+// ── plan 4087 T1: a bounded deadline on a coord git child ────────────────────────────────────
+// boundedGitWithLockRetry is the ONE shared bounded wrapper (publishToRef's push uses it since plan
+// 5400) — see its own header comment in coord-git.mjs for the full mechanism. Fast, deterministic
+// unit tests against an injected `_git` (no real process, no real timing).
 
 test('boundedGitWithLockRetry: an ETIMEDOUT _git converts to the named COORD_CHECKOUT_TIMEOUT seam, reaps the tree exactly once, and is never retried (plan 4087 T1)', () => {
   let gitCalls = 0;
@@ -2955,112 +3067,8 @@ test('boundedGitWithLockRetry: the cap is an injectable parameter, never a hardc
   );
 });
 
-// plan 4087 T5 review fix (keys bbdavu/1m5u8po): killProcessTree does not wait for confirmed
-// death before returning — POSIX signal delivery (`process.kill(pid, signal)`) is fire-and-forget
-// by nature, and even win32's `taskkill /pid <pid> /T /F` (spawnSync, so it blocks until taskkill
-// itself exits) returning does not guarantee the OS has finished tearing the process down. A
-// SINGLE `process.kill(pid, 0)` probe run immediately after the kill call therefore races that
-// teardown — the exact ambient-load hazard the repo's test-convention rule targets. This is the
-// same defect class (and the same fix shape) as kill-tree.test.mjs's own `pollUntilDead`: poll
-// instead of probing once. On a healthy run the loop returns the INSTANT the pid is confirmed
-// gone, so the deadline never decides the verdict; only a pid genuinely still alive at the
-// deadline reads as alive — never "timed out, assumed dead" in either direction. Plain
-// `process.kill(pid, 0)`/ESRCH (not kill-tree-test-lib.mjs's zombie-aware `isAlive`, which shells
-// out to `ps`/`/proc` and is POSIX-only) because these two tests are Windows-primary and Node's
-// own ESRCH mapping is already correct cross-platform for a non-zombie liveness check.
-function pollUntilPidDead(pid, timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      process.kill(pid, 0);
-    } catch (e) {
-      return e; // confirmed dead -- return the error so the caller asserts its .code directly
-    }
-    if (Date.now() >= deadline) return null; // still alive at the deadline -- a genuine failure
-    sleepSync(25);
-  }
-}
-
-// The end-to-end acceptance case (plan 4087 acceptance bullet 2): a fixture that makes the coord
-// checkout's `git fetch` hang for real makes resolveCoordCheckout (via withCoordCheckout) fail
-// within the T1 deadline with the named seam, the coord lock released, and no orphan process left
-// — asserted via pollUntilPidDead's ESRCH, not assumed and not raced. The `_git` injection seam is used
-// instead of a literal PATH-stubbed `git` binary: verified empirically against this Node build that
-// plain execFileSync('git', …) (gitRaw's own call, no shell) does NOT resolve a `.cmd` PATH shim at
-// all on Windows (ENOENT — Windows batch files need a shell wrapper, the exact CVE-2024-27980 class
-// kill-tree.mjs's spawnWithTreeKill/cross-spawn machinery exists to handle, which gitRaw does not
-// use) and does not honour a per-call `env.PATH` override either (Windows CreateProcess's implicit
-// executable search reads the CALLING process's own environment, not `lpEnvironment`) — so a literal
-// PATH stub would not exercise gitRaw's real code path at all. The `_git` seam is the established
-// convention this exact test file already uses throughout (`_rmSync`, `injectTransientGit`, the
-// `_git` parameter on every coord-git function); here it spawns a REAL node.exe child bounded by the
-// SAME `timeout` option gitRaw's execFileSync would receive, so the timeout mechanism, the pid
-// capture, and the kill are all exercised for real — only the *resolution* of the literal `git`
-// executable name is substituted.
-test('withCoordCheckout: a hung coord-checkout fetch is killed within the bounded deadline, the lock is released, and no orphan process survives (plan 4087 T1 acceptance)', () => {
-  // ambient-load-ok: this is a deliberate real-process, real-OS-timeout acceptance test, not a
-  // wall-clock ceiling on the CODE under test — see the block comment above naming exactly why an
-  // injected clock/fixture cannot substitute (execFileSync's native `timeout` option, the pid
-  // capture, and killProcessTree's tree reap are OS-level mechanisms with no fake surface to
-  // inject; a literal `git` PATH stub does not exercise gitRaw's real spawn path on this Windows
-  // host either). The final liveness check is the genuinely racy part on its own (see
-  // pollUntilPidDead's header, review keys bbdavu/1m5u8po) and is fixed properly below, not
-  // waived — it polls for confirmed death instead of probing once immediately after the kill.
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    const capturedPid = { value: null };
-    const hangingFetchGit = (d, args, opts = {}) => {
-      if (args[0] !== 'fetch') return git(d, args, opts);
-      try {
-        // A real, genuinely-hanging child process (bounded only by the timeout this call is
-        // given) — exactly the shape gitRaw's own execFileSync('git', …) call takes.
-        return execFileSync(process.execPath, ['-e', 'setTimeout(() => {}, 8000)'], {
-          timeout: opts.timeout,
-          encoding: 'utf8',
-        });
-      } catch (e) {
-        if (Number.isInteger(e.pid)) capturedPid.value = e.pid;
-        throw e;
-      }
-    };
-    assert.throws(
-      () => withCoordCheckout(dir, (cdir) => cdir, { _git: hangingFetchGit, timeoutMs: 500 }),
-      (e) => {
-        assert.equal(e.code, COORD_CHECKOUT_TIMEOUT, 'must fail with the named seam');
-        assert.equal(e.coordCheckoutTimeout, true);
-        return true;
-      },
-    );
-    assert.ok(
-      Number.isInteger(capturedPid.value),
-      'the fixture must have captured a real spawned child pid — precondition for the next assert',
-    );
-    const deathErr = pollUntilPidDead(capturedPid.value);
-    assert.ok(
-      deathErr && deathErr.code === 'ESRCH',
-      'no orphan process left: the hung child must be CONFIRMED dead (ESRCH on a polled liveness ' +
-        'probe, not raced immediately after the kill), not merely assumed because the timeout fired',
-    );
-    assert.ok(
-      !existsSync(coordLockPath(dir)),
-      'the coord-write lock must be released on the timeout throw, never left held by a dead child',
-    );
-  } finally {
-    cleanup();
-  }
-});
-
-// ── plan 4087 T2: ensureCoordSparseCheckout's own git calls are bounded too ──────────────────
-// resolveCoordCheckout used to hand ensureCoordSparseCheckout the plain `_git` (default `git`)
-// completely unbounded -- T1 only wrapped the fetch/reset/clean trio directly in
-// resolveCoordCheckout, not the sparse-checkout machinery ensureSparseCheckout calls in between
-// (its own rev-parse, sparseConeDirs' ls-tree walk, readSparseState, the sparse-checkout
-// set/disable calls). A try/catch there catches a THROW; a hung child never throws, so the
-// best-effort contract ("a sparse-checkout failure must never break a coordination write") gave
-// zero protection against a HANG. boundedGit is the per-call twin of boundedGitWithLockRetry
-// (same raiseCoordCheckoutTimeout seam, same tree-reap) -- two fast unit tests against it
-// directly (mirroring boundedGitWithLockRetry's own three above), then one real end-to-end test
-// with an actual hung child at the sparse-checkout call site.
+// ── plan 4087 T2: boundedGit, the single-call twin of boundedGitWithLockRetry ────────────────
+// Same raiseCoordCheckoutTimeout seam, same tree-reap; fast unit tests against it directly.
 
 test('boundedGit: an ETIMEDOUT _git converts to the named COORD_CHECKOUT_TIMEOUT seam and reaps the tree (plan 4087 T2)', () => {
   const fakeGit = () => {
@@ -3136,195 +3144,13 @@ test('boundedGit: the cap and underlying _git are both injectable parameters, ne
   );
 });
 
-// The end-to-end proof (plan S12/S3's "T2" paragraph): resolveCoordCheckout hands
-// ensureCoordSparseCheckout a `_git` built FROM boundedGit at both its call sites -- a hang
-// inside ensureSparseCheckout itself (not the fetch/reset/clean trio T1 already covers) is now
-// bounded the same way. ensureSparseCheckout's own contract stays best-effort (a sparse-checkout
-// failure must never break a coordination write), so the timeout is caught internally and the
-// checkout falls back to dense rather than propagating a top-level throw -- the property under
-// test is that the hang itself is BOUNDED (the child is confirmed dead, the call returns, the
-// coord lock is released) rather than that the seam always reaches the caller uncaught. Same
-// real-hung-child technique as the T1 acceptance test above (a literal `git` PATH stub does not
-// exercise gitRaw's real spawn path on this Windows host -- see that test's own comment).
-test('withCoordCheckout: a hung ensureCoordSparseCheckout git call is bounded too, not just fetch/reset/clean (plan 4087 T2)', () => {
-  // ambient-load-ok: same acceptance-test shape and same reasoning as the T1 test above (a real
-  // OS-level timeout+kill has no fake surface to inject) — and the same fix for the genuinely racy
-  // part: the final liveness check polls for confirmed death (pollUntilPidDead, defined above,
-  // review keys bbdavu/1m5u8po) rather than probing once immediately after the kill.
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    const capturedPid = { value: null };
-    const hangingSparseGit = (d, args, opts = {}) => {
-      if (args[0] === 'rev-parse' && args.includes('--absolute-git-dir')) {
-        try {
-          // A real, genuinely-hanging child process (bounded only by the timeout this call is
-          // given) -- exactly the shape gitRaw's own execFileSync('git', …) call takes.
-          return execFileSync(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], {
-            timeout: opts.timeout,
-            encoding: 'utf8',
-          });
-        } catch (e) {
-          if (Number.isInteger(e.pid)) capturedPid.value = e.pid;
-          throw e;
-        }
-      }
-      return git(d, args, opts);
-    };
-    // Must not hang the test itself: the bounded call fires within timeoutMs, is reaped, and
-    // ensureSparseCheckout's own best-effort contract degrades to dense instead of failing the
-    // whole write.
-    const resolved = withCoordCheckout(dir, (cdir) => cdir, {
-      _git: hangingSparseGit,
-      // 5 s, not 500 ms: the SAME bound also covers this fixture's REAL fetch/reset/clean against a
-      // local bare origin, and 500 ms is short enough for a loaded box to trip it on a healthy call
-      // (it did, twice, under parallel suites). Nothing here asserts elapsed time -- the proof is the
-      // captured pid confirmed dead -- so a wider bound costs ~5 s of test time and no rigour.
-      timeoutMs: 5000,
-    });
-    assert.equal(
-      resolved,
-      coordCheckoutPath(dir),
-      'the write still completes -- a bounded sparse-checkout hang degrades to dense, it does not fail the write',
-    );
-    assert.ok(
-      Number.isInteger(capturedPid.value),
-      'the fixture must have captured a real spawned child pid — precondition for the next assert',
-    );
-    const deathErr = pollUntilPidDead(capturedPid.value);
-    assert.ok(
-      deathErr && deathErr.code === 'ESRCH',
-      'no orphan process left: the hung rev-parse child must be CONFIRMED dead (polled, not raced), ' +
-        'not merely assumed',
-    );
-    assert.ok(
-      !existsSync(coordLockPath(dir)),
-      'the coord-write lock must be released, never left held by a dead child',
-    );
-  } finally {
-    cleanup();
-  }
-});
-
 // Confirms T2's "surgical, no wider blast radius" claim: ensurePlanSparseCheckout (the
 // plan-worktree cut path, a much wider caller set) still receives the plain, unbounded `_git`
 // default -- a hang there is out of this plan's scope and must remain byte-for-byte unchanged.
 // Proven by source inspection here rather than a behavioural test (forcing a real hang through
 // the full cut-worktree call graph is its own large fixture, already out of scope for this
 // task) -- the two properties asserted are exactly what a reviewer would grep for.
-test('ensurePlanSparseCheckout call site is untouched by T2 -- still the plain unbounded default (source check)', () => {
-  const src = readFileSync(new URL('./coord-git.mjs', import.meta.url), 'utf8');
-  const fn = src.slice(src.indexOf('export function ensurePlanSparseCheckout'));
-  const body = fn.slice(0, fn.indexOf('\n}\n'));
-  assert.doesNotMatch(
-    body,
-    /boundedGit/,
-    'ensurePlanSparseCheckout must not reference boundedGit -- T2 only bounds the COORD call sites',
-  );
-});
 
-test('withCoordCheckout: COORD_MAIN_DIR short-circuit runs fn on the given dir, no lock, no checkout', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  const saved = process.env.COORD_MAIN_DIR;
-  process.env.COORD_MAIN_DIR = dir; // simulate done-worktree's already-isolated detached worktree
-  try {
-    const seen = withCoordCheckout(dir, (d) => d);
-    assert.equal(seen, dir, 'short-circuit passes the given dir straight through');
-    assert.ok(!existsSync(coordLockPath(dir)), 'no coord-write lock taken under COORD_MAIN_DIR');
-    assert.ok(
-      !existsSync(coordCheckoutPath(dir)),
-      'no coord-checkout created under COORD_MAIN_DIR',
-    );
-  } finally {
-    if (saved === undefined) delete process.env.COORD_MAIN_DIR;
-    else process.env.COORD_MAIN_DIR = saved;
-    cleanup();
-  }
-});
-
-// The gold-standard: two REAL concurrent processes, each calling withCoordCheckout against the SAME
-// clone (shared .git → shared coord-write lock). The lock serializes them onto the one disposable
-// coord-checkout; neither throws and BOTH lines land on origin (no lost write, zero MAIN residue).
-test('withCoordCheckout: two concurrent processes serialize on the lock and both writes land', async () => {
-  const { origin, dir, cleanup } = makeBareOrigin();
-  const saved = process.env.COORD_MAIN_DIR;
-  delete process.env.COORD_MAIN_DIR;
-  try {
-    const root = dirname(origin);
-    const modUrl = new URL('./coord-git.mjs', import.meta.url).href;
-    const fixture = join(root, 'race-coord-checkout.mjs');
-    writeFileSync(
-      fixture,
-      [
-        "import { readFileSync, writeFileSync, existsSync } from 'node:fs';",
-        "import { join } from 'node:path';",
-        'const { withCoordCheckout, coordWrite } = await import(process.env.CW_MOD);',
-        'const dir = process.env.CW_DIR, line = process.env.CW_LINE;',
-        'withCoordCheckout(dir, (cdir) => {',
-        '  coordWrite(cdir, {',
-        "    relPaths: ['shared.txt'],",
-        '    mutate: () => {',
-        "      const p = join(cdir, 'shared.txt');",
-        "      const cur = existsSync(p) ? readFileSync(p, 'utf8') : '';",
-        "      const lines = cur.split('\\n').filter(Boolean);",
-        '      if (!lines.includes(line)) lines.push(line);',
-        '      lines.sort();',
-        "      writeFileSync(p, lines.join('\\n') + '\\n');",
-        '    },',
-        "    message: 'race ' + line, tool: 'race', attempts: 25,",
-        '  });',
-        '});',
-        '',
-      ].join('\n'),
-    );
-    const run = (line) =>
-      new Promise((res) => {
-        const cp = spawn(process.execPath, [fixture], {
-          env: { ...process.env, CW_MOD: modUrl, CW_DIR: dir, CW_LINE: line, COORD_MAIN_DIR: '' },
-        });
-        let err = '';
-        cp.stderr.on('data', (d) => (err += d));
-        cp.on('close', (code) => res({ code, err }));
-      });
-    // Pre-create the coord-checkout serially (one retried worktree-add), so the concurrent path
-    // exercises the STEADY STATE both real sessions hit — reset+mutate an EXISTING coord-checkout
-    // under the lock — rather than the once-per-machine first-create (its own git-worktree-add
-    // transient, covered by the single-writer test + resolveCoordCheckout's retry).
-    resolveCoordCheckout(dir);
-    // The writes are idempotent (each appends its line only if absent), and this host's `git
-    // worktree`/shared-.git ops carry a rare environmental transient unrelated to the lock logic
-    // under test — so retry a writer that exits non-zero a couple of times. The ASSERTIONS below
-    // (both lines land, MAIN clean) are what actually prove the lock serialized the two writers.
-    const runRetry = async (line) => {
-      let last;
-      for (let i = 0; i < 3; i++) {
-        last = await run(line);
-        if (last.code === 0) return last;
-      }
-      return last;
-    };
-    const [ra, rb] = await Promise.all([runRetry('AAA'), runRetry('BBB')]);
-    assert.equal(ra.code, 0, `writer A threw: ${ra.err}`);
-    assert.equal(rb.code, 0, `writer B threw: ${rb.err}`);
-    const final = execFileSync('git', ['-C', origin, 'show', 'master:shared.txt'], {
-      encoding: 'utf8',
-    });
-    assert.match(final, /AAA/, "writer A's line must survive on origin");
-    assert.match(final, /BBB/, "writer B's line must survive on origin");
-    // the lock is released and MAIN's tracked tree is untouched
-    assert.ok(!existsSync(coordLockPath(dir)), 'coord-write lock released after both ops');
-    const status = execFileSync(
-      'git',
-      ['-C', dir, 'status', '--porcelain', '--untracked-files=no'],
-      {
-        encoding: 'utf8',
-      },
-    ).trim();
-    assert.equal(status, '', 'MAIN tracked tree untouched by concurrent coord writes');
-  } finally {
-    if (saved !== undefined) process.env.COORD_MAIN_DIR = saved;
-    cleanup();
-  }
-});
 // ── plan 1184: deleteStaleArchiveDups — shared stale-dup removal helper ──────────────────────
 // One shared repo for the three functional tests (cuts ~21 redundant git subprocesses).
 // Falsy-base test uses no repo (hits `if (!base) return` before any git I/O).
@@ -3408,259 +3234,6 @@ test('deleteStaleArchiveDups: no-op and no throw when base is falsy (no repo nee
   assert.doesNotThrow(() => deleteStaleArchiveDups(fakeDir, undefined));
 });
 
-test('withCoordCheckout: an ASYNC fn holds the lock until it settles, then releases (move-plan/coord-edit)', async () => {
-  const { dir, cleanup } = makeBareOrigin();
-  const saved = process.env.COORD_MAIN_DIR;
-  delete process.env.COORD_MAIN_DIR;
-  try {
-    let heldDuringAwait = false;
-    const out = await withCoordCheckout(dir, async (cdir) => {
-      assert.notEqual(cdir, dir);
-      heldDuringAwait = existsSync(coordLockPath(dir)); // lock taken before fn runs
-      await Promise.resolve(); // a real async boundary — a sync finally would release here
-      return 'done';
-    });
-    assert.equal(out, 'done');
-    assert.ok(heldDuringAwait, 'lock held for the whole async fn');
-    assert.ok(!existsSync(coordLockPath(dir)), 'lock released only AFTER the promise settled');
-  } finally {
-    if (saved !== undefined) process.env.COORD_MAIN_DIR = saved;
-    cleanup();
-  }
-});
-
-// ── plan 665 G3: retryOnForeignDirt (moved from drain-run) + coordRetry gate ──
-// plan 987: parameterised by the foreign-dirty path so the non-`--wait` classification tests can
-// vary it (coord-doc vs real source). The no-arg default reproduces the original fixture
-// byte-for-byte (the pre-987 callers below rely on it). `trailer:true` appends the real
-// assertCleanOutsidePathspec trailer so parseForeignDirtPaths' block-bounding is exercised.
-const foreignDirtError = (
-  relPath = 'handoff/sessions/2026-06-15-session-1.md',
-  { trailer = false } = {},
-) =>
-  new Error(
-    'coordWrite(board): refusing to run — the main checkout has uncommitted changes to ' +
-      "tracked file(s) OUTSIDE this tool's pathspec:\n  M " +
-      relPath +
-      (trailer
-        ? '\nThe freshen onto origin/master would fight these and an uncommitted edit must never ' +
-          'be risked silently. Commit or stash them first (`git commit` / `git stash -k`), then re-run.'
-        : ''),
-  );
-const noWait = { sleep: () => {}, backoff: () => 0, log: () => {} };
-
-test('retryOnForeignDirt: retries on foreign-dirt then succeeds (moved to coord-git)', () => {
-  let calls = 0;
-  const out = retryOnForeignDirt(
-    () => {
-      if (++calls < 3) throw foreignDirtError();
-      return 'ok';
-    },
-    { attempts: 6, ...noWait },
-  );
-  assert.equal(out, 'ok');
-  assert.equal(calls, 3);
-});
-
-test('retryOnForeignDirt: budget exhaustion throws a coordContention-tagged error', () => {
-  assert.throws(
-    () =>
-      retryOnForeignDirt(
-        () => {
-          throw foreignDirtError();
-        },
-        { attempts: 3, ...noWait },
-      ),
-    (e) => e.coordContention === true && /after 3 attempts/.test(e.message),
-  );
-});
-
-test('coordRetry(false, …): REAL source/config foreign dirt propagates IMMEDIATELY (G3.2 hard-stop pinned)', () => {
-  // plan 987: the non-`--wait` hard-stop is preserved for non-coord dirt — a source/config edit is
-  // usually the OPERATOR's own uncommitted work and must NEVER be silently retried/clobbered.
-  for (const p of [
-    'backend/src/aggregator.ts',
-    '.claude/settings.json',
-    'scripts/coord/coord-git.mjs',
-  ]) {
-    let calls = 0;
-    assert.throws(
-      () =>
-        coordRetry(
-          false,
-          () => {
-            calls++;
-            throw foreignDirtError(p);
-          },
-          { attempts: 4, ...noWait },
-        ),
-      /OUTSIDE this tool's pathspec/,
-    );
-    assert.equal(calls, 1, `${p}: non-coord dirt is never retried (operator hard-stop preserved)`);
-  }
-});
-
-test('coordRetry(true, …): retries foreign-dirt then succeeds (the --wait spine path)', () => {
-  let calls = 0;
-  const out = coordRetry(
-    true,
-    () => {
-      if (++calls < 2) throw foreignDirtError();
-      return 'enqueued';
-    },
-    { attempts: 6, ...noWait },
-  );
-  assert.equal(out, 'enqueued');
-  assert.equal(calls, 2);
-});
-
-test('coordRetry(true, …): budget exhaustion surfaces coordContention for the COORD_CONTENTION seam', () => {
-  assert.throws(
-    () =>
-      coordRetry(
-        true,
-        () => {
-          throw foreignDirtError();
-        },
-        { attempts: 2, ...noWait },
-      ),
-    (e) => e.coordContention === true,
-  );
-});
-
-test('coordRetry: a non-foreign-dirt error propagates immediately in BOTH modes (never retried)', () => {
-  for (const wait of [false, true]) {
-    let calls = 0;
-    assert.throws(
-      () =>
-        coordRetry(
-          wait,
-          () => {
-            calls++;
-            throw new Error('board.mjs: row not found');
-          },
-          { attempts: 6, ...noWait },
-        ),
-      /row not found/,
-    );
-    assert.equal(calls, 1, `wait=${wait}: a real error is never retried`);
-  }
-});
-
-// ── plan 987: non-`--wait` coordRetry CLASSIFIES the foreign dirt — bounded-retry a sibling's
-//    TRANSIENT coord-doc commit-in-progress, hard-stop the operator's own real source/config edit ──
-
-test('isCoordDocPath: coordWrite-managed surface vs real source/config', () => {
-  for (const p of [
-    'docs/handoff/landing-queue.md', // the file whose sibling dirt crashed the plan-981 land
-    'docs/handoff/board.md',
-    'docs/handoff/sessions/2026-06-22-session-1.md',
-    'docs/INDEX.md',
-    'docs/superpowers/plans/ready/999-Foo.md',
-    'docs/superpowers/specs/2026-06-22-bar.md',
-    'wiki/concepts/baz.md',
-    'WIKI.md',
-  ])
-    assert.equal(isCoordDocPath(p), true, `${p} is a coord doc`);
-  for (const p of [
-    'backend/src/aggregator.ts',
-    'frontend/src/app/page.tsx',
-    'scripts/coord/coord-git.mjs',
-    '.claude/settings.json', // hook-maintenance, NOT transient coord-doc churn → hard-stop
-    'scripts/hooks/worktree-guard.sh',
-    'docs/INDEX.md.bak', // not the exact INDEX file
-    'docsX/handoff/x.md', // the prefix is anchored — no false prefix match
-    'WIKI.md.old',
-  ])
-    assert.equal(isCoordDocPath(p), false, `${p} is NOT a coord doc`);
-});
-
-test('parseForeignDirtPaths: extracts paths from a refusal (no trailer, with trailer, rename, non-refusal)', () => {
-  assert.deepEqual(
-    parseForeignDirtPaths(foreignDirtError('docs/handoff/landing-queue.md').message),
-    ['docs/handoff/landing-queue.md'],
-  );
-  // the real trailer is present → the foreign block is still bounded correctly (trailer excluded)
-  assert.deepEqual(
-    parseForeignDirtPaths(foreignDirtError('docs/handoff/board.md', { trailer: true }).message),
-    ['docs/handoff/board.md'],
-  );
-  // a rename entry ("orig -> dest") contributes BOTH sides
-  const renameMsg =
-    "coordWrite(board): refusing to run — … OUTSIDE this tool's pathspec:\n" +
-    '  R  docs/superpowers/plans/ready/1-a.md -> docs/superpowers/plans/in-progress/1-a.md';
-  assert.deepEqual(parseForeignDirtPaths(renameMsg), [
-    'docs/superpowers/plans/ready/1-a.md',
-    'docs/superpowers/plans/in-progress/1-a.md',
-  ]);
-  // not a foreign-dirt refusal → [] (classifyForeignDirt then reports not-coord-only)
-  assert.deepEqual(parseForeignDirtPaths('some unrelated git error'), []);
-});
-
-test('classifyForeignDirt: coordOnly iff non-empty AND every path is a coord doc', () => {
-  assert.equal(classifyForeignDirt(['docs/handoff/landing-queue.md']).coordOnly, true);
-  assert.equal(classifyForeignDirt(['docs/handoff/board.md', 'docs/INDEX.md']).coordOnly, true);
-  // one real-source path among coord docs ⇒ NOT coordOnly (hard-stop), and it is reported
-  const mixed = classifyForeignDirt(['docs/handoff/board.md', 'backend/src/x.ts']);
-  assert.equal(mixed.coordOnly, false);
-  assert.deepEqual(mixed.nonCoord, ['backend/src/x.ts']);
-  // empty ⇒ NOT coordOnly (an unparseable refusal falls back to the safe immediate hard-stop)
-  assert.equal(classifyForeignDirt([]).coordOnly, false);
-});
-
-// (a) the plan-981 crash scenario: a sibling's transient coord-doc dirt clears within the budget.
-test('coordRetry(false, …): bounded-retries TRANSIENT coord-doc foreign dirt, then succeeds', () => {
-  let calls = 0;
-  const out = coordRetry(
-    false,
-    () => {
-      if (++calls < 3) throw foreignDirtError('docs/handoff/landing-queue.md');
-      return 'enqueued';
-    },
-    { attempts: 4, ...noWait },
-  );
-  assert.equal(out, 'enqueued');
-  assert.equal(calls, 3, 'transient coord-doc dirt is waited out (the 2026-06-22 plan-981 crash)');
-});
-
-// (c) coord-doc dirt that NEVER clears ⇒ hard-stop after the bounded budget, with the sweep pointer.
-test('coordRetry(false, …): persistent coord-doc dirt → coordContention after the bounded budget, points at sweep-acquire-residue', () => {
-  let calls = 0;
-  assert.throws(
-    () =>
-      coordRetry(
-        false,
-        () => {
-          calls++;
-          throw foreignDirtError('docs/handoff/landing-queue.md');
-        },
-        { attempts: 3, ...noWait },
-      ),
-    (e) =>
-      e.coordContention === true &&
-      /after 3 attempts/.test(e.message) &&
-      /sweep-acquire-residue\.mjs/.test(e.message),
-  );
-  assert.equal(calls, 3, 'bounded budget: tries exactly `attempts` times then hard-stops');
-});
-
-// retryTransientCoordDirt directly: a non-foreign-dirt error is never retried (parity with coordRetry).
-test('retryTransientCoordDirt: a non-foreign-dirt error propagates immediately', () => {
-  let calls = 0;
-  assert.throws(
-    () =>
-      retryTransientCoordDirt(
-        () => {
-          calls++;
-          throw new Error('board.mjs: row not found');
-        },
-        { attempts: 4, ...noWait },
-      ),
-    /row not found/,
-  );
-  assert.equal(calls, 1);
-});
-
 // ── plan 810 Group B: every git child the spine spawns carries the GCM interactive-credential-
 // dialog suppression, so an ephemeral fetch/push can never pop the GUI dialog that crashed a
 // land mid-merge (plan 774). ──
@@ -3701,7 +3274,7 @@ test('plan 810: git() FORCES the GCM-dialog suppression onto the git child (over
 
 test('plan 810: git() preserves a caller-supplied env (HUSKY) alongside the suppression', () => {
   // the coord-write commit path passes { env: { ...process.env, HUSKY: '0' } } — the suppression
-  // merge must not clobber it (regression guard for the gitMoveCommit / pushMasterWithRebase path).
+  // merge must not clobber it (regression guard for the coord publish path).
   const childEnv = observeGitChildEnv({ HUSKY: '0' });
   assert.equal(childEnv.HUSKY, '0', 'a caller env key survives the suppression merge');
   assert.equal(childEnv.GCM_INTERACTIVE, 'never', 'and the suppression is still applied');
@@ -3711,7 +3284,7 @@ test('plan 810: git() preserves a caller-supplied env (HUSKY) alongside the supp
 // ── plan 980: transient index-WRITE retry + commit/mv half-land tolerance ──────────────────────
 // The transient `unable to write new index file` (a brief Windows AV/file-lock on `.git/index` AFTER
 // git already created the commit object / renamed the file) crashed any coord script routing through
-// gitWithLockRetry/coordWrite/gitMoveCommit. plan 960 fixed it only inside done-worktree's private
+// gitWithLockRetry. plan 960 fixed it only inside done-worktree's private
 // gitMain; plan 980 lifts the same self-healing into coord-git so every coord script inherits it.
 // A real transient index-write cannot be provoked on demand, so the `_git` test seam (the low-level
 // git runner) injects it: the wrapper runs REAL git (so the work actually lands) then throws the
@@ -3902,63 +3475,33 @@ test('plan 980: commitSubjectAtHead is true only when HEAD subject equals the me
   }
 });
 
-// _git wrapper: run REAL git (so the work lands), then throw the transient on the FIRST `op` call —
-// reproducing "git did the work, then the index write failed". The retry then hits git's real
-// already-done signal (nothing to commit / bad source). plan 2580: the shim itself now lives in
-// scripts/test-helpers/ so coord-edit.test.mjs proves tolerance of the SAME race, not a drifting
-// copy of it; this local binding just supplies THIS suite's real-git runner.
-const injectTransientOnFirst = (op) => injectTransientGit(git, op);
-
-test('plan 980: coordWrite tolerates a half-land commit and the doc still lands on origin', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    const res = coordWrite(dir, {
-      relPaths: ['f.txt'],
-      mutate: () => writeFileSync(join(dir, 'f.txt'), 'half-land\n'),
-      message: 'test: half-land commit',
-      tool: 'unit',
-      _git: injectTransientOnFirst('commit'),
-    });
-    assert.ok(res.attempts >= 1, 'coordWrite returned success, not a throw');
-    execFileSync('git', ['-C', dir, 'fetch', '-q', 'origin', 'master']);
-    assert.equal(
-      execFileSync('git', ['-C', dir, 'show', 'origin/master:f.txt'], { encoding: 'utf8' }),
-      'half-land\n',
-      'the doc landed on origin despite the half-land commit',
-    );
-    const body = execFileSync('git', ['-C', dir, 'log', '-1', '--format=%B', 'origin/master'], {
-      encoding: 'utf8',
-    });
-    assert.match(body, new RegExp(`${COORD_TRAILER}: unit`), 'the Coord-Write trailer survived');
-  } finally {
-    cleanup();
-  }
-});
-
-test('plan 983: coordWrite retries a ref-lock race on the commit and the doc lands with correct content', () => {
+// plan 5400: coordWrite makes no local commit, so the plan-980 half-land commit tolerance has no
+// coordWrite path left to test. The plan-983 ref-lock retry now matters on the PUSH, the one spawn
+// that still updates refs.
+test('plan 983/5400: coordWrite retries a ref-lock race on the push and the doc lands with correct content', () => {
   const { dir, cleanup } = makeBareOrigin();
   try {
     let fired = false;
-    // Unlike the index-write transient (git did the work THEN failed the index write), a ref-lock
-    // CAS failure aborts the commit BEFORE it lands — git did NOT do the work. So the seam throws
-    // WITHOUT running git on the first commit; the retry runs real git and the mutate content lands.
-    // This proves the generic gitWithLockRetry ref-lock retry carries coordWrite's commit through.
+    // A ref-lock CAS failure aborts BEFORE the ref moves, so the seam throws WITHOUT running git
+    // on the first push; gitWithLockRetry's ref-lock retry carries the publish through.
     const _git = (d, a, o) => {
-      if (a[0] === 'commit' && !fired) {
+      if (a[0] === 'push' && !fired) {
         fired = true;
-        throw new Error("fatal: cannot lock ref 'HEAD': is at fc5b3e209 but expected 2d025363c");
+        throw new Error(
+          "error: cannot lock ref 'refs/remotes/origin/master': is at fc5b3e209 but expected 2d025363c",
+        );
       }
       return git(d, a, o);
     };
     const res = coordWrite(dir, {
       relPaths: ['f.txt'],
-      mutate: () => writeFileSync(join(dir, 'f.txt'), 'ref-lock-survivor\n'),
-      message: 'test: ref-lock race on commit',
+      mutate: () => ({ 'f.txt': 'ref-lock-survivor\n' }),
+      message: 'test: ref-lock race on push',
       tool: 'unit',
       _git,
     });
     assert.ok(res.attempts >= 1, 'coordWrite returned success, not a throw');
-    assert.ok(fired, 'the ref-lock race was actually injected on the commit');
+    assert.ok(fired, 'the ref-lock race was actually injected on the push');
     execFileSync('git', ['-C', dir, 'fetch', '-q', 'origin', 'master']);
     assert.equal(
       execFileSync('git', ['-C', dir, 'show', 'origin/master:f.txt'], { encoding: 'utf8' }),
@@ -3971,182 +3514,6 @@ test('plan 983: coordWrite retries a ref-lock race on the commit and the doc lan
     assert.match(body, new RegExp(`${COORD_TRAILER}: unit`), 'the Coord-Write trailer survived');
   } finally {
     cleanup();
-  }
-});
-
-test('plan 980: coordWrite does NOT silently treat a "nothing to commit" WITHOUT the commit at HEAD as success', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    // _git throws "nothing to commit" WITHOUT ever committing → HEAD subject never matches → must surface
-    const _git = (d, a, o) => {
-      if (a[0] === 'commit') throw new Error('nothing to commit, working tree clean');
-      return git(d, a, o);
-    };
-    assert.throws(
-      () =>
-        coordWrite(dir, {
-          relPaths: ['f.txt'],
-          mutate: () => writeFileSync(join(dir, 'f.txt'), 'x\n'),
-          message: 'test: never lands',
-          tool: 'unit',
-          _git,
-        }),
-      /nothing to commit/,
-    );
-  } finally {
-    cleanup();
-  }
-});
-
-test('plan 980: gitMoveCommit tolerates a half-move mv (transient) and still commits the rename', () => {
-  const r = makeRepo(); // f.txt committed with content 'one\n'
-  try {
-    gitMoveCommit(r.dir, 'f.txt', 'g.txt', 'move f->g (half-move)', {
-      _git: injectTransientOnFirst('mv'),
-    });
-    assert.equal(existsSync(join(r.dir, 'f.txt')), false, 'source gone');
-    assert.equal(existsSync(join(r.dir, 'g.txt')), true, 'destination present');
-    assert.equal(
-      r.g('status', '--porcelain').trim(),
-      '',
-      'rename fully committed, nothing dangling',
-    );
-    assert.match(r.g('log', '-1', '--format=%s'), /move f->g \(half-move\)/);
-    assert.equal(r.g('show', 'HEAD:g.txt'), 'one\n', 'content preserved across the rename');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('plan 980: gitMoveCommit tolerates a half-land commit (transient) on the rename commit', () => {
-  const r = makeRepo();
-  try {
-    gitMoveCommit(r.dir, 'f.txt', 'g.txt', 'move f->g (commit half-land)', {
-      _git: injectTransientOnFirst('commit'),
-    });
-    assert.equal(existsSync(join(r.dir, 'f.txt')), false);
-    assert.equal(existsSync(join(r.dir, 'g.txt')), true);
-    assert.equal(r.g('status', '--porcelain').trim(), '');
-    assert.match(r.g('log', '-1', '--format=%s'), /move f->g \(commit half-land\)/);
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('plan 980: gitMoveCommit surfaces a "bad source" when the move did NOT happen (src still present)', () => {
-  const r = makeRepo();
-  try {
-    // a "bad source" while src is STILL present (and dest absent) is NOT the half-move — it is a
-    // genuine error and must surface, never be swallowed by the half-move tolerance.
-    const _git = (d, a, o) => {
-      if (a[0] === 'mv') throw new Error('fatal: bad source, source=f.txt, destination=g.txt');
-      return git(d, a, o);
-    };
-    assert.throws(
-      () => gitMoveCommit(r.dir, 'f.txt', 'g.txt', 'move that should fail', { _git }),
-      /bad source/i,
-    );
-    assert.equal(
-      existsSync(join(r.dir, 'f.txt')),
-      true,
-      'source untouched — the move never happened',
-    );
-    assert.equal(existsSync(join(r.dir, 'g.txt')), false, 'destination never created');
-  } finally {
-    r.cleanup();
-  }
-});
-
-// The FAITHFUL half-move: a real transient index-write fails AFTER git renamed the working-tree file
-// but BEFORE it wrote the index — so the index is NOT updated (`to` untracked, `from` still tracked &
-// on-disk-absent). `git commit -- from to` would then die "pathspec 'to' did not match" and record
-// NOTHING. gitMoveCommit must `git add -A -- from to` to re-derive the rename from disk, then commit.
-// (injectTransientOnFirst above is NOT faithful here — it runs real git mv first, which DOES update
-// the index, masking this case; this test reproduces the un-staged state directly.)
-test('plan 980: gitMoveCommit recovers a REAL half-move (disk renamed, index NOT updated) — stages + commits the rename', () => {
-  const r = makeRepo(); // f.txt committed with 'one\n'
-  try {
-    renameSync(join(r.dir, 'f.txt'), join(r.dir, 'g.txt')); // rename on DISK only — index unchanged
-    // status is now `D f.txt` (tracked, gone from disk) + `?? g.txt` (untracked)
-    assert.match(r.g('status', '--porcelain'), /D f\.txt/);
-    assert.match(r.g('status', '--porcelain'), /\?\? g\.txt/);
-    // the mv throws "bad source" (from is gone on disk) — exactly what real git does on the retry
-    const _git = (d, a, o) => {
-      if (a[0] === 'mv') throw new Error('fatal: bad source, source=f.txt, destination=g.txt');
-      return git(d, a, o);
-    };
-    gitMoveCommit(r.dir, 'f.txt', 'g.txt', 'recover real half-move', { _git });
-    assert.equal(existsSync(join(r.dir, 'f.txt')), false);
-    assert.equal(existsSync(join(r.dir, 'g.txt')), true);
-    assert.equal(
-      r.g('status', '--porcelain').trim(),
-      '',
-      'rename fully committed, nothing dangling',
-    );
-    assert.match(r.g('log', '-1', '--format=%s'), /recover real half-move/);
-    assert.equal(r.g('show', 'HEAD:g.txt'), 'one\n', 'content preserved across the rename');
-    // the critical assertion: f.txt is GONE from HEAD (not a bare deletion leaving g.txt untracked)
-    assert.doesNotMatch(
-      r.g('ls-tree', '--name-only', 'HEAD'),
-      /f\.txt/,
-      'f.txt removed from HEAD — the rename landed, not a bare deletion',
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
-// ── plan 1312 / F-007: half-land tolerance is NONCE-bound, never subject-bound ────────────────
-// drain-run's claim message is a pure function of (slug, day), so two racing drain processes
-// produce IDENTICAL subjects — subject equality at HEAD proved nothing. Every gitMoveCommit
-// now stamps a per-invocation `Coord-Nonce:` trailer and the tolerance verifies THAT.
-
-test('F-007: commitNonceAtHead matches only the exact nonce trailer at HEAD (conservative on failure)', () => {
-  const r = makeRepo();
-  try {
-    r.g('commit', '--allow-empty', '-m', 'subject\n\nCoord-Nonce: abc-123');
-    assert.equal(commitNonceAtHead(r.dir, 'abc-123'), true);
-    assert.equal(commitNonceAtHead(r.dir, 'some-other-nonce'), false);
-    assert.equal(commitNonceAtHead(r.dir, ''), false, 'an empty nonce → false');
-    assert.equal(
-      commitNonceAtHead(join(tmpdir(), 'no-such-repo-1312'), 'abc-123'),
-      false,
-      'an unreadable HEAD → false (the safe direction)',
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('F-007: gitMoveCommit stamps the per-invocation Coord-Nonce trailer into the commit body', () => {
-  const r = makeRepo();
-  try {
-    gitMoveCommit(r.dir, 'f.txt', 'g.txt', 'move f->g', { _nonce: 'nonce-1312' });
-    const body = r.g('log', '-1', '--format=%B');
-    assert.match(body, /^move f->g/, 'subject unchanged');
-    assert.match(body, /Coord-Nonce: nonce-1312/, 'nonce trailer in the body');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test("F-007: a racing sibling's IDENTICAL-subject commit is NOT read as our own half-land — the loser throws", () => {
-  const r = makeRepo();
-  try {
-    // Deterministic (slug, day) message — exactly what two independently-launched drains build.
-    const msg = 'drain: claim 999-Other-raced → in-progress (2026-07-03)';
-    // The SIBLING drain wins the race: its gitMoveCommit renames + commits (its own nonce).
-    gitMoveCommit(r.dir, 'f.txt', 'g.txt', msg);
-    // OUR drain then runs the identical claim: `git mv` dies "bad source" with from-gone /
-    // to-present (tolerated as a half-move), the commit finds nothing to do — and under the
-    // pre-F-007 subject-equality check this was TOLERATED, so both drains reported a
-    // successful claim and double-dispatched the plan. The nonce check must throw instead.
-    assert.throws(
-      () => gitMoveCommit(r.dir, 'f.txt', 'g.txt', msg),
-      /nothing to commit|no changes|did not match/i,
-    );
-  } finally {
-    r.cleanup();
   }
 });
 
@@ -4173,155 +3540,6 @@ test('F-003: readTrackedFileFresh prefers origin/master over a stale working-tre
   } finally {
     cleanup();
   }
-});
-
-// ── plan 1312 / F-002: pushMasterWithRebase journals its rebase window (pid-stamped) ──────────
-test('F-002: pushMasterWithRebase journals an open push-rebase window around the rebase and closes it on success', () => {
-  const { dir, origin, cleanup } = makeBareOrigin();
-  try {
-    // sibling pushes a non-conflicting commit → our push is non-ff → the rebase path runs
-    const sib = cloneOf(origin);
-    writeFileSync(join(sib, 'sib.txt'), 'sib\n');
-    execFileSync('git', ['-C', sib, 'add', 'sib.txt']);
-    execFileSync('git', ['-C', sib, 'commit', '-qm', 'sibling']);
-    execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
-    writeFileSync(join(dir, 'ours.txt'), 'ours\n');
-    execFileSync('git', ['-C', dir, 'add', 'ours.txt']);
-    execFileSync('git', ['-C', dir, 'commit', '-qm', 'ours']);
-    pushMasterWithRebase(dir);
-    const ops = readCoordOpJournal(dir).filter((e) => e.tool === 'push-rebase');
-    assert.ok(
-      ops.some((e) => e.phase === 'start'),
-      'rebase window opened',
-    );
-    assert.ok(
-      ops.some(
-        (e) => e.phase === 'done' && e.token === ops.find((s2) => s2.phase === 'start').token,
-      ),
-      'window closed on success (heal-main sees no open window)',
-    );
-    assert.equal(typeof ops[0].pid, 'number', 'pid-stamped for the liveness probe');
-  } finally {
-    cleanup();
-  }
-});
-
-// ── plan 4237 T0/T1: the rebase-retry replay guard ───────────────────────────────────────────
-// The 2026-09-26 incident: heal-main's rebase-retry picked two local commits onto a moved
-// origin/master, and between pick 1 and pick 2 the INDEX was rewritten back to the pre-rebase
-// tip's state. Git's two-way checkout keeps an index entry at every path the pick does not
-// change, so pick 2 recorded the pre-rebase TREE (c8c55d9e704): 2 changed paths became 30, every
-// path the skipped upstream commits had touched rolled back, and it was pushed.
-//
-// T0 (session decision): the real concurrent-`git status` race did NOT reproduce in 25 bounded
-// trials (24 of them died on index.lock instead), so the writer is not proven; the clobber is
-// SIMULATED deterministically — a post-commit hook (the sequencer runs it after every pick) runs
-// `git read-tree <pre-rebase tip>` once, which is exactly the state the incident's pick 2 read.
-function makeReplayClobberFixture({ clobber = true } = {}) {
-  const { dir, origin, cleanup } = makeBareOrigin();
-  const g = (d, ...a) => execFileSync('git', ['-C', d, ...a], { encoding: 'utf8' }).trim();
-  // the local commits: pick 1 changes one path (the runbook note), pick 2 changes TWO (the
-  // stop-hook's two doc files) — the incident's shape.
-  writeFileSync(join(dir, 'runbook.md'), 'note\n');
-  g(dir, 'add', 'runbook.md');
-  g(dir, 'commit', '-qm', 'local runbook note');
-  writeFileSync(join(dir, 'doc-a.md'), 'a\n');
-  writeFileSync(join(dir, 'doc-b.md'), 'b\n');
-  g(dir, 'add', 'doc-a.md', 'doc-b.md');
-  g(dir, 'commit', '-qm', 'auto-heal: commit idle commit-safe dirt');
-  const preTip = g(dir, 'rev-parse', 'HEAD');
-  // origin moves: a sibling touches 28 OTHER paths (so the clobbered pick reads as 30 paths)
-  const sib = cloneOf(origin);
-  for (let i = 0; i < 28; i++) writeFileSync(join(sib, `sib-${i}.txt`), `${i}\n`);
-  g(sib, 'add', '-A');
-  g(sib, 'commit', '-qm', 'sibling lands 28 paths');
-  g(sib, 'push', '-q', 'origin', 'master');
-  const sibTip = g(sib, 'rev-parse', 'HEAD');
-  if (clobber) {
-    const hooks = join(dirname(origin), 'clobber-hooks');
-    mkdirSync(hooks, { recursive: true });
-    const fired = join(hooks, 'fired').replace(/\\/g, '/');
-    writeFileSync(
-      join(hooks, 'post-commit'),
-      `#!/bin/sh\nif [ ! -f "${fired}" ]; then touch "${fired}"; git read-tree ${preTip}; fi\n`,
-      { mode: 0o755 },
-    );
-    g(dir, 'config', 'core.hooksPath', hooks.replace(/\\/g, '/'));
-  }
-  return { dir, origin, preTip, sibTip, g, cleanup };
-}
-
-test('plan 4237 T1: a rebase pick carrying a clobbered index is REFUSED — no push, master back at the pre-rebase tip, journaled', () => {
-  const f = makeReplayClobberFixture();
-  try {
-    let thrown;
-    assert.throws(
-      () => pushMasterWithRebase(f.dir),
-      (e) => ((thrown = e), true),
-    );
-    assert.equal(thrown.code, 'PUSH_REBASE_REPLAY_MISMATCH');
-    assert.equal(isNonFastForward(thrown), false, 'must not read as a retryable non-ff');
-    assert.equal(
-      f.g(f.origin, 'rev-parse', 'master'),
-      f.sibTip,
-      'origin must still sit at the sibling tip — the rollback commit never reaches it',
-    );
-    assert.equal(
-      f.g(f.dir, 'rev-parse', 'master'),
-      f.preTip,
-      'local master reset to the pre-rebase tip (a later plain push must not ff the bad commit)',
-    );
-    assert.equal(f.g(f.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'master', 'HEAD attached');
-    const hit = readCoordOpJournal(f.dir).find((e) => e.tool === 'push-rebase-replay-mismatch');
-    assert.ok(hit, 'a push-rebase-replay-mismatch coord-op line is journaled');
-    assert.equal(hit.originalPaths.length, 2, 'the original commit changed 2 paths');
-    assert.equal(hit.rewrittenPaths.length, 30, 'the clobbered rewrite reads as 30 paths');
-    assert.ok(hit.extraPaths.includes('sib-0.txt'), 'the rolled-back upstream paths are named');
-  } finally {
-    f.cleanup();
-  }
-});
-
-test('plan 4237 T1: a clean two-pick rebase passes the guard and pushes as before', () => {
-  const f = makeReplayClobberFixture({ clobber: false });
-  try {
-    pushMasterWithRebase(f.dir);
-    const tip = f.g(f.origin, 'rev-parse', 'master');
-    assert.notEqual(tip, f.sibTip, 'our rebased commits reached origin');
-    const files = f.g(f.origin, 'ls-tree', '--name-only', 'master').split('\n');
-    for (const p of ['sib-0.txt', 'sib-27.txt', 'runbook.md', 'doc-a.md', 'doc-b.md'])
-      assert.ok(files.includes(p), `origin tree keeps ${p}`);
-    assert.equal(
-      readCoordOpJournal(f.dir).some((e) => e.tool === 'push-rebase-replay-mismatch'),
-      false,
-    );
-  } finally {
-    f.cleanup();
-  }
-});
-
-test('plan 4237 T1: replayMismatches — patch-id equality accepts, a path SUBSET accepts, an extra path refuses', () => {
-  const o = (key, paths, patchId) => ({ sha: `o-${key}`, key, paths, patchId });
-  const r = (key, paths, patchId) => ({ sha: `r-${key}`, key, paths, patchId });
-  // identical change (same patch-id) → accepted even if the path lists were somehow different
-  assert.deepEqual(replayMismatches([o('k1', ['a'], 'P')], [r('k1', ['a'], 'P')]), []);
-  // context moved (patch-id differs) but same paths → accepted
-  assert.deepEqual(replayMismatches([o('k1', ['a', 'b'], 'P')], [r('k1', ['a', 'b'], 'Q')]), []);
-  // part of the change already upstream → the rewrite touches a SUBSET → accepted
-  assert.deepEqual(replayMismatches([o('k1', ['a', 'b'], 'P')], [r('k1', ['a'], 'Q')]), []);
-  // an original the rebase dropped (already upstream / became empty) → accepted
-  assert.deepEqual(
-    replayMismatches([o('k1', ['a'], 'P'), o('k2', ['b'], 'R')], [r('k2', ['b'], 'R')]),
-    [],
-  );
-  // extra paths → refused, naming them
-  const bad = replayMismatches([o('k1', ['a'], 'P')], [r('k1', ['a', 'x', 'y'], 'Q')]);
-  assert.equal(bad.length, 1);
-  assert.deepEqual(bad[0].extraPaths, ['x', 'y']);
-  // a rewritten commit with no original at all → refused
-  const orphan = replayMismatches([o('k1', ['a'], 'P')], [r('zz', ['a'], 'P')]);
-  assert.equal(orphan.length, 1);
-  assert.equal(orphan[0].reason, 'no-original');
 });
 
 // plan 4237 T2: LOCK_FREE_READ_ENV must actually reach the git child through the coord git()
@@ -4392,49 +3610,6 @@ test('plan 971: masterPushSpec is "master" on a branch checkout, "HEAD:master" w
   }
 });
 
-test('plan 971: coordWrite in a DETACHED finish worktree lands via HEAD:master even when the MAIN checkout is dirty (the 956 blocker)', () => {
-  const s = makeOriginAndClones();
-  try {
-    // a detached finish worktree off origin/master, sharing B's .git (the done-worktree shape)
-    const eph = join(s.root, 'fin');
-    execFileSync('git', ['-C', s.B, 'worktree', 'add', '--detach', eph, 'origin/master']);
-    execFileSync('git', ['-C', eph, 'config', 'user.email', 'fin@t.t']);
-    execFileSync('git', ['-C', eph, 'config', 'user.name', 'fin']);
-    // dirty the MAIN checkout (B) with a FOREIGN tracked-file edit — exactly the staged/edited
-    // sibling doc that REFUSED the post-merge coordWrites and blocked the 956 land for 44 min.
-    writeFileSync(join(s.B, 'base.txt'), 'FOREIGN SIBLING DIRT\n');
-
-    // the bookkeeping coordWrite runs against the CLEAN detached worktree, not B:
-    const r = coordWrite(eph, {
-      relPaths: ['board.md'],
-      mutate: () => writeFileSync(join(eph, 'board.md'), 'LANDING row\n'),
-      message: 'board: land bookkeeping',
-      tool: 'board',
-    });
-    assert.ok(
-      r.attempts >= 1 && !r.noop,
-      'the coordWrite committed + pushed (not refused, not no-op)',
-    );
-
-    // it landed on origin/master via HEAD:master, DESPITE B being dirty
-    execFileSync('git', ['-C', eph, 'fetch', 'origin', 'master'], { encoding: 'utf8' });
-    assert.match(
-      execFileSync('git', ['-C', eph, 'log', 'origin/master', '--oneline'], { encoding: 'utf8' }),
-      /board: land bookkeeping/,
-      'the bookkeeping commit reached origin/master',
-    );
-    assert.match(
-      execFileSync('git', ['-C', eph, 'show', 'origin/master:board.md'], { encoding: 'utf8' }),
-      /LANDING row/,
-      'the mutated content is on origin/master',
-    );
-    // and the FOREIGN dirt in the shared main checkout was never touched
-    assert.equal(readFileSync(join(s.B, 'base.txt'), 'utf8'), 'FOREIGN SIBLING DIRT\n');
-  } finally {
-    s.cleanup();
-  }
-});
-
 // ── plan 1455: coordWrite commits survive a host with NO configured git identity ──────────────
 // A coordWrite-routed commit derives its author/committer from the ambient git identity; on an
 // identity-less host (fresh container, un-configured contributor machine, another CI provider) that
@@ -4484,7 +3659,7 @@ test('coordWrite: succeeds on a host with NO git identity (fallback injected, no
     );
     const res = coordWrite(dir, {
       relPaths: ['c.txt'],
-      mutate: () => writeFileSync(join(dir, 'c.txt'), 'coord\n'),
+      mutate: () => ({ 'c.txt': 'coord\n' }),
       message: 'test: identity-less write',
       tool: 'unit',
     });
@@ -4521,7 +3696,7 @@ test('coordWrite: a CONFIGURED identity is preserved, never overridden by the fa
   try {
     coordWrite(dir, {
       relPaths: ['c.txt'],
-      mutate: () => writeFileSync(join(dir, 'c.txt'), 'coord\n'),
+      mutate: () => ({ 'c.txt': 'coord\n' }),
       message: 'test: configured-identity write',
       tool: 'unit',
     });
@@ -4602,332 +3777,10 @@ test('plan 1771: gitWithLockRetry short-circuits on metadata corruption — no r
   }
 });
 
-// --- plan 2391: a failed rebase must not strand the checkout DETACHED --------
-// `git rebase` detaches HEAD for its duration, and pushMasterWithRebase rebases
-// directly on whatever dir it is handed — including the shared MAIN checkout
-// (heal-main, drain-run, and pre-yield-guard via the Stop auto-heal hook). If a
-// rebase fails and the checkout is left detached, every subsequent commit made
-// there is silently eaten by the next pull --rebase. The abort must actually
-// return HEAD to master.
-test('pushMasterWithRebase: a CONFLICTED rebase throws but leaves HEAD attached', () => {
-  const s = makeOriginAndClones();
-  try {
-    // Both sides edit the SAME file so the rebase cannot auto-merge.
-    s.commit(s.B, 'clash.txt', 'B-side');
-    s.commit(s.A, 'clash.txt', 'A-side');
-    execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
-
-    assert.throws(
-      () => pushMasterWithRebase(s.B),
-      'a conflicted rebase must surface, not be swallowed',
-    );
-
-    // The property that matters: we are back on a branch, not stranded detached.
-    const head = execFileSync('git', ['-C', s.B, 'rev-parse', '--abbrev-ref', 'HEAD'], {
-      encoding: 'utf8',
-    }).trim();
-    assert.equal(head, 'master', 'a failed rebase must not leave the checkout detached');
-
-    // And our commit is still recoverable on the branch (nothing was discarded).
-    const log = execFileSync('git', ['-C', s.B, 'log', '--oneline', 'master'], {
-      encoding: 'utf8',
-    });
-    assert.match(log, /B-side/, 'the local commit must survive the failed rebase');
-  } finally {
-    s.cleanup();
-  }
-});
-
-// ── abortRebaseAndDiagnose (plan 2391 review: 18b60jb / ghyvpz / 12lthe5 / 1rnavnv / 1epp0nd) ──
-// The failed-`rebase --abort` path used to be untestable: pushMasterWithRebase called the
-// module-local `git` with no injection seam, and forcing a genuine abort failure needs git's
-// rebase state corrupted mid-call. It is now ONE exported primitive with `_git`/`_reattach`
-// seams (shared with drain-run's syncIndexOnMaster), so every branch is driven directly here —
-// including the two the first cut got wrong (a failed HEAD probe silently skipping the whole
-// annotation, and a dirty-tree reattach failure mislabelled as stranded commits).
-
-// A fake `git` that answers from a table keyed on the joined argv; a value that is an Error
-// instance is THROWN, anything else returned. Records every call for order assertions.
-function fakeGit(table) {
-  const calls = [];
-  const fn = (dir, args) => {
-    const key = args.join(' ');
-    calls.push(key);
-    const hit = Object.entries(table).find(([k]) => key.startsWith(k));
-    const val = hit ? hit[1] : '';
-    if (val instanceof Error) throw val;
-    return typeof val === 'function' ? val() : val;
-  };
-  fn.calls = calls;
-  return fn;
-}
-
-test('abortRebaseAndDiagnose: a SUCCESSFUL abort returns the original error untouched', () => {
-  const orig = new Error('CONFLICT (content): merge conflict in f.txt');
-  const before = orig.message;
-  const _git = fakeGit({ 'rebase --abort': '' });
-  const out = abortRebaseAndDiagnose('/nope', orig, { _git });
-  assert.equal(out, orig);
-  assert.equal(out.message, before, 'the benign case must add NO noise');
-  assert.equal(out.abortFailed, undefined);
-});
-
-test('abortRebaseAndDiagnose: failed abort + DETACHED head + successful reattach', () => {
-  const orig = new Error('CONFLICT');
-  const out = abortRebaseAndDiagnose('/nope', orig, {
-    _git: fakeGit({
-      'rebase --abort': new Error('fatal: no rebase in progress'),
-      'rev-parse --abbrev-ref HEAD': 'HEAD\n',
-    }),
-    _reattach: () => ({ reattached: true }),
-  });
-  assert.equal(out.detachedAfterFailedAbort, true);
-  assert.equal(out.reattached, true);
-  assert.equal(out.abortFailed, true);
-  assert.match(out.message, /DETACHED mid-rebase/);
-  assert.match(out.message, /Auto-reattach SUCCEEDED/);
-});
-
-test('abortRebaseAndDiagnose: a REFUSED reattach (detachedUnsafe) names the stranded-work recipe', () => {
-  const orig = new Error('CONFLICT');
-  const unsafe = new Error('refusing to auto-reattach');
-  unsafe.detachedUnsafe = true;
-  const out = abortRebaseAndDiagnose('/nope', orig, {
-    _git: fakeGit({
-      'rebase --abort': new Error('fatal: abort failed'),
-      'rev-parse --abbrev-ref HEAD': 'HEAD\n',
-    }),
-    _reattach: () => {
-      throw unsafe;
-    },
-  });
-  assert.equal(out.detachedUnsafe, true);
-  assert.equal(out.reattached, false);
-  assert.match(out.message, /carries commits no branch has/);
-  assert.match(out.message, /log master\.\.HEAD/);
-});
-
-// Finding 1rnavnv: `reattachMainToMaster` ALSO throws when `git switch master` refuses over a
-// dirty working tree — which a failed abort is exactly the thing that leaves behind. The old
-// message told that operator to go hunting `log master..HEAD` for commits that do not exist.
-test('abortRebaseAndDiagnose: a NON-detachedUnsafe reattach failure must NOT claim unpushed work', () => {
-  const out = abortRebaseAndDiagnose('/nope', new Error('CONFLICT'), {
-    _git: fakeGit({
-      'rebase --abort': new Error('fatal: abort failed'),
-      'rev-parse --abbrev-ref HEAD': 'HEAD\n',
-    }),
-    _reattach: () => {
-      throw new Error('error: Your local changes to the following files would be overwritten');
-    },
-  });
-  assert.equal(out.detachedUnsafe, false);
-  assert.doesNotMatch(out.message, /log master\.\.HEAD/);
-  assert.doesNotMatch(out.message, /carries commits no branch has/);
-  assert.match(out.message, /UNRELATED to stranded commits/);
-  assert.match(out.message, /git -C <main> status/);
-  assert.match(out.message, /would be overwritten/, 'the REAL error must be surfaced');
-});
-
-// Findings ghyvpz + 12lthe5: when the HEAD probe ALSO throws, the old code left `head` null,
-// never entered the `head === 'HEAD'` branch, and therefore emitted NOTHING — despite its own
-// comment claiming it "falls through to the annotation below". Silence was the bug.
-test('abortRebaseAndDiagnose: an UNREADABLE HEAD is still annotated, not silently skipped', () => {
-  const out = abortRebaseAndDiagnose('/nope', new Error('CONFLICT'), {
-    _git: fakeGit({
-      'rebase --abort': new Error('fatal: abort failed'),
-      'rev-parse --abbrev-ref HEAD': new Error('fatal: unable to read HEAD'),
-    }),
-    _reattach: () => assert.fail('must not attempt a reattach with an unknown HEAD state'),
-  });
-  assert.equal(out.headStateUnknown, true);
-  assert.equal(out.abortFailed, true);
-  assert.match(out.message, /HEAD state could NOT be determined/);
-  assert.match(out.message, /heal-main\.mjs/);
-});
-
-test('abortRebaseAndDiagnose: a failed abort with HEAD still ATTACHED says so (no false alarm)', () => {
-  const out = abortRebaseAndDiagnose('/nope', new Error('CONFLICT'), {
-    _git: fakeGit({
-      'rebase --abort': new Error('fatal: no rebase in progress'),
-      'rev-parse --abbrev-ref HEAD': 'master\n',
-    }),
-    _reattach: () => assert.fail('an attached HEAD needs no reattach'),
-  });
-  assert.equal(out.detachedAfterFailedAbort, false);
-  assert.match(out.message, /HEAD is still attached \(master\)/);
-  assert.doesNotMatch(out.message, /DETACHED mid-rebase/);
-});
-
-// Finding 1epp0nd: prove the seam actually reaches pushMasterWithRebase's own failure path —
-// the whole non-ff → fetch → rebase → failed-abort → self-heal chain, driven end to end
-// through ONE injected git (which reattachMainToMaster inherits, so its ancestor check and
-// `switch master` are driven too).
-test('pushMasterWithRebase: routes a failed rebase --abort through the diagnosis + self-heal', () => {
-  const nonFf = new Error('! [rejected] master -> master (non-fast-forward)');
-  const _git = fakeGit({
-    push: nonFf,
-    'fetch origin master': '',
-    'rebase origin/master': new Error('CONFLICT (content)'),
-    'rebase --abort': new Error('fatal: abort failed'),
-    'rev-parse --abbrev-ref HEAD': 'HEAD\n',
-    'rev-parse HEAD': 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n',
-    'fetch --quiet origin master': '',
-    'merge-base --is-ancestor': '', // ancestor of origin/master → safe to reattach
-    'switch master': '',
-  });
-  const dir = mkdtempSync(join(tmpdir(), 'cg-abortdiag-'));
-  try {
-    let thrown;
-    assert.throws(
-      () => pushMasterWithRebase(dir, { retries: 3, _git }),
-      (e) => ((thrown = e), true),
-    );
-    assert.equal(thrown.detachedAfterFailedAbort, true);
-    assert.equal(thrown.reattached, true);
-    assert.match(thrown.message, /Auto-reattach SUCCEEDED/);
-    assert.ok(
-      _git.calls.includes('rebase --abort'),
-      'the abort must still be attempted before diagnosing',
-    );
-    assert.ok(_git.calls.includes('switch master'), 'the self-heal must reach `git switch`');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 const headOf = (d) =>
   execFileSync('git', ['-C', d, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
-// ── plan 2393 lever 1: the critical section ends at the commit ────────────────────────────────
-// The measured cost was ~4s of every op's ~9s hold spent on network round-trips (push + verify)
-// under a mutex all ~7 sessions queue on. These tests pin the BOUNDARY (release after the commit,
-// before the push), the sha PINNING that makes it safe, and the rollback's concurrency guard.
-
-test('plan 2393: coordWrite releases the lock AFTER the commit and BEFORE the push', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    const events = [];
-    const lockCtx = {
-      release: () => events.push(`release@${headOf(dir)}`),
-      reacquire: () => events.push('reacquire'),
-      held: true,
-    };
-    // The push must be observed AFTER the release, and the release must already see our commit at
-    // HEAD (i.e. the commit is inside the critical section, the push is outside it).
-    const _git = (d, args, opts) => {
-      if (args[0] === 'push') events.push(`push@${args[2].split(':')[0]}`);
-      return git(d, args, opts);
-    };
-    coordWrite(dir, {
-      relPaths: ['boundary.txt'],
-      mutate: () => writeFileSync(join(dir, 'boundary.txt'), 'x\n'),
-      message: 'test: boundary',
-      tool: 'unit',
-      lockCtx,
-      _git,
-    });
-    const committed = headOf(dir);
-    assert.deepEqual(
-      events,
-      [`release@${committed}`, `push@${committed}`],
-      'order must be commit → release → push, and the push must name the pinned commit sha',
-    );
-    assert.ok(!events.includes('reacquire'), 'no rollback on a clean first-attempt push');
-  } finally {
-    cleanup();
-  }
-});
-
-test('plan 2393: the push names the PINNED sha, so a checkout reset in the released window cannot substitute another commit', () => {
-  const { dir, origin, cleanup } = makeBareOrigin();
-  try {
-    // A sibling lands an unrelated commit, then — in OUR released window — hard-resets our
-    // checkout onto that tip, exactly as resolveCoordCheckout does at the start of every op.
-    const sib = cloneOf(origin);
-    writeFileSync(join(sib, 'sibling.txt'), 'theirs\n');
-    execFileSync('git', ['-C', sib, 'add', 'sibling.txt']);
-    execFileSync('git', ['-C', sib, 'commit', '-qm', 'sibling']);
-    execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
-    let ours;
-    const lockCtx = {
-      release: () => {
-        ours = headOf(dir);
-        execFileSync('git', ['-C', dir, 'fetch', '-q', 'origin', 'master']);
-        execFileSync('git', ['-C', dir, 'reset', '--hard', '-q', 'origin/master']);
-      },
-      reacquire: () => {},
-      held: true,
-    };
-    // First push is non-ff (the sibling moved origin), so this also exercises the retry path with
-    // a checkout whose HEAD is no longer ours.
-    coordWrite(dir, {
-      relPaths: ['ours.txt'],
-      mutate: () => writeFileSync(join(dir, 'ours.txt'), 'ours\n'),
-      message: 'test: pinned sha',
-      tool: 'unit',
-      lockCtx,
-    });
-    assert.ok(ours, 'release must have run');
-    const tree = execFileSync('git', ['-C', origin, 'ls-tree', '-r', '--name-only', 'master'], {
-      encoding: 'utf8',
-    });
-    assert.match(tree, /ours\.txt/, 'our write must land despite the reset in the released window');
-    assert.match(tree, /sibling\.txt/, "the sibling's commit must survive");
-  } finally {
-    cleanup();
-  }
-});
-
-test('plan 2393: a non-ff rollback re-takes the lock and does NOT reset a HEAD that moved under it', () => {
-  const { dir, origin, cleanup } = makeBareOrigin();
-  try {
-    const sib = cloneOf(origin);
-    let pushedSibling = false;
-    let reacquires = 0;
-    // Move HEAD off our commit during the released window of the FIRST attempt only. The rollback
-    // must then skip `reset --soft HEAD~1` — resetting would amputate the commit now at HEAD,
-    // which is the sibling's, not ours.
-    const lockCtx = {
-      release: () => {
-        if (!pushedSibling) return;
-        execFileSync('git', ['-C', dir, 'fetch', '-q', 'origin', 'master']);
-        execFileSync('git', ['-C', dir, 'reset', '--hard', '-q', 'origin/master']);
-      },
-      reacquire: () => {
-        reacquires++;
-      },
-      held: true,
-    };
-    coordWrite(dir, {
-      relPaths: ['gen.txt'],
-      mutate: () => {
-        if (!pushedSibling) {
-          writeFileSync(join(sib, 's.txt'), 'x\n');
-          execFileSync('git', ['-C', sib, 'add', 's.txt']);
-          execFileSync('git', ['-C', sib, 'commit', '-qm', 's']);
-          execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
-          pushedSibling = true; // forces exactly one non-ff
-        }
-        writeFileSync(join(dir, 'gen.txt'), 'ours\n');
-      },
-      message: 'test: rollback under concurrency',
-      tool: 'unit',
-      lockCtx,
-    });
-    assert.equal(
-      reacquires,
-      1,
-      'the rollback must re-take the lock exactly once (the non-ff path)',
-    );
-    const tree = execFileSync('git', ['-C', origin, 'ls-tree', '-r', '--name-only', 'master'], {
-      encoding: 'utf8',
-    });
-    assert.match(tree, /gen\.txt/, 'our write lands on the retry');
-    assert.match(tree, /s\.txt/, "the sibling's commit is never amputated by our rollback");
-  } finally {
-    cleanup();
-  }
-});
+// ── plan 2393: assertPushReachedOrigin verifies a PINNED sha ─────────────────────────────────
 
 test('plan 2393: assertPushReachedOrigin verifies the PINNED sha, not a moved HEAD (no false pass)', () => {
   const { dir, origin, cleanup } = makeBareOrigin();
@@ -4955,141 +3808,37 @@ test('plan 2393: assertPushReachedOrigin verifies the PINNED sha, not a moved HE
   }
 });
 
-test('plan 2393: withCoordLock hands fn a release/reacquire handle — idempotent, journal stays foldable', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  const saved = process.env.COORD_MAIN_DIR;
-  delete process.env.COORD_MAIN_DIR;
-  try {
-    const lockPath = coordLockPath(dir);
-    let seen;
-    withCoordLock(
-      dir,
-      (ctx) => {
-        seen = ctx;
-        assert.ok(existsSync(lockPath), 'lock held when fn starts');
-        assert.equal(ctx.held, true);
-        ctx.release();
-        assert.ok(!existsSync(lockPath), 'release hands the lock back mid-op');
-        assert.equal(ctx.held, false);
-        ctx.release(); // idempotent — must never double-release a lock a sibling could now hold
-        assert.ok(!existsSync(lockPath));
-        ctx.reacquire();
-        assert.ok(existsSync(lockPath), 'reacquire re-takes the same lock for the rollback window');
-        assert.equal(ctx.held, true);
-        ctx.reacquire(); // idempotent
-      },
-      { tool: 'unit-2393' },
-    );
-    assert.ok(!existsSync(lockPath), 'lock released when the op ends');
-    assert.equal(seen.held, false);
-    // heal-main's openCoordOps folds any non-start line as a close and a fresh start as a re-open,
-    // so start → release → start → done leaves NO op open (nothing to heal after the op).
-    const phases = readCoordOpJournal(dir)
-      .filter((e) => e.tool === 'unit-2393')
-      .map((e) => e.phase);
-    assert.deepEqual(phases, ['start', 'release', 'start', 'done']);
-  } finally {
-    if (saved !== undefined) process.env.COORD_MAIN_DIR = saved;
-    cleanup();
-  }
-});
-
-// review 2026-07-25 findings 4+5: an early release must NOT swallow the op's terminal journal line.
-// Losing `done` would undercount completions for anything keying on it; losing `error` would hide a
-// post-release failure (an assertPushReachedOrigin throw) from the journal entirely.
-test('plan 2393: an early release still journals the terminal phase — done on success, error on throw', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  const saved = process.env.COORD_MAIN_DIR;
-  delete process.env.COORD_MAIN_DIR;
-  const phasesFor = (tool) =>
-    readCoordOpJournal(dir)
-      .filter((e) => e.tool === tool)
-      .map((e) => e.phase);
-  try {
-    // released, never reacquired, returns normally → the `done` must survive
-    withCoordLock(dir, (ctx) => ctx.release(), { tool: 'unit-2393-ok' });
-    assert.deepEqual(phasesFor('unit-2393-ok'), ['start', 'release', 'done']);
-    // released, then throws (the post-release verify-failure shape) → `error` must survive
-    assert.throws(
-      () =>
-        withCoordLock(
-          dir,
-          (ctx) => {
-            ctx.release();
-            const e = new Error('verify failed after release');
-            e.pushUnverified = true;
-            throw e;
-          },
-          { tool: 'unit-2393-boom' },
-        ),
-      /verify failed after release/,
-    );
-    assert.deepEqual(phasesFor('unit-2393-boom'), ['start', 'release', 'error']);
-    assert.ok(!existsSync(coordLockPath(dir)), 'no lock leaked on either path');
-  } finally {
-    if (saved !== undefined) process.env.COORD_MAIN_DIR = saved;
-    cleanup();
-  }
-});
-
-// review 2026-07-25 finding 3: if the rollback cannot re-take the lock, the PUSH error is the
-// diagnosis worth keeping — a lock-timeout must not replace it, and the loop must not continue
-// unlocked (that would re-mutate the shared checkout with no mutual exclusion).
-test('plan 2393: a failed reacquire surfaces the original push error, annotated — never masks it', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    const boom = new Error('could not re-take the coord lock (timeout)');
-    const lockCtx = {
-      release: () => {},
-      reacquire: () => {
-        throw boom;
-      },
-      held: true,
-    };
-    // A non-retryable push failure (not a lock class, not a non-ff) — the shape where the original
-    // error carries the real diagnosis.
-    const _git = (d, args, opts) => {
-      if (args[0] === 'push') throw new Error('remote: pre-receive hook declined');
-      return git(d, args, opts);
-    };
-    assert.throws(
-      () =>
-        coordWrite(dir, {
-          relPaths: ['x.txt'],
-          mutate: () => writeFileSync(join(dir, 'x.txt'), 'x\n'),
-          message: 'test: reacquire failure',
-          tool: 'unit',
-          lockCtx,
-          _git,
-        }),
-      (e) => /pre-receive hook declined/.test(e.message) && e.reacquireFailed === boom,
-      'the push error must surface with the reacquire failure attached as context',
-    );
-  } finally {
-    cleanup();
-  }
-});
-
-// ── plan 2435 item 2: error-phase journal `reason` + foreign dirt named at exhaustion ──────────
+// ── plan 2435 item 2: error-phase journal `reason` ───────────────────────────────────────────
 
 test('plan 2435: coordErrorReason classifies the coord failure vocabulary', () => {
   const mk = (msg, props = {}) => Object.assign(new Error(msg), props);
   assert.equal(coordErrorReason(null), 'unknown');
   assert.equal(coordErrorReason(mk('x', { pushUnverified: true })), 'push-unverified');
   assert.equal(coordErrorReason(mk('x', { coordContention: true })), 'lock-contention');
-  assert.equal(coordErrorReason(mk('x', { reacquireFailed: new Error('b') })), 'reacquire-failed');
+  // plan 5400: a permanent push refusal and a push timeout are their own classes, never
+  // contention (a stray `reacquireFailed` no longer exists and reads as plain 'other')
+  assert.equal(
+    coordErrorReason(
+      mk('! [remote rejected] master (pre-receive hook declined)', { pushRefused: true }),
+    ),
+    'push-refused',
+  );
+  assert.equal(coordErrorReason(mk('x', { pushTimeout: true })), 'push-timeout');
+  assert.equal(coordErrorReason(mk('x', { reacquireFailed: new Error('b') })), 'other');
   // the discriminator this field exists to create — keyed on the STRUCTURED flag coordWrite sets,
   // never on the prose (review 2026-07-26, finding 6)
   assert.equal(coordErrorReason(mk('…', { coordWriteExhausted: true })), 'exhausted-nonff');
+  // plan 5400: the `exhausted-foreign-dirt` branch is gone (nothing sets the property since the
+  // object-level publish); a stray property no longer changes the classification
   assert.equal(
     coordErrorReason(
       mk('…', { coordWriteExhausted: true, foreignDirtAtExhaustion: ['docs/INDEX.md'] }),
     ),
-    'exhausted-foreign-dirt',
+    'exhausted-nonff',
   );
   // review finding 6: SIBLING tools exhaust their OWN retry loops with the SAME "kept advancing"
   // prose (claim-plan's claim projection, coord-edit's apply loop) and also run inside
-  // withCoordCheckout → withCoordLock. Text-matching mined them as coordWrite exhaustions and
+  // a coord-lock window. Text-matching mined them as coordWrite exhaustions and
   // silently polluted the signature; they must NOT be classified as one.
   assert.equal(
     coordErrorReason(
@@ -5110,211 +3859,16 @@ test('plan 2435: coordErrorReason classifies the coord failure vocabulary', () =
   });
   exhausted.cause = mk('! [rejected] master -> master (non-fast-forward)');
   assert.equal(coordErrorReason(exhausted), 'exhausted-nonff');
+  // plan 5400: the foreign-dirt refusal no longer exists, so its old text is plain 'other'
   assert.equal(
     coordErrorReason(mk("refusing to run — OUTSIDE this tool's pathspec:\n  M docs/INDEX.md")),
-    'foreign-dirt',
+    'other',
   );
   assert.equal(coordErrorReason(mk('! [rejected] x -> x (non-fast-forward)')), 'non-ff');
   assert.equal(coordErrorReason(mk('something else entirely')), 'other');
 });
 
-test('plan 2435: an error-phase journal line carries a reason; start/release/done do not', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  const saved = process.env.COORD_MAIN_DIR;
-  delete process.env.COORD_MAIN_DIR;
-  try {
-    assert.throws(
-      () =>
-        withCoordLock(
-          dir,
-          () => {
-            const e = new Error('verify failed');
-            e.pushUnverified = true;
-            throw e;
-          },
-          { tool: 'unit-2435-err' },
-        ),
-      /verify failed/,
-    );
-    const entries = readCoordOpJournal(dir).filter((e) => e.tool === 'unit-2435-err');
-    assert.deepEqual(
-      entries.map((e) => e.phase),
-      ['start', 'error'],
-    );
-    assert.equal(entries[0].reason, undefined, 'a start line must keep its old shape');
-    assert.equal(entries[1].reason, 'push-unverified');
-    // success path stays reason-free
-    withCoordLock(dir, () => {}, { tool: 'unit-2435-ok' });
-    const ok = readCoordOpJournal(dir).filter((e) => e.tool === 'unit-2435-ok');
-    assert.deepEqual(
-      ok.map((e) => e.phase),
-      ['start', 'done'],
-    );
-    assert.ok(
-      ok.every((e) => e.reason === undefined),
-      'non-error phases must not carry a reason',
-    );
-  } finally {
-    if (saved !== undefined) process.env.COORD_MAIN_DIR = saved;
-    cleanup();
-  }
-});
-
 // ── plan 4136 E2: a `start` line records how long the acquire QUEUED, not just when it won ──
-
-test('withCoordLock: a contended acquire journals a start with waitMs >= the injected wait', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  const saved = process.env.COORD_MAIN_DIR;
-  delete process.env.COORD_MAIN_DIR;
-  try {
-    const lockPath = coordLockPath(dir);
-    // A foreign, FRESH holder occupies the lock before our acquire even starts — this forces
-    // acquireCoordLock's BUSY/sleep branch on its first attempt (never reclaimed as stale: its
-    // iso and our injected `now` both start at 0, so age reads 0).
-    writeFileSync(
-      lockPath,
-      JSON.stringify({ token: 'foreign', pid: 1, host: 'H', iso: new Date(0).toISOString() }),
-    );
-    let clockMs = 0;
-    const WAIT_MS = 200;
-    let sleepCalls = 0;
-    withCoordLock(dir, () => {}, {
-      tool: 'unit-4136-wait',
-      now: () => clockMs,
-      // Deterministic stand-in for a real ~200ms wait behind a sibling: advances the SAME
-      // injected clock withCoordLock reads for its wait measurement, then frees the foreign
-      // holder so the very next O_EXCL attempt succeeds — one busy cycle, no real sleeping.
-      sleep: () => {
-        sleepCalls++;
-        clockMs += WAIT_MS;
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          /* already gone */
-        }
-      },
-      staleMs: 999_999_999, // never reclaim the foreign holder as stale — only the sleep frees it
-    });
-    assert.equal(sleepCalls, 1, 'exactly one busy cycle before the foreign lock was released');
-    const entries = readCoordOpJournal(dir).filter((e) => e.tool === 'unit-4136-wait');
-    assert.deepEqual(
-      entries.map((e) => e.phase),
-      ['start', 'done'],
-    );
-    assert.ok(
-      entries[0].waitMs >= WAIT_MS,
-      `expected start.waitMs >= ${WAIT_MS}, got ${entries[0].waitMs}`,
-    );
-    assert.equal(entries[1].waitMs, undefined, 'a done/close line never carries waitMs');
-  } finally {
-    if (saved !== undefined) process.env.COORD_MAIN_DIR = saved;
-    cleanup();
-  }
-});
-
-test('withCoordLock: an uncontended acquire journals waitMs 0, not undefined', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  const saved = process.env.COORD_MAIN_DIR;
-  delete process.env.COORD_MAIN_DIR;
-  try {
-    withCoordLock(dir, () => {}, { tool: 'unit-4136-nowait', now: () => 5000 });
-    const entries = readCoordOpJournal(dir).filter((e) => e.tool === 'unit-4136-nowait');
-    assert.equal(entries[0].phase, 'start');
-    assert.equal(entries[0].waitMs, 0, 'a clean, first-try acquire waited zero ms');
-  } finally {
-    if (saved !== undefined) process.env.COORD_MAIN_DIR = saved;
-    cleanup();
-  }
-});
-
-test('plan 2435: exhaustion NAMES foreign dirt that appeared after the entry check', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    // a second TRACKED file, clean at entry — the dirt lands mid-loop, exactly the shape the
-    // one-time precondition cannot see (a sibling coordWrite running inside our released window).
-    writeFileSync(join(dir, 'sibling.txt'), 'clean\n');
-    execFileSync('git', ['-C', dir, 'add', 'sibling.txt']);
-    execFileSync('git', ['-C', dir, 'commit', '-qm', 'add sibling.txt']);
-    execFileSync('git', ['-C', dir, 'push', '-q', 'origin', 'master']);
-    // force every push non-ff so the loop exhausts
-    const nonFf = (d, args, opts) => {
-      if (args[0] === 'push') {
-        const e = new Error('push rejected');
-        e.stderr = '! [rejected]  master -> master (non-fast-forward)\nerror: failed to push';
-        throw e;
-      }
-      return git(d, args, opts);
-    };
-    let threw;
-    try {
-      coordWrite(dir, {
-        relPaths: ['ours.txt'],
-        attempts: 1,
-        _git: nonFf,
-        mutate: () => {
-          writeFileSync(join(dir, 'ours.txt'), 'ours\n');
-          // the foreign dirt appears HERE — after assertCleanOutsidePathspec already passed
-          writeFileSync(join(dir, 'sibling.txt'), 'dirty\n');
-        },
-        message: 'test: exhaust',
-        tool: 'unit-2435',
-      });
-    } catch (e) {
-      threw = e;
-    }
-    assert.ok(threw, 'coordWrite must throw once the attempt budget is spent');
-    assert.match(threw.message, /kept advancing/);
-    assert.equal(threw.coordWriteExhausted, true, 'the structural exhaustion marker must be set');
-    assert.deepEqual(threw.foreignDirtAtExhaustion, ['sibling.txt']);
-    assert.match(threw.message, /sibling\.txt/);
-    assert.match(threw.message, /appeared AFTER this op's entry check/);
-    // must NOT be classified as a foreign-dirt REFUSAL: retryOnForeignDirt retries those, and an
-    // exhaustion is terminal — matching would silently multiply the retry budget.
-    assert.equal(
-      isForeignDirtRefusal(threw),
-      false,
-      'the exhaustion error must not masquerade as a pre-mutation refusal',
-    );
-    assert.equal(coordErrorReason(threw), 'exhausted-foreign-dirt');
-  } finally {
-    cleanup();
-  }
-});
-
-test('plan 2435: a CLEAN exhaustion keeps the old message and classifies as exhausted-nonff', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    const nonFf = (d, args, opts) => {
-      if (args[0] === 'push') {
-        const e = new Error('push rejected');
-        e.stderr = '! [rejected]  master -> master (non-fast-forward)';
-        throw e;
-      }
-      return git(d, args, opts);
-    };
-    let threw;
-    try {
-      coordWrite(dir, {
-        relPaths: ['ours.txt'],
-        attempts: 1,
-        _git: nonFf,
-        mutate: () => writeFileSync(join(dir, 'ours.txt'), 'ours\n'),
-        message: 'test: exhaust clean',
-        tool: 'unit-2435-clean',
-      });
-    } catch (e) {
-      threw = e;
-    }
-    assert.ok(threw);
-    assert.match(threw.message, /kept advancing/);
-    assert.equal(threw.coordWriteExhausted, true, 'the structural exhaustion marker must be set');
-    assert.equal(threw.foreignDirtAtExhaustion, undefined, 'no dirt ⇒ no property, no extra prose');
-    assert.doesNotMatch(threw.message, /appeared AFTER/);
-    assert.equal(coordErrorReason(threw), 'exhausted-nonff');
-  } finally {
-    cleanup();
-  }
-});
 
 // ── plan 2604: the scrub must never eat git's own non-interactive suppression ────────────────
 test("plan 2604: gitRaw's scrub keeps GIT_TERMINAL_PROMPT/GCM_INTERACTIVE, drops only an explicitly-named var", async () => {
@@ -5353,103 +3907,6 @@ test("plan 2604: gitRaw's scrub keeps GIT_TERMINAL_PROMPT/GCM_INTERACTIVE, drops
   assert.equal(childEnv(merged).SOME_IN_PROCESS_ONLY_VAR, '1');
   // And the opt-in prefix form DOES take GIT_* — which is why gitRaw must not pass it.
   assert.equal(childEnv(merged, { prefixes: GIT_ENV_PREFIXES }).GIT_TERMINAL_PROMPT, undefined);
-});
-
-// --- plan 2891 T2: a mutate() that RETURNS a path list narrows what gets staged -------------
-// The declared `relPaths` is fixed before the freshen, so it cannot know about a path that
-// appeared or vanished inside the retry window. The marker re-pin's `applyTo` already knew
-// exactly which paths it wrote — it just had nowhere to say so, and `git commit -- <vanished>`
-// fatals on a declared path that is no longer there.
-test('coordWrite: a mutate returning paths stages THOSE, so a declared-but-absent path cannot fatal the write', () => {
-  const { dir, origin, cleanup } = makeBareOrigin();
-  try {
-    coordWrite(dir, {
-      // `gone.txt` is declared but never created — the pre-2891 `git add`/`git commit` over the
-      // declared list would die on it ("did not match any files").
-      relPaths: ['kept.txt', 'gone.txt'],
-      mutate: () => {
-        writeFileSync(join(dir, 'kept.txt'), 'kept\n');
-        return ['kept.txt'];
-      },
-      message: 'test: narrowed write',
-      tool: 'unit',
-    });
-    const show = execFileSync('git', ['-C', dir, 'show', '--stat', '--format=', 'HEAD'], {
-      encoding: 'utf8',
-    });
-    assert.match(show, /kept\.txt/);
-    assert.doesNotMatch(show, /gone\.txt/);
-    assert.ok(
-      execFileSync('git', ['-C', dir, 'ls-remote', origin, 'refs/heads/master'], {
-        encoding: 'utf8',
-      }).trim().length > 0,
-    );
-  } finally {
-    cleanup();
-  }
-});
-
-test('coordWrite: a mutate returning nothing keeps the DECLARED relPaths verbatim (unchanged behaviour)', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    coordWrite(dir, {
-      relPaths: ['a.txt', 'b.txt'],
-      mutate: () => {
-        writeFileSync(join(dir, 'a.txt'), 'a\n');
-        writeFileSync(join(dir, 'b.txt'), 'b\n');
-        // returns undefined — every caller but the marker re-pin
-      },
-      message: 'test: declared write',
-      tool: 'unit',
-    });
-    const show = execFileSync('git', ['-C', dir, 'show', '--stat', '--format=', 'HEAD'], {
-      encoding: 'utf8',
-    });
-    assert.match(show, /a\.txt/);
-    assert.match(show, /b\.txt/);
-  } finally {
-    cleanup();
-  }
-});
-
-// plan 2891 review round 1 (CONFIRMED): an EMPTY returned array means "this attempt wrote
-// nothing" and must NOT fall back to the declared list — doing so staged and committed whatever
-// dirt those declared paths happened to carry, under a message describing a write that never
-// happened.
-test('coordWrite: a mutate returning [] is a clean no-op — declared paths carrying dirt are NOT committed', () => {
-  const { dir, cleanup } = makeBareOrigin();
-  try {
-    // `dirty.txt` is a tracked file with an uncommitted edit, and it is one of our declared
-    // paths (so the foreign-dirt pre-check passes it).
-    writeFileSync(join(dir, 'dirty.txt'), 'committed\n');
-    execFileSync('git', ['-C', dir, 'add', 'dirty.txt'], { encoding: 'utf8' });
-    execFileSync('git', ['-C', dir, 'commit', '-qm', 'seed dirty.txt'], { encoding: 'utf8' });
-    execFileSync('git', ['-C', dir, 'push', '-q', 'origin', 'master'], { encoding: 'utf8' });
-    const headBefore = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], {
-      encoding: 'utf8',
-    }).trim();
-    writeFileSync(join(dir, 'dirty.txt'), 'UNCOMMITTED EDIT\n');
-
-    const res = coordWrite(dir, {
-      relPaths: ['dirty.txt'],
-      mutate: () => [], // wrote nothing this attempt
-      message: 'test: should never be committed',
-      tool: 'unit',
-    });
-    assert.equal(res.noop, true);
-    assert.equal(
-      execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
-      headBefore,
-      'no commit was made',
-    );
-    assert.match(
-      readFileSync(join(dir, 'dirty.txt'), 'utf8'),
-      /UNCOMMITTED EDIT/,
-      "and the caller's unrelated edit is still theirs, uncommitted",
-    );
-  } finally {
-    cleanup();
-  }
 });
 
 // ── plan 2948: the reboot-qualified rebase-owner token ───────────────────────────────────
@@ -5542,20 +3999,6 @@ test('rebaseOwnerToken: unsupported platforms and bad pids probe nothing', () =>
     assert.equal(rebaseOwnerToken(4242, { platform, ...boom }), null);
   for (const pid of [0, -1, 1.5, undefined, null, '4242'])
     assert.equal(rebaseOwnerToken(pid, { platform: 'linux', ...boom }), null);
-});
-
-test('selfRebaseOwnerToken: memoised — the writer pays for the probe at most once', () => {
-  // pushMasterWithRebase stamps this inside its retry loop, where a fresh subprocess per
-  // attempt would be pure waste on win32.
-  let calls = 0;
-  const tok = () => {
-    calls++;
-    return 'linux:boot-a:66583';
-  };
-  const first = selfRebaseOwnerToken({ _token: tok });
-  const second = selfRebaseOwnerToken({ _token: tok });
-  assert.equal(first, second);
-  assert.equal(calls <= 1, true, 'the probe runs at most once per process');
 });
 
 test('rebaseOwnerToken: the real host agrees with itself and refuses a dead pid', () => {
@@ -5661,12 +4104,11 @@ for (const [label, statusHeartbeatMs] of [
   });
 }
 
-// ── plan 3802: the coord checkout is a sparse cone ──────────────────────────────────────────
-// The measured defect: `.claude/coord-worktree` materialised every tracked file (~119,700 in
-// vetapp, of which backend/ + frontend/ are ~107,700), so resolveCoordCheckout's reset --hard +
-// clean -fd and coordWrite's status/merge/add/commit all walked an app tree no coordination write
-// ever reads -- inside the lock. These pin the cone's shape, its idempotency marker, and the
-// runtime guard that keeps a future coord target from silently falling outside it.
+// ── plan 3802: the top-level coord cone ─────────────────────────────────────────────────────
+// History: the retired `.claude/coord-worktree` materialised every tracked file (~119,700 in
+// vetapp, of which backend/ + frontend/ are ~107,700) inside the coord lock, so plan 3802 coned it.
+// These pin the cone's shape, its idempotency marker, and the runtime guard that keeps a coord
+// write from targeting an excluded app tree.
 
 // A repo shaped like vetapp: an origin, a main clone, and two "giant" app trees that the cone
 // must exclude alongside the coordination trees it must keep.
@@ -5685,7 +4127,7 @@ function makeConeRepo() {
     writeFileSync(join(seed, rel), body);
   };
   put('package.json', '{"name":"cone"}\n');
-  // plan 4071 T2: resolveCoordCheckout/coordWrite/cutWorktree now resolve their exclude lists from
+  // plan 4071 T2: coordWrite/cutWorktree resolve their exclude lists from
   // <root>/coord.config.json (empty core default) rather than a coord-git.mjs module constant, so
   // this synthetic repo needs its own copy — the SAME lists this test file loaded from the real
   // vetapp root — for the cone to apply here exactly as it did when the lists were literals. A
@@ -5717,6 +4159,32 @@ function makeConeRepo() {
   g(main, 'config', 'extensions.worktreeConfig', 'true');
   mkdirSync(join(main, '.claude'), { recursive: true });
   return { root, main, g, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+// plan 5400: the disposable coord checkout these cone cases used to run against is gone.
+// The shared ensureSparseCheckout logic they pin (marker recompute, dense fallback, a contended
+// disable) is exercised on a plain detached worktree coned with the same top-level rule, under a
+// test marker name: cut with --no-checkout, coned, then populated, like a plan worktree.
+const CONE_MARKER = 'test-cone-v1';
+const coneApply = (dir, opts = {}) =>
+  ensureSparseCheckout(dir, {
+    excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL,
+    markerName: CONE_MARKER,
+    ...opts,
+  });
+function coneWorktree(repo) {
+  const dir = join(repo.main, '.claude', 'cone-wt');
+  if (!existsSync(dir)) {
+    repo.g(repo.main, 'worktree', 'add', '-q', '--no-checkout', '--detach', dir, 'origin/master');
+    coneApply(dir);
+    repo.g(dir, 'checkout', '-q');
+    return dir;
+  }
+  // a later call: catch up with origin the way a re-cut tree would (fetch, re-cone, reset)
+  repo.g(repo.main, 'fetch', '-q', 'origin', 'master');
+  coneApply(dir);
+  repo.g(dir, 'reset', '-q', '--hard', 'origin/master');
+  return dir;
 }
 
 test('topLevelSegment: first path segment, separator- and prefix-tolerant', () => {
@@ -5767,7 +4235,7 @@ test('assertCoordPathInCone: the refusal names the tool and the config key to wi
 // (there is none any more) -- it is widened by editing coord.config.json, a deliberate on-disk
 // change, never an in-process one. What this test actually needs to guard now is that
 // loadCoordConfig hands back an INDEPENDENT array each call, so a caller mutating the list it
-// received (accidentally or otherwise) cannot leak into a later resolveCoordCheckout/coordWrite
+// received (accidentally or otherwise) cannot leak into a later coordWrite
 // call in the same process.
 test('loadCoordConfig: coordCheckoutExcludedTopLevel is a fresh array each call (mutating one load cannot widen another)', () => {
   // Portable by construction (plan 3958): asserts the FRESHNESS property (a mutation to one
@@ -5783,11 +4251,10 @@ test('loadCoordConfig: coordCheckoutExcludedTopLevel is a fresh array each call 
   assert.ok(!second.includes('frontend-widened-by-mistake'));
 });
 
-test('resolveCoordCheckout: materialises the coordination trees and not the app trees', () => {
+test('the top-level cone: materialises the coordination trees and not the app trees', () => {
   const repo = makeConeRepo();
   try {
-    const cdir = resolveCoordCheckout(repo.main, {});
-    assert.equal(cdir, coordCheckoutPath(repo.main));
+    const cdir = coneWorktree(repo);
     for (const kept of [
       'docs/handoff/board.md',
       'wiki/index.md',
@@ -5807,101 +4274,42 @@ test('resolveCoordCheckout: materialises the coordination trees and not the app 
   }
 });
 
-test('ensureCoordSparseCheckout: the marker makes the steady-state call a no-op, and a dropped marker re-applies', () => {
+test('ensureSparseCheckout (top-level cone): the marker makes the steady-state call a no-op, and a dropped marker re-applies', () => {
   const repo = makeConeRepo();
   try {
-    const cdir = resolveCoordCheckout(repo.main, {});
-    // resolveCoordCheckout already applied it, so a second call must not redo the work.
-    assert.equal(
-      ensureCoordSparseCheckout(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL }),
-      false,
-    );
+    const cdir = coneWorktree(repo);
+    // coneWorktree already applied it, so a second call must not redo the work.
+    assert.equal(coneApply(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL }), false);
     const admin = repo.g(cdir, 'rev-parse', '--absolute-git-dir').trim();
-    const marker = join(admin, COORD_SPARSE_MARKER);
+    const marker = join(admin, CONE_MARKER);
     assert.ok(existsSync(marker));
-    // The recreate path (rmSync + worktree add) drops the admin dir with the worktree; simulate
-    // just the marker loss and prove the cone is re-applied rather than silently skipped.
+    // Simulate a marker loss and prove the cone is re-applied rather than silently skipped.
     rmSync(marker);
-    assert.equal(
-      ensureCoordSparseCheckout(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL }),
-      true,
-    );
+    assert.equal(coneApply(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL }), true);
     assert.ok(existsSync(marker));
   } finally {
     repo.cleanup();
   }
 });
 
-test('ensureCoordSparseCheckout: a git failure leaves the checkout dense rather than breaking the write', () => {
+test('ensureSparseCheckout (top-level cone): a git failure leaves the checkout dense rather than breaking the write', () => {
   // Best-effort by contract: a coordination write must never fail because the speedup could not be
   // applied. Dense is slow, not wrong.
   const repo = makeConeRepo();
   try {
-    const cdir = resolveCoordCheckout(repo.main, {});
+    const cdir = coneWorktree(repo);
     const admin = repo.g(cdir, 'rev-parse', '--absolute-git-dir').trim();
-    rmSync(join(admin, COORD_SPARSE_MARKER));
+    rmSync(join(admin, CONE_MARKER));
     const boom = (_dir, args) => {
       if (args[0] === 'sparse-checkout') throw new Error('sparse-checkout unsupported');
       return execFileSync('git', ['-C', _dir, ...args], { encoding: 'utf8' });
     };
     assert.equal(
-      ensureCoordSparseCheckout(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL, _git: boom }),
+      coneApply(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL, _git: boom }),
       false,
     );
     // and no marker was written, so a later healthy call still gets its chance
-    assert.ok(!existsSync(join(admin, COORD_SPARSE_MARKER)));
-  } finally {
-    repo.cleanup();
-  }
-});
-
-test('coordWrite through the cone: the edit reaches origin and the excluded trees are untouched', () => {
-  const repo = makeConeRepo();
-  try {
-    const cdir = resolveCoordCheckout(repo.main, {});
-    coordWrite(cdir, {
-      relPaths: ['docs/handoff/board.md'],
-      mutate: () => writeFileSync(join(cdir, 'docs/handoff/board.md'), '# board\nrow-3802\n'),
-      message: 'test: coord write under the sparse cone',
-      tool: 'cone-test',
-    });
-    repo.g(repo.main, 'fetch', '-q', 'origin', 'master');
-    assert.match(repo.g(repo.main, 'show', 'origin/master:docs/handoff/board.md'), /row-3802/);
-    assert.match(repo.g(repo.main, 'show', 'origin/master:backend/data/f0.json'), /"i":0/);
-    // A second op reuses the existing (already-sparse) checkout through reset --hard + clean -fd.
-    const cdir2 = resolveCoordCheckout(repo.main, {});
-    assert.ok(!existsSync(join(cdir2, 'backend/data/f0.json')));
-    coordWrite(cdir2, {
-      relPaths: ['docs/INDEX.md'],
-      mutate: () => writeFileSync(join(cdir2, 'docs/INDEX.md'), '# index\nsecond-op\n'),
-      message: 'test: second coord write',
-      tool: 'cone-test',
-    });
-    repo.g(repo.main, 'fetch', '-q', 'origin', 'master');
-    assert.match(repo.g(repo.main, 'show', 'origin/master:docs/INDEX.md'), /second-op/);
-    // the first write is still there -- the second op did not reset over it
-    assert.match(repo.g(repo.main, 'show', 'origin/master:docs/handoff/board.md'), /row-3802/);
-  } finally {
-    repo.cleanup();
-  }
-});
-
-test('coordWrite: an out-of-cone relPath is refused before any git work happens', () => {
-  const repo = makeConeRepo();
-  try {
-    const cdir = resolveCoordCheckout(repo.main, {});
-    const before = repo.g(cdir, 'rev-parse', 'HEAD').trim();
-    assert.throws(
-      () =>
-        coordWrite(cdir, {
-          relPaths: ['backend/data/f1.json'],
-          mutate: () => assert.fail('mutate must never run for an out-of-cone path'),
-          message: 'should never happen',
-          tool: 'cone-test',
-        }),
-      /sparse cone/,
-    );
-    assert.equal(repo.g(cdir, 'rev-parse', 'HEAD').trim(), before);
+    assert.ok(!existsSync(join(admin, CONE_MARKER)));
   } finally {
     repo.cleanup();
   }
@@ -5913,7 +4321,7 @@ test('coordWrite: an out-of-cone relPath is refused before any git work happens'
 
 test('assertCoordPathInCone: every REAL coord-write target passes the cone', () => {
   // The guard is only as good as the path inventory behind it. These are the concrete targets a
-  // survey of every withCoordCheckout/coordWrite caller turned up -- board/queue/sessions under
+  // survey of every coordWrite caller turned up -- board/queue/sessions under
   // docs/handoff, plan files, docs/INDEX.md, fb-log's docs/research third subtree, wiki-commit's
   // wiki/, wiki-coverage-sweep's output/reports, and the root coord.config.json three tools read
   // from inside the checkout. A cone built by enumerating "the dirs we remember" drops
@@ -5958,15 +4366,15 @@ test('topLevelSegment: repeated ./ and leading / cannot smuggle an excluded tree
   }
 });
 
-test('ensureCoordSparseCheckout: a NEW top-level directory is picked up, not frozen by the marker', () => {
+test('ensureSparseCheckout (top-level cone): a NEW top-level directory is picked up, not frozen by the marker', () => {
   // The whole point of keying the cone off an EXCLUDE list is that a new coordination directory is
   // materialised automatically. A marker trusted by existence alone would freeze the first
   // computed list and silently leave the new directory out of the checkout.
   const repo = makeConeRepo();
   try {
-    const cdir = resolveCoordCheckout(repo.main, {});
+    const cdir = coneWorktree(repo);
     assert.equal(
-      ensureCoordSparseCheckout(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL }),
+      coneApply(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL }),
       false,
       'steady state should be a no-op',
     );
@@ -5976,7 +4384,7 @@ test('ensureCoordSparseCheckout: a NEW top-level directory is picked up, not fro
     repo.g(join(repo.root, 'seed'), 'add', '-A');
     repo.g(join(repo.root, 'seed'), 'commit', '-qm', 'add newcoord');
     repo.g(join(repo.root, 'seed'), 'push', '-q', 'origin', 'master');
-    const cdir2 = resolveCoordCheckout(repo.main, {});
+    const cdir2 = coneWorktree(repo);
     assert.ok(
       existsSync(join(cdir2, 'newcoord/thing.md')),
       'a new top-level dir must be materialised, not frozen out by the marker',
@@ -5988,21 +4396,21 @@ test('ensureCoordSparseCheckout: a NEW top-level directory is picked up, not fro
   }
 });
 
-test('ensureCoordSparseCheckout: a failed `set` leaves the checkout DENSE, never half-narrowed', () => {
+test('ensureSparseCheckout (top-level cone): a failed `set` leaves the checkout DENSE, never half-narrowed', () => {
   // A `sparse-checkout set --cone` that fails partway through could leave a checkout narrowed to
   // some subset of dirs but not the full want-list -- worse than doing nothing, because
   // coordination writes would then fail on a tree that silently lacks docs/ or wiki/.
   const repo = makeConeRepo();
   try {
-    const cdir = resolveCoordCheckout(repo.main, {});
+    const cdir = coneWorktree(repo);
     const admin = repo.g(cdir, 'rev-parse', '--absolute-git-dir').trim();
-    rmSync(join(admin, COORD_SPARSE_MARKER));
+    rmSync(join(admin, CONE_MARKER));
     const failSet = (d, args, opts) => {
       if (args[0] === 'sparse-checkout' && args[1] === 'set') throw new Error('set exploded');
       return execFileSync('git', ['-C', d, ...args], { encoding: 'utf8', ...(opts || {}) });
     };
     assert.equal(
-      ensureCoordSparseCheckout(cdir, {
+      coneApply(cdir, {
         excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL,
         _git: failSet,
       }),
@@ -6013,13 +4421,13 @@ test('ensureCoordSparseCheckout: a failed `set` leaves the checkout DENSE, never
       assert.ok(existsSync(join(cdir, kept)), `${kept} must survive a failed apply`);
     assert.ok(existsSync(join(cdir, 'backend/data/f0.json')), 'dense means dense');
     // no marker was left behind, so a later healthy call retries
-    assert.ok(!existsSync(join(admin, COORD_SPARSE_MARKER)));
+    assert.ok(!existsSync(join(admin, CONE_MARKER)));
   } finally {
     repo.cleanup();
   }
 });
 
-test('ensureCoordSparseCheckout: a dense checkout goes straight to the cone, never through a root-only state', () => {
+test('ensureSparseCheckout (top-level cone): a dense checkout goes straight to the cone, never through a root-only state', () => {
   // plan 3808: the old `init --cone [--sparse-index]` then `set <dirs>` pair transited a dense
   // checkout through cone-mode-with-no-patterns -- which narrows to root-level files only -- for
   // the window between the two calls. A single `set --cone [--sparse-index] <dirs>` initializes
@@ -6031,9 +4439,9 @@ test('ensureCoordSparseCheckout: a dense checkout goes straight to the cone, nev
   // state transition -- there is no separate call that could ever observe root-only.
   const repo = makeConeRepo();
   try {
-    const cdir = resolveCoordCheckout(repo.main, {});
+    const cdir = coneWorktree(repo);
     const admin = repo.g(cdir, 'rev-parse', '--absolute-git-dir').trim();
-    rmSync(join(admin, COORD_SPARSE_MARKER));
+    rmSync(join(admin, CONE_MARKER));
     // Force genuinely DENSE at entry -- the real incident's shape is dense -> cone, not
     // cone -> cone.
     repo.g(cdir, 'sparse-checkout', 'disable');
@@ -6054,10 +4462,7 @@ test('ensureCoordSparseCheckout: a dense checkout goes straight to the cone, nev
       return out;
     };
 
-    assert.equal(
-      ensureCoordSparseCheckout(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL, _git: rec }),
-      true,
-    );
+    assert.equal(coneApply(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL, _git: rec }), true);
 
     const sparseCalls = calls.filter((a) => a[0] === 'sparse-checkout');
     assert.ok(sparseCalls.length > 0, 'expected at least one sparse-checkout call');
@@ -6099,9 +4504,9 @@ test('forceCoordDense: a lock-contended `disable` is retried, not swallowed into
   // failure contract (a non-lock error is rethrown by the helper and caught here as before).
   const repo = makeConeRepo();
   try {
-    const cdir = resolveCoordCheckout(repo.main, {});
+    const cdir = coneWorktree(repo);
     const admin = repo.g(cdir, 'rev-parse', '--absolute-git-dir').trim();
-    rmSync(join(admin, COORD_SPARSE_MARKER));
+    rmSync(join(admin, CONE_MARKER));
     let disables = 0;
     const contended = (d, args, opts) => {
       // both cone attempts fail, driving execution into the dense fallback
@@ -6111,7 +4516,7 @@ test('forceCoordDense: a lock-contended `disable` is retried, not swallowed into
       return execFileSync('git', ['-C', d, ...args], { encoding: 'utf8', ...(opts || {}) });
     };
     assert.equal(
-      ensureCoordSparseCheckout(cdir, {
+      coneApply(cdir, {
         excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL,
         _git: contended,
       }),
@@ -6125,65 +4530,13 @@ test('forceCoordDense: a lock-contended `disable` is retried, not swallowed into
       existsSync(join(cdir, 'backend/data/f0.json')),
       'a lock-contended disable must still reach DENSE, never leave the checkout narrowed',
     );
-    assert.ok(!existsSync(join(admin, COORD_SPARSE_MARKER)));
+    assert.ok(!existsSync(join(admin, CONE_MARKER)));
   } finally {
     repo.cleanup();
   }
 });
 
-test('coordWrite: a path returned by mutate() is cone-checked too, not just the declared list', () => {
-  // plan 2891 T2 lets mutate() return the authoritative path list, and THAT is what gets staged.
-  // Checking only the declared list would let a dynamic path route around the cone entirely.
-  const repo = makeConeRepo();
-  try {
-    const cdir = resolveCoordCheckout(repo.main, {});
-    assert.throws(
-      () =>
-        coordWrite(cdir, {
-          relPaths: ['docs/handoff/board.md'], // declared list is innocent
-          mutate: () => {
-            writeFileSync(join(cdir, 'docs/handoff/board.md'), '# board\nx\n');
-            return ['backend/data/f1.json']; // ...the returned one is not
-          },
-          message: 'should never commit',
-          tool: 'cone-test',
-        }),
-      /sparse cone/,
-    );
-  } finally {
-    repo.cleanup();
-  }
-});
-
-test('resolveCoordCheckout: the recreate path never materialises the dense tree', () => {
-  // The recreate branch runs under the lock. Checking out densely and then narrowing costs a
-  // full-tree checkout (~10 minutes on the real repo) for an end state identical to creating the
-  // worktree empty and narrowing first.
-  const repo = makeConeRepo();
-  try {
-    const cdir = resolveCoordCheckout(repo.main, {});
-    // destroy the checkout so the next call takes the recreate branch
-    rmSync(cdir, { recursive: true, force: true });
-    const seen = [];
-    const spy = (d, args, opts) => {
-      seen.push(args.join(' '));
-      return execFileSync('git', ['-C', d, ...args], { encoding: 'utf8', ...(opts || {}) });
-    };
-    const again = resolveCoordCheckout(repo.main, { _git: spy });
-    const add = seen.find((c) => c.startsWith('worktree add'));
-    assert.ok(add, 'expected the recreate branch to run');
-    assert.match(add, /--no-checkout/);
-    // and it still ends up correct
-    assert.ok(existsSync(join(again, 'docs/handoff/board.md')));
-    assert.ok(existsSync(join(again, 'wiki/index.md')));
-    assert.ok(!existsSync(join(again, 'backend/data/f0.json')));
-    assert.equal(repo.g(again, 'status', '--porcelain').trim(), '');
-  } finally {
-    repo.cleanup();
-  }
-});
-
-// ── plan 3956: one cone computation for the coord checkout AND plan worktrees ────────────────
+// ── plan 3956: one cone computation for every coned tree (plan worktrees, the land finish tree) ──
 
 // A tree with the real shape the plan-worktree cone has to handle: the excluded path is TWO levels
 // down, with files and sibling directories at every ancestor level.
@@ -6580,56 +4933,9 @@ test('widenPlanWorktree / planWorktreeIsSparse: a dense plan worktree (no marker
     assert.equal(planWorktreeIsSparse(wt), false);
     assert.equal(widenPlanWorktree(wt), false);
     assert.ok(existsSync(join(wt, 'backend/data/data-pipeline/render-store/r0.json')));
-    // The coord checkout is NOT a plan worktree either, whatever its own cone says.
-    const cdir = resolveCoordCheckout(repo.main, {});
+    // A tree coned by anything other than the plan cut is NOT a plan worktree either.
+    const cdir = coneWorktree(repo);
     assert.equal(planWorktreeIsSparse(cdir), false);
-  } finally {
-    repo.cleanup();
-  }
-});
-
-test('ensureCoordSparseCheckout through the shared helper: the coord cone is byte-identical to the top-level rule and re-applies once on the v2 marker', () => {
-  const repo = makeNestedConeRepo();
-  try {
-    const cdir = resolveCoordCheckout(repo.main, {});
-    const admin = repo.g(cdir, 'rev-parse', '--absolute-git-dir').trim();
-    const want = `${sparseConeDirs(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL }).join('\n')}\n`;
-    assert.equal(readFileSync(join(admin, COORD_SPARSE_MARKER), 'utf8'), want);
-    assert.equal(
-      repo.g(cdir, 'sparse-checkout', 'list').trim().split(/\r?\n/).join('\n'),
-      want.trim(),
-    );
-    // The live incident this bump exists for: a hand `sparse-checkout add backend` over a v1
-    // marker. The v2 call sees no v2 marker, re-applies the cone once, and backend/ is gone again.
-    writeFileSync(join(admin, 'coord-sparse-v1'), want);
-    rmSync(join(admin, COORD_SPARSE_MARKER));
-    repo.g(cdir, 'sparse-checkout', 'add', 'backend');
-    assert.ok(existsSync(join(cdir, 'backend', 'src', 'index.ts')), 'hand-widened first');
-    assert.equal(
-      ensureCoordSparseCheckout(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL }),
-      true,
-    );
-    assert.equal(
-      ensureCoordSparseCheckout(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL }),
-      false,
-    );
-    assert.ok(!existsSync(join(cdir, 'backend')), 'the v2 re-apply narrows a hand-widened tree');
-    // And without any marker bump: the same hand widening over a marker that MATCHES is caught
-    // by comparing git's own pattern list, so it is undone on the very next coord op.
-    repo.g(cdir, 'sparse-checkout', 'add', 'backend');
-    assert.ok(existsSync(join(cdir, 'backend', 'src', 'index.ts')), 'hand-widened again');
-    assert.equal(readFileSync(join(admin, COORD_SPARSE_MARKER), 'utf8'), want, 'marker matches');
-    assert.equal(
-      ensureCoordSparseCheckout(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL }),
-      true,
-      're-applied on the list mismatch',
-    );
-    assert.ok(!existsSync(join(cdir, 'backend')), 'narrowed again without a marker bump');
-    assert.equal(
-      ensureCoordSparseCheckout(cdir, { excludes: COORD_CHECKOUT_EXCLUDED_TOP_LEVEL }),
-      false,
-      'and steady again',
-    );
   } finally {
     repo.cleanup();
   }
@@ -7136,7 +5442,7 @@ test('git()/gitRaw: a caller-supplied repo-selector var in opts.env still reache
 
 // plan 4087 T5 review fix (keys gheyjr/1qx8goa/y2bcmu): the actual real-world leak — a caller that
 // builds its env by SPREADING process.env, exactly the shape move-plan.mjs / stamp-lib.mjs /
-// drain-run.mjs / coord-edit.mjs (coord-edit.mjs:166) all use — re-supplies an ambient GIT_DIR on
+// drain-run.mjs / coord-edit.mjs used — re-supplies an ambient GIT_DIR on
 // top of gitRepoIsolatedEnv's own base-strip. The two tests above alone did not catch this: the
 // first passes NO opts.env at all, the second passes a hand-built object whose GIT_DIR value is
 // never equal to the ambient one. This one sets the SAME value ambiently (via withEnvVar) AND
@@ -7368,7 +5674,7 @@ test("board-write-gate.loadCorpusView: an ambient GIT_DIR cannot redirect the cw
     foreign.g('commit', '-qm', 'foreign plan');
 
     withEnvVar({ GIT_DIR: join(foreign.dir, '.git') }, () => {
-      const view = loadCorpusView(repo.dir, []);
+      const view = loadCorpusView(ioFromDir(repo.dir), []);
       assert.equal(
         view.statusOf('9001'),
         'ready',
@@ -7418,7 +5724,7 @@ const WAIVER_MARKER = 'coord-git-repo-selector-waiver:';
 // file -> number of unguarded spawns. Plan 4135 (2026-09-23) drove this to EMPTY: every
 // baselined site now routes through gitRepoIsolatedEnv() (board-write-gate.mjs /
 // build-index.mjs / cloud-checkout-preflight.mjs / ensure-coord-reroute.mjs / git-safe.mjs /
-// land-lib.mjs / lint-filename-execmodel-drift.mjs / lint-index-brevity.mjs /
+// land-lib.mjs / retired filename lint / lint-index-brevity.mjs /
 // lint-plan-index.mjs / lint-stale-blocked.mjs / move-to-coord.mjs / pre-rebase-main-guard.mjs
 // / queue-heartbeat-ref.mjs / review-diff-scope.mjs / session-priority.mjs /
 // sweep-deferred-worktrees.mjs / check-coordination-branch.mjs, the last with
@@ -7503,4 +5809,765 @@ test('every git spawn under scripts/coord/**/*.mjs goes through the repo-isolate
     [],
     `${failures.length} unguarded coord git spawn(s) found:\n  ${failures.join('\n  ')}`,
   );
+});
+
+// ── plan 4249 T1: push discipline — capped jittered backoff + verify-after-push ────────────────
+// Every timing assertion below runs on an INJECTED sleep / random (the ambient-load rule): the
+// schedule is asserted as numbers handed to a recorder, never as elapsed wall time.
+const nonFfSignal = () => Object.assign(new Error('non-ff'), { nonFastForward: true });
+
+test('plan 4249 T1: pushRetryDelayMs grows, jitters inside [exp/2, exp), and caps — worst case pinned', () => {
+  assert.deepEqual({ ...PUSH_RETRY_BACKOFF }, { base: 200, cap: 1000 });
+  const gaps = [0, 1, 2, 3, 4, 7];
+  const low = gaps.map((g) => pushRetryDelayMs(g, { random: () => 0 }));
+  const high = gaps.map((g) => pushRetryDelayMs(g, { random: () => 0.999999 }));
+  assert.deepEqual(
+    low,
+    [100, 200, 400, 500, 500, 500],
+    'floor of each gap: exp/2, growing then capped',
+  );
+  assert.deepEqual(
+    high,
+    [199, 399, 799, 999, 999, 999],
+    'ceiling of each gap: just under exp, capped',
+  );
+  assert.notEqual(
+    pushRetryDelayMs(2, { random: () => 0.1 }),
+    pushRetryDelayMs(2, { random: () => 0.9 }),
+    'jittered: the same gap draws different waits',
+  );
+  const worst = (n) =>
+    Array.from({ length: n }, (_, g) => pushRetryDelayMs(g, { random: () => 0.999999 })).reduce(
+      (a, b) => a + b,
+      0,
+    );
+  assert.ok(worst(4) <= 2400, `withRetry's 4 gaps must stay ≤ 2.4 s (got ${worst(4)})`);
+});
+
+test('plan 4249 T1: withRetry sleeps BETWEEN attempts only, before re-running the producer', async () => {
+  const events = [];
+  await assert.rejects(
+    () =>
+      withRetry(
+        () => events.push('produce'),
+        () => {
+          events.push('push');
+          throw nonFfSignal();
+        },
+        { max: 4, sleep: (ms) => events.push(`sleep:${ms}`), delayMs: (gap) => 1000 + gap },
+      ),
+    /after 4 attempts/,
+  );
+  assert.deepEqual(events, [
+    'produce',
+    'push',
+    'sleep:1000',
+    'produce',
+    'push',
+    'sleep:1001',
+    'produce',
+    'push',
+    'sleep:1002',
+    'produce',
+    'push',
+  ]);
+  const sleeps = [];
+  await withRetry(
+    () => 'p',
+    (x) => x,
+    { sleep: (ms) => sleeps.push(ms) },
+  );
+  assert.deepEqual(sleeps, [], 'a first-try success never waits');
+});
+
+test('plan 4249 T1: withRetry defaults to the shared schedule and stays synchronous (its loop never yields)', () => {
+  const sleeps = [];
+  let pushes = 0;
+  const p = withRetry(
+    () => 'p',
+    () => {
+      if (pushes++ < 2) throw nonFfSignal();
+      return 'ok';
+    },
+    { sleep: (ms) => sleeps.push(ms) },
+  );
+  // Checked BEFORE awaiting: the whole retry loop already ran inside the call, so a caller's
+  // synchronous critical section spans every attempt.
+  assert.equal(pushes, 3, 'all three attempts ran synchronously inside the call');
+  assert.equal(sleeps.length, 2);
+  assert.ok(sleeps[0] >= 100 && sleeps[0] < 200, `gap 0 in [100,200): ${sleeps[0]}`);
+  assert.ok(sleeps[1] >= 200 && sleeps[1] < 400, `gap 1 in [200,400): ${sleeps[1]}`);
+  return p;
+});
+
+test('gitExec isolates every repository selector and uses the shared maxBuffer', async (t) => {
+  const cp = (await import('node:child_process')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { gitExec, GIT_REPO_SELECTOR_VARS, GIT_MAXBUFFER } = await import('./child-env.mjs');
+  const prior = { ...process.env };
+  const original = cp.execFileSync;
+  t.after(() => {
+    cp.execFileSync = original;
+    syncBuiltinESMExports();
+    for (const name of GIT_REPO_SELECTOR_VARS) {
+      if (Object.hasOwn(prior, name)) process.env[name] = prior[name];
+      else delete process.env[name];
+    }
+  });
+  for (const name of GIT_REPO_SELECTOR_VARS) process.env[name] = 'foreign';
+  cp.execFileSync = (bin, args, opts) => {
+    assert.equal(bin, 'git');
+    assert.deepEqual(args, ['-C', '/repo', 'status']);
+    for (const name of GIT_REPO_SELECTOR_VARS) assert.equal(opts.env[name], undefined, name);
+    assert.equal(opts.maxBuffer, 512 * 1024 * 1024);
+    assert.equal(opts.maxBuffer, GIT_MAXBUFFER);
+    assert.equal(opts.env.GIT_TERMINAL_PROMPT, '0');
+    assert.equal(opts.env.GCM_INTERACTIVE, 'never');
+    return 'output';
+  };
+  syncBuiltinESMExports();
+  assert.equal(gitExec('/repo', ['status'], { nonInteractive: true }), 'output');
+});
+
+test('gitSpawn returns a non-zero status without throwing and omits -C for null', async (t) => {
+  const cp = (await import('node:child_process')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { gitSpawn, GIT_REPO_SELECTOR_VARS, GIT_MAXBUFFER } = await import('./child-env.mjs');
+  const prior = { ...process.env };
+  const original = cp.spawnSync;
+  t.after(() => {
+    cp.spawnSync = original;
+    syncBuiltinESMExports();
+    for (const name of GIT_REPO_SELECTOR_VARS) {
+      if (Object.hasOwn(prior, name)) process.env[name] = prior[name];
+      else delete process.env[name];
+    }
+  });
+  for (const name of GIT_REPO_SELECTOR_VARS) process.env[name] = 'foreign';
+  const result = { status: 1, stdout: '', stderr: 'rejected' };
+  cp.spawnSync = (bin, args, opts) => {
+    assert.equal(bin, 'git');
+    assert.deepEqual(args, ['status']);
+    for (const name of GIT_REPO_SELECTOR_VARS) assert.equal(opts.env[name], undefined, name);
+    assert.equal(opts.maxBuffer, 512 * 1024 * 1024);
+    assert.equal(opts.maxBuffer, GIT_MAXBUFFER);
+    assert.equal(opts.env.GIT_TERMINAL_PROMPT, '0');
+    assert.equal(opts.env.GCM_INTERACTIVE, 'never');
+    return result;
+  };
+  syncBuiltinESMExports();
+  assert.equal(gitSpawn(null, ['status'], { nonInteractive: true }), result);
+});
+
+test('publishToMaster: formats merged candidate bytes while leaving ignored content and checkout untouched', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    seedTracked(dir, '.prettierrc', '{"singleQuote":true}\n');
+    seedTracked(dir, '.prettierignore', 'ignored.js\n');
+    const before = treeSnapshot(dir);
+    const result = publishToMaster({
+      repoDir: dir,
+      base: pubHeadOf(dir),
+      changes: { 'code.js': 'const x="hi";\n', 'ignored.js': 'const x="hi";\n' },
+      message: 'test: formatting transform',
+      tool: 'unit-format',
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.formatted, ['code.js']);
+    const read = (path) =>
+      execFileSync('git', ['--git-dir', origin, 'show', `master:${path}`], { encoding: 'utf8' });
+    assert.equal(read('code.js'), "const x = 'hi';\n");
+    assert.equal(read('ignored.js'), 'const x="hi";\n');
+    assert.deepEqual(treeSnapshot(dir), before);
+  } finally {
+    cleanup();
+  }
+});
+
+test('master publication fences plan projections using the current tip config, with an explicit repair escape', () => {
+  for (const authority of [false, true]) {
+    const { dir, origin, cleanup } = makeBareOrigin();
+    const g = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
+    try {
+      writeFileSync(
+        join(dir, 'coord.config.json'),
+        JSON.stringify({
+          handoffDir: 'docs/handoff',
+          planStore: authority ? { authority: 'coord/plans' } : {},
+        }),
+      );
+      g('add', 'coord.config.json');
+      g('commit', '-qm', 'policy');
+      g('push', '-q', 'origin', 'master');
+      // Stale disk policy must not bypass the policy stored at the publish tip.
+      writeFileSync(join(dir, 'coord.config.json'), '{}');
+      for (const path of ['docs/superpowers/plans/ready/x.md', 'docs/handoff/board.md']) {
+        const options = {
+          message: 'fixture',
+          tool: 'fixture',
+          mutate: () => ({ [path]: '# Fixture\n' }),
+        };
+        if (authority) {
+          assert.throws(() => coordWrite(dir, options), /frozen.*edit-plan \/ move-plan \/ board/);
+          assert.throws(
+            () =>
+              publishToMaster({
+                repoDir: dir,
+                changes: { [path]: '# Fixture\n' },
+                base: originTip(origin),
+                message: 'fixture',
+                tool: 'fixture',
+              }),
+            /frozen.*edit-plan/,
+          );
+        } else coordWrite(dir, options);
+        coordWrite(dir, { ...options, allowPlanProjection: true });
+        assert.equal(originShow(origin, path), '# Fixture\n');
+      }
+      for (const path of [
+        'wiki/fixture.md',
+        'docs/runbooks/fixture.md',
+        'docs/handoff/sessions/fixture.md',
+      ]) {
+        coordWrite(dir, {
+          message: 'support',
+          tool: 'fixture',
+          mutate: () => ({ [path]: '# Support\n' }),
+        });
+        assert.equal(originShow(origin, path), '# Support\n');
+      }
+    } finally {
+      cleanup();
+    }
+  }
+});
+
+test('publishToRef fences final master changes and mutate output only under authority', () => {
+  for (const authority of [true, false]) {
+    const { dir, origin, cleanup } = makeBareOrigin();
+    const g = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
+    try {
+      writeFileSync(
+        join(dir, 'coord.config.json'),
+        JSON.stringify({
+          planStore: authority ? { authority: 'coord/plans' } : {},
+        }),
+      );
+      g('add', 'coord.config.json');
+      g('commit', '-qm', 'policy');
+      g('push', '-q', 'origin', 'master');
+      g('push', '-q', 'origin', 'master:refs/heads/coord/plans');
+      for (const viaMutate of [false, true]) {
+        const path = `docs/superpowers/plans/ready/${viaMutate}.md`;
+        const options = {
+          repoDir: dir,
+          ref: 'master',
+          base: originTip(origin),
+          message: 'fixture',
+          tool: 'fixture',
+          ...(viaMutate
+            ? { mutate: () => ({ [path]: '# Fixture\n' }) }
+            : { changes: { [path]: '# Fixture\n' } }),
+        };
+        if (authority) assert.throws(() => publishToRef(options), /frozen.*edit-plan/);
+        else assert.equal(publishToRef(options).ok, true);
+        assert.equal(publishToRef({ ...options, allowPlanProjection: true }).ok, true);
+        assert.equal(publishToRef({ ...options, ref: 'coord/plans' }).ok, true);
+      }
+    } finally {
+      cleanup();
+    }
+  }
+});
+
+for (const [name, config, paths] of [
+  ['trailing handoff slash', { handoffDir: 'docs/handoff/' }, [['docs/handoff/board.md', true]]],
+  [
+    'default lanes',
+    {},
+    [
+      ['docs/superpowers/plans/not-a-lane/x.md', false],
+      ['docs/superpowers/plans/ready/x.md', true],
+    ],
+  ],
+])
+  test(`master projection classifier normalizes ${name}`, () => {
+    const { dir, origin, cleanup } = makeBareOrigin();
+    const g = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
+    try {
+      writeFileSync(
+        join(dir, 'coord.config.json'),
+        JSON.stringify({
+          ...config,
+          planStore: { authority: 'coord/plans' },
+        }),
+      );
+      g('add', 'coord.config.json');
+      g('commit', '-qm', 'policy');
+      g('push', '-q', 'origin', 'master');
+      for (const [path, frozen] of paths) {
+        const publish = () =>
+          publishToMaster({
+            repoDir: dir,
+            base: originTip(origin),
+            changes: { [path]: '# Fixture\n' },
+            tool: 'fixture',
+            message: 'fixture',
+          });
+        if (frozen) assert.throws(publish, /frozen.*edit-plan/);
+        else assert.equal(publish().ok, true);
+      }
+    } finally {
+      cleanup();
+    }
+  });
+
+test('5489: stale live-holder reproduction, non-empty protection and dead-lock removal', () => {
+  const r = makeRepo();
+  try {
+    const lock = indexLockPath(r.dir);
+    for (const [contents, probe, reason] of [
+      [
+        '',
+        () => ({ live: true, detail: '123 git checkout' }),
+        'live-git-process: 123 git checkout',
+      ],
+      ['index being written', () => ({ live: false }), 'lock-non-empty'],
+    ]) {
+      writeFileSync(lock, contents);
+      ageFile(lock, 60_000);
+      const result = clearStaleIndexLockDetailed(r.dir, { probe });
+      assert.equal(result.outcome, 'held');
+      assert.equal(result.reason, reason);
+      assert.equal(result.removed, false);
+      assert.equal(waitForIndexLock(r.dir, { probe, attempts: 1, delayMs: 1 }), false);
+      assert.equal(existsSync(lock), true);
+    }
+    for (const probe of [
+      () => ({ live: false }),
+      () => {
+        throw new Error('unavailable');
+      },
+      () => ({ live: 'yes' }),
+      () => ({ live: true, detail: 12 }),
+    ]) {
+      writeFileSync(lock, '');
+      ageFile(lock, 60_000);
+      assert.equal(clearStaleIndexLockDetailed(r.dir, { probe }).outcome, 'removed');
+    }
+    writeFileSync(lock, 'bytes');
+    assert.equal(
+      clearStaleIndexLockDetailed(r.dir, {
+        probe: () => {
+          throw new Error('fresh');
+        },
+      }).outcome,
+      'fresh',
+    );
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('5489: worktree sweep carries held and its reason', () => {
+  const r = makeRepo();
+  try {
+    const lock = plantFakeWorktreeLock(r.dir, 'held', 60_000);
+    const [result] = sweepWorktreeIndexLocks(r.dir, {
+      probe: () => ({ live: true, detail: '42 git add' }),
+    });
+    assert.equal(result.outcome, 'held');
+    assert.equal(result.reason, 'live-git-process: 42 git add');
+    assert.equal(existsSync(lock), true);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('5489: process probes parse both platforms and exclude ancestors and daemons', () => {
+  for (const platform of ['linux', 'win32']) {
+    const rows = [
+      [process.pid, 991001, 'node tests'],
+      [991001, 991002, 'git push'],
+      [991002, 0, 'git checkout'],
+      [991003, 0, 'git fsmonitor--daemon'],
+      [991004, 0, 'git-credential-manager get'],
+      [991005, 0, 'git daemon'],
+      [991006, 0, 'git maintenance run'],
+    ];
+    let holder = false;
+    const probe = defaultGitProcessProbe({
+      platform,
+      exec: (cmd, args) => {
+        assert.equal(cmd, platform === 'win32' ? 'powershell' : 'ps');
+        assert.ok(args.includes(platform === 'win32' ? '-NoProfile' : 'pid,ppid,args'));
+        const table = holder
+          ? [
+              ...rows,
+              [
+                991007,
+                0,
+                platform === 'win32'
+                  ? '"C:\\Git\\git-remote-https.exe" origin'
+                  : '/usr/bin/git-remote-https origin',
+              ],
+            ]
+          : rows;
+        return platform === 'win32'
+          ? JSON.stringify(
+              table.map(([ProcessId, ParentProcessId, CommandLine]) => ({
+                ProcessId,
+                ParentProcessId,
+                CommandLine,
+              })),
+            )
+          : table.map((row) => row.join(' ')).join('\n');
+      },
+    });
+    assert.deepEqual(probe(), { live: false });
+    holder = true;
+    assert.equal(probe().live, true);
+    assert.match(probe().detail, /991007/);
+  }
+});
+
+test('5489: process probe scopes cwd to the checkout and lock repository', () => {
+  const r = makeRepo();
+  try {
+    const context = {
+      dir: join(r.dir, 'linked'),
+      lockPath: join(r.dir, '.git/worktrees/w/index.lock'),
+    };
+    mkdirSync(context.dir);
+    for (const [cwd, code, live] of [
+      [r.dir + '-unrelated', null, false],
+      [join(context.dir, 'nested'), null, true],
+      [join(r.dir, 'main-subdir'), null, true],
+      [null, 'EACCES', true],
+      [null, 'ENOSYS', true],
+      [null, 'ENOENT', false],
+      [null, 'ESRCH', false],
+    ]) {
+      const probe = defaultGitProcessProbe({
+        platform: 'linux',
+        readEnviron: () => '',
+        procExists: (path) => path === '/proc',
+        exec: () => '991007 0 /usr/bin/git status',
+        readCwd: (pid) => {
+          assert.equal(pid, 991007);
+          if (code) throw Object.assign(new Error(code), { code });
+          return cwd;
+        },
+      });
+      assert.equal(probe(context).live, live, code || cwd);
+    }
+    const lock = indexLockPath(r.dir);
+    writeFileSync(lock, '');
+    ageFile(lock, 60_000);
+    assert.equal(
+      clearStaleIndexLockDetailed(r.dir, {
+        probe: (context) => {
+          assert.deepEqual(context, { dir: r.dir, lockPath: lock });
+          return { live: false };
+        },
+      }).outcome,
+      'removed',
+    );
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('5489: fresh and non-empty paths never run a process probe', () => {
+  const r = makeRepo();
+  try {
+    const lock = indexLockPath(r.dir);
+    let calls = 0;
+    const probe = () => {
+      calls++;
+      return { live: false };
+    };
+    writeFileSync(lock, '');
+    assert.equal(clearStaleIndexLockDetailed(r.dir, { probe }).outcome, 'fresh');
+    writeFileSync(lock, 'writing');
+    ageFile(lock, 60_000);
+    assert.equal(clearStaleIndexLockDetailed(r.dir, { probe }).outcome, 'held');
+    assert.equal(calls, 0);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('5489 R2: external linked checkout and explicit argument targets retain live locks', () => {
+  const r = makeRepo();
+  const outside = makeRepo();
+  try {
+    const lockPath = plantFakeWorktreeLock(r.dir, 'external', 60000);
+    writeFileSync(join(dirname(lockPath), 'gitdir'), join(outside.dir, '.git'));
+    for (const args of [
+      'git add file',
+      `git -C ${outside.dir} add file`,
+      `git --git-dir=${dirname(lockPath)} add file`,
+    ]) {
+      const probe = defaultGitProcessProbe({
+        platform: 'linux',
+        readEnviron: () => '',
+        exec: () => `991007 0 ${args}`,
+        readCwd: () => (args === 'git add file' ? outside.dir : '/unrelated'),
+      });
+      for (const dir of [r.dir, dirname(lockPath)])
+        assert.equal(probe({ dir, lockPath }).live, true, args);
+    }
+  } finally {
+    r.cleanup();
+    outside.cleanup();
+  }
+});
+
+for (const args of [
+  'git add scripts/git-maintenance-guard.mjs',
+  'git commit -m "credential-helper maintenance fsmonitor--daemon"',
+  'git -C /fixture credential get',
+  'git-daemon --reuseaddr',
+]) {
+  test(`5489 R2: exclusions use command identity: ${args}`, () => {
+    const probe = defaultGitProcessProbe({
+      platform: 'linux',
+      readEnviron: () => '',
+      exec: () => `991007 0 ${args}`,
+    });
+    assert.equal(probe().live, !args.includes('credential get') && !args.startsWith('git-daemon'));
+  });
+}
+
+test('5489 R2: sweep probes once and dry checks held locks without removing', () => {
+  const r = makeRepo();
+  try {
+    const locks = ['one', 'two'].map((n) => plantFakeWorktreeLock(r.dir, n, 60000));
+    let calls = 0;
+    const results = sweepWorktreeIndexLocks(r.dir, {
+      dry: true,
+      probe: () => {
+        calls++;
+        return { live: true };
+      },
+    });
+    assert.equal(calls, 1);
+    assert.deepEqual(
+      results.map((x) => x.outcome),
+      ['held', 'held'],
+    );
+    assert.ok(locks.every(existsSync));
+    calls = 0;
+    sweepWorktreeIndexLocks(r.dir, {
+      probe: () => {
+        calls++;
+        return { live: false };
+      },
+    });
+    assert.equal(calls, 1);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('5489 R2: dry worktree sweep spares non-empty locks', () => {
+  const r = makeRepo();
+  try {
+    const lock = plantFakeWorktreeLock(r.dir, 'nonempty', 60000);
+    writeFileSync(lock, 'bytes');
+    ageFile(lock, 60000);
+    assert.equal(sweepWorktreeIndexLocks(r.dir, { dry: true })[0].outcome, 'held');
+    assert.equal(existsSync(lock), true);
+  } finally {
+    r.cleanup();
+  }
+});
+
+for (const target of ['-C', '--git-dir='])
+  test(`5489 R2: external cwd with explicit ${target} target`, () => {
+    const r = makeRepo();
+    try {
+      const lockPath = indexLockPath(r.dir);
+      const args =
+        target === '-C'
+          ? `git -C ${r.dir} add file`
+          : `git --git-dir=${dirname(lockPath)} add file`;
+      const probe = defaultGitProcessProbe({
+        platform: 'linux',
+        readEnviron: () => '',
+        exec: () => `991007 0 ${args}`,
+        readCwd: () => r.dir + '-outside',
+      });
+      assert.equal(probe({ dir: r.dir, lockPath }).live, true);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+test('5489 R2: one sweep probe includes the later external worktree', () => {
+  const r = makeRepo();
+  const outside = makeRepo();
+  try {
+    const locks = ['first', 'later'].map((n) => plantFakeWorktreeLock(r.dir, n, 60000));
+    writeFileSync(join(dirname(locks[1]), 'gitdir'), join(outside.dir, '.git'));
+    let calls = 0;
+    const probe = defaultGitProcessProbe({
+      platform: 'linux',
+      readEnviron: () => '',
+      exec: () => {
+        calls++;
+        return '991007 0 git add file';
+      },
+      readCwd: () => outside.dir,
+    });
+    assert.ok(sweepWorktreeIndexLocks(r.dir, { probe }).every((row) => row.outcome === 'held'));
+    assert.equal(calls, 1);
+  } finally {
+    r.cleanup();
+    outside.cleanup();
+  }
+});
+
+test('5489 R3: explicit targets use boundaries, canonical paths and option positions', () => {
+  const r = makeRepo();
+  try {
+    const alias = r.dir + '-alias';
+    symlinkSync(r.dir, alias, 'dir');
+    try {
+      for (const [args, live] of [
+        [`git --git-dir=${r.dir}-old/.git add`, false],
+        [`git --git-dir=${r.dir}-old/.gitignore add`, false],
+        [`git commit -m '${r.dir}'`, false],
+        [`git add --work-tree=${r.dir}`, false],
+        [`git --git-dir='${alias}/.git' add`, true],
+        [`git --work-tree '${alias}' add`, true],
+        [`git -C '${basename(r.dir)}' add`, true],
+      ]) {
+        const probe = defaultGitProcessProbe({
+          platform: 'linux',
+          exec: () => `991007 0 ${args}`,
+          readCwd: () => dirname(r.dir),
+          readEnviron: () => '',
+        });
+        assert.equal(probe({ dir: r.dir, lockPath: indexLockPath(r.dir) }).live, live, args);
+      }
+    } finally {
+      unlinkSync(alias);
+    }
+  } finally {
+    r.cleanup();
+  }
+});
+test('5489 R3: environment targets and read failures', () => {
+  const r = makeRepo();
+  try {
+    for (const [env, code, cwd, live] of [
+      [`GIT_DIR=${r.dir}/.git`, null, '/unrelated', true],
+      [`GIT_WORK_TREE=${r.dir}`, null, '/unrelated', true],
+      [`GIT_INDEX_FILE=${r.dir}/.git/index`, null, '/unrelated', true],
+      [`GIT_DIR=${r.dir}-old/.git`, null, '/unrelated', false],
+      ['', 'ENOENT', r.dir, false],
+      ['', 'ESRCH', r.dir, false],
+      ['', 'EACCES', r.dir, true],
+      ['', 'EACCES', '/unrelated', false],
+    ]) {
+      const probe = defaultGitProcessProbe({
+        platform: 'linux',
+        exec: () => '991007 0 git add',
+        procExists: (path) => path === '/proc',
+        readCwd: () => cwd,
+        readEnviron: () => {
+          if (code) throw Object.assign(new Error(code), { code });
+          return env + '\0';
+        },
+      });
+      assert.equal(
+        probe({ dir: r.dir, lockPath: indexLockPath(r.dir) }).live,
+        live,
+        env || code + cwd,
+      );
+    }
+  } finally {
+    r.cleanup();
+  }
+});
+test('5489 R3: relative linked registration resolves against admin directory', () => {
+  const r = makeRepo(),
+    outside = makeRepo();
+  try {
+    const admin = join(r.dir, '.git/worktrees/external');
+    mkdirSync(admin, { recursive: true });
+    writeFileSync(join(admin, 'gitdir'), relative(admin, join(outside.dir, '.git')));
+    const probe = defaultGitProcessProbe({
+      platform: 'linux',
+      exec: () => '991007 0 git add',
+      readCwd: () => outside.dir,
+      readEnviron: () => '',
+    });
+    assert.equal(probe({ dir: r.dir, lockPath: join(admin, 'index.lock') }).live, true);
+  } finally {
+    r.cleanup();
+    outside.cleanup();
+  }
+});
+
+test('5489 R4: unreadable cwd or env retains other evidence and unknown cwd is live', () => {
+  for (const code of ['ENOENT', 'ESRCH']) {
+    for (const [cwdFails, args, env] of [
+      [true, 'git -C /checkout add', ''],
+      [true, 'git add', 'GIT_DIR=/checkout/.git'],
+      [true, 'git add', ''],
+      [false, 'git add', ''],
+    ]) {
+      const probe = defaultGitProcessProbe({
+        platform: 'linux',
+        procExists: () => true,
+        exec: () => `991007 0 ${args}`,
+        readCwd: () => {
+          if (cwdFails) throw Object.assign(new Error(code), { code });
+          return '/checkout';
+        },
+        readEnviron: () => {
+          if (!env) throw Object.assign(new Error(code), { code });
+          return env;
+        },
+      });
+      assert.equal(probe({ dir: '/checkout' }).live, true, code + args + env);
+    }
+  }
+});
+test('5489 R4: default readers without proc keep box-wide live evidence', () => {
+  const probe = defaultGitProcessProbe({
+    platform: 'linux',
+    procExists: () => false,
+    exec: () => '991007 0 git add',
+  });
+  assert.equal(probe({ dir: '/checkout' }).live, true);
+});
+test('5489 R4: unquoted ps targets with spaces retain boundaries and root spellings', () => {
+  const r = makeRepo();
+  const root = join(r.dir, '98 Hobby');
+  mkdirSync(root);
+  const alias = join(r.dir, 'alias Hobby');
+  symlinkSync(root, alias, 'dir');
+  try {
+    for (const spelling of [root, alias])
+      for (const option of ['-C ', '--git-dir=', '--git-dir ', '--work-tree=', '--work-tree '])
+        for (const suffix of ['', '/nested', '-other']) {
+          const probe = defaultGitProcessProbe({
+            platform: 'linux',
+            exec: () => `991007 0 git ${option}${spelling}${suffix} add`,
+            readCwd: () => r.dir + '-outside',
+            readEnviron: () => '',
+          });
+          assert.equal(
+            probe({ dir: spelling }).live,
+            suffix !== '-other',
+            option + spelling + suffix,
+          );
+        }
+  } finally {
+    r.cleanup();
+  }
 });

@@ -1,0 +1,31 @@
+{
+  "items": [
+    {
+      "id": "alpha",
+      "name": "Example Alpha",
+      "recommended": "approve",
+      "payload": {
+        "value": 11
+      },
+      "seedSha256": "2430f1a2ad2982d0067885488a4c89e21ad1d7c83b115ba8f1b20acc88dfaea8"
+    },
+    {
+      "id": "beta",
+      "name": "Example Beta",
+      "recommended": "approve",
+      "payload": {
+        "value": 22
+      },
+      "seedSha256": "2430f1a2ad2982d0067885488a4c89e21ad1d7c83b115ba8f1b20acc88dfaea8"
+    },
+    {
+      "id": "gamma",
+      "name": "Example Gamma",
+      "recommended": "hold",
+      "payload": {
+        "value": 33
+      },
+      "seedSha256": "2430f1a2ad2982d0067885488a4c89e21ad1d7c83b115ba8f1b20acc88dfaea8"
+    }
+  ]
+}

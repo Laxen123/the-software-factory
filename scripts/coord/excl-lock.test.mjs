@@ -1,5 +1,5 @@
 // scripts/excl-lock.test.mjs — unit tests for the shared O_EXCL lockfile
-// primitive behind landing-lock.mjs and battery-lock.mjs (plan 1678).
+// primitive behind battery-lock.mjs (plan 1678; the seed-lock caller retired in plan 5398).
 //
 // The invariant this file exists to defend: hardening this ONE implementation
 // hardens BOTH locks. The double-reap race test below is the acceptance
@@ -8,7 +8,7 @@
 // again silently miss the other.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -16,7 +16,12 @@ import {
   readExclusive,
   reapStaleExclusive,
   releaseOwned,
+  ageMinutes,
+  parseLockArgs,
 } from './excl-lock.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const tmpPath = () => join(mkdtempSync(join(tmpdir(), 'excl-lock-')), 'lock.json');
 
@@ -64,7 +69,7 @@ test('reapStaleExclusive: unique-target rename means only ONE of two racing reap
   // The rival's rename now finds nothing at the original path. If reap were unlink-based, this
   // second reaper would delete whatever FRESH lock the winner has since (re)created — the
   // classic double-reap race this function exists to close, for BOTH battery-lock's
-  // single-holder lock and landing-lock's registry meta-mutex.
+  // single-holder lock and the retired seed lock's registry meta-mutex.
   assert.equal(reapStaleExclusive(p, 'reaper-b'), false);
   assert.equal(existsSync(p), false);
 });
@@ -110,4 +115,42 @@ test('releaseOwned: a force-style predicate (always true) clears a corrupt/unpar
   const r = releaseOwned(p, () => true);
   assert.equal(r, 'RELEASED');
   assert.equal(existsSync(p), false);
+});
+
+// --- shared lock-CLI helpers (moved here from the retired same-PC seed lock, plan 5398) ---------
+const ISO = '2026-05-31T10:00:00.000Z';
+const minAfter = (min) => Date.parse(ISO) + min * 60000;
+const SPEC = Object.freeze({
+  label: 'demo-lock',
+  value: Object.freeze(['stale-min']),
+  boolean: Object.freeze(['force', 'wait']),
+});
+
+test('ageMinutes: whole minutes since iso; clamps ≥0; null on unparseable', () => {
+  assert.equal(ageMinutes(ISO, minAfter(40)), 40);
+  assert.equal(ageMinutes(ISO, minAfter(0)), 0);
+  assert.equal(ageMinutes(ISO, minAfter(-5)), 0);
+  assert.equal(ageMinutes('not-a-date', minAfter(10)), null);
+});
+test('parseLockArgs: booleans become true at end-of-args; value flags consume their value', () => {
+  const a = parseLockArgs(['acquire', 's', '--stale-min', '10', '--wait'], SPEC);
+  assert.equal(a.cmd, 'acquire');
+  assert.deepEqual(a.positionals, ['s']);
+  assert.equal(a.flags['stale-min'], '10');
+  assert.equal(a.flags.wait, true);
+});
+test('parseLockArgs: a leading boolean flag does not displace the subcommand', () => {
+  const a = parseLockArgs(['--force', 'release', 's'], SPEC);
+  assert.equal(a.cmd, 'release');
+  assert.deepEqual(a.positionals, ['s']);
+  assert.equal(a.flags.force, true);
+});
+test('parseLockArgs: an unknown flag throws loudly under the caller spec label', () => {
+  assert.throws(
+    () => parseLockArgs(['acquire', 's', '--waitt'], SPEC),
+    /demo-lock: unknown flag --waitt/,
+  );
+});
+test('parseLockArgs: there is no default spec', () => {
+  assert.throws(() => parseLockArgs(['acquire', 's']), /a flag spec is required/);
 });

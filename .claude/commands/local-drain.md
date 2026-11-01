@@ -1,13 +1,13 @@
 ---
-description: Run the autonomous LLM-orchestrator restricted to LOCALLY-EXECUTABLE plans — the two oracle lanes, both drain-claimable. Sonnet-lane plans are dispatched to Sonnet workers (worker tier follows the execModel stamp, plan 2567) exactly as /orchestrate; fable-lane plans (execModel: fable) are executed by THIS session inline under the thin-orchestrator doctrine, heavy-model sessions (Fable/Opus) only. A THIRD lane, execModel: sol (plan 3341, drain-claimable since plan 3461), is admitted under either oracle run and executed inline the same way as fable, with codex exec dispatches standing in for Sonnet subagents. Every plan stamped `cloudExec: true` is excluded in both dispatched lanes — left for the scheduled cloud drains. Identical loop, pacer, journal, and guardrails to /orchestrate. Runbook: docs/coord/local-drain-loop.md.
+description: "Run the autonomous LLM-orchestrator restricted to LOCALLY-EXECUTABLE plans, one Claude pool (`queue-drain --lane claude`; the old `--lane fable`/`--lane sonnet` are aliases, plan 4551). THIS session (heavy-model, Fable/Opus) orchestrates every pick under the Claude-lane doctrine: it reads the pick's dispatch verdict (whole-plan-worker: hand the plan to one Sonnet worker; orchestrator-held: work inline or dispatch helpers) and records its inline-vs-dispatch choice in the run notes. execModel: sol (plan 3341, drain-claimable since plan 3461) is unchanged: admitted under the same run and executed the same way, with codex exec dispatches standing in for Sonnet subagents. Every plan stamped `cloudExec: true` is excluded in the dispatched lanes, left for the scheduled cloud drains. Identical loop, pacer, journal, and guardrails to /orchestrate. Runbook: docs/coord/local-drain-loop.md."
 ---
 
 # /local-drain
 
 **Read `docs/coord/local-drain-loop.md` now and follow it exactly.** That file is the complete
-runbook — the two-lane local-only filter (`sol`, plan 3341's third lane, is drain-claimable
-since plan 3461 and is admitted lane-agnostically under either oracle run), the inline
-fable/sol-lane execution path, the batch-train path, and the boundary notes. It in turn sends you to
+runbook — the local-only filter over the one Claude pool (`sol`, drain-claimable since plan 3461, is
+admitted lane-agnostically), the per-pick dispatch-verdict execution path (inline or helpers
+for Claude-lane and sol picks), the batch-train path, and the boundary notes. It in turn sends you to
 `docs/coord/orchestrator-loop.md` for everything it does not override. This command file is a
 pointer stub and carries no doctrine of its own.
 

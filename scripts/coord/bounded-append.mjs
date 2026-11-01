@@ -1,8 +1,9 @@
 // scripts/coord/bounded-append.mjs — plan 4096 T1: the bounded capture buffer every queued
 // heavy-command runner shares, moved here from nightly-windows-suite.mjs (which re-exports it).
 //
-// The land spine's `runViaTestQueue` (scripts/coord/land/gates-runner.mjs) caps the output it
-// captures from a queued child with this; it used to reach it as `D.nightlyWindowsSuite.
+// The queued runners use this helper to cap child output; current callers include
+// scripts/done-worktree.mjs and scripts/project/battery-definitions.mjs. The land spine
+// previously reached it as `D.nightlyWindowsSuite.
 // boundedAppend` off the dependency container, because a core module may not import that
 // vetapp-only module. A pure string helper is core by nature, so it now lives here and the core
 // imports it directly — which is also what lets the `scriptsBattery` container group (named

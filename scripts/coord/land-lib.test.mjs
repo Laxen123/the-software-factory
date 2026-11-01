@@ -1,9 +1,10 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/land-lib.test.mjs (plan 355)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
-  mkdtempSync,
   writeFileSync,
   readFileSync,
   mkdirSync,
@@ -11,8 +12,6 @@ import {
   rmSync,
   readdirSync,
   utimesSync,
-  renameSync,
-  unlinkSync,
 } from 'node:fs';
 import { join, isAbsolute } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -21,10 +20,6 @@ import {
   landBranchViaEphemeral,
   landBranchViaCheckout,
   mergeBranchToMaster,
-  syncBranchOntoMaster,
-  classifyAheadRangeDiff,
-  inspectRebasedUnpushed,
-  recoverRebasedUnpushed,
   attributeConflict,
   formatConflictCulprits,
   unmergedPathsFromPorcelain,
@@ -39,8 +34,10 @@ import {
   sweepDeadLandRegistrations,
   worktreeAddCollisionFallback,
   rangePatchIdOnce,
-  graftedForeignCommits,
-  GraftCheckError,
+  rangePatchId,
+  cleanCatchUp,
+  catchUpDrift,
+  commitPatchIds,
   run,
   fetchOriginBeforePatchId,
   rangePatchIdOnceWithFetch,
@@ -52,15 +49,18 @@ import {
   isRetryablePushFailure,
   assertExpectedBranchTip,
   branchAlreadyLanded,
-  spineRebaseMarkerPath,
-  readSpineRebaseMarker,
-  rebaseStateKnownAbsent,
-  mutationKnownAbsent,
+  mergeTestOntoMaster,
+  mergeTreeWriteTree,
 } from './land-lib.mjs';
 import { indexLockPath } from './coord-git.mjs';
 import { classifyAllowlist } from './main-checkout-allowlist.mjs';
-import { sandbox } from '../_land-sandbox.mjs';
-import { makeNoRepoRoot } from '../test-helpers/no-repo-root.mjs';
+import { sandbox } from './_land-sandbox.mjs';
+// plan 4489 review r1: the sync push's hook budget (read at push-spawn time).
+// plan 5259 review 142267: the push-side red ladder's base choice (its CLI tests' own file,
+// gates-runner.test.mjs, is another task's surface; the hand-off half lives here beside T4's).
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // capture the thrown Error (assert.throws returns undefined, not the error)
 function caught(fn) {
@@ -858,7 +858,7 @@ test('plan 971: mergeBranchToMaster({syncMain:false}) lands on origin but does N
   assert.equal(s.g(s.main, ['rev-parse', 'master']), before);
 });
 
-test('plan 971: the default (syncMain omitted) STILL advances local master — every other caller is unchanged', () => {
+test('plan 971: the default (syncMain omitted) advances detached MAIN without reattaching master', () => {
   const s = sandbox();
   s.g(s.main, ['checkout', '-b', 'worktree-sd', 'origin/master']);
   writeFileSync(join(s.main, 'sd.txt'), 'feature\n');
@@ -870,7 +870,8 @@ test('plan 971: the default (syncMain omitted) STILL advances local master — e
   const sha = mergeBranchToMaster(s.main, 'worktree-sd', 'done sd'); // default syncMain:true
 
   // local master fast-forwarded up to the landed merge (the pre-971 contract)
-  assert.equal(s.g(s.main, ['rev-parse', 'master']), sha);
+  assert.equal(s.g(s.main, ['rev-parse', 'HEAD']), sha);
+  assert.equal(s.g(s.main, ['rev-parse', '--abbrev-ref', 'HEAD']), 'HEAD');
 });
 
 test('retries the whole merge on a non-ff race (origin moved mid-land)', () => {
@@ -912,13 +913,6 @@ test('classifyPushFailure retries ff-abort wording and preserves failed-to-push 
     ),
     'retry',
   );
-
-  const source = readFileSync(new URL('./land-lib.mjs', import.meta.url), 'utf8');
-  const start = source.indexOf('export function classifyPushFailure');
-  const end = source.indexOf('\nexport function ', start + 1);
-  const classifyPushFailureSource = source.slice(start, end === -1 ? source.length : end);
-  assert.match(classifyPushFailureSource, /isRetryablePushFailure\(e\)/);
-  assert.doesNotMatch(classifyPushFailureSource, /isRetryablePushFailure\(msg\)/);
 
   for (const message of [
     'fatal: Not possible to fast-forward, aborting.',
@@ -1022,7 +1016,7 @@ test('plan 2411: a non-retryable push failure (regex non-match) fails FAST on th
 
 // ── plan 495: mergeBranchToMaster — diverged-local-master guard (no half-land / no raw crash) ──
 
-test('plan 495: a diverged local master halts BEFORE the merge — branch NOT landed, typed error', () => {
+test('plan 5440: local divergence does not block the object merge and mirror refusal is typed', () => {
   const s = sandbox();
   // a feature branch on origin (as pickup-plan would push it)
   s.g(s.main, ['checkout', '-b', 'worktree-d', 'origin/master']);
@@ -1048,18 +1042,14 @@ test('plan 495: a diverged local master halts BEFORE the merge — branch NOT la
   const e = caught(() => mergeBranchToMaster(s.main, 'worktree-d', 'done d', { run: s.g, landFn }));
 
   // typed (.reason) → the spine converts to a recoverable LAND_BLOCKED seam, never a raw crash
-  assert.equal(e.reason, 'unpushed-master');
-  // the branch must NOT have been merged — no half-land
-  assert.equal(landFnCalled, false, 'branch must NOT be merged when local master diverged');
+  assert.equal(e.reason, 'master-diverged-post-land');
+  assert.equal(landFnCalled, true, 'the object merge does not depend on MAIN checkout state');
   s.g(s.main, ['fetch', 'origin']);
-  assert.equal(
-    s.g(s.main, ['rev-parse', 'origin/master']),
-    originBefore,
-    'origin/master must be unchanged — the branch did not land',
-  );
+  assert.notEqual(s.g(s.main, ['rev-parse', 'origin/master']), originBefore);
+  assert.equal(s.g(s.main, ['rev-parse', '--abbrev-ref', 'HEAD']), 'HEAD');
 });
 
-test('plan 495: a normal (synced) land merges the branch AND fast-forwards local master', () => {
+test('plan 495: a normal (synced) land merges the branch AND fast-forwards detached MAIN', () => {
   const s = sandbox();
   s.g(s.main, ['checkout', '-b', 'worktree-n', 'origin/master']);
   writeFileSync(join(s.main, 'n.txt'), 'n\n');
@@ -1077,11 +1067,12 @@ test('plan 495: a normal (synced) land merges the branch AND fast-forwards local
     'origin/master advanced to the merge',
   );
   assert.equal(
-    s.g(s.main, ['rev-parse', 'master']),
+    s.g(s.main, ['rev-parse', 'HEAD']),
     sha,
-    'local master fast-forwarded to the landed tip',
+    'detached MAIN fast-forwarded to the landed tip',
   );
-  assert.match(s.g(s.main, ['log', 'master', '--oneline']), /Merge worktree-n/);
+  assert.match(s.g(s.main, ['log', 'HEAD', '--oneline']), /Merge worktree-n/);
+  assert.equal(s.g(s.main, ['rev-parse', '--abbrev-ref', 'HEAD']), 'HEAD');
 });
 
 test('plan 495: a divergence appearing AFTER the land surfaces a typed seam (branch already on origin), not a raw crash', () => {
@@ -1114,7 +1105,7 @@ test('plan 495: a divergence appearing AFTER the land surfaces a typed seam (bra
 
 // ── plan 502: resume-after-merge — the re-merge is skipped, not re-run ──
 
-test('plan 502: a resume after the branch already landed SKIPS the re-merge and syncs local master', () => {
+test('plan 502: a resume after the branch already landed SKIPS the re-merge and syncs detached MAIN', () => {
   const s = sandbox();
   s.g(s.main, ['checkout', '-b', 'worktree-r', 'origin/master']);
   writeFileSync(join(s.main, 'r.txt'), 'r\n');
@@ -1151,9 +1142,9 @@ test('plan 502: a resume after the branch already landed SKIPS the re-merge and 
   assert.equal(merges.length, 1, 'exactly ONE merge commit for the branch');
   assert.equal(sha2, sha1, 'the skip returns the ORIGINAL merge sha (for the archive note)');
   assert.equal(
-    s.g(s.main, ['rev-parse', 'master']),
+    s.g(s.main, ['rev-parse', 'HEAD']),
     originAfterFirst,
-    'local master synced to the landed tip',
+    'detached MAIN synced to the landed tip',
   );
 });
 
@@ -1225,117 +1216,6 @@ function mergeBearingSetup() {
   return s;
 }
 
-test('plan 507: a merge-bearing branch syncs via ONE freshen-merge — prior resolutions never re-fought', () => {
-  const s = mergeBearingSetup();
-  // the OLD rebase path would stop on a.txt here (replaying "branch work" onto the
-  // sibling edit discards the freshen-merge's resolution); the freshen-merge must not.
-  const r = syncBranchOntoMaster(s.main, 'worktree-m');
-
-  assert.equal(r.mergeBearing, true, 'merge-bearing history detected');
-  assert.equal(r.conflicted, false, 'no conflict — the prior resolution is shared history');
-  assert.equal(r.pushBlocked, undefined);
-  // branch now contains origin/master and keeps the author resolution
-  s.g(s.main, ['merge-base', '--is-ancestor', 'origin/master', 'HEAD']);
-  // autocrlf-tolerant: Windows checkouts rewrite the working copy to CRLF
-  assert.equal(
-    readFileSync(join(s.main, 'a.txt'), 'utf8').replace(/\r/g, ''),
-    'author resolution\n',
-  );
-  // and was pushed (the land merges origin/<branch>)
-  assert.equal(s.g(s.main, ['rev-parse', 'origin/worktree-m']), s.g(s.main, ['rev-parse', 'HEAD']));
-  // the land itself completes — ONE invocation end-to-end, no manual conflict resolution
-  s.g(s.main, ['checkout', 'master']);
-  const sha = landBranchViaEphemeral(s.main, 'worktree-m', 'done m');
-  s.g(s.main, ['fetch', 'origin']);
-  assert.equal(s.g(s.main, ['rev-parse', 'origin/master']), sha);
-  assert.match(s.g(s.main, ['log', 'origin/master', '--oneline']), /Merge worktree-m/);
-});
-
-test('plan 507: a LINEAR branch keeps the plain rebase — history stays linear', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-l', 'origin/master']);
-  writeFileSync(join(s.main, 'lin.txt'), 'feature\n');
-  s.g(s.main, ['add', 'lin.txt']);
-  s.g(s.main, ['commit', '-m', 'linear feat']);
-  s.g(s.main, ['push', 'origin', 'worktree-l']);
-  // master advances (non-conflicting)
-  s.g(s.main, ['checkout', 'master']);
-  writeFileSync(join(s.main, 'other.txt'), 'sibling\n');
-  s.g(s.main, ['add', 'other.txt']);
-  s.g(s.main, ['commit', '-m', 'sibling landing']);
-  s.g(s.main, ['push', 'origin', 'master']);
-  s.g(s.main, ['checkout', 'worktree-l']);
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-l');
-
-  assert.equal(r.mergeBearing, false);
-  assert.equal(r.conflicted, false);
-  // rebased, not merged: no merge commits on the branch, parent IS origin/master
-  assert.equal(s.g(s.main, ['rev-list', '--merges', 'origin/master..HEAD']), '');
-  assert.equal(s.g(s.main, ['rev-parse', 'HEAD^']), s.g(s.main, ['rev-parse', 'origin/master']));
-});
-
-test('plan 2433: syncBranchOntoMaster returns rebasedOntoSha — the origin/master tip resolved right after its own fetch, immune to a LATER sibling push', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-p', 'origin/master']);
-  writeFileSync(join(s.main, 'p.txt'), 'feature\n');
-  s.g(s.main, ['add', 'p.txt']);
-  s.g(s.main, ['commit', '-m', 'feature work']);
-  s.g(s.main, ['push', 'origin', 'worktree-p']);
-  // master advances (non-conflicting) BEFORE the sync — this is the tip the sync must record
-  advanceMaster(s, 'other.txt', 'sibling\n', 'worktree-p');
-  const tipAtSync = s.g(s.main, ['rev-parse', 'origin/master']);
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-p');
-  assert.equal(r.conflicted, false);
-  assert.equal(
-    r.rebasedOntoSha,
-    tipAtSync,
-    'records the tip resolved right after fetch — the sha the rebase actually ran against',
-  );
-
-  // a SIBLING land completes AFTER the sync returned (simulating the plan-2391 incident's
-  // freshen->lint window) — the already-returned rebasedOntoSha must not retroactively track it.
-  advanceMaster(s, 'other2.txt', 'sibling 2\n', 'worktree-p');
-  assert.notEqual(
-    r.rebasedOntoSha,
-    s.g(s.main, ['rev-parse', 'origin/master']),
-    'the interleaved sibling land moved the live ref — the captured sha stays pinned to the old tip',
-  );
-});
-
-test('plan 507: a GENUINELY-new conflict on a merge-bearing branch surfaces once, held for the author', () => {
-  const s = mergeBearingSetup();
-  // master advances a THIRD time, conflicting with the author resolution of a.txt
-  s.g(s.main, ['checkout', 'master']);
-  s.g(s.main, ['pull', 'origin', 'master']);
-  writeFileSync(join(s.main, 'a.txt'), 'sibling edit 3\n');
-  s.g(s.main, ['add', 'a.txt']);
-  s.g(s.main, ['commit', '-m', 'sibling landing 3']);
-  s.g(s.main, ['push', 'origin', 'master']);
-  s.g(s.main, ['checkout', 'worktree-m']);
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-m');
-
-  assert.equal(r.conflicted, true, 'a genuinely-new conflict still surfaces');
-  assert.equal(r.mergeBearing, true);
-  assert.equal(r.conflictCommits, 1, 'a merge is ONE pass — never escalates to REBASE_UGLY');
-  // the worktree is mid-merge for the author (MERGE_HEAD present), per the holding seam
-  s.g(s.main, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']);
-  // author resolves + concludes the merge (what --resume LAND_BLOCKED_HOLDING expects)…
-  writeFileSync(join(s.main, 'a.txt'), 'author resolution 2\n');
-  s.g(s.main, ['add', 'a.txt']);
-  s.g(s.main, ['commit', '-m', 'freshen (resolved 2)']);
-  s.g(s.main, ['push', 'origin', 'worktree-m']);
-  // …and a RE-RUN of the sync is an idempotent no-op (the rebase path re-fought here)
-  const r2 = syncBranchOntoMaster(s.main, 'worktree-m');
-  assert.equal(r2.conflicted, false, 're-run after resolution must not re-fight');
-  s.g(s.main, ['checkout', 'master']);
-  const sha = landBranchViaEphemeral(s.main, 'worktree-m', 'done m');
-  s.g(s.main, ['fetch', 'origin']);
-  assert.equal(s.g(s.main, ['rev-parse', 'origin/master']), sha);
-});
-
 // ── plan 768: the ephemeral land push skips the master-push pre-push hook ──
 // The ephemeral worktree is a throwaway detached checkout off origin/master with
 // NO node_modules, so the real master-landing hook's pnpm-based gates (`pnpm exec
@@ -1388,39 +1268,6 @@ test('plan 768: an ephemeral land push does NOT run the master-push pre-push hoo
     'origin/master advanced to the merge — the hook did not block the land',
   );
   assert.match(s.g(s.main, ['log', 'origin/master', '--oneline']), /Merge worktree-h/);
-});
-
-// ── plan 988: preflight self-recovers a rebased-but-unpushed branch ──
-// A crashed prior land can rebase the worktree branch onto an advanced origin/master
-// and die before pushing — origin/<branch> stays at the pre-crash rebase, so the next
-// land's preflight sees `origin/<branch>..<branch>` non-empty and would hard-fail
-// "branch has unpushed commits" even though it is the SAME reviewed diff on a newer base.
-
-test('plan 988: classifyAheadRangeDiff — all "=" entries ⇒ rebase-unpushed (pure rebase)', () => {
-  const rd =
-    '1:  ab01234 = 1:  cd56789 first work commit\n' +
-    '2:  ef0abcd = 2:  12def34 second work commit\n';
-  assert.equal(classifyAheadRangeDiff(rd), 'rebase-unpushed');
-});
-
-test('plan 988: classifyAheadRangeDiff — a ">" (commit only local) ⇒ new-work (block)', () => {
-  const rd =
-    '1:  ab01234 = 1:  cd56789 work commit\n' + '-:  ------- > 2:  99aa88b NEW unpushed commit\n';
-  assert.equal(classifyAheadRangeDiff(rd), 'new-work');
-});
-
-test('plan 988: classifyAheadRangeDiff — a "!" (patch changed) ⇒ new-work (block)', () => {
-  assert.equal(classifyAheadRangeDiff('1:  ab01234 ! 1:  cd56789 amended commit'), 'new-work');
-});
-
-test('plan 988: classifyAheadRangeDiff — a "<" (commit dropped) ⇒ new-work (block)', () => {
-  assert.equal(classifyAheadRangeDiff('1:  ab01234 < -:  ------- dropped commit'), 'new-work');
-});
-
-test('plan 988: classifyAheadRangeDiff — empty / unparseable ⇒ new-work (conservative)', () => {
-  assert.equal(classifyAheadRangeDiff(''), 'new-work');
-  assert.equal(classifyAheadRangeDiff('  \n  '), 'new-work');
-  assert.equal(classifyAheadRangeDiff('garbage line that is not a range-diff entry'), 'new-work');
 });
 
 // ── plan 2471: land-lib's shared run() helper retries the fetch-side ref-CAS race ───────────
@@ -1480,92 +1327,6 @@ function advanceMaster(s, file, content, branch) {
   s.g(s.main, ['push', 'origin', 'master']);
   s.g(s.main, ['checkout', branch]);
 }
-
-test('plan 988: a rebased-but-unpushed branch self-recovers, then syncBranchOntoMaster lands it', () => {
-  const s = sandbox();
-  // a feature branch with work, pushed (as pickup-plan would push it)
-  s.g(s.main, ['checkout', '-b', 'worktree-r', 'origin/master']);
-  writeFileSync(join(s.main, 'work.txt'), 'work\n');
-  s.g(s.main, ['add', 'work.txt']);
-  s.g(s.main, ['commit', '-m', 'feat work']);
-  s.g(s.main, ['push', 'origin', 'worktree-r']);
-  const originBeforeCrash = s.g(s.main, ['rev-parse', 'origin/worktree-r']);
-
-  // a sibling advances origin/master, then a crashed land rebases the branch onto it
-  // but DIES before pushing the rebased tip (origin/worktree-r stays at originBeforeCrash).
-  advanceMaster(s, 'sibling.txt', 'sibling\n', 'worktree-r');
-  s.g(s.main, ['fetch', 'origin']);
-  s.g(s.main, ['rebase', 'origin/master']); // local ahead of origin/worktree-r, NOT pushed
-  assert.ok(
-    s.g(s.main, ['rev-list', 'origin/worktree-r..worktree-r']),
-    'precondition: local is ahead of origin (the crashed rebase)',
-  );
-
-  // plan 3503 gpt-review round 2 (84f6f3): prep's no-fetch inspection and recovery's fetched
-  // inspection are the SAME read-only classifier. With identical refs they must return the same
-  // verdict, and neither may mutate the worktree/branch before recovery deliberately resets it.
-  const localRebasedTip = s.g(s.main, ['rev-parse', 'worktree-r']);
-  const prepInspection = inspectRebasedUnpushed(s.main, 'worktree-r', { mayFetch: false });
-  const recoveryInspection = inspectRebasedUnpushed(s.main, 'worktree-r', { mayFetch: true });
-  assert.equal(prepInspection.classification, 'rebase-unpushed');
-  assert.equal(recoveryInspection.classification, prepInspection.classification);
-  assert.equal(s.g(s.main, ['rev-parse', 'worktree-r']), localRebasedTip);
-
-  const rec = recoverRebasedUnpushed(s.main, 'worktree-r');
-  assert.equal(rec.ahead, true);
-  assert.equal(rec.recovered, true, 'a pure rebase of the SAME work is auto-recoverable');
-  // the branch was reset back to origin/worktree-r (the pre-crash rebase) — no new work lost
-  assert.equal(s.g(s.main, ['rev-parse', 'worktree-r']), originBeforeCrash);
-
-  // and a plain re-run now lands: branch-sync redoes the rebase onto the live master + pushes
-  const sync = syncBranchOntoMaster(s.main, 'worktree-r');
-  assert.equal(sync.conflicted, false);
-  assert.equal(sync.pushBlocked, undefined);
-  s.g(s.main, ['fetch', 'origin']);
-  assert.equal(
-    s.g(s.main, ['rev-parse', 'origin/worktree-r']),
-    s.g(s.main, ['rev-parse', 'worktree-r']),
-    'origin/<branch> == local after the recovered land — no unpushed state remains',
-  );
-  // the rebased branch sits on top of the advanced origin/master
-  s.g(s.main, ['merge-base', '--is-ancestor', 'origin/master', 'worktree-r']);
-});
-
-test('plan 988: a genuinely-new unpushed commit is NOT auto-recovered (safety check preserved)', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-n', 'origin/master']);
-  writeFileSync(join(s.main, 'w.txt'), 'w\n');
-  s.g(s.main, ['add', 'w.txt']);
-  s.g(s.main, ['commit', '-m', 'feat w']);
-  s.g(s.main, ['push', 'origin', 'worktree-n']);
-
-  // a NEW unpushed commit (real un-reviewed work) — NOT a rebase of origin's work
-  writeFileSync(join(s.main, 'new.txt'), 'new unpushed\n');
-  s.g(s.main, ['add', 'new.txt']);
-  s.g(s.main, ['commit', '-m', 'NEW unpushed work']);
-  const tipBefore = s.g(s.main, ['rev-parse', 'worktree-n']);
-
-  const rec = recoverRebasedUnpushed(s.main, 'worktree-n');
-  assert.equal(rec.ahead, true);
-  assert.equal(rec.recovered, false, 'real unpushed work must still block');
-  assert.ok(rec.aheadShas, 'the blocking reason carries the unpushed sha(s)');
-  // the branch was NOT reset — the new commit is intact (no silent data loss)
-  assert.equal(s.g(s.main, ['rev-parse', 'worktree-n']), tipBefore);
-  assert.match(s.g(s.main, ['log', '--oneline']), /NEW unpushed work/);
-});
-
-test('plan 988: a branch already in sync (origin == local) is a no-op (ahead:false)', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-s', 'origin/master']);
-  writeFileSync(join(s.main, 's.txt'), 's\n');
-  s.g(s.main, ['add', 's.txt']);
-  s.g(s.main, ['commit', '-m', 'feat s']);
-  s.g(s.main, ['push', 'origin', 'worktree-s']);
-
-  const rec = recoverRebasedUnpushed(s.main, 'worktree-s');
-  assert.equal(rec.ahead, false);
-  assert.equal(rec.recovered, undefined);
-});
 
 // ── plan 1000 Task 3: name the real culprit on a seed/builder land conflict ──
 const NUL = '\u0000';
@@ -1664,929 +1425,6 @@ test('unmergedPathsFromPorcelain: empty / clean status yields no paths', () => {
   assert.deepEqual(unmergedPathsFromPorcelain(' M only-modified.txt\n?? new.txt'), []);
 });
 
-test('syncBranchOntoMaster: a real conflict names the sibling plan that landed the file', () => {
-  const s = sandbox();
-  // a shared file on master both branches will edit
-  writeFileSync(join(s.main, 'shared.py'), 'base\n');
-  s.g(s.main, ['add', 'shared.py']);
-  s.g(s.main, ['commit', '-m', 'add shared.py']);
-  s.g(s.main, ['push', 'origin', 'master']);
-  // OUR branch (linear) edits shared.py
-  s.g(s.main, ['checkout', '-b', 'worktree-mine', 'origin/master']);
-  writeFileSync(join(s.main, 'shared.py'), 'MY EDIT\n');
-  s.g(s.main, ['add', 'shared.py']);
-  s.g(s.main, ['commit', '-m', 'mine edits shared.py']);
-  s.g(s.main, ['push', 'origin', 'worktree-mine']);
-  // a SIBLING plan lands a CONFLICTING edit via a --no-ff merge with the canonical
-  // spine subject — its OWN work-commit subject carries no plan id; only the merge does.
-  s.g(s.main, ['checkout', '-b', 'worktree-993-chainx-gaps', 'origin/master']);
-  writeFileSync(join(s.main, 'shared.py'), 'SIBLING 993 EDIT\n');
-  s.g(s.main, ['add', 'shared.py']);
-  s.g(s.main, ['commit', '-m', 'price(chainx): rewrite gaps']); // NO plan id in this subject
-  s.g(s.main, ['checkout', 'master']);
-  s.g(s.main, [
-    'merge',
-    '--no-ff',
-    'worktree-993-chainx-gaps',
-    '-m',
-    'Merge worktree-993-chainx-gaps: done 993-chainx-gaps',
-  ]);
-  s.g(s.main, ['push', 'origin', 'master']);
-  // sync OUR branch onto the advanced master → conflict on shared.py
-  s.g(s.main, ['checkout', 'worktree-mine']);
-
-  const reb = syncBranchOntoMaster(s.main, 'worktree-mine');
-
-  assert.equal(reb.conflicted, true);
-  assert.ok(Array.isArray(reb.culprits), 'culprits must be an array');
-  const py = reb.culprits.find((c) => c.path === 'shared.py');
-  assert.ok(py, 'shared.py must appear in culprits');
-  assert.deepEqual(
-    py.plans.map((p) => p.id),
-    ['993'],
-    'the conflict must be attributed to plan 993 (the landing merge)',
-  );
-  // plan 3090: a genuine conflict keeps the UNCHANGED shape — it must never also carry
-  // the non-conflict syncFailed marker.
-  assert.equal(reb.syncFailed, undefined, 'a genuine conflict must not carry syncFailed');
-  // plan 3974 T2a: a real conflict is the author's halt — it must never be retried or
-  // auto-continued, so it burns zero retries.
-  assert.equal(reb.lockRetry, 0, 'a genuine conflict must not be retried');
-  // plan 3974 T2b: a genuine conflict must never carry the classifier's own
-  // status-unreadable marker — the two halts are distinct and the public result never
-  // leaks the internal statusUnknown field either way.
-  assert.ok(!reb.statusUnknown, 'a genuine conflict must not read as an unreadable status');
-});
-
-// ── plan 3090: a non-conflict rebase/freshen failure must not read as a clean sync ──
-// A rebase that fails WITHOUT leaving unmerged paths (index.lock/ref-lock race, rerere
-// failure, hook error, killed child) used to return `conflicted: false` with no failure
-// marker at all — rebaseSeam then read `!r.conflicted` as "nothing to report" and the
-// caller proceeded as though the sync had succeeded, with the branch never actually
-// rebased or pushed. Deterministically reproduced here: pre-creating a `rebase-merge`
-// directory in the gitdir makes git itself refuse to START the rebase ("It seems that
-// there is already a rebase-merge directory") — a clean-tree, non-conflict failure.
-test('plan 3090: a non-conflict rebase failure (stale rebase-merge dir) returns syncFailed, not a false-clean read', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-nc', 'origin/master']);
-  writeFileSync(join(s.main, 'nc.txt'), 'feature\n');
-  s.g(s.main, ['add', 'nc.txt']);
-  s.g(s.main, ['commit', '-m', 'feature work']);
-  s.g(s.main, ['push', 'origin', 'worktree-nc']);
-  // master advances (non-conflicting) so the rebase has something to replay
-  advanceMaster(s, 'other.txt', 'sibling\n', 'worktree-nc');
-
-  // Resolve the gitdir via `git rev-parse --git-dir` rather than assuming `.git` is a
-  // directory — the worktree consuming this seam may be a LINKED worktree, whose
-  // git-dir is an absolute path elsewhere (`.../worktrees/<name>`), not a relative `.git`.
-  const gitDir = s.g(s.main, ['rev-parse', '--git-dir']);
-  const gitDirAbs = isAbsolute(gitDir) ? gitDir : join(s.main, gitDir);
-  mkdirSync(join(gitDirAbs, 'rebase-merge'), { recursive: true });
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-nc');
-
-  assert.equal(r.conflicted, false, 'no unmerged paths — the working tree was never touched');
-  assert.equal(
-    r.syncFailed,
-    true,
-    'a non-conflict rebase failure must be flagged, not silently clean',
-  );
-  assert.ok(
-    r.syncDetail && r.syncDetail.length > 0,
-    'syncDetail carries the captured git output for diagnosis',
-  );
-  assert.equal(r.pushBlocked, undefined);
-  // plan 3974 T2a: this failure shape ("already a rebase-merge directory") matches neither
-  // LOCK_RX nor the rescheduled-pick hint, so it must never burn a retry either.
-  assert.equal(r.lockRetry, 0, 'a non-lock, non-reschedule failure must not be retried');
-});
-
-// ── plan 3974 T2a: bounded retry around a rebase/merge that lost the shared worktree's
-// index.lock to a sibling reader (a poller's `git status`, observed live 2026-09-12 on plan
-// 3941's land) — instead of the pre-existing `LAND_BLOCKED` misclassification above.
-
-test('plan 3974 T2a: a transient index.lock that clears mid-retry succeeds (no syncFailed) and tallies lockRetry', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-lockretry', 'origin/master']);
-  writeFileSync(join(s.main, 'work.txt'), 'feature\n');
-  s.g(s.main, ['add', 'work.txt']);
-  s.g(s.main, ['commit', '-m', 'feature work']);
-  s.g(s.main, ['push', 'origin', 'worktree-lockretry']);
-  // master advances (non-conflicting) so the rebase has something to replay
-  advanceMaster(s, 'other.txt', 'sibling\n', 'worktree-lockretry');
-
-  // A real pre-placed lock file races against syncBranchOntoMaster's OWN preliminary git calls
-  // (fetch, the plan-3080 graft check, mergeBearing, merge-base) before it ever reaches the
-  // rebase — on a loaded box those alone can run past a short clearing delay, making the very
-  // first rebase attempt land AFTER the lock is already gone (an accidental zero-retry pass,
-  // not a proof of anything). A narrow injectable counter removes that timing dependency
-  // entirely: the first two calls throw the REAL captured index.lock wording, and the third
-  // performs the REAL rebase (the exact command production's own runRebaseOrMerge would run) —
-  // only the FAILURE COUNT is synthetic, the eventual git operation is real.
-  const onto = s.g(s.main, ['rev-parse', 'origin/master']);
-  let calls = 0;
-  const flakyThenReal = () => {
-    calls++;
-    if (calls <= 2) {
-      const e = new Error('rebase failed');
-      e.stderr = "error: Unable to create '.git/index.lock': File exists.\n";
-      throw e;
-    }
-    execFileSync('git', ['-C', s.main, 'rebase', onto], { encoding: 'utf8' });
-  };
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-lockretry', { _rebaseOrMerge: flakyThenReal });
-
-  assert.equal(calls, 3, 'two failures then the real rebase on the third call');
-  assert.equal(r.syncFailed, undefined, 'a transient lock that clears must not read as syncFailed');
-  assert.equal(r.conflicted, false);
-  assert.equal(r.lockRetry, 2, 'exactly the two retries that preceded the successful attempt');
-  assert.equal(r.pushBlocked, undefined, 'the retried rebase must still reach the push');
-});
-
-test('plan 3974 T2a: exhausted lock retries still return syncFailed (unchanged message), lockRetry counts every try', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-lockexhaust', 'origin/master']);
-  writeFileSync(join(s.main, 'work.txt'), 'feature\n');
-  s.g(s.main, ['add', 'work.txt']);
-  s.g(s.main, ['commit', '-m', 'feature work']);
-  s.g(s.main, ['push', 'origin', 'worktree-lockexhaust']);
-  advanceMaster(s, 'other.txt', 'sibling\n', 'worktree-lockexhaust');
-
-  // A lock that NEVER clears — every attempt (the first + every retry) hits the same
-  // LOCK_RX-matching failure, so the bounded budget must exhaust to the existing syncFailed
-  // classification rather than spin forever.
-  let calls = 0;
-  const alwaysLocked = () => {
-    calls++;
-    const e = new Error('rebase failed');
-    e.stderr = "error: Unable to create '.git/index.lock': File exists.\n";
-    throw e;
-  };
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-lockexhaust', { _rebaseOrMerge: alwaysLocked });
-
-  assert.equal(r.conflicted, false);
-  assert.equal(
-    r.syncFailed,
-    true,
-    'exhausted retries fall through to the existing syncFailed shape',
-  );
-  assert.match(r.syncDetail, /index\.lock/i);
-  assert.ok(r.lockRetry >= 5, 'the bounded retry budget (≤5 tries) must be fully spent');
-  assert.equal(calls, r.lockRetry + 1, 'one initial attempt plus one call per retry');
-});
-
-// ── plan 3974 T2b: classifier hardening (gpt-review 6155b4/124aae/6b2dfc/547d0a/71a161) —
-// the status read that decides conflicted-vs-not must not itself take the index lock this
-// whole loop exists to survive, must not let its own failure escape uncaught, and a
-// merge-bearing retry must clear a leftover MERGE_HEAD before restarting. ──
-
-test('plan 3974 T2b: classifyFailure reads status via a lock-free, self-contained probe', () => {
-  const source = readFileSync(new URL('./land-lib.mjs', import.meta.url), 'utf8');
-  const start = source.indexOf('const classifyFailure = (e) => {');
-  assert.ok(start !== -1, 'classifyFailure must exist in land-lib.mjs');
-  const end = source.indexOf('// plan 3974 T2a: bounded retry loop.', start);
-  assert.ok(end !== -1 && end > start, 'the retry loop must follow classifyFailure');
-  const body = source.slice(start, end);
-
-  // --no-optional-locks is a GLOBAL option and must precede the subcommand, or git treats
-  // it as a `status` pathspec instead of skipping the lock for this read.
-  assert.match(
-    body,
-    /tryRun\(wtPath, \['--no-optional-locks', 'status', '--porcelain'\]\)/,
-    'the status read must ask git to skip the index lock, ordered before the subcommand',
-  );
-  // never the lock-retrying run()/gitWithLockRetry wrapper — its own wait-for-lock pre-poll
-  // would otherwise still sit and wait on the very lock this read no longer needs.
-  assert.doesNotMatch(
-    body,
-    /\brun\(wtPath, \['status'/,
-    'the status read must not go through the lock-retrying run() wrapper',
-  );
-  // and it must be wrapped in its OWN try/catch so a failure here cannot escape uncaught
-  // and skip the lockish/resumable decision below.
-  assert.match(
-    body,
-    /try\s*\{\s*\n\s*status = tryRun\(wtPath, \['--no-optional-locks'/,
-    'the status read sits inside its own try',
-  );
-  assert.match(body, /catch \(statusErr\)/, 'the status read has a dedicated catch');
-  assert.match(body, /statusUnknown = true/, 'a failed read is flagged, not silently swallowed');
-});
-
-test('plan 3974 T2b: a lock-shaped failure whose OWN status read fails halts contained — never retried, never misread as a conflict', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-statusfail', 'origin/master']);
-  writeFileSync(join(s.main, 'work.txt'), 'feature\n');
-  s.g(s.main, ['add', 'work.txt']);
-  s.g(s.main, ['commit', '-m', 'feature work']);
-  s.g(s.main, ['push', 'origin', 'worktree-statusfail']);
-  advanceMaster(s, 'other.txt', 'sibling\n', 'worktree-statusfail');
-
-  const gitDir = s.g(s.main, ['rev-parse', '--git-dir']);
-  const gitDirAbs = isAbsolute(gitDir) ? gitDir : join(s.main, gitDir);
-  const indexPath = join(gitDirAbs, 'index');
-  const indexBackup = join(gitDirAbs, 'index.bak-3974');
-
-  // `_rebaseOrMerge` is the ONLY injectable seam in this module (grep `_git`/`opts.` in
-  // land-lib.mjs: the module-local `tryRun` the classifier's status read goes through takes
-  // no opts) — there is no way to fake classifyFailure's OWN status call directly. The
-  // deterministic route verified by hand (replacing `.git/index` with a directory) is real
-  // filesystem state `git status`/`git --no-optional-locks status` refuses to read ("index
-  // file smaller than expected") while `rev-parse`/`rev-list`/`merge-base`/`for-each-ref` —
-  // every git call this function makes BEFORE the rebase/merge attempt, plus the classifier's
-  // own best-effort conflictCommits count — tolerate it untouched. Corrupting the index from
-  // INSIDE the override (the exact moment the real attempt would run) means every earlier real
-  // call (fetch, the graft check, mergeBearing detection, merge-base) has already succeeded
-  // normally, so only the classifier's status read is exercised.
-  let calls = 0;
-  const failAndBreakStatus = () => {
-    calls++;
-    renameSync(indexPath, indexBackup);
-    mkdirSync(indexPath);
-    const e = new Error('rebase failed');
-    e.stderr = "error: Unable to create '.git/index.lock': File exists.\n";
-    throw e;
-  };
-
-  let r;
-  try {
-    r = syncBranchOntoMaster(s.main, 'worktree-statusfail', {
-      _rebaseOrMerge: failAndBreakStatus,
-    });
-  } finally {
-    // restore for hygiene even though this sandbox dir is disposable
-    try {
-      rmSync(indexPath, { recursive: true, force: true });
-      renameSync(indexBackup, indexPath);
-    } catch {
-      /* best-effort cleanup */
-    }
-  }
-
-  assert.equal(calls, 1, 'the classifier halts on the first failure — it must never be retried');
-  assert.equal(
-    r.syncFailed,
-    true,
-    'an unreadable tree halts as syncFailed, never a false-clean read',
-  );
-  assert.equal(
-    r.conflicted,
-    false,
-    'never misclassified as a conflict — that would run culprit attribution over garbage',
-  );
-  assert.equal(r.lockRetry, 0, 'no retry attempted despite the lock-shaped stderr');
-  assert.match(
-    r.syncDetail,
-    /<status unreadable:/,
-    'syncDetail names the unreadable-status marker',
-  );
-});
-
-test('plan 3974 T2b: a lock-shaped failure on a merge-bearing branch aborts a leftover MERGE_HEAD before restarting the merge', () => {
-  const s = mergeBearingSetup();
-  const gitDir = s.g(s.main, ['rev-parse', '--git-dir']);
-  const gitDirAbs = isAbsolute(gitDir) ? gitDir : join(s.main, gitDir);
-  const onto = s.g(s.main, ['rev-parse', 'origin/master']);
-
-  // Building a REAL left-behind MERGE_HEAD by racing an actual index.lock against an actual
-  // `git merge` is timing-dependent (verified by hand: a lock present from before the merge
-  // starts makes git fail before it ever writes MERGE_HEAD — there is no reproducible window
-  // to land inside it). Writing MERGE_HEAD directly reproduces the SAME state the comment in
-  // land-lib.mjs documents as ambiguous by construction: `mergeHeadExists` is a bare
-  // `rev-parse -q --verify MERGE_HEAD`, and `git merge --abort` recovers from it exactly the
-  // same way, regardless of whether MERGE_HEAD was left by git itself mid-merge or written by
-  // hand — verified by hand: a hand-written MERGE_HEAD aborts cleanly and a following real
-  // merge then succeeds.
-  let calls = 0;
-  const lockThenRealMerge = () => {
-    calls++;
-    if (calls === 1) {
-      writeFileSync(join(gitDirAbs, 'MERGE_HEAD'), `${onto}\n`);
-      const e = new Error('merge failed');
-      e.stderr = "error: Unable to create '.git/index.lock': File exists.\n";
-      throw e;
-    }
-    // second attempt: the real merge, exactly what production's own runRebaseOrMerge runs
-    execFileSync('git', ['-C', s.main, 'merge', '--no-ff', onto, '-m', 'freshen retry'], {
-      encoding: 'utf8',
-    });
-  };
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-m', { _rebaseOrMerge: lockThenRealMerge });
-
-  assert.equal(calls, 2, 'one failed attempt (leaving MERGE_HEAD), one real retry');
-  assert.equal(r.syncFailed, undefined, 'the retried merge must complete cleanly');
-  assert.equal(r.conflicted, false);
-  assert.equal(r.mergeBearing, true);
-  assert.equal(r.lockRetry, 1, 'exactly the one retry that preceded the successful attempt');
-  assert.equal(r.pushBlocked, undefined, 'the retried merge must still reach the push');
-  assert.equal(
-    existsSync(join(gitDirAbs, 'MERGE_HEAD')),
-    false,
-    'the leftover MERGE_HEAD was aborted before the restart, not left dangling',
-  );
-  assert.match(
-    s.g(s.main, ['log', '--oneline', '-3']),
-    /freshen retry/,
-    'the second (real) merge attempt actually landed',
-  );
-});
-
-// plan 3974 T0 (2026-09-12, 100% repro rate): the SAME mid-replay index.lock collision surfaces
-// as EITHER shape below — git's sequencer sometimes catches it and prints the "It has been
-// rescheduled" hint, and sometimes emits a bare `fatal:` with NO hint at all — but leaves the
-// IDENTICAL leftover rebase-merge state either way. The resume decision must key off the
-// index.lock text + surviving state, never off the hint (T0 finding: requiring the hint would
-// silently miss the no-hint shape and misclassify it as a from-scratch restart).
-function buildResumableReschedule(branchSuffix) {
-  const s = sandbox();
-  const branch = `worktree-resched-${branchSuffix}`;
-  s.g(s.main, ['checkout', '-b', branch, 'origin/master']);
-  writeFileSync(join(s.main, 'w1.txt'), 'one\n');
-  s.g(s.main, ['add', 'w1.txt']);
-  s.g(s.main, ['commit', '-m', 'pick one']);
-  s.g(s.main, ['push', 'origin', branch]);
-  advanceMaster(s, 'other.txt', 'sibling\n', branch);
-
-  // Build a REAL, resumable rebase-merge state: `-x "exit 1"` inserts an exec AFTER the (one)
-  // pick and that exec fails, pausing the rebase cleanly right after the pick commits — clean
-  // tree, no unmerged paths, the exact shape a mid-replay index.lock hit leaves behind. Git never
-  // retries a failed exec on `--continue`; with nothing left in the todo after it, one continue
-  // concludes the whole rebase (verified empirically: a SECOND commit here would need a SECOND
-  // continue, one per trailing exec — kept to one commit so the single continue this plan's own
-  // retry issues is enough to finish it for real).
-  const onto = s.g(s.main, ['rev-parse', 'origin/master']);
-  try {
-    s.g(s.main, ['rebase', '-x', 'exit 1', onto]);
-    assert.fail('the exec pause is expected to exit non-zero');
-  } catch {
-    /* expected — the paused rebase reports non-zero from the CLI's perspective */
-  }
-  const gitDir = s.g(s.main, ['rev-parse', '--git-dir']);
-  const gitDirAbs = isAbsolute(gitDir) ? gitDir : join(s.main, gitDir);
-  assert.ok(
-    existsSync(join(gitDirAbs, 'rebase-merge')),
-    'precondition: a real, resumable rebase-merge state exists',
-  );
-  assert.equal(
-    s.g(s.main, ['status', '--porcelain']),
-    '',
-    'precondition: the tree is clean (pick one already committed, nothing unmerged)',
-  );
-  return { s, branch, gitDirAbs };
-}
-
-test('plan 3974 T2a: a rescheduled pick WITH the "It has been rescheduled" hint is resumed via `rebase --continue`, never restarted', () => {
-  const { s, branch, gitDirAbs } = buildResumableReschedule('hint');
-
-  // Only the FAILURE MESSAGE is synthetic (the exact hint text from plan 3974's own captured
-  // incident log) — everything downstream of the classification (the `--continue` call, and the
-  // rebase state it resumes) is real git against the real state built above.
-  let calls = 0;
-  const fakeReschedule = () => {
-    calls++;
-    if (calls === 1) {
-      const e = new Error('rebase pick failed');
-      e.stderr =
-        "error: Unable to create '.git/index.lock': File exists.\n\n" +
-        'Another git process seems to be running in this repository...\n' +
-        'hint: Could not execute the todo command\n' +
-        'hint:\n' +
-        'hint:     pick 43864291c58208f02ab42e852031e9c678dd5981 # pick one\n' +
-        'hint:\n' +
-        'hint: It has been rescheduled; To edit the command before continuing, please\n' +
-        'hint: edit the todo list first:\n';
-      throw e;
-    }
-    // Never reached if the resume correctly used `rebase --continue` instead of restarting —
-    // a restart would re-invoke this override a second time and this throw makes that loud.
-    throw new Error(
-      'runRebaseOrMerge called a SECOND time — the retry RESTARTED instead of resuming',
-    );
-  };
-
-  const r = syncBranchOntoMaster(s.main, branch, { _rebaseOrMerge: fakeReschedule });
-
-  assert.equal(
-    calls,
-    1,
-    'the from-scratch path must be called exactly once — the resume uses --continue',
-  );
-  assert.equal(r.syncFailed, undefined, 'the resumed rebase must complete cleanly');
-  assert.equal(r.conflicted, false);
-  assert.equal(r.lockRetry, 1);
-  assert.equal(
-    existsSync(join(gitDirAbs, 'rebase-merge')),
-    false,
-    'the rebase genuinely concluded',
-  );
-});
-
-test("plan 3974 T2a: the SAME collision WITHOUT the hint (bare fatal, T0's other observed shape) is ALSO resumed via `rebase --continue`, never restarted", () => {
-  const { s, branch, gitDirAbs } = buildResumableReschedule('nohint');
-
-  // T0's second observed shape: the identical index.lock text, but git's sequencer did NOT print
-  // the "It has been rescheduled" hint at all — no "hint:" lines, no mention of "rescheduled".
-  // The resume must fire from the index.lock text + surviving state alone.
-  let calls = 0;
-  const fakeNoHint = () => {
-    calls++;
-    if (calls === 1) {
-      const e = new Error('rebase pick failed');
-      e.stderr = "fatal: Unable to create '.git/index.lock': File exists.\n";
-      throw e;
-    }
-    throw new Error(
-      'runRebaseOrMerge called a SECOND time — the retry RESTARTED instead of resuming',
-    );
-  };
-
-  const r = syncBranchOntoMaster(s.main, branch, { _rebaseOrMerge: fakeNoHint });
-
-  assert.equal(
-    calls,
-    1,
-    'the from-scratch path must be called exactly once — the resume uses --continue',
-  );
-  assert.equal(r.syncFailed, undefined, 'the resumed rebase must complete cleanly');
-  assert.equal(r.conflicted, false);
-  assert.equal(r.lockRetry, 1);
-  assert.equal(
-    existsSync(join(gitDirAbs, 'rebase-merge')),
-    false,
-    'the rebase genuinely concluded',
-  );
-});
-
-// ── plan 3974 round 2: the spine-rebase provenance marker, MERGE_HEAD ownership (a pre-existing
-// MERGE_HEAD is not this sync's own, so it is refused rather than aborted), and abort-failure
-// handling (a lock-shaped abort failure is itself a counted retry; any OTHER abort failure is
-// reported as the sync failure it is, never masked) — gpt-review round 2 findings
-// 69df5c/bb3c7a/a0f071/a400a4/9d27ba/382952/ffe707 (marker) and 4060f6 (MERGE_HEAD ownership)
-// and 85b322/581629 (abort failure). ──
-
-test('plan 3974 round 2: a SUCCESSFUL plain rebase leaves no spine-rebase marker behind', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-markerok', 'origin/master']);
-  writeFileSync(join(s.main, 'work.txt'), 'feature\n');
-  s.g(s.main, ['add', 'work.txt']);
-  s.g(s.main, ['commit', '-m', 'feature work']);
-  s.g(s.main, ['push', 'origin', 'worktree-markerok']);
-  advanceMaster(s, 'other.txt', 'sibling\n', 'worktree-markerok');
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-markerok');
-
-  assert.equal(r.syncFailed, undefined);
-  assert.equal(r.conflicted, false);
-  assert.equal(
-    existsSync(spineRebaseMarkerPath(s.main)),
-    false,
-    'the marker must not survive a clean sync',
-  );
-  assert.equal(readSpineRebaseMarker(s.main), null);
-});
-
-test('plan 3974 round 2: a CONFLICT halt leaves no spine-rebase marker — the author now owns the rebase state, not the spine', () => {
-  const s = sandbox();
-  writeFileSync(join(s.main, 'shared.py'), 'base\n');
-  s.g(s.main, ['add', 'shared.py']);
-  s.g(s.main, ['commit', '-m', 'add shared.py']);
-  s.g(s.main, ['push', 'origin', 'master']);
-  s.g(s.main, ['checkout', '-b', 'worktree-markerconflict', 'origin/master']);
-  writeFileSync(join(s.main, 'shared.py'), 'MY EDIT\n');
-  s.g(s.main, ['add', 'shared.py']);
-  s.g(s.main, ['commit', '-m', 'mine edits shared.py']);
-  s.g(s.main, ['push', 'origin', 'worktree-markerconflict']);
-  s.g(s.main, ['checkout', 'master']);
-  writeFileSync(join(s.main, 'shared.py'), 'SIBLING EDIT\n');
-  s.g(s.main, ['add', 'shared.py']);
-  s.g(s.main, ['commit', '-m', 'sibling edits shared.py']);
-  s.g(s.main, ['push', 'origin', 'master']);
-  s.g(s.main, ['checkout', 'worktree-markerconflict']);
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-markerconflict');
-
-  assert.equal(
-    r.conflicted,
-    true,
-    'precondition: this is a real rebase conflict, marker WAS written',
-  );
-  assert.equal(
-    existsSync(spineRebaseMarkerPath(s.main)),
-    false,
-    'a conflict halt clears the marker too — it is provenance for a KILLED run only',
-  );
-});
-
-test('plan 3974 round 2: an EXHAUSTED-lock syncFailed leaves no spine-rebase marker behind', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-markerexhaust', 'origin/master']);
-  writeFileSync(join(s.main, 'work.txt'), 'feature\n');
-  s.g(s.main, ['add', 'work.txt']);
-  s.g(s.main, ['commit', '-m', 'feature work']);
-  s.g(s.main, ['push', 'origin', 'worktree-markerexhaust']);
-  advanceMaster(s, 'other.txt', 'sibling\n', 'worktree-markerexhaust');
-
-  const alwaysLocked = () => {
-    const e = new Error('rebase failed');
-    e.stderr = "error: Unable to create '.git/index.lock': File exists.\n";
-    throw e;
-  };
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-markerexhaust', {
-    _rebaseOrMerge: alwaysLocked,
-  });
-
-  assert.equal(r.syncFailed, true, 'precondition: the marker WAS written before this exhaustion');
-  assert.equal(
-    existsSync(spineRebaseMarkerPath(s.main)),
-    false,
-    'an exhausted-lock syncFailed must not leave the marker behind either',
-  );
-});
-
-test('plan 3974 round 2: the spine-rebase marker exists WHILE the rebase is attempted, naming the onto sha the retry loop resolved', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-markerduring', 'origin/master']);
-  writeFileSync(join(s.main, 'work.txt'), 'feature\n');
-  s.g(s.main, ['add', 'work.txt']);
-  s.g(s.main, ['commit', '-m', 'feature work']);
-  s.g(s.main, ['push', 'origin', 'worktree-markerduring']);
-  advanceMaster(s, 'other.txt', 'sibling\n', 'worktree-markerduring');
-  const onto = s.g(s.main, ['rev-parse', 'origin/master']);
-  // the branch tip BEFORE the sync ever touches it — the marker's `origHead` must name this
-  // exact sha, not wherever HEAD ends up mid-retry
-  const origHeadBefore = s.g(s.main, ['rev-parse', 'HEAD']);
-
-  let calls = 0;
-  const observeMarkerThenReal = () => {
-    calls++;
-    assert.equal(
-      existsSync(spineRebaseMarkerPath(s.main)),
-      true,
-      'the marker must exist by the time this rebase/merge attempt runs',
-    );
-    const marker = readSpineRebaseMarker(s.main);
-    assert.ok(marker, 'the marker must parse as JSON with onto/origHead/branch all present');
-    assert.equal(marker.onto, onto, 'the marker names the SAME onto sha the sync resolved');
-    assert.equal(
-      marker.origHead,
-      origHeadBefore,
-      'the marker names the pre-rebase branch tip, captured before the sync moved anything',
-    );
-    assert.equal(
-      marker.branch,
-      'worktree-markerduring',
-      'the marker names the branch this sync is rebasing',
-    );
-    if (calls === 1) {
-      const e = new Error('rebase failed');
-      e.stderr = "error: Unable to create '.git/index.lock': File exists.\n";
-      throw e;
-    }
-    execFileSync('git', ['-C', s.main, 'rebase', onto], { encoding: 'utf8' });
-  };
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-markerduring', {
-    _rebaseOrMerge: observeMarkerThenReal,
-  });
-
-  assert.equal(calls, 2, 'the marker must still exist for the RETRY attempt too');
-  assert.equal(r.syncFailed, undefined);
-  assert.equal(r.lockRetry, 1);
-  assert.equal(
-    existsSync(spineRebaseMarkerPath(s.main)),
-    false,
-    'the marker is cleared once the loop finishes',
-  );
-});
-
-test('plan 3974 round 2: a MERGE_HEAD that already exists at entry is refused, never aborted — it does not belong to this sync', () => {
-  const s = mergeBearingSetup();
-  const gitDir = s.g(s.main, ['rev-parse', '--git-dir']);
-  const gitDirAbs = isAbsolute(gitDir) ? gitDir : join(s.main, gitDir);
-  const onto = s.g(s.main, ['rev-parse', 'origin/master']);
-  // simulate a merge already in progress in this worktree BEFORE the sync starts — e.g. the
-  // author's own hand-run `git merge` they have not finished yet, unrelated to this sync
-  writeFileSync(join(gitDirAbs, 'MERGE_HEAD'), `${onto}\n`);
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-m');
-
-  assert.equal(r.syncFailed, true);
-  assert.equal(r.conflicted, false);
-  assert.equal(r.lockRetry, 0, 'refused up front — no retry attempted, no abort attempted');
-  assert.equal(r.mergeBearing, true);
-  assert.match(r.syncDetail, /MERGE_HEAD/, 'syncDetail names the pre-existing merge');
-  assert.equal(
-    existsSync(join(gitDirAbs, 'MERGE_HEAD')),
-    true,
-    'the pre-existing MERGE_HEAD must be left completely untouched, never aborted',
-  );
-});
-
-test('plan 3974 round 3: a LINEAR branch with a pre-existing MERGE_HEAD is refused too — the refusal is not gated on mergeBearing', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-linearmergehead', 'origin/master']);
-  writeFileSync(join(s.main, 'work.txt'), 'feature\n');
-  s.g(s.main, ['add', 'work.txt']);
-  s.g(s.main, ['commit', '-m', 'feature work']);
-  s.g(s.main, ['push', 'origin', 'worktree-linearmergehead']);
-  advanceMaster(s, 'other.txt', 'sibling\n', 'worktree-linearmergehead');
-  const gitDir = s.g(s.main, ['rev-parse', '--git-dir']);
-  const gitDirAbs = isAbsolute(gitDir) ? gitDir : join(s.main, gitDir);
-  const onto = s.g(s.main, ['rev-parse', 'origin/master']);
-  // this branch carries NO merge commits — a plain `git rebase` shape — yet a merge can still
-  // be in flight in the worktree (e.g. the author's own hand-run `git merge` they have not
-  // finished), unrelated to this sync
-  writeFileSync(join(gitDirAbs, 'MERGE_HEAD'), `${onto}\n`);
-
-  const neverCalled = () => {
-    throw new Error('_rebaseOrMerge must never be called — the refusal happens before any attempt');
-  };
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-linearmergehead', {
-    _rebaseOrMerge: neverCalled,
-  });
-
-  assert.equal(r.syncFailed, true);
-  assert.equal(r.conflicted, false);
-  assert.equal(r.lockRetry, 0, 'refused up front — no retry attempted, no rebase attempted');
-  assert.equal(r.mergeBearing, false, 'precondition: this branch carries no merge commits');
-  assert.match(r.syncDetail, /MERGE_HEAD/, 'syncDetail names the pre-existing merge');
-  assert.equal(
-    existsSync(join(gitDirAbs, 'MERGE_HEAD')),
-    true,
-    'the pre-existing MERGE_HEAD must be left completely untouched, never aborted',
-  );
-  assert.equal(
-    existsSync(spineRebaseMarkerPath(s.main)),
-    false,
-    'no marker either — the refusal happens before the marker would be written',
-  );
-});
-
-test('plan 3974 round 2: a NON-lock abort failure is reported as its own syncFailed, never masked as a lock exhaustion', () => {
-  const s = mergeBearingSetup();
-  const gitDir = s.g(s.main, ['rev-parse', '--git-dir']);
-  const gitDirAbs = isAbsolute(gitDir) ? gitDir : join(s.main, gitDir);
-  const onto = s.g(s.main, ['rev-parse', 'origin/master']);
-  const mergeHeadPath = join(gitDirAbs, 'MERGE_HEAD');
-
-  // Both the merge/rebase attempt AND the abort inside the retry loop are driven entirely
-  // through injectable seams here (`_rebaseOrMerge` / `_mergeAbort`) — no real filesystem
-  // corruption, no background process, no timing of any kind.
-  let rebaseOrMergeCalls = 0;
-  const writeMergeHeadThenLock = () => {
-    rebaseOrMergeCalls++;
-    writeFileSync(mergeHeadPath, `${onto}\n`);
-    const e = new Error('merge failed');
-    e.stderr = "error: Unable to create '.git/index.lock': File exists.\n";
-    throw e;
-  };
-
-  let abortCalls = 0;
-  const nonLockAbortFailure = () => {
-    abortCalls++;
-    throw new Error('fatal: simulated abort failure (not a lock)');
-  };
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-m', {
-    _rebaseOrMerge: writeMergeHeadThenLock,
-    _mergeAbort: nonLockAbortFailure,
-  });
-
-  assert.equal(
-    rebaseOrMergeCalls,
-    1,
-    'never restarted — the abort failure is terminal, not retried as a fresh attempt',
-  );
-  assert.equal(abortCalls, 1, 'the non-lock abort failure is never retried as an abort either');
-  assert.equal(r.syncFailed, true);
-  assert.equal(r.conflicted, false);
-  assert.equal(r.lockRetry, 1, 'only the ONE outer lock-shaped merge failure was counted');
-  assert.match(
-    r.syncDetail,
-    /simulated abort failure/,
-    "syncDetail carries the abort's OWN error text, not a generic message",
-  );
-  assert.equal(
-    existsSync(mergeHeadPath),
-    true,
-    'the abort never completed — MERGE_HEAD is exactly where the failed abort left it',
-  );
-});
-
-test('plan 3974 round 2: a LOCK-shaped abort failure is itself retried (counted, backed off) and the merge then lands', () => {
-  const s = mergeBearingSetup();
-  const gitDir = s.g(s.main, ['rev-parse', '--git-dir']);
-  const gitDirAbs = isAbsolute(gitDir) ? gitDir : join(s.main, gitDir);
-  const onto = s.g(s.main, ['rev-parse', 'origin/master']);
-  const mergeHeadPath = join(gitDirAbs, 'MERGE_HEAD');
-
-  let rebaseOrMergeCalls = 0;
-  const writeMergeHeadThenRealMerge = () => {
-    rebaseOrMergeCalls++;
-    if (rebaseOrMergeCalls === 1) {
-      writeFileSync(mergeHeadPath, `${onto}\n`);
-      const e = new Error('merge failed');
-      e.stderr = "error: Unable to create '.git/index.lock': File exists.\n";
-      throw e;
-    }
-    // second attempt: the real merge, exactly what production's own runRebaseOrMerge runs
-    execFileSync('git', ['-C', s.main, 'merge', '--no-ff', onto, '-m', 'freshen retry g'], {
-      encoding: 'utf8',
-    });
-  };
-
-  let abortCalls = 0;
-  const lockThenSucceedAbort = () => {
-    abortCalls++;
-    if (abortCalls === 1) {
-      const e = new Error('merge --abort failed');
-      e.stderr = "error: Unable to create '.git/index.lock': File exists.\n";
-      throw e;
-    }
-    // second attempt: clear the leftover MERGE_HEAD — the synthetic write above never touched
-    // anything else (no real merge ever ran), so unlinking it IS the full, faithful recovery a
-    // real `git merge --abort` performs against this exact state (verified by hand earlier: a
-    // real abort against a hand-written MERGE_HEAD with no other altered state leaves the
-    // identical clean tree this leaves).
-    unlinkSync(mergeHeadPath);
-  };
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-m', {
-    _rebaseOrMerge: writeMergeHeadThenRealMerge,
-    _mergeAbort: lockThenSucceedAbort,
-  });
-
-  assert.equal(rebaseOrMergeCalls, 2, 'one failed merge attempt, one real retry');
-  assert.equal(abortCalls, 2, 'one failed abort attempt, one successful retry');
-  assert.equal(r.syncFailed, undefined, 'the retried merge must complete cleanly');
-  assert.equal(r.conflicted, false);
-  assert.equal(r.lockRetry, 2, 'one retry for the merge lock, one retry for the abort lock');
-  assert.equal(
-    existsSync(mergeHeadPath),
-    false,
-    'the abort eventually succeeded — MERGE_HEAD is gone',
-  );
-  assert.match(
-    s.g(s.main, ['log', '--oneline', '-3']),
-    /freshen retry g/,
-    'the second (real) merge attempt actually landed',
-  );
-});
-
-test('plan 3974 round 3: readSpineRebaseMarker returns null for a hand-written marker missing origHead (or branch)', () => {
-  const s = sandbox();
-  const markerPath = spineRebaseMarkerPath(s.main);
-  assert.ok(markerPath, 'precondition: a real repo resolves a marker path');
-
-  // onto alone (the round-2 shape) is no longer enough — origHead and branch are both required
-  writeFileSync(markerPath, JSON.stringify({ onto: 'deadbeef0001' }));
-  assert.equal(
-    readSpineRebaseMarker(s.main),
-    null,
-    'missing origHead AND branch: not a valid marker',
-  );
-
-  writeFileSync(markerPath, JSON.stringify({ onto: 'deadbeef0001', origHead: 'cafef00d0002' }));
-  assert.equal(readSpineRebaseMarker(s.main), null, 'missing branch: still not a valid marker');
-
-  writeFileSync(
-    markerPath,
-    JSON.stringify({ onto: 'deadbeef0001', origHead: '', branch: 'worktree-x' }),
-  );
-  assert.equal(
-    readSpineRebaseMarker(s.main),
-    null,
-    'an EMPTY origHead is treated the same as a missing one',
-  );
-
-  // a fully-formed marker DOES parse — confirms the null results above are about the missing
-  // fields, not some other malformation
-  writeFileSync(
-    markerPath,
-    JSON.stringify({ onto: 'deadbeef0001', origHead: 'cafef00d0002', branch: 'worktree-x' }),
-  );
-  const marker = readSpineRebaseMarker(s.main);
-  assert.ok(marker, 'a complete onto/origHead/branch marker parses');
-  assert.equal(marker.branch, 'worktree-x');
-});
-
-test('plan 3974 round 3: rebaseStateKnownAbsent is true on a clean repo with no rebase state', () => {
-  const s = sandbox();
-  assert.equal(rebaseStateKnownAbsent(s.main), true);
-});
-
-test('plan 3974 round 3: rebaseStateKnownAbsent is false while a real rebase-merge state exists on disk', () => {
-  const s = sandbox();
-  writeFileSync(join(s.main, 'shared.py'), 'base\n');
-  s.g(s.main, ['add', 'shared.py']);
-  s.g(s.main, ['commit', '-m', 'add shared.py']);
-  s.g(s.main, ['push', 'origin', 'master']);
-  s.g(s.main, ['checkout', '-b', 'worktree-knownabsent', 'origin/master']);
-  writeFileSync(join(s.main, 'shared.py'), 'MY EDIT\n');
-  s.g(s.main, ['add', 'shared.py']);
-  s.g(s.main, ['commit', '-m', 'mine edits shared.py']);
-  s.g(s.main, ['push', 'origin', 'worktree-knownabsent']);
-  s.g(s.main, ['checkout', 'master']);
-  writeFileSync(join(s.main, 'shared.py'), 'SIBLING EDIT\n');
-  s.g(s.main, ['add', 'shared.py']);
-  s.g(s.main, ['commit', '-m', 'sibling edits shared.py']);
-  s.g(s.main, ['push', 'origin', 'master']);
-  s.g(s.main, ['checkout', 'worktree-knownabsent']);
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-knownabsent');
-
-  assert.equal(
-    r.conflicted,
-    true,
-    'precondition: a real conflict halt leaves rebase-merge on disk',
-  );
-  assert.equal(
-    rebaseStateKnownAbsent(s.main),
-    false,
-    'a real, unresolved rebase-merge state must never read as known-absent',
-  );
-});
-
-test('plan 3974 round 3: rebaseStateKnownAbsent is false (never a fail-open true) when the probe itself fails — a path that is not a git repo', () => {
-  const dir = makeNoRepoRoot('land-lib-3974-knownabsent-notgit-');
-  assert.equal(
-    rebaseStateKnownAbsent(dir),
-    false,
-    'a failed probe must read as "not provably absent", never as a clean-repo true',
-  );
-});
-
-// mutationKnownAbsent is stricter than rebaseStateKnownAbsent alone — it ALSO requires a
-// resolved, absent MERGE_HEAD, because a caller that will MUTATE the worktree on "nothing is in
-// progress" (done-worktree's pre-queue freshen) must not act over a foreign in-flight merge just
-// because no REBASE state happens to exist. Same four states, mirroring the rebaseStateKnownAbsent
-// tests above, in one test.
-test('plan 3974 round 4: mutationKnownAbsent is true only on a clean repo — false on rebase state, a foreign MERGE_HEAD, or a failed probe', () => {
-  // state 1: a clean repo with neither rebase state nor MERGE_HEAD — true
-  const clean = sandbox();
-  assert.equal(mutationKnownAbsent(clean.main), true, 'a clean repo reads as known-absent');
-
-  // state 2: a real, unresolved rebase-merge leftover (a genuine conflict halt) — false
-  const s = sandbox();
-  writeFileSync(join(s.main, 'shared.py'), 'base\n');
-  s.g(s.main, ['add', 'shared.py']);
-  s.g(s.main, ['commit', '-m', 'add shared.py']);
-  s.g(s.main, ['push', 'origin', 'master']);
-  s.g(s.main, ['checkout', '-b', 'worktree-mutabsent', 'origin/master']);
-  writeFileSync(join(s.main, 'shared.py'), 'MY EDIT\n');
-  s.g(s.main, ['add', 'shared.py']);
-  s.g(s.main, ['commit', '-m', 'mine edits shared.py']);
-  s.g(s.main, ['push', 'origin', 'worktree-mutabsent']);
-  s.g(s.main, ['checkout', 'master']);
-  writeFileSync(join(s.main, 'shared.py'), 'SIBLING EDIT\n');
-  s.g(s.main, ['add', 'shared.py']);
-  s.g(s.main, ['commit', '-m', 'sibling edits shared.py']);
-  s.g(s.main, ['push', 'origin', 'master']);
-  s.g(s.main, ['checkout', 'worktree-mutabsent']);
-  const r = syncBranchOntoMaster(s.main, 'worktree-mutabsent');
-  assert.equal(
-    r.conflicted,
-    true,
-    'precondition: a real conflict halt leaves rebase-merge on disk',
-  );
-  assert.equal(
-    mutationKnownAbsent(s.main),
-    false,
-    'a real, unresolved rebase-merge state must never read as mutation-known-absent',
-  );
-
-  // state 3: no rebase state at all, but a hand-written (foreign) MERGE_HEAD — false
-  const merged = sandbox();
-  const gitDir = merged.g(merged.main, ['rev-parse', '--git-dir']);
-  const gitDirAbs = isAbsolute(gitDir) ? gitDir : join(merged.main, gitDir);
-  const onto = merged.g(merged.main, ['rev-parse', 'HEAD']);
-  writeFileSync(join(gitDirAbs, 'MERGE_HEAD'), `${onto}\n`);
-  assert.equal(
-    rebaseStateKnownAbsent(merged.main),
-    true,
-    'precondition: there is no REBASE state here, only a foreign MERGE_HEAD',
-  );
-  assert.equal(
-    mutationKnownAbsent(merged.main),
-    false,
-    'a foreign in-flight merge alone must block mutation-known-absent, no rebase state needed',
-  );
-
-  // state 4: the probe itself fails — a path that resolves no git repo at all — false, never a
-  // fail-open true
-  const notGit = makeNoRepoRoot('land-lib-3974-mutabsent-notgit-');
-  assert.equal(
-    mutationKnownAbsent(notGit),
-    false,
-    'a failed probe must read as "not provably absent", never as a clean-repo true',
-  );
-});
-
 // ── plan 1240 Group B: narrow the unpushed-master block to 'other' (or opaque) ahead-commits ──
 // Ahead commits touching ONLY sanctioned direct-master surfaces (main-checkout-allowlist 'doc' +
 // 'config') ride to origin OUTSIDE the landing queue, so they must never gate a land; an 'other'
@@ -2605,20 +1443,27 @@ test('plan 1240: the queue-exempt set is main-checkout-allowlist (doc + config e
     'docs/INDEX.md',
     'WIKI.md',
     'docs/runbooks/branch-hygiene.md', // plan 2692 — runbooks joined 'doc', so runbook-only ahead commits ride
+    // plan 5079: same-turn ruling prose rides too — an unpushed CLAUDE.md commit held up every land
+    'CLAUDE.md',
+    'docs/coord/land-spine.md',
+    'docs/PIPELINE.md',
+    'docs/FEATURES.md',
+    'output/reports/2026-10-20-x.md',
 
     '.claude/settings.json', // 'config' — delta review [1]: a committed config change rides to origin
     '.claude/settings.local.json',
   ]) {
     assert.notEqual(classifyAllowlist(p), 'other', `${p} must be queue-exempt (doc/config)`);
   }
-  // 'other' — code/seed/CLAUDE.md/arbitrary docs — must block
+  // 'other' — code/seed/data/arbitrary docs — must block
   for (const p of [
     'backend/src/data/seed-records.json',
+    'backend/data/price-outreach/responses.json', // plan 5079: data stays 'other'
     'scripts/coord/land-lib.mjs',
     'docs/ARCHITECTURE.md',
     'docs/research/x.md',
     'docs/runbooks/cloud-drain-setup-script.sh', // plan 2692: runbook PAGES ride, the executable does not
-    'CLAUDE.md',
+    'output/reports/2026-10-20-x.py', // plan 5079: an executable under reports stays worktree-only
   ]) {
     assert.equal(classifyAllowlist(p), 'other', `${p} must NOT be queue-exempt`);
   }
@@ -2656,6 +1501,18 @@ test('plan 1240: classifyAheadCommit — exempt-only ⇒ exempt, any other path 
   });
 });
 
+test('plan 5400 Group B: an account-state flip and a country doc ahead of origin are exempt, a code twin is not', () => {
+  assert.equal(classifyAheadCommit(['scripts/account-state.json']).exempt, true);
+  assert.equal(classifyAheadCommit(['docs/countries/dk.md']).exempt, true);
+  // the ledger path is project data: exempt only when the config key names it
+  const ledger = 'backend/data/record-corrections/ledger.json';
+  assert.equal(classifyAheadCommit([ledger]).exempt, false);
+  assert.equal(classifyAheadCommit([ledger], { configPaths: [ledger] }).exempt, true);
+  assert.deepEqual(classifyAheadCommit(['docs/countries/x.mjs']).nonExempt, [
+    'docs/countries/x.mjs',
+  ]);
+});
+
 test('plan 1240: assertLandable ALLOWS an ahead commit touching only queue-exempt docs', () => {
   const s = sandbox();
   // a sibling's hand-committed wiki + handoff edit sits UNPUSHED on the shared local master
@@ -2675,6 +1532,16 @@ test('plan 1240: assertLandable ALLOWS an ahead commit touching only queue-exemp
     tipBefore,
     'sibling commit preserved untouched',
   );
+});
+
+test('plan 5079: assertLandable ALLOWS an unpushed ruling commit touching only CLAUDE.md + docs/coord', () => {
+  const s = sandbox();
+  writeFileSync(join(s.main, 'CLAUDE.md'), '# rules\n- a same-turn ruling\n');
+  mkdirSync(join(s.main, 'docs', 'coord'), { recursive: true });
+  writeFileSync(join(s.main, 'docs', 'coord', 'land-spine.md'), 'spine\n');
+  s.g(s.main, ['add', 'CLAUDE.md', 'docs/coord/land-spine.md']);
+  s.g(s.main, ['commit', '-m', 'operator ruling (unpushed)']);
+  assert.deepEqual(assertLandable(s.main, { run: s.g }), { ok: true });
 });
 
 test('plan 1240: assertLandable BLOCKS an unpushed seed/code remnant (typed unpushed-master)', () => {
@@ -2765,17 +1632,19 @@ test('plan 1240 delta [1]: assertLandable ALLOWS a lone committed .claude/settin
   assert.deepEqual(assertLandable(s.main, { run: s.g }), { ok: true });
 });
 
-test('plan 1240: assertLandable BLOCKS a non-allowlisted ("other") ahead commit — e.g. CLAUDE.md', () => {
+test('plan 1240: assertLandable BLOCKS a non-allowlisted ("other") ahead commit — e.g. docs/ARCHITECTURE.md', () => {
   const s = sandbox();
-  // CLAUDE.md is allowlist class 'other' (Tier-1 DENIES direct-master edits; it lands via worktree),
-  // so a committed CLAUDE.md ahead commit is a genuine unpushed remnant that must still block.
-  writeFileSync(join(s.main, 'CLAUDE.md'), '# edited\n');
-  s.g(s.main, ['add', 'CLAUDE.md']);
-  s.g(s.main, ['commit', '-m', 'CLAUDE.md edit (unpushed)']);
+  // docs/ARCHITECTURE.md is allowlist class 'other' (Tier-1 DENIES direct-master edits; it lands via
+  // worktree), so a committed ahead commit touching it is a genuine unpushed remnant that must still
+  // block. (CLAUDE.md was this test's example until plan 5079 classed it doc.)
+  mkdirSync(join(s.main, 'docs'), { recursive: true });
+  writeFileSync(join(s.main, 'docs', 'ARCHITECTURE.md'), '# edited\n');
+  s.g(s.main, ['add', 'docs/ARCHITECTURE.md']);
+  s.g(s.main, ['commit', '-m', 'ARCHITECTURE.md edit (unpushed)']);
 
   const e = caught(() => assertLandable(s.main, { run: s.g }));
   assert.equal(e.reason, 'unpushed-master');
-  assert.ok(e.blockingPaths.includes('CLAUDE.md'), 'an "other" path still blocks');
+  assert.ok(e.blockingPaths.includes('docs/ARCHITECTURE.md'), 'an "other" path still blocks');
 });
 
 // ── plan 2743 grill Q1: rangePatchIdOnce memoizes PER THUNK, never process-wide ──────────────
@@ -3042,277 +1911,6 @@ test('plan 3447: fetchOriginBeforePatchId is non-fatal — a throwing runGit nev
   assert.deepEqual(result, { ok: false, error: 'offline: could not resolve host' });
 });
 
-// ── plan 3080: the foreign-commit graft guard ────────────────────────────────────
-// Reproduces the 2026-08-05 incident shape (ledger
-// `keep-hot-prep-grafted-another-plans-unlanded-commits-onto-my-branch`): a sibling land merged
-// into the SHARED LOCAL master and never completed its push, and this branch then came out of a
-// prep carrying those unlanded commits. The land would have merged another plan's unreviewed
-// work under this plan's merge.
-//
-// The scaffold makes the foreign-commit COUNT a parameter rather than hard-coding the incident's
-// 15 — the invariant is "none of them", not "not fifteen of them".
-function graftSetup({ foreign = 2 } = {}) {
-  const s = sandbox();
-  // A sibling land merges into the shared LOCAL master and dies before pushing: these commits
-  // exist on refs/heads/master and have NEVER reached origin/master.
-  s.g(s.main, ['checkout', '-q', 'master']);
-  for (let i = 1; i <= foreign; i++) {
-    writeFileSync(join(s.main, `sibling-${i}.txt`), `sibling unlanded ${i}\n`);
-    s.g(s.main, ['add', `sibling-${i}.txt`]);
-    s.g(s.main, ['commit', '-m', `2721: sibling unlanded work ${i}`]);
-  }
-  // Our branch is cut off origin/master (correctly) and published.
-  s.g(s.main, ['checkout', '-q', '-b', 'worktree-m', 'origin/master']);
-  writeFileSync(join(s.main, 'mine.txt'), 'my own work\n');
-  s.g(s.main, ['add', 'mine.txt']);
-  s.g(s.main, ['commit', '-m', '2883: my own work']);
-  s.g(s.main, ['push', '-q', 'origin', 'worktree-m']);
-  const publishedTip = s.g(s.main, ['rev-parse', 'origin/worktree-m']);
-  return { ...s, publishedTip };
-}
-
-test('plan 3080: graftedForeignCommits is a NO-OP in the healthy state (local master == origin/master)', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-q', '-b', 'worktree-m', 'origin/master']);
-  writeFileSync(join(s.main, 'mine.txt'), 'my own work\n');
-  s.g(s.main, ['add', 'mine.txt']);
-  s.g(s.main, ['commit', '-m', 'my own work']);
-  const onto = s.g(s.main, ['rev-parse', 'origin/master']);
-  assert.deepEqual(graftedForeignCommits(s.main, onto).commits, []);
-});
-
-test('plan 3080: a local master merely AHEAD of origin/master does not fire — the graft is what is refused, not the hazard state', () => {
-  const s = graftSetup();
-  // The branch is still clean: cut off origin/master, never grafted. Local master carries the
-  // sibling's unlanded commits, which is exactly the ledger's literal "refuse when the candidate
-  // base is a local master ahead of origin/master" condition — and it must NOT refuse here.
-  const onto = s.g(s.main, ['rev-parse', 'origin/master']);
-  assert.ok(
-    s
-      .g(s.main, ['rev-list', 'refs/heads/master', `^${onto}`])
-      .split('\n')
-      .filter(Boolean).length,
-    'scaffold sanity: local master really is ahead of origin/master',
-  );
-  assert.deepEqual(graftedForeignCommits(s.main, onto).commits, []);
-});
-
-test('plan 3080: graftedForeignCommits names every foreign commit once the branch IS grafted', () => {
-  const s = graftSetup({ foreign: 3 });
-  // The graft: the branch gets rebased onto the shared LOCAL master instead of origin/master.
-  s.g(s.main, ['rebase', '-q', 'master']);
-  const onto = s.g(s.main, ['rev-parse', 'origin/master']);
-  const found = graftedForeignCommits(s.main, onto);
-  assert.equal(found.commits.length, 3, 'all three foreign commits are reported');
-  for (const c of found.commits) assert.match(c.subject, /^2721: sibling unlanded work \d$/);
-  assert.ok(
-    !found.commits.some((c) => /2883: my own work/.test(c.subject)),
-    'our own commit is never reported as foreign',
-  );
-  assert.equal(found.cleanCutoff, true, 'foreign commits sit below all of ours');
-});
-
-test('plan 3080: syncBranchOntoMaster REFUSES a grafted branch and does not publish it (the 2026-08-05 incident)', () => {
-  const s = graftSetup({ foreign: 2 });
-  s.g(s.main, ['rebase', '-q', 'master']);
-  const graftedTip = s.g(s.main, ['rev-parse', 'HEAD']);
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-m');
-
-  assert.equal(r.graftBlocked, true, 'the graft is refused');
-  assert.equal(r.conflicted, false, 'a graft is not a conflict');
-  assert.equal(r.pushBlocked, undefined, 'and not a blocked push either');
-  assert.equal(r.graftCommits.length, 2);
-  for (const c of r.graftCommits) assert.match(c.subject, /2721: sibling unlanded work/);
-  // THE point of the guard: the force-push never happened, so origin still carries the branch's
-  // own reviewed work and nothing of the sibling's.
-  assert.equal(
-    s.g(s.main, ['rev-parse', 'origin/worktree-m']),
-    s.publishedTip,
-    'origin/worktree-m is untouched — the graft was never published',
-  );
-  assert.equal(
-    s.g(s.main, ['rev-list', '--count', `origin/master..origin/worktree-m`]),
-    '1',
-    "origin's branch still contains ONLY this plan's own commit",
-  );
-  // The local branch is left exactly as found — the guard refuses, it never rewrites history
-  // behind the session's back.
-  assert.equal(s.g(s.main, ['rev-parse', 'HEAD']), graftedTip);
-});
-
-test('plan 3080: the documented recovery un-grafts the branch and the sync then proceeds', () => {
-  const s = graftSetup({ foreign: 2 });
-  s.g(s.main, ['rebase', '-q', 'master']);
-  const blocked = syncBranchOntoMaster(s.main, 'worktree-m');
-  assert.equal(blocked.graftBlocked, true);
-
-  // The recipe the seam prints: rebase --onto origin/master <NEWEST foreign commit> — everything
-  // above it (our own work) is replayed onto origin/master and every foreign commit is dropped.
-  // graftCommits is rev-list order, so the newest is [0]; using the last element instead strands
-  // the foreign commits above it, which is exactly the bug this assertion caught on the first cut.
-  const newest = blocked.graftCommits[0].sha;
-  s.g(s.main, ['rebase', '-q', '--onto', 'origin/master', newest]);
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-m');
-  assert.equal(r.graftBlocked, undefined, 'un-grafted branch syncs normally');
-  assert.equal(r.conflicted, false);
-  assert.equal(
-    s.g(s.main, ['rev-list', '--count', 'origin/master..HEAD']),
-    '1',
-    "the branch carries ONLY the plan's own commit vs origin/master (plan 3080 task-4 criterion)",
-  );
-  assert.equal(
-    s.g(s.main, ['rev-parse', 'origin/worktree-m']),
-    s.g(s.main, ['rev-parse', 'HEAD']),
-    'and it published cleanly this time',
-  );
-});
-
-// gpt-review d03b97: the FIRST cut of this guard checked AFTER the rebase. When origin/master has
-// advanced past the graft point the rebase rewrites the foreign commits onto the new tip, so their
-// SHAs stop matching the ones local master carries and the intersection comes out empty — the
-// guard missed exactly the busy-fleet case it exists for. The check now runs BEFORE the rebase.
-test('plan 3080: the graft is caught even when origin/master ADVANCED past it (post-rebase SHAs would be rewritten)', () => {
-  const s = graftSetup({ foreign: 2 });
-  s.g(s.main, ['rebase', '-q', 'master']);
-  // a sibling lands on origin/master AFTER the graft, so the sync's rebase must genuinely replay
-  // (and would re-sha the foreign commits) rather than fast-forward
-  const side = mkdtempSync(join(tmpdir(), 'sib-'));
-  execFileSync('git', ['clone', '-q', s.origin, side]);
-  s.g(side, ['config', 'user.email', 't@t']);
-  s.g(side, ['config', 'user.name', 't']);
-  writeFileSync(join(side, 'sibling-landed.txt'), 'landed elsewhere\n');
-  s.g(side, ['add', 'sibling-landed.txt']);
-  s.g(side, ['commit', '-m', 'a different plan lands']);
-  s.g(side, ['push', '-q', 'origin', 'master']);
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-m');
-
-  assert.equal(r.graftBlocked, true, 'still refused after origin/master moved');
-  assert.equal(r.graftCommits.length, 2);
-  assert.equal(
-    s.g(s.main, ['rev-parse', 'origin/worktree-m']),
-    s.publishedTip,
-    'and it was never published',
-  );
-});
-
-// gpt-review 762884/182288: a graft whose rebase CONFLICTS used to return on the conflict arm
-// without ever reaching the guard. Checking before the rebase closes that by construction.
-test('plan 3080: a graft is refused as a GRAFT even when the rebase would conflict', () => {
-  const s = graftSetup({ foreign: 1 });
-  // make the foreign commit touch the same file a later origin/master commit touches, so a
-  // replay would conflict
-  s.g(s.main, ['checkout', '-q', 'master']);
-  writeFileSync(join(s.main, 'contested.txt'), 'local master version\n');
-  s.g(s.main, ['add', 'contested.txt']);
-  s.g(s.main, ['commit', '-m', '2721: contested edit']);
-  s.g(s.main, ['checkout', '-q', 'worktree-m']);
-  s.g(s.main, ['rebase', '-q', 'master']);
-  const side = mkdtempSync(join(tmpdir(), 'sib-'));
-  execFileSync('git', ['clone', '-q', s.origin, side]);
-  s.g(side, ['config', 'user.email', 't@t']);
-  s.g(side, ['config', 'user.name', 't']);
-  writeFileSync(join(side, 'contested.txt'), 'origin version\n');
-  s.g(side, ['add', 'contested.txt']);
-  s.g(side, ['commit', '-m', 'sibling touches the same file']);
-  s.g(side, ['push', '-q', 'origin', 'master']);
-
-  const r = syncBranchOntoMaster(s.main, 'worktree-m');
-  assert.equal(r.graftBlocked, true, 'reported as a graft, not as a conflict');
-  assert.equal(r.conflicted, false);
-});
-
-// gpt-review 14f336 asked what happens when our own work sits BELOW a foreign commit, because the
-// one-line `rebase --onto origin/master <newest-foreign>` recovery would drop it. Working the case
-// through shows it cannot arise on a LINEAR branch: foreignness here is "reachable from local
-// master", which is ancestor-closed, so if a commit is foreign every commit below it in our range
-// is foreign too — the foreign set is always the bottom stretch. That is what this pins. The
-// `cleanCutoff` flag still exists for the merge-bearing case, where topo order CAN interleave two
-// parent paths; rendering of the non-clean branch is covered in done-worktree-lib.test.mjs.
-test('plan 3080: on a linear branch the foreign set is ancestor-closed, so the cutoff is always clean', () => {
-  const s = graftSetup({ foreign: 3 });
-  s.g(s.main, ['rebase', '-q', 'master']);
-  const onto = s.g(s.main, ['rev-parse', 'origin/master']);
-  const found = graftedForeignCommits(s.main, onto);
-  assert.equal(found.commits.length, 3);
-  assert.equal(found.cleanCutoff, true);
-  assert.deepEqual(found.ownAbove, [s.g(s.main, ['rev-parse', 'HEAD']).slice(0, 9)]);
-  // the cutoff really is safe: rebasing off the newest foreign commit keeps all of our work
-  s.g(s.main, ['rebase', '-q', '--onto', 'origin/master', found.commits[0].sha]);
-  assert.equal(s.g(s.main, ['rev-list', '--count', 'origin/master..HEAD']), '1');
-  assert.match(s.g(s.main, ['log', '-1', '--format=%s']), /2883: my own work/);
-});
-
-// gpt-review 91a6c1/e0f561/272b33/d2be47: fail CLOSED. "I could not evaluate the guard" must never
-// read as "no graft" — but a genuinely ABSENT local master is a real no-foreign state.
-test('plan 3080: an ABSENT local master passes cleanly; an unevaluable check throws GraftCheckError', () => {
-  const absent = graftSetup({ foreign: 1 });
-  absent.g(absent.main, ['branch', '-D', 'master']);
-  assert.deepEqual(
-    graftedForeignCommits(absent.main, absent.g(absent.main, ['rev-parse', 'origin/master']))
-      .commits,
-    [],
-    'an absent local master is a real no-foreign state, not an error',
-  );
-
-  const broken = graftSetup({ foreign: 1 });
-  assert.throws(
-    () => graftedForeignCommits(broken.main, 'not-a-sha-at-all'),
-    (e) => e instanceof GraftCheckError,
-    'an unevaluable check throws rather than returning "no graft"',
-  );
-});
-
-// gpt-review round 2 (5ef0ea/b63ebb/012a1c/969ced/d02ad1/c6a754): round 1 made the range
-// ENUMERATION fail closed but left the local-master existence probe swallowing every error, which
-// reintroduced the same fail-open one line up. Absent must stay clean; broken must refuse.
-test('plan 3080: a BROKEN repo refuses at the local-master probe rather than reading as "no graft"', () => {
-  const s = graftSetup({ foreign: 1 });
-  assert.throws(
-    () => graftedForeignCommits(join(s.root, 'not-a-repo-at-all'), 'HEAD'),
-    (e) => e instanceof GraftCheckError && /refs\/heads\/master/.test(e.message),
-    'an unreadable repo throws instead of returning a clean result',
-  );
-});
-
-// gpt-review round 2 (67ada6/485424): on a merge-bearing range, topo-list adjacency proves nothing
-// about ancestry, so a clean cutoff must not be inferred from list positions.
-test('plan 3080: a MERGE-bearing graft never claims a clean cutoff', () => {
-  const s = graftSetup({ foreign: 1 });
-  s.g(s.main, ['rebase', '-q', 'master']);
-  // give the branch a merge commit in the origin/master..HEAD range
-  s.g(s.main, ['checkout', '-q', '-b', 'side']);
-  writeFileSync(join(s.main, 'side.txt'), 'side work\n');
-  s.g(s.main, ['add', 'side.txt']);
-  s.g(s.main, ['commit', '-m', 'side work']);
-  s.g(s.main, ['checkout', '-q', 'worktree-m']);
-  s.g(s.main, ['merge', '--no-ff', '-m', 'merge side', 'side']);
-
-  const found = graftedForeignCommits(s.main, s.g(s.main, ['rev-parse', 'origin/master']));
-  assert.ok(found.commits.length, 'the graft is still found');
-  assert.equal(found.cleanCutoff, false, 'no clean-cutoff claim on a merge-bearing range');
-});
-
-// gpt-review round 3 (a73095): `ownAbove` reads the same topo-list positions that `cleanCutoff`
-// refuses to trust across a merge. Populate it only where it can be proved.
-test('plan 3080: ownAbove is omitted (not guessed) on a merge-bearing range', () => {
-  const s = graftSetup({ foreign: 1 });
-  s.g(s.main, ['rebase', '-q', 'master']);
-  s.g(s.main, ['checkout', '-q', '-b', 'side']);
-  writeFileSync(join(s.main, 'side.txt'), 'side work\n');
-  s.g(s.main, ['add', 'side.txt']);
-  s.g(s.main, ['commit', '-m', 'side work']);
-  s.g(s.main, ['checkout', '-q', 'worktree-m']);
-  s.g(s.main, ['merge', '--no-ff', '-m', 'merge side', 'side']);
-
-  const found = graftedForeignCommits(s.main, s.g(s.main, ['rev-parse', 'origin/master']));
-  assert.equal(found.mergeBearing, true);
-  assert.equal(found.cleanCutoff, false);
-  assert.deepEqual(found.ownAbove, [], 'no position-derived claim across a merge');
-});
-
 // ── plan 3972: the merge refuses any branch tip but the one the spine reviewed ────────────────
 //
 // `expectedHead` rides from mergeBranchToMaster into both land paths; a mismatch throws the typed
@@ -3412,6 +2010,7 @@ test('plan 3972: mergeBranchToMaster threads expectedHead into the lander', () =
   const s = sandbox();
   const reviewedTip = pushFeatureBranch(s, 'worktree-thread', 'thread.txt');
   let seen;
+  const recoverMergeTree = () => null;
   const landFn = (MAIN, branch, summary, opts) => {
     seen = opts;
     return 'fake-sha';
@@ -3421,8 +2020,9 @@ test('plan 3972: mergeBranchToMaster threads expectedHead into the lander', () =
     landFn,
     syncMain: false,
     expectedHead: reviewedTip,
+    recoverMergeTree,
   });
-  assert.deepEqual(seen, { expectedHead: reviewedTip });
+  assert.deepEqual(seen, { expectedHead: reviewedTip, recoverMergeTree, transformMergeTree: null });
   // and the real lander refuses through the same door when the tip moved
   const e = caught(() =>
     mergeBranchToMaster(s.main, 'worktree-thread', 'done thread', {
@@ -3562,4 +2162,316 @@ test('plan 3972 round 3: branchAlreadyLanded with `tip` is false when origin/<br
   assert.equal(e.actualHead, tipB);
   s.g(s.main, ['fetch', '-q', 'origin']);
   assert.equal(s.g(s.main, ['rev-parse', 'origin/master']), landed, 'master untouched');
+});
+
+// ── plan 4338 R3: cleanCatchUp — the re-pin's proof that a new tip is only a catch-up ──────────
+function catchUpFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'catchup-4338-'));
+  const g = (...args) =>
+    execFileSync('git', ['-C', root, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 't',
+        GIT_AUTHOR_EMAIL: 't@t',
+        GIT_COMMITTER_NAME: 't',
+        GIT_COMMITTER_EMAIL: 't@t',
+      },
+    }).trim();
+  const lines = Array.from({ length: 12 }, (_, i) => `line ${i}`);
+  const write = (arr) => writeFileSync(join(root, 'f.txt'), arr.join('\n') + '\n');
+  g('init', '-q', '-b', 'master');
+  write(lines);
+  g('add', '.');
+  g('commit', '-qm', 'base');
+  g('checkout', '-qb', 'feature');
+  const own = [...lines];
+  own[5] = 'OWN CHANGE';
+  write(own);
+  g('commit', '-qam', 'own');
+  const reviewed = g('rev-parse', 'HEAD');
+  return { root, g, lines, own, write, reviewed };
+}
+
+test('plan 4338: cleanCatchUp — a clean rebase over a master edit in the hunk CONTEXT is proven a catch-up', () => {
+  const { root, g, lines, write, reviewed } = catchUpFixture();
+  try {
+    g('checkout', '-q', 'master');
+    const m = [...lines];
+    // line 7: inside the branch hunk's 3-line context, one line clear of the branch's own line
+    // (git treats directly-adjacent edits as a conflict).
+    m[7] = 'MASTER CHANGE';
+    write(m);
+    g('commit', '-qam', 'master near');
+    g('checkout', '-q', 'feature');
+    g('rebase', '-q', 'master');
+    const head = g('rev-parse', 'HEAD');
+    assert.notEqual(
+      rangePatchId(root, head, 'master'),
+      rangePatchId(root, reviewed, 'master'),
+      'the context change moved the range patch-id — the case the old gate refused',
+    );
+    assert.equal(cleanCatchUp(root, reviewed, head, 'master'), true);
+    // Any authored change on top is not a catch-up.
+    const edited = [...m];
+    edited[5] = 'OWN CHANGE v2';
+    write(edited);
+    g('commit', '-qam', 'rework');
+    assert.equal(cleanCatchUp(root, reviewed, g('rev-parse', 'HEAD'), 'master'), false);
+    assert.equal(cleanCatchUp(root, 'no-such-ref', head, 'master'), null, 'null when unprovable');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Review 4637d7 / b23fa5: a CONFLICT resolution that leaves the branch's own +/- lines byte-identical
+// must NOT count — the resolution was never reviewed.
+test('plan 4338: cleanCatchUp — a hand-resolved conflict is never proven a catch-up, even with identical own lines', () => {
+  const { root, g, lines, own, write, reviewed } = catchUpFixture();
+  try {
+    g('checkout', '-q', 'master');
+    const m = [...lines];
+    m[4] = 'MASTER EDITS THE LINE ABOVE'; // directly adjacent to the branch's line 5 → conflict
+    write(m);
+    g('commit', '-qam', 'master adjacent');
+    g('checkout', '-q', 'feature');
+    assert.throws(() => g('rebase', '-q', 'master'), 'the fixture must actually conflict');
+    const resolved = [...m];
+    resolved[5] = own[5]; // keep the branch's own line exactly
+    write(resolved);
+    g('add', 'f.txt');
+    execFileSync('git', ['-C', root, '-c', 'core.editor=true', 'rebase', '--continue'], {
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 't',
+        GIT_AUTHOR_EMAIL: 't@t',
+        GIT_COMMITTER_NAME: 't',
+        GIT_COMMITTER_EMAIL: 't@t',
+      },
+    });
+    assert.notEqual(cleanCatchUp(root, reviewed, g('rev-parse', 'HEAD'), 'master'), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('plan 4628: catchUpDrift compares clean and hand-resolved rebases, and rejects missing objects', () => {
+  for (const conflicted of [false, true]) {
+    const { root, g, lines, own, write, reviewed } = catchUpFixture();
+    try {
+      g('checkout', '-q', 'master');
+      const master = [...lines];
+      master[conflicted ? 5 : 9] = 'MASTER CHANGE';
+      write(master);
+      g('commit', '-qam', 'master edit');
+      g('checkout', '-q', 'feature');
+      if (conflicted) {
+        assert.throws(() => g('rebase', '-q', 'master'));
+        const resolved = [...master];
+        resolved[5] = own[5];
+        write(resolved);
+        g('add', 'f.txt');
+        g('-c', 'core.editor=true', 'rebase', '--continue');
+      } else {
+        g('rebase', '-q', 'master');
+      }
+      const tip = g('rev-parse', 'HEAD');
+      assert.deepEqual(catchUpDrift(root, reviewed, tip, 'master'), conflicted ? ['f.txt'] : []);
+      assert.equal(catchUpDrift(root, 'no-such-ref', tip, 'master'), null);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('plan 4628: bare git io finds a rebased marker and classifies only the later commit', async () => {
+  const { makeDeltaCarry, plainGitDeltaCarryIo } = await import('./land/preflight.mjs');
+  const { root, g, reviewed } = catchUpFixture();
+  try {
+    g('checkout', '-q', 'master');
+    writeFileSync(join(root, 'master.txt'), 'master change\n');
+    g('add', '.');
+    g('commit', '-qm', 'master change');
+    g('update-ref', 'refs/remotes/origin/master', g('rev-parse', 'HEAD'));
+    g('checkout', '-q', 'feature');
+    g('rebase', 'master');
+    const copy = g('rev-parse', 'HEAD');
+    writeFileSync(join(root, 'test.txt'), 'test-only\n');
+    g('add', '.');
+    g('commit', '-qm', 'later test');
+    const head = g('rev-parse', 'HEAD');
+    const io = plainGitDeltaCarryIo(root);
+    assert.equal(io.rebasedCopy(reviewed, head), copy);
+    const carry = makeDeltaCarry(
+      root,
+      (paths) => {
+        assert.deepEqual(paths, ['test.txt']);
+        return { ids: [], recipeFileEdited: false };
+      },
+      io,
+    );
+    assert.equal(carry(reviewed, head), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ── plan 5282: the pre-queue merge test ─────────────────────────────────────────────────────────
+// The land never rebases. Before it takes a queue slot it fetches origin and dry-runs the merge of
+// the PUSHED tip onto origin/master with `git merge-tree --write-tree` (no checkout, no index): a
+// clean tree proceeds; a conflict names the files and who landed them, so the spine halts
+// LAND_BLOCKED before holding anything.
+
+test('plan 5282: mergeTestOntoMaster — a branch that merges cleanly onto a moved master is clean', () => {
+  const s = sandbox();
+  s.g(s.main, ['checkout', '-b', 'worktree-5282-clean', 'origin/master']);
+  writeFileSync(join(s.main, 'mine.txt'), 'branch\n');
+  s.g(s.main, ['add', 'mine.txt']);
+  s.g(s.main, ['commit', '-m', 'branch work']);
+  s.g(s.main, ['push', 'origin', 'worktree-5282-clean']);
+  const tip = s.g(s.main, ['rev-parse', 'HEAD']);
+  advanceMaster(s, 'theirs.txt', 'master\n', 'worktree-5282-clean');
+  const v = mergeTestOntoMaster(s.main, 'worktree-5282-clean', tip);
+  assert.equal(v.clean, true);
+  assert.equal(v.masterTip, s.g(s.main, ['rev-parse', 'origin/master']));
+});
+
+test('plan 5282: mergeTestOntoMaster — a merge-bearing branch whose author already resolved stays clean (merge-equivalence)', () => {
+  const s = mergeBearingSetup();
+  const tip = s.g(s.main, ['rev-parse', 'HEAD']);
+  assert.equal(mergeTestOntoMaster(s.main, 'worktree-m', tip).clean, true);
+});
+
+test('plan 5282: mergeTestOntoMaster — a real conflict names the file and the plan that landed it', () => {
+  const s = sandbox();
+  s.g(s.main, ['checkout', '-b', 'worktree-5282-x', 'origin/master']);
+  writeFileSync(join(s.main, 'a.txt'), 'branch edit\n');
+  s.g(s.main, ['add', 'a.txt']);
+  s.g(s.main, ['commit', '-m', 'branch work']);
+  s.g(s.main, ['push', 'origin', 'worktree-5282-x']);
+  const tip = s.g(s.main, ['rev-parse', 'HEAD']);
+  s.g(s.main, ['checkout', 'master']);
+  writeFileSync(join(s.main, 'a.txt'), 'sibling edit\n');
+  s.g(s.main, ['add', 'a.txt']);
+  s.g(s.main, ['commit', '-m', 'Merge worktree-1219-sibling: done 1219-sibling']);
+  s.g(s.main, ['push', 'origin', 'master']);
+  const v = mergeTestOntoMaster(s.main, 'worktree-5282-x', tip);
+  assert.equal(v.clean, false);
+  assert.deepEqual(v.files, ['a.txt']);
+  assert.ok(v.masterTip, 'names the master tip it tested against');
+  assert.ok(
+    v.culprits.some((c) => c.path === 'a.txt' && c.plans.some((p) => p.id === '1219')),
+    `culprit attribution names plan 1219: ${JSON.stringify(v.culprits)}`,
+  );
+  // nothing was checked out or merged: the branch tip and the working tree are untouched
+  assert.equal(s.g(s.main, ['rev-parse', 'worktree-5282-x']), tip);
+  assert.equal(s.g(s.main, ['status', '--porcelain']), '');
+});
+
+test('review 77671d: mergeTestOntoMaster — a FAILED fetch is never a pass, even with a stale ref that merges clean', () => {
+  const s = sandbox();
+  s.g(s.main, ['checkout', '-b', 'worktree-5282-off', 'origin/master']);
+  writeFileSync(join(s.main, 'mine.txt'), 'branch\n');
+  s.g(s.main, ['add', 'mine.txt']);
+  s.g(s.main, ['commit', '-m', 'branch work']);
+  s.g(s.main, ['push', 'origin', 'worktree-5282-off']);
+  const tip = s.g(s.main, ['rev-parse', 'HEAD']);
+  // The stale origin/master on disk merges clean; online, the same test passes.
+  assert.equal(mergeTestOntoMaster(s.main, 'worktree-5282-off', tip).fetchFailed, null);
+  s.g(s.main, ['remote', 'set-url', 'origin', join(s.root, 'no-such-remote.git')]);
+  const v = mergeTestOntoMaster(s.main, 'worktree-5282-off', tip);
+  assert.equal(v.clean, false, 'a stale ref is not proof of a clean merge');
+  assert.ok(v.fetchFailed, 'the fetch failure is named');
+  assert.match(v.detail, /fetch of origin master worktree-5282-off failed/);
+  assert.deepEqual(v.files, [], 'no conflict is claimed off a stale ref');
+});
+
+test('review 77671d: mergeTestOntoMaster — a failed fetch returns before any merge-tree runs', () => {
+  const calls = [];
+  const v = mergeTestOntoMaster('/m', 'worktree-x', 'tip', {
+    run: (_cwd, args) => {
+      calls.push(args[0]);
+      if (args[0] === 'fetch')
+        throw Object.assign(new Error('Command failed'), { stderr: 'fatal: unable to access' });
+      return 'c'.repeat(40) + '\n';
+    },
+  });
+  assert.deepEqual(calls, ['fetch']);
+  assert.equal(v.clean, false);
+  assert.match(v.fetchFailed, /unable to access/);
+});
+
+test('5285: Git errors, malformed diagnostics and non-content conflicts never reach recovery', () => {
+  const oid = 'a'.repeat(40),
+    blob = 'b'.repeat(40);
+  const stage = (n) => `100644 ${blob} ${n}\tgenerated.json`;
+  const contents = `${oid}\n${[1, 2, 3].map(stage).join('\n')}\n\nCONFLICT (content): Merge conflict in generated.json\n`;
+  for (const [status, stdout] of [
+    [128, contents],
+    [1, oid],
+    [1, 'fatal: cannot read tree'],
+    [1, contents.replace(stage(1) + '\n', '')],
+    [1, contents.replace('(content)', '(modify/delete)')],
+    [1, contents.replace('100644', '120000')],
+  ]) {
+    let called = false;
+    assert.equal(
+      mergeTreeWriteTree('/unused', 'ours', 'theirs', {
+        run: () => {
+          throw Object.assign(new Error('git failure'), { status, stdout });
+        },
+        recoverMergeTree: () => {
+          called = true;
+          return oid;
+        },
+      }),
+      null,
+    );
+    assert.equal(called, false, `status ${status}: ${stdout}`);
+  }
+});
+
+test('5285: recovery callback is optional and invalid results cannot become merge trees', () => {
+  const oid = 'a'.repeat(40),
+    blob = 'b'.repeat(40);
+  const stdout = `${oid}\n${[1, 2, 3].map((n) => `100644 ${blob} ${n}\tgenerated.json`).join('\n')}\n\nCONFLICT (content): Merge conflict in generated.json\n`;
+  const conflictRun = (_repo, args) => {
+    if (args[0] === 'cat-file') return 'commit';
+    throw Object.assign(new Error('conflict'), { status: 1, stdout });
+  };
+  assert.equal(mergeTreeWriteTree('/unused', 'ours', 'theirs', { run: conflictRun }), null);
+  for (const recoverMergeTree of [
+    () => null,
+    () => 'garbage',
+    () => oid,
+    () => {
+      throw Error('compiler');
+    },
+  ])
+    assert.equal(
+      mergeTreeWriteTree('/unused', 'ours', 'theirs', { run: conflictRun, recoverMergeTree }),
+      null,
+    );
+});
+
+test('5285: an unreadable master tip refuses before merge or recovery', () => {
+  const calls = [];
+  let recovered = false;
+  const verdict = mergeTestOntoMaster('/repo', 'branch', 'a'.repeat(40), {
+    run: (_repo, args) => {
+      calls.push(args[0]);
+      if (args[0] === 'fetch') return '';
+      throw Error('unreadable origin/master');
+    },
+    recoverMergeTree: () => {
+      recovered = true;
+    },
+  });
+  assert.equal(verdict.clean, false);
+  assert.deepEqual(verdict.files, []);
+  assert.match(verdict.detail, /could not pin.*unreadable origin\/master/);
+  assert.deepEqual(calls, ['fetch', 'rev-parse']);
+  assert.equal(recovered, false);
 });

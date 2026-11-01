@@ -35,7 +35,7 @@
     "title": {
       "type": "string",
       "minLength": 8,
-      "maxLength": 120,
+      "maxLength": 200,
       "description": "One-line summary — what is wrong."
     },
     "claim": {

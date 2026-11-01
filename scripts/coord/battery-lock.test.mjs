@@ -1,3 +1,5 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/battery-lock.test.mjs — unit + CLI tests for the machine-wide pre-push battery mutex
 // (plan 1673). Pure staleness/parse logic, fs acquire/release against an injectable temp path, and
 // end-to-end CLI runs inside throwaway git repos (the lock rendezvous is `git rev-parse
@@ -11,16 +13,15 @@
 // lock). Staleness (plan 2549): a SAME-HOST entry whose DECLARED `holderPid` is provably dead
 // reaps immediately regardless of age; a FOREIGN host, an unprovable probe, a pid-reuse
 // false-alive, and any entry WITHOUT the declaration all fall through to the original AGE rule
-// (the `landing-lock.mjs` convention). `entry.pid` is NEVER probed — it is the short-lived
+// (the age-only convention of the retired seed lock). `entry.pid` is NEVER probed — it is the short-lived
 // acquire subprocess, dead in normal operation (see battery-lock.mjs's header).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, existsSync, writeFileSync, readFileSync } from 'node:fs';
+import { existsSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir, hostname } from 'node:os';
 import { join, resolve, posix } from 'node:path';
 import { execFileSync, spawnSync, spawn } from 'node:child_process';
 import { cleanGitEnv } from '../test-helpers/clean-git-env.mjs';
-import { scriptFile } from '../test-helpers/repo-script-path.mjs';
 import {
   parseLockArgs,
   BATTERY_ARG_SPEC,
@@ -48,7 +49,6 @@ import {
   LOAD_MULTIPLIER,
   LOADED_BATTERY_SEC,
   HOLDER_PATIENCE_SEC,
-  HOLDER_PATIENCE_MARGIN_SEC,
   MAX_TOTAL_WAIT_SEC,
   ADMISSION_WAIT_SEC,
   holderAgeSec,
@@ -58,7 +58,13 @@ import {
   effectiveAdmissionWaitSec,
   HARD_STALE_MIN,
   holderProvedLive,
+  normalizeAnchorPath,
+  pushWaitDeadlineMs,
+  WAIT_DEADLINE_ANCHOR_ENV,
 } from './battery-lock.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const CLI = resolve(import.meta.dirname, 'battery-lock.mjs');
 const ISO = '2026-07-10T10:00:00.000Z';
@@ -85,9 +91,9 @@ const runCli = (repo, args) =>
   });
 
 // --- pure helpers -----------------------------------------------------------
-// parseLockArgs + ageMinutes are landing-lock's, re-exported here rather than re-implemented.
+// parseLockArgs + ageMinutes live in excl-lock.mjs, re-exported here rather than re-implemented.
 // Since plan 1777 the parser is spec'd (coord-git parseFlags underneath): battery-lock's CLI
-// passes its OWN flag surface (BATTERY_ARG_SPEC) — landing-lock's default spec would refuse
+// passes its OWN flag surface (BATTERY_ARG_SPEC) — a default spec would refuse
 // `--label`/`--token`. These cases pin the shape battery-lock's CLI relies on.
 test('parseLockArgs: command, valued flags, and the bare boolean --force (battery spec)', () => {
   const a = parseLockArgs(['acquire', '--label', 'prepush', '--stale-min', '60'], BATTERY_ARG_SPEC);
@@ -98,7 +104,7 @@ test('parseLockArgs: command, valued flags, and the bare boolean --force (batter
   assert.deepEqual(r.flags, { token: 't', force: true });
 });
 
-test('parseLockArgs: battery spec refuses a landing-lock-only or unknown flag loudly', () => {
+test('parseLockArgs: battery spec refuses a foreign or unknown flag loudly', () => {
   assert.throws(
     () => parseLockArgs(['acquire', '--scope', '{"global":true}'], BATTERY_ARG_SPEC),
     /battery-lock: unknown flag --scope/,
@@ -635,63 +641,6 @@ test('CLI acquire: a malformed --holder-pid exits EXIT_ERROR loudly (fail-safe: 
   assert.match(out.stderr, /holder-pid/);
 });
 
-test('plan 2549: the hook declares its own long-lived shell pid via --holder-pid, winpid-translated', () => {
-  // Without this wiring the liveness reap silently never fires (an undeclared entry is age-only
-  // by design), so the hook text is pinned here — the DEFAULT_STALE_MIN derivation pattern. The
-  // winpid translation is load-bearing: on Git-for-Windows sh, `$$` is an MSYS-namespace pid that
-  // process.kill cannot probe, and probing it could read a LIVE holder as DEAD — the one error
-  // direction the design forbids.
-  // plan 3963: scripts/hooks/pre-push.sh is now a thin dispatcher — the scripts-battery gate
-  // text every `scriptFile('hooks/pre-push-core.sh', …)` read in this file pins now lives in
-  // the GENERIC half of the split, pre-push-core.sh (the battery lock/gate is coordination
-  // infra, not a vetapp product concern). Every occurrence below was repointed the same way.
-  const hookText = readFileSync(scriptFile('hooks/pre-push-core.sh', import.meta.dirname), 'utf8');
-  assert.match(
-    hookText,
-    /BATTERY_HOLDER_PID=\$\(cat \/proc\/\$\$\/winpid 2>\/dev\/null \|\| true\)/,
-    'the hook no longer winpid-translates the holder pid — see battery-lock.mjs header (plan 2549)',
-  );
-  // The flag is passed ONLY when a pid was resolved (plan-2734 review): `${VAR:+ --holder-pid $VAR}`.
-  // A bare `--holder-pid $BATTERY_HOLDER_PID` would emit the flag with an EMPTY value on the MSYS
-  // no-winpid path, and an unconditional `|| echo $$` fallback would hand over an MSYS pid that can
-  // collide with a live unrelated Windows pid — passing battery-lock's self-check and letting a
-  // waiter reap this lock the moment that stranger exits.
-  assert.match(
-    hookText,
-    /BATTERY_ACQUIRE_ARGS="--label prepush-\$\$\$\{BATTERY_HOLDER_PID:\+ --holder-pid \$BATTERY_HOLDER_PID\}"/,
-    'the hook no longer passes --holder-pid conditionally — see the plan-2734 review note above it',
-  );
-  // The fallback must be an ALLOWLIST of platforms where `$$` is probeable, with everything else
-  // (MSYS, Cygwin, an unknown or failed uname) declaring nothing. A denylist keyed on `$OSTYPE` was
-  // the first cut and was wrong twice over (review round 4): OSTYPE is a bash-ism and this file
-  // declares `#!/usr/bin/env sh`, so under dash it is unset and falls through to the `$$` branch on
-  // the one platform that branch must never run on.
-  assert.match(
-    hookText,
-    /case "\$\(uname -s 2>\/dev\/null\)" in/,
-    'the holder-pid fallback no longer detects the platform with uname — see the note above it',
-  );
-  // A DENYLIST of the Windows-emulation platforms (plus an unusable uname), not an allowlist of
-  // named Unixes: MSYS and Cygwin both self-identify, so the denylist declines exactly where `$$`
-  // is unprobeable and leaves every other real Unix (Solaris, AIX) with its fast reap.
-  assert.match(
-    hookText,
-    /MINGW\* \| MSYS\* \| CYGWIN\* \| ''\) BATTERY_HOLDER_PID="" ;;/,
-    'the holder-pid fallback no longer declines on MSYS/Cygwin — an untranslated `$$` reaches the lock',
-  );
-  assert.match(
-    hookText,
-    /\*\) BATTERY_HOLDER_PID=\$\$ ;;/,
-    'the $$ fallback no longer covers non-Windows platforms — they lose the dead-holder fast reap',
-  );
-  // The EXPANSION, not the word — the comment above the fix names OSTYPE to explain why it is gone.
-  assert.doesNotMatch(
-    hookText,
-    /\$\{?OSTYPE/,
-    'OSTYPE is a bash-ism and this hook declares `#!/usr/bin/env sh` — under dash it is unset',
-  );
-});
-
 test('CLI release: a foreign token never unlinks, and still exits 0 (close-out never blocks a push)', () => {
   const repo = tmpRepo();
   const token = runCli(repo, ['acquire']).stdout.trim();
@@ -738,98 +687,6 @@ test('CLI acquire: a non-numeric --timeout-sec EXITs rather than spinning foreve
   // The bug it replaces was an infinite poll loop that hung the whole `git push`.
   assert.equal(out.status, EXIT_ERROR);
   assert.match(out.stderr, /must be a non-negative number/);
-});
-
-test('DEFAULT_STALE_MIN exceeds the worst-case battery runtime it guards', () => {
-  // The worst case is DERIVED FROM THE REAL HOOK TEXT, not hand-copied (a round-6 review
-  // find: three hand-maintained copies of this number had already drifted). Per attempt
-  // the battery is bounded by max(wrapper backstop deadline, inner timeout cap +
-  // kill-after grace), and the hook's retry-once loop (plan 984) can run it twice — a
-  // still-LIVE (double-wedged, not crashed) run can hold the lock that long. A ceiling
-  // inside that window makes a waiter reap a LIVE battery and start a second one — the
-  // exact concurrency bug this lock exists to prevent. A future cap raise in the hook
-  // now fails HERE unless DEFAULT_STALE_MIN keeps clearing it.
-  const hookText = readFileSync(scriptFile('hooks/pre-push-core.sh', import.meta.dirname), 'utf8');
-  // plan 1715: the battery's layered bound is now the shared run_bounded() — derive the three
-  // numbers from BOTH the battery's own cap and run_bounded's definition (the kill-after grace +
-  // the +N wrapper-deadline offset it adds to the cap). plan 1795: the cap is no longer a literal
-  // in the invocation — it is the $BATTERY_CAP variable (1200s normal, a LARGER cap on the
-  // reduced-parallelism overflow path, where a clamped full-glob run is slow by design). A
-  // still-LIVE double-wedged holder can run two attempts at the LARGEST cap, so the worst case
-  // derives from max over every BATTERY_CAP assignment in the hook.
-  // plan 2176: the invocation moved into the shared run_battery_with_retry() function, which
-  // takes the cap as a PARAMETER — so the chain is now two links and both are pinned here: the
-  // function bounds `node --test` by its own $_rbr_cap argument, and the scripts battery's call
-  // site passes $BATTERY_CAP into it. A refactor that broke either link would silently decouple
-  // this stale-ceiling derivation from the cap the battery actually runs under.
-  // plan 2875: the invocation gained explicit `--test-reporter` pairs (spec to stdout, tap to a
-  // dedicated harvest file — see the hook's own comment for why node's default could not be
-  // relied on). Those flags are irrelevant to THIS derivation, which only cares that
-  // run_bounded still bounds `node --test` by $_rbr_cap and still passes the conc args + file
-  // list. The `.*` sits BETWEEN two pinned anchors and spans only the reporter flags — it is
-  // deliberately not a loosening of what this assertion proves: drop either anchor and the
-  // stale-ceiling derivation silently decouples from the cap the battery actually runs under,
-  // which is the failure this pin exists to catch.
-  assert.match(
-    hookText,
-    /run_bounded "\$_rbr_cap" node --test .*\$_rbr_conc "\$@"/,
-    'run_battery_with_retry run_bounded invocation not found — update this derivation to the new shape',
-  );
-  assert.match(
-    hookText,
-    /run_battery_with_retry "scripts" "\$BATTERY_CAP" "\$BATTERY_CONC_ARGS" \$BATTERY_FILES/,
-    'battery call site no longer passes $BATTERY_CAP — update this derivation to the new shape',
-  );
-  const caps = [...hookText.matchAll(/^\s*BATTERY_CAP=(\d+)$/gm)].map((m) => Number(m[1]));
-  assert.ok(
-    caps.length >= 2,
-    `expected the normal + overflow BATTERY_CAP assignments in the hook, found ${caps.length} — ` +
-      'update this derivation to the new shape',
-  );
-  const innerCap = Math.max(...caps);
-  const defM =
-    /-File "\$PP_WRAPPER" \$\(\(_rb_cap \+ (\d+)\)\) timeout --kill-after=(\d+) "\$_rb_cap"/.exec(
-      hookText,
-    );
-  assert.ok(
-    defM,
-    "run_bounded's wrapper-outermost definition not found — update this derivation to the new shape",
-  );
-  const wrapperDeadline = innerCap + Number(defM[1]);
-  const killAfter = Number(defM[2]);
-  const worstCaseMin = Math.ceil((2 * Math.max(wrapperDeadline, innerCap + killAfter)) / 60);
-  assert.ok(
-    DEFAULT_STALE_MIN > worstCaseMin,
-    `stale ceiling ${DEFAULT_STALE_MIN}m must exceed the hook-derived double-attempt worst case (${worstCaseMin}m)`,
-  );
-  // plan 2734: the bound a waiter can actually reach is now the anti-hang TOTAL-wait ceiling —
-  // patience is PER HOLDER and resets on handover, so it is not itself an upper bound on the wait.
-  assert.ok(
-    DEFAULT_STALE_MIN * 60 > MAX_TOTAL_WAIT_SEC,
-    'a waiter must give up long before it may reap',
-  );
-});
-
-test('plan 1795: the hook overflow branch keys on EXIT_TIMEOUT and mirrors OVERFLOW_TEST_CONCURRENCY', () => {
-  // A sh hook cannot import a JS constant, so .husky/pre-push hardcodes both the exit code it
-  // branches on and the --test-concurrency clamp. This derivation reads the REAL hook text (the
-  // DEFAULT_STALE_MIN pattern above) so a drift in either literal fails HERE, loudly.
-  const hookText = readFileSync(scriptFile('hooks/pre-push-core.sh', import.meta.dirname), 'utf8');
-  // The clamp fires ONLY on the distinct queue-wait-expiry code — exit 5 (a lock ERROR) is not a
-  // load signal and must keep the full-parallelism unserialized run.
-  assert.match(
-    hookText,
-    new RegExp(`\\[ "\\$BATTERY_ACQ_STATUS" = ${EXIT_TIMEOUT} \\]`),
-    `the hook no longer branches its overflow clamp on EXIT_TIMEOUT (${EXIT_TIMEOUT}) — ` +
-      'the reduced-parallelism path must key on the queue-wait-expiry code, not any non-zero',
-  );
-  const clampM = /BATTERY_CONC_ARGS="--test-concurrency=(\d+)"/.exec(hookText);
-  assert.ok(clampM, 'the hook no longer sets the overflow --test-concurrency clamp');
-  assert.equal(
-    Number(clampM[1]),
-    OVERFLOW_TEST_CONCURRENCY,
-    'the hook clamp literal drifted from OVERFLOW_TEST_CONCURRENCY (battery-lock.mjs is canonical)',
-  );
 });
 
 // ── plan 2734: the progress-aware wait + two-tier admission ──────────────────────────────────
@@ -993,51 +850,6 @@ test('plan 2734: a waiter behind a PROGRESSING holder does not bypass — proven
   assert.equal(existsSync(join(repo, '.git', LOCK_TIERS.overflow)), false);
 });
 
-test('plan 2734 arm D: the hook re-runs an UNSERIALIZED battery under the lock when it can', () => {
-  // A sh hook cannot import a JS constant, so these wirings are derived from the REAL hook text
-  // (the DEFAULT_STALE_MIN pattern). Each assertion pins one thing that would silently stop working.
-  const hookText = readFileSync(scriptFile('hooks/pre-push-core.sh', import.meta.dirname), 'utf8');
-
-  // 1. The re-run acquire exists, is opt-in, and only fires after attempt 1.
-  assert.match(
-    hookText,
-    /\[ "\$\{RBR_RERUN_LOCK:-0\}" = 1 \] && \[ "\$_rbr_attempt" = 1 \]/,
-    'the re-run lock attempt is no longer gated on RBR_RERUN_LOCK + attempt 1',
-  );
-  // 2. It is armed ONLY on the unserialized path, i.e. inside the EXIT_TIMEOUT branch.
-  const exit4Branch = hookText.slice(
-    hookText.indexOf(`[ "$BATTERY_ACQ_STATUS" = ${EXIT_TIMEOUT} ]`),
-  );
-  // Compared against the CALL SITE literal, not the bare function name — the arming line's own
-  // comment names the function, so a bare-name search finds the comment first and the ordering
-  // check becomes vacuous (caught by this test failing on its first cut).
-  assert.ok(
-    exit4Branch.indexOf('RBR_RERUN_LOCK=1') > -1 &&
-      exit4Branch.indexOf('RBR_RERUN_LOCK=1') <
-        exit4Branch.indexOf('run_battery_with_retry "scripts"'),
-    'RBR_RERUN_LOCK=1 must be set inside the EXIT_TIMEOUT branch, before the battery runs',
-  );
-  // 3. It is DISARMED after the battery gate, or it would leak into the data-dependency gate's own
-  //    call to the same shared function (whose behaviour must stay byte-identical).
-  assert.match(
-    hookText,
-    /run_battery_with_retry "scripts"[\s\S]{0,900}?^\s*RBR_RERUN_LOCK=0$/m,
-    'RBR_RERUN_LOCK is not reset after the scripts battery — it would arm the next gate too',
-  );
-  // 4. An exit-4 acquire's token is KEPT and released. Blanking it (the pre-2734 shape) would leak
-  //    the overflow slot until its reap and silently re-open the admission control.
-  assert.match(
-    hookText,
-    /for BATTERY_RELEASE_TOKEN in "\$BATTERY_TOKEN" "\$RUN_BATTERY_RERUN_TOKEN"/,
-    'the hook no longer releases both outstanding tokens',
-  );
-  assert.equal(
-    /\[ "\$BATTERY_ACQ_STATUS" = 4 \][\s\S]{0,400}?BATTERY_TOKEN=""/.test(hookText),
-    false,
-    'the hook still blanks BATTERY_TOKEN on exit 4 — an admitted overflow slot would leak',
-  );
-});
-
 // ── plan 2734: the declared-holder-pid SELF-CHECK ─────────────────────────────────────────────
 // The hole this closes: the dead-holder fast reap rests on "a probe can never produce a false DEAD",
 // which is true only while the declared pid is in `process.kill`'s namespace. A raw Git Bash `$$` on
@@ -1114,34 +926,6 @@ test('plan 2734: a LIVE --holder-pid is still recorded — the guard must not ov
 // A give-up test below the holder's legitimate maximum fires on healthy holders — the exact defect
 // this plan set out to fix, merely at a higher threshold. Pin the relationship, not the number.
 
-test('plan 2734: HOLDER_PATIENCE_SEC clears the hook-derived TIER-1 double-attempt bound', () => {
-  const hookText = readFileSync(scriptFile('hooks/pre-push-core.sh', import.meta.dirname), 'utf8');
-  // The NORMAL (unclamped) per-attempt cap is what bounds a tier-1 holder: a clamped battery never
-  // holds tier 1 — running unserialized is what earned it the clamp — so the larger overflow cap is
-  // deliberately excluded here. That is the one difference from DEFAULT_STALE_MIN's derivation above,
-  // which must cover the WORST case across every path and therefore takes the max.
-  const caps = [...hookText.matchAll(/^\s*BATTERY_CAP=(\d+)$/gm)].map((m) => Number(m[1]));
-  assert.ok(
-    caps.length >= 2,
-    `expected the normal + overflow BATTERY_CAP assignments, got ${caps}`,
-  );
-  const normalCap = Math.min(...caps);
-  const defM =
-    /-File "\$PP_WRAPPER" \$\(\(_rb_cap \+ (\d+)\)\) timeout --kill-after=(\d+) "\$_rb_cap"/.exec(
-      hookText,
-    );
-  assert.ok(defM, "run_bounded's wrapper-outermost definition not found — update this derivation");
-  const perAttempt = Math.max(normalCap + Number(defM[1]), normalCap + Number(defM[2]));
-  const tier1Bound = 2 * perAttempt; // plan 984 retry-once, both attempts inside ONE acquire
-  assert.ok(
-    HOLDER_PATIENCE_SEC >= tier1Bound,
-    `patience ${HOLDER_PATIENCE_SEC}s must clear the hook-derived tier-1 bound (${tier1Bound}s), or a ` +
-      'HEALTHY two-attempt holder is declared stuck and a second battery is admitted beside it',
-  );
-  // And the ceiling must still sit under the reap ceiling, or a waiter could outlive its own lock.
-  assert.ok(DEFAULT_STALE_MIN * 60 > MAX_TOTAL_WAIT_SEC);
-});
-
 test('plan 2734: an explicit --admission-wait-sec cannot exceed the total-wait ceiling', () => {
   // End-to-end proof of the clamp fix: 1s ceiling + a 300s explicit window must NOT wait ~301s.
   const repo = tmpRepo();
@@ -1200,46 +984,11 @@ test('plan 2734: resolveTierPaths resolves the common dir ONCE for both tiers', 
   }
 });
 
-test('plan 2734: the hook bounds its re-run lock attempt tightly (review finding)', () => {
-  // The win case costs nothing (tier 1 is taken on the first poll if free), so the wait exists only
-  // to lose slowly. A 120s ceiling that inherited a 120s admission window could poll ~240s before
-  // re-running a battery that had ALREADY failed once. Pin both flags.
-  const hookText = readFileSync(scriptFile('hooks/pre-push-core.sh', import.meta.dirname), 'utf8');
-  const m = /--timeout-sec "\$\{RBR_RERUN_LOCK_WAIT_SEC:-(\d+)\}" --admission-wait-sec (\d+)/.exec(
-    hookText,
-  );
-  assert.ok(m, 'the re-run acquire no longer passes a bounded ceiling + admission window');
-  const [ceiling, admission] = [Number(m[1]), Number(m[2])];
-  assert.ok(
-    ceiling + admission <= 60,
-    `the re-run must not stall a failing push: ${ceiling}s + ${admission}s exceeds the 60s budget`,
-  );
-});
-
 // ── plan 2734 second review round (2026-08-02) ────────────────────────────────────────────────
 // Three footguns the correctly-scoped review surfaced in this branch's own diff.
 
-test('plan 2734: patience clears the hook bound WITH margin for what the two attempts exclude', () => {
-  // Round 1 pinned patience >= the hook's two-attempt bound. Round 2: covering it EXACTLY left zero
-  // headroom for lock setup, per-attempt mktemp/tee plumbing, the TAP harvest between attempts, the
-  // release, and OS scheduling delay on a saturated box — so a healthy holder could cross the
-  // threshold on overhead alone, the same false-stuck verdict one step smaller.
-  assert.ok(HOLDER_PATIENCE_MARGIN_SEC > 0, 'the margin must be real, not decorative');
-  assert.equal(HOLDER_PATIENCE_SEC, 2 * (1200 + 300) + HOLDER_PATIENCE_MARGIN_SEC);
-  const hookText = readFileSync(scriptFile('hooks/pre-push-core.sh', import.meta.dirname), 'utf8');
-  const caps = [...hookText.matchAll(/^\s*BATTERY_CAP=(\d+)$/gm)].map((m) => Number(m[1]));
-  const normalCap = Math.min(...caps);
-  const defM =
-    /-File "\$PP_WRAPPER" \$\(\(_rb_cap \+ (\d+)\)\) timeout --kill-after=(\d+) "\$_rb_cap"/.exec(
-      hookText,
-    );
-  assert.ok(defM, "run_bounded's definition not found — update this derivation");
-  const tier1Bound = 2 * Math.max(normalCap + Number(defM[1]), normalCap + Number(defM[2]));
-  assert.ok(
-    HOLDER_PATIENCE_SEC > tier1Bound,
-    `patience ${HOLDER_PATIENCE_SEC}s must exceed the hook bound ${tier1Bound}s STRICTLY (margin for ` +
-      'setup/teardown/scheduling), not merely equal it',
-  );
+test('plan 2734: the stale-reap age exceeds the total-wait ceiling (a waiter never outlives the lock it waits on)', () => {
+  assert.ok(DEFAULT_STALE_MIN * 60 > MAX_TOTAL_WAIT_SEC);
 });
 
 test('plan 2734: --poll-sec 0 is refused instead of busy-spinning the queue wait', () => {
@@ -1393,4 +1142,113 @@ test('plan 4236 T3: holderProvedLive refuses a foreign host, an unprovable probe
   assert.equal(holderProvedLive(entry, at(127), { ...opts, _startToken: () => null }), false);
   assert.equal(holderProvedLive(null, at(127), opts), false);
   assert.equal(holderProvedLive({ ...entry, iso: 'garbage' }, at(127), opts), false);
+});
+
+// ── plan 4249 S8 round 4: the push-wide wait deadline reaches this lock's wait ──────────────────
+// Pure decisions take the clock and the env as PARAMETERS; the two CLI cases assert exit identity
+// and which message fired, never a measured duration.
+
+test('plan 4249 S8: decideWaitStep — a passed push deadline is the total-wait ceiling transition, nothing new', () => {
+  const now = at(10);
+  const young = { token: 'h', iso: new Date(now - 5000).toISOString() };
+  const base = { entry: young, nowMs: now, waitStartedMs: now - 5000 };
+  assert.equal(decideWaitStep({ ...base, waitDeadlineMs: now + 1 }), 'WAIT', 'before the deadline');
+  assert.equal(decideWaitStep({ ...base, waitDeadlineMs: now - 1 }), 'ADMIT-CEILING');
+  assert.equal(decideWaitStep({ ...base, waitDeadlineMs: null }), 'WAIT', 'no deadline: today');
+  assert.equal(decideWaitStep(base), 'WAIT', 'omitted: today');
+  // already in admission: the deadline changes nothing — the admission window alone ends it
+  assert.equal(
+    decideWaitStep({ ...base, admissionStartedMs: now - 1000, waitDeadlineMs: now - 1 }),
+    'WAIT',
+  );
+  assert.equal(
+    decideWaitStep({
+      ...base,
+      admissionStartedMs: now - (ADMISSION_WAIT_SEC + 1) * 1000,
+      waitDeadlineMs: now - 1,
+    }),
+    'UNADMITTED',
+  );
+});
+
+test('plan 4249 S8: normalizeAnchorPath — one directory, three spellings, case-folded on win32 only', () => {
+  // A neutral directory, never a home-folder shape: this file ships into the public kit, whose
+  // personal-data scrub flags any per-user home-folder path literal.
+  const back = ['C:', 'Work', 'Repo'].join('\\');
+  for (const p of ['C:/Work/Repo', '/c/Work/Repo/', back, `${back}\\`])
+    assert.equal(normalizeAnchorPath(p, 'win32'), 'c:/work/repo', p);
+  // path-assert-ok: the platform is a PARAMETER ('linux'), so a POSIX literal is the right answer on any host
+  assert.equal(normalizeAnchorPath('/srv/u/Repo/', 'linux'), '/srv/u/Repo');
+  // path-assert-ok: same — the linux branch, passed explicitly, must leave an MSYS-shaped path alone
+  assert.equal(
+    normalizeAnchorPath('/c/Work/Repo', 'linux'),
+    '/c/Work/Repo',
+    'no drive mapping off win32',
+  );
+  for (const bad of [undefined, null, '', '   '])
+    assert.equal(normalizeAnchorPath(bad, 'win32'), null);
+});
+
+test('plan 4249 S8: pushWaitDeadlineMs binds only in the directory the push stamped it for', () => {
+  const env = (deadline, anchor) => ({
+    TEST_QUEUE_WAIT_DEADLINE_MS: deadline,
+    [WAIT_DEADLINE_ANCHOR_ENV]: anchor,
+  });
+  const cwd = ['C:', 'repo', 'wt'].join('\\');
+  assert.equal(WAIT_DEADLINE_ANCHOR_ENV, 'TEST_QUEUE_WAIT_DEADLINE_ANCHOR');
+  assert.equal(
+    pushWaitDeadlineMs({ env: env('5000', 'C:/repo/wt'), cwd, platform: 'win32' }),
+    5000,
+  );
+  assert.equal(
+    pushWaitDeadlineMs({ env: env('5000', '/c/repo/wt'), cwd, platform: 'win32' }),
+    5000,
+  );
+  // a scratch repo the push's test battery drives: same inherited env, another directory
+  const scratch = ['C:', 'tmp', 'battery-repo-1'].join('\\');
+  assert.equal(
+    pushWaitDeadlineMs({ env: env('5000', 'C:/repo/wt'), cwd: scratch, platform: 'win32' }),
+    null,
+  );
+  assert.equal(pushWaitDeadlineMs({ env: env('5000', undefined), cwd, platform: 'win32' }), null);
+  assert.equal(
+    pushWaitDeadlineMs({ env: env('soon', 'C:/repo/wt'), cwd, platform: 'win32' }),
+    null,
+  );
+  assert.equal(pushWaitDeadlineMs({ env: {}, cwd, platform: 'win32' }), null);
+});
+
+const runCliWithEnv = (repo, args, extraEnv) =>
+  spawnSync(process.execPath, [CLI, ...args], {
+    cwd: repo,
+    env: { ...cleanGitEnv(), ...extraEnv },
+    encoding: 'utf8',
+    timeout: 300_000,
+  });
+
+test('plan 4249 S8: CLI — a passed push deadline anchored HERE takes the ceiling path at once (admission, exit 4)', () => {
+  const repo = tmpRepo();
+  assert.equal(runCli(repo, ['acquire', '--label', 'tier1']).status, 0);
+  const out = runCliWithEnv(
+    repo,
+    ['acquire', '--label', 'late', '--timeout-sec', '3600', '--poll-sec', '1'],
+    { TEST_QUEUE_WAIT_DEADLINE_MS: '1', [WAIT_DEADLINE_ANCHOR_ENV]: repo },
+  );
+  assert.equal(out.status, EXIT_TIMEOUT, out.stderr);
+  assert.match(out.stderr, /push-wide wait deadline/);
+  assert.match(out.stderr, /ADMITTED to the overflow slot/, 'the same admission the ceiling gives');
+});
+
+test('plan 4249 S8: CLI — the same passed deadline anchored ELSEWHERE is ignored (scratch-repo rule)', () => {
+  const repo = tmpRepo();
+  assert.equal(runCli(repo, ['acquire', '--label', 'tier1']).status, 0);
+  const elsewhere = mkdtempSync(join(tmpdir(), 'battery-anchor-'));
+  const out = runCliWithEnv(
+    repo,
+    ['acquire', '--label', 'fixture', '--timeout-sec', '1', '--poll-sec', '1'],
+    { TEST_QUEUE_WAIT_DEADLINE_MS: '1', [WAIT_DEADLINE_ANCHOR_ENV]: elsewhere },
+  );
+  assert.equal(out.status, EXIT_TIMEOUT, out.stderr);
+  assert.doesNotMatch(out.stderr, /push-wide wait deadline/);
+  assert.match(out.stderr, /total-wait ceiling 1s reached/, 'its own ceiling ended the wait');
 });

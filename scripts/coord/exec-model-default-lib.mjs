@@ -47,22 +47,62 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scriptsFileFrom } from './scripts-anchor.mjs';
+import { EXEC_LANE_NAMES } from './exec-lanes.mjs';
 
 /**
- * The lanes a plan's `execModel` may name.
+ * The CANONICAL lanes a plan's `execModel` may name (plan 4551: the old `sonnet` and `fable`
+ * lanes merged into ONE `claude` lane; `sol` stays separate).
  *
- * Deliberately a LOCAL literal rather than an import of claim-plan-lib.mjs's
- * EXEC_LANE_TABLE (gpt-review keys 65ba76 / f300b0 / 815b17 read the duplication as
- * drift risk). Two reasons it stays local: claim-plan-lib.mjs pulls in coord-config,
- * build-index-lib, board-write-gate and more, and this module is imported at LOAD time
- * by exec-model-stamp.mjs — which every plan write goes through — so importing it here
- * would drag that whole graph into every stamp, with a real cycle risk as those modules
- * grow. The drift the reviewer worried about is closed WITHOUT the import:
- * exec-model-default-lib.test.mjs asserts these keys equal EXEC_LANE_TABLE's, so the two
- * can never disagree without a red test. That is the same shape plan-lane-segments.mjs
- * uses to stay a dependency-free leaf.
+ * Derived from the dependency-free leaf exec-lanes.mjs's table (plan 5364 Finding 1). This
+ * REVERSES plan 4551 D2's placement (and the reviewed keep-literal-local decision, gpt-review
+ * keys 65ba76 / f300b0 / 815b17): the lane list used to be a local literal here because
+ * importing claim-plan-lib.mjs's EXEC_LANE_TABLE would have dragged coord-config,
+ * build-index-lib, board-write-gate and more into every plan write (this module is imported at
+ * LOAD time by exec-model-stamp.mjs). The table now lives in exec-lanes.mjs, which imports
+ * nothing, so the import is free and the two vocabularies cannot drift. claim-plan-lib.mjs
+ * still imports `canonicalExecLane` from here, so there is exactly one canonicalizer; the
+ * leaf does not import this module, so there is no cycle.
  */
-export const KNOWN_EXEC_LANES = ['sonnet', 'fable', 'sol'];
+export const KNOWN_EXEC_LANES = EXEC_LANE_NAMES;
+
+export const READABLE_EXEC_LANES = KNOWN_EXEC_LANES;
+
+/** The lane an absent/blank `execModel` reads as. */
+export const DEFAULT_ABSENT_EXEC_LANE = 'claude';
+
+/**
+ * Canonicalise a NON-blank lane value, or return null when it is not a readable lane. Own-
+ * property lookups only, so a prototype name (`constructor`, `toString`, …) is never a lane.
+ */
+function canonicalOrNull(raw) {
+  const key = String(raw).trim().toLowerCase();
+  if (KNOWN_EXEC_LANES.includes(key)) return key;
+  return null;
+}
+
+/**
+ * THE lane canonicalizer (plan 4551 D2). Every reader of a plan's `execModel` routes through
+ * this one function instead of comparing against `'sonnet'` / `'fable'` by hand.
+ *
+ *   null / undefined / blank            → 'claude' (an unstamped plan reads as the claude lane)
+ *   'claude'       → 'claude' (case-insensitive, trimmed)
+ *   'sol'                               → 'sol'
+ *   anything else                       → THROWS, naming the readable values
+ *
+ * Fail loud on an unknown value for the same reason resolveExecLane does (plan 3341): a
+ * silent default would misroute a typo'd or foreign stamp into the claude pool.
+ */
+export function canonicalExecLane(raw) {
+  if (raw == null || String(raw).trim() === '') return DEFAULT_ABSENT_EXEC_LANE;
+  const lane = canonicalOrNull(raw);
+  if (lane == null) {
+    throw new Error(
+      `canonicalExecLane: unrecognized execModel ${JSON.stringify(String(raw))} — must be one of ` +
+        `${READABLE_EXEC_LANES.join(' / ')} (absent reads as claude).`,
+    );
+  }
+  return lane;
+}
 
 export const EXEC_MODEL_DEFAULT_PATH = scriptsFileFrom(
   'exec-model-default.json',
@@ -91,10 +131,12 @@ export function isCalendarDate(value) {
  * plan write in the repo). `where` names the file or call site in the message.
  */
 export function assertExecModelDefaultShape({ defaultLane, since, ruling }, where) {
-  if (!KNOWN_EXEC_LANES.includes(defaultLane)) {
+  // A missing or blank value does NOT pass — unlike a plan's execModel, the toggle has
+  // no "absent" default, because it IS the default.
+  if (typeof defaultLane !== 'string' || canonicalOrNull(defaultLane) == null) {
     throw new Error(
       `exec-model-default: ${where} names defaultLane ${JSON.stringify(defaultLane)}, ` +
-        `which is not one of ${KNOWN_EXEC_LANES.join(' | ')}.`,
+        `which is not one of ${READABLE_EXEC_LANES.join(' | ')}.`,
     );
   }
   if (!isCalendarDate(since)) {
@@ -112,7 +154,8 @@ export function assertExecModelDefaultShape({ defaultLane, since, ruling }, wher
 }
 
 /**
- * Read the toggle. Returns `{ defaultLane, since, ruling }`.
+ * Read the toggle. Returns `{ defaultLane, since, ruling }`, with `defaultLane` CANONICAL
+ * (`claude` | `sol`) whatever readable value the file holds.
  *
  * Every failure mode throws with the file path and the fix in the message, because the
  * callers (an auto-stamp on a plan write; the spec-pass CLI) have no sane fallback: a
@@ -156,7 +199,7 @@ export function readExecModelDefault(path = EXEC_MODEL_DEFAULT_PATH) {
 
   const { defaultLane, since, ruling } = parsed ?? {};
   assertExecModelDefaultShape({ defaultLane, since, ruling }, path);
-  return { defaultLane, since, ruling };
+  return { defaultLane: canonicalExecLane(defaultLane), since, ruling };
 }
 
 /** Convenience for the common case — just the lane. */

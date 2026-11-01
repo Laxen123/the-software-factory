@@ -1,51 +1,36 @@
 #!/usr/bin/env node
-// scripts/compute-push-diff.mjs — plan 1287.
+// scripts/coord/compute-push-diff.mjs — plan 1287, range rule rewritten by plan 5282.
 //
-// Computes the set of files changed by THIS push, scoped to the commits the
-// push actually introduces — not `origin/master..HEAD`, which drifts under the
-// parallel-session herd as siblings land unrelated commits (the 2026-07-02
-// exit-143 kill cascade: a docs-only push's origin/master..HEAD diff picked up
-// a sibling's fresh backend/src/** commits and ran the full backend vitest
-// suite on a push that changed zero backend files).
+// Computes what THIS push introduces, from the standard git pre-push stdin protocol (one
+// `<local-ref> <local-sha> <remote-ref> <remote-sha>` line per pushed ref).
 //
-// Reads the standard git pre-push stdin protocol from stdin — one
-// `<local-ref> <local-sha> <remote-ref> <remote-sha>` line per pushed ref —
-// and for each qualifying ref computes a range `<START>..<local-sha>`, where
-// START is:
-//   - <remote-sha> itself, for the common case: a normal fast-forward push
-//     where remote-sha is a genuine ancestor of local-sha (not a force-push)
-//     AND is not itself already folded into origin/master's own history (see
-//     the freshen case below) — resolved with two cheap `isAncestor` checks,
-//     no merge-base VALUE computation.
-//   - `git merge-base origin/master <local-sha>` (computed lazily, ONLY on
-//     this less-common path) in every other case:
-//       - remote-sha is all-zero (new branch, nothing on the remote yet);
-//       - remote-sha is NOT an ancestor of local-sha (a force-push of a
-//         rebased branch — the old tip would otherwise sweep in master-side
-//         commits the branch was rebased onto);
-//       - remote-sha IS itself reachable from origin/master (plan 1345: a
-//         branch whose remote tip predates a `git fetch && git rebase
-//         origin/master` freshen — remote-sha remains a genuine ancestor of
-//         local-sha, so it LOOKS like an ordinary fast-forward, but
-//         remote-sha..local-sha would then sweep in every master commit
-//         landed since the freshen, none introduced by this push).
-// A ref is skipped when it is a coordination ref (refs/claims/*, refs/coord/*
-// — plan 368, carries no content diff) or the push is a deletion (local-sha
-// all-zero — nothing introduced). The changed-file sets of all surviving refs
-// are unioned (deduped, sorted) and printed to stdout, one path per line.
-// With `--ranges` (plan 1289) the per-ref ranges themselves are printed
-// instead (one per line), for the range-scoped pre-push guards.
+// THE RANGE (plan 5282, design § 4.1): per qualifying ref the range is `<START>..<local-sha>`, where
+// START is the remote sha, ALWAYS — except a first push (all-zero remote sha), which ranges once
+// from `merge-base(origin/master, <local-sha>)`. There is no ancestor check, no "freshen" check and
+// no merge check any more: master moving is never a reason to re-scope a push.
 //
-// Falls back to `git diff --name-only origin/master..HEAD` when stdin carries
-// no qualifying ref line (a manual/test invocation of the hook — a real
-// `git push` always supplies at least one non-coord, non-delete ref line for
-// a content-bearing push, and a done-worktree master-land push's ref line
-// diffs exactly the commits the merge introduces, not unrelated origin
-// drift).
+// THE COMMITS: only NON-merge commits of that range that are not already on origin/master count.
+// A merge commit (a merge of master, a conflict resolution) contributes nothing, and an old remote
+// tip sitting on master's line cannot sweep master's commits in. So:
+//   - `--ranges` prints the range as maximal LINEAR runs of those commits, `<parent>..<tip>` each
+//     (one run for an ordinary branch; a merge splits it). A tree diff of a run is exactly the
+//     run's own change, so the diff-reading guards never see master's content through a merge.
+//   - the default mode and `--files-for` print the files of those commits:
+//     `git log --no-merges --name-only <range> --not origin/master`, deduped.
+// A ref is skipped when it is a coordination ref (refs/claims/*, refs/coord/*, refs/heads/coord/*)
+// or a deletion (local sha all-zero). Refs are unioned.
 //
-// Exits non-zero (message on stderr) on any git failure, so the caller
-// (scripts/hooks/pre-push.sh) can WARN + skip the diff-scoped gates rather than crash —
-// mirrors the existing origin/master..HEAD transient-failure handling.
+// Falls back to `<merge-base(origin/master, HEAD)>..HEAD` when stdin carries NO ref line at all (a
+// manual/test invocation of the hook); never the bare two-dot `origin/master..HEAD`, which `git
+// diff` reads as a tree comparison of the endpoints. When that merge-base cannot be resolved the
+// fallback is the THREE-dot `origin/master...HEAD`.
+//
+// A real `git push` does NOT always supply a ref line: git drops every ref it already rejected
+// locally or found up to date and runs the hook with empty stdin. `--preflight` (pushPreflight
+// below) tells that case apart from a manual invocation, so a push that will send nothing runs
+// nothing.
+//
+// Exits non-zero (message on stderr) on any git failure, so the hook can warn and fall back.
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -104,32 +89,146 @@ function runGit(args) {
   return execFileSync(cmd, [...prefix, ...args], { encoding: 'utf8', maxBuffer: GIT_MAXBUFFER });
 }
 
-function gitDiffNameOnly(range) {
-  const out = runGit(['diff', '--name-only', range]);
-  return out
+function mergeBase(a, b) {
+  return runGit(['merge-base', a, b]).trim();
+}
+
+const MASTER = 'origin/master';
+
+// `--not origin/master` when origin/master resolves, else nothing (a clone with no origin/master
+// reads the raw range; the hook only reaches here with origin/master present).
+function notMasterArgs() {
+  try {
+    runGit(['rev-parse', '--verify', '--quiet', `${MASTER}^{commit}`]);
+    return ['--not', MASTER];
+  } catch {
+    return [];
+  }
+}
+
+// `<sha> <parent>...` lines, oldest first, for every commit in `range` not on origin/master.
+function gitRevListParents(range) {
+  return runGit(['rev-list', '--topo-order', '--reverse', '--parents', range, ...notMasterArgs()])
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean);
 }
 
-function mergeBase(a, b) {
-  return runGit(['merge-base', a, b]).trim();
-}
-
-// True iff `a` is an ancestor of `b`. `merge-base --is-ancestor` exits non-zero
-// (throws) when not; a transient failure also lands on false, which routes the
-// caller to the merge-base fallback — the conservative, still-correct range.
-function gitIsAncestor(a, b) {
-  try {
-    runGit(['merge-base', '--is-ancestor', a, b]);
-    return true;
-  } catch {
-    return false;
-  }
+// The files of the NON-merge commits in `range` that are not on origin/master (plan 5282). NUL
+// separated so a path git would otherwise quote (non-ASCII, e.g. å/ä/ö) comes back verbatim.
+function gitNonMergeFiles(range) {
+  const out = runGit([
+    'log',
+    '--no-merges',
+    '--no-renames',
+    '--format=',
+    '--name-only',
+    '-z',
+    range,
+    ...notMasterArgs(),
+  ]);
+  return out
+    .split('\0')
+    .map((p) => p.replace(/^\n+/, '').trim())
+    .filter(Boolean);
 }
 
 function isZeroSha(sha) {
   return /^0+$/.test(sha);
+}
+
+// The no-ref-line fallback range: `<merge-base(origin/master, HEAD)>..HEAD`, which is the same
+// commit set for `git log` and the same file set for `git diff`. When the merge-base cannot be
+// resolved it is the THREE-dot `origin/master...HEAD`: `git diff A...B` diffs from the merge-base
+// itself, so the file set stays this side's own. Never the two-dot form, which `git diff` reads
+// as a tree comparison of the endpoints and so lists origin/master-only files once origin/master
+// has moved past HEAD's base. (For a `git log` reader the three-dot form is the symmetric
+// difference, a superset — the over-inclusive direction, and only on this already-degraded path.)
+export const UNRESOLVED_FALLBACK_RANGE = 'origin/master...HEAD';
+
+export function fallbackRange(base = mergeBase) {
+  let mb = '';
+  try {
+    mb = base('origin/master', 'HEAD');
+  } catch {
+    mb = '';
+  }
+  return mb ? `${mb}..HEAD` : UNRESOLVED_FALLBACK_RANGE;
+}
+
+// ── Push preflight (2026-10-17 non-fast-forward incident) ───────────────────
+//
+// git runs the pre-push hook AFTER it has classified every ref, and it leaves OUT of the hook's
+// stdin each ref it already knows it will not send: a non-fast-forward against a remote tip whose
+// objects it has (always true on the shared main checkout, whose .git every sibling worktree
+// pushes through), and a ref that is already up to date. Measured with git for Windows 2.x:
+// `git push origin master` behind a moved remote runs the hook with EMPTY stdin and then prints
+// "rejected (non-fast-forward)"; an up-to-date push does the same and prints "Everything
+// up-to-date". A remote tip git has NO objects for is the other shape: git still lists the ref
+// (with that unknown sha) and rejects it afterwards as "fetch first".
+//
+// Before this, the hook read empty stdin as a manual invocation and ran every gate over a
+// two-dot origin/master..HEAD diff — the remote-only files — for a push that could not land.
+//
+// Exit codes for the `--preflight` CLI (the hook branches on them; any other code, a crash
+// included, means "proceed" — the gates run exactly as before, the fail-open direction):
+export const PREFLIGHT_PROCEED = 0;
+export const PREFLIGHT_NOTHING_TO_PUSH = 10;
+export const PREFLIGHT_NON_FF = 11;
+
+const HEAL_HINT =
+  'rebase onto the remote first (on the MAIN checkout: node scripts/heal-main.mjs), then re-push';
+
+function short(sha) {
+  return String(sha).slice(0, 11);
+}
+
+// True unless git positively says the commit is absent (`rev-parse --verify -q` exits 1 for a
+// missing object; any other failure is not evidence of absence, so it reads as present and the
+// push proceeds to the gates as before).
+function gitHasCommit(sha) {
+  try {
+    runGit(['rev-parse', '--verify', '-q', `${sha}^{commit}`]);
+    return true;
+  } catch (e) {
+    return e?.status !== 1;
+  }
+}
+
+// Decide, before any gate runs, whether this push can land at all.
+//   - No ref line, invoked by git (`invokedByGit`: the hook received git's `<remote> <url>` args):
+//     git will send NOTHING — every ref in the push was either rejected locally or is already up to
+//     date, and git gives no hint which ref the user named. So this NEVER blocks: it reports
+//     "nothing will be sent" (the hook exits 0 and runs no gate) and git then prints its own
+//     verdict ("Everything up-to-date", or its non-fast-forward rejection). Judging the checked-out
+//     branch instead would mistake `git push origin <some other ref>` from a master checkout for a
+//     master push and fail an up-to-date push.
+//   - No ref line, not invoked by git: a manual/test run — proceed, as before.
+//   - Ref lines present: only a listed `refs/heads/master` is judged (master is never force-pushed
+//     in this repo; a worktree branch force-pushed after a rebase must keep working, and git lists
+//     a forced ref like any other). A master line whose remote sha this clone has no object for
+//     cannot be a fast-forward — every ancestor of the local tip is local — so git will reject it
+//     "fetch first": blocked here, before the gates. A master line whose remote sha IS local but
+//     not an ancestor is a forced push (git would have dropped a non-forced one); git accepts it,
+//     so it is left to the hook, which ranges it from the remote sha like any other ref.
+export function pushPreflight(stdin, { invokedByGit = false, hasCommit = gitHasCommit } = {}) {
+  if (parseRefLines(stdin).length === 0) {
+    if (!invokedByGit) return { code: PREFLIGHT_PROCEED, message: '' };
+    return {
+      code: PREFLIGHT_NOTHING_TO_PUSH,
+      message: `pre-push: git is sending no refs (each is up to date or was rejected locally) — skipping gates; if git reports a rejection below, ${HEAL_HINT}.`,
+    };
+  }
+  for (const r of qualifyingRefs(stdin)) {
+    if (r.remoteRef !== 'refs/heads/master' || isZeroSha(r.remoteSha)) continue;
+    if (!hasCommit(r.remoteSha)) {
+      return {
+        code: PREFLIGHT_NON_FF,
+        message: `pre-push: BLOCKED before any gate — the remote master (${short(r.remoteSha)}) has commits this clone has never fetched, so git will reject this push as non-fast-forward (fetch first); ${HEAL_HINT}.`,
+      };
+    }
+  }
+  return { code: PREFLIGHT_PROCEED, message: '' };
 }
 
 export function parseRefLines(stdin) {
@@ -151,91 +250,65 @@ export function qualifyingRefs(stdin) {
   return parseRefLines(stdin).filter((r) => !isCoordRef(r.remoteRef) && !isZeroSha(r.localSha));
 }
 
-// The per-ref push ranges themselves (plan 1289) — the same ranges the
-// changed-file union below diffs, exposed so the range-scoped guards
-// (lint-coord-trailer / assert-seed-io-seam / assert-price-gates-single-site)
-// can check exactly the commits THIS push introduces instead of each
-// self-defaulting to origin/master..HEAD. Deduped, insertion-ordered.
-export function computeRanges(stdin, { base = mergeBase, isAncestor = gitIsAncestor } = {}) {
+// plan 5282: the range START. The remote sha, ALWAYS, except an all-zero one (a first push of a
+// new branch), which ranges ONCE from the merge-base with origin/master. No ancestor, freshen or
+// merge check: a force-push re-tests the rewritten commits (the commits themselves are filtered
+// to non-merge, not-on-master ones by the readers below), and master moving changes nothing.
+// `base` is called ONLY on the all-zero path (pinned by the pre-push hook's self-test).
+export function resolveRangeStart(localSha, remoteSha, { base = mergeBase } = {}) {
+  if (isZeroSha(remoteSha)) return base(MASTER, localSha);
+  return remoteSha;
+}
+
+// Split `start..local` into maximal LINEAR runs of its non-merge, not-on-master commits, each
+// `<parent>..<tip>` (plan 5282). A tree diff of a linear run is exactly the run's own change, so a
+// guard that diffs a range never sees master's content arriving through a merge commit. An
+// ordinary branch (no merge in the range) is ONE run equal to `start..local`; a merge commit
+// ends a run, and the next commit starts a new one based on the merge. A root commit (no parent)
+// has nothing to diff against and is skipped.
+export function linearRuns(lines) {
+  const runs = [];
+  const tailIndex = new Map();
+  for (const line of lines) {
+    const [sha, ...parents] = line.split(/\s+/);
+    if (parents.length !== 1) continue;
+    const parent = parents[0];
+    if (tailIndex.has(parent)) {
+      const i = tailIndex.get(parent);
+      tailIndex.delete(parent);
+      runs[i].tip = sha;
+      tailIndex.set(sha, i);
+    } else {
+      runs.push({ base: parent, tip: sha });
+      tailIndex.set(sha, runs.length - 1);
+    }
+  }
+  return runs.map((r) => `${r.base}..${r.tip}`);
+}
+
+// The ranges this push introduces, as linear runs (see linearRuns), deduped, in order. These go
+// to the range-scoped guards as argv and back into --files-for.
+export function computeRanges(stdin, { base = mergeBase, revList = gitRevListParents } = {}) {
   const allRefs = parseRefLines(stdin);
   if (allRefs.length === 0) {
-    // Fallback: stdin carried NO ref line at all — a manual/test invocation of
-    // the hook (a real `git push` always supplies at least one).
-    return ['origin/master..HEAD'];
+    // stdin carried NO ref line at all — a manual/test invocation of the hook (a git-invoked push
+    // with no ref line is stopped earlier by the hook's --preflight). See the header.
+    return [fallbackRange(base)];
   }
-
-  const refs = qualifyingRefs(stdin);
-  // A real push whose every ref is coord/delete (e.g. a single
-  // `git push origin :refs/claims/1287 :old-worktree-branch` combining a
-  // claim release with a branch cleanup) introduces zero content — return
-  // empty rather than falling back to origin/master..HEAD, which would
-  // reintroduce the herd-drift bug this script exists to eliminate.
+  // A real push whose every ref is coord/delete introduces zero content: empty, never a fallback.
   const ranges = new Set();
-  for (const { localSha, remoteSha } of refs) {
-    ranges.add(`${resolveRangeStart(localSha, remoteSha, { base, isAncestor })}..${localSha}`);
+  for (const { localSha, remoteSha } of qualifyingRefs(stdin)) {
+    const start = resolveRangeStart(localSha, remoteSha, { base });
+    for (const run of linearRuns(revList(`${start}..${localSha}`))) ranges.add(run);
   }
   return [...ranges];
 }
 
-// plan 1345 (review fix I, plan batch-2026-07-05-coord-curation): the range
-// START — the boundary such that `start..localSha` contains exactly the
-// commits THIS push introduces, excluding anything origin/master already
-// carries. A worktree branch's "freshen" (`git fetch && git rebase
-// origin/master`, the standard procedure — docs/coord/worktrees.md) can
-// leave remoteSha itself sitting BEHIND origin/master's current tip whenever
-// the branch's remote ref was last pushed before the freshen (e.g. a branch
-// published empty at cut time, so its remote tip IS an old master commit) —
-// remoteSha then remains a perfectly good ANCESTOR of localSha (no
-// force-push/rewrite occurred), so the "normal fast-forward" branch below still
-// fires, but remoteSha..localSha then sweeps in every master commit landed
-// between remoteSha and origin/master's tip: foreign, already-reviewed content
-// this push never introduced (the plan-1323 incident — 81 intervening master
-// commits, 4 flagged by lint-coord-trailer; recurred on plan 1342's pickup).
-//
-// LAZY by design: this runs in `scripts/hooks/pre-push.sh` on every push across ~5-7
-// parallel sessions, and the overwhelming majority are ordinary fast-forwards
-// — so `base()` (an actual merge-base VALUE computation, a git subprocess) is
-// spawned ONLY on the less-common paths below, never on the fast-forward fast
-// path. The staleness signal is instead a single cheap `isAncestor(remoteSha,
-// 'origin/master')` check: TRUE means remoteSha is itself reachable from
-// origin/master's CURRENT tip — i.e. remoteSha is (an old point on) master's
-// own line, the freshen-stale case — FALSE means remoteSha sits on the
-// branch's own line, genuinely ahead of the fork point (the ordinary case,
-// its own unlanded work, never to be excluded). Under this repo's
-// rebase-only freshen discipline (never merge — branch-hygiene.md bans `git
-// merge` outside a land) remoteSha and origin/master, when remoteSha is an
-// ancestor of localSha, always lie on ONE line relative to each other, so
-// this dichotomy is exhaustive (the one edge case — remoteSha sitting EXACTLY
-// at the fork point — is itself an ancestor of origin/master too, so it takes
-// the slow path and still resolves correctly, just without the fast-path
-// shortcut). A masterBase that is itself unresolvable or a transient failure
-// propagates like any other git failure here (the caller, scripts/hooks/pre-push.sh,
-// already fails open on a non-zero exit from this script).
-function resolveRangeStart(localSha, remoteSha, { base, isAncestor }) {
-  // The remote sha anchors the range ONLY when it is an ancestor of the local
-  // sha (a normal fast-forward push) AND is not itself stale relative to
-  // origin/master. On a FORCE-PUSH of a rebased branch the old remote tip is
-  // NOT in the local history at all, so remote..local would sweep in every
-  // master-side commit the branch was rebased onto — foreign, already-landed
-  // content (observed live in the plan-1289 land: a post-rebase force-push
-  // flagged 7 of master's own claim-projection commits). Fall back to the
-  // merge-base against origin/master, the same anchor a brand-new branch uses:
-  // the range is then exactly the branch's own commits.
-  if (
-    !isZeroSha(remoteSha) &&
-    isAncestor(remoteSha, localSha) &&
-    !isAncestor(remoteSha, 'origin/master')
-  ) {
-    return remoteSha;
-  }
-  return base('origin/master', localSha);
-}
-
 export function computeChangedFiles(
   stdin,
-  { diff = gitDiffNameOnly, base = mergeBase, isAncestor = gitIsAncestor } = {},
+  { files = gitNonMergeFiles, base = mergeBase, revList = gitRevListParents } = {},
 ) {
-  return filesForRanges(computeRanges(stdin, { base, isAncestor }), { diff });
+  return filesForRanges(computeRanges(stdin, { base, revList }), { files });
 }
 
 // ── The drain-status gate exemption (plan 3619) ─────────────────────────────
@@ -268,10 +341,10 @@ export function isDrainStatusOnlyPush(files) {
 // the hook, where the pushed refs are unknown) can never be the basis for skipping the battery.
 export function isDrainStatusOnlyPushStdin(
   stdin,
-  { diff = gitDiffNameOnly, base = mergeBase, isAncestor = gitIsAncestor } = {},
+  { files = gitNonMergeFiles, base = mergeBase, revList = gitRevListParents } = {},
 ) {
   if (qualifyingRefs(stdin).length === 0) return false;
-  return isDrainStatusOnlyPush(computeChangedFiles(stdin, { diff, base, isAncestor }));
+  return isDrainStatusOnlyPush(computeChangedFiles(stdin, { files, base, revList }));
 }
 
 // ── The sweep-checkpoint gate exemption (plan 3682) ─────────────────────────
@@ -387,9 +460,9 @@ export function isWorktreeBranchRef(ref) {
 export function isSweepCheckpointOnlyPushStdin(
   stdin,
   {
-    diff = gitDiffNameOnly,
+    files = gitNonMergeFiles,
     base = mergeBase,
-    isAncestor = gitIsAncestor,
+    revList = gitRevListParents,
     renderStoreRx = NEVER_MATCH_RX,
     sweepCheckpointRx = NEVER_MATCH_RX,
   } = {},
@@ -399,23 +472,22 @@ export function isSweepCheckpointOnlyPushStdin(
   const destinationRefs = parseRefLines(stdin).filter((r) => !isCoordRef(r.remoteRef));
   if (destinationRefs.some((r) => isZeroSha(r.localSha))) return false;
   if (!destinationRefs.every((r) => isWorktreeBranchRef(r.remoteRef))) return false;
-  return isSweepCheckpointOnlyPush(computeChangedFiles(stdin, { diff, base, isAncestor }), {
+  return isSweepCheckpointOnlyPush(computeChangedFiles(stdin, { files, base, revList }), {
     renderStoreRx,
     sweepCheckpointRx,
   });
 }
 
-// The changed-file union over ALREADY-RESOLVED ranges (plan 1289). The hook
-// resolves the push's ranges ONCE (--ranges) and derives $CHANGED from those
-// SAME ranges via --files-for, so the range-scoped guards and the $CHANGED tier
-// gates can never scope to two different commit sets for one push (a sibling
-// advancing origin/master between two independent merge-base resolutions used
-// to make that possible), and the new-branch merge-base is resolved once, not
-// twice.
-export function filesForRanges(ranges, { diff = gitDiffNameOnly } = {}) {
+// The changed-file union over ALREADY-RESOLVED ranges (plan 1289): the files of each range's
+// NON-merge commits that are not on origin/master (plan 5282). The hook resolves the push's ranges
+// ONCE (--ranges) and derives its file list from those SAME ranges via --files-for, so the guards
+// and the test selection never scope to two different commit sets for one push. Any caller's
+// range (a CI `<base>..HEAD`, a manual `origin/master..HEAD`) excludes master's commits by
+// construction.
+export function filesForRanges(ranges, { files = gitNonMergeFiles } = {}) {
   const changed = new Set();
   for (const range of ranges) {
-    for (const f of diff(range)) changed.add(f);
+    for (const f of files(range)) changed.add(f);
   }
   return [...changed].sort();
 }
@@ -431,6 +503,18 @@ export function main() {
   }
 
   const stdin = readStdin();
+
+  // `--preflight [--invoked-by-git]` (2026-10-17): the verdict is the EXIT STATUS (PREFLIGHT_*
+  // above) and the one-line reason is on stdout. Run by the hook before any gate;
+  // `--invoked-by-git` is passed only when the hook received git's `<remote> <url>` args.
+  if (argv[0] === '--preflight') {
+    const { code, message } = pushPreflight(stdin, {
+      invokedByGit: argv.includes('--invoked-by-git'),
+    });
+    if (message) process.stdout.write(message + '\n');
+    process.exitCode = code;
+    return;
+  }
 
   // `--drain-status-only` (plan 3619): no stdout — the EXIT STATUS is the answer, so the shell
   // hook can branch on it with a bare `if node scripts/compute-push-diff.mjs --drain-status-only`.
@@ -464,10 +548,10 @@ export function main() {
 
   // `--ranges` (plan 1289): print the per-ref ranges (one per line) instead of
   // the changed-file union — consumed by scripts/hooks/pre-push.sh to feed the
-  // range-scoped guards AND (via --files-for) the $CHANGED tier computation.
-  // Default (no flag) stdin mode is byte-identical to the plan-1287 behavior
-  // (kept as the hook's fallback when the range computation failed, and for CI
-  // or manual callers).
+  // range-scoped guards AND (via --files-for) the hook's changed-file list.
+  // Default (no flag) stdin mode prints the changed files of the same ranges
+  // (the hook's fallback when the range computation failed, and for CI or
+  // manual callers).
   const out = argv.includes('--ranges') ? computeRanges(stdin) : computeChangedFiles(stdin);
   process.stdout.write(out.length ? out.join('\n') + '\n' : '');
 }

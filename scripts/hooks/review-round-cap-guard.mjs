@@ -42,7 +42,14 @@ import {
 // once its frontmatter carries `lane: fast`. Fails open to `null` (the default lane) on any
 // lookup error by its own contract, so this import can never turn a read failure into a denial.
 import { readLaneById } from '../coord/read-plan-stamps.mjs';
-import { splitSegments, tokenize } from './land-timeout-guard.mjs';
+// plan 5364: launch detection derives from the review-engine table (CLI basename and Workflow name
+// stay separate lookups); no private lane list lives here.
+import {
+  reviewEngineByCliBasename,
+  reviewEngineByName,
+  reviewEngineByWorkflowName,
+} from '../coord/review-markers.mjs';
+import { splitSegments, tokenize } from './lib/shell-segments.mjs';
 import { denyEnvelope, parseAgentId, runHookCli } from './lib/loader-common.mjs';
 
 // Re-exported: existing external callers (this hook's own test file) import REVIEW_LEVELS from
@@ -50,7 +57,9 @@ import { denyEnvelope, parseAgentId, runHookCli } from './lib/loader-common.mjs'
 // resolver (which needs the same level union) and this hook read one copy.
 export { REVIEW_LEVELS };
 
-const REVIEW_LANES = new Set(['sonnet-review', 'code-review']);
+// A CLI-script engine (gpt-review.mjs) is a plain runner with its own round-cap enforcement; the
+// Workflow engines are guarded only here. Derived from the engine table's `cli` column.
+const isRunnerLane = (lane) => reviewEngineByName(lane)?.cli != null;
 const NON_LAUNCH_FLAGS = new Set(['--dry-run', '--help', '-h', '--version']);
 const NODE_BASENAMES = new Set(['node', 'node.exe']);
 
@@ -66,10 +75,13 @@ export function reviewInvocation(parsed) {
   const head = parsed.argv0Base;
   if (!head) return null;
 
-  if (head === 'gpt-review.mjs') return { lane: 'gpt-review', args: parsed.args };
-  if (REVIEW_LANES.has(head)) return { lane: head, args: parsed.args };
-  if (NODE_BASENAMES.has(head) && basenameOf(parsed.args[0]) === 'gpt-review.mjs') {
-    return { lane: 'gpt-review', args: parsed.args.slice(1) };
+  const direct = reviewEngineByCliBasename(head);
+  if (direct) return { lane: direct.name, args: parsed.args };
+  const named = reviewEngineByWorkflowName(head);
+  if (named) return { lane: named.name, args: parsed.args };
+  if (NODE_BASENAMES.has(head)) {
+    const viaNode = reviewEngineByCliBasename(basenameOf(parsed.args[0]));
+    if (viaNode) return { lane: viaNode.name, args: parsed.args.slice(1) };
   }
   return null;
 }
@@ -77,12 +89,12 @@ export function reviewInvocation(parsed) {
 function workflowReviewInvocation(input) {
   const args = input.args === undefined ? '' : input.args;
   if (typeof args !== 'string') return null;
-  if (typeof input.name === 'string' && REVIEW_LANES.has(input.name)) {
-    return { lane: input.name, args };
-  }
+  const byName = typeof input.name === 'string' ? reviewEngineByWorkflowName(input.name) : null;
+  if (byName) return { lane: byName.name, args };
   if (typeof input.scriptPath !== 'string') return null;
   const scriptLane = basenameOf(input.scriptPath).replace(/\.js$/i, '');
-  return REVIEW_LANES.has(scriptLane) ? { lane: scriptLane, args } : null;
+  const byScript = reviewEngineByWorkflowName(scriptLane);
+  return byScript ? { lane: byScript.name, args } : null;
 }
 
 // plan 3618 finding 5a186f: valuelessness is reported HERE, in the one match scan, rather than
@@ -139,7 +151,7 @@ export function runGit(repoRoot, args) {
 }
 
 async function readMarkerRoundFloor(repoRoot, branch) {
-  const { warnBeforeReviewLaunch } = await import('../gpt-review.mjs');
+  const { warnBeforeReviewLaunch } = await import('../coord/gpt-review.mjs');
   return warnBeforeReviewLaunch(repoRoot, {
     branchName: branch,
     warn: () => {},
@@ -154,7 +166,7 @@ async function readMarkerRoundFloor(repoRoot, branch) {
 // Same fail-open contract as readMarkerRoundFloor's own call: an unresolvable marker degrades to
 // null here, which fixDeltaChangedLines below treats as "undeterminable" and never denies on.
 async function readMarkerSha(repoRoot, branch) {
-  const { warnBeforeReviewLaunch } = await import('../gpt-review.mjs');
+  const { warnBeforeReviewLaunch } = await import('../coord/gpt-review.mjs');
   return (
     warnBeforeReviewLaunch(repoRoot, {
       branchName: branch,
@@ -229,7 +241,7 @@ export async function evaluate(
     }
     const rawPastCapReason = pastCapFlag?.value ?? null;
     if (pastCapFlag) args = [...args.slice(0, pastCapFlag.start), ...args.slice(pastCapFlag.end)];
-    if (!workflow && lane === 'gpt-review' && rawPastCapReason !== null) return null;
+    if (!workflow && isRunnerLane(lane) && rawPastCapReason !== null) return null;
 
     const pastCapValidation =
       rawPastCapReason === null ? null : validatePastCapReason(rawPastCapReason);
@@ -253,8 +265,7 @@ export async function evaluate(
     // `--end-ref x` falls back to the runner's DEFAULT range (`origin/master...HEAD`), which
     // charges the CURRENT branch. Reading it here as a target made the two lanes disagree the
     // other way — the guard charged `x`'s plan while the runner charged the current checkout's.
-    const bashExplicitToken =
-      !workflow && lane === 'gpt-review' ? flagValue(args, '--range') : null;
+    const bashExplicitToken = !workflow && isRunnerLane(lane) ? flagValue(args, '--range') : null;
     const target = resolveReviewTargetBranchFn({
       tokens: workflow ? args : bashExplicitToken !== null ? [bashExplicitToken] : [],
       cwd: requestedRepo,
@@ -296,7 +307,7 @@ export async function evaluate(
       return { deniedReason: 'fix-brief-missing', slug, candidates };
     };
 
-    if (lane === 'gpt-review') {
+    if (isRunnerLane(lane)) {
       const launchOrdinal = effectiveLaunchFloor(priorLaunches, markerRoundFloor) + 1;
       // `planLane` rides the verdict ONLY when it is the fastlane value — an unstamped plan's
       // verdict must stay the exact `{ planId, launchOrdinal }` shape byte-identical tests pin

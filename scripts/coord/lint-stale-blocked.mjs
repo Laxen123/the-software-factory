@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { currentPlanIo, planEntries, readPlanText } from './plan-reader-io.mjs';
 // scripts/lint-stale-blocked.mjs — surface waiting-blocked/ plans whose every named
 // plan-blocker has ALREADY archived: the plan is unblocked but was never re-filed to
 // ready/. This is the backstop for the 484-class miss (a plan stranded in
@@ -14,8 +15,8 @@
 // (wired non-blocking into .husky/pre-push, gated on a plans/ diff). `--check` exits 1
 // when any stale plan is found, for a caller that wants it to gate (CI).
 //
-// Source of plan paths: `git ls-files` (TRACKED only) — an untracked foreign plan a
-// parallel session dropped in waiting-blocked/ is invisible and never flagged, the
+// Source of plan paths: one authoritative snapshot; branch projections cannot enter it.
+// A local file dropped in waiting-blocked/ is invisible and never flagged, the
 // same orphan-immunity as build-index.mjs / lint-plan-cost-forecast.mjs.
 //
 // Exit codes:  0 clean (or advisory with findings) · 1 --check with findings · 2 error.
@@ -30,6 +31,7 @@ import {
   makeArchiveIsShipped,
   blockedByLines,
   tailOnlyBlockedByLines,
+  CLEARED_DECLARATION_RX,
 } from './blocked-by-lib.mjs';
 import { getUnblock } from './plan-body-state.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
@@ -46,20 +48,7 @@ const REPO_ROOT = repoRootFrom(dirname(fileURLToPath(import.meta.url)));
 const PLANS_PREFIX = 'docs/superpowers/plans/';
 const ACTIVE_STATUS_FOLDERS = new Set(STATUS_ORDER);
 
-// A tracked `NNN-Category-…` plan path under a status folder → [_, folder, id].
-// Exported (plan 2378 review fix) so board-write-gate.mjs uses THIS literal instead of a
-// second copy: the `(?=[A-Za-z])` lookahead is the plan-1002 guard (a legacy full-date
-// plan `2026-05-17-…` must not mint a phantom id key "2026", which would ground a bare
-// year in a Blocked-by line as a real archived blocker), and two independently-maintained
-// copies of a guard that subtle WILL drift.
-// plan 2678: an OPTIONAL one-level lowercase category folder may sit between the status
-// and the file (`waiting-blocked/denmark/2678-Coord-x.md`). Without the extra segment this
-// regex simply did not match a categorised plan, and every consumer `continue`d it out of
-// its corpus — so a nested waiting-blocked/ plan was never staleness-checked, and a nested
-// plan named as somebody ELSE's blocker resolved to `null` (i.e. never clearable). Capture
-// group 1 stays the STATUS (the only thing consumers read); the category is uncaptured.
-export const PLAN_PATH_RE =
-  /^docs\/superpowers\/plans\/([^/]+)\/(?:[a-z0-9-]+\/)?(\d{3,})-(?=[A-Za-z])[^/]*\.md$/;
+import { PLAN_PATH_RX } from './build-index-lib.mjs';
 
 // pure: given waiting-blocked entries [{ basename, content }] + an id→folder resolver
 // (+ optional isShipped(id) — plan 1836: an archived blocker only counts as cleared
@@ -200,7 +189,10 @@ export const STALE_BLOCKED_FOLDERS = new Set([
 // Deliberately NOT folded into STRIKETHROUGH_OR_CLEARED_RX: that bucket answers a
 // different question ("is this line written in the noisy strikethrough idiom?"), and
 // widening it would change an existing advisory bucket's output beyond this plan's scope.
-const CLEARED_DECLARATION_RX = /^(?:none|resolved|cleared)\b/i;
+//
+// plan 4324: the regex itself now lives in blocked-by-lib.mjs (CLEARED_DECLARATION_RX,
+// imported above) — the blockedBy/blockedReason frontmatter mirror uses the same
+// "is this line live?" rule, so there is ONE copy, not two.
 
 /**
  * pure: given active-folder entries [{ basename, content, folder }] + the same
@@ -257,14 +249,10 @@ export function findCostMisfiledOperator(entries) {
 }
 
 function loadCorpus() {
-  const all = execFileSync('git', ['ls-files', `${PLANS_PREFIX}*.md`], {
-    cwd: REPO_ROOT,
-    encoding: 'utf8',
-    env: gitRepoIsolatedEnv(),
-  })
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const io = currentPlanIo(REPO_ROOT);
+  const all = io
+    .list(PLANS_PREFIX.replace(/\/$/, ''), { recursive: true })
+    .filter((p) => p.endsWith('.md'));
   const statusMap = new Map();
   // plan 1836: id -> tracked rel path, so an id resolving to 'archive' can have its
   // content lazily read (isShipped below) without a second corpus scan.
@@ -277,18 +265,17 @@ function loadCorpus() {
   // efficiency finding).
   const activeRels = [];
   for (const rel of all) {
-    // `(?=[A-Za-z])`: capture the id ONLY for an `NNN-Category-…` plan, so a legacy
-    // full-date plan (`2026-05-17-…`) does NOT mint a phantom id key "2026" — which would
-    // ground a bare year in a Blocked-by line as a real archived blocker (plan 1002).
-    const m = rel.match(PLAN_PATH_RE);
+    // The shared claim rule excludes date-only legacy names from the id map (plan 1002).
+    const m = rel.match(PLAN_PATH_RX);
     if (!m) continue;
     statusMap.set(m[2], m[1]); // id → folder
     relById.set(m[2], rel);
     if (ACTIVE_STATUS_FOLDERS.has(m[1])) activeRels.push({ rel, folder: m[1] });
   }
+  io.prefetch?.(activeRels.map(({ rel }) => rel));
   const activeEntries = activeRels.map(({ rel, folder }) => ({
     basename: basename(rel),
-    content: readFileSync(join(REPO_ROOT, rel), 'utf8'),
+    content: readPlanText(io, rel),
     folder,
   }));
   return {
@@ -296,7 +283,7 @@ function loadCorpus() {
     // plan 1836: an archived blocker only counts as CLEARED when its body carries the
     // ✅ COMPLETED stamp (archive/ holds "shipped OR closed" plans). Lazy + memoized —
     // reads at most one file per referenced-and-archived blocker id.
-    isShipped: makeArchiveIsShipped(relById, (rel) => readFileSync(join(REPO_ROOT, rel), 'utf8')),
+    isShipped: makeArchiveIsShipped(relById, (rel) => readPlanText(io, rel)),
     entries: activeEntries.filter((e) => e.folder === WAITING_BLOCKED_FOLDER),
     operatorEntries: activeEntries.filter((e) => e.folder === WAITING_OPERATOR_FOLDER),
     activeEntries,
@@ -375,6 +362,9 @@ export function main() {
     console.error('');
     console.error(
       '  Replace with the concrete template:  **Blocked-by:** none — <id> landed <date> (<evidence>).',
+    );
+    console.error(
+      '  A plan in waiting-blocked/ is not cleared in place (plan 4357 refuses it): run  node scripts/move-plan.mjs <id> ready  instead.',
     );
   }
   if (misfiled.live.length) {

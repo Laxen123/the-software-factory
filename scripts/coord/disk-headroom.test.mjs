@@ -9,15 +9,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  mkdtempSync,
-  rmSync,
-  mkdirSync,
-  writeFileSync,
-  existsSync,
-  utimesSync,
-  symlinkSync,
-} from 'node:fs';
+import { rmSync, mkdirSync, writeFileSync, existsSync, utimesSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -28,6 +20,9 @@ import {
   DEFAULT_FLOOR_BYTES,
   main,
 } from './disk-headroom.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 function makeTmpRoot(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));

@@ -1,8 +1,10 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/cut-worktree.test.mjs — plan 871: a worktree must be cut off the FRESH origin tip.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync, mkdirSync } from 'node:fs';
+import { rmSync, writeFileSync, existsSync, readFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +20,11 @@ import {
   denseBodyTermsFor,
 } from './cut-worktree.mjs';
 import { PLAN_SPARSE_MARKER, ensurePlanSparseCheckout } from './coord-git.mjs';
+import { claimRef } from './coord-refs.mjs';
 import { MUTATION_BANNER_LABEL } from './build-index-lib.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 // plan 4071 T2: PLAN_WORKTREE_EXCLUDED_PATHS / DENSE_BODY_TERMS are no longer coord-git.mjs /
 // cut-worktree.mjs module constants -- they are coord.config.json's `planWorktreeExcludedPaths`
 // key (empty core default) and a function of that list. plan 3958: this module ships as-is into
@@ -142,8 +148,9 @@ test('cutWorktree FETCHES before adding, cuts from origin/master, then pushes (o
     'origin/master',
   ]);
   // 3. publish the empty branch
-  assert.deepEqual(calls[2], ['push', '-u', 'origin', 'worktree-abc']);
-  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[5], ['push', '-u', 'origin', 'worktree-abc']);
+  assert.equal(calls.length, 6);
+  assert.deepEqual(calls[2], ['config', '--get', 'extensions.worktreeConfig']);
   assert.deepEqual(r, {
     branch: 'worktree-abc',
     worktreePath: '.claude/worktrees/abc',
@@ -158,7 +165,25 @@ test('cutWorktree --no-push omits the publish step but still fetches first', () 
   const calls = [];
   cutWorktree('/main', 'abc', { run: (a) => calls.push(a), push: false, installDeps: false });
   assert.deepEqual(calls[0], ['fetch', 'origin', 'master']);
-  assert.equal(calls.length, 2, 'fetch + add only — no push');
+  assert.equal(calls.length, 5, 'fetch + add + extension check/enable + shield — no push');
+});
+
+test('4876 cutWorktree warns and continues when the core.bare shield write fails', (t) => {
+  const main = resolve('/main');
+  const warnings = [];
+  t.mock.method(console, 'error', (message) => warnings.push(message));
+  const result = cutWorktree(main, 'abc', {
+    run: (args) => {
+      if (args.includes('--worktree')) throw new Error('shield write refused');
+      return '';
+    },
+    push: false,
+    installDeps: false,
+  });
+  assert.equal(result.branch, 'worktree-abc');
+  assert.deepEqual(warnings, [
+    `cut-worktree: ⚠️ core.bare shield not written for ${join(main, worktreePathFor('abc'))} (shield write refused); run node scripts/heal-main.mjs to add it`,
+  ]);
 });
 
 test('cutWorktree throws without a slug', () => {
@@ -189,6 +214,7 @@ function makeOriginAndClones() {
     execFileSync('git', ['-C', dir, 'config', 'user.email', `${name}@t.t`]);
     execFileSync('git', ['-C', dir, 'config', 'user.name', name]);
     execFileSync('git', ['-C', dir, 'config', 'commit.gpgsign', 'false']);
+    execFileSync('git', ['-C', dir, 'config', 'extensions.worktreeConfig', 'true']);
     return dir;
   };
   const commitPush = (dir, file, msg) => {
@@ -203,6 +229,30 @@ function makeOriginAndClones() {
   return { root, A, B, commitPush, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
+test('cutWorktree: a repo without worktreeConfig enables it and writes a shield', () => {
+  const s = makeOriginAndClones();
+  try {
+    execFileSync('git', ['-C', s.A, 'config', '--unset', 'extensions.worktreeConfig']);
+    cutWorktree(s.A, 'no-extension', { push: false, installDeps: false });
+    const wt = join(s.A, '.claude', 'worktrees', 'no-extension');
+    assert.ok(existsSync(join(wt, 'base.txt')), 'dense cut succeeds');
+    assert.equal(
+      execFileSync('git', ['-C', s.A, 'config', '--get', 'extensions.worktreeConfig'], {
+        encoding: 'utf8',
+      }).trim(),
+      'true',
+    );
+    assert.equal(
+      execFileSync('git', ['-C', wt, 'config', '--worktree', '--get', 'core.bare'], {
+        encoding: 'utf8',
+      }).trim(),
+      'false',
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
 test('cutWorktree: new worktree includes a sibling commit that landed AFTER our clone went stale', () => {
   const s = makeOriginAndClones();
   try {
@@ -211,6 +261,12 @@ test('cutWorktree: new worktree includes a sibling commit that landed AFTER our 
     // Cut a worktree from A WITHOUT pushing (the bare origin has no extra branch to publish-test).
     cutWorktree(s.A, 'xyz', { push: false, installDeps: false });
     const wt = join(s.A, '.claude', 'worktrees', 'xyz');
+    assert.equal(
+      execFileSync('git', ['-C', wt, 'config', '--worktree', '--get', 'core.bare'], {
+        encoding: 'utf8',
+      }).trim(),
+      'false',
+    );
     assert.ok(existsSync(wt), 'worktree directory created');
     // The whole point: the cut fetched first, so the sibling's file is present on the new branch.
     assert.ok(
@@ -510,6 +566,364 @@ test('plan 1723: the install happens AFTER the branch publish (deps never block 
 
 const FREE = () => ({ planId: 'x', held: false });
 
+// ── plan 4533: publish failures still install, with one retry and an adopt-time refusal ────────
+test('plan 4533: a thrown push still installs once before rethrowing the original error', () => {
+  const mainDir = resolve('/main');
+  const pushError = new Error('board drift rejected the push');
+  pushError.status = 1;
+  const installCalls = [];
+  const order = [];
+  assert.throws(
+    () =>
+      cutWorktree(mainDir, '4533-Coord-push-fail', {
+        run: (args) => {
+          if (args[0] === 'push') {
+            order.push('push');
+            throw pushError;
+          }
+          return '';
+        },
+        runInstall: (...args) => {
+          order.push('install');
+          installCalls.push(args);
+        },
+      }),
+    (e) => {
+      assert.equal(e, pushError, 'the original error object is preserved');
+      assert.equal(e.status, 1);
+      assert.match(e.message, /board drift rejected the push/);
+      assert.match(e.message, /Worktree ".claude\/worktrees\/4533-Coord-push-fail"/);
+      assert.match(e.message, /depsInstalled=true/);
+      return true;
+    },
+  );
+  assert.deepEqual(order, ['push', 'install']);
+  assert.deepEqual(installCalls, [[join(mainDir, '.claude/worktrees/4533-Coord-push-fail')]]);
+});
+
+for (const installFails of [false, true]) {
+  test(`plan 4533: a rejected override-adopt push skips retirement and preserves its error (installFails=${installFails})`, () => {
+    const mainDir = resolve('/main');
+    const pushError = new Error('adopt normalization push rejected');
+    const calls = [];
+    const installCalls = [];
+    assert.throws(
+      () =>
+        cutWorktree(mainDir, '4533-Coord-adopt-push', {
+          adopt: true,
+          adoptBranch: 'claude/drain-4533',
+          planStatusFn: FREE,
+          run: (args) => {
+            calls.push(args);
+            if (args[0] === 'ls-remote') {
+              return args
+                .slice(2)
+                .map((ref) => `abc\t${ref}`)
+                .join('\n');
+            }
+            if (args[0] === 'push') throw pushError;
+            return '';
+          },
+          runInWorktree: () => assert.fail('a failed push must skip the adopt diff assertion'),
+          runInstall: (...args) => {
+            installCalls.push(args);
+            if (installFails) throw new Error('registry unavailable');
+          },
+        }),
+      (e) => {
+        assert.equal(e, pushError);
+        assert.match(e.message, /adopt normalization push rejected/);
+        assert.ok(e.message.includes(`depsInstalled=${!installFails}`));
+        assert.doesNotMatch(e.message, /ADOPT_DEPS_MISSING/);
+        return true;
+      },
+    );
+    const cwd = join(mainDir, '.claude/worktrees/4533-Coord-adopt-push');
+    assert.deepEqual(installCalls, installFails ? [[cwd], [cwd, { retry: true }]] : [[cwd]]);
+    assert.equal(
+      calls.filter((args) => args[0] === 'ls-remote').length,
+      2,
+      'only the adopt gates probe refs',
+    );
+    assert.equal(calls.filter((args) => args[0] === 'push').length, 1, 'no source-retire push');
+    assert.ok(
+      !calls.some((args) => args[0] === 'merge-base'),
+      'no retirement proof after rejection',
+    );
+  });
+}
+
+test('plan 4533: one failed install gets exactly one retry and a successful retry sets depsInstalled:true', (t) => {
+  const mainDir = resolve('/main');
+  const calls = [];
+  let stderr = '';
+  t.mock.method(process.stderr, 'write', (s) => {
+    stderr += String(s);
+    return true;
+  });
+  const r = cutWorktree(mainDir, '4533-Coord-retry', {
+    run: () => '',
+    push: false,
+    runInstall: (...args) => {
+      calls.push(args);
+      if (calls.length === 1) throw new Error('offline store unavailable');
+    },
+  });
+  const cwd = join(mainDir, '.claude/worktrees/4533-Coord-retry');
+  assert.deepEqual(calls, [[cwd], [cwd, { retry: true }]]);
+  assert.equal(r.depsInstalled, true);
+  assert.doesNotMatch(stderr, /WARN/, 'only a failed retry emits the install WARN');
+});
+
+test('plan 4533: two failed installs remain non-fatal for a normal cut and WARN names the scripted heal', (t) => {
+  const mainDir = resolve('/main');
+  const calls = [];
+  let stderr = '';
+  t.mock.method(process.stderr, 'write', (s) => {
+    stderr += String(s);
+    return true;
+  });
+  const r = cutWorktree(mainDir, '4533-Coord-fail', {
+    run: () => '',
+    push: false,
+    runInstall: (...args) => {
+      calls.push(args);
+      throw new Error('registry unavailable');
+    },
+  });
+  const cwd = join(mainDir, '.claude/worktrees/4533-Coord-fail');
+  assert.deepEqual(calls, [[cwd], [cwd, { retry: true }]]);
+  assert.equal(r.depsInstalled, false);
+  assert.equal(r.branch, 'worktree-4533-Coord-fail');
+  assert.equal((stderr.match(/WARN/g) || []).length, 1);
+  assert.match(stderr, /registry unavailable/);
+  assert.ok(stderr.includes(`node scripts/worktree-install.mjs "${cwd}"`));
+  assert.match(stderr, /\(worker time\), then re-invoke done-worktree/);
+  assert.doesNotMatch(stderr, /[Rr]un `pnpm install`/);
+});
+
+test('plan 4533: an adopted scripts diff with two failed installs throws ADOPT_DEPS_MISSING', () => {
+  const installCalls = [];
+  const diffCalls = [];
+  assert.throws(
+    () =>
+      cutWorktree(resolve('/main'), '4533-Coord-adopt-deps', {
+        adopt: true,
+        push: false,
+        planStatusFn: FREE,
+        run: (args) => (args[0] === 'ls-remote' ? `abc\t${args[2]}\n` : ''),
+        runInstall: (...args) => {
+          installCalls.push(args);
+          throw new Error('registry unavailable');
+        },
+        runInWorktree: (args) => {
+          diffCalls.push(args);
+          return 'docs/readme.md\0scripts/x.mjs\0';
+        },
+      }),
+    (e) => {
+      assert.match(e.message, /^ADOPT_DEPS_MISSING/);
+      assert.match(e.message, /node scripts\/worktree-install\.mjs/);
+      assert.match(e.message, /\(worker time\), then re-invoke done-worktree/);
+      return true;
+    },
+  );
+  assert.equal(installCalls.length, 2);
+  assert.deepEqual(installCalls[1][1], { retry: true });
+  assert.deepEqual(diffCalls, [
+    ['diff', '--name-only', '-z', '--no-renames', 'origin/master...HEAD'],
+  ]);
+});
+
+test('plan 4533: an adopted docs-only diff with two failed installs returns depsInstalled:false', () => {
+  let installs = 0;
+  const diffCalls = [];
+  const r = cutWorktree(resolve('/main'), '4533-Coord-adopt-docs', {
+    adopt: true,
+    push: false,
+    planStatusFn: FREE,
+    run: (args) => (args[0] === 'ls-remote' ? `abc\t${args[2]}\n` : ''),
+    runInstall: () => {
+      installs++;
+      throw new Error('registry unavailable');
+    },
+    runInWorktree: (args) => {
+      diffCalls.push(args);
+      return 'docs/readme.md\0.claude/settings.json\0';
+    },
+  });
+  assert.equal(installs, 2);
+  assert.equal(r.depsInstalled, false);
+  assert.equal(r.adopted, true);
+  assert.deepEqual(diffCalls, [
+    ['diff', '--name-only', '-z', '--no-renames', 'origin/master...HEAD'],
+  ]);
+});
+
+// plan 4533 (review round 1): refresh the adopt baseline without making git errors fatal.
+for (const fetchFails of [false, true]) {
+  test(`plan 4533 review round 1: adopt deps check fetches master immediately before the diff (fetchFails=${fetchFails})`, (t) => {
+    const calls = [];
+    let installs = 0;
+    let stderr = '';
+    t.mock.method(process.stderr, 'write', (s) => {
+      stderr += String(s);
+      return true;
+    });
+    const r = cutWorktree(resolve('/main'), '4533-Coord-adopt-refresh', {
+      adopt: true,
+      push: false,
+      planStatusFn: FREE,
+      run: (args) => {
+        calls.push(args);
+        if (args[0] === 'ls-remote') return `abc\t${args[2]}\n`;
+        if (fetchFails && args[0] === 'fetch' && args[2] === 'master') {
+          throw new Error('master fetch unavailable');
+        }
+        return '';
+      },
+      runInstall: () => {
+        installs++;
+        throw new Error('registry unavailable');
+      },
+      runInWorktree: (args) => {
+        calls.push(args);
+        return 'docs/readme.md\0';
+      },
+    });
+    assert.equal(installs, 2);
+    assert.equal(r.depsInstalled, false);
+    assert.equal(r.adopted, true);
+    if (fetchFails) {
+      // plan 4533 review round 2 (46283b): a stale baseline skips the diff, loudly.
+      assert.deepEqual(calls.at(-1), ['fetch', 'origin', 'master']);
+      assert.match(stderr, /could not refresh origin\/master \(master fetch unavailable\)/);
+    } else {
+      assert.deepEqual(calls.slice(-2), [
+        ['fetch', 'origin', 'master'],
+        ['diff', '--name-only', '-z', '--no-renames', 'origin/master...HEAD'],
+      ]);
+      assert.doesNotMatch(stderr, /could not refresh origin\/master/);
+    }
+  });
+}
+
+// plan 4533 review round 2 (46283b): a stale baseline never refuses an adopt, even a scripts diff.
+test('plan 4533 review round 2: a failed master refresh skips ADOPT_DEPS_MISSING for a scripts diff', (t) => {
+  t.mock.method(process.stderr, 'write', () => true);
+  const r = cutWorktree(resolve('/main'), '4533-Coord-adopt-stale', {
+    adopt: true,
+    push: false,
+    planStatusFn: FREE,
+    run: (args) => {
+      if (args[0] === 'ls-remote') return `abc\t${args[2]}\n`;
+      if (args[0] === 'fetch' && args[2] === 'master') throw new Error('offline');
+      return '';
+    },
+    runInstall: () => {
+      throw new Error('registry unavailable');
+    },
+    runInWorktree: () => 'scripts/x.mjs\0',
+  });
+  assert.equal(r.depsInstalled, false);
+});
+
+for (const injectedWorktreeRun of [false, true]) {
+  test(`plan 4533 review round 1: an unreadable adopt diff stays non-fatal (injectedWorktreeRun=${injectedWorktreeRun})`, (t) => {
+    let installs = 0;
+    const diffCalls = [];
+    let stderr = '';
+    t.mock.method(process.stderr, 'write', (s) => {
+      stderr += String(s);
+      return true;
+    });
+    const runDiff = (args) => {
+      diffCalls.push(args);
+      throw new Error('unknown revision origin/master');
+    };
+    let r;
+    assert.doesNotThrow(() => {
+      r = cutWorktree(resolve('/main'), '4533-Coord-adopt-unreadable', {
+        adopt: true,
+        push: false,
+        planStatusFn: FREE,
+        run: (args) => {
+          if (args[0] === 'ls-remote') return `abc\t${args[2]}\n`;
+          if (args[0] === '-C' && args[2] === 'diff') return runDiff(args.slice(2));
+          return '';
+        },
+        runInstall: () => {
+          installs++;
+          throw new Error('registry unavailable');
+        },
+        runInWorktree: injectedWorktreeRun ? runDiff : undefined,
+      });
+    });
+    assert.equal(installs, 2);
+    assert.equal(r.depsInstalled, false);
+    assert.equal(r.adopted, true);
+    assert.deepEqual(diffCalls, [
+      ['diff', '--name-only', '-z', '--no-renames', 'origin/master...HEAD'],
+    ]);
+    assert.match(stderr, /WARN.*FAILED twice: registry unavailable/);
+    assert.deepEqual(
+      stderr.split('\n').filter((line) => line.includes('adopt diff')),
+      ['cut-worktree: NOTE — adopt diff could not be read; land preflight remains the safety net.'],
+    );
+    assert.doesNotMatch(stderr, /unknown revision|ADOPT_DEPS_MISSING/);
+  });
+}
+
+test('plan 4533: the adopt diff falls back to the injected git runner with the worktree cwd', () => {
+  const calls = [];
+  assert.throws(
+    () =>
+      cutWorktree(resolve('/main'), '4533-Coord-adopt-run', {
+        adopt: true,
+        push: false,
+        planStatusFn: FREE,
+        run: (args) => {
+          calls.push(args);
+          if (args[0] === 'ls-remote') return `abc\t${args[2]}\n`;
+          if (args[0] === '-C' && args[2] === 'diff') return 'scripts/x.mjs\0';
+          return '';
+        },
+        runInstall: () => {
+          throw new Error('registry unavailable');
+        },
+      }),
+    /^Error: ADOPT_DEPS_MISSING/,
+  );
+  assert.ok(
+    calls.some(
+      (args) =>
+        JSON.stringify(args) ===
+        JSON.stringify([
+          '-C',
+          '.claude/worktrees/4533-Coord-adopt-run',
+          'diff',
+          '--name-only',
+          '-z',
+          '--no-renames',
+          'origin/master...HEAD',
+        ]),
+    ),
+  );
+});
+
+test('plan 4533: an adopt with installed deps never probes the dependency-required diff', () => {
+  const r = cutWorktree(resolve('/main'), '4533-Coord-adopt-ok', {
+    adopt: true,
+    push: false,
+    planStatusFn: FREE,
+    run: (args) => (args[0] === 'ls-remote' ? `abc\t${args[2]}\n` : ''),
+    runInstall: () => {},
+    runInWorktree: () => assert.fail('installed deps need no adopt refusal'),
+  });
+  assert.equal(r.depsInstalled, true);
+  assert.equal(r.adopted, true);
+});
+
 test('adopt (mocked): gates then fetch/add/push run against origin/worktree-<slug>', () => {
   const calls = [];
   const run = (args) => {
@@ -533,7 +947,7 @@ test('adopt (mocked): gates then fetch/add/push run against origin/worktree-<slu
     '.claude/worktrees/901-Infra-dead-cloud',
     'origin/worktree-901-Infra-dead-cloud',
   ]);
-  assert.deepEqual(calls[3], ['push', '-u', 'origin', 'worktree-901-Infra-dead-cloud']);
+  assert.deepEqual(calls[6], ['push', '-u', 'origin', 'worktree-901-Infra-dead-cloud']);
   assert.equal(r.adopted, true);
   assert.equal(r.adoptedFrom, 'origin/worktree-901-Infra-dead-cloud');
   assert.equal(r.takenOverFrom, 'unknown');
@@ -561,7 +975,7 @@ test('adopt (mocked): --adopt=<branch> override cuts from the override, local br
   assert.equal(addCall[3], 'worktree-901-Infra-dead-cloud', 'local branch is the spine name');
   assert.equal(addCall[5], 'origin/claude/drain-901', 'source is the override branch');
   // the publish step NORMALIZES the work onto the canonical worktree-<slug> origin branch
-  assert.deepEqual(calls[4], ['push', '-u', 'origin', 'worktree-901-Infra-dead-cloud']);
+  assert.deepEqual(calls[7], ['push', '-u', 'origin', 'worktree-901-Infra-dead-cloud']);
   assert.equal(r.adoptedFrom, 'origin/claude/drain-901');
 });
 
@@ -977,13 +1391,13 @@ test('adopt (real git): a REAL held refs/claims/<id> refuses with the holder in 
     execFileSync('git', ['-C', s.B, 'commit', '-qm', 'wip']);
     execFileSync('git', ['-C', s.B, 'push', '-q', 'origin', `worktree-${slug}`]);
     // …and its still-held claim ref (a parentless commit on the empty tree, the
-    // claim-plan.mjs shape) pushed to refs/claims/902.
+    // claim-plan.mjs shape) pushed to the claim ref for plan 902.
     const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
     const claimSha = execFileSync('git', ['-C', s.B, 'commit-tree', EMPTY_TREE], {
       encoding: 'utf8',
       input: 'claim plan=902\nsession=S-dead\nhost=cloudbox\niso=2026-07-16T02:00:00Z\n',
     }).trim();
-    execFileSync('git', ['-C', s.B, 'push', '-q', 'origin', `${claimSha}:refs/claims/902`]);
+    execFileSync('git', ['-C', s.B, 'push', '-q', 'origin', `${claimSha}:${claimRef('902')}`]);
 
     assert.throws(
       () => cutWorktree(s.A, slug, { installDeps: false, adopt: true }),
@@ -1789,7 +2203,7 @@ test('cutWorktree (mocked): a SPARSE cut adds --no-checkout, applies the cone, t
     '.claude/worktrees/1234-Infra-x',
     'origin/master',
   ]);
-  assert.deepEqual(calls[2], ['push', '-u', 'origin', 'worktree-1234-Infra-x']);
+  assert.deepEqual(calls[5], ['push', '-u', 'origin', 'worktree-1234-Infra-x']);
   assert.equal(applied.length, 1, 'the cone is applied exactly once');
   assert.equal(resolve(applied[0]), resolve('/main/.claude/worktrees/1234-Infra-x'));
   assert.deepEqual(wtCalls, [['checkout']], 'one populating checkout, in the worktree');
@@ -2191,4 +2605,232 @@ test('cutWorktree (real git): a sparse worktree survives a rebase onto a master 
   } finally {
     s.cleanup();
   }
+});
+
+test('cloud-landed reaper is skipped when git run is injected (4810)', () => {
+  let reaps = 0;
+  cutWorktree('/main', '4810-test', {
+    run: () => '',
+    reap: () => {
+      reaps++;
+    },
+    push: false,
+    installDeps: false,
+  });
+  assert.equal(reaps, 0, 'mocked cuts must never touch real worktrees');
+});
+
+// plan 5385: real refs cover case-sensitive origins and existing local branches.
+for (const scenario of [
+  'plain collision',
+  'tag plain',
+  'tag adopt',
+  'local old ahead',
+  'local old equal',
+  'local old checked out',
+  'normalise',
+  'delete refused',
+  'other collision',
+  'equal',
+  'ancestor',
+  'ahead',
+]) {
+  test(`plan 5385 (real git): ${scenario}`, () => {
+    const s = makeOriginAndClones();
+    const g = (dir, ...args) =>
+      execFileSync('git', ['-C', dir, ...args], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+    try {
+      const slug = '953-SOL-Coord-identity';
+      const branch = `worktree-${slug}`;
+      const old = branch.toLowerCase();
+      const reuse = ['equal', 'ancestor', 'ahead', 'tag plain', 'tag adopt'].includes(scenario);
+      const source = reuse ? branch : old;
+      g(s.B, 'checkout', '-q', '-b', source);
+      if (scenario === 'ancestor') g(s.A, 'branch', branch);
+      writeFileSync(join(s.B, 'work.txt'), 'adopted work\n');
+      g(s.B, 'add', 'work.txt');
+      g(s.B, 'commit', '-qm', 'source work');
+      g(s.B, 'push', '-q', 'origin', source);
+      if (['equal', 'ahead', 'tag plain', 'tag adopt'].includes(scenario)) {
+        g(s.A, 'fetch', 'origin', source);
+        g(s.A, 'branch', branch, `origin/${source}`);
+      }
+      if (scenario.startsWith('local old ')) {
+        g(s.A, 'fetch', 'origin', old);
+        g(s.A, 'branch', old, `origin/${old}`);
+        if (scenario === 'local old checked out')
+          g(s.A, 'worktree', 'add', join(s.root, 'live'), old);
+      }
+      if (scenario.startsWith('tag ')) g(s.A, 'tag', branch, branch);
+      if (['ahead', 'local old ahead'].includes(scenario)) {
+        const tip = execFileSync('git', ['-C', s.A, 'commit-tree', 'HEAD^{tree}', '-p', source], {
+          input: 'local work\n',
+          encoding: 'utf8',
+        }).trim();
+        g(s.A, 'update-ref', `refs/heads/${source}`, tip);
+      }
+      if (scenario === 'other collision')
+        g(s.B, 'push', 'origin', `${old}:refs/heads/claude/drain-953`);
+      if (scenario === 'delete refused') {
+        writeFileSync(
+          join(s.root, 'origin.git', 'hooks', 'pre-receive'),
+          '#!/bin/sh\nwhile read old new ref; do\n  case "$new" in 0000000000000000000000000000000000000000) exit 1;; esac\ndone\n',
+          { mode: 0o755 },
+        );
+      }
+      if (scenario === 'normalise') {
+        writeFileSync(
+          join(s.root, 'origin.git', 'hooks', 'pre-receive'),
+          '#!/bin/sh\necho transaction >> updates\ncat >> updates\n',
+          { mode: 0o755 },
+        );
+        g(s.A, 'fetch', 'origin', old);
+      }
+      const before = g(s.A, 'ls-remote', 'origin', 'refs/heads/*');
+      let installs = 0;
+      const options = {
+        push: !scenario.startsWith('tag '),
+        planStatusFn: FREE,
+        adopt: !['plain collision', 'tag plain'].includes(scenario),
+        adoptBranch: scenario === 'other collision' ? 'claude/drain-953' : source,
+        runInstall: () => {
+          installs++;
+        },
+      };
+      if (
+        [
+          'plain collision',
+          'delete refused',
+          'other collision',
+          'ahead',
+          'local old ahead',
+          'local old checked out',
+        ].includes(scenario)
+      ) {
+        assert.throws(
+          () => cutWorktree(s.A, slug, options),
+          (e) => {
+            if (['ahead', 'local old ahead'].includes(scenario)) {
+              assert.match(e.message, /--adopt.*REFUSED/);
+              assert.match(e.message, /1 commit.*ahead/);
+              assert.match(e.message, /push/i);
+              assert.ok(e.message.includes(`git -C "${s.A}" branch -D ${source}`));
+              assert.doesNotMatch(e.message, /--adopt=/);
+            } else if (scenario === 'local old checked out') {
+              assert.match(e.message, /--adopt.*REFUSED/);
+              assert.match(e.message, /checked out/);
+            } else {
+              assert.ok(e.message.includes(old));
+              assert.ok(e.message.includes(branch));
+              assert.match(e.message, /--adopt=/);
+              if (scenario === 'delete refused')
+                assert.match(e.message, /delete.*local|local.*delete/s);
+            }
+            return true;
+          },
+        );
+        assert.equal(g(s.A, 'ls-remote', 'origin', 'refs/heads/*'), before);
+        assert.equal(existsSync(join(s.A, worktreePathFor(slug))), false);
+      } else {
+        const result = cutWorktree(s.A, slug, options);
+        assert.equal(result.depsInstalled, true);
+        assert.equal(installs, 1);
+        assert.equal(
+          g(join(s.A, worktreePathFor(slug)), 'symbolic-ref', 'HEAD'),
+          `refs/heads/${branch}`,
+        );
+        assert.equal(g(s.A, 'rev-parse', branch), g(s.B, 'rev-parse', source));
+        if (scenario === 'local old equal') {
+          assert.equal(g(s.A, 'for-each-ref', '--format=%(refname)', `refs/heads/${old}`), '');
+          g(s.A, 'worktree', 'remove', '--force', join(s.A, worktreePathFor(slug)));
+          cutWorktree(s.A, slug, { push: false, installDeps: false });
+        }
+        if (scenario === 'normalise') {
+          const updates = readFileSync(join(s.root, 'origin.git', 'updates'), 'utf8');
+          assert.equal(
+            updates.split('transaction').length - 1,
+            1,
+            'one atomic publish/delete transaction',
+          );
+          assert.ok(updates.includes(`refs/heads/${old}`));
+          assert.ok(updates.includes(`refs/heads/${branch}`));
+          assert.equal(g(s.A, 'ls-remote', 'origin', `refs/heads/${old}`), '');
+          assert.ok(g(s.A, 'ls-remote', 'origin', `refs/heads/${branch}`));
+          const refs = g(s.A, 'for-each-ref', '--format=%(refname)', 'refs/remotes/origin').split(
+            '\n',
+          );
+          assert.ok(!refs.includes(`refs/remotes/origin/${old}`));
+          assert.ok(refs.includes(`refs/remotes/origin/${branch}`));
+          assert.equal(
+            g(s.A, 'rev-parse', `refs/remotes/origin/${branch}`),
+            g(s.B, 'rev-parse', source),
+            'plan 5385: tracking ref uses the published source tip',
+          );
+        }
+      }
+    } finally {
+      s.cleanup();
+    }
+  });
+}
+
+// plan 5385: a successful rename must not depend on another network fetch.
+test('plan 5385: normalise refreshes tracking locally without fetch', () => {
+  const branch = 'worktree-953-SOL-identity';
+  const old = branch.toLowerCase();
+  const tip = 'a'.repeat(40);
+  const calls = [];
+  cutWorktree('/main', '953-SOL-identity', {
+    adopt: true,
+    adoptBranch: old,
+    planStatusFn: FREE,
+    installDeps: false,
+    run: (args) => {
+      calls.push(args);
+      if (args[0] === 'ls-remote') return `${tip}\trefs/heads/${old}`;
+      if (args[0] === 'rev-parse') return tip;
+      if (args[0] === 'fetch' && args[2] !== old) throw new Error('no further fetch available');
+      return '';
+    },
+  });
+  assert.deepEqual(
+    calls.filter((a) => a[0] === 'update-ref'),
+    [
+      ['update-ref', '-d', `refs/remotes/origin/${old}`],
+      ['update-ref', `refs/remotes/origin/${branch}`, tip],
+    ],
+  );
+});
+
+// plan 5385: cleanup failures after publication explain both recovery steps.
+test('plan 5385: normalise reports recovery after tracking cleanup failure', () => {
+  const branch = 'worktree-953-SOL-identity';
+  const old = branch.toLowerCase();
+  const tip = 'a'.repeat(40);
+  const calls = [];
+  assert.throws(
+    () =>
+      cutWorktree('/main checkout', '953-SOL-identity', {
+        adopt: true,
+        adoptBranch: old,
+        planStatusFn: FREE,
+        installDeps: false,
+        run: (args) => {
+          calls.push(args);
+          if (args[0] === 'ls-remote') return `${tip}\trefs/heads/${old}`;
+          if (args[0] === 'rev-parse') return tip;
+          if (args[0] === 'update-ref') throw new Error('cleanup failed');
+          return '';
+        },
+      }),
+    (e) => {
+      assert.ok(e.message.includes(`git -C "/main checkout" branch -D ${old}`));
+      assert.ok(e.message.includes(`if it still exists, then retry with --adopt=${branch}`));
+      assert.ok(calls.some((args) => args[0] === 'push'));
+      return true;
+    },
+  );
 });

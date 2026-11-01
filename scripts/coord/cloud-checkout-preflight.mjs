@@ -1,124 +1,19 @@
 #!/usr/bin/env node
-// scripts/cloud-checkout-preflight.mjs — guarded stale-master repair for DISPOSABLE
-// cloud checkouts ONLY (plan 2049).
-//
-// The FULL-egress cloud environments have booted on checkouts whose local master
-// carried stale snapshot residue — detached HEAD and/or a master diverged hundreds of
-// commits both ways from origin/master. That state burned whole drain firings
-// (2026-07-16..19, nine hand-rolled backup/stale-local-master-* branches), and
-// heal-main.mjs CANNOT own the repair: its ahead/diverged path treats local commits as
-// precious unpushed work (pushMasterWithRebase), which in a disposable container would
-// replay stale residue onto the SHARED coordination master. heal-main also must never
-// gain a discard path — its settings.json allowlisting rests on its command surface
-// containing no destructive verbs (see its header). So the discard lives HERE, behind
-// guards that make it unrunnable anywhere that isn't provably disposable.
-//
-//   node scripts/cloud-checkout-preflight.mjs --yes-discard-local-master
-//
-// Four independent guards — every one must pass, none alone authorizes anything:
-//   1. the explicit opt-in flag above (its name states the destructive consequence)
-//   2. a POSITIVE disposability signal: CLAUDE_CODE_ACCOUNT_UUID is present in the env
-//      (set in every cloud sandbox — the usage gate keys off it each firing; a local
-//      shell does not carry it). Default-deny: an unrecognized machine REFUSES instead
-//      of sailing through a blocklist gap (2049 land-review finding 2)
-//   3. the host is NOT a known operator machine (localHostDenylist, coord.config.json) —
-//      belt on top of guard 2 for an operator shell that happens to export the var
-//   4. the checkout has NO LIVE linked worktrees (a main checkout with live worktrees
-//      is a shared working machine, never a fresh disposable container). Entries git
-//      itself flags `prunable` (orphaned .git/worktrees/ metadata whose directory is
-//      gone — exactly what stale snapshot residue leaves behind) do NOT count as live
-//      (2049 land-review finding 1)
-//
-// Behaviour, in order (the ordering IS the safety property — not optional, not
-// reorderable): fetch → exit 0 fast if local master is not ahead/diverged (behind-only
-// is heal-main's ffMaster territory, left alone) → push the stale tip to origin as
-// backup/stale-local-master-<UTC-date>-<sha10> (fixed 10-char sha prefix, not git's
-// adaptive-length --short) FIRST → only if that push succeeded
-// AND is verified present on origin, reset local master to origin/master. A failed
-// backup push aborts WITHOUT resetting, non-zero — even a mis-fired run can lose
-// nothing that isn't already safe on origin.
-//
-// Never: touches linked worktrees, deletes branches, force-pushes.
-//
-// ── shallow-clone guard (plan 3274; cumulative-deepen repair, plan 4189) — a SEPARATE
-// axis, not an extension of the stale-master repair above ─────────────────────────────
-// A FULL-egress cloud container has also been observed booting on a SHALLOW checkout
-// (.git/shallow present, graft boundaries, only ~71 commits of origin/master visible).
-// In that state `git merge-base <older-branch> origin/master` returns EMPTY with rc=1
-// (the connecting history was never fetched, so two grafted roots share no visible
-// ancestor), which silently corrupts every ahead/behind judgment below and kills a
-// rebase of any older branch mid-flight instead of failing up front. Detection uses
-// `git rev-parse --is-shallow-repository` — git's own answer, which resolves the real
-// (common) git dir itself, so it is correct under a linked-worktree layout without this
-// script hand-resolving `.git/shallow`'s path.
-//
-// Repair (plan 4189) is BOUNDED, CUMULATIVE `git fetch --deepen=<n>` rounds, not one
-// all-or-nothing `git fetch --unshallow` — the earlier single-call design (plan 3274)
-// could not fit this repo's real history (~703k objects / ~520 MiB over ~84k commits,
-// measured 2026-08-28; a 2026-08-18 estimate of ~75k commits / ~2.4GB in this comment
-// was stale and wrong) inside any bound short enough not to hang a whole firing, and a
-// KILLED `--unshallow` keeps nothing (its objects sit in a discarded temporary pack), so
-// every retry restarted from zero and never converged — two dead cloud firings
-// (2026-08-28, 2026-09-25) before the fix. `--deepen=<n>` is different: a round that
-// COMPLETES moves `.git/shallow`'s boundary and keeps its objects, so progress survives
-// both a killed round and a rerun of this whole preflight in the same container. See the
-// DEEPEN_* constants below for the schedule (start/max depth, per-round and total-budget
-// timeouts) and `main()`'s shallow-clone block for the loop, the halve-on-timeout retry,
-// the "completed but no boundary movement" closer, and the PARTIAL-budget-exhaustion exit
-// (rerun-safe, not a dead end). Calling `--unshallow`/`--deepen` on an already-complete
-// repo is itself a git error ("does not make sense"), so this runs ONLY when the shallow
-// check is true, never unconditionally. Every repair fetch (and the orient fetch below)
-// names ORIGIN_MASTER_REFSPEC explicitly: the cloud clones' configured wildcard refspec
-// made each "250-commit" round also fetch all ~371 origin heads — the leading suspect for
-// not one round ever completing on a cloud box (2026-09-25, plan 4221). The repair fetches
-// also pass `--filter=blob:none` (REPAIR_FILTER), so the checkout ends as a non-shallow
-// PARTIAL clone: commits and trees are local, old blobs are fetched lazily. Success means
-// origin/master's history is whole — a leftover `.git/shallow` line that no origin/master
-// commit reaches (a boundary of some other, e.g. since-deleted, ref) is logged and
-// accepted, not a wedge. A repair that fails outright, or that exhausts every round
-// without completing origin/master's history, FAILS LOUD (exit 1, named cause)
-// rather than letting a corrupted merge-base surface later mid-rebase. Runs after guards
-// 1-4 (same disposability envelope) and before the stale-master path, so a shallow
-// boundary can never skew that path's own rev-list/merge-base math.
-//
-// ── HEAD-attachment check (plan 3813) — a THIRD, separate axis from both above ─────────
-// A FULL-egress cloud sandbox has also been observed booting with the MAIN checkout's HEAD
-// attached to a NAMED non-master branch (the harness's `claude/<slug>` checkout branch,
-// plan 3111), never detached and with local master itself perfectly clean. The two checks
-// above never look at HEAD's own branch name, so that boot reports CLEAN and every coord
-// tool downstream then refuses because the checkout is not on master (observed at least 15
-// consecutive firings, infra-debt line `cloud-checkout-preflight-inspects-master-not-HEAD`).
-// Before the local-master read, this script now reads HEAD's attached branch name: if it is
-// neither `master` nor detached, and it carries zero commits unique over the FETCHED
-// `origin/master` AND a clean tree, it is safe to assume it is exactly that disposable
-// harness stub — `git checkout master`, then the existing fast-forward-to-origin path,
-// printing `fixed [head-branch]`. Anything else on that branch (a unique commit, or dirt)
-// may be real work, so it is refused loudly (branch name, unique-commit count, and dirt
-// state, plus the manual remedy) — never silently switched away from.
-// The baseline is origin/master, NOT local master: a cloud container boots with local master
-// far behind origin (1719 commits on the firing that motivated this) while the harness branch
-// sits at origin/master, so a local-master baseline would misread origin's own history as the
-// branch's work and refuse the exact shape this repairs.
-//
-// Node built-ins only (plus the zero-dependency worktree-porcelain.mjs) — must work
-// before `pnpm install` (invoked by the FULL-lane routine prompts right after the
-// credential setup, before the usage gate). Do not import from coord-git.mjs /
-// heal-main.mjs / any lock primitive.
-//
-// Exit codes: 0 = clean or repaired (stale-master, shallow-clone, or HEAD-reattach repair);
-// 1 = a repair was attempted and failed (backup push failure, or shallow-clone repair
-// failure, included) — do NOT proceed to claim; 2 = refused by a guard (including a
-// non-master HEAD branch carrying a unique commit or a dirty tree).
-
+// Cloud boot checks retain the host/account opt-in, engine and shallow-history checks.
+// Checkout repair uses the same lossless detached ff-only mirror updater as local MAIN.
+// A local-only commit, named non-master branch or loose edit is reported and retained.
+import { healMasterSync } from './heal-main.mjs';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkNodeEngines, readNodeEngines } from './assert-node-engines.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 // plan 2058: THE canonical `git worktree list --porcelain` parser (also used by
 // land-lib.mjs) — zero-dependency, safe to import before `pnpm install`.
 import { parseWorktreePorcelain } from './worktree-porcelain.mjs';
+import { PLANS_REF } from './coord-refs.mjs';
 
 export const OPT_IN_FLAG = '--yes-discard-local-master';
 // Guard 2's positive signal: present in every cloud sandbox env (usage-broadcast.mjs
@@ -211,25 +106,74 @@ export const DEEPEN_START = 16_000; // first round's --deepen=<n> depth, in comm
 export const DEEPEN_MAX = 64_000; // per-round depth cap after doubling
 export const DEEPEN_FLOOR = 250; // per-round depth floor after halving on timeout
 export const UNSHALLOW_TIMEOUT_ENV = 'CLOUD_CHECKOUT_UNSHALLOW_TIMEOUT_MS';
-// The one refspec every fetch in this file names (plan 4221): nothing downstream reads a
-// remote-tracking ref other than origin/master.
+// The refspec every history-repair fetch names (plan 4221).
 export const ORIGIN_MASTER_REFSPEC = '+refs/heads/master:refs/remotes/origin/master';
 // The partial-clone filter every repair fetch passes (plan 4221): commits and trees only,
 // blobs on demand — enough for merge-base and path-limited `git log`.
 export const REPAIR_FILTER = 'blob:none';
+const HYDRATE_TIMEOUT_ENV = 'CLOUD_CHECKOUT_HYDRATE_TIMEOUT_MS';
+const HYDRATE_TOTAL_BUDGET_MS = 120_000;
+const HYDRATE_CHUNK_TIMEOUT_MS = 30_000;
+const HYDRATE_CHUNK_SIZE = 2_000;
 
 const TAG = 'cloud-checkout-preflight';
+
+// Linux-only liveness reader (this code only runs in cloud Linux containers): true when any
+// /proc/<pid>/comm is exactly `git`. Anything unreadable, or a non-Linux platform, answers
+// TRUE ("a git may be alive") so the lock is left alone — the conservative direction.
+export function gitProcessAlive({ platform = process.platform, procDir = '/proc' } = {}) {
+  if (platform !== 'linux') return true;
+  try {
+    for (const pid of readdirSync(procDir)) {
+      if (!/^\d+$/.test(pid)) continue;
+      try {
+        if (readFileSync(join(procDir, pid, 'comm'), 'utf8').trim() === 'git') return true;
+      } catch {
+        // process exited between readdir and read — not a git we can see
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+// Clear a provably stale `<gitdir>/shallow.lock` (left by a killed git in a cached container;
+// it aborts the next `git fetch --deepen`, session cse_01Ar9jCj3TnPFopj7Msra4Hi 2026-10-08).
+// Stale = the lock exists AND no `git` process is alive. A live git keeps the lock and the
+// fetch fails loud as before. Callers invoke this only AFTER the four disposability guards.
+// Returns true when a lock was removed. All effects are injectable seams.
+export function clearStaleShallowLock({
+  gitDir,
+  exists = existsSync,
+  unlink = unlinkSync,
+  gitAlive = gitProcessAlive,
+  log = () => {},
+}) {
+  const lock = join(gitDir, 'shallow.lock');
+  if (!exists(lock)) return false;
+  if (gitAlive()) return false;
+  try {
+    unlink(lock);
+  } catch {
+    return false;
+  }
+  log('cleared stale .git/shallow.lock (no live git process)');
+  return true;
+}
 
 export function main({
   argv = process.argv.slice(2),
   dir = process.cwd(),
   host = hostname(),
+  nodeVersion = process.versions.node,
+  enginesRange = readNodeEngines(dir),
   env = process.env,
   // plan 4071 D4: injectable so a test can supply a fixture list without a coord.config.json
   // on disk — defaults to a direct read of `dir`'s own coord.config.json (see
   // readLocalHostDenylist's header for why that read is inlined rather than routed through
   // coord-config.mjs).
-  localHostDenylist = readLocalHostDenylist(dir),
+  localHostDenylist,
   // plan 4189 S1: the ONE injectable seam for the shallow-clone repair loop below — a
   // function `(depthOrUnshallow, { timeoutMs }) => void` that either runs
   // `git fetch --deepen=<depthOrUnshallow>` (a number) or, for the closer,
@@ -241,11 +185,21 @@ export function main({
   // stay on the real `git` closure / a direct read of `.git/shallow`, so a test injecting
   // a fake fetch still exercises the real detection logic.
   deepenFetch,
+  // Object-fetch seam: (oids, { timeoutMs }) => void; detection stays on real git.
+  hydrateFetch,
+  // Ref-fetch seam: (refspec, { timeoutMs }) => void; shares the hydration budget.
+  hydrateRefFetch,
   // plan 4189: the injectable clock the repair loop's TOTAL-budget bookkeeping reads —
   // never a real timer a test would have to wait on (vetapp CLAUDE.md's ambient-load-state
   // rule). Defaults to the real wall clock.
   now = Date.now,
+  // plan 4808: seams for the stale shallow.lock clear (fs exists/unlink + liveness reader).
+  shallowLockSeams = {},
 } = {}) {
+  const engines = checkNodeEngines({ nodeVersion, enginesRange });
+  console.log(engines.message);
+  if (!engines.ok) return 1;
+  localHostDenylist ??= readLocalHostDenylist(dir);
   const log = (m) => console.log(`${TAG}: ${m}`);
   const err = (m) => console.error(`${TAG}: ${m}`);
   // One shared runner so the two named helpers below (and the timed unshallow call
@@ -257,7 +211,7 @@ export function main({
   // runner already owns. plan 4135: `gitRepoIsolatedEnv()` drops only the ambient
   // repo-selector vars (GIT_DIR/GIT_WORK_TREE/…) so the explicit `-C dir` above can't be
   // silently overridden — NOT `gitIsolatedEnv()`, whose blanket `GIT_*` strip would also
-  // take down transport/credential vars the backup push (a real network push) needs.
+  // take down transport/credential vars a real network fetch needs.
   const runGit =
     (extraEnv, extraOpts) =>
     (...a) =>
@@ -267,21 +221,10 @@ export function main({
         ...(extraOpts || {}),
       });
   const git = runGit();
-  // The backup push ONLY. `scripts/hooks/pre-push.sh` passes through refs/claims/* and
-  // refs/coord/* (and pure deletions) but NOT refs/heads/backup/*, so in the baked
-  // cloud image (where `pnpm install` already wired husky) an archival backup push
-  // gets the full gate battery run against the stale tree it is archiving — which
-  // fails by construction. Observed 2026-07-19: session cse_018NLjwZ's hand-rolled
-  // backup push was rejected by that gate and it had to reset FIRST, inverting the
-  // ordering this script exists to enforce. Same HUSKY=0 precedent claim-plan.mjs
-  // uses for its ref pushes: the pushed ref carries no reviewable work, so no gate
-  // applies.
-  const gitNoHooks = runGit({ HUSKY: '0' });
 
   // ── guards — refuse loudly, mutate nothing ─────────────────────────────────────────
   if (!argv.includes(OPT_IN_FLAG)) {
-    err(`REFUSED — missing ${OPT_IN_FLAG}. This script discards local master on a`);
-    err('disposable cloud checkout; the flag is the explicit consent to that discard.');
+    err(`REFUSED — missing ${OPT_IN_FLAG}; explicit cloud-preflight opt-in is required.`);
     return 2;
   }
   if (!String(env[CLOUD_SIGNAL_ENV] || '').trim()) {
@@ -315,6 +258,18 @@ export function main({
     err('live worktrees is a shared working machine, not a disposable container.');
     return 2;
   }
+
+  // plan 4808: clear a provably stale .git/shallow.lock BEFORE any fetch below (site 1 of 2:
+  // ahead of the deepen rounds). Runs only here, after the four guards, so it inherits them.
+  const clearShallowLock = () => {
+    try {
+      const abs = git('rev-parse', '--absolute-git-dir').trim();
+      clearStaleShallowLock({ gitDir: abs, ...shallowLockSeams, log });
+    } catch (e) {
+      err(`shallow.lock check skipped: ${e.message}`);
+    }
+  };
+  clearShallowLock();
 
   // ── shallow-clone detection + repair (a SEPARATE guard axis — see header) ──────────
   let shallow;
@@ -593,236 +548,117 @@ export function main({
     }
   }
 
-  // ── orient against a FRESH origin/master ───────────────────────────────────────────
-  try {
-    // No explicit --filter: once a filtered repair ran, git recorded remote.origin.promisor +
-    // partialclonefilter, so this fetch is filtered the same way anyway.
-    git('fetch', '-q', 'origin', ORIGIN_MASTER_REFSPEC);
-  } catch (e) {
-    err(`git fetch origin failed — cannot judge divergence: ${e.message}`);
-    return 1;
-  }
-  try {
-    git('rev-parse', '-q', '--verify', 'refs/remotes/origin/master^{commit}');
-  } catch {
-    err('origin/master missing after fetch — cannot establish the baseline.');
-    return 1;
-  }
-  const headBranch = git('rev-parse', '--abbrev-ref', 'HEAD').trim();
-  const detached = headBranch === 'HEAD';
+  // The same lossless mirror updater as local MAIN. Host/account and shallow-history checks above survive.
+  // Cloud-only (plan 5454): every firing boots on a claude/* harness branch; a clean one that
+  // adds nothing over origin/master is detached (ref kept). Anything else is still refused.
+  const report = healMasterSync(dir, {
+    run: (args) => git(...args),
+    detachBranch: (b) => /^claude\//.test(b),
+  });
+  for (const x of report) (x.status === 'blocked' ? err : log)(x.detail);
+  if (report.some((x) => x.status === 'blocked')) return 1;
 
-  // ── the third state: HEAD attached to a NAMED non-master branch (the cloud harness's
-  // claude/<slug> checkout branch and the like) — master itself may be perfectly clean,
-  // but every coord tool downstream refuses because the MAIN checkout is not on master.
-  //
-  // Two deliberate placements, both load-bearing:
-  //
-  //  • The baseline is the FETCHED `origin/master`, never the local `master` ref. A cloud
-  //    container routinely boots with local master hundreds of commits BEHIND origin/master
-  //    while the harness branch sits exactly AT origin/master (measured: 1719 behind on the
-  //    2026-09-08 firing). Counting `master..<branch>` would read all 1719 of origin's own
-  //    commits as the branch's private work and refuse — precisely the shape this check
-  //    exists to repair. `origin/master..<branch>` counts only what the branch really adds.
-  //
-  //  • It runs BEFORE the no-local-master early return below: a checkout with no local
-  //    master at all is still wedged for every coord tool when HEAD sits on a harness
-  //    branch, so returning 0 there would report success for a checkout that is not on
-  //    master.
-  //
-  // Judged strictly by the branch's OWN unique history and OWN tree — a harness branch can
-  // carry commits/dirt while master reads ahead === 0, and silently switching those away
-  // would be exactly the "discard something real" failure this script prevents elsewhere.
-  if (!detached && headBranch !== 'master') {
-    let headAhead;
-    try {
-      headAhead = Number(git('rev-list', '--count', `origin/master..${headBranch}`).trim());
-    } catch (e) {
-      err(`cannot count ${headBranch}'s unique commits over origin/master: ${e.message}`);
-      return 1;
-    }
-    let dirty;
-    try {
-      // --untracked-files=normal EXPLICITLY: a bare `git status --porcelain` inherits the
-      // checkout's `status.showUntrackedFiles`, so a container configured with `no` would
-      // report a tree carrying untracked files as clean and get switched away from it.
-      dirty = git('status', '--porcelain', '--untracked-files=normal').trim() !== '';
-    } catch (e) {
-      err(`cannot read working-tree status: ${e.message}`);
-      return 1;
-    }
-    // A local master may not exist at all here (the early return below owns that case for
-    // every other path), which changes both what the repair does and what the refusal can
-    // honestly tell the operator to run — so probe once, for both branches.
-    let hasLocalMaster = true;
-    try {
-      git('rev-parse', '-q', '--verify', 'refs/heads/master^{commit}');
-    } catch {
-      hasLocalMaster = false;
-    }
-    if (headAhead === 0 && !dirty) {
-      log(
-        `HEAD is attached to "${headBranch}" (0 unique commits over origin/master, clean ` +
-          'tree) — reattaching to master.',
-      );
-      try {
-        // Where a local master exists, attach to it AS-IS — never `-B`, which would reset it
-        // to origin/master and discard stale-snapshot residue behind the back of the
-        // backup-push path further down. Where it does not, create it at the fetched
-        // baseline; there is nothing to lose. Never `-f`: the tree is proven clean above.
-        if (hasLocalMaster) git('checkout', '-q', 'master');
-        else git('checkout', '-q', '-B', 'master', 'origin/master');
-      } catch (e) {
-        err(`checkout master failed: ${e.message}`);
-        return 1;
-      }
-      // Then bring that master UP TO the fetched baseline. Without this the container is
-      // handed back the same stale master it booted with (measured 1719 commits behind on
-      // the 2026-09-08 firing) and the drain's next commands read an old checkout. Scoped
-      // deliberately to THIS repair — the script's standing behind-only contract ("normal
-      // and heal-main/ff territory, left alone") is unchanged for the on-master and
-      // detached paths. `--ff-only` is lossless by construction: it REFUSES rather than
-      // rewriting when local master carries anything origin/master lacks, and that case
-      // falls through to the backup-then-reset path below, the only thing allowed to
-      // discard local commits.
-      // Ask FIRST whether a fast-forward is even possible, so the two ways this can fail
-      // stay distinguishable. A local master carrying its own commits is legitimately not
-      // fast-forwardable — the expected, benign case, owned by the backup-then-reset path
-      // below. Any OTHER failure (a stale index.lock from a crashed container, an I/O
-      // error — exactly the half-finished git state this script exists to repair) must be
-      // loud: swallowed, it would leave master stale and still be reported CLEAN by the
-      // ahead === 0 path, handing the drain an old checkout under a success verdict.
-      let ffPossible = false;
-      try {
-        git('merge-base', '--is-ancestor', 'refs/heads/master', 'refs/remotes/origin/master');
-        ffPossible = true;
-      } catch (e) {
-        // `--is-ancestor` documents exit 1 for a clean "no, it is not an ancestor" and a
-        // status ABOVE 1 for an actual error. Only the former is the benign divergence
-        // case; swallowing the latter would reintroduce, one level up, exactly the
-        // stale-master-under-a-CLEAN-verdict hole the ff abort below closes.
-        if (e.status !== 1) {
-          err(
-            'ABORT — cannot determine whether master fast-forwards to origin/master ' +
-              `(an operational error, not divergence): ${e.message}`,
-          );
-          return 1;
-        }
-      }
-      if (ffPossible) {
+  // Only the plans tip tree is walked whole. Measure claims-tip lazy fetches before
+  // deciding whether their blobs should join this batch in a later change.
+  const started = now();
+  try {
+    const configuredBudget = Number(env[HYDRATE_TIMEOUT_ENV]);
+    const budget =
+      Number.isFinite(configuredBudget) && configuredBudget > 0
+        ? configuredBudget
+        : HYDRATE_TOTAL_BUDGET_MS;
+    const remaining = () => {
+      const ms = Math.floor(budget - (now() - started));
+      if (ms <= 0) throw new Error(`hydration budget exhausted (${budget}ms)`);
+      return ms;
+    };
+    const boundedGit = (...args) =>
+      runGit(undefined, {
+        timeout: Math.min(HYDRATE_CHUNK_TIMEOUT_MS, remaining()),
+        killSignal: 'SIGTERM',
+        maxBuffer: 16 * 1024 * 1024,
+      })(...args);
+    // Single-branch cloud clones do not track plans; use plan-store-ref.mjs's mapping.
+    const ref = PLANS_REF.replace(/^refs\/heads\//, 'refs/remotes/origin/');
+    const fetchRef =
+      hydrateRefFetch ||
+      ((refspec, { timeoutMs }) => {
+        let promisor = false;
         try {
-          git('merge', '--ff-only', '-q', 'origin/master');
+          promisor = boundedGit('config', '--get', 'remote.origin.promisor').trim() === 'true';
         } catch (e) {
-          err(
-            'ABORT — master is a strict ancestor of origin/master but the fast-forward ' +
-              `failed (an operational error, not divergence): ${e.message}`,
-          );
-          return 1;
+          if (e.status !== 1) throw e;
         }
+        // A filtered fetch would turn a full clone into a promisor partial clone.
+        runGit(
+          { LC_ALL: 'C', LANG: 'C' },
+          { timeout: Math.min(timeoutMs, remaining()), killSignal: 'SIGTERM' },
+        )(
+          'fetch',
+          ...(promisor ? [`--filter=${REPAIR_FILTER}`] : []),
+          '--no-tags',
+          '--quiet',
+          'origin',
+          refspec,
+        );
+      });
+    try {
+      fetchRef(`+${PLANS_REF}:${ref}`, {
+        timeoutMs: Math.min(HYDRATE_CHUNK_TIMEOUT_MS, remaining()),
+      });
+    } catch (e) {
+      if (String(e.stderr || e.message).includes(`couldn't find remote ref ${PLANS_REF}`)) {
+        log('hydrate: skipped (coord/plans absent on origin)');
+        return 0;
       }
-      log(`fixed [${headBranch}]`);
-      // Fall through to the existing fast-forward-to-origin path below, now on master.
-    } else {
-      // The remedy must be a command that actually RUNS here, on two axes: `git checkout
-      // master` fails outright when there is no local master to check out, and an unquoted
-      // path is re-tokenized by the operator's shell (this project's own checkouts live
-      // under `98 Hobby/`, a path with a space in it).
-      const q = `"${dir}"`;
-      const remedy = hasLocalMaster
-        ? `git -C ${q} checkout master`
-        : `git -C ${q} checkout -B master origin/master`;
-      err(
-        `REFUSED — HEAD is attached to "${headBranch}", not master (${headAhead} unique ` +
-          `commit(s) over origin/master; tree is ${dirty ? 'DIRTY' : 'clean'}). This may be ` +
-          'real work — never silently switched away. Manual remedy: inspect ' +
-          `"${headBranch}" by hand (\`git -C ${q} log origin/master..${headBranch}\`, ` +
-          `\`git -C ${q} status\`), then \`${remedy}\` once it is safe.`,
-      );
-      return 2;
+      throw e;
     }
-  }
-
-  let masterSha;
-  try {
-    masterSha = git('rev-parse', '-q', '--verify', 'refs/heads/master^{commit}').trim();
-  } catch {
-    log('no local master branch — nothing this preflight owns; proceeding (exit 0).');
-    return 0;
-  }
-
-  const [behind, ahead] = git('rev-list', '--left-right', '--count', 'origin/master...master')
-    .trim()
-    .split(/\s+/)
-    .map(Number);
-
-  if (ahead === 0) {
+    const tip = boundedGit('for-each-ref', '--format=%(objectname)', ref).trim();
+    if (!tip) {
+      log('hydrate: skipped (coord/plans remote-tracking ref absent)');
+      return 0;
+    }
+    const missing = () =>
+      boundedGit('rev-list', '--objects', '--missing=print', `${tip}^{tree}`)
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('?'))
+        .map((line) => line.slice(1));
+    const ids = missing();
+    if (ids.length === 0) {
+      log('hydrate: nothing to do');
+      return 0;
+    }
+    const fetchObjects =
+      hydrateFetch ||
+      ((oids, { timeoutMs }) => {
+        runGit(undefined, {
+          input: `${oids.join('\n')}\n`,
+          timeout: timeoutMs,
+          killSignal: 'SIGTERM',
+        })(
+          '-c',
+          'fetch.negotiationAlgorithm=noop',
+          'fetch',
+          'origin',
+          '--no-filter',
+          '--no-tags',
+          '--no-write-fetch-head',
+          '--recurse-submodules=no',
+          '--stdin',
+        );
+      });
+    for (let i = 0; i < ids.length; i += HYDRATE_CHUNK_SIZE) {
+      fetchObjects(ids.slice(i, i + HYDRATE_CHUNK_SIZE), {
+        timeoutMs: Math.min(HYDRATE_CHUNK_TIMEOUT_MS, remaining()),
+      });
+    }
+    const stillMissing = missing().length;
     log(
-      `CLEAN — local master carries no local-only commits (behind by ${behind}; ` +
-        'behind-only is normal and heal-main/ff territory, left alone).',
+      `hydrate: fetched ${ids.length - stillMissing} coord/plans blobs in ${((now() - started) / 1000).toFixed(1)}s (${stillMissing} still missing)`,
     );
-    if (detached)
-      log(
-        'note: HEAD is detached (master itself is clean) — `node scripts/heal-main.mjs` ' +
-          'owns the safe reattach.',
-      );
-    return 0;
-  }
-
-  // ── diverged/ahead: backup-push FIRST, reset only after the backup is proven ───────
-  const date = new Date().toISOString().slice(0, 10);
-  // Derived from masterSha (read once above) so the branch suffix and the verified
-  // backup sha can never refer to different commits; fixed 10 chars, not --short
-  // (whose adaptive length varies by repo).
-  const backup = `backup/stale-local-master-${date}-${masterSha.slice(0, 10)}`;
-  log(
-    `local master is ahead ${ahead} / behind ${behind} of origin/master — stale ` +
-      `snapshot residue. Backing up ${masterSha.slice(0, 12)} to origin as ${backup} ` +
-      'BEFORE any reset.',
-  );
-  try {
-    // No --force: a same-name/different-content collision must fail (the sha in the
-    // name makes a benign same-content re-push an up-to-date no-op instead).
-    gitNoHooks('push', '-q', 'origin', `master:refs/heads/${backup}`);
   } catch (e) {
-    err(`ABORT — backup push failed; local master left UNTOUCHED. ${e.message}`);
-    err('Nothing was reset. Fix the push path (credentials/proxy) and rerun.');
-    return 1;
+    err(`hydrate: WARNING — ${e.message}; continuing with lazy fetching`);
   }
-  // Belt-and-braces: the reset is authorized by the backup EXISTING ON ORIGIN, not by
-  // a push exit code — verify before discarding anything (this env pushes through a
-  // rewriting proxy; trust nothing).
-  let remoteSha = '';
-  try {
-    remoteSha = (git('ls-remote', 'origin', `refs/heads/${backup}`).split('\t')[0] || '').trim();
-  } catch (e) {
-    err(`ABORT — cannot verify the backup on origin; local master left UNTOUCHED. ${e.message}`);
-    return 1;
-  }
-  if (remoteSha !== masterSha) {
-    err(
-      `ABORT — backup on origin is "${remoteSha || '(absent)'}", expected ${masterSha}; ` +
-        'local master left UNTOUCHED.',
-    );
-    return 1;
-  }
-  log(`backup verified on origin (${remoteSha.slice(0, 12)}). Resetting to origin/master.`);
-  try {
-    // One command == attach-to-master (fixes a detached HEAD) + reset --hard
-    // origin/master (discards the stale local commits and any dirty tracked files).
-    // Untracked files are deliberately left alone — they are not this signature.
-    git('checkout', '-q', '-f', '-B', 'master', 'origin/master');
-  } catch (e) {
-    err(`reset failed after a successful backup (tip is safe at ${backup}): ${e.message}`);
-    return 1;
-  }
-  const nowSha = git('rev-parse', 'refs/heads/master').trim();
-  const originNow = git('rev-parse', 'refs/remotes/origin/master').trim();
-  if (nowSha !== originNow) {
-    err(`reset landed on ${nowSha}, expected origin/master ${originNow} — inspect by hand.`);
-    return 1;
-  }
-  log(
-    `REPAIRED — local master reset to origin/master (${nowSha.slice(0, 12)}); stale tip preserved at ${backup}.`,
-  );
   return 0;
 }
 

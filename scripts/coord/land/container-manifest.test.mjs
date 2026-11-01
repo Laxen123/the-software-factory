@@ -11,11 +11,12 @@
 // `node --test` runs the top-level tests in ONE file sequentially, sharing the module's state —
 // and bindLandDeps() is exactly that kind of state (bound once, refuses a second bind). So this
 // file binds EXACTLY ONCE, deliberately built complete except for one member
-// (testQueue.perSlotWorkerBudget, read only by gates-runner.mjs) — the negative/named-refusal
+// (landLib.mergeTestOntoMaster, read only by spine.mjs — the plan-5282 pre-queue merge test;
+// it was testQueue.perSlotWorkerBudget, read by the deleted gates-runner.mjs) — the negative/named-refusal
 // test drives assertContainerManifests() against that one gap, and the positive check that
 // follows proves a correctly-provisioned module's manifest passes by calling requireDeps()
 // directly against a DIFFERENT module's groups on the SAME bound container (queue-probe.mjs's —
-// none of its groups touch testQueue), rather than needing a second bind.
+// none of its groups touch landLib), rather than needing a second bind.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -204,8 +205,8 @@ function buildDeps({ omitGroup, omitMember }) {
 
 let bound;
 
-test('setup: bind a container complete except for one member gates-runner.mjs reads', () => {
-  bound = bindLandDeps(buildDeps({ omitGroup: 'testQueue', omitMember: 'perSlotWorkerBudget' }));
+test('setup: bind a container complete except for one member spine.mjs reads', () => {
+  bound = bindLandDeps(buildDeps({ omitGroup: 'landLib', omitMember: 'mergeTestOntoMaster' }));
   assert.ok(bound, 'bind succeeded');
 });
 
@@ -213,15 +214,15 @@ test('assertContainerManifests() throws a named refusal for the missing member, 
   assert.throws(
     () => assertContainerManifests(),
     (err) => {
-      assert.match(err.message, /perSlotWorkerBudget/, 'names the missing member');
-      assert.match(err.message, /gates-runner\.mjs/, 'names the reading module');
+      assert.match(err.message, /mergeTestOntoMaster/, 'names the missing member');
+      assert.match(err.message, /spine\.mjs/, 'names the reading module');
       return true;
     },
   );
 });
 
 test('requireDeps passes a correctly-provisioned module through the same bound container (positive path, no second bind)', () => {
-  // queue-probe.mjs's manifest touches L/env/spawn/spine only — none of them is testQueue, so
+  // queue-probe.mjs's manifest touches env/spawn only — neither is landLib, so
   // every one of its groups is fully provisioned on the SAME container test 2 just found a gap
   // in elsewhere. This proves assertContainerManifests()'s per-group requireDeps() call succeeds
   // for a module whose manifest the container DOES fully satisfy, without a second bind (bindLandDeps

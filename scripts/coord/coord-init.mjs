@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { EMPTY_PLANS_INDEX } from './index-archive-row.mjs';
 // scripts/coord/coord-init.mjs
 // Adopt the coord-kit's coordination machinery into an EXISTING repo (plan 3958). Run from a
 // kit checkout — it locates the kit root from its own import.meta.url (two directories up from
@@ -14,8 +15,8 @@
 //   2. generates the scaffolding a coord-kit-adopting repo needs but a kit checkout's own tree
 //      never carries as static content, because it is per-adoption data: the plan lanes (10
 //      `.gitkeep`s), docs/handoff/board.md (a BOARD-START/END sentinel skeleton — see
-//      board-lib.mjs), docs/handoff/sessions/.gitkeep, docs/INDEX.md (an INDEX:PLANS/INDEX:SPECS
-//      sentinel skeleton — see build-index-lib.mjs), the empty ledger/folder skeletons the skills
+//      board-lib.mjs), docs/handoff/sessions/.gitkeep, docs/INDEX.md (a SPECS sentinel skeleton
+//      and a read command for plans — see build-index-lib.mjs), the empty ledger/folder skeletons the skills
 //      and tools name by path (ledgerSkeletons below: FOG.md, the batch-roster folder, the debt
 //      ledger, the audit-run folder), and coord.config.json (the kit's default
 //      profile — sessions handoff layout only; every other key, mutationBanner included, takes
@@ -24,14 +25,18 @@
 //   3. copies the kit's static trees verbatim: scripts/coord/**, scripts/test-helpers/**,
 //      scripts/hooks/**, the top-level scripts/*.mjs commands (+ name-paired .test.mjs),
 //      .husky/**, coord/skills/**, .claude/commands/*.md, .claude/workflows/**, docs/coord/**,
-//      the audit harness (docs/superpowers/audit-harness/** + its runbook), and — unless
+//      the audit harness (docs/superpowers/audit-harness/** + its runbook), drain.env.example
+//      (the cloud-env key-names template), and — unless
 //      --no-wiki — WIKI.md + wiki/*.md;
 //   4. MERGES .claude/settings.json (hook identity = event+matcher+command; an existing entry is
 //      untouched, a same-event+matcher entry with a different command is appended as a sibling,
 //      an absent event+matcher gets the whole matcher group appended; permissions.allow entries
 //      are unioned, existing first) and package.json (devDependencies/dependencies/scripts added
 //      only where the key is absent — an existing script or version is never overwritten; the
-//      file is created if missing) into the target;
+//      file is created if missing) into the target, and makes sure the target's .gitignore
+//      ignores the cloud token file (`cloudEnvFile`, default `drain.env`, plan 4491): folded into
+//      a .gitignore this run creates, or ONE line appended to an existing one when no repo ignore
+//      rule covers it yet (reported under `merged`; other lines are never touched);
 //   5. reports created / unchanged / skipped-differs per copied file (an existing copied file
 //      with DIFFERENT content from what this run would write is left alone, never overwritten),
 //      plus a separate `merged` list naming .claude/settings.json and/or package.json whenever
@@ -48,11 +53,11 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BOARD_START, BOARD_END } from './board-lib.mjs';
-import { renderPlansBlock, renderSpecsBlock } from './build-index-lib.mjs';
-import { normalizeConfig } from './coord-config.mjs';
+import { PLAN_LIST_COMMAND, renderSpecsBlock } from './build-index-lib.mjs';
+import { normalizeConfig, DEFAULT_PRE_PUSH } from './coord-config.mjs';
 import { gitIsolatedEnv } from './child-env.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -72,7 +77,7 @@ export const DEFAULT_COORD_CONFIG = Object.freeze({
   handoffLayout: 'sessions',
   handoffDir: 'docs/handoff',
   operatorSpendCeilingUsd: 5,
-  plugins: Object.freeze({}),
+  prePush: DEFAULT_PRE_PUSH,
 });
 
 // Recognizes a wiki-loader hook command (path-wiki-loader / subject-wiki-loader /
@@ -96,11 +101,17 @@ const RECURSIVE_DIR_CATEGORIES = [
 // /audit-with-verification command reads, beside its harness dir above. `prepush-job-wrapper.ps1`
 // (plan 4218 gap 1) joined the list because it lives at the top of `scripts/`, not under
 // `scripts/coord/`, so the `.mjs`-only shallow-file adoption loop below never picks it up on its
-// own — without this entry an adopted repo's pre-push would run the kill-on-close job wrapper
-// pre-push-core.sh names but never received.
+// own. The wrapper remains available for Windows jobs. `drain.env.example` (plan 4491) is the key-NAMES-only
+// template for the cloud-environment master file sync-cloud-env.mjs reads; the kit's build writes
+// it at the kit root (cloud-env-lib.mjs's drainEnvExampleText), and its real counterpart
+// `drain.env` is in the kit's .gitignore template. `scripts/project/root-entry-allowlist.json`
+// (plan 5124) is the root-module allowlist Rule 5 of assert-scripts-self-contained.mjs reads on
+// every push; without it an adopted repo cannot push at all.
 export const SINGLE_FILES = [
   'docs/superpowers/AUDIT-RUNBOOK.md',
   'scripts/prepush-job-wrapper.ps1',
+  'drain.env.example',
+  'scripts/project/root-entry-allowlist.json',
 ];
 
 const SMOKE_COMMAND = 'node scripts/coord/smoke.mjs';
@@ -154,6 +165,108 @@ function listShallowFiles(absDir, filterFn) {
   return entries.filter((e) => e.isFile() && filterFn(e.name)).map((e) => e.name);
 }
 
+// ── the cloud token file's .gitignore rule (plan 4491) ────────────────────────────────────
+// sync-cloud-env.mjs refuses to run while the cloud token master file (coord.config.json's
+// `cloudEnvFile`, default `drain.env`) is not git-ignored. The kit's .gitignore template ignores
+// `drain.env`, but .gitignore adoption is create-if-absent, so an adopter's EXISTING .gitignore
+// would never get the rule. These helpers make sure it is there: append ONE line, only when no
+// rule in the repository's own ignore files already ignores the path, never touching other lines.
+
+/** IO (reads the target's coord.config.json if present): the repo-relative POSIX path of the
+ *  cloud token file, or null when it lives outside the repository (no ignore rule can apply). */
+export function cloudEnvFileRel(target) {
+  let configured;
+  try {
+    const p = join(target, 'coord.config.json');
+    configured = normalizeConfig(
+      existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) : null,
+    ).cloudEnvFile;
+  } catch {
+    configured = normalizeConfig(null).cloudEnvFile; // a broken config must not block adoption
+  }
+  const rel = toPosix(relative(target, resolve(target, configured)));
+  if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return null;
+  return rel;
+}
+
+/** Pure: the .gitignore line that matches exactly the repo-relative POSIX path `rel`, with git's
+ *  pattern syntax escaped by backslash: the glob characters `*`, `?`, `[` and a literal backslash
+ *  everywhere; a leading `#` (else the line is a comment) or `!` (else it is a negation); and
+ *  trailing spaces (else git drops them). `secrets/[a].env` becomes `secrets/\[a].env`. */
+export function gitignorePatternFor(rel) {
+  let p = String(rel).replace(/[\\*?[]/g, (c) => `\\${c}`);
+  if (p.startsWith('#') || p.startsWith('!')) p = `\\${p}`;
+  return p.replace(/ +$/, (spaces) => spaces.replace(/ /g, '\\ '));
+}
+
+/** Pure: `text` with `line` added as its last line, keeping the file's own line ending and never
+ *  touching an existing line. */
+export function appendLine(text, line) {
+  const body = String(text ?? '');
+  const eol = body.includes('\r\n') ? '\r\n' : '\n';
+  const sepNeeded = body !== '' && !body.endsWith('\n');
+  return `${body}${sepNeeded ? eol : ''}${line}${eol}`;
+}
+
+/** Pure: does any line of a .gitignore body name `rel` as a plain (non-negated) rule? The textual
+ *  fallback used when git itself cannot be asked; deliberately exact, so it may append a redundant
+ *  line next to a glob but never skips a needed one. Compares against the ESCAPED pattern
+ *  (gitignorePatternFor), and keeps an escaped trailing space when trimming a line. */
+export function gitignoreNamesPath(text, rel) {
+  const pat = gitignorePatternFor(rel);
+  const wanted = new Set([pat, `/${pat}`, `**/${pat}`]);
+  return String(text ?? '')
+    .split(/\r?\n/)
+    .some((l) => wanted.has(stripGitignoreTrailingSpaces(l)));
+}
+
+/** Pure: git's own trailing-whitespace rule for a .gitignore line. Only SPACE characters are
+ *  stripped from the end (a tab or other whitespace stays part of the pattern), and a space
+ *  preceded by an ODD number of backslashes is escaped and kept (`a\ ` keeps its space, `a\\ `
+ *  is an escaped backslash followed by a strippable space). Leading whitespace is significant
+ *  to git, so it is never touched. */
+export function stripGitignoreTrailingSpaces(line) {
+  let end = line.length;
+  while (end > 0 && line[end - 1] === ' ') {
+    let slashes = 0;
+    for (let i = end - 2; i >= 0 && line[i] === '\\'; i -= 1) slashes += 1;
+    if (slashes % 2 === 1) break; // this space is escaped; it and everything before it stay
+    end -= 1;
+  }
+  return line.slice(0, end);
+}
+
+/** IO (git): is `rel` ignored by a rule in one of the REPOSITORY's own .gitignore files? A rule
+ *  that only lives in a global excludes file or `.git/info/exclude` does not count (it does not
+ *  travel with a clone). `--no-index` so a tracked file still reports its rule. Returns null when
+ *  git could not answer, so the caller falls back to the textual check. */
+export function repoIgnores(target, rel, { runGit } = {}) {
+  const run =
+    runGit ||
+    ((args) => {
+      try {
+        const out = execFileSync('git', args, {
+          cwd: target,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          env: gitIsolatedEnv(),
+          encoding: 'utf8',
+        });
+        return { status: 0, stdout: out };
+      } catch (e) {
+        return { status: typeof e.status === 'number' ? e.status : null, stdout: '' };
+      }
+    });
+  const r = run(['check-ignore', '--no-index', '-v', '--', rel]);
+  if (r.status === 1) return false; // no rule matches
+  if (r.status !== 0) return null;
+  // `<source>:<line>:<pattern>\t<path>` — the LAST matching rule.
+  const m = /^(.*?):\d+:(.*?)\t/.exec(r.stdout || '');
+  if (!m) return null;
+  const [, source, pattern] = m;
+  if (pattern.startsWith('!')) return false; // the last rule UN-ignores it
+  return source === '.gitignore' || source.endsWith('/.gitignore');
+}
+
 // Classify one prospective write against what's already on disk. Never reads/writes anything
 // beyond `destAbs` itself — the caller decides whether to actually apply a `create`.
 function classify(targetRoot, destAbs, content) {
@@ -191,16 +304,14 @@ function indexSkeleton() {
   return [
     '# Plan & Spec Index',
     '',
-    '_The specs and plans regions below are generated by `node scripts/build-index.mjs` — do',
+    '_The specs region below is generated by `node scripts/build-index.mjs` — do',
     'not hand-edit between the sentinels._',
     '',
     renderSpecsBlock([]),
     '',
     '## Plans',
     '',
-    renderPlansBlock([]),
-    '',
-    'Moved to `docs/superpowers/plans/archive/` once a plan lands or is otherwise retired.',
+    PLAN_LIST_COMMAND,
     '',
   ].join('\n');
 }
@@ -470,6 +581,7 @@ export function run({
   entries.push(classify(target, join(target, cfg.paths.boardFile), boardSkeleton()));
   entries.push(classify(target, join(target, cfg.paths.sessionsDir, '.gitkeep'), ''));
   entries.push(classify(target, join(target, 'docs', 'INDEX.md'), indexSkeleton()));
+  entries.push(classify(target, join(target, 'docs', 'PLANS-INDEX.md'), EMPTY_PLANS_INDEX));
   for (const [rel, content] of ledgerSkeletons()) {
     entries.push(classify(target, join(target, ...rel.split('/')), content));
   }
@@ -530,10 +642,46 @@ export function run({
   // .claude/worktrees/ on its first coord-init smoke scaffold commit; without .prettierignore the
   // land gate's `pnpm exec prettier --check` would fail on pnpm-lock.yaml itself (S3: the kit is
   // pnpm-only, and pnpm rewrites that lockfile in a shape prettier does not format).
+  // The cloud token file's ignore rule (plan 4491) — see cloudEnvFileRel/repoIgnores above. The
+  // kit's .gitignore is adopted with the rule folded in (so a later run compares against the same
+  // content and stays a no-op); an EXISTING target .gitignore gets ONE line appended (reported
+  // under `merged`) only when no repo ignore rule covers the file yet; other lines are never
+  // touched.
+  const gitignoreAbs = join(target, '.gitignore');
+  const envRel = cloudEnvFileRel(target);
   for (const name of ['.gitignore', '.prettierignore']) {
     const kitFileAbs = join(kitRoot, name);
     if (existsSync(kitFileAbs)) {
-      entries.push(classify(target, join(target, name), readFileSync(kitFileAbs)));
+      let content = readFileSync(kitFileAbs);
+      if (name === '.gitignore' && envRel && !gitignoreNamesPath(content.toString('utf8'), envRel))
+        content = Buffer.from(
+          appendLine(content.toString('utf8'), gitignorePatternFor(envRel)),
+          'utf8',
+        );
+      entries.push(classify(target, join(target, name), content));
+    }
+  }
+  let gitignoreAppended = null;
+  if (envRel) {
+    // A create (the folded kit content) or unchanged (identical to it) entry already carries the
+    // rule; only a differing existing file, or no .gitignore at all, needs anything more.
+    const giEntry = entries.find((e) => e.relDest === '.gitignore');
+    const needsCheck = !giEntry || giEntry.status === 'skipped-differs';
+    if (needsCheck && existsSync(gitignoreAbs)) {
+      const existing = readFileSync(gitignoreAbs, 'utf8');
+      const ignored = repoIgnores(target, envRel);
+      if (!(ignored === null ? gitignoreNamesPath(existing, envRel) : ignored)) {
+        gitignoreAppended = appendLine(existing, gitignorePatternFor(envRel));
+        entries.push({ status: 'merged', destAbs: gitignoreAbs, relDest: '.gitignore' });
+      }
+    } else if (needsCheck) {
+      // The kit carries no .gitignore and the target has none: create one holding just the rule.
+      entries.push({
+        status: 'create',
+        destAbs: gitignoreAbs,
+        relDest: '.gitignore',
+        content: Buffer.from(`${gitignorePatternFor(envRel)}\n`, 'utf8'),
+      });
     }
   }
   if (!noWiki) {
@@ -611,6 +759,7 @@ export function run({
     }
     if (settingsExistedBefore && settingsChanged) writeFileSync(settingsDestAbs, settingsText);
     if (pkgExistedBefore && pkgChanged) writeFileSync(pkgDestAbs, pkgText);
+    if (gitignoreAppended !== null) writeFileSync(gitignoreAbs, gitignoreAppended);
   }
 
   const created = entries

@@ -41,8 +41,7 @@
 //
 // Fails OPEN: an empty/malformed payload, or any loader error, never breaks the turn.
 
-import { fileURLToPath } from 'node:url';
-import { runHookCli } from './lib/loader-common.mjs';
+import { runIfMain, withPromptBudget } from './lib/loader-common.mjs';
 import { runGuards } from './lib/hook-dispatch.mjs';
 import { importOptional } from '../coord/optional-import.mjs';
 
@@ -81,14 +80,10 @@ export async function loadPromptLoaders(opts = {}) {
 
 export async function evaluateHook(payload, opts = {}) {
   const loaders = await loadPromptLoaders({ stderr: opts.stderr });
-  return runGuards(payload, loaders, { hookEventName: 'UserPromptSubmit', ...opts });
+  // One send budget for the whole prompt, shared by every loader (plan 4403 task 9a).
+  return withPromptBudget(() =>
+    runGuards(payload, loaders, { hookEventName: 'UserPromptSubmit', ...opts }),
+  );
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  try {
-    await runHookCli(evaluateHook);
-  } catch {
-    // fail open — a prompt hook must never break the turn
-  }
-  process.exit(0);
-}
+await runIfMain(import.meta.url, evaluateHook);

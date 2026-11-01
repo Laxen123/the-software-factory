@@ -2,11 +2,11 @@
 
 Work can be executed in parallel — many agents, many branches, no contention — right up until it has
 to be merged back into one shared trunk. Merging is where parallelism stops being free: a merge
-typically rebases the branch onto the trunk's current tip, and if a second merge changes that tip
-while the first merge's rebase is still in flight, the first rebase is now stale against a trunk
-that moved out from under it. Two sessions convinced they are both about to land cleanly can
-leapfrog each other indefinitely — each one's merge invalidates the other's, both keep re-rebasing,
-and no work actually lands while wall-clock burns. The failure this queue exists to prevent is
+is computed against the trunk's current tip, and if a second merge changes that tip while the first
+is still in flight, the first is now stale against a trunk that moved out from under it. Two
+sessions convinced they are both about to land cleanly can leapfrog each other indefinitely — each
+one's merge invalidates the other's, both keep recomputing, and no work actually lands while
+wall-clock burns. The failure this queue exists to prevent is
 exactly that livelock: uncoordinated parallel merges racing each other into one trunk, with no
 natural way for either side to notice it lost until it has already redone the work.
 
@@ -17,48 +17,37 @@ compare-and-swap discipline described in `claims.md`: an enqueue operation appen
 pushing a commit to a shared queue ref, and if a rival's append lands first, the loser's append is
 rejected, re-read, and re-applied on top of the winner's — so queue order simply _is_ push order on
 the shared remote, without any separate ordering field to keep consistent. Only the entry at
-position one — the head — is admitted to the merge window **by default**; everyone else waits. The
-one documented exception is a head that is legitimately parked mid-conflict-resolution, which a
-waiter whose data footprint cannot collide with it may pass — the scoped mutex described in the next
-section is what decides "cannot collide," and "Stale head vs. live head" below covers the passing
-mechanics in full.
+position one — the head — is admitted to the merge window; everyone else waits. A head never parks
+mid-conflict: a conflict found at the head releases the slot, and the item re-enters at the tail
+once its author has resolved it.
 
 **What it costs:** every merge waits its turn, including a merge that touches nothing another
 in-flight merge could conflict with. This looks wasteful for the "obviously safe" cases, and it is
 tempting to exempt them. It doesn't work: exempting any class of merge from the queue means the
-trunk can advance while a queued mutating merge is mid-rebase, which reproduces the exact livelock
+trunk can advance while a queued mutating merge is in flight, which reproduces the exact livelock
 the queue exists to prevent — the whole point is that _any_ trunk advance invalidates an in-flight
-rebase, not just an advance from another mutating merge. The queue's cost is therefore a floor, not
+merge, not just an advance from another mutating merge. The queue's cost is therefore a floor, not
 a tunable: every merge, without exception, enters the queue and pays for the ordering guarantee.
 
 Note what that "without exception" does and does not say. It is about **admission**: no class of
 merge is exempt from queueing, however obviously safe it looks. It is not about **order within the
-queue** — the parked-head exception above moves a waiter's position, it does not let that waiter
-merge outside the queue. Those are different guarantees, and only the first one is absolute.
+queue** — a priority entry or a stale-head demotion moves a position, it never lets anyone merge
+outside the queue. Those are different guarantees, and only the first one is absolute.
 
-**What it buys:** no two sessions ever rebase onto each other's moving target. A merge either fully
-lands or is cleanly rejected before it starts mutating the trunk; there is no partially-applied,
-half-rebased state for anyone to inherit.
+**What it buys:** no two sessions ever merge onto each other's moving target. A merge either fully
+lands or is cleanly rejected before it starts mutating the trunk; there is no partially-applied
+state for anyone to inherit.
 
-## A second, scoped mutex on top of FIFO
+## The head is the one merge-window owner
 
-FIFO order answers "whose turn is it to merge." It does not, by itself, answer a narrower and more
-valuable question: when a merge mutates a large shared dataset that many items write into, do two
-such merges actually _need_ to serialize against each other, or only against the ones touching the
-same slice of that data? A dataset that can be sharded — split into disjoint regions that never
-overlap in normal use — lets a second, scoped lock answer that question precisely: two merges whose
-write footprints fall into entirely disjoint shards are conflict-free by construction and never
-contend, while two merges touching the _same_ shard still serialize exactly as if there were only
-one lock. A merge whose footprint cannot be computed cleanly (or that touches something outside the
-sharded structure entirely) falls back to treating itself as touching everything, which is always
-safe, merely conservative.
-
-The two mechanisms answer different questions and compose rather than substitute for each other:
-FIFO decides who advances to the head of the queue next; the scoped mutex decides, once something is
-trying to actually run its merge, whether it truly needs to wait for another live merge or can
-proceed because their data footprints cannot possibly collide. A design that only had the scoped
-mutex would still livelock on the ordering question above; a design that only had FIFO would waste
-real wall-clock serializing merges that could safely run together.
+FIFO order answers "whose turn is it to merge," and it is the only ordering mechanism: only the entry at
+the head of the queue merges, and the merge push is a plain non-fast-forward push, so git itself
+refuses it if the trunk moved underneath it. History: until 2026-10-28 (plan 5398) a second, scoped
+same-machine lock sat on top of FIFO so that two merges over disjoint shards of a large shared
+dataset could run at once while same-shard merges still serialized. It was retired: with one merging
+head, disjoint-shard parallel merges are gone, and the head plus the refused stale push replace the
+lock. The advisory board row that marks the head's tenure remains, as a cross-machine signal rather
+than a lock.
 
 ## Queue slot = readiness
 
@@ -68,14 +57,14 @@ fixes a newly found bug and commits new code while still holding the head — ev
 waits on work that was not ready when it took the slot. Queue position is not readiness.
 
 - **Enqueue only at true finality:** after the final review verdict, with every finding
-  dispositioned and every pre-queue gate green. The land spine orders every gate before its own
-  enqueue, so an item that follows the spine cannot enqueue early by accident; do not enqueue
-  intending to keep working.
+  dispositioned, every readiness seam clear and the pre-queue merge test clean. The land spine
+  orders all of those before its own enqueue, so an item that follows the spine cannot enqueue early
+  by accident; do not enqueue intending to keep working.
 - **Enqueueing without a current review is refused, not warned.** A reviewable diff whose HEAD
   carries no current sha-pinned review verdict — none at all, or one pinned to an older sha, meaning
-  the item was reworked after review — is refused a slot and stops at the review seam. The
-  mechanical re-pin of a verdict after a pure rebase (same content, new base) runs before this
-  check, so a rebase alone never trips it.
+  the item was reworked after review — is refused a slot and stops at the review seam. A
+  verdict carries across a conflict-resolution merge that leaves the branch's own patch unchanged
+  (same patch-id), so that merge alone never trips it.
 - **Release on reopen: dequeue, not requeue; re-entry is always at the tail.** If, while queued or at
   the head, the item is reworked — a new commit changes its content, or it is reviewed again — it
   releases its slot (`node scripts/landing-queue.mjs dequeue <slug>`), does the rework outside the
@@ -88,7 +77,9 @@ waits on work that was not ready when it took the slot. Queue position is not re
   item drain straight back to the head — and belongs to the spine's own bounded in-attempt conflict
   handling, not to open-ended rework. After releasing, wait like any other waiter: attended, with
   `node scripts/landing-queue-watch.mjs <slug>`; unattended, with
-  `node scripts/done-worktree.mjs <slug> --wait-chunk`.
+  `node scripts/done-worktree.mjs <slug> --wait-chunk`. Exit 18 (`QUEUE_WAIT`) means keep waiting;
+  exit 53 (`QUEUE_AT_HEAD`) means run `node scripts/done-worktree.mjs <slug>` without `--wait-chunk` now (no prefix in any environment; the land arms its own deadline, plan 5397).
+  A chunk call only waits: it never merges, pushes or runs anything else (plan 4816).
 - **Waiters demote a stale head mechanically.** Both wait loops try `demote` against a head that is
   hogging the slot, and the queue takes it only when every condition holds: the demoter is queued
   behind the head, the head's heartbeat is older than a fixed threshold (the spine refreshes the
@@ -108,29 +99,15 @@ waits on work that was not ready when it took the slot. Queue position is not re
   unattended process cannot make), is idempotent and safe from any checkout, exits 0 when there is
   nothing to do and 2 only when it cannot read enough to judge. Run it on a short schedule on an
   always-on host.
-- **The branch meets the trunk before it takes a slot.** The spine rebases onto the trunk and
-  re-pins its sha-pinned markers in the last step before the enqueue, so the head visit is
-  merge-only instead of a conflict-resolution session that stales the review and costs the slot.
-  The freshen is opportunistic: already current is a silent no-op, and a conflict aborts its own
-  rebase and enqueues unfreshened rather than losing the land a place it never had.
-- **No sync at all for a coordination-only trunk delta.** When every path the trunk moved since the
-  merge base sits under a configured coordination root (`land.coordinationOnlyPathPrefixes`), the
-  branch carries no commit grafted from a local trunk, its tip is published, and a dry-run merge is
-  clean, both the pre-queue freshen and the at-head rebase are skipped, with one log line saying
-  why — otherwise a land ends up chasing the queue's own bookkeeping commits. Paths decide, never
-  commit subjects. The merge itself stays pinned to the tip the land validated: after every
-  spine-owned re-sha that tip is re-proven (every marker family re-pins with a content-identity
-  proof and the findings gate is still clear) rather than carried, and a remote branch that moved
-  past the validated tip — a force-push after review — is refused at the merge and restarts the
-  land from the top.
-- **A gate proof survives a sibling's land.** The once-per-land remainder a re-entered gate re-runs
-  over is intersected with what the branch itself changed, so paths a sibling moved — already gated
-  by that sibling's own land — never force a re-proof (see `land-spine.md` § The once-per-land proof
-  cache).
-- **A gate that goes red at the head gets one isolated re-run before the slot is surrendered.**
-  Bounded in files and minutes, refused outright when the failure set cannot be proven whole, and
-  red-in-isolation is never self-healed. Without it, a pure load flake costs a dequeue and a full
-  re-wait at the tail for a merge that then takes two minutes.
+- **The branch is merge-tested before it takes a slot.** The spine merges the pushed tip onto the
+  trunk tip in memory (`git merge-tree`, no checkout) as the last step before the enqueue. A
+  conflict is `LAND_BLOCKED` with the files named, and the item never enqueues; the author merges
+  the trunk into the branch, resolves, pushes once and re-runs the land. The branch is never rebased.
+- **The merge stays pinned to the tip the land validated.** A remote branch that moved past that
+  tip — another push after review — is refused at the merge (the tip-drift check) and the land
+  restarts from the top.
+- **No test runs at the head, or anywhere in the land.** The head visit is a merge and a push; the
+  branch's tests ran once, at its author's push (`land-spine.md`).
 - **A long quiet wait does not go stale.** The watcher refreshes the heartbeat at every queue
   position, not only near the head, so an item that waited a long time at a deep position is not
   demoted just as it arrives.
@@ -146,13 +123,21 @@ leaves the queue (a deliberate dequeue) and re-enters, once ready, at the **back
 old position. Holding a slot is an implicit promise: "I am at or near the front of the line and
 about to merge." Rework breaks that promise, and keeping the slot anyway means everyone behind waits
 on work that has not even started yet. There is exactly one exception in the other direction: never
-dequeue a slot that is actively merging, or one that is legitimately paused mid-merge waiting on a
-conflict resolution — those states are owned by whatever process put them there, and only that
-process (or its successor, on an explicit takeover) may resolve them.
+dequeue a slot that is actively merging — that state is owned by the process that put it there, and
+only that process (or its successor, on an explicit takeover) may resolve it.
+
+**The head is for the merge alone.** Everything that could churn happens before the enqueue, and
+the slot is given back right after the merge push — close-out, deploy check and teardown run outside
+it. A conflict found by the pre-queue merge test is `LAND_BLOCKED` and never enqueues; a conflict
+that appears at the head because the trunk moved while the item waited, or a branch tip that moved
+after the land validated it, is also `LAND_BLOCKED` and releases the slot (re-entry at the tail).
+The one head stop that keeps the slot is a merge push that loses its race on every retry: the item
+re-invokes at once and merges on the next attempt. A close-out that fails after the dequeue (`CLOSEOUT_UNVERIFIED`) holds no slot: the
+merge is on the trunk and `--finish-close-out` finishes the bookkeeping.
 
 ## Holding the head while idle is the worst failure
 
-Every other failure mode in this design costs the _item_ that failed something — a wasted rebase, a
+Every other failure mode in this design costs the _item_ that failed something — a wasted merge, a
 slot lost, a rework cycle. A head that stops making progress without releasing its slot costs
 **everyone behind it**: nothing can advance until that slot clears, so one dead session can freeze
 the entire queue. Every design choice downstream follows from taking that asymmetry seriously:
@@ -163,19 +148,17 @@ the entire queue. Every design choice downstream follows from taking that asymme
   still working; it leaves a headless slot that will eventually be promoted to head and then simply
   sits there, dead, until something notices.
 - A head is judged alive or dead by an explicit **heartbeat** — a timestamp it refreshes as it makes
-  real progress — never by mere elapsed time. A merge that is legitimately deep in conflict
-  resolution can hold the head for a long time and still be perfectly healthy, as long as it keeps
-  refreshing the heartbeat; only a heartbeat that goes stale past a defined threshold makes that
-  slot eligible for someone else to act on.
+  real progress — never by mere elapsed time. A merge that is legitimately slow (a
+  shared-dataset mutex wait, a push race) can hold the head for a while and still be perfectly
+  healthy, as long as it keeps refreshing the heartbeat; only a heartbeat that goes stale past a
+  defined threshold makes that slot eligible for someone else to act on.
 - Recovery from a stuck or dead head is **not** one blunt "kill it" verb. A live-but-off-to-the-side
   head (not currently merging) can be nondestructively moved to the tail — cheap, reversible, and
   safe to do without much ceremony. A head that appears fully dead needs a stronger action —
   actually removing its slot — which is why that action is bounded by a stricter liveness check and,
   on the path where liveness truly cannot be proven mechanically, a human confirmation that the
-  holder really is gone. A head that is alive and legitimately parked mid-conflict-resolution is
-  protected from both of those and can only be passed, not evicted — and even that passing is
-  limited to compatible, non-conflicting waiters, so a parked head never loses more than its
-  position, never its work.
+  holder really is gone. No head is ever parked mid-conflict: a conflict releases the slot, so there is
+  nothing to protect and nothing to pass.
 
 ## Chunked, resumable waiting
 
@@ -197,49 +180,21 @@ same: the queue's own status is the ground truth, resolved fresh against the sha
 regardless of whether any particular poller is still alive, so a session that suspects it was never
 woken re-checks status directly rather than trusting silence as "still queued."
 
-## Queue-waiter pre-convergence
+## Conflicts surface before the head
 
-The head slot is the serialization bottleneck, yet a naive queue defers all rebase-conflict work to
-it: a conflict that has been on the trunk for hours is only discovered, and only resolved, once the
-item finally reaches the head — burning the one slot nobody else can use. Pre-convergence moves that
-work into the wait.
+The head slot is the serialization bottleneck, so conflict work must never wait for it. The land's
+pre-queue merge test finds a conflict before the item ever takes a slot; a conflict the trunk
+introduces during the wait shows up at the head and releases the slot at once. In both cases the
+recipe is the same, and it happens outside the queue: merge the trunk into the branch, resolve,
+push once (the push tests only the author's own resolution commits), re-record the review only if
+the branch's patch changed, and re-run the land, which re-enters at the tail.
 
-While an item waits at **position two or better**, the spine probes its branch against the fresh
-trunk tip each poll with a non-mutating dry-run merge (`git merge-tree --write-tree`), cached by the
-pair of trunk tip and branch tip. The probe is a trigger only — its report can differ from a real
-rebase on renames and per-commit replay. What a conflicted probe does depends on who is waiting:
+Nothing in the wait mutates the waiting item's tree: no waiter rebases, re-validates or re-tests a
+branch while it waits.
 
-- **An attended waiter** (the foreground `--wait` mode) attempts the real rebase in its tree right
-  away: heartbeat, rebase — recorded or trivial conflicts may replay with no session involvement,
-  after which it force-pushes with lease and re-pins the review markers, carrying finding
-  dispositions across the patch-identical re-sha — then heartbeat again. A **genuine** judgment
-  conflict stops at the queue-wait seam with the slot **kept** and the conflicted rebase **left in
-  progress** in the tree, mirroring the at-head holding contract. At most two such rounds per queue
-  residency: the trunk can keep moving, and a late conflict still takes the at-head path.
-- **Probe-only paths** (a non-waiting invocation near the head; unattended waiters never
-  auto-resolve) attach the conflicted file list to the queue-wait seam as an advisory note.
-  Resolution stays the session's judgment.
-
-**The recipe when the seam fires:** resolve the conflicts in the tree; conclude
-(`git rebase --continue`) and re-run the item's targeted tests; `git push --force-with-lease`; re-pin
-the review record (automatic on a patch-identical re-sha, an explicit carry-forward of dispositions
-after a content change); re-invoke the land — the kept slot means the head rebase then replays
-clean.
-
-**Why the slot is kept.** This is land mechanics, not review rework, so it is a deliberate carve-out
-from "rework happens outside the queue". The stale-head demotion still runs on its own clock: a
-resolution that leaves the entry silent past the threshold once it reaches the head can still be
-moved to the tail, which costs position, never work.
-
-**Composition with keep-hot preparation.** The detached queue watcher, by default, rebases a waiting
-branch on any trunk advance at any position and re-validates its gates — and aborts on a genuine
-conflict, because no session is present to conclude one. Pre-convergence is the conflict-focused,
-near-head step, and leaves a genuine conflict in progress for an attended session. The two agree on
-state (a pre-converged branch makes the next preparation a no-op and vice versa), but **never pair a
-live watcher with an attended `--wait` session on the same item**: both mutate the same tree, and two
-concurrent rebases collide on its index lock and rebase state. The waiter skips its round when it
-finds a rebase already in progress, but that check-then-act window is not a mutex — pick one wait
-mechanism per item.
+History: until 2026-10-26 a waiter at position two or better rebased its branch in place
+(pre-convergence, plan 1805) and a detached watcher re-validated a waiting branch's gates on every
+trunk advance (keep-hot preparation, plan 972); both went with the land's tests and rebases.
 
 ## Stale head vs. live head, and why stealing is never automatic
 

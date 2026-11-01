@@ -1,14 +1,19 @@
 // scripts/coord/cloud-land-lib.mjs — the pure half of the `/cloud-land` hand-off (plan 4255).
 //
 // A LOCAL session that has finished building a plan hands its reviewed, pushed branch to a CLOUD
-// drain, which adopts the branch and runs the land gates there, so the land battery (full pytest,
-// scripts battery, `next build`, WebKit mobile, price trust) leaves the operator's box. The CLI is
-// `scripts/coord/cloud-land.mjs`; this module holds every decision that needs no git, so the
-// hand-off writer and the drain oracle (`queue-drain.mjs`) read ONE definition of a hand-off.
+// drain, which adopts the branch and runs the land there. plan 5282: the land itself is a merge —
+// no test runs at the land, anywhere — so the hand-off moves only the queue wait and the merge off
+// the box. The CLI is `scripts/coord/cloud-land.mjs`; this module holds every decision that needs
+// no git, so the hand-off writer and the drain oracle (`queue-drain.mjs`) read ONE definition.
+//
+// plan 5282 also retired the cloud fit check, the drain-side bounce counter (`landBounces:` and
+// the `## Cloud-land bounce` note) and the fit route (`## Cloud-land fit check`): no land can
+// overrun a cloud round any more. Old plan bodies may still carry those keys and notes; every
+// reader here ignores them (no backfill).
 //
 // The LAND-PHASE AXIS (plan 4255 S1). `cloudExec` judges a plan's whole WORK, and a plan stamped
 // `false` because its BUILD needed this box may still have a cloud-safe land. So the hand-off
-// stamps a separate pair — `landCloudExec: true` + `landCloudEnv: <env>` — and leaves `cloudExec`
+// stamps a separate carrier — `landCloudExec: true` — and leaves `cloudExec`
 // meaning what it always meant (re-executing the plan from scratch). The oracle admits a
 // `cloudExec: false` plan through this carrier ONLY when it is a COMPLETE hand-off: the carrier,
 // the `adoptBranch:` stamp (plan 3111), and the hand-off note this module renders. Any one of the
@@ -17,14 +22,16 @@
 // Module layout: a non-test `.mjs` under `scripts/`, so it imports nothing outside `scripts/`
 // (docs/coord/scripts-layout.md § Rule 1).
 
-import { readFrontmatterScalar, upsertFrontmatterKey } from './build-index-lib.mjs';
+import {
+  frontmatterEnd,
+  sectionBounds,
+  isHighPriorityTier,
+  readFrontmatterScalar,
+  removeFrontmatterKey,
+  upsertFrontmatterKey,
+} from './build-index-lib.mjs';
 
 export const LAND_CLOUD_EXEC_KEY = 'landCloudExec';
-export const LAND_CLOUD_ENV_KEY = 'landCloudEnv';
-
-// S2: every land goes to the full env. It is the only env that carries WebKit (the mobile gate)
-// and a superset of trusted, so trusted is never the better pick for a land.
-export const DEFAULT_LAND_CLOUD_ENV = 'full';
 
 // The heading the hand-off note opens with. The oracle keys "the built-branch note is present" on
 // this exact heading, so it is spelled once, here.
@@ -35,6 +42,162 @@ const NOTE_HEADING_RX = /^## Cloud-land hand-off\b/gm; // only ever used with St
 // refused and reported, never re-handed.
 export const MAX_CLOUD_LAND_HANDOFFS = 2;
 
+// plan 5282: RETIRED (plan 4374's drain-side bounce counter). The key and heading names are kept
+// only so a heartbeat reset can still clear them from an old plan body.
+export const LAND_BOUNCES_KEY = 'landBounces';
+export const CLOUD_LAND_BOUNCE_HEADING = '## Cloud-land bounce';
+export const CLOUD_LAND_FIT_HEADING = '## Cloud-land fit check';
+
+// Plan 4828: a heartbeat starts a new land cycle while keeping the old notes as history.
+export function resetCloudLandState(content) {
+  let out = content;
+  for (const key of [LAND_CLOUD_EXEC_KEY, 'adoptBranch', LAND_BOUNCES_KEY]) {
+    let next = removeFrontmatterKey(out, key);
+    while (next !== out) {
+      out = next;
+      next = removeFrontmatterKey(out, key);
+    }
+  }
+  for (const heading of [
+    CLOUD_LAND_NOTE_HEADING,
+    CLOUD_LAND_BOUNCE_HEADING,
+    CLOUD_LAND_FIT_HEADING,
+  ]) {
+    out = out.replace(
+      new RegExp(`^${heading}\\b`, 'gm'),
+      heading.replace('## Cloud', '## Past cloud'),
+    );
+  }
+  return out;
+}
+
+// plan 4398: the cloud will not land this plan, and its build is DONE: a completed hand-off (or an
+// old bounce note) flipped to `landCloudExec: false` by hand, with the `adoptBranch` stamp that lets
+// a local drain land it. A bare `landCloudExec: false` with no built-branch note is NOT enough
+// (review ee9610): an `adoptBranch` alone can name a half-built plan-3111 continuation, which must
+// never be dispatched land-only. plan 5282: the bounce-cap and fit-route arms are retired — a stale
+// `landBounces:` key or fit note no longer keeps a plan from a cloud drain. `_headSha` is kept for
+// the callers' signature.
+export function cloudWontLand(content, _headSha = null) {
+  return (
+    readLandStamps(content).landCloudExec === 'false' &&
+    (hasCloudLandNote(content) || hasCloudLandBounceNote(content)) &&
+    Boolean(readFrontmatterScalar(content, 'adoptBranch'))
+  );
+}
+
+// Cloud drain hand-backs count independently of the retired land-bounce state.
+export const CLOUD_HANDBACKS_KEY = 'cloudHandbacks';
+export const MAX_CLOUD_HANDBACKS = 2;
+export const CLOUD_HANDBACKS_HEADING = '## Cloud hand-backs';
+
+export function readCloudHandbacks(content) {
+  const raw = readFrontmatterScalar(content, CLOUD_HANDBACKS_KEY);
+  if (!/^\d+$/.test(raw ?? '')) return 0;
+  const count = Number(raw);
+  return Number.isSafeInteger(count) ? count : 0;
+}
+
+export function cloudHandbacksExhausted(content) {
+  return readCloudHandbacks(content) >= MAX_CLOUD_HANDBACKS;
+}
+
+export function lastCloudHandbackReason(content) {
+  const text = String(content ?? '');
+  const section = sectionBounds(text, /^## Cloud hand-backs[ \t]*\r?$/);
+  const lines =
+    section &&
+    text
+      .slice(section.start, section.end)
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('- '));
+  const last = lines?.at(-1);
+  const separator = last?.indexOf(' — ');
+  return separator >= 0 ? last.slice(separator + 3) : null;
+}
+
+export function recordCloudHandback(content, { at, session, destination, reason }) {
+  const out = upsertFrontmatterKey(
+    content,
+    CLOUD_HANDBACKS_KEY,
+    String(readCloudHandbacks(content) + 1),
+  );
+  const eol = out.includes('\r\n') ? '\r\n' : '\n';
+  const singleLine = (value) =>
+    String(value ?? '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const line = `- ${singleLine(at)} ${singleLine(session)} ${singleLine(destination)} — ${singleLine(reason)}`;
+  const section = sectionBounds(out, /^## Cloud hand-backs[ \t]*\r?$/);
+  if (!section)
+    return `${out.trimEnd()}${eol}${eol}${CLOUD_HANDBACKS_HEADING}${eol}${eol}${line}${eol}`;
+  const end = section.end;
+  return `${out.slice(0, end).trimEnd()}${eol}${line}${eol}${end < out.length ? eol : ''}${out.slice(end)}`;
+}
+
+export function resetCloudHandbacks(content) {
+  return removeFrontmatterKey(content, CLOUD_HANDBACKS_KEY);
+}
+
+// plan 5282 (review e4618e): the AUTOMATIC writer of the flip cloudWontLand reads. Its only earlier
+// automatic writer was the retired bounce counter, so a cloud hand-off whose branch conflicts with
+// origin/master was re-admitted by every cloud drain pass and hit LAND_BLOCKED again, forever. Now
+// a CLOUD land of a complete hand-off that halts on a merge conflict (the pre-queue merge test, or
+// the merge at the queue head) flips the carrier to `landCloudExec: false`: the cloud oracle then
+// excludes the plan, and the board lists it as land-only with its adoptBranch, for a local session
+// to merge origin/master in, resolve and land. A LOCAL land never stamps (its author is right
+// there), and a plan that is not a complete hand-off is left exactly as it is.
+//
+// Returns the edit-plan.mjs `--find`/`--replace` pair that flips the frontmatter line, or null when
+// there is nothing to flip. A find/replace (not a `--body` rewrite) because edit-plan re-applies it
+// against a fresh master on every retry, so the drain's own concurrent writes to the same plan are
+// never clobbered. The find is the RAW frontmatter line and must be its FIRST occurrence in the
+// file (edit-plan replaces the first hit): the hand-off note quotes `landCloudExec: true` in its
+// body, so a find that could land anywhere else is refused here rather than flipping the wrong text.
+export function cloudWontLandEdit(content) {
+  const text = String(content ?? '');
+  if (!isLandHandoff(text, readFrontmatterScalar(text, 'adoptBranch') || null)) return null;
+  const lines = text.split(/\r?\n/);
+  const end = frontmatterEnd(lines);
+  const rx = new RegExp(`^${LAND_CLOUD_EXEC_KEY}:`);
+  for (let i = 1; i < end; i++) {
+    if (!rx.test(lines[i])) continue;
+    const find = lines[i];
+    const firstHitLine = text.slice(0, text.indexOf(find)).split(/\r?\n/).length - 1;
+    if (firstHitLine !== i) return null;
+    return { find, replace: `${LAND_CLOUD_EXEC_KEY}: false` };
+  }
+  return null;
+}
+
+// The stamp itself, every IO injected so the order and the never-throw contract are testable
+// without git:
+//   cloud           is this a cloud land (done-worktree-lib's isCloudLand)? false: nothing is read
+//                   or written
+//   planIds         the plans the land carries (the plan, or a batch's members)
+//   readPlan(id)    the plan's content on origin/master (may throw)
+//   editPlan(id, e) the edit-plan.mjs find/replace write (may throw)
+// NEVER throws: the caller is about to halt LAND_BLOCKED, and a failed stamp must not turn that
+// clean halt into a crash. Returns { stamped, skipped, failed } for the caller's report line.
+export function stampCloudWontLandOnConflict({ cloud, planIds = [], readPlan, editPlan }) {
+  const out = { stamped: [], skipped: [], failed: [] };
+  if (!cloud) return out;
+  for (const id of planIds) {
+    try {
+      const edit = cloudWontLandEdit(readPlan(id));
+      if (!edit) {
+        out.skipped.push(id);
+        continue;
+      }
+      editPlan(id, edit);
+      out.stamped.push(id);
+    } catch (e) {
+      out.failed.push({ id, error: String(e?.message ?? e) });
+    }
+  }
+  return out;
+}
+
 export function countCloudLandHandoffs(content) {
   return (String(content ?? '').match(NOTE_HEADING_RX) || []).length;
 }
@@ -43,11 +206,14 @@ export function hasCloudLandNote(content) {
   return countCloudLandHandoffs(content) > 0;
 }
 
+export function hasCloudLandBounceNote(content) {
+  return new RegExp(`^${CLOUD_LAND_BOUNCE_HEADING}\\b`, 'm').test(String(content ?? ''));
+}
+
 // The frontmatter reads, normalized the way every other stamp on this record is.
 export function readLandStamps(content) {
   const exec = (readFrontmatterScalar(content, LAND_CLOUD_EXEC_KEY) || '').toLowerCase() || null;
-  const env = (readFrontmatterScalar(content, LAND_CLOUD_ENV_KEY) || '').toLowerCase() || null;
-  return { landCloudExec: exec, landCloudEnv: env };
+  return { landCloudExec: exec };
 }
 
 // A COMPLETE land hand-off: all three parts present. `adoptBranch` is passed in (the oracle has
@@ -70,26 +236,20 @@ export function missingHandoffParts(content, adoptBranch) {
   return missing;
 }
 
-// Every line of the plan that states a `cloudExec: false` reason (banner, prose or spec verdict).
-export function cloudExecFalseReasons(content) {
-  return String(content ?? '')
-    .split(/\r?\n/)
-    .filter(
-      (l) => /cloudExec:\s*`?false/i.test(l) && !/^cloudExec:\s*`?false`?\s*$/i.test(l.trim()),
-    )
-    .map((l) => l.trim());
-}
-
-// S2's #2/#3 test on a reason line: a `route: local` host, rubric item #2/#3, or a named secret.
-// Whether that host/key is read by the LAND's gates or only by the build is a judgment the script
-// cannot make, so a hit refuses unless the caller asserts --gates-cloud-safe "<why>".
-const LOCAL_HOST_OR_KEY_RX =
-  /route:\s*local|rubric\s*(?:item\s*)?#?[23]\b|(?:^|[\s(+/])#[23]\b|\b[A-Z][A-Z0-9]*_(?:API_)?(?:KEY|TOKEN|SECRET|PAT|B64)\b/;
-
-// The refusals (S2), each naming the rubric item. `changedPaths` is the branch diff vs its
-// merge-base with origin/master.
-export function judgeLandRefusals({ changedPaths = [], planContent = '', gatesCloudSafe = null }) {
+// The refusals, each naming its rubric item. `changedPaths` is the branch diff vs its merge-base
+// with origin/master. plan 5282: the S2 local-host/key rubric and the fit verdict are gone — the land
+// runs no gate that could read a local-only host or key, and no land overruns a cloud round. Added:
+// a `priority: high` plan lands LOCALLY (design rule 13: it must not wait for a drain).
+export function judgeLandRefusals({ changedPaths = [], planContent = '', slug = '<slug>' }) {
   const refusals = [];
+  if (isHighPriorityTier(planContent))
+    refusals.push({
+      rubric: 'priority',
+      reason:
+        'the plan is stamped priority: high, and a priority: high plan lands LOCALLY — it must not wait ' +
+        `for a cloud drain (plan 5282 rule 13). Land it now: \`node scripts/done-worktree.mjs ${slug}\`` +
+        ' (it arms its own deadline, plan 5397).',
+    });
   const touching = (rx) => changedPaths.filter((p) => rx.test(p));
   const claude = touching(/^\.claude\//);
   if (claude.length)
@@ -115,23 +275,6 @@ export function judgeLandRefusals({ changedPaths = [], planContent = '', gatesCl
         `the branch carries wiki/ changes (${wiki.slice(0, 3).join(', ')}) — wiki pages land via ` +
         'wiki-commit.mjs, never on a worktree branch; the land preflight would refuse it anywhere',
     });
-  // Only a plan actually stamped `cloudExec: false` has a local-only reason to judge: a
-  // `cloudExec: true` plan's build was already cloud-safe, and prose elsewhere in its body that
-  // merely QUOTES another plan's reason must not refuse it.
-  const stamped = (readFrontmatterScalar(planContent, 'cloudExec') || '').toLowerCase();
-  if (!gatesCloudSafe && stamped !== 'true') {
-    for (const line of cloudExecFalseReasons(planContent)) {
-      if (!LOCAL_HOST_OR_KEY_RX.test(line)) continue;
-      refusals.push({
-        rubric: '#2/#3',
-        reason:
-          `the plan's cloudExec: false reason names a local-only host or a key ("${line.slice(0, 160)}") — ` +
-          'if the land gates (pytest, scripts battery, next build, WebKit mobile, price trust) never read it, ' +
-          're-run with --gates-cloud-safe "<why>"',
-      });
-      break;
-    }
-  }
   return refusals;
 }
 
@@ -142,9 +285,7 @@ export function renderHandoffNote({
   branch,
   headSha,
   verdict,
-  env,
   handoffNumber,
-  gatesCloudSafe = null,
   sessionId = null,
 }) {
   const lines = [
@@ -152,28 +293,30 @@ export function renderHandoffNote({
     '',
     `- **Branch:** \`${branch}\` at \`${headSha}\` — BUILT, REVIEWED and PUSHED; only the land remains.`,
     `- **Review:** ${verdict} recorded for this HEAD; findings dispositioned.`,
-    `- **Land env:** \`${LAND_CLOUD_ENV_KEY}: ${env}\` (\`${LAND_CLOUD_EXEC_KEY}: true\`).`,
+    `- **Land env:** full (\`${LAND_CLOUD_EXEC_KEY}: true\`).`,
     `- **Hand-off:** ${handoffNumber} of at most ${MAX_CLOUD_LAND_HANDOFFS}.` +
-      (handoffNumber > 1 ? ' A previous cloud land bounced; see the note above.' : ''),
+      // Plan 4828: a repeat hand-off alone does not prove why the earlier one did not land.
+      (handoffNumber > 1
+        ? ' A previous hand-off in this cycle did not land; see the note above.'
+        : ''),
   ];
-  if (gatesCloudSafe) lines.push(`- **Gates cloud-safe (asserted):** ${gatesCloudSafe}`);
   if (sessionId) lines.push(`- **Handed off by session:** ${sessionId}`);
   lines.push(
     '',
     'Taker: claim, `node scripts/cut-worktree.mjs <slug> --adopt=<branch>`, re-record the review only if ' +
-      'HEAD moved, then `node scripts/done-worktree.mjs <slug>`. Do NOT re-execute the plan. A genuine gate ' +
-      'failure is fixed in place; a cloud-only flake is handed back with the plan-3248 note plus an ' +
-      'infra-debt line (docs/runbooks/cloud-drain-landing.md § Cloud-land hand-off).',
+      'HEAD moved, then `node scripts/done-worktree.mjs <slug>`. Do NOT re-execute the plan. The land runs no ' +
+      'tests (plan 5282): it merges the branch as pushed. A merge conflict halts LAND_BLOCKED before the queue ' +
+      'or at its head — merge origin/master into the branch, resolve, push, re-record the review, and re-run ' +
+      'the land; never rebase.',
   );
   return lines.join('\n');
 }
 
-// The new plan content: carrier + env stamped, note appended. Idempotent on a note already present
+// The new plan content: carrier stamped, note appended. Idempotent on a note already present
 // for this exact HEAD sha (a re-run after a later step failed must not write a second note, which
 // would also count as a bounce).
-export function applyHandoff(content, { note, env, headSha }) {
-  let out = upsertFrontmatterKey(content, LAND_CLOUD_EXEC_KEY, 'true');
-  out = upsertFrontmatterKey(out, LAND_CLOUD_ENV_KEY, env);
+export function applyHandoff(content, { note, headSha }) {
+  const out = upsertFrontmatterKey(content, LAND_CLOUD_EXEC_KEY, 'true');
   if (tailNoteForSha(out, headSha)) return out;
   const eol = out.includes('\r\n') ? '\r\n' : '\n';
   return `${out.replace(/\s*$/, '')}${eol}${eol}${note.split('\n').join(eol)}${eol}`;
@@ -206,7 +349,7 @@ export function noteForSha(content, headSha) {
 // order, the idempotence and the "a failed step leaves the plan claimed" contract are all testable
 // without git. The order is the load-bearing part:
 //
-//   1. note     — stamp landCloudExec/landCloudEnv + append the hand-off note (BEFORE anything
+//   1. note     — stamp landCloudExec + append the hand-off note (BEFORE anything
 //                 makes the plan claimable: a claimable plan with no note reads as unbuilt)
 //   2. dequeue  — free any landing-queue slot this session holds for the slug
 //   3. move     — `move-plan <id> ready`, which stamps adoptBranch (plan 3111). The claim is still
@@ -221,12 +364,22 @@ export const HANDOFF_STEPS = ['note', 'dequeue', 'move', 'verify', 'release'];
 // facts: {
 //   planId, slug, branch, headSha, originSha, dirtyPaths[], changedPaths[],
 //   planContent, planFolder ('in-progress' | 'ready' | …), adoptBranch (stamp on master),
-//   claim: { held, youAreHolder }, review: { verdict, sha } | null, findingsOpen: string | null,
-//   gatesCloudSafe, env
+//   claim: { held, youAreHolder }, review: { verdict, sha } | null, findingsOpen: string | null
 // }
 // Returns { done: true } when a previous run already finished everything for this HEAD, else
 // { refusals: [{ rubric|code, reason }], handoffNumber }.
 export function judgeHandoff(facts) {
+  if (facts.memberPlans) {
+    const judged = facts.memberPlans.map((member) =>
+      judgeHandoff({ ...facts, ...member, memberPlans: undefined }),
+    );
+    if (judged.every((j) => j.done)) return { done: true };
+    return {
+      refusals: judged.flatMap((j) => j.refusals ?? []),
+      handoffNumber: Math.max(...judged.map((j) => j.handoffNumber ?? 1)),
+    };
+  }
+
   const {
     headSha,
     originSha,
@@ -239,7 +392,6 @@ export function judgeHandoff(facts) {
     claim = {},
     review = null,
     findingsOpen = null,
-    gatesCloudSafe = null,
   } = facts;
   const stamps = readLandStamps(planContent);
   const noteHere = tailNoteForSha(planContent, headSha);
@@ -288,14 +440,13 @@ export function judgeHandoff(facts) {
         `the plan was already handed to the cloud ${prior} times — a second bounce is a design question, ` +
         'not a third hand-off; land it locally or park it with what broke',
     });
-  refusals.push(...judgeLandRefusals({ changedPaths, planContent, gatesCloudSafe }));
+  refusals.push(...judgeLandRefusals({ changedPaths, planContent, slug: facts.slug }));
   return { refusals, handoffNumber: prior + 1 };
 }
 
-// ops: { writePlan(content), dequeue(), moveReady(), readAdoptBranch(), release() } — each may
+// ops: { writePlan(content), dequeue(), moveReady(members), readAdoptBranch(), release() } — each may
 // throw. Returns { ok: true, ran: [...] } or { ok: false, ran, failedStep, error, claimHeld }.
 export function runHandoff(facts, ops, { iso = new Date().toISOString() } = {}) {
-  const env = facts.env || DEFAULT_LAND_CLOUD_ENV;
   const ran = [];
   const step = (name, fn) => {
     try {
@@ -313,25 +464,39 @@ export function runHandoff(facts, ops, { iso = new Date().toISOString() } = {}) 
     }
   };
   const judged = judgeHandoff(facts);
+  if (judged.refusals?.length) return { ok: false, ran, refusals: judged.refusals };
   const failed =
     step('note', () => {
-      const stamps = readLandStamps(facts.planContent);
-      if (tailNoteForSha(facts.planContent, facts.headSha) && stamps.landCloudExec === 'true')
-        return false;
-      const note = renderHandoffNote({
-        iso,
-        branch: facts.branch,
-        headSha: facts.headSha,
-        verdict: facts.review?.verdict ?? 'unknown',
-        env,
-        handoffNumber: judged.handoffNumber ?? 1,
-        gatesCloudSafe: facts.gatesCloudSafe,
-        sessionId: facts.sessionId ?? null,
+      const members = facts.memberPlans ?? [facts];
+      const updates = members.flatMap((member) => {
+        const current = { ...facts, ...member };
+        const stamps = readLandStamps(current.planContent);
+        if (tailNoteForSha(current.planContent, facts.headSha) && stamps.landCloudExec === 'true')
+          return [];
+        const note = renderHandoffNote({
+          iso,
+          branch: facts.branch,
+          headSha: facts.headSha,
+          verdict: facts.review?.verdict ?? 'unknown',
+          handoffNumber: judged.handoffNumber ?? 1,
+          sessionId: facts.sessionId ?? null,
+        });
+        return [
+          {
+            ...current,
+            content: applyHandoff(current.planContent, { note, headSha: facts.headSha }),
+          },
+        ];
       });
-      ops.writePlan(applyHandoff(facts.planContent, { note, env, headSha: facts.headSha }));
+      if (!updates.length) return false;
+      if (facts.memberPlans) ops.writePlans(updates);
+      else ops.writePlan(updates[0].content);
     }) ||
     step('dequeue', () => ops.dequeue()) ||
-    step('move', () => (facts.planFolder === 'ready' ? false : ops.moveReady())) ||
+    step('move', () => {
+      const remaining = (facts.memberPlans ?? [facts]).filter((p) => p.planFolder !== 'ready');
+      return remaining.length ? ops.moveReady(remaining) : false;
+    }) ||
     step('verify', () => {
       const stamped = ops.readAdoptBranch();
       if (stamped !== facts.branch)

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { isLandCommand, isGitPush } from './lib/shell-segments.mjs';
+import { isCloudSession } from '../coord/session-env.mjs';
 // scripts/hooks/cloud-land-backgrounding-guard.mjs — PreToolUse hook (plan 3248).
 //
 // WARNS (never denies) when a TOP-LEVEL CLOUD DRAIN session (1) backgrounds a landing
@@ -46,7 +48,7 @@
 // further out).
 //
 // § PATTERN 1 — backgrounded-land. A Bash/PowerShell call with `run_in_background:
-// true` whose command text names a LANDING operation — see LAND_COMMAND_PATTERNS below
+// true` whose command text names a LANDING operation — see isLandCommand in the shared shell kernel
 // for the exact, deliberately narrow token list.
 //
 // § PATTERN 1b — backgrounded-push. Plan 3248 (docs/superpowers/plans/…) RETIRES the
@@ -133,18 +135,19 @@
 // Fails OPEN on any parse/IO error — a tool hook must never break the turn.
 
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import {
+  appendFiringLog,
+  isBackgroundedShellCall,
   alreadyInjected,
   injectionEnvelope,
   markInjected,
   markerDirFor,
   parseAgentId,
   parseContextId,
-  runHookCli,
+  runIfMain,
   safeMarkerKey,
 } from './lib/loader-common.mjs';
 
@@ -181,83 +184,6 @@ export const TASK_SEEN_ROOT = join(tmpdir(), 'vetapp-cloud-land-bg-guard-tasks')
 // "elapsed < timeout" purely from that overhead and wrongly clear as a normal
 // completion.
 const RE_BLOCK_GRACE_MS = 5_000;
-
-// The shell tools that take an explicit background flag — same pair plan 3116 watches
-// (this harness is cross-platform: vetapp runs on Windows locally, Linux in the cloud).
-const BACKGROUND_FLAG_TOOLS = new Set(['Bash', 'PowerShell']);
-
-// § LAND_COMMAND_PATTERNS — deliberately narrow. `done-worktree` is the actual
-// merge+gate+deploy+archive script and the exact call all three 2026-08-16 deaths
-// backgrounded. `landing-queue.mjs enqueue` (joining the FIFO to land) and
-// `landing-queue.mjs mark-in-land` (the done-worktree spine's own "I am now inside the
-// merge window" stamp) are the two landing-queue.mjs subcommands that represent
-// ACTIVELY LANDING rather than queue bookkeeping — a backgrounded call to either parks
-// a top-level cloud session on the same re-block shape the incident measured.
-// Deliberately EXCLUDED: `dequeue` / `status` / `heartbeat` / `mark-holding` /
-// `requeue` / `reenter` / `demote` / `steal` / `reap` — pure queue housekeeping, and
-// `dequeue` specifically is the SANCTIONED hand-back move this guard's own warning
-// text recommends; flagging it would warn on the fix. A bare `git push origin <branch>`
-// matches none of these — see PATTERN 1b / GIT_PUSH_PATTERN below, which now covers it
-// on its own (plan 3248 retired the plan-2950 mandate this used to fall back on).
-const LAND_COMMAND_PATTERNS = [
-  /\bdone-worktree(?:\.mjs)?\b/,
-  /\blanding-queue(?:\.mjs)?\s+enqueue\b/,
-  /\blanding-queue(?:\.mjs)?\s+mark-in-land\b/,
-];
-
-// § PATTERN 1b's command test — see the header note. H1 (plan 3248 re-check, confirmed
-// finding): the original `/\bgit\s+push\b/` required "push" to follow "git" IMMEDIATELY,
-// which misses `git -C <dir> push` — the exact form your project's `CLAUDE.md` MANDATES on Windows,
-// because a Bash command may never open with `cd`, so every git call in this repo passes
-// `-C <abs path>`. As written the old pattern would have missed essentially every real
-// backgrounded push this codebase actually issues.
-//
-// Q2 (plan 3248 review, CONFIRMED): the option-value half of this pattern used to be
-// `\S+` only — a run of non-whitespace — so a QUOTED value containing a space (`git -C
-// "C:/Program Files/repo" push`, the realistic Windows-path shape) broke the token walk:
-// the quoted value's internal space ended `\S+` before the closing quote, the following
-// `Files/repo"` token had no leading `-` to keep the option-loop going, and the whole
-// match failed with "push" never reached — even though `git -C <dir> push` is the exact
-// form your project's `CLAUDE.md` MANDATES on Windows (a Bash command may never open with `cd`).
-// The value alternative now also accepts a double- or single-quoted run (greedy up to
-// the first matching close-quote), independent of whether it contains whitespace.
-//
-// GIT_PUSH_PATTERN now MATCHES:
-//   - `git push` — the bare form.
-//   - `git.exe push` — the Windows executable suffix.
-//   - `git -C <dir> push` — an UNQUOTED option value with no embedded space.
-//   - `git -C "<dir with spaces>" push` / `git -C '<dir with spaces>' push` — a
-//     double- or single-QUOTED option value, WITH embedded spaces (the Q2 fix).
-//   - `git --work-tree=<dir> push`, `--work-tree="<dir with spaces>"` — an `=`-joined
-//     value, quoted or not.
-//   - `git -c foo=bar push`, `git --no-pager push` — a value-bearing or bare global
-//     option.
-//   - any STACK of the above between `git` and `push` (each option independently
-//     quoted or not, valued or not).
-// GIT_PUSH_PATTERN deliberately does NOT match (known, accepted gaps — this is a plain
-// text matcher, not a shell parser):
-//   - `git commit -m "push the fix later"` — "push" appears, but not as the subcommand
-//     immediately after `git` + zero-or-more option tokens (a non-flag token like
-//     `commit` between `git` and `push` breaks the match).
-//   - `echo "please push soon"`, or any other command mentioning the bare word "push"
-//     with no `git` invocation at all.
-//   - `npm run push-thing` / `gitpush` — no `\bgit\b` token, or "push" is not its own
-//     word.
-//   - a quoted value containing an ESCAPED quote of its own kind (`"C:\some\"path"`) —
-//     `[^"]*`/`[^']*` stop at the first literal quote character, with no shell-escaping
-//     awareness.
-//   - a FLAG token itself wrapped in quotes (e.g. `git "-C" "<dir>" push`) — only the
-//     VALUE half of an option is allowed to be quoted, not the flag name.
-//   - command substitution / variable expansion inside a value (`` `$(...)` ``, `$VAR`)
-//     — matched as literal text, never evaluated.
-// This is a plain substring test (`.test()`, not anchored), so a command that ALSO
-// contains a real `git ... push` invocation later in the same string (e.g. chained with
-// `&&`) still matches on that real invocation, by design.
-const GIT_PUSH_PATTERN = /\bgit(?:\.exe)?\b(?:\s+-\S+(?:[ =](?:"[^"]*"|'[^']*'|\S+))?)*\s+push\b/;
-
-function isPushCommand(command) {
-  return GIT_PUSH_PATTERN.test(String(command ?? ''));
-}
 
 const PATTERNS = {
   'backgrounded-land': {
@@ -315,9 +241,7 @@ export function isTopLevelPayload(payload) {
 // cloud = CLAUDE_CODE_REMOTE === 'true', the marker your project's `CLAUDE.md` and
 // env loader already treat as authoritative (see header). `env` is a
 // parameter so tests never touch the real process environment.
-export function isCloudSession(env = process.env) {
-  return String(env?.CLAUDE_CODE_REMOTE ?? '').trim() === 'true';
-}
+export { isCloudSession };
 
 export function isApplicable(payload, env = process.env) {
   return isTopLevelPayload(payload) && isCloudSession(env);
@@ -325,42 +249,31 @@ export function isApplicable(payload, env = process.env) {
 
 // ── pattern 1: backgrounded-land (pure — payload only, no disk) ─────────────
 
-function isLandingCommand(command) {
-  const cmd = String(command ?? '');
-  return LAND_COMMAND_PATTERNS.some((rx) => rx.test(cmd));
-}
-
 // H4 (plan 3248 re-check): patterns 1 and 1b share every gate EXCEPT the command-text
 // test — same tool-name check, same tool_input object check, same literal-`true`
 // run_in_background check. Factored out so the two patterns cannot drift on that shared
-// shape; only isLandingCommand vs isPushCommand stays a per-pattern decision. Returns the
+// shape; only isLandCommand vs isGitPush stays a per-pattern decision. Returns the
 // validated tool_input on a pass, null on any shape failure.
 function extractBackgroundedInput(payload) {
-  const toolName = String(payload?.tool_name ?? '');
-  if (!BACKGROUND_FLAG_TOOLS.has(toolName)) return null;
-  const input = payload?.tool_input;
-  const isObj = input && typeof input === 'object' && !Array.isArray(input);
-  if (!isObj) return null;
-  if (input.run_in_background !== true) return null;
-  return input;
+  return isBackgroundedShellCall(payload) ? payload.tool_input : null;
 }
 
 export function evaluateLandPattern(payload) {
   const input = extractBackgroundedInput(payload);
   if (!input) return null;
-  if (!isLandingCommand(input.command)) return null;
+  if (!isLandCommand(input.command)) return null;
   return 'backgrounded-land';
 }
 
 // § PATTERN 1b — see the header note. Same shape gate as pattern 1 (extractBackgroundedInput),
-// a different command test (isPushCommand vs isLandingCommand), so it stays a sibling
+// a different command test (isGitPush vs isLandCommand), so it stays a sibling
 // function rather than a branch inside evaluateLandPattern — the two command tests are
 // independent lists and keeping them as separate pure functions means either can change
 // without touching the other's tests.
 export function evaluatePushPattern(payload) {
   const input = extractBackgroundedInput(payload);
   if (!input) return null;
-  if (!isPushCommand(input.command)) return null;
+  if (!isGitPush(input.command)) return null;
   return 'backgrounded-push';
 }
 
@@ -565,8 +478,7 @@ export function logFiring(
 ) {
   if (!key) return;
   try {
-    mkdirSync(dirname(logPath), { recursive: true });
-    appendFileSync(logPath, `${now.toISOString()} ${key} ${agentType || '-'}\n`);
+    appendFiringLog({ logPath, lines: `${now.toISOString()} ${key} ${agentType || '-'}\n` });
   } catch {
     /* best-effort measurement; never breaks the turn */
   }
@@ -614,11 +526,4 @@ export function evaluateHook(payload) {
   return null;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  try {
-    await runHookCli(evaluateHook);
-  } catch {
-    // fail open — a tool hook must never break the turn
-  }
-  process.exit(0);
-}
+await runIfMain(import.meta.url, evaluateHook);

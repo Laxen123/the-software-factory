@@ -71,3 +71,28 @@ export function costBannerHelp() {
     '  docs/coord/plan-lanes.md § The two mandatory banners.',
   ].join('\n');
 }
+
+// plan 4534: one comparison for promotion holds and the drain's non-data-pass pause.
+export function figureOverCeiling({ usd, over }, ceilingUsd) {
+  return usd != null && (usd > ceilingUsd || (!!over && usd >= ceilingUsd));
+}
+
+export function promotionSpendHold(basename, content, ceilingUsd) {
+  const cost = parsePlanMeta(basename, content).cost;
+  if (cost.unknown) return null;
+  const axes = [];
+  if (figureOverCeiling(cost, ceilingUsd)) axes.push('cash');
+  if (cost.claude && figureOverCeiling(cost.claude, ceilingUsd)) axes.push('claude');
+  if (!axes.length) return null;
+  return {
+    cashUsd: cost.usd,
+    claudeUsd: cost.claude?.usd ?? null,
+    axes,
+    text: axes
+      .map((axis) => {
+        const figure = axis === 'cash' ? cost : cost.claude;
+        return `${axis === 'cash' ? 'Cash' : 'Claude'} ${figure.over ? '> ' : ''}$${figure.usd}`;
+      })
+      .join(', '),
+  };
+}

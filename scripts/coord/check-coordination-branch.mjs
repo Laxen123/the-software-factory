@@ -1,7 +1,8 @@
 // scripts/check-coordination-branch.mjs
-// Pre-commit guard, two blocks from one staged-set scan:
+// Pre-commit guard: generated plan/board projections are forbidden on EVERY branch.
+// Deletions are allowed; the remaining coordination protections follow below.
 //
-//  1. WORKTREE branches (plan 205): coordination files (board, handoff, INDEX, plans,
+//  1. WORKTREE branches (plan 205): coordination files (handoff, INDEX,
 //     per-session entries) must be committed on master via $MAIN / the coord tools —
 //     NEVER on a worktree branch (that commits to the wrong branch; /state never sees
 //     it; and broad adds sweep sibling sessions' work — see plan 205 / 8f91e090).
@@ -26,34 +27,95 @@
 //     lands via its branch merge; blocking it would dead-end the session (wiki-commit
 //     operates on $MAIN, not their checkout).
 //
-// Override for the rare deliberate case (both modes): BOARD_GUARD_OVERRIDE=1.
+// Override for the rare deliberate case (coord/wiki modes only): BOARD_GUARD_OVERRIDE=1.
 
 import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GIT_MAXBUFFER } from './coord-git.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
-import { loadCoordConfig, LEGACY_PATHS } from './coord-config.mjs';
+import { loadCoordConfig, LEGACY_PATHS, DEFAULTS } from './coord-config.mjs';
 import { escapeRegex } from './build-index-lib.mjs';
+import { isPlanStorePath } from './plan-store-paths.mjs';
 
 const REPO_ROOT = repoRootFrom(dirname(fileURLToPath(import.meta.url)));
 
 // Build the coordination-path matcher from the configured handoff paths (plan 857).
-// The guarded set: the rolling handoff file, the board, docs/INDEX.md, the plans
-// tree, and the per-session entries dir. Default LEGACY_PATHS reproduces the
-// pre-857 root-scattered regex byte-for-byte (config-less repos + direct tests).
+// The guarded set: the rolling handoff file, INDEX/SPECS, and session history.
+// Plan/board views are ignored projections; authoritative writes use the plans ref.
 export function coordinationRx(paths = LEGACY_PATHS) {
   const alts = [
     escapeRegex(paths.rollingHandoffFile),
-    escapeRegex(paths.boardFile),
-    'docs/INDEX\\.md',
-    'docs/superpowers/plans/',
+    'docs/(?:PLANS-)?INDEX\\.md',
     `${escapeRegex(paths.sessionsDir)}/`,
   ];
   return new RegExp(`^(${alts.join('|')})`);
 }
 
 export const COORDINATION_RX = coordinationRx(LEGACY_PATHS);
+
+// Same record boundary as plan-store-ref's planPaths: every .md below a configured
+// lane (including nested paths). Root support docs and other files are not records.
+function projectionPlansRoot(config, repoRoot) {
+  // Like plan-store-ref's policySnapshot, read this extension from raw config:
+  // normalizeConfig does not retain planStore.
+  const configPath = repoRoot && join(repoRoot, 'coord.config.json');
+  const raw =
+    configPath && existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8')) : config;
+  return raw.planStore?.plansRoot || 'docs/superpowers/plans';
+}
+
+// Bound ignored-file discovery to projection roots, never ignored dependency stores.
+export function projectionPathspecs(config, repoRoot) {
+  const plansRoot = projectionPlansRoot(config, repoRoot);
+  return [
+    config.paths.boardFile,
+    ...Object.values(config.lanes)
+      .filter((lane) => typeof lane === 'string')
+      .map((lane) => `${plansRoot}/${lane}`),
+  ];
+}
+
+export function projectionFilter(
+  config = { paths: LEGACY_PATHS, lanes: DEFAULTS.lanes },
+  repoRoot,
+) {
+  const plansRoot = projectionPlansRoot(config, repoRoot);
+  return (path) => isPlanStorePath(path, { config, plansRoot });
+}
+
+const IS_PROJECTION = projectionFilter(loadCoordConfig(REPO_ROOT), REPO_ROOT);
+const changePath = (change) =>
+  (typeof change === 'string' ? change : change.path).replace(/\\/g, '/');
+
+function classifyProjectionBlock(changes, isProjection) {
+  const hits = changes
+    .filter((change) => change.status !== 'D')
+    .map(changePath)
+    .filter(isProjection);
+  return hits.length ? { mode: 'projection', hits } : null;
+}
+
+// Disable rename detection so rename/copy targets are ordinary additions and their
+// sources cannot hide a projection target. NUL separators preserve spaces/Unicode.
+export function readStagedChanges(cwd = process.cwd()) {
+  const fields = execFileSync(
+    'git',
+    ['--no-optional-locks', 'diff', '--cached', '--name-status', '--no-renames', '-z'],
+    {
+      encoding: 'utf8',
+      cwd,
+      maxBuffer: GIT_MAXBUFFER,
+      env: gitRepoIsolatedEnv(hookIndexSetting()),
+    },
+  ).split('\0');
+  const changes = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    changes.push({ status: fields[i], path: fields[i + 1] });
+  }
+  return changes;
+}
 
 // plan 4135: this whole file runs as a git pre-commit hook child, and on a PATHSPEC commit
 // (`git commit -m … -- <path>`) git points GIT_INDEX_FILE at a scratch file
@@ -68,9 +130,8 @@ export const COORDINATION_RX = coordinationRx(LEGACY_PATHS);
 // git's own hook-provided GIT_INDEX_FILE (never an ambient value the process merely inherited —
 // git sets it itself, for THIS hook invocation, on THIS commit) closes that gap. Every spawn in
 // this file takes it uniformly (one rule for the whole hook; it is inert for non-index reads).
-// Same precedent
-// as `scripts/hooks/pathspec-commit-prettier.mjs`'s `listPathspecStagedPaths`: strip everything,
-// then re-apply only the one setting a pathspec-aware staged-set read actually needs.
+// Strip everything, then re-apply only the one setting a pathspec-aware staged-set
+// read actually needs.
 export function hookIndexSetting(env = process.env) {
   return env.GIT_INDEX_FILE ? { GIT_INDEX_FILE: env.GIT_INDEX_FILE } : {};
 }
@@ -86,15 +147,18 @@ export function hookIndexSetting(env = process.env) {
 // (accepted residual, recorded in plan 1279).
 export const WIKI_RX = /^(wiki\/|WIKI\.md$)/;
 
-// null = commit allowed. Otherwise { mode: 'worktree' | 'main', hits } — 'worktree' is
+// Paths can be strings (implicit modification) or { path, status } Git changes.
+// null = commit allowed. Otherwise { mode: 'projection' | 'worktree' | 'main', hits } — 'worktree' is
 // the plan-205 wrong-branch block; 'main' the plan-1279 hand-commit block on any other
 // branch (master / detached / oddly-named), whose guarded set adds wiki/** + WIKI.md
 // when opts.mainCheckout (defaults true — the conservative direction; main() passes
 // the real git-dir == git-common-dir answer).
 export function classifyBlock(branch, stagedPaths, env, rx = COORDINATION_RX, opts = {}) {
+  const projection = classifyProjectionBlock(stagedPaths, opts.isProjection ?? IS_PROJECTION);
+  if (projection) return projection;
   if (env.BOARD_GUARD_OVERRIDE === '1') return null;
   const { mainCheckout = true } = opts;
-  const norm = stagedPaths.map((p) => p.replace(/\\/g, '/'));
+  const norm = stagedPaths.map(changePath);
   if (branch.startsWith('worktree-')) {
     const hits = norm.filter((p) => rx.test(p));
     return hits.length ? { mode: 'worktree', hits } : null;
@@ -120,51 +184,10 @@ export function shouldBlock(branch, stagedPaths, env, rx = COORDINATION_RX, opts
 // LINKED worktree (git-dir != git-common-dir), as `scripts/hooks/pre-push.sh` documents at its
 // seed-gate comment: "the seed-bearing land pushes `HEAD:master` from a detached-HEAD
 // ephemeral worktree (done-worktree), where `rev-parse --abbrev-ref HEAD` is "HEAD"
-// not "master"". Every `worktree add --detach` in the repo (resolveCoordCheckout,
-// runCloseOutIsolated, landBranchViaEphemeral) likewise targets a LINKED path, so the
-// land path cannot trip this guard.
+// not "master"". Every `worktree add --detach` in the repo (runCloseOutIsolated,
+// landBranchViaEphemeral) likewise targets a LINKED path, so the land path cannot trip this
+// guard.
 //
-// MAIN itself IS reachably detached, though — transiently, because `git rebase`
-// detaches HEAD for its duration, and `pushMasterWithRebase` (coord-git.mjs) rebases
-// directly on whatever dir it is handed, including the shared MAIN checkout (callers:
-// heal-main, drain-run, and pre-yield-guard via the Stop auto-heal hook, which fires
-// every session Stop). That is precisely why the repo already carries a repair
-// primitive, `reattachMainToMaster`. So the claim this guard rests on is NOT "MAIN is
-// never detached" — it is narrower and survives that fact: a HAND commit while MAIN is
-// detached is lossy no matter WHY it is detached. The spine's own replays never trip
-// the guard (coord writers commit with HUSKY=0, and `git rebase` does not run
-// pre-commit), so what remains blocked is exactly the dangerous case.
-//
-// `branch` is the `rev-parse --abbrev-ref HEAD` answer, which is the literal string
-// "HEAD" exactly when detached (same fact the pre-push comment above relies on).
-export function classifyDetachedMain(branch, env, opts = {}) {
-  if (env.BOARD_GUARD_OVERRIDE === '1') return null;
-  const { mainCheckout = true } = opts;
-  if (!mainCheckout) return null; // linked worktree — the land spine detaches on purpose
-  if (branch !== 'HEAD') return null; // attached to a real branch
-  return { mode: 'detached-main' };
-}
-
-// Message for the detached-main refuse. `masterSha` is advisory (null when the ref
-// can't be read) — the recovery recipe still stands without it.
-export function formatDetachedMainMessage(headSha, masterSha) {
-  return [
-    '✋ detached-HEAD guard (plan 2391): refusing to commit on the DETACHED main checkout.',
-    '   A commit made here is SILENTLY LOST by the next `git pull --rebase`: the rebase',
-    '   replays it onto the detached HEAD while refs/heads/master stays stranded behind,',
-    '   and once HEAD has nothing left ahead of origin the next pull fast-forwards the',
-    '   work off the tip. The push retries read only as ref-lock races.',
-    `   HEAD (detached): ${headSha || 'unknown'}`,
-    `   refs/heads/master: ${masterSha || 'unreadable'}`,
-    '   Reattach FIRST, then commit:',
-    '     git checkout master        # or: git checkout -B master <the sha you want>',
-    '   If you already committed here and lost it, recover with:',
-    '     git reflog                 # find the lost sha',
-    '     git cherry-pick <lost sha>',
-    '   Override (rare, deliberate): BOARD_GUARD_OVERRIDE=1 git commit ...',
-  ];
-}
-
 // Pass 1307: MERGE-CONCLUSION exemption. The plan-507 freshen flow merges
 // origin/master INTO a worktree branch; a CONFLICTED freshen is concluded with a
 // hand `git commit` (the LAND_BLOCKED_HOLDING seam's own instruction) — which,
@@ -258,7 +281,7 @@ export function filterMergeInheritedPaths(stagedPaths, gitDirCwd = process.cwd()
 // Conservative on any git failure: treat as main (the guarded direction).
 //
 // plan 2391 review (finding azlms7) — the fail-open-to-MAIN default was tuned when the
-// only consumer was the soft wiki/coord path guard; it now also feeds classifyDetachedMain,
+// only consumer was the soft wiki/coord path guard; it now also feeds the detached-MAIN guard,
 // whose block is UNCONDITIONAL and exits 1. Re-decided deliberately, and KEPT, for three
 // reasons: (1) the hard block additionally requires `branch === 'HEAD'`, and that answer
 // comes from a rev-parse that main() already ran SUCCESSFULLY — so "git is too broken to
@@ -305,6 +328,17 @@ export function isMainCheckout(cwd = process.cwd()) {
 // husky's pre-commit rejects it). Returns an array of lines, no trailing
 // blank-line framing — callers add their own leading/trailing spacing.
 export function formatBlockMessage(res, branch) {
+  if (res.mode === 'projection') {
+    return [
+      '✋ plan projection guard: refusing to commit generated plan/board views.',
+      `   Branch: ${branch}`,
+      `   Blocked paths:\n     ${res.hits.join('\n     ')}`,
+      '   Plan records and board metadata are authoritative on the plans ref (coord/plans).',
+      '   Use scripts/edit-plan.mjs / scripts/move-plan.mjs / scripts/board.mjs.',
+      '   Unstage a force-added view with: git rm --cached <path>',
+      '   Staged deletions of projections are allowed.',
+    ];
+  }
   const lines = [];
   const header =
     res.mode === 'worktree'
@@ -321,11 +355,7 @@ export function formatBlockMessage(res, branch) {
     lines.push(
       '   These commit ONLY via the sanctioned tools (pathspec commit + rebase-retry, HUSKY=0):',
     );
-    lines.push('     board / queue rows      → scripts/board.mjs');
     lines.push('     docs/INDEX.md           → scripts/index.mjs (repath: scripts/move-plan.mjs)');
-    lines.push(
-      '     plan bodies             → scripts/edit-plan.mjs (new plans: scripts/next-plan-id.mjs claim)',
-    );
     lines.push(
       '     session / handoff docs  → scripts/coord-edit.mjs --paths <file> --message "…"',
     );
@@ -340,50 +370,41 @@ export function formatBlockMessage(res, branch) {
 }
 
 export function main() {
-  const rx = coordinationRx(loadCoordConfig(REPO_ROOT).paths);
+  const config = loadCoordConfig(REPO_ROOT);
+  const rx = coordinationRx(config.paths);
+  const isProjection = projectionFilter(config, REPO_ROOT);
   const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
     encoding: 'utf8',
     env: gitRepoIsolatedEnv(hookIndexSetting()),
   }).trim();
-  // plan 2391: the detached-main refuse comes FIRST — it is independent of the staged
-  // set (any commit here is lossy, not just a coord one), so it must not be reachable
-  // only when a guarded path happens to be staged.
   const isMain = isMainCheckout();
-  const detached = classifyDetachedMain(branch, process.env, { mainCheckout: isMain });
-  if (detached) {
-    const readRef = (ref) => {
-      try {
-        return execFileSync('git', ['rev-parse', '--verify', '--quiet', ref], {
-          encoding: 'utf8',
-          env: gitRepoIsolatedEnv(hookIndexSetting()),
-        }).trim();
-      } catch {
-        return null;
-      }
-    };
+  const staged = readStagedChanges();
+  // Projections never inherit the coord/wiki override or merge-parent exemption.
+  // Run this before MAIN's general refusal so the actionable projection message wins.
+  const projection = classifyProjectionBlock(staged, isProjection);
+  if (projection) {
+    console.error('\n' + formatBlockMessage(projection, branch).join('\n') + '\n');
+    process.exit(1);
+  }
+  // MAIN is an ff-only mirror: hand commits strand local-only history.
+  // Linked detached finish worktrees have their own index and remain legitimate.
+  if (isMain && process.env.BOARD_GUARD_OVERRIDE !== '1') {
     console.error(
-      '\n' +
-        formatDetachedMainMessage(readRef('HEAD'), readRef('refs/heads/master')).join('\n') +
-        '\n',
+      '\n✋ MAIN commit guard: refusing a HAND commit on the shared mirror.\n' +
+        '   Publish docs by explicit path: node scripts/push-master.mjs <paths…> -m "…"\n' +
+        '   Code belongs in a plan worktree.\n' +
+        '   Override (rare, deliberate): BOARD_GUARD_OVERRIDE=1 git commit ...\n',
     );
     process.exit(1);
   }
-  const staged = execFileSync('git', ['diff', '--cached', '--name-only'], {
-    encoding: 'utf8',
-    maxBuffer: GIT_MAXBUFFER, // plan 850: a large-data commit's staged name-only list overflows the 1MB default
-    // plan 4135: reads the STAGED set — on a pathspec commit this must be the hook's own
-    // temporary GIT_INDEX_FILE, never the checkout's default index (hookIndexSetting).
-    env: gitRepoIsolatedEnv(hookIndexSetting()),
-  })
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean);
   // pass 1307: concluding a conflicted freshen-merge (plan 507) hand-commits the
   // merge, whose staged set inherits master's coord/plan commits verbatim — drop
   // paths identical to a merge parent before classifying (see the helper's doc).
-  const guardable = filterMergeInheritedPaths(staged);
+  const guardablePaths = new Set(filterMergeInheritedPaths(staged.map(changePath)));
+  const guardable = staged.filter((change) => guardablePaths.has(changePath(change)));
   const res = classifyBlock(branch, guardable, process.env, rx, {
     mainCheckout: isMain,
+    isProjection,
   });
   if (res) {
     console.error('\n' + formatBlockMessage(res, branch).join('\n') + '\n');

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { currentPlanIo } from './plan-reader-io.mjs';
 // scripts/session-priority.mjs — "what scheduling class is THIS session?" (plan 2716).
 //
 // THE GAP THIS CLOSES: ~5-7 sessions share one dev box. Every queue was strict FIFO and every
@@ -29,6 +30,11 @@
 // of the two slots then crawled inside it — holding the slot longer, which is exactly what makes
 // the next waiter time out. The `low` tier now orders queue admission only; the plan-3226 head
 // yield is unchanged, and dropping a demote is not an elevation (see NO ELEVATION below).
+//
+// SIBLING DEMOTION STARTS AT THE HEAD'S AT-HEAD PREFLIGHT (plan 4390), not only at head-acquisition:
+// a head whose state is AT_HEAD counts as in flight when its row carries a recorded pid that is
+// verified alive (the land process stamps its own pid with the AT_HEAD stamp), on this host, with a
+// fresh heartbeat. A pid-less or dead-pid AT_HEAD row (e.g. left at a --wait-chunk seam) yields nobody.
 //
 // THE HEAD OUTRANKS EVERYTHING (plan 3226, operator directive 2026-08-16 — "the plan that is
 // ahead in the landing queue that is about to land has priority over the CPU"). The landing-queue
@@ -61,11 +67,15 @@
 // `medium` as the unstamped default, so "no claim / not a worktree / unreadable plan" all resolve
 // to `medium` — the same value an unstamped plan reads as, never a null a caller must special-case.
 //
-// WHY THE MAIN CHECKOUT'S PLAN FILE, not the worktree's own copy: a worktree is cut once and then
-// diverges. If the operator bumps a plan to `priority: high` mid-flight (the exact moment the tier
-// matters most), the worktree's frozen copy would never see it. The main checkout tracks master, so
-// the bump takes effect on the session's very next heavy run with no rebase. The worktree's own
-// tree is the fallback when the main checkout can't be located.
+// WHY FETCHED origin/master, not the worktree's own copy (and, since plan 4395, not only the main
+// checkout's): a worktree is cut once and then diverges. If the operator bumps a plan to `priority:
+// high` mid-flight (the exact moment the tier matters most), the worktree's frozen copy would never
+// see it, and the main checkout is only as fresh as its last fast-forward. So the plan text is read
+// from `origin/master` (`git show`, found by plan id so a plan that moved folders still resolves)
+// and the bump takes effect on the session's very next heavy run — and, through `queued-run.mjs`'s
+// per-heartbeat re-resolve, on a ticket that is ALREADY waiting (it only ever rises, never lowers).
+// The main checkout's plan file is the fallback when that read fails, and the worktree's own tree
+// when the main checkout can't be located.
 //
 // Usage:
 //   node scripts/session-priority.mjs            # prints the tier (high|medium|low)
@@ -74,25 +84,32 @@
 
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn as spawnAsync, spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { PRIORITY_DEFAULT, PRIORITY_VALUES, planIdOf, walkPlanTree } from './build-index-lib.mjs';
+import {
+  PRIORITY_DEFAULT,
+  PRIORITY_VALUES,
+  planIdOf,
+  findPlanFileById,
+} from './build-index-lib.mjs';
 import { readPlanStamps } from './read-plan-stamps.mjs';
 import { slugFromBranch } from './redgreen-lib.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
+import { killProcessTree } from './kill-tree.mjs';
 import {
   parseQueue,
   headOf,
   decorateWithHeartbeatRefs,
   ageIsFresh,
   IN_LAND_STATE,
+  AT_HEAD_STATE,
   DEFAULT_STEAL_STALE_MIN,
 } from './landing-queue-lib.mjs';
 import { readLocalHeartbeatRef } from './queue-heartbeat-ref.mjs';
 // plan 3973: the queue doc's ONE accessor; `fetch: false` keeps this off the origin round trip.
 import { readQueueDoc } from './landing-queue-ref.mjs';
-import { ageMinutes } from './landing-lock.mjs';
+import { ageMinutes } from './excl-lock.mjs';
 import { pidAlive as pidAliveProbe } from './worktree-lock.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 
@@ -151,7 +168,7 @@ function mainCheckoutDir(cwd) {
 // (collectPlanStamps reads a few hundred files; this walk is readdir-only until the one hit).
 // Uses the shared walker so a plan clumped into a category subfolder is still found (plan 2678).
 // `archive/` is excluded: an archived plan is not a live claim.
-export function findPlanFile(planId, { plansRoot, readdir } = {}) {
+export function locatePlanFile(planId, { plansRoot, readdir } = {}) {
   const root = plansRoot;
   const readdirAt =
     readdir ??
@@ -168,26 +185,12 @@ export function findPlanFile(planId, { plansRoot, readdir } = {}) {
         throw e;
       }
     });
-  let entries;
   try {
-    entries = walkPlanTree({
-      readdir: readdirAt,
-      includeArchive: false,
-      isPlanFile: (name) => name.endsWith('.md') && /^\d+/.test(name),
-    });
+    const hit = findPlanFileById({ readdir: readdirAt, id: planId });
+    return hit ? path.join(root, ...hit.rel.split('/')) : null;
   } catch {
     return null;
   }
-  // planIdOf is THE numeric-prefix rule (build-index-lib.mjs), not a re-rolled `/^(\d+)/`. The
-  // difference is load-bearing: a legacy date-prefixed plan (`2026-05-17-vetpris-retry.md`) would
-  // have yielded "2026" under a bare digit-prefix match, so a session on a branch for plan 2026
-  // could have resolved its tier from an unrelated 2026-dated plan. planIdOf requires ≥3 digits
-  // followed by a LETTER-category segment, which sends those names to Infinity instead.
-  if (!Number.isFinite(planId)) return null;
-  for (const e of entries) {
-    if (planIdOf(e.basename) === planId) return path.join(root, ...e.rel.split('/'));
-  }
-  return null;
 }
 
 // The plan-stamp derivation ONLY (branch → worktree slug → plan file → `priority:` stamp) — the
@@ -200,7 +203,11 @@ export function findPlanFile(planId, { plansRoot, readdir } = {}) {
 //   branch     — the already-resolved branch name (never calls git itself)
 //   plansRoot  — skip the main-checkout lookup entirely
 //   readFile   — read the located plan file
-function deriveStampTier({ mainDir, branch, plansRoot, readdir, readFile }) {
+//   readPlanText — plan 4395 F8: (planId) => the plan's text as FETCHED origin/master holds it, or
+//                null/throw to fall back to the main-checkout file. Tried FIRST: the main checkout
+//                is only as fresh as its last fast-forward, so a `priority: high` the operator
+//                raised on master reads here before any local sync.
+function deriveStampTier({ mainDir, branch, plansRoot, readdir, readFile, readPlanText }) {
   if (!branch)
     return { tier: PRIORITY_DEFAULT, reason: 'no git branch (not a repo / git unavailable)' };
   const slug = slugFromBranch(branch);
@@ -215,8 +222,21 @@ function deriveStampTier({ mainDir, branch, plansRoot, readdir, readFile }) {
     return { tier: PRIORITY_DEFAULT, reason: `slug "${slug}" carries no plan id` };
   }
 
+  if (readPlanText) {
+    let originText = null;
+    try {
+      originText = readPlanText(planId);
+    } catch {
+      originText = null; // any failure → the main-checkout fallback below
+    }
+    if (typeof originText === 'string') {
+      const { priority } = readPlanStamps(originText);
+      return { tier: priority, reason: `plan ${planId} priority: ${priority} (origin/master)` };
+    }
+  }
+
   const root = plansRoot ?? (mainDir ? path.join(mainDir, 'docs', 'superpowers', 'plans') : null);
-  const file = root ? findPlanFile(planId, { plansRoot: root, readdir }) : null;
+  const file = root ? locatePlanFile(planId, { plansRoot: root, readdir }) : null;
   if (!file) return { tier: PRIORITY_DEFAULT, reason: `no active plan file for id ${planId}` };
 
   let content;
@@ -232,6 +252,151 @@ function deriveStampTier({ mainDir, branch, plansRoot, readdir, readFile }) {
   // {high, medium, low} with medium as the absent-default — no second normalization anywhere.
   const { priority } = readPlanStamps(content);
   return { tier: priority, reason: `plan ${planId} priority: ${priority}` };
+}
+
+// plan 4395 F8: the production `readPlanText` — the plan's text at FETCHED origin/master, found by
+// id via `git ls-tree` (so a plan that moved folders on master still resolves; the main checkout's
+// stale path would not), read via `git show`. null on any git failure or when master carries no
+// live (non-archive) plan for the id. No fetch here: this runs on the heavy-spawn hot path, and
+// every land/coord operation already refreshes origin/master for the shared `.git`.
+//
+// plan 4395 review E: memoized on the `origin/master` tip sha (`git rev-parse`), so the per-heartbeat
+// re-resolve of a waiting ticket costs one rev-parse while the tip is unchanged instead of a full
+// `ls-tree -r` over the plans tree plus a `git show` on every beat. `gitFn` / `reset` are test seams.
+let originPlanMemo = null; // { key, listing, texts: Map }
+export function readOriginPlanText(mainDir, planId, { gitFn = git, reset = false } = {}) {
+  if (!mainDir) return null;
+  if (gitFn === git) {
+    const io = currentPlanIo(mainDir);
+    const paths = io
+      .list('docs/superpowers/plans', { recursive: true })
+      .filter((p) => !p.includes('/archive/') && planIdOf(p.split('/').pop()) === planId);
+    if (paths.length > 1) throw new Error(`Ambiguous plan ${planId}: ${paths.join(', ')}`);
+    return paths.length ? io.read(paths[0]) : null;
+  }
+  if (reset) originPlanMemo = null;
+  const tip = gitFn(['rev-parse', 'origin/master'], mainDir);
+  const key = tip ? `${mainDir}\0${tip}` : null;
+  if (key && originPlanMemo?.key !== key) {
+    originPlanMemo = { key, listing: null, texts: new Map() };
+  }
+  const memo = key ? originPlanMemo : null;
+  let listing = memo?.listing ?? null;
+  if (!listing) {
+    listing = gitFn(
+      ['ls-tree', '-r', '--name-only', 'origin/master', '--', 'docs/superpowers/plans'],
+      mainDir,
+    );
+    if (listing && memo) memo.listing = listing;
+  }
+  if (!listing) return null;
+  const rel = listing
+    .split('\n')
+    .find(
+      (l) =>
+        l.endsWith('.md') &&
+        !l.includes('/archive/') &&
+        planIdOf(l.slice(l.lastIndexOf('/') + 1)) === planId,
+    );
+  if (!rel) return null;
+  if (memo?.texts.has(rel)) return memo.texts.get(rel);
+  // `git()` trims; the tier read is frontmatter-only, so trailing whitespace is immaterial.
+  const text = gitFn(['show', `origin/master:${rel}`], mainDir);
+  if (memo && text != null) memo.texts.set(rel, text);
+  return text;
+}
+
+const defaultReadPlanText = (mainDir, planId) => readOriginPlanText(mainDir, planId);
+
+// plan 4395 review F: a light, bounded `git fetch origin master` for the heartbeat re-resolve path
+// (queued-run.mjs calls it before each waiting-beat resolve). In a separate clone nothing else
+// refreshes origin/master, so without it a mid-wait raise on master is never seen. At most once per
+// 5 minutes per process (a failed fetch is throttled too), short timeout, never throws. Returns
+// true when a fetch was attempted. `spawn` / `now` / `reset` / `mainDir` are test seams.
+// review round 2: the default spawn is ASYNC and unref'd — the heartbeat never blocks on the
+// network (a stalled remote must not delay a slot admission); the fetched ref is read by the
+// NEXT heartbeat's re-resolve.
+const FETCH_INTERVAL_MS = 5 * 60_000;
+const FETCH_TIMEOUT_MS = 15_000;
+const FETCH_KILL_GRACE_MS = 5_000;
+let lastFetchAt = null;
+
+// review round 3: `child_process.spawn` ignores a `timeout` option (only the sync/exec forms honor
+// it), so the bound is enforced here — an unref'd timer kills a fetch that outlives it, so a
+// stalled remote can never leave a git child holding the fetch lock across later refreshes. The
+// child and the timer are both unref'd: neither keeps the waiting process alive or blocks a beat.
+// review round 4: the kill is the shared whole-tree SIGTERM (`killProcessTree`), never a bare
+// SIGKILL on the git child — SIGTERM lets git remove its own `.lock` files (a SIGKILLed fetch can
+// strand `refs/remotes/origin/master.lock` and wedge every later fetch), and the tree walk reaches
+// the `git-remote-https` grandchild (taskkill /T on Windows) that `child.kill` never touches.
+// The timer only fires in a process that outlives the timeout; its one caller is queued-run.mjs's
+// waiting heartbeat, which by construction keeps running across many beats.
+export function spawnBoundedFetch(
+  args,
+  opts,
+  {
+    spawnImpl = (a, o) => spawnAsync('git', a, o),
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+    timeoutMs = FETCH_TIMEOUT_MS,
+    killTreeImpl = killProcessTree,
+  } = {},
+) {
+  const child = spawnImpl(args, opts);
+  child.on('error', () => {}); // no git / bad cwd — tolerated, like every other failure here
+  // review round 5: SIGTERM first, then a whole-tree SIGKILL after a short grace for a tree that
+  // ignores it — the hard stop is kept, git just gets its chance to clean up first.
+  let grace = null;
+  const timer = setTimer(() => {
+    try {
+      killTreeImpl(child, { signal: 'SIGTERM' });
+    } catch {
+      /* already gone */
+    }
+    grace = setTimer(() => {
+      try {
+        killTreeImpl(child, { signal: 'SIGKILL', force: true });
+      } catch {
+        /* already gone */
+      }
+    }, FETCH_KILL_GRACE_MS);
+    grace?.unref?.();
+  }, timeoutMs);
+  timer?.unref?.();
+  child.on('exit', () => {
+    clearTimer(timer);
+    if (grace) clearTimer(grace);
+  });
+  child.unref();
+  return child;
+}
+
+export function refreshOriginMasterThrottled({
+  mainDir,
+  cwd,
+  spawn = (args, opts) => spawnBoundedFetch(args, opts),
+  now = Date.now(),
+  reset = false,
+  resolveMainDir = mainCheckoutDir,
+} = {}) {
+  if (reset) lastFetchAt = null;
+  if (lastFetchAt !== null && now - lastFetchAt < FETCH_INTERVAL_MS) return false;
+  try {
+    const dir = mainDir ?? resolveMainDir(cwd ?? process.cwd());
+    // review round 4: stamp the throttle only once a checkout resolved — an unresolvable one
+    // (transient worktree-list failure) must not suppress the next beat's fetch for 5 minutes.
+    if (!dir) return false;
+    lastFetchAt = now;
+    spawn(['fetch', '--quiet', 'origin', 'master'], {
+      cwd: dir,
+      stdio: 'ignore',
+      timeout: FETCH_TIMEOUT_MS, // honored by an injected sync seam; the default enforces it itself
+      env: gitRepoIsolatedEnv(),
+    });
+    return true;
+  } catch {
+    return false; // offline / no repo — the re-resolve just reads the last-fetched origin/master
+  }
 }
 
 // The main checkout, resolved ONCE per resolveSchedulingClass call and shared by both axes (the
@@ -356,11 +521,31 @@ export function readLandingHead({
   }
   const head = headOf(entries);
   if (!head) return { head: null, inFlightLocal: false, reason: 'landing queue is empty' };
-  if (head.state !== IN_LAND_STATE) {
+  // Plan 4390 D1: IN_LAND keeps its merge-window rules untouched (its pid is optional). An AT_HEAD
+  // head (the retained-entry at-head preflight, plan 4338) counts as in flight ONLY with a recorded,
+  // positive pid that is verified alive: an AT_HEAD row is also left behind between a --wait-chunk
+  // seam and the re-invoke with nothing running, so the pid-absent pass must not apply to it.
+  const atHeadPid = Number(head.pid);
+  if (head.state === AT_HEAD_STATE) {
+    if (!(Number.isFinite(atHeadPid) && atHeadPid > 0)) {
+      return {
+        head,
+        inFlightLocal: false,
+        reason: `head "${head.slug}" is AT_HEAD with no recorded pid (nothing provably running)`,
+      };
+    }
+    if (pidAlive(atHeadPid) !== true) {
+      return {
+        head,
+        inFlightLocal: false,
+        reason: `head "${head.slug}" pid ${atHeadPid} is not alive`,
+      };
+    }
+  } else if (head.state !== IN_LAND_STATE) {
     return {
       head,
       inFlightLocal: false,
-      reason: `head "${head.slug}" is ${head.state ?? 'queued, not yet at head-acquisition'} (not IN_LAND)`,
+      reason: `head "${head.slug}" is ${head.state ?? 'queued, not yet at head-acquisition'} (not IN_LAND, not a live AT_HEAD)`,
     };
   }
   const localLabel = firstHostLabel(hostnameFn());
@@ -424,6 +609,12 @@ function isSelfHead(head, { env, branch }) {
 //                          true iff a LOCAL land is in flight at the head (readLandingHead's
 //                          `inFlightLocal`) AND this session is not that head AND the operator
 //                          escape hatch is not set.
+//   landingHead         — plan 4248: true iff THIS session is the landing-queue head (`isSelfHead`
+//                          — the env match or the branch match), for an IN_LAND and a HOLDING head
+//                          alike (readLandingHead returns `head` for any head state). Independent
+//                          of a TIER_ENV override: forcing a tier changes the ticket's ORDER only,
+//                          never whether this session is the head. The heavy-test queue reads it
+//                          to give the head both slots and the whole-box worker budget.
 // Every seam `readLandingHead` takes is threaded through unchanged; `resolveSessionTier` and
 // `explainSessionTier` below are thin wrappers over this — see the module header.
 export function resolveSchedulingClass({
@@ -433,6 +624,7 @@ export function resolveSchedulingClass({
   plansRoot,
   readdir,
   readFile = (p) => readFileSync(p, 'utf8'),
+  readPlanText,
   warn = (m) => console.error(m),
   mainDir,
   discoverMainDir,
@@ -495,6 +687,12 @@ export function resolveSchedulingClass({
         plansRoot,
         readdir,
         readFile,
+        // plan 4395 F8: the origin/master read. An explicit seam always wins; the git default
+        // applies ONLY when the caller did not inject a plansRoot (the hermetic derivation
+        // tests), so an injected tree is never silently overridden by the ambient repo.
+        readPlanText:
+          readPlanText ??
+          (plansRoot || !resolvedMainDir ? null : (id) => defaultReadPlanText(resolvedMainDir, id)),
       }));
     }
   }
@@ -513,7 +711,7 @@ export function resolveSchedulingClass({
     yieldReason = headReadReason;
   }
 
-  return { tier, reason, yieldToHead, yieldReason };
+  return { tier, reason, yieldToHead, yieldReason, landingHead: amHead };
 }
 
 // Thin wrapper over resolveSchedulingClass (plan 3226) — same signature/behavior as before this

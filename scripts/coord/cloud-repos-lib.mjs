@@ -69,9 +69,9 @@
 //   - scripts/project/cloud-routine-specs.mjs   renders the clone/push instructions
 // `scripts/coord/queue-drain.mjs` surfaces the SAME parsed-key shape on each oracle item, but
 // (plan 3962 P1) sources its valid-key set from coord.config.json's `cloudRepos` rows
-// instead of importing this module — see the header comment above. The `CLOUD_ENV_LANES`
-// comment in queue-drain.mjs calls out table-mirroring as the drift risk to avoid; this
-// table is never copied.
+// instead of importing this module — see the header comment above. Table-mirroring is the
+// drift risk to avoid (plan 5364 derived queue-drain's `CLOUD_ENV_LANES` from
+// cloud-env-rungs.mjs for the same reason); this table is never copied.
 
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -123,10 +123,6 @@ export const CLOUD_REPOS = resolveCloudRepos();
 
 // Order-preserving key column — the value set `--repos` and the oracle validate against.
 export const VALID_CLOUD_REPOS = CLOUD_REPOS.map((r) => r.key);
-
-export function cloudRepoByKey(key) {
-  return CLOUD_REPOS.find((r) => r.key === key) ?? null;
-}
 
 // Parse a raw `cloudRepos` value — the frontmatter scalar or a `--repos` flag — into a
 // normalized, deduped, order-preserving key array. Thin wrapper over the generic

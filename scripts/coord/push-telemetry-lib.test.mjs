@@ -8,17 +8,16 @@
 // inherit that live env var and append a spurious marker into the actual push's own
 // telemetry line. (Defense in depth: .husky/pre-push's node:test battery subshell now also
 // unsets COORD_PUSH_TELEMETRY_HITS_FILE before running — but this file must not rely on
-// that alone.) The process.env-default code path itself is pinned structurally below
-// (source-level regex), never via a live call.
+// that alone.) The process.env-default code path itself is pinned by assert-coord-source-invariants.mjs, never via a live call.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { markPushTelemetryHit } from './push-telemetry-lib.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
-const LIB_PATH = fileURLToPath(new URL('./push-telemetry-lib.mjs', import.meta.url));
+const mkdtempSync = trackedMkdtempSync();
 
 test('markPushTelemetryHit: no-op (no file created) when COORD_PUSH_TELEMETRY_HITS_FILE is unset', () => {
   const dir = mkdtempSync(join(tmpdir(), 'push-telem-'));
@@ -59,19 +58,4 @@ test('markPushTelemetryHit: swallows a null env without throwing (plan-1731 revi
   // the process.env default, i.e. exactly the live-ambient-env call finding 1 forbids in
   // this file; that path is pinned structurally in the next test instead.
   assert.doesNotThrow(() => markPushTelemetryHit('index', null));
-});
-
-test('markPushTelemetryHit: signature still defaults env to process.env — checked STRUCTURALLY, never by an actual live call (plan-1731 review finding 1)', () => {
-  // A real call with no second arg would read the CALLING process's ambient env — safe
-  // here, but this suite's own file runs as part of the real .husky/pre-push node:test
-  // battery, which by then has exported the LIVE COORD_PUSH_TELEMETRY_HITS_FILE for the
-  // push in progress. A live no-arg call in this test would append a spurious marker
-  // into that real push's own telemetry line. So the default is pinned by reading the
-  // source instead of ever invoking it ambiently.
-  const src = readFileSync(LIB_PATH, 'utf8');
-  assert.match(
-    src,
-    /env\s*=\s*process\.env/,
-    'markPushTelemetryHit must keep defaulting env to process.env — the real gates rely on being able to call it with just a marker',
-  );
 });

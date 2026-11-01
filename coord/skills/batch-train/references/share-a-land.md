@@ -1,7 +1,8 @@
 # Share-a-land criterion — fold vs. batch vs. leave separate
 
 **Canonical source for this test.** Referenced (not restated) from: `board-pass` (Phase 1 batch
-sweep), `consolidate` (step 1's decision fork), `spec-pass` (batch-mode step 5). Edit this file when
+sweep), `consolidate` (step 1's decision fork), `spec-pass` (batch-mode step 5 and the
+routing-time step 6). Edit this file when
 the criterion changes — don't let a fourth copy grow in a fifth skill.
 
 ## The question
@@ -15,7 +16,7 @@ should have batched, or batching true duplicates).
 
 1. **Leave separate.** They share a category tag or a vague theme but have disjoint file-surfaces and
    unrelated concerns. Folding or batching only enlarges blast radius for no benefit. **Outside the
-   small-🟩-sonnet class** (see § The small-🟩-sonnet class below) this is the default — don't
+   small-🟩 execution-notes class** (see § The small-🟩 execution-notes class below) this is the default — don't
    manufacture work; proposing nothing is a valid result. **Inside that class the default inverts:**
    batch is the default, and leaving a member solo needs the written reason.
 
@@ -32,12 +33,13 @@ should have batched, or batching true duplicates).
      INVERSELY with member weight** — trivial single-shard DQ adjudications with front-loaded
      decision rules (disjoint records, homogeneous 🟥) may ride up to ~8 per train, since every solo
      land pays the same fixed tax (claim + worktree + review + queue slot + merge/gates + teardown)
-     and for one-row work the tax dwarfs the work. Heavy/fable/sol members never ride regardless
-     (plan 3341: `sol` is a single Opus-orchestrated session by design, no batch conductor for it).
-     (`claim-plan.mjs`'s `checkBatchEligibility` ceiling is being raised 5→8 to match — until that
-     plan lands the script still rejects >5.)
-   - Every member `stage: specced` + `execModel: sonnet` (no residual design judgment owed — a
-     mechanical train has no slot for judgment mid-run).
+     and for one-row work the tax dwarfs the work. Weight matters more for members without execution notes (Opus cars): keep such a train small.
+     (the claim primitive permits 2–8 members; ordinary sizing guidance remains 2–5).
+   - Every member `stage: specced` (no residual design judgment owed) and in a known batchable
+     canonical lane (`claude` or `sol`, absent reads as Claude). All-Sol and mixed trains
+     are eligible under the same composition test. Resolve the member lane first: Sol always
+     rides a fresh pinned Opus car using `pickup-plan` § 8.7 Sol substitution; Claude follows
+     its dispatch verdict (Sonnet for whole-plan-worker, Opus otherwise).
    - No member stamped `loop: hitl` (plan 1668): a hitl plan resolves only through a live operator
      exchange — no slot for that on a mechanical train either. An absent `loop:` key is unconstrained
      (the stamp is forward-only from adoption, no backfill); only an explicit `hitl` excludes. This
@@ -63,19 +65,19 @@ should have batched, or batching true duplicates).
    - Sized to fit one context window: would one person build the combined plan in one worktree and one
      reviewer sign off in one pass? If unsure, lean smaller — several coherent folds beat one catch-all.
 
-## The small-🟩-sonnet class — batch is the default (ruling carried from plan 2459, landed via plan 2516)
+## The small-🟩 execution-notes class — batch is the default (ruling carried from plan 2459, landed via plan 2516)
 
 > The 2026-07-24 board-pass precedent — "'shares a queue slot' is not a batching reason" — is
-> OVERTURNED for the class 2459 Task 1 defines: small 🟩 `execModel: sonnet` `loop: afk` members
+> OVERTURNED for the class 2459 Task 1 defines: small 🟩 `loop: afk` members of either lane that carry execution notes
 > with no file-overlap edges. For that class, **batch is the default and solo needs the reason**.
 > Basis: the 2026-07-25 review-cost empirics in `docs/coord/plan-lanes.md` § Batch lanes
 > (finder fan-out flat f=9–11 solo vs batch; only verifiers scale) plus the queue-bottleneck
 > measurement (~12 min serialized head-time per land). The strict share-a-land test stays in
-> force for everything else — 🟥, fable-lane, sol-lane, `loop: hitl`, large or overlapping members.
+> force for everything else — 🟥, `loop: hitl`, large or overlapping members, members without execution notes. The default-inversion class needs the notes.
 
 **Class definition — EVERY member must satisfy ALL of:**
 
-- `🟩` (no seed write), `execModel: sonnet`, and `loop: afk` — an explicit `hitl` excludes; an
+- `🟩` (no seed write), either known batchable lane with `## Execution notes for the drain`, and `loop: afk` — an explicit `hitl` excludes; an
   absent `loop:` key does not (same forward-only convention as the eligibility rules above);
 - **≤5 non-docs files** touched;
 - free of file-overlap edges with the other members.

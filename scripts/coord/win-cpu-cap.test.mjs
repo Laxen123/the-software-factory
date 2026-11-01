@@ -1,7 +1,7 @@
 // New test-file justification: name-paired tests for the new win-cpu-cap.mjs module.
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -21,6 +21,9 @@ import {
   cpuCapPercent,
   findScriptsFile,
 } from './win-cpu-cap.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 const TARGET = {

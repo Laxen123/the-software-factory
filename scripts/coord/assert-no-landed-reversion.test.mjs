@@ -1,8 +1,10 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/coord/assert-no-landed-reversion.test.mjs (plan 2274 Fix 2; rule reformulated by plan 2585)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -40,7 +42,19 @@ import {
   normalizeWhitespace,
   renamePathsFor,
   netRemovedLines,
+  // plan 4641 — the batched attribution walk + its time budget
+  ATTRIBUTION_HISTORY_DEPTH,
+  MAX_RENDERED_FILES,
+  reversionStepLogEntries,
+  splitLogRecords,
+  walkPathspecs,
+  parseNameOnlyWalk,
+  patchBlocksByPath,
+  groupByPathspecChars,
 } from './assert-no-landed-reversion.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // plan 3958: this module ships as-is into the public coord-kit, so a shipped core test must not
 // pin THIS repo's real coord.config.json value (the kit's own config carries no seedShardDir/
@@ -300,7 +314,7 @@ test('plan 2585: generated whole-file-rewritten data trees are excluded, sourced
   // A seed shard is re-`json.dump`ed in full by every apply, so a legitimate re-apply always
   // removes lines another plan added — the plan-2585 prototype flagged rec-2126.json (-46,
   // 29 attributed to plan 2205) for exactly that reason. Those trees are protected by the
-  // plan-1300/1867 scoped landing mutex, not by this lint.
+  // single merging queue head (plan 5398), not by this lint.
   assert.ok(FIXTURE_CONFIG.seedShardDir, 'the fixture declares a sharded seed root');
   const covered = [
     [FIXTURE_CONFIG.seedShardDir, 'records', 'GB', 'rec-2126.json'].join('/'),
@@ -914,7 +928,7 @@ test("a generated data path is excluded end-to-end via the fixture repo's OWN co
     assert.deepEqual(
       detectLandedReversion(dir, { masterRef: masterTip, branchRef: 'worktree-9006-DQ-demo' }),
       [],
-      'the sharded seed is protected by the scoped landing mutex, not by this lint',
+      'the sharded seed is protected by the single merging queue head, not by this lint',
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -2725,6 +2739,557 @@ test('plan 3246 review fix — --explain resolves a RENAME the way the halt does
       '--explain must attribute the same dropped lines the halt named, not report none',
     );
     assert.ok(explained.pairs.every((p) => p.planId === '1111'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// PLAN 4641 — the BATCHED attribution walk and its time budget. The per-file walk (`batch:
+// false`) is the reference: on every fixture below the batched walk must return the SAME
+// findings, deepEqual, because it is a faster way to compute the same thing, not a new rule.
+// ---------------------------------------------------------------------------
+
+// Build a long linear master history in ONE process: `git fast-import` writes N commits in
+// milliseconds where N `git commit` calls would take seconds, which is what makes a fixture deeper
+// than ATTRIBUTION_HISTORY_DEPTH affordable. `steps` is [{ subject, files: { path: content } }].
+function fastImportHistory(dir, branch, steps) {
+  const chunks = [];
+  const data = (s) => `data ${Buffer.byteLength(s)}\n${s}\n`;
+  steps.forEach((step, i) => {
+    chunks.push(`commit refs/heads/${branch}\n`);
+    chunks.push(`committer t <t@t> ${1700000000 + i} +0000\n`);
+    chunks.push(data(step.subject));
+    for (const [path, content] of Object.entries(step.files)) {
+      chunks.push(`M 100644 inline ${path}\n`, data(content));
+    }
+  });
+  execFileSync('git', ['-C', dir, 'fast-import', '--quiet'], { input: chunks.join('') });
+  return execFileSync('git', ['-C', dir, 'rev-parse', branch], { encoding: 'utf8' }).trim();
+}
+
+// hot.py: a culprit (7003) sitting EXACTLY at depth ATTRIBUTION_HISTORY_DEPTH, one more (7001)
+// just past it, and DEPTH-1 churn commits (7004) on top. lib/deep/cold.py: one culprit (7002)
+// whose commit is older than all of hot.py's walk but is only cold.py's 2nd-newest commit. A
+// batched walk that shared one depth counter across files, or that let hot.py's churn push
+// cold.py's culprit out, gets one of these wrong; the per-file walk gets both right.
+function deepHistoryFixture() {
+  const dir = initFixtureRepo();
+  const churn = ATTRIBUTION_HISTORY_DEPTH - 1;
+  let hot = BODY;
+  const steps = [{ subject: 'base', files: { 'hot.py': hot, 'lib/deep/cold.py': BODY } }];
+  hot += landedBlock(7001);
+  steps.push({ subject: '7001: land a block on hot.py', files: { 'hot.py': hot } });
+  steps.push({
+    subject: '7002: land a block on cold.py',
+    files: { 'lib/deep/cold.py': BODY + landedBlock(7002) },
+  });
+  hot += landedBlock(7003);
+  steps.push({ subject: '7003: land a second block on hot.py', files: { 'hot.py': hot } });
+  for (let k = 1; k <= churn; k++) {
+    hot += `churn_line_number_${k} = ${k}\n`;
+    steps.push({ subject: `7004: churn hot.py step ${k}`, files: { 'hot.py': hot } });
+  }
+  const masterTip = fastImportHistory(dir, 'masterbr', steps);
+  checkout(dir, '-b', 'worktree-7999-Infra-demo', masterTip);
+  execFileSync('git', ['-C', dir, 'rm', '-q', 'hot.py', 'lib/deep/cold.py']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', '7999: drop both modules']);
+  return { dir, masterTip, churn };
+}
+
+test('plan 4641 — the batched walk attributes EXACTLY as the per-file walk, per-file depth included', () => {
+  const { dir, masterTip, churn } = deepHistoryFixture();
+  try {
+    const opts = { masterRef: masterTip, branchRef: 'worktree-7999-Infra-demo' };
+    const perFile = detectLandedReversion(dir, { ...opts, batch: false });
+    const batched = detectLandedReversion(dir, opts);
+    // One path per group as well: the group boundary must not change anything either.
+    const tinyGroups = detectLandedReversion(dir, { ...opts, groupChars: 1 });
+    assert.deepEqual(batched, perFile);
+    assert.deepEqual(tinyGroups, perFile);
+
+    assert.deepEqual(
+      perFile.map((f) => f.path),
+      ['hot.py', 'lib/deep/cold.py'],
+    );
+    const [hotF, coldF] = perFile;
+    assert.deepEqual(
+      hotF.plans.map((p) => [p.id, p.lines]),
+      [
+        ['7004', churn],
+        ['7003', 40],
+      ],
+      'the depth-150 culprit is credited; the depth-151 one (7001) is past the walk',
+    );
+    assert.deepEqual(
+      coldF.plans.map((p) => [p.id, p.lines]),
+      [['7002', 40]],
+      "cold.py's culprit is within ITS OWN depth, however deep it sits in hot.py's history",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan 4641 — the incident fixture (acceptance 2) reads the same batched and per-file', () => {
+  const dir = initFixtureRepo();
+  try {
+    writeFileSync(join(dir, 'shared.py'), BODY);
+    commit(dir, 'base');
+    checkout(dir, '-b', 'masterbr');
+    let content = BODY;
+    for (const id of [2249, 2255, 2219, 2254]) {
+      content += landedBlock(id);
+      writeFileSync(join(dir, 'shared.py'), content);
+      commit(dir, `${id}: land plan ${id}'s helper block on shared.py`);
+    }
+    const masterTip = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+    }).trim();
+    checkout(dir, '-b', 'worktree-9003-DQ-rebuild', masterTip);
+    writeFileSync(join(dir, 'shared.py'), BODY + landedBlock(9003));
+    commit(dir, 'data(seed): 9003 rebuild on fresh master — reconciles with plans 2208/2221');
+    const opts = { masterRef: masterTip, branchRef: 'worktree-9003-DQ-rebuild' };
+    const batched = detectLandedReversion(dir, opts);
+    assert.deepEqual(batched, detectLandedReversion(dir, { ...opts, batch: false }));
+    assert.deepEqual(
+      batched.map((f) => f.plans.map((p) => p.id).sort()),
+      [['2219', '2249', '2254', '2255']],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan 4641 — a spent budget checks NOTHING and says so; it never fails or invents a finding', () => {
+  const { dir, masterTip } = deepHistoryFixture();
+  try {
+    const findings = detectLandedReversion(dir, {
+      masterRef: masterTip,
+      branchRef: 'worktree-7999-Infra-demo',
+      budgetMs: 0,
+    });
+    assert.deepEqual(
+      findings.map((f) => [f.path, f.unsound, f.attributed, f.plans]),
+      [
+        ['hot.py', 'budget-exhausted', undefined, undefined],
+        ['lib/deep/cold.py', 'budget-exhausted', undefined, undefined],
+      ],
+    );
+    const warn = unsoundWarnBlock(findings, { masterRef: 'masterbr' });
+    assert.match(warn, /did NOT check 2 candidate file\(s\)/);
+    assert.match(warn, /time budget/);
+    assert.match(warn, /NO verdict, which is not the same as a clean one/);
+    assert.match(warn, /Nothing here blocks the land/);
+    assert.match(warn, /hot\.py \(\d+ lines removed from masterbr\)/);
+    assert.doesNotMatch(warn, /SHALLOW/, 'a budget stop is not blamed on clone depth');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan 4641 — a budget spent MID-WAY leaves every file either correctly attributed or marked unchecked', () => {
+  const { dir, masterTip } = deepHistoryFixture();
+  try {
+    const opts = { masterRef: masterTip, branchRef: 'worktree-7999-Infra-demo', groupChars: 1 };
+    const full = new Map(detectLandedReversion(dir, opts).map((f) => [f.path, f]));
+    // An injected clock that reads 0 for its first `limit` readings and then jumps far past the
+    // budget. Which reading lands between the two groups is an implementation detail, so the
+    // test searches for a limit that splits them instead of pinning a call count.
+    let mixed = null;
+    for (let limit = 1; limit <= 40 && !mixed; limit++) {
+      let reads = 0;
+      const now = () => (reads++ < limit ? 0 : 1e12);
+      const got = detectLandedReversion(dir, { ...opts, budgetMs: 1000, now });
+      const spent = got.filter((f) => f.unsound === 'budget-exhausted');
+      if (spent.length && spent.length < got.length) mixed = got;
+    }
+    assert.ok(mixed, 'some clock reading splits the two groups');
+    assert.equal(mixed.length, full.size, 'no file vanishes from the report');
+    for (const f of mixed) {
+      if (f.unsound) assert.equal(f.unsound, 'budget-exhausted');
+      else assert.deepEqual(f, full.get(f.path), 'a file the budget reached is fully attributed');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan 4641 — unsoundWarnBlock: shallow-only output is unchanged; budget rows are capped', () => {
+  const shallow = [{ path: 'a/b.py', removedLines: 56, unsound: 'shallow-history' }];
+  const over = Array.from({ length: MAX_RENDERED_FILES + 3 }, (_, i) => ({
+    path: `d/f${i}.json`,
+    removedLines: 30,
+    unsound: 'budget-exhausted',
+  }));
+  const shallowOnly = unsoundWarnBlock(shallow);
+  assert.doesNotMatch(shallowOnly, /did NOT check/);
+  assert.match(shallowOnly, /could NOT judge 1 file\(s\) — this is a SHALLOW clone/);
+  const both = unsoundWarnBlock([...shallow, ...over]);
+  assert.ok(both.startsWith(shallowOnly), 'the shallow paragraph is byte-identical, first');
+  assert.match(both, new RegExp(`did NOT check ${over.length} candidate file`));
+  assert.match(both, /d\/f0\.json/);
+  assert.doesNotMatch(both, new RegExp(`d/f${MAX_RENDERED_FILES}\\.json`));
+  assert.match(both, /… and 3 more files/);
+});
+
+test('plan 4641 — a raw NUL inside a patch does not cut the commit record short', () => {
+  // scripts/done-worktree-lib.mjs carries a literal NUL in a string, past git's 8,000-byte binary
+  // sniff, so git prints it as text. Splitting records on EVERY NUL dropped everything git printed
+  // after it in that commit — every other candidate's block, in the batched walk.
+  const patch = [
+    '',
+    'diff --git a/a.mjs b/a.mjs',
+    '--- a/a.mjs',
+    '+++ b/a.mjs',
+    '@@ -1,0 +2 @@',
+    "+const SEP = '\0no-prices';",
+    'diff --git a/b.mjs b/b.mjs',
+    '--- a/b.mjs',
+    '+++ b/b.mjs',
+    '@@ -1,0 +2 @@',
+    '+added_after_the_nul',
+    '',
+  ].join('\n');
+  const out = `${LOG_RECORD_SEP}abc123\x1f4100: land\n${patch}${LOG_RECORD_SEP}def456\x1f4101: next\n`;
+  const records = splitLogRecords(out);
+  assert.deepEqual(
+    records.map((r) => r.sha),
+    ['abc123', 'def456'],
+  );
+  assert.deepEqual([...patchBlocksByPath(records[0].patch).keys()], ['a.mjs', 'b.mjs']);
+  assert.deepEqual(
+    [...parseAttributionLog(out)[0].added].sort(),
+    ["const SEP = '\0no-prices';", 'added_after_the_nul'].sort(),
+  );
+});
+
+test('plan 4641 — walkPathspecs collapses deep directories, never past a top-level one', () => {
+  assert.deepEqual(walkPathspecs(['a/b/c/x.json', 'a/b/c/y.json', 'a/b/d/z.json'], 8), [
+    'a/b/c',
+    'a/b/d',
+  ]);
+  assert.deepEqual(walkPathspecs(['a/b/c/x.json', 'a/b/d/z.json'], 1), ['a/b']);
+  assert.deepEqual(walkPathspecs(['root.md', 'scripts/x.mjs', 'backend/y.py'], 1), [
+    'backend',
+    'root.md',
+    'scripts',
+  ]);
+  assert.deepEqual(walkPathspecs(['a/b/x', 'a/y'], 8), ['a'], 'a covered prefix is dropped');
+});
+
+test('plan 4641 — parseNameOnlyWalk caps each file at its OWN depth; patchBlocksByPath keys by path', () => {
+  const rec = (sha, subject, names) =>
+    `${LOG_RECORD_SEP}${sha}\x1f${subject}\n\n${names.join('\n')}\n`;
+  const out =
+    rec('aaa1', '4001: x', ['f.py', 'g.py', 'other.py']) +
+    rec('bbb2', '4002: y', ['f.py']) +
+    rec('ccc3', 'no id', ['g.py']);
+  const walk = parseNameOnlyWalk(out, new Set(['f.py', 'g.py']), 1);
+  assert.deepEqual(walk.commitsByPath.get('f.py'), ['aaa1']);
+  assert.deepEqual(walk.commitsByPath.get('g.py'), ['aaa1']);
+  assert.equal(walk.commitsByPath.has('other.py'), false);
+  assert.equal(walk.subjects.get('aaa1'), '4001: x');
+
+  const blocks = patchBlocksByPath(
+    [
+      'diff --git a/sp ace b/x.py b/sp ace b/x.py',
+      '+one_line_here',
+      'diff --git a/q.py b/q.py',
+      '+two_line_here',
+      '',
+    ].join('\n'),
+  );
+  assert.deepEqual([...blocks.keys()], ['sp ace b/x.py', 'q.py'], 'a path holding " b/" keys');
+
+  assert.deepEqual(
+    groupByPathspecChars([{ path: 'aaaa' }, { path: 'bbbb' }, { path: 'cc' }], 9).map((g) =>
+      g.map((c) => c.path),
+    ),
+    [['aaaa'], ['bbbb', 'cc']],
+  );
+});
+
+// --- plan 4641 fix-now round: every PRINTED surface is bounded on a mass-deletion land -------
+
+const syntheticFindings = (n) =>
+  Array.from({ length: n }, (_, i) => ({
+    path: `backend/data/run-${i % 7}/records/file-${i}.json`,
+    removedLines: 120,
+    attributed: 100,
+    plans: [
+      { id: String(4400 + (i % 3)), sha: `${'a'.repeat(8)}${i}`, subject: 'land a run', lines: 80 },
+      { id: '4500', sha: 'b'.repeat(9), subject: 'touch up', lines: 20 },
+    ],
+  }));
+
+test('plan 4641 — 4,000 findings render a BOUNDED advisory: first files, a count, per-plan totals', () => {
+  const findings = syntheticFindings(4000);
+  const reason = reversionPreflightReason(findings, { masterRef: 'masterbr' });
+  assert.ok(reason.length < 8000, `report is ${reason.length} chars, must stay a few KB`);
+  assert.match(reason, /file-0\.json/);
+  assert.match(reason, new RegExp(`file-${MAX_RENDERED_FILES - 1}\\.json`));
+  assert.doesNotMatch(reason, new RegExp(`file-${MAX_RENDERED_FILES}\\.json`));
+  assert.match(reason, new RegExp(`… and ${4000 - MAX_RENDERED_FILES} more files`));
+  // Totals cover ALL 4,000 findings, not just the rendered rows.
+  assert.match(
+    reason,
+    /Culprit plans across all 4000 files: plan 4500 \(4000 files, 80000 lines\)/,
+  );
+  assert.match(reason, /plan 4400 \(1334 files, 106720 lines\)/);
+  assert.equal(findings.length, 4000, 'render-only: the findings array is untouched');
+});
+
+test('plan 4641 — at or under the file cap the advisory carries no overflow tail', () => {
+  const reason = reversionPreflightReason(syntheticFindings(MAX_RENDERED_FILES));
+  assert.doesNotMatch(reason, /more files|Culprit plans across/);
+  assert.match(reason, new RegExp(`file-${MAX_RENDERED_FILES - 1}\\.json`));
+});
+
+test('plan 4641 — the shallow paragraph is capped the same way past the file cap', () => {
+  const shallow = Array.from({ length: MAX_RENDERED_FILES + 5 }, (_, i) => ({
+    path: `s/f${i}.py`,
+    removedLines: 40,
+    unsound: 'shallow-history',
+  }));
+  const warn = unsoundWarnBlock(shallow);
+  assert.match(warn, new RegExp(`could NOT judge ${MAX_RENDERED_FILES + 5} file\\(s\\)`));
+  assert.doesNotMatch(warn, new RegExp(`s/f${MAX_RENDERED_FILES}\\.py`));
+  assert.match(warn, /… and 5 more files/);
+});
+
+test('plan 4641 — step-log lines name the REAL cause per kind and cap their path lists', () => {
+  const findings = [
+    { path: 'a.py', removedLines: 30, unsound: 'shallow-history' },
+    ...Array.from({ length: MAX_RENDERED_FILES + 2 }, (_, i) => ({
+      path: `b${i}.json`,
+      removedLines: 30,
+      unsound: 'budget-exhausted',
+    })),
+    { path: 'c.py', removedLines: 30, attributed: 30, plans: [] },
+  ];
+  const entries = reversionStepLogEntries(findings);
+  assert.equal(entries.length, 3, 'one line per kind');
+  assert.match(
+    entries[0],
+    /^landed-reversion advisory UNSOUND \(shallow clone, no culprits nameable\): 1 file\(s\) — a\.py$/,
+  );
+  assert.match(entries[1], /^landed-reversion advisory UNCHECKED \(time budget spent/);
+  assert.match(entries[1], new RegExp(`: ${MAX_RENDERED_FILES + 2} file\\(s\\) — b0\\.json, `));
+  assert.match(entries[1], / \(\+2 more\)$/);
+  assert.doesNotMatch(entries[1], /shallow/, 'a spent budget is never blamed on clone depth');
+  assert.match(entries[2], /^landed-reversion advisory \(not a halt\): 1 file\(s\) — c\.py$/);
+  // done-worktree's DRY-run fake supplies bare `{ path }` findings; they log as sound.
+  assert.deepEqual(reversionStepLogEntries([{ path: 'x.py' }]), [
+    'landed-reversion advisory (not a halt): 1 file(s) — x.py',
+  ]);
+  assert.deepEqual(reversionStepLogEntries([]), []);
+});
+
+// --- plan 4641 review round 1: budget on the per-file path, floor before "unchecked", and
+// fail-open PER GROUP. Every fault below is injected through `runGit`; no wall clock is read.
+
+// A real git runner with the same contract as the module's own: (wtPath, args, { input, timeout }).
+// `fault(args, opts)` may return an Error to throw INSTEAD of running git.
+function faultyGit(fault, calls = []) {
+  return (wtPath, args, opts = {}) => {
+    calls.push({ args, opts });
+    const err = fault(args, opts);
+    if (err) throw err;
+    return execFileSync('git', ['-C', wtPath, ...args], {
+      encoding: 'utf8',
+      input: opts.input,
+      maxBuffer: 256 * 1024 * 1024,
+    });
+  };
+}
+const timeoutErr = () => Object.assign(new Error('spawnSync git ETIMEDOUT'), { code: 'ETIMEDOUT' });
+const gitFailErr = () => Object.assign(new Error('fatal: simulated git failure'), { status: 128 });
+const isPerFileLog = (args) => args[0] === 'log' && args.includes('-n');
+const isBatchedLog = (args) => args.includes('--no-walk=unsorted');
+
+test('plan 4878 T0 — generated-data removals are counted and skip history; deleted scripts are walked', () => {
+  const dir = initFixtureRepo();
+  try {
+    const store = 'data/derived';
+    writeFileSync(
+      join(dir, 'coord.config.json'),
+      JSON.stringify({ handoffDir: 'docs/handoff', derivedShardDirs: [store] }),
+    );
+    const deleted = `${store}/_meta.json`;
+    const modified = `${store}/retained.json`;
+    const script = 'scripts/deleted.mjs';
+    const data = (text) => `data ${Buffer.byteLength(text)}\n${text}\n`;
+    const landed = BODY + landedBlock(7101);
+    // One import builds both real refs and the deletion/modification history.
+    execFileSync('git', ['-C', dir, 'fast-import', '--quiet'], {
+      input: [
+        'commit refs/heads/masterbr\nmark :1\n',
+        'committer t <t@t> 1700000000 +0000\n',
+        data('7101: land files'),
+        ...[deleted, modified, script].flatMap((path) => [
+          `M 100644 inline ${path}\n`,
+          data(landed),
+        ]),
+        'commit refs/heads/worktree-7998-Infra-demo\n',
+        'committer t <t@t> 1700000001 +0000\n',
+        data('7998: demote a copy and remove script'),
+        'from :1\n',
+        `D ${deleted}\nD ${script}\nM 100644 inline ${modified}\n`,
+        data(BODY),
+      ].join(''),
+    });
+    const masterTip = 'masterbr';
+    for (const batch of [false, true]) {
+      const calls = [];
+      const logs = [];
+      const findings = detectLandedReversion(dir, {
+        masterRef: masterTip,
+        branchRef: 'worktree-7998-Infra-demo',
+        batch,
+        log: (line) => logs.push(line),
+        runGit: faultyGit(() => null, calls),
+      });
+      assert.deepEqual(
+        findings.map((f) => f.path),
+        [script],
+      );
+      const history = calls.filter((c) => c.args.includes('log'));
+      assert.ok(history.length > 0);
+      assert.ok(
+        history.every((c) =>
+          [deleted, modified].every(
+            (path) => !c.args.includes(path) && !(c.opts.input || '').includes(path),
+          ),
+        ),
+      );
+      assert.deepEqual(logs, ['landed-reversion: skipped 2 generated-data path(s) (coord.config)']);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan 4641 r1 — every per-file git call carries the remaining budget, and a timeout there marks the file unchecked', () => {
+  const { dir, masterTip } = deepHistoryFixture();
+  try {
+    const opts = { masterRef: masterTip, branchRef: 'worktree-7999-Infra-demo', batch: false };
+    const calls = [];
+    const clean = detectLandedReversion(dir, {
+      ...opts,
+      runGit: faultyGit(() => null, calls),
+    });
+    assert.equal(clean.length, 2, 'control: both files are findings with no fault');
+    const perFile = calls.filter((c) => c.args[0] === 'diff' || isPerFileLog(c.args));
+    assert.equal(perFile.length, 4, 'one diff + one log per file');
+    for (const c of perFile) {
+      assert.ok(
+        Number.isInteger(c.opts.timeout) && c.opts.timeout > 0,
+        `${c.args[0]} has a timeout`,
+      );
+    }
+
+    for (const fault of [isPerFileLog, (args) => args[0] === 'diff']) {
+      const got = detectLandedReversion(dir, {
+        ...opts,
+        runGit: faultyGit((args) => (fault(args) ? timeoutErr() : null)),
+      });
+      assert.deepEqual(
+        got.map((f) => [f.path, f.unsound]),
+        [
+          ['hot.py', 'budget-exhausted'],
+          ['lib/deep/cold.py', 'budget-exhausted'],
+        ],
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan 4641 r1 — a history-walk timeout reports only files that cleared the removal floor', () => {
+  const dir = initFixtureRepo();
+  try {
+    // pad.md loses 30 lines on numstat, but every one is a pure RE-INDENT (plan 3394 CLASS 2b),
+    // so its net removal is zero and the floor drops it before any history walk.
+    const rows = (indent) =>
+      Array.from({ length: 30 }, (_, i) => `${indent}pad_row_number_${i} = ${i}`).join('\n') + '\n';
+    writeFileSync(join(dir, 'pad.md'), rows('    '));
+    writeFileSync(join(dir, 'hot.py'), BODY);
+    commit(dir, 'base');
+    checkout(dir, '-b', 'masterbr');
+    writeFileSync(join(dir, 'hot.py'), BODY + landedBlock(7101));
+    const masterTip = commit(dir, '7101: land a block on hot.py');
+    checkout(dir, '-b', 'worktree-7998-Infra-demo', masterTip);
+    writeFileSync(join(dir, 'pad.md'), rows('  '));
+    writeFileSync(join(dir, 'hot.py'), BODY);
+    commit(dir, '7998: re-indent pad.md, drop the hot.py block');
+
+    const opts = { masterRef: masterTip, branchRef: 'worktree-7998-Infra-demo' };
+    assert.deepEqual(
+      detectLandedReversion(dir, opts).map((f) => f.path),
+      ['hot.py'],
+      'control: pad.md is never a finding',
+    );
+    const got = detectLandedReversion(dir, {
+      ...opts,
+      runGit: faultyGit((args) => (isBatchedLog(args) ? timeoutErr() : null)),
+    });
+    assert.deepEqual(
+      got.map((f) => [f.path, f.unsound]),
+      [['hot.py', 'budget-exhausted']],
+      'pad.md needed no attribution, so it is not counted as unchecked',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan 4641 r1 — a failed batched group is retried per file; other groups keep their findings', () => {
+  const { dir, masterTip } = deepHistoryFixture();
+  try {
+    const opts = { masterRef: masterTip, branchRef: 'worktree-7999-Infra-demo', groupChars: 1 };
+    const clean = detectLandedReversion(dir, opts);
+    const touchesHot = (args, o) => (o.input || '').includes('hot.py') || args.at(-1) === 'hot.py';
+
+    // The hot.py group's batched history walk fails: hot.py is retried on its own and matches.
+    const retried = detectLandedReversion(dir, {
+      ...opts,
+      runGit: faultyGit((args, o) =>
+        isBatchedLog(args) && touchesHot(args, o) ? gitFailErr() : null,
+      ),
+    });
+    assert.deepEqual(retried, clean);
+
+    // Phase A itself fails: every file goes per-file and the answer is unchanged.
+    const noWalk = detectLandedReversion(dir, {
+      ...opts,
+      runGit: faultyGit((args) => (args.includes('--name-only') ? gitFailErr() : null)),
+    });
+    assert.deepEqual(noWalk, clean);
+
+    // hot.py fails batched AND per-file: it is reported attribution-failed, cold.py survives.
+    const bothFail = detectLandedReversion(dir, {
+      ...opts,
+      runGit: faultyGit((args, o) =>
+        (isBatchedLog(args) || isPerFileLog(args)) && touchesHot(args, o) ? gitFailErr() : null,
+      ),
+    });
+    assert.deepEqual(
+      bothFail.map((f) => [f.path, f.unsound ?? null]),
+      [
+        ['hot.py', 'attribution-failed'],
+        ['lib/deep/cold.py', null],
+      ],
+    );
+    assert.deepEqual(bothFail[1], clean[1], "cold.py's finding is not thrown away");
+
+    const warn = unsoundWarnBlock([bothFail[0]], { masterRef: 'masterbr' });
+    assert.match(warn, /could NOT check 1 candidate file\(s\) — a git call failed/);
+    assert.doesNotMatch(warn, /SHALLOW|time budget/);
+    assert.deepEqual(reversionStepLogEntries([bothFail[0]]), [
+      'landed-reversion advisory UNCHECKED (a git call failed, no verdict): 1 file(s) — hot.py',
+    ]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

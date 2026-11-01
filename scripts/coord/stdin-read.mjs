@@ -1,3 +1,4 @@
+import { sleepSync } from './sync-sleep.mjs';
 // scripts/coord/stdin-read.mjs — the ONE synchronous stdin reader for every hook and CLI in this
 // repo that consumes a piped payload (plan 2615).
 //
@@ -55,20 +56,6 @@ const TRANSIENT_STDIN_ERRNOS = new Set(['EAGAIN', 'EWOULDBLOCK', 'EINTR']);
 // Exported so tests and any future triage script name it in one place.
 export const STDIN_DIAGNOSTIC_LOG = join(tmpdir(), 'coord-hook-stdin-errors.log');
 const STDIN_DIAGNOSTIC_MAX_BYTES = 1024 * 1024; // rotate rather than grow unbounded
-
-// Synchronous sleep. Atomics.wait on a throwaway SharedArrayBuffer is the standard main-thread
-// sync sleep in Node (allowed here, unlike in a browser); there is no async option — every
-// consumer of this module is a synchronous top-to-bottom script.
-//
-// Deliberately NOT imported from coord-git.mjs's identical helper (/sonnet-review high finding
-// on this plan's first cut): coord-git pulls in execFileSync, randomUUID, ensure-coord-reroute,
-// lock-path and child-env, and this module is loaded by hooks that run on EVERY user prompt —
-// real startup cost on the hot path to save two lines. The unbounded-hang risk that finding
-// cites (a NaN timeout coercing Atomics.wait to +Infinity) cannot arise here: the only argument
-// is the module constant above, never caller-supplied.
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
 
 // One line of JSON per failure, through coord-metrics.mjs's `appendJsonl` — this repo's ONE
 // append-only JSONL writer (mkdir + `ts` stamp + size rotation + swallow-every-error), which

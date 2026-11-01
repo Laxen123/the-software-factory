@@ -2,5 +2,138 @@
   "handoffLayout": "sessions",
   "handoffDir": "docs/handoff",
   "operatorSpendCeilingUsd": 5,
-  "plugins": {}
+  "prePush": {
+    "steps": [
+      {
+        "name": "push-preflight",
+        "mode": "block",
+        "argv": [
+          "node",
+          "scripts/compute-push-diff.mjs",
+          "--preflight"
+        ],
+        "refs": "any",
+        "args": "refs-stdin",
+        "owner": "core"
+      },
+      {
+        "name": "main-tree-push-guard",
+        "mode": "block",
+        "argv": [
+          "node",
+          "scripts/hooks/main-tree-push-guard.mjs"
+        ],
+        "refs": "master",
+        "args": "refs-stdin",
+        "owner": "core",
+        "remoteUrl": true,
+        "refuseOn": [
+          3
+        ],
+        "skipEnv": "MAIN_TREE_CODE_PUSH_AUTHORIZED"
+      },
+      {
+        "name": "wiki-ledger-on-branch",
+        "mode": "block",
+        "argv": [
+          "node",
+          "scripts/hooks/wiki-ledger-on-branch.mjs"
+        ],
+        "refs": "worktree",
+        "args": "refs-stdin",
+        "owner": "core"
+      },
+      {
+        "name": "lint-plan-cost-forecast",
+        "mode": "block",
+        "argv": [
+          "node",
+          "scripts/lint-plan-cost-forecast.mjs"
+        ],
+        "refs": "any",
+        "args": "none",
+        "owner": "core"
+      },
+      {
+        "name": "lint-plan-index",
+        "mode": "print",
+        "argv": [
+          "node",
+          "scripts/lint-plan-index.mjs"
+        ],
+        "refs": "any",
+        "args": "none",
+        "owner": "core"
+      },
+      {
+        "name": "assert-posix-path-assertions",
+        "mode": "print",
+        "argv": [
+          "node",
+          "scripts/assert-posix-path-assertions.mjs"
+        ],
+        "refs": "any",
+        "args": "ranges",
+        "owner": "core"
+      },
+      {
+        "name": "assert-scripts-self-contained",
+        "mode": "print",
+        "argv": [
+          "node",
+          "scripts/assert-scripts-self-contained.mjs"
+        ],
+        "refs": "any",
+        "args": "ranges",
+        "owner": "core"
+      },
+      {
+        "name": "assert-lock-free-git-polls",
+        "mode": "print",
+        "argv": [
+          "node",
+          "scripts/assert-lock-free-git-polls.mjs"
+        ],
+        "refs": "any",
+        "args": "ranges",
+        "owner": "core"
+      },
+      {
+        "name": "lint-plan-priority",
+        "mode": "print",
+        "argv": [
+          "node",
+          "scripts/lint-plan-priority.mjs"
+        ],
+        "refs": "any",
+        "args": "changed-stdin",
+        "owner": "core",
+        "changed": "^(docs/superpowers/plans/|scripts/(lint-plan-priority|read-plan-stamps|build-index-lib)\\.mjs)"
+      },
+      {
+        "name": "wiki-size-lint",
+        "mode": "print",
+        "argv": [
+          "node",
+          "scripts/coord/wiki-size-lint.mjs"
+        ],
+        "refs": "any",
+        "args": "none",
+        "owner": "core",
+        "changed": "^wiki/"
+      },
+      {
+        "name": "wiki-log-lint",
+        "mode": "print",
+        "argv": [
+          "node",
+          "scripts/coord/wiki-log-lint.mjs"
+        ],
+        "refs": "any",
+        "args": "none",
+        "owner": "core",
+        "changed": "^wiki/log\\.md$"
+      }
+    ]
+  }
 }

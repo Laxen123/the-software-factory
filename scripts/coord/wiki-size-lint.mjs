@@ -6,11 +6,17 @@
 // pointer line. Past a few thousand pushed tokens, added text REDUCES recall of what
 // stays (attention dilution), so each region is budgeted deterministically:
 //
-//   injected head — a wiki/entities/** page wired to a loader: warn >8 KB, NEAR-CAP
-//                                                              warn ≥90% of 32 KB, FAIL >32 KB
+//   injected head — an entity or concept page with aliases or triggerPaths wired to a loader: warn >8 KB, NEAR-CAP
+//                                                              warn ≥90% of 32 KB, warn >32 KB
+//                                                              (plan 4403: NEVER a fail — no wiki
+//                                                              edit is refused on size; the loaders
+//                                                              cap what they SEND, 8 KB a page and
+//                                                              24 KB a prompt, and a weekly routine
+//                                                              tidies the biggest pages)
+//   unfolded     — an injected page over 8 KB with no fold marker: warn (plan 4403)
 //   folded tail  — warn >24 KB, no fail
 //   total file   — warn >64 KB (the one-Read ceiling), no fail
-//   pull page    — everything else (concepts, services, meta): warn >24 KB, no fail
+//   pull page    — everything else (concepts without aliases or triggerPaths, unwired entities, meta): warn >24 KB, no fail
 //   exempt       — wiki/log.md (journal), wiki/hot.md (own ≤500-word rule), wiki/index.md
 //
 // The NEAR-CAP band (plan 2487) is a SEVERITY split inside the injected warn, not a new
@@ -46,8 +52,9 @@
 //   (c) any wiki/entities/** page whose frontmatter carries a non-empty `aliases:` or
 //       `triggerPaths:` list                          (the plan-1254 loaders match on these;
 //                                                     `aliases: []` is an explicit waiver)
+//   (d) any wiki/concepts/** page with non-empty `aliases:` or `triggerPaths:` (subject/path loaders)
 //
-// Exit non-zero on any FAIL; warns print but never block. Rules doc: WIKI.md
+// Exit non-zero on any FAIL (only the `updated:` length rule is one); warns print but never block. Rules doc: WIKI.md
 // § "vetapp instance" → "Page budgets + structure rules". Wired as a diff-scoped
 // .husky/pre-push tier (fires only when the push touches wiki/**).
 //
@@ -60,17 +67,15 @@
 // claim, a mid-migration empty-cell state, old stall reports — reached the conversation as
 // if current.
 //
-//   above-fold body WARN — a wiki/entities/** page whose above-fold body exceeds
+//   above-fold body WARN — an entity or concept page with aliases or triggerPaths whose body above the fold exceeds
 //     FOLD_ABOVE_MAX_LINES non-blank lines. Warn-only, never a fail bucket.
 //
 // Four decisions, each load-bearing:
 //
-// 1. SCOPED BY PATH (`wiki/entities/**` minus the `-appendix.md` family), not by
-//    `cls === 'injected'`. Every loader's page
-//    root is under entities/ (loader-common scans platforms/inspectors/services;
-//    chain-wiki-loader chains; a per-record loader its own record pages; a project's own
-//    fixed-page loaders pin their one page) — nothing under wiki/concepts/** is injectable
-//    today. Scoping by
+// 1. SCOPED BY PATH (`wiki/entities/**` minus the `-appendix.md` family), plus
+//    `wiki/concepts/**` pages with non-empty `aliases:` or `triggerPaths:`, not by `cls === 'injected'`.
+//    The subject/path loaders scan platforms/inspectors/services and concepts with aliases or triggerPaths;
+//    chain and per-record loaders own their entity roots. Scoping entity pages by
 //    PATH rather than by the derived injected set is deliberate, and it still is even now
 //    that the two agree on chains: a path rule cannot be broken by a registry move. The gap
 //    it was working around is CLOSED (plan 4035) — `collectHookReferencedBasenames` now also
@@ -104,7 +109,7 @@
 // Pure functions are exported for scripts/coord/wiki-size-lint.test.mjs; main() runs only
 // when invoked directly.
 
-import { readdirSync, readFileSync, lstatSync } from 'node:fs';
+import { readdirSync, readFileSync, lstatSync, statSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -112,12 +117,15 @@ import {
   parseFrontmatterKeys,
   listWikiMarkdownFiles,
 } from './wiki-coverage-sweep.mjs';
-import { splitFrontmatter, splitFold } from './wiki-fold.mjs';
+import { splitFrontmatter, splitFold, ALL_CACHE_ROOTS, PAGE_SEND_CAP } from './wiki-fold.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
 
 export const KB = 1024;
 export const INJECTED_WARN = 8 * KB;
-export const INJECTED_FAIL = 32 * KB; // operator 2026-08-03: raised from 24 KB (plan 2618: 16 → 24)
+// The head size above which the lint says so loudly. plan 4403 (operator 2026-09-30): this was the
+// hard cap (16 → 24 KB plan 2618, → 32 KB 2026-08-03) and is now a WARNING threshold only; the name
+// is kept because the NEAR-CAP band is derived from it.
+export const INJECTED_FAIL = 32 * KB;
 export const PULL_WARN = 24 * KB;
 export const ONE_READ_CEILING = 64 * KB;
 // plan 2618: hard cap on the `updated:` frontmatter VALUE (bytes), all non-exempt classes.
@@ -128,18 +136,18 @@ export const LONG_LINE_WARN = 700;
 // Floored to a whole byte so the threshold, the reported limit, and the headroom arithmetic
 // are all integers (0.9 × 16384 = 14745.6).
 export const INJECTED_NEAR_CAP = Math.floor(INJECTED_FAIL * 0.9);
-// plan 4027: advisory bound on a wiki/entities/** page's ABOVE-FOLD body, in non-blank
+// plan 4027: advisory bound on the ABOVE-FOLD body of an entity or concept page with aliases or triggerPaths, in non-blank
 // lines. See the fold-structure rule in the header for the derivation (median of the seven
 // already-folded entity pages) and for why this is scoped by path and measured in lines.
 export const FOLD_ABOVE_MAX_LINES = 75;
-// plan 4027: the path prefix the fold-structure rule applies to — every loader's page root.
+// plan 4027: the entity path prefix the fold-structure rule applies to.
 export const FOLDABLE_PREFIX = 'wiki/entities/';
 // The warn `kind`s that ride BESIDE a size bucket rather than being one. A page can carry both
 // (an over-cap head that also has a long line), so any caller that means "the size verdict" must
 // filter these out — and filter on THIS set, not a hand-listed copy, so adding an advisory below
 // cannot silently leak into a size assertion (gpt-review 47bf11). The size kinds (`tail`,
 // `total`, and the bare bucket with no `kind`) are deliberately absent.
-export const ADVISORY_KINDS = new Set(['longLine', 'foldHead', 'foldMarkers']);
+export const ADVISORY_KINDS = new Set(['longLine', 'foldHead', 'foldMarkers', 'unfolded']);
 
 // plan 4027: the documented pull-on-demand suffix (WIKI.md § "Page budgets" rules 5-6) —
 // an appendix is a fold's DESTINATION, so the fold rule must not ask one to fold itself.
@@ -151,11 +159,17 @@ export const APPENDIX_SUFFIX = '-appendix.md';
 // APPENDIX-SIDE from the first write-back, so they are big BY DESIGN and no loader injects
 // one — all 14 in the vault classify `pull`, none is named in any scripts/hooks/** source
 // (13 sit under entities/ and are in this rule's path scope; qualifier-axes-appendix.md is
-// under concepts/ and was never in scope). Asking an appendix to fold would be asking the
-// destination to become its own tail; it would also have been 11 of 29 warns, i.e. well over
+// under concepts/ without aliases or triggerPaths and stays out of scope).
+// Concept pages with aliases or triggerPaths also fold.
+// Asking an appendix to fold would be asking the destination to become its own tail; it would also have been 11 of 29 warns, i.e. well over
 // a third of this rule's output landing on pages that are doing the right thing.
-export function isFoldable(rel) {
-  return String(rel).startsWith(FOLDABLE_PREFIX) && !String(rel).endsWith(APPENDIX_SUFFIX);
+export function isFoldable(rel, frontmatter = '') {
+  const path = String(rel);
+  return (
+    (path.startsWith(FOLDABLE_PREFIX) ||
+      (path.startsWith('wiki/concepts/') && hasInjectionTriggers(frontmatter))) &&
+    !path.endsWith(APPENDIX_SUFFIX)
+  );
 }
 
 // Repo-relative (forward-slash) paths exempt from any budget.
@@ -295,7 +309,7 @@ const REGISTRY_FILE_VALUE_RX = /\bfile:\s*['"]([\w][\w.-]*\.md)['"]/g;
 // `wiki-commit.mjs`'s `CHAIN_REGISTRY_REL` on purpose (review finding bd21d6): that module
 // IMPORTS this one, so reusing its constant would close an import cycle. The two are pinned
 // equal by a test in `wiki-size-lint.test.mjs`.
-export const CHAIN_REGISTRY_REL_FOR_LINT = 'scripts/wiki-chain-registry.mjs';
+export const CHAIN_REGISTRY_REL_FOR_LINT = 'scripts/project/wiki-chain-registry.mjs';
 
 const LOADER_DATA_MODULES = [
   {
@@ -352,6 +366,12 @@ export function collectHookReferencedBasenames(repoRoot) {
   return out;
 }
 
+function hasInjectionTriggers(frontmatter) {
+  return (
+    hasNonEmptyListKey(frontmatter, 'aliases') || hasNonEmptyListKey(frontmatter, 'triggerPaths')
+  );
+}
+
 // ── walk + classify ──────────────────────────────────────────────────────────
 
 // All wiki/**/*.md as repo-relative forward-slash paths, via the single-owner walk
@@ -371,12 +391,14 @@ export function listWikiPages(repoRoot) {
 // has none) — a page under it is injected by a file-derived loader, never named in a registry.
 export function classifyPage(rel, { frontmatter, hookBasenames, wikiRecordDir = null }) {
   if (EXEMPT.has(rel)) return 'exempt';
-  if (!rel.startsWith('wiki/entities/')) return 'pull'; // every loader targets entities/**
+  if (rel.startsWith('wiki/concepts/')) {
+    return hasInjectionTriggers(frontmatter) ? 'injected' : 'pull';
+  }
+  if (!rel.startsWith('wiki/entities/')) return 'pull';
   if (wikiRecordDir && rel.startsWith(`${wikiRecordDir.replace(/\/+$/, '')}/`)) return 'injected';
   const basename = rel.slice(rel.lastIndexOf('/') + 1).toLowerCase();
   if (hookBasenames.has(basename)) return 'injected'; // named in a loader registry
-  if (hasNonEmptyListKey(frontmatter, 'aliases')) return 'injected';
-  if (hasNonEmptyListKey(frontmatter, 'triggerPaths')) return 'injected';
+  if (hasInjectionTriggers(frontmatter)) return 'injected';
   return 'pull';
 }
 
@@ -558,12 +580,14 @@ export function classifyAndBucketPage(repoRoot, rel, hookBasenames, wikiRecordDi
   const sizeExtras = [];
   let injectedHead = text;
   let rawInjectedHead = rawText;
+  let rawHasFold = false;
   if (cls === 'injected') {
     const { head } = splitFold(text, { scanFrom: frontmatter.end });
     injectedHead = head;
     const rawFold = splitFold(rawText, { scanFrom: rawFrontmatterEnd });
     rawInjectedHead = rawFold.head;
     const headBytes = lfNormalizedByteLength(Buffer.from(rawFold.head, 'latin1'));
+    rawHasFold = rawFold.head.length < rawText.length;
     const tailBytes = lfNormalizedByteLength(Buffer.from(rawFold.tail, 'latin1'));
     page = { rel, size: headBytes, totalSize: size, tailBytes, cls };
     if (tailBytes > PULL_WARN) {
@@ -578,7 +602,7 @@ export function classifyAndBucketPage(repoRoot, rel, hookBasenames, wikiRecordDi
   // path reads it, so it reaches the pre-push tier and wiki-commit's write-time check
   // identically — the same single-owner reasoning the size rules already follow. Scoped by
   // PATH, not by `cls`, for the reason given in the header's decision 1.
-  if (isFoldable(rel)) {
+  if (isFoldable(rel, frontmatter.raw)) {
     const fold = aboveFoldBody(text, { bodyStart: frontmatter.end });
     if (fold.lines > FOLD_ABOVE_MAX_LINES) {
       sizeExtras.push({
@@ -618,6 +642,11 @@ export function classifyAndBucketPage(repoRoot, rel, hookBasenames, wikiRecordDi
   if (cls === 'injected') {
     // plan 2618: the long-line advisory rides beside the size bucket (injected pages only).
     const extras = [...sizeExtras];
+    // plan 4403: an injected page over the 8 KB warn level with NO fold marker has its whole
+    // file as the head; the loaders now truncate it at the send cap, so say so at write time.
+    if (!rawHasFold && page.size > INJECTED_WARN) {
+      extras.push({ ...page, kind: 'unfolded', limit: INJECTED_WARN });
+    }
     // Byte-measured too, so it scans the RAW head view (same reason as above).
     const { count, first } = longBodyLines(rawInjectedHead, {
       bodyStart: Math.min(rawFrontmatterEnd, rawInjectedHead.length),
@@ -626,16 +655,35 @@ export function classifyAndBucketPage(repoRoot, rel, hookBasenames, wikiRecordDi
     if (count > 0) {
       extras.push({ ...page, kind: 'longLine', longLines: count, firstLongLine: first });
     }
-    if (page.size > INJECTED_FAIL)
-      return { page: { ...page, limit: INJECTED_FAIL }, bucket: 'fail', extras };
-    if (updatedFail) return { ...updatedFail, extras };
+    // plan 4403: a head past the old hard cap is a WARNING now (never a refusal), and rides
+    // beside an `updated:` FAIL in `extras` so fixing the fail does not hide it.
+    if (updatedFail) {
+      if (page.size >= INJECTED_NEAR_CAP) {
+        extras.push({
+          ...page,
+          limit: INJECTED_NEAR_CAP,
+          cap: INJECTED_FAIL,
+          nearCap: true,
+          overCap: page.size > INJECTED_FAIL,
+        });
+      } else if (page.size > INJECTED_WARN) {
+        extras.push({ ...page, limit: INJECTED_WARN });
+      }
+      return { ...updatedFail, extras };
+    }
     // plan 2487: ≥90% of the hard cap is still a WARN (never blocks — the bucket is
     // unchanged, so exit codes and every caller's fails/warns split behave as before), but
     // it carries `nearCap` + `cap` so formatBudgetWarning can say "you are about to be
     // REFUSED" instead of repeating the soft 8 KB budget line.
     if (page.size >= INJECTED_NEAR_CAP) {
       return {
-        page: { ...page, limit: INJECTED_NEAR_CAP, cap: INJECTED_FAIL, nearCap: true },
+        page: {
+          ...page,
+          limit: INJECTED_NEAR_CAP,
+          cap: INJECTED_FAIL,
+          nearCap: true,
+          overCap: page.size > INJECTED_FAIL,
+        },
         bucket: 'warn',
         extras,
       };
@@ -714,13 +762,16 @@ export const fmtKB = (n) => (n / KB).toFixed(1) + ' KB';
 // Returns { severity, message }; the caller prefixes its own tool name.
 export function formatBudgetWarning(w) {
   if (w.nearCap) {
+    // plan 4403: no edit is ever refused on size, so this never promises a refusal. It says
+    // what the reader actually gets: the loaders send only the first 8 KB of any head.
     return {
       severity: 'NEAR-CAP',
       message:
-        `${w.rel} — ${fmtKB(w.size)} head is ≥90% of the ${fmtKB(w.cap)} injected-page cap ` +
-        `(${w.cap - w.size} bytes of headroom left). Relocate detail to the non-injected ` +
-        `tail below \`<!-- fold -->\` NOW (WIKI.md § "Page budgets") — at the cap ` +
-        `the next edit is REFUSED outright, with no bypass flag.`,
+        `${w.rel} — ${fmtKB(w.size)} head is ${w.overCap ? 'OVER' : '≥90% of'} the ` +
+        `${fmtKB(w.cap)} soft ceiling (no edit is refused on size). The loaders send only the ` +
+        `first ${fmtKB(PAGE_SEND_CAP)} of a head, so the rest never reaches a session: move dated ` +
+        `history below \`<!-- fold -->\` or leave it for the weekly wiki-tidy routine ` +
+        `(WIKI.md § "Page budgets").`,
     };
   }
   // plan 2618: the long-line advisory — a paragraph-sized entry on an injected page.
@@ -731,6 +782,17 @@ export function formatBudgetWarning(w) {
         `${w.rel} — ${w.longLines} body line(s) over ${LONG_LINE_WARN} bytes (first: line ` +
         `${w.firstLongLine.line}, ${w.firstLongLine.bytes} B). An injected-page entry is ONE ` +
         `line + a pointer; move the detail to the pointer target (WIKI.md § "Page budgets").`,
+    };
+  }
+  // plan 4403: an injected page over the 8 KB warn level with no fold marker at all.
+  if (w.kind === 'unfolded') {
+    return {
+      severity: 'UNFOLDED',
+      message:
+        `${w.rel} — ${fmtKB(w.size)} and no \`<!-- fold -->\` marker: the whole file is the ` +
+        `injected head, and the loaders cut it at ${fmtKB(PAGE_SEND_CAP)} per page. Draw the ` +
+        `split: current state above a standalone \`<!-- fold -->\` line, dated history below ` +
+        `(WIKI.md § "Page budgets").`,
     };
   }
   // plan 4027: the fold-structure advisory. The two shapes get different remedies — a page
@@ -799,7 +861,87 @@ export function formatBudgetFailure(f) {
   );
 }
 
-export function main() {
+// ── injected-bytes report (plan 4403, session decision S2) ───────────────────
+//
+// `--report` sums the marker files the loaders leave under their tmpdir roots: one JSON line
+// `{hook, bytes, at}` per page per context (loader-common `markInjected`), a legacy `1` for a
+// marker written without meta. Rows are per page per day: loads (distinct contexts that got
+// the page) and bytes pushed. Markers are best-effort and swept on compaction/session end, so
+// this is a floor on what was pushed, not a ledger.
+export function summarizeMarkers(roots = ALL_CACHE_ROOTS, { days = 30, now = Date.now() } = {}) {
+  const cutoff = now - days * 24 * 3600 * 1000;
+  const rows = new Map();
+  for (const root of roots) {
+    let sessions;
+    try {
+      sessions = readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const sess of sessions) {
+      if (!sess.isDirectory()) continue;
+      const dir = join(root, sess.name);
+      let names;
+      try {
+        names = readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const key of names) {
+        const file = join(dir, key);
+        let meta = null;
+        let at;
+        try {
+          at = statSync(file).mtimeMs;
+          const parsed = JSON.parse(readFileSync(file, 'utf8'));
+          if (parsed && typeof parsed === 'object') {
+            meta = parsed;
+            const t = Date.parse(parsed.at);
+            if (!Number.isNaN(t)) at = t;
+          }
+        } catch {
+          /* legacy `1` marker or unreadable: counted as a load with unknown bytes */
+        }
+        if (at === undefined || at < cutoff) continue;
+        const day = new Date(at).toISOString().slice(0, 10);
+        const hook = meta?.hook ?? '?';
+        const id = `${day}\t${hook}\t${key}`;
+        const row = rows.get(id) ?? { day, key, hook, loads: 0, bytes: 0 };
+        row.loads += 1;
+        row.bytes += Number(meta?.bytes) || 0;
+        rows.set(id, row);
+      }
+    }
+  }
+  return [...rows.values()].sort((a, b) => b.day.localeCompare(a.day) || b.bytes - a.bytes);
+}
+
+export function formatReport(rows) {
+  if (rows.length === 0) return 'wiki-size-lint --report: no loader markers found.';
+  const head = ['day', 'page', 'hook', 'loads', 'bytes'];
+  const body = rows.map((r) => [r.day, r.key, r.hook, String(r.loads), String(r.bytes)]);
+  const widths = head.map((h, i) => Math.max(h.length, ...body.map((r) => r[i].length)));
+  const line = (cells) =>
+    cells
+      .map((c, i) => c.padEnd(widths[i]))
+      .join('  ')
+      .trimEnd();
+  const total = rows.reduce((a, r) => a + r.bytes, 0);
+  const loads = rows.reduce((a, r) => a + r.loads, 0);
+  return [
+    line(head),
+    ...body.map(line),
+    `total: ${loads} load(s), ${total} bytes (${fmtKB(total)}) pushed`,
+  ].join('\n');
+}
+
+export function main(argv = process.argv.slice(2)) {
+  if (argv.includes('--report')) {
+    const i = argv.indexOf('--days');
+    const days = i >= 0 && Number(argv[i + 1]) > 0 ? Number(argv[i + 1]) : 30;
+    console.log(formatReport(summarizeMarkers(ALL_CACHE_ROOTS, { days })));
+    return;
+  }
   const repoRoot = process.cwd();
   const { pages, warns, failures } = lintWikiSizes(repoRoot);
   for (const w of warns) {

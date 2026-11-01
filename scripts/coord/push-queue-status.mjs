@@ -50,7 +50,8 @@ import { GLOBAL_VALUE_FLAGS } from './git-maintenance-guard.mjs';
 import { pwshExe, pwshCandidates } from './pwsh-exec.mjs';
 import {
   readTickets,
-  computeHolders,
+  computeHolderKeys,
+  holderKey,
   compareWaiting,
   defaultLowPromoteMs,
   effectiveTier,
@@ -244,12 +245,15 @@ export function summarize({
   const battery = classifyLock(batteryEntry, batteryError, batteryHolderDead);
   const overflow = classifyLock(overflowEntry, overflowError, overflowHolderDead);
 
-  // `live` exists for the holders/waiting DISPLAY split below. computeHolders re-runs the same
+  // `live` exists for the holders/waiting DISPLAY split below. computeHolderKeys re-runs the same
   // isLiveTicket boundary internally (it filters whatever it is given), so feeding it `live` is
   // merely harmless — the predicate still runs twice, in two call sites that must stay in
   // lockstep by convention (delta-review finding 3; test-queue.mjs owns the boundary either way).
   const live = (tickets ?? []).filter((t) => isLiveTicket(t, now, staleMs));
-  const holderPids = computeHolders(live, now, concurrency, staleMs);
+  // Split by (host, pid) — the queue's own admission identity (plan 4249 r3), so the display can
+  // never disagree with acquire(). The queue dir is per-machine (TEST_QUEUE_DIR is a test-isolation
+  // override; cross-host sharing is unsupported), so the host in the key is defensive only.
+  const holderKeys = computeHolderKeys(live, now, concurrency, staleMs);
   const byFifo = (a, b) => a.startedWaiting - b.startedWaiting || a.pid - b.pid;
   // Waiters are listed in the order they will actually be SERVED — tier first, then FIFO — via
   // the queue's own comparator (plan 2716). A local re-rolled sort here would drift from the
@@ -264,11 +268,11 @@ export function summarize({
         state: 'ok',
         concurrency,
         holders: live
-          .filter((t) => holderPids.has(t.pid))
+          .filter((t) => holderKeys.has(holderKey(t)))
           .sort(byFifo)
           .map((t) => describeTicket(t, now, { waiting: false })),
         waiting: live
-          .filter((t) => !holderPids.has(t.pid))
+          .filter((t) => !holderKeys.has(holderKey(t)))
           .sort((a, b) => compareWaiting(a, b, now, promoteMs))
           .map((t) => describeTicket(t, now)),
       };
@@ -430,11 +434,11 @@ export function formatStatus(s, { now = Date.now(), host = hostname() } = {}) {
   }
   lines.push(
     s.processes
-      ? // prePushHooks counts sh PROCESSES with pre-push on their command line — one push spawns
+      ? // prePushHooks counts sh pre-push wrappers and node push-guards-runner processes — one push spawns
         // several (husky wrapper + hook + subshells), so read it as a load gauge, not a push count.
         // Same for the git-push count: MSYS git chains cmd\git.exe -> mingw64\bin\git.exe, so one
         // push shows as ≥2 processes.
-        `processes:    ${s.processes.prePushHooks} pre-push shell(s) (≫ pushes: several per push), ${s.processes.landTestRuns} run-land-tests, ${s.processes.nodeTestRunners} node --test process(es), ${(s.processes.pushes ?? []).length} git-push process(es)`
+        `processes:    ${s.processes.prePushHooks} pre-push shell/runner(s) (≫ pushes: several per push), ${s.processes.landTestRuns} run-land-tests, ${s.processes.nodeTestRunners} node --test process(es), ${(s.processes.pushes ?? []).length} git-push process(es)`
       : 'processes:    (scan unavailable on this platform / failed — see queues above)',
   );
   for (const p of s.livePushes ?? []) {
@@ -497,7 +501,7 @@ export function scanProcesses({ _exec = execFileSync, _platform = process.platfo
     '$all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CommandLine,CreationDate);',
     '$tbl = @{}; foreach ($p in $all) { $tbl[[int64]$p.ProcessId] = $p };',
     '$procs = @($all | Where-Object { $_.CommandLine });',
-    "$hooks = @($procs | Where-Object { $_.Name -eq 'sh.exe' -and $_.CommandLine -like '*pre-push*' }).Count;",
+    "$hooks = @($procs | Where-Object { ($_.Name -eq 'sh.exe' -and $_.CommandLine -like '*pre-push*') -or ($_.Name -eq 'node.exe' -and $_.CommandLine -like '*push-guards-runner.mjs*') }).Count;",
     "$rlt = @($procs | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*run-land-tests*' }).Count;",
     "$nt = @($procs | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*--test*' }).Count;",
     "$roots = @('claude.exe','explorer.exe','cmd.exe','powershell.exe','pwsh.exe','WindowsTerminal.exe','services.exe','wininit.exe');",

@@ -1,3 +1,5 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/queue-heartbeat-ref.test.mjs (plan 2603)
 // New test FILE — justified as the name-pair of the new scripts/coord/queue-heartbeat-ref.mjs
 // module (plan 2530 growth valve: a genuinely new scripts/<name>.mjs module earns its own
@@ -8,7 +10,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -22,6 +24,9 @@ import {
   deleteHeartbeatRef,
   readHeartbeatRefs,
 } from './queue-heartbeat-ref.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // plan 338 (mirrors landing-queue.test.mjs): clear inherited GIT_* so temp-repo git ops
 // honour cwd, not the real repo.

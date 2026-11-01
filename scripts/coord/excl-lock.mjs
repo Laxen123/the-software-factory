@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // scripts/coord/excl-lock.mjs — the shared O_EXCL lockfile MECHANISM behind
-// `landing-lock.mjs` and `battery-lock.mjs` (plan 1678).
+// `battery-lock.mjs` and, until plan 5398 retired it, the same-PC seed lock (plan 1678).
 //
 // WHY: both locks independently hand-rolled the same low-level algorithm —
 // atomic `openSync(path, 'wx')` create, and a rename-then-unlink reap that
@@ -12,21 +12,21 @@
 //
 // SCOPE — deliberately narrow (plan 1678 constraint 1): this is ONLY the
 // file-level acquire/reap/release primitive. It knows nothing about:
-//   - what staleness ceiling applies (battery-lock: 60 min; landing-lock: 35
-//     min for its holder entries, 60s for its own meta-mutex) — the caller
+//   - what staleness ceiling applies (battery-lock: 60 min; the retired
+//     seed lock used 35 min for holder entries, 60s for its meta-mutex) — the caller
 //     decides staleness and only calls reapStaleExclusive once it has.
 //   - single-holder vs multi-holder registry semantics (battery-lock's token
-//     lock vs landing-lock's scoped registry behind a meta-mutex).
+//     lock vs the retired seed lock's scoped registry behind a meta-mutex).
 //   - the payload SHAPE (JSON entry vs a bare pid string) — payload is an
 //     already-serialized string; this module never parses it.
-// landing-lock's `registryVerdict` (scoped multi-holder contention) and
+// The retired seed lock's `registryVerdict` (scoped multi-holder contention) and
 // battery-lock's exit-code/token-ownership contract are NOT here and must
 // never move here — see each file's own header for why.
 //
 // CROSS-REPO DEPENDENCY ORDERING (plan 1678 constraint 2, spec-pass home
 // decision): this is a NEW `coordShare` member, not folded into `coord-git.mjs`
-// — `landing-lock.mjs` is byte-identical-synced to tandapp, and a new import
-// it takes on must be adopted by the sibling FIRST (or in the same beat), per
+// — the lock modules that import it are byte-identical-synced to tandapp, and a new import
+// they take on must be adopted by the sibling FIRST (or in the same beat), per
 // the coordShare dependency-ordering rule. `coord.config.json`
 // adds this file to tandapp's `adopt` list in the SAME commit that lands it here.
 // battery-lock is vetapp-only, so it stays a plain (non-adopted) canonical file.
@@ -40,6 +40,24 @@ import {
   unlinkSync,
   renameSync,
 } from 'node:fs';
+import { parseFlags } from './parse-flags.mjs';
+
+// Whole minutes since `iso`, clamped ≥0. null when `iso` can't be parsed.
+// Shared by the O_EXCL lock CLIs (battery-lock, install-lock) and the landing
+// queue's heartbeat-age reads; moved here from the retired same-PC seed lock (plan 5398).
+export function ageMinutes(iso, nowMs) {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return null;
+  return Math.max(0, Math.round((nowMs - t) / 60000));
+}
+
+// The cmd-shaped argv parser the lock CLIs share: the first positional is the
+// subcommand, flags follow the caller's own spec (unknown flags throw loudly).
+// There is no default spec: every caller passes its own flag surface (plan 5398 S1).
+export function parseLockArgs(argv, spec) {
+  if (!spec) throw new Error('parseLockArgs: a flag spec is required');
+  return parseFlags(argv, { ...spec, subcommand: true });
+}
 
 // Try once to atomically create `path` containing `contents` (an
 // already-serialized string — this module never parses or shapes the
@@ -70,11 +88,10 @@ export function tryCreateExclusive(path, contents) {
 //
 // Any OTHER read error (EACCES/EBUSY/EPERM — e.g. an AV/sync tool mid-scan,
 // per corruption-guard.mjs's own documented case) propagates as a thrown
-// exception rather than being folded into "free". Both callers already have
-// the right opposite fail-safe for this at their own boundary: landing-lock's
+// exception rather than being folded into "free". Both callers had
+// the right opposite fail-safe for this at their own boundary: battery-lock's
 // CLI wrapper turns an uncaught throw into exit 5 (fail CLOSED — never a
-// false ACQUIRE that could race two overlapping 🟥 seed lands); battery-lock's
-// CLI wrapper does the same, and `.husky/pre-push` already treats ANY
+// false ACQUIRE); the retired seed lock's wrapper did the same, and `.husky/pre-push` already treats ANY
 // non-zero battery-lock acquire exit (TIMEOUT=4 or error=5) as "run the
 // battery UNSERIALIZED" — so a thrown read error there degrades to
 // unserialized, never a skipped test and never a wedged push. Silently
@@ -98,7 +115,7 @@ export function readExclusive(path) {
 // either way, just retry the caller's acquire). A naive unlink+create lets
 // BOTH reapers unlink — the second deleting the FRESH lock the first just
 // recreated, which is precisely the double-reap race this function closes for
-// every caller (battery-lock's single-holder lock AND landing-lock's registry
+// every caller (battery-lock's single-holder lock AND, until plan 5398, the seed lock's registry
 // meta-mutex, both re-expressed on this same function — see plan 1678).
 // Returns true iff THIS call performed the reap.
 export function reapStaleExclusive(path, reaperTag) {

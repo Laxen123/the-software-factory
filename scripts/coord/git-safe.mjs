@@ -2,7 +2,7 @@
 // scripts/coord/git-safe.mjs — thin git passthrough that inherits the index.lock
 // retry behaviour of coord-git's gitWithLockRetry, for NON-Node callers that
 // shell out to git on the shared main `.git` (specifically the data-pipeline
-// `run-batch.py` phase-12 commit+push — the unprotected path behind the
+// `the retired batch driver` phase-12 commit+push — the unprotected path behind the
 // `batch_commit_races_main_git_ops` incident, plan 230 Task 2).
 //
 // Usage (drop-in for `git`):
@@ -18,14 +18,8 @@
 
 import { spawnSync } from 'node:child_process';
 import { constants as osConstants } from 'node:os';
-import { waitForIndexLock, sleepSync, GIT_MAXBUFFER } from './coord-git.mjs';
+import { waitForIndexLock, sleepSync, GIT_MAXBUFFER, LOCK_RX } from './coord-git.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
-
-// See coord-git.mjs LOCK_RX: deliberately no bare "File exists" alternative —
-// git's lock message ("Unable to create '…/index.lock': File exists.") is
-// already covered, and a standalone "File exists" could be an unrelated error.
-const LOCK_RX =
-  /index\.lock|Unable to create '.*\.lock'|another git process|Another git process seems to be running/i;
 
 const ATTEMPTS = Number(process.env.GIT_SAFE_ATTEMPTS) || 10;
 const DELAY_MS = Number(process.env.GIT_SAFE_DELAY_MS) || 500;
@@ -61,7 +55,7 @@ for (let i = 0; i < ATTEMPTS; i++) {
   lastStderr = res.stderr || '';
   // git terminated by a signal has status === null (res.signal names it). Node's
   // process.exit(null) coerces to 0 — a FALSE success that the caller (the
-  // run-batch phase-12 commit+push) would read as "git ran fine". Map a signal
+  // the retired batch driver commit+push) would read as "git ran fine". Map a signal
   // kill to the conventional 128+signo exit so it surfaces as a failure. (plan 378)
   if (res.status === null) {
     const signo = osConstants.signals[res.signal] || 0;

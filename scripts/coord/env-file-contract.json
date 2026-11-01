@@ -1,0 +1,114 @@
+[
+  {
+    "name": "utf8 bom",
+    "text": "\ufeffFOO=bar",
+    "expect": {
+      "FOO": "bar"
+    }
+  },
+  {
+    "name": "plain",
+    "text": "FOO=bar",
+    "expect": {
+      "FOO": "bar"
+    }
+  },
+  {
+    "name": "export",
+    "text": "export FOO=bar",
+    "expect": {
+      "FOO": "bar"
+    }
+  },
+  {
+    "name": "whitespace",
+    "text": " \texport\t _K2 \t= value \t",
+    "expect": {
+      "_K2": "value"
+    }
+  },
+  {
+    "name": "unmatched quote",
+    "text": "K2=abc\"",
+    "expect": {
+      "K2": "abc\""
+    }
+  },
+  {
+    "name": "double quotes",
+    "text": "FOO=\"quoted\"",
+    "expect": {
+      "FOO": "quoted"
+    }
+  },
+  {
+    "name": "single quotes",
+    "text": "FOO='single'",
+    "expect": {
+      "FOO": "single"
+    }
+  },
+  {
+    "name": "one pair",
+    "text": "FOO=\"\"quoted\"\"",
+    "expect": {
+      "FOO": "\"quoted\""
+    }
+  },
+  {
+    "name": "mismatched quotes",
+    "text": "FOO=\"value'",
+    "expect": {
+      "FOO": "\"value'"
+    }
+  },
+  {
+    "name": "inline hash",
+    "text": "FOO=abc # note",
+    "expect": {
+      "FOO": "abc # note"
+    }
+  },
+  {
+    "name": "blank",
+    "text": " \t",
+    "expect": {}
+  },
+  {
+    "name": "comment",
+    "text": "  # FOO=bar",
+    "expect": {}
+  },
+  {
+    "name": "bad key",
+    "text": "1BAD=x",
+    "expect": {}
+  },
+  {
+    "name": "bad punctuation",
+    "text": "BAD-KEY=x",
+    "expect": {}
+  },
+  {
+    "name": "empty",
+    "text": "FOO=",
+    "expect": {
+      "FOO": ""
+    }
+  },
+  {
+    "name": "repeat",
+    "text": "FOO=first\nexport FOO=last",
+    "expect": {
+      "FOO": "last"
+    }
+  },
+  {
+    "name": "crlf",
+    "text": "FOO=one\r\nBAR=two\r\n",
+    "expect": {
+      "FOO": "one",
+      "BAR": "two"
+    }
+  }
+]

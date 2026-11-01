@@ -15,7 +15,11 @@
 // (backend/scripts/lib/claude_hooks.py's _ACCOUNT_OVERRIDE_VARS) — either one, if dragged in
 // ambient from some imported module's dotenv load, makes the child bill a DIFFERENT account than
 // the session's own CLAUDE_CONFIG_DIR.
-const ACCOUNT_OVERRIDE_VARS = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'];
+// Exported for claude-env.test.mjs's drift test against the Python twin (plan 5383).
+export const ACCOUNT_OVERRIDE_VARS = Object.freeze([
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+]);
 
 /** `process.env` minus the account-override vars — the JS twin of clean_claude_env(). */
 export function cleanClaudeEnv(sourceEnv = process.env) {

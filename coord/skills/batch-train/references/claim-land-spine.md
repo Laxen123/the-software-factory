@@ -54,9 +54,9 @@ this determinism is what makes the review-marker gate, the deploy-check, and car
 reliable instead of ad hoc:
 
 1. **Preflight** — gates green, a recorded review marker present and un-stale, `FINDINGS_OPEN` clear.
-2. **Merge** into master — FIFO-serialized via the landing queue; a `🟥` seed-write land additionally
-   serializes against any OTHER `🟥` land touching an OVERLAPPING data shard-set (scoped mutex since
-   plan 1300 — disjoint-shard `🟥` lands and `🟩` lands merge freely).
+2. **Merge** into master — FIFO-serialized via the landing queue: only the queue head merges, and the
+   merge push is a plain non-fast-forward push that git refuses if master moved (plan 5398 retired the
+   scoped same-PC seed lock of plan 1300).
 3. **Deploy-check** — verifies the project's deploy story is consistent; **never deploys itself** (deploy
    stays a separate, operator-gated step where the project requires manual deploys).
 4. **Archive** the plan(s) (`move-plan … archive`) and extract any remaining carry-forwards into NEW

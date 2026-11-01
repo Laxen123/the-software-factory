@@ -31,16 +31,8 @@
 //      trusting the tail author never misfiled.
 //
 // `stripFrontmatter` (build-index-lib.mjs), `closeoutTailSpans`, `tailScopedBody`,
-// and `tailOnlyBlockedByLines` (all queue-drain.mjs) are IMPORTED here, not ported —
-// safe because both of those modules are on the tandapp coordShare adopt list
-// (byte-identical siblings), and an adopted module importing THIS one (not on that
-// list) would be the dangerous direction (ERR_MODULE_NOT_FOUND the moment tandapp
-// syncs); this file importing FROM an adopted module is not — nothing tandapp runs
-// ever resolves an import statement that lives only in this un-adopted file.
-// `queue-drain.mjs` still cannot import FROM this file (unchanged constraint — see
-// its own `BLOCKED_BY_LINE_RE` / `ARCHIVE_COMPLETED_RX` / `STRIKETHROUGH_RX`
-// comments), so its own twin extractor keeps its ported `BLOCKED_BY_LINE_RE` copy;
-// that literal is pinned identical to this file's own copy by cross-module test,
+// and `tailOnlyBlockedByLines` (all queue-drain.mjs) are imported here, not ported.
+// Duplicated blocker literals are pinned identical by cross-module tests,
 // the same pattern used for the two other ported literals below. The tail-scoping
 // WRAPPER and the tail-only multiset-diff algorithm, by contrast, are NOT ported
 // copies (plan 2543 — they used to be, independently, which is exactly the class of
@@ -48,11 +40,23 @@
 // file imports queue-drain.mjs's own `tailScopedBody`/`tailOnlyBlockedByLines`
 // directly, so there is only ONE tail-scoping algorithm in the repo, not two kept in
 // lockstep by a test alone.
-import { stripFrontmatter, splitFrontmatter } from './build-index-lib.mjs';
+import {
+  stripFrontmatter,
+  splitFrontmatter,
+  frontmatterEnd,
+  upsertFrontmatterKey,
+  claimedIdOfBasename,
+  readFrontmatterKey,
+  WAITING_BLOCKED_FOLDER,
+} from './build-index-lib.mjs';
 import {
   tailScopedBody as tailScopedBodyShared,
   tailOnlyBlockedByLines as tailOnlyBlockedByLinesShared,
 } from './queue-drain.mjs';
+// The shared DELETE twin of build-index-lib's upsertFrontmatterKey (its own header: "promote it
+// to the shared module the moment a second one appears" — build-index-lib is outside plan 4324's
+// scope, so it is imported from its current owner instead of copied a third time).
+import { removeFrontmatterKey } from './plan-adopt-branch.mjs';
 
 // A Blocked-by declaration line: optional `>` quote prefix, optional `**` bold, the
 // canonical `Blocked-by` token (hyphenated), an OPTIONAL parenthetical qualifier, a
@@ -288,6 +292,39 @@ function struckPlanIdInLines(lines) {
 const CODE_SPAN_RX = /`[^`\n]*`/g;
 const ISO_DATE_RX = /\b\d{4}-\d{2}-\d{2}\b/g;
 
+// plan 4324 (phantom blockers the new frontmatter mirror made VISIBLE as wrong links): two
+// more evidence-syntax shapes whose digits are never a plan reference, stripped the same way
+// as code spans and ISO dates above, before any numeral is grounded.
+//
+// (1) A hyphen/slash-JOINED token that starts with a LETTER — a branch name
+//     (`worktree-4288-FABLE-DQ-se-rerun-4281-booking-twin-cohort`), a path
+//     (`docs/superpowers/plans/ready/4313-x.md`, `src/util/x.mjs`), a record id
+//     (`record-087`). Every numeral inside it is part of a name, not a plan reference: plan 4288's
+//     line named its own branch and read back as "blocked by 4281". A token starting with a
+//     DIGIT is left alone, so the real forms survive: a plan basename `4313-FABLE-Pipe-x` (the
+//     basename cue below), an id list `1551/1552/1554`, a range `4300-4310`. `plan-4313` /
+//     `plans-4320` (the cue word joined straight to an id) is also left alone. The lookbehind
+//     keeps a match from starting mid-token (e.g. at `FABLE` inside `4313-FABLE-x`).
+const JOINED_NAME_TOKEN_RX = /(?<![\w./-])(?!plans?-\d)[A-Za-z][\w.]*(?:[-/][\w.]+)+/gi;
+// (2) A 19xx/20xx year written as part of a calendar date: next to a month name (English or
+//     Swedish, full or abbreviated — "October 2026", "31 Oct 2026", "Oct. 2026", "2026 oktober"),
+//     or a numeric day/month/year or year/month form ("28/09/2026", "2026/09", "2026-09"). A bare
+//     "2026" on its own is NOT stripped — nothing but the date context distinguishes it from
+//     plan 2026, so it keeps counting exactly as before.
+const MONTH_NAME_SRC =
+  '(?:jan(?:uary|uari)?|feb(?:ruary|ruari)?|mar(?:ch|s)?|apr(?:il)?|ma[yj]|jun[ei]?|jul[iy]?|' +
+  'aug(?:ust|usti)?|sept?(?:ember)?|okt(?:ober)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\.?';
+const YEAR_SRC = '(?:19|20)\\d{2}';
+const DATE_YEAR_RX = new RegExp(
+  [
+    `\\b${MONTH_NAME_SRC}(?:\\s+\\d{1,2}(?:st|nd|rd|th)?,?)?\\s+${YEAR_SRC}\\b`,
+    `\\b${YEAR_SRC}\\s+${MONTH_NAME_SRC}(?![\\w])`,
+    `\\b\\d{1,2}[./]\\d{1,2}[./]${YEAR_SRC}\\b`,
+    `\\b${YEAR_SRC}[-/.]\\d{1,2}\\b(?![-/.]\\d)`,
+  ].join('|'),
+  'gi',
+);
+
 // `\b` on both sides (plan 2417 fix during the corpus audit): without it a plain
 // `\d{3,}` also matches the digits inside "1000px"/"q80"-style tokens, since digits
 // and letters are both \w — a real false positive the OLD `\b(\d{3,})\b` avoided.
@@ -395,7 +432,9 @@ function lineBlockerIds(rawLine) {
   const text = rawLine
     .replace(STRIKETHROUGH_RX, ' ')
     .replace(CODE_SPAN_RX, ' ')
-    .replace(ISO_DATE_RX, ' ');
+    .replace(ISO_DATE_RX, ' ')
+    .replace(JOINED_NAME_TOKEN_RX, ' ')
+    .replace(DATE_YEAR_RX, ' ');
   const ids = [...stripParens(text).matchAll(ID_TOKEN_RX)].map((m) => m[0]);
   for (const span of allParenSpans(text)) ids.push(...cuedIdsInSpan(span));
   return ids;
@@ -428,6 +467,23 @@ function idsFromLines(lines, isPlanId, selfId) {
 }
 export function referencedBlockerIds(content, isPlanId, selfId = null) {
   return idsFromLines(blockedByLines(content), isPlanId, selfId);
+}
+
+/**
+ * Plan 4357: true iff a Blocked-by TEXT (the `--blocked-by` argument, or a Blocked-by line's
+ * body) names at least one real plan — an id the SAME extractor the promoter reads
+ * (`idsFromLines` / `lineBlockerIds`) yields, that `isPlanId` grounds, and that is not the
+ * plan's own id. A `waiting-blocked/` plan whose line fails this can never be promoted by
+ * `promoteWaitingBlocked` (it matches on plan ids only), so writers refuse it. Extra condition
+ * text beside an id is fine: the rule is "at least one plan id", not "only plan ids".
+ * @param {string|string[]} text one text, or an array of separate Blocked-by lines
+ * @param {(id:string)=>boolean} isPlanId
+ * @param {string|null} [selfId]
+ */
+export function blockedByNamesPlan(text, isPlanId, selfId = null) {
+  // an ARRAY is judged line by line (the promoter's shape), never joined into one raw line
+  const lines = Array.isArray(text) ? text.map(String) : [String(text ?? '')];
+  return idsFromLines(lines, isPlanId, selfId).length > 0;
 }
 
 /**
@@ -468,9 +524,54 @@ export function hasNonPlanGate(content) {
 // row, or no Status line at all) is conservatively "closed, not shipped".
 export const ARCHIVE_COMPLETED_RX = /^\*\*Status:\*\*\s*✅\s*COMPLETED\b/im;
 
-/** True iff an archived plan's raw body content carries the shipped stamp. */
+// plan 4502 S1: the ✅ COMPLETED stamp alone is not proof the blocking WORK was delivered —
+// done-worktree stamps it on EVERY archive (plan-body-state's stampArchivedStatus), so a plan
+// whose land carried none of its promised work still read "shipped" (the 3945 → 3925 incident:
+// 3945 carried 🟥 SEED-WRITE: YES, yet its merge touched no seed path, and 3925 auto-promoted
+// to ready/ on it). The land spine now records an OBJECTIVE delivery fact derived from the land
+// diff at archive time, as the frontmatter key below: `delivered`, `not-delivered`, or
+// `unverified` (the project could not establish delivery — fail closed, treated exactly like
+// `not-delivered`, so an undeterminable land never regains the legacy meaning). An absent
+// key is LEGACY (every archive before plan 4502, or a land whose project layer records no fact)
+// and keeps the old meaning — history is never re-judged (S3).
+export const DELIVERY_KEY = 'delivery';
+export const DELIVERY_DELIVERED = 'delivered';
+export const DELIVERY_NOT_DELIVERED = 'not-delivered';
+export const DELIVERY_UNVERIFIED = 'unverified';
+const DELIVERY_FACTS = new Set([DELIVERY_DELIVERED, DELIVERY_NOT_DELIVERED, DELIVERY_UNVERIFIED]);
+
+/** The archived plan's recorded delivery fact (`delivered` / `not-delivered` / `unverified`), or
+ * null when the frontmatter carries none (legacy). Any other value reads as null — an unknown
+ * spelling must not hold a dependent, and only the land spine writes this key. */
+export function readDeliveryFact(content) {
+  const v = readFrontmatterKey(String(content || ''), DELIVERY_KEY)
+    .trim()
+    .toLowerCase();
+  return DELIVERY_FACTS.has(v) ? v : null;
+}
+
+/** `content` with the land spine's delivery fact recorded in its frontmatter. Write-once: a body
+ * that already carries a valid fact is returned unchanged (a close-out re-run after a partial
+ * crash must not re-judge a fact an earlier run of the SAME land recorded), and a null fact (no
+ * project layer / undeterminable) writes nothing — absence is the legacy meaning. */
+export function withDeliveryFact(content, fact) {
+  if (!DELIVERY_FACTS.has(fact)) return content;
+  if (readDeliveryFact(content) !== null) return content;
+  return upsertFrontmatterKey(content, DELIVERY_KEY, fact);
+}
+
+/** True iff the archived plan's land was recorded as NOT delivering its promised work, or as
+ * unable to prove it did (`unverified`, fail closed). */
+export function isUndeliveredArchiveContent(content) {
+  const fact = readDeliveryFact(content);
+  return fact === DELIVERY_NOT_DELIVERED || fact === DELIVERY_UNVERIFIED;
+}
+
+/** True iff an archived plan's raw body content carries the shipped stamp AND its land was not
+ * recorded `delivery: not-delivered|unverified` (plan 4502 S1 — legacy archives without the
+ * key still count as shipped). */
 export function isShippedArchiveContent(content) {
-  return ARCHIVE_COMPLETED_RX.test(String(content || ''));
+  return ARCHIVE_COMPLETED_RX.test(String(content || '')) && !isUndeliveredArchiveContent(content);
 }
 
 /**
@@ -485,20 +586,38 @@ export function isShippedArchiveContent(content) {
  * @returns {(id:string)=>boolean}
  */
 export function makeArchiveIsShipped(relById, readFile) {
+  return makeArchiveContentPredicate(relById, readFile, isShippedArchiveContent);
+}
+
+/**
+ * The plan-4502 twin of makeArchiveIsShipped: a lazy, memoized `isUndelivered(id)` — true iff
+ * the archived plan's frontmatter records `delivery: not-delivered`. NOT a second shipped gate
+ * (makeArchiveIsShipped already folds the fact in); the promoter reads it only to ROUTE a
+ * dependent whose remaining blockers are exactly such archives to waiting-operator/, instead of
+ * leaving it asleep in waiting-blocked/ with nothing left that could ever wake it.
+ * @param {Map<string,string>} relById  plan id -> tracked relative path
+ * @param {(rel:string)=>string} readFile  reads a rel path to its raw content
+ * @returns {(id:string)=>boolean}
+ */
+export function makeArchiveIsUndelivered(relById, readFile) {
+  return makeArchiveContentPredicate(relById, readFile, isUndeliveredArchiveContent);
+}
+
+function makeArchiveContentPredicate(relById, readFile, test) {
   const cache = new Map();
-  return function isShipped(id) {
+  return function predicate(id) {
     if (cache.has(id)) return cache.get(id);
-    let shipped = false;
+    let hit = false;
     const rel = relById.get(id);
     if (rel) {
       try {
-        shipped = isShippedArchiveContent(readFile(rel));
+        hit = test(readFile(rel));
       } catch {
-        shipped = false; // race with a concurrent archive move, or unreadable — stay conservative
+        hit = false; // race with a concurrent archive move, or unreadable — stay conservative
       }
     }
-    cache.set(id, shipped);
-    return shipped;
+    cache.set(id, hit);
+    return hit;
   };
 }
 
@@ -548,4 +667,239 @@ export function classifyBlocked(content, statusOf, selfId = null, isShipped = ()
   const gate = gateFromText(textFromLines(lines));
   if (openIds.length > 0) return { kind: 'blocked', ids, openIds, gate };
   return { kind: gate ? 'review' : 'promotable', ids, openIds: [], gate };
+}
+
+// ── The blockedBy / blockedReason FRONTMATTER MIRROR (plan 4324) ─────────────────────────────
+//
+// A plan resting in waiting-blocked/ shows what it waits on in its frontmatter (the Obsidian /
+// VS Code "Properties" block), so the operator need not scroll to the body's `**Blocked-by:**`
+// line. The body line stays the ONE source of truth (the ~30 readers above key on it); these
+// two keys are a GENERATED MIRROR of it, the same pattern as stamp-plan-seedwrite.mjs's
+// `seedWrite` mirror of the SEED-WRITE banner:
+//
+//   blockedBy:     ["[[<blocker basename>]]", …] — one quoted Obsidian wikilink per plan id the
+//                  live Blocked-by line names, resolved to that plan's CURRENT basename (no
+//                  `.md`) across every status folder including archive/. Obsidian resolves a
+//                  wikilink by basename, so the link survives the blocker changing folders.
+//                  An id no tracked plan file claims (or that two different files claim) is
+//                  written as `"[[<id>]]"` and listed in `unresolvedIds` for the caller to
+//                  report. A live line naming NO plan id (a pure external gate) is written as
+//                  an EMPTY list `[]`, never omitted — so "both keys present" always means
+//                  exactly "waiting-blocked/ with a live Blocked-by line" (one predicate for the
+//                  drift check and the Obsidian column alike).
+//   blockedReason: the live Blocked-by text, `~~struck~~` spans and markdown emphasis removed,
+//                  one line, capped at BLOCKED_REASON_MAX characters with an ellipsis.
+//
+// "Live" = a declaration line (blockedByLines: frontmatter and close-out tails already scoped
+// out) with text left after its `~~struck~~` spans are removed that does not self-declare
+// cleared (`none` / `resolved` / `cleared` leading token — CLEARED_DECLARATION_RX below).
+//
+// Both keys are REMOVED from a plan outside waiting-blocked/ (any other status folder) and from
+// a waiting-blocked/ plan with no live Blocked-by line. Every writer that moves a plan into or
+// out of waiting-blocked/, or rewrites its Blocked-by line, calls `syncBlockedByMirror` below —
+// none re-derives the mirror — and `scripts/stamp-blocked-by.mjs --check` is the corpus-wide
+// drift backstop (it is also what catches a BLOCKER being renamed, which changes the basename a
+// dependent's wikilink must carry; see that script's header for why a rename is not chased from
+// the rename paths themselves).
+//
+// Plan-id extraction is the SAME design-A grammar every other consumer uses (`idsFromLines`,
+// plan 2417: top-level numerals count, a parenthetical numeral only when cued) — run with an
+// accept-all grounding predicate, so a named id that matches no plan file is surfaced as
+// unresolved instead of silently vanishing from the mirror.
+
+// A declaration line whose live text (struck spans already removed) LEADS with a
+// cleared-declaration token is inert: the runbook's own cleared-line template
+// (`**Blocked-by:** none — <id> landed <date> (<evidence>).`), `RESOLVED — …`, and the
+// strike-then-annotate idiom (`~~2123~~ CLEARED …`, whose live remainder leads with CLEARED).
+// The ONE copy: lint-stale-blocked.mjs imports it (its inert-line skip). queue-drain.mjs keeps its
+// own BLOCKED_NONE_RX / BLOCKED_CLEARED_RX on purpose — different semantics (`n/a` and a bare dash
+// count, `resolved` does not, and `cleared` is judged only AFTER id extraction).
+// Leading-anchored so evidence prose
+// that merely mentions the word never reads as a clearance.
+export const CLEARED_DECLARATION_RX = /^(?:none|resolved|cleared)\b/i;
+
+export const BLOCKED_BY_KEY = 'blockedBy';
+export const BLOCKED_REASON_KEY = 'blockedReason';
+export const BLOCKED_REASON_MAX = 160;
+
+/** The mirror's one-line reason text: the live Blocked-by text (already `~~struck~~`-stripped by
+ * `textFromLines`) with markdown emphasis markers removed, whitespace collapsed, and capped at
+ * `max` code points (an ellipsis replaces the overflow). Code points, not UTF-16 units, so a cap
+ * can never split an emoji's surrogate pair. */
+export function blockedReasonFromText(text, max = BLOCKED_REASON_MAX) {
+  const flat = String(text || '')
+    .replace(/\*\*|__/g, '')
+    .replace(/\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const chars = Array.from(flat);
+  if (chars.length <= max) return flat;
+  return `${chars
+    .slice(0, max - 1)
+    .join('')
+    .trimEnd()}…`;
+}
+
+/** Build an `id -> current basename (no .md)` resolver over a list of tracked plan paths (the
+ * `git ls-files docs/superpowers/plans/*.md` shape; any folder, archive/ included). The id a
+ * basename claims is read by build-index-lib's `claimedIdOfBasename` (the one shared rule, which
+ * also refuses a dateless legacy `2026-05-17-x.md` basename). An id claimed by two DIFFERENT
+ * basenames resolves to null (ambiguous — never guess). */
+export function makePlanBasenameResolver(planRels) {
+  const byId = new Map();
+  for (const rel of planRels || []) {
+    const file = String(rel).trim().split('/').pop();
+    if (!file.endsWith('.md')) continue;
+    const id = claimedIdOfBasename(file);
+    if (!id) continue;
+    if (!byId.has(id)) byId.set(id, new Set());
+    byId.get(id).add(file.slice(0, -'.md'.length));
+  }
+  const resolve = (id) => {
+    const hits = byId.get(String(id));
+    return hits && hits.size === 1 ? [...hits][0] : null;
+  };
+  // plan 4357: `has` = "some tracked plan file claims this id" (ambiguous ids included) — the
+  // `isPlanId` a writer passes to the shared extractor.
+  resolve.has = (id) => byId.has(String(id));
+  return resolve;
+}
+
+/** The LIVE Blocked-by declaration lines of raw plan content: `blockedByLines` minus any line
+ * that is empty once its struck spans are removed or that self-declares cleared
+ * (CLEARED_DECLARATION_RX). The ONE liveness notion the mirror, `stamp-blocked-by --check` and
+ * edit-plan's write-time rule share. */
+export function liveBlockedByLines(content) {
+  return blockedByLines(content).filter((line) => {
+    const live = textFromLines([line]);
+    return live && !CLEARED_DECLARATION_RX.test(live);
+  });
+}
+
+/**
+ * Compute the mirror a plan SHOULD carry, or null when it should carry none.
+ * @param {string} content raw plan content
+ * @param {object} opts
+ * @param {string} opts.folder   the plan's status folder (first segment under plans/; a category
+ *   subfolder does not change it — `waiting-blocked/infra/x.md` is `waiting-blocked`)
+ * @param {string|null} [opts.selfId] the plan's own id (never its own blocker)
+ * @param {(id:string)=>(string|null)} [opts.resolveBasename] id → current basename; only called
+ *   when a mirror is actually needed
+ * @param {(id:string)=>boolean} [opts.isPlanId] grounds each candidate id (plan 4357); an id it
+ *   rejects is not emitted into `blockedBy`. Defaults to accept-all.
+ * @returns {null | {blockedBy:string[], blockedReason:string, unresolvedIds:string[]}}
+ */
+export function computeBlockedByMirror(
+  content,
+  { folder, selfId = null, resolveBasename = () => null, isPlanId = () => true } = {},
+) {
+  if (folder !== WAITING_BLOCKED_FOLDER) return null;
+  // LIVE declaration lines only: a line that is empty once its struck spans are removed, or
+  // that self-declares cleared (CLEARED_DECLARATION_RX), names nothing this plan waits on.
+  const lines = liveBlockedByLines(content);
+  const text = textFromLines(lines);
+  if (!lines.length || !text) return null; // no LIVE line at all
+  const unresolvedIds = [];
+  // plan 4357: only ids that pass `isPlanId` are EMITTED (a pass id such as `20260929` from
+  // `pass 20260929-f1453a` is not a plan and must never become a wikilink); a rejected id is
+  // still reported in `unresolvedIds`.
+  const blockedBy = [];
+  for (const id of idsFromLines(lines, () => true, selfId)) {
+    if (!isPlanId(id)) {
+      unresolvedIds.push(id);
+      continue;
+    }
+    const base = resolveBasename(id);
+    if (!base) unresolvedIds.push(id);
+    blockedBy.push(`[[${base || id}]]`);
+  }
+  return { blockedBy, blockedReason: blockedReasonFromText(text), unresolvedIds };
+}
+
+// YAML flow-sequence of JSON-quoted strings — a JSON string is a valid YAML double-quoted
+// scalar, and the brackets inside `"[[…]]"` are then plain text, never YAML syntax.
+function yamlStringList(items) {
+  return `[${items.map((s) => JSON.stringify(s)).join(', ')}]`;
+}
+
+/**
+ * THE one writer-side entry point: return `content` with its blockedBy / blockedReason keys
+ * brought into agreement with its body and folder (set, updated, or removed). Pure and
+ * idempotent. A strip never fabricates a frontmatter block; a plan that needs a mirror but has
+ * no block gets a fresh one (build-index-lib's upsertFrontmatterKey contract — every real plan
+ * already has one).
+ * @param {string} content
+ * @param {object} opts
+ * @param {string} opts.folder   status folder the plan will occupy AFTER this write
+ * @param {string} [opts.basename] the plan's own file basename — its claimed id (build-index-lib's
+ *   `claimedIdOfBasename`, the same raw form the extractor yields) is excluded from its blockers
+ * @param {string|null} [opts.selfId] explicit own id; overrides `basename`
+ * @param {string[]|(()=>string[])} [opts.planRels] tracked plan paths for basename resolution —
+ *   a thunk is only invoked when a mirror is actually written (so a strip costs no `ls-files`)
+ * @returns {{content:string, changed:boolean, mirror:ReturnType<typeof computeBlockedByMirror>}}
+ */
+export function syncBlockedByMirror(
+  content,
+  { folder, basename = null, selfId = null, planRels = [] } = {},
+) {
+  const src = String(content ?? '');
+  const ownId =
+    selfId ?? (basename ? claimedIdOfBasename(String(basename).split('/').pop()) : null);
+  let resolver = null;
+  const resolveBasename = (id) => {
+    if (!resolver)
+      resolver = makePlanBasenameResolver(typeof planRels === 'function' ? planRels() : planRels);
+    return resolver(id);
+  };
+  const isPlanId = (id) => {
+    resolveBasename(id); // builds the resolver on first use
+    return resolver.has(id);
+  };
+  const mirror = computeBlockedByMirror(src, {
+    folder,
+    selfId: ownId,
+    resolveBasename,
+    isPlanId,
+  });
+  // plan 5364 (Finding 8): a justified exception to stampFrontmatterAxis (stamp-lib.mjs). That
+  // is the atomic one-plan commit+push spine that refuses in-progress/ and archive/; this is a
+  // PURE string transform shared by move-plan, edit-plan, the close-out promoter and the
+  // corpus-wide --check/--apply of stamp-blocked-by.mjs, which must cover every status folder
+  // (a key left behind in archive/ is drift). The frontmatter write cannot adopt the spine.
+  let out = src;
+  if (mirror) {
+    // gpt-review 2b6208: upsert replaces only the FIRST `key:` line, so a hand-duplicated key
+    // would keep a stale second copy (and a drift check comparing only the first would call it
+    // clean). Collapse each key to ONE line first — removing the earlier copies, keeping the last
+    // one's position — then upsert rewrites that line in place.
+    for (const key of [BLOCKED_BY_KEY, BLOCKED_REASON_KEY]) {
+      while (frontmatterKeyCount(out, key) > 1) out = removeFrontmatterKey(out, key);
+    }
+    out = upsertFrontmatterKey(out, BLOCKED_BY_KEY, yamlStringList(mirror.blockedBy));
+    out = upsertFrontmatterKey(out, BLOCKED_REASON_KEY, JSON.stringify(mirror.blockedReason));
+  } else {
+    for (const key of [BLOCKED_BY_KEY, BLOCKED_REASON_KEY]) {
+      while (frontmatterKeyCount(out, key) > 0) out = removeFrontmatterKey(out, key);
+    }
+  }
+  return { content: out, changed: out !== src, mirror };
+}
+
+// How many `<key>:` lines the leading frontmatter block carries (0 with no block). Same fence
+// rule (frontmatterEnd) and `^key:` line shape as upsertFrontmatterKey/removeFrontmatterKey, so
+// the three can never disagree on which line counts as the key's line.
+function frontmatterKeyCount(content, key) {
+  const lines = content.split(/\r?\n/);
+  const end = frontmatterEnd(lines);
+  if (end === -1) return 0;
+  let n = 0;
+  for (let i = 1; i < end; i++) if (lines[i].startsWith(`${key}:`)) n++;
+  return n;
+}
+
+/** Remove both mirror keys — the move-OUT-of-waiting-blocked/ shorthand for a writer that knows
+ * its destination is not waiting-blocked/ (done-worktree's close-out promoter). Equivalent to
+ * `syncBlockedByMirror(content, { folder: <any other folder> }).content`. */
+export function stripBlockedByMirror(content) {
+  return syncBlockedByMirror(content, { folder: '' }).content;
 }

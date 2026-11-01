@@ -1,7 +1,7 @@
 // scripts/landing-queue-board.test.mjs (plan 650)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -11,11 +11,15 @@ import {
   originLabel,
   renderTable,
   headLine,
+  main,
 } from './landing-queue-board.mjs';
 // Plan 2524 moved the width/box primitives to box-table.mjs, which owns their accounting cases
 // (box-table.test.mjs). Imported here only as the measuring stick for this board's alignment
 // assertions — duplicating those cases in this file is what the extraction was undoing.
 import { dispWidth } from './box-table.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // Fixed clock for every Waiting/head assertion below — the board must not be clock-dependent.
 const NOW = Date.parse('2026-07-26T20:00:00Z');
@@ -266,4 +270,17 @@ test('findScriptsFile: resolves against the REAL isolated-plan-repo.mjs fixture,
   } finally {
     repo.cleanup();
   }
+});
+
+test('an unavailable queue is never rendered as an empty queue', (t) => {
+  const output = [],
+    errors = [];
+  t.mock.method(console, 'log', (line) => output.push(line));
+  t.mock.method(console, 'error', (line) => errors.push(line));
+  assert.equal(
+    main({ readStatus: () => JSON.stringify({ entries: [], readFault: 'origin unavailable' }) }),
+    5,
+  );
+  assert.deepEqual(output, []);
+  assert.match(errors.join('\n'), /queue state unknown/);
 });

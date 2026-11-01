@@ -86,8 +86,57 @@ export function loadPytestMemoryBudget(
   const controllerPeakBytes = Number.isFinite(Number(parsed?.controllerPeakBytes))
     ? Math.max(0, Number(parsed.controllerPeakBytes))
     : 0;
-  return { ...parsed, perWorkerPeakBytes, controllerPeakBytes };
+  // perWorkerAggregateBytes (plan 4248 T4): the WORKER-ONLY aggregate peak (the controller subtree
+  // excluded) divided by the worker count — see measure-pytest-memory.mjs's
+  // `workerAggregatePeakBytes`. Optional — an older file without it normalizes to null and
+  // memoryDivisor below falls back to the max-single figure, so the old file shape keeps loading
+  // unchanged.
+  const aggregate = Number(parsed?.perWorkerAggregateBytes);
+  const perWorkerAggregateBytes = Number.isFinite(aggregate) && aggregate > 0 ? aggregate : null;
+  return { ...parsed, perWorkerPeakBytes, controllerPeakBytes, perWorkerAggregateBytes };
 }
+
+// memoryDivisor (plan 4248 T4) — THE one choice of what each worker is charged, shared by every
+// budget caller. Prefers the aggregate figure: spawn starvation (0xC0000142) is a function of the
+// box's aggregate commit, and the max-single figure charges every worker for one worker's worst
+// moment. `perWorkerAggregateBytes` is WORKER-ONLY (measure-pytest-memory.mjs's
+// `workerAggregatePeakBytes / workers` — the controller subtree is excluded from the sum before
+// it is divided), so BOTH branches now charge the controller's own fixed peak as an ADDITIONAL
+// term, exactly like the max-single branch always did. (Review fix, plan 4248: the aggregate
+// figure used to be `(controller + workers) / workers`, which spreads the controller's fixed cost
+// across the worker count and then, by returning `controllerBytes: 0` here, drops that cost
+// entirely from the total a caller computes — a run admitted at FEWER workers than the
+// measurement then undercounts the real controller-plus-N-workers commit.) Every consumer's
+// formula is now controller + N x per-worker-charge, on either branch.
+// Returns null for a missing budget or one without a usable divisor (CPU-only fallback).
+export function memoryDivisor(budget) {
+  const controller = Number.isFinite(budget?.controllerPeakBytes)
+    ? Math.max(0, budget.controllerPeakBytes)
+    : 0;
+  const aggregate = budget?.perWorkerAggregateBytes;
+  if (Number.isFinite(aggregate) && aggregate > 0) {
+    return { perWorkerBytes: aggregate, controllerBytes: controller, source: 'aggregate' };
+  }
+  const single = budget?.perWorkerPeakBytes;
+  if (Number.isFinite(single) && single > 0) {
+    return { perWorkerBytes: single, controllerBytes: controller, source: 'max-single' };
+  }
+  return null;
+}
+
+// BATTERY_PER_WORKER_BYTES (plan 4421) — the scripts battery's OWN per-worker memory charge: one
+// `node --test` file plus the git / nested-node children it spawns. The battery is not pytest:
+// charging it pytest's ~2.95 GB aggregate (memoryDivisor above — plan 4398 B2 did) sized a 16 GB
+// cloud sandbox's battery at 1-2 files at a time, and one or two slow files then froze a whole
+// chunk round (plan 4403's two GATE_NON_CONVERGENT bounces). 1.5 GB is a deliberately generous
+// ESTIMATE, not a measurement — a few hundred MB per file is the observed order, and the battery's
+// CPU ceiling (cores-1, node's own default width) is what binds on any box with this much headroom.
+// It lives HERE rather than in scripts/pytest-memory-budget.json because that file is regenerated
+// whole by scripts/measure-pytest-memory.mjs, which measures pytest only and would silently drop a [dangling-ok: project-side pytest measurer beside the project budget file]
+// battery key it does not know about. Charged with NO controller term (memoryWorkerBudget's third
+// argument stays 0): the `node --test` parent is a thin orchestrator, and each file's own children
+// are already inside the per-file charge.
+export const BATTERY_PER_WORKER_BYTES = 1_500_000_000;
 
 // controllerPeakBytes (plan 3954 review round 2) is the xdist CONTROLLER's own peak subtree RSS —
 // an ADDITIONAL, fixed cost every slot pays once before any worker even starts, not folded into

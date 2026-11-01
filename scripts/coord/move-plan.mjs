@@ -1,4 +1,15 @@
 #!/usr/bin/env node
+import { isCloudSession } from './session-env.mjs';
+import { recordCloudHandback } from './cloud-land-lib.mjs';
+import {
+  planStoreWrite as coordWrite,
+  readPlanSnapshotForWrite,
+  currentPlanIo,
+  enablePlanStoreTimings,
+  timedPhase,
+} from './plan-store-ref.mjs';
+import { validationPlanIo, readIntentClaims } from './board-view.mjs';
+import { preserveStoredStatus } from './plan-body-state.mjs';
 // scripts/move-plan.mjs  (plan 249, Task 4)
 // ONE-GO re-file of a plan between status subfolders. Replaces the multi-step
 // ritual (git mv → hand-edit Blocked-by header → hand-edit INDEX → commit →
@@ -6,12 +17,13 @@
 // rule: known doc/git rituals run as ONE operation, never narrated step-by-step
 // across many tool calls.
 //
-// What it does, atomically, against $MAIN (must be master):
-//   1. git mv docs/superpowers/plans/<from>/<basename>  →  <target>/<basename>
+// What it does, atomically, against origin/master (plan 5400 Phase 2 step B: one coordWrite,
+// computed from the tip's blobs, never a checkout):
+//   1. move docs/superpowers/plans/<from>/<basename>  →  <target>/<basename>
 //   2. rewrite the **Blocked-by:** header (required for a waiting-*/ target;
 //      left as historical context when promoting to ready/in-progress/archive)
-//   3. regenerate docs/INDEX.md via build-index.mjs (the bullet repaths itself)
-//   4. commit the rename + INDEX in ONE commit, push, retry on non-ff
+//   3. publish the rename (+ board row) as ONE commit; a sibling landing first is
+//      recomputed on its tip
 //
 // Usage:
 //   node scripts/move-plan.mjs <id|basename> <target-status> [--blocked-by "<text>"] [--dry] [--no-push] [--force]
@@ -33,31 +45,31 @@
 // plan whose refs/claims/<id> is held by ANOTHER session refuses to move (--force
 // is the operator-directed override; self-held and unheld proceed).
 
-import { readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { parseFlags } from './parse-flags.mjs';
+import { findInheritedPremisesViolations } from './lint-plan-index.mjs';
 import { fileURLToPath } from 'node:url';
 import {
-  parseArgs,
   resolveMain,
-  gitWithLockRetry,
   git,
-  withRetry,
-  ffMasterFromOrigin,
-  COORD_TRAILER,
-  masterPushSpec,
-  withCoordCheckout,
-  deleteStaleArchiveDups,
-  ensureMvDestDir,
   errText,
-  isNonFastForward,
   assertOneOf,
   // plan 4136 E4: the lock-free preflight's ONE bounded git primitive — never a raw `git()`
   // call against the shared MAIN checkout outside the lock (a wedged fetch/show would hang
   // the preflight forever otherwise). See runLockFreePreflight's header.
   boundedGit,
 } from './coord-git.mjs';
-import { withBody, cellsOf, isSeparator } from './board-lib.mjs';
-import { extractPlanRefs } from './lint-board.mjs';
+// plan 5400 Phase 2 step B: the move reads the origin/master tip through an io (no checkout).
+import { isIo, ioFromReader, overlayIo } from './tree-io.mjs';
+import {
+  withBody,
+  cellsOf,
+  isSeparator,
+  ACTIVE_STATE,
+  PAUSED_STATE,
+  updateRowsLines,
+  LANDING_STATE,
+} from './board-lib.mjs';
+import { extractPlanRefs } from './board-lib.mjs';
 // plan 2082 (review r3): the claim-holder guard reads the claim through claim-plan's
 // OWN planStatus (ref read + message parse + youAreHolder in one shared place) rather
 // than a re-rolled readRemoteRefCommit/parseClaimMessage copy. Cycle-safe: nothing in
@@ -108,6 +120,14 @@ import {
 // was removed by plan 4071 — the evidence-gated list now comes from coord.config.json's
 // planCategories.evidenceGated, resolved by each caller and passed to assertEvidenceFloorOk.
 export { assertEvidenceFloorOk };
+
+export function assertInheritedPremisesOk(target, body, basename) {
+  if (target !== READY_FOLDER) return;
+  const [message] = findInheritedPremisesViolations([
+    { path: `docs/superpowers/plans/ready/${basename}`, content: body },
+  ]);
+  if (message) throw fatal(message);
+}
 // plan 2719: the rename gate validates the new slug tail with the SAME charset the
 // worktree/queue slugs use (claim-plan-lib's SLUG_CHARSET_RX) rather than a stricter
 // lowercase-kebab rule of its own — ~20 live plans legitimately carry camelCase code
@@ -116,9 +136,7 @@ export { assertEvidenceFloorOk };
 // names the corpus proves are wanted. No cycle: claim-plan-lib imports build-index-lib,
 // never move-plan.
 import { SLUG_CHARSET_RX } from './claim-plan-lib.mjs';
-// plan 926: regenerate docs/INDEX.md IN-PROCESS (no spawned build-index child) to close the
-// wide clobber window, and heal any residual drift after the move so NO caller leaves a stale INDEX.
-import { regenerateIndex, healIndexDrift } from './build-index.mjs';
+import { stampArchiveMetadata } from './plan-archive-meta.mjs';
 import { assertBoardInvariants } from './board-write-gate.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
 import {
@@ -139,7 +157,8 @@ import {
   // calls the shared line-setter itself rather than force-fitting one of those two shapes.
   setStatusLine,
 } from './plan-body-state.mjs';
-import { readyCostBannerError } from './plan-cost-banner.mjs';
+import { readyCostBannerError, promotionSpendHold } from './plan-cost-banner.mjs';
+import { readOperatorSpendCeilingUsd } from './drain-run.mjs';
 // plan 3111: the SHARED adopt-stamp authority — the same leaf next-plan-id --ready and
 // done-worktree's promoteWaitingBlocked call, so no writer into ready/ can bypass the rule that a
 // plan entering the drain's queue tells the truth about the execution branch it inherits (or does
@@ -155,23 +174,17 @@ import {
   removeFrontmatterKey,
 } from './plan-adopt-branch.mjs';
 // plan 3111: the --dry preview resolves origin for real rather than guessing — see its call site.
-import { originExecutedPlanIds } from './queue-drain.mjs';
+import { originExecutedPlanIds, readCloudExecStamp } from './queue-drain.mjs';
+// plan 4324: the ONE writer-side authority for the blockedBy/blockedReason frontmatter mirror.
 import {
-  canRenameForStatus,
-  stampedRelForExecModel,
-  assertExecModelFilenameOk,
+  syncBlockedByMirror,
+  blockedByNamesPlan,
+  makePlanBasenameResolver,
+} from './blocked-by-lib.mjs';
+import {
   ensureExecModelForExemptMechanical,
   EXEMPT_MECHANICAL_DEFAULT_LANE,
 } from './exec-model-stamp.mjs';
-// plan 3341 fix: LANE_SEGMENTS is the ONE table of lane/marker facts (fable/FABLE-,
-// sol/SOL-, …) — the explicit --rename grammar below reads it instead of a second
-// hardcoded `FABLE-` literal, so a future lane needs one new LANE_SEGMENTS row, not an
-// edit here. readExecModel lets the rename-refusal messages name the plan's ACTUAL
-// execModel instead of assuming "fable" (the pre-fix bug: those messages were literally
-// wrong for an execModel: sol plan). No cycle: this module sits at the same layer as
-// build-index-lib.mjs and lint-filename-execmodel-drift.mjs only imports FROM it, never
-// the reverse.
-import { LANE_SEGMENTS, readExecModel } from './lint-filename-execmodel-drift.mjs';
 // plan 3341 delta-review follow-up (keys b72e03/519625): LANE_MARKER_ALTERNATION used to
 // be RECOMPUTED locally here (`LANE_SEGMENTS.map((s) => s.marker).join('|')`) instead of
 // importing the shared export plan-lane-segments.mjs already builds (escaped, per review
@@ -262,10 +275,30 @@ export function assertBlockedByOk(targetStatus, blockedBy) {
   if (!isWaitingFolder(targetStatus)) return; // promote → no --blocked-by needed
   if (!blockedBy)
     throw new Error(`move-plan: target ${targetStatus}/ requires --blocked-by "<reason>"`);
-  if (blockedBy.startsWith('--'))
-    throw new Error(
-      `move-plan: --blocked-by got "${blockedBy}" — looks like a flag, not a reason. Quote the value: --blocked-by "<reason>"`,
-    );
+  try {
+    parseFlags(['--blocked-by', blockedBy], MOVE_SPEC);
+  } catch (error) {
+    throw new Error(`move-plan: --blocked-by looks like a flag, not a reason. ${error.message}`);
+  }
+}
+
+// Plan 4357: a waiting-blocked/ plan must name at least one real blocking PLAN, because the
+// land step (promoteWaitingBlocked) unblocks by plan id only — a condition-only line
+// ("master is red") can never clear itself. Body-independent but plan-list-dependent, so it is
+// a separate gate from assertBlockedByOk (which stays a pure argv-shape check). `planRels` is the
+// tracked plan list ids resolve against (any folder, archive included); the plan's own id never
+// counts. No-op for every other target (waiting-operator/trip/date/grill carry their own rules).
+export function assertBlockedByNamesPlanOk(targetStatus, blockedBy, basename, planRels) {
+  if (targetStatus !== WAITING_BLOCKED_FOLDER) return;
+  const isPlanId = makePlanBasenameResolver(planRels).has;
+  if (blockedByNamesPlan(blockedBy, isPlanId, claimedIdOfBasename(basename))) return;
+  throw fatal(
+    `move-plan: target waiting-blocked/ needs a Blocked-by that names a blocking PLAN by number ` +
+      `(got "${blockedBy ?? ''}"). The land step unblocks by plan id only, so a condition with no ` +
+      'plan id can never clear itself. Name the plan that fixes the condition, plus a short reason ' +
+      '(e.g. --blocked-by "plan 4345 (fixes the red master) lands"); if no plan exists for it yet, ' +
+      'mint one first with `node scripts/next-plan-id.mjs claim …` and name its number.',
+  );
 }
 
 // Mark a validation error fatal so the top-level handler exits 2 (usage error), not 1.
@@ -357,6 +390,41 @@ export function assertBlockedByAxisTagOk(targetStatus, blockedBy, unblockValue) 
       `move-plan: --blocked-by axis "${tag}" is not valid for unblock: ${unblockValue} — allowed ` +
         `here: {${allowed.join('|')}}.`,
     );
+}
+
+// plan 4534: spent prerequisite go clauses advise, never refuse the park.
+export function spentGoClauseNote(targetStatus, blockedBy) {
+  if (targetStatus !== 'waiting-blocked' || typeof blockedBy !== 'string') return null;
+  // Reuse the waiting-blocked validator's extractor (including its date exclusions).
+  // Dollar amounts are spend prose, never prerequisite ids for this advisory.
+  const plan = blockedByNamesPlan(blockedBy.replace(/\$\s*\d[\d,.]*/g, ' '), () => true);
+  if (
+    !plan ||
+    !/\b(?:separate (?:execution |operator )?go|execution go|operator (?:approval|go)|never auto-promote)\b/i.test(
+      blockedBy,
+    )
+  )
+    return null;
+  return 'move-plan: NOTE — under the 2026-10-05 ruling a separate-go clause does not hold a waiting-blocked plan once the prerequisite plans it waits on have landed; the land promotes it (only a cloud plan over the spend ceiling is held). If the operator wants to decide again after the land, park it in waiting-operator/ instead.';
+}
+
+export function assertPromotionSpendOk(fromStatus, targetStatus, content, basename, ceilingUsd) {
+  if (
+    fromStatus !== 'waiting-blocked' ||
+    targetStatus !== READY_FOLDER ||
+    readCloudExecStamp(content) !== 'true'
+  )
+    return;
+  const hold = promotionSpendHold(basename, content, ceilingUsd);
+  if (!hold) return;
+  const id = basename.match(/^\d+/)?.[0];
+  throw Object.assign(
+    new Error(
+      `move-plan: cannot promote ${basename} to ready/ — cloud forecast exceeds the $${ceilingUsd} spend ceiling (${hold.text}).\n` +
+        `Run: node scripts/move-plan.mjs ${id} waiting-operator --blocked-by "[axis: money] cloud-executable plan forecast over the $${ceilingUsd} spend ceiling (${hold.text}); operator go for the spend" --unblock decision`,
+    ),
+    { fatal: true },
+  );
 }
 
 // A ready/ target must carry a parseable 💰 Cost forecast banner (plan 1260). The
@@ -539,7 +607,9 @@ function normalizeSectionText(text) {
 // fresh park against). A `git`/`show` failure on any one candidate is treated as unreadable and
 // the walk continues further back rather than refusing the move outright — this check is a
 // courtesy against an exact duplicate, not a hard dependency of the move succeeding.
-function previousGrillPark(mainDir, currentRel) {
+// plan 5400 Phase 2 step B: `rev` (optional) is the commit whose history is walked — move-plan
+// passes the origin/master tip it computes the move on; without it, `mainDir`'s HEAD, as before.
+function previousGrillPark(mainDir, currentRel, { rev } = {}) {
   let log;
   try {
     log = git(mainDir, [
@@ -547,6 +617,7 @@ function previousGrillPark(mainDir, currentRel) {
       '--follow',
       '--name-status',
       '--format=commit %H',
+      ...(rev ? [rev] : []),
       '--',
       currentRel,
     ]);
@@ -577,9 +648,15 @@ function previousGrillPark(mainDir, currentRel) {
 // byte-identical (whitespace aside) to the section at the plan's PREVIOUS park — the same
 // questions parked again teach nothing new and just re-ask something a prior session (or the
 // operator) already saw. Unguarded when the plan has never parked in this lane before.
-export function assertGrillQuestionsNotDuplicateOk(mainDir, currentRel, content, targetStatus) {
+export function assertGrillQuestionsNotDuplicateOk(
+  mainDir,
+  currentRel,
+  content,
+  targetStatus,
+  { rev } = {},
+) {
   if (targetStatus !== WAITING_GRILL_FOLDER) return;
-  const prev = previousGrillPark(mainDir, currentRel);
+  const prev = previousGrillPark(mainDir, currentRel, { rev });
   if (!prev) return;
   const prevSection = normalizeSectionText(grillQuestionsSection(prev.content));
   const nextSection = normalizeSectionText(grillQuestionsSection(content));
@@ -658,11 +735,11 @@ export function assertRespecOk(targetStatus, respecFlag) {
     throw fatal(
       `move-plan: --respec only applies to a pending-approval/ target (got "${targetStatus}").`,
     );
-  if (!String(respecFlag).trim() || String(respecFlag).startsWith('--'))
-    throw fatal(
-      `move-plan: --respec got "${respecFlag}" — looks like a flag, not a reason. Quote the ` +
-        'value: --respec "<reason>"',
-    );
+  try {
+    parseFlags(['--respec', respecFlag], MOVE_SPEC);
+  } catch (error) {
+    throw fatal(`move-plan: --respec looks like a flag, not a reason. ${error.message}`);
+  }
 }
 
 // plan 3975 (T2b): the body-rewrite half of --respec — withdraws a specced plan's
@@ -723,8 +800,16 @@ export function rewriteBlockedByHeader(content, targetStatus, blockedBy, { seedL
 
 // Exported so edit-plan.mjs (plan 533) shares the exact same plan-listing as the
 // resolvePlanRel matcher it already imports — one source of truth for PLANS_PREFIX.
-export function lsPlans(mainDir) {
-  return git(mainDir, ['ls-files', `${PLANS_PREFIX}*.md`])
+// plan 5400 Phase 2 step B: `dirOrIo` is a checkout directory (its `git ls-files`, unchanged —
+// legacy callers may still pass a dir) or an io (tree-io.mjs: the
+// tracked `.md` blobs under the plans prefix, which is what the `*.md` pathspec matched — a
+// pathspec `*` crosses `/`).
+export function lsPlans(dirOrIo) {
+  if (isIo(dirOrIo))
+    return dirOrIo
+      .list(PLANS_PREFIX.replace(/\/$/, ''), { recursive: true })
+      .filter((rel) => rel.endsWith('.md'));
+  return git(dirOrIo, ['ls-files', `${PLANS_PREFIX}*.md`])
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean);
@@ -784,58 +869,177 @@ export function statusPathOf(rel) {
 // a claimed plan moved in-progress/ → ready/ while its 🔄 ACTIVE row kept the
 // in-progress/ path).
 //
-// Pure + git-free (the board-lib discipline). Matching is by ref FILENAME via the
-// same extractPlanRefs the lint itself uses, so the two can never disagree about
-// what constitutes a plan ref. A subfolder-less (bare) ref is rewritten only on a
-// rename — the lint never flags bare refs for subfolder drift, so adding a folder
-// segment would be a gratuitous diff. Replacements apply longest-ref-first so a
-// bare-ref rename can never corrupt an already-rewritten subfoldered occurrence of
-// the same file in one cell. No matching row → { changed: false } with the input
-// content returned byte-identical.
-//
-// Deliberately NOT called for archive/parked targets (mainImpl guards): a frozen
-// plan must not keep a board row at all, so the correct heal there is row REMOVAL
-// (the close-out ritual / recovery checklist), and lint's ARCHIVED_PLAN_ACTIVE_ROW /
-// PARKED_PLAN_ACTIVE_ROW hints already say exactly that — repointing the path would
-// only trade one accurate error for another.
+// Kept as the repath-only view of reconcileBoardForMove (mode 'active') below, so its
+// pre-4514 callers and tests keep their exact { content, changed, rows } contract.
 export function syncBoardPlanRefs(content, { oldBasename, newBasename, target }) {
-  let rows = 0;
+  const r = reconcileBoardForMove(content, { oldBasename, newBasename, target, mode: 'active' });
+  return { content: r.content, changed: r.changed, rows: r.repathed };
+}
+
+// The board-row projection of one move's DESTINATION (plan 4514). Before this, archive and
+// parked moves skipped the board entirely and waiting moves only repathed, so a frozen plan
+// kept its row (ARCHIVED_PLAN_ACTIVE_ROW / PARKED_PLAN_ACTIVE_ROW) and a parked-to-waiting
+// plan kept 🔄 ACTIVE (WAITING_PLAN_ACTIVE_ROW) until somebody hand-healed the board — and
+// every one of those lint errors blocks EVERY session's master push meanwhile (the
+// 2026-09-28/29 drain reports: ~10 such rows across 9+ reports). `mode`:
+//   - 'frozen'  (archive/, parked/): a row whose Plan/claim cell names ONLY this plan is
+//     REMOVED; a row that also names another plan keeps that plan — only this plan's ref
+//     text is stripped out of the cell (`stripped`). Unrelated work is never erased, and a
+//     🟢 LANDING row (a live land's mutex) is never touched: it yields `refusal` instead.
+//   - 'waiting' (any waiting lane): refs are repathed as for 'active', and a 🔄 ACTIVE
+//     single-plan row becomes ⏸ PAUSED, keeping slug/tip/owner/resume (a resumable tree is
+//     worth showing — lint-board's own WAITING_PLAN_ACTIVE_ROW hint). Other states are kept.
+//     The state is ROW-wide, so an ACTIVE row that also names ANOTHER plan cannot be paused
+//     without falsely pausing that plan: the result then carries `refusal` (a message naming
+//     the row) and the input content unchanged — the caller refuses the move before mutation.
+//   - 'active'  (everything else): repath only, the plan-2082 behaviour.
+// Matching is by ref FILENAME via the same extractPlanRefs the lint uses, bare and
+// subfoldered alike; a ref to `newBasename` (a same-move rename's new name) counts as the
+// same plan, so repeated refs to the one plan are never a "mixed" row.
+//
+// Pure + git-free (the board-lib discipline). Rows are removed by INDEX inside the one
+// withBody walk rather than via board-lib's removeRows, which is slug-keyed and would take
+// the FIRST row with that slug — not necessarily the row whose cell matched. A repath
+// applies replacements longest-ref-first so a bare-ref rename can never corrupt an
+// already-rewritten subfoldered occurrence of the same file in one cell. The catch is
+// NARROW (review r8/r12 of plan 2082): only splitBoard's typed sentinel-miss is the benign
+// "nothing to sync" no-op; any other throw rethrows LOUDLY. No matching row → changed:false
+// with the input content returned byte-identical.
+export function reconcileBoardForMove(
+  content,
+  { oldBasename, newBasename, target, mode, intentClaims },
+) {
+  const counts = { repathed: 0, removed: 0, stripped: 0, paused: 0 };
+  const unchanged = (extra = {}) => ({
+    content,
+    changed: false,
+    ...counts,
+    refusal: null,
+    ...extra,
+  });
+  const samePlan = (filename) => filename === oldBasename || filename === newBasename;
+  const refusals = [];
+  const landing = [];
   let next;
-  // board-lib's shared withBody (exported for this, plan 2082) owns the
-  // splitBoard → per-line transform → reassembly contract — same code path as
-  // board.mjs's five mutators, so the two write paths can never drift. The catch
-  // is NARROW (review r8/r12): only splitBoard's typed sentinel-miss is the benign
-  // "nothing to sync" no-op; any other throw (a future transform bug — today's loop
-  // is total over strings) rethrows LOUDLY instead of silently stranding the stale
-  // row this function exists to fix.
   try {
     next = withBody(content, (lines) => {
+      const drop = [];
       for (let i = 0; i < lines.length; i++) {
         const cells = cellsOf(lines[i]);
         if (!cells || cells.length < 4 || isSeparator(lines[i])) continue;
         const cell = cells[3];
+        const refs = extractPlanRefs(cell);
+        const mine = refs.filter((r) => r.filename === oldBasename);
+        if (mine.length === 0) continue;
+        const mixed = refs.some((r) => !samePlan(r.filename));
+        if (mode === 'frozen' && cells[2] === LANDING_STATE) {
+          landing.push(cells[0]);
+          continue;
+        }
+        if (mode === 'frozen') {
+          if (!mixed) {
+            drop.push(i);
+            counts.removed++;
+            continue;
+          }
+          cells[3] = stripPlanRefs(cell, mine);
+          lines[i] = `| ${cells.join(' | ')} |`;
+          counts.stripped++;
+          continue;
+        }
+        if (mode === 'waiting' && cells[2] === ACTIVE_STATE && mixed) {
+          refusals.push(cells[0]);
+          continue;
+        }
+        let rowChanged = false;
+        let pause = false;
         const repl = new Map();
-        for (const ref of extractPlanRefs(cell)) {
-          if (ref.filename !== oldBasename) continue;
+        for (const ref of mine) {
           const to = ref.subfolder ? `${target}/${newBasename}` : newBasename;
           if (ref.full !== to) repl.set(ref.full, to);
         }
-        if (repl.size === 0) continue;
         let cellNext = cell;
         for (const [from, to] of [...repl.entries()].sort((a, b) => b[0].length - a[0].length))
           cellNext = cellNext.split(from).join(to);
-        if (cellNext === cell) continue;
-        cells[3] = cellNext;
-        lines[i] = `| ${cells.join(' | ')} |`;
-        rows++;
+        if (cellNext !== cell) {
+          cells[3] = cellNext;
+          counts.repathed++;
+          rowChanged = true;
+        }
+        if (mode === 'waiting' && cells[2] === ACTIVE_STATE) {
+          pause = true;
+          counts.paused++;
+          rowChanged = true;
+        }
+        if (rowChanged) {
+          lines[i] = `| ${cells.join(' | ')} |`;
+          if (pause) updateRowsLines(lines, [cells[0]], { state: PAUSED_STATE }, { intentClaims });
+        }
       }
+      for (const i of drop.reverse()) lines.splice(i, 1);
     });
   } catch (e) {
     if (e?.code !== 'NO_BOARD_SENTINELS') throw e;
-    return { content, changed: false, rows: 0 }; // sentinel-less board — nothing to sync
+    return unchanged(); // sentinel-less board — nothing to sync
   }
-  if (rows === 0) return { content, changed: false, rows: 0 };
-  return { content: next, changed: true, rows };
+  const quote = (slugs) => slugs.map((s) => `"${s}"`).join(', ');
+  const why = [];
+  if (landing.length > 0)
+    why.push(
+      `board row(s) ${quote(landing)} for ${oldBasename} are ${LANDING_STATE} — a live land holds ` +
+        'that row as the landing mutex, and a frozen move must never remove it. Let the land ' +
+        'finish (or release it through the landing tooling), then re-run the move.',
+    );
+  if (refusals.length > 0)
+    why.push(
+      `board row(s) ${quote(refusals)} are ${ACTIVE_STATE} and name ` +
+        `${oldBasename} TOGETHER WITH another plan. A board row has one state, so pausing it for ` +
+        'this waiting move would falsely pause the other plan too. Split or hand-settle the row ' +
+        `first (node scripts/board.mjs update <slug> --plan-claim '…' or --state '${PAUSED_STATE}'), ` +
+        'then re-run the move.',
+    );
+  if (why.length > 0) {
+    // Nothing is applied when any row refuses: a half-reconciled board is not an option.
+    for (const k of Object.keys(counts)) counts[k] = 0;
+    return unchanged({ refusal: why.join(' ') });
+  }
+  const changed = counts.repathed + counts.removed + counts.stripped + counts.paused > 0;
+  return changed ? { content: next, changed, ...counts, refusal: null } : unchanged();
+}
+
+// Strip one plan's refs (the extractPlanRefs objects in `refs`) out of a Plan/claim cell
+// that also names another plan, plus the ` · ` separator that introduced each, longest
+// first. The boundary guards keep `050-Infra-foo.md` from matching inside a longer name.
+function stripPlanRefs(cell, refs) {
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  let out = cell;
+  for (const full of [...new Set(refs.map((r) => r.full))].sort((a, b) => b.length - a.length)) {
+    out = out.replace(new RegExp(`(?<![\\w./-])\`?${esc(full)}\`?(?![\\w.-])`, 'g'), '');
+  }
+  return out
+    .replace(/(?:\s*·\s*)+·/g, ' ·') // collapse the separator runs a removal leaves behind
+    .replace(/^\s*·\s*/, '')
+    .replace(/\s*·\s*$/, '')
+    .replace(/ {2,}/g, ' ')
+    .trim();
+}
+
+// plan 4514: which board projection a move's destination STATUS (not its category path)
+// calls for — see reconcileBoardForMove's mode list.
+export function boardModeFor(targetStatus) {
+  if (targetStatus === ARCHIVE_FOLDER || targetStatus === PARKED_FOLDER) return 'frozen';
+  return isWaitingFolder(targetStatus) ? 'waiting' : 'active';
+}
+
+// plan 4514: the one wording of what a board reconcile did, shared by the --dry preview and
+// the real run's log line so the two can never describe different operations.
+export function describeBoardSync(s, dest) {
+  const parts = [];
+  if (s.removed) parts.push(`${s.removed} row(s) removed`);
+  if (s.stripped) parts.push(`${s.stripped} mixed row(s) kept with this plan's ref stripped`);
+  if (s.repathed) parts.push(`${s.repathed} row(s) repathed to ${dest}`);
+  if (s.paused) parts.push(`${s.paused} row(s) 🔄 ACTIVE → ⏸ PAUSED`);
+  return parts.join(', ');
 }
 
 // plan 2082: claim-holder guard — pure verdict half over claim-plan's planStatus
@@ -926,7 +1130,7 @@ export function readClaimHolderStatus(mainDir, basename, { selfId, warn } = {}) 
   if (!claimsId) return { claimsId: null, status: null, readFailed: false };
   let status;
   try {
-    status = planStatus(mainDir, claimsId, { selfId });
+    status = timedPhase('claimGuard', () => planStatus(mainDir, claimsId, { selfId }));
   } catch (e) {
     warn?.(e, claimsId);
     return { claimsId, status: null, readFailed: true };
@@ -947,13 +1151,7 @@ export function readClaimHolderStatus(mainDir, basename, { selfId, warn } = {}) 
 // coord-doc pre-commit guard (the de-facto escape was a BOARD_GUARD_OVERRIDE=1
 // hand commit pair, undocumented and unaudited). So the carve-out was dead policy.
 //
-// It lands as a FLAG on move-plan rather than a sibling rename-plan.mjs because
-// move-plan ALREADY performs a basename rename inside the very same `git mv` (the
-// plan-1362 FABLE- auto-stamp at `stampedRelForExecModel`), and its hardened
-// commit/rollback loop (plans 478/486/492/819/868/2082) already restores BOTH sides
-// of a renamed path and syncs board rows by old→new basename. A separate module
-// would have had to duplicate that loop — which the plan itself named as the
-// delicate part — for no reuse gain.
+// Explicit basename changes share the status move commit and rollback loop.
 //
 // Two shapes, one code path:
 //   move-plan <id> --rename <new-basename>            pure rename, stays in its lane
@@ -1094,7 +1292,7 @@ export function planRenameGrammar(
   if (!errors.length && !PLAN_FILENAME_RX.test(name))
     errors.push(
       `"${name}" does not match the canonical plan-filename shape (PLAN_FILENAME_RX, ` +
-        'build-index-lib.mjs) — build-index and lint-board would not recognise it as a plan.',
+        'build-index-lib.mjs) — build-index would not recognise it as a plan.',
     );
   return { errors, warnings };
 }
@@ -1139,14 +1337,39 @@ export function renameLaneError(fromStatus, targetStatus, basename) {
 // callers need. `target`/`targetCategory` are undefined for a pure rename (renameOnly) — same as
 // the pre-extraction inline code: the producer fills them in once the plan's current location is
 // resolved.
+const MOVE_SPEC = {
+  label: 'move-plan',
+  value: ['blocked-by', 'rename', 'respec', 'unblock', 'archive-note'],
+  // `timings` (plan 5476 T0): per-phase milliseconds on stderr, same as PLAN_STORE_TIMINGS=1.
+  boolean: ['dry', 'no-push', 'force', 'timings'],
+  strict: {
+    usage: 'move-plan <id|basename> [target-status] [--rename <basename>] [flags]',
+    requireValues: true,
+    domains: Object.fromEntries(
+      ['blocked-by', 'rename', 'respec', 'archive-note'].map((name) => [
+        name,
+        { pattern: /^(?!--)/ },
+      ]),
+    ),
+  },
+};
+
 function parseAndValidateArgs(argv, { quiet = false } = {}) {
-  const { cmd: idOrName, positionals, flags } = parseArgs(argv);
-  const rawTarget = positionals[0];
-  const dry = argv.includes('--dry');
-  const noPush = argv.includes('--no-push');
+  let parsed;
+  try {
+    parsed = parseFlags(argv, MOVE_SPEC);
+  } catch (error) {
+    console.error(error.message);
+    return { exitCode: 2 };
+  }
+  const {
+    positionals: [idOrName, rawTarget],
+    flags,
+  } = parsed;
+  const dry = flags.dry === true;
+  const noPush = flags['no-push'] === true;
   // plan 2082: --force is the operator-directed override of the claim-holder guard.
-  // Read positionally-blind like --dry (parseArgs would swallow the next token as a value).
-  const force = argv.includes('--force');
+  const force = flags.force === true;
   // plan 2719: --rename <new-basename>. With NO positional target it is a PURE rename —
   // the plan stays in its current lane and its body is carried over byte-identical.
   const renameRaw = flags.rename;
@@ -1160,15 +1383,6 @@ function parseAndValidateArgs(argv, { quiet = false } = {}) {
       'usage: move-plan.mjs <id|basename> <target-status[/category]> [--blocked-by "<text>"] [--dry] [--no-push] [--force]\n' +
         '       move-plan.mjs <id|basename> [target-status[/category]] --rename <new-basename> [--dry] [--no-push]\n' +
         '       move-plan.mjs <id|basename> pending-approval --respec "<reason>" [--dry] [--no-push]',
-    );
-    return { exitCode: 2 };
-  }
-  // The parseArgs footgun assertBlockedByOk guards for --blocked-by: `--rename --dry`
-  // swallows the next flag as the value. Catch it before anything else looks at the name.
-  if (renameRequested && (!String(renameRaw).trim() || String(renameRaw).startsWith('--'))) {
-    console.error(
-      `move-plan: --rename got "${renameRaw ?? ''}" — looks like a flag, not a basename. ` +
-        'Pass the full new basename: --rename <id>-<Category>-<slug>.md',
     );
     return { exitCode: 2 };
   }
@@ -1189,6 +1403,10 @@ function parseAndValidateArgs(argv, { quiet = false } = {}) {
     }
   } catch (e) {
     console.error(e.message);
+    return { exitCode: 2 };
+  }
+  if (flags['archive-note'] !== undefined && target !== ARCHIVE_FOLDER) {
+    console.error('move-plan: --archive-note requires an archive target');
     return { exitCode: 2 };
   }
   // Cost is never a blocker (plan 1065): an explicit `--unblock cost` into
@@ -1229,6 +1447,8 @@ function parseAndValidateArgs(argv, { quiet = false } = {}) {
   try {
     if (!renameOnly) {
       assertBlockedByOk(target, flags['blocked-by']);
+      const note = spentGoClauseNote(target, flags['blocked-by']);
+      if (note && !quiet) console.error(note);
       assertRespecOk(target, respecRaw);
     }
   } catch (e) {
@@ -1282,8 +1502,10 @@ function assertContentEntryGatesOk(
   basename,
   cfg,
   flags,
-  { duplicateCheck, warnCloudExec = false } = {},
+  { duplicateCheck, warnCloudExec = false, planRels = null, fromStatus, mainDir } = {},
 ) {
+  // plan 4357: only when the caller has the tracked plan list (both real callers do).
+  if (planRels) assertBlockedByNamesPlanOk(target, flags['blocked-by'], basename, planRels);
   assertTripConditionOk(target, body);
   assertUnblockOk(target, body, flags.unblock);
   assertBlockedByAxisTagOk(
@@ -1293,7 +1515,17 @@ function assertContentEntryGatesOk(
   );
   assertCostBannerOk(target, body, basename);
   assertSpecReviewOk(target, body, basename);
+  // plan 4534: other source folders carry their own go; only prerequisite releases hold.
+  if (fromStatus === 'waiting-blocked' && target === READY_FOLDER)
+    assertPromotionSpendOk(
+      fromStatus,
+      target,
+      body,
+      basename,
+      readOperatorSpendCeilingUsd(mainDir),
+    );
   assertEvidenceFloorOk(target, body, basename, cfg.planCategories.evidenceGated);
+  assertInheritedPremisesOk(target, body, basename);
   // Plan 2973: WARN-only, never a refusal — see cloudExecUnstampedWarning's header for why an
   // absent cloudExec stamp is never a promotion blocker. Only on a `ready/` route: a
   // `waiting-*` park with the stamp still pending is the NORMAL mid-4c state (the spec-pass
@@ -1311,7 +1543,43 @@ function assertContentEntryGatesOk(
   assertGrillExitOk(target, body);
 }
 
-async function mainImpl({ quietArgParse = false } = {}) {
+// plan 5400 Phase 2 step B: the move is computed from the origin/master tip (a tree reader, no
+// checkout) and published as ONE coordWrite commit. A commit message is fixed before the publish
+// runs, while this move's subject names where the plan sits on the tip (its from-folder, a
+// FABLE-/SOL- auto-rename), so the write runs in two passes over the same computation:
+//   1. a READ pass (one plan snapshot, never a publish — plan 5476 T1) runs every
+//      gate, prints every note/warning ONCE, and builds the full `{ path: content | null }` map
+//      plus the subject — `--dry` stops here and prints its preview;
+//   2. the WRITE pass publishes that map under that subject. On the same tip it reuses pass 1's
+//      result as-is (no second gate run, no duplicate stderr); on a newer tip (a sibling landed in
+//      between, or a lease rejection inside the primitive) it recomputes everything on that tip —
+//      exactly what the old non-ff withRetry re-entry did. A recompute whose subject differs
+//      (the plan moved under us) re-runs the write pass under the new subject.
+const SUBJECT_MOVED = 'MOVE_PLAN_SUBJECT_MOVED';
+const SUBJECT_TRIES = 4;
+
+// Read a tracked path through an io; absent is an ENOENT-shaped throw like the old checkout read.
+function readRequired(io, rel) {
+  const content = io.read(rel);
+  if (content === null) {
+    const e = new Error(`ENOENT: no such file or directory, '${rel}'`);
+    e.code = 'ENOENT';
+    throw e;
+  }
+  return content;
+}
+
+// plan 3111's adopt-stamp authority (syncAdoptBranchStamp): one authority, three writers, never a
+// re-rolled copy of its rule. The move has no checkout, so it hands the authority the plan's
+// repo-relative destination path (the id is keyed off its basename) and the PENDING body this
+// move is about to publish, and takes the stamped body back as content (plan 5476 T3). The
+// authority reads no snapshot and writes nothing in this mode: the move's own commit carries it.
+function adoptStampedBody(mainDir, newRel, body) {
+  const adopt = syncAdoptBranchStamp(mainDir, newRel, { content: body });
+  return { adopt, body: adopt.content ?? body };
+}
+
+async function mainImpl({ quietArgParse = false, mainDir } = {}) {
   const parsed = parseAndValidateArgs(process.argv.slice(2), { quiet: quietArgParse });
   if (parsed.exitCode !== undefined) return parsed.exitCode;
   const {
@@ -1336,42 +1604,51 @@ async function mainImpl({ quietArgParse = false } = {}) {
   // renameOnly branch in the producer below reassigns it again once resolved.
   const targetPath = () => (targetCategory ? `${target}/${targetCategory}` : target);
 
-  const mainDir = resolveMain();
-  const cfg = loadCoordConfig(mainDir);
+  mainDir ??= resolveMain();
+  const intentClaims = readIntentClaims(mainDir);
   const date = new Date().toISOString().slice(0, 10);
 
   // plan 2082: the claim-holder guard runs at most once per invocation (see its
-  // comment in the producer below) — withRetry re-enters the producer on non-ff races.
+  // comment in the producer below) — a newer tip re-runs the producer.
   let claimGuardChecked = false;
   // plan 2719: the rename claim gate's own latch. Separate from claimGuardChecked because
   // the two gates ask different questions (any hold vs a FOREIGN hold) and latch on
   // different outcomes — this one only latches on a proven-free ref, so a failed read is
   // re-attempted rather than treated as settled.
   // plan 2082 (review r6): ONE computation of the board-row sync, shared by the --dry
-  // preview and the real run, so the preview can never diverge from what the run does.
-  // Returns null when the board is untouched (frozen target / no board file / no
-  // matching row), else { content, rows, abs }.
-  const boardSyncFor = ({ basename, newRel }) => {
-    if (target === ARCHIVE_FOLDER || target === PARKED_FOLDER) return null;
-    const abs = join(mainDir, cfg.paths.boardFile);
-    if (!existsSync(abs)) return null;
-    const s = syncBoardPlanRefs(readFileSync(abs, 'utf8'), {
+  // preview, the producer's pre-mutation refusal check (plan 4514) and the real run, so
+  // none of the three can diverge from what the run does. Each call reads the board from
+  // the tip `io` the attempt is computed on — a newer tip therefore recomputes from the
+  // sibling-updated board instead of replaying a stale snapshot.
+  // Returns null when the board is untouched (no board file / no matching row), else
+  // { content, changed, repathed, removed, stripped, paused, refusal } — `refusal`
+  // set (content unchanged) when a waiting move meets a mixed-plan 🔄 ACTIVE row.
+  const boardSyncFor = (io, cfg, { basename, newRel }) => {
+    const boardContent = io.read(cfg.paths.boardFile);
+    if (boardContent === null) return null;
+    const options = {
       oldBasename: basename,
       newBasename: newRel.split('/').pop(),
       // plan 2678: the FULL destination path (`parked/denmark`), not the bare status —
       // a board ref must name the file an operator can actually open, and lint-board's
       // BOARD_SUBFOLDER_DRIFT compares it against the real on-disk location.
       target: targetPath(),
-    });
-    return s.changed ? { ...s, abs } : null;
+      mode: boardModeFor(target),
+      intentClaims,
+    };
+    const decision = reconcileBoardForMove(io.boardView?.().content ?? boardContent, options);
+    if (decision.refusal) return decision;
+    const s = reconcileBoardForMove(boardContent, options);
+    // A stale ACTIVE label is metadata, not evidence of a live mixed-plan row.
+    if (s.refusal && io.boardView) return null;
+    return s.changed || s.refusal ? s : null;
   };
 
-  const result = await withRetry(
-    () => {
-      // ff-sync resilient to the transient "Cannot fast-forward to multiple branches"
-      // FETCH_HEAD race (plan 868) — fetch + `merge --ff-only origin/master`, retried.
-      ffMasterFromOrigin(mainDir);
-      const plans = lsPlans(mainDir);
+  // The producer: resolve the plan on the tip `io` and run every pre-mutation gate. `cfg` is
+  // that tip's coord.config.json (what the old freshly-reset coord checkout read).
+  const produce = (io, cfg) => {
+    {
+      const plans = lsPlans(io);
       const oldRel = resolvePlanRel(plans, idOrName);
       const basename = oldRel.split('/').pop();
       const fromStatus = statusOf(oldRel);
@@ -1397,7 +1674,7 @@ async function mainImpl({ quietArgParse = false } = {}) {
       // strands a half-applied rename (the plan-486 fail-before-mv discipline,
       // extended to the body-dependent checks). The folder is the state machine; the
       // body must be able to agree with it before we commit to the move.
-      let body = readFileSync(join(mainDir, oldRel), 'utf8');
+      let body = readRequired(io, oldRel);
       // plan 2719: a PURE rename runs none of them. Each is an ENTRY gate on a lane the
       // plan is not entering — it already rests there — so firing them here would turn a
       // naming fix into a retroactive lane audit and refuse, say, renaming a ready/ plan
@@ -1409,17 +1686,20 @@ async function mainImpl({ quietArgParse = false } = {}) {
         // same 11-gate sequence, which is exactly the drift the repo's minimum-tech-debt
         // rule forbids (a gate added to one list and not the other silently skips the
         // fail-fast). `duplicateCheck` threads assertGrillQuestionsNotDuplicateOk in at its
-        // original slot (needs `mainDir`/`oldRel` git history, unlike its content-only
+        // original slot (needs `oldRel`'s git history at the tip, unlike its content-only
         // siblings, so it can't be a plain unconditional call inside the shared helper).
         // `warnCloudExec` opts this call site into the READY_FOLDER-only cloudExec WARN
-        // (plan 2973) — runs on every retry attempt inside this producer (withRetry
-        // re-enters on a non-ff race), a harmless duplicate stderr line on the rare race,
-        // never a correctness issue since this never gates anything; the preflight passes
-        // neither option, so it stays silent and skips the duplicate check exactly as
-        // before this change.
+        // (plan 2973) — runs on every producer run (a newer tip re-runs it), a harmless
+        // duplicate stderr line on the rare race, never a correctness issue since this never
+        // gates anything; the preflight passes neither option, so it stays silent and skips
+        // the duplicate check exactly as before this change.
         assertContentEntryGatesOk(target, body, basename, cfg, flags, {
-          duplicateCheck: () => assertGrillQuestionsNotDuplicateOk(mainDir, oldRel, body, target),
+          duplicateCheck: () =>
+            assertGrillQuestionsNotDuplicateOk(mainDir, oldRel, body, target, { rev: io.sha }),
           warnCloudExec: true,
+          planRels: plans,
+          fromStatus,
+          mainDir,
         });
       }
       // The producer must see the same ready-only Tier-0 backfill as the consumer
@@ -1512,12 +1792,6 @@ async function mainImpl({ quietArgParse = false } = {}) {
           }
         }
       }
-      // plan 1362 (D2): auto-stamp the FABLE- filename segment as PART of this same
-      // move when the plan's execModel is fable and the basename doesn't already
-      // carry it (a legacy plan, or one whose spec-pass ran post-mint) — never for
-      // an in-progress/archive target (canRenameForStatus mirrors stamp-exec-model's
-      // restriction). Folded into `newRel` itself so the single `git mv` below
-      // performs BOTH the status move and the stamp in one rename.
       // plan 2719: the rename gates. All four run BEFORE the irreversible `git mv` (the
       // plan-486 fail-before-mv discipline) and are NOT waivable by --force: unlike the
       // claim-holder guard above (a coordination judgment an operator may legitimately
@@ -1559,43 +1833,7 @@ async function mainImpl({ quietArgParse = false } = {}) {
         const collision = plans.find((p) => p.split('/').pop() === newBasename);
         if (collision)
           throw fatal(`--rename refused — ${newBasename} already exists at ${collision}.`);
-        // plan 2719 review, findings [0] + [4]: the supplied basename must ALREADY agree with
-        // the plan's execModel, checked pre-flight against the same two helpers the write path
-        // uses. Without this the plan-1362 FABLE- auto-stamp a few lines below silently
-        // rewrote the destination away from the name the operator typed and this gate had just
-        // validated ([0]), and the reverse mismatch — a FABLE- segment typed onto a non-fable
-        // plan — sailed past the grammar and died AFTER the `git mv` on
-        // assertExecModelFilenameOk's "should be unreachable" internal error, exit 1 ([4]).
-        // A rename is an explicit naming act: what you type is what lands, or you are told the
-        // exact string to type instead. (Both refusals name it, so the fix is one copy-paste.)
         const candidateRel = `${PLANS_PREFIX}${targetPath()}/${newBasename}`;
-        const wouldStamp = canRenameForStatus(target)
-          ? stampedRelForExecModel(candidateRel, body)
-          : null;
-        if (wouldStamp) {
-          // plan 3341 fix: name the plan's ACTUAL execModel/marker instead of assuming
-          // "fable" — this used to say "execModel: fable" even for a sol plan.
-          const wantLane = readExecModel(body);
-          const wantSeg = LANE_SEGMENTS.find((s) => s.lane === wantLane);
-          throw fatal(
-            `--rename refused — this plan is execModel: ${wantLane}, so its basename carries the ` +
-              `${wantSeg?.marker ?? ''} segment. Pass ${wouldStamp.split('/').pop()} instead of ${newBasename}.`,
-          );
-        }
-        try {
-          assertExecModelFilenameOk(candidateRel, body);
-        } catch {
-          // plan 3341 fix: report WHICHEVER marker the offered basename actually carries
-          // (FABLE- or SOL-) rather than assuming FABLE- — the two are mutually exclusive
-          // by construction (lint-filename-execmodel-drift.mjs), so at most one matches.
-          const gotSeg = LANE_SEGMENTS.find((s) => s.test(newBasename));
-          throw fatal(
-            `--rename refused — ${newBasename} carries a ${gotSeg?.marker ?? '(unrecognized)'} ` +
-              `exec-model segment, but this plan's frontmatter execModel is not ` +
-              `${gotSeg?.lane ?? '(that lane)'}. Drop the segment (or fix execModel ` +
-              `first with edit-plan.mjs) — the filename segment and the frontmatter must agree.`,
-          );
-        }
         // The claim gate is STRICTER than the claim-holder guard above and fails CLOSED.
         // Stricter: ANY held claim refuses, self-held included — a claim you hold yourself
         // still means a live worktree, branch and queue slug keyed on this basename, which
@@ -1662,24 +1900,28 @@ async function mainImpl({ quietArgParse = false } = {}) {
         }
         newRel = candidateRel;
       }
-      // plan 2719 fix-pass re-review, finding [1]: skipped for a rename — the block above
-      // already proved stampedRelForExecModel returns null for this exact rel (it refuses
-      // otherwise), so re-running it here is a guaranteed no-op and a second place to keep
-      // in step with the first.
-      if (!renameRequested && canRenameForStatus(target)) {
-        const stamped = stampedRelForExecModel(newRel, body);
-        if (stamped) newRel = stamped;
-      }
       // plan 2587 re-review finding: carry the body the producer ALREADY read (and ran five
       // asserts against) through to the consumer, so the --dry preview below reads the same
       // bytes the real write will stamp instead of taking a second, independent read off disk.
+      // plan 4514: a waiting move that would have to pause a 🔄 ACTIVE row ALSO naming
+      // another plan is refused HERE, before the `git mv` or any write — the consumer's
+      // rollback would undo it too, but a refusal that never mutated is the contract.
+      // Recomputed every producer run from the tip's board; --dry reports it in the preview
+      // below instead of throwing.
+      if (!dry) {
+        const boardCheck = boardSyncFor(io, cfg, { basename, newRel });
+        if (boardCheck?.refusal)
+          throw fatal(`move-plan: refusing ${basename} → ${targetPath()}/ — ${boardCheck.refusal}`);
+      }
       return { oldRel, newRel, basename, fromStatus, body, exemptSolBackfill };
-    },
-    (plan) => {
+    }
+  };
+
+  // The consumer: the --dry preview, or the full `{ path: content | null }` change map and the
+  // commit subject for this move on the tip `io`. Never writes anything itself.
+  const consume = (io, cfg, plan) => {
+    {
       const { oldRel, newRel, basename, fromStatus, body: srcBody, exemptSolBackfill } = plan;
-      const env = { ...process.env, HUSKY: '0' };
-      const absOld = join(mainDir, oldRel);
-      const absNew = join(mainDir, newRel);
       const renamedTo = newRel.split('/').pop();
       // plan 2719: a pure rename's subject says what actually happened — "move X ready/ →
       // ready/" would read as a no-op in the log. A move+rename keeps the move subject and
@@ -1688,13 +1930,6 @@ async function mainImpl({ quietArgParse = false } = {}) {
         ? `docs(plans): rename ${basename} → ${renamedTo} (${targetPath()}/)`
         : `docs(plans): move ${basename} ${statusPathOf(oldRel)}/ → ${targetPath()}/` +
           (renamedTo === basename ? '' : ` (renamed to ${renamedTo})`);
-      // Stamp the Coord-Write trailer so lint-coord-trailer.mjs (plan 421) accepts
-      // this INDEX-regenerating commit. move-plan keeps its own rename-aware
-      // commit/rollback (a deleted source + gitignored archive/ dest don't fit
-      // coordWrite's generic add/restore — verified), but it IS a sanctioned coord
-      // tool, so it carries the trailer like the coordWrite-routed tools.
-      const commitMsg = `${msg}\n\n${COORD_TRAILER}: move-plan`;
-
       if (dry) {
         console.log(`[dry] git mv ${oldRel} ${newRel}`);
         let bodyDesc;
@@ -1707,7 +1942,8 @@ async function mainImpl({ quietArgParse = false } = {}) {
           if (target === WAITING_OPERATOR_FOLDER && flags.unblock)
             bodyDesc += ` + set unblock: ${flags.unblock}`;
         } else if (target === ARCHIVE_FOLDER) {
-          bodyDesc = 'Status → ✅ COMPLETED, drop stale Blocked-by';
+          bodyDesc = 'Status → ✅ COMPLETED, drop stale Blocked-by, stamp archivedAt';
+          if (flags['archive-note'] !== undefined) bodyDesc += ' + archiveNote';
         } else if (target === PARKED_FOLDER) {
           bodyDesc = 'body untouched (plain move — parked/ is a freeze, not a stamp)';
         } else if (target === PENDING_APPROVAL_FOLDER && respecRequested) {
@@ -1725,6 +1961,15 @@ async function mainImpl({ quietArgParse = false } = {}) {
           bodyDesc = `Status → ${dryToken} promotion stamp, drop stale Blocked-by`;
         }
         console.log(`[dry] rewrite body: ${bodyDesc}`);
+        if (!renameOnly && fromStatus === ARCHIVE_FOLDER && target !== ARCHIVE_FOLDER)
+          console.log('[dry] frontmatter: strip archivedAt/mergedSha/archiveNote');
+        // plan 4324: preview the frontmatter mirror the real write applies (same authority).
+        if (target === WAITING_BLOCKED_FOLDER)
+          console.log(
+            '[dry] frontmatter: set blockedBy/blockedReason mirror of the Blocked-by line',
+          );
+        else if (syncBlockedByMirror(srcBody, { folder: target }).changed)
+          console.log('[dry] frontmatter: strip the blockedBy/blockedReason mirror');
         if (exemptSolBackfill)
           console.log(
             `[dry] rewrite body: backfill execModel: ${EXEMPT_MECHANICAL_DEFAULT_LANE} for exempt-mechanical`,
@@ -1762,238 +2007,196 @@ async function mainImpl({ quietArgParse = false } = {}) {
         }
         // plan 2082: preview the board-row path sync — same computation as the real
         // run (boardSyncFor), so the preview can never diverge from what the run does.
-        const dryBoardSync = boardSyncFor(plan);
-        if (dryBoardSync)
-          console.log(
-            `[dry] board row sync: ${dryBoardSync.rows} row(s) in ${cfg.paths.boardFile} → ${targetPath()}/${newRel.split('/').pop()}`,
+        const dryBoardSync = boardSyncFor(io, cfg, plan);
+        if (dryBoardSync?.refusal)
+          console.error(
+            `[dry] board reconcile: the real run would REFUSE — ${dryBoardSync.refusal}`,
           );
-        console.log(`[dry] regenerate docs/INDEX.md (in-process)`);
+        else if (dryBoardSync)
+          console.log(
+            `[dry] board reconcile (${cfg.paths.boardFile}): ${describeBoardSync(dryBoardSync, `${targetPath()}/${newRel.split('/').pop()}`)}`,
+          );
         console.log(`[dry] commit: ${msg}`);
         console.log(`[dry] ${noPush ? 'skip push' : 'git push origin master'}`);
-        return { ...plan, dry: true };
+        return { result: { ...plan, dry: true } };
       }
 
-      // Snapshot oldRel's WORKING-TREE bytes BEFORE the `git mv` removes it from disk
-      // (plan 492). `git mv` carries any uncommitted edit on the plan body into newRel,
-      // but the non-ff rollback below must NOT `checkout HEAD -- oldRel` (that overwrites
-      // the working tree with HEAD, discarding the edit — the true plan-478 data loss).
-      // We restore these exact bytes instead, so the retry's `git mv` re-carries the edit.
-      const oldBytes = readFileSync(absOld);
-      // plan 1452/1475 (item 2): git mv does NOT create the destination directory, and git
-      // cannot track an empty one — so a status lane that has never held a file (a fresh
-      // parked/, a sibling's still-empty archive/) is absent from the checkout until the first
-      // file lands. coord-git's shared ensureMvDestDir mkdirs it (recursive, idempotent) against
-      // the SAME tree the mv runs in (mainDir — the disposable coord-checkout in the standalone
-      // path, or done-worktree's ephemeral worktree via COORD_MAIN_DIR).
-      ensureMvDestDir(mainDir, newRel);
-      gitWithLockRetry(mainDir, ['mv', oldRel, newRel]);
-      // plan 1175/1184: after archiving, remove any stale untracked same-basename copy
-      // that remained in a non-archive subfolder (shared helper — plan 1184 extraction).
-      if (target === ARCHIVE_FOLDER) {
-        deleteStaleArchiveDups(mainDir, basename);
+      // The move as a change map (plan 5400 Phase 2 step B): a rename is a delete plus a create,
+      // and every path rides ONE commit — plan file + board row.
+      // Nothing touches a working tree, so there is nothing to snapshot or roll back: a throw
+      // anywhere below simply means nothing is published.
+      //
+      // Body-state rewrite (plan 619): make the BODY agree with the destination folder, not just
+      // the path. waiting-*/ keeps its narrative + gets the Blocked-by line (+ unblock for
+      // waiting-operator); a promotion drops the stale Blocked-by and stamps a fresh Status;
+      // archive stamps ✅ COMPLETED. Starts from the tip's bytes for oldRel (what the old `git mv`
+      // carried to newRel), not the producer's backfilled copy.
+      let body = readRequired(io, oldRel);
+      if (
+        !renameOnly &&
+        isCloudSession() &&
+        fromStatus === 'in-progress' &&
+        (target === 'ready' || target.startsWith('waiting-'))
+      ) {
+        body = recordCloudHandback(body, {
+          at: new Date().toISOString(),
+          session: coordinationId || process.env.CLAUDE_CODE_REMOTE_SESSION_ID || 'unknown',
+          destination: `${targetPath()}/`,
+          reason: flags['blocked-by'] || 'handed back',
+        });
       }
-      // Belt-and-suspenders (plan 486): wrap the WHOLE post-`git mv` body so ANY
-      // throw — header rewrite, build-index, add, commit, OR push — runs the
-      // path-scoped rollback. Before this, only a push failure rolled back, so a
-      // downstream throw stranded the staged rename in the shared $MAIN tree.
-      let committed = false;
-      // plan 2082: whether THIS attempt rewrote the board file (drives the commit
-      // pathspec + the rollback below). Declared out here so the catch can see it.
-      let boardTouched = false;
-      const boardRel = cfg.paths.boardFile;
-      try {
-        // Body-state rewrite (plan 619): make the BODY agree with the destination
-        // folder, not just the path. waiting-*/ keeps its narrative + gets the
-        // Blocked-by line (+ unblock for waiting-operator); a promotion drops the
-        // stale Blocked-by and stamps a fresh Status; archive stamps ✅ COMPLETED.
-        let body = readFileSync(absNew, 'utf8');
-        if (renameOnly) {
-          // plan 2719: a PURE rename is a plain move (the parked/ branch's discipline) —
-          // the plan is not changing lane, so it collects no promotion stamp, no rewritten
-          // Blocked-by header, nothing. Body carried over byte-identical.
-        } else if (isWaitingFolder(target)) {
-          body = rewriteBlockedByHeader(body, target, flags['blocked-by'], {
-            seedLane: cfg.seedLane,
-          });
-          if (target === WAITING_OPERATOR_FOLDER && flags.unblock !== undefined)
-            body = setUnblock(body, flags.unblock);
-        } else if (target === ARCHIVE_FOLDER) {
-          body = stampArchivedStatus(body, { date, via: 'move-plan' });
-        } else if (target === PARKED_FOLDER) {
-          // plain move (plan 1426): parked/ is a deliberate long-term freeze, not a
-          // promotion/demotion — never adopt archive's ✅-COMPLETED stamp or any other
-          // terminal treatment. Body is carried over byte-identical.
-        } else if (target === PENDING_APPROVAL_FOLDER && respecRequested) {
-          // plan 3975 (T2b): --respec — withdraw the spec-pass stamps and reset to the
-          // stub shape D7 admits, in the SAME write as the move. See respecToPendingApproval's
-          // header for why this is neither a promotion nor a plain move.
-          body = respecToPendingApproval(body, { fromStatus, date, reason: respecRaw });
-        } else {
-          body = stampPromotedStatus(body, { target, fromStatus, date });
-        }
-        // See the producer comment above: this is the write-side half of the same
-        // ready-promotion transform; the producer's flag also drives the dry preview.
-        // This remains a no-op after the producer backfill.
-        if (target === READY_FOLDER && !renameOnly) body = ensureExecModelForExemptMechanical(body);
-        writeFileSync(absNew, body);
-        // plan 3111: writer 1 of 3 into ready/. Bring the `adoptBranch:` stamp into agreement with
-        // what origin actually carries, in the SAME commit as the move — so a plan re-filed to
-        // ready/ with a live unfinished branch is selectable by a cloud drain (stamped), and a plan
-        // whose branch has since landed does not carry a dead pointer (stripped). Runs AFTER the
-        // body write above because the authority mutates the FILE, and its change must be the one
-        // the pathspec commit below captures.
-        //
-        // Deliberately NOT latched across withRetry attempts (unlike the claim-holder guard below):
-        // a non-ff retry re-runs `git mv` from the freshened base, so the file is rebuilt and the
-        // stamp would be LOST if this were skipped. One `ls-remote` per attempt is the same order
-        // of cost as the claim read that already runs here.
-        //
-        // Never gates: an unreachable origin returns 'unavailable' and changes nothing (a re-file
-        // must not be bricked by a blip), and the authority itself never throws.
-        if (!renameOnly && target === READY_FOLDER) {
-          const adopt = syncAdoptBranchStamp(mainDir, newRel);
-          if (adopt.action !== 'noop')
-            console.error(`move-plan: adopt stamp — ${describeAdoptAction(basename, adopt)}`);
-        }
-        // Belt-and-suspenders (plan 1362, D2): the FABLE- stamp (if any) was already
-        // folded into `newRel` above — re-confirm the written file agrees, via the
-        // SAME check the pre-push lint runs. Should be unreachable.
-        assertExecModelFilenameOk(newRel, body);
-        // plan 2082: board-row path sync — rewrite any board-row Plan/claim ref still
-        // pointing at the plan's OLD subfolder (or old basename, on a same-move FABLE
-        // rename) so this ONE move commit leaves board ↔ plans consistent, instead of
-        // manufacturing the BOARD_SUBFOLDER_DRIFT that blocks every session's push
-        // (the plan-2077 incident). Skipped for archive/parked — a frozen plan's row
-        // must be REMOVED (the close-out ritual), not repointed; see syncBoardPlanRefs.
-        // No board file / no matching row → byte-identical no-op. Shared computation
-        // with the --dry preview (boardSyncFor).
-        const synced = boardSyncFor(plan);
-        if (synced) {
-          writeFileSync(synced.abs, synced.content);
-          boardTouched = true;
-          console.log(
-            `move-plan: board row sync — ${synced.rows} row(s) in ${boardRel} repathed to ${targetPath()}/`,
-          );
-        }
-        // Regenerate docs/INDEX.md IN-PROCESS (plan 926) — NOT by spawning `node build-index.mjs`.
-        // The spawn opened a WIDE window (a full child-process lifetime) between build-index's
-        // writeFileSync and the pathspec commit below — which re-reads the WORKING TREE for
-        // docs/INDEX.md — during which a parallel coord process on the shared main checkout could
-        // forcibly overwrite the working-tree docs/INDEX.md (a sibling coordWrite rollback's
-        // `git restore`, a sibling build-index's writeFileSync, a sibling move-plan rollback's
-        // `git checkout`), so the commit captured a STALE INDEX (the moved file in its new folder
-        // but its bullet in the old). In-process regen shrinks the window to consecutive
-        // synchronous git calls; the post-move healIndexDrift (in main(), below) is the backstop
-        // that closes the microsecond residual for ALL callers.
-        //
-        // Why not stage the exact bytes via `git hash-object | git update-index` (plan 926's
-        // candidate approach 2)? The commit below is INTENTIONALLY a pathspec commit
-        // (`commit -- oldRel newRel docs/INDEX.md`) so it never sweeps a parallel session's
-        // unrelated staged work into this move. A pathspec commit RE-READS THE WORKING TREE for
-        // its paths — so a staged blob would be overridden by the working-tree file anyway, and
-        // committing the staged blob instead would mean dropping the pathspec (committing the
-        // whole index, foreign staged changes included) or rebuilding the commit from an explicit
-        // tree — both of which would require rewriting move-plan's hardened rename
-        // commit/rollback flow (plans 478/486/492/819/868). In-process regen + the bounded,
-        // idempotent post-move heal gets the same guarantee at far lower blast radius.
-        writeFileSync(join(mainDir, 'docs/INDEX.md'), regenerateIndex(mainDir));
-        // -f: HISTORICAL — the `archive/` .gitignore rule used to be unanchored and
-        // matched plans/archive/ at any depth, so a plain `git add` of the moved file
-        // was rejected ("paths ignored by one of your .gitignore files; Use -f") and
-        // the whole re-file bailed, silently stranding the doc in its old folder (what
-        // left plan 256 in in-progress/ after its 2026-05-31 done-worktree). The rule
-        // is root-anchored (`/archive/`) now, so nothing under docs/ is ignored — the
-        // -f stays as harmless belt-and-suspenders for any future ignore-rule drift.
-        // This add also re-stages the rename after the Blocked-by rewrite and stages
-        // the regenerated INDEX.
-        // plan 2082: the board file joins the add + pathspec commit ONLY when this
-        // attempt actually rewrote it — the one-invocation-one-commit ritual now
-        // carries plan file + INDEX + board row atomically.
-        // plan 2378 step 2: board invariants against the post-mutation tree, BEFORE the
-        // add/commit/push — this tool's push runs no git hooks either (it pushes from the
-        // disposable coord-checkout; mechanism in board-write-gate.mjs's header). A throw
-        // here lands in the catch below, which rolls the tree back path-scoped and
-        // surfaces the message verbatim, so a refused move leaves nothing half-applied.
-        //
-        // This never fights move-plan's own repair role: a move INTO a waiting-*/ lane is
-        // out of the LIVE bucket's folder scope by construction, and a promotion into
-        // ready//in-progress/ has already run stampPromotedStatus → dropBlockedBy a few
-        // lines above, so the line the gate would object to is gone before it looks. What
-        // it DOES catch is a move that would park a `stage: specced` plan in
-        // pending-approval/ — the same invariant the pre-push lint checks, applied here at
-        // the moment the state is written instead of to whoever pushes next.
-        assertBoardInvariants(mainDir, [newRel], { tool: 'move-plan' });
-        const extraPaths = boardTouched ? [boardRel] : [];
-        gitWithLockRetry(mainDir, ['add', '-f', '--', newRel, 'docs/INDEX.md', ...extraPaths]);
-        gitWithLockRetry(
-          mainDir,
-          ['commit', '-m', commitMsg, '--', oldRel, newRel, 'docs/INDEX.md', ...extraPaths],
-          {
-            env,
-          },
+      if (!renameOnly && fromStatus === ARCHIVE_FOLDER && target !== ARCHIVE_FOLDER) {
+        body = stampArchiveMetadata(body, { archivedAt: null, mergedSha: null, archiveNote: null });
+      }
+      if (renameOnly) {
+        // plan 2719: a PURE rename is a plain move (the parked/ branch's discipline) —
+        // the plan is not changing lane, so it collects no promotion stamp, no rewritten
+        // Blocked-by header, nothing. Body carried over byte-identical.
+      } else if (isWaitingFolder(target)) {
+        body = rewriteBlockedByHeader(body, target, flags['blocked-by'], {
+          seedLane: cfg.seedLane,
+        });
+        if (target === WAITING_OPERATOR_FOLDER && flags.unblock !== undefined)
+          body = setUnblock(body, flags.unblock);
+      } else if (target === ARCHIVE_FOLDER) {
+        body = stampArchivedStatus(body, { date, via: 'move-plan' });
+        body = stampArchiveMetadata(body, {
+          archivedAt: date,
+          mergedSha: null,
+          archiveNote: flags['archive-note'] ?? null,
+        });
+      } else if (target === PARKED_FOLDER) {
+        // plain move (plan 1426): parked/ is a deliberate long-term freeze, not a
+        // promotion/demotion — never adopt archive's ✅-COMPLETED stamp or any other
+        // terminal treatment. Body is carried over byte-identical.
+      } else if (target === PENDING_APPROVAL_FOLDER && respecRequested) {
+        // plan 3975 (T2b): --respec — withdraw the spec-pass stamps and reset to the
+        // stub shape D7 admits, in the SAME write as the move. See respecToPendingApproval's
+        // header for why this is neither a promotion nor a plain move.
+        body = respecToPendingApproval(body, { fromStatus, date, reason: respecRaw });
+      } else {
+        body = stampPromotedStatus(body, { target, fromStatus, date });
+      }
+      // See the producer comment above: this is the write-side half of the same
+      // ready-promotion transform; the producer's flag also drives the dry preview.
+      // This remains a no-op after the producer backfill.
+      if (target === READY_FOLDER && !renameOnly) body = ensureExecModelForExemptMechanical(body);
+      const changes = { [oldRel]: null, [newRel]: body };
+      // plan 4324: bring the blockedBy/blockedReason frontmatter mirror into agreement with
+      // the DESTINATION folder and the (possibly just rewritten) Blocked-by line — set on a
+      // waiting-blocked/ target, stripped on every other one. Runs on EVERY branch above,
+      // pure rename included (a rename inside waiting-blocked/ keeps an up-to-date mirror; a
+      // rename elsewhere drops a stale one). The plan listing is read lazily (only when a
+      // mirror is actually written) from the tree WITH this move applied, so it sees the move.
+      const mirrored = syncBlockedByMirror(body, {
+        folder: target,
+        basename: renamedTo,
+        planRels: () => lsPlans(overlayIo(io, changes)),
+      });
+      body = mirrored.content;
+      if (mirrored.mirror?.unresolvedIds.length)
+        console.error(
+          `move-plan: WARNING — blockedBy names plan id(s) no tracked plan file resolves: ` +
+            `${mirrored.mirror.unresolvedIds.join(', ')} (unknown ids are left out of blockedBy; plan 4357).`,
         );
-        committed = true;
-
-        if (noPush) return { ...plan, pushed: false };
-        // plan 971: 'master' on the main checkout, 'HEAD:master' when move-plan runs in
-        // done-worktree's detached finish worktree (COORD_MAIN_DIR — the ambiguous
-        // carry-forward → waiting-operator mint path on the post-merge close-out).
-        git(mainDir, ['push', 'origin', masterPushSpec(mainDir, env)], { env });
-        return { ...plan, pushed: true };
-      } catch (e) {
-        const out = `${e.stdout || ''}${e.stderr || ''}${e.message || ''}`;
-        // Path-scoped rollback (never nukes a sibling session's uncommitted work).
-        // Commit-aware: only undo OUR commit when we actually made one — a blind
-        // `reset --soft HEAD~1` on a pre-commit throw would discard a sibling's
-        // commit / the pull's merge that legitimately advanced HEAD.
-        if (committed) gitWithLockRetry(mainDir, ['reset', '--soft', 'HEAD~1']);
-        // Restore oldRel's INDEX entry to HEAD (un-stage the rename's delete side) WITHOUT
-        // touching its working tree, then write back the snapshot bytes — preserving any
-        // uncommitted edit `git mv` had carried (plan 492). A blanket `checkout HEAD --
-        // oldRel` here is what silently dropped the plan-478 scope note: it overwrote the
-        // working tree with HEAD content. docs/INDEX.md is regenerated each attempt, so
-        // reverting IT to HEAD is correct (and necessary to leave a clean-enough tree for
-        // the next attempt's `pull --ff-only`).
-        gitWithLockRetry(mainDir, ['reset', '-q', '--', oldRel]);
-        gitWithLockRetry(mainDir, ['reset', '-q', '--', newRel]);
-        rmSync(absNew, { force: true });
-        writeFileSync(absOld, oldBytes);
-        gitWithLockRetry(mainDir, ['checkout', 'HEAD', '--', 'docs/INDEX.md']);
-        // plan 2082: the board rewrite is deterministic from HEAD content (this tool
-        // runs in a clean coord-checkout / ephemeral worktree), so HEAD-restore is the
-        // correct undo — same rationale as docs/INDEX.md above. Guarded: only when THIS
-        // attempt actually wrote it.
-        if (boardTouched) gitWithLockRetry(mainDir, ['checkout', 'HEAD', '--', boardRel]);
-        // A throw AFTER the commit can only be the push → preserve the original
-        // non-ff (retried by withRetry) vs pre-push-hook (surfaced) disambiguation.
-        if (committed) {
-          if (isNonFastForward(e))
-            throw Object.assign(new Error('non-ff'), { nonFastForward: true });
-          throw new Error(
-            `move-plan: push rejected (not non-ff — likely a pre-push hook):\n${out.trim()}`,
-          );
-        }
-        // A throw BEFORE the commit (header rewrite / build-index / add / commit):
-        // the tree is rolled back clean; surface the original error verbatim.
-        throw e;
+      // plan 3111: writer 1 of 3 into ready/. Bring the `adoptBranch:` stamp into agreement with
+      // what origin actually carries, in the SAME commit as the move — so a plan re-filed to
+      // ready/ with a live unfinished branch is selectable by a cloud drain (stamped), and a plan
+      // whose branch has since landed does not carry a dead pointer (stripped). Runs AFTER the
+      // body rewrite above so its change is the one this commit carries.
+      //
+      // Deliberately NOT latched across producer runs (unlike the claim-holder guard): a newer
+      // tip rebuilds the body from scratch, so the stamp would be LOST if this were skipped. One
+      // `ls-remote` per run is the same order of cost as the claim read that already runs here.
+      //
+      // Never gates: an unreachable origin returns 'unavailable' and changes nothing (a re-file
+      // must not be bricked by a blip). This path decides on the pending body (no read).
+      // A missing stamp is repaired by cloud-land's verify step re-running
+      // plan-adopt-branch from MAIN before it releases the claim.
+      if (!renameOnly && target === READY_FOLDER) {
+        const stamped = timedPhase('adoptStamp', () => adoptStampedBody(mainDir, newRel, body));
+        body = stamped.body;
+        if (stamped.adopt.action !== 'noop')
+          console.error(`move-plan: adopt stamp — ${describeAdoptAction(basename, stamped.adopt)}`);
       }
-    },
-  );
+      changes[newRel] = body;
+      if (io.phase2Complete && target !== cfg.lanes.archive)
+        changes[newRel] = preserveStoredStatus(srcBody, body);
+      // plan 2082: board-row path sync — rewrite any board-row Plan/claim ref still
+      // pointing at the plan's OLD subfolder (or old basename, on a same-move FABLE
+      // rename) so this ONE move commit leaves board ↔ plans consistent, instead of
+      // manufacturing the BOARD_SUBFOLDER_DRIFT that blocks every session's push
+      // (the plan-2077 incident). plan 4514: the same seam also projects the
+      // DESTINATION — archive/parked REMOVE the plan's row (strip its ref from a
+      // mixed-plan row), a waiting lane pauses a 🔄 ACTIVE row — so no lint-board
+      // frozen/waiting-row error is left for a later push to trip over; see
+      // reconcileBoardForMove. No board file / no matching row → no board change.
+      // Shared computation with the --dry preview (boardSyncFor).
+      const boardRel = cfg.paths.boardFile;
+      const synced = boardSyncFor(io, cfg, plan);
+      // The producer already refused this shape on this same tip; kept as the write-side guard.
+      if (synced?.refusal) throw fatal(`move-plan: refusing ${basename} — ${synced.refusal}`);
+      if (synced) {
+        changes[boardRel] = synced.content;
+        console.log(
+          `move-plan: board reconcile (${boardRel}) — ${describeBoardSync(synced, `${targetPath()}/`)}`,
+        );
+      }
+      // plan 2378 step 2: board invariants against the post-mutation tree (the tip with this
+      // change map laid over it), BEFORE anything is published — the publish runs no git hooks.
+      // A refusal throws and nothing lands.
+      //
+      // This never fights move-plan's own repair role: a move INTO a waiting-*/ lane is
+      // out of the LIVE bucket's folder scope by construction, and a promotion into
+      // ready//in-progress/ has already run stampPromotedStatus → dropBlockedBy a few
+      // lines above, so the line the gate would object to is gone before it looks. What
+      // it DOES catch is a move that would park a `stage: specced` plan in
+      // pending-approval/ — the same invariant the pre-push lint checks, applied here at
+      // the moment the state is written instead of to whoever pushes next.
+      assertBoardInvariants(validationPlanIo(io, changes), [newRel], { tool: 'move-plan' });
+      return { result: { ...plan, pushed: true }, changes, subject: msg };
+    }
+  };
 
-  // plan 926: even with in-process regen the residual clobber window is non-zero, and the
-  // non-claim callers (promotions, demotions, archive-via-move) get NO per-claim heal. Run the
-  // shared heal here so NO move-plan caller ever leaves a drifted INDEX on master. Idempotent +
-  // best-effort: a ZERO-commit no-op when the INDEX is already consistent (the common case); on
-  // the rare residual clobber it re-commits the correct INDEX. It must NOT fail the
-  // already-committed(+pushed) move — the pre-push lint-plan-index --check is the final backstop.
-  // Skipped on --dry (nothing committed) and --no-push (the no-push caller owns its own push/heal).
-  if (!result.dry && result.pushed) {
+  // Pass 1 (the read pass, see SUBJECT_MOVED above): compute on ONE fresh snapshot (plan 5476
+  // T1) — the reader shape the write pass hands `mutate` — and publish nothing. `--dry` ends here.
+  const computeOn = (reader) => {
+    const io = reader.io ?? ioFromReader(reader);
+    const cfg = io.config();
+    return { tip: reader.sha, ...consume(io, cfg, produce(io, cfg)) };
+  };
+  let computed;
+  timedPhase('readPass', () => {
+    computed = computeOn(readPlanSnapshotForWrite(mainDir).reader);
+  });
+  // Pass 2: publish pass 1's change map under its subject; a newer tip recomputes.
+  for (let pass = 1; !dry; pass++) {
+    const subject = computed.subject;
     try {
-      healIndexDrift(mainDir, { label: `move ${result.basename} → ${targetPath()}/` });
+      timedPhase('writePass', () =>
+        coordWrite(mainDir, {
+          tool: 'move-plan',
+          message: subject,
+          mutate: (reader) => {
+            if (reader.sha !== computed.tip) computed = computeOn(reader);
+            if (computed.subject !== subject) {
+              throw Object.assign(
+                new Error(`move-plan: commit subject is now "${computed.subject}"`),
+                {
+                  code: SUBJECT_MOVED,
+                },
+              );
+            }
+            return computed.changes;
+          },
+        }),
+      );
+      break;
     } catch (e) {
-      console.error(`move-plan: WARN — INDEX heal after move did not converge: ${e.message}`);
+      if (e?.code !== SUBJECT_MOVED || pass >= SUBJECT_TRIES) throw e;
     }
   }
+  const { result } = computed;
 
   const newBasename = result.newRel.split('/').pop();
   const renameNote = newBasename !== result.basename ? ` (renamed to ${newBasename})` : '';
@@ -2018,14 +2221,13 @@ async function mainImpl({ quietArgParse = false } = {}) {
   return 0;
 }
 
-// plan 4136 E4: runs in main() BEFORE withCoordCheckout — a validation-only failure (a bad
-// argument, or a content-entry-gate refusal readable straight off origin/master) must refuse
-// WITHOUT ever queuing for the coord-write lock (operators were seeing 20–230s to report a
-// usage error). Everything here is READ-ONLY against the shared MAIN checkout: `boundedGit`
-// fetch/ls-tree/show never touch `mainDir`'s working tree or HEAD (a `merge`/`reset`, which
-// DOES mutate it, is never called here — that stays inside withCoordCheckout's own disposable,
-// lock-held checkout, unchanged). This function may only REFUSE early: a `null` return always
-// falls through to the real, in-lock producer, which re-runs every one of these gates again
+// plan 4136 E4: runs in main() BEFORE mainImpl — a validation-only failure (a bad argument, or a
+// content-entry-gate refusal readable straight off origin/master) must refuse WITHOUT any write
+// machinery (operators were seeing 20–230s to report a usage error when this queued for the old
+// coord-write lock; plan 5400 Phase 2 step B removed that lock, and this fast refusal stays).
+// Everything here is READ-ONLY against the shared MAIN checkout: `boundedGit` fetch/ls-tree/show
+// never touch `mainDir`'s working tree or HEAD. This function may only REFUSE early: a `null`
+// return always falls through to the real producer, which re-runs every one of these gates again
 // (and the rest it doesn't run here — the claim-holder guard, the --rename gates, board
 // invariants) exactly as before this change — a pass here changes nothing about what runs next.
 //
@@ -2046,37 +2248,21 @@ function runLockFreePreflight(mainDir, argv) {
   const { idOrName, target, flags, renameOnly } = parsed;
   if (renameOnly) return null;
 
-  try {
-    boundedGit(mainDir, ['fetch', '--quiet', 'origin', 'master']);
-  } catch {
-    return null; // origin unreachable/wedged — let the in-lock producer's own fetch surface it
-  }
-
   let oldRel;
-  try {
-    const plans = boundedGit(mainDir, [
-      'ls-tree',
-      '-r',
-      '--name-only',
-      'origin/master',
-      '--',
-      PLANS_PREFIX,
-    ])
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l.endsWith('.md'));
-    oldRel = resolvePlanRel(plans, idOrName);
-  } catch {
-    return null; // not found / ambiguous against origin/master — the in-lock resolve decides
-  }
-  const basename = oldRel.split('/').pop();
-
+  let plans;
   let body;
   try {
-    body = boundedGit(mainDir, ['show', `origin/master:${oldRel}`]);
+    const io = currentPlanIo(mainDir);
+    plans = io
+      .list(PLANS_PREFIX.replace(/\/$/, ''), { recursive: true })
+      .filter((p) => p.endsWith('.md'));
+    oldRel = resolvePlanRel(plans, idOrName);
+    body = io.read(oldRel);
+    if (body === null) return null;
   } catch {
-    return null; // unreadable at origin/master — nothing safe to judge
+    return null; // the actual publication surfaces snapshot or resolution failures
   }
+  const basename = oldRel.split('/').pop();
 
   let cfg;
   try {
@@ -2086,7 +2272,11 @@ function runLockFreePreflight(mainDir, argv) {
   }
 
   try {
-    assertContentEntryGatesOk(target, body, basename, cfg, flags);
+    assertContentEntryGatesOk(target, body, basename, cfg, flags, {
+      planRels: plans,
+      fromStatus: statusOf(oldRel),
+      mainDir,
+    });
   } catch (e) {
     console.error('move-plan:', e.message);
     return e.fatal ? 2 : 1;
@@ -2094,67 +2284,40 @@ function runLockFreePreflight(mainDir, argv) {
   return null; // pass — every gate re-runs again inside the lock, unchanged
 }
 
-// Isolate the standalone re-file (an operator `move-plan <id> <target>`, or a
-// `move-plan <id> ready` heal) from the shared MAIN tree — the same coord-checkout
-// shadow plan 989 gave the coordWrite tools + claim-plan's projection. Without this,
-// the re-file mutate-commit-pushes the MAIN checkout, so a sibling session's transient
-// coord dirt there can trip mainImpl's freshen-abort / foreign-dirt class.
+// The standalone re-file (an operator `move-plan <id> <target>`, or a `move-plan <id> ready`
+// heal). plan 5400 Phase 2 step B: mainImpl publishes through coordWrite — computed from the
+// origin/master tip, never a checkout — so MAIN is never touched and a sibling session's
+// transient coord dirt cannot trip it, and there is no disposable `.claude/coord-worktree`, no
+// coord-write lock and no COORD_MAIN_DIR swap any more.
 //
-// withCoordCheckout acquires the coord-write lock + resolves the disposable
-// `.claude/coord-worktree` (reset to the fresh origin/master tip), then runs `fn(cdir)`.
-// We point COORD_MAIN_DIR at that dir so mainImpl's resolveMain()/masterPushSpec()/
-// ffMasterFromOrigin() (already COORD_MAIN_DIR-aware, plan 971) operate on the isolated
-// tree → the move lands in the coord-checkout and pushes to origin, never touching MAIN.
-// withCoordCheckout is promise-aware (plan 989), so the lock is held across the async
-// mainImpl until withRetry settles.
-//
-// done-worktree's post-merge spine ALREADY sets COORD_MAIN_DIR (its own per-land
-// ephemeral worktree + landing-lock): withCoordCheckout short-circuits to fn(mainDir) —
-// no nested checkout, no second lock — and we re-set COORD_MAIN_DIR to the same value
-// (a no-op), preserving that path byte-for-byte.
-//
-// plan 4136 E4: the lock-free preflight above runs HERE, before withCoordCheckout, and ONLY
-// when COORD_MAIN_DIR is not already set by a caller — a caller that owns COORD_MAIN_DIR
-// (done-worktree's own ephemeral worktree + landing-lock) is already serialized by ITS lock,
-// so a second, unserialized preflight fetch/read against a dir a landing spine is actively
-// mutating would be a race, not a courtesy; that path is unchanged byte-for-byte (`quietArgParse:
-// false`, exactly the pre-4136 inline parse). When the preflight DOES run and PASSES, mainImpl's
-// own re-parse is told `quiet: true` so the cost-redirect notice (if any) — already printed once
-// by the preflight — is never printed a second time.
+// plan 4136 E4: the lock-free preflight above still runs first, and ONLY when COORD_MAIN_DIR is
+// not already set by a caller (a caller that owns COORD_MAIN_DIR keeps its pre-4136 path: no
+// preflight, `quietArgParse: false`). When the preflight runs and PASSES, mainImpl's own re-parse
+// is told `quiet: true` so the cost-redirect notice (if any) — already printed once by the
+// preflight — is never printed a second time.
 export async function main() {
-  // plan 995: --no-push is incompatible with the disposable coord-checkout. A standalone
-  // (COORD_MAIN_DIR-unset) move runs in .claude/coord-worktree, which the NEXT coord op
-  // `reset --hard`s — so a committed-but-unpushed move would be SILENTLY DISCARDED. Fail
-  // fast instead of losing the move; --dry is the preview path. (When COORD_MAIN_DIR is
-  // set — done-worktree's caller-owned ephemeral worktree — --no-push still lands in that
-  // tree for the caller to push, so the guard is scoped to the standalone path only.)
-  if (process.argv.includes('--no-push') && !process.env.COORD_MAIN_DIR) {
+  // plan 995 / plan 5400: --no-push has nothing to land in. A move is one published commit built
+  // from blobs (no checkout holds an unpushed commit for anyone to push later), so it is refused
+  // up front for every caller; --dry is the preview path.
+  if (process.argv.includes('--no-push')) {
     console.error(
-      'move-plan: --no-push is not supported for a standalone re-file — the move runs in a ' +
-        'disposable coord-checkout that is discarded unless pushed (plan 995). ' +
+      'move-plan: --no-push is not supported — a move is published straight to origin as one ' +
+        'commit, with no checkout left holding an unpushed copy (plans 995, 5400). ' +
         'Omit --no-push to land on origin, or use --dry to preview.',
     );
     return 2;
   }
+  // plan 5476 T0: `--timings` is validated by parseAndValidateArgs like every other flag.
+  enablePlanStoreTimings('move-plan', { force: process.argv.includes('--timings') });
   const mainDir = resolveMain();
   const preflightRan = !process.env.COORD_MAIN_DIR;
   if (preflightRan) {
-    const preflightExit = runLockFreePreflight(mainDir, process.argv.slice(2));
+    const preflightExit = timedPhase('preflight', () =>
+      runLockFreePreflight(mainDir, process.argv.slice(2)),
+    );
     if (preflightExit !== null) return preflightExit;
   }
-  return withCoordCheckout(mainDir, async (cdir) => {
-    // async + await: the finally must run only AFTER mainImpl's promise settles. A
-    // non-async `return mainImpl()` would fire the finally synchronously (restoring
-    // COORD_MAIN_DIR before the awaited withRetry work runs).
-    const prev = process.env.COORD_MAIN_DIR;
-    process.env.COORD_MAIN_DIR = cdir;
-    try {
-      return await mainImpl({ quietArgParse: preflightRan });
-    } finally {
-      if (prev === undefined) delete process.env.COORD_MAIN_DIR;
-      else process.env.COORD_MAIN_DIR = prev;
-    }
-  });
+  return mainImpl({ quietArgParse: preflightRan, mainDir });
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

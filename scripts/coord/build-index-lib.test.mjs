@@ -1,7 +1,30 @@
 // scripts/build-index-lib.test.mjs
 import { test } from 'node:test';
+import { readCloudExecStamp, UNSET, NO_FRONTMATTER } from './build-index-lib.mjs';
+
+test('cloudExec stamp reader uses complete frontmatter, including long summaries and CRLF', () => {
+  for (const eol of ['\n', '\r\n']) {
+    const text = [
+      '---',
+      `summary: ${'x'.repeat(2000)}`,
+      'cloudExec: "TRUE" # safe',
+      '---',
+      'cloudExec: false',
+    ].join(eol);
+    assert.equal(readCloudExecStamp(text), 'true');
+  }
+  for (const [text, expected] of [
+    ['---\ncloudExec: false\n---', 'false'],
+    ['---\nsummary: t\n---\ncloudExec: true', UNSET],
+    ['---\ncloudExec: \n---', UNSET],
+    ['# Plan\ncloudExec: true', NO_FRONTMATTER],
+    ['---\ncloudExec: true', NO_FRONTMATTER],
+    ['---\ncloudExec: Yes\n---', 'yes'],
+  ])
+    assert.equal(readCloudExecStamp(text), expected, text);
+});
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 // plan 3961 T2.9a ride-along fix: `import()` needs a real specifier, not a raw fs path —
@@ -19,6 +42,7 @@ import {
   readFrontmatterSummary,
   readFrontmatterKey,
   readFrontmatterScalar,
+  readExecModel,
   PRIORITY_VALUES,
   PRIORITY_DEFAULT,
   PRIORITY_SORT_WEIGHT,
@@ -64,6 +88,7 @@ import {
   classifyPlanPaths,
   planRelFor,
   walkPlanTree,
+  findPlanFileById,
   walkPlanStatusDir,
   nextHeadingBoundary,
   specVerdictRegion,
@@ -987,6 +1012,20 @@ test('priorityStampFixHint: bad-priorityBy-value on a medium/low plan does NOT o
       `tier ${tier}: no dangling high reference`,
     );
   }
+});
+
+test('4395 F2: priorityStampFixHint {inherited:true} never offers the demote, on either problem or tier', () => {
+  for (const [problem, tier] of [
+    ['unbacked-high', 'high'],
+    ['bad-priorityBy-value', 'high'],
+    ['bad-priorityBy-value', 'medium'],
+  ]) {
+    const hint = priorityStampFixHint(problem, tier, { inherited: true });
+    assert.equal(hint.demoteApplicable, false, `${problem}/${tier}`);
+    assert.match(hint.guidance, /priorityBy/);
+  }
+  // the mint path passes nothing and keeps its demote
+  assert.equal(priorityStampFixHint('unbacked-high', 'high').demoteApplicable, true);
 });
 
 test('priorityStampFixHint: returns null for stale-priorityBy — that problem has its own message shape, not this hint', () => {
@@ -2283,3 +2322,108 @@ test('cloudExecUnstampedWarning: prints both the true command and a false comman
 // needs to reach it through next-plan-id.mjs's own surface), so its wiring is proven
 // behaviorally instead, via the CLI-level tests in next-plan-id.test.mjs (the "claim --ready
 // F5/R5" tests) that exercise the actual refusal/idempotent-reclaim paths end to end.
+
+test('findPlanFileById: canonical ids, categories, folder precedence, scope and archive', () => {
+  const readdir = fakeReaddir({
+    archive: { '2026-05-17-legacy.md': 1, '029-2026-05-21-old.md': 1 },
+    ready: { infra: { '2026-Coord-ready.md': 1 } },
+    'in-progress': { '2026-Coord-live.md': 1 },
+    'waiting-blocked': { '2026-Coord-wait.md': 1 },
+  });
+  const find = (id, options = {}) => findPlanFileById({ readdir, id, ...options });
+  assert.equal(find('02026').rel, 'in-progress/2026-Coord-live.md');
+  assert.equal(find('2026', { folders: ['ready'] }).rel, 'ready/infra/2026-Coord-ready.md');
+  assert.equal(
+    find('2026', { folders: ['waiting-blocked', 'ready'] }).rel,
+    'ready/infra/2026-Coord-ready.md',
+  );
+  assert.equal(find('029'), null);
+  assert.equal(find('29', { includeArchive: true }).rel, 'archive/029-2026-05-21-old.md');
+  for (const id of ['Infinity', Infinity, 'foo', '', '999999']) assert.equal(find(id), null);
+  assert.equal(find('2026', { folders: ['archive'], includeArchive: true }), null);
+});
+
+test('upsertFrontmatterKey: replaces an existing key in place without duplicating it', () => {
+  const out = upsertFrontmatterKey(
+    '---\nsummary: x\nexecModel: sonnet\n---\n\n# T\n',
+    'execModel',
+    'fable',
+  );
+  assert.equal((out.match(/^execModel:/gm) || []).length, 1);
+  assert.match(out, /^execModel: fable$/m);
+  assert.match(out, /^summary: x$/m);
+});
+
+test('upsertFrontmatterKey: no trailing comment on the old line ⇒ no comment introduced', () => {
+  const out = upsertFrontmatterKey('---\nexecModel: sonnet\n---\n\n# T\n', 'execModel', 'fable');
+  assert.match(out, /^execModel: fable$/m);
+});
+
+test('findPlanFileById: preserves distinct large digit ids and normalizes leading zeros', () => {
+  const readdir = fakeReaddir({
+    ready: {
+      '9007199254740992-Coord-first.md': 1,
+      '9007199254740993-Coord-second.md': 1,
+      '015-Coord-padded.md': 1,
+    },
+  });
+  const find = (id) => findPlanFileById({ readdir, id });
+  assert.equal(find('9007199254740993').basename, '9007199254740993-Coord-second.md');
+  assert.equal(find('09007199254740992').basename, '9007199254740992-Coord-first.md');
+  assert.equal(find('9007199254740994'), null);
+  assert.equal(find('15').basename, '015-Coord-padded.md');
+});
+
+test('findPlanFileById: unknown folders follow canonical folders and preserve walk order', () => {
+  const readdir = fakeReaddir({
+    legacy: { '015-Coord-legacy.md': 1 },
+    obsolete: { '015-Coord-obsolete.md': 1 },
+    ready: { '015-Coord-z.md': 1, '015-Coord-a.md': 1 },
+    archive: { '015-Coord-archived.md': 1 },
+  });
+  const find = (options = {}) => findPlanFileById({ readdir, id: '15', ...options });
+  assert.equal(find().rel, 'ready/015-Coord-a.md');
+  assert.equal(
+    find({ folders: ['legacy', 'archive'], includeArchive: true }).rel,
+    'archive/015-Coord-archived.md',
+  );
+  assert.equal(find({ folders: ['obsolete', 'legacy'] }).rel, 'legacy/015-Coord-legacy.md');
+});
+
+test('split INDEX regen preserves the archive link and does not recreate dead handoffs', () => {
+  const entry =
+    '# Docs\n\n' +
+    renderPlansBlock([]) +
+    '\n\nArchived plans: [PLANS-INDEX.md](PLANS-INDEX.md).\n\n## Reference\n';
+  const next = splicePlansBlock(
+    entry,
+    renderPlansBlock([
+      { status: 'ready', basename: '5026-Coord-test.md', marker: '🟩', summary: 'Example' },
+    ]),
+  );
+  assert.match(next, /Archived plans: \[PLANS-INDEX.md\]/);
+  assert.doesNotMatch(next, /Recent handoffs|docs\/handoffs\/|Moved to/);
+  assert.equal(splicePlansBlock(next, renderPlansBlock([])), entry);
+});
+
+test('R2 scalar preserves quoted hashes and decodes JSON escapes', () => {
+  const reason = 'plan #5094: 16cpu box "yes"';
+  assert.equal(
+    readFrontmatterScalar(
+      `---\nlandFitOverride: ${JSON.stringify(reason)} # comment\n---\n`,
+      'landFitOverride',
+    ),
+    reason,
+  );
+  assert.equal(readFrontmatterScalar('---\nx: bare # comment\n---\n', 'x'), 'bare');
+});
+
+test('readExecModel: strips a trailing YAML comment and lowercases', () => {
+  assert.equal(
+    readExecModel('---\nexecModel: fable # umbrella tracker — NOT drain-eligible\n---\n'),
+    'fable',
+  );
+  assert.equal(readExecModel('---\nexecModel: SONNET\n---\n'), 'sonnet');
+  assert.equal(readExecModel('---\nsummary: x\n---\n'), '');
+  assert.equal(readExecModel('# no frontmatter'), '');
+});

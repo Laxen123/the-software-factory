@@ -19,11 +19,6 @@
 //   - the two axis values for THIS render: `lane`, `env`
 //   - axis DATA for validation: `lanes` (array), `envs` (array), `canonical` (array of
 //     `{ lane, env, path }` rows — a project's own committed-body registry)
-//   - `primaryLane` — which `lane` value takes the "primary" section ordering (claim +
-//     worktree, then its own batch/orchestrator block, before Execute); every other lane
-//     value takes the "secondary" ordering (orchestrator doctrine before Execute, then
-//     claim + worktree, then its own batch block after Execute) — this is the ordering
-//     the project's own prompt-template module's `renderPrompt` hardcoded as `lane === 'sonnet'`
 //   - `isFullEgress(env)` — a project-supplied predicate for the full-egress-family branch
 //   - one content-generating function or zero-arg function per named section (see the
 //     call sites inside `renderRoutinePrompt` below for the exact contract each one must
@@ -97,10 +92,9 @@ export function attributionReportParagraph({
 // ─── Assembly ────────────────────────────────────────────────────────────────
 // Renders the full canonical body for `spec.lane`/`spec.env`. This is the exact section
 // scaffold and ordering the project's own prompt-template module's `renderPrompt` used to
-// hardcode (see plan 1947's body comment there): the primary lane interleaves claim+worktree
-// before its own batch/orchestrator block and has no secondary-orchestrator section; every
-// other lane has its orchestrator doctrine before Execute and claim+worktree after Execute.
-// Which lane value is "primary" is a project fact (`spec.primaryLane`), never hardcoded here.
+// hardcode (see plan 1947's body comment there): claim+worktree, then the batch and orchestrator
+// blocks, then Execute. One ordering only — plan 5364 (S3) deleted the dormant secondary-lane
+// ordering and the `primaryLane` axis (no lane but `claude` is ever generated).
 export function renderRoutinePrompt(spec) {
   const { lane, env } = spec;
   assertAxes(lane, env, spec);
@@ -116,19 +110,13 @@ export function renderRoutinePrompt(spec) {
     spec.earlyExit(lane, env),
     spec.contract(lane, env),
   );
-  if (lane === spec.primaryLane) {
-    sections.push(
-      spec.claimWorktree(lane),
-      spec.primaryBatchBlock(),
-      spec.primaryOrchestratorBlock(),
-    );
-    if (spec.isFullEgress(env)) sections.push(spec.solLaneBlock(lane));
-    sections.push(spec.execute(lane, env));
-  } else {
-    sections.push(spec.secondaryOrchestratorBlock());
-    if (spec.isFullEgress(env)) sections.push(spec.solLaneBlock(lane));
-    sections.push(spec.execute(lane, env), spec.claimWorktree(lane), spec.secondaryBatchBlock());
-  }
+  sections.push(
+    spec.claimWorktree(lane),
+    spec.primaryBatchBlock(),
+    spec.primaryOrchestratorBlock(),
+  );
+  if (spec.isFullEgress(env)) sections.push(spec.solLaneBlock(lane));
+  sections.push(spec.execute(lane, env));
   sections.push(
     spec.reviewBlock(env),
     spec.landBlock(),

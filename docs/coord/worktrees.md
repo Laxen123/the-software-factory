@@ -67,10 +67,7 @@ a second, independent top-level agent mistakenly entering a tree it does not own
 
 A companion guard keeps the _shared_ checkout — the one nothing is supposed to write into directly —
 clean: an edit to a non-scratch, non-allowlisted path in that checkout is denied, forcing the edit
-into a proper working tree instead. Loose, uncommitted dirt sitting in the one checkout every
-coordination and merge operation depends on is exactly the kind of wedge that blocks every other
-agent's merge attempt, so keeping that checkout provably clean is worth enforcing even though it
-costs an extra tree for what might otherwise have been a two-line fix.
+into a proper working tree instead. The guard keeps authorship and app-source edits in their own worktrees. Coordination publishes in object space and the land merges in a throwaway tree, so MAIN dirt does not block either operation. The detached mirror preserves loose edits, reports aged dirt and updates only where Git can prove a lossless fast-forward.
 
 ## Sparse checkouts as the default
 
@@ -163,7 +160,7 @@ that waited while siblings landed hits a conflict in a shared file; the resolver
 own old copy of the whole file; git accepts it, because a resolution is whatever the resolver says
 it is — and the siblings' changes to that file are gone from the trunk with no conflict ever shown.
 
-The land spine runs an **advisory** lint for this, after its rebase and before the merge:
+The land spine runs an **advisory** lint for this, in its readiness phase, before the merge:
 
 - **It asks what the land REMOVES from the trunk, not what the branch failed to absorb.** It builds
   the tree the merge would produce (`git merge-tree --write-tree <trunk> <branch>`) and takes the
@@ -182,19 +179,18 @@ The land spine runs an **advisory** lint for this, after its rebase and before t
   added — is discounted, so a reflow is not reported as lost work.
 - **Out of scope by design:** coordination-only paths, and generated data trees that are rewritten
   whole-file by every legitimate update (every such rewrite removes another unit's lines); those
-  trees are protected by the landing queue's scoped mutex instead. It fails open on any git error,
-  including a conflicting `merge-tree`: a conflict is surfaced by the spine's own rebase and merge,
-  and a conflicted merge cannot silently drop anything.
+  trees are protected by the landing queue's single merging head instead. It fails open on any git error,
+  including a conflicting `merge-tree`: a conflict is surfaced by the spine's own merge test and
+  merge, and a conflicted merge cannot silently drop anything.
 
 **Why it reports and never halts.** A halt needs a rule that separates an accidental restore from a
-deliberate removal, and three families of rule fail at it. Topology cannot see intent: after the
-spine's own rebase the merge base _is_ the trunk tip, so a "only lines added after the fork point"
-rule attributes nothing on every branch. Content cannot see intent: every recorded firing of the
-halting version was a deliberate rewrite or deletion that a person then had to release by hand. And
-consequence is already measured: the land runs the full test suites before anything reaches the
-trunk, so a removal that costs behaviour turns them red, and a removal that turns nothing red
-removed no behaviour. The lint therefore front-runs the test gates with a receipt, where the person
-reading the land log will see it.
+deliberate removal, and three families of rule fail at it. Topology cannot see intent: a branch that
+has taken the trunk in with a merge commit has a merge base at or near the trunk tip, so a "only
+lines added after the fork point" rule attributes little or nothing. Content cannot see intent:
+every recorded firing of the halting version was a deliberate rewrite or deletion that a person then
+had to release by hand. And consequence is measured elsewhere: the periodic full run outside the
+landing path turns red on a removal that costs behaviour. The lint therefore leaves a receipt where
+the person reading the land log will see it, and never halts.
 
 **Reading an advisory.** A deliberate removal — a refactor, a regenerated artifact, code deleted
 together with the tests that covered it — needs nothing. If a named line was _not_ meant to go, do
@@ -237,53 +233,37 @@ already materialized, the sparse cone cuts the _file-count_ cost of materializin
 tree in the first place — and a design that pays only one of these costs while ignoring the other
 typically still pays for slow routine operations it did not have to.
 
-## The coord-write critical section
+## The coord write path
 
-Coordination writes — status-board rows, queue entries, work-item moves, review records — all go
-through one disposable **coordination checkout** under one machine-wide coord-write lock, so the
-shared checkout's HEAD never moves during a coordination write, and loose dirt in the shared
-checkout can never refuse a sanctioned write. That lock is what every agent queues on, so how long
-it is held matters more than almost anything else in the write path.
+Coordination writes — status-board rows, queue entries, work-item moves, review records — are built
+in **object space** and published with a compare-and-swap push. The writer reads the remote tip,
+computes the new file contents from that exact tip, writes them as blobs into a private index,
+makes a commit whose parent is the tip, and pushes it with a lease on that tip. If a sibling got
+there first, the lease refuses the push and the writer recomputes from the new tip. No working tree,
+shared index or lock is touched, so loose dirt in the shared checkout can never refuse a write, and a
+kill at any point leaves only unreferenced objects behind.
 
-**The lock protects the coordination checkout, not the remote.** Measured on a busy machine, most of
-a typical hold was network round-trip — the remote's ref listing and the fetch — spent inside the
-mutex, and the pain was concentrated in bursts where dozens of writes chained back to back, not in
-mean load. So a write now **hands the lock back after its commit** and spends the push and the
-post-push verification unserialized. Inside the lock: freshen (fetch plus a fast-forward-only
-merge), mutate, stage, commit, and — through a re-acquire — the rollback pair if the push is
-rejected. Three invariants make the early release safe, and a change here must keep all three:
+Four rules keep this safe, and a change here must keep all four:
 
-1. **The push names an immutable sha, never a symbol.** Once the lock is released, a sibling's next
-   write resets that same coordination checkout to the remote tip, so pushing `HEAD` would push
-   whatever landed there instead. The pushspec is `<pinned-sha>:refs/heads/<trunk>`; the object
-   lives in the shared store and is pushable whatever HEAD now says, and ordinary ref-update rules
-   still reject a stale base as non-fast-forward.
-2. **The post-push check verifies the pinned sha reached the remote,** not `HEAD`. Checking `HEAD`
-   would verify a sibling's tip the remote legitimately contains — a false pass while this write's
-   own commit never landed. A failed verification throws to the caller as a non-zero exit, never a
-   logged warning.
-3. **The rollback is skipped when HEAD moved under it.** Undoing the commit (`reset --soft HEAD~1`)
-   is only this write's to do while HEAD is still its commit; after a sibling's reset, the orphaned
-   commit is an unreferenced object the next default-expiry garbage collection removes, and
-   resetting would amputate the _sibling's_ commit. Skipping is safe either way, because the next
-   attempt re-freshens onto the remote tip.
+1. **Content is computed from the tip it lands on.** The caller's mutate step reads the tip it is
+   handed and returns the new contents. It runs again on every retry, so it must be idempotent, and
+   a generated document always matches the tree it lands in.
+2. **The push names an immutable sha, never a symbol,** and carries a lease on the tip it was built
+   from. Ordinary ref-update rules still refuse a stale base.
+3. **The post-push check verifies the pinned sha reached the remote.** A failed verification throws
+   to the caller as a non-zero exit, never a logged warning.
+4. **Only contention is retried.** A lease or non-fast-forward rejection rebuilds on the new tip. A
+   permanent refusal (a server hook, a protected branch, an auth error) throws at once with the
+   server's message. A push that outlives its time bound is killed; the remote is then asked whether
+   it already carries the commit, and the write either succeeds or throws a clear timeout error.
 
-The early release is **opt-in per caller**: the checkout wrapper passes a lock handle as its
-callback's second argument, and a caller forwards it to the write only when that write is the
-callback's last mutation of the coordination checkout — anything that touches the tree afterwards
-must keep the lock. A caller that ignores the handle keeps the whole-operation hold unchanged.
+**History.** Until 2026-10 these writes ran inside one disposable coordination checkout under one
+machine-wide coord-write lock, so every agent queued on that lock. Measured on a busy machine, most
+of a typical hold was network round-trip spent inside the mutex, so a write handed the lock back
+after its commit and pushed a pinned sha unserialized. Publishing in object space removed the
+checkout and the lock from the write path altogether. The remaining shared-checkout repair lock was retired when MAIN became a detached mirror in plan 5440.
 
-Every mutating coordination operation journals its phases (`start → release → start → done`), and
-the recovery tooling closes an operation on any non-start line and reopens it on a fresh `start`. So
-a crash inside the released window correctly reports nothing to heal — no lock is held, and the
-orphan commit is collectable — while an interrupted operation is still told apart from one that
-never ran.
-
-**Trip conditions.** Re-read the journal before assuming the early release still pays. If rebases
-forced by the push rise to more than a few percent of coordination writes, remote contention has
-overtaken mutex contention and the push belongs back under the lock. If the median hold does not
-fall, the hold was never network-dominated, and the local cost of many trees sharing one repository
-is the real target.
+MAIN updates only by fast-forward to fetched origin/master. The updater preserves foreign staged and unstaged edits, and refuses unrelated named branches or any local-only commits. Already-published regular-file bytes or deletions may converge only when the staged entry matches HEAD or the target; a third staged version is retained. Preparation uses the native index lock and installs only those target entries before Git's native ff, so interruption leaves safe staged data with HEAD unchanged. It removes a local trunk ref only after confirming that origin retains its commit. The Stop hook reports aged dirt; an explicit snapshot uses a private index and a create-only local coordination ref. It never commits, publishes, resets or stashes MAIN.
 
 ## Stale index.lock self-heal
 
@@ -293,13 +273,10 @@ has two causes, and they need opposite handling:
 - **A live holder from the same tree.** A plain `git status --porcelain` is itself a lock-taking
   writer, even with nothing changed, because it refreshes the tree's private index. A per-directory
   poller — a status indicator, a pre-tool-call guard — can therefore collide with a rebase running
-  in that same tree and leave a lock that a live operation still owns. That lock must not be cleared;
-  it is handled on the rebase side instead. The land's own rebase treats any lock-shaped failure as
-  retriable (bounded, jittered, a handful of tries): it **resumes** with `git rebase --continue`
-  when leftover rebase state survives on disk (a plain rebase with nothing unmerged) and **restarts**
-  from scratch when it does not. The choice is keyed on the leftover state, never on git's hint
-  text, which appears for only some of these collisions. A real merge conflict is never retried, and
-  every retry is tallied in the land's attempt record.
+  in that same tree and leave a lock that a live operation still owns. That lock must not be cleared:
+  wait for the live operation to finish and retry yours. The land itself never rebases or merges in
+  a work tree (its merge runs in a throwaway checkout), so this collision only meets the author's own
+  operations, such as a merge from the trunk into the branch. A real merge conflict is never retried.
 - **A crash leftover.** An index write killed mid-flight — by a session stop, a tool-call timeout,
   or machine load — after the exclusive create made the empty lock but before the index was written
   and the lock renamed away. The next commit or rebase step in that tree dies with
@@ -445,52 +422,37 @@ scheduled plain `gc` through the guard fixes that, and an ad-hoc guarded `gc` is
 Tool-call timeouts kill git mid-flight. The rules below make those kills harmless rather than trying
 to make them rare.
 
-- **One fixed inner cap for every backgrounded long-running git job, never a per-job choice.** A
-  gate-running push or a land started in the background on a shared local checkout carries the same
-  inner `timeout` — four hours, `timeout 14400` — whatever the job looks like. The two errors are not
-  symmetric: too long costs nothing (the command exits when it finishes; the inner cap exists only
-  so the shell wrapper terminates on its own, because a harness-level kill can miss it), while too
-  short kills a job mid-gate and burns everything already spent — and how long the job queues behind
-  other sessions first is not under the caller's control. The cap is enforced by a guard hook that
-  denies a land with any other cap or none on a local top-level session, denies an inner cap on an
-  unattended cloud land (which runs in the foreground instead), and denies a backgrounded push with
-  a different cap; equivalent spellings of the same cap pass, dispatched helpers are graded by their
-  own guard, and the hook fails open on any internal error. A killed push is dead (push again); a
-  killed land resumes from its gate ledger.
-- **Keep the whole land log.** The canonical local land invocation tees its full output to a log
-  file, because the machine-readable seam state a red gate prints sits above any short live tail
+- **One fixed invocation contract, never a per-job choice.** Read the environment table in the [invocation contract](../../coord/skills/done-worktree/SKILL.md#the-invocation-shape-is-fixed--never-choose-a-timeout-per-session) for local backgrounding, cloud foreground execution and dispatched-helper minimums. A land takes no `timeout` prefix: it arms its own deadline from `land.localTimeoutSeconds` and halts with a typed `LAND_TIMEOUT` seam, with a backstop watchdog that ends its process tree (plan 5397). Keep helpers foreground-only. A killed push is dead; verify it before retrying. A killed land is re-invoked bare after checking its result JSON.
+- **Keep the whole land log.** The canonical local land invocation writes the full run to `.scratch/land-<slug>.log`, because the machine-readable seam state a halt prints sits above any short live tail
   view.
-- **Locks renew while a gate runs.** A tree lock has a hold ceiling after which it is reaped as
+- **Locks renew while the land runs.** A tree lock has a hold ceiling after which it is reaped as
   wedged even with a live holder. The land arms one process-wide heartbeat that renews every lock it
-  holds, and re-proves ownership at each gate boundary **before** recording that gate's proof; a lost
-  lock stops the land at a queue-wait seam, banks nothing and merges nothing. A genuinely wedged
-  parent stops renewing and is still reaped; a hung child is still bounded by its gate's own cap.
+  holds; a lost lock stops the land at a queue-wait seam and merges nothing. A genuinely wedged
+  parent stops renewing and is still reaped.
 - **Never chain `git commit && git push` in one tool call.** A kill leaves the outcome ambiguous —
   committed? pushed? hook half-run? Commit in one call, push in the next.
-- **Give hook-heavy pushes a long timeout, or run them in the background and judge by repo state.**
-  Pre-push gates can run for many minutes under load, and a short default timeout kills git inside
-  the hook, leaving locks and rebase residue behind.
+- **Give work-branch pushes a long timeout, or run them in the background and judge by repo state.**
+  A push's tests can run up to the wall (twenty minutes on a local box), and a short default timeout
+  kills git inside the hook, leaving locks behind.
 - **Every mutating coordination operation journals `start` and `done`,** so the recovery tooling can
   tell an interrupted operation from one that never ran.
 - **A wedged shared checkout has one recovery path:** `node scripts/heal-main.mjs`, and nothing else
   — no ad-hoc `pull --rebase`, `rebase --abort`, lock delete or merge on the shared checkout.
   Improvised recovery is itself a wedge source. The healer is idempotent (`--dry` previews, `--json`
-  for machines), runs single-actor under the coordination lock, and journals what it fixed. Never
+  for machines), runs stale-lock checks and a lossless detached mirror fast-forward. It leaves loose edits and local-only commits in place and reports the reason. Never
   commit a sibling's stray staged file "in passing" to unblock yourself: it steals attribution and
   races the owner's own rollback.
 
 ## Push retry discipline
 
-**Run the formatter check across the whole branch diff before pushing.** The formatter gate runs
-last in the pre-push battery, after every slow gate, so a one-character formatting nit found there
-costs a second full battery run. Drift can arrive through a rebase too, so a file you never edited
-is not exempt.
+The Bash `scripts/hooks/gate-output-truncation-guard.mjs` refuses gate commands piped through `tail`/`head` without full file capture; save the output to a scratch file and search it, or capture it with `tee` before truncating the display.
 
-**A push that has printed nothing for minutes is presumed queued, not dead.** Under many parallel
-sessions every push's gate battery waits behind the battery lock and the machine-wide test queue,
-and all of that waiting is silent from the pushing side. The failure mode this rule exists for is
-not a lock failing; it is sessions watching a silent push through a short tool timeout, concluding
-"failed", and firing blind retries that each add another battery to an already saturated machine.
+**Formatting is not a push gate.** Publication and the land merge format non-ignored changed paths inside the object-building primitive. Review patch IDs normalize formatting first. The commit hook no longer runs lint-staged; the periodic full run reports repository-wide drift.
+
+**A push that has printed nothing for minutes is presumed alive, not dead.** A work-branch push runs
+its paired tests for up to the wall, and that is silent from the pushing side. The failure mode this
+rule exists for is sessions watching a silent push through a short tool timeout, concluding
+"failed", and firing blind retries that each add another test run to an already loaded machine.
 
 - **Before any retry, probe:** `node scripts/push-queue-status.mjs` (`--json` for machines) — one
   read-only, always-exit-0 view of both battery-lock tiers, the test queue, and live gate processes,
@@ -506,7 +468,7 @@ not a lock failing; it is sessions watching a silent push through a short tool t
   tier could not be read, it says so and ties no process to the holder rather than guessing.
 - **Never fire a second push while the first is alive.** A duplicate push slows the machine enough
   to push the next waiter past its own queue patience, which is how one retry becomes a storm.
-- **On a shared local checkout, run gate-running pushes in the background with the fixed inner cap**
+- **On a shared local checkout, run work-branch pushes in the background with the fixed inner cap**
   (§ Kill-safety rules) and judge the outcome by repository state — the remote branch tip, the
   hook's output file — never by the completion notification alone.
 - **In an unattended cloud session, push in the foreground and never background-and-block.**
@@ -524,24 +486,21 @@ not a lock failing; it is sessions watching a silent push through a short tool t
   dead.** The harness killed it, so there is nothing left to collide with. On a local checkout, push
   again (backgrounded this time); in an unattended session, verify with the two checks above first.
 - **A queued push resolves the branch ref when it sends, not when it was invoked,** so commits made
-  while its gates ran can ship with it, and the printed range understates what landed. Verify with
-  `git ls-remote`, and never commit anything mid-gate you are not ready to land.
-- **A queued push's gates test the working tree, not the sha you pushed,** so do not edit files while
-  your own push waits for a slot. Tests that introspect source, resolve paths, hash files, or
+  while its tests ran can ship with it, and the printed range understates what landed. Verify with
+  `git ls-remote`, and never commit anything mid-push you are not ready to land.
+- **A push's tests read the working tree, not the sha you pushed,** so do not edit files while
+  your own push is running. Tests that introspect source, resolve paths, hash files, or
   re-execute a module from disk will read the edited file and go red for no real reason. The tell:
   the failures sit in files your diff never touched, and pass standalone.
-- **Never retry with `git pull --rebase origin <trunk>` on the shared checkout;** use
-  `git fetch origin` then `git rebase origin/<trunk>`. The pull form resolves its target through
-  `FETCH_HEAD`, which every peer's own fetch rewrites, and dies intermittently with
-  `Cannot rebase onto multiple branches`. Also: a push piped into `tail` reports the pipe's exit
+- **Never retry with a rebase on the shared checkout.** Run the mirror updater; author and recover branch commits in isolated worktrees. Documentation on MAIN publishes by named path, never through a local trunk stack. Historical pull retries also raced the shared `FETCH_HEAD`. Also: a push piped into `tail` reports the pipe's exit
   code, not git's — redirect to a file and check `$?`, or verify ancestry on the remote.
 - **A commit that dies with `unable to write new index file` already landed.** Check
   `git log --oneline -1` first; the path is left staged against a stale blob, so clear it with a
   path-scoped `git restore --staged <path>`, never the `:/` form git suggests, which would also
   unstage a peer's work. A retry loop that treats this as "commit failed" spins its whole budget.
-- **A chunked gate is not a failed push.** When a heavy gate self-chunks under a per-push deadline
-  and prints that it stopped short, push the same commit again — no rebase, no hook bypass, no
-  diagnosis. Its ledger already holds what it proved, and the next push resumes from there.
+- **A push never fails on a test.** A red prints the test, the file and two choices (fix it now, or
+  file a work item for the periodic full run to own), and the push completes; files the wall cut off
+  print as "not run, assumed green". Only a merge conflict or a data or routing guard refuses a push.
 
 ## What this costs
 

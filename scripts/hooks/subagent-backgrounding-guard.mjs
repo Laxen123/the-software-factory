@@ -83,18 +83,18 @@
 //
 // Fails OPEN on any parse/IO error — a tool hook must never break the turn.
 
-import { appendFileSync, mkdirSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import {
+  appendFiringLog,
+  isBackgroundedShellCall,
   alreadyInjected,
   injectionEnvelope,
   markInjected,
   markerDirFor,
   parseAgentId,
   parseContextId,
-  runHookCli,
+  runIfMain,
 } from './lib/loader-common.mjs';
 
 export const FIRING_LOG = join(
@@ -122,10 +122,6 @@ export const FIRING_LOG = join(
 // workers that actually violate the rule, which the whole point of this hook is to drive
 // toward zero.
 export const MARKER_ROOT = join(tmpdir(), 'vetapp-subagent-bg-guard');
-
-// The shell tools that take an explicit background flag. Both are live in this harness
-// (vetapp runs on Windows, where the PowerShell tool is the primary one).
-const BACKGROUND_FLAG_TOOLS = new Set(['Bash', 'PowerShell']);
 
 // The agent-dispatch tools. Two names for one thing: `Agent` is this harness's, `Task`
 // is the name the same tool carries in other Claude Code surfaces, and a worker prompt
@@ -175,7 +171,7 @@ export function evaluate(payload) {
       : undefined;
 
   if (WAIT_TOOLS.has(toolName)) return 'monitor-wait';
-  if (BACKGROUND_FLAG_TOOLS.has(toolName) && background === true) return 'background-shell';
+  if (isBackgroundedShellCall(payload)) return 'background-shell';
   // Absent flag counts — dispatches default to background. Only an explicit `false` is
   // foreground, so only an explicit `false` is silent.
   if (AGENT_TOOLS.has(toolName) && background !== false) return 'nested-bg-agent';
@@ -218,8 +214,7 @@ export function logFiring(
 ) {
   if (!key) return;
   try {
-    mkdirSync(dirname(logPath), { recursive: true });
-    appendFileSync(logPath, `${now.toISOString()} ${key} ${agentType || '-'}\n`);
+    appendFiringLog({ logPath, lines: `${now.toISOString()} ${key} ${agentType || '-'}\n` });
   } catch {
     /* best-effort measurement; never breaks the turn */
   }
@@ -252,11 +247,4 @@ export function evaluateHook(payload) {
   );
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  try {
-    await runHookCli(evaluateHook);
-  } catch {
-    // fail open — a tool hook must never break the turn
-  }
-  process.exit(0);
-}
+await runIfMain(import.meta.url, evaluateHook);

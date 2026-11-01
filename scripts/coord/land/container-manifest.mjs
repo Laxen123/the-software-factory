@@ -34,8 +34,9 @@
 import { landDeps, requireDeps } from './deps.mjs';
 import { CONTAINER_READS as SPINE_READS } from './spine.mjs';
 import { CONTAINER_READS as PREFLIGHT_READS } from './preflight.mjs';
+import { CONTAINER_READS as CLOSE_OUT_IO_READS } from './close-out-io.mjs';
 import { CONTAINER_READS as CLOSE_OUT_READS } from './close-out.mjs';
-import { CONTAINER_READS as GATES_RUNNER_READS } from './gates-runner.mjs';
+import { CONTAINER_READS as SEAM_RUNNER_READS } from './seam-runner.mjs';
 import { CONTAINER_READS as QUEUE_READS } from './queue.mjs';
 import { CONTAINER_READS as LANE_MERGE_READS } from './lane-merge.mjs';
 import { CONTAINER_READS as HEAD_LOCK_READS } from './head-lock.mjs';
@@ -53,7 +54,8 @@ export const CORE_MODULE_MANIFESTS = Object.freeze({
   'spine.mjs': SPINE_READS,
   'preflight.mjs': PREFLIGHT_READS,
   'close-out.mjs': CLOSE_OUT_READS,
-  'gates-runner.mjs': GATES_RUNNER_READS,
+  'close-out-io.mjs': CLOSE_OUT_IO_READS,
+  'seam-runner.mjs': SEAM_RUNNER_READS,
   'queue.mjs': QUEUE_READS,
   'lane-merge.mjs': LANE_MERGE_READS,
   'head-lock.mjs': HEAD_LOCK_READS,
@@ -66,7 +68,7 @@ export const CORE_MODULE_MANIFESTS = Object.freeze({
  * Assert every core module's declared manifest against the REAL bound container. Called exactly
  * once, from done-worktree.mjs, immediately after its own `bindLandDeps({...})` call closes — so a
  * mis-named or missing container member throws here, naming both the member and the reading
- * module, before any land phase (`--prep`, close-out, the queue, a merge, …) has a chance to reach
+ * module, before any land phase (close-out, the queue, a merge, …) has a chance to reach
  * it as a plain `undefined`. `requireDeps` (deps.mjs) already does the per-group naming; this
  * function's own job is just walking every module's every group once.
  */

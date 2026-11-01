@@ -12,7 +12,8 @@
 //   plan 3541  a MAIN-checkout wedge was hand-rebased directly instead of running the healer.
 //   plan 3531  a git op was retried against the shared working tree instead of waiting on the
 //              coord-write lock, racing a concurrent writer.
-// `land-timeout-guard.mjs` (plan 3452) is the sibling precedent for turning a repeatedly-
+// Plan 3452's land-timeout hook (deleted by plan 5397, when the land took over its own deadline)
+// was the sibling precedent for turning a repeatedly-
 // skipped prose rule into a DENY once a warning has already failed to hold: this hook follows
 // the same shape (fail-open, environment-as-parameter, deny with the fix and the incidents
 // inline) for the same reason.
@@ -75,7 +76,7 @@
 //     swallow a real argument), but their VALUE is never read as an alternate target the way
 //     `-C`'s is — a `git --git-dir=<main>/.git rebase` is not caught.
 //   - `env -C <dir> git rebase origin/master` is the SAME gap as the bullet directly above, one
-//     level further out: `land-timeout-guard.mjs`'s shared `WRAPPER_VALUE_FLAGS` (round 3) now
+//     level further out: shell-segments.mjs's shared `WRAPPER_VALUE_FLAGS` (round 3) now
 //     consumes `-C`/`--chdir`'s value correctly, so the wrapped `git rebase` IS found — but
 //     `<dir>` is never read as an alternate TARGET the way the git-level `-C`'s value is. A
 //     rebase run this way is graded against the payload cwd, not `<dir>`.
@@ -83,7 +84,7 @@
 //     set in the checkout's own config) behaves exactly like `git pull --rebase` but carries no
 //     `--rebase` token this guard's argv classification can see.
 //   - A git command hidden inside a shell wrapper or command substitution (`bash -c "…"`,
-//     `$(…)`) — this guard, like `land-timeout-guard.mjs`, only classifies TOP-LEVEL pipeline
+//     `$(…)`) — this guard, like every shell-segments.mjs reader, only classifies TOP-LEVEL pipeline
 //     segments, never recurses into a nested shell's own command line.
 //   - `env -S '<whole command>'` is the SAME gap as the bullet directly above: the round-3
 //     `WRAPPER_VALUE_FLAGS` change stops `<whole command>` from being MISREAD as the wrapped
@@ -118,12 +119,11 @@
 //     own business.
 //   - Any of the four forbidden shapes aimed at a DIFFERENT repo entirely (the hobby umbrella
 //     repo, tandapp, a personal clone, …) — not this hook's territory, see (a) above.
-//   - A `git push` of any kind — that is `land-timeout-guard.mjs` / `worktree-guard.sh`'s
-//     territory, not this hook's.
+//   - A `git push` of any kind — that is `worktree-guard.sh`'s territory, not this hook's.
 //   - Concurrent NON-git rewrites of the main checkout (a hand `rm -rf .git/...`, editing
 //     tracked files directly). Out of scope — this hook only ever looks at `git` argv.
 //
-// § FAIL-OPEN, unconditionally — same posture and same reasoning as land-timeout-guard.mjs: a
+// § FAIL-OPEN, unconditionally — same posture and same reasoning as every PreToolUse guard: a
 // hook crash that blocks unrelated Bash commands across every parallel session is worse than
 // the rare hand-rebase this hook exists to catch. The whole verdict runs inside a try/catch
 // that exits 0 with no output on a throw; MAIN_CHECKOUT_REBASE_GUARD_FORCE_ERROR=1 is the test
@@ -150,7 +150,7 @@
 // checkout (cached per `hookDir`, so at most once per process regardless of how many candidates
 // a single command carries), and one combined `--git-dir --git-common-dir` call for the target.
 // This hook is registered UNCONDITIONALLY on the `Bash` matcher (no `"if"` gate) — matching
-// `hand-rolled-step-guard.mjs`, `bash-shape-guard.mjs`, and `land-timeout-guard.mjs` in the same
+// `hand-rolled-step-guard.mjs` and `bash-shape-guard.mjs` in the same
 // array — because a prefix-anchored `"if": "Bash(git *)"` condition never launches on a command
 // that does not itself START with `git ` (`timeout 60 git -C <main> rebase`, `foo && git -C
 // <main> reset --hard`, `X=1 git rebase`), which is exactly the chained/wrapped shape the
@@ -171,7 +171,7 @@
 // The attached form does not exist in real git — only the separate-token form below is real. The
 // existing comment on that branch is correct.
 //
-// Bash only, matching land-timeout-guard.mjs — PowerShell has no relevant symmetry issue here
+// Bash only — PowerShell has no relevant symmetry issue here
 // either, but this hook is registered on the `Bash` matcher only, per the SCOPE for plan 3944.
 
 import { execFileSync } from 'node:child_process';
@@ -179,12 +179,12 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { denyEnvelope, runHookCli } from './lib/loader-common.mjs';
 import {
-  classifyEnvironment,
   GIT_BASENAMES,
   GIT_VALUE_FLAGS,
   parseSegment,
   splitSegments,
-} from './land-timeout-guard.mjs';
+} from './lib/shell-segments.mjs';
+import { classifyEnvironment } from './lib/classify-environment.mjs';
 import { gitIsolatedEnv } from '../coord/child-env.mjs';
 import { resolveCommonDirPath } from '../coord/lock-path.mjs';
 
@@ -400,8 +400,8 @@ export function classifyGitSegment(parsed) {
 // ── the verdict ──────────────────────────────────────────────────────────────
 
 // Returns null (ALLOW) or { key, target } (DENY). `env` is a parameter (your project's `CLAUDE.md`'s
-// platform-parameter rule), kept symmetric with land-timeout-guard.mjs's `evaluate(payload,
-// env)` signature. The third argument is test-only: `{ hookDir, platform }` override which
+// platform-parameter rule), in the `evaluate(payload, env)` shape the PreToolUse guards share.
+// The third argument is test-only: `{ hookDir, platform }` override which
 // checkout counts as "this hook's own repo" and which OS's path-comparison rules apply —
 // production callers (`main()` below) never pass it, so both always default to the real values.
 export function evaluate(
@@ -459,13 +459,15 @@ export function formatBlock(verdict) {
     '  exactly what happened in plan 3541 (a MAIN wedge hand-rebased instead of healed) and',
     '  plan 3531 (a git op retried against the shared tree instead of waiting on the lock).',
     '',
-    '  Use the sanctioned path instead:',
+    '  Use the sanctioned paths instead:',
     '    node scripts/heal-main.mjs        — the ONE recovery tool for a wedged MAIN checkout',
-    '                                         (stale locks, leftover rebase state, detached',
-    '                                         HEAD, master out of sync with origin).',
-    '  An ordinary push already rebases for you via `pushMasterWithRebase`',
-    '  (scripts/coord/coord-git.mjs) — it fetches, rebases onto origin/master, and ABORTS on any',
-    '  real conflict rather than trying to push through one by hand.',
+    '                                         (stale locks and a detached ff-only mirror;',
+    '                                         loose edits and local-only commits are retained).',
+    '    node scripts/push-master.mjs <paths…> -m <msg>',
+    '                                      — publishes doc edits on MAIN straight to origin.',
+    '  No coord tool rebases MAIN: coord writes publish git objects onto origin/master',
+    '  (`publishToMaster`, scripts/coord/coord-git.mjs), 3-way merge each path, and REFUSE on a',
+    '  real conflict rather than pushing through one.',
     '',
     `  To force this exact command anyway, prefix it with ${ESCAPE_TOKEN}.`,
   ].join('\n');

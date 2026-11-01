@@ -1,3 +1,5 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/compute-push-diff.test.mjs — plan 1287.
 //
 // Unit-level coverage for the stdin-parse + range-computation logic that
@@ -6,15 +8,22 @@
 // parallel-session herd as siblings land unrelated commits — the 2026-07-02
 // exit-143 kill cascade this plan fixes).
 //
-// Exercises the exported pure functions directly with injected `diff`/`base`
-// fakes — no shell/process spawning, no real git — so each range-computation
-// branch (multi-ref union, new-branch merge-base fallback, deleted-ref skip,
-// coord-ref skip, empty-stdin fallback) is asserted precisely. The end-to-end
-// shell wiring (the real hook actually calling this script and gating on its
-// output) is covered separately in scripts/pre-push-hook.test.mjs.
+// Exercises the exported pure functions directly with injected `revList`/`files`/`base`
+// fakes (no real git), so each range branch (multi-ref union, first-push merge-base, the
+// remote-sha start on every other push, merge commits contributing nothing, deleted-ref and
+// coord-ref skips, the empty-stdin fallback) is asserted precisely; a real-git fixture at the end
+// covers what git actually hands the hook. The hook wiring is pinned by
+// scripts/hooks/pre-push.test.mjs (plan 5282).
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+import { cleanGitEnv } from '../test-helpers/clean-git-env.mjs';
 import {
   parseRefLines,
   qualifyingRefs,
@@ -27,6 +36,13 @@ import {
   isSweepCheckpointOnlyPushStdin,
   renderStorePathRxFor,
   sweepCheckpointRxFor,
+  fallbackRange,
+  linearRuns,
+  resolveRangeStart,
+  pushPreflight,
+  PREFLIGHT_PROCEED,
+  PREFLIGHT_NOTHING_TO_PUSH,
+  PREFLIGHT_NON_FF,
 } from './compute-push-diff.mjs';
 
 // A representative render-store regex, built the same way `main()` builds it from a
@@ -45,16 +61,12 @@ const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
 const SHA_C = 'c'.repeat(40);
 
-// Review fix I (plan batch-2026-07-05-coord-curation, on top of plan 1345):
-// resolveRangeStart's `isAncestor` now answers TWO distinct questions —
-// (1) is remoteSha an ancestor of localSha (not a force-push), and (2) is
-// remoteSha itself already reachable from origin/master (the plan-1345
-// freshen-staleness signal) — so a blanket `() => true`/`() => false` stub no
-// longer distinguishes them. This helper stubs the ORDINARY fast-forward
-// case: true only for the "is remoteSha an ancestor of localSha" call, false
-// for every other pair (including the staleness check), matching a genuine
-// unlanded branch tip that was never itself part of master's history.
-const ordinaryFF = (remoteSha, localSha) => (a, b) => a === remoteSha && b === localSha;
+// plan 5282: a fake commit walk that answers any `X..Y` with ONE commit Y whose parent is X, so
+// the linear run it yields is the range itself.
+const oneRun = (range) => {
+  const [b, t] = range.split('..');
+  return [`${t} ${b}`];
+};
 
 test('parseRefLines: parses the standard `<local-ref> <local-sha> <remote-ref> <remote-sha>` stdin protocol', () => {
   const stdin = `refs/heads/worktree-x ${SHA_A} refs/heads/worktree-x ${SHA_B}\n`;
@@ -101,235 +113,152 @@ test('qualifyingRefs: skips a deleted ref (all-zero local sha — nothing introd
   assert.equal(refs[0].localRef, 'refs/heads/worktree-x');
 });
 
-test('computeChangedFiles: a single real-branch ref diffs remote-sha..local-sha', () => {
-  const stdin = `refs/heads/worktree-x ${SHA_A} refs/heads/worktree-x ${SHA_B}\n`;
+// ── plan 5282: the range is <remote sha>..<local>, ALWAYS, except a first push ─────────────────
+
+test('resolveRangeStart: a non-zero remote sha is the start, and the merge-base is never asked', () => {
+  const base = () => {
+    throw new Error('merge-base must not be computed for a non-zero remote sha');
+  };
+  assert.equal(resolveRangeStart(SHA_A, SHA_B, { base }), SHA_B);
+});
+
+test('resolveRangeStart: an all-zero remote sha (first push) ranges once from the merge-base', () => {
   const calls = [];
-  const diff = (range) => {
-    calls.push(range);
-    return range === `${SHA_B}..${SHA_A}` ? ['docs/INDEX.md'] : ['SHOULD-NOT-BE-CALLED'];
-  };
-  const changed = computeChangedFiles(stdin, {
-    diff,
-    base: () => 'unused',
-    isAncestor: ordinaryFF(SHA_B, SHA_A),
-  });
-  assert.deepEqual(changed, ['docs/INDEX.md']);
-  assert.deepEqual(calls, [`${SHA_B}..${SHA_A}`]);
-});
-
-test('computeChangedFiles: a new-branch push (all-zero remote sha) tiers via the merge-base fallback', () => {
-  const stdin = `refs/heads/worktree-new ${SHA_A} refs/heads/worktree-new ${Z40}\n`;
-  const baseCalls = [];
   const base = (a, b) => {
-    baseCalls.push([a, b]);
-    return SHA_C; // pretend origin/master and SHA_A converge at SHA_C
+    calls.push([a, b]);
+    return SHA_C;
   };
-  const diff = (range) => (range === `${SHA_C}..${SHA_A}` ? ['frontend/src/app/page.tsx'] : []);
-  const changed = computeChangedFiles(stdin, { diff, base });
-  assert.deepEqual(changed, ['frontend/src/app/page.tsx']);
-  assert.deepEqual(baseCalls, [['origin/master', SHA_A]]);
+  assert.equal(resolveRangeStart(SHA_A, Z40, { base }), SHA_C);
+  assert.deepEqual(calls, [['origin/master', SHA_A]]);
 });
 
-test('computeChangedFiles: multiple pushed refs union their diffs (deduped, sorted)', () => {
-  const stdin = [
-    `refs/heads/a ${SHA_A} refs/heads/a ${SHA_B}`,
-    `refs/heads/b ${SHA_B} refs/heads/b ${SHA_C}`,
-  ].join('\n');
-  const diff = (range) => {
-    if (range === `${SHA_B}..${SHA_A}`) return ['backend/src/x.ts', 'shared/src/common.ts'];
-    if (range === `${SHA_C}..${SHA_B}`) return ['shared/src/common.ts', 'frontend/src/y.tsx'];
-    return [];
-  };
-  const changed = computeChangedFiles(stdin, {
-    diff,
-    base: () => 'unused',
-    // Two ordinary ff refs: (remote=SHA_B, local=SHA_A) and (remote=SHA_C, local=SHA_B).
-    isAncestor: (a, b) => (a === SHA_B && b === SHA_A) || (a === SHA_C && b === SHA_B),
-  });
-  assert.deepEqual(changed, ['backend/src/x.ts', 'frontend/src/y.tsx', 'shared/src/common.ts']);
+test('linearRuns: an ordinary branch is ONE run from its first parent to its tip', () => {
+  assert.deepEqual(linearRuns([`c1 ${SHA_B}`, 'c2 c1', 'c3 c2']), [`${SHA_B}..c3`]);
 });
 
-test('computeChangedFiles: a deleted ref among the pushed refs contributes nothing to the union', () => {
-  const stdin = [
-    `(delete) ${Z40} refs/heads/worktree-old ${SHA_B}`,
-    `refs/heads/a ${SHA_A} refs/heads/a ${SHA_B}`,
-  ].join('\n');
-  const diff = (range) => (range === `${SHA_B}..${SHA_A}` ? ['docs/x.md'] : ['SHOULD-NOT-APPEAR']);
-  const changed = computeChangedFiles(stdin, {
-    diff,
-    base: () => 'unused',
-    isAncestor: ordinaryFF(SHA_B, SHA_A),
-  });
-  assert.deepEqual(changed, ['docs/x.md']);
+test('linearRuns: a merge commit contributes nothing and splits the runs', () => {
+  // c1 <- M (merge of master) <- c2: the merge is skipped, c2 starts a new run based on M.
+  assert.deepEqual(linearRuns([`c1 ${SHA_B}`, 'M c1 masterTip', 'c2 M']), [
+    `${SHA_B}..c1`,
+    'M..c2',
+  ]);
 });
 
-test('computeChangedFiles: a coord-only + delete-only mix (real push, zero qualifying refs) returns empty — no origin/master..HEAD fallback', () => {
-  // A single `git push origin :refs/claims/1287 :old-worktree-branch` (a plausible
-  // combined claim-release + branch-cleanup) carries ref lines but none qualify.
-  // Falling back to origin/master..HEAD here would reintroduce the herd-drift bug
-  // this script exists to eliminate — the fallback is reserved for stdin with NO
-  // ref line at all (a manual/test invocation), asserted separately below.
-  const stdin = [
-    `refs/claims/1287 ${SHA_A} refs/claims/1287 ${SHA_B}`,
-    `(delete) ${Z40} refs/heads/old ${SHA_B}`,
-  ].join('\n');
-  const diff = () => ['SHOULD-NOT-BE-CALLED'];
-  const changed = computeChangedFiles(stdin, {
-    diff,
-    base: () => 'unused',
-    isAncestor: () => true,
-  });
-  assert.deepEqual(changed, []);
+test('linearRuns: a range of merges only, or a root commit, yields no run', () => {
+  assert.deepEqual(linearRuns(['M p1 p2']), []);
+  assert.deepEqual(linearRuns(['root']), []);
 });
 
-test('computeChangedFiles: empty stdin (manual/test hook invocation) falls back to origin/master..HEAD', () => {
-  const diff = (range) =>
-    range === 'origin/master..HEAD' ? ['fallback.md'] : ['SHOULD-NOT-APPEAR'];
-  const changed = computeChangedFiles('', { diff, base: () => 'unused', isAncestor: () => true });
-  assert.deepEqual(changed, ['fallback.md']);
-});
-
-// --- plan 1289: computeRanges (the per-ref ranges themselves, for the range-scoped guards) ---
-
-test('computeRanges: a single real-branch ref yields its remote-sha..local-sha range', () => {
+test('computeRanges: a single real-branch ref ranges from its remote sha', () => {
   const stdin = `refs/heads/worktree-x ${SHA_A} refs/heads/worktree-x ${SHA_B}\n`;
-  assert.deepEqual(
-    computeRanges(stdin, { base: () => 'unused', isAncestor: ordinaryFF(SHA_B, SHA_A) }),
-    [`${SHA_B}..${SHA_A}`],
-  );
+  const asked = [];
+  const ranges = computeRanges(stdin, {
+    base: () => {
+      throw new Error('no merge-base on a non-zero remote sha');
+    },
+    revList: (range) => {
+      asked.push(range);
+      return oneRun(range);
+    },
+  });
+  assert.deepEqual(ranges, [`${SHA_B}..${SHA_A}`]);
+  assert.deepEqual(asked, [`${SHA_B}..${SHA_A}`]);
+});
+
+test('computeRanges: a FORCE push still ranges from the old remote tip, never the merge-base', () => {
+  // The old tip is not an ancestor of the new one; the commit walk (not-on-master, non-merge)
+  // returns the rewritten commits, so the author re-tests exactly those.
+  const stdin = `refs/heads/worktree-x ${SHA_A} refs/heads/worktree-x ${SHA_B}\n`;
+  let mergeBaseAsked = false;
+  const ranges = computeRanges(stdin, {
+    base: () => {
+      mergeBaseAsked = true;
+      return SHA_C;
+    },
+    revList: (range) => {
+      assert.equal(range, `${SHA_B}..${SHA_A}`);
+      return [`r1 ${SHA_C}`, `${SHA_A} r1`];
+    },
+  });
+  assert.equal(mergeBaseAsked, false);
+  assert.deepEqual(ranges, [`${SHA_C}..${SHA_A}`]);
+});
+
+test('computeRanges: a push carrying a merge of master yields only the branch-own runs', () => {
+  const stdin = `refs/heads/worktree-x ${SHA_A} refs/heads/worktree-x ${SHA_B}\n`;
+  const ranges = computeRanges(stdin, {
+    base: () => {
+      throw new Error('no merge-base');
+    },
+    revList: () => [`M ${SHA_B} masterTip`, `${SHA_A} M`],
+  });
+  assert.deepEqual(ranges, [`M..${SHA_A}`]);
 });
 
 test('computeRanges: a new-branch push (all-zero remote sha) ranges from the merge-base', () => {
   const stdin = `refs/heads/worktree-new ${SHA_A} refs/heads/worktree-new ${Z40}\n`;
-  const base = (a, b) => (a === 'origin/master' && b === SHA_A ? SHA_C : 'WRONG');
-  assert.deepEqual(computeRanges(stdin, { base }), [`${SHA_C}..${SHA_A}`]);
+  const ranges = computeRanges(stdin, { base: () => SHA_C, revList: oneRun });
+  assert.deepEqual(ranges, [`${SHA_C}..${SHA_A}`]);
 });
 
-test('computeRanges: multiple pushed refs yield one range each (deduped)', () => {
+test('computeRanges: multiple pushed refs yield their runs, deduped', () => {
   const stdin = [
     `refs/heads/a ${SHA_A} refs/heads/a ${SHA_B}`,
-    `refs/heads/b ${SHA_B} refs/heads/b ${SHA_C}`,
-    `refs/heads/dup ${SHA_A} refs/heads/dup ${SHA_B}`, // same range as refs/heads/a
+    `refs/heads/b ${SHA_A} refs/heads/b ${SHA_B}`,
+    `refs/heads/c ${SHA_B} refs/heads/c ${SHA_C}`,
   ].join('\n');
-  assert.deepEqual(
-    computeRanges(stdin, {
-      base: () => 'unused',
-      // Two distinct ordinary ff refs: (remote=SHA_B, local=SHA_A) and
-      // (remote=SHA_C, local=SHA_B); the third ref is a dup of the first pair.
-      isAncestor: (a, b) => (a === SHA_B && b === SHA_A) || (a === SHA_C && b === SHA_B),
-    }),
-    [`${SHA_B}..${SHA_A}`, `${SHA_C}..${SHA_B}`],
-  );
-});
-
-test('computeRanges: a FORCE-PUSHED rebased branch (remote tip not an ancestor) anchors at the merge-base, never the stale remote tip', () => {
-  // Observed live in the plan-1289 land: after the spine rebased the branch, the
-  // force-push's remote-sha was no longer in the local history, so
-  // remote..local swept in every master-side commit the branch was rebased onto
-  // — and the range guards flagged 7 of master's own already-landed commits.
-  const stdin = `refs/heads/worktree-x ${SHA_A} refs/heads/worktree-x ${SHA_B}\n`;
-  const base = (a, b) => (a === 'origin/master' && b === SHA_A ? SHA_C : 'WRONG');
-  assert.deepEqual(computeRanges(stdin, { base, isAncestor: () => false }), [`${SHA_C}..${SHA_A}`]);
-});
-
-// --- plan 1345: exclude commits already reachable from origin/master ---
-//
-// The plan-1323 incident: a worktree branch's remote ref was pushed at cut
-// time (its remote tip IS an old master commit, zero unique content yet).
-// After the standard freshen (`git fetch && git rebase origin/master` —
-// docs/runbooks/branch-hygiene.md), a no-op rebase (nothing to replay yet)
-// left the local branch tip AT the new master tip; the session then added its
-// own commit on top. remoteSha (old master) remains a perfectly good ancestor
-// of localSha (no rewrite happened, so isAncestor is true) — so the "normal
-// fast-forward" branch fired, but remoteSha..localSha then swept in every
-// commit master gained between the old and new tips, none introduced by this
-// push (81 of them in the incident; lint-coord-trailer flagged 4).
-
-test('computeRanges: a branch whose remote tip predates a master freshen excludes the intervening master commits (plan 1345)', () => {
-  const OLD_MASTER = 'd'.repeat(40); // the branch's remote ref, pushed at cut time
-  const NEW_MASTER = 'e'.repeat(40); // origin/master's tip after a sibling land
-  const OWN_COMMIT = 'f'.repeat(40); // the session's own new work, atop NEW_MASTER
-  const stdin = `refs/heads/worktree-x ${OWN_COMMIT} refs/heads/worktree-x ${OLD_MASTER}\n`;
-  const base = (ref, sha) =>
-    ref === 'origin/master' && sha === OWN_COMMIT ? NEW_MASTER : 'WRONG-BASE-CALL';
-  // OLD_MASTER genuinely IS an ancestor of OWN_COMMIT (no rewrite occurred) —
-  // AND OLD_MASTER is itself an ancestor of origin/master's CURRENT tip (it IS
-  // an old master commit, never rewritten) — review fix I's cheap staleness
-  // signal (`isAncestor(remoteSha, 'origin/master')`), replacing the old
-  // `isAncestor(masterBase, remoteSha)` check this test used to pin.
-  const isAncestor = (a, b) => {
-    if (a === OLD_MASTER && b === OWN_COMMIT) return true;
-    if (a === OLD_MASTER && b === 'origin/master') return true;
-    throw new Error(`unexpected isAncestor(${a}, ${b})`);
-  };
-  assert.deepEqual(computeRanges(stdin, { base, isAncestor }), [`${NEW_MASTER}..${OWN_COMMIT}`]);
-});
-
-test("computeRanges: a normal incremental push (no master drift) still anchors at the branch's own previous tip, so the branch's own new commits stay in range (plan 1345)", () => {
-  // remoteSha is the branch's OWN prior commit — genuinely ahead of
-  // origin/master's fork point, and (unlike the freshen case above) never
-  // itself reachable from origin/master's current tip — so the fast path
-  // fires and, per review fix I's laziness, `base()` (an actual merge-base
-  // VALUE computation) must NEVER be spawned on this, the ordinary, path.
-  // Making `base` throw here proves that: a regression that reintroduces the
-  // old unconditional merge-base call would fail this test immediately.
-  const PRIOR_COMMIT = 'b'.repeat(40); // the branch's own previously-pushed tip
-  const NEW_COMMIT = 'c'.repeat(40); // the branch's newest commit (this push)
-  const stdin = `refs/heads/worktree-x ${NEW_COMMIT} refs/heads/worktree-x ${PRIOR_COMMIT}\n`;
-  const base = () => {
-    throw new Error('base() must not be spawned on the ordinary fast-forward path');
-  };
-  const isAncestor = (a, b) => {
-    if (a === PRIOR_COMMIT && b === NEW_COMMIT) return true;
-    if (a === PRIOR_COMMIT && b === 'origin/master') return false;
-    throw new Error(`unexpected isAncestor(${a}, ${b})`);
-  };
-  assert.deepEqual(computeRanges(stdin, { base, isAncestor }), [`${PRIOR_COMMIT}..${NEW_COMMIT}`]);
+  assert.deepEqual(computeRanges(stdin, { base: () => 'unused', revList: oneRun }), [
+    `${SHA_B}..${SHA_A}`,
+    `${SHA_C}..${SHA_B}`,
+  ]);
 });
 
 test('computeRanges: a coord-only + delete-only mix (zero qualifying refs) returns empty — no fallback', () => {
   const stdin = [
-    `refs/claims/1289 ${SHA_A} refs/claims/1289 ${SHA_B}`,
+    `refs/claims/1287 ${SHA_A} refs/claims/1287 ${SHA_B}`,
     `(delete) ${Z40} refs/heads/old ${SHA_B}`,
   ].join('\n');
-  assert.deepEqual(computeRanges(stdin, { base: () => 'unused', isAncestor: () => true }), []);
-});
-
-test('computeRanges: empty stdin (manual/test hook invocation) falls back to origin/master..HEAD', () => {
-  assert.deepEqual(computeRanges('', { base: () => 'unused', isAncestor: () => true }), [
-    'origin/master..HEAD',
-  ]);
-});
-
-test('filesForRanges: unions the diffs of already-resolved ranges (deduped, sorted) — no re-resolution', () => {
-  const diff = (range) => {
-    if (range === 'a..b') return ['b.ts', 'shared.ts'];
-    if (range === 'c..d') return ['shared.ts', 'a.ts'];
-    return ['SHOULD-NOT-BE-CALLED'];
+  const revList = () => {
+    throw new Error('must not walk');
   };
-  assert.deepEqual(filesForRanges(['a..b', 'c..d'], { diff }), ['a.ts', 'b.ts', 'shared.ts']);
-  assert.deepEqual(filesForRanges([], { diff }), []);
+  assert.deepEqual(computeRanges(stdin, { base: () => 'unused', revList }), []);
 });
 
-test('computeChangedFiles: a done-worktree master-land push diffs the merge, not unrelated origin drift', () => {
-  // The land push's ref line carries the real prior master tip as remote-sha (never
-  // all-zero — master already exists), so it tiers on remote-sha..local-sha same as any
-  // other ref — no branch-name special-casing needed for the land path to be correct.
-  const stdin = `refs/heads/master ${SHA_A} refs/heads/master ${SHA_B}\n`;
-  const calls = [];
-  const diff = (range) => {
-    calls.push(range);
-    return range === `${SHA_B}..${SHA_A}`
-      ? ['backend/src/data/seed-records.json']
-      : ['SHOULD-NOT-APPEAR'];
-  };
-  const changed = computeChangedFiles(stdin, {
-    diff,
-    base: () => 'unused',
-    isAncestor: ordinaryFF(SHA_B, SHA_A),
+test('computeRanges: empty stdin (manual/test hook invocation) falls back to the resolved merge-base range', () => {
+  assert.deepEqual(computeRanges('', { base: () => 'MB', revList: oneRun }), ['MB..HEAD']);
+});
+
+test('computeRanges: empty stdin with an UNRESOLVABLE merge-base falls back to THREE-dot origin/master...HEAD, never two-dot', () => {
+  const ranges = computeRanges('', {
+    base: () => {
+      throw new Error('no merge base');
+    },
   });
-  assert.deepEqual(changed, ['backend/src/data/seed-records.json']);
-  assert.deepEqual(calls, [`${SHA_B}..${SHA_A}`]);
+  assert.deepEqual(ranges, ['origin/master...HEAD']);
+  assert.equal(
+    fallbackRange(() => ''),
+    'origin/master...HEAD',
+  );
+});
+
+test('computeChangedFiles: files come from the reader of non-merge commits over the same ranges', () => {
+  const stdin = `refs/heads/worktree-x ${SHA_A} refs/heads/worktree-x ${SHA_B}\n`;
+  const asked = [];
+  const changed = computeChangedFiles(stdin, {
+    base: () => 'unused',
+    revList: oneRun,
+    files: (range) => {
+      asked.push(range);
+      return ['docs/INDEX.md', 'b.ts', 'docs/INDEX.md'];
+    },
+  });
+  assert.deepEqual(changed, ['b.ts', 'docs/INDEX.md']);
+  assert.deepEqual(asked, [`${SHA_B}..${SHA_A}`]);
+});
+
+test('filesForRanges: unions the readers of already-resolved ranges (deduped, sorted) — no re-resolution', () => {
+  const files = (range) => (range === 'x..y' ? ['b', 'a'] : ['a', 'c']);
+  assert.deepEqual(filesForRanges(['x..y', 'y..z'], { files }), ['a', 'b', 'c']);
 });
 
 // ── The drain-status gate exemption (plan 3619) ─────────────────────────────
@@ -387,9 +316,9 @@ test('isDrainStatusOnlyPush: near-miss paths outside the status dir are NOT exem
 test('isDrainStatusOnlyPushStdin: a real status push (new branch) is exempt', () => {
   const stdin = `refs/heads/claude/status/3595-x ${SHA_A} refs/heads/claude/status/3595-x ${Z40}\n`;
   const exempt = isDrainStatusOnlyPushStdin(stdin, {
-    diff: () => ['.drain-status/3595-x.json'],
+    files: () => ['.drain-status/3595-x.json'],
     base: () => SHA_C,
-    isAncestor: () => false,
+    revList: oneRun,
   });
   assert.equal(exempt, true);
 });
@@ -398,9 +327,10 @@ test('isDrainStatusOnlyPushStdin: a heartbeat onto an EXISTING status branch is 
   // The fast-forward case, which is what every heartbeat after the first one actually is.
   const stdin = `refs/heads/claude/status/3595-x ${SHA_A} refs/heads/claude/status/3595-x ${SHA_B}\n`;
   const exempt = isDrainStatusOnlyPushStdin(stdin, {
-    diff: (range) => (range === `${SHA_B}..${SHA_A}` ? ['.drain-status/3595-x.json'] : ['nope.ts']),
+    files: (range) =>
+      range === `${SHA_B}..${SHA_A}` ? ['.drain-status/3595-x.json'] : ['nope.ts'],
     base: () => 'unused',
-    isAncestor: ordinaryFF(SHA_B, SHA_A),
+    revList: oneRun,
   });
   assert.equal(exempt, true);
 });
@@ -412,9 +342,9 @@ test('isDrainStatusOnlyPushStdin: stdin with NO qualifying ref line is never exe
   // battery on a push whose actual refs are unknown. Both no-ref shapes must be non-exempt even
   // when the diff itself looks perfectly status-only.
   const statusOnly = {
-    diff: () => ['.drain-status/3595-x.json'],
+    files: () => ['.drain-status/3595-x.json'],
     base: () => SHA_C,
-    isAncestor: () => false,
+    revList: oneRun,
   };
   assert.equal(isDrainStatusOnlyPushStdin('', statusOnly), false, 'empty stdin');
   assert.equal(
@@ -435,9 +365,9 @@ test('isDrainStatusOnlyPushStdin: stdin with NO qualifying ref line is never exe
 test('isDrainStatusOnlyPushStdin: a push mixing a status file with code is NOT exempt', () => {
   const stdin = `refs/heads/worktree-3595-x ${SHA_A} refs/heads/worktree-3595-x ${SHA_B}\n`;
   const exempt = isDrainStatusOnlyPushStdin(stdin, {
-    diff: () => ['.drain-status/3595-x.json', 'scripts/hooks/pre-push.sh'],
+    files: () => ['.drain-status/3595-x.json', 'scripts/hooks/pre-push.sh'],
     base: () => 'unused',
-    isAncestor: ordinaryFF(SHA_B, SHA_A),
+    revList: oneRun,
   });
   assert.equal(exempt, false);
 });
@@ -560,9 +490,9 @@ test('isSweepCheckpointOnlyPush: near-miss paths outside the two allowed trees a
 test('isSweepCheckpointOnlyPushStdin: a real checkpoint-only push (new branch) is exempt', () => {
   const stdin = `refs/heads/worktree-3682-x ${SHA_A} refs/heads/worktree-3682-x ${Z40}\n`;
   const exempt = onlyPushStdin(stdin, {
-    diff: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
+    files: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
     base: () => SHA_C,
-    isAncestor: () => false,
+    revList: oneRun,
   });
   assert.equal(exempt, true);
 });
@@ -571,12 +501,12 @@ test('isSweepCheckpointOnlyPushStdin: a cadence push onto an EXISTING worktree b
   // The fast-forward case, which is what every cadence push after the first one actually is.
   const stdin = `refs/heads/worktree-3682-x ${SHA_A} refs/heads/worktree-3682-x ${SHA_B}\n`;
   const exempt = onlyPushStdin(stdin, {
-    diff: (range) =>
+    files: (range) =>
       range === `${SHA_B}..${SHA_A}`
         ? ['backend/data/data-pipeline/render-store/rec-1/playwright/h/_meta.json']
         : ['nope.ts'],
     base: () => 'unused',
-    isAncestor: ordinaryFF(SHA_B, SHA_A),
+    revList: oneRun,
     renderStoreRx: RENDER_STORE_RX,
   });
   assert.equal(exempt, true);
@@ -587,9 +517,9 @@ test('isSweepCheckpointOnlyPushStdin: stdin with NO qualifying ref line is never
   // (no ref line on stdin — a manual/test invocation) must never be trusted as the basis for
   // an exemption, even when the diff itself looks perfectly checkpoint-only.
   const checkpointOnly = {
-    diff: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
+    files: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
     base: () => SHA_C,
-    isAncestor: () => false,
+    revList: oneRun,
   };
   assert.equal(onlyPushStdin('', checkpointOnly), false, 'empty stdin');
   assert.equal(
@@ -607,12 +537,12 @@ test('isSweepCheckpointOnlyPushStdin: stdin with NO qualifying ref line is never
 test('isSweepCheckpointOnlyPushStdin: a push mixing a checkpoint file with code is NOT exempt', () => {
   const stdin = `refs/heads/worktree-3682-x ${SHA_A} refs/heads/worktree-3682-x ${SHA_B}\n`;
   const exempt = onlyPushStdin(stdin, {
-    diff: () => [
+    files: () => [
       'data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json',
       'backend/scripts/data-pipeline/weekly-price-sweep.py',
     ],
     base: () => 'unused',
-    isAncestor: ordinaryFF(SHA_B, SHA_A),
+    revList: oneRun,
   });
   assert.equal(exempt, false);
 });
@@ -625,9 +555,9 @@ test('isSweepCheckpointOnlyPushStdin: a push mixing a checkpoint file with code 
 test('isSweepCheckpointOnlyPushStdin: a checkpoint-only-shaped push to master is NOT exempt', () => {
   const stdin = `refs/heads/master ${SHA_A} refs/heads/master ${SHA_B}\n`;
   const exempt = onlyPushStdin(stdin, {
-    diff: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
+    files: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
     base: () => 'unused',
-    isAncestor: ordinaryFF(SHA_B, SHA_A),
+    revList: oneRun,
   });
   assert.equal(exempt, false);
 });
@@ -635,9 +565,9 @@ test('isSweepCheckpointOnlyPushStdin: a checkpoint-only-shaped push to master is
 test('isSweepCheckpointOnlyPushStdin: a checkpoint-only-shaped push to a non-worktree branch is NOT exempt', () => {
   const stdin = `refs/heads/some-other-branch ${SHA_A} refs/heads/some-other-branch ${Z40}\n`;
   const exempt = onlyPushStdin(stdin, {
-    diff: () => ['backend/data/data-pipeline/render-store/rec-1/playwright/h/_meta.json'],
+    files: () => ['backend/data/data-pipeline/render-store/rec-1/playwright/h/_meta.json'],
     base: () => SHA_C,
-    isAncestor: () => false,
+    revList: oneRun,
   });
   assert.equal(exempt, false);
 });
@@ -647,9 +577,9 @@ test('isSweepCheckpointOnlyPushStdin: multiple refs where ONE destination is not
     `refs/heads/worktree-3682-x ${SHA_A} refs/heads/worktree-3682-x ${SHA_B}\n` +
     `refs/heads/master ${SHA_B} refs/heads/master ${SHA_C}\n`;
   const exempt = onlyPushStdin(stdin, {
-    diff: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
+    files: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
     base: () => 'unused',
-    isAncestor: () => true,
+    revList: oneRun,
   });
   assert.equal(exempt, false);
 });
@@ -666,9 +596,9 @@ test('isSweepCheckpointOnlyPushStdin: a mixed push deleting master alongside a c
     `refs/heads/worktree-3682-x ${SHA_A} refs/heads/worktree-3682-x ${SHA_B}\n` +
     `(delete) ${Z40} refs/heads/master ${SHA_C}\n`;
   const exempt = onlyPushStdin(stdin, {
-    diff: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
+    files: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
     base: () => 'unused',
-    isAncestor: ordinaryFF(SHA_B, SHA_A),
+    revList: oneRun,
   });
   assert.equal(exempt, false);
 });
@@ -685,9 +615,9 @@ test('isSweepCheckpointOnlyPushStdin: deleting an unrelated worktree branch alon
     `refs/heads/worktree-3682-x ${SHA_A} refs/heads/worktree-3682-x ${SHA_B}\n` +
     `(delete) ${Z40} refs/heads/worktree-9999-other ${SHA_C}\n`;
   const exempt = onlyPushStdin(stdin, {
-    diff: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
+    files: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
     base: () => 'unused',
-    isAncestor: ordinaryFF(SHA_B, SHA_A),
+    revList: oneRun,
   });
   assert.equal(exempt, false);
 });
@@ -701,9 +631,297 @@ test('isSweepCheckpointOnlyPushStdin: deleting an unrelated worktree branch alon
 test('isSweepCheckpointOnlyPushStdin: a checkpoint-only-shaped push to the EMPTY-slug worktree ref is NOT exempt', () => {
   const stdin = `refs/heads/worktree- ${SHA_A} refs/heads/worktree- ${Z40}\n`;
   const exempt = onlyPushStdin(stdin, {
-    diff: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
+    files: () => ['data/jobs/sweep-checkpoints/weekly-sweep-2026-09-05.json'],
     base: () => SHA_C,
-    isAncestor: () => false,
+    revList: oneRun,
   });
   assert.equal(exempt, false);
+});
+
+// ── Push preflight (2026-10-17 non-fast-forward incident) ───────────────────
+//
+// git leaves OUT of the pre-push stdin every ref it has already rejected locally (a
+// non-fast-forward against a remote tip whose objects it has) or found up to date, and still runs
+// the hook. The hook used to read that empty stdin as a manual run and scope every gate to a
+// two-dot origin/master..HEAD diff — the remote-only files — for a push git was about to reject.
+
+const unasked = (name) => () => {
+  throw new Error(`${name} must not be asked here`);
+};
+
+test('pushPreflight: empty stdin from a MANUAL run (no git args) proceeds and asks git nothing', () => {
+  const v = pushPreflight('', { invokedByGit: false, hasCommit: unasked('hasCommit') });
+  assert.equal(v.code, PREFLIGHT_PROCEED);
+});
+
+test('pushPreflight: git-invoked with NO ref line is ALWAYS nothing-to-push, never a block, and asks git nothing', () => {
+  // git does not say which ref the user named, so a rejected master push and an up-to-date push of
+  // another ref look the same here; either way git will send nothing and prints its own verdict.
+  const v = pushPreflight('', { invokedByGit: true, hasCommit: unasked('hasCommit') });
+  assert.equal(v.code, PREFLIGHT_NOTHING_TO_PUSH);
+  assert.match(v.message, /git is sending no refs/);
+  assert.match(v.message, /node scripts\/heal-main\.mjs/);
+  assert.equal(v.message.includes('\n'), false, 'the reason is one line');
+});
+
+test('pushPreflight: a master line whose remote tip this clone never fetched blocks (fetch first)', () => {
+  const v = pushPreflight(`refs/heads/master ${SHA_A} refs/heads/master ${SHA_B}\n`, {
+    invokedByGit: true,
+    hasCommit: (sha) => {
+      assert.equal(sha, SHA_B);
+      return false;
+    },
+  });
+  assert.equal(v.code, PREFLIGHT_NON_FF);
+  assert.match(v.message, /fetch first/);
+});
+
+test('pushPreflight: a master line whose remote tip is known proceeds (git listed it: a fast-forward, or deliberately forced)', () => {
+  const v = pushPreflight(`refs/heads/master ${SHA_A} refs/heads/master ${SHA_B}\n`, {
+    invokedByGit: true,
+    hasCommit: () => true,
+  });
+  assert.equal(v.code, PREFLIGHT_PROCEED);
+});
+
+test('pushPreflight: a FORCE-pushed worktree branch is never judged, even over a remote tip never fetched', () => {
+  const v = pushPreflight(`refs/heads/worktree-x ${SHA_A} refs/heads/worktree-x ${SHA_B}\n`, {
+    invokedByGit: true,
+    hasCommit: unasked('hasCommit'),
+  });
+  assert.equal(v.code, PREFLIGHT_PROCEED);
+});
+
+test('pushPreflight: a new master (all-zero remote sha) and a coord ref proceed', () => {
+  const opts = { invokedByGit: true, hasCommit: unasked('hasCommit') };
+  assert.equal(
+    pushPreflight(`refs/heads/master ${SHA_A} refs/heads/master ${Z40}\n`, opts).code,
+    PREFLIGHT_PROCEED,
+  );
+  assert.equal(
+    pushPreflight(`refs/heads/coord/claims/1 ${SHA_A} refs/heads/coord/claims/1 ${SHA_B}\n`, opts)
+      .code,
+    PREFLIGHT_PROCEED,
+  );
+});
+
+// ── Real-git fixture: what git actually hands the hook ──────────────────────
+//
+// The incident's shape: one shared .git (a main checkout plus a sibling worktree, like the vetapp
+// main checkout every session pushes through), the sibling advances the remote with a frontend
+// change, and the main checkout's master carries only a docs commit on the old base. A capture
+// hook records exactly what git feeds pre-push. Every git child runs with the GIT_*-scrubbed env
+// (this file runs inside the pre-push hook, whose GIT_DIR would otherwise point the fixture at the
+// real repository) and an explicit hooks dir, so no ambient hook or repo state reaches it.
+const mkdtempSync = trackedMkdtempSync();
+const CLI = join(dirname(fileURLToPath(import.meta.url)), 'compute-push-diff.mjs');
+
+function fixtureEnv() {
+  const env = cleanGitEnv();
+  delete env.PRE_PUSH_DIFF_GIT_BIN;
+  return env;
+}
+
+function makeRaceFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'cpd-nonff-'));
+  const noHooks = join(root, 'no-hooks');
+  const capHooks = join(root, 'cap-hooks');
+  mkdirSync(noHooks);
+  mkdirSync(capHooks);
+  const capture = join(root, 'stdin.txt').replace(/\\/g, '/');
+  writeFileSync(
+    join(capHooks, 'pre-push'),
+    `#!/bin/sh\ncat > "${capture}"\necho "$#" > "${capture}.argc"\nexit 1\n`,
+  );
+  chmodSync(join(capHooks, 'pre-push'), 0o755);
+  const cfg = ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false'];
+  const git = (cwd, args, { hooks = noHooks } = {}) =>
+    spawnSync(
+      'git',
+      ['-c', `core.hooksPath=${hooks}`, '-c', 'core.autocrlf=false', ...cfg, ...args],
+      {
+        cwd,
+        env: fixtureEnv(),
+        encoding: 'utf8',
+      },
+    );
+  const ok = (cwd, args) => {
+    const r = git(cwd, args);
+    assert.equal(r.status, 0, `git ${args.join(' ')} failed:\n${r.stdout}\n${r.stderr}`);
+    return r.stdout.trim();
+  };
+  const write = (dir, rel, text) => {
+    mkdirSync(dirname(join(dir, rel)), { recursive: true });
+    writeFileSync(join(dir, rel), text);
+  };
+  const remote = join(root, 'remote.git');
+  const main = join(root, 'main');
+  const sib = join(root, 'sib');
+  const other = join(root, 'other-clone');
+  ok(root, ['init', '-q', '--bare', '-b', 'master', remote]);
+  ok(root, ['init', '-q', '-b', 'master', main]);
+  ok(main, ['remote', 'add', 'origin', remote]);
+  write(main, 'docs/a.md', 'a\n');
+  write(main, 'frontend/src/f.ts', 'export const f = 1;\n');
+  ok(main, ['add', '-A']);
+  ok(main, ['commit', '-q', '-m', 'base']);
+  ok(main, ['push', '-q', 'origin', 'master']);
+  const base = ok(main, ['rev-parse', 'HEAD']);
+  // A SEPARATE clone (its own .git) cut before the remote moves never gets the sibling's objects:
+  // git's "fetch first" shape.
+  ok(root, ['clone', '-q', remote, other]);
+  // The sibling worktree shares main's .git, so its push moves main's origin/master and leaves its
+  // objects in main's store — git can then classify main's push as non-fast-forward by itself.
+  ok(main, ['worktree', 'add', '-q', '-b', 'sib', sib, 'origin/master']);
+  write(sib, 'frontend/src/f.ts', 'export const f = 2;\n');
+  ok(sib, ['commit', '-q', '-am', 'sibling frontend change']);
+  ok(sib, ['push', '-q', 'origin', 'sib:master']);
+  ok(sib, ['push', '-q', 'origin', 'sib:refs/heads/worktree-x']);
+  write(main, 'docs/a.md', 'a2\n');
+  ok(main, ['commit', '-q', '-am', 'docs only']);
+  write(other, 'docs/a.md', 'a3\n');
+  ok(other, ['commit', '-q', '-am', 'docs only (other clone)']);
+  const capturedPush = (cwd, args) => {
+    for (const f of [capture, `${capture}.argc`]) {
+      if (existsSync(f)) writeFileSync(f, '');
+    }
+    const r = git(cwd, ['push', ...args], { hooks: capHooks });
+    assert.ok(existsSync(capture), `the capture hook did not run:\n${r.stdout}\n${r.stderr}`);
+    return {
+      status: r.status,
+      stdin: readFileSync(capture, 'utf8'),
+      argc: readFileSync(`${capture}.argc`, 'utf8').trim(),
+    };
+  };
+  const cli = (cwd, args, input) =>
+    spawnSync(process.execPath, [CLI, ...args], {
+      cwd,
+      input,
+      env: fixtureEnv(),
+      encoding: 'utf8',
+    });
+  return { main, other, base, ok, capturedPush, cli };
+}
+
+// Built ONCE and shared: no case below changes its state (the capture hook exits 1, so every
+// push is refused before anything is sent), and node:test runs a file's top-level tests in order,
+// so the shared capture file is never written by two cases at once.
+let raceFixtureMemo = null;
+function raceFixture() {
+  raceFixtureMemo ??= makeRaceFixture();
+  return raceFixtureMemo;
+}
+
+const PREFLIGHT_ARGS = ['--preflight', '--invoked-by-git'];
+
+test('real git: a docs-only master push behind a moved remote gets EMPTY stdin, and the preflight skips every gate (git rejects it itself)', () => {
+  const fx = raceFixture();
+  // The fixture reproduces the bug's input: a two-dot diff sweeps in the sibling's file.
+  const twoDot = fx.ok(fx.main, ['diff', '--name-only', 'origin/master..HEAD']);
+  assert.deepEqual(twoDot.split('\n').sort(), ['docs/a.md', 'frontend/src/f.ts']);
+  const push = fx.capturedPush(fx.main, ['origin', 'master']);
+  assert.notEqual(push.status, 0, 'git must reject this push');
+  assert.equal(
+    push.stdin.trim(),
+    '',
+    `a locally-rejected ref must not reach the hook, got:\n${push.stdin}`,
+  );
+  assert.equal(push.argc, '2', 'git passes <remote> <url> to pre-push');
+  const pf = fx.cli(fx.main, PREFLIGHT_ARGS, push.stdin);
+  assert.equal(pf.status, PREFLIGHT_NOTHING_TO_PUSH, `${pf.stdout}\n${pf.stderr}`);
+  assert.match(pf.stdout, /git is sending no refs/);
+});
+
+test("real git: with empty stdin the fallback scope is the push's own docs file, never the remote-only frontend file", () => {
+  const fx = raceFixture();
+  const ranges = fx.cli(fx.main, ['--ranges'], '');
+  assert.equal(ranges.status, 0, ranges.stderr);
+  assert.equal(ranges.stdout.trim(), `${fx.base}..HEAD`);
+  const files = fx.cli(fx.main, [], '');
+  assert.equal(files.status, 0, files.stderr);
+  assert.deepEqual(files.stdout.trim().split('\n'), ['docs/a.md']);
+});
+
+test('real git: a master push over a remote tip this clone never fetched is listed, and the preflight blocks it (fetch first)', () => {
+  const fx = raceFixture();
+  const push = fx.capturedPush(fx.other, ['origin', 'master']);
+  assert.match(push.stdin, /^refs\/heads\/master [0-9a-f]{40} refs\/heads\/master [0-9a-f]{40}/);
+  const pf = fx.cli(fx.other, PREFLIGHT_ARGS, push.stdin);
+  assert.equal(pf.status, PREFLIGHT_NON_FF, `${pf.stdout}\n${pf.stderr}`);
+  assert.match(pf.stdout, /fetch first/);
+});
+
+test('real git: a FORCE push of a worktree branch is listed, passes the preflight, and re-tests only its own rewritten commits', () => {
+  const fx = raceFixture();
+  const push = fx.capturedPush(fx.main, ['--force', 'origin', 'master:refs/heads/worktree-x']);
+  assert.match(push.stdin, /refs\/heads\/worktree-x [0-9a-f]{40}\s*$/m);
+  const pf = fx.cli(fx.main, PREFLIGHT_ARGS, push.stdin);
+  assert.equal(pf.status, PREFLIGHT_PROCEED, `${pf.stdout}\n${pf.stderr}`);
+  const files = fx.cli(fx.main, [], push.stdin);
+  assert.equal(files.status, 0, files.stderr);
+  assert.deepEqual(files.stdout.trim().split('\n'), ['docs/a.md']);
+});
+
+test('real git (plan 5282): a push after merging master tests only the branch-own commit, never master files', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cpd-merge-'));
+  const cfg = ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false'];
+  const ok = (cwd, args) => {
+    const r = spawnSync('git', [...cfg, ...args], { cwd, env: fixtureEnv(), encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${args.join(' ')} failed:\n${r.stdout}\n${r.stderr}`);
+    return r.stdout.trim();
+  };
+  const write = (rel, text) => {
+    mkdirSync(dirname(join(root, 'w', rel)), { recursive: true });
+    writeFileSync(join(root, 'w', rel), text);
+  };
+  const w = join(root, 'w');
+  ok(root, ['init', '-q', '--bare', '-b', 'master', join(root, 'r.git')]);
+  ok(root, ['init', '-q', '-b', 'master', w]);
+  ok(w, ['remote', 'add', 'origin', join(root, 'r.git')]);
+  write('base.md', 'b\n');
+  ok(w, ['add', '-A']);
+  ok(w, ['commit', '-q', '-m', 'base']);
+  ok(w, ['push', '-q', 'origin', 'master']);
+  ok(w, ['checkout', '-q', '-b', 'worktree-x']);
+  write('branch-one.mjs', '1\n');
+  ok(w, ['add', '-A']);
+  ok(w, ['commit', '-q', '-m', 'branch one']);
+  const pushedTip = ok(w, ['rev-parse', 'HEAD']);
+  ok(w, ['checkout', '-q', 'master']);
+  write('master-only.ts', 'm\n');
+  ok(w, ['add', '-A']);
+  ok(w, ['commit', '-q', '-m', 'master moves']);
+  ok(w, ['push', '-q', 'origin', 'master']);
+  ok(w, ['fetch', '-q', 'origin']);
+  ok(w, ['checkout', '-q', 'worktree-x']);
+  ok(w, ['merge', '-q', '--no-edit', 'origin/master']);
+  const merge = ok(w, ['rev-parse', 'HEAD']);
+  write('branch-two.mjs', '2\n');
+  ok(w, ['add', '-A']);
+  ok(w, ['commit', '-q', '-m', 'branch two']);
+  const tip = ok(w, ['rev-parse', 'HEAD']);
+  const stdin = `refs/heads/worktree-x ${tip} refs/heads/worktree-x ${pushedTip}\n`;
+  const run = (args) =>
+    spawnSync(process.execPath, [CLI, ...args], {
+      cwd: w,
+      input: stdin,
+      env: fixtureEnv(),
+      encoding: 'utf8',
+    });
+  const ranges = run(['--ranges']);
+  assert.equal(ranges.status, 0, ranges.stderr);
+  assert.equal(ranges.stdout.trim(), `${merge}..${tip}`);
+  const files = run([]);
+  assert.equal(files.status, 0, files.stderr);
+  assert.deepEqual(files.stdout.trim().split('\n'), ['branch-two.mjs']);
+  // A first push of the same branch ranges from the merge-base once: both branch files, still no
+  // master file (the merge contributes nothing).
+  const first = spawnSync(process.execPath, [CLI], {
+    cwd: w,
+    input: `refs/heads/worktree-x ${tip} refs/heads/worktree-x ${Z40}\n`,
+    env: fixtureEnv(),
+    encoding: 'utf8',
+  });
+  assert.equal(first.status, 0, first.stderr);
+  assert.deepEqual(first.stdout.trim().split('\n'), ['branch-one.mjs', 'branch-two.mjs']);
 });

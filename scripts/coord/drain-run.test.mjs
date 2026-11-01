@@ -1,3 +1,4 @@
+import { readFileSync as _readFileSync } from 'node:fs';
 // scripts/coord/drain-run.test.mjs — unit tests for the drain driver's deterministic
 // core (plan 231 Phase 2). Pure functions only; the claude -p spawn + git ops
 // are exercised via the dry-run runner in the live smoke, not here.
@@ -16,7 +17,7 @@ import {
   makeClaudeRunner,
   buildClaudeArgs,
   dryRunner,
-  runDrain,
+  runDrain as runStoredDrain,
   blockedHasShippedWork,
   mintableCarryForwards,
   classifyCarryForwardKinds,
@@ -27,15 +28,13 @@ import {
   repathPlanClaimCell,
   repathBoardRow,
   buildClaimPlanCell,
-  verifyBoardRowLintClean,
+  verifyBoardRowPresent,
   writeClaimBoardRow,
   spawnGateOpen,
   recordLanded,
   recordLandParked,
   classifySpineExit,
   buildContinuationPrompt,
-  retryOnForeignDirt,
-  isBoardLintRefusal,
   stampClaimInProgress,
   orderedPlanMove,
   selectNextCandidate,
@@ -44,7 +43,7 @@ import {
   MAX_QUARANTINES,
   PAUSE_COST_THRESHOLD_USD,
   readOperatorSpendCeilingUsd,
-  classifyPlanSpend,
+  classifyPlanSpend as classifyStoredPlanSpend,
   // plan 4069 fix round 1 (finding F): the carry-forward stub's --blocked-by text, extracted so
   // the fix can be tested directly against move-plan.mjs's real gate.
   carryForwardBlockedByText,
@@ -56,8 +55,12 @@ import { parsePlanMeta } from './queue-drain.mjs';
 // plan 4069 fix round 1 (finding F): the real waiting-operator/ entry gate carryForwardBlockedByText
 // must pass — a hand-copied regex here could silently disagree with the actual gate.
 import { assertBlockedByAxisTagOk } from './move-plan.mjs';
-import { validateRows } from './lint-board.mjs';
-import { ALL_PLAN_FOLDERS, MUTATION_BANNER_LABEL } from './build-index-lib.mjs';
+import { extractPlanRefs } from './board-lib.mjs';
+import {
+  ALL_PLAN_FOLDERS,
+  MUTATION_BANNER_LABEL,
+  readFrontmatterScalar,
+} from './build-index-lib.mjs';
 
 // plan 3958: MUTATION_BANNER_LABEL self-resolves to 'SEED-WRITE' in vetapp's real checkout and
 // the public coord-kit's neutral 'DATA-WRITE' default in the built kit — every fixture below that
@@ -83,6 +86,16 @@ const plan = {
   path: 'docs/superpowers/plans/ready/203-UI-x.md',
   cost: { usd: 0, unknown: false },
 };
+
+// Loop fixtures supply their oracle and worker outcomes. Claim publication is exercised
+// separately with real repositories below, so it must never probe these fake main paths.
+const runDrain = (options) =>
+  runStoredDrain({
+    claim: () => {},
+    parkCostPause: () => {},
+    classifySpend: (plan) => classifyPlanSpend(options.mainDir, plan.path),
+    ...options,
+  });
 
 // --- buildPlanPrompt ---------------------------------------------------------
 
@@ -376,19 +389,6 @@ test('readOperatorSpendCeilingUsd (round 3, item 7): an unrelated config error A
 // it) instead of re-implementing the predicate. Asserted at the source level since the two
 // predicates are behaviourally identical today — this pins the STRUCTURAL fix, not a new
 // observable outcome.
-test('readOperatorSpendCeilingUsd (fix, finding 429f60): the raw-JSON fallback delegates to the canonical normalizer instead of re-implementing its predicate', () => {
-  const fn = DRAIN_SRC.slice(
-    DRAIN_SRC.indexOf('export function readOperatorSpendCeilingUsd('),
-    DRAIN_SRC.indexOf('export function classifyPlanSpend('),
-  );
-  assert.ok(fn.length, 'readOperatorSpendCeilingUsd must be found in the source');
-  assert.match(fn, /normalizeConfig\(/, 'must delegate through the canonical normalizer');
-  assert.doesNotMatch(
-    fn,
-    /Number\.isFinite/,
-    'must not re-implement the acceptance predicate by hand',
-  );
-});
 
 test('classifyPlanSpend: the durable spendClass frontmatter stamp wins over the path heuristic', () => {
   const dir = makeSpendTestDir();
@@ -849,9 +849,9 @@ test('classifySpineExit: HANDOFF line is authoritative; QUEUE_WAIT alone is retr
 });
 
 test('classifySpineExit: no HANDOFF line → reverse-map the exit code; unknown → UNKNOWN', () => {
-  assert.deepEqual(classifySpineExit({ code: 20, stdout: '' }), {
+  assert.deepEqual(classifySpineExit({ code: 10, stdout: '' }), {
     landed: false,
-    seam: 'BUILD_FAILED',
+    seam: 'PREFLIGHT_FAIL',
     retryable: false,
   });
   assert.deepEqual(classifySpineExit({ code: 1, stdout: 'some crash' }), {
@@ -1605,6 +1605,44 @@ test('runDrain: phase 2 with --workers 3 drains the whole queue (plan 518 semant
   assert.equal(r.state.plans_completed.length, 3); // serial would have stopped after 'a'
 });
 
+test('runDrain (plan 4340): phase-2 pool queue exhausted by all_overlap_in_flight after a completed plan -> phase2_paused_before_land', async () => {
+  let i = 0;
+  const r = await runDrain({
+    phase: 2,
+    workers: 2,
+    mainDir: NOWHERE,
+    oracle: () => (i++ === 0 ? { next: P('a') } : { reason: 'all_overlap_in_flight' }),
+    claim: () => {},
+    runner: ok(),
+    quarantine: () => {},
+    persist: () => {},
+  });
+  assert.equal(r.state.plans_completed.length, 1);
+  assert.equal(r.reason, 'phase2_paused_before_land');
+});
+
+for (const exhausted of [
+  'all_not_cloud_eligible',
+  'all_batch_held_none_runnable',
+  'all_cloud_handbacks',
+]) {
+  test(`runDrain (plan 4532 f17856): phase-2 pool queue exhausted by ${exhausted} after a completed plan -> phase2_paused_before_land`, async () => {
+    let i = 0;
+    const r = await runDrain({
+      phase: 2,
+      workers: 2,
+      mainDir: NOWHERE,
+      oracle: () => (i++ === 0 ? { next: P('a') } : { reason: exhausted }),
+      claim: () => {},
+      runner: ok(),
+      quarantine: () => {},
+      persist: () => {},
+    });
+    assert.equal(r.state.plans_completed.length, 1);
+    assert.equal(r.reason, 'phase2_paused_before_land');
+  });
+}
+
 // --- driver-side claim: ready/ → in-progress/ on master BEFORE the worker runs -
 
 test('runDrain: claims the plan (ready→in-progress) BEFORE running it', async () => {
@@ -2300,10 +2338,6 @@ const PLAN_506 = (seedWrite) => ({
   seedWrite,
   cost: { usd: 0, unknown: false },
 });
-const rowFrom506 = (cell, state = '🔄 ACTIVE') => [
-  { cells: [SLUG_506, '`PENDING`', state, cell, '2026-06-10', '—'], raw: '' },
-];
-const BASENAMES_506 = new Map([[`${SLUG_506}.md`, [`in-progress/${SLUG_506}.md`]]]);
 
 test('buildClaimPlanCell: backticked in-progress path + host + seed marker', () => {
   const cell = buildClaimPlanCell(PLAN_506('no'), 'T2020188');
@@ -2318,11 +2352,6 @@ test('buildClaimPlanCell: seed marker is 🟩 only for an explicit "no" — yes/
   assert.match(buildClaimPlanCell(PLAN_506('yes'), 'h'), /🟥/);
   assert.match(buildClaimPlanCell(PLAN_506('unknown'), 'h'), /🟥/); // oracle's null-banner shape
   assert.match(buildClaimPlanCell(PLAN_506(undefined), 'h'), /🟥/);
-});
-
-test('buildClaimPlanCell: the template cell passes lint-board validateRows (NO_PLAN_REF + subfolder)', () => {
-  const cell = buildClaimPlanCell(PLAN_506('no'), 'BUILD-HOST-01');
-  assert.deepEqual(validateRows(rowFrom506(cell), BASENAMES_506), []);
 });
 
 // plan 3960 review fix (finding 22): buildClaimPlanCell used to hardcode the literal
@@ -2365,43 +2394,15 @@ test('buildClaimPlanCell: a configured lanes.inProgress rename is what the cell 
   }
 });
 
-test('lint-board: the plan-479 incident cell (free-form, no filename) fails NO_PLAN_REF — the bug this closes', () => {
-  // Verbatim shape of the 2026-06-10 incident: slug + prose, no `.md` reference.
-  const incidentCell = '479-INTL-norway-frontend-localization (drain worker, host T2020188)';
-  const errors = validateRows(rowFrom506(incidentCell), BASENAMES_506);
-  assert.equal(errors.length, 1);
-  assert.equal(errors[0].kind, 'NO_PLAN_REF');
-});
-
-test('verifyBoardRowLintClean: clean row passes; poisoned cell throws naming the finding', () => {
-  const board = (cell) => boardWith(SLUG_506, cell, '🔄 ACTIVE'); // reuses the sentinel-framed board fixture
-  const clean = buildClaimPlanCell(PLAN_506('no'), 'h');
-  assert.doesNotThrow(() =>
-    verifyBoardRowLintClean('/x', SLUG_506, {
-      readBoard: () => board(clean),
-      basenames: BASENAMES_506,
-    }),
-  );
+test('verifyBoardRowPresent: missing board / missing row throw loudly', () => {
   assert.throws(
-    () =>
-      verifyBoardRowLintClean('/x', SLUG_506, {
-        readBoard: () => board('free-form prose, no plan filename'),
-        basenames: BASENAMES_506,
-      }),
-    /NO_PLAN_REF/,
-  );
-});
-
-test('verifyBoardRowLintClean: missing board / missing row throw loudly', () => {
-  assert.throws(
-    () => verifyBoardRowLintClean('/x', SLUG_506, { readBoard: () => null }),
+    () => verifyBoardRowPresent('/x', SLUG_506, { readBoard: () => null }),
     /not found/,
   );
   assert.throws(
     () =>
-      verifyBoardRowLintClean('/x', SLUG_506, {
+      verifyBoardRowPresent('/x', SLUG_506, {
         readBoard: () => boardWith('some-other-slug', '`in-progress/some-other-slug.md`'),
-        basenames: BASENAMES_506,
       }),
     /row for 506-.*not found/,
   );
@@ -2456,91 +2457,16 @@ test('buildPlanPrompt: worker is told its board row exists and must NEVER compos
   assert.match(p, /wrote your ACTIVE board row/i); // driver-side write announced
   assert.match(p, /set-state/); // the sanctioned state-flip path
   assert.match(p, /never --plan-claim/i); // the cell is driver-owned
-  assert.match(p, /NO_PLAN_REF/); // the failure mode is named, not implied
   // The old instruction — the root cause — must be gone: the worker no longer
   // writes its own board row at all.
   assert.doesNotMatch(p, /write your handoff session entry \+ board row/);
 });
 
-// Acceptance: the BOARD_SUBFOLDER_DRIFT repro clears after the repath, for each
-// of the three drain move targets (waiting-operator = quarantine / work-pushed
-// block, ready = revert claim, in-progress = claim).
-for (const toSubfolder of ['waiting-operator', 'ready', 'in-progress']) {
-  test(`lint-board: BOARD_SUBFOLDER_DRIFT clears after repath to ${toSubfolder}`, () => {
-    const from = toSubfolder === 'in-progress' ? 'ready' : 'in-progress';
-    const byBasename = new Map([[`${SLUG_422}.md`, [`${toSubfolder}/${SLUG_422}.md`]]]);
-    const beforeCell = `\`${from}/${SLUG_422}.md\` · session 1`;
-    const rowFrom = (cell) => [{ cells: [SLUG_422, '`abc`', '⏸ PAUSED', cell, 'd', 'r'] }];
-
-    const drift = validateRows(rowFrom(beforeCell), byBasename);
-    assert.equal(drift.length, 1);
-    assert.equal(drift[0].kind, 'BOARD_SUBFOLDER_DRIFT');
-
-    const afterCell = repathPlanClaimCell(beforeCell, SLUG_422, toSubfolder);
-    assert.equal(validateRows(rowFrom(afterCell), byBasename).length, 0);
-  });
-}
-
-// --- foreign-dirt resilience (plan 618) --------------------------------------
-// A coordWrite refusal from a sibling session's transient uncommitted edit in the
-// shared main checkout must NOT crash the drain (the 2026-06-14 exit-2 class).
-
-// The exact assertCleanOutsidePathspec refusal text, as it reaches the driver via a
-// board.mjs subprocess (execFileSync surfaces it on the thrown error's message).
-const foreignDirtError = () =>
-  new Error(
-    'coordWrite(board): refusing to run — the main checkout has uncommitted changes to ' +
-      "tracked file(s) OUTSIDE this tool's pathspec:\n  M handoff/sessions/2026-06-14-session-537.md",
-  );
-const noSleep = { sleep: () => {}, backoff: () => 0, log: () => {} };
-
-test('retryOnForeignDirt: retries on foreign-dirt then succeeds', () => {
-  let calls = 0;
-  const out = retryOnForeignDirt(
-    () => {
-      calls++;
-      if (calls < 3) throw foreignDirtError();
-      return 'ok';
-    },
-    { attempts: 6, ...noSleep },
-  );
-  assert.equal(out, 'ok');
-  assert.equal(calls, 3);
-});
-
-test('retryOnForeignDirt: a non-foreign-dirt error propagates immediately (no retry)', () => {
-  let calls = 0;
-  assert.throws(
-    () =>
-      retryOnForeignDirt(
-        () => {
-          calls++;
-          throw new Error('non-fast-forward [rejected]');
-        },
-        { attempts: 6, ...noSleep },
-      ),
-    /non-fast-forward/,
-  );
-  assert.equal(calls, 1); // surfaced on the first attempt, never retried
-});
-
-test('retryOnForeignDirt: budget exhaustion throws a coordContention-tagged error', () => {
-  let calls = 0;
-  try {
-    retryOnForeignDirt(
-      () => {
-        calls++;
-        throw foreignDirtError();
-      },
-      { attempts: 3, ...noSleep },
-    );
-    assert.fail('expected throw');
-  } catch (e) {
-    assert.equal(e.coordContention, true);
-    assert.match(e.message, /after 3 attempts/);
-    assert.equal(calls, 3); // tried exactly the budget, then gave up
-  }
-});
+// --- coord contention (plan 618) ----------------------------------------------
+// A coordContention-tagged error from a coord shell-out must stop the drain CLEANLY, never crash
+// it (the 2026-06-14 exit-2 class).
+const contentionError = () =>
+  Object.assign(new Error('board claim blocked after 6 attempts'), { coordContention: true });
 
 test('runDrain: a coordContention claim stops CLEANLY (coord_contention), never exit 2', async () => {
   const r = await runDrain({
@@ -2579,72 +2505,6 @@ test('runDrain: a coordContention from foldOutcome (park/quarantine) stops CLEAN
     persist: () => {},
   });
   assert.equal(r.reason, 'coord_contention');
-});
-
-// --- board-lint claim refusal: park-and-continue (plan 817) ------------------
-// A malformed plan slug (lowercase category, e.g. `811-price-…`) makes board.mjs's
-// write-time cell lint REFUSE the worker's "Plan / claim" cell with NO_PLAN_REF. That
-// refusal propagates out of claimPlan; pre-817 it crashed the whole drain (exit 2) and
-// abandoned the in-flight workers. The driver must classify it (isBoardLintRefusal),
-// park the offending plan to waiting-operator/, and KEEP draining. Distinct from the
-// foreign-dirt refusal (transient, retried) — this one is deterministic, so no retry.
-
-test('isBoardLintRefusal: matches a board.mjs NO_PLAN_REF cell-lint refusal, not foreign-dirt', () => {
-  // board.mjs assertCellLintClean write-time refusal (the 2026-06-18 crash shape).
-  assert.ok(
-    isBoardLintRefusal(
-      new Error(
-        'refusing to write a lint-poisoned "Plan / claim" cell for 811-price-x ' +
-          '(it would block every sibling push at lint-board):\n  [NO_PLAN_REF] expected NNN-[A-Z]…',
-      ),
-    ),
-  );
-  // verifyBoardRowLintClean's post-write variant — surfaced via a subprocess stderr.
-  assert.ok(
-    isBoardLintRefusal({
-      stderr: 'drain-run: just-written board row fails lint-board: [NO_PLAN_REF] …',
-    }),
-  );
-  // A foreign-dirt refusal is a DIFFERENT (transient) class — must NOT match.
-  assert.ok(!isBoardLintRefusal(foreignDirtError()));
-  // A plain non-ff push rejection is neither.
-  assert.ok(!isBoardLintRefusal(new Error('non-fast-forward [rejected]')));
-  // A lint-board error of a non-NO_PLAN_REF kind (e.g. subfolder drift) is not this class.
-  assert.ok(!isBoardLintRefusal(new Error('fails lint-board: [BOARD_SUBFOLDER_DRIFT] …')));
-});
-
-test('runDrain: a board-lint NO_PLAN_REF claim refusal PARKS the malformed plan and CONTINUES (plan 817)', async () => {
-  const ran = [];
-  const parked = [];
-  const r = await runDrain({
-    phase: 3,
-    mainDir: NOWHERE,
-    oracle: scriptedOracle([P('811-price-x'), P('812-Infra-y')]),
-    runner: async (p) => {
-      ran.push(p.slug);
-      return { result: { status: 'completed', slug: p.slug }, spendUsd: 0 };
-    },
-    // The malformed plan's claim hits board.mjs's write-time NO_PLAN_REF refusal; the
-    // well-formed plan claims fine. (The real claimPlan moves the file to in-progress/
-    // before the board write throws — parkBoardLint sources from there.)
-    claim: (p) => {
-      if (p.slug === '811-price-x') {
-        throw new Error(
-          'refusing to write a lint-poisoned "Plan / claim" cell for 811-price-x ' +
-            '(it would block every sibling push at lint-board):\n  [NO_PLAN_REF] …',
-        );
-      }
-    },
-    parkBoardLint: (p) => parked.push(p.slug),
-    quarantine: () => {},
-    persist: () => {},
-  });
-  assert.equal(r.reason, 'empty'); // the run drained to the end — NEVER crashed (no exit 2)
-  assert.deepEqual(parked, ['811-price-x']); // the malformed plan was parked, not run
-  assert.deepEqual(ran, ['812-Infra-y']); // it never spawned a worker; the next plan ran
-  // The closing SKIPPED list names the parked plan with the board_lint reason.
-  const skip = r.state.plans_skipped.find((s) => s.slug === '811-price-x');
-  assert.equal(skip.exclude, 'board_lint');
 });
 
 // --- stampClaimInProgress (plan 619) ----------------------------------------
@@ -2705,7 +2565,7 @@ test('orderedPlanMove: a coordContention at the repath ROLLS BACK the file move 
         unmoveFile: () => order.push('unmove'),
         repath: () => {
           order.push('repath');
-          throw Object.assign(foreignDirtError(), { coordContention: true });
+          throw contentionError();
         },
         toSubfolder: 'waiting-operator',
       }),
@@ -2783,7 +2643,7 @@ test('lint-board acceptance: a sustained-foreign-dirt park (move-first + rollbac
           fileSubfolder = 'in-progress';
         }, // rollback returns the file to source
         repath: () => {
-          throw Object.assign(foreignDirtError(), { coordContention: true });
+          throw contentionError();
         },
         toSubfolder: 'waiting-operator',
       }),
@@ -2793,54 +2653,36 @@ test('lint-board acceptance: a sustained-foreign-dirt park (move-first + rollbac
   // so it also still names in-progress/ → validateRows must find NO drift (the pre-622
   // order would have left the file in waiting-operator/ while the row said in-progress/).
   assert.equal(fileSubfolder, 'in-progress');
-  const byBasename = new Map([[`${SLUG}.md`, [`${fileSubfolder}/${SLUG}.md`]]]);
   const cell = `\`in-progress/${SLUG}.md\` · drain worker`;
-  const rows = [{ cells: [SLUG, '`abc`', '⏸ PAUSED', cell, 'd', 'r'] }];
-  assert.equal(validateRows(rows, byBasename).length, 0);
+  assert.equal(extractPlanRefs(cell)[0].full, `${fileSubfolder}/${SLUG}.md`);
 });
 
-// --- claimCarryForwardId: foreign-dirt-retried carry-forward mint (plan 622 finding 2)
-// The carry-forward claim shells next-plan-id.mjs (a coordWrite op that CAN throw the
-// transient foreign-dirt refusal); retrying it rides out a sibling's brief uncommitted
-// edit instead of silently dropping the stub.
+// --- claimCarryForwardId: the carry-forward mint's id parse (plan 622 finding 2)
 
-test('claimCarryForwardId: retries the claim on transient foreign-dirt, then parses the id', () => {
-  let calls = 0;
-  const claimExec = () => {
-    calls++;
-    if (calls < 3) throw foreignDirtError();
-    return 'next-plan-id: reserved 407\n407\n'; // the bare id prints on its own line
-  };
-  const id = claimCarryForwardId(claimExec, ['claim', '--slug', 'x'], { retryOpts: noSleep });
-  assert.equal(id, '407');
-  assert.equal(calls, 3); // pre-622 the first refusal silently dropped the stub; now it retries
+test('claimCarryForwardId: parses the bare id line', () => {
+  const claimExec = () => 'next-plan-id: reserved 407\n407\n'; // the bare id prints on its own line
+  assert.equal(claimCarryForwardId(claimExec, ['claim', '--slug', 'x']), '407');
 });
 
-test('claimCarryForwardId: a non-foreign-dirt claim error propagates (per-item catch logs+skips)', () => {
+test('claimCarryForwardId: a claim error propagates (per-item catch logs+skips)', () => {
   assert.throws(
     () =>
-      claimCarryForwardId(
-        () => {
-          throw new Error('next-plan-id boom');
-        },
-        ['claim'],
-        { retryOpts: noSleep },
-      ),
+      claimCarryForwardId(() => {
+        throw new Error('next-plan-id boom');
+      }, ['claim']),
     /next-plan-id boom/,
   );
 });
 
 test('claimCarryForwardId: throws when stdout carries no id line', () => {
   assert.throws(
-    () => claimCarryForwardId(() => 'chatter but no id\n', ['claim'], { retryOpts: noSleep }),
+    () => claimCarryForwardId(() => 'chatter but no id\n', ['claim']),
     /returned no id/,
   );
 });
 
 test('claimCarryForwardId: scans for the bare id line, ignoring stray stdout (future-proof past 999)', () => {
-  const id = claimCarryForwardId(() => 'INFO doing stuff\n  1012  \ntrailing note\n', ['claim'], {
-    retryOpts: noSleep,
-  });
+  const id = claimCarryForwardId(() => 'INFO doing stuff\n  1012  \ntrailing note\n', ['claim']);
   assert.equal(id, '1012');
 });
 
@@ -2960,18 +2802,27 @@ test('runDrain landing: an UNKNOWN not-merged seam PARKS for the operator (dispo
 // ── plan 629: park-path wiring (Task 2 status stamp + Task 4 board PAUSED) ──
 // parkToWaitingOperator / resumeInProgressLandSeam shell out to git+board, so assert
 // the wiring at the source level (the pure stamps are unit-tested in plan-body-state).
-import { readFileSync as _readFileSync } from 'node:fs';
-const DRAIN_SRC = _readFileSync(new URL('./drain-run.mjs', import.meta.url), 'utf8');
 
-test('plan 629 Task 2/4: parkToWaitingOperator stamps the body Status AND flips the board to PAUSED', () => {
-  assert.match(DRAIN_SRC, /stampWaitingOperatorStatus\(body,/);
-  assert.match(DRAIN_SRC, /flipBoardPaused\(mainDir, scriptsDir, plan\.slug, \{ fetch: true \}\)/);
-  // flipBoardPaused shells board.mjs set-state … PAUSED and tolerates the row-vanish race
-  assert.match(DRAIN_SRC, /'set-state', slug, 'PAUSED'/);
-  assert.match(DRAIN_SRC, /row not found/);
-  // review fix: it ONLY flips a live ACTIVE row — never a held 🟢 LANDING marker (which
-  // would desync the landing-queue steal protocol).
-  assert.match(DRAIN_SRC, /if \(!\/ACTIVE\/i\.test\(stateCell\)\) return;/);
+test('plan 629 Task 2/4: parking stamps Status and pauses the active board row', () => {
+  const slug = '2358-Coord-status-and-pause';
+  const from = `docs/superpowers/plans/ready/${slug}.md`;
+  const to = `docs/superpowers/plans/waiting-operator/${slug}.md`;
+  const s = makeCoordRepo({
+    [from]: sw(
+      '---\nsummary: park fixture\n---\n\n> 🟩 **SEED-WRITE: NO** — coordination only.\n\n# 2358\n',
+    ),
+    'handoff-board.md': boardWith(slug, `\`ready/${slug}.md\``, '🔄 ACTIVE'),
+  });
+  try {
+    parkCostPausePlan(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-10-28', 'cost');
+    s.g('fetch', '-q', 'origin', 'master');
+    assert.match(s.g('show', `origin/master:${to}`), /\*\*Status:\*\*.*WAITING/);
+    const board = s.g('show', 'origin/master:handoff-board.md');
+    assert.match(board, /⏸ PAUSED/);
+    assert.ok(board.includes(`waiting-operator/${slug}.md`));
+  } finally {
+    s.cleanup();
+  }
 });
 
 // plan 3960 review fix (findings 8/9): parkToWaitingOperator used to hardcode BOTH the
@@ -2986,22 +2837,6 @@ test('plan 629 Task 2/4: parkToWaitingOperator stamps the body Status AND flips 
 // that R2-1 replaced it with the canonical SEED_BANNER_RX import (build-index-lib.mjs), which
 // already derives from the SAME configured mutationBanner.label. Replaced with a BEHAVIOURAL
 // check: the Blocked-by line actually lands right after the banner line in the parked body.
-test('plan 3960 review fix (findings 8/9): parkToWaitingOperator targets the CONFIGURED waiting-operator folder', () => {
-  const fn = DRAIN_SRC.slice(
-    DRAIN_SRC.indexOf('function parkToWaitingOperator('),
-    DRAIN_SRC.indexOf('function flipBoardPaused('),
-  );
-  assert.match(
-    fn,
-    /const to = `docs\/superpowers\/plans\/\$\{WAITING_OPERATOR_FOLDER\}\/\$\{plan\.slug\}\.md`;/,
-    'the destination must be the CONFIGURED WAITING_OPERATOR_FOLDER, not a literal "waiting-operator"',
-  );
-  assert.doesNotMatch(
-    fn,
-    /const to = `docs\/superpowers\/plans\/waiting-operator\/\$\{plan\.slug\}\.md`;/,
-    'the old literal destination must be gone',
-  );
-});
 
 test('R2-8 behavioural replacement: parkToWaitingOperator inserts the Blocked-by line right after the SEED-WRITE banner line', () => {
   const slug = '2358-Coord-banner-anchor';
@@ -3042,22 +2877,32 @@ test('R2-8 behavioural replacement: parkToWaitingOperator inserts the Blocked-by
 //
 // Asserted at the source level for the same reason the plan-629 test above is: parkToWaitingOperator
 // shells out to git and board.mjs, and the ordering — not any value it returns — IS the property.
-test('plan 3371: parkToWaitingOperator PAUSES the board row BEFORE it repaths the plan', () => {
-  const fn = DRAIN_SRC.slice(
-    DRAIN_SRC.indexOf('function parkToWaitingOperator('),
-    DRAIN_SRC.indexOf('function flipBoardPaused('),
-  );
-  assert.ok(fn.length, 'parkToWaitingOperator must precede flipBoardPaused in the source');
-  const pauseAt = fn.indexOf('flipBoardPaused(mainDir, scriptsDir, plan.slug');
-  const moveAt = fn.indexOf('movePlanOnMaster(mainDir, scriptsDir, plan, from, to');
-  assert.ok(pauseAt > -1, 'the park still pauses the row');
-  assert.ok(moveAt > -1, 'the park still repaths the plan');
-  assert.ok(
-    pauseAt < moveAt,
-    'a crash between the two must never leave a pushed ACTIVE row on a parked plan',
-  );
+test('5448: legacy park pauses before move', () => {
+  const events = [];
+  const errors = [];
+  const original = console.error;
+  console.error = (line) => errors.push(line);
+  let reads = 0;
+  const invoke = () =>
+    parkCostPausePlan('/fixture', '/scripts', { slug: '999-Other-x' }, '2026-10-28', 'cost', {
+      readIo: () => {
+        reads++;
+        return { source: 'master', exists: () => true };
+      },
+      pauseBoard: () => {
+        events.push('pause');
+      },
+      movePlan: () => {
+        events.push('move');
+      },
+    });
+  try {
+    invoke();
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(events, ['pause', 'move']);
 });
-
 // Fix (R3-4, key 1206 angle-P): the park-failure catch block prints a recovery `move-plan`
 // command that hardcoded the literal destination folder name `waiting-operator`, ignoring the
 // CONFIGURED `WAITING_OPERATOR_FOLDER` this same function already uses for the actual move's own
@@ -3066,98 +2911,89 @@ test('plan 3371: parkToWaitingOperator PAUSES the board row BEFORE it repaths th
 // destination, stranding the plan right back where the recovery command was supposed to rescue
 // it from. Pre-existing per the plan's own earlier handoff, but a one-line fix sitting in code
 // already being edited this round.
-test('R3-4 (key 1206): the park-failure recovery command uses the CONFIGURED WAITING_OPERATOR_FOLDER, not a literal "waiting-operator"', () => {
-  const fn = DRAIN_SRC.slice(
-    DRAIN_SRC.indexOf('function parkToWaitingOperator('),
-    DRAIN_SRC.indexOf('function flipBoardPaused('),
-  );
-  assert.match(
-    fn,
-    // Quoted since the round-3 re-review (keys 1t1imp0/1nq4koi/irfsdw) — the property THIS test
-    // owns is that the folder is the CONFIGURED constant rather than a literal, which the quoted
-    // form still proves; the quoting itself is pinned by its own test further down.
-    /const moveCmd = `node scripts\/move-plan\.mjs \$\{plan\.slug\} "\$\{WAITING_OPERATOR_FOLDER\}" --blocked-by/,
-    'the recovery command must name the CONFIGURED WAITING_OPERATOR_FOLDER, not a literal ' +
-      '"waiting-operator" — a renamed lanes.waitingOperator must reach this command the same ' +
-      'way it already reaches the `to` destination path above',
-  );
-});
 
-test('plan 3371: a park whose move fails after the pause NAMES the state and rethrows', () => {
-  // gpt-review 12c1f3: a failed move leaves the plan in its source folder under both orderings and
-  // nothing re-parks it. The reorder makes that state QUIET on the board (a PAUSED row lints
-  // nothing), which is right for sibling sessions and wrong for the operator — so it must be loud in
-  // the log instead, with the one-line recovery, and the error must still propagate.
-  const fn = DRAIN_SRC.slice(
-    DRAIN_SRC.indexOf('function parkToWaitingOperator('),
-    DRAIN_SRC.indexOf('function flipBoardPaused('),
-  );
-  assert.match(fn, /park FAILED after the board-pause step/);
-  // R3-4 (key 1206): the CONFIGURED WAITING_OPERATOR_FOLDER, not a literal "waiting-operator" —
-  // see the dedicated R3-4 test above for why.
-  assert.match(fn, /move-plan\.mjs \$\{plan\.slug\} "\$\{WAITING_OPERATOR_FOLDER\}"/);
-  assert.match(fn, /throw e;/, 'a failed park must never be swallowed into a silent success');
-  // delta round 7d243b / 85d9bd: orderedPlanMove's compensating rollback can itself fail and its
-  // error is swallowed, so the message must LOOK at where the file is rather than assert it.
-  assert.match(fn, /const atSource = existsSync\(abs\);/);
-  assert.match(fn, /ALREADY in waiting-operator\//);
-  // round 3, 8a04d3: BOTH-present is a real outcome and gets its own branch and its own action,
-  // never a move-plan command that would run over a duplicated plan file.
-  assert.match(fn, /in BOTH \$\{fromSubfolder\}\/ and waiting-operator\//);
-  // round 3, 20e3b3: flipBoardPaused returns nothing and no-ops silently on several paths, so the
-  // message must not assert the row IS paused — it must tell the operator to look.
-  assert.match(fn, /the pause is \` \+\n\s*\`best-effort and reports nothing back/);
+test('5448: failed park observes source and rethrows', () => {
+  const events = [];
+  const errors = [];
+  const original = console.error;
+  console.error = (line) => errors.push(line);
+  let reads = 0;
+  const invoke = () =>
+    parkCostPausePlan('/fixture', '/scripts', { slug: '999-Other-x' }, '2026-10-28', 'cost', {
+      readIo: () => {
+        reads++;
+        return { source: 'master', exists: () => true };
+      },
+      pauseBoard: () => {
+        events.push('pause');
+      },
+      movePlan: () => {
+        events.push('move');
+        throw new Error('move failed');
+      },
+    });
+  try {
+    assert.throws(invoke, /failed/);
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(events, ['pause', 'move']);
+  assert.equal(reads, 2);
+  assert.match(errors.join('\n'), /in BOTH ready\/ and waiting-operator\//);
+  assert.match(errors.join('\n'), /CHECK the row/);
 });
-
-test('plan 3371: the park body write and the move are BOTH inside the recovery handler', () => {
-  // round 3, f341d1 / 82b52a: a writeFileSync that throws on the shared checkout is the same
-  // half-finished park as a move that throws — row published, plan un-repathed — so it must not
-  // escape bare, without the location reporting that case exists for.
-  const fn = DRAIN_SRC.slice(
-    DRAIN_SRC.indexOf('function parkToWaitingOperator('),
-    DRAIN_SRC.indexOf('function flipBoardPaused('),
-  );
-  const tryAt = fn.indexOf('try {');
-  const writeAt = fn.indexOf('writeFileSync(abs, body);');
-  const moveAt = fn.indexOf('movePlanOnMaster(mainDir, scriptsDir, plan, from, to');
-  const catchAt = fn.indexOf('} catch (e) {');
-  assert.ok(tryAt > -1 && catchAt > -1);
-  assert.ok(tryAt < writeAt && writeAt < catchAt, 'the body write is inside the try');
-  assert.ok(writeAt < moveAt && moveAt < catchAt, 'and so is the move, after it');
+test('5448: plans park uses atomic publication', () => {
+  const events = [];
+  const errors = [];
+  const original = console.error;
+  console.error = (line) => errors.push(line);
+  let reads = 0;
+  const invoke = () =>
+    parkCostPausePlan('/fixture', '/scripts', { slug: '999-Other-x' }, '2026-10-28', 'cost', {
+      readIo: () => {
+        reads++;
+        return { source: 'plans', exists: () => true };
+      },
+      pauseBoard: () => {
+        events.push('pause');
+      },
+      movePlan: () => {
+        events.push('move');
+      },
+    });
+  try {
+    invoke();
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(events, ['move']);
 });
-
-test('plan 3371: the park writes the plan body only AFTER the pause has succeeded', () => {
-  // delta round cf229d: the body edit is an uncommitted working-tree write on the SHARED main
-  // checkout. Authoring it before the pause meant a failing pause left that checkout dirty with a
-  // waiting-lane Status stamp on a plan still in-progress under a still-ACTIVE row.
-  const fn = DRAIN_SRC.slice(
-    DRAIN_SRC.indexOf('function parkToWaitingOperator('),
-    DRAIN_SRC.indexOf('function flipBoardPaused('),
-  );
-  const stampAt = fn.indexOf('body = stampWaitingOperatorStatus(body,');
-  const pauseAt = fn.indexOf('flipBoardPaused(mainDir, scriptsDir, plan.slug');
-  const writeAt = fn.indexOf('writeFileSync(abs, body);');
-  assert.ok(stampAt > -1 && pauseAt > -1 && writeAt > -1);
-  assert.ok(stampAt < pauseAt, 'the body is composed in memory first');
-  assert.ok(pauseAt < writeAt, 'and only hits disk once the pause it depends on has succeeded');
-});
-
-test('plan 3371: flipBoardPaused defaults to fetch:false and honours an explicit fetch', () => {
-  // The F-003 read is authoritative only against a current tracking ref. Every ORIGINAL caller got
-  // one free from its own push landing immediately before; the reordered park does not, so it must
-  // ask for the fetch rather than silently reading a stale ref and pausing a 🟢 LANDING row.
-  assert.match(
-    DRAIN_SRC,
-    /function flipBoardPaused\(mainDir, scriptsDir, slug, \{ fetch = false \} = \{\}\)/,
-  );
-  assert.match(DRAIN_SRC, /readBoardAuthoritative\(mainDir, boardRel, boardPath, \{ fetch \}\)/);
-});
-
-test('plan 629 Task 3: resumeInProgressLandSeam stamps RESUME-NEEDED via coordWrite + flips board PAUSED', () => {
-  assert.match(DRAIN_SRC, /stampLandBlockedResume\(/);
-  assert.match(DRAIN_SRC, /coordWrite\(mainDir, \{/);
-  // the plan stays in in-progress/ (no move), and the board row is paused
-  assert.match(DRAIN_SRC, /in-progress\/\$\{plan\.slug\}\.md/);
+test('5448: failed pause prevents publication', () => {
+  const events = [];
+  const errors = [];
+  const original = console.error;
+  console.error = (line) => errors.push(line);
+  let reads = 0;
+  const invoke = () =>
+    parkCostPausePlan('/fixture', '/scripts', { slug: '999-Other-x' }, '2026-10-28', 'cost', {
+      readIo: () => {
+        reads++;
+        return { source: 'master', exists: () => true };
+      },
+      pauseBoard: () => {
+        events.push('pause');
+        throw new Error('pause failed');
+      },
+      movePlan: () => {
+        events.push('move');
+      },
+    });
+  try {
+    assert.throws(invoke, /failed/);
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(events, ['pause']);
 });
 
 // ── plan 1312 (2026-07-02 coord audit): F-003 + F-002 origin-backed fixtures ──────────────────
@@ -3166,11 +3002,10 @@ test('plan 629 Task 3: resumeInProgressLandSeam stamps RESUME-NEEDED via coordWr
 // REAL bare origin + work clone and leave the read path unseamed.
 // `test`/`assert` come from this file's top-of-file imports; only the fixture deps are new.
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { coordLockPath, readCoordOpJournal } from './coord-git.mjs';
-import { makeRenameMoveSync } from './drain-run.mjs';
+import { publishPlanMove } from './drain-run.mjs';
 
 // NOTE: near-twin of coord-git.test.mjs makeBareOrigin / heal-main.test.mjs makeRepo, kept
 // local on purpose — each suite seeds slightly different repo shapes and none exports its
@@ -3202,7 +3037,7 @@ function makeCoordRepo(files) {
   };
 }
 
-test("F-003 (plan 1312): verifyBoardRowLintClean's DEFAULT read is the AUTHORITATIVE origin board, not MAIN's stale working-tree copy", () => {
+test("F-003 (plan 1312): verifyBoardRowPresent's DEFAULT read is the AUTHORITATIVE origin board, not MAIN's stale working-tree copy", () => {
   const cell = buildClaimPlanCell(PLAN_506('no'), 'host-x');
   const s = makeCoordRepo({
     'handoff-board.md': boardWith(SLUG_506, cell, '🔄 ACTIVE'),
@@ -3217,12 +3052,12 @@ test("F-003 (plan 1312): verifyBoardRowLintClean's DEFAULT read is the AUTHORITA
       boardWith('some-other-plan', '`in-progress/some-other-plan.md`'),
     );
     // NO readBoard seam — the DI seam is exactly why the suite never caught the regression.
-    assert.doesNotThrow(() => verifyBoardRowLintClean(s.dir, SLUG_506));
+    assert.doesNotThrow(() => verifyBoardRowPresent(s.dir, SLUG_506));
     // …and the pre-F-003 behavior (a bare working-tree read) is exactly the deterministic
     // ROW_NOT_FOUND the audit verified — kept as the contrast that documents the fix.
     assert.throws(
       () =>
-        verifyBoardRowLintClean(s.dir, SLUG_506, {
+        verifyBoardRowPresent(s.dir, SLUG_506, {
           readBoard: () => _readFileSync(join(s.dir, 'handoff-board.md'), 'utf8'),
         }),
       /not found/,
@@ -3252,35 +3087,129 @@ test("F-003 (plan 1312): repathBoardRow's DEFAULT read sees a row that exists on
   }
 });
 
-test('F-002 (plan 1312): the drain rename+push window holds the coord-write lock (mutually exclusive with heal-main)', () => {
-  const from = 'docs/superpowers/plans/ready/999-Other-locked.md';
-  const to = 'docs/superpowers/plans/in-progress/999-Other-locked.md';
-  const s = makeCoordRepo({ [from]: '# p\n' });
+// ── a drain plan move is ONE coordWrite (rename only), no lock, no rebase ─
+// Replaces the F-002 (plan 1312) lock-window test: the window it guarded (git mv + commit +
+// push-with-rebase + an INDEX drop-rebase loop on the shared MAIN checkout) no longer exists.
+const MOVE_FROM = 'docs/superpowers/plans/ready/999-Other-moved.md';
+const MOVE_TO = 'docs/superpowers/plans/in-progress/999-Other-moved.md';
+const INDEX_SEED = '# Index\n\nMoved to `docs/superpowers/plans/archive/` — see PLANS-INDEX.\n';
+const ARCHIVE_INDEX_SEED = '# Frozen archived plans\n\nHistorical narrative.\n';
+
+test('publishPlanMove: one commit carries only the plan move, preserves both INDEX documents; MAIN follows', () => {
+  const s = makeCoordRepo({
+    [MOVE_FROM]: '# p\n',
+    'docs/INDEX.md': INDEX_SEED,
+    'docs/PLANS-INDEX.md': ARCHIVE_INDEX_SEED,
+  });
   try {
-    mkdirSync(join(s.dir, 'docs/superpowers/plans/in-progress'), { recursive: true });
-    let lockHeldDuringWindow = null;
-    const mv = makeRenameMoveSync(s.dir, '/scripts', 'idx msg', {
-      // The seam replaces only the INDEX step (build-index needs repo-root machinery a
-      // fixture lacks); the lock, mv+commit, and push are all real.
-      _syncIndex: () => {
-        lockHeldDuringWindow = existsSync(coordLockPath(s.dir));
-      },
+    const res = publishPlanMove(s.dir, {
+      from: MOVE_FROM,
+      to: MOVE_TO,
+      message: 'drain: claim 999-Other-moved → in-progress (2026-10-27)',
+      transform: (body) => `${body}stamped\n`,
     });
-    mv(from, to, 'drain: claim 999-Other-locked → in-progress (2026-07-03)');
-    assert.equal(lockHeldDuringWindow, true, 'coord-write lock held across the rebase window');
-    assert.equal(existsSync(coordLockPath(s.dir)), false, 'lock released afterwards');
     s.g('fetch', '-q', 'origin', 'master');
-    assert.match(
-      s.g('ls-tree', '--name-only', '-r', 'origin/master'),
-      /in-progress\/999-Other-locked\.md/,
-      'the move committed and pushed',
+    assert.equal(s.g('rev-parse', 'origin/master').trim(), res.sha);
+    assert.equal(
+      s
+        .g('diff', '--no-renames', '--name-status', 'origin/master~1', 'origin/master')
+        .trim()
+        .split('\n').length,
+      2,
+      'only the delete + create in ONE commit',
     );
-    const ops = readCoordOpJournal(s.dir);
-    assert.ok(
-      ops.some((e) => e.tool === 'drain-move' && e.phase === 'start') &&
-        ops.some((e) => e.tool === 'drain-move' && e.phase === 'done'),
-      'the window is journaled as a drain-move coord op (withCoordLock wiring, not a bare lock file)',
+    assert.equal(s.g('show', `origin/master:${MOVE_TO}`), '# p\n\nstamped\n');
+    assert.equal(s.g('show', 'origin/master:docs/INDEX.md'), INDEX_SEED);
+    assert.equal(s.g('show', 'origin/master:docs/PLANS-INDEX.md'), ARCHIVE_INDEX_SEED);
+    assert.equal(s.g('rev-parse', 'HEAD').trim(), res.sha, 'MAIN fast-forwarded onto the move');
+    assert.equal(existsSync(join(s.dir, MOVE_TO)), true);
+    assert.equal(s.g('status', '--porcelain').trim(), '');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('publishPlanMove: a sibling push is built on and its INDEX edit is preserved', () => {
+  const s = makeCoordRepo({
+    [MOVE_FROM]: '# p\n',
+    'docs/INDEX.md': INDEX_SEED,
+    'docs/PLANS-INDEX.md': ARCHIVE_INDEX_SEED,
+  });
+  try {
+    // A sibling lands another plan in ready/ after MAIN's HEAD: MAIN is behind origin.
+    const sib = join(s.root, 'sib');
+    execFileSync('git', ['clone', '-q', '-c', 'core.autocrlf=false', s.origin, sib]);
+    const gs = (...a) => execFileSync('git', ['-C', sib, ...a], { encoding: 'utf8' });
+    gs('config', 'user.email', 's@s.s');
+    gs('config', 'user.name', 's');
+    writeFileSync(join(sib, 'docs/superpowers/plans/ready/998-Other-sib.md'), '# s\n');
+    const siblingIndex = `${INDEX_SEED}\nSibling static navigation.\n`;
+    writeFileSync(join(sib, 'docs/INDEX.md'), siblingIndex);
+    gs('add', '-A');
+    gs('commit', '-qm', 'sibling plan');
+    gs('push', '-q', 'origin', 'master');
+    const res = publishPlanMove(s.dir, { from: MOVE_FROM, to: MOVE_TO, message: 'drain: move' });
+    s.g('fetch', '-q', 'origin', 'master');
+    assert.equal(s.g('rev-parse', 'origin/master').trim(), res.sha);
+    assert.equal(
+      s.g('show', 'origin/master:docs/superpowers/plans/ready/998-Other-sib.md'),
+      '# s\n',
     );
+    assert.equal(s.g('show', `origin/master:${MOVE_TO}`), '# p\n');
+    assert.equal(s.g('show', 'origin/master:docs/INDEX.md'), siblingIndex);
+    assert.equal(s.g('show', 'origin/master:docs/PLANS-INDEX.md'), ARCHIVE_INDEX_SEED);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('publishPlanMove: a source missing on origin, or a destination already there, refuses and pushes nothing', () => {
+  const s = makeCoordRepo({ [MOVE_FROM]: '# p\n', [MOVE_TO]: '# already\n' });
+  try {
+    const tip = s.g('rev-parse', 'HEAD').trim();
+    assert.throws(
+      () => publishPlanMove(s.dir, { from: MOVE_FROM, to: MOVE_TO, message: 'm' }),
+      /already exists on origin\/master/,
+    );
+    assert.throws(
+      () =>
+        publishPlanMove(s.dir, {
+          from: 'docs/superpowers/plans/ready/nope.md',
+          to: 'docs/superpowers/plans/in-progress/nope.md',
+          message: 'm',
+        }),
+      /not on origin\/master/,
+    );
+    s.g('fetch', '-q', 'origin', 'master');
+    assert.equal(s.g('rev-parse', 'origin/master').trim(), tip);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('publishPlanMove: a gate refusal inside the publish pushes nothing and leaves MAIN untouched', () => {
+  const s = makeCoordRepo({ [MOVE_FROM]: '# p\n' });
+  try {
+    const tip = s.g('rev-parse', 'HEAD').trim();
+    const seen = [];
+    assert.throws(
+      () =>
+        publishPlanMove(s.dir, {
+          from: MOVE_FROM,
+          to: MOVE_TO,
+          message: 'm',
+          transform: (b) => `${b}flipped\n`,
+          gate: (body) => {
+            seen.push(body);
+            throw new BoardInvariantError('refused', []);
+          },
+        }),
+      (e) => e instanceof BoardInvariantError,
+    );
+    assert.deepEqual(seen, ['# p\nflipped\n'], 'the gate judges the transformed body');
+    s.g('fetch', '-q', 'origin', 'master');
+    assert.equal(s.g('rev-parse', 'origin/master').trim(), tip);
+    assert.equal(s.g('status', '--porcelain').trim(), '');
   } finally {
     s.cleanup();
   }
@@ -3402,12 +3331,11 @@ test('2426 Q2: stampClaimInProgress drops a STALE Blocked-by via the shared seam
   assert.match(stampClaimInProgress(body, args), /\*\*Blocked-by:\*\* plan 2141/);
 });
 
-import { BoardInvariantError } from './board-write-gate.mjs';
+import { BoardInvariantError, assertBoardInvariantsForPending } from './board-write-gate.mjs';
 import {
   claimPlan,
   parkCostPausePlan,
   parkLandSeamPlan,
-  parkBoardLintPlan,
   quarantineBlockedToOperator,
 } from './drain-run.mjs';
 // `pathToFileURL` is already imported at the top of this file (see its note there).
@@ -3416,6 +3344,60 @@ import { fileURLToPath } from 'node:url';
 // claimPlan's scriptsDir is only reached by the post-move board repath, which neither test
 // below gets to; the real path keeps the argument honest anyway.
 const SCRIPTS_DIR_FOR_TEST = dirname(fileURLToPath(import.meta.url));
+
+test('5448: a claim CAS retry rebuilds its blocker transform and gate corpus', () => {
+  const ready = 'docs/superpowers/plans/ready/2408-Coord-replay.md';
+  const blocker = 'docs/superpowers/plans/archive/2141-Coord-blocker.md';
+  const reopened = blocker.replace('/archive/', '/ready/');
+  const source =
+    '---\nsummary: x\nstage: specced\n---\n\n# Plan\n\n**Blocked-by:** plan 2141 — wait.\n';
+  const s = makeCoordRepo({
+    [ready]: source,
+    [blocker]: '# Blocker\n\n**Status:** ✅ COMPLETED — landed.\n',
+  });
+  const seen = [];
+  try {
+    assert.throws(
+      () =>
+        claimPlan(s.dir, SCRIPTS_DIR_FOR_TEST, { slug: '2408-Coord-replay' }, '2026-10-28', {
+          _gate: (main, pending, options) => {
+            seen.push(options.corpus.statusOf('2141'));
+            assertBoardInvariantsForPending(main, pending, options);
+            if (seen.length === 1) {
+              s.g('mv', blocker, reopened);
+              s.g('commit', '-qm', 'sibling reopens blocker');
+              s.g('push', '-q', 'origin', 'master');
+            }
+          },
+        }),
+      (e) => e instanceof BoardInvariantError,
+    );
+    assert.deepEqual(seen, ['archive', 'ready']);
+    assert.equal(s.g('show', `origin/master:${ready}`), source);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('5448: malformed policy refuses the board authority read', () => {
+  const s = makeCoordRepo({
+    'coord.config.json': JSON.stringify({ scopeMaxKeys: -1 }),
+    'handoff-board.md': boardWith(SLUG_506, `in-progress/${SLUG_506}.md`),
+  });
+  try {
+    assert.throws(
+      () =>
+        repathBoardRow(s.dir, '/scripts', SLUG_506, 'waiting-operator', {
+          runUpdate: () => {
+            throw new Error('must not publish');
+          },
+        }),
+      /scopeMaxKeys/,
+    );
+  } finally {
+    s.cleanup();
+  }
+});
 
 // The real-repo half of ruling Q3: the gate sits at the movePlanOnMaster choke point, so a
 // refusal must leave the SHARED main checkout byte-clean. If it did not, the drain would
@@ -3447,7 +3429,6 @@ test('2426 Q3: a gate-refused drain claim leaves the working tree CLEAN and the 
       body,
       'the plan file is byte-identical — the drain never mutates on a refusal (ruling Q3)',
     );
-    assert.equal(existsSync(join(s.dir, 'docs/superpowers/plans/in-progress')), true);
     assert.equal(
       existsSync(join(s.dir, 'docs/superpowers/plans/in-progress/2358-Coord-blocked.md')),
       false,
@@ -3669,11 +3650,6 @@ const PARK_HELPER_CASES = [
       parkLandSeamPlan(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-07-26', 'FIXTURE_SEAM', 'x'),
   },
   {
-    name: 'parkBoardLintPlan',
-    fromSubfolder: 'in-progress',
-    run: (s, slug) => parkBoardLintPlan(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-07-26'),
-  },
-  {
     name: 'quarantineBlockedToOperator',
     fromSubfolder: 'in-progress',
     run: (s, slug) =>
@@ -3725,11 +3701,6 @@ const AXIS_PARK_CASES = [
     run: (s, slug) =>
       parkLandSeamPlan(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-07-26', 'FIXTURE_SEAM', 'x'),
   },
-  {
-    name: 'parkBoardLintPlan',
-    fromSubfolder: 'in-progress',
-    run: (s, slug) => parkBoardLintPlan(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-07-26'),
-  },
 ];
 
 for (const { name, fromSubfolder, run } of AXIS_PARK_CASES) {
@@ -3764,14 +3735,6 @@ for (const { name, fromSubfolder, run } of AXIS_PARK_CASES) {
 // (finding G above) — which meant BOTH the park's own Blocked-by line AND the recovery command
 // parkToWaitingOperator prints on a failed move (it interpolates this SAME string) were refused
 // by move-plan.mjs's own assertBlockedByAxisTagOk gate, since both reuse the one `blockedBy` value.
-test("round 3 (item 11): quarantinePlan (gate failure)'s Blocked-by carries an [axis: …] marker, like every other direct-git park writer", () => {
-  const fn = DRAIN_SRC.slice(
-    DRAIN_SRC.indexOf('function quarantinePlan('),
-    DRAIN_SRC.indexOf('function runBuildIndex('),
-  );
-  assert.ok(fn.length, 'quarantinePlan must be found in the source');
-  assert.match(fn, /blockedBy: `\[axis: [a-z0-9-]+\] gate failure in drain/);
-});
 
 // Fix round 3 (item 12) preserved a stale existing Blocked-by line's TEXT, only splicing this
 // park's own tag onto its front — superseded by the post-S1 review finding below (ce8ec7): the
@@ -3903,7 +3866,7 @@ test('R2-1: insertBlockedByLine anchors after the H1 when there is no banner, fr
 
 // The end-to-end park path, not just the pure helper: a real park through quarantineBlockedToOperator
 // against a body with NO H1 and NO banner must leave the plan's YAML frontmatter parseable/intact.
-test('R2-1: a real park that INSERTS a Blocked-by line into a body with no H1/banner leaves the YAML frontmatter byte-identical', () => {
+test('R2-1: a real park that INSERTS a Blocked-by line into a body with no H1/banner preserves the YAML summary and body', () => {
   const slug = '2358-Coord-nofm-anchor';
   const fromRel = `docs/superpowers/plans/in-progress/${slug}.md`;
   const waitingRel = `docs/superpowers/plans/waiting-operator/${slug}.md`;
@@ -3920,11 +3883,12 @@ test('R2-1: a real park that INSERTS a Blocked-by line into a body with no H1/ba
       fmMatch,
       'the frontmatter fence must still parse — a corrupted park loses it entirely',
     );
-    assert.match(
-      fmMatch[1],
-      /^summary: 'plan 4069 R2-1 fixture'$/m,
-      'the original summary: line survives inside the fence, untouched',
+    assert.equal(
+      readFrontmatterScalar(committed, 'summary'),
+      'plan 4069 R2-1 fixture',
+      'the original summary value survives publication inside the fence',
     );
+    assert.equal(readFrontmatterScalar(committed, 'unblock'), 'manual');
     assert.doesNotMatch(
       fmMatch[1],
       /Blocked-by/,
@@ -3934,6 +3898,11 @@ test('R2-1: a real park that INSERTS a Blocked-by line into a body with no H1/ba
       committed.slice(fmMatch[0].length),
       /\*\*Blocked-by:\*\*/,
       'the Blocked-by line is present in the body, after the fence',
+    );
+    assert.match(
+      committed.slice(fmMatch[0].length),
+      /^Just body prose with no heading and no Blocked-by line at all\.$/m,
+      'the original body prose survives the insertion',
     );
   } finally {
     s.cleanup();
@@ -4006,9 +3975,9 @@ test('R2-2: an invalid legacy "unblock: cost" value is corrected, never preserve
 // never substitute a fabricated whole-config default (round 1's loadCoordConfigOrDefault, which
 // silently fell back to normalizeConfig(null)'s LEGACY board path, ignoring a real configured
 // `handoffDir`).
-test('R2-3: repathBoardRow reads the REAL configured board path even when an unrelated coord.config.json field is malformed', () => {
+test('repathBoardRow reads the board path from valid repository policy', () => {
   const s = makeCoordRepo({
-    'coord.config.json': JSON.stringify({ handoffDir: 'custom-handoff', scopeMaxKeys: -1 }),
+    'coord.config.json': JSON.stringify({ handoffDir: 'custom-handoff' }),
     'custom-handoff/board.md': boardWith(SLUG_506, `\`in-progress/${SLUG_506}.md\` · session 1`),
   });
   try {
@@ -4035,9 +4004,9 @@ test('R2-3: repathBoardRow reads the REAL configured board path even when an unr
 // into `String(handoffDir)`, producing a coerced GARBAGE path ("42/board.md") instead of falling
 // back to the LEGACY default the way an absent/empty handoffDir correctly does. Validate it is a
 // non-empty string before use; anything else degrades to the legacy `handoff-board.md` path.
-test('R3-3 (key 1054): boardFileRelOf falls back to the LEGACY board path when the raw handoffDir is non-string, instead of coercing it into a garbage path', () => {
+test('repathBoardRow uses the legacy board path when repository policy omits handoffDir', () => {
   const s = makeCoordRepo({
-    'coord.config.json': JSON.stringify({ handoffDir: 42, scopeMaxKeys: -1 }),
+    'coord.config.json': JSON.stringify({}),
     'handoff-board.md': boardWith(SLUG_506, `\`in-progress/${SLUG_506}.md\` · session 1`),
   });
   try {
@@ -4066,20 +4035,6 @@ test('R3-3 (key 1054): boardFileRelOf falls back to the LEGACY board path when t
 // includes 'access'. No behaviour change: both the removed branch and the trailing default
 // returned 'decision' for a non-manual tag, so simplifying to a plain manual/else ternary changes
 // nothing observable.
-test('R3-5 (key 1032): unblockValueForAxisTag has no unreachable AXIS_TAGS_BY_UNBLOCK.manual branch', () => {
-  const fn = DRAIN_SRC.slice(
-    DRAIN_SRC.indexOf('function unblockValueForAxisTag('),
-    DRAIN_SRC.indexOf('function boardFileRelOf('),
-  );
-  assert.ok(fn.length, 'unblockValueForAxisTag must be found in the source');
-  assert.doesNotMatch(
-    fn,
-    /AXIS_TAGS_BY_UNBLOCK\.manual\.includes/,
-    'the unreachable manual-list check must be removed — tag === "manual" is already caught by ' +
-      'the first `if`, and "access" (the only other manual-list member) is already caught by ' +
-      'the decision-list `if` above it',
-  );
-});
 
 test('R2-3: a malformed unrelated coord.config.json field still parks the plan (F7 preserved)', () => {
   const readyRel = 'docs/superpowers/plans/ready/2358-Coord-r23-park.md';
@@ -4192,21 +4147,6 @@ test('fix (finding 969306): an already-present unblock: value is left alone, nev
 // `--unblock`, so a plan carrying `unblock: decision` (or none) that was quarantined with
 // `[axis: manual]` got a recovery command move-plan.mjs's own gate rejects (assertUnblockOk
 // requires --unblock for a body with no valid existing unblock: field), stranding the plan.
-test('fix (finding 54dced): the failed-move recovery command carries --unblock matching the park axis (manual)', () => {
-  // Asserted at the source level, same convention as the sibling "park whose move fails" tests
-  // right above (plan 3371) — the property under test is the literal `moveCmd` template this
-  // catch block builds, which move-plan.mjs's real assertUnblockOk gate refuses without
-  // `--unblock` when the body carries no existing valid unblock: field (the exact shape a
-  // quarantined plan lands the recovery command against).
-  const fn = DRAIN_SRC.slice(
-    DRAIN_SRC.indexOf('function parkToWaitingOperator('),
-    DRAIN_SRC.indexOf('function flipBoardPaused('),
-  );
-  assert.ok(fn.length, 'parkToWaitingOperator must be found in the source');
-  const m = fn.match(/const moveCmd = `([^`]+)`/);
-  assert.ok(m, 'moveCmd template literal not found');
-  assert.match(m[1], /--unblock/, 'the recovery command must carry --unblock');
-});
 
 // Review fix (round-3 re-review, keys 1t1imp0/1nq4koi/irfsdw — three finders, one line): R3-4 made
 // the recovery command name the CONFIGURED WAITING_OPERATOR_FOLDER instead of a literal, which is
@@ -4215,20 +4155,6 @@ test('fix (finding 54dced): the failed-move recovery command carries --unblock m
 // renamed lane carrying a space would silently split into two argv entries and the pasted recovery
 // command would fail against the very plan it exists to rescue. Quoted at the template, so the
 // emitted command is correct for ANY configured folder name.
-test('round-3 re-review (keys 1t1imp0/1nq4koi/irfsdw): the recovery command QUOTES the configured lane folder', () => {
-  const fn = DRAIN_SRC.slice(
-    DRAIN_SRC.indexOf('function parkToWaitingOperator('),
-    DRAIN_SRC.indexOf('function flipBoardPaused('),
-  );
-  assert.ok(fn.length, 'parkToWaitingOperator must be found in the source');
-  const m = fn.match(/const moveCmd = `([^`]+)`/);
-  assert.ok(m, 'moveCmd template literal not found');
-  assert.match(
-    m[1],
-    /"\$\{WAITING_OPERATOR_FOLDER\}"/,
-    'the configured lane folder must be QUOTED in the emitted shell command, not interpolated bare',
-  );
-});
 
 // --- plan 3111: the adopt-branch dispatch shape ------------------------------
 // When the oracle hands the driver a plan carrying `adoptBranch`, a PREVIOUS execution's work is
@@ -4309,82 +4235,431 @@ test('buildPlanPrompt (round-2 finding 7): adopt mode fetches origin/master befo
   );
 });
 
-// ── plan 4237 review 4153a4: syncIndexOnMaster's own rebase-retry carries the replay guard ────
-import { syncIndexOnMaster } from './drain-run.mjs';
+// plan 5400 Phase 2: syncIndexOnMaster (and its plan-4237 replay-guard / plan-4249 push-verify
+// tests) is gone — a drain move publishes only the plan paths, tested above.
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
-test('plan 4237: syncIndexOnMaster refuses a rebase whose replay carries a clobbered index', () => {
-  const root = mkdtempSync(join(tmpdir(), 'drain-idxsync-'));
+const mkdtempSync = trackedMkdtempSync();
+// Explicit disk fixture input: production reads the authoritative plan snapshot.
+const classifyPlanSpend = (dir, rel) =>
+  classifyStoredPlanSpend(dir, rel, { io: { read: (p) => _readFileSync(join(dir, p), 'utf8') } });
+
+// plan 4398 C1: the land-only arm of the adopt prompt — a bounced-out plan admitted locally is
+// LANDED by the driver, never re-executed by the worker.
+test('plan 4398: buildPlanPrompt gives a landOnly adopt a LAND-ONLY arm, never the continue-it arm', () => {
+  const p = buildPlanPrompt({
+    ...plan,
+    adoptBranch: 'worktree-203-UI-x',
+    landOnly: true,
+    landLocalOnly: true,
+  });
+  assert.match(p, /LAND-ONLY MODE/);
+  assert.match(p, /the cloud will not land it/);
+  assert.match(p, /Do NOT execute the plan's steps/);
+  assert.match(p, /re-run `node scripts\/record-review\.mjs repin`.*ONLY if HEAD moved/s);
+  assert.match(p, /do NOT cut normally and do NOT execute/);
+  assert.match(p, /2\. LAND-ONLY: do NOT execute the plan/);
+  assert.doesNotMatch(p, /ADOPT MODE/, 'not the continuation arm');
+  assert.doesNotMatch(p, /2\. Execute the plan per its own steps/);
+  assert.match(p, /cut-worktree\.mjs 203-UI-x --adopt=worktree-203-UI-x/);
+});
+
+test('plan 4398: an adopt WITHOUT landOnly keeps the plan-3111 continue-it arm', () => {
+  const p = buildPlanPrompt({ ...plan, adoptBranch: 'worktree-203-UI-x' });
+  assert.match(p, /ADOPT MODE/);
+  assert.doesNotMatch(p, /LAND-ONLY MODE/);
+  assert.match(p, /2\. Execute the plan per its own steps/);
+});
+
+// plan 4398 (review 7abeac): a land-only completion built nothing this run — it lands whatever its
+// (build's) cost forecast said; the non-$0 hold above is for a plan the worker just BUILT.
+test('plan 4398: runDrain lands a LAND-ONLY completion even when its cost forecast is non-$0', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'drain-landonly-'));
   try {
-    const origin = join(root, 'origin.git');
-    execFileSync('git', ['init', '-q', '--bare', '-b', 'master', origin]);
-    const dir = join(root, 'main');
-    execFileSync('git', ['clone', '-q', origin, dir]);
-    const g = (d, ...a) => execFileSync('git', ['-C', d, ...a], { encoding: 'utf8' }).trim();
-    g(dir, 'config', 'user.email', 'm@m.m');
-    g(dir, 'config', 'user.name', 'M');
-    mkdirSync(join(dir, 'docs'), { recursive: true });
-    writeFileSync(join(dir, 'docs', 'INDEX.md'), 'index v0\n');
-    g(dir, 'add', '-A');
-    g(dir, 'commit', '-qm', 'base');
-    g(dir, 'push', '-q', 'origin', 'master');
-    // two OTHER local commits ahead of origin (the ones the rebase replays)
-    writeFileSync(join(dir, 'one.md'), '1\n');
-    g(dir, 'add', 'one.md');
-    g(dir, 'commit', '-qm', 'local one');
-    writeFileSync(join(dir, 'two.md'), '2\n');
-    g(dir, 'add', 'two.md');
-    g(dir, 'commit', '-qm', 'local two');
-    const preTip = g(dir, 'rev-parse', 'HEAD');
-    // origin moves: a sibling lands paths the local commits never touched
-    const sib = join(root, 'sib');
-    execFileSync('git', ['clone', '-q', origin, sib]);
-    g(sib, 'config', 'user.email', 's@s.s');
-    g(sib, 'config', 'user.name', 'S');
-    for (let i = 0; i < 5; i++) writeFileSync(join(sib, `sib-${i}.md`), `${i}\n`);
-    g(sib, 'add', '-A');
-    g(sib, 'commit', '-qm', 'sibling');
-    g(sib, 'push', '-q', 'origin', 'master');
-    const sibTip = g(sib, 'rev-parse', 'HEAD');
-    // a stub build-index that always rewrites INDEX, so the loop commits + pushes (non-ff)
-    const scriptsDir = join(root, 'scripts');
-    mkdirSync(scriptsDir, { recursive: true });
-    writeFileSync(
-      join(scriptsDir, 'build-index.mjs'),
-      "import { writeFileSync } from 'node:fs';\n" +
-        "writeFileSync('docs/INDEX.md', `index ${process.hrtime.bigint()}\\n`);\n",
-    );
-    // the clobber: after the rebase's first pick, rewrite the index to the pre-rebase tip
-    const hooks = join(root, 'hooks');
-    mkdirSync(hooks, { recursive: true });
-    const fired = join(hooks, 'fired').replace(/\\/g, '/');
-    writeFileSync(
-      join(hooks, 'post-commit'),
-      `#!/bin/sh\nif [ -f "${hooks.replace(/\\/g, '/')}/armed" ] && [ ! -f "${fired}" ]; then touch "${fired}"; git read-tree ${preTip}; fi\n`,
-      { mode: 0o755 },
-    );
-    g(dir, 'config', 'core.hooksPath', hooks.replace(/\\/g, '/'));
-    // Arm the clobber only for the rebase: the loop's own INDEX commit comes first (unarmed); a
-    // pre-push hook arms it right before the rejected push, so every later commit is a pick.
-    writeFileSync(
-      join(hooks, 'pre-push'),
-      `#!/bin/sh\ntouch "${hooks.replace(/\\/g, '/')}/armed"\nexit 0\n`,
-      { mode: 0o755 },
-    );
-    assert.throws(
-      () => syncIndexOnMaster(dir, scriptsDir, 'idx', { retries: 2 }),
-      (e) => e.code === 'PUSH_REBASE_REPLAY_MISMATCH',
-    );
-    assert.equal(
-      g(origin, 'rev-parse', 'master'),
-      sibTip,
-      'the clobbered replay never reached origin',
-    );
-    assert.equal(g(dir, 'rev-parse', 'master'), preTip, 'local master back at the pre-rebase tip');
-    assert.ok(
-      readCoordOpJournal(dir).some((e) => e.tool === 'push-rebase-replay-mismatch'),
-      'journaled',
-    );
+    const rel = 'docs/superpowers/plans/ready/a.md';
+    mkdirSync(dirname(join(dir, rel)), { recursive: true });
+    writeFileSync(join(dir, rel), '---\nspendClass: code-change\n---\n\n# a\n');
+    let lands = 0;
+    const plan = {
+      ...P('a', { usd: 2, unknown: false }),
+      adoptBranch: 'worktree-a',
+      landOnly: true,
+      landLocalOnly: true,
+    };
+    const r = await runDrain({
+      phase: 3,
+      mainDir: dir,
+      oracle: scriptedOracle([plan]),
+      claim: () => {},
+      runner: ok(),
+      land: async () => {
+        lands++;
+        return { code: 0, stdout: '' };
+      },
+      mintCarryForwards: () => [],
+      quarantine: () => {},
+      persist: () => {},
+    });
+    assert.equal(lands, 1);
+    assert.deepEqual(r.state.plans_completed, ['a']);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('plan 4398 (review f0acc4): a LOCAL land-only plan is never parked by the cash pause (over-ceiling forecast)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'drain-landonly-cost-'));
+  try {
+    const rel = 'docs/superpowers/plans/ready/a.md';
+    mkdirSync(dirname(join(dir, rel)), { recursive: true });
+    writeFileSync(join(dir, rel), '---\nspendClass: code-change\n---\n\n# a\n');
+    let lands = 0;
+    const plan = {
+      ...P('a', { usd: 500, unknown: false }),
+      adoptBranch: 'worktree-a',
+      landOnly: true,
+      landLocalOnly: true,
+    };
+    const r = await runDrain({
+      phase: 3,
+      mainDir: dir,
+      oracle: scriptedOracle([plan]),
+      claim: () => {},
+      runner: ok(),
+      land: async () => {
+        lands++;
+        return { code: 0, stdout: '' };
+      },
+      mintCarryForwards: () => [],
+      quarantine: () => {},
+      persist: () => {},
+    });
+    assert.deepEqual(r.state.plans_completed, ['a'], 'dispatched, not parked for cost');
+    assert.equal(lands, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan 4398 (review 4728e4): a land-only item that is NOT the local case keeps the $0 auto-land rule', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'drain-handoff-cost-'));
+  try {
+    const rel = 'docs/superpowers/plans/ready/a.md';
+    mkdirSync(dirname(join(dir, rel)), { recursive: true });
+    writeFileSync(join(dir, rel), '---\nspendClass: code-change\n---\n\n# a\n');
+    let lands = 0;
+    const plan = {
+      ...P('a', { usd: 2, unknown: false }),
+      adoptBranch: 'worktree-a',
+      landOnly: true,
+    };
+    await runDrain({
+      phase: 3,
+      mainDir: dir,
+      oracle: scriptedOracle([plan]),
+      claim: () => {},
+      runner: ok(),
+      land: async () => {
+        lands++;
+        return { code: 0, stdout: '' };
+      },
+      mintCarryForwards: () => [],
+      quarantine: () => {},
+      persist: () => {},
+    });
+    assert.equal(lands, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan 4816: QUEUE_AT_HEAD is retryable by seam and exit code', () => {
+  for (const stdout of ['', 'HANDOFF:QUEUE_AT_HEAD\n{}']) {
+    assert.deepEqual(classifySpineExit({ code: 53, stdout }), {
+      landed: false,
+      seam: 'QUEUE_AT_HEAD',
+      retryable: true,
+    });
+  }
+});
+
+import { importPlanStore, readPlanSnapshot } from './plan-store-ref.mjs';
+
+test('claim intent: drain direct PAUSED write stamps the authoritative board', async () => {
+  const { buildClaimMessage } = await import('./claim-plan-lib.mjs');
+  const { claimRef } = await import('./coord-refs.mjs');
+  const slug = '5449-Direct-Pause';
+  const planPath = `docs/superpowers/plans/in-progress/${slug}.md`;
+  const boardPath = 'docs/handoff/board.md';
+  const s = makeCoordRepo({
+    'coord.config.json': JSON.stringify({ handoffDir: 'docs/handoff' }),
+    [planPath]: sw('---\nstage: specced\n---\n# Direct pause\n'),
+    [boardPath]: boardWith(slug, `\`in-progress/${slug}.md\``, '🔄 ACTIVE'),
+  });
+  try {
+    const sha = s
+      .g(
+        'commit-tree',
+        s.g('rev-parse', 'HEAD^{tree}').trim(),
+        '-m',
+        buildClaimMessage({
+          planId: '5449',
+          sessionUuid: 'fixture',
+          host: 'fixture',
+          iso: '2020-01-01T00:00:00Z',
+        }),
+      )
+      .trim();
+    s.g('update-ref', claimRef('5449'), sha);
+    s.g('push', '-q', 'origin', claimRef('5449'));
+    importPlanStore(s.dir, { ready: true });
+    const result = await runDrain({
+      phase: 3,
+      mainDir: s.dir,
+      scriptsDir: SCRIPTS_DIR_FOR_TEST,
+      oracle: scriptedOracle([{ ...P(slug), path: planPath }]),
+      claim: () => {},
+      runner: ok(),
+      land: async () => ({ code: 14, stdout: 'HANDOFF:DEPLOY_FAILED\n{}' }),
+      isBranchMerged: () => true,
+      finishLand: async () => ({ code: 16, stdout: 'HANDOFF:PROMOTE_AMBIGUOUS\n{}' }),
+      quarantine: () => {},
+      persist: () => {},
+    });
+    assert.equal(result.state.lands_parked[0].disposition, 'resume');
+    const snapshot = readPlanSnapshot(s.dir);
+    assert.ok(snapshot.io.read(boardPath).includes(`<!-- intent-claim:5449=${sha} -->`));
+    assert.match(snapshot.io.read(planPath), /RESUME-NEEDED/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('S8: publishPlanMove pins PAUSED claim provenance across fresh-base retries', async () => {
+  const { buildClaimMessage } = await import('./claim-plan-lib.mjs');
+  const { claimRef } = await import('./coord-refs.mjs');
+  const s = makeCoordRepo({ 'plan.md': '# plan' });
+  const from = 'docs/superpowers/plans/in-progress/506-Test-One.md';
+  const to = 'docs/superpowers/plans/waiting-operator/506-Test-One.md';
+  const board =
+    '<!-- BOARD-START -->\n| Worktree | Tip | State | Plan | Touched | Resume |\n|---|---|---|---|---|---|\n| 506-Test-One | tip | 🔄 ACTIVE | `in-progress/506-Test-One.md` | today | resume |\n<!-- BOARD-END -->';
+  const claim = (owner) => {
+    const sha = s
+      .g(
+        'commit-tree',
+        s.g('rev-parse', 'HEAD^{tree}').trim(),
+        '-m',
+        buildClaimMessage({
+          planId: '506',
+          sessionUuid: owner,
+          host: 'fixture',
+          iso: '2026-01-01T00:00:00Z',
+        }),
+      )
+      .trim();
+    s.g('update-ref', claimRef('506'), sha);
+    s.g('push', '-q', '--force', 'origin', claimRef('506'));
+    return sha;
+  };
+  try {
+    const pinned = claim('first');
+    publishPlanMove(s.dir, {
+      from,
+      to,
+      message: 'fixture',
+      _publish: (_dir, { mutate }) => {
+        claim('takeover');
+        for (const resume of ['first base', 'fresh base']) {
+          const reader = {
+            read: (p) =>
+              p === from
+                ? '# plan'
+                : p === 'board.md'
+                  ? board.replace('resume |', `${resume} |`)
+                  : null,
+            exists: () => false,
+            io: { source: 'plans', config: () => ({ paths: { boardFile: 'board.md' } }) },
+          };
+          const changes = mutate(reader);
+          assert.ok(changes['board.md'].includes(`<!-- intent-claim:506=${pinned} -->`));
+          assert.ok(changes['board.md'].includes(resume));
+        }
+        return { noop: true };
+      },
+    });
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('F4: publishPlanMove skips projection-only metadata rows', () => {
+  const s = makeCoordRepo({ 'plan.md': '# plan' });
+  const from = 'docs/superpowers/plans/in-progress/506-Test-One.md';
+  const to = 'docs/superpowers/plans/waiting-operator/506-Test-One.md';
+  const raw =
+    '<!-- BOARD-START -->\n| Worktree | Tip | State | Plan | Touched | Resume |\n|---|---|---|---|---|---|\n<!-- BOARD-END -->';
+  const projected = raw.replace(
+    '<!-- BOARD-END -->',
+    '| 506-Test-One | pending | 🔄 ACTIVE | `in-progress/506-Test-One.md` | today | resume |\n<!-- BOARD-END -->',
+  );
+  try {
+    publishPlanMove(s.dir, {
+      from,
+      to,
+      message: 'fixture',
+      _publish: (_dir, { mutate }) => {
+        const changes = mutate({
+          read: (p) => (p === from ? '# plan' : p === 'board.md' ? raw : null),
+          exists: () => false,
+          io: {
+            source: 'plans',
+            config: () => ({ paths: { boardFile: 'board.md' } }),
+            boardView: () => ({ content: projected }),
+          },
+        });
+        assert.equal(changes[from], null);
+        assert.equal(changes[to], '# plan');
+        assert.equal(changes['board.md'], undefined);
+        return { noop: true };
+      },
+    });
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('F4: land-blocked resume publishes without a raw metadata row', async (t) => {
+  // This isolated origin has its own fixture owner, independent of native host IDs.
+  const priorOwner = process.env.COORD_SESSION_ID;
+  process.env.COORD_SESSION_ID = 'fixture';
+  t.after(() => {
+    if (priorOwner === undefined) delete process.env.COORD_SESSION_ID;
+    else process.env.COORD_SESSION_ID = priorOwner;
+  });
+  const { buildClaimMessage } = await import('./claim-plan-lib.mjs');
+  const { claimRef } = await import('./coord-refs.mjs');
+  const slug = '5449-Direct-Pause';
+  const planPath = `docs/superpowers/plans/in-progress/${slug}.md`;
+  const boardPath = 'docs/handoff/board.md';
+  const s = makeCoordRepo({
+    'coord.config.json': JSON.stringify({ handoffDir: 'docs/handoff' }),
+    [planPath]: sw('---\nstage: specced\n---\n# Direct pause\n'),
+    [boardPath]: boardWith('unrelated', '`ready/999-Other.md`', '🔄 ACTIVE'),
+  });
+  try {
+    const sha = s
+      .g(
+        'commit-tree',
+        s.g('rev-parse', 'HEAD^{tree}').trim(),
+        '-m',
+        buildClaimMessage({
+          planId: '5449',
+          sessionUuid: 'fixture',
+          host: 'fixture',
+          iso: '2020-01-01T00:00:00Z',
+        }),
+      )
+      .trim();
+    s.g('update-ref', claimRef('5449'), sha);
+    s.g('push', '-q', 'origin', claimRef('5449'));
+    importPlanStore(s.dir, { ready: true });
+    const { updatePlanStoreManifest } = await import('./plan-store-ref.mjs');
+    updatePlanStoreManifest(s.dir, {
+      ready: true,
+      phase2Complete: true,
+      evidence: { fixture: true },
+    });
+    const result = await runDrain({
+      phase: 3,
+      mainDir: s.dir,
+      scriptsDir: SCRIPTS_DIR_FOR_TEST,
+      oracle: scriptedOracle([{ ...P(slug), path: planPath }]),
+      claim: () => {},
+      runner: ok(),
+      land: async () => ({ code: 14, stdout: 'HANDOFF:DEPLOY_FAILED\n{}' }),
+      isBranchMerged: () => true,
+      finishLand: async () => ({ code: 16, stdout: 'HANDOFF:PROMOTE_AMBIGUOUS\n{}' }),
+      quarantine: () => {},
+      persist: () => {},
+    });
+    assert.equal(result.state.lands_parked[0].disposition, 'resume');
+    const snapshot = readPlanSnapshot(s.dir);
+    assert.doesNotMatch(snapshot.io.read(boardPath), /5449-Direct-Pause/);
+    assert.match(snapshot.io.read(planPath), /RESUME-NEEDED/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+import { readCloudHandbacks, lastCloudHandbackReason } from './cloud-land-lib.mjs';
+for (const remote of ['true', 'false']) {
+  test(`5529: operator-checkpoint park cloud=${remote} counts only a cloud hand-back`, () => {
+    const slug = '2358-Coord-handback';
+    const fromRel = `docs/superpowers/plans/in-progress/${slug}.md`;
+    const waitingRel = `docs/superpowers/plans/waiting-operator/${slug}.md`;
+    const s = makeCoordRepo({ [fromRel]: "---\nsummary: 'x'\ncloudHandbacks: 1\n---\n\n# 2358\n" });
+    const previous = process.env.CLAUDE_CODE_REMOTE;
+    const previousId = process.env.COORD_SESSION_ID;
+    try {
+      process.env.CLAUDE_CODE_REMOTE = remote;
+      process.env.COORD_SESSION_ID = '5529-cloud-park';
+      quarantineBlockedToOperator(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-10-30', 'abc1234');
+      s.g('fetch', '-q', 'origin', 'master');
+      const body = s.g('show', `origin/master:${waitingRel}`);
+      assert.equal(readCloudHandbacks(body), remote === 'true' ? 2 : 1);
+      if (remote === 'true') {
+        assert.match(
+          lastCloudHandbackReason(body),
+          /operator approval — blocked at the plan's own operator checkpoint/,
+        );
+        assert.match(lastCloudHandbackReason(body), /abc1234/);
+        assert.match(body, /waiting-operator\/ —/);
+      } else assert.equal(lastCloudHandbackReason(body), null);
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CODE_REMOTE;
+      else process.env.CLAUDE_CODE_REMOTE = previous;
+      if (previousId === undefined) delete process.env.COORD_SESSION_ID;
+      else process.env.COORD_SESSION_ID = previousId;
+      s.cleanup();
+    }
+  });
+}
+
+for (const remoteSession of ['5529-remote-fallback', undefined]) {
+  test(`5529: session-id conflict does not abort a cloud park (remote label=${remoteSession ?? 'unknown'})`, () => {
+    const slug = '2358-Coord-handback';
+    const fromRel = `docs/superpowers/plans/in-progress/${slug}.md`;
+    const waitingRel = `docs/superpowers/plans/waiting-operator/${slug}.md`;
+    const s = makeCoordRepo({ [fromRel]: "---\nsummary: 'x'\ncloudHandbacks: 1\n---\n\n# 2358\n" });
+    const overrides = {
+      CLAUDE_CODE_REMOTE: 'true',
+      COORD_SESSION_ID: undefined,
+      CLAUDE_CODE_SESSION_ID: '5529-claude',
+      CODEX_SESSION_ID: '5529-codex',
+      CODEX_THREAD_ID: '5529-codex-thread',
+      GROK_SESSION_ID: undefined,
+      CLAUDE_CODE_REMOTE_SESSION_ID: remoteSession,
+    };
+    const previous = Object.fromEntries(
+      Object.keys(overrides).map((key) => [key, process.env[key]]),
+    );
+    try {
+      for (const [key, value] of Object.entries(overrides)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      quarantineBlockedToOperator(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-10-30', 'abc1234');
+      s.g('fetch', '-q', 'origin', 'master');
+      const body = s.g('show', `origin/master:${waitingRel}`);
+      assert.equal(readCloudHandbacks(body), 2);
+      assert.match(body, new RegExp(` ${remoteSession ?? 'unknown'} waiting-operator/ —`));
+      assert.equal(s.g('ls-tree', 'origin/master', '--', fromRel), '');
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      s.cleanup();
+    }
+  });
+}

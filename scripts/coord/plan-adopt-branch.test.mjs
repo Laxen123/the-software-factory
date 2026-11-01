@@ -13,7 +13,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -23,9 +23,15 @@ import {
   planIdFromBasename,
   removeFrontmatterKey,
   resolveAdoptBranchNames,
-  syncAdoptBranchStamp,
+  syncAdoptBranchStamp as syncWithAuthority,
 } from './plan-adopt-branch.mjs';
 import { claimedIdOfBasename, readFrontmatterScalar } from './build-index-lib.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
+// These fixtures deliberately exercise the local-file collaborator, without a Git origin.
+const syncAdoptBranchStamp = (root, path, options) =>
+  syncWithAuthority(root, path, { readSnapshot: () => ({ source: 'legacy' }), ...options });
 
 const BODY = (extra = '') =>
   `---\nsummary: 'a plan'\nstage: specced\n${extra}---\n\n> 🟩 **SEED-WRITE: NO** — test.\n\n# A plan\n`;
@@ -629,4 +635,181 @@ test('resolveAdoptBranchNames (plan 3767): DIVERGENT shas resolve to BOTH names 
 test('resolveAdoptBranchNames (plan 3767): an empty/absent entry list is an empty name list, never a throw', () => {
   assert.deepEqual(resolveAdoptBranchNames([], BODY()).names, []);
   assert.deepEqual(resolveAdoptBranchNames(undefined, BODY()).names, []);
+});
+
+// --- syncAdoptBranchStamp: the pending-body mode move-plan uses (plan 5476 T3) -------------------
+// move-plan has no checkout: it passes the repo-relative destination path and the body it is about
+// to publish. The decision is made on that body; no snapshot is read and nothing is written.
+const noRead = () => {
+  throw new Error('pending-body mode must not read a snapshot');
+};
+
+test('syncAdoptBranchStamp (plan 5476 T3): a pending body is stamped as content, with no read and no write', () => {
+  const logs = [];
+  const r = syncWithAuthority(
+    '/no/such/main',
+    'docs/superpowers/plans/ready/3073-App-no-prices.md',
+    {
+      content: BODY(),
+      readSnapshot: noRead,
+      lsRemote: () => mapOf({ 3073: 'worktree-3073-App-no-prices' }),
+      log: (m) => logs.push(m),
+    },
+  );
+  assert.equal(r.action, 'stamped');
+  assert.equal(r.branch, 'worktree-3073-App-no-prices');
+  assert.equal(readFrontmatterScalar(r.content, ADOPT_BRANCH_KEY), 'worktree-3073-App-no-prices');
+  assert.deepEqual(
+    logs.filter((m) => /could not read|could not write/.test(m)),
+    [],
+  );
+});
+
+test('syncAdoptBranchStamp (plan 5476 T3): pending-body strip, ambiguity and an unreadable origin keep their arms', () => {
+  const stripped = syncWithAuthority(
+    '/no/such/main',
+    'docs/superpowers/plans/ready/3073-App-no-prices.md',
+    {
+      content: STAMPED('worktree-3073-App-no-prices'),
+      readSnapshot: noRead,
+      lsRemote: () => mapOf({}),
+      log: () => {},
+    },
+  );
+  assert.equal(stripped.action, 'stripped');
+  assert.equal(readFrontmatterScalar(stripped.content, ADOPT_BRANCH_KEY), '');
+
+  const body = STAMPED('worktree-3073-App-no-prices');
+  const ambiguous = syncWithAuthority(
+    '/no/such/main',
+    'docs/superpowers/plans/ready/3073-App-no-prices.md',
+    {
+      content: body,
+      readSnapshot: noRead,
+      lsRemote: () => mapOf({ 3073: ['worktree-3073-App-no-prices', 'claude/drain-3073-App'] }),
+      log: () => {},
+    },
+  );
+  assert.equal(ambiguous.action, 'ambiguous');
+  assert.equal(ambiguous.content, body, 'an ambiguous id leaves the pending body byte-identical');
+
+  const unavailable = syncWithAuthority(
+    '/no/such/main',
+    'docs/superpowers/plans/ready/3073-App-no-prices.md',
+    {
+      content: body,
+      readSnapshot: noRead,
+      lsRemote: () => null,
+      log: () => {},
+    },
+  );
+  assert.equal(unavailable.action, 'unavailable');
+  assert.equal(unavailable.content, body);
+});
+
+test('plan 5485: snapshot read failures carry a distinct cause and warning', () => {
+  for (const readSnapshot of [
+    () => {
+      throw new Error('snapshot broken');
+    },
+    () => ({
+      source: 'plans',
+      io: {
+        read: () => {
+          throw new Error('outside repository');
+        },
+      },
+    }),
+  ]) {
+    const logs = [];
+    const r = syncWithAuthority('/main', 'docs/superpowers/plans/ready/3073-App-x.md', {
+      readSnapshot,
+      lsRemote: () => mapOf({ 3073: 'worktree-3073-X' }),
+      log: (m) => logs.push(m),
+    });
+    assert.equal(r.action, 'unavailable');
+    assert.equal(r.cause, 'read-failed');
+    assert.match(logs.join('\n'), /WARNING.*READ_FAILED/);
+    assert.match(describeAdoptAction('3073-App-x.md', r), /READ_FAILED/);
+  }
+});
+
+test('plan 5485: origin failure is distinguishable from a plan read failure', () => {
+  const r = syncWithAuthority('/main', '3073-App-x.md', {
+    content: BODY(),
+    lsRemote: () => null,
+    log: () => {},
+  });
+  assert.equal(r.cause, 'origin-unreachable');
+});
+
+test('plan 5485: repair CLI resolves and stamps from the authoritative snapshot', async () => {
+  const { main } = await import('./plan-adopt-branch.mjs');
+  const rel = 'docs/superpowers/plans/ready/3073-App-x.md';
+  let stamped;
+  const result = await main(['3073'], {
+    resolveMain: () => '/absent-main-view',
+    readSnapshot: () => ({ io: { list: () => [rel], read: () => BODY() } }),
+    lsRemote: () => mapOf({ 3073: 'worktree-3073-X' }),
+    stampFrontmatterAxis: async ({ mutateBody }) => {
+      stamped = mutateBody(BODY());
+      return { dry: false };
+    },
+  });
+  assert.equal(result, 0);
+  assert.match(stamped, /adoptBranch: worktree-3073-X/);
+});
+
+test('plan 5490: repair CLI previews a moved record at its current store path', async () => {
+  const { main } = await import('./plan-adopt-branch.mjs');
+  const record = {
+    originalPath: 'docs/superpowers/plans/waiting-blocked/5490-Coord-test.md',
+    path: 'docs/superpowers/plans/ready/5490-Coord-test.md',
+    statusFolder: 'ready',
+  };
+  const previewReads = [];
+  const io = {
+    list: () => [record.path],
+    read: (rel) => {
+      previewReads.push(rel);
+      assert.equal(rel, record.path, 'preview must read the current store path');
+      return BODY();
+    },
+  };
+  let stamped;
+  // Pin the CLI preview path, seam ID and body mutation; stamp-lib owns write-path resolution.
+  const result = await main(['5490'], {
+    resolveMain: () => '/absent-main-view',
+    readSnapshot: () => ({ io, readPlan: () => record }),
+    lsRemote: () => mapOf({ 5490: 'worktree-5490-Coord-test' }),
+    stampFrontmatterAxis: async ({ idOrName, mutateBody }) => {
+      assert.equal(idOrName, '5490');
+      assert.deepEqual(previewReads, [record.path]);
+      stamped = mutateBody(BODY());
+      return { dry: false };
+    },
+  });
+  assert.equal(result, 0);
+  assert.deepEqual(previewReads, [record.path]);
+  assert.match(stamped, /adoptBranch: worktree-5490-Coord-test/);
+});
+
+test('plan 5485: repair CLI reports READ_FAILED and returns failure without stamping', async () => {
+  const { main } = await import('./plan-adopt-branch.mjs');
+  const errors = [];
+  const originalError = console.error;
+  console.error = (m) => errors.push(m);
+  try {
+    const r = await main(['3073'], {
+      resolveMain: () => '/absent-main-view',
+      readSnapshot: () => {
+        throw new Error('unreadable store');
+      },
+      stampFrontmatterAxis: () => assert.fail('must not stamp an unreadable plan'),
+    });
+    assert.equal(r, 1);
+    assert.match(errors.join('\n'), /WARNING.*READ_FAILED.*unreadable store/);
+  } finally {
+    console.error = originalError;
+  }
 });

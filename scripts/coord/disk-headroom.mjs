@@ -441,7 +441,7 @@ export function main(argv) {
 }
 
 // CLI only (not when imported by tests or by done-worktree-lib.mjs) — same guard idiom as
-// landing-lock.mjs.
+// battery-lock.mjs.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.exit(main(process.argv.slice(2)));
 }

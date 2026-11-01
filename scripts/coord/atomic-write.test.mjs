@@ -1,24 +1,18 @@
 // scripts/atomic-write.test.mjs — unit tests for the shared fsync+tmp-then-rename
-// write behind landing-lock.mjs and test-queue.mjs (plan 1761).
+// write behind test-queue.mjs (plan 1761; the seed-lock caller retired in plan 5398).
 //
 // The invariant this file defends (the excl-lock.test.mjs twin): hardening this
-// ONE implementation hardens BOTH callers. landing-lock.test.mjs keeps its own
-// writeRegistry suite (exercised through acquireAt/releaseAt — the caller-policy
-// layer: orphan sweep, release-to-zero, mutex exclusion); THIS file owns the
+// ONE implementation hardens EVERY caller. THIS file owns the
 // primitive's own contract so a future caller can rely on it without re-testing.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  mkdtempSync,
-  mkdirSync,
-  writeFileSync,
-  readFileSync,
-  existsSync,
-  readdirSync,
-} from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { atomicWriteJsonSync, atomicWriteTextSync, rmTempPath, TMP_SEP } from './atomic-write.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const freshDir = () => mkdtempSync(join(tmpdir(), 'atomic-write-'));
 const target = (dir) => join(dir, 'target.json');
@@ -43,7 +37,7 @@ test('atomicWriteJsonSync: leaves no temp file behind on success', () => {
 });
 
 test('atomicWriteJsonSync: tmp naming is `<path>${TMP_SEP}<pid>` — the sweep-scan contract', () => {
-  // landing-lock's reapOrphanRegistryTemps scans for `${basename(path)}${TMP_SEP}`;
+  // an orphan sweep (the retired same-PC seed lock had one) scans for `${basename(path)}${TMP_SEP}`;
   // this pins the naming so a rename here can never silently strand its sweep.
   assert.equal(TMP_SEP, '.tmp.');
 });

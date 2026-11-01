@@ -1,9 +1,16 @@
 ---
 name: unblock-lane
-description: Use when the operator asks to walk the operator lane, triage waiting-operator, "/unblock-lane", or wants their waiting-operator plans interviewed and cleared instead of spontaneously remembering them. Operator-invoked, heavy-model only (Fable/Opus) — reading plan bodies and judging blocker-type is judgment work, same tier as board-pass. Scope defaults to `waiting-operator/` plus `loop: hitl`-stamped plans in active lanes; an argument may narrow to a plan id or theme. NEVER touches `waiting-blocked/`, `waiting-trip/`, or `waiting-date/` (board-pass's objective-promotion lanes).
+description: 'Use when the operator asks to walk the operator lane, triage waiting-operator, "/unblock-lane", or wants their waiting-operator plans interviewed and cleared instead of spontaneously remembering them. Operator-invoked, heavy-model only (Fable/Opus) — reading plan bodies and judging blocker-type is judgment work, same tier as board-pass. Scope defaults to `waiting-operator/` plus `loop: hitl`-stamped plans in active lanes; an argument may narrow to a plan id or theme. NEVER touches `waiting-blocked/`, `waiting-trip/`, or `waiting-date/` (board-pass''s objective-promotion lanes).'
 ---
 
 # /unblock-lane — interactive waiting-operator triage + promote
+
+**Current plan reads:** use `node scripts/plan-store-ref.mjs list --repo <checkout>`
+(or `read <id-or-exact-path> --repo <checkout>`) and the read-only renderers below.
+The returned snapshot owns current lifecycle/body and board state; the familiar
+plan folders and board file are rendered views. Never substitute their tracked or
+on-disk copies after an authority fault. Explicit historical Git/source evidence
+keeps its specified commit. Continue using the existing writer commands for edits.
 
 Plans land in `waiting-operator/` with an `unblock:` marker and then wait for the operator to
 spontaneously remember them (board-pass audit, 2026-07-04: 23 plans, oldest 5 weeks). `board-pass`
@@ -52,6 +59,14 @@ that survives both checks — a real, axis-tagged, still-alive question — reac
 
 ## D3 — Interview protocol (DECISION bucket only)
 
+For an approval gate park (`approvalGates`, plan 5250), first run
+`node scripts/approval-gate.mjs status <id>`. Read the proposal and dossier paths from the gate's
+handoff. Take the branch name from that gate's `status` output or the `Branch:` line in its
+park handoff (the first park has no `adoptBranch` stamp yet). Extract the dossier with
+`git show origin/<branch>:<dossier>` into
+`.scratch/<id>-<gate>-dossier.html`, then show it to the operator through the render MCP or the
+Hobby handbook's local `http.server` fallback. Review the branch blob, not a worktree copy.
+
 One `AskUserQuestion` per plan:
 
 - **Header** = the plan id.
@@ -65,10 +80,22 @@ One `AskUserQuestion` per plan:
 
 ## D4 — On an answer, route it
 
-- **A real decision** → fold it into the plan body via `edit-plan.mjs`: add a
+- **A decision on an approval gate park** (`approvalGates`, plan 5250) → run
+  `node scripts/approval-gate.mjs record <id> --gate <gate> --approve-recommended`, or
+  `node scripts/approval-gate.mjs record <id> --gate <gate> --decisions <file>` for item-specific
+  decisions. `record` reads the proposal and dossier blobs, prints the record summary, commits the
+  approval record on the adopt branch without a plan worktree, and re-files the plan to `ready/`
+  itself. **Do not also run `move-plan` for this gate.** This is a local, attended step; a drain
+  never writes or edits an approval record.
+- **Another real decision** → fold it into the plan body via `edit-plan.mjs`: add a
   `**Decision (operator YYYY-MM-DD):** …` line, and resolve whatever open fork the body named (don't
   just append the line and leave the ambiguous section untouched — close the loop in the prose too).
   Then `move-plan <id> ready` — **unless** D5 applies (see below).
+- **"Wait for X, then do it"** → record the answer as the go and park in `waiting-blocked/`
+  naming X by plan id. No second go is needed after X lands (operator 2026-10-05). Only when the
+  operator explicitly wants to decide again after X lands, park in `waiting-operator/` with a
+  Blocked-by naming X; record that non-default request as a paraphrase and confirm it. D5 still
+  applies to a stub.
 - **"Not now" / still deciding** → leave it parked in `waiting-operator/`. Optionally refresh the
   `unblock:` marker with the narrowed question, if the conversation sharpened it.
 - **"Park it long-term"** → when the answer says this is a deliberate long-term hold rather than a

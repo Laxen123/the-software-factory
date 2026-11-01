@@ -7,8 +7,9 @@ export const meta = {
 
 // code-review: Scope → Find (barrier) → group-by-location → Verify → Sweep (xhigh/max) → Synthesize
 // Effort parameterization mirrors the inline /code-review cells:
-//   high  → 4 correctness + 5 cleanup angles × 6 → ≤10 findings
-//   xhigh → 6 correctness + 5 cleanup angles × 8 → sweep → ≤15 findings
+//   high  → 4 correctness + 5 cleanup + 1 test-cost angles × 6 → ≤10 findings
+//   xhigh → 6 correctness + 5 cleanup + 1 test-cost angles × 8 → sweep → ≤15 findings
+// (test-cost, plan 4391, runs at every level, is advisory — never blocks a land — and ranks last.)
 //   max   → same structure as xhigh (the API reasoning effort differs, not the fan-out)
 const LEVEL_PARAMS = {
   high: { correctnessAngles: 4, perAngle: 6, maxFindings: 10, sweep: false },
@@ -52,16 +53,28 @@ const TARGET = FIRST_IS_LEVEL ? REVIEW_ARGS.slice(FIRST.length).trim() : REVIEW_
 const P = LEVEL_PARAMS[LEVEL]
 
 // Prompt fragments shared with the inline /code-review cells (one source of truth).
-const CORRECTNESS_ANGLES = [{"label":"angle-A","text":"### Angle A — line-by-line diff scan\n\nRead every hunk in the diff, line by line. Then Read the enclosing function for\neach hunk — bugs in unchanged lines of a touched function are in scope (the PR\nre-exposes or fails to fix them). For every line ask: what input, state, timing,\nor platform makes this line wrong? Look for inverted/wrong conditions,\noff-by-one, null/undefined deref, missing `await`, falsy-zero checks,\nwrong-variable copy-paste, error swallowed in catch, unescaped regex metachars.\n"},{"label":"angle-B","text":"### Angle B — removed-behavior auditor\n\nFor every line the diff DELETES or replaces, name the invariant or behavior it\nenforced, then search the new code for where that invariant is re-established.\nIf you can't find it, that's a candidate: a removed guard, a dropped error\npath, a narrowed validation, a deleted test that was covering a real case.\n"},{"label":"angle-C","text":"### Angle C — cross-file tracer\n\nFor each function the diff changes, find its callers (Grep for the symbol) and\ncheck whether the change breaks any call site: a new precondition, a changed\nreturn shape, a new exception, a timing/ordering dependency. Also check callees:\ndoes a parallel change in the same PR make a call unsafe?\n"},{"label":"angle-P","text":"### Angle P — pre-existing-line auditor\n\nTreat every hunk in the diff as CORRECT — do not re-review added or changed\nlines (other angles own them). Instead, for each function or method the diff\ntouches, read the ENTIRE post-change function and audit ONLY the lines the\ndiff did NOT touch. Shipping this PR re-exposes those lines: a latent bug\namong them ships with the change.\n\nFor each untouched line ask the line-by-line questions (inverted/wrong\ncondition, off-by-one, null/undefined deref, missing await, swallowed error,\nwrong variable). Give special weight to operations whose correctness depends\non WHICH BASE or TARGET they act against — a diff applied or checked against\nthe working tree vs HEAD vs the index, a path resolved against cwd vs repo\nroot, a comparison against a cached/stale snapshot vs the live value. For\neach such operation, name the base the code actually uses and the base the\nfunction's stated purpose implies; a mismatch is a candidate.\n\nTwo rules while auditing:\n1. Comments are CLAIMS, not evidence. A header or inline comment describing\n   what a call does (or why it is safe) proves nothing — verify the claim\n   against the call's actual semantics and the surrounding code. A line whose\n   comment says the safe thing while the code does the unsafe thing is the\n   highest-value candidate there is.\n2. For EVERY external command, library call, or API call, name the implicit\n   DEFAULT it operates on — which base, ref, directory, file set, encoding,\n   or point in time — and check that default against what the enclosing\n   function's contract requires. A call whose default target is mutable or\n   volatile state (the working tree, cwd, wall-clock now, a cache) where the\n   contract implies a committed or stable base (HEAD, the repo root, a\n   snapshot) is a candidate even when every comment says it is fine.\n\nReport candidates ONLY at lines the diff did not add or modify; if a\ncandidate sits on a hunk line, drop it.\n"},{"label":"angle-D","text":"### Angle D — language-pitfall specialist\n\nScan for the classic pitfalls of the diff's language/framework — for example:\nJS falsy-zero, `==` coercion, closure-captured loop var; Python mutable default\nargs, late-binding closures; Go nil-map write, range-var capture; SQL injection;\ntimezone/DST drift; float equality. Flag any instance the diff introduces.\n"},{"label":"angle-E","text":"### Angle E — wrapper/proxy correctness\n\nWhen the PR adds or modifies a type that wraps another (cache, proxy, decorator,\nadapter): check that every method routes to the wrapped instance and not back\nthrough a registry/session/global — e.g. a caching provider holding a\n`delegate` field that resolves IDs via `session.get(...)` instead of\n`delegate.get(...)` will re-enter the cache or recurse. Also check that the\nwrapper forwards all the methods the callers actually use.\n"}]
+const CORRECTNESS_ANGLES = [{"label":"angle-A","text":"### Angle A — line-by-line diff scan\n\nRead every hunk in the diff, line by line. Then Read the enclosing function for\neach hunk — bugs in unchanged lines of a touched function are in scope (the PR\nre-exposes or fails to fix them). For every line ask: what input, state, timing,\nor platform makes this line wrong? Look for inverted/wrong conditions,\noff-by-one, null/undefined deref, missing `await`, falsy-zero checks,\nwrong-variable copy-paste, error swallowed in catch, unescaped regex metachars.\n"},{"label":"angle-B","text":"### Angle B — removed-behavior auditor\n\nFor every line the diff DELETES or replaces, name the invariant or behavior it\nenforced, then search the new code for where that invariant is re-established.\nIf you can't find it, that's a candidate: a removed guard, a dropped error\npath, a narrowed validation, a deleted test that was the ONLY coverage of a\nreal case. A test the diff deletes, folds or replaces with a cheaper check of\nthe same behavior is not a candidate while that behavior is still covered\nelsewhere (name the covering case), and never a test the Already dispositioned\nblock lists as removed on the test-cost angle's recommendation.\n"},{"label":"angle-C","text":"### Angle C — cross-file tracer\n\nFor each function the diff changes, find its callers (Grep for the symbol) and\ncheck whether the change breaks any call site: a new precondition, a changed\nreturn shape, a new exception, a timing/ordering dependency. Also check callees:\ndoes a parallel change in the same PR make a call unsafe?\n"},{"label":"angle-P","text":"### Angle P — pre-existing-line auditor\n\nTreat every hunk in the diff as CORRECT — do not re-review added or changed\nlines (other angles own them). Instead, for each function or method the diff\ntouches, read the ENTIRE post-change function and audit ONLY the lines the\ndiff did NOT touch. Shipping this PR re-exposes those lines: a latent bug\namong them ships with the change.\n\nFor each untouched line ask the line-by-line questions (inverted/wrong\ncondition, off-by-one, null/undefined deref, missing await, swallowed error,\nwrong variable). Give special weight to operations whose correctness depends\non WHICH BASE or TARGET they act against — a diff applied or checked against\nthe working tree vs HEAD vs the index, a path resolved against cwd vs repo\nroot, a comparison against a cached/stale snapshot vs the live value. For\neach such operation, name the base the code actually uses and the base the\nfunction's stated purpose implies; a mismatch is a candidate.\n\nTwo rules while auditing:\n1. Comments are CLAIMS, not evidence. A header or inline comment describing\n   what a call does (or why it is safe) proves nothing — verify the claim\n   against the call's actual semantics and the surrounding code. A line whose\n   comment says the safe thing while the code does the unsafe thing is the\n   highest-value candidate there is.\n2. For EVERY external command, library call, or API call, name the implicit\n   DEFAULT it operates on — which base, ref, directory, file set, encoding,\n   or point in time — and check that default against what the enclosing\n   function's contract requires. A call whose default target is mutable or\n   volatile state (the working tree, cwd, wall-clock now, a cache) where the\n   contract implies a committed or stable base (HEAD, the repo root, a\n   snapshot) is a candidate even when every comment says it is fine.\n\nReport candidates ONLY at lines the diff did not add or modify; if a\ncandidate sits on a hunk line, drop it.\n"},{"label":"angle-D","text":"### Angle D — language-pitfall specialist\n\nScan for the classic pitfalls of the diff's language/framework — for example:\nJS falsy-zero, `==` coercion, closure-captured loop var; Python mutable default\nargs, late-binding closures; Go nil-map write, range-var capture; SQL injection;\ntimezone/DST drift; float equality. Flag any instance the diff introduces.\n"},{"label":"angle-E","text":"### Angle E — wrapper/proxy correctness\n\nWhen the PR adds or modifies a type that wraps another (cache, proxy, decorator,\nadapter): check that every method routes to the wrapped instance and not back\nthrough a registry/session/global — e.g. a caching provider holding a\n`delegate` field that resolves IDs via `session.get(...)` instead of\n`delegate.get(...)` will re-enter the cache or recurse. Also check that the\nwrapper forwards all the methods the callers actually use.\n"}]
 const CLEANUP_ANGLES = [{"label":"reuse","text":"### Reuse\n\nFlag new code that re-implements something the codebase\nalready has — Grep shared/utility modules and files adjacent to the change,\nand name the existing helper to call instead.\n"},{"label":"simplification","text":"### Simplification\n\nFlag unnecessary complexity the diff adds: redundant or derivable state,\ncopy-paste with slight variation, deep nesting, dead code left behind. Name\nthe simpler form that does the same job.\n"},{"label":"efficiency","text":"### Efficiency\n\nFlag wasted work the diff introduces: redundant computation or repeated I/O,\nindependent operations run sequentially, blocking work added to startup or\nhot paths. Also flag long-lived objects built from closures or captured\nenvironments — they keep the entire enclosing scope alive for the object's\nlifetime (a memory leak when that scope holds large values); prefer a\nclass/struct that copies only the fields it needs. Name the cheaper\nalternative.\n"},{"label":"altitude","text":"### Altitude\n\nCheck that each change is implemented at the right depth, not as a fragile\nbandaid. Special cases layered on shared infrastructure are a sign the fix\nisn't deep enough — prefer generalizing the underlying mechanism over adding\nspecial cases.\n"},{"label":"conventions","text":"### Conventions (CLAUDE.md)\n\nFind the CLAUDE.md files that govern the changed code: the user-level\n~/.claude/CLAUDE.md, the repo-root CLAUDE.md, plus any CLAUDE.md or\nCLAUDE.local.md in a directory that is an ancestor of a changed file (a\ndirectory's CLAUDE.md only applies to files at or below it). Read each one\nthat exists, then check the diff for clear violations of the rules they state.\n\nOnly flag a violation when you can quote the exact rule and the exact line\nthat breaks it — no style preferences, no vague \"spirit of the doc\"\ninferences. In the finding, name the CLAUDE.md path and quote the rule so the\nreport can cite it. If no CLAUDE.md applies, return nothing for this angle.\n\nKnown non-finding (do not re-raise; wontfixed 3x in 2026-07/08 reviews): the\nuser-level CLAUDE.md rule \"Full URLs / paths — always\" governs operator-facing\nOUTPUT (chat, commits, messages addressed to the operator), NOT tracked repo\nfiles. Repo-relative paths inside tracked docs and code are this repo's\nconvention — never flag a tracked file for using them.\n"}]
 const VERDICT_LADDER = "- **CONFIRMED** — can name the inputs/state that trigger it and the wrong\n  output or crash. Quote the line.\n- **PLAUSIBLE** — mechanism is real, trigger is uncertain (timing, env,\n  config). State what would confirm it.\n- **REFUTED** — factually wrong (code doesn't say that) or guarded elsewhere.\n  Quote the line that proves it."
 const VERDICT_LADDER_RECALL = "**PLAUSIBLE by default** — do not refute a candidate for being \"speculative\" or\n\"depends on runtime state\" when the state is realistic: concurrency races,\nnil/undefined on a rare-but-reachable path (error handler, cold cache, missing\noptional field), falsy-zero treated as missing, off-by-one on a boundary the\ncode does not exclude, retry storms / partial failures, regex/allowlist that\nlost an anchor. These are PLAUSIBLE.\n\n**REFUTED** only when constructible from the code: factually wrong (quote the\nactual line); provably impossible (type/constant/invariant — show it); already\nhandled in this diff (cite the guard); or pure style with no observable effect."
 const CLEANUP_PRECEDENCE = "Cleanup, altitude, and conventions candidates use the same\n`file`/`line`/`summary` shape; in `failure_scenario`, state the concrete\ncost (what is duplicated, wasted, harder to maintain, or which CLAUDE.md rule\nis broken) instead of a crash. Correctness bugs always outrank cleanup,\naltitude, and conventions findings when the output cap forces a cut.\n"
-const SWEEP_GAP_FOCUS = "moved/extracted code that dropped a guard\nor anchor; second-tier footguns (dataclass default evaluated once, `hash()`\nnon-determinism, lock-scope shrink, predicate methods with side effects);\nsetup/teardown asymmetry in tests; config defaults flipped."
+// plan 4391 — the test-cost angle (12th in the gpt-review roster) and its companion note,
+// VENDORED byte-identically from scripts/gpt-review.mjs; both stay ONE-LINE JSON literals so
+// gpt-review.test.mjs's workflowConst() parity reader can parse them. The three strings after
+// them are vendored the same way: the no-facts fallback note, the forced blocksLandWhy, the
+// verifier-side test-cost ladder (added only to a group holding a test-cost candidate), and how
+// a `fixed` test-cost prior disposition reads in the "Already dispositioned" block.
+const TEST_COST_ANGLES = [{"label":"test-cost","text":"### Test cost — new and grown tests, judged by the time they add\n\nThe test suites in this repo are slow, and the cost that matters is\nwall-clock time on every push and land, not the number of tests. Many\nsmall, fast tests are fine. Your job: find tests this diff ADDS or GROWS\nthat make a suite slower than it needs to be, and name the cheaper form.\n\nReview only test code the diff adds or changes (`*.test.mjs`, `*.test.ts`,\n`test_*.py`, and the fixtures and helpers they use). Deleting, folding or\nspeeding up tests is the goal of this angle, never a candidate. For each\nadded or grown test case, ask:\n\n1. What does it cost per run? Slow mechanisms: a real child process\n   (spawnSync / execFileSync / subprocess.run of node, git, python or the\n   CLI under test), a real git repository or worktree built on disk, a\n   real sleep or timer the test waits out, a retry or backoff loop run at\n   its real delay, a real network call, a real browser, a large fixture\n   read or written. On this Windows box one process spawn costs roughly\n   100-200 ms, so a case that builds a repo with ten git commands costs\n   seconds, and a file of such cases costs minutes.\n2. Is there a cheaper seam that tests the same behavior? An injected fake\n   (spawn, clock, fs, git runner), an in-memory double, a pure function\n   called directly, a test-only override for a delay, or one fixture built\n   once per file instead of once per case. Name the seam; if the code under\n   test has no seam, say what small injection would create one.\n3. Is it redundant AND slow? A slow case that restates the implementation,\n   asserts on a mock it configured itself, repeats a case already in the\n   name-paired test file, or checks internal plumbing instead of observable\n   behavior can go. A redundant case that runs in milliseconds is NOT a\n   candidate: leave it alone.\n4. Does it grow a file the test runtime facts block lists as heavy or\n   slow? Any added slow-mechanism case in such a file is a candidate even\n   when it is small.\n5. Does it add a new test FILE where the existing name-paired file would\n   host the cases? Each new node:test file is one more process per run.\n\n\"No new test needed\" is a legitimate answer: when the behavior the diff\nchanges is already pinned by an existing case (name it), or the change has\nno observable behavior worth pinning, say so.\n\nWhere coverage must stay: a test that is the only guard on a failure that\nwould be SILENT and COSTLY is never a DROP candidate. That means writes to\nbackend/src/data/seed and the price pipeline's apply and write seams, work\nthat could be lost at land (merge, queue, claim, push), and values a\nvisitor sees on the site. For those, recommend only a cheaper form of the\nsame check. A failure that is LOUD and cheap to notice (a coordination\ntool that errors out at once, in plain view) tolerates thinner coverage.\n\nFor each candidate, the summary names the test (file and case name) and\nexactly one recommendation: DROP, FOLD (into a named existing case or\nfile), SPEED UP (name the seam), or NO NEW TEST (name the existing\ncoverage). In failure_scenario, state the cost this case ADDS per run as a\nnumber with its basis (for example \"builds a repo with ~12 git spawns,\nabout 2 s per case, 8 cases, about 16 s per run\"). When the file is listed\nin the test runtime facts block, also give its measured total, labelled as\nthe file total (for example \"file total 3,615 s\"); the file total is\ncontext, not the cost of this case. Skip any case whose\nestimated cost is under one second per run, unless its file is on the\nheavy list.\n"}]
+const TEST_COST_PRECEDENCE = "Test-cost candidates are advisory: they never block a land. For TEST\nruntime only, this angle is exempt from the severity floor's perf clause:\nadded test time of one second or more per run is in scope. Correctness\nbugs and cleanup findings outrank test-cost candidates when the output cap\nforces a cut.\n"
+const TEST_RUNTIME_FACTS_UNAVAILABLE = "### Test runtime facts\ntest runtime facts unavailable — estimate each cost from the code and state its basis."
+const TEST_COST_BLOCKS_LAND_WHY = "test-cost findings are advisory by construction (plan 4391): they never block a land"
+const TEST_COST_VERDICT_NOTE = "### Test-cost candidates\nA candidate marked (test-cost) is not a bug report: it claims a test the diff adds or grows costs more run time than it needs to. Judge that claim.\n- CONFIRMED: the slow mechanism is really in the added or grown test, the per-run cost estimate is roughly right, and the named cheaper form would test the same behavior.\n- REFUTED: the cost is not there; or it is under one second per run and the file is not on the heavy list; or the cheaper form would lose the behavior.\nNever refute a test-cost candidate merely for not being a defect."
+const TEST_COST_FIXED_REASON = "test removed or slimmed on the test-cost angle's recommendation"
+const SWEEP_GAP_FOCUS ="moved/extracted code that dropped a guard\nor anchor; second-tier footguns (dataclass default evaluated once, `hash()`\nnon-determinism, lock-scope shrink, predicate methods with side effects);\nsetup/teardown asymmetry in tests; config defaults flipped."
 // plan 2936 T3 — the disposition policy's severity floor, stated in the FINDER prompts so
 // sub-floor noise dies at the source instead of costing a disposition at land time. This copy is
 // VENDORED: `scripts/gpt-review.mjs` exports the canonical `SEVERITY_FLOOR_NOTE` and
-// `scripts/gpt-review.test.mjs` reads THIS file and asserts the exact string is present, so the
+// `scripts/coord/gpt-review.test.mjs` reads THIS file and asserts the exact string is present, so the
 // two lanes cannot drift. Edit both or neither — the drift check fails the push otherwise.
 const SEVERITY_FLOOR_NOTE = "### Severity floor (docs/coord/review.md § Disposition policy) — Do not report perf micro-optimizations or one-line infra/tooling-debt observations that neither affect correctness nor block lands nor corrupt data; policy declines them by rule, so they only cost a disposition. A genuine defect of any size is still in scope."
 // VENDORED byte-identically from scripts/gpt-review.mjs (Workflow sandbox is import-free).
@@ -71,7 +84,7 @@ const FINDING_TAG_NOTE = "### Required finding tags\n- `preExisting` — TRUE wh
 // defect classes die with it: refs moving mid-review handing different finders different
 // diffs, and unstated orientation leaving `reversed-diff-misread` to each model.
 // This copy is VENDORED (the Workflow sandbox has no module imports): the canonical renderer
-// is `buildScopeBlock` in `scripts/gpt-review.mjs`, and `scripts/gpt-review.test.mjs` renders
+// is `buildScopeBlock` in `scripts/gpt-review.mjs`, and `scripts/coord/gpt-review.test.mjs` renders
 // THIS template with fixed values and asserts byte-equality with the runner's output. Because
 // the wording interpolates, it must stay a SINGLE-LINE JSON-parseable string literal — that is
 // what the test's `workflowConst()` extractor can read. A template literal or a multi-line
@@ -122,10 +135,17 @@ const SCOPE_SCHEMA = {
         // whole injection to a schema failure.
         line: { type: ["number", "null"] },
         summary: { type: "string" },
-        type: { enum: ["wontfix", "plan", "deferred-by-tag"] },
-        reason: { type: "string", description: "the wontfix/deferred-by-tag reason string, or the target plan id for a 'plan' deferral" },
+        // plan 4391 D6: 'fixed' is admitted ONLY for a finding whose kind is 'test-cost' (the
+        // runtime filter below enforces it) — any other fixed finding re-reported is a regression.
+        type: { enum: ["wontfix", "plan", "deferred-by-tag", "fixed"] },
+        kind: { type: "string", description: "the finding's recorded kind (correctness / cleanup / test-cost), copied from the sidecar" },
+        reason: { type: "string", description: "the wontfix/deferred-by-tag reason string, or the target plan id for a 'plan' deferral; omit for 'fixed'" },
       },
     }},
+    // plan 4391: the test-cost angle's measured-runtime block, printed by
+    // `node scripts/heavy-test-files.mjs facts` — the one renderer, which this import-free
+    // runtime can only reach through the scope agent running its CLI.
+    testRuntimeFacts: { type: "string", description: "ONLY the stdout of 'node scripts/heavy-test-files.mjs facts', copied verbatim — never your own prose. Omit when the command failed." },
   },
 }
 const CANDIDATES_SCHEMA = {
@@ -239,8 +259,11 @@ const scope = await agent(
   "   - The sidecar lives beside this session's handoff entry: 'docs/handoff/sessions/<session>.findings.json' (the '.md' entry with '.findings.json' in place of '.md'). Find the one for THIS work: the current branch is 'worktree-<slug>', so run 'git rev-parse --abbrev-ref HEAD', strip the 'worktree-' prefix, and look for the sidecar whose top-level \"slug\" field equals that slug.\n" +
   "   - SLUG GUARD: if the sidecar you find has a \"slug\" that does NOT equal the current slug, it belongs to a DIFFERENT plan — skip it entirely and return priorDispositions as an empty array. Never inject another plan's dispositions.\n" +
   "   - If no sidecar file exists, return priorDispositions as an empty array — that is the normal first-round case. If a sidecar EXISTS but cannot be read or parsed, do NOT treat it as absent: return an empty array and say so explicitly in the conventions field so the omission is visible.\n" +
-  "   - Include ONLY findings whose disposition type is 'wontfix', 'plan', or 'deferred-by-tag'. Do NOT include 'fixed' findings: a re-report of a fixed finding is a regression signal worth surfacing.\n" +
-  "   - For each, return file, line, summary, type, and reason TRUNCATED to 200 characters. `reason` carries what that disposition type recorded: the wontfix reason string, the target plan id for a deferral, or the tag rationale for a deferred-by-tag. Cap the list at 120 entries, newest rounds first; if you drop any, say how many in the conventions field.\n\n" +
+  "   - Include ONLY findings whose disposition type is 'wontfix', 'plan', or 'deferred-by-tag' — plus 'fixed' findings whose \"kind\" is 'test-cost' (a test removed or slimmed on that angle's recommendation). Do NOT include any other 'fixed' finding: a re-report of a fixed finding is a regression signal worth surfacing.\n" +
+  "   - For each, return file, line, summary, type, the finding's own \"kind\" field when it has one, and reason TRUNCATED to 200 characters. `reason` carries what that disposition type recorded: the wontfix reason string, the target plan id for a deferral, or the tag rationale for a deferred-by-tag (omit it for a 'fixed' one). Cap the list at 120 entries, newest rounds first; if you drop any, say how many in the conventions field.\n\n" +
+  // plan 4391: the test-cost angle's measured-runtime block. The workflow cannot run commands,
+  // so the scope agent runs the ONE renderer's CLI and hands its stdout back untouched.
+  "6. Collect the test runtime facts for the test-cost finder: from the changed files, keep only the test-shaped ones (names ending '.test.mjs', '.test.cjs', '.test.js', '.test.ts' or '.test.tsx', or named 'test_*.py'), as REPO-RELATIVE forward-slash paths. Run 'node scripts/heavy-test-files.mjs facts --files <those paths, comma-separated>' at the repo root (drop the --files flag entirely when none qualify). Return its stdout verbatim as testRuntimeFacts; if the command fails, omit testRuntimeFacts. Never write or reformat that block yourself.\n\n" +
   "Return diffCommand exactly as a reviewer should run it. Structured output only.",
   { ...PIN, label: "scope", schema: SCOPE_SCHEMA }
 )
@@ -343,7 +366,11 @@ const validPriorDispositions = rawPriorDispositions
   // but carries no rationale to reassess. Injecting it tells a finder an issue was already
   // declined while supplying nothing to judge that against — strictly worse than staying silent,
   // because it suppresses a re-report and explains nothing.
-  .filter(d => d && (d.type === "wontfix" || d.type === "plan" || d.type === "deferred-by-tag") && typeof d.reason === "string" && d.reason.trim() !== "")
+  // plan 4391 D6: a 'fixed' entry is admitted ONLY for kind 'test-cost' (never for any other
+  // kind — that would hide a regression re-raise), and carries the fixed rendered reason
+  // rather than one the agent supplies, matching gpt-review.mjs's extractDispositionedFindings.
+  .map(d => (d && d.type === "fixed" && d.kind === "test-cost" ? { ...d, reason: TEST_COST_FIXED_REASON } : d))
+  .filter(d => d && (d.type === "wontfix" || d.type === "plan" || d.type === "deferred-by-tag" || (d.type === "fixed" && d.kind === "test-cost")) && typeof d.reason === "string" && d.reason.trim() !== "")
 const priorDroppedCount = Math.max(0, validPriorDispositions.length - PRIOR_DISPOSITION_CAP)
 const priorDispositions = validPriorDispositions
   .slice(0, PRIOR_DISPOSITION_CAP)
@@ -413,11 +440,18 @@ const SCOPE_BLOCK =
   "\n" + SEVERITY_FLOOR_NOTE + "\n"
 
 // ─── Prompts ───
+// plan 4391: the facts block reaches the test-cost finder only as the CLI printed it. Same
+// shape guard as excludedNote above: anything not headed the way the renderer heads its
+// output is agent prose, discarded for the fallback note rather than trusted as measurement.
+const TEST_RUNTIME_FACTS = typeof scope.testRuntimeFacts === "string" && /^### Test runtime facts \(measured/.test(scope.testRuntimeFacts.trim())
+  ? scope.testRuntimeFacts.trim()
+  : TEST_RUNTIME_FACTS_UNAVAILABLE
 const FINDER_PROMPT = f =>
   "## Code-review finder — " + f.label + "\n\n" + SCOPE_BLOCK + "\n" +
   DIFF_READ_INSTRUCTION + " and review ONLY through the lens of your assigned angle:\n\n" +
   f.text + "\n" +
   (f.kind === "cleanup" ? CLEANUP_PRECEDENCE + "\n" : "") +
+  (f.kind === "test-cost" ? TEST_COST_PRECEDENCE + "\n" + TEST_RUNTIME_FACTS + "\n\n" : "") +
   "Surface up to " + P.perAngle + " candidate findings, each with file, line, a one-line summary, and a concrete failure_scenario — the user-visible consequence (error, wrong output, data loss), not an intermediate state (value stale, set grows). " +
   "Pass every candidate with a nameable failure scenario through — do not silently drop half-believed candidates; an independent verifier judges them next. " +
   "If nothing qualifies, return an empty list.\n\nStructured output only."
@@ -451,13 +485,15 @@ const GROUP_VERIFIER_PROMPT = group =>
   "## Code-review verifier\n\n" + SCOPE_BLOCK + "\n" +
   "## Candidate findings at " + loc(group[0]) + "\n" +
   group.map((c, i) =>
-    "[" + i + "] Summary: " + c.summary + "\n" +
+    "[" + i + "] " + (c.kind === "test-cost" ? "(test-cost) " : "") + "Summary: " + c.summary + "\n" +
     "    Failure scenario: " + c.failure_scenario
   ).join("\n") + "\n\n" +
   DIFF_READ_INSTRUCTION + ", read the relevant file(s), and return one verdict per candidate. " +
   "Judge EACH candidate independently on its own claim — candidates at the same location may describe distinct issues, the same issue, or a mix. " +
   "Reference each by its [i] index.\n\n" +
   VERDICT_LADDER + "\n\n" + VERDICT_LADDER_RECALL + "\n\n" + FINDING_TAG_NOTE + "\n\n" +
+  // plan 4391: the test-cost ladder rides only on a group that holds a test-cost candidate.
+  (group.some(c => c.kind === "test-cost") ? TEST_COST_VERDICT_NOTE + "\n\n" : "") +
   "Structured output only. Evidence must quote or cite the relevant line(s)."
 
 // ─── Same-location verifier merge — group ingested candidates by loc(c), one
@@ -523,6 +559,8 @@ async function verifyGroups(candidates) {
 const FINDERS = CORRECTNESS_ANGLES.slice(0, P.correctnessAngles)
   .map(a => ({ ...a, kind: "correctness" }))
   .concat(CLEANUP_ANGLES.map(a => ({ ...a, kind: "cleanup" })))
+  // plan 4391: the advisory test-cost finder runs at every level (10 finders at high).
+  .concat(TEST_COST_ANGLES.map(a => ({ ...a, kind: "test-cost" })))
 
 const finderOuts = await parallel(FINDERS.map(f => () =>
   agent(FINDER_PROMPT(f), { ...PIN, label: f.label, phase: "Find", schema: CANDIDATES_SCHEMA }).then(r => {
@@ -559,7 +597,14 @@ if (P.sweep) {
   }
 }
 
-const surviving = verified.filter(c => c.verdict !== "REFUTED")
+// plan 4391: advisory by construction also means a test-cost finding without a settled
+// CONFIRMED/PLAUSIBLE verdict is never RECORDED — record-review's isMustFixFinding fails closed
+// on any other verdict whatever the tags say, so it would hold a land. It is dropped from the
+// findings, counted in stats.testCost.unverified and listed in testCostUnverified instead.
+// Correctness and cleanup findings are untouched.
+const isUnverifiedTestCost = c => c.kind === "test-cost" && c.verdict !== "REFUTED" && c.verdict !== "CONFIRMED" && c.verdict !== "PLAUSIBLE"
+const unverifiedTestCost = verified.filter(isUnverifiedTestCost)
+const surviving = verified.filter(c => c.verdict !== "REFUTED" && !isUnverifiedTestCost(c))
 const refuted = verified.filter(c => c.verdict === "REFUTED")
 log("Verify done: " + verified.length + " verified → " + surviving.length + " kept, " + refuted.length + " refuted")
 
@@ -571,7 +616,15 @@ const stats = {
   escalated: escalatedRefutes,
   verified: verified.length,
   refuted: refuted.length,
+  // plan 4391: test-cost candidates that SURVIVED verification. They rank last, so the
+  // synthesis cap cuts them first on a busy diff; `reported` (filled in below) beside this
+  // count is what makes such a cut visible.
+  testCost: { survived: surviving.filter(c => c.kind === "test-cost").length, reported: 0, unverified: unverifiedTestCost.length },
 }
+// Visible but not recorded: only present when something was dropped.
+const testCostUnverifiedField = unverifiedTestCost.length > 0
+  ? { testCostUnverified: unverifiedTestCost.map(c => ({ file: c.file, line: c.line, summary: c.summary })) }
+  : {}
 
 if (surviving.length === 0) {
   return {
@@ -579,17 +632,18 @@ if (surviving.length === 0) {
     summary: "No findings survived verification.",
     findings: [],
     stats,
+    ...testCostUnverifiedField,
   }
 }
 
 // ─── Synthesize: rank, merge semantic dupes, cap ───
 phase("Synthesize")
-// Correctness bugs outrank cleanup findings when the cap forces a cut;
-// CONFIRMED outranks PLAUSIBLE within each group.
-const rank = c => (c.kind === "cleanup" ? 2 : 0) + (c.verdict === "PLAUSIBLE" ? 1 : 0)
+// Correctness bugs outrank cleanup findings when the cap forces a cut, and the advisory
+// test-cost findings (plan 4391) rank after both; CONFIRMED outranks PLAUSIBLE within each group.
+const rank = c => (c.kind === "test-cost" ? 4 : c.kind === "cleanup" ? 2 : 0) + (c.verdict === "PLAUSIBLE" ? 1 : 0)
 const ranked = surviving.slice().sort((a, b) => rank(a) - rank(b))
 const block = ranked.map((c, i) =>
-  "### [" + i + "] " + loc(c) + " (" + c.verdict + (c.kind === "cleanup" ? ", cleanup" : "") + ")\n" +
+  "### [" + i + "] " + loc(c) + " (" + c.verdict + (c.kind === "cleanup" ? ", cleanup" : c.kind === "test-cost" ? ", test-cost" : "") + ")\n" +
   c.summary + "\nFailure scenario: " + c.failure_scenario + "\nVerifier evidence: " + c.evidence + "\n"
 ).join("\n")
 
@@ -599,7 +653,7 @@ const report = await agent(
   "## Instructions\n" +
   "Return decisions about findings BY INDEX — never re-emit finding text.\n" +
   "1. For each distinct defect, emit one decision with its index. When several findings describe the same defect (same root cause), keep one entry and list the others in its merge array.\n" +
-  "2. Order decisions most-severe first. Correctness bugs always outrank cleanup findings.\n" +
+  "2. Order decisions most-severe first. Correctness bugs always outrank cleanup findings, and both outrank test-cost findings (advisory; they never block a land).\n" +
   "3. Keep at most " + P.maxFindings + " decisions; omit the least severe beyond the cap.\n" +
   "4. Write a 2-3 sentence summary of the review.\n\nStructured output only.",
   { ...PIN, label: "synthesize", schema: REPORT_SCHEMA }
@@ -610,24 +664,50 @@ const report = await agent(
 //      (as primary or merge note) or is omitted only because the cap is full.
 //   2. The displayed primary is the synthesizer's choice (d.index) — it picks the
 //      best-described representative; we only escalate the verdict label when a
-//      merged member is CONFIRMED.
+//      merged member is CONFIRMED. Exception (plan 4391): when a merged non-test-cost
+//      member outranks it, or it is a test-cost candidate beside a non-test-cost one,
+//      the fold is re-anchored on that member (see assembleFinding).
 //   3. The summary describes the report actually returned.
 const decisions = report && Array.isArray(report.decisions) ? report.decisions : []
 const seen = new Set()
 const claim = i => (inBounds(i, ranked.length) && !seen.has(i) ? (seen.add(i), true) : false)
-const findingVerdictFields = (c, merged = []) => {
+// One fold = the synthesizer's primary `c` plus the members it merged into it. plan 4391 (review
+// rounds 1-2): the finding is ANCHORED on the highest-ranked NON-test-cost member by rank() —
+// the primary itself when it already ranks highest (ties keep the primary) or when every member
+// is test-cost. The anchor supplies the location and text (file, line, summary,
+// failure_scenario) and the kind; every other member, including a non-anchor primary, goes into
+// the "[same root cause also at: …]" note. Verdict, evidence, preExisting and blocksLand fold
+// across the non-test-cost members exactly as they always folded across every member (a
+// CONFIRMED, a preExisting:false or a blocksLand:true anywhere in that pool wins, else the
+// anchor's own), so a test-cost member never demotes, promotes or unblocks a real finding, and a
+// cleanup primary that absorbed a correctness member is recorded as the correctness finding.
+// A fold with no test-cost member whose primary already ranks highest is byte-identical to the
+// pre-4391 assembly; an all-test-cost fold stays advisory by construction (blocksLand forced
+// false after the fold).
+const assembleFinding = (c, merged = []) => {
   const candidates = [c, ...merged]
-  const verdictSource = candidates.find(candidate => candidate.verdict === "CONFIRMED") || c
-  const preExistingSource = candidates.find(candidate => candidate.preExisting === false) || c
-  const blocksLandSource = candidates.find(candidate => candidate.blocksLand === true) || c
+  const nonTestCost = candidates.filter(candidate => candidate.kind !== "test-cost")
+  const advisory = nonTestCost.length === 0
+  const pool = advisory ? candidates : nonTestCost
+  // Strict `<` so the primary (first in `candidates`, hence first in `nonTestCost`) wins a tie.
+  const anchor = advisory ? c : nonTestCost.reduce((best, m) => (rank(m) < rank(best) ? m : best))
+  const others = candidates.filter(candidate => candidate !== anchor)
+  const also = others.length > 0 ? " [same root cause also at: " + others.map(loc).join(", ") + "]" : ""
+  const verdictSource = pool.find(candidate => candidate.verdict === "CONFIRMED") || anchor
+  const preExistingSource = pool.find(candidate => candidate.preExisting === false) || anchor
+  const blocksLandSource = pool.find(candidate => candidate.blocksLand === true) || anchor
   return {
+    file: anchor.file,
+    line: anchor.line,
+    summary: anchor.summary + also,
+    failure_scenario: anchor.failure_scenario,
     verdict: verdictSource.verdict,
-    kind: c.kind,
+    kind: anchor.kind,
     evidence: verdictSource.evidence,
     preExisting: preExistingSource.preExisting,
     preExistingWhy: preExistingSource.preExistingWhy,
-    blocksLand: blocksLandSource.blocksLand,
-    blocksLandWhy: blocksLandSource.blocksLandWhy,
+    blocksLand: advisory ? false : blocksLandSource.blocksLand,
+    blocksLandWhy: advisory ? TEST_COST_BLOCKS_LAND_WHY : blocksLandSource.blocksLandWhy,
   }
 }
 const findings = []
@@ -636,15 +716,14 @@ for (const d of decisions) {
   if (!claim(d.index)) continue
   const c = ranked[d.index]
   const merged = (Array.isArray(d.merge) ? d.merge : []).filter(claim).map(i => ranked[i])
-  const also = merged.length > 0 ? " [same root cause also at: " + merged.map(loc).join(", ") + "]" : ""
-  findings.push({ file: c.file, line: c.line, summary: c.summary + also, failure_scenario: c.failure_scenario, ...findingVerdictFields(c, merged) })
+  findings.push(assembleFinding(c, merged))
 }
 const usedDecisions = findings.length > 0
 let backfilled = 0
 for (let i = 0; i < ranked.length && findings.length < P.maxFindings; i++) {
   if (seen.has(i)) continue
   const c = ranked[i]
-  findings.push({ file: c.file, line: c.line, summary: c.summary, failure_scenario: c.failure_scenario, ...findingVerdictFields(c) })
+  findings.push(assembleFinding(c))
   backfilled++
 }
 const summary = usedDecisions && report
@@ -657,5 +736,6 @@ return {
   summary,
   findings,
   refuted: refuted.map(c => ({ file: c.file, line: c.line, summary: c.summary })),
-  stats: { ...stats, reported: findings.length },
+  ...testCostUnverifiedField,
+  stats:{ ...stats, reported: findings.length, testCost: { ...stats.testCost, reported: findings.filter(f => f.kind === "test-cost").length } },
 }

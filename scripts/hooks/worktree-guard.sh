@@ -9,6 +9,7 @@
 #   - docs/handoff/sessions/**                (plan 205 per-session entries, relocated — plan 857)
 #   - docs/handoff/infra-debt.md              (plan 2531 rolling debt list — one of the TWO plain-doc carve-outs from the docs/handoff/** coordWrite rule; hand-edited on master by design)
 #   - docs/handoff/grammar-debt.md            (dangling-ok: documents the live ALLOWED_RE entry, inert where the optional ledger is absent; plan 3944; operator-chartered 2026-08-10 grammar/tags one-off ledger — the OTHER plain-doc carve-out, same hand-edited-on-master contract as infra-debt.md above)
+#   - docs/handoff/pipeline-debt.md           (dangling-ok: documents the live ALLOWED_RE entry and the project-side runbook behind it, inert where the optional ledger is absent; plan 4335; Stage 6 pipeline-debt ledger, created at the operator's request 2026-09-28 — its routing rule is a leaning in docs/runbooks/plans-workflow.md, not yet confirmed — the THIRD plain-doc carve-out, same hand-edited-on-master contract as infra-debt.md / grammar-debt.md above)
 #   - .claude/settings.json                   (hook config edits)
 #   - docs/INDEX.md                           (pickup-plan path-pointer rewrite, atomic with CLAIM)
 #   - docs/superpowers/plans/**               (pickup-plan step 4d: git mv to in-progress/, atomic with CLAIM)
@@ -17,6 +18,8 @@
 #   - docs/runbooks/ (.md files)             (procedure prose; doc-only, lands straight to master so a same-session correction isn't deferred — plan 2692. `.md` ONLY: the committed cloud-drain-setup-script.sh under runbooks is executable, not prose)
 #   - wiki/**                                 (live subject-synthesis wiki; doc-only, lands straight to master — plan 934)
 #   - WIKI.md                                 (wiki schema / Layer 3 — plan 934)
+#   - CLAUDE.md, docs/coord/ (.md files), project pipeline and feature docs
+#                                             (same-turn ruling prose; doc class in main-checkout-allowlist.mjs since plan 5079)
 #
 # Triggered 2026-05-23 cramped-laptop session — initial coarse guard blocked
 # every push-to-master while any worktree existed; broke the pickup-plan claim
@@ -98,14 +101,25 @@
 # guard even though it is the sanctioned way to edit it — pushing a session
 # toward the DONE_WORKTREE_AUTHORIZED=1 escape for a doc-only file. This is a
 # DIFFERENT mechanism from the worktree-branch wiki/ledger-diff guard in
-# scripts/hooks/pre-push.sh and done-worktree.mjs's wikiDiffOnWorktreeBranch:
-# those gate what a worktree BRANCH may carry (a commit that must never ride
+# scripts/hooks/pre-push.sh:
+# that gates what a worktree BRANCH may carry (a commit that must never ride
 # one), while this guard gates a push-to-master ATTEMPT while any worktree
 # exists at all — do not merge the two ideas.
+#
+# Widened 2026-09-28 (plan 4335) — docs/handoff/pipeline-debt.md is the Stage 6 (dangling-ok: the optional domain ledger, absent in a fresh adopter)
+# twin of infra-debt.md, created at the operator's request the same day (its
+# routing rule is a leaning in docs/runbooks/plans-workflow.md, not yet (dangling-ok: the project-side plan-policy runbook that records this leaning)
+# confirmed), and the THIRD plain-doc carve-out from the docs/handoff/**
+# coordWrite rule (alongside infra-debt.md and grammar-debt.md above). Same
+# defect as the plan-3944 widening: this allow-list didn't know the file, so
+# with a worktree alive
+# (near-always true in this repo) a hand-edit-and-push of pipeline-debt.md was
+# blocked by THIS guard even though it is the sanctioned way to edit it — the
+# file's own creating commit had to use the DONE_WORKTREE_AUTHORIZED=1 escape.
 
 set -eu
 
-ALLOWED_RE='^(docs/handoff/current\.md|docs/handoff/board\.md|docs/handoff/sessions/.*|docs/handoff/infra-debt\.md|docs/handoff/grammar-debt\.md|\.claude/settings\.json|docs/INDEX\.md|docs/superpowers/plans/.*|docs/superpowers/specs/.*|docs/superpowers/batches/.*|docs/runbooks/.*\.md|wiki/.*|WIKI\.md)$'
+ALLOWED_RE='^(CLAUDE\.md|docs/coord/.*\.md|docs/PIPELINE\.md|docs/FEATURES\.md|docs/handoff/current\.md|docs/handoff/board\.md|docs/handoff/sessions/.*|docs/handoff/infra-debt\.md|docs/handoff/grammar-debt\.md|docs/handoff/pipeline-debt\.md|\.claude/settings\.json|docs/INDEX\.md|docs/superpowers/plans/.*|docs/superpowers/specs/.*|docs/superpowers/batches/.*|docs/runbooks/.*\.md|wiki/.*|WIKI\.md)$'
 
 # Command extraction (plan 683) — parse the PreToolUse JSON on stdin with `node`,
 # NOT `jq`. `jq` is an UNDECLARED external; on a host without it (reproduced on
@@ -253,55 +267,6 @@ JSON
     ;;
 esac
 
-# ── Unqueued heavy single-file test run: DENY (plan 4241) ───────────────────
-# Single-file `node --test` runs are ticket-free BY RULE (vetapp/CLAUDE.md §
-# Pre-commit / pre-land checks) — right for a 5s file, wrong for one measured
-# at 1,499,615 ms (scripts/pre-push-hook.test.mjs, before plan 4228 shrank it). # dangling-ok: dated measurement of a project test file
-# 2026-09-26: one session ran 4-5 concurrent ticket-free single-file
-# `node --test` runs beside two full batteries and a full pytest sweep — in
-# load terms, a small sweep of its own, and nothing capped it. This DENY makes
-# a file on the MEASURED heavy list (scripts/coord/heavy-test-files.json,
-# regenerated from the battery ledger's per-file `durationMs` by
-# `node scripts/heavy-test-files.mjs regenerate`) take the wrapper instead of
-# running bare — the same "advice is not enough" fix plan 3969 applied to an
-# unwrapped pytest sweep above.
-#
-# A DENY, not a warn, for the same reason as the pytest-sweep block: the
-# companion scripts/hooks/hand-rolled-step-guard.mjs's own single-file
-# exemption for pattern 1 (`heavy-test-unqueued`) already stays SILENT on a
-# single test file by design — a warning would contradict that WARN twin
-# rather than reinforce it — so this DENY lives here, on data the warn path
-# cannot see (a MEASURED per-file duration, not a shape rule).
-#
-# ONE parser, not two: `--unqueued-heavy-test-json` asks
-# hand-rolled-step-guard.mjs's `unqueuedHeavyTestFileHits`, which owns the
-# match shape (S4 on the plan) and the heavy-list load (fail OPEN — a
-# missing/unreadable/empty scripts/coord/heavy-test-files.json means nothing
-# is heavy and this block never fires). The wrapped form
-# (`node scripts/queued-run.mjs -- node --test <file>`) is allowed on
-# STRUCTURAL grounds, exactly like the pytest sweep's wrapped form above: the
-# OUTER `node`'s first positional argument is `scripts/queued-run.mjs`, not
-# the literal `--test` flag, so the classifier reports no hit for that
-# command position. An unlisted file, and a `$( … )`/glob-hidden target, stay
-# allowed too — see that classifier's own doc comment for the full match
-# shape and its accepted misses.
-#
-# `case` pre-filter: NO spawn at all unless the command even mentions `--test`
-# (node's own flag spelling, always lowercase — unlike pytest/lock above there
-# is no case-folding to do here).
-case "$cmd" in
-  *--test*)
-    hook_dir=$(dirname "$0")
-    heavy_hit=$(printf '%s' "$raw" | node "$hook_dir/hand-rolled-step-guard.mjs" --unqueued-heavy-test-json 2>/dev/null | grep -o '"segment"' | head -1 || true)
-    if [ -n "$heavy_hit" ]; then
-      cat <<'JSON'
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Do NOT run this KNOWN-HEAVY test file bare. Run it through the wrapper instead: `node scripts/queued-run.mjs -- node --test <file>`. The file is on scripts/coord/heavy-test-files.json because its last recorded run took at least 600,000 ms (10 min) on this box, per scripts/heavy-test-files.mjs regenerate. An unlisted single file stays ticket-free by design, and the wrapped form above is always allowed. See vetapp/CLAUDE.md § Pre-commit / pre-land checks and docs/coord/hooks.md. To force the raw form anyway, prefix the command with DONE_WORKTREE_AUTHORIZED=1."}}
-JSON
-      exit 0
-    fi
-    ;;
-esac
-
 # Boundary-anchored trigger (plan 496) on the RAW command. `git merge` /
 # `git push … master` only counts at a command boundary: start of line, or
 # after a separator (`; & | (`, covering `&&`/`||`) or an optional env-assignment
@@ -396,9 +361,6 @@ esac
 opt_val_re='("[^"]*"|'"'"'[^'"'"']*'"'"'|[^[:space:]"'"'"']+)+'
 git_opts_re='((-C[[:space:]]+'"$opt_val_re"'|--no-pager|--no-replace-objects|--bare|--literal-pathspecs|--paginate|-c[[:space:]]+'"$opt_val_re"'|--git-dir=[^[:space:]]+|--work-tree=[^[:space:]]+|--namespace=[^[:space:]]+)[[:space:]]+)*'
 trigger_re='(^|[;&|(])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*git[[:space:]]+'"$git_opts_re"'(merge([^-A-Za-z0-9_]|$)|merge-[^bt]|push\b.*\bmaster\b)'
-if ! printf '%s\n' "$cmd" | grep -qE "$trigger_re"; then
-  exit 0
-fi
 
 # Cross-repo skip (2026-06-15) — this guard only protects THIS repo's master.
 # When the command runs the push inside a DIFFERENT git repo (a leading
@@ -434,6 +396,40 @@ if [ -z "$push_dir" ]; then
     push_dir=$(printf '%s' "$cdt" | sed -E "s/.*cd[[:space:]]+//; s/[[:space:]]+\$//; s/^[\"']//; s/[\"']\$//")
   fi
 fi
+# Trigger decision. A literal `master` in a push at a command boundary, or a merge, arms the
+# guard. Plan 5079 T4(a): so does a push that names NO refspec, or only `HEAD`, while the push
+# directory's current branch is master — `git push`, `git push origin`, `git push -u origin HEAD`
+# from the main checkout push master exactly like `git push origin master` does, and the old
+# literal-`master` trigger let them through unguarded. A refspec naming another branch
+# (`git push origin worktree-x`) is not a master push and stays unarmed. Placed AFTER the push_dir
+# parse (pure text, no side effects) so the branch is read from the directory the push runs in.
+_bare_push_targets_master() {  # $1 = command; exit 0 when a refspec-less/HEAD push sits on master
+  _seg_re='(^|[;&|(])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*git[[:space:]]+'"$git_opts_re"'push([[:space:]]+[^;&|()]*)?([;&|)]|$)'
+  _segs=$(printf '%s\n' "$1" | grep -oE "$_seg_re" || true)
+  [ -n "$_segs" ] || return 1
+  _hit=1
+  while IFS= read -r _seg; do
+    [ -n "$_seg" ] || continue
+    _args=$(printf '%s' "$_seg" | sed -E 's/^.*[[:space:]]push([[:space:]]|$)//; s/[;&|)]+[[:space:]]*$//')
+    _pos=$(set -f; printf '%s\n' $_args | grep -vE '^(-|$)' || true)  # split on blanks, never glob
+    _n=$(printf '%s\n' "$_pos" | grep -c . || true)
+    _ref=$(printf '%s\n' "$_pos" | sed -n 2p)
+    if [ "$_n" -le 1 ] || { [ "$_n" -eq 2 ] && printf '%s' "$_ref" | grep -qE '^\+?HEAD$'; }; then
+      _hit=0
+    fi
+  done <<EOF_SEGS
+$_segs
+EOF_SEGS
+  [ "$_hit" -eq 0 ] || return 1
+  _dir="${push_dir:-.}"
+  [ "$(git -C "$_dir" symbolic-ref --short -q HEAD 2>/dev/null || true)" = "master" ]
+}
+if ! printf '%s\n' "$cmd" | grep -qE "$trigger_re"; then
+  if ! _bare_push_targets_master "$cmd"; then
+    exit 0
+  fi
+fi
+
 if [ -n "$push_dir" ]; then
   this_common=$(_repo_common_dir ".")
   push_common=$(_repo_common_dir "$push_dir")
@@ -470,6 +466,46 @@ for _wt in .claude/worktrees/*/; do
 done
 if [ "$wt_exists" -eq 0 ]; then
   exit 0
+fi
+
+# Plan 5443: allow plan 5282's LAND_BLOCKED merge-up recovery only in a linked
+# worktree of THIS repo on its own worktree-* branch. A bare git merge resolves
+# to the hook cwd (MAIN) and stays denied: the hook never reads the payload cwd.
+# The literal worktree- also lives in scripts/coord/reconcile-worktree-branches.mjs
+# BRANCH_PREFIX, post-checkout-claim-guard.mjs, check-coordination-branch.mjs,
+# and exec-model-stamp.mjs EXECUTION_BRANCH_PREFIXES.
+# Require a single target across all cd/-C values and one explicitly scoped merge.
+merge_re='\bgit[[:space:]]+'"$git_opts_re"'merge([^-A-Za-z0-9_]|$)'
+merge_segments=$(printf '%s' "$cmd" | grep -oE "$merge_re" || true)
+merge_count=$(printf '%s\n' "$merge_segments" | grep -c . || true)
+merge_word_count=$(printf '%s' "$cmd" | grep -oE '(^|[^-A-Za-z0-9_/.])merge([^-A-Za-z0-9_/.]|$)' | grep -c . || true)
+merge_cds=$(printf '%s' "$cmd" | grep -oE '(^|[;&|(])[[:space:]]*cd[[:space:]]+[^&|;]+' || true)
+merge_cd_count=$(printf '%s\n' "$merge_cds" | grep -c . || true)
+merge_targets=$(
+  {
+    printf '%s\n' "$merge_cds" | sed -E "s/.*cd[[:space:]]+//; s/[[:space:]]+\$//; s/^[\"']//; s/[\"']\$//"
+    printf '%s' "$cmd" | grep -oE "$git_prefix_re" |
+      grep -oE -- '-C[[:space:]]+'"$opt_val_re" |
+      sed -E "s/^-C[[:space:]]+//; s/^[\"']//; s/[\"']\$//"
+  } | grep -v '^$' | sort -u || true
+)
+# Fail closed on repository, worktree, or index redirection anywhere in the command.
+if ! echo "$cmd" | grep -qE '\bgit[[:space:]]+'"$git_opts_re"'push\b' &&
+   ! printf '%s' "$cmd" | grep -qiE -- '--git-dir|--work-tree|GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR|GIT_INDEX_FILE|core\.worktree|core\.bare|--config-env|GIT_CONFIG' &&
+   [ "$merge_count" -eq 1 ] && [ "$merge_word_count" -eq 1 ] && [ "$merge_cd_count" -le 1 ] &&
+   [ -n "$push_dir" ] && [ "$merge_targets" = "$push_dir" ] &&
+   { [ "$merge_cd_count" -eq 1 ] || printf '%s' "$merge_segments" | grep -qE -- '-C[[:space:]]+'"$opt_val_re"; }; then
+  merge_dir="${push_dir:-.}"
+  merge_common=$(_repo_common_dir "$merge_dir")
+  this_common=$(_repo_common_dir ".")
+  merge_git_dir=$( ( cd "$merge_dir" 2>/dev/null && cd "$(git rev-parse --git-dir 2>/dev/null)" 2>/dev/null && pwd ) || true)
+  merge_branch=$(git -C "$merge_dir" symbolic-ref --short -q HEAD 2>/dev/null || true)
+  if [ -n "$merge_common" ] && [ "$merge_common" = "$this_common" ] &&
+     [ -n "$merge_git_dir" ] && [ "$merge_git_dir" != "$merge_common" ]; then
+    case "$merge_branch" in
+      worktree-*) exit 0 ;;
+    esac
+  fi
 fi
 
 # Push-only auto-allow: if every file being pushed touches ONLY files in the
@@ -531,5 +567,5 @@ fi
 
 # Default: deny
 cat <<'JSON'
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Worktree(s) detected under .claude/worktrees/. Do NOT git merge or git push to master by hand — land via the done-worktree spine (node scripts/done-worktree.mjs <slug>), which sessions self-invoke once the plan is complete and the review verdict is recorded (operator done-signal gate retired 2026-06-12). Pushes touching ONLY docs/handoff/current.md / docs/handoff/board.md / docs/handoff/sessions/** / docs/INDEX.md / docs/superpowers/plans/** / docs/superpowers/specs/** / docs/superpowers/batches/** / docs/runbooks/ (.md files) / wiki/** / WIKI.md / .claude/settings.json are auto-allowed (pickup-plan claim lock + plan/spec/batch/runbook/wiki bookkeeping). Hook logic lives at scripts/hooks/ since plan 3765 and is ordinary review-gated app source: it lands through the spine like any other scripts/ change, and an urgent one-liner takes the explicit DONE_WORKTREE_AUTHORIZED=1 prefix rather than a silent auto-allow. To authorize anything else, prefix the bash command with DONE_WORKTREE_AUTHORIZED=1."}}
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Worktree(s) detected under .claude/worktrees/. Do NOT git merge or git push to master by hand — land via the done-worktree spine (node scripts/done-worktree.mjs <slug>), which sessions self-invoke once the plan is complete and the review verdict is recorded (operator done-signal gate retired 2026-06-12). Pushes touching ONLY docs/handoff/current.md / docs/handoff/board.md / docs/handoff/sessions/** / docs/INDEX.md / docs/superpowers/plans/** / docs/superpowers/specs/** / docs/superpowers/batches/** / docs/runbooks/ (.md files) / wiki/** / WIKI.md / CLAUDE.md / docs/coord/ (.md files) / project pipeline and feature docs / .claude/settings.json are auto-allowed (pickup-plan claim lock + plan/spec/batch/runbook/wiki bookkeeping). Hook logic lives at scripts/hooks/ since plan 3765 and is ordinary review-gated app source: it lands through the spine like any other scripts/ change, and an urgent one-liner takes the explicit DONE_WORKTREE_AUTHORIZED=1 prefix rather than a silent auto-allow. To authorize anything else, prefix the bash command with DONE_WORKTREE_AUTHORIZED=1. To merge origin/master into a plan worktree (the LAND_BLOCKED recovery, plan 5443), name the worktree explicitly: git -C <worktree-path> merge origin/master (or cd <worktree-path> && git merge origin/master) — allowed on its own worktree-* branch with no prefix."}}
 JSON

@@ -1,3 +1,5 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/landing-queue-ref.test.mjs — name-pair of landing-queue-ref.mjs (plan 3973).
 // Justification for a new test FILE: the name-pair of a genuinely new module (the queue
 // document's coord-ref transport). Unit half: every git call goes through the injected
@@ -8,7 +10,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,12 +22,9 @@ import {
   QUEUE_ATTEMPT_TRAILER,
   readQueueRef,
   readQueueDoc,
-  readMasterQueueDoc,
   writeQueueRefCAS,
   bootstrapQueueRef,
   mutateQueueRef,
-  migrateNeededMessage,
-  masterDocDivergence,
 } from './landing-queue-ref.mjs';
 import {
   initialQueueDoc,
@@ -41,6 +40,9 @@ import {
 } from './landing-queue-lib.mjs';
 import { coordRef } from './coord-refs.mjs';
 import { scriptFile } from '../test-helpers/repo-script-path.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // plan 338: clear inherited GIT_* so temp-repo git ops honour cwd, not the real repo.
 for (const k of [
@@ -71,7 +73,6 @@ test('the tombstone round-trips through isQueueTombstone and names the ref + the
   assert.equal(isQueueTombstone(QUEUE_TOMBSTONE.replace('\n', '\r\n')), true);
   assert.equal(isQueueTombstone(initialQueueDoc()), false);
   assert.match(QUEUE_TOMBSTONE, /refs\/heads\/coord\/landing-queue/);
-  assert.match(migrateNeededMessage('docs/handoff/landing-queue.md'), /landing-queue\.mjs migrate/);
 });
 
 // ── the fake git ────────────────────────────────────────────────────────────────────────────
@@ -359,191 +360,8 @@ test('readQueueRef: a fetchIfAbsent fetch that FAILS is a fault when origin is u
       fetchIfAbsent: true,
       gitImpl: fakeGit({ masterDoc: docWith(['from-master']) }).gitImpl,
     });
-    assert.equal(seed.source, 'master');
+    assert.equal(seed.source, 'empty');
     assert.equal(seed.fault, null);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// ── readQueueDoc: the accessor's sources + the D4 loud fail ─────────────────────────────────
-
-test('readQueueDoc: ref absent + master table → source master (the D3 seed view); ref absent + tombstone/absent master → empty', () => {
-  const dir = scratchDir();
-  try {
-    const seed = docWith(['from-master']);
-    const a = readQueueDoc(dir, { gitImpl: fakeGit({ masterDoc: seed }).gitImpl });
-    assert.equal(a.source, 'master');
-    assert.equal(a.sha, null);
-    assert.deepEqual(slugsOf(a.doc), ['from-master']);
-    assert.equal(a.fault, null);
-    const b = readQueueDoc(dir, { gitImpl: fakeGit({ masterDoc: QUEUE_TOMBSTONE }).gitImpl });
-    assert.equal(b.source, 'empty');
-    assert.deepEqual(slugsOf(b.doc), []);
-    const c = readQueueDoc(dir, { gitImpl: fakeGit().gitImpl });
-    assert.equal(c.source, 'empty');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('readQueueDoc: ref present + a master doc that is not byte-identical to it is the D4 loud fail naming `migrate`; an identical doc, a tombstone and loudFail:false do not fault', () => {
-  const dir = scratchDir();
-  try {
-    const f = fakeGit({ remoteTip: 't', docs: { t: docWith(['x']) }, masterDoc: docWith(['old']) });
-    const r = readQueueDoc(dir, { gitImpl: f.gitImpl });
-    assert.equal(r.source, 'ref');
-    assert.deepEqual(
-      slugsOf(r.doc),
-      ['x'],
-      'the doc is still the ref’s — the fault is the refusal',
-    );
-    assert.match(r.fault.message, /landing-queue\.mjs migrate/);
-    assert.match(
-      r.fault.message,
-      /entry old the ref lacks/,
-      'the refusal names what the ref lacks',
-    );
-    const healer = readQueueDoc(dir, { gitImpl: f.gitImpl, loudFail: false });
-    assert.equal(healer.fault, null);
-    const tomb = fakeGit({
-      remoteTip: 't',
-      docs: { t: docWith(['x']) },
-      masterDoc: QUEUE_TOMBSTONE,
-    });
-    assert.equal(readQueueDoc(dir, { gitImpl: tomb.gitImpl }).fault, null);
-    // The seeded copy — byte-identical in both regions — is the ONE non-tombstone master doc
-    // that does not fault (the seed-to-tombstone window stays usable).
-    const same = docWith(['x', 'y']);
-    const seeded = fakeGit({ remoteTip: 't', docs: { t: same }, masterDoc: same });
-    assert.equal(readQueueDoc(dir, { gitImpl: seeded.gitImpl }).fault, null);
-    // …and CRLF is not a difference.
-    const crlf = fakeGit({
-      remoteTip: 't',
-      docs: { t: same },
-      masterDoc: same.replace(/\n/g, '\r\n'),
-    });
-    assert.equal(readQueueDoc(dir, { gitImpl: crlf.gitImpl }).fault, null);
-    const garbage = fakeGit({
-      remoteTip: 't',
-      docs: { t: docWith(['x']) },
-      masterDoc: '# not a queue doc\n',
-    });
-    assert.match(
-      readQueueDoc(dir, { gitImpl: garbage.gitImpl }).fault.message,
-      /cannot parse|landing-queue\.mjs migrate/,
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// The three old-code writes the SUBSET rule used to wave through (plan 3973 review, keys
-// 0ad6b9 / 78d384 / 987e1d / bc0fc5 / acb542): a dequeue, a same-slug row update, a reorder.
-// Each one leaves the ref wrong in a way `migrate` must reconcile, so each must fault.
-test('readQueueDoc: a master-side dequeue, a same-slug row change and a reorder all fault (no subset carve-out)', () => {
-  const dir = scratchDir();
-  try {
-    const refDoc = docWith(['head', 'tail']);
-    const withFault = (masterDoc) =>
-      readQueueDoc(dir, {
-        gitImpl: fakeGit({ remoteTip: 't', docs: { t: refDoc }, masterDoc }).gitImpl,
-      }).fault;
-
-    // (1) old code DEQUEUED `head`: master is a strict subset of the ref.
-    const dequeued = withFault(docWith(['tail']));
-    assert.match(dequeued.message, /landing-queue\.mjs migrate/);
-    assert.match(dequeued.message, /head the ref has and it lacks/);
-
-    // (2) old code HEARTBEATED `head`: same slug set, same audit lines, a different row.
-    const parsed = parseQueue(refDoc);
-    const beat = renderQueue(
-      refDoc,
-      parsed.entries.map((e) =>
-        e.slug === 'head' ? { ...e, heartbeatIso: '2099-01-01T00:00:00.000Z', pid: '4242' } : e,
-      ),
-      parsed.auditLines,
-    );
-    const changed = withFault(beat);
-    assert.match(changed.message, /changed row/);
-    assert.match(changed.message, /head/);
-
-    // (3) old code REORDERED the table: same rows, different FIFO order.
-    const flipped = renderQueue(refDoc, [...parsed.entries].reverse(), parsed.auditLines);
-    assert.match(withFault(flipped).message, /different row order/);
-
-    // (4) an audit line only master carries.
-    const extraAudit = renderQueue(refDoc, parsed.entries, ['- 2099-01-01 — someone did a thing']);
-    assert.match(withFault(extraAudit).message, /audit line/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// C4: an unreadable master doc is a FAULT, never an absence — with the ref absent too, reading
-// it as "no queue" is what lets the next write bootstrap an empty ref over live waiters.
-test('readMasterQueueDoc / readQueueDoc: an unreadable master doc faults instead of bootstrapping an empty queue', () => {
-  const dir = scratchDir();
-  try {
-    const unreadable = () =>
-      fakeGit({ masterDoc: docWith(['live-waiter']), masterShowFails: true }).gitImpl;
-    const m = readMasterQueueDoc(dir, { gitImpl: unreadable() });
-    assert.equal(
-      m.state,
-      'fault',
-      'ls-tree found the path, so a failed show is unreadable content',
-    );
-
-    const q = readQueueDoc(dir, { gitImpl: unreadable() });
-    assert.equal(q.source, 'none', 'never source empty — nothing readable was proven');
-    assert.ok(q.fault, 'and the fault is the refusal a writer honours');
-    assert.match(q.fault.message, /could not be read/);
-
-    // The same fault while the REF is present: the D4 check could not be answered, so a reader
-    // that carries it refuses rather than pass it vacuously.
-    const withRef = fakeGit({
-      remoteTip: 't',
-      docs: { t: docWith(['x']) },
-      masterDoc: docWith(['old']),
-      masterShowFails: true,
-    });
-    const r = readQueueDoc(dir, { gitImpl: withRef.gitImpl });
-    assert.equal(r.source, 'ref');
-    assert.ok(r.fault);
-    assert.equal(
-      readQueueDoc(dir, { gitImpl: withRef.gitImpl, loudFail: false }).fault,
-      null,
-      'the healer, which is about to rewrite that doc, does not',
-    );
-
-    // A path probe that fails because there is no origin/master at all IS an absence (a fresh
-    // repo before its first push) — that is the only ls-tree failure that is an answer.
-    const fresh = fakeGit({ masterLsTreeFails: true, noOriginMaster: true });
-    assert.equal(readMasterQueueDoc(dir, { gitImpl: fresh.gitImpl }).state, 'absent');
-    const broken = fakeGit({ masterLsTreeFails: true });
-    assert.equal(readMasterQueueDoc(dir, { gitImpl: broken.gitImpl }).state, 'fault');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// Review round 2 (keys 597d2e / 738e52): the coord config tells this reader WHERE the pre-3973
-// doc lives. A config it cannot read is an unknown path, not a repo without a queue file — and
-// with the ref absent too, "absent" is what lets the next write bootstrap over live waiters.
-test('readMasterQueueDoc: a malformed coord.config.json is a FAULT, not an absent master doc', () => {
-  const dir = scratchDir();
-  try {
-    // No config at all → the DEFAULTS, so the read proceeds and finds no doc: a real absence.
-    assert.equal(readMasterQueueDoc(dir, { gitImpl: fakeGit().gitImpl }).state, 'absent');
-
-    writeFileSync(join(dir, 'coord.config.json'), '{ this is not json');
-    const m = readMasterQueueDoc(dir, { gitImpl: fakeGit().gitImpl });
-    assert.equal(m.state, 'fault');
-    assert.equal(m.configFailed, true);
-
-    const q = readQueueDoc(dir, { gitImpl: fakeGit().gitImpl });
-    assert.equal(q.source, 'none');
-    assert.match(q.fault.message, /coord\.config\.json could not be read/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -578,24 +396,6 @@ test('readQueueDoc: a malformed document on the ref is a fault, never an empty q
         }),
       /could not be read as a queue table/,
     );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// Review round 2 (key 288fc9): the ref-absent branch's master-read fault must honour
-// `loudFail: false` exactly as the ref-present branch does. `migrate` is the one caller that
-// passes it — it read origin/master's doc itself and folds THAT copy — so a transient failure of
-// the accessor's second, redundant master read must not abort the one bounded heal.
-test('readQueueDoc: with the ref absent, an unreadable master doc faults only for a loudFail reader', () => {
-  const dir = scratchDir();
-  try {
-    const unreadable = () =>
-      fakeGit({ masterDoc: docWith(['live-waiter']), masterShowFails: true }).gitImpl;
-    assert.ok(readQueueDoc(dir, { gitImpl: unreadable() }).fault, 'the ordinary reader refuses');
-    const healer = readQueueDoc(dir, { gitImpl: unreadable(), loudFail: false });
-    assert.equal(healer.fault, null, 'the heal proceeds on its own copy of the master doc');
-    assert.equal(healer.source, 'empty');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -637,25 +437,6 @@ test('readQueueDoc: a no-fetch read of a PRESENT ref never touches the master do
       false,
       'the master doc is not probed when the ref is present and no check is carried',
     );
-    // …but an ABSENT ref still consults it for the D3 seed view, fetch or not.
-    const g = fakeGit({ masterDoc: docWith(['seed']) });
-    assert.equal(readQueueDoc(dir, { fetch: false, gitImpl: g.gitImpl }).source, 'master');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('readMasterQueueDoc: tri-state over the pre-3973 transport', () => {
-  const dir = scratchDir();
-  try {
-    assert.equal(readMasterQueueDoc(dir, { gitImpl: fakeGit().gitImpl }).state, 'absent');
-    assert.equal(
-      readMasterQueueDoc(dir, { gitImpl: fakeGit({ masterDoc: QUEUE_TOMBSTONE }).gitImpl }).state,
-      'tombstone',
-    );
-    const p = readMasterQueueDoc(dir, { gitImpl: fakeGit({ masterDoc: docWith(['m']) }).gitImpl });
-    assert.equal(p.state, 'present');
-    assert.deepEqual(slugsOf(p.raw), ['m']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -859,74 +640,6 @@ test('mutateQueueRef: exhausts its bounded attempts on permanent contention and 
   }
 });
 
-test('mutateQueueRef: while the master TABLE is still live, an ordinary write refuses and names `migrate` — only the heal may seed the ref from it', () => {
-  const dir = scratchDir();
-  try {
-    const f = fakeGit({ masterDoc: docWith(['from-master']) });
-    assert.throws(
-      () => mutateQueueRef(dir, { message: 'm', gitImpl: f.gitImpl, mutate: (d) => d }),
-      /landing-queue\.mjs migrate/,
-      'seeding from a doc that stays live would split the queue in two one write later',
-    );
-    assert.equal(f.st.remote.tip, null, 'and nothing was written');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('mutateQueueRef: the heal bootstraps an ABSENT ref from the master doc (D3), and a lost bootstrap race re-runs on the winner', () => {
-  const dir = scratchDir();
-  try {
-    const f = fakeGit({ masterDoc: docWith(['from-master']) });
-    let attempts = 0;
-    const r = mutateQueueRef(dir, {
-      message: 'coord(queue): enqueue mine',
-      gitImpl: f.gitImpl,
-      sleep: () => {},
-      loudFail: false, // the heal (`migrate`) — the only caller allowed to seed from master
-      mutate: (doc, ctx) => {
-        attempts++;
-        if (attempts === 1) {
-          assert.equal(ctx.source, 'master');
-          assert.equal(ctx.queueSha, null);
-          // a sibling bootstraps first — from the same master seed, plus its own entry
-          assert.equal(
-            bootstrapQueueRef(dir, docWith(['from-master', 'sibling']), { gitImpl: f.gitImpl }).ok,
-            true,
-          );
-        } else {
-          assert.equal(ctx.source, 'ref');
-        }
-        return docWith([...slugsOf(doc), 'mine']);
-      },
-    });
-    assert.equal(r.attempts, 2);
-    assert.equal(
-      r.bootstrapped,
-      false,
-      'the sibling won the bootstrap; ours is a child of its seed',
-    );
-    assert.deepEqual(slugsOf(f.st.docs[r.sha]), ['from-master', 'sibling', 'mine']);
-    // and with nobody racing, the first write IS the bootstrap, from the master seed
-    const g = fakeGit({ masterDoc: docWith(['from-master']) });
-    const b = mutateQueueRef(dir, {
-      message: 'm',
-      gitImpl: g.gitImpl,
-      loudFail: false,
-      mutate: (doc) => doc,
-    });
-    assert.equal(b.bootstrapped, true);
-    assert.deepEqual(
-      slugsOf(g.st.docs[b.sha]),
-      ['from-master'],
-      'an unchanged doc still materializes an absent ref',
-    );
-    assert.equal(g.st.parentOf[b.sha], null);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test('mutateQueueRef: refuses to write over a faulted or unfetched read (never writes a queue it could not read)', () => {
   const dir = scratchDir();
   try {
@@ -935,16 +648,6 @@ test('mutateQueueRef: refuses to write over a faulted or unfetched read (never w
       () => mutateQueueRef(dir, { message: 'm', gitImpl: down.gitImpl, mutate: (d) => d }),
       /could not be fetched|cannot write the queue/,
     );
-    const stale = fakeGit({
-      remoteTip: 't',
-      docs: { t: docWith(['x']) },
-      masterDoc: docWith(['old']),
-    });
-    assert.throws(
-      () => mutateQueueRef(dir, { message: 'm', gitImpl: stale.gitImpl, mutate: (d) => d }),
-      /landing-queue\.mjs migrate/,
-    );
-    assert.equal(stale.st.remote.tip, 't');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -966,48 +669,6 @@ test('readQueueDoc: a fetching read names master AND the queue refspec in the SA
     assert.ok(fetches[0].includes(QUEUE_FETCH_REFSPEC), fetches[0]);
 
     // With the ref ABSENT the combined fetch fails as a whole (git cannot find the remote ref),
-    // master included — so the master doc, which is the live queue until `migrate` runs, is
-    // fetched on its own rather than read at an unknown age.
-    const pre = fakeGit({ masterDoc: docWith(['pre-cutover']) });
-    const r = readQueueDoc(dir, { gitImpl: pre.gitImpl });
-    assert.equal(r.source, 'master');
-    assert.equal(r.fetched, true, 'the master fallback IS fresh: its own fetch succeeded');
-    assert.deepEqual(
-      pre.st.calls.filter((c) => c.startsWith('fetch ')),
-      [`fetch --quiet origin master ${QUEUE_FETCH_REFSPEC}`, 'fetch --quiet origin master'],
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// Keys 166f06 / 4d7903: `fetched` describes the DOC that came back. The ref's absence being
-// proven says nothing about the age of this checkout's origin/master, and a master fallback
-// presented as freshened is what let a close-out skip a live slug's dequeue.
-test('readQueueDoc: the master fallback reports the MASTER fetch as its freshness, never the ref probe', () => {
-  const dir = scratchDir();
-  try {
-    const stale = fakeGit({ masterDoc: docWith(['waiter']), masterFetchFails: true });
-    const r = readQueueDoc(dir, { gitImpl: stale.gitImpl });
-    assert.equal(r.source, 'master');
-    assert.equal(r.fetched, false, 'origin/master could not be refreshed — the doc may be stale');
-    // …and a WRITE refuses on it rather than seed the ref from a master table it never refreshed.
-    assert.throws(
-      () =>
-        mutateQueueRef(dir, {
-          message: 'coord(queue): test',
-          loudFail: false, // the heal's own flag: only `migrate` may seed from the master doc
-          gitImpl: stale.gitImpl,
-          sleep: () => {},
-          mutate: (doc) => doc,
-        }),
-      /could not be fetched from origin/,
-    );
-    // A no-fetch reader never freshened anything either.
-    const noFetch = fakeGit({ masterDoc: docWith(['waiter']) });
-    const n = readQueueDoc(dir, { fetch: false, gitImpl: noFetch.gitImpl, loudFail: false });
-    assert.equal(n.source, 'master');
-    assert.equal(n.fetched, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1034,17 +695,10 @@ test('readQueueDoc: the cached ref, the master fallback and a headerless doc all
     assert.match(c.fault.message, /could not be read as a queue table/);
     assert.deepEqual(slugsOf(c.doc), [], 'a synthesized doc that PARSES, flagged as unreadable');
 
-    // (b) the pre-cut-over master table, malformed
-    const master = fakeGit({ masterDoc: '# not a queue doc' });
-    const m = readQueueDoc(dir, { gitImpl: master.gitImpl });
-    assert.equal(m.source, 'none');
-    assert.match(m.fault.message, /pre-3973 queue doc/);
-
     // (c) sentinels intact, header and every row gone — `parseQueue` returns `entries: []` and
     // does not throw, which is byte-for-byte the answer an empty queue gives.
     for (const [where, f] of [
       ['ref', fakeGit({ remoteTip: 't', docs: { t: headerless }, masterDoc: QUEUE_TOMBSTONE })],
-      ['master', fakeGit({ masterDoc: headerless })],
     ]) {
       const r = readQueueDoc(dir, { gitImpl: f.gitImpl });
       assert.equal(r.source, 'none', `${where}: a headerless doc is a fault, not an empty queue`);
@@ -1092,92 +746,11 @@ test('readQueueDoc: a headerless doc that still carries a waiter is a fault on e
     assert.deepEqual(parseQueue(headerless).entries, []);
     for (const [where, f] of [
       ['ref', fakeGit({ remoteTip: 't', docs: { t: headerless }, masterDoc: QUEUE_TOMBSTONE })],
-      ['master', fakeGit({ masterDoc: headerless })],
     ]) {
       const r = readQueueDoc(dir, { gitImpl: f.gitImpl });
       assert.equal(r.source, 'none', `${where}: a headerless doc is a fault, not a short queue`);
       assert.match(r.fault.message, /no table header row/);
     }
-    // …and as the MASTER side of the D4 comparison beside a live (empty) ref, where the old path
-    // compared two `entries: []` parses and passed the check in silence.
-    const d4 = fakeGit({ remoteTip: 't', docs: { t: initialQueueDoc() }, masterDoc: headerless });
-    assert.match(
-      readQueueDoc(dir, { gitImpl: d4.gitImpl }).fault.message,
-      /landing-queue\.mjs migrate/,
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-// Round 4 (keys bfd914 / 90e33f / 96d4e9): ORDER means the sequence of what both sides carry.
-// The old full-row / full-audit-text comparison called a heartbeat stamp and an appended audit
-// line "a different order", and `migrate` then advised `overtake`/`demote` over them.
-test('masterDocDivergence: a metadata change is a changed ROW and an appended audit line a missing LINE — neither is a reorder', () => {
-  const base = docWith(['head-slug', 'tail-slug']);
-  const parsed = parseQueue(base);
-  const reparse = (entries, audit) => parseQueue(renderQueue(base, entries, audit));
-
-  const beat = reparse(
-    parsed.entries.map((e) =>
-      e.slug === 'head-slug' ? { ...e, heartbeatIso: '2099-01-01T00:00:00.000Z' } : e,
-    ),
-    parsed.auditLines,
-  );
-  const changed = masterDocDivergence(beat, parsed);
-  assert.equal(changed.diverged, true, 'still a divergence — just not an ordering one');
-  assert.deepEqual(changed.changed, ['head-slug']);
-  assert.equal(changed.orderDiffers, false, 'the FIFO did not move');
-
-  const appended = masterDocDivergence(reparse(parsed.entries, ['- 2099-01-01 — a thing']), parsed);
-  assert.equal(appended.diverged, true);
-  assert.equal(appended.masterOnlyAudit, 1);
-  assert.equal(appended.auditOrderDiffers, false, 'an appended line is not a reshuffled region');
-
-  // A genuine reorder of either region still reports as one, and identical docs as nothing.
-  assert.equal(
-    masterDocDivergence(reparse([...parsed.entries].reverse(), parsed.auditLines), parsed)
-      .orderDiffers,
-    true,
-  );
-  const two = reparse(parsed.entries, ['- 2099-01-01 — a', '- 2099-01-02 — b']);
-  const flippedAudit = reparse(parsed.entries, ['- 2099-01-02 — b', '- 2099-01-01 — a']);
-  const ad = masterDocDivergence(flippedAudit, two);
-  assert.equal(ad.auditOrderDiffers, true);
-  assert.equal(ad.diverged, true);
-  assert.equal(masterDocDivergence(parsed, parsed).diverged, false);
-  // a master document that did not validate cannot be proven equal to anything
-  assert.deepEqual(masterDocDivergence(null, parsed).diverged, true);
-});
-
-// Round 4 (keys b96256 / 7ed479 / 714a0e): "there is no queue anywhere" rests on the MASTER read
-// — the tombstone (or the missing path) comes off this checkout's origin/master. With that fetch
-// failed the answer may predate every waiter the live master doc carries, so it is not fresh and
-// a write must refuse rather than bootstrap an empty ref over them.
-test('readQueueDoc: the EMPTY answer reports the MASTER fetch as its freshness, never the ref probe', () => {
-  const dir = scratchDir();
-  try {
-    for (const masterDoc of [QUEUE_TOMBSTONE, null]) {
-      const stale = fakeGit({ masterDoc, masterFetchFails: true });
-      const r = readQueueDoc(dir, { gitImpl: stale.gitImpl });
-      assert.equal(r.source, 'empty');
-      assert.equal(r.fetched, false, `${masterDoc ? 'tombstone' : 'absent'}: read off a stale ref`);
-      assert.throws(
-        () =>
-          mutateQueueRef(dir, {
-            message: 'coord(queue): test',
-            loudFail: false,
-            gitImpl: stale.gitImpl,
-            sleep: () => {},
-            mutate: (doc) => doc,
-          }),
-        /could not be fetched from origin/,
-      );
-    }
-    // …and when origin/master WAS refreshed, the same answer is ordinary data.
-    const ok = readQueueDoc(dir, { gitImpl: fakeGit({ masterDoc: QUEUE_TOMBSTONE }).gitImpl });
-    assert.equal(ok.source, 'empty');
-    assert.equal(ok.fetched, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1270,328 +843,6 @@ test('END TO END: enqueue/dequeue/status over a bare origin land ZERO commits on
       encoding: 'utf8',
     }).trim();
     assert.equal(tree, QUEUE_DOC_NAME, 'the ref’s tree holds exactly the queue doc');
-  } finally {
-    s.cleanup();
-  }
-});
-
-test('END TO END: migrate folds a pre-cut-over master doc into the ref and tombstones master; a second run is a no-op', () => {
-  const s = makeOriginAndClones();
-  try {
-    // A pre-3973 world: the queue table committed on master (legacy config-less path).
-    writeFileSync(join(s.A, 'landing-queue.md'), docWith(['legacy-1', 'legacy-2']));
-    execFileSync('git', ['-C', s.A, 'add', 'landing-queue.md']);
-    execFileSync('git', ['-C', s.A, 'commit', '-qm', 'coord(queue): enqueue legacy (pre-3973)']);
-    execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
-
-    // A new-code reader BEFORE the heal: ref absent → the master table is the seed view (D3).
-    const st0 = JSON.parse(lq(s.B, ['status', '--json']));
-    assert.deepEqual(
-      st0.entries.map((e) => e.slug),
-      ['legacy-1', 'legacy-2'],
-    );
-
-    // The pre-land seeding form: fold/bootstrap only, master untouched.
-    const seeded = JSON.parse(lq(s.B, ['migrate', '--no-tombstone', '--json']));
-    assert.equal(seeded.bootstrapped, true);
-    assert.equal(seeded.tombstoned, false);
-    execFileSync('git', ['-C', s.A, 'fetch', '-q', 'origin']);
-    assert.equal(
-      isQueueTombstone(
-        execFileSync('git', ['-C', s.A, 'show', 'origin/master:landing-queue.md'], {
-          encoding: 'utf8',
-        }),
-      ),
-      false,
-      '--no-tombstone leaves the master doc alone',
-    );
-
-    // The ref now exists beside the master doc it was seeded from — BYTE-IDENTICAL, so readers
-    // do NOT fault (the seed-to-tombstone window must stay usable): the demote below is refused
-    // on the ordinary staleness gate, not on the D4 rule.
-    const fresh = spawnSync(process.execPath, [CLI, 'demote', 'legacy-2', '--stale-min', '999'], {
-      cwd: s.B,
-      encoding: 'utf8',
-    });
-    assert.notEqual(fresh.status, 0);
-    assert.doesNotMatch(
-      fresh.stderr,
-      /landing-queue\.mjs migrate/,
-      'a subset master doc is not the D4 case',
-    );
-    assert.match(fresh.stderr, /heartbeat is fresh/);
-
-    // Then an old-code session writes the master doc again — adding one entry AND dequeuing
-    // one. Both directions matter: the added row must be folded, and the row only the ref
-    // still has must survive the tombstone (reported, never dropped).
-    execFileSync('git', ['-C', s.A, 'pull', '-q', '--rebase', 'origin', 'master']);
-    writeFileSync(join(s.A, 'landing-queue.md'), docWith(['legacy-2', 'late-old-code']));
-    execFileSync('git', ['-C', s.A, 'add', 'landing-queue.md']);
-    execFileSync('git', [
-      '-C',
-      s.A,
-      'commit',
-      '-qm',
-      'coord(queue): enqueue late-old-code (old code)',
-    ]);
-    execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
-
-    // …and NOW every ordinary reader loud-fails naming the heal (D4): the master doc carries an
-    // entry the ref lacks. A displacement verb refuses, and so does a plain write.
-    const stale = spawnSync(process.execPath, [CLI, 'demote', 'legacy-2', '--stale-min', '0.01'], {
-      cwd: s.B,
-      encoding: 'utf8',
-    });
-    assert.notEqual(stale.status, 0);
-    assert.match(stale.stderr, /landing-queue\.mjs migrate/, 'the refusal names the heal');
-    assert.match(stale.stderr, /late-old-code/, 'and what the ref lacks');
-    const blockedWrite = spawnSync(
-      process.execPath,
-      [CLI, 'enqueue', 'blocked', '--lane', 'free'],
-      { cwd: s.B, encoding: 'utf8' },
-    );
-    assert.notEqual(blockedWrite.status, 0, 'no silent merge: a write refuses too');
-    assert.match(blockedWrite.stderr, /landing-queue\.mjs migrate/);
-
-    // The full heal: fold the missing entry onto the tail, tombstone master — ONE coordWrite.
-    const healRun = spawnSync(process.execPath, [CLI, 'migrate', '--json'], {
-      cwd: s.B,
-      encoding: 'utf8',
-    });
-    assert.equal(healRun.status, 0, healRun.stderr);
-    const healed = JSON.parse(healRun.stdout);
-    assert.equal(healed.migrated, true);
-    assert.equal(healed.folded, 1);
-    assert.equal(healed.tombstoned, true);
-    assert.match(
-      healRun.stderr,
-      /WARNING.*legacy-1/s,
-      'the entry only the ref still carries is reported, not silently dropped',
-    );
-    execFileSync('git', ['-C', s.A, 'fetch', '-q', 'origin']);
-    const masterDoc = execFileSync('git', ['-C', s.A, 'show', 'origin/master:landing-queue.md'], {
-      encoding: 'utf8',
-    });
-    assert.equal(isQueueTombstone(masterDoc), true, 'the master doc is the tombstone now');
-    const st1 = JSON.parse(lq(s.B, ['status', '--json']));
-    assert.deepEqual(
-      st1.entries.map((e) => e.slug),
-      ['legacy-1', 'legacy-2', 'late-old-code'],
-    );
-
-    // Idempotent: nothing left to migrate.
-    const again = JSON.parse(lq(s.A, ['migrate', '--json']));
-    assert.deepEqual(
-      { migrated: again.migrated, reason: again.reason },
-      { migrated: false, reason: 'tombstone' },
-    );
-
-    // And the ordinary verbs work again — with no master commit.
-    const masterAfterHeal = originSha(s.origin, 'refs/heads/master');
-    lq(s.B, ['enqueue', 'new-code', '--lane', 'free']);
-    assert.equal(originSha(s.origin, 'refs/heads/master'), masterAfterHeal);
-    assert.deepEqual(
-      JSON.parse(lq(s.A, ['status', '--json'])).entries.map((e) => e.slug),
-      ['legacy-1', 'legacy-2', 'late-old-code', 'new-code'],
-    );
-  } finally {
-    s.cleanup();
-  }
-});
-
-// Review round 2 (keys 4f5837 / a9af40 / 0fc891): a master doc the heal could not READ is a
-// refusal, never "nothing to migrate, exit 0" — that report tells the operator the cut-over is
-// done while the ref is unseeded and every ordinary queue write still refuses.
-test('END TO END: migrate REFUSES (exit 2) when the master queue doc cannot be read', () => {
-  const s = makeOriginAndClones();
-  try {
-    writeFileSync(join(s.A, 'landing-queue.md'), docWith(['legacy-1']));
-    execFileSync('git', ['-C', s.A, 'add', 'landing-queue.md']);
-    execFileSync('git', ['-C', s.A, 'commit', '-qm', 'coord(queue): enqueue legacy (pre-3973)']);
-    execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
-
-    // The config says WHERE that doc lives; unreadable config = unknown path, which is a fault
-    // (key 597d2e), not a repo without a queue file.
-    writeFileSync(join(s.B, 'coord.config.json'), '{ not json');
-    const r = spawnSync(process.execPath, [CLI, 'migrate', '--json'], {
-      cwd: s.B,
-      encoding: 'utf8',
-    });
-    assert.equal(r.status, 2, r.stderr);
-    assert.match(r.stderr, /cannot read the pre-3973 queue doc/);
-    assert.equal(r.stdout.trim(), '', 'no success report on a refusal');
-    assert.equal(originHas(s.origin, QUEUE_REF), false, 'and nothing was seeded');
-
-    // With the config healed the same command migrates for real.
-    rmSync(join(s.B, 'coord.config.json'));
-    const ok = JSON.parse(lq(s.B, ['migrate', '--json']));
-    assert.equal(ok.migrated, true);
-    assert.equal(ok.tombstoned, true);
-  } finally {
-    s.cleanup();
-  }
-});
-
-// Review round 2 (keys 906a8e / 65fa01): the same rows in a different ORDER are a real
-// divergence — an old-code overtake/demote. The ref is the live FIFO and keeps its order, but
-// the discarded one must be SAID, because the tombstone erases it.
-test('END TO END: migrate keeps the ref’s FIFO order over a reordered master doc and warns with both orders', () => {
-  const s = makeOriginAndClones();
-  try {
-    const base = docWith(['head-slug', 'tail-slug']);
-    const parsed = parseQueue(base);
-    // The SAME rows, byte for byte, in the other order — an old-code reorder, not a row change.
-    const flipped = renderQueue(base, [...parsed.entries].reverse(), parsed.auditLines);
-
-    writeFileSync(join(s.A, 'landing-queue.md'), base);
-    execFileSync('git', ['-C', s.A, 'add', 'landing-queue.md']);
-    execFileSync('git', ['-C', s.A, 'commit', '-qm', 'coord(queue): pre-3973 table']);
-    execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
-    lq(s.B, ['migrate', '--no-tombstone', '--json']); // seed the ref from it
-
-    writeFileSync(join(s.A, 'landing-queue.md'), flipped);
-    execFileSync('git', ['-C', s.A, 'add', 'landing-queue.md']);
-    execFileSync('git', ['-C', s.A, 'commit', '-qm', 'coord(queue): old-code overtake']);
-    execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
-
-    // A reader whose origin/master is fresh refuses on exactly this (the D4 "a different row
-    // order" wording) — `status` fetches master, an ordinary write does not.
-    execFileSync('git', ['-C', s.B, 'fetch', '-q', 'origin', 'master']);
-    const blocked = spawnSync(process.execPath, [CLI, 'enqueue', 'blocked', '--lane', 'free'], {
-      cwd: s.B,
-      encoding: 'utf8',
-    });
-    assert.notEqual(blocked.status, 0, 'no silent merge: a reorder is a divergence too');
-    assert.match(blocked.stderr, /different row order/);
-
-    // … and the heal resolves it: nothing folded, the ref's order kept, master tombstoned, and
-    // the discarded order printed slug-by-slug beside the way to re-apply it.
-    const run = spawnSync(process.execPath, [CLI, 'migrate', '--json'], {
-      cwd: s.B,
-      encoding: 'utf8',
-    });
-    assert.equal(run.status, 0, run.stderr);
-    const healed = JSON.parse(run.stdout);
-    assert.equal(healed.folded, 0);
-    assert.equal(healed.auditFolded, 0);
-    assert.equal(healed.tombstoned, true);
-    assert.match(run.stderr, /differ in row order/);
-    assert.match(run.stderr, /ref \(kept\): head-slug, tail-slug/);
-    assert.match(run.stderr, /master:\s+tail-slug, head-slug/);
-    assert.match(run.stderr, /overtake <slug>/);
-    assert.match(run.stderr, /demote <slug>/);
-
-    assert.deepEqual(
-      JSON.parse(lq(s.B, ['status', '--json'])).entries.map((e) => e.slug),
-      ['head-slug', 'tail-slug'],
-      'the ref is the live FIFO — the heal never reorders it',
-    );
-    execFileSync('git', ['-C', s.A, 'fetch', '-q', 'origin']);
-    assert.equal(
-      isQueueTombstone(
-        execFileSync('git', ['-C', s.A, 'show', 'origin/master:landing-queue.md'], {
-          encoding: 'utf8',
-        }),
-      ),
-      true,
-      'still tombstoned — a reorder is reported, not a reason to leave two live transports',
-    );
-  } finally {
-    s.cleanup();
-  }
-});
-
-// Review round 3 (keys 9e10de / 35e276 / d80584 / 44d85f / 2ea1c8): the reorder report is NOT
-// gated on the rest of the fold being empty. A master doc that reordered the FIFO *and* carried
-// one extra row used to discard its order in silence, and an AUDIT-line reorder — which is what
-// the shared comparator faulted on, sending the operator here — was never mentioned at all.
-test('END TO END: migrate reports a discarded ROW order even when it also folds a master-only row', () => {
-  const s = makeOriginAndClones();
-  try {
-    const base = docWith(['head-slug', 'tail-slug']);
-    const parsed = parseQueue(base);
-    writeFileSync(join(s.A, 'landing-queue.md'), base);
-    execFileSync('git', ['-C', s.A, 'add', 'landing-queue.md']);
-    execFileSync('git', ['-C', s.A, 'commit', '-qm', 'coord(queue): pre-3973 table']);
-    execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
-    lq(s.B, ['migrate', '--no-tombstone', '--json']); // seed the ref from it
-
-    // An old-code session BOTH reordered the table and enqueued a row the ref never saw.
-    const extra = parseQueue(docWith(['late-slug'])).entries[0];
-    const both = renderQueue(base, [...parsed.entries].reverse().concat(extra), parsed.auditLines);
-    writeFileSync(join(s.A, 'landing-queue.md'), both);
-    execFileSync('git', ['-C', s.A, 'add', 'landing-queue.md']);
-    execFileSync('git', ['-C', s.A, 'commit', '-qm', 'coord(queue): old-code overtake + enqueue']);
-    execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
-
-    const run = spawnSync(process.execPath, [CLI, 'migrate', '--json'], {
-      cwd: s.B,
-      encoding: 'utf8',
-    });
-    assert.equal(run.status, 0, run.stderr);
-    const healed = JSON.parse(run.stdout);
-    assert.equal(healed.folded, 1, 'the master-only row is folded');
-    assert.equal(healed.tombstoned, true);
-    assert.match(run.stderr, /differ in row order/, 'the discarded order is SAID, fold or no fold');
-    assert.match(run.stderr, /ref \(kept\): head-slug, tail-slug/);
-    assert.match(run.stderr, /master:\s+tail-slug, head-slug, late-slug/);
-    assert.deepEqual(
-      JSON.parse(lq(s.B, ['status', '--json'])).entries.map((e) => e.slug),
-      ['head-slug', 'tail-slug', 'late-slug'],
-      'the ref keeps its own FIFO and appends what it lacked',
-    );
-  } finally {
-    s.cleanup();
-  }
-});
-
-test('END TO END: migrate reports a discarded AUDIT-LINE order, the one divergence with nothing to fold', () => {
-  const s = makeOriginAndClones();
-  try {
-    const audit = ['- 2026-09-12 — steal: a → head', '- 2026-09-13 — auto-demote: b → tail'];
-    const base = renderQueue(docWith(['only-slug']), parseQueue(docWith(['only-slug'])).entries, [
-      ...audit,
-    ]);
-    writeFileSync(join(s.A, 'landing-queue.md'), base);
-    execFileSync('git', ['-C', s.A, 'add', 'landing-queue.md']);
-    execFileSync('git', ['-C', s.A, 'commit', '-qm', 'coord(queue): pre-3973 table']);
-    execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
-    lq(s.B, ['migrate', '--no-tombstone', '--json']); // seed the ref from it
-
-    // Same rows, same audit LINES — only their order differs. Set-based folding finds nothing
-    // missing, so this run writes no commit at all; the warning is the whole output.
-    const flippedAudit = renderQueue(base, parseQueue(base).entries, [...audit].reverse());
-    writeFileSync(join(s.A, 'landing-queue.md'), flippedAudit);
-    execFileSync('git', ['-C', s.A, 'add', 'landing-queue.md']);
-    execFileSync('git', ['-C', s.A, 'commit', '-qm', 'coord(queue): old-code audit rewrite']);
-    execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
-
-    // It is a real divergence for every reader: the D4 refusal names it in its own words.
-    execFileSync('git', ['-C', s.B, 'fetch', '-q', 'origin', 'master']);
-    const blocked = spawnSync(process.execPath, [CLI, 'enqueue', 'blocked', '--lane', 'free'], {
-      cwd: s.B,
-      encoding: 'utf8',
-    });
-    assert.notEqual(blocked.status, 0);
-    assert.match(blocked.stderr, /different audit-line order/);
-
-    const run = spawnSync(process.execPath, [CLI, 'migrate', '--json'], {
-      cwd: s.B,
-      encoding: 'utf8',
-    });
-    assert.equal(run.status, 0, run.stderr);
-    const healed = JSON.parse(run.stdout);
-    assert.equal(healed.folded, 0);
-    assert.equal(healed.auditFolded, 0);
-    assert.equal(healed.tombstoned, true);
-    assert.match(run.stderr, /differ in audit-line order/);
-    assert.doesNotMatch(run.stderr, /ref \(kept\):/, 'no row list: the rows did not move');
-    // Round 4 (keys 00891a / cad6ef): the remediation matches the divergence. `overtake`/`demote`
-    // move queue ROWS, so advising them over a reshuffled audit region would change the live FIFO
-    // for history that carries no FIFO meaning.
-    assert.doesNotMatch(run.stderr, /overtake <slug>/);
-    assert.doesNotMatch(run.stderr, /demote <slug>/);
-    assert.match(run.stderr, /append-only history, not FIFO order/);
   } finally {
     s.cleanup();
   }

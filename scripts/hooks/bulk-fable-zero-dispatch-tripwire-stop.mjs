@@ -1,10 +1,12 @@
 #!/usr/bin/env node
+import { currentPlanIo, readPlanText } from '../coord/plan-reader-io.mjs';
 // scripts/hooks/bulk-fable-zero-dispatch-tripwire-stop.mjs — Stop hook (plan 1747).
 //
 // Mirrors the thin-orchestrator doctrine's own rule 4 (three consecutive
-// no-judgment delegations → a plan was mis-routed to fable, downgrade) but
+// no-judgment delegations → a plan was mis-routed to the orchestrator, downgrade) but
 // catches the OPPOSITE failure plan 1629's 2026-07-12 re-audit found: a
-// bulk-shaped fable plan that never delegates at ALL. Two known misses seed the
+// bulk-shaped Claude-lane plan that never delegates at ALL. (Until 2026-10-06, plan 4551,
+// this watched the fable lane only; the sonnet and fable lanes are now one `claude` lane.) Two known misses seed the
 // tuning:
 //   - 1707 (price-write-seam-allowlist-burn-down, "27 active (non-archive)
 //     holdouts") — 0 dispatches, 63 combined Bash+Edit before finishing.
@@ -48,7 +50,7 @@
 // DISPATCH_TOOLS purely for forward/backward compat with the doctrine's own
 // wording (plan 1629) — harmless since it never matches here today.
 //
-// FABLE-PLAN DETECTION (the "closest deterministic approximation" the plan
+// CLAUDE-LANE-PLAN DETECTION (the "closest deterministic approximation" the plan
 // authorizes when a fully reliable signal isn't available): a normal
 // pickup-plan worktree's branch is `worktree-<id>-<slug>`, and its plan file is
 // `docs/superpowers/plans/in-progress/<id>-<slug>.md` (verified against this
@@ -63,7 +65,7 @@
 // non-`worktree-`-prefixed branch (master, a hand-named branch) does NOT match
 // the id-extraction regex and is SKIPPED ENTIRELY — this hook never fires
 // there. That's intentional, not an oversight: a batch-train car runs small
-// SONNET-drainable plans (not the standalone execModel:fable sessions this
+// small plans (not the standalone Claude-lane sessions this
 // tripwire targets), so under-detecting there costs nothing this plan is
 // scoped to catch.
 //
@@ -89,8 +91,10 @@ import {
   readFileByteRange,
   OPT_IN_ROOTS,
 } from './lib/loader-common.mjs';
-import { readFrontmatterScalar, readH1 } from '../coord/build-index-lib.mjs';
-import { readExecModel } from '../coord/lint-filename-execmodel-drift.mjs';
+import { readFrontmatterScalar, readH1, findPlanFileById } from '../coord/build-index-lib.mjs';
+import { readExecModel } from '../coord/build-index-lib.mjs';
+import { canonicalExecLane } from '../coord/exec-model-default-lib.mjs';
+import { execLaneEntry } from '../coord/exec-lanes.mjs';
 import { slugFromBranch } from '../coord/redgreen-lib.mjs';
 import { loadCoordConfig } from '../coord/coord-config.mjs';
 
@@ -163,23 +167,24 @@ export function planIdFromBranch(branch) {
 // Locate `<id>-*.md` under docs/superpowers/plans/in-progress/ (the normal case for a
 // session actively executing), falling back to ready/ (a session that hasn't been
 // claim-moved yet). null if neither has it. `readDir` is injectable for tests.
-export function findPlanFile(id, repoRoot = REPO_ROOT, readDir = readdirSync) {
-  for (const status of ['in-progress', 'ready']) {
-    const dir = join(repoRoot, 'docs', 'superpowers', 'plans', status);
-    let files;
-    try {
-      files = readDir(dir);
-    } catch {
-      continue;
-    }
-    const hit = files.find((f) => f.startsWith(`${id}-`) && f.endsWith('.md'));
-    if (hit) return join(dir, hit);
-  }
-  return null;
+export function locatePlanFile(id, repoRoot = REPO_ROOT, readDir = readdirSync) {
+  const plansRoot = join(repoRoot, 'docs', 'superpowers', 'plans');
+  const hit = findPlanFileById({
+    id,
+    folders: ['in-progress', 'ready'],
+    readdir: (segments) => {
+      try {
+        return readDir(join(plansRoot, ...segments), { withFileTypes: true });
+      } catch {
+        return [];
+      }
+    },
+  });
+  return hit ? join(plansRoot, hit.rel) : null;
 }
 
 // The full detection: is `cwd` (a git checkout) currently on a standard pickup-plan
-// worktree branch whose claimed plan is execModel:fable AND bulk-shaped? Returns
+// worktree branch whose claimed plan is on the Claude lane AND bulk-shaped? Returns
 // `{ id, planPath }` or null. Every dependency is injectable so tests never shell out
 // to real git or touch the real plan tree.
 //
@@ -212,21 +217,36 @@ export function detectBulkFablePlan(
   }
   const id = planIdFromBranch(branch);
   if (!id) return null; // not a standard single-plan worktree — documented limitation
-  const planPath = findPlanFile(id, repoRoot, readDir);
+  const io = !gitBranch && readDir === readdirSync ? currentPlanIo(repoRoot) : null;
+  const planPath = io
+    ? io
+        .list('docs/superpowers/plans', { recursive: true })
+        .find((p) => /\/(?:in-progress|ready)\//.test(p) && p.split('/').pop().startsWith(`${id}-`))
+    : locatePlanFile(id, repoRoot, readDir);
   if (!planPath) return null;
   let content;
   try {
-    content = readFile(planPath);
+    content = io ? readPlanText(io, planPath) : readFile(planPath);
   } catch {
     return null;
   }
-  // Plan 3341: this tripwire is fable-ONLY by design, and `execModel: sol` is deliberately
+  // Plan 3341: this tripwire is Claude-lane-ONLY by design, and `execModel: sol` is deliberately
   // NOT admitted here. A sol plan's cheap workers are `codex exec` dispatches, not Task/Agent
   // subagents, so a zero-Sonnet-subagent count is the EXPECTED steady state on that lane —
   // admitting it would fire this tripwire on every sol plan that ran exactly as intended.
   // The sol lane's own escape valve is the >2-rework-round cap, not this hook. Recorded here
   // rather than left silent so the omission reads as a decision instead of an oversight.
-  if (readExecModel(content) !== 'fable') return null; // not an execModel:fable plan
+  // Plan 4551: the lane is read through `canonicalExecLane`, so a plan stamped `claude`, a
+  // grandfathered `sonnet` / `fable`, or unstamped is admitted; `sol` is not. An unreadable
+  // stamp fails open (this is a Stop hook).
+  let lane;
+  try {
+    lane = canonicalExecLane(readExecModel(content));
+  } catch {
+    return null;
+  }
+  // plan 5364: the table's `bulkTripwire` flag (true for the claude lane only), not a name compare.
+  if (!execLaneEntry(lane)?.bulkTripwire) return null; // not a tripwire lane
   // Plan 1753: a structured `bulkShaped: true` frontmatter stamp (spec-pass/mint-set, on the
   // plan-1668 `loop:` precedent) wins outright when present — checked BEFORE the prose
   // heuristic below, which stays as the unchanged fallback for unstamped/legacy plans. Only
@@ -234,7 +254,7 @@ export function detectBulkFablePlan(
   // through to isBulkShaped unchanged — no suppression semantics, one-way signal only.
   if (readFrontmatterScalar(content, 'bulkShaped') === 'true') return { id, planPath };
   const combined = `${readFrontmatterScalar(content, 'summary')}\n${readH1(content)}`;
-  if (!isBulkShaped(combined)) return null; // fable, but not bulk-shaped — not this tripwire's target
+  if (!isBulkShaped(combined)) return null; // Claude lane, but not bulk-shaped — not this tripwire's target
   return { id, planPath };
 }
 
@@ -399,6 +419,26 @@ export function tallyToolUseCached(
   };
 }
 
+// Both cached halves are meaningful only for the transcript they were built from: the tally
+// (scannedBytes / inlineCount / dispatchCount, stamped tallyTranscriptPath) and the plan
+// detection (detectionComputed / detection, stamped detectionTranscriptPath — a resumed or
+// forked session can carry a different plan under the same session_id). Each half whose stamp
+// is missing (older shape) or names another transcript is discarded independently, so the next
+// Stop recounts / re-detects for the new file.
+export function discardTallyForOtherTranscript(state, transcriptPath) {
+  if (!state) return state;
+  let next = state;
+  if (next.tallyTranscriptPath !== transcriptPath) {
+    const { scannedBytes, inlineCount, dispatchCount, tallyTranscriptPath, ...rest } = next;
+    next = rest;
+  }
+  if (next.detectionTranscriptPath !== transcriptPath) {
+    const { detectionComputed, detection, detectionTranscriptPath, ...rest } = next;
+    next = rest;
+  }
+  return next;
+}
+
 // Per-session "already warned" marker cache, plus the F7/F8 { scannedBytes,
 // inlineCount, dispatchCount, detectionComputed, detection } state file (E1) — both
 // live under this hook's OWN root, the same tmpdir-marker-dir pattern the wiki loaders
@@ -442,7 +482,7 @@ function saveState(markerDir, state) {
 
 export function buildWarning(planId, inlineCount) {
   return (
-    `[bulk-fable-zero-dispatch-tripwire] This execModel:fable session (plan ${planId}) looks ` +
+    `[bulk-fable-zero-dispatch-tripwire] This Claude-lane session (plan ${planId}) looks ` +
     `bulk-shaped (its summary/H1 matches "batch" / "N items…" / "corpus" / "sweep") and has run ` +
     `${inlineCount} inline Bash/Read/Edit/Write ops with ZERO Agent/Task dispatches (threshold ` +
     `${THRESHOLD}). This mirrors the plan-1629 finding on plans 1707/1674 — consider whether the ` +
@@ -483,6 +523,12 @@ function main() {
     if (stateDirty) saveState(markerDir, state);
   };
 
+  const transcriptPath = payload?.transcript_path ?? payload?.transcriptPath ?? '';
+  // Both cached halves are only valid for the transcript they were built from (a resumed or
+  // forked session can hand this hook a different transcript_path, and plan, under the same
+  // session_id).
+  if (transcriptPath) state = discardTallyForOtherTranscript(state, transcriptPath);
+
   // F8 — cache branch/plan detection once per session: a git rev-parse + two
   // readdirSync + a plan-file read/parse are otherwise identical turn-over-turn
   // (branch + claimed plan don't change mid-session).
@@ -491,12 +537,16 @@ function main() {
     info = state.detection; // may legitimately be null — a cached "not a bulk-fable plan"
   } else {
     info = detectBulkFablePlan(process.cwd()) || null;
-    state = { ...(state || {}), detectionComputed: true, detection: info };
+    state = {
+      ...(state || {}),
+      detectionComputed: true,
+      detection: info,
+      detectionTranscriptPath: transcriptPath,
+    };
     stateDirty = true;
   }
   if (!info) return flush();
 
-  const transcriptPath = payload?.transcript_path ?? payload?.transcriptPath ?? '';
   // F9: no existsSync guard here — a nonexistent/unreadable transcript already
   // fails open via tallyToolUseCached's own null-on-read-failure below.
   if (!transcriptPath) return flush();
@@ -511,6 +561,7 @@ function main() {
     scannedBytes: counted.scannedBytes,
     inlineCount: counted.inline,
     dispatchCount: counted.dispatch,
+    tallyTranscriptPath: transcriptPath,
   };
   stateDirty = true;
   flush(); // the one write for this Stop (detection merge + tally together)

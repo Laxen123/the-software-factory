@@ -9,7 +9,7 @@ import {
   LEGACY_COORD_PREFIX,
   CLAIM_PREFIX,
   LEGACY_CLAIM_PREFIX,
-  CLAIM_GLOBS,
+  CLAIM_GLOB,
   PROBE_PREFIX,
   PROBE_GLOB,
   isProbeRef,
@@ -28,6 +28,7 @@ import {
   claimIsHeld,
   releaseStrategyFor,
   parseClaimLsRemote,
+  parseClaimLsRemoteEntries,
 } from './coord-refs.mjs';
 import { buildClaimMessage, parseClaimMessage } from './claim-plan-lib.mjs';
 
@@ -51,19 +52,17 @@ test('claimRef accepts a bare id or a full plan basename', () => {
 test('legacy names are still constructible — the dual-read window needs them', () => {
   assert.equal(legacyClaimRef('3756'), 'refs/claims/3756');
   assert.equal(legacyCoordRef('session-counter'), 'refs/coord/session-counter');
-  assert.deepEqual(claimRefCandidates('3756'), [
-    'refs/heads/coord/claims/3756',
-    'refs/claims/3756',
-  ]);
+  // plan 5364: the claim readers no longer try the legacy namespace.
+  assert.deepEqual(claimRefCandidates('3756'), ['refs/heads/coord/claims/3756']);
   assert.deepEqual(coordRefCandidates('spec-sweep-lock'), [
     'refs/heads/coord/spec-sweep-lock',
     'refs/coord/spec-sweep-lock',
   ]);
 });
 
-test('candidate order is new-namespace-first, and the globs match it', () => {
-  assert.equal(claimRefCandidates('900')[0], claimRef('900'));
-  assert.deepEqual([...CLAIM_GLOBS], [`${CLAIM_PREFIX}*`, `${LEGACY_CLAIM_PREFIX}*`]);
+test('the claim candidate and the claim glob are the branch-shaped namespace only', () => {
+  assert.deepEqual(claimRefCandidates('900'), [claimRef('900')]);
+  assert.equal(CLAIM_GLOB, `${CLAIM_PREFIX}*`);
 });
 
 test('coordRef rejects an empty name and tolerates stray slashes', () => {
@@ -98,11 +97,11 @@ test('a probe ref still counts as isCoordRef, so its push skips the gate battery
 
 // --- classification -------------------------------------------------------------
 
-test('planIdFromClaimRef reads BOTH namespaces and canonicalises leading zeros', () => {
+test('planIdFromClaimRef reads the claim namespace and canonicalises leading zeros', () => {
   assert.equal(planIdFromClaimRef('refs/heads/coord/claims/3756'), '3756');
-  assert.equal(planIdFromClaimRef('refs/claims/3756'), '3756');
+  // plan 5364: a legacy refs/claims ref is no longer a claim ref to any reader.
+  assert.equal(planIdFromClaimRef('refs/claims/3756'), null);
   // reconcile-drain-markers.mjs used to strip these itself; the rule lives here now.
-  assert.equal(planIdFromClaimRef('refs/claims/0365'), '365');
   assert.equal(planIdFromClaimRef('refs/heads/coord/claims/0365'), '365');
 });
 
@@ -247,24 +246,65 @@ test('release strategy is chosen by the ref NAMESPACE, not by the environment', 
 
 // --- ls-remote parsing -----------------------------------------------------------
 
-test('parseClaimLsRemote reads both namespaces out of one ls-remote sweep', () => {
+test('parseClaimLsRemote reads the claim namespace out of one ls-remote sweep', () => {
   const out = [
     `aaaaaaa\t${CLAIM_PREFIX}3756`,
-    `bbbbbbb\t${LEGACY_CLAIM_PREFIX}3722`,
     `ccccccc\trefs/heads/master`,
     `ddddddd\t${COORD_PREFIX}session-counter`,
     '',
   ].join('\n');
-  assert.deepEqual(parseClaimLsRemote(out), { 3756: 'aaaaaaa', 3722: 'bbbbbbb' });
+  assert.deepEqual(parseClaimLsRemote(out), { 3756: 'aaaaaaa' });
 });
 
-test('when a plan has a ref in BOTH namespaces the new one is the live lock', () => {
-  const out = [`legacysha\t${LEGACY_CLAIM_PREFIX}3756`, `newsha\t${CLAIM_PREFIX}3756`].join('\n');
-  assert.deepEqual(parseClaimLsRemote(out), { 3756: 'newsha' });
+test('parseClaimLsRemote ignores a legacy refs/claims ref (plan 5364: origin holds none)', () => {
+  const out = [`legacysha\t${LEGACY_CLAIM_PREFIX}3756`, `newsha\t${CLAIM_PREFIX}3722`].join('\n');
+  assert.deepEqual(parseClaimLsRemote(out), { 3722: 'newsha' });
 });
 
 test('parseClaimLsRemote tolerates junk, blank lines and empty input', () => {
   assert.deepEqual(parseClaimLsRemote(''), {});
   assert.deepEqual(parseClaimLsRemote(null), {});
   assert.deepEqual(parseClaimLsRemote('garbage\n\n   \nonefield\n'), {});
+});
+
+test('parseClaimLsRemote canonicalises padded ids and skips unparseable suffixes', () => {
+  const refs = [CLAIM_PREFIX + '015', CLAIM_PREFIX + '0365', CLAIM_PREFIX + 'foo'];
+  const out = refs.map((ref, i) => `sha${i}\t${ref}`).join('\r\n');
+  assert.deepEqual(parseClaimLsRemote(out), { 15: 'sha0', 365: 'sha1' });
+});
+
+test('parseClaimLsRemoteEntries: ignores a legacy ref; a padded or unparseable ref keeps raw (plan 5364)', () => {
+  const out = [
+    `legacysha\t${LEGACY_CLAIM_PREFIX}3756`,
+    `s1\t${CLAIM_PREFIX}0365`,
+    `s2\t${CLAIM_PREFIX}3722`,
+    `s3\t${CLAIM_PREFIX}foo`,
+    `s4\trefs/heads/master`,
+    'junk',
+  ].join('\n');
+  assert.deepEqual(parseClaimLsRemoteEntries(out), [
+    { sha: 's1', ref: `${CLAIM_PREFIX}0365`, raw: '0365', id: '365' },
+    { sha: 's2', ref: `${CLAIM_PREFIX}3722`, raw: '3722', id: '3722' },
+    { sha: 's3', ref: `${CLAIM_PREFIX}foo`, raw: 'foo', id: null },
+  ]);
+  assert.deepEqual(parseClaimLsRemoteEntries(null), []);
+});
+
+test('commitOnEmptyTree materializes a tree and optionally attaches a parent', async () => {
+  const { commitOnEmptyTree } = await import('./coord-refs.mjs');
+  for (const parent of [undefined, 'parent-sha']) {
+    const calls = [];
+    const result = commitOnEmptyTree(
+      (args, input) => {
+        calls.push([args, input]);
+        return args[0] === 'mktree' ? 'tree-sha\n' : 'commit-sha\n';
+      },
+      { parent, message: 'payload' },
+    );
+    assert.equal(result, 'commit-sha');
+    assert.deepEqual(calls, [
+      [['mktree'], ''],
+      [['commit-tree', 'tree-sha', ...(parent ? ['-p', parent] : []), '-m', 'payload'], undefined],
+    ]);
+  }
 });

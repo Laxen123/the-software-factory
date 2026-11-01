@@ -166,6 +166,43 @@ export function processStartTime(pid) {
   return fields ? fields[19] : null;
 }
 
+// isPidAlive — the ONE no-signal pid-liveness probe (plan 5383). heal-main, landing-queue and
+// worktree-lock each carried their own `process.kill(pid, 0)` copy; they now all call this.
+// Returns true (alive), false (proved dead) or null (no usable pid: absent, non-numeric, <= 0).
+//
+// `kill(pid, 0)` sends no signal. ESRCH is the one unambiguous "no such process"; EPERM means the
+// pid exists under another user, so it is alive. Any OTHER error is unprovable, and the callers
+// need opposite directions for it, so `otherErrorMeans` picks: true (default) for the lock and
+// queue sites, where a false DEAD steals a live holder's slot; false for heal-main's abandoned-
+// rebase reclaim, which leans toward reclaiming.
+//
+// `startTime` is the identity half `kill(pid, 0)` cannot supply: the OS recycles pid numbers, so
+// a crashed holder's pid can probe alive forever. When the caller recorded the holder's start time
+// (processStartTime above) and the pid's start time now reads differently, the pid belongs to a
+// different process and the holder is dead. An absent `startTime`, or a host where the current
+// one is unreadable (null), leaves the bare liveness answer unchanged.
+export function isPidAlive({
+  pid,
+  startTime,
+  otherErrorMeans = true,
+  _kill = (p, s) => process.kill(p, s),
+  _startTimeOf = processStartTime,
+} = {}) {
+  const n = typeof pid === 'number' || typeof pid === 'string' ? Number(pid) : NaN;
+  if (!Number.isInteger(n) || n <= 0) return null;
+  try {
+    _kill(n, 0);
+  } catch (err) {
+    if (err?.code === 'ESRCH') return false;
+    if (err?.code !== 'EPERM') return otherErrorMeans;
+  }
+  if (startTime != null) {
+    const now = _startTimeOf(n);
+    if (now != null && String(now) !== String(startTime)) return false;
+  }
+  return true;
+}
+
 // procStatFields(pid)[0] is the /proc stat state field. A force-killed
 // descendant that gets reparented onto a NON-REAPING pid 1 (plain `node
 // --test` in Docker, no init) never gets wait()ed and stays in the table
@@ -598,10 +635,10 @@ function resolveWin32Command(cmd, cwd) {
   const exts = (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
   for (const dir of dirs) {
     const base = dir === null ? resolvePath(cwd ?? process.cwd(), cmd) : join(dir, cmd);
-    if (extname(base) && existsSync(base)) return base;
+    if (extname(base) && existsSync(base)) return base; // module-graph: non-repo-read PATH/PATHEXT executable probe, an existence check on a host binary
     for (const ext of exts) {
       const candidate = base + ext;
-      if (existsSync(candidate)) return candidate;
+      if (existsSync(candidate)) return candidate; // module-graph: non-repo-read PATH/PATHEXT executable probe, an existence check on a host binary
     }
   }
   return null;

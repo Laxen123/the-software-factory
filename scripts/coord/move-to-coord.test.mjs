@@ -1,3 +1,5 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/coord/move-to-coord.test.mjs — tests for the step-4 batch-move codemod.
 //
 // Deliberately never moves a REAL scripts/ module (plan 3962 § Phase 2 build brief): every
@@ -8,7 +10,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
-  mkdtempSync,
+  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -26,6 +28,9 @@ import {
   planMove,
   RefusalError,
 } from './move-to-coord.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // x.mjs's entry point returns 3 (not 0) so the shim test proves the real exit code propagates
 // through, rather than merely observing an always-zero happy path.
@@ -132,6 +137,25 @@ test('importer staying at scripts/ gets its specifier rewritten to ./coord/<name
     const content = readFileSync(join(scriptsDir, 'stay.mjs'), 'utf8');
     assert.match(content, /from '\.\/coord\/x\.mjs'/);
     assert.equal(statSyncSafe(join(scriptsDir, 'coord', 'x.mjs')), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a ?query / #hash suffix survives the rewrite; an unmoved target stays byte-identical', () => {
+  const { root, scriptsDir } = buildFixture();
+  try {
+    const src =
+      `export async function a() {\n  return import('./x.mjs?fresh-first');\n}\n` +
+      `export async function b() {\n  return import('./stay.mjs?keep');\n}\n` +
+      `import { main } from './x.mjs#frag';\n`;
+    writeFileSync(join(scriptsDir, 'cachebust.mjs'), src);
+    const plan = planMove({ modules: ['scripts/x.mjs'], scriptsDir, repoRoot: root });
+    applyMove(plan, { dryRun: false });
+    const content = readFileSync(join(scriptsDir, 'cachebust.mjs'), 'utf8');
+    assert.match(content, /import\('\.\/coord\/x\.mjs\?fresh-first'\)/);
+    assert.match(content, /from '\.\/coord\/x\.mjs#frag'/);
+    assert.match(content, /import\('\.\/stay\.mjs\?keep'\)/); // unmoved target: untouched
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -371,15 +395,16 @@ test('the CLI defaults to dry-run and only writes with --apply', () => {
   // parameter to hand it), so this points at a small real module purely to exercise the CLI's
   // own default-to-dry-run wiring — it must never be able to touch the real tree either way.
   //
-  // The target is deliberately a module OUTSIDE this program's move set (test-path-assert.mjs is
-  // a generic, node:-only leaf lib every checkout ships at the top level): it used to be
-  // ansi-colors.mjs, which this plan's own Phase 2 then moved to scripts/coord/, breaking the
+  // The target is deliberately a module OUTSIDE this program's move set (verify-mobile-watched.mjs
+  // is a permanent root ENTRY in root-entry-allowlist.json with only node: imports): it used to
+  // be ansi-colors.mjs, which this plan's own Phase 2 then moved to scripts/coord/, breaking the
   // test on the very change it is meant to survive; then hobby-env.mjs (plan 3958: a vetapp-only
-  // env loader the public coord-kit never ships). A CLI-wiring test must not name a module the
+  // env loader the public coord-kit never ships); then test-path-assert.mjs, which the scripts
+  // root carve (plan 5063 Group 7) moved. A CLI-wiring test must not name a module the
   // program is about to relocate, or one that only exists in one checkout.
-  const TARGET = join('scripts', 'test-path-assert.mjs');
+  const TARGET = join('scripts', 'verify-mobile-watched.mjs');
   const before = readFileSync(TARGET, 'utf8');
-  const exitCode = main(['scripts/test-path-assert.mjs']);
+  const exitCode = main(['scripts/verify-mobile-watched.mjs']);
   assert.equal(exitCode, 0);
   const after = readFileSync(TARGET, 'utf8');
   assert.equal(after, before);
@@ -405,3 +430,56 @@ function statSyncSafe(p) {
     return false;
   }
 }
+
+test('project layer dry-run reports its destination without writing', () => {
+  const t = buildFixture();
+  try {
+    const parsed = parseArgs(['--layer', 'project', '--dry-run', 'scripts/x.mjs']);
+    const plan = planMove({ ...parsed, scriptsDir: t.scriptsDir, repoRoot: t.root });
+    assert.match(formatPlanReport(plan), /scripts[\\/]project[\\/]x\.mjs/);
+    applyMove(plan);
+    assert.equal(existsSync(join(t.scriptsDir, 'project', 'x.mjs')), false);
+    assert.equal(readFileSync(join(t.scriptsDir, 'x.mjs'), 'utf8'), X_MJS);
+  } finally {
+    rmSync(t.root, { recursive: true, force: true });
+  }
+});
+
+test('project layer writes a project shim and rebases the moved module imports', () => {
+  const t = buildFixture();
+  try {
+    writeFileSync(
+      join(t.scriptsDir, 'outside-import.mjs'),
+      OUTSIDE_IMPORT_MJS.replace('export function callRun', 'export function main'),
+    );
+    const parsed = parseArgs([
+      '--layer',
+      'project',
+      'scripts/outside-import.mjs',
+      '--shim',
+      'outside-import',
+    ]);
+    const plan = planMove({ ...parsed, scriptsDir: t.scriptsDir, repoRoot: t.root });
+    applyMove(plan, { dryRun: false });
+    assert.match(
+      readFileSync(join(t.scriptsDir, 'outside-import.mjs'), 'utf8'),
+      /from '\.\/project\/outside-import\.mjs'/,
+    );
+    assert.match(
+      readFileSync(join(t.scriptsDir, 'project', 'outside-import.mjs'), 'utf8'),
+      /from '\.\.\/stay\.mjs'/,
+    );
+  } finally {
+    rmSync(t.root, { recursive: true, force: true });
+  }
+});
+
+test('layer defaults to coord and refuses invalid or missing values', () => {
+  assert.equal(parseArgs(['scripts/x.mjs']).layer, 'coord');
+  assert.throws(() => parseArgs(['--layer', 'other']), /layer.*coord.*project/);
+  assert.throws(() => parseArgs(['--layer']), /layer.*coord.*project/);
+  assert.throws(
+    () => planMove({ modules: ['scripts/x.mjs'], layer: 'other' }),
+    /layer.*coord.*project/,
+  );
+});

@@ -1,3 +1,5 @@
+import { scrubGitRepoSelectors } from '../coord/child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/test-helpers/worktree-lock-repo.mjs — the shared real-git repo + linked-worktree
 // fixture for the worktree index.lock self-heal suites (plan 1100 / plan 2465).
 //

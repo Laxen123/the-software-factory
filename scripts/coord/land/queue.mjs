@@ -1,101 +1,19 @@
-// scripts/coord/land/queue.mjs — plan 3961 T3.3: the land spine's queue lifecycle, moved out
-// of scripts/done-worktree.mjs behaviour-identical (parity proven by this migration's
-// parity-test suite against committed goldens, plus the full legacy test suite, both unchanged
-// by this move).
+// plan 5282: the queue only WAITS. Everything that used to run while a land waited or before it
+// enqueued — the detached keep-hot `--prep` dispatch and watcher auto-spawn, the queue-waiter
+// pre-convergence rebase, the pre-queue freshen and the pre-gate rebase with their sync pin — is
+// deleted with the rebase machinery. A land reaches the queue already merge-tested against
+// origin/master (spine.mjs), and the merge at the head takes the branch as it stands.
 //
-// WHAT THIS MODULE OWNS. The landing-queue lifecycle: the FIFO enqueue-and-wait loop
-// (queueEnqueueAndGate) and its heartbeat/discovery helpers, the waiter-side auto-recovery
-// ladder (demote/steal/overtake/reap, as data in RECOVERY_VERBS + the pure
-// recoveryLadderForTick), the speculative background dispatch a waiting land fires while it
-// waits (dispatchLandPrep, autoSpawnQueueWatcher), the pre-queue opportunistic freshen
-// (preQueueFreshen), the requeue-to-tail / dequeue-for-rework halts and their shared
-// land-attempt sidecar (landAttemptPath / readLandAttempt / writeLandAttempt and the
-// migration/holding/mark-in-land bookkeeping around them), and the at-head acquisition stamp
-// (markHeadAcquired). It is generic — no project-specific vocabulary anywhere in this file.
-//
-// HOW THIS MODULE REACHES THE REST OF THE WORLD. A non-test module under scripts/coord/ may
-// import only scripts/coord/** and node: builtins (Rule 3,
-// docs/coord/scripts-layout.md) — so every one of the plain scripts/*.mjs modules
-// this code used to reach directly is instead read off the bound dependency container,
-// `landDeps()` (scripts/coord/land/deps.mjs), AT CALL TIME, inside each function — never at
-// module top level. `D` (this module's convention: `const D = landDeps();` as the first line of
-// every function that needs it) is the same one-letter binding every other
-// scripts/coord/land/*.mjs core module uses for the same reason. `chunk-gate.mjs` is a SIBLING
-// core module under scripts/coord/land/ (moved there at T2.0a), so `chunkGateConfig` /
-// `preQueueFreshenStandDown` are imported from it directly, no container needed.
-//
-// THE `spine` GROUP. Ten functions this move's cluster calls join `spine` here, none of them
-// for the private-state reason T3.1/T3.2's own spine members carry — each is simply a spine-
-// resident helper with a call site OUTSIDE this move's cluster too, so it cannot move with it:
-// `readResultSidecar` (tryReclaimStrandedLandLock's own caller — the staleness-reclaim status
-// read — plus two main() call sites); `nowIso` (a trivial DRY-aware timestamp, but read at two
-// unrelated spine sites besides this move's enq()); `logSyncSkipped`, `repinAndReprove`,
-// `tryRebase`, `trySkipSync`, and `worktreeMutationKind` (preQueueFreshen's own sync/rebase
-// helpers — every one of them is ALSO the at-head rebase's own machinery, called from main()
-// well outside this cluster); and `landingBoardSlug` (releaseHeadTenureAfterRequeue's
-// board-row-slug resolver, ALSO called by `releaseMutexIfHeld`'s own board-demote and by
-// main()'s LANDING stamp). None of these move to a core module: they are added to the container
-// so a core module can still call them, at call time, without importing done-worktree.mjs.
-//
-// Two of those ten LEFT the group again one step later: plan 3961 T3.4b carved
-// `preconvergeProbe` and `attemptPreconverge` into queue-probe.mjs together with the private
-// `_preconvergeCache` the probe closes over, so queueEnqueueAndGate reaches both as SIBLING
-// imports now rather than through the container.
-//
-// `PREP_LOG_MAX_BYTES` and `SYNC_SITE` are NOT added to any group: they are
-// small literal constants dispatchLandPrep/autoSpawnQueueWatcher and preQueueFreshen read
-// structurally (by member, never by reference identity), so plan 3961 T3.1's own precedent
-// (scripts/gpt-review.mjs ~290) applies — duplicate the literal here with a comment naming the
-// spine constant it must stay byte-identical to, rather than thread it through the container.
-//
-// A MODULE-LEVEL EXCEPTION TO THE `const D` CONVENTION. `RECOVERY_VERBS` is data — a
-// module-level `const`, not a function — so there is no enclosing function body for a
-// `const D = landDeps();` to live in. Its four `localEligible` predicates call `landDeps()`
-// inline instead (`landDeps().landingQueueLib.demoteLocallyEligible(…)` and its three
-// siblings); each predicate only actually RUNS at poll time, long after done-worktree.mjs's
-// own `bindLandDeps()` call, so the lazy read is exactly as safe as the usual `const D` idiom —
-// it just cannot borrow that idiom's name.
-//
-// EXPORTS. `tryReclaimStrandedLandLock`, `dequeueQueueIfHeld`, `queueHeartbeat`,
-// `heartbeatDiscoveredQueueSlot`, `makeQueueHeartbeatStamper`, `markQueueHolding`,
-// `preQueueFreshen`, `queueEnqueueAndGate`, `landAttemptPath`, `readLandAttempt`,
-// `writeLandAttempt`, `queueStatusView`, `dequeueForRework`, and `requeueOnConflictOrReturn`
-// are called by done-worktree.mjs itself (imported back below its own `spine` group). Ten of
-// these (`tryReclaimStrandedLandLock`, `dequeueQueueIfHeld`, `queueHeartbeat`,
-// `heartbeatDiscoveredQueueSlot`, `markQueueHolding`, `queueEnqueueAndGate`, `preQueueFreshen`,
-// `queueStatusView`, `dequeueForRework`, `requeueOnConflictOrReturn`) were NOT exported in the
-// spine (plain module-private functions with an external caller elsewhere in the same file);
-// `export` is added to each as the one mechanical exception the "byte-identical except…" rule
-// below already names. `queueViewShowsRealSlot`, `recentEnqueueAttempt`,
-// `RECOVERY_VERBS`, and `recoveryLadderForTick` have NO spine caller of their own — they are
-// exported ONLY because the legacy module's own test suite imports them directly (a deliberate,
-// temporary re-export from done-worktree.mjs; T4 moves those test cases into this module's own
-// queue.test.mjs and drops it). `dequeueQueueIfHeld` is ALSO imported directly by
-// scripts/coord/land/close-out.mjs (a sibling core module reaching another core module's export
-// — no container needed for that reach). Everything else here is module-private.
-//
-// A PURE MOVE. Every moved function is byte-identical to its done-worktree.mjs original apart
-// from the mechanical container-access rewrites (`L.foo(` → `D.L.foo(`, `DRY` → `D.env.DRY`,
-// `node(` → `D.spawn.node(`, and so on), the `export` keyword added to the ten functions named
-// above, and the `const D = landDeps();` first line every function that needs the container
-// gained — no renames, no reordering, no incidental fixes. Every comment moved with its
-// function; they carry the plan history that explains the code.
+// Rule 3 (docs/coord/scripts-layout.md): a non-test module under scripts/coord/ imports only
+// scripts/coord/** and node: builtins, so every plain scripts/*.mjs module this code needs is
+// read off the bound dependency container, `landDeps()` (deps.mjs), at call time. RECOVERY_VERBS
+// is module-level data, so its four `localEligible` predicates call `landDeps()` inline — each
+// runs only at poll time, long after done-worktree.mjs's own `bindLandDeps()` call.
 
-import { existsSync, closeSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { landDeps } from './deps.mjs';
-import { chunkGateConfig, preQueueFreshenStandDown } from './chunk-gate.mjs';
-// plan 3961 T3.4: worktreeLockFor moved to head-lock.mjs — a sibling-core-module reach, no
-// container needed (it LEFT the `spine` deps-container group with that same move; see deps.mjs's
-// own comment).
-import { worktreeLockFor } from './head-lock.mjs';
-// plan 3961 T3.4b: preconvergeProbe/attemptPreconverge moved to queue-probe.mjs — a
-// sibling-core-module reach, no container needed (they LEFT the `spine` deps-container group with
-// that same move; see deps.mjs's own comment).
-import { preconvergeProbe, attemptPreconverge } from './queue-probe.mjs';
-// plan 3961 T3.6: trySkipSync/tryRebase/worktreeMutationKind/logSyncSkipped moved to
-// rebase-sync.mjs — a sibling-core-module reach, no container needed (they LEFT the `spine`
-// deps-container group with that same move; see deps.mjs's own comment).
-import { trySkipSync, tryRebase, worktreeMutationKind, logSyncSkipped } from './rebase-sync.mjs';
+import { ageMinutes } from '../excl-lock.mjs';
+import { currentPlanIo } from '../plan-store-ref.mjs';
 
 // plan 4066 task 0: the member-level container-read manifest for this module — see
 // preflight.mjs's own CONTAINER_READS comment for what asserts it and when, and
@@ -105,135 +23,43 @@ export const CONTAINER_READS = Object.freeze({
   L: Object.freeze([
     'EXCLUSIVE_LANE',
     'LAND_EVENT_KINDS',
-    'PRECONVERGE_POS',
+    'NEAR_HEAD_POS',
     'REQUEUE_MAX',
     'SEAM',
-    'SPECULATIVE_POS',
     'buildPlanIdIndex',
     'conflictTallyTotal',
     'eventKindForReason',
     'freshTallies',
+    'headHoldMinutes',
     'isRowAbsentError',
-    'landGatesProvenPushEnv',
     'normalizeTallies',
-    'parseLockStatusLine',
-    'preconvergeConflictNote',
-    'preconvergeConflictReason',
     'queueWaitAtHeadReason',
-    'queueWaitChunkConflictReason',
     'queueWaitChunkReason',
     'queueWaitReason',
-    'rebaseSeam',
     'requeueTrip',
     'requeuedReason',
-    'shouldAutoSpawnWatcher',
-    'shouldDispatchLandPrep',
-    'staleLandLockReclaimable',
   ]),
   buildIndexLib: Object.freeze(['isHighPriorityTier']),
-  coordGit: Object.freeze(['coordRetry', 'resolveMain', 'sleepSync']),
-  coordMetrics: Object.freeze(['rotateIfOver']),
+  coordGit: Object.freeze(['resolveMain', 'sleepSync']),
+  dry: Object.freeze(['landAttempt', 'nextPriority', 'queuePos', 'queueStatus']),
   env: Object.freeze(['DRY']),
-  landLib: Object.freeze(['mutationKnownAbsent']),
-  landingLock: Object.freeze(['ageMinutes']),
   landingQueueLib: Object.freeze([
+    'AT_HEAD_STATE',
     'DEFAULT_DEMOTE_STALE_MIN',
-    'HOLDING_STATE',
     'IN_LAND_STATE',
     'demoteLocallyEligible',
-    'overtakeLocallyEligible',
     'reapLocallyEligible',
     'stealLocallyEligible',
   ]),
-  landingQueueWatch: Object.freeze(['watcherIsLive']),
-  spawn: Object.freeze(['gitEnv', 'node', 'run']),
-  spawnDetachedWorktreeChild: Object.freeze(['spawnDetachedWorktreeChild']),
+  spawn: Object.freeze(['node', 'run']),
   spine: Object.freeze([
-    'coordStep',
     'emitSeam',
     'landingBoardSlug',
     'nowIso',
-    'readResultSidecar',
-    'repinAndReprove',
     'resolvePlanRelForSlug',
     'stepLog',
   ]),
-  worktreeLock: Object.freeze(['worktreeLockIsLive']),
 });
-
-// plan 3961 T3.3: duplicated from done-worktree.mjs's own `const PREP_LOG_MAX_BYTES` (that
-// spine copy is removed by this same move — dispatchLandPrep/autoSpawnQueueWatcher were its
-// only readers) — mirrors the plan 3961 T3.1 precedent at scripts/gpt-review.mjs ~290. MUST
-// stay byte-identical to the value a prep log rotates at.
-const PREP_LOG_MAX_BYTES = 4 * 1024 * 1024;
-
-// plan 3961 T3.3: duplicated from done-worktree.mjs's own `const SYNC_SITE` — preQueueFreshen
-// reads it structurally (`.key`, `.label`; never by reference identity, so a duplicate object is
-// safe), but the at-head rebase path (main(), not moving) reads the spine's own copy for its own
-// `trySkipSync`/`logSyncSkipped` calls. MUST stay byte-identical to the spine's SYNC_SITE.
-const SYNC_SITE = Object.freeze({
-  preQueue: { key: 'preQueue', label: 'pre-queue freshen' },
-  atHead: { key: 'atHead', label: 'at head' },
-});
-
-// plan 665 G4.2: an exclusive-lane landing-lock acquire failed STALE (the CALLER gates on exit 3 — holder
-// > stale-min, so NOT a live merge). Before giving up, reclaim it IFF the holder's terminal
-// sidecar PROVES its land completed (a recorded mergeSha) on THIS host — the 2026-06-15 strand
-// where 643's lock blocked 633 until a manual --force. The decision is the pure
-// staleLandLockReclaimable (which documents the STALE precondition that makes the steal safe);
-// only the IO (status read, force-release) is here.
-export function tryReclaimStrandedLandLock(state) {
-  const D = landDeps();
-  let statusOut;
-  try {
-    statusOut = D.spawn.node('landing-lock.mjs', 'status');
-  } catch {
-    return false;
-  }
-  // plan 1300: the lock is a scoped multi-holder registry — status prints one
-  // line per holder. Reclaim EVERY stranded holder that can be proven done (the
-  // pure verdict runs per holder); one successful reclaim is enough to retry.
-  let reclaimedAny = false;
-  for (const line of String(statusOut).split('\n')) {
-    const holder = D.L.parseLockStatusLine(line);
-    if (!holder) continue;
-    const verdict = D.L.staleLandLockReclaimable({
-      holder,
-      ourHost: state.host,
-      readSidecar: (slug) => D.spine.readResultSidecar(state.main, slug),
-      // plan 675: the durable git-state fallback when no sidecar proves completion. A holder slug
-      // whose plan now lives in docs/superpowers/plans/archive/<slug>.md has finished its land
-      // (close-out / supersede both end the branch). Mirrors closeOut's archive path (archive/<slug>.md).
-      isHolderPlanArchived: (slug) =>
-        existsSync(
-          `${state.main}/docs/superpowers/plans/${D.buildIndexLib.ARCHIVE_FOLDER}/${slug}.md`,
-        ),
-    });
-    if (!verdict.reclaim) continue;
-    try {
-      D.spawn.node('landing-lock.mjs', 'release', verdict.holderSlug, '--force');
-    } catch {
-      continue;
-    }
-    reclaimedAny = true;
-    // plan 675: name the proof path so the steal is auditable — the durable archive fallback gets
-    // a distinct honest line (no sidecar / no mergeSha to quote), the sidecar path the original.
-    if (verdict.via === 'archive') {
-      process.stderr.write(
-        `done-worktree: reclaimed a stranded landing-lock held by ${verdict.holderSlug} — its plan is ` +
-          `archived (land completed) and no terminal sidecar was present (hard kill / crash before the ` +
-          `sidecar write). Forced release + retrying acquire.\n`,
-      );
-    } else {
-      process.stderr.write(
-        `done-worktree: reclaimed a stranded landing-lock held by ${verdict.holderSlug} — its sidecar proves ` +
-          `the land completed (merged ${verdict.mergeSha}) but a detached --wait skipped the lock release. ` +
-          `Forced release + retrying acquire.\n`,
-      );
-    }
-  }
-  return reclaimedAny;
-}
 
 // plan 504: FIFO landing-queue bookkeeping. The slot is released on success and
 // on every abort path — but HELD across QUEUE_WAIT (the whole point of queueing)
@@ -245,34 +71,21 @@ export function dequeueQueueIfHeld(state) {
   // dequeue it here. A distinct flag from state.dequeued so the terminal sidecar stays honest.
   if (!state.queued || state.dequeued || state.requeuedToTail) return;
   try {
-    // plan 665 G3 / plan 793: retry on a sibling's transient foreign-dirt — in --wait mode AND
-    // (via coordStep) unconditionally once the merge has landed, so a post-merge dequeue completes
-    // rather than leaving the FIFO head held. The existing catch still swallows a genuine
-    // exhaustion (a dead entry is healed by the staleness steal).
-    D.spine.coordStep(
-      state,
-      () => D.spawn.node('landing-queue.mjs', 'dequeue', state.slug),
-      `dequeue ${state.slug}`,
-    );
+    (() => D.spawn.node('landing-queue.mjs', 'dequeue', state.slug))();
     state.dequeued = true;
   } catch (e) {
     (state.teardownErrors ||= []).push(`queue-dequeue: ${e.message || e}`);
   }
 }
 
-// review fix (plan 2414): the ONE shared shape every best-effort spine→queue call uses
-// (queueHeartbeat, markQueueHolding, markQueueInLand below) — a failed queue-bookkeeping
-// call must NEVER block the land, but silently swallowing every failure identically
-// hides exactly the class of bug plan 2414's own review caught (a persistent mark-in-land
-// failure silently reopening the free-lane demote hole with no distinguishing symptom).
-// `label` names what was being stamped, for the one stderr line on failure.
 function bestEffortQueueCall(state, args, label) {
   const D = landDeps();
-  if (!state.queued) return;
+  if (!state.queued) return null;
   try {
-    D.spawn.node('landing-queue.mjs', ...args);
+    return String(D.spawn.node('landing-queue.mjs', ...args) ?? '');
   } catch (e) {
     D.spine.stepLog(state, `landing queue: ${label} failed (non-fatal): ${e.message || e}`);
+    return null;
   }
 }
 
@@ -301,6 +114,39 @@ export function queueHeartbeat(state, pid = undefined, { progress = false } = {}
     ],
     'heartbeat',
   );
+}
+
+// plan 4338 T2: stamp THIS entry AT_HEAD — the position-1 state for a head that has not taken
+// the merge path yet (see AT_HEAD_STATE in landing-queue-lib.mjs). The first stamp of a residency
+// sets its progress baseline; `progress: true` additionally moves progressIso for a later S1
+// event (a chunk that proved gate work). The CLI's transform no-ops for a non-head slug, so a
+// caller that raced a queue move writes nothing wrong. Best-effort through bestEffortQueueCall
+// like every sibling stamp: a lost stamp only leaves the entry on today's clocks. Returns what
+// happened, so a one-shot caller can tell a retryable failure from a settled answer (reviews
+// dc2a3b / d25537): 'applied' (the CLI stamped the head), 'not-head' (the CLI ran and left the
+// entry alone — it is no longer the head, nothing to retry), or 'failed' (the call did not run or
+// reported neither). `pid` (plan 4390) is stamped only by the land invocation's own at-head
+// preflight, never by the --wait-chunk arrival (that process exits at the seam).
+export function markQueueAtHead(state, { progress = false, pid = null } = {}) {
+  const D = landDeps();
+  const out = bestEffortQueueCall(
+    state,
+    [
+      'heartbeat',
+      state.slug,
+      '--state',
+      D.landingQueueLib.AT_HEAD_STATE,
+      // plan 4390 D1: the land process's own pid rides the same heartbeat call so a sibling's
+      // readLandingHead can verify a live AT_HEAD head (a pid-less AT_HEAD row yields nobody).
+      ...(pid != null ? ['--pid', String(pid)] : []),
+      ...(progress ? ['--progress'] : []),
+    ],
+    'heartbeat+at-head',
+  );
+  if (typeof out !== 'string') return 'failed';
+  if (out.includes('(at-head)')) return 'applied';
+  if (out.includes('not head')) return 'not-head';
+  return 'failed';
 }
 
 // Pure: does a queueStatusView() result prove this slug already holds a REAL landing-queue
@@ -445,48 +291,8 @@ export function makeQueueHeartbeatStamper(
   };
 }
 
-// plan 2275: stamp the queue entry HOLDING at the LAND_BLOCKED_HOLDING seam — the
-// cross-PC signal that keys the bounded overtake (a HOLDING head is provably not in
-// the merge window: the stamp is written only here, after the merge attempt aborted,
-// and cleared only by the resume's position-1-verdicted `mark-holding off`; see the
-// landing-queue.mjs header). Best-effort like queueHeartbeat: the seam must never be
-// blocked by queue bookkeeping — a failed stamp only means no overtake is possible
-// (status quo), never a wrong overtake. The CLI's own head-gate makes a stamp under
-// a raced-away head slot refuse harmlessly into the catch.
-export function markQueueHolding(state) {
-  bestEffortQueueCall(state, ['mark-holding', state.slug, 'on'], 'mark-holding');
-}
-
-// plan 2414: stamp the queue entry IN_LAND at head-acquisition — the free-lane
-// liveness token demote's IN_LAND immunity keys on (a 🟩 land never sets the 🟢
-// LANDING board row `markQueueHolding`'s exclusive-lane sibling relies on, so without this
-// the whole free lane was demote-eligible on heartbeat age alone the moment a long
-// gate-phase battery outlived the last spine heartbeat — the 2026-07-25 incident).
-// Called every time `queueEnqueueAndGate` reaches position 1 — including a resume
-// past a cleared HOLDING stamp, which is exactly right: that head is back inside the
-// merge window and needs the token re-stamped (mark-holding's own `on` overwrites
-// IN_LAND in the same trailing-state column, so the two are naturally mutually
-// exclusive with no separate clear needed here). Best-effort like queueHeartbeat /
-// markQueueHolding: a failed stamp only means no IN_LAND immunity is available for
-// this residency — never a wrong immunity (but IS logged — see bestEffortQueueCall's
-// header for why a silent failure here specifically is worse than its siblings').
 function markQueueInLand(state) {
   bestEffortQueueCall(state, ['mark-in-land', state.slug], 'mark-in-land');
-}
-
-// plan 2275: the resume-side settlement clear — `mark-holding off` REFUSES unless the
-// slug is at position 1 on the freshened base, so an overtake that committed first
-// turns this into false and the caller re-polls (falling back into the wait path
-// instead of merging past a mid-land overtaker). Transient coord failures also return
-// false — the caller retries bounded.
-function attemptClearHolding(state) {
-  const D = landDeps();
-  try {
-    D.spawn.node('landing-queue.mjs', 'mark-holding', state.slug, 'off');
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 // plan 1682 / plan 2266: the ONE waiter-side auto-recovery skeleton — demote and the
@@ -507,23 +313,6 @@ function attemptAutoRecovery(state, { subcommand, successLog }) {
   return true;
 }
 
-// ── plan 2334: the waiter-side recovery LADDER, as data ────────────────────────────
-// attemptAutoRecovery above already shared the dispatch half; each new verb (demote 1682,
-// steal 2266, overtake 2275, reap 2331) nonetheless bolted another near-identical
-// `if (st.position > 1 && !fake && (wait || chunk || !xAttempted)) { xAttempted = true;
-// if (localGate && attemptAutoRecovery(...)) continue; }` block onto the wait loop — the
-// FOURTH copy of one throttle-and-gate skeleton, and exactly the anti-pattern this file's
-// own demote/steal comment names (review 1682 [3]: twin hand-rolled skeletons on a
-// coord-mutex surface are where a fix lands in one verb and stays a hole in the other —
-// which is precisely how reap inherited demote's missing local pre-check). The outer
-// gating now lives ONCE, here, as a loop over the table below.
-//
-// Per-row `localEligible` is the verb's LOCAL shortcut: a predicate over this tick's
-// already-paid-for `status --json` payload that proves the CLI would only refuse anyway,
-// so the spawn (and the `git fetch origin master` inside it) is skipped. Every row's real
-// gates stay in the CLI — a refusal here is always harmless, and any input the payload
-// does NOT carry must fail OPEN (spawn and let the CLI decide). A row with no
-// `localEligible` always spawns.
 export const RECOVERY_VERBS = [
   {
     // plan 1682: a stale, NOT-landing head reworking OUTSIDE the spine (the 1674 hog).
@@ -560,28 +349,6 @@ export const RECOVERY_VERBS = [
       }),
   },
   {
-    // plan 2275: overtake a head parked at LAND_BLOCKED_HOLDING (live + on-spine, so demote
-    // refuses on its 🟢 LANDING row and steal refuses while its session works — the designed
-    // gap the first two verbs leave). CLI gates: the verdict re-run inside the mutate, the
-    // path-disjointness probe, the 2-per-holder/24h cap. Payload-knowable: our own lane must
-    // be 🟩 free and the head's state cell must read HOLDING.
-    subcommand: 'overtake',
-    successLog:
-      'landing queue: overtook a parked LAND_BLOCKED_HOLDING head — disjoint 🟩 fast-path (plan 2275)',
-    localEligible: ({ st, lane }) =>
-      landDeps().landingQueueLib.overtakeLocallyEligible({ lane, headState: st.headState }),
-  },
-  {
-    // plan 2331: a DEAD, not-landing head — the gap the first three leave: demote's
-    // starvation cap exhausts on a head that keeps cycling back stale-but-alive-elsewhere,
-    // and the mechanical steal can never verify a cross-host/cloud head (no same-host pid to
-    // probe) — the 2306 incident shape. CLI gates: heartbeat > DEFAULT_REAP_STALE_MIN, board
-    // row not LANDING, queue state not HOLDING, and the arm-then-fire grace (default 10m).
-    // Payload-knowable: the HOLDING state cell (the inverse of overtake's own shortcut) and
-    // — since plan 2334 — the heartbeat age, so the arm-then-fire grace no longer plays out
-    // as a spawn+fetch on EVERY poll tick. The grace itself needs `reapArmedIso`, which the
-    // payload does not carry, so an armed-and-waiting head still spawns (a fast, no-write
-    // refusal) and the 260s poll cadence composes with the grace window as designed.
     subcommand: 'reap',
     successLog: 'landing queue: dead not-landing head auto-reaped (plan 2331)',
     localEligible: ({ st, nowMs }) =>
@@ -593,27 +360,6 @@ export const RECOVERY_VERBS = [
   },
 ];
 
-// Which recovery verbs this poll tick should consider, in ladder order — pure, so the
-// throttle/gate semantics the four hand-rolled blocks encoded are unit-testable rather
-// than only observable in a live queue race (the blocks sat behind `!fake`, i.e. outside
-// every existing spine test). Returns `[{ subcommand, successLog, eligible }]`; the caller
-// spawns the eligible ones and marks ONLY those attempted.
-//
-// Throttle (review 1682 [2]): the default non-`--wait` invocation stays a near-instant
-// position probe — each verb gets ONE attempt per invocation, then the loop falls through
-// to the QUEUE_WAIT seam and the watcher owns the long wait. `--wait`/`--wait-chunk` may
-// attempt every poll, whose 260s cadence is already the same order as the watcher's own
-// 4-min demote-retry throttle.
-//
-// plan 2334 review [0]: the one-shot is spent on a SPAWN, never on mere consideration. A
-// bare invocation is not always single-tick — a successful recovery `continue`s the wait
-// loop, so the head can change under us — and the pre-2334 overtake/reap blocks carried
-// their state gate INSIDE the `if`, i.e. never burned their flag on a head their shortcut
-// ruled out. Marking on consideration would let a verb that was locally ineligible on tick
-// 1 (say reap, against a then-HOLDING head) be skipped on tick 2 once that head resumed and
-// went stale — reintroducing, in the unification itself, exactly the missed-recovery hole it
-// exists to close. Spending on the spawn keeps the bound (one CLI call per verb per
-// invocation) while making the flag mean what it says.
 export function recoveryLadderForTick({
   st,
   fake = false,
@@ -640,253 +386,78 @@ export function recoveryLadderForTick({
   return out;
 }
 
-// Fire ONE detached `done-worktree <slug> --prep` for a land that is WAITING (position ≥ 2).
-// This is the dispatch plan 2458 built, reverted, and left to this plan to make safe.
-//
-// Four things here are deliberate — each was a CONFIRMED review finding on 2458's removed
-// prototype, and each recurs in any reimplementation that does not think about it:
-//   1. `spawn()` reports ENOENT / bad cwd / EMFILE via an ASYNC `'error'` event, not a
-//      synchronous throw — a surrounding try/catch never fires, and an UNHEARD `'error'` event
-//      is fatal, killing the whole land process. Hence the listener.
-//   2. Run the WORKTREE's own script, not MAIN's. Spawning `scripts/done-worktree.mjs` with
-//      `cwd: MAIN` loads MAIN's COMMITTED copy — so for any land whose own diff changes
-//      prep/gate logic (2458 was itself such a land, and so is this one) the prep exercises the
-//      PRE-diff battery and stamps a marker the at-head check trusts, since the marker proves sha
-//      equality, not which code produced it.
-//   3. Never `stdio: 'ignore'` — that discards runLandPrep's own rebase/gate diagnostics, so a
-//      failed prep is silent. Per-slug log instead.
-//   4. Use this file's `gitEnv()` rather than hand-rolling the non-interactive git env.
-// Fires at most once per invocation, and never into a worktree someone already holds.
-// plan 2551 Layer 3(a) — WHY the seam dump gets a skip reason. The 2026-07-27 incident's exit-18
-// seam printed `prepDispatched: false` AND `prepDispatchedSpeculative: false` at a position-2
-// poll, and nothing could say WHICH of four structurally different paths produced that: (i) a
-// live worktree-lock holder (`lockHeld`, the only arm that logs anything today, at the stepLog
-// below); (ii) a missing worktree CLI (`hasCli:false`, done-worktree-lib.mjs shouldDispatchLandPrep
-// ~line 1247); (iii) a THROW anywhere from `resolveMain()` on — the whole body is inside the try,
-// and its catch writes to console.error, which is NOT part of the seam payload the incident
-// preserved; (iv) the call site never being reached at all. Two false booleans, four causes, no
-// discriminator — so the same investigation would have to be re-run from scratch next time.
-// The booleans stay (they mean "did a dispatch fire"); this records the complementary fact.
-// It hangs on `state`, which emitSeam serializes verbatim, so it rides every future seam dump.
-function dispatchLandPrep(state, position) {
-  const D = landDeps();
-  if (D.env.DRY) return;
-  const skip = (why) => {
-    state.prepDispatchSkip = why;
-  };
-  try {
-    const MAIN = state.main || D.coordGit.resolveMain();
-    const lockPath = worktreeLockFor(state.wtPath, state.slug);
-    // (2) the WORKTREE's copy, run FROM the worktree.
-    const cli = `${state.wtPath}/scripts/done-worktree.mjs`;
-    // review 2473 [5]: `worktreeLockIsLive`, NOT a bare presence read. A STALE lock — a crashed
-    // prep's leftover, which acquireWorktreeLock reaps on sight — must not read as "busy", or one
-    // crashed prep would suppress every future dispatch for this slug until something else
-    // happened to reap the file, silently switching the optimization off for good.
-    const lockHeld = Boolean(lockPath && D.worktreeLock.worktreeLockIsLive(lockPath));
-    // ONE stat, reused by both the gate and the skip reason below (review 2026-07-28): a second
-    // `existsSync(cli)` in the reason ternary was a duplicated condition that could drift out of
-    // step with what the gate actually decided — in the very field added to make that decision
-    // legible.
-    const hasCli = existsSync(cli);
-    if (
-      !D.L.shouldDispatchLandPrep({
-        position,
-        dispatched: state.prepDispatched,
-        speculativeDispatched: state.prepDispatchedSpeculative, // plan 2463
-        lockHeld,
-        hasCli,
-      })
-    ) {
-      // review [2]: keyed on "could this attempt still have fired", NOT on prepDispatched — since
-      // plan 2463 a SECOND (speculative) dispatch is legal at position 2 even once the plain one
-      // fired, so the old guard silenced exactly the case an operator most needs to see: why
-      // speculative stacking never engages on a busy queue.
-      // Same priority as the gate and the skip reason below — !hasCli first. Review 2026-07-28
-      // (round 2): reordering only the skip() ternary left THIS line still lockHeld-first, so with
-      // both conditions true the live log said "lock held" while the seam field said "missing CLI"
-      // — the two-sources-disagree bug moved to the log/field boundary instead of being removed.
-      if (hasCli && lockHeld && (!state.prepDispatched || position === D.L.SPECULATIVE_POS))
-        D.spine.stepLog(
-          state,
-          'land-prep: a pass is already running in this worktree — not dispatching',
-        );
-      // plan 2551: name the DECLINING condition, in the seam payload, not just the log.
-      // ORDER MIRRORS THE GATE (done-worktree-lib.mjs shouldDispatchLandPrep: `!hasCli` first,
-      // then `lockHeld`). Review 2026-07-28 caught these two disagreeing: with the reason
-      // checking lockHeld first, a poll where BOTH held reported "worktree-lock held" while the
-      // gate had actually declined on the missing CLI — sending a future investigation after the
-      // wrong cause, in the field whose entire purpose is naming the right one.
-      skip(
-        !hasCli
-          ? `no done-worktree.mjs in the worktree (${cli})`
-          : lockHeld
-            ? 'worktree-lock held by a live holder (a sibling prep or a resuming land)'
-            : `gate declined at position ${position} (dispatched=${state.prepDispatched}, speculative=${state.prepDispatchedSpeculative})`,
-      );
-      return;
-    }
-    // A dispatch is happening — clear any reason a PREVIOUS poll in this same (--wait /
-    // --wait-chunk) loop recorded. Review 2026-07-28: without this, tick N's "worktree-lock held"
-    // survived into tick N+1's successful dispatch, so a later seam dump showed
-    // `prepDispatched: true` next to text claiming the prep was declined — the exact
-    // misreading this field exists to prevent.
-    state.prepDispatchSkip = null;
-    state.prepDispatched = true; // one attempt per invocation, whatever the outcome below
-    // plan 2463: …plus one more the first time this land reaches the speculative position, which
-    // is the only position where there is a head-of-queue tree to stack on.
-    if (position === D.L.SPECULATIVE_POS) state.prepDispatchedSpeculative = true;
-    // (3) a per-slug log, never 'ignore'. Appended across preps, rotated once past
-    // PREP_LOG_MAX_BYTES (a prep emits full `next build` / WebKit-gate output, and a slug can
-    // sit in the queue for days) — bounded at ~2x on disk, the same rotate-then-append shape
-    // `appendJsonl` uses.
-    const logPath = `${MAIN}/.scratch/land-prep-${state.slug}.log`;
-    let fd;
-    try {
-      mkdirSync(`${MAIN}/.scratch`, { recursive: true });
-      // review 2473 [8]: the ONE rotation primitive (extracted from appendJsonl's `maxBytes` arm),
-      // not a second hand-rolled stat-then-rename.
-      D.coordMetrics.rotateIfOver(logPath, PREP_LOG_MAX_BYTES);
-      fd = openSync(logPath, 'a');
-    } catch (e) {
-      D.spine.stepLog(
-        state,
-        `land-prep: cannot open ${logPath} (${e.message || e}) — not dispatching`,
-      );
-      skip(`prep log unopenable: ${e.message || e}`);
-      return;
-    }
-    // The win32 two-stage spawn shape (plan 2513) lives in spawnDetachedWorktreeChild — see its
-    // header for the full rationale (that comment is the single source; worktree-lock.mjs points
-    // at it). Relevant here only as: the prep child writes the worktree-lock holder pid ITSELF,
-    // so preemption stays shim-agnostic.
-    const child = D.spawnDetachedWorktreeChild.spawnDetachedWorktreeChild({
-      MAIN,
-      cli,
-      slug: state.slug,
-      wtPath: state.wtPath,
-      childArgs: ['--prep'],
-      shimLabel: 'land-prep shim: --prep',
-      fd,
-      env: D.spawn.gitEnv(),
-    });
-    // (1) an unheard 'error' event is fatal to THIS process.
-    child.on('error', (e) => {
-      console.error(
-        `done-worktree: land-prep dispatch for ${state.slug} failed to spawn — ${e.message || e}. ` +
-          `The land is unaffected; it pays the full gate battery at head.`,
-      );
-    });
-    child.unref();
-    try {
-      closeSync(fd); // the child holds its own dup of the descriptor
-    } catch {
-      /* ignore */
-    }
-    D.spine.stepLog(
-      state,
-      `land-prep: dispatched a background --prep pass${child.pid ? ` (${process.platform === 'win32' ? 'shim pid' : 'pid'} ${child.pid})` : ''} — ` +
-        `log ${logPath}`,
-    );
-  } catch (e) {
-    // Dispatch is an optimization; nothing here may cost a land.
-    console.error(`done-worktree: land-prep dispatch skipped (non-fatal) — ${e.message || e}`);
-    // plan 2551: console.error is NOT in the seam payload, so a throw here used to be the one
-    // both-booleans-false cause that left no trace an incident reader could recover.
-    skip(`threw before dispatch: ${e.message || e}`);
-  }
+const PLANS_DIR = 'docs/superpowers/plans';
+
+// plan 4395 review E: the waiter's origin/master reads are bounded two ways. (1) the light
+// fetch runs at most once per minute per process (a module timestamp — a failed fetch is
+// throttled too) — below the 260s poll cadence, so every regular poll still sees a raise, while
+// the immediate re-polls after a recovery action or a promote do not re-fetch; each fetch carries
+// a 30s timeout so a stalled remote can never park the waiter; (2) the plan listing and blobs are memoized on
+// the `origin/master` tip sha, so an unchanged tip costs one `git rev-parse` per poll instead
+// of a full `ls-tree -r` over the plans tree plus a `git show`.
+const ORIGIN_FETCH_INTERVAL_MS = 60_000;
+const ORIGIN_FETCH_TIMEOUT_MS = 30_000;
+let lastOriginFetchAt = null;
+let originReadMemo = null; // { key, listing, texts: Map }
+
+export function _resetOriginReadCachesForTest() {
+  lastOriginFetchAt = null;
+  originReadMemo = null;
 }
 
-// ── plan 2551 Layer 3(b): spawn the detached keep-hot WATCHER on a turn-ending seam-out ──
-//
-// plan 2819 added the SECOND call site: the LAND_BLOCKED_REQUEUED seam. Read the gate's
-// `inProcessWaiterSurvives` note in done-worktree-lib.mjs for why the raw --wait/--wait-chunk
-// flags stopped being the right question once a second site existed.
-//
-// The gap this closes. The plain (`!wait && !chunk`) path polls the queue ONCE and exits with
-// QUEUE_WAIT. `dispatchLandPrep` above fires at most one prep, against the tip AS OF THAT POLL —
-// so a session that then launches no watcher of its own gets nothing when master moves later. In
-// the 2026-07-27 incident the head merged ~35 min after the poll, which is why a one-shot prep
-// could not have covered it: only a process that OUTLIVES the invocation can react.
-//
-// This does not replace the seam's session-side recipe — it cannot. A detached watcher spawned
-// HERE re-invokes nobody when it exits; only a watcher the session launched via
-// `run_in_background` wakes that session. So this covers PREP, the seam text still covers WAKE,
-// and two live watchers per slug is the normal post-2551 state (they dedup at the worktree lock).
-//
-// Placement is AFTER dispatchLandPrep deliberately: both are safe concurrently (the per-slug
-// worktree lock serializes them), but one-then-other keeps the prep log readable.
-//
-// Spawn shape is the plan-2513 two-stage win32 shim, for the same reasons spelled out in full at
-// dispatchLandPrep — that comment is the single source; do not restate it here.
-function autoSpawnQueueWatcher(state, { inProcessWaiterSurvives }) {
-  const D = landDeps();
-  try {
-    // Cheap, IO-free rejections FIRST (review 2026-07-28). These were object-literal properties
-    // on the shouldAutoSpawnWatcher call, which JS evaluates eagerly — so a --wait / --wait-chunk /
-    // --dry-run invocation paid a pidfile read plus a kill(pid,0) probe purely to have the pure
-    // predicate discard the result. The predicate keeps ALL the conditions (it is the tested
-    // contract); this just avoids computing inputs that cannot change the answer.
-    if (inProcessWaiterSurvives || D.env.DRY) return;
-    const MAIN = state.main || D.coordGit.resolveMain();
-    const cli = `${state.wtPath}/scripts/landing-queue-watch.mjs`;
-    const pidfile = `${MAIN}/${D.L.lqWatchPidfileRel(state.slug)}`;
-    if (
-      !D.L.shouldAutoSpawnWatcher({
-        inProcessWaiterSurvives,
-        dry: D.env.DRY,
-        watcherLive: D.landingQueueWatch.watcherIsLive(pidfile),
-        hasCli: existsSync(cli),
-      })
-    )
-      return;
-    const logPath = `${MAIN}/.scratch/lq-watch-${state.slug}.log`;
-    let fd;
-    try {
-      mkdirSync(`${MAIN}/.scratch`, { recursive: true });
-      D.coordMetrics.rotateIfOver(logPath, PREP_LOG_MAX_BYTES);
-      fd = openSync(logPath, 'a');
-    } catch (e) {
-      D.spine.stepLog(
-        state,
-        `queue-watch: cannot open ${logPath} (${e.message || e}) — not spawning`,
-      );
-      return;
-    }
-    // Same detached-child shape as the prep dispatch — ONE helper, so a future win32 fix cannot
-    // land on one caller and silently miss the other. The watcher takes no extra argv.
-    const child = D.spawnDetachedWorktreeChild.spawnDetachedWorktreeChild({
-      MAIN,
-      cli,
-      slug: state.slug,
-      wtPath: state.wtPath,
-      childArgs: [],
-      shimLabel: 'queue-watch shim:',
-      fd,
-      env: D.spawn.gitEnv(),
-    });
-    child.on('error', (e) => {
-      console.error(
-        `done-worktree: queue-watch spawn for ${state.slug} failed — ${e.message || e}. ` +
-          `The land is unaffected; it pays the full gate battery at head.`,
-      );
-    });
-    child.unref();
-    try {
-      closeSync(fd);
-    } catch {
-      /* ignore */
-    }
-    D.spine.stepLog(
-      state,
-      `queue-watch: spawned a detached keep-hot watcher${child.pid ? ` (${process.platform === 'win32' ? 'shim pid' : 'pid'} ${child.pid})` : ''} — ` +
-        `PREP-ONLY, it CANNOT wake this session; the CANONICAL WAIT in the seam below is still required — ` +
-        `log ${logPath}`,
-    );
-  } catch (e) {
-    // Same posture as the prep dispatch: an optimization, never a cost to the land.
-    console.error(`done-worktree: queue-watch auto-spawn skipped (non-fatal) — ${e.message || e}`);
+export function lightFetchOriginMaster(main, { run, now = Date.now() } = {}) {
+  if (lastOriginFetchAt !== null && now - lastOriginFetchAt < ORIGIN_FETCH_INTERVAL_MS) {
+    return false;
   }
+  lastOriginFetchAt = now;
+  try {
+    (run || landDeps().spawn.run)('git', ['-C', main, 'fetch', '--quiet', 'origin', 'master'], {
+      timeout: ORIGIN_FETCH_TIMEOUT_MS,
+    });
+  } catch {
+    /* offline — reads use the last-fetched origin/master */
+  }
+  return true;
+}
+
+// The memoized origin/master reader for one planPriorityFor call. A rev-parse failure just
+// disables the memo for that call (reads go straight to git, as before).
+function originReader(run, main) {
+  let tip = null;
+  try {
+    tip = String(run('git', ['-C', main, 'rev-parse', 'origin/master'])).trim() || null;
+  } catch {
+    tip = null;
+  }
+  const key = tip ? `${main}\0${tip}` : null;
+  if (key && originReadMemo?.key !== key) originReadMemo = { key, listing: null, texts: new Map() };
+  const memo = key ? originReadMemo : null;
+  // review round 6: list and read the tip captured above, not the ref — a concurrent fetch that
+  // moves origin/master between the listing and a blob read must not split them across two trees.
+  const treeish = tip ?? 'origin/master';
+  return {
+    listing() {
+      if (memo?.listing != null) return memo.listing;
+      const out = run('git', [
+        '-C',
+        main,
+        'ls-tree',
+        '-r',
+        '--name-only',
+        treeish,
+        '--',
+        PLANS_DIR,
+      ]);
+      if (memo) memo.listing = out;
+      return out;
+    },
+    text(rel) {
+      if (memo?.texts.has(rel)) return memo.texts.get(rel);
+      const out = run('git', ['-C', main, 'show', `${treeish}:${rel}`]);
+      if (memo) memo.texts.set(rel, out);
+      return out;
+    },
+  };
 }
 
 // plan 2328: does this land carry the operator's `priority: high` stamp? Read at
@@ -896,20 +467,47 @@ function autoSpawnQueueWatcher(state, { inProcessWaiterSurvives }) {
 // buildPlanIdIndex, never slug-parsing. Fail-safe: an unresolved/unreadable plan
 // file reads as NOT priority — a lost stamp only ever costs queue position (a plain
 // tail append), never correctness.
-function planPriorityFor(main, slug, manifest) {
+//
+// plan 4395 F3: the stamp is read from FETCHED origin/master (`git ls-tree` + `git show`), not the
+// land's own working tree. A land runs from a sandbox clone / worktree whose plan copy is
+// whatever that checkout last saw, so an operator's mid-flight raise on master (plan 4342) never
+// reached the queue, and a re-run after the raise re-enqueued PLAIN. The pre-queue freshen has
+// already fetched. The working-tree read survives ONLY as the fallback when either git call
+// throws or origin/master carries no such plan. `deps.run` is the spawn seam (tests).
+export function planPriorityFor(main, slug, manifest, deps = {}) {
   const D = landDeps();
-  const lsPlans = D.spawn.run('git', ['-C', main, 'ls-files', 'docs/superpowers/plans']);
-  const rels = [];
-  if (manifest) {
-    const idx = D.L.buildPlanIdIndex(lsPlans, manifest.members);
-    for (const rec of idx.values()) if (rec.live) rels.push(rec.live);
-  } else {
-    const rel = D.spine.resolvePlanRelForSlug(lsPlans, slug);
-    if (rel) rels.push(rel);
+  const run = deps.run || D.spawn.run;
+  const pick = (lsPlans) => {
+    const rels = [];
+    if (manifest) {
+      const idx = D.L.buildPlanIdIndex(lsPlans, manifest.members);
+      for (const rec of idx.values()) if (rec.live) rels.push(rec.live);
+    } else {
+      const rel = D.spine.resolvePlanRelForSlug(lsPlans, slug);
+      if (rel) rels.push(rel);
+    }
+    return rels;
+  };
+  // A supplied run seam retains explicit historical/fixture behavior. Production current
+  // priority reads one authority snapshot and never resurrects a stale checkout plan.
+  const io = deps.io || (!deps.run ? currentPlanIo(main) : null);
+  if (io) {
+    const paths = io.list(PLANS_DIR, { recursive: true }).join('\n');
+    return pick(paths).some((rel) => D.buildIndexLib.isHighPriorityTier(io.read(rel) || ''));
   }
   // plan 2520: routed through the ONE shared tier reader — stays a `high`-only flag,
   // byte-identical to before; a `medium`/`low` stamp only feeds queue-drain's sort, never
   // this queue-priority check.
+  try {
+    const origin = originReader(run, main);
+    const rels = pick(origin.listing());
+    if (rels.length) {
+      return rels.some((rel) => D.buildIndexLib.isHighPriorityTier(origin.text(rel)));
+    }
+  } catch {
+    /* fall through to the working-tree read */
+  }
+  const rels = pick(run('git', ['-C', main, 'ls-files', PLANS_DIR]));
   return rels.some((rel) => {
     try {
       return D.buildIndexLib.isHighPriorityTier(readFileSync(`${main}/${rel}`, 'utf8'));
@@ -917,6 +515,52 @@ function planPriorityFor(main, slug, manifest) {
       return false;
     }
   });
+}
+
+// plan 4395 F5: DW_FAKE_PRIORITY under --dry-run is a comma list consumed one entry per priority
+// READ (the enqueue-time read, then one per waiting poll), the last entry repeating — so a test can
+// script "starts plain, flips to high before poll 1" as `0,1`. A bare `1` / `0` behaves exactly as
+// it did before the list form existed. The read counter is process-local (plan 5362: it lives in
+// the dry group, dry-adapters.mjs's nextPriority), never a land-state field: state is persisted
+// and printed, and the land-parity goldens pin its exact shape.
+
+// plan 4395 F5: one waiter-side self-promote attempt. The stamp is re-read from FETCHED
+// origin/master (a light fetch first, failure tolerated) so an operator raise that landed after
+// this land enqueued reaches the queue without a dequeue + re-enqueue. Runs only for a PLAIN
+// entry at position >= 2 (the head is mid-land; position 1 is sacred). On high, the atomic
+// `promote` verb re-inserts the entry into the front block and `state.priority` flips so a later
+// rejoin `enq()` carries `--priority`. Returns true when a promote was issued (the caller
+// re-polls: our position just changed). A failure is logged and retried on the next poll.
+function trySelfPromote(state) {
+  const D = landDeps();
+  let high;
+  try {
+    if (D.env.DRY) {
+      high = D.dry.nextPriority();
+    } else {
+      const main = state.main || D.coordGit.resolveMain();
+      lightFetchOriginMaster(main); // throttled to once per 5 min; failure tolerated
+      high = planPriorityFor(main, state.slug, state.batch?.manifest ?? null);
+    }
+  } catch {
+    return false; // an unreadable stamp reads as "not raised" — costs one poll, never correctness
+  }
+  if (!high) return false;
+  try {
+    D.spawn.node('landing-queue.mjs', 'promote', state.slug, '--session', state.session, '--json');
+  } catch (e) {
+    D.spine.stepLog(
+      state,
+      `landing queue: ⚡ priority raised but promote failed (will retry next poll) — ${e.message || e}`,
+    );
+    return false;
+  }
+  state.priority = true;
+  D.spine.stepLog(
+    state,
+    'landing queue: ⚡ priority raised mid-wait — promoted into the front block',
+  );
+  return true;
 }
 
 export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
@@ -930,7 +574,7 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
   // is the dry-run harness hook (mirrors DW_FAKE_NODE_MODULES — honoured only under
   // --dry-run).
   state.priority = D.env.DRY
-    ? process.env.DW_FAKE_PRIORITY === '1'
+    ? D.dry.nextPriority()
     : planPriorityFor(
         state.main || D.coordGit.resolveMain(),
         state.slug,
@@ -955,15 +599,7 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
     state.slug,
   );
   let reenterPending = priorAttempt?.reenterPending === true;
-  // plan 665 G3: in --wait mode a sibling's transient foreign-dirt at enqueue must back-off-
-  // and-retry, not crash the land (the 2026-06-15 plan-661 standalone-spine crash was exactly
-  // here). --wait-chunk retries too (an unattended run has nobody to clear operator dirt, and
-  // sibling mid-commit dirt is the transient case retrying exists for). Plain non-wait keeps
-  // coordWrite's immediate hard-stop (the dirt is usually the operator's own uncommitted
-  // edit). On budget exhaustion coordRetry throws { coordContention } → main() converts it
-  // to a clean COORD_CONTENTION seam.
-  // plan 2328: the priority stamp feeds through on the enqueue verb's front-block insert.
-  const prio = state.priority ? ['--priority'] : [];
+  const prioArgs = () => (state.priority ? ['--priority'] : []);
   // plan 2561: enq() is called once normally (line ~2105) and again only on a stolen/
   // dropped rejoin (line ~2205's `enq(); continue;`) — a genuine re-entry where the sidecar
   // could have changed since `priorAttempt` was captured above. `firstEnqCall` lets the
@@ -1000,36 +636,31 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
         /* best-effort — see above */
       }
     }
-    D.coordGit.coordRetry(
-      wait || chunk,
-      () =>
-        reenterPending
-          ? D.spawn.node(
-              'landing-queue.mjs',
-              'reenter',
-              state.slug,
-              '--lane',
-              state.lane,
-              '--host',
-              state.host,
-              '--session',
-              state.session,
-              ...prio,
-            )
-          : D.spawn.node(
-              'landing-queue.mjs',
-              'enqueue',
-              state.slug,
-              '--lane',
-              state.lane,
-              '--host',
-              state.host,
-              '--session',
-              state.session,
-              ...prio,
-            ),
-      { label: `enqueue ${state.slug}` },
-    );
+    reenterPending
+      ? D.spawn.node(
+          'landing-queue.mjs',
+          'reenter',
+          state.slug,
+          '--lane',
+          state.lane,
+          '--host',
+          state.host,
+          '--session',
+          state.session,
+          ...prioArgs(),
+        )
+      : D.spawn.node(
+          'landing-queue.mjs',
+          'enqueue',
+          state.slug,
+          '--lane',
+          state.lane,
+          '--host',
+          state.host,
+          '--session',
+          state.session,
+          ...prioArgs(),
+        );
     if (reenterPending) {
       // Ticket consumed: clear the in-memory flag (so a stolen-entry rejoin is a plain
       // enqueue) and the on-disk sidecar field.
@@ -1051,7 +682,9 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
   };
   enq();
   state.queued = true;
-  const fake = process.env.DW_FAKE_QUEUE_POS;
+  // DW_FAKE_QUEUE_POS scripts the queue status; plan 5362: read through the dry group, so a
+  // leaked value is inert on a real land (it used to be honoured outside --dry-run).
+  const fake = D.dry.queuePos();
   if (D.env.DRY && !fake) {
     // dry trace only — no JSON to parse; treat as head-of-queue
     D.spawn.node('landing-queue.mjs', 'status', state.slug, '--json');
@@ -1063,55 +696,23 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
   const chunkDeadlineMs = chunk ? Date.now() + chunkSec * 1000 : 0;
   let waited = false;
   let reenqueues = 0;
-  // plan 2334: ONE throttle ledger for the whole recovery ladder (demote 1682 / steal 2266 /
-  // overtake 2275 / reap 2331) — a non-`--wait` invocation gets at most ONE attempt per verb,
-  // which is what the four separate `let xAttempted` flags encoded before the unification.
   const recoveryAttempted = new Set();
-  let holdingClearFails = 0; // plan 2275: bounded retries of the resume-side settlement clear
   for (;;) {
     const st = fake
       ? JSON.parse(fake)
       : JSON.parse(D.spawn.node('landing-queue.mjs', 'status', state.slug, '--json'));
     if (st.position === 1) {
-      // plan 2275: a resume arriving back at head with its HOLDING stamp still set must
-      // CLEAR it before proceeding — the position-1-verdicted `mark-holding off` is the
-      // overtake/resume race settlement: an overtake that commits between this poll and
-      // the clear makes the clear REFUSE, and falling back into the wait path instead of
-      // merging past a mid-land overtaker is exactly the point. Every non-holding land
-      // reads headState null here and pays nothing. Bounded: a persistent failure while
-      // genuinely at head means a wedged queue doc — surface it, don't spin.
-      // DELIBERATELY ABOVE the chunk seam-out below (review 2275 F0): emitSeam
-      // process.exits, so a clear placed after it would be unreachable for a driver
-      // that only ever polls via --wait-chunk — the stamp would never settle and the
-      // land would look wedged "at position 1" forever. A chunk call clearing the
-      // stamp is also semantically right: at head with a live poller, the entry is
-      // back on-spine, and the stamp's meaning is "parked, not in the merge window".
-      if (st.headState === D.landingQueueLib.HOLDING_STATE && !fake) {
-        if (!attemptClearHolding(state)) {
-          if (++holdingClearFails >= 5) {
-            throw new Error(
-              `landing-queue gate: could not clear the HOLDING stamp for ${state.slug} after ` +
-                `${holdingClearFails} attempts at position 1 — either an overtaker keeps taking ` +
-                `the head (re-run and wait) or the queue doc is wedged; inspect ` +
-                `\`node scripts/landing-queue.mjs status --json\`.`,
-            );
-          }
-          D.spine.stepLog(
-            state,
-            'landing queue: HOLDING clear refused (an overtaker may hold the head) — re-polling',
-          );
-          D.coordGit.sleepSync(5000);
-          continue;
-        }
-      }
       if (chunk) {
         // plan 2170: a chunk call is WAIT-ONLY — never proceed into the land (a
         // timeout-killed call must not die mid-merge, the plan-662 class). Bump the
         // heartbeat once at head-arrival (the watcher's head-exit arm, plan 2085) so
         // the bare re-invoke arrives demote-fresh, then seam out.
-        queueHeartbeat(state);
+        // plan 4338 T2: that bump is now the AT_HEAD stamp — same heartbeat, plus the
+        // residency's progress baseline on its first arrival, so the convergence axis has a
+        // clock to read instead of abstaining for the whole catch-up.
+        markQueueAtHead(state);
         state.queuePosition = 1;
-        D.spine.emitSeam(D.L.SEAM.QUEUE_WAIT, D.L.queueWaitAtHeadReason(), state, {
+        D.spine.emitSeam(D.L.SEAM.QUEUE_AT_HEAD, D.L.queueWaitAtHeadReason(), state, {
           keepQueue: true,
         });
       }
@@ -1134,7 +735,7 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
       // ever judged by the demote/steal/reap ladder, so a deep-position stamp buys
       // no protection and would just be an extra coordWrite against the shared
       // queue doc every ~10-min chunk (review finding, plan 2529).
-      const nearHeadOnChunkExit = st.position > 1 && st.position <= D.L.PRECONVERGE_POS;
+      const nearHeadOnChunkExit = st.position > 1 && st.position <= D.L.NEAR_HEAD_POS;
       if (nearHeadOnChunkExit) queueHeartbeat(state);
       state.queuePosition = st.position;
       D.spine.emitSeam(D.L.SEAM.QUEUE_WAIT, D.L.queueWaitChunkReason(st, chunkSec), state, {
@@ -1154,14 +755,10 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
       enq();
       continue;
     }
-    // plan 2334: the ONE waiter-side auto-recovery ladder — demote (1682) → steal (2266) →
-    // overtake (2275) → reap (2331), in that order, each with its own local pre-check and
-    // the shared one-attempt-per-invocation throttle. The gating that used to be four
-    // hand-rolled `if` blocks now lives in RECOVERY_VERBS + recoveryLadderForTick (pure,
-    // unit-tested); every verb's REAL gates stay in its landing-queue.mjs CLI, so a refusal
-    // here is always harmless. Ladder order is load-bearing: overtake is the recourse for a
-    // HOLDING head and reap must never touch one, so the two rows carry inverse headState
-    // shortcuts and reap sits last. A taken action re-polls immediately (we may be head).
+    // plan 4395 F5: a plain waiter re-reads its plan's stamp and self-promotes when it was raised
+    // mid-flight. Position >= 2 here by construction (position 1 broke out above, position 0
+    // re-enqueued and continued), so the head is never touched. A promote re-polls at once.
+    if (!state.priority && st.position > 1 && trySelfPromote(state)) continue;
     let recovered = false;
     for (const verb of recoveryLadderForTick({
       st,
@@ -1182,72 +779,13 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
       }
     }
     if (recovered) continue;
-    // plan 2473: THE DISPATCH. Reaching here proves position ≥ 2 — position 1 broke/seamed out
-    // above and position 0 re-enqueued and continued — so this is the "waiters only, never at
-    // head" gate plan 2458 specified, read off the poll this loop already performs rather than a
-    // second queue probe. It runs in ALL THREE wait modes (plain seam-out below, --wait-chunk,
-    // attended --wait): the plain non-wait invocation is the cloud drain's whole cadence, and
-    // leaving it out would keep the coverage gap open for exactly the sessions that never run a
-    // watcher. Detached + at-most-once per invocation; the worktree lock — not this call site —
-    // is what makes it safe against the merge, a sibling prep, and a re-invocation. The position
-    // is passed through to `shouldDispatchLandPrep` rather than left implicit in the call site:
-    // "never at head" is the invariant the whole design rests on, so it gets a test, not a
-    // comment.
-    dispatchLandPrep(state, st.position);
-    // plan 1805: pre-convergence — NEAR the head (1 < position ≤ L.PRECONVERGE_POS), probe
-    // for rebase conflicts vs fresh origin/master so STALE conflict work happens DURING the
-    // wait, not on the head slot (the plan-1776 8-min head-cap burn; 8+ "heavy head rework"
-    // requeues in the audit log). --wait is the attended waiter (TTY-gated, plan 665 G4.3)
-    // and may attempt the real rebase; the non-wait pass is probe-only — the conflict list
-    // rides the QUEUE_WAIT seam reason (the plan-1805 unattended pin).
-    // plan 2085 review [6]: the near-head window, computed ONCE per iteration — the
-    // pre-convergence probe (plan 1805) and the heartbeat self-arm below deliberately
-    // share it. Keyed on the spine's own near-head constant (PRECONVERGE_POS), not the
-    // watcher's NEAR_POSITION_THRESHOLD — importing across would invert the module
-    // direction, and a drift between the two only shifts where the protection window
-    // starts (the sleep clamp below keeps the cadence itself demote-safe regardless).
-    const nearHead = st.position > 1 && st.position <= D.L.PRECONVERGE_POS;
-    let preconvergeNote = '';
-    // plan 2085 review [4] + r2 [0]: attemptPreconverge sets this on state at its OWN
-    // queueHeartbeat call site — never inferred here from the mere invocation, because
-    // its early 'skip' returns (busy worktree, rounds cap) exit before any write, and
-    // suppressing the self-arm on those iterations would starve the entry back into
-    // the demote window this plan closes.
-    state.preconvergeHeartbeated = false;
-    if (nearHead) {
-      const probe = preconvergeProbe(state);
-      if (probe && probe.conflicted) {
-        if (wait) {
-          const r = attemptPreconverge(state);
-          if (r === 'converged') continue; // re-poll immediately — we may be head by now
-          if (r === 'conflict') {
-            state.queuePosition = st.position; // plan 692: the 🔴 banner shows the FIFO position
-            D.spine.emitSeam(
-              D.L.SEAM.QUEUE_WAIT,
-              D.L.preconvergeConflictReason(st, probe.files, state.branch),
-              state,
-              { keepQueue: true },
-            );
-          }
-          // 'skip' (rounds exhausted / bookkeeping failure) → plain wait; the head path covers it
-        } else if (chunk) {
-          // plan 2170: probe-only, exactly the plan-1805 pin — a chunk NEVER attempts the
-          // rebase, and a conflicted probe needs session action NOW, so seam out instead
-          // of sleeping the rest of the chunk on a known blocker.
-          state.queuePosition = st.position;
-          D.spine.emitSeam(
-            D.L.SEAM.QUEUE_WAIT,
-            D.L.queueWaitChunkConflictReason(st, probe.files),
-            state,
-            {
-              keepQueue: true,
-            },
-          );
-        } else {
-          preconvergeNote = D.L.preconvergeConflictNote(probe.files);
-        }
-      }
-    }
+    // plan 2085 review [6]: the near-head window, computed ONCE per iteration — the heartbeat
+    // self-arm and the sleep clamp below share it. Keyed on the spine's own near-head constant
+    // (NEAR_HEAD_POS), not the watcher's NEAR_POSITION_THRESHOLD — importing across would invert
+    // the module direction, and a drift between the two only shifts where the protection window
+    // starts (the sleep clamp keeps the cadence itself demote-safe regardless).
+    // plan 5282: nothing else runs while a land waits — no prep dispatch, no pre-convergence rebase.
+    const nearHead = st.position > 1 && st.position <= D.L.NEAR_HEAD_POS;
     if (!wait && !chunk) {
       state.queuePosition = st.position; // plan 692: the 🔴 banner shows the FIFO position
       // plan 2517: the flagless probe's own entry can go stale with NO visible signal —
@@ -1258,9 +796,9 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
       // than HALF the plan-1682 demote threshold, say so loudly and name the fix — a string
       // change composed from data already fetched, no new coordWrite on the flagless path.
       let staleNote = '';
-      // ageMinutes (landing-lock.mjs) is the ONE heartbeat-age computation — NaN guard,
+      // ageMinutes (excl-lock.mjs) is the ONE heartbeat-age computation — NaN guard,
       // negative-delta clamp, one rounding mode — shared with every other lock/queue consumer.
-      const ageMin = D.landingLock.ageMinutes(st.heartbeatIso || '', Date.now());
+      const ageMin = ageMinutes(st.heartbeatIso || '', Date.now());
       if (ageMin !== null && ageMin > D.landingQueueLib.DEFAULT_DEMOTE_STALE_MIN / 2) {
         staleNote =
           `\n\n⚠ STALE HEARTBEAT (plan 2517): this entry's OWN heartbeat is ~${ageMin} min ` +
@@ -1271,21 +809,11 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
           ` — it self-arms the heartbeat near the head and blocks in-process at zero ` +
           `model-token cost (plan 2170).`;
       }
-      // plan 2551 Layer 3(b): a session that launches NO watcher of its own still gets its
-      // branch kept hot — the one-shot prep above only ever saw the tip as of this poll, and
-      // this seam is the LAST thing this invocation does. Spawned before emitSeam because
-      // emitSeam process.exits (anything after it is unreachable). Never on --wait/--wait-chunk;
-      // never when a watcher already advertises this slug. See autoSpawnQueueWatcher.
-      // This branch is `!wait && !chunk` by construction, so the survives-flag is always false
-      // here — passing the expression rather than a literal keeps the answer derived from the
-      // same condition the branch is guarded by, if that guard is ever widened.
-      autoSpawnQueueWatcher(state, { inProcessWaiterSurvives: wait || chunk });
       D.spine.emitSeam(
         D.L.SEAM.QUEUE_WAIT,
         // plan 2655: st.head is the HEAD slug (someone else); queueWaitReason also needs OUR
-        // slug to produce a copy-paste-runnable recipe and the disambiguation sentence — spread
-        // it in rather than confusing the two.
-        D.L.queueWaitReason({ ...st, slug: state.slug }) + preconvergeNote + staleNote,
+        // slug to produce a copy-paste-runnable recipe — spread it in rather than confusing the two.
+        D.L.queueWaitReason({ ...st, slug: state.slug }) + staleNote,
         state,
         { keepQueue: true },
       );
@@ -1297,11 +825,9 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
     // stamp (below) could run. This self-arm is UNREACHABLE for the flagless (!wait &&
     // !chunk) branch above — that gap is closed there only as a VISIBILITY fix (the
     // staleNote composed above, plan 2517), never a heartbeat refresh: a bare poll loop
-    // still writes no heartbeat between invocations. Skipped when attemptPreconverge
-    // ACTUALLY stamped this tick (review [4] — no double coordWrite per iteration); deep
-    // positions stay write-free (only a HEAD's heartbeat is ever judged, and near-head is
-    // where the stale-arrival window opens).
-    if ((wait || chunk) && !fake && nearHead && !state.preconvergeHeartbeated) {
+    // still writes no heartbeat between invocations. Deep positions stay write-free (only a
+    // HEAD's heartbeat is ever judged, and near-head is where the stale-arrival window opens).
+    if ((wait || chunk) && !fake && nearHead) {
       queueHeartbeat(state);
     }
     // plan 2085 review [1] + r2 [6]: near head the sleep is CLAMPED so the heartbeat
@@ -1359,215 +885,6 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
   if (heartbeatedHere) markQueueInLand(state);
 }
 
-// ── plan 3422 D4: PRE-QUEUE FRESHEN ──────────────────────────────────────────────────────────
-//
-// Before this, the branch met origin/master for the first time AT THE HEAD. Plan 1917 (2026-08-24
-// audit, class 1) reached the head after a 116-minute wait, had to commit a freshen-merge carrying
-// 32 conflicts from siblings' lands, and the resulting sha bump staled its sha-pinned review
-// markers — which the enqueue-readiness gate correctly refuses — so it dequeued to the tail of the
-// queue and paid a full 51-minute gate re-proof. Nothing in its OWN diff had changed.
-//
-// Freshening here, in the last step before the enqueue, moves that whole sequence OFF the
-// serialized head slot: the branch enters the queue already sitting on a recent master, its
-// markers re-pinned while nobody is waiting behind it, and the head visit is merge-only.
-//
-// It is DELIBERATELY OPPORTUNISTIC — every failure mode leaves the land exactly as it was:
-//   · already up to date  → no-op, silent, identical to pre-3422 behaviour;
-//   · a CONFLICT          → abort the rebase and enqueue unfreshened. The at-head path keeps its
-//                           existing LAND_BLOCKED_HOLDING contract for genuine conflicts, which is
-//                           where a human/session is actually engaged with the land. Halting here
-//                           would cost the land its place in line before it ever took one, and
-//                           leaving the conflict in the tree would trip D4's own orphaned-merge
-//                           preflight on the next invocation;
-//   · any error           → log and continue.
-// The at-head rebase is NOT removed: master keeps moving during the wait, and that rebase is still
-// what makes the merge race-free. This only makes it usually-trivial instead of usually-expensive.
-//
-// WHERE IT SITS, and why exactly there. Between the plan-2170 enqueue-readiness refusal and the
-// plan-2992 heartbeat disarm:
-//   · AFTER the refusal, not before. `recordedVerdict` is computed against HEAD back at step 2.5;
-//     this function MOVES HEAD and re-pins the markers on disk, but that in-memory verdict would
-//     not be re-read — so freshening first would make the refusal judge a stale verdict and seam
-//     REVIEW_NEEDED on a land that is perfectly reviewed. (The at-head rebase has the same shape
-//     and solves it the same way: move HEAD, then re-pin.)
-//   · BEFORE the disarm (gpt-review 17e12b). This rebases and force-pushes, which runs the push
-//     gate battery and can take minutes; a RETAINED queue entry left unheartbeated across that
-//     window could go demote-stale before the land even reaches the queue.
-// Its push carries the once-per-land proof set (gpt-review 2bf3e7), exported by the caller for the
-// same reason the at-head rebase exports it — so this publish downgrades the two heavy suites to
-// the diff-scoped remainder instead of buying a second FULL battery ahead of the head's own.
-// `gateRoster` (plan 3960; derived from the registry rather than config since plan 3961 T2.7a) is
-// the preflight-stage prepGates roster: without it this push authorized its skip against a
-// roster that could disagree with what the registry actually registers. Keep it a PARAMETER, and
-// keep the rationale here rather than at the call site — that call sits inside the
-// plan-2170 enqueue-readiness source pin (done-worktree-land.test.mjs), whose 700-char budget
-// measures the refusal-to-enqueue distance and which call-site prose would silently blow.
-export function preQueueFreshen(state, wtPath, branch, gateRoster) {
-  const D = landDeps();
-  const standDown = preQueueFreshenStandDown(chunkGateConfig());
-  if (standDown.standDown) {
-    const message = `pre-queue freshen: stand-down — ${standDown.reason}`;
-    D.spine.stepLog(state, message);
-    if (D.env.DRY) process.stdout.write(`${message}\n`);
-    return;
-  }
-  if (D.env.DRY) {
-    if (process.env.DW_FAKE_PREQUEUE_FRESHEN === 'skip') return;
-    D.spawn.run('git', ['-C', wtPath, 'fetch', '--quiet', 'origin', 'master']);
-    if (process.env.DW_FAKE_PREQUEUE_FRESHEN === 'behind') {
-      // plan 3972: the skip decides BEFORE the "rebasing" line, exactly as the real path below —
-      // a skipped freshen never announces a rebase it is not going to run.
-      const skip = trySkipSync(state, wtPath, branch, { site: SYNC_SITE.preQueue });
-      if (skip.skipped) {
-        logSyncSkipped(state, skip, SYNC_SITE.preQueue);
-        return;
-      }
-      const message = 'pre-queue freshen: branch is behind origin/master — rebasing before enqueue';
-      D.spine.stepLog(state, message);
-      process.stdout.write(`${message}\n`);
-    }
-    return;
-  }
-  try {
-    // plan 3974 round 3 (gpt-review 9e9c0e/fbf68e/c0c94a/a8b176/7489e0/c19015/c8c57e/bc9cfb): a
-    // worktree ALREADY mid-rebase/mid-merge before this freshen ever runs — a human's own paused
-    // `git rebase`, or a leftover the at-head D4 halt exists to catch — must not be rebased over
-    // OR aborted here. The abort-on-seam block further down may only ever clean up a mutation ITS
-    // OWN `tryRebase` call below created; probing FIRST (before the fetch even runs) is what keeps
-    // that true, and it costs nothing extra since a mid-mutation worktree is refused
-    // unconditionally.
-    //
-    // plan 3974 round 4 (gpt-review 98caaf/25c270/246be0/2974e2/ba4258): `worktreeMutationKind`
-    // alone is fail-OPEN — it returns null for "no mutation" AND for "the probe itself failed" —
-    // so a transient `rev-parse --git-path` failure over a human's genuinely paused rebase would
-    // read as "clean" and let `tryRebase` run, with the later abort-on-seam block then destroying
-    // real resolution work. `mutationKnownAbsent` is the positive-proof gate (land-lib.mjs, reached
-    // through the deps container): only an UNKNOWN state (probe failure) or a genuine mutation
-    // stands this freshen down; only a POSITIVELY PROVEN clean worktree proceeds.
-    if (!D.landLib.mutationKnownAbsent(wtPath)) {
-      const kind = worktreeMutationKind(wtPath);
-      D.spine.stepLog(
-        state,
-        kind
-          ? `pre-queue freshen: worktree is already mid-${kind} (not started by this land) — ` +
-              'leaving it untouched; the at-head preflight will halt on it'
-          : 'pre-queue freshen: could not prove the worktree is free of an in-progress ' +
-              'rebase/merge (git probe failed) — leaving it untouched; the at-head preflight ' +
-              'will decide',
-      );
-      return;
-    }
-    // The push this rebase performs runs the pre-push gate battery, so hand it the once-per-land
-    // proof set first (gpt-review 2bf3e7) — the same env channel the at-head rebase sets three
-    // call layers above its own push, for the same reason: without it this publish buys a second
-    // FULL battery ahead of the head's, instead of the diff-scoped remainder.
-    Object.assign(
-      process.env,
-      D.L.landGatesProvenPushEnv(
-        { landId: state.landGateId, gatesProven: state.gatesProven },
-        gateRoster,
-      ),
-    );
-    D.spawn.run('git', ['-C', wtPath, 'fetch', '--quiet', 'origin', 'master']);
-    // "Behind" is the only case worth paying for: if origin/master is already an ancestor of the
-    // branch there is nothing to take on board, and a rebase would be a pure sha churn — which is
-    // the very cost this step exists to avoid.
-    const behind = D.spawn
-      .run('git', ['-C', wtPath, 'rev-list', '--count', 'HEAD..origin/master'])
-      .trim();
-    if (behind === '0' || behind === '') return;
-    // plan 3972: "behind" by bookkeeping alone is not worth a rebase + re-pin + gated push. When
-    // the whole master delta is coordination paths and merge-tree is clean, enqueue as-is: the
-    // head merge is a real three-way merge and takes a behind-but-clean branch unchanged. Any
-    // clause false (a code path in the delta, a graft, an unpublished tip, a dirty merge-tree, a
-    // git error) falls through to the rebase exactly as before.
-    // noFetch: the freshen fetched this same ref two lines above.
-    const skip = trySkipSync(state, wtPath, branch, {
-      noFetch: true,
-      site: SYNC_SITE.preQueue,
-    });
-    if (skip.skipped) {
-      logSyncSkipped(state, skip, SYNC_SITE.preQueue);
-      return;
-    }
-    D.spine.stepLog(
-      state,
-      `pre-queue freshen: branch is ${behind} commit(s) behind origin/master — rebasing and ` +
-        're-pinning markers BEFORE taking a queue slot, so the head visit is merge-only (plan 3422 D4)' +
-        (skip.reason ? ` [sync not skipped: ${skip.reason}]` : ''),
-    );
-    const reb = tryRebase(wtPath, branch);
-    if (D.L.rebaseSeam(reb)) {
-      // CLEAN UP ON ANY SEAM, not just a conflict (gpt-review 6ca231 / fd2c40). The earlier cut
-      // reasoned that a plan-3080 graft block and a hook-rejected push leave nothing in progress,
-      // so it cleaned up only `reb.conflicted`. That reasoning is not worth relying on: this
-      // freshen must not be the thing that strands mutation state for D4's own preflight to halt
-      // on, and probing costs one git call. So: ask what is actually in progress and abort THAT.
-      //
-      // `tryRebase` can conflict as a REBASE or as a merge-bearing FRESHEN-MERGE, where
-      // `git rebase --abort` is the wrong verb (gpt-review 28fec8 / 429d0b / c980c4) — hence the
-      // probe rather than a fixed verb.
-      const kind = worktreeMutationKind(wtPath);
-      if (kind) {
-        try {
-          D.spawn.run('git', ['-C', wtPath, kind === 'merge' ? 'merge' : 'rebase', '--abort']);
-        } catch (firstErr) {
-          // `rebase-apply` is ALSO where `git am` keeps its state, and `git rebase --abort` does
-          // not clear an interrupted `am` (gpt-review 09c8d4 / 37a4e5 / f3eb70 / 46a904). Rather
-          // than teach the probe a distinction git's own layout does not cheaply expose, fall back
-          // to the other verb — the one that will succeed for whichever state is really there.
-          try {
-            if (kind === 'rebase') D.spawn.run('git', ['-C', wtPath, 'am', '--abort']);
-            else throw firstErr;
-          } catch (e) {
-            // Neither verb cleared it. Say so LOUDLY rather than leaving a silent orphan for the
-            // next invocation's preflight to discover.
-            D.spine.stepLog(
-              state,
-              `pre-queue freshen: WARNING — could not abort the in-progress ${kind} (${e.message}). ` +
-                'The worktree is left mid-mutation and the next preflight will halt on it; finish ' +
-                `or discard it by hand (\`git ${kind} --abort\`, or \`git am --abort\` if it was a git am).`,
-            );
-            return;
-          }
-        }
-      }
-      // `kind === null` is genuinely ambiguous — "nothing in progress" OR "the probe itself failed"
-      // (worktreeMutationKind swallows git errors, gpt-review 80a5c3). Say what was actually
-      // observed rather than claiming an abort that may not have happened.
-      D.spine.stepLog(
-        state,
-        reb.conflicted
-          ? `pre-queue freshen: conflicts with origin/master — ${kind ? `in-progress ${kind} aborted` : 'no mutation state found to abort'}, ` +
-              'enqueueing unfreshened. The at-head rebase will halt LAND_BLOCKED_HOLDING for ' +
-              'resolution as it always has.'
-          : 'pre-queue freshen: the branch sync was REFUSED (a graft or push-gate refusal, not a ' +
-              `conflict)${kind ? ` — in-progress ${kind} aborted` : ''} — enqueueing unfreshened; the ` +
-              'at-head rebase re-runs it and raises the real seam.',
-      );
-      return;
-    }
-    D.spine.repinAndReprove(state, wtPath); // plan 3972: the tip follows the re-sha only on the repin's proof
-    // Re-stamp a RETAINED queue slot explicitly. Two earlier cuts of this got it wrong and the
-    // review caught both: moving the plan-2992 disarm after the freshen cannot help (that disarm
-    // cancels a setInterval, and every step above is synchronous `execFileSync`, which blocks the
-    // event loop — the interval can never fire during the freshen wherever the disarm sits,
-    // gpt-review f523a0), and a plain `queueHeartbeat` is a NO-OP here because `bestEffortQueueCall`
-    // early-returns on `!state.queued`, which is false until the enqueue below (gpt-review 1f75de /
-    // 940c83 / e2306a / c548cf / 691a65). `heartbeatDiscoveredQueueSlot` is the repo's own answer
-    // for exactly this shape — "refresh a slot I hold but have not enqueued in THIS invocation" —
-    // and it is what the plan-2992 retained-entry timer calls. Best-effort throughout: with no
-    // retained entry the CLI simply has nothing to stamp, and the failure is swallowed.
-    heartbeatDiscoveredQueueSlot(state);
-    D.spine.stepLog(
-      state,
-      'pre-queue freshen: branch synced onto origin/master and markers re-pinned, off the head slot',
-    );
-  } catch (e) {
-    D.spine.stepLog(state, `pre-queue freshen: skipped (${e.message}) — enqueueing unfreshened`);
-  }
-}
-
 // ── plan 1528 Phase B: land-attempt state (requeue-to-tail bookkeeping) ───────
 // Cross-invocation counters for ONE land attempt: when this slug's queue entry first
 // reached the head slot, how many rebase/merge conflicts it burned there, and how many
@@ -1617,12 +934,11 @@ function migrateLandAttempt(rec) {
 // plan 2538: exported alongside landAttemptPath, same rationale.
 export function readLandAttempt(main, slug) {
   const D = landDeps();
-  // DRY test hook: DW_FAKE_LAND_ATTEMPT injects the attempt JSON (mirrors DW_FAKE_LAND_PREP).
+  // DRY test hook: DW_FAKE_LAND_ATTEMPT injects the attempt JSON (mirrors DW_FAKE_BATCH_MANIFEST).
   if (D.env.DRY) {
     try {
-      return process.env.DW_FAKE_LAND_ATTEMPT
-        ? migrateLandAttempt(JSON.parse(process.env.DW_FAKE_LAND_ATTEMPT))
-        : null;
+      const fake = D.dry.landAttempt();
+      return fake ? migrateLandAttempt(JSON.parse(fake)) : null;
     } catch {
       return null;
     }
@@ -1671,7 +987,8 @@ export function queueStatusView(state) {
   // DRY test hook: DW_FAKE_QUEUE_STATUS injects the view (mirrors DW_FAKE_QUEUE_POS).
   if (D.env.DRY) {
     try {
-      return process.env.DW_FAKE_QUEUE_STATUS ? JSON.parse(process.env.DW_FAKE_QUEUE_STATUS) : null;
+      const fake = D.dry.queueStatus();
+      return fake ? JSON.parse(fake) : null;
     } catch {
       return null;
     }
@@ -1715,6 +1032,9 @@ function markHeadAcquired(state, { pidAlreadyStamped = false } = {}) {
         // kind is zeroed per-residency because freshTallies() derives from the registry.
         tallies: D.L.freshTallies(),
         requeueCount: prior.requeueCount || 0,
+        // plan 4338: the per-key chunk counts survive a new residency — they describe the ledger,
+        // not the queue slot, and dropping them turned a real first chunk into a mere baseline.
+        chunkProof: prior.chunkProof,
       });
     } else if (enqIso && !prior.entryEnqueuedIso) {
       writeLandAttempt(MAIN, state.slug, { ...prior, entryEnqueuedIso: enqIso });
@@ -1771,35 +1091,27 @@ function markHeadAcquired(state, { pidAlreadyStamped = false } = {}) {
   }
 }
 
-// After a successful requeue, nothing of the head TENURE may stay held: release the
-// exclusive-lane landing-lock (idempotent — it may be held over from a PRIOR holding halt whose
-// process state this resumed invocation can't see) and flip the board LANDING row back
-// to ACTIVE (plan 1528 B4(b): no stranded LANDING rows; ACTIVE is honest — the session
-// is actively reworking). Free lane never acquired either — clean no-op.
+// After a successful requeue, nothing of the head TENURE may stay held: flip the board
+// LANDING row back to ACTIVE (plan 1528 B4(b): no stranded LANDING rows; ACTIVE is honest —
+// the session is actively reworking). Free lane never set a row — clean no-op.
 function releaseHeadTenureAfterRequeue(state) {
   const D = landDeps();
   if (state.lane !== D.L.EXCLUSIVE_LANE) return;
   try {
-    D.spawn.node('landing-lock.mjs', 'release', state.slug);
-  } catch {
-    /* not held / already released */
-  }
-  try {
-    D.spine.coordStep(
-      state,
-      () => D.spawn.node('board.mjs', 'set-state', D.spine.landingBoardSlug(state), 'ACTIVE'),
-      `board ACTIVE ${D.spine.landingBoardSlug(state)}`,
-    );
+    (() => D.spawn.node('board.mjs', 'set-state', D.spine.landingBoardSlug(state), 'ACTIVE'))();
   } catch (e) {
     const msg = `${e.stderr || ''}${e.stdout || ''}${e.message || ''}`;
     if (!D.L.isRowAbsentError(msg)) {
       (state.teardownErrors ||= []).push(
         `board ACTIVE after requeue ${D.spine.landingBoardSlug(state)}: ${e.message || e}`,
       );
+      // The row is still 🟢 LANDING: keep it marked held so the finally demotes it (plan 5398
+      // review) instead of stranding a LANDING row that demote/reap/steal all refuse.
+      return;
     }
   }
-  state.landingClaimed = false;
-  state.landingReleased = true;
+  state.landingRowSet = false;
+  state.landingRowReleased = true;
 }
 
 // plan 1528 Phase B: evaluate the requeue trip at a halt site and, when it fires,
@@ -1845,9 +1157,14 @@ function maybeRequeueToTail(state, { kind = null } = {}) {
     // Only a PROVABLE head with the trip conditions met requeues; anything unprovable
     // (status failure, not position 1) holds as today — never a speculative dequeue.
     if (!view || view.position !== 1) return { requeued: false };
-    const headHoldMin = attempt.headAcquiredIso
-      ? Math.max(0, (Date.now() - Date.parse(attempt.headAcquiredIso)) / 60000)
-      : 0;
+    // plan 4338 T4 (session decision S3): the hold clock runs from the LATER of head acquisition
+    // and the entry's last land-progress stamp — a head still proving gates keeps resetting it,
+    // a head that stopped moving trips the same 8-min arm it always did.
+    const headHoldMin = D.L.headHoldMinutes({
+      headAcquiredIso: attempt.headAcquiredIso,
+      progressIso: view.mine?.progressIso ?? null,
+      nowMs: Date.now(),
+    });
     const trip = D.L.requeueTrip({
       tallies,
       headHoldMin,
@@ -1899,6 +1216,7 @@ function maybeRequeueToTail(state, { kind = null } = {}) {
       // plan 2453 reset site 2/3 — a fresh tail residency starts EVERY tally at zero.
       tallies: D.L.freshTallies(),
       requeueCount: (attempt.requeueCount || 0) + 1,
+      chunkProof: attempt.chunkProof, // plan 4338 — see markHeadAcquired
     });
     return { requeued: true, arms: trip.arms, queue };
   } catch (e) {
@@ -1928,7 +1246,7 @@ function maybeRequeueToTail(state, { kind = null } = {}) {
 // a slot you are not ready to use is always correct. Best-effort like maybeRequeueToTail:
 // any failure degrades to { dequeued: false } (the plain halt keeps the slot — exactly
 // pre-2170 behavior).
-export function dequeueForRework(state, reworkFamily) {
+export function dequeueForRework(state, reworkFamily, { what } = {}) {
   const D = landDeps();
   try {
     const MAIN = D.env.DRY ? null : state.main || D.coordGit.resolveMain();
@@ -1982,7 +1300,7 @@ export function dequeueForRework(state, reworkFamily) {
       reenterPending: true,
     });
     console.error(
-      `done-worktree: queue slot RELEASED for rework (${reworkFamily} marker, plan 2517) — ` +
+      `done-worktree: queue slot RELEASED for rework (${what || `${reworkFamily} marker`}, plan 2517) — ` +
         `re-entry lands at the TAIL (a plan carries no priority — operator ruling, plan 2517).`,
     );
     return { dequeued: true };
@@ -2005,27 +1323,6 @@ export function requeueOnConflictOrReturn(state, { reason } = {}) {
   }
   const rq = maybeRequeueToTail(state, { kind });
   if (rq.requeued) {
-    // plan 2819: ARM KEEP-HOT ON THE REQUEUE. This is the one turn-ending seam that left the
-    // slug enqueued with nothing warming it: the session's own watcher already exited when this
-    // land reached head (watchVerdict treats position 1 as terminal), and until now the spine's
-    // only auto-spawn was the QUEUE_WAIT seam-out. So the exact state that guarantees a cold
-    // branch — just kicked to the TAIL, master moving, a full gate battery owed at head — was
-    // also the state where nothing rebased it during the wait, which is how a requeue fed the
-    // next requeue (58 events / 44 slugs in 26 days; 12 hit the REQUEUE_MAX=2 ceiling).
-    //
-    // `inProcessWaiterSurvives: false` UNCONDITIONALLY, not `wait || chunk` like the QUEUE_WAIT
-    // site: emitSeam below process.exits, so no in-process poll loop survives this whatever the
-    // invocation flags said — an attended `--wait` land is left exactly as cold as a bare one.
-    // (`--wait-chunk` cannot reach here at all: a chunk call at head is WAIT-ONLY and seams out
-    // before the land, plan 662 — so the plan-2551 "no detached child in a cloud sandbox"
-    // rationale has no purchase at this site either. A cloud land reaches this seam as a BARE
-    // invocation, i.e. precisely the case being armed.)
-    //
-    // Safe against the conflicted tree both call sites hand us: the rebase-conflict arm leaves
-    // the rebase in progress deliberately, and runLandPrep already refuses exactly that state
-    // (PREP_EXIT.BUSY) and never re-attaches a deliberately-detached HEAD — the watcher just
-    // polls until the session resolves, then warms.
-    autoSpawnQueueWatcher(state, { inProcessWaiterSurvives: false });
     D.spine.emitSeam(
       D.L.SEAM.LAND_BLOCKED_REQUEUED,
       D.L.requeuedReason(rq.arms, state.lane, rq.queue, state.slug),

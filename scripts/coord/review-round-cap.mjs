@@ -1,3 +1,5 @@
+import { gitExec } from './child-env.mjs';
+import { EMPTY_TREE_OID } from './coord-refs.mjs';
 // scripts/coord/review-round-cap.mjs — the local-only review-launch ledger and shared cap wording.
 // Never push or mirror refs/review-rounds/* to origin: the ref exists only to survive local
 // worktree teardown and to coordinate sessions that already share one Git common directory.
@@ -10,18 +12,16 @@
 //   launch 5                  -> DENY
 // In other words, deny only when launchOrdinal > AT_CAP_ROUND.
 
-import { execFileSync } from 'node:child_process';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { planIdOfRowSlug } from './board-lib.mjs';
 // plan 3967: the ONE stampable lane value + its vocabulary constant — never a second `'fast'`
 // literal here that could drift from the stamp reader/writer.
 import { LANE_FAST } from './read-plan-stamps.mjs';
-import { gitRepoIsolatedEnv } from './child-env.mjs';
+
 import { slugFromBranch } from './redgreen-lib.mjs';
 import {
   COORD_FALLBACK_IDENTITY,
-  GIT_NONINTERACTIVE_ENV,
   errText,
   isRefLockRace,
   isRefUpdateRace,
@@ -94,7 +94,7 @@ export function exitOfPastCapReason(reason) {
   return PAST_CAP_EXITS.find((candidate) => reason.startsWith(`${candidate}:`)) ?? null;
 }
 
-const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+const EMPTY_TREE_SHA = EMPTY_TREE_OID;
 const MAX_CAS_ATTEMPTS = 8;
 
 // `--no-optional-locks` (plan 3974 review round 2, finding 1924f4) is a GLOBAL git option —
@@ -105,13 +105,10 @@ const MAX_CAS_ATTEMPTS = 8;
 // scripts/hooks/review-round-cap-guard.mjs's own `runGit` (plan 3974 T1, finding f234fa), which
 // only covered the hook's wrapper, not this module's.
 function runGit(repoRoot, args, { identity = false } = {}) {
-  return execFileSync('git', ['--no-optional-locks', '-C', repoRoot, ...args], {
-    encoding: 'utf8',
+  return gitExec(repoRoot, ['--no-optional-locks', ...args], {
+    nonInteractive: true,
+    env: identity ? COORD_FALLBACK_IDENTITY : {},
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: gitRepoIsolatedEnv({
-      ...(identity ? COORD_FALLBACK_IDENTITY : {}),
-      ...GIT_NONINTERACTIVE_ENV,
-    }),
   });
 }
 
@@ -675,7 +672,28 @@ export function resolveReviewTargetBranch({
   }
   const hasUnresolvedTarget = remaining.length > 0;
 
-  if (currentBranch !== 'master' || !allowSiblingHunt || hasUnresolvedTarget) {
+  let detachedMain = false;
+  if (!currentBranch && allowSiblingHunt && !hasUnresolvedTarget) {
+    try {
+      // Detached linked worktrees are legitimate review targets; only MAIN may hunt siblings.
+      const dirs = String(
+        runGitFn(repoRoot, [
+          'rev-parse',
+          '--path-format=absolute',
+          '--git-dir',
+          '--git-common-dir',
+        ]),
+      )
+        .trim()
+        .split(/\r?\n/);
+      const key = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+      detachedMain = dirs.length === 2 && key(dirs[0]) === key(dirs[1]);
+    } catch {
+      /* Unverified identity never grants a sibling hunt. */
+    }
+  }
+
+  if ((currentBranch !== 'master' && !detachedMain) || !allowSiblingHunt || hasUnresolvedTarget) {
     return { status: 'current', branch: currentBranch, path: repoRoot, repoRoot };
   }
 

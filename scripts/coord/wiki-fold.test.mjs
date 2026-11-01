@@ -1,7 +1,14 @@
 // Justification: name-paired test file for the genuinely new scripts/coord/wiki-fold.mjs module.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { splitFrontmatter, splitFold, foldPointerLine } from './wiki-fold.mjs';
+import {
+  splitFrontmatter,
+  splitFold,
+  foldPointerLine,
+  foldHeadInfo,
+  headReadLimit,
+  PAGE_SEND_CAP,
+} from './wiki-fold.mjs';
 
 test('splitFrontmatter owns LF/CRLF spans and tolerates closing-fence whitespace', () => {
   for (const eol of ['\n', '\r\n']) {
@@ -86,4 +93,51 @@ test('foldPointerLine renders the one shared fixed pointer', () => {
     foldPointerLine('wiki/entities/platforms/x.md', 12.4 * 1024),
     '… tail: 12.4 KB more on this page (Read wiki/entities/platforms/x.md for the full text)',
   );
+});
+
+test('foldHeadInfo counts file lines above the fold (frontmatter included), fence-aware', () => {
+  const page = '---\nname: x\n---\nline a\nline b\n<!-- fold -->\ntail text';
+  const info = foldHeadInfo(page, { hasFrontmatter: true });
+  assert.equal(info.folded, true);
+  assert.equal(info.headLines, 5);
+  assert.equal(info.headBytes, Buffer.byteLength('---\nname: x\n---\nline a\nline b\n'));
+  assert.equal(info.tailBytes, 9);
+  // CRLF counts one line per terminator.
+  assert.equal(foldHeadInfo('a\r\nb\r\n<!-- fold -->\r\nz').headLines, 2);
+  // A fold marker inside a code fence is not a fold: the whole page is the head.
+  const fenced = '```\n<!-- fold -->\n```\nbody';
+  assert.deepEqual(foldHeadInfo(fenced), {
+    folded: false,
+    headLines: null,
+    headBytes: Buffer.byteLength(fenced),
+    tailBytes: 0,
+  });
+  // No marker, or a marker on line 1, gives no usable limit.
+  assert.equal(foldHeadInfo('no fold here\n').headLines, null);
+  assert.equal(foldHeadInfo('<!-- fold -->\ntail').headLines, null);
+});
+
+test('headReadLimit: ALWAYS a line limit, never past the fold, never more than 8 KB of head (F2)', () => {
+  const line = `${'x'.repeat(99)}\n`;
+  const fm = '---\nname: x\n---\n';
+  // Unfolded 30 KB page: capped to the 8 KB head budget (frontmatter is free).
+  const big = headReadLimit(`${fm}${line.repeat(300)}`, { hasFrontmatter: true });
+  assert.ok(Number.isInteger(big.lines) && big.lines > 3, JSON.stringify(big));
+  assert.ok(big.bytes <= PAGE_SEND_CAP && big.bytes > PAGE_SEND_CAP - 200, JSON.stringify(big));
+  assert.equal(
+    big.lines,
+    3 + Math.floor(PAGE_SEND_CAP / 100),
+    'frontmatter lines count in the limit',
+  );
+  // Folded small head: the limit is the fold line, exactly as foldHeadInfo reports.
+  const small = `${fm}a\nb\n<!-- fold -->\n${line.repeat(300)}`;
+  assert.equal(headReadLimit(small, { hasFrontmatter: true }).lines, 5);
+  assert.equal(headReadLimit(small, { hasFrontmatter: true }).bytes, 4);
+  // Folded but the head itself is over 8 KB: the cap wins over the fold line.
+  const fat = `${line.repeat(200)}<!-- fold -->\ntail`;
+  assert.equal(headReadLimit(fat).lines, Math.floor(PAGE_SEND_CAP / 100));
+  // A tiny unfolded page is limited to its own line count.
+  assert.equal(headReadLimit('one\ntwo\n').lines, 2);
+  // A fold on line 1 still yields a usable (>= 1) limit.
+  assert.equal(headReadLimit('<!-- fold -->\ntail').lines, 1);
 });

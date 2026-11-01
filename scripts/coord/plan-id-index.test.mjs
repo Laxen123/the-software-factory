@@ -72,3 +72,12 @@ test('rowSlugFromIndex: basename, preferring live over archived, null when unres
   assert.equal(rowSlugFromIndex(idx, '1396'), '1396-DQ-dental-completeness'); // archive fallback
   assert.equal(rowSlugFromIndex(idx, '9999'), null); // unresolvable → null
 });
+
+test('plan 4919: date-only archive names never shadow real ids; dated numbered plans survive', () => {
+  const real = 'docs/superpowers/plans/archive/2026-FABLE-real.md';
+  const old = 'docs/superpowers/plans/archive/029-2026-05-21-old.md';
+  const ls = ['docs/superpowers/plans/archive/2026-05-17-legacy.md', real, old].join('\n');
+  assert.equal(buildPlanIdIndex(ls, ['2026']).get('2026').archived, real);
+  assert.equal(resolvePlanRelById(ls, '2026', { archived: true }), real);
+  assert.equal(resolvePlanRelById(ls, '029', { archived: true }), old);
+});

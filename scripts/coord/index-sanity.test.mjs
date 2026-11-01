@@ -1,3 +1,5 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/index-sanity.test.mjs — paired with scripts/coord/index-sanity.mjs (plan 3968): the
 // truncated-index predicate is a genuinely new module with its own fixture needs (a
 // 1,000+-path tree to clear the floor, plus a hand-corrupted `.git/index`), so it gets its
@@ -7,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -18,6 +20,9 @@ import {
 } from './index-sanity.mjs';
 import { statSync } from 'node:fs';
 import { makeLargeRepo as buildLargeRepo, tornIndex } from '../test-helpers/torn-index-repo.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // plan 338: clear inherited GIT_* so `git -C <tmpdir>` honours the temp repo even when this
 // suite runs inside a git hook.

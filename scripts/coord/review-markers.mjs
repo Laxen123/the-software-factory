@@ -1,3 +1,4 @@
+import { errText } from './coord-git.mjs';
 // scripts/coord/review-markers.mjs — moved from scripts/done-worktree-lib.mjs (plan 3959 T2). (dangling-ok: historical pre-move path, code lives here now)
 //
 // The generic review-tooling core: session-entry resolution, the sha-pinned marker family
@@ -397,7 +398,7 @@ function markerWalkEntries(r, carried, paths) {
 const GIT_PATH_ABSENT_RX =
   /does not exist in '|exists on disk, but not in '|invalid object name|not a valid object name|unknown revision|unable to resolve revision/i;
 export function isGitPathAbsentError(e) {
-  return GIT_PATH_ABSENT_RX.test(`${e?.stdout || ''}${e?.stderr || ''}${e?.message || ''}`);
+  return GIT_PATH_ABSENT_RX.test(errText(e));
 }
 
 // `git grep -l` exits 1 with no output on no match, and a missing ref is absence too. Any other
@@ -705,17 +706,63 @@ export function sameCommitSha(a, b) {
 // The review method token records HOW a review ran so the land gate (and any audit) can tell a
 // full /sonnet-review fan-out from the single-agent substitute a dispatched subagent falls back
 // to (it has no Workflow tool).
-export const REVIEW_METHODS = [
-  'sonnet-review',
-  'code-review',
-  'gpt-review',
-  'substitute',
-  'self-read',
+// REVIEW_METHODS itself is derived from REVIEW_ENGINES below (plan 5364).
+// plan 5364 (finding 4): the review ENGINE table — the ONE home of what each review engine is,
+// so the round-cap guard (launch detection), record-review (method inference) and the fan-out
+// list below read one copy instead of three. Rows:
+//   name       the --review-method token
+//   fanOut     finder/verifier/adjudicator counts are MEANINGFUL for this engine (a real fan-out)
+//   cli        basename of the CLI script that launches it, or null (gpt-review.mjs is a plain
+//              runner with its own round-cap enforcement; the Workflow engines have no script)
+//   workflow   Workflow/slash name that launches it, or null. CLI-basename and Workflow-name
+//              launches are DIFFERENT detections and stay apart (see the lookups below)
+//   statsShape (parsed stats.json) => boolean — recognises THIS engine's stats file, or null when
+//              the engine leaves no distinguishing stats (code-review counts are hand-supplied).
+//              gpt-review.mjs writes `claudeArm` on EVERY exit-0 stats.json and copy-review writes
+//              gpt-review's shape under identity.kind 'copy-bundle'; the sonnet-review return is
+//              `{findings, stats}` (or the bare stats object) and never carries either marker.
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isGptReviewStats = (parsed) =>
+  isObject(parsed) && (isObject(parsed.claudeArm) || parsed.identity?.kind === 'copy-bundle');
+const isSonnetReviewStats = (parsed) =>
+  isObject(parsed) &&
+  !isGptReviewStats(parsed) &&
+  (isObject(parsed.stats) ? 'verifierAgents' in parsed.stats : 'verifierAgents' in parsed);
+export const REVIEW_ENGINES = [
+  {
+    name: 'sonnet-review',
+    fanOut: true,
+    cli: null,
+    workflow: 'sonnet-review',
+    statsShape: isSonnetReviewStats,
+  },
+  { name: 'code-review', fanOut: true, cli: null, workflow: 'code-review', statsShape: null },
+  {
+    name: 'gpt-review',
+    fanOut: true,
+    cli: 'gpt-review.mjs',
+    workflow: null,
+    statsShape: isGptReviewStats,
+  },
 ];
+// The two NON-engine provenance tiers a record may carry (plan 5364): not a fan-out engine, so
+// they are not in REVIEW_ENGINES; kept as one named constant beside the derivation.
+const REVIEW_PROVENANCE_TIERS = ['substitute', 'self-read'];
+export const REVIEW_METHODS = [...REVIEW_ENGINES.map((e) => e.name), ...REVIEW_PROVENANCE_TIERS];
+export const reviewEngineByName = (name) => REVIEW_ENGINES.find((e) => e.name === name) ?? null;
+export const reviewEngineByCliBasename = (base) =>
+  REVIEW_ENGINES.find((e) => e.cli !== null && e.cli === base) ?? null;
+export const reviewEngineByWorkflowName = (name) =>
+  REVIEW_ENGINES.find((e) => e.workflow !== null && e.workflow === name) ?? null;
+// The engine whose stats file this is, or null when none (or several) claim it — never a guess.
+export function inferReviewEngineFromStats(parsed) {
+  const hits = REVIEW_ENGINES.filter((e) => e.statsShape && e.statsShape(parsed));
+  return hits.length === 1 ? hits[0].name : null;
+}
 // The methods for which finder/verifier/adjudicator counts are MEANINGFUL — a real fan-out.
 // buildReviewProvenance drops counts for any other method, so a stale --review-stats attached to
-// `substitute` can't forge a `substitute f=6 v=4 adj=1` token.
-export const REVIEW_FANOUT_METHODS = ['sonnet-review', 'code-review', 'gpt-review'];
+// `substitute` can't forge a `substitute f=6 v=4 adj=1` token. Derived from REVIEW_ENGINES.
+export const REVIEW_FANOUT_METHODS = REVIEW_ENGINES.filter((e) => e.fanOut).map((e) => e.name);
 // The ONE rendering of the "no provenance declared" state — shared by markerStatusRow (the
 // land-halt table), record-review's report line, and done-worktree's land log, so a future audit
 // grep can't miss two of three hand-drifted spellings.
@@ -849,14 +896,30 @@ export function parseMarkerAny(family, text) {
 // plan 3295: `seedOnlyDelta` (optional, 5th arg) is threaded straight through to
 // markerIdentityMatch — omitted (the wiki/conclusion rows never pass it) the row renders
 // byte-identical to before.
-export function markerStatusRow(family, marker, headSha, headPatchId = null, seedOnlyDelta = null) {
+// plan 4415: `deltaCarry` (optional, 6th arg) is the live-check carry — see markerIdentityMatch.
+export function markerStatusRow(
+  family,
+  marker,
+  headSha,
+  headPatchId = null,
+  seedOnlyDelta = null,
+  deltaCarry = null,
+) {
   if (!marker) return `${family.label}: not recorded`;
   const fresh = sameCommitSha(marker.sha, headSha);
   const how = fresh
     ? null
-    : markerIdentityMatch(marker.sha, marker.patchId, headSha, headPatchId, seedOnlyDelta);
+    : markerIdentityMatch(
+        marker.sha,
+        marker.patchId,
+        headSha,
+        headPatchId,
+        seedOnlyDelta,
+        deltaCarry,
+      );
   const rebasePinned = how === 'patch-id';
   const seedOnlyPinned = how === 'seed-only';
+  const deltaCarried = how === 'delta-carry';
   // plan 2162: surface the detail (for review, the provenance token) so a land-halt marker table
   // and `record-marker check` show HOW the review ran, not just the verdict — this is the
   // visibility half of ending the silent review-downgrade. A hasDetail family with no detail
@@ -879,7 +942,9 @@ export function markerStatusRow(family, marker, headSha, headPatchId = null, see
         ? `fresh (patch-id ${marker.patchId.slice(0, 9)} pins HEAD ${headSha.slice(0, 9)} across a rebase)`
         : seedOnlyPinned
           ? `fresh (seed-only delta carries HEAD ${headSha.slice(0, 9)} from ${marker.sha.slice(0, 9)})`
-          : `STALE (HEAD is ${headSha.slice(0, 9)})`)
+          : deltaCarried
+            ? `fresh (later commits pass the family delta classifier; carried from ${marker.sha.slice(0, 7)})`
+            : `STALE (HEAD is ${headSha.slice(0, 9)})`)
   );
 }
 
@@ -908,12 +973,18 @@ export function markerStatusRow(family, marker, headSha, headPatchId = null, see
 // and the patch-id fallback have failed — same laziness contract as `headPatchId`. It is never
 // wired into the wiki/conclusion call sites, so this stays a review opt-in, not a change to the
 // shared comparator's default behavior for any other family.
+// plan 4415: `deltaCarry` (optional, 6th arg — same value-or-predicate contract) is the
+// LIVE-CHECK-only fourth fallback, tried after sha, patch-id and seed-only all failed and answering
+// 'delta-carry'. The seed-only arm's 'seed-only' label and row wording are review vocabulary, so
+// this is its own argument rather than a reuse of the 5th; findingsRecordIsCurrent shares this
+// comparator and never passes either, so the sidecar ignores the arm.
 export function markerIdentityMatch(
   recordedSha,
   recordedPatchId,
   currentSha,
   headPatchId = null,
   seedOnlyDelta = null,
+  deltaCarry = null,
 ) {
   if (!currentSha) return null;
   if (sameCommitSha(recordedSha, currentSha)) return 'sha';
@@ -928,6 +999,16 @@ export function markerIdentityMatch(
     const ok =
       typeof seedOnlyDelta === 'function' ? seedOnlyDelta(recordedSha, currentSha) : seedOnlyDelta;
     if (ok) return 'seed-only';
+  }
+  if (deltaCarry && recordedSha) {
+    // plan 4668: a failed classifier leaves the marker stale.
+    try {
+      const ok =
+        typeof deltaCarry === 'function' ? deltaCarry(recordedSha, currentSha) : deltaCarry;
+      if (ok === true) return 'delta-carry';
+    } catch {
+      return null;
+    }
   }
   return null;
 }
@@ -952,16 +1033,26 @@ export function parseMarkerCurrent(
   currentSha,
   headPatchId = null,
   seedOnlyDelta = null,
+  deltaCarry = null,
 ) {
   if (!text || !currentSha) return null;
   const last = parseMarkerAny(family, text);
   if (!last) return null;
-  const how = markerIdentityMatch(last.sha, last.patchId, currentSha, headPatchId, seedOnlyDelta);
+  const how = markerIdentityMatch(
+    last.sha,
+    last.patchId,
+    currentSha,
+    headPatchId,
+    seedOnlyDelta,
+    deltaCarry,
+  );
   if (!how) return null;
   if (how === 'patch-id') return { ...last, rebasePinned: true };
   // plan 3295: seed-only carry — review only (nothing else ever passes seedOnlyDelta, so `how`
   // can never be 'seed-only' for any other family).
   if (how === 'seed-only') return { ...last, seedOnlyCarried: true };
+  // plans 4415/4668: delta carry for live-check and review currency.
+  if (how === 'delta-carry') return { ...last, deltaCarried: true };
   return last;
 }
 
@@ -995,17 +1086,26 @@ export function upsertMarker(family, content, verdict, sha, detail = '', patchId
 // Review family delegates (plan 337 contract: parseReviewMarker returns the bare verdict string;
 // read via recordedReviewMarker() in the spine to auto-skip REVIEW_NEEDED — plan 2162 folded the
 // verdict+provenance read into one lookup).
-// plan 3295: the ONLY two delegates that expose the optional `seedOnlyDelta` 5th param — a review
+// plans 3295/4668: the review delegates expose seed-only and no-logic delta carries — a review
 // marker recorded at sha X is honored at tip Y when the X..Y delta is seed-data-only (operator
 // ruling 2026-08-19). parseWikiMarker / parseConclusionMarker (done-worktree-lib.mjs) deliberately
-// do NOT take this param, so the carry can never reach those families by accident.
-export function parseReviewMarker(text, currentSha, headPatchId = null, seedOnlyDelta = null) {
+// do NOT take the seed-only param, so that carry can never reach those families by accident.
+// plan 4695: parseWikiMarker alone also takes the no-logic `deltaCarry` (the review classifier);
+// the conclusion family still takes neither.
+export function parseReviewMarker(
+  text,
+  currentSha,
+  headPatchId = null,
+  seedOnlyDelta = null,
+  deltaCarry = null,
+) {
   const m = parseMarkerCurrent(
     MARKER_FAMILIES.review,
     text,
     currentSha,
     headPatchId,
     seedOnlyDelta,
+    deltaCarry,
   );
   return m ? m.verdict : null;
 }
@@ -1018,8 +1118,21 @@ export function parseReviewMarkerAny(text) {
 // (detail = the provenance token) — for surfacing HOW the review ran at land time, where
 // parseReviewMarker (bare verdict) is not enough. Null when stale/absent, same as
 // parseReviewMarker.
-export function parseReviewMarkerFull(text, currentSha, headPatchId = null, seedOnlyDelta = null) {
-  return parseMarkerCurrent(MARKER_FAMILIES.review, text, currentSha, headPatchId, seedOnlyDelta);
+export function parseReviewMarkerFull(
+  text,
+  currentSha,
+  headPatchId = null,
+  seedOnlyDelta = null,
+  deltaCarry = null,
+) {
+  return parseMarkerCurrent(
+    MARKER_FAMILIES.review,
+    text,
+    currentSha,
+    headPatchId,
+    seedOnlyDelta,
+    deltaCarry,
+  );
 }
 
 // plan 1528 A1: the patch-id gate for a mechanical marker re-pin — pure over the two range
@@ -1030,16 +1143,51 @@ export function parseReviewMarkerFull(text, currentSha, headPatchId = null, seed
 // computable but DIFFERENT) that proves the branch content actually changed — Phase B's requeue
 // trip reads that flag; the uncomputable arms (old tip GC'd / unresolvable) refuse WITHOUT the
 // rework claim.
-export function repinDecision({ markerSha, headSha, oldPatchId, newPatchId }) {
+//
+// plan 4338 (operator ruling R3): `catchUp` is an OPTIONAL second chance for the one arm that
+// would otherwise claim rework — a THUNK answering "is HEAD exactly the conflict-free catch-up of
+// the marker's tip with master?" (land-lib.cleanCatchUp). Called only when the range patch-ids
+// DIFFER. `true` ⇒ the difference is context only (master moved lines next to the branch's hunks),
+// nothing was authored, and the re-pin is permitted (`catchUpOnly: true` says why). Anything else —
+// no thunk, false, null, a throw — falls through to today's rework refusal unchanged.
+export function repinDecision({
+  markerSha,
+  headSha,
+  oldPatchId,
+  newPatchId,
+  catchUp = null,
+  deltaCarry = null,
+}) {
   if (!markerSha) return { repin: false, why: 'no marker recorded' };
   if (!headSha) return { repin: false, why: 'no HEAD sha' };
   if (sameCommitSha(markerSha, headSha))
     return { repin: false, why: 'marker already pins HEAD — nothing to re-pin' };
+  // plan 4668: a no-logic carry is a re-pin, never a new review round.
+  try {
+    if (deltaCarry && deltaCarry(markerSha, headSha) === true)
+      return { repin: true, noLogicCarried: true };
+  } catch {
+    /* A failed carry proof falls through to the existing identity checks. */
+  }
   if (!oldPatchId || !newPatchId)
     return {
       repin: false,
       why: 'patch-id uncomputable (recorded tip unresolvable in this checkout, or diff failed) — re-review instead',
     };
+  if (oldPatchId !== newPatchId && typeof catchUp === 'function') {
+    let proven = false;
+    try {
+      proven = catchUp() === true;
+    } catch {
+      proven = false;
+    }
+    if (proven)
+      return {
+        repin: true,
+        catchUpOnly: true,
+        why: 'HEAD is the conflict-free catch-up of the marker tip with master — own work unchanged (plan 4338 R3)',
+      };
+  }
   if (oldPatchId !== newPatchId)
     return {
       repin: false,

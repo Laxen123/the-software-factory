@@ -18,21 +18,24 @@
 //     red instead of quietly re-splitting the lane verdict from the oracle's.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import {
   readPlanStamps,
-  readLandGate,
   readLane,
   readLaneById,
   LANE_FAST,
   collectPlanStamps,
+  collectPlanStampsAtRef,
   STAMP_KEYS,
   PRIORITY_BY_DIRECTIVES,
 } from './read-plan-stamps.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), 'read-plan-stamps.mjs');
 
@@ -74,8 +77,9 @@ test('readPlanStamps finds every stamp past byte 1500 (plan 2396/2423 regression
     priorityBy: 'operator 2026-09-13', // plan 3999 — the provenance stamp this fixture carries
     cloudRepos: null, // plan 2577 — this fixture names no extra repo
     evidence: null, // plan 2943 — this fixture names no evidence class
-    landGate: null, // plan 3295 — this fixture names no land-gate tier
     lane: null, // plan 3967 — this fixture names no review-round lane
+    delivery: null, // plan 4502 — a live plan carries no land delivery fact
+    approvalGates: null,
     specReview: null, // plan 2571 — folded into readPlanStamps() itself; this fixture names none
     specReviewBy: null, // plan 3047 — the second named exception, same terms; fixture names none
   });
@@ -103,10 +107,36 @@ test('readPlanStamps: absent keys read null, not empty string — except priorit
   // plan 2943: evidence is null-means-absent like every other non-priority key — a missing
   // stamp is the grandfathered-pool default, not a distinguished value.
   assert.equal(stamps.evidence, null);
+  assert.equal(stamps.approvalGates, null);
+});
+
+test('readPlanStamps: approvalGates preserves ordered YAML flow lists for display', () => {
+  assert.ok(STAMP_KEYS.includes('approvalGates'));
+  for (const [value, expected] of [
+    ['[cards]', '[cards]'],
+    ['[holdout, apply]', '[holdout, apply]'],
+    ['[HOLDOUT, APPLY] # sitting order', '[holdout, apply]'],
+    ['[]', '[]'],
+  ]) {
+    const content = planContent({ keys: [`approvalGates: ${value}`], eol: '\r\n' });
+    assert.ok(content.indexOf('approvalGates:') > 1500);
+    assert.equal(readPlanStamps(content).approvalGates, expected);
+  }
 });
 
 // plan 2943: readPlanStamps reads `evidence` through the generic scalar branch (lower-cased,
 // same as execModel/cloudEnv), past the byte-1500 window a fixed head-slice read would miss.
+// plan 5282: `landGate:` / `landGateBy:` are retired with the land's test run. A plan that still
+// carries them reads exactly like one that does not: the keys are ignored, never an error.
+test('readPlanStamps: a stale landGate / landGateBy stamp is ignored (plan 5282)', () => {
+  const stale = planContent({
+    keys: ['stage: specced', 'landGate: full', 'landGateBy: operator 2026-10-11'],
+  });
+  const plain = planContent({ keys: ['stage: specced'] });
+  assert.deepEqual(readPlanStamps(stale), readPlanStamps(plain));
+  assert.equal('landGate' in readPlanStamps(stale), false);
+});
+
 test('readPlanStamps: reads a stamped evidence class, lower-cased, past byte 1500', () => {
   const content = planContent({ keys: ['stage: specced', 'evidence: LATENT'] });
   assert.ok(
@@ -120,41 +150,7 @@ test('readPlanStamps: reads a stamped evidence class, lower-cased, past byte 150
   );
 });
 
-// plan 3295: `landGate` joins the contract on `evidence`'s exact terms (generic scalar branch,
-// lower-cased, null-means-absent) — `/ready-plans` and any board renderer can show the tier
-// without re-opening the plan file.
-test('readPlanStamps: reads a stamped landGate tier, lower-cased, past byte 1500 (plan 3295)', () => {
-  const content = planContent({ keys: ['stage: specced', 'landGate: SELECTIVE'] });
-  assert.ok(
-    content.indexOf('landGate:') > 1500,
-    `fixture must place the stamp past byte 1500 (got ${content.indexOf('landGate:')})`,
-  );
-  assert.equal(readPlanStamps(content).landGate, 'selective');
-  assert.equal(readPlanStamps(planContent({ keys: ['stage: specced'] })).landGate, null);
-});
-
-// plan 3295: readLandGate is the NORMALIZING reader the land spine consumes — `selective` is the
-// ONLY stampable value, so anything else (a typo, a retired tier name, a decorated value the
-// scalar read hands back whole) reads `null` = "the environment default", never a half-honoured
-// tier. Deliberately narrower than the raw STAMP_KEYS scalar above, which reports what is
-// written; this one reports what the gate will DO.
-test('readLandGate: only `selective` is stampable, everything else reads null (plan 3295)', () => {
-  assert.equal(readLandGate(planContent({ keys: ['landGate: selective'] })), 'selective');
-  assert.equal(readLandGate(planContent({ keys: ['landGate: SELECTIVE'] })), 'selective');
-  assert.equal(
-    readLandGate(planContent({ keys: ['landGate: selective # plan 3295 tier'] })),
-    'selective',
-    'a trailing inline comment is stripped by the shared scalar read',
-  );
-  assert.equal(readLandGate(planContent({ keys: ['landGate: full-daily'] })), null);
-  assert.equal(readLandGate(planContent({ keys: ['landGate: selectivey'] })), null);
-  assert.equal(readLandGate(planContent({ keys: ['stage: specced'] })), null);
-  assert.equal(readLandGate('# A plan with no frontmatter\n\nbody\n'), null);
-  assert.equal(readLandGate(''), null);
-  assert.equal(readLandGate(null), null);
-});
-
-// plan 3967: readLane mirrors readLandGate exactly — `fast` is the ONLY stampable value, so a
+// plan 3967: readLane keeps readLandGate's pre-4341 shape — `fast` is the ONLY stampable value, so a
 // typo/retired-name/decorated value all read null (the safe direction: the default cap, more
 // rounds not fewer, is what a mis-stamp falls back to).
 test('readLane: only `fast` is stampable, everything else reads null (plan 3967)', () => {
@@ -187,9 +183,20 @@ test('readLaneById: resolves a stamped plan by id under any status folder', () =
     }),
   });
   try {
-    assert.equal(readLaneById(root, '3967'), LANE_FAST);
-    assert.equal(readLaneById(root, '1000'), null, 'an unstamped plan reads null');
-    assert.equal(readLaneById(root, '9999'), null, 'no matching plan file reads null, not a throw');
+    assert.equal(
+      readLaneById(root, '3967', { plansRoot: join(root, 'docs/superpowers/plans') }),
+      LANE_FAST,
+    );
+    assert.equal(
+      readLaneById(root, '1000', { plansRoot: join(root, 'docs/superpowers/plans') }),
+      null,
+      'an unstamped plan reads null',
+    );
+    assert.equal(
+      readLaneById(root, '9999', { plansRoot: join(root, 'docs/superpowers/plans') }),
+      null,
+      'no matching plan file reads null, not a throw',
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -207,14 +214,22 @@ test('readLaneById: resolves a stamped plan nested one category level deep (e.g.
     }),
   });
   try {
-    assert.equal(readLaneById(root, '3967'), LANE_FAST);
+    assert.equal(
+      readLaneById(root, '3967', { plansRoot: join(root, 'docs/superpowers/plans') }),
+      LANE_FAST,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
 test('readLaneById: fails OPEN to the default lane on every lookup error — a nonexistent root, a bad id', () => {
-  assert.equal(readLaneById('/does/not/exist/at/all', '3967'), null);
+  assert.equal(
+    readLaneById('/does/not/exist/at/all', '3967', {
+      plansRoot: '/does/not/exist/at/all/docs/superpowers/plans',
+    }),
+    null,
+  );
   assert.equal(readLaneById(null, '3967'), null);
   assert.equal(readLaneById('/repo', ''), null);
   assert.equal(readLaneById('/repo', null), null);
@@ -349,6 +364,113 @@ test('collectPlanStamps keys by plan id and carries the status folder', () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// plan 5291: a fake `git` for collectPlanStampsAtRef — `ls-tree -r` lists the files, `cat-file
+// --batch` serves their bodies in the order asked (the real wire format: header, body, newline).
+function fakeGit(files, { requested = [], missing = new Set() } = {}) {
+  const shaOf = new Map(Object.keys(files).map((rel, i) => [rel, String(i).padStart(40, 'a')]));
+  const byWhole = new Map([...shaOf].map(([rel, sha]) => [sha, files[rel]]));
+  return (cmd, args, opts) => {
+    if (args.includes('ls-tree')) {
+      return Object.keys(files)
+        .map((rel) => `100644 blob ${shaOf.get(rel)}\tdocs/superpowers/plans/${rel}`)
+        .join('\n');
+    }
+    const parts = [];
+    for (const sha of opts.input.split('\n').filter(Boolean)) {
+      const rel = [...shaOf].find(([, v]) => v === sha)[0];
+      requested.push(rel);
+      if (missing.has(rel)) {
+        parts.push(
+          Buffer.from(`${sha} missing
+`),
+        );
+        continue;
+      }
+      const body = Buffer.from(byWhole.get(sha), 'utf8');
+      parts.push(Buffer.from(`${sha} blob ${body.length}\n`), body, Buffer.from('\n'));
+    }
+    return Buffer.concat(parts);
+  };
+}
+
+test('collectPlanStampsAtRef (plan 5291): reads the same map as the fs walk — status folders, a category subfolder, archive excluded', () => {
+  const files = {
+    'ready/2482-Coord-thing.md': planContent({ keys: ['stage: specced', 'cloudEnv: browser'] }),
+    'in-progress/2423-Coord-other.md': planContent({ keys: ['execModel: fable', 'loop: afk'] }),
+    'parked/denmark/2500-DK-nested.md': planContent({ keys: ['execModel: sol'] }),
+    'archive/1000-Old-gone.md': planContent({ keys: ['execModel: fable'] }),
+    'ready/notes.txt': 'not a plan',
+  };
+  const root = makeTree(files);
+  try {
+    const strip = (m) =>
+      Object.fromEntries(Object.entries(m).map(([k, { path: _p, ...rest }]) => [k, rest]));
+    const fromFs = collectPlanStamps({ root });
+    const fromRef = collectPlanStampsAtRef({ repoRoot: '/repo', _exec: fakeGit(files) });
+    assert.deepEqual(strip(fromRef), strip(fromFs));
+    assert.deepEqual(Object.keys(fromRef).sort(), ['2423', '2482', '2500']);
+    assert.equal(fromRef['2500'].category, 'denmark');
+    assert.equal(fromRef['2482'].cloudEnv, 'browser');
+    assert.match(
+      fromRef['2482'].path.replace(/\\/g, '/'),
+      /^docs\/superpowers\/plans\/ready\/2482-/,
+    );
+    const withArchive = collectPlanStampsAtRef({
+      repoRoot: '/repo',
+      includeArchive: true,
+      _exec: fakeGit(files),
+    });
+    assert.ok(withArchive['1000']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('collectPlanStampsAtRef (review round 1): archive and non-plan blobs are never requested from the object store', () => {
+  const files = {
+    'ready/2482-Coord-thing.md': planContent({ keys: ['stage: specced'] }),
+    'archive/1000-Old-gone.md': planContent({ keys: ['execModel: fable'] }),
+    'ready/notes.txt': 'not a plan',
+    'ready/README.md': '# not digit-led',
+  };
+  const requested = [];
+  collectPlanStampsAtRef({ repoRoot: '/repo', _exec: fakeGit(files, { requested }) });
+  assert.deepEqual(requested, ['ready/2482-Coord-thing.md']);
+  const withArchive = [];
+  collectPlanStampsAtRef({
+    repoRoot: '/repo',
+    includeArchive: true,
+    _exec: fakeGit(files, { requested: withArchive }),
+  });
+  assert.deepEqual(withArchive.sort(), ['archive/1000-Old-gone.md', 'ready/2482-Coord-thing.md']);
+});
+
+test('collectPlanStampsAtRef (review round 1): a listed blob missing from the object store THROWS naming the path, never skipped', () => {
+  const files = { 'ready/2482-Coord-thing.md': planContent({ keys: ['stage: specced'] }) };
+  assert.throws(
+    () =>
+      collectPlanStampsAtRef({
+        repoRoot: '/repo',
+        _exec: fakeGit(files, { missing: new Set(['ready/2482-Coord-thing.md']) }),
+      }),
+    /2482-Coord-thing\.md.*missing/,
+  );
+});
+
+test('collectPlanStampsAtRef (plan 5291): an empty tree at the ref is the same loud wrong-root error, not a silent {}', () => {
+  assert.throws(
+    () => collectPlanStampsAtRef({ repoRoot: '/repo', _exec: () => '' }),
+    /plans root does not exist/,
+  );
+});
+
+test('collectPlanStampsAtRef (review round 2): an archive-only or plan-free tree reads as empty, not as a missing root', () => {
+  const archiveOnly = { 'archive/1000-Old-gone.md': planContent({ keys: ['execModel: fable'] }) };
+  assert.deepEqual(collectPlanStampsAtRef({ repoRoot: '/repo', _exec: fakeGit(archiveOnly) }), {});
+  const planFree = { 'ready/README.md': '# not digit-led' };
+  assert.deepEqual(collectPlanStampsAtRef({ repoRoot: '/repo', _exec: fakeGit(planFree) }), {});
 });
 
 test('collectPlanStamps skips archive/ by default and includes it on request', () => {
@@ -541,12 +663,13 @@ test('CLI --json prints the id → stamps map ready-board.mjs consumes', () => {
         // evidence: plan 2943's additive extension, same null-means-absent shape — this
         // fixture names no evidence class.
         evidence: null,
-        // landGate: plan 3295's additive extension — the per-plan land-gate tier
-        // (`selective`, or absent for the environment default). Same null-means-absent shape.
-        landGate: null,
         // lane: plan 3967's additive extension — the review-round fastlane stamp (`fast`, or
-        // absent for the default cap). Same null-means-absent shape as landGate/evidence.
+        // absent for the default cap). Same null-means-absent shape as evidence.
         lane: null,
+        // delivery: plan 4502's additive extension — the land spine's delivery fact on an
+        // archived plan; null-means-absent, always the case for a live plan like this one.
+        delivery: null,
+        approvalGates: null,
         // specReview + path: plan 2495's additive extension. NEW keys — a consumer's own
         // `s.cloudEnv === 'full'`-shaped reads are unaffected by a key it never asked for; this
         // assertion still deepEquals the WHOLE object so a future key REMOVAL still goes RED.
@@ -615,4 +738,38 @@ test('CLI rejects an unknown flag instead of silently ignoring it', () => {
     () => execFileSync('node', [CLI, '--lane', 'fable'], { encoding: 'utf8', stdio: 'pipe' }),
     /unknown option/i,
   );
+});
+
+// plan 4502 S1: the land spine's delivery fact rides the generic scalar branch.
+test('plan 4502: readPlanStamps reports the archived delivery fact', () => {
+  assert.equal(
+    readPlanStamps('---\nstage: specced\ndelivery: not-delivered\n---\n\n# x\n').delivery,
+    'not-delivered',
+  );
+  assert.equal(readPlanStamps('---\nstage: specced\n---\n\n# x\n').delivery, null);
+});
+
+test('current snapshot stamps include nested plans and exclude missing legacy records', () => {
+  const bodies = new Map([
+    [
+      'docs/superpowers/plans/ready/infra/9001-Coord-live.md',
+      '---\nsummary: live\nstage: specced\npriority: high\n---\n',
+    ],
+    [
+      'docs/superpowers/plans/archive/9002-Coord-closed.md',
+      '---\nsummary: closed\nstage: specced\n---\n',
+    ],
+  ]);
+  const io = {
+    list: (dir) => [...bodies.keys()].filter((p) => p.startsWith(`${dir}/`)),
+    read: (path) => bodies.get(path) ?? null,
+    exists: (path) => bodies.has(path) || [...bodies.keys()].some((p) => p.startsWith(`${path}/`)),
+  };
+  const result = collectPlanStamps({ io });
+  assert.deepEqual(Object.keys(result), ['9001']);
+  assert.equal(result['9001'].folder, 'ready');
+  assert.equal(result['9001'].category, 'infra');
+  assert.equal(result['9001'].priority, 'high');
+  assert.equal(result['9003'], undefined);
+  assert.deepEqual(Object.keys(collectPlanStamps({ io, includeArchive: true })), ['9001', '9002']);
 });

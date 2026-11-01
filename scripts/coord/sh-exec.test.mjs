@@ -13,6 +13,7 @@ import {
   gitTopDirs,
   pathKeyOf,
   resetShExeCache,
+  resolvePnpm,
   shCandidates,
   shellChildPath,
   shellEnv,
@@ -530,4 +531,27 @@ test('shellEnv: routes an ordinary var through untouched now that CHILD_ENV_STRI
     undefined,
     'an explicitly-named var is still stripped by the mechanism shellEnv relies on',
   );
+});
+
+// ── resolvePnpm (plan 5383) ─────────────────────────────────────────────────────────────────
+test('resolvePnpm: win32 launches the pnpm.cmd shim through a shell, POSIX without one', () => {
+  assert.deepEqual(resolvePnpm(['install', '--frozen-lockfile'], { platform: 'win32' }), {
+    file: 'pnpm',
+    args: ['install', '--frozen-lockfile'],
+    options: { shell: true },
+  });
+  for (const platform of ['linux', 'darwin']) {
+    assert.deepEqual(resolvePnpm(['install'], { platform }), {
+      file: 'pnpm',
+      args: ['install'],
+      options: { shell: false },
+    });
+  }
+});
+
+test('resolvePnpm: the returned args are a copy, never the caller array', () => {
+  const args = ['install'];
+  const p = resolvePnpm(args, { platform: 'linux' });
+  p.args.push('--offline');
+  assert.deepEqual(args, ['install']);
 });

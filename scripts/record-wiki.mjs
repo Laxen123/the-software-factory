@@ -26,18 +26,34 @@
 //   from a checkout other than worktree-<slug> (ambient HEAD would otherwise pin a sha the land rejects).
 //
 // Since plan 2042 the record-CLI protocol (session-file resolution, plan-1105
-// branch-refuse guard, plan-1286 coord-checkout routed write, plan-1528 repin) lives in
+// branch-refuse guard, plan-1286 routed coordWrite, plan-1528 repin) lives in
 // scripts/coord/record-marker-cli.mjs, shared with record-review.mjs and
 // record-conclusion.mjs — this file is the wiki-family descriptor plus the
 // commitWikiMarker wrapper the tests exercise.
 
 import { fileURLToPath } from 'node:url';
 // plan 3959 T2: MARKER_FAMILIES moved to scripts/coord/review-markers.mjs.
-import { MARKER_FAMILIES } from './coord/review-markers.mjs';
-import { makeCommitMarker, runRecordMain } from './coord/record-marker-cli.mjs';
+import { MARKER_FAMILIES, repinDecision } from './coord/review-markers.mjs';
+import {
+  makeCommitMarker,
+  runRecordMain,
+  patchIdenticalDecision,
+} from './coord/record-marker-cli.mjs';
+import { makeWikiDeltaCarry } from './coord/land/preflight.mjs';
+
+// plan 4695 C2: the wiki-family decision supplied to the generic re-pin writer - a no-logic delta
+// (the review family's classifier, plan 4668) is a re-pin, never a new decision round; any other
+// delta keeps the patch-id gate and still refuses.
+function wikiRepinDecision(oldSha, newSha, newPatchId) {
+  const carry = makeWikiDeltaCarry('.');
+  if (carry(oldSha, newSha))
+    return repinDecision({ markerSha: oldSha, headSha: newSha, deltaCarry: carry });
+  return patchIdenticalDecision(oldSha, newSha, newPatchId);
+}
 
 export const DESC = {
   tool: 'record-wiki',
+  patchIdenticalDecision: wikiRepinDecision,
   scope: 'wiki',
   family: MARKER_FAMILIES.wiki,
   nothingHint: 'decide + record first',
@@ -50,8 +66,9 @@ export const DESC = {
 
 // Commit the wiki marker for `slug` into the session file `sf` under MAIN — the
 // wiki-family instance of the shared commit engine (record-marker-cli.makeCommitMarker:
-// lock-retry add/commit, porcelain no-op short-circuit, half-land tolerance, push via
-// pushMasterWithRebase unless noPush; `commitMsg` overrides the subject for repin).
+// lock-retry add/commit, porcelain no-op short-circuit, half-land tolerance; the push is
+// injected as `_push`, since plan 5400 deleted the default rebase-push, so callers pass
+// noPush: true or a `_push`; `commitMsg` overrides the subject for repin).
 // Signature: (MAIN, sf, { slug, decision, detail?, sha, noPush?, commitMsg?, seams… }).
 export const commitWikiMarker = makeCommitMarker('wiki', { verdictKey: 'decision' });
 

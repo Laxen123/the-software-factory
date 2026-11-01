@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { changedPaths } from './git-range.mjs';
 // scripts/cut-worktree.mjs — cut a plan worktree off the TRUE origin tip (plan 871).
 //
 // The pickup-plan worktree-creation step used to run `git worktree add … origin/master`
@@ -31,7 +32,7 @@
 // on the main checkout). The cut now decides a MODE per plan (planWorktreeMode) and, when the
 // plan's class allows it, cuts a cone-mode sparse checkout that leaves
 // PLAN_WORKTREE_EXCLUDED_PATHS -- the six heavy stores under that folder, 94% of its files; the
-// folder's own contract files (display-policy.json, plausibility-bands.json, ...) stay on disk
+// folder's own contract files (plausibility-bands.json, pricelist-scope.json, ...) stay on disk
 // because code reads them at import time -- off disk (the plan-3802 machinery in coord-git.mjs,
 // generalised). Dense stays the default for anything with a price/data smell: a 🟥 SEED-WRITE
 // banner, a Pipe/DQ category, a body naming one of the stores or the pipeline, a plan file that
@@ -43,7 +44,6 @@
 // path is dirty.
 
 import { pathToFileURL } from 'node:url';
-import { execFileSync } from 'node:child_process';
 import { writeFileSync, readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { join, basename as pathBasename } from 'node:path';
 import { hostname } from 'node:os';
@@ -63,11 +63,16 @@ import {
 // repo root by the time it reaches cutWorktree/widenWorktree/narrowWorktree below): each resolves
 // `loadCoordConfig(mainDir).planWorktreeExcludedPaths` once and passes it down as `excludes`.
 import { loadCoordConfig } from './coord-config.mjs';
+import { parseWorktreePorcelain } from './worktree-porcelain.mjs';
 // /gpt-review round-2 key 49589c: the byte formatter is disk-headroom.mjs's exported one, not a
 // second local copy. (Its dirSizeBytes walker is NOT exported and returns no file count, which
 // this module needs, so that half stays separate -- recorded as infra-debt by plan 4020.)
 import { formatBytes } from './disk-headroom.mjs';
 import { reclaimLandDirIfSafe } from './land-lib.mjs';
+// plan 4533: adopt uses the same deps-required diff predicate as the land preflight.
+import { nodeModulesGatesNeeded } from './done-worktree-lib.mjs';
+// plan 4533 (review round 1): worktree-install owns the pnpm attempt args and options.
+import { pnpmInstallAttempt } from './worktree-install.mjs';
 import { assertSlugCharset, planIdOf, isBatchSlug } from './claim-plan-lib.mjs';
 import { planStatus, activePathFor } from './claim-plan.mjs';
 // plan 3956: the dense-by-class rule reads the SEED-WRITE banner and the category segment through
@@ -98,6 +103,7 @@ import {
 // worktree dirs a prior teardown deferred as locked — including this very slug's own
 // leftover dir, which would otherwise fail the `worktree add` below.
 import { runSweepAndReport } from './sweep-deferred-worktrees.mjs';
+import { runReapAndReport } from './reap-cloud-landed-worktrees.mjs';
 
 export function branchFor(slug) {
   return `worktree-${slug}`;
@@ -212,6 +218,41 @@ export function resolvePlanForSlug(mainDir, slug) {
   }
 }
 
+// plan 5385: list once and compare names byte-for-byte before folding for collisions.
+function scanBranchNames(mainDir, slug, branch, srcBranch, adopt, exec) {
+  const id = slug.match(/^(\d{3,})-/)?.[1];
+  const pattern = `worktree-${id ? `${id}-` : ''}*`;
+  const local = exec(['for-each-ref', '--format=%(refname)', `refs/heads/${pattern}`])
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((name) => name.replace(/^refs\/heads\//, ''));
+  const remote = String(lsRemoteTimed(mainDir, [`refs/heads/${pattern}`]) ?? '')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => line.split(/\s+/)[1].replace(/^refs\/heads\//, ''));
+  for (const name of new Set([...local, ...remote])) {
+    if (
+      name !== branch &&
+      name.toLowerCase() === branch.toLowerCase() &&
+      !(adopt && name === srcBranch)
+    ) {
+      throw new Error(
+        `cut-worktree: case-fold collision between "${branch}" and "${name}". ` +
+          `Normalise with --adopt=${name}, or delete the leftover branch before cutting.`,
+      );
+    }
+  }
+  return local;
+}
+
+// plan 5385: delete first, then set the known tip — Windows may share the loose-ref file.
+function refreshRetiredTracking(exec, source, branch, tip) {
+  exec(['update-ref', '-d', `refs/remotes/origin/${source}`]);
+  exec(['update-ref', `refs/remotes/origin/${branch}`, tip]);
+}
+
 // Cut the worktree for `slug` off the fresh origin tip. Steps, in order:
 //   1. fetch origin master   — refresh the remote-tracking ref so the cut is never stale
 //   2. worktree add -b worktree-<slug> .claude/worktrees/<dir-slug> origin/master
@@ -222,9 +263,9 @@ export function resolvePlanForSlug(mainDir, slug) {
 // `run` is the git runner (injectable for tests); it defaults to gitWithLockRetry so the
 // fetch/add/push survive index.lock contention from parallel sessions. Returns the branch
 // and worktree path that were created.
-// `runInstall(cwd)` is the deps installer (injectable for tests — the default spawns the real
-// `pnpm install`). It runs in the new worktree's directory and may throw on failure; cutWorktree
-// treats a throw as non-fatal (loud WARN + depsInstalled:false).
+// `runInstall(cwd, { retry })` is the deps installer (plan 4533; injectable for tests — the default
+// spawns the real `pnpm install`). It runs in the new worktree's directory and may throw; plan 4533
+// retries once before WARN + depsInstalled:false, or ADOPT_DEPS_MISSING for a deps-required adopt.
 //
 // Adopt mode (plan 1957): `adopt: true` cuts the local `worktree-<slug>` branch from an
 // EXISTING origin branch (default `origin/worktree-<slug>`; `adoptBranch` overrides) instead
@@ -238,6 +279,7 @@ export function cutWorktree(
   slug,
   {
     run,
+    reap = runReapAndReport,
     push = true,
     installDeps = true,
     runInstall,
@@ -269,7 +311,8 @@ export function cutWorktree(
   const exec = run || ((args) => gitWithLockRetry(mainDir, args));
   const branch = branchFor(slug);
   const wtPath = worktreePathFor(slug);
-  const srcBranch = adopt ? adoptBranch || branch : null;
+  let srcBranch = adopt ? adoptBranch || branch : null;
+  const localBranches = run ? [] : scanBranchNames(mainDir, slug, branch, srcBranch, adopt, exec);
   // Review 1957 [6]: the 'unknown' fallback is computed ONCE — `.owner` and the result JSON
   // must never disagree on the provenance string.
   const takenOver = adopt ? takenOverFrom || 'unknown' : null;
@@ -306,7 +349,10 @@ export function cutWorktree(
   //    out to `git worktree list --porcelain` once. It still mutates nothing (the husk
   //    scan is report-only; see sweep-deferred-worktrees.mjs's header for why it must
   //    not prune another session's registration), so the added cost is one git read.
-  if (!run) runSweepAndReport(mainDir, 'cut-worktree');
+  if (!run) {
+    reap(mainDir);
+    runSweepAndReport(mainDir, 'cut-worktree');
+  }
   // plan 2465: best-effort self-heal of a torn prior teardown's leftover registration at
   // wtPath, before `worktree add` below claims this same path. review fix: an orphaned
   // index.lock is not the only (or even the main) failure mode here — a torn teardown can
@@ -329,10 +375,8 @@ export function cutWorktree(
   // refuses with "a branch named '<branch>' already exists". Reusing (not re-creating) an
   // already-existing SAME-name branch is safe for the identical reason the reclaim above
   // is: branch names are unique per plan slug, so an existing `branch` ref can only be
-  // this exact slug's own leftover — never a different plan's. Restricted to the plain
-  // (non-adopt) cut: adopt mode already has its own comprehensive dead-session divergence
-  // machinery (adoptGates) for exactly this class of recovery, and reusing an untouched
-  // stale branch here would bypass that origin-alignment check. Real-git only; every
+  // this exact slug's own leftover — never a different plan's. Plan 5385 also reuses adopt
+  // branches after checking their tips against the fetched source below. Real-git only; every
   // mocked-`run` test's asserted call shape expects the unconditional `-b`, matching the
   // common (non-torn) case where the branch never existed.
   let branchExists = false;
@@ -346,14 +390,7 @@ export function cutWorktree(
     } catch {
       /* best-effort — fall through to the normal worktree-add error path */
     }
-    if (!adopt) {
-      try {
-        exec(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
-        branchExists = true;
-      } catch {
-        branchExists = false;
-      }
-    }
+    branchExists = localBranches.includes(branch);
   }
   // 1. ALWAYS fetch first — this is the whole point. A stale local origin/master would
   //    otherwise seed the new branch with an outdated baseline. In adopt mode the same
@@ -361,6 +398,70 @@ export function cutWorktree(
   //    — unless the divergence gate ALREADY fetched it this invocation (review r2 [3]:
   //    nothing changes origin between the two calls, so the re-fetch was pure waste).
   if (!gate?.srcFetched) exec(['fetch', 'origin', adopt ? srcBranch : 'master']);
+  // plan 5385: check both local spellings before changing either remote spelling.
+  const localSource =
+    adopt &&
+    srcBranch !== branch &&
+    srcBranch.toLowerCase() === branch.toLowerCase() &&
+    localBranches.includes(srcBranch);
+  if (localSource) {
+    const checkedOut = parseWorktreePorcelain(exec(['worktree', 'list', '--porcelain'])).some(
+      (entry) => entry.branch === srcBranch,
+    );
+    if (checkedOut) {
+      throw new Error(
+        `cut-worktree: --adopt REFUSED — local branch "${srcBranch}" is checked out in a worktree.`,
+      );
+    }
+  }
+  for (const localBranch of adopt
+    ? [branchExists && branch, localSource && srcBranch].filter(Boolean)
+    : []) {
+    const target = `origin/${srcBranch}`;
+    const ownCount = Number(
+      exec(['rev-list', '--count', `${target}..refs/heads/${localBranch}`]).trim(),
+    );
+    if (ownCount > 0) {
+      throw new Error(
+        `cut-worktree: --adopt REFUSED — local branch "${localBranch}" is ${ownCount} commit(s) ahead of ${target}. ` +
+          `Push it to origin, or delete it with \`git -C "${mainDir}" branch -D ${localBranch}\` and retry.`,
+      );
+    }
+    exec(['merge-base', '--is-ancestor', `refs/heads/${localBranch}`, target]);
+  }
+  // plan 5385: a case-only rename must publish and retire in ONE push before any add.
+  if (adopt && srcBranch !== branch && srcBranch.toLowerCase() === branch.toLowerCase()) {
+    const tip = exec(['rev-parse', `origin/${srcBranch}`]).trim();
+    try {
+      exec([
+        'push',
+        'origin',
+        '--atomic',
+        `--force-with-lease=refs/heads/${branch}:`,
+        `--force-with-lease=refs/heads/${srcBranch}:${tip}`,
+        `${tip}:refs/heads/${branch}`,
+        `:refs/heads/${srcBranch}`,
+      ]);
+    } catch (e) {
+      throw new Error(
+        `cut-worktree: --adopt REFUSED — atomic publish "${branch}" and delete "${srcBranch}" failed ` +
+          `(${e?.message || e}). Origin was not normalised. Run from a local checkout:\n` +
+          `  node scripts/cut-worktree.mjs ${slug} --adopt=${srcBranch}`,
+      );
+    }
+    const retired = srcBranch;
+    srcBranch = branch;
+    try {
+      refreshRetiredTracking(exec, retired, branch, tip);
+      if (localSource) exec(['branch', '-D', retired]);
+    } catch (e) {
+      throw new Error(
+        `cut-worktree: origin was normalised, but local cleanup failed (${e?.message || e}). ` +
+          `Delete the local old-cased branch with \`git -C "${mainDir}" branch -D ${retired}\` if it still exists, then retry with --adopt=${branch}`,
+      );
+    }
+  }
+  if (adopt && branchExists) exec(['branch', '-f', branch, `origin/${srcBranch}`]);
   // 1b. plan 3233: bound the branchExists reuse above by DISTANCE from the now-fresh
   // origin/master. Must run HERE — after the fetch, before the `worktree add` below —
   // because origin/master is only trustworthy post-fetch; probing before it would silently
@@ -381,7 +482,7 @@ export function cutWorktree(
   //                          Never silently reset; refuse with the --adopt remediation.
   //   behind===0 (at tip, or own>0 ahead — the authored torn-teardown case) → reuse as-is,
   //                          completely unchanged.
-  if (branchExists) {
+  if (branchExists && !adopt) {
     // ONE symmetric traversal, never two separate `rev-list --count` walks (review finding on
     // this plan; same class already fixed in nightly-windows-suite.mjs `ahead-behind-count` and
     // used by cloud-checkout-preflight.mjs). Two sequential walks read origin/master at two
@@ -455,6 +556,23 @@ export function cutWorktree(
           adopt ? `origin/${srcBranch}` : 'origin/master',
         ],
   );
+  // Enable per-worktree config before shielding; this best-effort block never blocks a cut.
+  try {
+    let enabled = false;
+    try {
+      enabled = exec(['config', '--get', 'extensions.worktreeConfig'])?.trim() === 'true';
+    } catch {
+      // git config --get exits 1 when the extension is absent.
+    }
+    if (!enabled) {
+      exec(['config', 'extensions.worktreeConfig', 'true']);
+    }
+    exec(['-C', absWt, 'config', '--worktree', 'core.bare', 'false']);
+  } catch (error) {
+    console.error(
+      `cut-worktree: ⚠️ core.bare shield not written for ${absWt} (${error.message}); run node scripts/heal-main.mjs to add it`,
+    );
+  }
   let sparse = false;
   if (!mode.dense) {
     sparse = Boolean(applySparse(absWt, { excludes: sparseExcludes }));
@@ -531,7 +649,15 @@ export function cutWorktree(
   //    origin/worktree-<slug>) — except when adopting an override branch (a
   //    `claude/drain-<slug>` fallback), where it NORMALIZES the work onto the spine's
   //    canonical `worktree-<slug>` branch name on origin.
-  if (push) exec(['push', '-u', 'origin', branch]);
+  // plan 4533: a rejected publish must still leave the worktree with an attempted install.
+  let pushError = null;
+  if (push) {
+    try {
+      exec(['push', '-u', 'origin', branch]);
+    } catch (e) {
+      pushError = e;
+    }
+  }
   // 3b. plan 3767: an OVERRIDE adopt (srcBranch !== branch, e.g. a `claude/drain-<slug>`
   // fallback branch) still has that SOURCE branch sitting on origin even after the push
   // above NORMALIZED the adopted work onto the canonical `worktree-<slug>` spine branch —
@@ -559,7 +685,7 @@ export function cutWorktree(
   // manual retire command is safe (gpt-review round 3).
   let srcTip;
   let proven = false;
-  if (adopt && push && srcBranch !== branch) {
+  if (adopt && push && !pushError && srcBranch !== branch) {
     try {
       // The probe goes through the SAME timed reader the rest of this file uses (`lsRemote` —
       // adoptGates' own seam, defaulting to plan 1475's `lsRemoteTimed` with its 5s fail-fast
@@ -637,6 +763,7 @@ export function cutWorktree(
         `:refs/heads/${srcBranch}`,
       ]);
       sourceRetired = true;
+      refreshRetiredTracking(exec, srcBranch, branch, branchTip);
       process.stderr.write(
         `cut-worktree: retired source branch "${srcBranch}" on origin — its tip is now on ` +
           `"${branch}" (plan 3767).\n`,
@@ -682,27 +809,60 @@ export function cutWorktree(
   //    in the JSON (done-worktree's E2 preflight is the safety net), never a hard cut failure.
   let depsInstalled = false;
   if (installDeps) {
-    const doInstall =
-      runInstall ||
-      ((cwd) =>
-        execFileSync('pnpm', ['install', '--prefer-offline'], {
-          cwd,
-          stdio: 'inherit',
-          // plan 1723 review: a 10-min ceiling so a stalled install (registry hiccup, corrupted
-          // store, a wedged pnpm) fails INTO the non-fatal WARN + depsInstalled:false path rather
-          // than hanging the whole pickup-plan cut flow forever. Matches runBuildPreflight's
-          // timeout discipline; a warm install is ~1s and a cold one ~3min, so 600s is ample.
-          timeout: 600_000,
-          shell: process.platform === 'win32', // pnpm is pnpm.cmd on Windows
-        }));
+    const doInstall = runInstall || pnpmInstallAttempt;
     try {
       doInstall(join(mainDir, wtPath));
       depsInstalled = true;
+    } catch {
+      // plan 4533: retry once without the offline preference; a normal cut stays non-fatal.
+      try {
+        doInstall(join(mainDir, wtPath), { retry: true });
+        depsInstalled = true;
+      } catch (e) {
+        process.stderr.write(
+          `cut-worktree: WARN — \`pnpm install\` in the new worktree FAILED twice: ${e?.message || e}\n` +
+            `  Frontend/backend/shared/scripts gates cannot run without deps. Fix: run ` +
+            `\`node scripts/worktree-install.mjs "${absWt}"\` (worker time), then re-invoke done-worktree.\n`,
+        );
+      }
+    }
+  }
+  // plan 4533: fail an adopt before land gates, but never mask the original publish error.
+  if (adopt && installDeps && !depsInstalled && !pushError) {
+    // plan 4533 (review round 1): adopt fetched only its source branch; refresh master
+    // best-effort so the deps predicate reads the current baseline before refusing.
+    // plan 4533 (review round 2, 46283b): a failed refresh leaves a possibly STALE baseline, which
+    // could refuse a docs-only adopt or pass a deps-needing one, so it skips the assertion with a
+    // NOTE instead (same non-fatal fallback as an unreadable diff; the land preflight still checks).
+    let baselineFresh = true;
+    try {
+      exec(['fetch', 'origin', 'master']);
     } catch (e) {
+      baselineFresh = false;
       process.stderr.write(
-        `cut-worktree: WARN — \`pnpm install\` in the new worktree FAILED: ${e?.message || e}\n` +
-          `  Frontend/backend/shared/scripts gates cannot run without deps. Run \`pnpm install\` in ` +
-          `"${wtPath}" before landing (done-worktree preflight will otherwise fail-fast on it).\n`,
+        `cut-worktree: NOTE — could not refresh origin/master (${e?.message || e}); adopt deps ` +
+          `check skipped, land preflight remains the safety net.\n`,
+      );
+    }
+    let changed = null;
+    if (baselineFresh) {
+      try {
+        changed = changedPaths(
+          (args) => (runInWorktree ? runInWorktree(args) : exec(['-C', wtPath, ...args])),
+          ['origin/master...HEAD'],
+        );
+      } catch {
+        // plan 4533 (review round 1): keep the normal non-fatal install result when the
+        // baseline is absent or unreadable; the land preflight still checks the deps.
+        process.stderr.write(
+          'cut-worktree: NOTE — adopt diff could not be read; land preflight remains the safety net.\n',
+        );
+      }
+    }
+    if (changed && nodeModulesGatesNeeded(changed)) {
+      throw new Error(
+        `ADOPT_DEPS_MISSING — the adopted diff needs node_modules, but both install attempts failed. ` +
+          `Fix: run \`node scripts/worktree-install.mjs "${absWt}"\` (worker time), then re-invoke done-worktree.`,
       );
     }
   }
@@ -721,6 +881,11 @@ export function cutWorktree(
     // plan 3767: absent for a plain --adopt (no retirement attempted) or when `push` was
     // off; otherwise true/false per the retirement outcome above.
     if (sourceRetired !== undefined) result.sourceRetired = sourceRetired;
+  }
+  // plan 4533: preserve the thrown error's identity/status and report the install left on disk.
+  if (pushError) {
+    pushError.message += ` Worktree "${wtPath}" was left on disk with depsInstalled=${depsInstalled}.`;
+    throw pushError;
   }
   return result;
 }

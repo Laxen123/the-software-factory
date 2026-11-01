@@ -1,80 +1,28 @@
 #!/usr/bin/env node
-// scripts/coord/board-write-gate.mjs  (plan 2378 step 2)
+import { currentPlanIo } from './plan-reader-io.mjs';
+// Record policy at the owning write seam. Only the records this mutation touches
+// are judged; sibling record defects cannot refuse an unrelated write. The pure
+// predicates remain owned by the plan lints, body-state and priority readers.
 //
-// Enforce board-state invariants where board state is WRITTEN, not only at a pre-push
-// that the writers never run.
+// Current plans-ref writes validate lifecycle folders and structured/body policy.
+// Historical Status text is retained losslessly but is not lifecycle authority
+// after Phase 2. Explicit legacy IO still uses its historical Status contract.
+// No rendered board-table or master-projection consistency check belongs here.
 //
-// THE ASYMMETRY THIS CLOSES. Every plan-mutating tool (`next-plan-id claim`,
-// `edit-plan`, `move-plan`) writes through `withCoordCheckout`'s DISPOSABLE
-// coord-checkout (plan 989) and pushes from there. That push runs NO git hooks, for two
-// independent reasons (measured 2026-07-25, both confirmed):
-//
-//   1. PRIMARY — the hook shim does not exist in that checkout. `core.hooksPath` is
-//      `.husky/_`, ordinary per-repository config shared by every linked worktree, and
-//      it resolves relative to EACH worktree's own top-level directory. But `.husky/_/`
-//      is generated, never tracked (`.husky/_/.gitignore` is a bare `*`; `git ls-files
-//      .husky/` lists only the three wrapper scripts), and it is materialized solely by
-//      the root package.json `prepare` script (`husky`) on `pnpm install`.
-//      `resolveCoordCheckout` creates the coord-checkout with a bare
-//      `git worktree add --detach` and never installs, so `.husky/_/` is simply absent
-//      there. `git hook run pre-push` inside it fails "cannot find a hook named
-//      pre-push" while the same command in the main checkout runs the full gate chain.
-//   2. SECONDARY — `coordWrite` sets `HUSKY: '0'` in the env it passes to every git
-//      invocation including the push (coord-git.mjs), and husky's `.husky/_/h` shim
-//      short-circuits `[ "${HUSKY-}" = "0" ] && exit 0`. This is the one that actually
-//      fires on the `COORD_MAIN_DIR` path, where `withCoordCheckout` short-circuits onto
-//      a checkout that DOES have `.husky/_/`.
-//
-// Neither is a bug to fix by installing hooks in a disposable, node_modules-less
-// checkout — a coord write is a docs-only mutation and must not drag the whole heavy
-// gate list (vitest tiers, tsc, next build, the WebKit mobile gate) behind it. So the
-// fix is this module: call the CHEAP, PURE board lints directly from the write path.
-//
-// SCOPED TO WHAT THIS WRITE TOUCHES — the single most important property here. The gate
-// reports violations ONLY for plan files named in the write's own `relPaths`. A
-// pre-existing violation elsewhere in the corpus is NOT this write's fault, and failing
-// it would merely move the "innocent session eats someone else's misfile" wedge earlier
-// in time — the exact dynamic plan 2378 exists to end. The pre-push lints remain the
-// (advisory) corpus-wide backstop.
-//
-// NO SECOND COPY OF ANY INVARIANT: every predicate below is imported from the module
-// that already owns it — `findStageFolderViolations` from lint-plan-index.mjs,
-// `findBlockedByInActiveFolder` from lint-stale-blocked.mjs.
-//
-// STRICT IMPROVEMENT IS ADMITTED (plan 2892). The gate above is absolute about the
-// POST-state, and that absoluteness is what wedged plan bookkeeping at least 7 times
-// between 2026-07-30 and 08-04: `stamp-exec-model --spec-review` flips `stage: specced`
-// while the plan rests in `pending-approval/` without touching the body, after which the
-// plan carries TWO violations at once (the stage/folder one, plus whatever body defect it
-// already had). `edit-plan` then refuses EVERY write to that file — including the write
-// that FIXES the body defect — because the stage/folder violation survives it; and
-// `move-plan <id> ready` refuses on the body defect. Each tool's fix menu prescribes the
-// other. The recovery that actually worked, every time, was to hand-craft a
-// violation-REDUCING edit; this module now recognises that shape as a rule:
-//
-//   a write is admitted when, FOR EACH plan file it touches, the post-state violation
-//   set is a STRICT SUBSET of that same file's pre-state (HEAD) violation set —
-//   at least one violation removed, NONE added, and none substituted.
-//
-// Equal-count substitution is a refusal, not a pass (operator ruling, plan 2892
-// spec-pass): swapping one violation identity for another is not progress. Identity is
-// the gate's own `kind` vocabulary — `stage-folder` / `stage-status-prose` /
-// `live-blocked-by` — never a parallel classification invented for this rule. And the
-// pre-state is read from `HEAD` in the SAME tree, so a file with no pre-image (a freshly
-// authored plan) has an empty pre-set and therefore can never claim an improvement: a
-// mint must still be clean. The load-bearing property is unchanged — no write that
-// increases, or preserves-while-mutating, this file's violations is ever admitted.
+// Strict improvement (plan 2892): a touched record with existing violations may
+// shed one or more while adding none. Compare its own pre-image against the same
+// pinned corpus. An unchanged inherited priority stamp is grandfathered; changing
+// the stamp is a new authoring act and must be valid. Faulted reads propagate.
 
-import { readFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import { join, basename } from 'node:path';
-import { gitRepoIsolatedEnv } from './child-env.mjs';
-import { findStageFolderViolations, STAGE_FOLDER_SCOPE } from './lint-plan-index.mjs';
+import { basename } from 'node:path';
+import { asIo } from './tree-io.mjs';
+import { canonicalExecLane } from './exec-model-default-lib.mjs';
 import {
-  findBlockedByInActiveFolder,
-  LIVE_BLOCKED_FOLDERS,
-  PLAN_PATH_RE,
-} from './lint-stale-blocked.mjs';
+  findStageFolderViolations,
+  findInheritedPremisesViolations,
+  STAGE_FOLDER_SCOPE,
+} from './lint-plan-index.mjs';
+import { findBlockedByInActiveFolder, LIVE_BLOCKED_FOLDERS } from './lint-stale-blocked.mjs';
 import { makeArchiveIsShipped } from './blocked-by-lib.mjs';
 import {
   dropBlockedBy,
@@ -96,12 +44,13 @@ import {
   specVerdictRegions,
   stripFencedBlocks,
   IN_PROGRESS_FOLDER,
+  priorityStampProblem,
+  priorityStampFixHint,
+  readPriorityTier,
+  PLAN_PATH_RX,
 } from './build-index-lib.mjs';
 
-// Kept as a local literal rather than imported from move-plan.mjs's export (review
-// finding): move-plan.mjs imports THIS module, so importing it back would close a cycle.
-// `PLAN_PATH_RE` is imported from lint-stale-blocked.mjs, which owns it — one copy of the
-// plan-1002 `(?=[A-Za-z])` guard, not two.
+// Kept local to avoid an import cycle through move-plan.mjs.
 const PLANS_PREFIX = 'docs/superpowers/plans/';
 
 /** Error thrown when a write would introduce a board-state violation. Carries the
@@ -124,7 +73,7 @@ export function planPathsAmong(relPaths) {
       const i = p.indexOf(PLANS_PREFIX);
       return i === -1 ? null : p.slice(i);
     })
-    .filter((p) => p && PLAN_PATH_RE.test(p));
+    .filter((p) => p && PLAN_PATH_RX.test(p));
 }
 
 // Build the id→folder + id→path corpus view the Blocked-by classifier needs. Sourced
@@ -141,7 +90,7 @@ export function planPathsAmong(relPaths) {
 // ── How fresh is `dir`? (plan 2426 review finding, CONFIRMED) ──────────────────────────
 // This function is a pure read of whatever `dir` holds RIGHT NOW; it never fetches. Before
 // plan 2426 every caller handed it a tree that had just been cut or reset off origin/master
-// (`withCoordCheckout`'s disposable checkout, reset --hard on every retry attempt; or MAIN
+// (the retired disposable coord checkout, reset --hard on every retry attempt; or MAIN
 // under COORD_MAIN_DIR, an ephemeral detached worktree the spine cuts fresh), so "fresh"
 // went without saying. `drain-run`'s call site breaks that: it passes the long-lived SHARED
 // main checkout, which persists across drain iterations with no fetch immediately before.
@@ -153,23 +102,20 @@ export function planPathsAmong(relPaths) {
 // the residual case where they do disagree, ruling Q3's posture is fail-safe by
 // construction: the drain records a skip and leaves the plan untouched in `ready/`, so the
 // worst outcome is one plan deferred to the next run, never a wrong board write.
+//
+// plan 5400 Phase 2 step A: `dir` may also be an `io` (tree-io.mjs) — `ioFromReader` over the tip a
+// coordWrite `mutate` reads, or `overlayIo` of it with the write's pending changes. A directory
+// string is `ioFromDir(dir)`: tracked `.md` paths under the plans prefix (`git ls-files`, the same
+// set the `<prefix>*.md` glob gave) and working-tree reads, i.e. unchanged.
 export function loadCorpusView(dir, planRels) {
-  let tracked = [];
-  try {
-    tracked = execFileSync('git', ['ls-files', `${PLANS_PREFIX}*.md`], {
-      cwd: dir,
-      encoding: 'utf8',
-      env: gitRepoIsolatedEnv(),
-    })
-      .split('\n')
-      .filter(Boolean);
-  } catch {
-    /* no plans tree / not a repo — fall through with just our own paths */
-  }
+  const io = typeof dir === 'string' ? currentPlanIo(dir) : asIo(dir);
+  const tracked = io
+    .list(PLANS_PREFIX.replace(/\/$/, ''), { recursive: true })
+    .filter((p) => PLAN_PATH_RX.test(p));
   const statusMap = new Map();
   const relById = new Map();
   for (const rel of [...tracked, ...planRels]) {
-    const m = rel.match(PLAN_PATH_RE);
+    const m = rel.match(PLAN_PATH_RX);
     if (!m) continue;
     // planRels come LAST on purpose: this write's own (possibly just-moved) location
     // must win over the stale pre-mutation `ls-files` entry for the same id.
@@ -178,8 +124,20 @@ export function loadCorpusView(dir, planRels) {
   }
   return {
     statusOf: (id) => statusMap.get(id) ?? null,
-    isShipped: makeArchiveIsShipped(relById, (rel) => readFileSync(join(dir, rel), 'utf8')),
+    isShipped: makeArchiveIsShipped(relById, (rel) => readOrThrow(io, rel)),
   };
+}
+
+// io.read returns null for an absent path; the readFile seams below expect a throw (their
+// callers already treat any read failure as "unreadable"), so absence keeps its old ENOENT shape.
+function readOrThrow(io, rel) {
+  const content = io.read(rel);
+  if (content === null) {
+    const e = new Error(`ENOENT: no such file or directory, '${rel}'`);
+    e.code = 'ENOENT';
+    throw e;
+  }
+  return content;
 }
 
 /**
@@ -188,12 +146,11 @@ export function loadCorpusView(dir, planRels) {
  * `git mv`) is skipped, not a crash — only the destination is judged.
  */
 export function collectTouchedPlans(dir, relPaths) {
+  const io = typeof dir === 'string' ? currentPlanIo(dir) : asIo(dir); // plan 5400: a dir string or an io (see loadCorpusView)
   const out = [];
   for (const rel of planPathsAmong(relPaths)) {
-    let content;
-    try {
-      content = readFileSync(join(dir, rel), 'utf8');
-    } catch {
+    const content = io.read(rel);
+    if (content === null) {
       continue; // moved-away / deleted by this mutation — nothing to judge at this path
     }
     out.push({ path: rel, content, basename: basename(rel), folder: rel.split('/')[3] });
@@ -207,9 +164,11 @@ export function collectTouchedPlans(dir, relPaths) {
  * ADMITTED under the strict-improvement rule (plan 2892 — see this file's header) so a
  * caller can report what still remains after the write lands.
  *
- * @param {string} dir        the post-mutation tree. FRESHNESS IS THE CALLER'S CONTRACT and
+ * @param {string|object} dir the post-mutation tree. FRESHNESS IS THE CALLER'S CONTRACT and
  *        it is NOT uniform across callers — see § "How fresh is `dir`?" below, which plan
  *        2426 added because its two new call sites do not both hand over a just-reset tree.
+ *        plan 5400: a checkout directory, or an `io` from tree-io.mjs (e.g. `overlayIo` of the
+ *        tip reader with this write's changes); the pre-image is `io.head()` (HEAD / the tip).
  * @param {string[]} relPaths the write's pathspec
  * @param {object} [opts]
  * @param {string} [opts.tool] tool name for the error message
@@ -226,7 +185,8 @@ export function assertBoardInvariants(
   relPaths,
   { tool = 'coord', allowLiveBlockedBy = false, corpus = null } = {},
 ) {
-  return assertTouched(dir, collectTouchedPlans(dir, relPaths), {
+  const io = typeof dir === 'string' ? currentPlanIo(dir) : asIo(dir); // plan 5400: a dir string or an io (see loadCorpusView)
+  return assertTouched(io, collectTouchedPlans(io, relPaths), {
     tool,
     allowLiveBlockedBy,
     corpus,
@@ -263,9 +223,13 @@ export function assertBoardInvariantsForPending(
 ) {
   const touched = (entries || [])
     .map(({ path, content }) => ({ path: String(path).replace(/\\/g, '/'), content }))
-    .filter((e) => PLAN_PATH_RE.test(e.path))
+    .filter((e) => PLAN_PATH_RX.test(e.path))
     .map((e) => ({ ...e, basename: basename(e.path), folder: e.path.split('/')[3] }));
-  return assertTouched(dir, touched, { tool, allowLiveBlockedBy, corpus });
+  return assertTouched(typeof dir === 'string' ? currentPlanIo(dir) : asIo(dir), touched, {
+    tool,
+    allowLiveBlockedBy,
+    corpus,
+  });
 }
 
 // plan 2587 Check A (Status prose vs stage stamp) MOVED to plan-body-state.mjs by plan
@@ -327,6 +291,17 @@ function stampProseRegions(body) {
   return regions;
 }
 
+// plan 4551: compare execModel values by their CANONICAL lane (sonnet/fable/absent all read as
+// claude), so prose saying `execModel: fable` on a claude-stamped plan is not a contradiction.
+// An unrecognised value compares as itself (lower-cased).
+function laneForCompare(raw) {
+  try {
+    return canonicalExecLane(raw);
+  } catch {
+    return String(raw).toLowerCase();
+  }
+}
+
 export function findStampProseContradictions(entries) {
   const findings = [];
   for (const { path, content, basename: bn } of entries) {
@@ -335,9 +310,10 @@ export function findStampProseContradictions(entries) {
     if (!regions.length) continue;
 
     // absent stamp defaults, per plan 2587: cloudExec absent ⇒ false; execModel absent ⇒
-    // sonnet (the documented grandfather default); stage absent ⇒ skip (no stamp to compare).
+    // claude (the grandfather default; plan 4551: sonnet/fable stamps read as claude too, on both
+    // the stamp and the prose side); stage absent ⇒ skip (no stamp to compare).
     const cloudExecStamp = readFrontmatterScalar(content, 'cloudExec').toLowerCase() || 'false';
-    const execModelStamp = readFrontmatterScalar(content, 'execModel').toLowerCase() || 'sonnet';
+    const execModelStamp = laneForCompare(readFrontmatterScalar(content, 'execModel'));
     const stageStamp = readFrontmatterScalar(content, 'stage').toLowerCase();
 
     const checks = [
@@ -352,8 +328,9 @@ export function findStampProseContradictions(entries) {
         // plan's own prose correctly stating `execModel: sol` could never be RECOGNIZED by
         // this check at all (the alternation excluded it), so it stayed permanently
         // uncompared and any genuine sol-vs-stamp drift went undetected. Still warn-only.
-        rx: /\bexecModel[`"']?[:\s]+[`"']?(sonnet|fable|sol)\b/gi,
+        rx: /\bexecModel[`"']?[:\s]+[`"']?(claude|sonnet|fable|sol)\b/gi,
         stamped: execModelStamp,
+        normalize: laneForCompare,
       },
       ...(stageStamp
         ? [
@@ -367,9 +344,9 @@ export function findStampProseContradictions(entries) {
     ];
 
     for (const region of regions) {
-      for (const { key, rx, stamped } of checks) {
+      for (const { key, rx, stamped, normalize } of checks) {
         for (const m of region.matchAll(rx)) {
-          const asserted = m[1].toLowerCase();
+          const asserted = normalize ? normalize(m[1]) : m[1].toLowerCase();
           if (asserted !== stamped) {
             findings.push({
               path,
@@ -402,7 +379,7 @@ export function findStampProseContradictions(entries) {
  * `corpusView` may be null ONLY when `allowLiveBlockedBy` is set (the axis that needs it
  * is then skipped entirely).
  */
-function evaluateEntry(entry, { allowLiveBlockedBy, corpusView }) {
+function evaluateEntry(entry, { allowLiveBlockedBy, corpusView, derivedStatus }) {
   const one = [entry];
   const out = [];
 
@@ -414,9 +391,13 @@ function evaluateEntry(entry, { allowLiveBlockedBy, corpusView }) {
     out.push({ kind: 'stage-folder', detail: v.trim() });
   }
 
-  // (1.5) plan 2587 Check A — Status prose vs stage stamp (BLOCKING, never waivable by
-  // allowLiveBlockedBy — that flag is scoped to the live-Blocked-by axis only).
-  for (const v of findStageStatusProseViolations(one)) {
+  for (const v of findInheritedPremisesViolations(one)) {
+    out.push({ kind: 'inherited-premises', detail: v.trim() });
+  }
+
+  // Legacy Status contract only. In the active store, lifecycle is structured and
+  // the retained prose is historical; validating it would police a generated view.
+  for (const v of derivedStatus ? [] : findStageStatusProseViolations(one)) {
     out.push({ kind: 'stage-status-prose', detail: v });
   }
 
@@ -436,6 +417,29 @@ function evaluateEntry(entry, { allowLiveBlockedBy, corpusView }) {
           `${f.folder}/ — a folder that means "takeable".`,
       });
     }
+  }
+
+  // (3) plan 4395 F1 — an UNBACKED `priority: high` (no legal `priorityBy:`), or a
+  // `priorityBy:` that does not parse. The coord-checkout push runs no git hooks, so the
+  // push-time lint (lint-plan-priority.mjs) never saw an edit-plan raise; it fired later, on
+  // whoever's land inherited the stamp. Judged HERE through the shared validator (never a
+  // second parser). `stale-priorityBy` is deliberately not a write-time refusal: a demote
+  // that leaves the line behind is a lint matter, not a reason to block the demote.
+  // Inherited stamps are dropped by assertTouched (it has the pre-image), not here.
+  const stampProblem = priorityStampProblem(entry.content);
+  if (stampProblem === 'unbacked-high' || stampProblem === 'bad-priorityBy-value') {
+    const hint = priorityStampFixHint(stampProblem, readPriorityTier(entry.content));
+    out.push({
+      kind: 'priority-stamp',
+      problem: stampProblem,
+      detail:
+        `${entry.basename}: ${stampProblem} — ` +
+        (stampProblem === 'unbacked-high'
+          ? '`priority: high` with no legal `priorityBy:` (the stamp must be operator-set). '
+          : 'the `priorityBy:` value does not parse. ') +
+        `Fix by writing BOTH lines in one edit: ${hint.guidance}. ` +
+        "Never fix this by demoting — that reverts the operator's bump.",
+    });
   }
 
   return out;
@@ -468,23 +472,21 @@ export function isStrictImprovement(preKeys, postKeys) {
 // already carries this write's staged `git mv` and would hand back the POST-mutation
 // path. Keyed by plan id (not path) precisely so a write that MOVES a plan between
 // folders still finds its own pre-image.
-function headPlanIndex(dir) {
+//
+// plan 5400: read through `io.head()` — HEAD for a checkout (`ioFromDir`), the commit itself for a
+// tree reader (a pending coordWrite write is judged against the tip it read).
+function headPlanIndex(io) {
   let rels = [];
   try {
-    rels = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD', '--', PLANS_PREFIX], {
-      cwd: dir,
-      encoding: 'utf8',
-      env: gitRepoIsolatedEnv(),
-    })
-      .split('\n')
-      .filter(Boolean);
+    const head = io.head?.() ?? null;
+    if (head) rels = head.list(PLANS_PREFIX.replace(/\/$/, ''), { recursive: true });
   } catch {
     /* no HEAD (a fresh repo) or not a repo — every file is then pre-image-less, i.e. no
        improvement can be claimed, which is the conservative direction. */
   }
   const byId = new Map();
   for (const rel of rels) {
-    const m = rel.match(PLAN_PATH_RE);
+    const m = rel.match(PLAN_PATH_RX);
     if (m) byId.set(m[2], rel);
   }
   return byId;
@@ -494,29 +496,25 @@ function headPlanIndex(dir) {
 // when it has no pre-image (newly authored, or unreadable). Read through `git show` so it
 // works identically on the two mutation shapes the gate serves: a tree already mutated
 // in place (assertBoardInvariants) and one not yet touched (…ForPending).
-function preImageEntry(dir, headIdx, postPath) {
-  const m = postPath.match(PLAN_PATH_RE);
+function preImageEntry(io, headIdx, postPath) {
+  const m = postPath.match(PLAN_PATH_RX);
   if (!m) return null;
   const preRel = headIdx.get(m[2]);
   if (!preRel) return null;
   let content;
   try {
-    content = execFileSync('git', ['show', `HEAD:${preRel}`], {
-      cwd: dir,
-      encoding: 'utf8',
-      maxBuffer: 32 * 1024 * 1024,
-      env: gitRepoIsolatedEnv(),
-    });
+    content = io.head?.()?.read(preRel) ?? null;
   } catch {
     return null;
   }
+  if (content === null) return null;
   return { path: preRel, content, basename: basename(preRel), folder: preRel.split('/')[3] };
 }
 
 // The shared core both entry points above funnel into: judge already-collected
 // `{ path, content, basename, folder }` entries. Never exported — a caller that has
 // entries in hand goes through assertBoardInvariantsForPending, which normalizes them.
-function assertTouched(dir, touched, { tool, allowLiveBlockedBy, corpus = null }) {
+function assertTouched(io, touched, { tool, allowLiveBlockedBy, corpus = null }) {
   if (!touched.length) return [];
 
   // Built once for the whole write (and reused for every pre-image evaluation): the
@@ -526,10 +524,16 @@ function assertTouched(dir, touched, { tool, allowLiveBlockedBy, corpus = null }
     ? null
     : corpus ||
       loadCorpusView(
-        dir,
+        io,
         touched.map((t) => t.path),
       );
-  const opts = { allowLiveBlockedBy, corpusView };
+  let authorityIo = io;
+  while (authorityIo.base) authorityIo = authorityIo.base;
+  const opts = {
+    allowLiveBlockedBy,
+    corpusView,
+    derivedStatus: authorityIo.phase2Complete === true,
+  };
 
   const violations = [];
   const admitted = [];
@@ -545,14 +549,37 @@ function assertTouched(dir, touched, { tool, allowLiveBlockedBy, corpus = null }
       console.warn(`${tool}: WARN — ${w.detail}`);
     }
 
-    const post = evaluateEntry(entry, opts);
+    let post = evaluateEntry(entry, opts);
     if (!post.length) continue;
 
     // plan 2892 — does this write strictly IMPROVE this file? Only computed for a file
     // that would otherwise be refused, so a clean write pays no `git ls-tree`/`git show`.
-    if (headIdx === null) headIdx = headPlanIndex(dir);
-    const pre = preImageEntry(dir, headIdx, entry.path);
-    const preViolations = pre ? evaluateEntry(pre, opts) : [];
+    if (headIdx === null) headIdx = headPlanIndex(io);
+    const pre = preImageEntry(io, headIdx, entry.path);
+    let preViolations = pre ? evaluateEntry(pre, opts) : [];
+
+    // plan 4395 F1 — a priority-stamp problem this file ALREADY carried at HEAD, unchanged,
+    // is inherited, not authored by this write (a grandfathered bare high, or one an earlier
+    // edit left): never blame it. Only a NEW or CHANGED problem is refused.
+    // Inherited means the SAME problem AND byte-identical raw `priority:` / `priorityBy:`
+    // values: a changed stamp (medium→high over a junk priorityBy, or one junk value swapped
+    // for another) is a NEW authoring act, so its problem is blamed.
+    const stampRaw = (c) =>
+      `${readFrontmatterScalar(c, 'priority')}\u0000${readFrontmatterScalar(c, 'priorityBy')}`;
+    const stampUnchanged = pre ? stampRaw(pre.content) === stampRaw(entry.content) : false;
+    const inheritedProblems = new Set(
+      stampUnchanged
+        ? preViolations.filter((v) => v.kind === 'priority-stamp').map((v) => v.problem)
+        : [],
+    );
+    if (inheritedProblems.size) {
+      const isInherited = (v) => v.kind === 'priority-stamp' && inheritedProblems.has(v.problem);
+      post = post.filter((v) => !isInherited(v));
+      // Same filter on the pre side, so dropping an inherited stamp is never itself counted
+      // as "a violation removed" by the strict-improvement comparison below.
+      preViolations = preViolations.filter((v) => !isInherited(v));
+      if (!post.length) continue;
+    }
     if (isStrictImprovement(violationKeys(preViolations), violationKeys(post))) {
       admitted.push(...post);
       continue;
@@ -571,7 +598,7 @@ function assertTouched(dir, touched, { tool, allowLiveBlockedBy, corpus = null }
   if (!violations.length) return admitted;
 
   const lines = [
-    `${tool}: REFUSING this write — it would land a board-state violation on origin/master.`,
+    `${tool}: REFUSING this write — it would publish a plan-record policy violation.`,
     '',
     ...violations.map((v) => `  • ${v.detail}`),
     '',

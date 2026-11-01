@@ -1,0 +1,40 @@
+{
+  "schema": "approval-record-v1",
+  "plan": "0000",
+  "gate": "probe",
+  "kind": "approval-gate-fixture",
+  "proposal": {
+    "path": "scripts/test-helpers/fixtures/approval-gate/proposal.json",
+    "sha256": "9a0387d7530360216ef0e14715f8874ea17c2d6b0b66d138c66e19ab0688b6bd",
+    "branchSha": "0000000000000000000000000000000000000000"
+  },
+  "dossier": {
+    "path": "scripts/test-helpers/fixtures/approval-gate/dossier.html",
+    "sha256": "e50c2aa549a1b556fbadd11d93fdd9157dd5e8bda016389fab8a4cc4fb09c4eb"
+  },
+  "recordedAt": "2026-10-25T00:00:00.000Z",
+  "recordedBy": "offline-fixture",
+  "items": [
+    {
+      "id": "alpha",
+      "name": "Example Alpha",
+      "decision": "approve",
+      "payloadSha256": "ad7449a21be3d099921947646f3ccd3adda5a4c0fe93e917eb64c783fc1408cc",
+      "seedSha256": "2430f1a2ad2982d0067885488a4c89e21ad1d7c83b115ba8f1b20acc88dfaea8"
+    },
+    {
+      "id": "beta",
+      "name": "Example Beta",
+      "decision": "approve",
+      "payloadSha256": "7ac3f528b47716e7ba6c9c2c84de923f287c11d2d5ba8ef18387e96cb05ac34e",
+      "seedSha256": "2430f1a2ad2982d0067885488a4c89e21ad1d7c83b115ba8f1b20acc88dfaea8"
+    },
+    {
+      "id": "gamma",
+      "name": "Example Gamma",
+      "decision": "hold",
+      "payloadSha256": "b23d04885370434c1d56a14583dfcdbe2e5009589c157f322ad2c9d1fdb60d2a",
+      "seedSha256": "2430f1a2ad2982d0067885488a4c89e21ad1d7c83b115ba8f1b20acc88dfaea8"
+    }
+  ]
+}

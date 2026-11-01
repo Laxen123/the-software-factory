@@ -31,7 +31,7 @@
 // try harder than that for a coordination-doc tree.
 //
 // WHAT IT FLAGS, one finding `{ file, line, kind, match }` per (line, kind) it fires on:
-//   email          — any e-mail address (assert-coord-docs-generic.mjs's regex shape), except
+//   email          — any e-mail address (also used by the kit-delta lint), except
 //                    an obviously-fixture address: an RFC 2606 reserved domain (example.com,
 //                    example.net, example.org, or any .invalid/.test/.example/.localhost TLD)
 //                    or the literal `git@github.com` (the standard GitHub SSH remote user, not
@@ -51,7 +51,7 @@
 //                    in the private project, never in this shipped gate. A denylist entry can
 //                    fire on the SAME line as another kind — that is expected, not a bug: two
 //                    different named things leaked, so both are reported (mirrors
-//                    assert-coord-docs-generic.mjs's own one-finding-per-term-per-line
+//                    the kit-delta lint's one-finding-per-word-per-line
 //                    contract).
 //
 // WAIVER: a line containing the literal `personal-data-ok:` suppresses the four BUILT-IN shape
@@ -94,11 +94,11 @@ import { join, resolve } from 'node:path';
 
 // ── built-in rules ──────────────────────────────────────────────────────────────────────────
 // Each rule is `(line) => match string | null` — the first hit on that line, or null. One
-// finding per (line, kind), mirroring assert-coord-docs-generic.mjs's own contract; a line
+// finding per (line, kind), matching the kit-delta lint's reporting contract; a line
 // with two DIFFERENT kinds of hit is two findings, a line with the same kind twice is one.
 
-// The e-mail regex shape is assert-coord-docs-generic.mjs's DENYLIST entry verbatim (see that
-// file's own comment for the two version-pin false-positive rules it is built to avoid).
+// The kit-delta lint uses this scrub rule: alphabetic TLDs and no numeric-only domain
+// labels distinguish addresses from package version pins such as tool@2.0.rc.
 const EMAIL_RX = /[\w.+-]+@(?!(?:[\w-]+\.)*\d+\.)[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}(?![\w-])/iu;
 // RFC 2606 reserved domains/TLDs — always a fixture, never a real address — plus the standard
 // GitHub SSH remote user, `git@github.com` (that literal names the protocol, not a person).

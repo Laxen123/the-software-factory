@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+import {
+  cloudHandbacksExhausted,
+  readCloudHandbacks,
+  lastCloudHandbackReason,
+} from './cloud-land-lib.mjs';
+import { currentPlanIo, planEntries } from './plan-reader-io.mjs';
 // scripts/queue-drain.mjs — read-only eligibility oracle for the autonomous
 // `ready/`-queue drain (plan 231, Phase 1).
 //
@@ -11,21 +17,21 @@
 //
 // SELECTION is read-only — nothing below writes to a plan, the INDEX, or the
 // queue. The ONE exception (plan 3443) is the board REAPER: a 🟢 LANDING row
-// proven dead on all three staleness axes is flipped to ⏸ PAUSED before the
-// mutex is read, so a killed session cannot wedge the seed lane until a human
-// notices (the ~9 h outage of 2026-08-24/25). `--no-heal` restores the strictly
-// read-only behaviour for a consumer that needs it.
+// proven dead on all three staleness axes (dead session, no live queue entry,
+// no branch progress) is flipped to ⏸ PAUSED, so a killed land cannot leave a
+// stranded row that still refuses queue steals and `landing-held` bails until a
+// human notices (the ~9 h outage of 2026-08-24/25). See reapStaleLandingRows
+// below. `--no-heal` restores the strictly read-only behaviour for a consumer
+// that needs it.
 //
 //   - cross-plan-blocked plans (a Blocked-by line naming another plan id) are
 //     excluded — their upstream hasn't landed.
 //   - operator-gated plans (need an operator-supplied export / decision /
 //     green-light) are excluded — the drain can't satisfy them.
-//   - while a 🟢 LANDING row's OWN plan is itself 🟥 SEED-WRITE, 🟥 SEED-WRITE
-//     candidates are dropped (only one 🟥 lands at a time — the LANDING mutex;
-//     🟩 merge freely). Lane-aware since plan 3443: a 🟩-only LANDING state
-//     drops nothing — see resolveLandingHeldForSeedLane below, which also
-//     reaps a provably-stale 🟢 LANDING row (dead session, no live queue
-//     entry, no branch progress) to ⏸ PAUSED before this read.
+//   - an in-flight 🟥 land does NOT withhold 🟥 candidates (plan 4532 retired
+//     that start-time drop): lands already serialize at land time, through the
+//     FIFO landing queue (plan 504): only the head merges, and the merge push is
+//     refused if master moved (plan 5398 retired the shard-scoped seed lock).
 //   - (cloud path, plan 2863) plans that ALREADY have an execution branch on
 //     origin (`claude/drain-<id>-…` / `worktree-<id>-…`) are excluded — an earlier
 //     firing did the work and it awaits adoption, not a second execution.
@@ -36,8 +42,8 @@
 // Output (stdout, always JSON):
 //   exit 0:  { next: {slug,path,seedWrite,cost}, eligible: [ … ], runnableBatches: [ … ] }
 //   exit 1:  { reason: empty|all_blocked|all_need_operator|all_fable_or_stub|
-//             all_not_cloud_eligible|all_already_on_origin|all_batch_held|
-//             all_batch_held_none_runnable|landing_mutex_active,
+//             all_not_cloud_eligible|all_cloud_handbacks|all_already_on_origin|all_batch_held|
+//             all_batch_held_none_runnable|all_overlap_in_flight,
 //             excluded: [ … ], runnableBatches: [ … ], skippedBatches: [ … ] }
 //             (no SINGLE plan runnable right now)
 //
@@ -58,7 +64,7 @@
 // (reason `all_batch_held` is exactly that state). A consumer able to run a train
 // therefore checks `.runnableBatches` REGARDLESS of the exit code, and treats exit 1 as
 // terminal only when that array is empty too. Consumers that cannot (drain-run.mjs,
-// local-drain-filter.mjs, orchestrate-dryrun.mjs — all of which read exit 0 as "`.next`
+// queue-drain local view, orchestrate-dryrun.mjs — all of which read exit 0 as "`.next`
 // exists") are unaffected by construction.
 //
 // `--cloud` (plan 1781, Gap 2): the CLOUD-drain eligibility mode. An unattended
@@ -75,17 +81,17 @@
 // --cloud` and lands whatever `next` names; local drains omit the flag and see
 // the unchanged full pool.
 //
-// `--lane fable` (plan 1810): composable with `--cloud`. The default pool serves
-// the SONNET lane (execModel: fable plans are excluded, `exclude: 'fable'`,
-// "route to a Fable session"). `--lane fable` INVERTS that one gate — the pool
-// becomes `execModel: fable` plans, and `execModel: sonnet` (or absent, the
-// grandfathered-sonnet default) plans are excluded instead, as `exclude:
-// 'sonnet-lane'`. Every other gate (stage/specReview, blocked-by, operator-
-// gating, landing mutex, cloudExec-first precedence under `--cloud`, 🟩-before-🟥
-// + cost sort) is untouched and order-identical — a fable-lane stub is still
-// excluded by the stage/specReview gate, never bypassed. Flagless behaviour is
-// byte-identical to pre-1810. The cloud FABLE-drain routine calls `queue-drain.mjs
-// --cloud --lane fable` for the fable lane.
+// `--lane claude` (plan 1810, one lane since plan 4551): composable with `--cloud`. The
+// pool is the CLAUDE lane — every plan whose `execModel` is `claude`, the legacy `sonnet` /
+// `fable`, or absent — plus `sol` plans, which have no `--lane` value of their own and ride
+// the claude pool (plan 3461). With no `--lane` the pool is the same claude pool. `--lane
+// sonnet` and `--lane fable` are accepted ALIASES for `--lane claude` (live routine bodies
+// written before plan 4551 still pass them). Until 2026-10-06 (plan 4551) there were two
+// pools, sonnet and fable, each excluding the other's plans. Every eligible claude-lane item
+// carries `dispatch: { mode, reason }` (claude-lane-dispatch.mjs): whether the orchestrator
+// may hand the whole plan to one Sonnet worker or must hold it. Every other gate
+// (stage/specReview, blocked-by, operator-gating, cloudExec-first precedence under
+// `--cloud`, 🟩-before-🟥 + cost sort) is untouched and order-identical.
 //
 // `--env full` (plan 1925, superset since plan 2003): composable with `--cloud`
 // (and REQUIRES it — the `cloudEnv` axis routes between CLOUD environment kinds;
@@ -105,7 +111,7 @@
 // disabled), and the claim CAS keeps any transient two-lane overlap
 // safe-but-wasteful. Every other gate is untouched and order-identical;
 // `--env`-less behaviour is byte-identical to pre-1925. The full-lane routines
-// call `queue-drain.mjs --cloud --env full [--lane fable]`
+// call `queue-drain.mjs --cloud --env full [--lane claude]`
 // (the full-lane routine prompt for this project).
 //
 // `--env browser` (plan 2250): a THIRD cloudEnv value, one level above `full` on
@@ -120,7 +126,7 @@
 // excludes NOTHING on the cloudEnv axis, admitting `browser`/`full`/`trusted`/absent
 // plans alike. As of plan 3754 (operator 2026-09-06) the lane decision is TAKEN, and
 // plan 3823 made the browser body the FLEET DEFAULT rather than a single-account exception:
-// the account registry marks every live account's `sonnet-full` AND `fable-full` slot
+// the account registry marks every live account's claude-lane drain slot
 // `browser`, so the reconciler renders a generated `--env browser` body for all six
 // (the browser-lane routine prompts for this project). WHICH of
 // those bodies is actually PUSHED onto its live trigger, and which routines are
@@ -193,6 +199,8 @@
 // precomputed `batchHeldBy` Map — no fs read inside the pure function itself), touch no
 // fs/git, and carry the unit tests (queue-drain.test.mjs).
 
+// plan 4534: expose the canonical stamp reader to the land dependency container.
+export { readCloudExecStamp } from './build-index-lib.mjs';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -224,14 +232,9 @@ import {
   READY_FOLDER,
   ARCHIVE_FOLDER,
 } from './build-index-lib.mjs';
-import { readCloudExecStamp, UNSET, NO_FRONTMATTER } from './local-drain-filter.mjs';
-// plan 4255: the land-phase axis a /cloud-land hand-off stamps (landCloudExec + landCloudEnv).
-import {
-  DEFAULT_LAND_CLOUD_ENV,
-  isLandHandoff,
-  missingHandoffParts,
-  readLandStamps,
-} from './cloud-land-lib.mjs';
+import { readCloudExecStamp, UNSET, NO_FRONTMATTER } from './build-index-lib.mjs';
+// plan 4255: the land-phase axis a /cloud-land hand-off stamps (landCloudExec).
+import { isLandHandoff, cloudWontLand, missingHandoffParts } from './cloud-land-lib.mjs';
 import {
   lazyBatchRoster,
   canonicalPlanId,
@@ -274,16 +277,19 @@ import {
 // `landing-queue.mjs steal --confirm-holder-gone`'s own default) — the reaper's queue-side
 // staleness input is computed through the SAME rule `steal`/`demote`/`reap` themselves use,
 // never a re-rolled copy.
-import { ageIsFresh, DEFAULT_STEAL_STALE_MIN } from './landing-queue-lib.mjs';
+import { ageIsFresh, DEFAULT_STEAL_STALE_MIN, sharedChangedPaths } from './landing-queue-lib.mjs';
+import { parseFilesThisPlanChanges } from './plan-file-list.mjs';
 // resolveExecLane / EXEC_LANE_TABLE (plan 3341): the ONE fail-closed lane lookup —
-// sonnet/fable/sol today — a third session (claim-plan-lib.mjs) is landing alongside
-// this change. THIS import is written against its published contract ('' | null |
-// undefined -> the sonnet entry; a known key -> its entry; anything else -> throws)
-// regardless of whether that export has landed yet in this worktree's copy of the
-// file — see this plan's report for which was true at write time. Never
-// re-implement the table here: a second copy is exactly the drift this plan exists
-// to prevent.
+// claude/sol since plan 4551 ('' | null | undefined and the legacy `sonnet` / `fable` -> the
+// claude entry; `sol` -> its entry; anything else -> throws). Never re-implement the table
+// here: a second copy is exactly the drift plan 3341 exists to prevent.
 import { resolveExecLane, EXEC_LANE_TABLE } from './claim-plan-lib.mjs';
+// canonicalExecLane (plan 4551): canonicalises the `--lane` CLI value, so `sonnet` / `fable`
+// stay accepted aliases of `claude` through the one canonicalizer.
+import { canonicalExecLane } from './exec-model-default-lib.mjs';
+// claudeLaneDispatch (plan 4551): the per-plan run-time dispatch verdict every eligible
+// claude-lane item carries (`whole-plan-worker` | `orchestrator-held`).
+import { claudeLaneDispatch } from './claude-lane-dispatch.mjs';
 
 // --- pure: gating language ----------------------------------------------------
 
@@ -442,13 +448,7 @@ export function operatorInteractiveReasonInBody(body) {
 // services-backfill-v2" case that has no matching real plan file in these tests'
 // fixtures and must still classify as 'blocked', which grounded extraction would miss).
 // The shipped-vs-closed content test (readArchivedIds below) is kept in sync with
-// blocked-by-lib.mjs's `isShippedArchiveContent` by PORTING the same regex verbatim
-// rather than importing it: `queue-drain.mjs` is one of the coord scripts vetapp
-// shares byte-identical with the tandapp sibling (coord.config.json coordShare.
-// siblings[0].adopt), and `blocked-by-lib.mjs` is NOT on that adopt list — an import
-// here would silently break the sibling's copy (ERR_MODULE_NOT_FOUND) the moment it's
-// synced. Both regexes are asserted identical by test (queue-drain.test.mjs / plan
-// 1836) so the two literals cannot quietly drift apart.
+// blocked-by-lib.mjs's `isShippedArchiveContent`; tests pin the two regexes identical.
 const BLOCKED_PLAN_ID_RX = /\b(\d{3,})-[A-Za-z]|\bplan[\s-]*(\d{3,})\b/gi;
 
 // All plan ids named in a Blocked-by clause (sorted-stable insertion order, deduped).
@@ -504,62 +504,8 @@ const BLOCKED_CLEARED_RX = /^cleared\b/i;
 export const BLOCKED_BY_LINE_RE =
   /^[ \t]*>?[ \t]*\*{0,2}Blocked-by(?:[ \t]*\([^)\n]*\))?(?:\*{1,2}:?|:\*{0,2})[ \t:]*(.*)$/gim;
 
-// CLOUD_ENV_RUNGS (plan 2323): a PORTED-VERBATIM MIRROR of stamp-cloud-exec.mjs's
-// own `CLOUD_ENV_RUNGS` — the same tandapp-sibling-adopt constraint as
-// `BLOCKED_BY_LINE_RE` above forbids importing stamp-cloud-exec.mjs from here
-// (queue-drain.mjs IS coordShare-adopted byte-identical by tandapp;
-// stamp-cloud-exec.mjs is NOT, so an import would ERR_MODULE_NOT_FOUND the
-// moment tandapp syncs). A test asserts the two literals stay deeply identical
-// — see stamp-cloud-exec.mjs for the full per-field rationale (rank/exclude/
-// excludeReason/pinned); this file only consumes `rank` (the lane-admission
-// gate below) and `exclude`/`excludeReason` (the per-rung exclude classification
-// and the `selectEligible` "lifecycle, not blocked" exclude-set membership).
-export const CLOUD_ENV_RUNGS = [
-  { value: 'trusted', rank: 0, exclude: null, excludeReason: null, pinned: false },
-  {
-    value: 'full',
-    rank: 1,
-    exclude: 'full-env',
-    excludeReason:
-      'cloudEnv: full — needs a Full-egress environment (live-host fetches / WebKit install); route to a full-lane drain (--env full)',
-    pinned: false,
-  },
-  {
-    value: 'webkit',
-    rank: 1,
-    exclude: 'webkit-env',
-    excludeReason:
-      'cloudEnv: webkit — needs live WebKit browser-render egress (DOM/HTML acceptance); ' +
-      'a Full-egress lane provides it (plans 2206/2269) — route to a full-lane drain (--env full)',
-    pinned: false,
-  },
-  {
-    value: 'browser',
-    rank: 2,
-    exclude: 'browser-env',
-    // plan 3754: this string is a PORTED-VERBATIM MIRROR of scripts/stamp-cloud-exec.mjs's
-    // own CLOUD_ENV_RUNGS entry (that file is the authoritative copy; stamp-cloud-exec.test.mjs
-    // asserts the two stay deeply identical) — the two literals are edited IN LOCKSTEP, as the
-    // table header above requires. Leaving this one stale while the header comment said the
-    // opposite was the gpt-review finding that caught it.
-    excludeReason:
-      'cloudEnv: browser — needs a lane with verified live headless-Chromium egress ' +
-      '(a plain Full-egress environment has fetch/WebKit egress but not verified ' +
-      'Chromium-TLS egress, see the 2241 evidence in ' +
-      'docs/coord/cloud-drains.md § The autonomy axis); since plan 3823 the browser body is ' +
-      'the FLEET DEFAULT rather than a single-account exception — the account registry marks ' +
-      'BOTH drain slots on all three live accounts `browser`, and the reconciler ' +
-      'renders sonnet-browser.md / fable-browser.md for them. WHICH slots have that ' +
-      'body pushed onto the live trigger, and which are enabled, are both LIVE state ' +
-      'this literal must never assert: read the dated fleet log for the current binding, ' +
-      'and ask ' +
-      'the trigger-body sync tool (in dry-run mode) which bodies are actually in ' +
-      'sync. ' +
-      'You are seeing this code because the run that produced it asked for a LOWER ' +
-      'rung: re-run with --env browser, or route to a local/interactive session.',
-    pinned: true,
-  },
-];
+import { CLOUD_ENV_RUNGS, CLOUD_ENV_TIERS } from './cloud-env-rungs.mjs';
+export { CLOUD_ENV_RUNGS };
 
 // The lane side of the admission gate (plan 2387, the other half of plan 2323):
 // the CLI-flag-advertised `--env` LANES, table-driven the same way CLOUD_ENV_RUNGS
@@ -578,13 +524,13 @@ export const CLOUD_ENV_RUNGS = [
 // moment CLOUD_ENV_RUNGS grew past it. WHY each lane sits where it does (the
 // 2206/2269 WebKit-in-Full-egress proof, the 2241 Chromium-TLS evidence, and why
 // no separate `webkitEnv` flag exists) is documented ONCE, on the CLOUD_ENV_RUNGS
-// table above — not restated here. Unlike CLOUD_ENV_RUNGS this table is NOT
-// mirrored in stamp-cloud-exec.mjs — that script stamps `cloudEnv` rungs, it has
-// no `--env` CLI lane concept, so there is no sibling copy to drift from.
-export const CLOUD_ENV_LANES = [
-  { value: 'full', rank: 1 },
-  { value: 'browser', rank: Infinity },
-];
+// owner cloud-env-rungs.mjs — not restated here. Plan 5364: this table is DERIVED from
+// CLOUD_ENV_TIERS (every tier above the implicit trusted floor); plan 2387's mirror-only
+// constraint is retired; this file imports the module.
+export const CLOUD_ENV_LANES = CLOUD_ENV_TIERS.filter((t) => t.rank > 0).map(({ value, rank }) => ({
+  value,
+  rank,
+}));
 
 // `lane` is `undefined` (the flagless trusted default) | 'full' | 'browser' — the
 // literal `flags.env` value, validated against CLOUD_ENV_LANES by the CLI parser
@@ -636,7 +582,7 @@ function cloudEnvExclusion(cloudEnv, { lane }) {
 // pre-fix baseline returned NOT_IN_MY_CONTEXT — so injection is live and the trust
 // state is what moves it. This constant governs ONLY the environment axis below
 // (solEnvExclusion) — the lane gate is a SEPARATE axis (plan 3461 made `sol`
-// drain-claimable on both the sonnet and fable pools; see EXEC_LANE_TABLE.sol in
+// drain-claimable in the claude pool; see EXEC_LANE_TABLE.sol in
 // scripts/coord/claim-plan-lib.mjs), so flipping this constant lifts the environment
 // refusal (and the more specific footnote a `--cloud --env full` render shows)
 // without touching lane admission at all.
@@ -958,7 +904,14 @@ export function parseCost(text) {
     const claudePart = dashIdx !== -1 ? raw.slice(claudeIdx, dashIdx) : raw.slice(claudeIdx);
 
     const cashFigure = extractDominantFigure(cashPart);
-    const claudeFigure = extractDominantFigure(claudePart);
+    // plan 4534: subscription/no-spend prose supplies zero only on the Claude axis.
+    const claudeFigure =
+      extractDominantFigure(claudePart) ??
+      (/^claude(?:\/model)?\b\s*:?\s*(?:not billed|subscription|no (?:claude|llm|model) spend)\b/i.test(
+        claudePart,
+      ) && !/\b(?:TBD|unknown|unsure|estimate)\b|\?/i.test(claudePart)
+        ? { usd: 0, over: false }
+        : null);
 
     // A half-written split (either axis present with no figure after it) is
     // malformed, not a silent fall-back to a legacy max-of-figures read —
@@ -1017,23 +970,6 @@ export function parseCost(text) {
 // admission question. Off by default, so the local drain's selection is
 // byte-identical to the pre-1781 behaviour.
 //
-// `fableLane` (plan 1810): when true (the CLI's --lane fable mode), the drain is
-// requesting the fable lane instead of the (default) sonnet lane. Pre-3341 this was
-// a straight boolean invert (`execModel !== 'fable'` vs `execModel === 'fable'`),
-// which worked only because there were exactly two lanes and every plan was in
-// exactly one of them. Plan 3341 added `sol` as a third lane; plan 3461 made it
-// drain-claimable but deliberately did NOT invent a `--lane sol` CLI value, since
-// no plan ever stamps `execModel: sol` because a session asked for that specific
-// lane — a `sol` plan is admitted under BOTH `--lane sonnet` and `--lane fable`
-// requests (see the two-step gate below: `sol`'s `hasNativeRun: false`
-// (EXEC_LANE_TABLE, claim-plan-lib.mjs) exempts it from the
-// `execLaneInfo.lane !== requestedLane` comparison entirely, so it never needs a
-// third CLI value of its own). `requestedLane` itself still only ever takes the two
-// values ('fable' when fableLane, else 'sonnet') — see the two-step gate below.
-// Off by default, so the default pool's selection is byte-identical to the
-// pre-1810 behaviour for every sonnet/fable plan; a `sol` plan is now admitted
-// under either --lane value (plan 3461).
-//
 // `archivedIds` (plan 1819, narrowed to shipped-only by plan 1836): a Set of plan-id
 // STRINGS (e.g. "1760") found under `docs/superpowers/plans/archive/` AND carrying the
 // `**Status:** ✅ COMPLETED` stamp — precomputed once by the caller (readReadyMetas) so
@@ -1079,7 +1015,8 @@ export function parsePlanMeta(
   content,
   {
     cloudOnly = false,
-    fableLane = false,
+    adoptHeadSha = null,
+    requestedLane: rawRequestedLane = 'claude',
     lane = undefined,
     archivedIds = new Set(),
     archivedUnshippedIds = new Set(),
@@ -1118,12 +1055,12 @@ export function parsePlanMeta(
   const body = stripFrontmatter(content);
 
   // THE shared seed-banner parse (build-index-lib.mjs, plan 1324) — the same
-  // single authority docs/INDEX.md renders from, so the mutex and the INDEX
+  // single authority docs/INDEX.md renders from, so the oracle and the INDEX
   // bullet can never disagree about a banner (the 2026-07-02 1278/1282 drift).
   // 'yes' | 'no' | 'maybe' | null; null = banner missing, which isSeedWrite
-  // below still treats conservatively as seed-write (unknown must not land
-  // during a LANDING) — the one deliberate divergence from the 🟩 display
-  // default, documented at readSeedMarker.
+  // below still treats conservatively as seed-write (it sorts with the 🟥
+  // group) — the one deliberate divergence from the 🟩 display default,
+  // documented at readSeedMarker.
   const seedWrite = readSeedWriteValue(content, body);
 
   // plan 2543: computed once (or reused from the caller via precomputedScopedBody
@@ -1212,13 +1149,14 @@ export function parsePlanMeta(
   //
   // Grandfather (must hold, per the plan's Conventions): a plan minted before
   // this gate landed has no `execModel`/`stage` fields at all — absent execModel
-  // is treated as 'sonnet' (eligible) and absent stage is treated as 'specced'
+  // reads as the claude lane (eligible; 'sonnet' before plan 4551) and absent stage is
+  // treated as 'specced'
   // (eligible), so the existing ready/ pool is never bounced by this change.
   const execModelFm = readFrontmatterScalar(content, 'execModel');
   const execModel = execModelFm ? execModelFm.toLowerCase() : null;
   // execLaneInfo / execLaneMalformed (plan 3341): resolveExecLane throws on an
   // unrecognized execModel value BY DESIGN — the whole point of a fail-closed
-  // lookup is that a typo can never silently fall into the sonnet pool. But
+  // lookup is that a typo can never silently fall into the claude pool. But
   // letting that throw escape here would crash the WHOLE ready/ scan over one
   // plan's typo — the exact "one bad plan takes down every other plan's
   // selection" failure mode the malformed-Blocked-by handling below (and
@@ -1272,27 +1210,28 @@ export function parsePlanMeta(
   // needs it before the cloudEnv rung is computed. See the plan-3111 comment further down.
   const adoptBranch = readFrontmatterScalar(content, 'adoptBranch') || null;
   // plan 4255 (S1): the LAND-PHASE axis. A `/cloud-land` hand-off (cloud-land-lib.mjs) stamps
-  // `landCloudExec: true` + `landCloudEnv` on a plan whose branch is BUILT, reviewed and pushed.
+  // `landCloudExec: true` on a plan whose branch is BUILT, reviewed and pushed.
   // `landHandoff` is true only for a COMPLETE hand-off — the carrier, the adopt stamp AND the
   // hand-off note — and then the taker lands the branch, never re-executes the plan
   // (`item.landOnly`). `landPhaseAdmit` is the narrower case where the carrier is the ONLY thing
   // letting the plan into a cloud drain (cloudExec is not 'true'); selectEligible then also
   // requires the branch to actually be on origin, so a vanished branch can never turn into a
   // from-scratch cloud execution of a plan whose build needs the local box.
-  const landStamps = readLandStamps(content);
   const landHandoff = isLandHandoff(content, adoptBranch);
   const landPhaseAdmit = cloudOnly && cloudExec !== 'true' && landHandoff;
-  // The env the cloud gate routes on: the land's own env for a hand-off, the plan's cloudEnv
-  // otherwise. A land never routes BELOW full (S2 — full is the only env with WebKit for the mobile
-  // gate): an absent, trusted or unrecognized landCloudEnv reads as full, and only a rung at or
-  // above full (full / webkit / browser) is honoured as written (review fix, gpt-review r1 a7a1c6).
-  const landEnvRung = CLOUD_ENV_RUNGS.find((r) => r.value === landStamps.landCloudEnv);
-  const fullRank = CLOUD_ENV_RUNGS.find((r) => r.value === DEFAULT_LAND_CLOUD_ENV).rank;
-  const routedCloudEnv = landHandoff
-    ? landEnvRung && landEnvRung.rank >= fullRank
-      ? landEnvRung.value
-      : DEFAULT_LAND_CLOUD_ENV
-    : cloudEnv;
+  // plan 4398 C1: a plan the cloud will not land — a completed hand-off stamped
+  // `landCloudExec: false` by hand (review 5f6704 / 4e97de: plan 4342's flip) — was taken by
+  // nothing: the local drain dropped it for its `cloudExec: true`. In a LOCAL view it is a
+  // land-only entry — its build is done and pushed on `adoptBranch` — which queue-drain local view
+  // admits. Review ee9610: the flip requires a COMPLETED hand-off (cloud-land-lib's cloudWontLand),
+  // never a bare `landCloudExec: false` beside an adoptBranch that may name a half-built branch.
+  // plan 5282: the bounce-cap and fit-route causes are retired — a stale `landBounces:` or fit note
+  // no longer keeps a plan from a cloud drain (cloudWontLand ignores both).
+  const cloudHandbacksHere = cloudHandbacksExhausted(content);
+  const cloudWontLandHere = cloudWontLand(content, adoptHeadSha);
+  const localLandOnly = !cloudOnly && Boolean(adoptBranch) && cloudWontLandHere;
+  // Every completed land hand-off routes to the full environment.
+  const routedCloudEnv = landHandoff ? 'full' : cloudEnv;
   const cloudEnvRung = cloudOnly ? cloudEnvExclusion(routedCloudEnv, { lane }) : null;
   // solEnvRung (plan 3341): the sol lane's OWN environment refusal (see
   // solEnvExclusion above) — `null` when admitted (every LOCAL invocation,
@@ -1303,14 +1242,22 @@ export function parsePlanMeta(
   // this value must never re-derive independently.
   const solEnvRung =
     cloudOnly && execLaneInfo && execLaneInfo.needsCodexTransport ? solEnvExclusion(lane) : null;
-  // requestedLane (plan 3341): the ONE other lane a drain can ask for today —
-  // 'fable' via --lane fable, 'sonnet' otherwise. `sol` is never requestable
-  // here — no --lane sol exists, and plan 3461 deliberately did not add one
-  // (see the fableLane comment above): a `sol` plan is lane-agnostic and is
-  // admitted under BOTH requested values instead. So `requestedLane` only
-  // ever takes one of these two values, even though three lanes are
-  // drainClaimable.
-  const requestedLane = fableLane ? 'fable' : 'sonnet';
+  // requestedLane (plan 3341, canonical since plan 4551): the lane the drain asks for, through
+  // the one canonicalizer, so a caller passing the legacy `sonnet` / `fable` gets the claude
+  // pool. `sol` is never requestable here — no --lane sol exists, and plan 3461 deliberately
+  // did not add one (see the requestedLane comment above): a `sol` plan is lane-agnostic and
+  // rides the claude pool.
+  canonicalExecLane(
+    ['sonnet', 'fable'].includes(String(rawRequestedLane).trim().toLowerCase())
+      ? 'claude'
+      : rawRequestedLane,
+  );
+  // plan 4551: the claude lane's run-time dispatch verdict, read off the plan body here (the
+  // one place the body is in hand) and carried to `toItem`, so every eligible claude-lane item
+  // tells the drain whether it may go whole to one Sonnet worker or stays orchestrator-held.
+  // Null for a non-claude lane (and for a malformed execModel, which is excluded anyway).
+  const dispatch =
+    execLaneInfo && execLaneInfo.dispatchVerdict ? claudeLaneDispatch({ body: content }) : null;
   // plan 2577: the extra-repo axis — which registered repos beyond vetapp the drain must
   // clone to work this plan (`cloudRepos: hobby-main`). SURFACED, never GATED (decision
   // D4): the oracle cannot see which secrets a given drain environment holds, and a lane
@@ -1334,7 +1281,7 @@ export function parsePlanMeta(
   // plan 2328: the operator priority stamp — `priority: high` (stamped via edit-plan.mjs,
   // spec 2026-07-24). It is a SORT key only (first key in selectEligible, ahead of the
   // 🟩/🟥-cost-id chain) — it never gates: an excluded priority plan stays excluded, and the
-  // seed-write LANDING mutex / pause-on-unknown-cost behaviour are untouched.
+  // pause-on-unknown-cost behaviour is untouched.
   // plan 2520: three legal tiers now — `high` / `medium` / `low`, `medium` the DEFAULT (byte-
   // equivalent to unstamped). `priorityTier` feeds the sort comparator's 3-way split below;
   // `priority` (the pre-2520 boolean the oracle JSON's `item.priority` field and every OTHER
@@ -1502,7 +1449,18 @@ export function parsePlanMeta(
       staleBlockedBy: null,
     };
   };
-  if (cloudOnly && cloudExec !== 'true' && !landPhaseAdmit) {
+  if (cloudOnly && cloudWontLandHere) {
+    // plan 4398 (review 30e490 / 8653e2): a completed hand-off flipped to `landCloudExec: false`
+    // by hand — with `cloudExec: true` it would otherwise be admitted and a cloud drain would re-run
+    // a build that is already done and waiting for a local land. Local views never reach this branch.
+    exclude = 'land-local-only';
+    excludeReason =
+      'a completed /cloud-land hand-off stamped `landCloudExec: false` — the cloud will not land it; ' +
+      'land it locally with done-worktree';
+  } else if (cloudOnly && cloudHandbacksHere) {
+    exclude = 'cloud-handbacks';
+    excludeReason = `${readCloudHandbacks(content)} cloud hand-backs — ${lastCloudHandbackReason(content) || 'handed back'}; needs a local claim`;
+  } else if (cloudOnly && cloudExec !== 'true' && !landPhaseAdmit) {
     // plan 1781: in the cloud, cloud-safety is the FIRST admission question.
     // plan 4255: a COMPLETE land hand-off is the one way past it (landPhaseAdmit); an incomplete
     // one says which part it lacks, so a half-run /cloud-land is visible rather than silent.
@@ -1529,13 +1487,13 @@ export function parsePlanMeta(
     // unparseable, the exact same posture the Blocked-by 'malformed' exclude below
     // takes on its own axis. Conservative exclude rather than a silent fall-through
     // into the sonnet pool (which is what a pre-3341 typo used to do — see the
-    // fableLane doc comment above) or a scan-wide crash (which letting the
+    // requestedLane doc comment above) or a scan-wide crash (which letting the
     // resolveExecLane throw escape unguarded would do).
     exclude = 'exec-lane-malformed';
     excludeReason = `unrecognized execModel: "${execModel}" (${execLaneMalformed})`;
   } else if (solEnvRung) {
     // plan 3341 item 4: the sol lane's own environment axis (solEnvExclusion above),
-    // checked here — ahead of the drainClaimable/lane-mismatch gate below — so a
+    // checked here — before the operator gate below — so a
     // CLOUD refusal of a `sol` plan always carries the more specific, named
     // environment reason (codex transport unreachable/unproven) rather than the
     // generic "not drain-claimable" one. Inert on every LOCAL invocation (cloudOnly
@@ -1551,49 +1509,6 @@ export function parsePlanMeta(
   } else if (interactiveReason && !landHandoff) {
     exclude = 'operator';
     excludeReason = interactiveReason;
-  } else if (!execLaneInfo.drainClaimable) {
-    // plan 3341, comment reframed by plan 3461: a lane not drainClaimable by ANY
-    // drain excludes regardless of --lane, ahead of the sonnet/fable comparison
-    // below (which only discriminates between LANE-MATCHED drainClaimable
-    // lanes). `sol` was this branch's only example (plan 3341) until plan 3461
-    // made it drain-claimable too (operator ruling: "I want plans that can be
-    // run by Sol to be Sol by default from now on"), so this branch is
-    // presently UNREACHABLE — no recognized lane has `drainClaimable: false`
-    // today. It stays as the mechanism for whatever future lane genuinely needs
-    // a hard drain refusal, and the generic wording below deliberately no
-    // longer names `sol`.
-    exclude = execLaneInfo.lane;
-    excludeReason =
-      `execModel: ${execLaneInfo.lane} — ${execLaneInfo.label} is not drain-claimable; needs an ` +
-      'Opus-orchestrated interactive session (pickup-plan directly, never a queue-drain claim)';
-  } else if (execLaneInfo.hasNativeRun && execLaneInfo.lane !== requestedLane) {
-    // plan 1810, generalized by plan 3341, made lane-agnostic for `sol` by plan
-    // 3461: pre-3341 this was a straight boolean invert (`fableLane ?
-    // execModel !== 'fable' : execModel === 'fable'`), which only worked
-    // because there were exactly two lanes and "not fable" and "is fable" were
-    // complements. Plan 3341 added `sol` as a third lane, kept out of this
-    // comparison entirely by its `drainClaimable: false`. Plan 3461 made `sol`
-    // drain-claimable AND deliberately did not invent a `--lane sol` CLI value
-    // (see the fableLane/requestedLane comments above) — every drain session
-    // is already Opus-class regardless of --lane (`sonnet-full` and
-    // `fable-full` cloud triggers, and every local drain, all run
-    // `claude-opus-5`; the lane name is only the WORKER tier), and Sol bills
-    // the ChatGPT subscription, so neither lane's Claude-usage economy is at
-    // stake either way — so a `sol` plan is explicitly exempted here and
-    // admitted under EITHER requested lane. Guarded by `hasNativeRun`
-    // (EXEC_LANE_TABLE, claim-plan-lib.mjs) rather than a hand-typed
-    // `lane !== 'sol'` literal (a sonnet-review finding on this plan's first
-    // cut, which found `ready-board.mjs` duplicating the same axis as its own
-    // `NATIVE_RUN_LANES` set) — a future lane with no `--lane` value of its
-    // own inherits this exemption automatically by setting `hasNativeRun:
-    // false`, with no new literal to keep in sync here. This comparison
-    // therefore still only ever discriminates between sonnet and fable,
-    // byte-identical to the pre-3341 behaviour for every sonnet/fable plan.
-    exclude = requestedLane === 'fable' ? 'sonnet-lane' : 'fable';
-    excludeReason =
-      requestedLane === 'fable'
-        ? 'execModel: sonnet (or absent, grandfathered sonnet) — not in the fable lane; route to the sonnet oracle/drain'
-        : 'execModel: fable — heavy-model plan, not drainable (route to a Fable session; thin-orchestrator doctrine)';
   } else if (specGateMsg) {
     // plan 4202: 'provenance' (a spec-pass ran, undeclared) is a DIFFERENT operator action
     // from 'stub' (no spec-pass at all) — never reuse 'stub' for it (design 3).
@@ -1641,14 +1556,17 @@ export function parsePlanMeta(
     blockedBy,
     cost,
     execModel,
-    // plan 3461 round 2: the plan's OWN resolved lane ('sonnet' | 'fable' | 'sol'), read
-    // straight off `execModel` via the one fail-closed resolver — never inferred by a
-    // consumer from which pool/oracle-run happened to report the plan. `execLaneInfo` is
+    // plan 3461 round 2: the plan's OWN resolved lane ('claude' | 'sol' since plan 4551 — a
+    // legacy `sonnet` / `fable` stamp resolves to 'claude'; `execModel` above keeps the raw
+    // value), read straight off `execModel` via the one fail-closed resolver — never inferred
+    // by a consumer from which pool/oracle-run happened to report the plan. `execLaneInfo` is
     // null only when execModel is malformed (caught above), in which case `exclude` is set
     // to 'exec-lane-malformed' and this meta never reaches `candidates`/`toItem` at all; the
     // `?? null` here is defense-in-depth for the few direct `parsePlanMeta` callers (tests)
     // that read a raw, still-excluded meta.
     lane: execLaneInfo ? execLaneInfo.lane : null,
+    // plan 4551: the claude lane's dispatch verdict (null for any other lane) — see above.
+    dispatch,
     stage,
     specReview,
     cloudExec,
@@ -1659,6 +1577,8 @@ export function parsePlanMeta(
     // plan 4255: see the land-phase axis block above.
     landHandoff,
     landPhaseAdmit,
+    cloudHandbacksHere,
+    localLandOnly, // plan 4398 C1
     priority,
     priorityTier,
     operatorGatedStamp,
@@ -1672,11 +1592,15 @@ export function parsePlanMeta(
 
 // --- pure: selection ----------------------------------------------------------
 
+function readyPlanPath(m) {
+  return `docs/superpowers/plans/${READY_FOLDER}/${m.category ? `${m.category}/` : ''}${m.slug}.md`;
+}
+
 function toItem(m) {
   // plan 3461 round 2: the plan's OWN resolved lane, carried on every `eligible[]` entry so a
   // consumer never has to infer it from which oracle run (or which pool) happened to report
   // this plan — that inference is exactly what let a single-sighting `sol` plan misroute to
-  // Claude (round 1's `local-drain-filter.mjs` dedup only relabeled a SECOND cross-pool
+  // Claude (round 1's `queue-drain local view` dedup only relabeled a SECOND cross-pool
   // sighting, so a `sol` plan seen in only one pool kept the raw sonnet/fable pool label).
   // Every candidate reaching `toItem` has a non-null `execLaneInfo` by construction (an
   // unresolvable execModel is excluded as 'exec-lane-malformed' before `candidates` is built —
@@ -1687,7 +1611,7 @@ function toItem(m) {
   // default is exactly backwards for what it is defending against: if the invariant above ever
   // breaks and `m.lane` really is falsy, silently stamping `'sonnet'` hands a `sol` (or any
   // non-sonnet) plan to a Claude worker instead of `codex exec` — the precise failure round 2
-  // closed, reintroduced as the "safe" fallback. Worse, `local-drain-filter.mjs` falls back to
+  // closed, reintroduced as the "safe" fallback. Worse, `queue-drain local view` falls back to
   // the POOL label whenever `e.lane` is not a non-empty string, so an `undefined` lane here
   // would silently resurrect round 1's inferred-from-pool bug on the consumer side too. An
   // unreachable branch is not a place to guess — it is a place to fail loudly, so a future
@@ -1708,7 +1632,7 @@ function toItem(m) {
   // whose `toString()` happens to return a real lane name (e.g. `{ toString: () => 'sol' }`, or
   // any object the invariant above never anticipated) passes this check outright. It then rides
   // through as an OBJECT everywhere downstream that expects a string: it serializes into the
-  // oracle JSON as `"lane": {}`-shaped garbage, and `local-drain-filter.mjs`'s
+  // oracle JSON as `"lane": {}`-shaped garbage, and `queue-drain local view`'s
   // `typeof e.lane === 'string' && e.lane ? e.lane : poolLane` fallback (partitionPools) does not
   // recognize it as a usable lane either — it falls back to the REQUESTED POOL label instead,
   // which can dispatch a Sol plan to a Sonnet or Fable worker. That is exactly the misrouting
@@ -1724,13 +1648,30 @@ function toItem(m) {
         `unrecognized lane (m.lane is ${JSON.stringify(m.lane)}, typeof ${typeof m.lane}, must ` +
         `be a STRING that is one of ${Object.keys(EXEC_LANE_TABLE).join(' / ')}). Every ` +
         `candidate is supposed to carry a non-null execLaneInfo by construction — refusing to ` +
-        `default to 'sonnet' or pass the value through unchecked, since either would silently ` +
+        `default to 'claude' or pass the value through unchecked, since either would silently ` +
         `misroute this plan to the wrong worker tier.`,
+    );
+  }
+  // plan 4551: every claude-lane item carries the run-time dispatch verdict parsePlanMeta read
+  // off the plan body. Missing on a claude-lane candidate is the same class of broken invariant
+  // as an unrecognized lane above — fail loud rather than let the drain guess, since a guess of
+  // `whole-plan-worker` would hand a spine plan to a Sonnet worker.
+  // plan 5364: "claude-lane" is the table's `dispatchVerdict` flag (m.lane is a validated own key
+  // of EXEC_LANE_TABLE here), never a lane-name compare.
+  const laneHasDispatchVerdict = EXEC_LANE_TABLE[m.lane].dispatchVerdict;
+  if (
+    laneHasDispatchVerdict &&
+    (!m.dispatch || typeof m.dispatch.mode !== 'string' || typeof m.dispatch.reason !== 'string')
+  ) {
+    throw new Error(
+      `queue-drain internal invariant violated: claude-lane candidate ${m.slug} reached toItem() ` +
+        `without a dispatch verdict (m.dispatch is ${JSON.stringify(m.dispatch)}). parsePlanMeta ` +
+        'computes it from the plan body via claudeLaneDispatch for every claude-lane plan.',
     );
   }
   const item = {
     slug: m.slug,
-    path: `docs/superpowers/plans/${READY_FOLDER}/${m.category ? `${m.category}/` : ''}${m.slug}.md`,
+    path: readyPlanPath(m),
     seedWrite: m.seedWrite ?? 'unknown',
     cost: m.cost,
     // plan 2421: the richer cloudExec enum ('true'|'false'|'unset'|'no-frontmatter'|typo),
@@ -1739,6 +1680,8 @@ function toItem(m) {
     cloudExec: m.cloudExecStamp,
     lane: m.lane,
   };
+  // plan 4551: `{ mode: 'whole-plan-worker' | 'orchestrator-held', reason }` — claude lane only.
+  if (laneHasDispatchVerdict) item.dispatch = { mode: m.dispatch.mode, reason: m.dispatch.reason };
   // plan 1819: only present when the plan's Blocked-by line named an archived
   // (stale) blocker — the field a sweep/human greps the JSON for to know which
   // ready/ bodies need a Blocked-by cleanup.
@@ -1770,9 +1713,16 @@ function toItem(m) {
   // already excluded above, so it never reaches here.
   if (m.adoptBranch) item.adoptBranch = m.adoptBranch;
   // plan 4255: only present on a COMPLETE /cloud-land hand-off. It means "the build is DONE —
-  // adopt `adoptBranch` and LAND it; never re-execute the plan". local-drain-filter.mjs routes it
+  // adopt `adoptBranch` and LAND it; never re-execute the plan". queue-drain local view routes it
   // away from a local drain (the whole point of the hand-off is that the land leaves the box).
   if (m.landHandoff) item.landOnly = true;
+  // Exhausted builds must survive the local view's cloudExec:true filter too.
+  if (m.cloudHandbacksHere) item.cloudHandbacksExhausted = true;
+  // plan 4398 C1: a completed hand-off requiring a local land is land-only too.
+  if (m.localLandOnly) {
+    item.landOnly = true;
+    item.landLocalOnly = true;
+  }
   return item;
 }
 
@@ -1793,8 +1743,8 @@ function toExcluded(m) {
   return excluded;
 }
 
-// A null SEED-WRITE banner is treated as 🟥 for mutex/sort purposes
-// (conservative: an unknown-seed-status plan must not land during a LANDING).
+// A null SEED-WRITE banner is treated as 🟥 for sort purposes and for a train's
+// `seedWrite` flag (conservative: an unknown-seed-status plan is never presented as 🟩).
 function isSeedWrite(m) {
   return m.seedWrite !== 'no';
 }
@@ -1809,7 +1759,7 @@ function isSeedWrite(m) {
 // cheaper/greener lower-tier one, while the whole pre-2328 chain (🟩→🟥,
 // cost-asc, id-asc) is preserved unchanged WITHIN each priority tier (so two
 // same-tier plans fall back to the normal ordering between themselves). Sort-only:
-// the hard gates above and the LANDING mutex filter never see this field.
+// the hard gates above never see this field.
 // plan 2520: three tiers now — `high` (0) > `medium`/unstamped (1) > `low` (2) — via the
 // ONE shared weight map (build-index-lib.mjs), so this can never disagree with what
 // `priorityTier` itself normalizes a bad/escaped value to (`medium`, warn-not-crash).
@@ -1831,46 +1781,7 @@ function planRank(seedy) {
   };
 }
 
-// plan 2556: the runnable-BATCH pass. `eligible` is by contract the SOLO-claimable
-// set — every routine prompt says "if your pick is claimed, take the next eligible
-// unit", and `next` is drawn from it — so a batch-held member must never appear there
-// (that IS the plan-2459 leak-B hold). A takeable TRAIN is therefore surfaced as its
-// own unit beside `eligible`, never inside it.
-//
-// Before this existed the routine prompts' batch check was structurally dead in BOTH
-// lanes: it asked whether "every id in the batch's `members` array appears in the
-// oracle's `eligible` list", which the hold makes impossible by construction. (Verified
-// live 2026-07-27 — the sonnet check's deadness is only UNOBSERVABLE in the cloud lane
-// because the cloudExec gate at chain position 1 preempts the batch gate at position 7
-// for every current sonnet batch member.)
-//
-// `batchRoster` is the caller's fs read (batch-paths.mjs's readRunnableBatches) — passed
-// in, never read here, so this function stays pure.
-//
-// A batch is runnable iff EVERY member:
-//   • resolves to a plan in THIS scan's ready/ pool (an archived or moved member means
-//     the roster is stale — never a runnable train),
-//   • is excluded as 'batch' BY THIS BATCH (honouring batch-paths.mjs's first-match-wins
-//     tiebreak on a double-listed id), and
-//   • carries `batchHold.otherwise === null` — nothing else against it underneath the
-//     hold.
-// The second condition is what makes the result automatically lane-, cloud- and env-
-// correct: every one of those gates sits ABOVE the batch gate, so a member failing one
-// is excluded as 'cloud'/'sonnet-lane'/'stub'/… and never reads as 'batch' at all.
-// Returns { runnable, skipped }. `skipped` is REQUIRED by the operator ruling
-// (2026-07-27): a train a drain may not take must be SKIPPED WITH A LOGGED REASON, never
-// silently absent — otherwise "no batch was runnable" and "a batch was withheld because one
-// member is not cloud-eligible in this environment" are indistinguishable to whoever reads
-// the drain's output, and a mixed train would rot invisibly instead of being routed to the
-// local lane.
-//
-// plan 4246: `dissolvedBatches` (batch-paths.mjs's lazyBatchRoster().dissolved()) are the
-// runnable-status batches an ARCHIVED member left with fewer than two live members. They hold
-// nothing (their survivor is solo-eligible) and are never a train, but each is still logged in
-// `skipped` with a `dissolved: …` reason naming the archived ids — the same "never silently
-// absent" ruling as every other withheld train. An archived member of a batch that still has ≥2
-// live members never reaches this function at all: the roster already lists live ids only.
-function computeRunnableBatches(metas, batchRoster, { landingHeld, seedLane, dissolvedBatches }) {
+function computeRunnableBatches(metas, batchRoster, { seedLane, dissolvedBatches }) {
   const dissolvedSkips = dissolvedBatchSkips(dissolvedBatches);
   if (!batchRoster || batchRoster.length === 0) {
     return { runnable: [], skipped: sortSkipped(dissolvedSkips) };
@@ -1919,19 +1830,10 @@ function computeRunnableBatches(metas, batchRoster, { landingHeld, seedLane, dis
         blockers.push({ id: String(m.id), cause: `${m.batchHold.otherwise}-under-hold` });
       }
     }
-    // Same SEED-WRITE semantics the candidate filter applies to single plans: a 🟥 train may
-    // not board while a 🟢 LANDING row holds the mutex. Read off the MEMBERS' own parsed
-    // banners, never batch.md's `lane:` glyph — the roster's glyph is a human summary, the
-    // banners are what the mutex is actually defined over.
+    // The train's SEED-WRITE flag, read off the MEMBERS' own parsed banners, never batch.md's
+    // `lane:` glyph — the roster's glyph is a human summary, the banners are the truth. It is
+    // reported, never gated on: an in-flight 🟥 land does not withhold a 🟥 train (plan 4532).
     const seedWrite = members.some(seedy);
-    if (blockers.length === 0 && landingHeld && seedWrite) {
-      skipped.push({
-        slug: batch.slug,
-        reason: 'a 🟥 train may not board while the LANDING mutex is held',
-        blockers: [],
-      });
-      continue;
-    }
     if (blockers.length > 0) {
       skipped.push({
         slug: batch.slug,
@@ -1952,12 +1854,13 @@ function computeRunnableBatches(metas, batchRoster, { landingHeld, seedLane, dis
       slug: batch.slug,
       members: members.map((m) => String(m.id)),
       memberSlugs: members.map((m) => m.slug),
-      memberPaths: members.map((m) => `docs/superpowers/plans/${READY_FOLDER}/${m.slug}.md`),
+      memberPaths: members.map(readyPlanPath),
       // The ALREADY-COMPUTED per-member cloudExec stamps, in member order (plan 2556 review
       // finding 6) — the same optimization plan 2421 applied to `eligible[]` entries, for the
-      // same consumer: local-drain-filter's batch partitioner would otherwise re-read and
+      // same consumer: local view's batch partitioner would otherwise re-read and
       // re-parse every member file that parsePlanMeta just read on this very scan.
       memberCloudExec: members.map((m) => m.cloudExecStamp),
+      memberCloudHandbacksExhausted: members.map((m) => m.cloudHandbacksHere),
       // Same treatment for the plan-2577 extra-repo axis, and for the same reason: without it
       // a drain taking a train had to re-grep every member body for `cloudRepos:` to learn
       // whether it must clone a second repo — a hand-rolled frontmatter read the standing
@@ -2265,7 +2168,7 @@ const adoptAmbiguousReason = (stamped, branches) =>
 // computeRunnableBatches above). It is deliberately present on the exit-1 payload too —
 // `all_batch_held` is precisely the state where no SINGLE plan is runnable but a train
 // is, and the exit CODE is left unchanged (exit 1 keeps meaning "no single plan
-// runnable") because drain-run.mjs, local-drain-filter.mjs and orchestrate-dryrun.mjs
+// runnable") because drain-run.mjs, queue-drain local view and orchestrate-dryrun.mjs
 // all read exit 0 as "`.next` exists". Consumers that can take a train check
 // `.runnableBatches` regardless of the exit code, and only stop when it is empty too.
 //
@@ -2274,17 +2177,19 @@ const adoptAmbiguousReason = (stamped, branches) =>
 // turns the gate OFF. A `Set` is NOT accepted any more: the adopt carve-out needs `.get(id)`.
 //
 // `seedLane` (default true): when false (config-less / non-vetapp repo), the
-// SEED-WRITE mutex and sort-priority are disabled — all plans compete by id only,
-// and landingHeld has no effect. The seedLane=true path is byte-identical to the
-// original behaviour (vetapp).
+// SEED-WRITE sort split (🟩 before 🟥) is disabled and nothing is flagged seed-write.
+// No SEED-WRITE value ever GATES selection (plan 4532 retired the start-time
+// landing-mutex drop): an in-flight 🟥 land is the landing queue's business.
 export function selectEligible(
   metas,
   {
-    landingHeld = false,
     seedLane = true,
     batchRoster = null,
     dissolvedBatches = null,
     onOriginIds = null,
+    // plan 4340: `{ prefixes, inFlight: Map<id,{branch,paths}>, surfaceById: Map<id,string[]> }` from
+    // buildOverlapContext, or null (check off — the fail-open default).
+    overlap = null,
   } = {},
 ) {
   if (metas.length === 0)
@@ -2298,7 +2203,7 @@ export function selectEligible(
   const { runnable: runnableBatches, skipped: skippedBatches } = computeRunnableBatches(
     metas,
     batchRoster,
-    { landingHeld, seedLane, dissolvedBatches },
+    { seedLane, dissolvedBatches },
   );
 
   // plan 2863: stamp the already-on-origin exclusion onto a COPY of each affected meta, so this
@@ -2453,23 +2358,18 @@ export function selectEligible(
       };
     return m;
   });
-  const excluded = landChecked.filter((m) => m.exclude);
-  let candidates = landChecked.filter((m) => !m.exclude);
+  // plan 4340: AFTER the already-on-origin / adopt gating, BEFORE the sort; single-plan candidates only.
+  const overlapChecked = applyOverlapInFlight(landChecked, overlap);
+  const excluded = overlapChecked.filter((m) => m.exclude);
+  const candidates = overlapChecked.filter((m) => !m.exclude);
 
-  // seedy(): treat a plan as seed-write only when the lane is active.
-  // seedLane off ⇒ nothing is seedy → mutex never fires, sort is pure id order.
+  // seedy(): treat a plan as seed-write only when the lane is active — a SORT key only.
+  // seedLane off ⇒ nothing is seedy → the 🟩/🟥 split drops out of the sort.
   const seedy = (m) => seedLane && isSeedWrite(m);
-
-  let mutexDropped = [];
-  if (landingHeld && seedLane) {
-    mutexDropped = candidates.filter(seedy);
-    candidates = candidates.filter((m) => !seedy(m));
-  }
 
   if (candidates.length === 0) {
     let reason;
-    if (mutexDropped.length > 0) reason = 'landing_mutex_active';
-    else if (excluded.every((m) => m.exclude === 'operator')) reason = 'all_need_operator';
+    if (excluded.every((m) => m.exclude === 'operator')) reason = 'all_need_operator';
     // plan 1781: a --cloud run whose ready/ pool holds NOTHING stamped cloudExec:true —
     // distinct from 'all_blocked' so the cloud routine reports "no cloud-eligible plan"
     // (the expected steady state until spec-pass backfills the axis) rather than hunting
@@ -2492,6 +2392,11 @@ export function selectEligible(
     // been chosen yet.
     else if (excluded.length > 0 && excluded.every((m) => m.exclude === 'adopt-ambiguous'))
       reason = 'all_adopt_ambiguous';
+    // plan 4340: a pool excluded purely by overlap-in-flight — the action is "wait for the in-flight
+    // plan to land" (re-evaluated every pass), neither adopt nor route; in a MIXED pool it joins the
+    // lifecycle set below like already-on-origin did.
+    else if (excluded.length > 0 && excluded.every((m) => m.exclude === 'overlap-in-flight'))
+      reason = 'all_overlap_in_flight';
     // plan 2459 Task 2: a pool excluded ONLY by the runnable-batch hold gets its OWN
     // reason, deliberately NOT folded into all_fable_or_stub below — "take the train"
     // is a different operator action than a lifecycle stub (route to /spec-pass or a
@@ -2503,44 +2408,15 @@ export function selectEligible(
     // a pool that is entirely batch-held can still have NO runnable train — and reporting
     // `all_batch_held` there tells the reader to go take a train that is not on offer,
     // contradicting this file's own header contract. The two states now say which they are.
+    else if (excluded.length > 0 && excluded.every((m) => m.exclude === 'cloud-handbacks'))
+      reason = 'all_cloud_handbacks';
     else if (excluded.length > 0 && excluded.every((m) => m.exclude === 'batch'))
       reason = runnableBatches.length > 0 ? 'all_batch_held' : 'all_batch_held_none_runnable';
-    // plan 1292 bugfix: a queue excluded ONLY by the fable/stub lifecycle gates (never
-    // truly "blocked" — a fable plan just needs a Fable session, a stub just needs
-    // /spec-pass) used to misreport as 'all_blocked' alongside genuine cross-plan-blocked
-    // and malformed-Blocked-by exclusions. Distinct reason so the driver/operator doesn't
-    // read "blocked" and go hunting for an upstream plan that doesn't exist. cloud-excluded
-    // plans join fable/stub here when the pool is a MIX of lifecycle-gated kinds. plan 1810:
-    // 'sonnet-lane' (the --lane fable inversion's exclude code) joins the same set — a
-    // fable-lane pool holding only sonnet/stub/unstamped plans is the same "lifecycle, not
-    // blocked" class, not a genuine cross-plan block. The reason STRING stays
-    // 'all_fable_or_stub' (routine prompts may match on it) even though the membership now
-    // spans both lane directions. plan 1925/2003/2250/2313, generalized by plan
-    // 2323: every CLOUD_ENV_RUNGS exclude code ('full-env' / 'webkit-env' /
-    // 'browser-env' today) joins the same lifecycle set via CLOUD_ENV_EXCLUDE_CODES
-    // — a pool whose plans all need a stronger-lane cloudEnv rung is "wrong lane",
-    // never "blocked on an upstream", and a future rung joins automatically
-    // ('trusted-env' is retired since plan 2003: the full lane is a superset and
-    // excludes nothing on this axis). plan 3341: 'sol' joined the same set for a
-    // pool that was entirely non-drain-claimable sol plans ("wrong lane", never a
-    // cross-plan block); plan 3461 made `sol` drain-claimable, so the generic
-    // non-drainClaimable branch that used to emit the literal 'sol' code is now
-    // unreachable for it (no recognized lane currently has `drainClaimable:
-    // false`) — the membership check for it is left in place as a harmless no-op
-    // rather than removed, since it still correctly classifies whatever future
-    // lane's non-claimable exclude code happens to equal the string 'sol' (there
-    // is none today). SOL_ENV_EXCLUDE_CODES (the sol lane's own environment
-    // refusals — still reachable: trusted cloud is a permanent refusal) stays
-    // fully live and joins the same set for the same reason — a pool excluded
-    // only by the sol environment ladder is "wrong env", never a cross-plan
-    // block; 'exec-lane-malformed' does NOT join it, because an unrecognized
-    // execModel is a genuine data problem to fix, not a lifecycle state to route
-    // around.
     else if (
       excluded.length > 0 &&
       excluded.every(
         (m) =>
-          m.exclude === 'fable' ||
+          m.exclude === 'other-lane' ||
           m.exclude === 'stub' ||
           // plan 4202: an undeclared-provenance refusal is the SAME "lifecycle, not blocked"
           // class as a bare stub — the fix (re-run /spec-pass and stamp --provenance) is a
@@ -2548,7 +2424,7 @@ export function selectEligible(
           // misreport as all_blocked either.
           m.exclude === 'provenance' ||
           m.exclude === 'cloud' ||
-          m.exclude === 'sonnet-lane' ||
+          m.exclude === 'cloud-handbacks' ||
           m.exclude === 'sol' ||
           m.exclude === 'already-on-origin' ||
           // plan 3111: joins the same MIXED-pool set already-on-origin joined, for the same
@@ -2556,23 +2432,16 @@ export function selectEligible(
           // is no upstream plan to go hunting for). The pure-pool case still gets its own
           // all_adopt_ambiguous reason above.
           m.exclude === 'adopt-ambiguous' ||
+          m.exclude === 'overlap-in-flight' ||
           CLOUD_ENV_EXCLUDE_CODES.has(m.exclude) ||
           SOL_ENV_EXCLUDE_CODES.has(m.exclude),
       )
     )
       reason = 'all_fable_or_stub';
-    else reason = 'all_blocked'; // 'blocked' + 'malformed' (and any fable/stub MIXED with those)
+    else reason = 'all_blocked'; // 'blocked' + 'malformed' (and any lifecycle code MIXED with those)
     return {
       reason,
       excluded: excluded.map(toExcluded),
-      mutexDropped: mutexDropped.map((m) => m.slug),
-      // plan 3955: a SIBLING array, never a change to `mutexDropped`'s own shape — that array is
-      // a pinned contract (bare slug strings, asserted with deepEqual by several tests and read
-      // as slugs by the drain prompts/runbook), so cost rides alongside it here instead of being
-      // folded in. `/ready-plans` needs each mutex-held plan's cost too (it renders every ready/
-      // row, not only the takeable ones), and a mutex hold otherwise reached the board as a bare
-      // slug with no cost anywhere to read.
-      mutexDroppedMeta: mutexDropped.map((m) => ({ slug: m.slug, cost: m.cost })),
       // plan 2556: present on the NOTHING-RUNNABLE shape too. `all_batch_held` is
       // exactly the state where no single plan is takeable but a train is, so a
       // consumer that can run a batch must be able to see it without the exit code
@@ -2586,27 +2455,212 @@ export function selectEligible(
 
   // `excluded` is returned on the success path too (not just the no-runnable
   // path) so the driver can accumulate the skip-list across iterations and report
-  // it at closing — what was skipped and why (plan 443). `mutexDropped` likewise
-  // rides the success path (plan 948): without it, `excluded:[]` reads as "all
-  // runnable" while N 🟥 plans are invisibly withheld by the LANDING mutex —
-  // opaque to the orchestrator and to a human reading the oracle output. Empty
-  // [] when no LANDING is held, so the shape is stable across both branches.
+  // it at closing — what was skipped and why (plan 443).
   return {
     next: toItem(candidates[0]),
     eligible: candidates.map(toItem),
     excluded: excluded.map(toExcluded),
-    mutexDropped: mutexDropped.map((m) => m.slug),
-    // plan 3955: same sibling-array rationale as the nothing-runnable branch above — additive,
-    // `mutexDropped` itself untouched.
-    mutexDroppedMeta: mutexDropped.map((m) => ({ slug: m.slug, cost: m.cost })),
     // plan 2556: a runnable train and a runnable single plan coexist routinely — the
     // batch check runs BEFORE `.next` in every routine prompt, so this must ride the
     // success path too, not only the all_batch_held one. Empty [] when no batch is
-    // takeable, so the shape is stable across both branches (same contract
-    // `mutexDropped` above already follows).
+    // takeable, so the shape is stable across both branches.
     runnableBatches,
     skippedBatches,
   };
+}
+
+export function overlapIgnorePrefixes(land) {
+  return [...(land?.coordinationOnlyPathPrefixes ?? []), ...(land?.overlapIgnorePaths ?? [])];
+}
+
+const OVERLAP_IN_PROGRESS_PREFIX = 'docs/superpowers/plans/in-progress/';
+// A tip dated further in the future than ordinary clock skew (a machine clock error) has an
+// unknowable age — fail open rather than read a negative age as "live" until that date arrives.
+const OVERLAP_TIP_CLOCK_SKEW_MS = 10 * 60 * 1000;
+
+// The IO half, once per drain pass. `onOriginIds` is the map originExecutedPlanIds already built
+// (so no second ls-remote); in-flight = plans in `in-progress/` at `ref` that ALSO carry a branch
+// on origin. Returns `{ prefixes, inFlight: Map<id,{branch,paths}>, surfaceById: Map<id,string[]> }`
+// for selectEligible's `overlap` option, or `null` (check off) when there is nothing to compare or
+// anything at all goes wrong. A branch that cannot be fetched/diffed contributes no paths.
+export function buildOverlapContext(
+  repoRoot,
+  metas,
+  onOriginIds,
+  prefixes,
+  { ref = 'origin/master', _exec = execFileSync, log = console.error, nowMs = Date.now() } = {},
+) {
+  if (!repoRoot || !onOriginIds || onOriginIds.size === 0) return null;
+  try {
+    const git = (args, extra = {}) =>
+      _exec('git', ['-C', repoRoot, ...args], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60000,
+        maxBuffer: 1e8,
+        ...extra,
+      });
+    // `-z`: paths come back NUL-separated and UNQUOTED — without it git C-quotes a non-ASCII
+    // path ("d\303\266/…") and the in-progress plan filenames below would never match.
+    const nulList = (out) => String(out).split('\0').filter(Boolean);
+    const tracked = nulList(git(['ls-tree', '-r', '-z', '--name-only', ref]));
+    const inProgressIds = new Set();
+    for (const p of tracked) {
+      if (!p.startsWith(OVERLAP_IN_PROGRESS_PREFIX)) continue;
+      // the module's ONE plan-filename id rule: a date-slugged legacy `2026-05-16-foo.md` has no id
+      const hit = PLAN_BASENAME_ID_RX.exec(p.slice(p.lastIndexOf('/') + 1));
+      if (hit) inProgressIds.add(canonicalPlanId(hit[1]));
+    }
+    // LIVENESS BOUND: an in-flight branch defers others only while it is LIVE. `deadSeedVerdict`
+    // reports `carries-work` (`fresh: false`) for EVERY branch with commits of its own, so `fresh`
+    // cannot be the signal. Live = a fresh gate-blocked heartbeat (`gateBlocked`), OR (liveness
+    // known AND the branch TIP commit is younger than DEAD_SEED_MIN_AGE_MS, the dead-seed gate's own
+    // 6h clock). A stale in-flight branch (no commit for 6h, no fresh heartbeat), a
+    // `livenessUnknown` head, or a tip age that cannot be read contributes NO paths (fail open), so
+    // a dead in-flight plan stops deferring overlapping ready plans instead of starving them.
+    const candidateBranches = new Map();
+    for (const [id, branches] of onOriginIds) {
+      if (!inProgressIds.has(canonicalPlanId(id))) continue;
+      const cand = (branches ?? []).filter(
+        (b) => b.gateBlocked === true || b.livenessUnknown !== true,
+      );
+      if (cand.length > 0) candidateBranches.set(id, cand);
+    }
+    if (candidateBranches.size === 0) return null;
+    // ONE fetch for every in-flight branch (explicit refspecs); on failure fall back to the
+    // per-branch fetch, each still fail-open.
+    const allNames = [...new Set([...candidateBranches.values()].flat().map((b) => b.name))];
+    const refspec = (n) => `+refs/heads/${n}:refs/remotes/origin/${n}`;
+    const fetched = new Set();
+    try {
+      git(['fetch', '--quiet', 'origin', ...allNames.map(refspec)]);
+      for (const n of allNames) fetched.add(n);
+    } catch {
+      for (const n of allNames) {
+        try {
+          git(['fetch', '--quiet', 'origin', refspec(n)]);
+          fetched.add(n);
+        } catch {
+          // this branch contributes nothing (fail open)
+        }
+      }
+    }
+    // Tip ages (committer time of origin/<name>) in ONE call, after the fetch. A name missing from
+    // the output or a thrown read leaves the age unknown -> only a gate-blocked head still counts.
+    const tipAgeMs = new Map();
+    const fetchedNames = allNames.filter((n) => fetched.has(n));
+    if (fetchedNames.length > 0) {
+      try {
+        const out = git([
+          'for-each-ref',
+          '--format=%(refname:strip=3)%00%(committerdate:unix)',
+          ...fetchedNames.map((n) => `refs/remotes/origin/${n}`),
+        ]);
+        for (const line of String(out).split('\n')) {
+          const [n, unix] = line.split('\0');
+          const t = Number(unix);
+          if (n && unix && Number.isFinite(t)) tipAgeMs.set(n, nowMs - t * 1000);
+        }
+      } catch {
+        // ages unreadable -> no non-gate-blocked head counts (fail open)
+      }
+    }
+    const liveBranches = new Map();
+    for (const [id, branches] of candidateBranches) {
+      const live = branches.filter(
+        (b) =>
+          fetched.has(b.name) &&
+          (b.gateBlocked === true ||
+            (tipAgeMs.has(b.name) &&
+              tipAgeMs.get(b.name) >= -OVERLAP_TIP_CLOCK_SKEW_MS &&
+              tipAgeMs.get(b.name) < DEAD_SEED_MIN_AGE_MS)),
+      );
+      if (live.length > 0) liveBranches.set(id, live);
+    }
+    const inFlight = new Map();
+    for (const [id, branches] of liveBranches) {
+      const paths = new Set();
+      let branchName = null;
+      for (const b of branches) {
+        if (!fetched.has(b.name)) continue;
+        try {
+          for (const t of nulList(
+            git(['diff', '-z', '--no-renames', '--name-only', `${ref}...origin/${b.name}`]),
+          ))
+            paths.add(t);
+          branchName ??= b.name;
+        } catch {
+          // this branch contributes nothing (fail open); another branch of the id may still
+        }
+      }
+      if (paths.size > 0)
+        inFlight.set(canonicalPlanId(id), { branch: branchName, paths: [...paths] });
+    }
+    if (inFlight.size === 0) return null;
+    const surfaceById = new Map();
+    // ONE `git cat-file --batch` for every candidate body (a vanished blob -> null -> empty surface)
+    const cands = metas.filter((m) => !m.exclude);
+    let bodies = [];
+    try {
+      bodies = readBlobsBatched(
+        repoRoot,
+        cands.map(
+          (m) =>
+            `${ref}:docs/superpowers/plans/${READY_FOLDER}/${m.category ? `${m.category}/` : ''}${m.slug}.md`,
+        ),
+        { _exec },
+      );
+    } catch {
+      // unreadable bodies -> empty surfaces -> never deferred
+    }
+    cands.forEach((m, i) => {
+      if (typeof bodies[i] !== 'string') return;
+      const surface = parseFilesThisPlanChanges(bodies[i]).paths;
+      if (surface.length > 0) surfaceById.set(canonicalPlanId(m.id), surface);
+    });
+    return { prefixes, inFlight, surfaceById };
+  } catch (e) {
+    log(`queue-drain: WARNING — overlap-in-flight check is OFF for this pass (${e.message}).`);
+    return null;
+  }
+}
+
+// Stamp `overlap-in-flight` onto a COPY of each single-plan candidate whose declared surface shares
+// a non-coordination path with an in-flight plan's branch diff (selectEligible stays pure). Batch
+// members are already `exclude: 'batch'` and a land-only hand-off has nothing left to build, so
+// neither is touched. ANY throw returns the input unchanged — the pre-plan eligibility set.
+function applyOverlapInFlight(metas, overlap) {
+  if (!overlap || !overlap.inFlight || overlap.inFlight.size === 0 || !overlap.surfaceById)
+    return metas;
+  try {
+    const inFlight = [...overlap.inFlight].sort((a, b) => Number(a[0]) - Number(b[0]));
+    return metas.map((m) => {
+      if (m.exclude || m.landHandoff) return m;
+      const id = canonicalPlanId(m.id);
+      const surface = overlap.surfaceById.get(id);
+      if (!surface || surface.length === 0) return m;
+      const hits = [];
+      for (const [inId, inf] of inFlight) {
+        if (inId === id) continue;
+        const shared = sharedChangedPaths(surface, inf.paths, overlap.prefixes);
+        if (shared.length > 0) hits.push({ inId, branch: inf.branch, shared });
+      }
+      if (hits.length === 0) return m;
+      const [first, ...rest] = hits;
+      return {
+        ...m,
+        exclude: 'overlap-in-flight',
+        excludeReason:
+          `overlap-in-flight: declared file surface overlaps in-flight plan ${first.inId}` +
+          `${first.branch ? ` (${first.branch})` : ''} on ${first.shared.length} path(s) ` +
+          `(${first.shared.slice(0, 5).join(', ')}${first.shared.length > 5 ? ', …' : ''})` +
+          `${rest.length ? ` and ${rest.length} more in-flight plan(s)` : ''} — deferred until ` +
+          'it lands, re-evaluated every pass',
+      };
+    });
+  } catch {
+    return metas;
+  }
 }
 
 // --- CLI: fs + board.mjs wiring ----------------------------------------------
@@ -2623,7 +2677,7 @@ const SCRIPTS_DIR = findScriptsDir(dirname(fileURLToPath(import.meta.url)));
 // NOT `coord-git.mjs`'s `lsRemoteTimed`: that helper takes ONE required positional ref and returns
 // raw stdout, so it cannot express the two-pattern query this needs. Widening its signature for one
 // caller would change a helper every `refs/claims` consumer shares; a direct `execFileSync` here —
-// the same idiom `landingHeldViaBoard` below already uses in this file — is the smaller change.
+// the same idiom reapStaleLandingRows below already uses in this file — is the smaller change.
 //
 // Fails OPEN (returns null ⇒ gate off) with a LOUD warning, never closed. The gate is duplication
 // defense; bricking every drain firing on a transient network blip would be a worse failure than the
@@ -2752,106 +2806,7 @@ export function originExecutedPlanIds(
   }
 }
 
-// Ask the board whether a 🟢 LANDING row is held. board.mjs landing-held exits
-// 0 (held) / 1 (not held) / 2 (error). Fail SAFE on error: assume held, so a
-// 🟥 plan is never dispatched while the board state is unknown.
-//
-// Kept and still exported (plan 3443) — other callers/tests may want the blunt "is ANY row
-// held" answer — but main() no longer consults it directly: the seed-lane-aware resolution
-// below (resolveLandingHeldForSeedLane) is what feeds `landingHeld` now.
-export function landingHeldViaBoard(scriptsDir = SCRIPTS_DIR, { _exec = execFileSync } = {}) {
-  try {
-    _exec('node', [join(scriptsDir, 'board.mjs'), 'landing-held'], { stdio: 'pipe' });
-    return true; // exit 0 → a LANDING row is held
-  } catch (e) {
-    if (e.status === 1) return false; // documented "not held"
-    console.error(`queue-drain: board landing-held check errored (assuming held): ${e.message}`);
-    return true; // fail safe
-  }
-}
-
-// plan 3443 Fix 2: cell 3 ("Plan / claim") of a held 🟢 LANDING row carries the executing
-// plan's path in backticks — e.g. `` `in-progress/3309-FABLE-….md` `` — the same shape
-// board-lib's cellsOf already splits table columns for; this just pulls the backticked ref
-// back out of that cell.
-const HELD_ROW_PLAN_REF_RX = /`([^`]+\.md)`/;
-
-// plan 3443 Fix 2: resolve "held FOR THE SEED LANE" from a set of already-fetched 🟢 LANDING
-// row lines (board.mjs `landing-held`'s stdout, one line per row) — PURE, so this is unit
-// testable without git or a real board. `readPlanContent(ref)` is injected: production wires
-// it to an authoritative git-show-from-origin read (readPlanContentFromOrigin below); tests
-// hand it a plain lookup.
-//
-// Applies the SAME conservative rule `isSeedWrite` (above) applies to ready/ candidates —
-// SEED-WRITE 'no' ⇒ 🟩 (does not hold the seed lane); 'yes'/'maybe'/a missing banner ⇒ 🟥
-// (holds) — read off each held row's OWN plan, never the board's glyph (the board carries no
-// SEED-WRITE glyph at all; only the plan body does). Fails toward HELD on ANY read/parse
-// error for a row: an unparseable row, a missing plan ref, or an unreadable plan all count as
-// 🟥, mirroring landingHeldViaBoard's own catch-arm fail-safe direction above. Short-circuits
-// on the first held row — the result only needs to be true/false, so every remaining row is
-// exactly as un-consulted as it always was under the old blunt boolean.
-export function seedLaneHeldFromRows(rows, readPlanContent, { log = console.error } = {}) {
-  for (const line of rows) {
-    const cells = cellsOf(line);
-    if (!cells || cells.length < 4) {
-      log(
-        `queue-drain: seed-lane resolve — unparseable held row (${JSON.stringify(line)}); ` +
-          'failing toward HELD',
-      );
-      return true;
-    }
-    const slug = cells[0];
-    const refMatch = HELD_ROW_PLAN_REF_RX.exec(cells[3]);
-    if (!refMatch) {
-      log(
-        `queue-drain: seed-lane resolve — row "${slug}" has no parseable plan ref in its ` +
-          'claim cell; failing toward HELD',
-      );
-      return true;
-    }
-    let content;
-    try {
-      content = readPlanContent(refMatch[1]);
-    } catch (e) {
-      log(
-        `queue-drain: seed-lane resolve — could not read plan "${refMatch[1]}" for row ` +
-          `"${slug}" (${e.message}); failing toward HELD`,
-      );
-      return true;
-    }
-    if (readSeedWriteValue(content) !== 'no') return true; // 🟥 (or unreadable/missing banner)
-  }
-  return false; // every held row's plan is 🟩 — the seed lane is free
-}
-
-// plan 3443: the git-show-from-origin reader `seedLaneHeldFromRows` is wired to in
-// production — AUTHORITATIVE, the same provenance rule `landing-held`/`landing-age`
-// themselves already read the board through (plan 989: MAIN's on-disk checkout can drift
-// behind origin in a shared-.git fleet; a stale local read could miss a sibling's
-// freshly-stamped SEED-WRITE banner). There is NO local-disk fallback — see the fail-closed
-// rationale in the body.
-export function readPlanContentFromOrigin(repoRoot, ref, { _exec = execFileSync } = {}) {
-  if (!repoRoot) throw new Error('readPlanContentFromOrigin: no repoRoot available');
-  const gitPath = `docs/superpowers/plans/${ref}`;
-  // plan 3443 review Fix 7: FAIL CLOSED, deliberately — no local-disk fallback. This feeds
-  // `seedLaneHeldFromRows`, whose own catch-arm already fails toward HELD on any read error
-  // here (the mutex's whole point is conservatism). The pre-fix fallback to the local checkout
-  // silently traded that authoritative-origin read for a possibly-STALE local copy — exactly
-  // the drift plan 989 introduced the origin/master read to close (a shared-.git fleet's local
-  // checkout can lag behind a sibling's freshly-pushed SEED-WRITE banner). A local file saying
-  // 🟩 while origin says 🟥 would wrongly FREE the seed lane — the one direction this mutex must
-  // never move on unverifiable data. Letting the git failure propagate is intentional: the
-  // caller's fail-toward-HELD catch is the correct response to "cannot read authoritatively",
-  // not a silent read of whatever happens to be on disk. Fix 2's `git fetch origin` ahead of
-  // every call site here keeps the local ref this reads current in the common case, so this
-  // throw is reserved for a genuine reachability/auth failure.
-  return _exec('git', ['-C', repoRoot, 'show', `origin/master:${gitPath}`], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-}
-
-// plan 3816 fix round (review Fix 1): the LISTING twin of readPlanContentFromOrigin above, now
+// plan 3816 fix round (review Fix 1): the authoritative origin/master LISTING of ready/, now
 // returning BLOB SHAS rather than bare paths — mirroring in-progress-board.mjs's
 // listPlansFromOrigin (the plan-3247 shape this fix was told to mirror). The pre-fix listing
 // (`--name-only`) plus a PER-FILE `git show origin/master:<path>` had two problems: (1) a
@@ -2892,7 +2847,7 @@ export function listReadyBlobsFromOrigin(repoRoot, ref, { _exec = execFileSync }
 export { readBlobsBatched };
 
 // plan 3443 Fix 1: minutes since `iso`, or null on an absent/unparseable stamp — the same
-// arithmetic landing-lock.mjs's ageMinutes uses, inlined rather than imported so this file
+// arithmetic excl-lock.mjs's ageMinutes uses, inlined rather than imported so this file
 // pulls in only the two named landing-queue-lib exports the execution notes call for.
 function ageMinFromIso(iso, nowMs) {
   if (!iso) return null;
@@ -3162,28 +3117,28 @@ export function reapRowIfStale(
   }
 }
 
-// plan 3443: the consult site's ONE resolution — runs the reaper (Fix 1) first, so a
-// provably-stale row is reaped and dropped from the set BEFORE the seed-lane read (Fix 2)
-// consults it; a row reaped this firing must never hold the lane in the SAME firing. Then
-// resolves "held for the seed lane" (never the old blunt "any row held") from whatever rows
-// survive. `heal` is DEFAULT ON at the CLI (`--no-heal` opts a deliberately read-only
-// consumer out).
+// plan 3443 reaper, kept by plan 4532 as BOARD HYGIENE: reads the held 🟢 LANDING rows and flips
+// every provably-stale one (dead session, no live queue entry, no branch progress — see
+// reapRowIfStale above) to ⏸ PAUSED. It used to be the first half of the drain's start-time
+// "is the seed lane held?" read; plan 4532 retired that read, but the reaper itself still earns
+// its keep, because a stranded 🟢 LANDING row is still READ elsewhere: landing-queue.mjs's
+// steal check refuses while one stands (readBoardFresh, plan 1462), the done-worktree skill's
+// `board.mjs landing-held --except` bail waits on it, and landing-queue.mjs's own `sweep`
+// deliberately leaves this corpse class to THIS reaper ("two reapers for one class is debt").
+// Returns the slugs it reaped (empty when nothing was held or nothing was stale).
 //
-// review Fix 6: a missing `repoRoot` (the `--ready` fixture/test mode) takes the OLD blunt
-// `landingHeldViaBoard` path outright, before even reading rows here — not merely "skip
-// healing". Without `repoRoot`, `readPlanContentFromOrigin` throws for every held row (it has
-// no origin to read), and `seedLaneHeldFromRows`'s own catch-arm turns every such throw into an
-// unconditional HELD — a real behaviour change for `--ready` versus its pre-3443 blunt-boolean
-// answer, and pure log noise on top ("could not read plan… failing toward HELD" for a read that
-// was never going to succeed). No heal, no plan reads, no fetch: just the blunt board answer.
-export function resolveLandingHeldForSeedLane({
+// Fails toward NOT reaping on every unknown: a board read error, or a failed `git fetch` (the
+// branch-progress input reads local refs/remotes/origin/* that only a fetch refreshes, and a
+// stale ref could misjudge a LIVE land as dead), skips the reap for this firing with a named
+// stderr line. A missing `repoRoot` (the `--ready` fixture/test mode) has no origin to judge
+// staleness against, so it reaps nothing and spawns nothing.
+export function reapStaleLandingRows({
   scriptsDir,
   repoRoot,
-  heal,
   _exec = execFileSync,
   log = console.error,
 }) {
-  if (!repoRoot) return landingHeldViaBoard(scriptsDir, { _exec });
+  if (!repoRoot) return [];
 
   let rows;
   try {
@@ -3196,65 +3151,40 @@ export function resolveLandingHeldForSeedLane({
       .map((l) => l.trim())
       .filter(Boolean);
   } catch (e) {
-    if (e.status === 1) return false; // documented "not held" — nothing to reap or resolve
-    log(
-      `queue-drain: board landing-held check errored (assuming held for the seed lane): ${e.message}`,
-    );
-    return true; // fail safe, same direction as landingHeldViaBoard's own catch-arm
+    if (e.status === 1) return []; // documented "not held" — nothing to reap
+    log(`queue-drain: reaper — board landing-held check errored (${e.message}); not reaping`);
+    return [];
   }
-  if (rows.length === 0) return false;
+  if (rows.length === 0) return [];
 
-  // plan 3443 review Fix 2: fetch origin ONCE, before any staleness reading or plan reading —
-  // CLAUDE.md § Coordination: "Fetch before judging a plan landed/blocked or a queue slot free:
-  // reason about origin/master, not drifting local refs (git fetch origin first)". Both the
-  // branch-progress staleness input (reapRowIfStale, below) and the authoritative plan read
-  // (readPlanContentFromOrigin, review Fix 7) consume local refs/remotes/origin/* state that
-  // only a fetch can refresh — a stale or absent ref can misjudge a LIVE land as dead, or read a
-  // stale SEED-WRITE banner. Runs unconditionally whenever there is at least one held row and a
-  // repoRoot to fetch into, regardless of `heal` — the plan read below needs a current ref
-  // whether or not healing itself is enabled this firing.
+  // plan 3443 review Fix 2: fetch origin ONCE, before any staleness reading — CLAUDE.md
+  // § Coordination: "Fetch before judging a plan landed/blocked or a queue slot free". The
+  // branch-progress staleness input (reapRowIfStale) consumes local refs/remotes/origin/*
+  // state that only a fetch can refresh. `--prune` (re-review round 2): without it a deleted
+  // execution branch leaves its remote-tracking ref behind, and `branchProgressedSince` then
+  // answers from a branch that is gone.
   try {
-    // `--prune` (re-review round 2): without it a deleted execution branch leaves its
-    // remote-tracking ref behind, and `branchProgressedSince` then reads a tip that no longer
-    // exists on origin. Harmless for the reap verdict itself (an old tip is not "after" the
-    // stamp either way), but it means the branch probe answers from a branch that is gone —
-    // pruning keeps the ref set honest for the same reason the fetch is here at all.
     _exec('git', ['-C', repoRoot, 'fetch', '--prune', 'origin'], {
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 30000,
     });
   } catch (e) {
-    // plan 3443 re-review: a failed fetch FAILS CLOSED — held for the seed lane, no reaping and
-    // no lane-narrowing this firing. The first cut skipped only the healing and still narrowed
-    // the lane from whatever the local refs said, which is the same mistake review Fix 7 removed
-    // one seam over: `readPlanContentFromOrigin` reads `origin/master:<plan>` from the LOCAL
-    // origin/master ref, so an unrefreshed ref can serve a stale SEED-WRITE banner. A banner
-    // reading 🟩 while origin says 🟥 would wrongly FREE the seed lane — the one direction this
-    // mutex must never move on unverifiable data. Returning held costs at most one firing's
-    // 🟥 pickups and self-heals the moment the fetch works again.
     log(
       `queue-drain: reaper — git fetch origin failed (${e.message}); refs could not be ` +
-        'refreshed, so neither a reap nor a seed-lane narrowing can be trusted this firing — ' +
-        'failing CLOSED (held for the seed lane)',
+        'refreshed, so no reap can be trusted this firing — not reaping',
     );
-    return true;
+    return [];
   }
 
-  if (heal) {
-    const nowMs = Date.now();
-    rows = rows.filter((line) => {
-      const cells = cellsOf(line);
-      const slug = cells ? cells[0] : null;
-      // Unparseable — leave it in place; seedLaneHeldFromRows below fails toward held on it.
-      if (!slug) return true;
-      return !reapRowIfStale(scriptsDir, repoRoot, slug, line, nowMs, { _exec, log });
-    });
-    if (rows.length === 0) return false;
+  const nowMs = Date.now();
+  const reaped = [];
+  for (const line of rows) {
+    const cells = cellsOf(line);
+    const slug = cells ? cells[0] : null;
+    if (!slug) continue; // unparseable — leave it in place, never reap what cannot be read
+    if (reapRowIfStale(scriptsDir, repoRoot, slug, line, nowMs, { _exec, log })) reaped.push(slug);
   }
-
-  return seedLaneHeldFromRows(rows, (ref) => readPlanContentFromOrigin(repoRoot, ref, { _exec }), {
-    log,
-  });
+  return reaped;
 }
 
 // plan 1819: scan `docs/superpowers/plans/archive/` — the sibling of `ready/`
@@ -3468,7 +3398,7 @@ function readyEntriesFromOrigin(repoRoot, ref, { _exec = execFileSync, log = con
 // runnableBatches/skippedBatches pass can never judge archive membership differently.
 function batchRosterFor(
   readyDir,
-  { repoRoot = null, ref = () => null, _exec = execFileSync } = {},
+  { repoRoot = null, ref = () => null, planRef = () => null, _exec = execFileSync } = {},
 ) {
   return lazyBatchRoster(join(dirname(dirname(readyDir)), 'batches'), {
     // Review fix b35525: the batch.md roster is read at that SAME commit too (batch-paths.mjs's
@@ -3488,14 +3418,21 @@ function batchRosterFor(
         })
       : null,
     archivedIds: () =>
-      repoRoot
-        ? readArchivedPlanIds({
-            repoRoot,
-            ref: ref(),
-            archiveRel: `docs/superpowers/plans/${ARCHIVE_FOLDER}`,
-            _exec,
-          })
-        : readArchivedPlanIds({ archiveDir: join(dirname(readyDir), ARCHIVE_FOLDER) }),
+      repoRoot && _exec === execFileSync
+        ? new Set(
+            currentPlanIo(repoRoot, { ...(planRef() && { plansSha: planRef() }), fetch: false })
+              .list(`docs/superpowers/plans/${ARCHIVE_FOLDER}`, { recursive: true })
+              .map((p) => planIdOfFilename(p.split('/').pop()))
+              .filter(Boolean),
+          )
+        : repoRoot
+          ? readArchivedPlanIds({
+              repoRoot,
+              ref: ref(),
+              archiveRel: `docs/superpowers/plans/${ARCHIVE_FOLDER}`,
+              _exec,
+            })
+          : readArchivedPlanIds({ archiveDir: join(dirname(readyDir), ARCHIVE_FOLDER) }),
   });
 }
 
@@ -3511,14 +3448,14 @@ function batchRosterFor(
 // applied to `ready/` the way plan 3247 already applied it to `in-progress/`. `repoRoot` is
 // REQUIRED for that path (listReadyBlobsFromOrigin/readBlobsBatched both need one
 // to run `git -C repoRoot …`). `source: 'tree'` is the explicit opt-in for a repo-less read of
-// the LOCAL working tree — every existing option (`cloudOnly`/`fableLane`/`lane`/`batchRoster`)
+// the LOCAL working tree — every existing option (`cloudOnly`/`requestedLane`/`lane`/`batchRoster`)
 // is unchanged and additive either way; both sources feed the SAME parsePlanMeta/frontmatter
 // path below, so which one ran can never change how a plan's own content is parsed.
 export function readReadyMetas(
   readyDir,
   {
     cloudOnly = false,
-    fableLane = false,
+    requestedLane = 'claude',
     lane = undefined,
     batchRoster = null,
     source = 'origin',
@@ -3526,7 +3463,7 @@ export function readReadyMetas(
     _exec = execFileSync,
     // plan 3816 fix round (review Fix 2): injectable so a test can assert the exact fetch-failure
     // stderr line without monkey-patching the global console — the same DI shape
-    // resolveLandingHeldForSeedLane/seedLaneHeldFromRows already use for their own fail-soft logs.
+    // reapStaleLandingRows already uses for its own fail-soft logs.
     log = console.error,
     // onSnapshot (fix round 2, Fix A; extended fix round 3 with `skippedUnreadable`): invoked
     // ONCE, before this function returns, with the `{ originSha, fetchFailed, skippedUnreadable }`
@@ -3545,7 +3482,29 @@ export function readReadyMetas(
   // plan 4246 review fix: the origin commit this call pinned ready/ to, so the batch roster's
   // archive listing (batchRosterFor) reads the SAME snapshot. Stays null on `source: 'tree'`.
   let snapshotSha = null;
-  if (source === 'origin') {
+  let authoritativeIo = null;
+  if (source === 'origin' && _exec === execFileSync) {
+    if (!repoRoot) throw new Error('readReadyMetas: current origin read requires repoRoot');
+    authoritativeIo = currentPlanIo(repoRoot);
+    snapshotSha = authoritativeIo.policySha;
+    const rows = planEntries(authoritativeIo, 'docs/superpowers/plans/ready');
+    entries = rows.map(({ path: p }) => {
+      const classified = classifyPlanRel(p.slice('docs/superpowers/plans/'.length));
+      return {
+        rel: classified.rel.split('/').slice(1).join('/'),
+        category: classified.category,
+        basename: classified.basename,
+      };
+    });
+    contents = rows.map((row) => row.content);
+    onSnapshot?.({
+      originSha: snapshotSha,
+      planSha: authoritativeIo.source === 'plans' ? authoritativeIo.sha : null,
+      planSource: authoritativeIo.source,
+      fetchFailed: false,
+      skippedUnreadable: 0,
+    });
+  } else if (source === 'origin') {
     if (!repoRoot) {
       throw new Error(
         'readReadyMetas: source "origin" (the default) requires repoRoot — pass ' +
@@ -3558,11 +3517,8 @@ export function readReadyMetas(
     // invocation still gets a fresh origin/master read either way.
     //
     // plan 3816 fix round (review Fix 2): the fetch is wrapped, deliberately FAIL-SOFT — mirrors
-    // the try/catch SHAPE of resolveLandingHeldForSeedLane's own fetch guard above (a named
-    // stderr line on failure) but not its OUTCOME. That guard fails CLOSED because it feeds the
-    // seed-write landing mutex, where a stale read could wrongly FREE the lane — the one
-    // direction that mutex must never move on unverifiable data. This read has no such
-    // asymmetry: before this plan, readReadyMetas was a pure LOCAL read that could never fail at
+    // the try/catch SHAPE of reapStaleLandingRows's own fetch guard above (a named stderr line
+    // on failure). Degrading is safe here: before this plan, readReadyMetas was a pure LOCAL read that could never fail at
     // all, so a stale-but-authoritative origin/master ref is still strictly BETTER than the
     // working-tree read this plan replaced — degrading to "whatever origin/master the local ref
     // already has" is correct here, not a refusal. Without this guard, a transient network blip
@@ -3591,7 +3547,7 @@ export function readReadyMetas(
     // fix round 2, Fix A: resolve `origin/master` to ONE immutable commit sha UP FRONT, before
     // any ready/ content is read, and thread THAT sha through listReadyBlobsFromOrigin instead
     // of letting it (and readReadyMetas's caller, main() below) each re-resolve the mutable ref
-    // independently. Before this fix, resolveLandingHeldForSeedLane's own `git fetch --prune
+    // independently. Before this fix, the reaper's own `git fetch --prune
     // origin` (called between this read and main()'s post-hoc rev-parse) could advance
     // `origin/master` in between, so the sha main() REPORTED could name a commit newer than the
     // one this scan actually read — the listing itself also still named the mutable ref, so two
@@ -3670,18 +3626,20 @@ export function readReadyMetas(
   // local-disk scan stays for `source: 'tree'`, which reads ready/ from disk as well.
   const { shipped: archivedIds, unshipped: archivedUnshippedIds } = !needsArchiveCheck
     ? { shipped: new Set(), unshipped: new Set() }
-    : snapshotSha
-      ? readArchivedIdsAtRef(
-          repoRoot,
-          snapshotSha,
-          new Set(
-            scopedBodies.flatMap((sb) =>
-              extractBlockedPlanIds(extractBlockedByLine(sb) ?? '').map(canonicalPlanId),
+    : authoritativeIo
+      ? archiveStatusFromIo(authoritativeIo)
+      : snapshotSha
+        ? readArchivedIdsAtRef(
+            repoRoot,
+            snapshotSha,
+            new Set(
+              scopedBodies.flatMap((sb) =>
+                extractBlockedPlanIds(extractBlockedByLine(sb) ?? '').map(canonicalPlanId),
+              ),
             ),
-          ),
-          { _exec, log },
-        )
-      : readArchivedIds(join(dirname(readyDir), ARCHIVE_FOLDER));
+            { _exec, log },
+          )
+        : readArchivedIds(join(dirname(readyDir), ARCHIVE_FOLDER));
   // plan 2459 Task 2: batch-hold membership, computed at most ONCE per scan (mirrors the
   // archivedIds precompute above) so parsePlanMeta never touches fs. Batches live as a
   // SIBLING of the plans root (docs/superpowers/batches), one level up from where
@@ -3704,13 +3662,14 @@ export function readReadyMetas(
     batchRosterFor(readyDir, {
       repoRoot: source === 'origin' ? repoRoot : null,
       ref: () => snapshotSha,
+      planRef: () => (authoritativeIo?.source === 'plans' ? authoritativeIo.sha : null),
       _exec,
     });
   return files.map((f, i) =>
     parsePlanMeta(f, contents[i], {
       category: entries[i].category,
       cloudOnly,
-      fableLane,
+      requestedLane,
       lane,
       archivedIds,
       archivedUnshippedIds,
@@ -3721,28 +3680,240 @@ export function readReadyMetas(
   );
 }
 
+function archiveStatusFromIo(io) {
+  const shipped = new Set();
+  const unshipped = new Set();
+  for (const { path, content } of planEntries(io, `docs/superpowers/plans/${ARCHIVE_FOLDER}`)) {
+    const id = planIdOfFilename(path.split('/').pop());
+    if (id) (ARCHIVE_COMPLETED_RX.test(content) ? shipped : unshipped).add(id);
+  }
+  return { shipped, unshipped };
+}
+
+// Local view retains missing-file race and unreadable-file diagnostics.
+const PLANS_ROOT = 'docs/superpowers/plans';
+const KNOWN_STAMPS = new Set(['false', UNSET, NO_FRONTMATTER]);
+
+function stampFor(
+  planPath,
+  { readFile = (p) => readFileSync(p, 'utf8'), exists = (p) => existsSync(p) } = {},
+) {
+  let content;
+  try {
+    content = readFile(planPath);
+  } catch (e) {
+    const code = (e && e.code) || 'UNKNOWN';
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      if (exists(PLANS_ROOT)) return { kind: 'missing', code };
+      return {
+        kind: 'unreadable',
+        code,
+        message:
+          `${code} reading ${planPath}, and the plans root ${PLANS_ROOT} does not resolve from ` +
+          `the current directory either — this is a WRONG CWD, not the mid-move race. Run the ` +
+          `filter from the MAIN checkout.`,
+      };
+    }
+    return { kind: 'unreadable', code, message: (e && e.message) || String(e) };
+  }
+  return { kind: 'stamp', stamp: readCloudExecStamp(content) };
+}
+
+function partitionPools(pools, { readFile, exists = existsSync } = {}) {
+  const localOnly = [];
+  const droppedCloudEligible = [];
+  const staleDropped = [];
+  const unreadable = [];
+  const warnings = [];
+  for (const [poolLane, res] of pools) {
+    for (const e of (res && res.eligible) || []) {
+      const lane = typeof e.lane === 'string' && e.lane ? e.lane : poolLane;
+      let stamp;
+      if (typeof e.cloudExec === 'string' && e.cloudExec !== '') {
+        if (!exists(e.path)) {
+          staleDropped.push({ slug: e.slug, lane: poolLane, path: e.path, code: 'ENOENT' });
+          continue;
+        }
+        stamp = e.cloudExec;
+      } else {
+        const r = stampFor(e.path, { readFile, exists });
+        if (r.kind === 'missing') {
+          staleDropped.push({ slug: e.slug, lane: poolLane, path: e.path, code: r.code });
+          continue;
+        }
+        if (r.kind === 'unreadable') {
+          unreadable.push({
+            slug: e.slug,
+            lane: poolLane,
+            path: e.path,
+            code: r.code,
+            message: r.message,
+          });
+          warnings.push(
+            `UNREADABLE ${e.slug} (${poolLane}): ${e.path} failed to read with ${r.code} — this is ` +
+              `NOT the mid-move race; the stamp could not be judged. Check the cwd (run from the ` +
+              `MAIN checkout) before treating it as queue churn.`,
+          );
+          continue;
+        }
+        stamp = r.stamp;
+      }
+      const localLandOnly = e.landOnly === true && e.landLocalOnly === true;
+      if (
+        !localLandOnly &&
+        !e.cloudHandbacksExhausted &&
+        (stamp === 'true' || e.landOnly === true)
+      ) {
+        droppedCloudEligible.push({ slug: e.slug, lane });
+        continue;
+      }
+      if (stamp === NO_FRONTMATTER) {
+        warnings.push(
+          `NO USABLE FRONTMATTER ${e.slug} (${poolLane}): ${e.path} has no COMPLETE leading ` +
+            `\`---\` … \`---\` block — either the opening fence is missing, or (just as likely, ` +
+            `from a truncated write or a bad merge) an opening \`---\` is present with no ` +
+            `CLOSING fence. Check for both. It carries no stamps either way, and is counted as ` +
+            `locally-executable (same as unset), but this is a malformed plan file, not ` +
+            `ordinary stamping debt.`,
+        );
+      } else if (!KNOWN_STAMPS.has(stamp)) {
+        warnings.push(
+          `UNRECOGNIZED cloudExec: ${JSON.stringify(stamp)} on ${e.slug} (${poolLane}) — only an ` +
+            `explicit \`true\` is cloud-eligible, so it stays local. Likely a stamping typo.`,
+        );
+      }
+      localOnly.push({ ...e, lane, cloudExec: stamp });
+    }
+  }
+  return { localOnly, droppedCloudEligible, staleDropped, unreadable, warnings };
+}
+
+// A mixed train must remain locally runnable: neither cloud drain can take it.
+function localBatchDisposition(b, lane, stamps) {
+  const cloudCount = stamps.filter((s) => s === 'true').length;
+  // A member exhausted by the shared hand-back predicate makes the whole train local.
+  const exhaustedMember = b.memberCloudHandbacksExhausted?.some(Boolean) ?? false;
+  return {
+    cloudOnly: cloudCount === stamps.length && stamps.length > 0 && !exhaustedMember,
+    warning:
+      cloudCount > 0 && cloudCount < stamps.length
+        ? `MIXED cloudExec BATCH ${b.slug} (${lane}): ${cloudCount} of ${stamps.length} members ` +
+          'are stamped `true`. Offered LOCALLY anyway — a mixed batch is never runnable in ' +
+          'the cloud lane (an unstamped member is excluded before the batch gate), so ' +
+          'withholding it here would leave it unexecutable everywhere. Worth a board-pass ' +
+          'look: the members disagree about cloud-safety.'
+        : null,
+  };
+}
+
+function partitionBatches(pools, { readFile, exists = existsSync } = {}) {
+  const localBatches = [];
+  const droppedCloudEligibleBatches = [];
+  const skippedBatches = [];
+  const warnings = [];
+  for (const [lane, res] of pools) {
+    for (const sb of (res && res.skippedBatches) || []) skippedBatches.push({ ...sb, lane });
+    for (const b of (res && res.runnableBatches) || []) {
+      const paths = b.memberPaths || [];
+      const stamps = [];
+      let unresolvable = null;
+      const supplied = Array.isArray(b.memberCloudExec) ? b.memberCloudExec : null;
+      for (let i = 0; i < paths.length; i++) {
+        const p = paths[i];
+        const s =
+          supplied && typeof supplied[i] === 'string' && supplied[i] !== '' ? supplied[i] : null;
+        if (s) {
+          if (!exists(p)) {
+            unresolvable = { path: p, code: 'ENOENT' };
+            break;
+          }
+          stamps.push(s);
+          continue;
+        }
+        const r = stampFor(p, { readFile, exists });
+        if (r.kind !== 'stamp') {
+          unresolvable = { path: p, code: r.code, message: r.message };
+          break;
+        }
+        stamps.push(r.stamp);
+      }
+      if (unresolvable) {
+        warnings.push(
+          `BATCH ${b.slug} (${lane}) skipped: member ${unresolvable.path} could not be read ` +
+            `(${unresolvable.code}) so the train's cloud-eligibility is unjudgeable. ` +
+            `${unresolvable.message ?? 'Likely the mid-move race — it re-reads next iteration.'}`,
+        );
+        continue;
+      }
+      const disposition = localBatchDisposition(b, lane, stamps);
+      if (disposition.cloudOnly) {
+        droppedCloudEligibleBatches.push({ slug: b.slug, lane, members: b.members });
+        continue;
+      }
+      if (disposition.warning) warnings.push(disposition.warning);
+      localBatches.push({ ...b, lane, memberCloudExec: stamps });
+    }
+  }
+  return { localBatches, droppedCloudEligibleBatches, skippedBatches, warnings };
+}
+
+export function localEligibility(result, options = {}) {
+  const pools = [['claude', result]];
+  const plans = partitionPools(pools, options);
+  const batches = partitionBatches(pools, options);
+  return { ...plans, ...batches, warnings: [...plans.warnings, ...batches.warnings] };
+}
+
 export function main(argv) {
+  try {
+    return runQueueDrain(argv);
+  } catch (error) {
+    if (argv.includes('--local'))
+      throw new Error(`ORACLE FAILURE: ${error.message}`, { cause: error });
+    throw error;
+  }
+}
+
+function runQueueDrain(argv) {
   // The ONE shared value-aware flag parser (coord-git.mjs, plan 1769): `cloud`/
-  // `no-mutex` are bare booleans (never consume the next token), `ready`/`lane`/
+  // `no-heal` are bare booleans (never consume the next token), `ready`/`lane`/
   // `env` take a value; unknown flags throw instead of being silently swallowed
-  // as `true`. `--lane` (plan 1810) supports exactly one value today: `fable`.
+  // as `true`. `--lane` (plan 1810) names a native-run lane — `claude` since plan 4551, with
+  // `sonnet` / `fable` accepted as aliases (canonicalised; live routine bodies still pass them).
   // `--env` (plan 1925, extended plan 2250; table-driven by plan 2387) supports
   // the CLOUD_ENV_LANES values (today: `full` and `browser`; trusted is the
   // flagless default — an explicit `--env trusted` would just invite drift
   // between two spellings of the same pool).
   // `no-heal` (plan 3443): the reaper is DEFAULT ON — this opts a deliberately read-only
-  // consumer out of it (never consumes the next token, same bare-boolean shape as
-  // `no-mutex`).
-  const { flags } = parseFlags(argv, {
+  // consumer out of it.
+  // Preserve the existing case-insensitive, whitespace-trimmed lane spellings.
+  const laneArgv = argv.map((token, i) =>
+    argv[i - 1] === '--lane'
+      ? token.trim().toLowerCase()
+      : /^--lane=/.test(token)
+        ? `--lane=${token.slice(7).trim().toLowerCase()}`
+        : token,
+  );
+  const { flags } = parseFlags(laneArgv, {
     label: 'queue-drain',
     value: ['ready', 'lane', 'env'],
-    boolean: ['cloud', 'no-mutex', 'no-heal'],
+    boolean: ['cloud', 'local', 'no-heal'],
+    strict: {
+      requireValues: true,
+      exclusive: [['local', 'cloud']],
+      domains: {
+        lane: {
+          oneOf: Object.values(EXEC_LANE_TABLE)
+            .filter((e) => e.hasNativeRun)
+            .map((e) => e.lane),
+        },
+      },
+      aliases: { lane: { sonnet: 'claude', fable: 'claude' } },
+      usage:
+        '--lane "claude" (sonnet and fable are accepted aliases; sol rides the claude pool and has no native run)',
+    },
   });
-  if (flags.lane !== undefined && flags.lane !== 'fable') {
-    throw new Error(
-      `queue-drain: unsupported --lane value "${flags.lane}" (only "fable" is supported)`,
-    );
-  }
+  const requestedLane = flags.lane ?? 'claude';
   if (flags.env !== undefined && !CLOUD_ENV_LANES.some((l) => l.value === flags.env)) {
     throw new Error(
       `queue-drain: unsupported --env value "${flags.env}" (only ` +
@@ -3758,28 +3929,33 @@ export function main(argv) {
   const repoRoot = flags.ready ? null : resolveMain();
   const readyDir = flags.ready || join(repoRoot, 'docs', 'superpowers', 'plans', READY_FOLDER);
   const cloudOnly = !!flags.cloud;
-  const fableLane = flags.lane === 'fable';
   const lane = flags.env; // undefined (trusted) | 'full' | 'browser'
 
   // plan 4246 review fix: `ref` reads main()'s own `originSha`, which readReadyMetas's onSnapshot
   // sets to the commit it pinned ready/ to — so the archive listing names that same snapshot
   // (declared below; the getter only runs after readReadyMetas has returned).
-  const batchRoster = batchRosterFor(readyDir, { repoRoot, ref: () => originSha });
+  const batchRoster = batchRosterFor(readyDir, {
+    repoRoot,
+    ref: () => originSha,
+    planRef: () => planSha,
+  });
   // fix round 2, Fix A/D: `originSha`/`originFetchFailed` are reported through readReadyMetas's
   // `onSnapshot` callback (invoked once, from INSIDE the origin read) rather than by main()
   // re-deriving its own post-hoc `rev-parse` — see readReadyMetas's Fix-A comment for why a
   // second, later-timed resolve could name a commit newer than the one this scan actually read.
-  // `--ready` fixture mode (repoRoot: null, the same carve-out Fix 6's resolveLandingHeldForSeedLane
-  // already applies) has no origin to read at all, so it never fires the callback and these stay
+  // `--ready` fixture mode (repoRoot: null, the same carve-out reapStaleLandingRows already
+  // applies) has no origin to read at all, so it never fires the callback and these stay
   // at their fixture-mode defaults: `originSha: null`, `originFetchFailed: null`.
   let originSha = null;
+  let planSha = null;
+  let planSource = null;
   let originFetchFailed = repoRoot ? false : null;
   // fix round 3: same additive shape as originFetchFailed above — a real number once a real
   // origin read ran, `null` in `--ready`/tree fixture mode where no origin snapshot exists at all.
   let originSkippedUnreadable = repoRoot ? 0 : null;
   // plan 3816: `--ready` (repoRoot: null, the fixture/test escape hatch — see `cfg` just above)
-  // has no origin to read, so it stays on the LOCAL working tree, the same carve-out Fix 6's
-  // resolveLandingHeldForSeedLane already applies for the identical reason. Every real
+  // has no origin to read, so it stays on the LOCAL working tree, the same carve-out
+  // reapStaleLandingRows already applies for the identical reason. Every real
   // invocation (repoRoot present) gets the default `origin` read.
   const cfg = repoRoot ? loadCoordConfig(repoRoot) : null; // --ready test mode has no repoRoot
   const seedLane = cfg ? cfg.seedLane : true; // preserve default-on selection in test mode
@@ -3790,31 +3966,34 @@ export function main(argv) {
   const validCloudRepoKeys = cfg ? cfg.cloudRepos.map((r) => r.key) : [];
   const metas = readReadyMetas(readyDir, {
     cloudOnly,
-    fableLane,
+    requestedLane,
     lane,
     batchRoster,
     repoRoot,
     source: repoRoot ? undefined : 'tree',
     onSnapshot: repoRoot
-      ? ({ originSha: sha, fetchFailed, skippedUnreadable }) => {
+      ? ({
+          originSha: sha,
+          planSha: plansTip = null,
+          planSource: authority = null,
+          fetchFailed,
+          skippedUnreadable,
+        }) => {
           originSha = sha;
+          planSha = plansTip;
+          planSource = authority;
           originFetchFailed = fetchFailed;
           originSkippedUnreadable = skippedUnreadable;
         }
       : undefined,
     validCloudRepoKeys,
   });
-  // plan 3443: the seed-lane-aware resolution (reaper first, then Fix 2's narrowed read) —
-  // this consult site is the ONE place `landingHeld` is produced, so both drop sites
-  // (selectEligible's single-plan filter and computeRunnableBatches) inherit the narrowing
-  // and the reap without either changing shape. The `no-mutex`/`!seedLane` short-circuits are
-  // preserved verbatim from before this plan — neither the reaper nor the seed-lane read ever
-  // runs on that path.
-  const heal = !flags['no-heal'];
-  const landingHeld =
-    flags['no-mutex'] || (cfg && !cfg.seedLane)
-      ? false
-      : resolveLandingHeldForSeedLane({ scriptsDir: SCRIPTS_DIR, repoRoot, heal });
+  // plan 3443 reaper, board hygiene only since plan 4532: heals a stranded 🟢 LANDING row (see
+  // reapStaleLandingRows). Its result feeds NO selection gate. Skipped under `--no-heal` and on
+  // a repo with no seed lane (no exclusive 🟥 lands there, so no LANDING row to strand).
+  if (!flags['no-heal'] && !(cfg && !cfg.seedLane)) {
+    reapStaleLandingRows({ scriptsDir: SCRIPTS_DIR, repoRoot });
+  }
   // plan 2556 (review finding 0): the roster is consulted UNCONDITIONALLY, off the same
   // memoized walk readReadyMetas already used for the hold-map. The first cut gated this on
   // `metas.some(m => m.exclude === 'batch')`, which is false in exactly the case that most
@@ -3825,12 +4004,19 @@ export function main(argv) {
   // escape hatch), and it is where one network round trip per firing is clearly worth its cost.
   // `repoRoot` is null under `--ready` (the fixture/test mode), which correctly leaves the gate off.
   const onOriginIds = cloudOnly && repoRoot ? originExecutedPlanIds(repoRoot) : null;
+  // plan 4340: one more read per pass, fail-open (null when off / nothing in flight / any git error).
+  const overlap =
+    cfg && onOriginIds
+      ? buildOverlapContext(repoRoot, metas, onOriginIds, overlapIgnorePrefixes(cfg.land), {
+          ref: originSha || 'origin/master',
+        })
+      : null;
   const result = selectEligible(metas, {
-    landingHeld,
     seedLane,
     batchRoster: batchRoster.list(),
     dissolvedBatches: batchRoster.dissolved(),
     onOriginIds,
+    overlap,
   });
 
   // plan 3816 fix round (review Fix 3), narrowed in fix round 2 (Fix A/D), extended in fix round
@@ -3842,8 +4028,13 @@ export function main(argv) {
   // readReadyMetas's `onSnapshot` callback; main() reports exactly what it read rather than
   // re-resolving anything of its own. Feeds ready-board.mjs's per-run header (originHeaderLine +
   // the Fix-D degradation warning + the fix-round-3 unreadable-skip warning).
+  const output = flags.local ? localEligibility(result) : result;
   console.log(
-    JSON.stringify({ ...result, originSha, originFetchFailed, originSkippedUnreadable }, null, 2),
+    JSON.stringify(
+      { ...output, originSha, planSha, planSource, originFetchFailed, originSkippedUnreadable },
+      null,
+      2,
+    ),
   );
   return result.reason ? 1 : 0;
 }
@@ -3852,7 +4043,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     process.exit(main(process.argv.slice(2)));
   } catch (e) {
-    console.error('queue-drain:', e.message);
+    console.error(
+      'queue-drain:',
+      e.message.startsWith('ORACLE FAILURE:') ? e.message : `ORACLE FAILURE: ${e.message}`,
+    );
     process.exit(2);
   }
 }

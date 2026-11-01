@@ -1,3 +1,5 @@
+import { formatTree } from './format-transform.mjs';
+import { changedPaths } from './git-range.mjs';
 // scripts/coord/land-lib.mjs (plan 355)
 // Land a worktree branch onto origin/master from a THROWAWAY worktree checked
 // out off origin/master. This NEVER mutates the shared main working tree and
@@ -16,21 +18,14 @@
 // 62k-file tree) on a conflict or anomaly, where the recovery diagnostics live. The name is kept
 // because it is the whole spine's entry point; "ephemeral" now means "no persistent state"
 // rather than "an ephemeral worktree".
-import {
-  rmSync,
-  existsSync,
-  statSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-  unlinkSync,
-} from 'node:fs';
+import { rmSync, existsSync, statSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   git,
   gitWithLockRetry,
+  settleMainMirror,
   worktreeAdminRoot,
   parseStaleMsEnv,
   attemptRmSyncWithBackoff,
@@ -39,11 +34,9 @@ import {
   invalidateIndexLockPath,
   GIT_MAXBUFFER,
   GIT_NONINTERACTIVE_ENV,
-  LOCK_RX,
-  sleepSync,
 } from './coord-git.mjs';
 import { classifyAllowlist } from './main-checkout-allowlist.mjs';
-import { parseStashList, STASH_LIST_ARGS } from './coord-git.mjs';
+import { loadCoordConfig } from './coord-config.mjs';
 // plan 2058: THE canonical `git worktree list --porcelain` parser now lives in the
 // zero-dependency worktree-porcelain.mjs (cloud-checkout-preflight.mjs imports it too,
 // and must stay node-builtins-only) — imported (for listWorktreeEntries below) and
@@ -63,14 +56,14 @@ import {
 // GCM-dialog suppression (GIT_NONINTERACTIVE_ENV) — landBranchViaEphemeral's `fetch`/`push` are
 // the exact site that crashed plan 774's land twice on the Windows GCM credential dialog.
 // plan 2471: `run()` delegates to gitWithLockRetry (one shared seam, not N call sites) so every
-// read/mutate call below — including the bare `fetch`s that used to crash `recoverRebasedUnpushed`
-// on a concurrent ref-update race — retries the lock/transient-index/ref-CAS transient families
+// read/mutate call below — including the bare `fetch`es, which a concurrent ref-update race used
+// to crash — retries the lock/transient-index/ref-CAS transient families
 // instead of surfacing a raw stack trace mid-land. `tryRun` deliberately does NOT get this: its
 // callers (e.g. the non-fast-forward push classification below) classify errors themselves, and a
 // hidden retry would change their contract. Exported (not just the module-local const) so tests
 // can inject a fake `_git` via the third `opts` arg without a real transient being provoked on demand.
 export const run = (cwd, args, opts) => gitWithLockRetry(cwd, args, opts).trim();
-const tryRun = (cwd, args) => git(cwd, args, { stdio: 'pipe' });
+const tryRun = (cwd, args, opts = {}) => git(cwd, args, { stdio: 'pipe', ...opts });
 
 // plan 1528 A1: one patch-id for a tip's whole content-diff vs its fork point —
 // `git diff merge-base(baseRef, tip)..tip | git patch-id --stable`, first field.
@@ -96,12 +89,111 @@ export function rangePatchId(dir, tip, baseRef = PATCH_ID_FETCH_REF) {
   try {
     const base = run(dir, ['merge-base', baseRef, tip]);
     if (!base) return null;
-    const diff = git(dir, ['diff', `${base}..${tip}`]);
+    const paths = git(dir, ['diff', '--name-only', '-z', base, tip]).split('\0').filter(Boolean);
+    const oldTree = formatTree(dir, { tree: base, base, paths });
+    const newTree = formatTree(dir, { tree: tip, base, paths });
+    const diff = git(dir, ['diff', oldTree, newTree]);
     if (!diff.trim()) return 'empty';
     // through the hardened coord-git wrapper like every other git child in this file
     // (its opts spread carries `input` as the child's stdin — review 1528 [14]).
     const out = git(dir, ['patch-id', '--stable'], { input: diff }).trim();
     return out.split(/\s+/)[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+// Per-commit identity, unlike rangePatchId: retain git's commit headers so patch-id
+// emits the corresponding sha. Duplicate patches are ambiguous and cannot identify a copy.
+export function commitPatchIds(dir, range, { runGit = (args, opts) => git(dir, args, opts) } = {}) {
+  try {
+    const commits = runGit(['rev-list', '--no-merges', range]).trim().split('\n').filter(Boolean);
+    const patches = commits
+      .map((sha) => {
+        const parent = runGit(['rev-parse', `${sha}^`]).trim();
+        const paths = runGit(['diff', '--name-only', '-z', parent, sha])
+          .split('\0')
+          .filter(Boolean);
+        const oldTree = formatTree(dir, { tree: parent, base: parent, paths, git: runGit });
+        const newTree = formatTree(dir, { tree: sha, base: parent, paths, git: runGit });
+        return `commit ${sha}\n${runGit(['diff', oldTree, newTree])}`;
+      })
+      .join('\n');
+    const out = runGit(['patch-id', '--stable'], { input: patches });
+    const ids = Object.create(null);
+    for (const line of out.trim().split('\n').filter(Boolean)) {
+      const [id, sha] = line.trim().split(/\s+/);
+      if (!id || !sha) return null;
+      ids[id] = Object.hasOwn(ids, id) ? null : sha;
+    }
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
+// plan 4338 (operator ruling R3, session decision S5): prove that `newTip` is NOTHING BUT the
+// mechanical catch-up of `oldTip` with master — its tree must equal a CONFLICT-FREE 3-way merge of
+// oldTip's own range (merge-base(baseRef, oldTip)..oldTip) onto newTip's base:
+//   git merge-tree --write-tree --merge-base=<oldBase> <newBase> <oldTip>  ==  tree(newTip)
+// A catch-up whose master side touched lines NEXT TO the branch's hunks changes the range
+// patch-id (context lines are part of a patch) and still passes this; anything a person authored
+// during or after the catch-up does not — a conflict resolution (merge-tree exits non-zero), a
+// hunk moved elsewhere, a new commit, a sibling landing part of the same edit (the tree differs).
+// Review-round-1 finding 4637d7/b23fa5: this replaced a zero-context patch-id, which ignored hunk
+// position and could not see a conflict resolution. Returns true / false, or null when it cannot
+// be computed (an unresolvable tip, no merge-base, a git too old for `--merge-base`, a conflict);
+// callers treat anything but `true` as "not proven" — the pre-4338 refusal.
+export function cleanCatchUp(dir, oldTip, newTip, baseRef = PATCH_ID_FETCH_REF) {
+  try {
+    const oldBase = run(dir, ['merge-base', baseRef, oldTip]);
+    const newBase = run(dir, ['merge-base', baseRef, newTip]);
+    if (!oldBase || !newBase) return null;
+    const merged = run(dir, [
+      'merge-tree',
+      '--write-tree',
+      `--merge-base=${oldBase}`,
+      newBase,
+      oldTip,
+    ]).split('\n')[0];
+    const newTree = run(dir, ['rev-parse', `${newTip}^{tree}`]);
+    return Boolean(merged) && merged === newTree;
+  } catch {
+    return null;
+  }
+}
+
+// A conflict-free catch-up yields []; a conflicted or hand-edited rebase yields the paths
+// whose content the live check did not see. null means the comparison could not be computed.
+export function catchUpDrift(dir, oldTip, newTip, baseRef = PATCH_ID_FETCH_REF) {
+  try {
+    const oldBase = run(dir, ['merge-base', baseRef, oldTip]);
+    const newBase = run(dir, ['merge-base', baseRef, newTip]);
+    if (!oldBase || !newBase) return null;
+    let merged;
+    try {
+      merged = run(dir, [
+        'merge-tree',
+        '--write-tree',
+        `--merge-base=${oldBase}`,
+        newBase,
+        oldTip,
+      ]).split('\n')[0];
+    } catch (error) {
+      if (error.status !== 1) return null;
+      merged = String(error.stdout ?? '').split('\n')[0];
+    }
+    if (!merged) return null;
+    return gitWithLockRetry(dir, [
+      'diff',
+      '--name-only',
+      '--no-renames',
+      '-z',
+      merged,
+      `${newTip}^{tree}`,
+    ])
+      .split('\0')
+      .filter(Boolean);
   } catch {
     return null;
   }
@@ -232,22 +324,6 @@ export function rangePatchIdOnceWithFetch(dir, tip, { noFetch = false, runGit } 
 // git porcelain unmerged-path codes (one spelling, shared by the sync + the health-guard)
 const UNMERGED_RE = /^(DD|AU|UD|UA|DU|AA|UU)/m;
 
-// ── plan 3974 T2a: bounded retry for a rebase/merge that lost the shared worktree's
-// index.lock to a sibling poller (or a `git status` inside the SAME session's own statusline/
-// hook), instead of surfacing LAND_BLOCKED for a purely transient race. Deliberately its OWN
-// schedule, not gitWithLockRetry's flat 500ms/10-attempt one or done-worktree's exponential
-// LOCK_RETRY_DELAYS_MS (that constant lives in done-worktree-lib.mjs, which imports THIS module —
-// importing it back here would cycle): a rebase retry either re-runs the WHOLE multi-pick replay
-// from scratch or resumes a single already-open pick via `--continue`, both cheap, so ≤5 tries
-// with a short ramp is plenty for a lock that clears on its own within seconds, while still
-// bounded so a genuinely wedged sibling cannot spin this forever.
-const REBASE_LOCK_RETRY_DELAYS_MS = [300, 600, 1200, 2400, 4800];
-// ±20% jitter so several sessions retrying the same contended lock don't all wake on the same
-// tick and re-collide immediately.
-function jitteredDelayMs(ms) {
-  return Math.round(ms * (0.8 + Math.random() * 0.4));
-}
-
 // Which rebase state directory (`rebase-merge` or `rebase-apply`) does this worktree currently
 // carry under its OWN git-path? Returns the absolute directory path, or null when neither exists.
 // This is the ONE probe for "mid-rebase" on both spines: done-worktree.mjs's `worktreeMutationKind`
@@ -274,47 +350,6 @@ export function rebaseStateDir(wtPath) {
   return null;
 }
 
-// Positive proof that NO rebase state exists: every `rev-parse --git-path` probe succeeded and
-// neither directory is present. Differs from `rebaseStateDir(...) === null`, which is also what a
-// FAILED probe returns — a caller that deletes something on "no rebase state" (done-worktree's
-// stale-marker sweep, round 3 c8c57e) must use this, never the fail-open null.
-export function rebaseStateKnownAbsent(wtPath) {
-  for (const d of ['rebase-merge', 'rebase-apply']) {
-    let p;
-    try {
-      p = tryRun(wtPath, ['rev-parse', '--path-format=absolute', '--git-path', d]).trim();
-    } catch {
-      return false;
-    }
-    if (!p || existsSync(p)) return false;
-  }
-  return true;
-}
-
-// Positive proof that NO mutation of any kind is in progress: rebase state known absent (above)
-// AND the MERGE_HEAD git-path resolved and is not present. `mergeHeadExists` cannot serve here —
-// `rev-parse --verify MERGE_HEAD` fails identically for "absent" and "git could not answer" — so
-// this goes through `--git-path`, whose failure is distinguishable. A caller that will MUTATE the
-// worktree on "nothing is in progress" (done-worktree's pre-queue freshen, gpt-review round 4
-// 98caaf / 25c270 / 246be0 / 2974e2 / ba4258) uses this, never the fail-open `worktreeMutationKind`.
-export function mutationKnownAbsent(wtPath) {
-  if (!rebaseStateKnownAbsent(wtPath)) return false;
-  let p;
-  try {
-    p = tryRun(wtPath, ['rev-parse', '--path-format=absolute', '--git-path', 'MERGE_HEAD']).trim();
-  } catch {
-    return false;
-  }
-  return !!p && !existsSync(p);
-}
-
-// Boolean form of rebaseStateDir for the retry loop below: a rescheduled-pick retry `--continue`s
-// only when real rebase state survived on disk, and restarts from scratch otherwise (a probe
-// failure therefore just means the slower, still-correct restart path).
-export function rebaseStateExists(wtPath) {
-  return rebaseStateDir(wtPath) !== null;
-}
-
 // The merge-bearing sibling of rebaseStateExists above: does this worktree currently have an
 // in-flight (uncommitted) `git merge` — a MERGE_HEAD that resolves? plan 3974 T2b (gpt-review
 // 71a161): a merge-bearing branch's lock-shaped retry needs this to decide whether a previous
@@ -330,73 +365,6 @@ export function mergeHeadExists(wtPath) {
   }
 }
 
-// plan 3974 (gpt-review round 2: 69df5c / bb3c7a / a0f071 / a400a4 / 9d27ba / 382952 / ffe707 —
-// "pick-only todo state does not prove the rebase belongs to the land spine"): the spine's OWN
-// rebase is marked by an invocation-owned sidecar in the worktree's private git-dir, written
-// right before `git rebase <onto>` and removed on EVERY exit of syncBranchOntoMaster (success,
-// conflict halt, syncFailed). Only a spine process KILLED mid-rebase leaves it behind — and that
-// is the one shape done-worktree's preflight may resume: marker present, its `onto` equal to the
-// leftover `rebase-merge/onto`, clean tree. A human's interrupted rebase (plain or -i), a
-// sibling process's rebase (coord-git's pushMasterWithRebase runs on MAIN, never here), or a
-// conflict the author is mid-way through resolving has NO marker and halts exactly as plan
-// 3422 D4 always did. The marker is provenance, not state: git's own rebase-merge dir stays the
-// single source of truth for where the rebase is.
-export const SPINE_REBASE_MARKER_FILE = 'land-spine-rebase.json';
-
-// Absolute path of the marker inside THIS worktree's git-dir (null when git cannot say). The
-// git-dir is resolved once per worktree per process (round 3, f09b21): it cannot move underneath
-// a running land, and the write/clear pair around every rebase would otherwise pay two extra
-// `rev-parse` spawns each.
-const gitDirByWorktree = new Map();
-export function spineRebaseMarkerPath(wtPath) {
-  if (!gitDirByWorktree.has(wtPath)) {
-    try {
-      const dir = tryRun(wtPath, ['rev-parse', '--path-format=absolute', '--git-dir']).trim();
-      if (!dir) return null;
-      gitDirByWorktree.set(wtPath, dir);
-    } catch {
-      return null;
-    }
-  }
-  return join(gitDirByWorktree.get(wtPath), SPINE_REBASE_MARKER_FILE);
-}
-
-// Parsed marker, or null when absent/unreadable/malformed (all read as "not ours").
-export function readSpineRebaseMarker(wtPath) {
-  const p = spineRebaseMarkerPath(wtPath);
-  if (!p || !existsSync(p)) return null;
-  try {
-    const m = JSON.parse(readFileSync(p, 'utf8'));
-    const str = (v) => typeof v === 'string' && v.length > 0;
-    return m && str(m.onto) && str(m.origHead) && str(m.branch) ? m : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeSpineRebaseMarker(wtPath, marker) {
-  const p = spineRebaseMarkerPath(wtPath);
-  if (!p) return;
-  try {
-    writeFileSync(
-      p,
-      JSON.stringify({ ...marker, pid: process.pid, startedAt: new Date().toISOString() }),
-    );
-  } catch {
-    /* best-effort: no marker just means a killed run's leftover halts instead of resuming */
-  }
-}
-
-export function clearSpineRebaseMarker(wtPath) {
-  const p = spineRebaseMarkerPath(wtPath);
-  if (!p) return;
-  try {
-    unlinkSync(p);
-  } catch {
-    /* absent already */
-  }
-}
-
 // plan 1240 Group B: an ahead-of-origin commit is "queue-exempt" when it touches ONLY paths that
 // may legitimately sit as a DIRECT edit on the shared master checkout (doc + config), so such a
 // commit rides to origin OUTSIDE the landing queue and must NEVER gate a land (operator decision
@@ -408,7 +376,7 @@ export function clearSpineRebaseMarker(wtPath) {
 // the single source of truth (reviews [3]/[5] + delta [1]). 'doc' (plans/specs/handoff/INDEX/wiki/
 // runbooks — the last added by plan 2692) AND 'config' (`.claude/settings.json`,
 // `.claude/settings.local.json`) are both sanctioned direct-master surfaces, so
-// both are exempt; only 'other' (app code, seed, CLAUDE.md, arbitrary docs like docs/research/**)
+// both are exempt; only 'other' (app code, seed, arbitrary docs like docs/research/**)
 // blocks. NOTE: `.claude/settings.json` IS exempt here (a
 // COMMITTED config change is done and rides to origin) — this is deliberately DIFFERENT from
 // coord-git's `isCoordDocPath`, which excludes it: that predicate governs UNCOMMITTED foreign dirt
@@ -420,10 +388,10 @@ export function clearSpineRebaseMarker(wtPath) {
 // merge) is an unexplained divergence on the shared local master — exactly the half-reconciled-
 // master hazard the guard exists to catch — and its payload is invisible to a path-diff, so it must
 // BLOCK, not slip through the exempt door. Returns { exempt, empty, nonExempt }.
-export function classifyAheadCommit(paths) {
+export function classifyAheadCommit(paths, { configPaths = [] } = {}) {
   const uniq = [...new Set((paths || []).map((p) => (p || '').trim()).filter(Boolean))];
   if (uniq.length === 0) return { exempt: false, empty: true, nonExempt: [] };
-  const nonExempt = uniq.filter((p) => classifyAllowlist(p) === 'other');
+  const nonExempt = uniq.filter((p) => classifyAllowlist(p, { configPaths }) === 'other');
   return { exempt: nonExempt.length === 0, empty: false, nonExempt };
 }
 
@@ -794,7 +762,7 @@ export function isRetryablePushFailure(e) {
 }
 
 export function classifyPushFailure(e, { i, branch, attempts = 6 }) {
-  const msg = `${e.stdout || ''}${e.stderr || ''}${e.message || ''}`;
+  const msg = errText(e);
   const isNonFfRace = isRetryablePushFailure(e);
   if (isNonFfRace && i < attempts - 1) {
     console.error(
@@ -812,9 +780,9 @@ export function classifyPushFailure(e, { i, branch, attempts = 6 }) {
     exhausted.attempts = attempts;
     exhausted.branch = branch;
     // plan 2411 review fix: carry the last attempt's raw message (truncated to conflictDetail's
-    // 400-char budget) so an operator reading the LAND_BLOCKED_HOLDING seam can tell "6 genuine
+    // 400-char budget) so an operator reading the LAND_BLOCKED seam can tell "6 genuine
     // races" apart from a PERMANENT rejection (branch protection, a stale ref) that matches the
-    // same broad regex and will never clear on a bare --resume.
+    // same broad regex and will never clear on a bare re-invoke.
     exhausted.pushDetail = msg.replace(/\s+/g, ' ').trim().slice(0, 400);
     throw exhausted;
   }
@@ -938,8 +906,8 @@ export function landBranchViaCheckout(MAIN, branch, summary, opts = {}) {
         // Attribution + merge-base are computed LAZILY, only on the CONTENT-conflict path — the
         // common (successful) land never pays for the merge-base spawn. HEAD is still origin/master
         // here (the conflicted merge is uncommitted), so the base is the pre-merge merge-base.
-        // Reuse conflictCulpritsFor (the plan-1000 helper syncBranchOntoMaster uses) so the two
-        // conflict seams share ONE base-guard + attributeConflict path and cannot drift.
+        // Reuse conflictCulpritsFor (the plan-1000 helper) so every conflict seam shares ONE
+        // base-guard + attributeConflict path and cannot drift.
         let culprits = [];
         if (conflictedPaths.length) {
           let base = null;
@@ -963,11 +931,34 @@ export function landBranchViaCheckout(MAIN, branch, summary, opts = {}) {
         err.reason = 'ephemeral-merge-conflict';
         err.conflictedPaths = conflictedPaths;
         err.culprits = culprits;
-        err.conflictDetail = `${e.stdout || ''}${e.stderr || ''}${e.message || ''}`
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 400);
+        err.conflictDetail = errText(e).replace(/\s+/g, ' ').trim().slice(0, 400);
         throw err;
+      }
+      // The checkout fallback obeys the same tree composition contract as the fast path.
+      const mergeSha = run(tmp, ['rev-parse', 'HEAD']);
+      const mergeBase = run(tmp, ['rev-parse', 'HEAD^1']);
+      let mergedTree = run(tmp, ['rev-parse', 'HEAD^{tree}']);
+      if (opts.transformMergeTree)
+        mergedTree = opts.transformMergeTree({
+          MAIN,
+          repoDir: MAIN,
+          tree: mergedTree,
+          base: mergeBase,
+          head,
+        });
+      mergedTree = formatTree(MAIN, { tree: mergedTree, base: mergeBase });
+      if (mergedTree !== run(tmp, ['rev-parse', `${mergeSha}^{tree}`])) {
+        const sealed = run(MAIN, [
+          'commit-tree',
+          mergedTree,
+          '-p',
+          mergeBase,
+          '-p',
+          head,
+          '-m',
+          `Merge ${branch}: ${summary}`,
+        ]);
+        run(tmp, ['reset', '--hard', sealed]);
       }
       // opts._injectRaceEvery(originUrl, i) is a test seam: unlike _injectRaceOnce (fires
       // exactly once, guarded by `raced`), it fires on EVERY iteration — used to force all
@@ -1032,27 +1023,62 @@ export function landBranchViaCheckout(MAIN, branch, summary, opts = {}) {
   }
 }
 
-// plan 2466: produce the merge tree in the OBJECT DATABASE — no working tree, no index, no
-// checkout. Returns the tree oid on a clean merge, or null on ANY non-clean outcome (a content
-// conflict, an unsupported merge, a git error). Deliberately null-on-anything-odd rather than
-// throwing a classified error: the ONLY caller's response to every non-clean outcome is the same
-// — fall back to the full-checkout path, which then re-derives the real diagnostics.
-//
-// THE TRAP this guards (measured 2026-07-26, git 2.53): on a CONFLICT, `git merge-tree
-// --write-tree` still prints a tree oid on stdout line 1 — a tree whose conflicted paths carry
-// stage-1/2/3 entries — and signals the conflict ONLY through a non-zero exit status. Parsing
-// line 1 without checking the exit code would therefore push a CONFLICTED tree to master and
-// call it a successful land. `run()` throws on non-zero, so the catch below IS the exit-code
-// check; the oid shape assertion is the second belt.
-export function mergeTreeWriteTree(MAIN, ours, theirs, { run: _run = run } = {}) {
+// A conflict tree is never publishable. Only exit 1 WITH complete regular-file stages
+// and content-conflict diagnostics may reach the optional project recovery callback.
+export function mergeTreeWriteTree(
+  MAIN,
+  ours,
+  theirs,
+  { run: _run = run, recoverMergeTree = null } = {},
+) {
   let out;
   try {
     out = _run(MAIN, ['merge-tree', '--write-tree', ours, theirs]);
-  } catch {
-    return null; // conflict (exit 1) or error (exit 128) — caller falls back
+  } catch (error) {
+    if (error?.status !== 1 || typeof recoverMergeTree !== 'function') return null;
+    const text = String(error.stdout || '');
+    const tree = text.split(/\r?\n/)[0];
+    if (!/^[0-9a-f]{40,64}$/.test(tree)) return null;
+    const sections = text.split(/\r?\n\r?\n/);
+    const stages = sections[0].split(/\r?\n/).slice(1).filter(Boolean);
+    const conflicts = new Map();
+    for (const line of stages) {
+      const m = /^(100644|100755) ([0-9a-f]{40,64}) ([123])\t([a-zA-Z0-9_./-]+)$/.exec(line);
+      if (!m) return null;
+      const entry = conflicts.get(m[4]) || { path: m[4], stages: {} };
+      if (entry.stages[m[3]]) return null;
+      entry.stages[m[3]] = { mode: m[1], oid: m[2] };
+      conflicts.set(m[4], entry);
+    }
+    const messages = sections
+      .slice(1)
+      .join('\n')
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith('CONFLICT'));
+    if (!conflicts.size || messages.length !== conflicts.size) return null;
+    for (const { path, stages } of conflicts.values()) {
+      if (
+        Object.keys(stages).length !== 3 ||
+        !messages.includes(`CONFLICT (content): Merge conflict in ${path}`)
+      )
+        return null;
+    }
+    try {
+      const resolved = recoverMergeTree({
+        repo: MAIN,
+        masterTip: ours,
+        branchTip: theirs,
+        mergedTree: tree,
+        conflicts: [...conflicts.values()],
+      });
+      if (typeof resolved !== 'string' || !/^[0-9a-f]{40,64}$/.test(resolved)) return null;
+      return _run(MAIN, ['cat-file', '-t', resolved]).trim() === 'tree' ? resolved : null;
+    } catch {
+      return null; // recovery failure retains the ordinary manual-conflict path
+    }
   }
   const oid = String(out).split('\n')[0].trim();
-  return /^[0-9a-f]{40,}$/.test(oid) ? oid : null;
+  return /^[0-9a-f]{40,64}$/.test(oid) ? oid : null;
 }
 
 // Land `branch` onto origin/master WITHOUT checking anything out (plan 2466).
@@ -1152,8 +1178,11 @@ export function landBranchViaEphemeral(MAIN, branch, summary, opts = {}) {
     // branch into it, so first-parent is master and second is the branch. `git log --first-parent
     // master`, the conflict attribution's `Merge worktree-<id>: …` subject scan, and every
     // "what landed when" query downstream all assume that orientation.
-    const tree = mergeTreeWriteTree(MAIN, base, head);
+    let tree = mergeTreeWriteTree(MAIN, base, head, { recoverMergeTree: opts.recoverMergeTree });
     if (!tree) return fallback();
+    if (opts.transformMergeTree)
+      tree = opts.transformMergeTree({ MAIN, repoDir: MAIN, tree, base, head });
+    tree = formatTree(MAIN, { tree, base });
 
     let sha;
     try {
@@ -1196,20 +1225,97 @@ export function landBranchViaEphemeral(MAIN, branch, summary, opts = {}) {
   throw new Error(`land-lib: could not push ${branch} after 6 attempts`);
 }
 
-// plan 507: pre-land branch sync (the spine's "rebase" step). A branch carrying
-// freshen-merges of origin/master (the sanctioned way to absorb sibling landings
-// mid-flight) must NOT be rebase-linearized: the replay discards the merge commits'
-// conflict resolutions, so the rebase stops on the SAME conflicts the author already
-// resolved — and under fleet contention master advances between attempts, so every
-// retry re-fights the full set (the 479 land needed three invocations + a manual
-// squash). Detect merge-bearing history and sync with ONE final freshen-merge
-// instead: prior resolutions are already shared history, so only genuinely-new
-// conflicts (master moved past the last freshen) surface, exactly once — and a
-// re-run after resolution is an idempotent "Already up to date", never a re-fight.
-// Linear branches keep the plain rebase (the common drain case).
-// Returns { conflicted, conflictCommits, abortedOnce, mergeBearing, pushBlocked?, pushDetail?,
-// culprits? } — `culprits` (plan 1000) is the per-conflicted-file plan attribution, present only
-// on a conflicted return; holdingReason renders it into the LAND_BLOCKED_HOLDING seam.
+// plan 5282 (design § 4.2): the PRE-QUEUE MERGE TEST. Will `tip` merge cleanly onto the current
+// origin/master? One `git fetch origin master <branch>`, then the SAME `git merge-tree
+// --write-tree` the lander itself runs (mergeTreeWriteTree above — in the object database, no
+// checkout, ~94 ms), so a clean answer here means the head will make exactly this merge unless
+// master moves meanwhile. A non-clean answer is re-asked with `--name-only` to NAME the conflicting
+// files, and each file is attributed to the plan(s) that landed it (attributeConflict). An error
+// that is not a conflict (an unresolvable tip, a git failure) is reported as not-clean with the
+// detail — the land refuses rather than queueing on an unproven merge.
+//
+// review 77671d: a FAILED fetch is never a pass. It used to be swallowed, and the merge-tree then
+// ran against whatever origin/master ref was already on disk — a transient fetch failure with an
+// older ref present read clean, the land queued, and only the head found the real conflict. Now a
+// failed fetch returns at once, before any merge-tree, with `fetchFailed` set to the git error
+// text; the spine halts COORD_CONTENTION on it (contention, not a conflict: a re-run re-tests).
+//
+// Returns { clean: true, masterTip, fetchFailed: null },
+// { clean: false, masterTip, files, culprits, detail, fetchFailed: null } (a conflict or a git
+// error), or { clean: false, masterTip: null, files: [], culprits: [], detail, fetchFailed }.
+// `run` is injected (the spine passes gitMain, so the MAIN-checkout fetch keeps index.lock retry).
+export function mergeTestOntoMaster(
+  MAIN,
+  branch,
+  tip,
+  { run: _run = run, recoverMergeTree = null } = {},
+) {
+  try {
+    _run(MAIN, ['fetch', 'origin', 'master', branch]);
+  } catch (e) {
+    const fetchFailed = String(errText(e) || e?.message || e || 'unknown error');
+    return {
+      clean: false,
+      masterTip: null,
+      files: [],
+      culprits: [],
+      detail: `the fetch of origin master ${branch} failed: ${fetchFailed}`,
+      fetchFailed,
+    };
+  }
+  let masterTip = null;
+  let pinnedTip;
+  try {
+    masterTip = _run(MAIN, ['rev-parse', 'origin/master']).trim();
+    pinnedTip = /^[0-9a-f]{40,64}$/.test(tip)
+      ? tip
+      : _run(MAIN, ['rev-parse', `${tip}^{commit}`]).trim();
+    if (!/^[0-9a-f]{40,64}$/.test(masterTip) || !/^[0-9a-f]{40,64}$/.test(pinnedTip))
+      throw new Error('merge test could not pin its commit inputs');
+  } catch (e) {
+    return {
+      clean: false,
+      masterTip,
+      files: [],
+      culprits: [],
+      detail: `merge test could not pin its commit inputs: ${errText(e) || e.message}`,
+      fetchFailed: null,
+    };
+  }
+  const base = masterTip;
+  if (mergeTreeWriteTree(MAIN, base, pinnedTip, { run: _run, recoverMergeTree }))
+    return { clean: true, masterTip, fetchFailed: null };
+  let files = [];
+  let detail = '';
+  try {
+    // git exits 1 on a conflict; a clean exit here means the first call failed for another reason.
+    _run(MAIN, ['merge-tree', '--write-tree', '--name-only', base, pinnedTip]);
+    detail = 'merge-tree failed without a conflict';
+  } catch (e) {
+    const out = String(e?.stdout || '');
+    const lines = out.split(/\r?\n/);
+    if (/^[0-9a-f]{40,}$/.test((lines[0] || '').trim())) {
+      for (const ln of lines.slice(1)) {
+        if (!ln.trim()) break;
+        files.push(ln.trim());
+      }
+    } else {
+      detail = errText(e) || e.message || String(e);
+    }
+  }
+  let culprits = [];
+  if (files.length) {
+    let forkPoint = null;
+    try {
+      forkPoint = _run(MAIN, ['merge-base', base, pinnedTip]).trim() || null;
+    } catch {
+      forkPoint = null;
+    }
+    if (forkPoint) culprits = attributeConflict(MAIN, files, forkPoint, { run: _run });
+  }
+  return { clean: false, masterTip, files, culprits, detail, fetchFailed: null };
+}
+
 // plan 1000 (Task 3): attribute a land conflict to the sibling plan(s) that actually moved
 // each conflicted file, so done-worktree NAMES the culprit instead of the driver guessing
 // (the 2026-06-23 incident reported 996 when 993 was the real clobberer). For each conflicted
@@ -1258,7 +1364,7 @@ export function attributeConflict(wtPath, conflictedPaths, base, { run: _run = r
 }
 
 // plan 1000 (Task 3): render attributeConflict() output as compact operator-facing lines for
-// the LAND_BLOCKED_HOLDING seam. An attributable path names the plan(s); an unattributable one
+// the LAND_BLOCKED conflict seams. An attributable path names the plan(s); an unattributable one
 // reports the raw commit(s) rather than guessing.
 export function formatConflictCulprits(attributions) {
   return (attributions || [])
@@ -1279,7 +1385,7 @@ export function formatConflictCulprits(attributions) {
 }
 
 // plan 1000: the unmerged (conflicted) paths from `git status --porcelain` output. We parse
-// the SAME porcelain string syncBranchOntoMaster already captured to decide `conflicted`,
+// the SAME porcelain string the checkout lander already captured to decide `conflicted`,
 // rather than a second `git diff --diff-filter=U` call — one source of truth (no divergence
 // between the gate and the path list) and one fewer git invocation. Unmerged porcelain codes
 // (DD/AU/UD/UA/DU/AA/UU) are a 2-char status then a space then the path.
@@ -1295,7 +1401,7 @@ export function unmergedPathsFromPorcelain(status) {
 // yields [] so callers never re-throw. `paths` may be passed PRE-PARSED (plan 1239:
 // landBranchViaEphemeral already parsed the porcelain for the seam message — pass it so the same
 // string is not walked twice AND the operator-facing path list can't diverge from the attribution's);
-// omitted (syncBranchOntoMaster), it parses `status` itself.
+// omitted, it parses `status` itself.
 function conflictCulpritsFor(wtPath, base, status, paths = null) {
   if (!base) return [];
   try {
@@ -1306,601 +1412,9 @@ function conflictCulpritsFor(wtPath, base, status, paths = null) {
   }
 }
 
-// plan 3080 — the local-master twin of done-worktree's `foreignStackedBranch` backstop.
-//
-// The incident (2026-08-05, ledger `keep-hot-prep-grafted-another-plans-unlanded-commits-onto-
-// my-branch`): a queue-wait prep left plan 2883's branch carrying plan 2721's 15 unlanded
-// commits, so `origin/master...HEAD` was 19 files / 1,689 insertions of which only 11 / 274 were
-// the branch's own. Landing it would have merged another plan's unreviewed work under this
-// plan's merge. Two guards caught it by redundancy (the unpushed-commit preflight and
-// `record-review repin`'s patch-id pin) — neither is a guard against the graft itself, and both
-// fire only AFTER the force-push has already published it.
-//
-// Plan 3080's root-cause pass could NOT reproduce the ledger's stated mechanism ("the prep
-// rebased onto local master"): every prep/keep-hot rebase already pins `origin/master` after a
-// fetch (see `rebasedOntoSha` below, plan 2433), and the one seam that deliberately rebases onto
-// another plan's branch — plan 2463's speculative stack — is ruled out by the committed queue
-// snapshots (2883 sat at position 10 then 7, never at SPECULATIVE_POS). The branch and its reflog
-// died with the worktree, so the seam is not recoverable.
-//
-// So this guards the OUTPUT invariant instead of the input, which is what the incident actually
-// violated and what holds no matter which seam moved the branch — including one that no longer
-// exists, or has not been written yet:
-//
-//   after the rebase/freshen and BEFORE the force-push that publishes it, no commit in
-//   `<ontoSha>..HEAD` may be reachable from the shared local `master`.
-//
-// In the healthy state this is a NO-OP: this repo only ever fast-forwards local `master` to
-// `origin/master` (`opportunisticFfMain`, `heal-main.mjs`, `cloud-checkout-preflight.mjs`), so
-// `master ^origin/master` is empty and the intersection cannot be non-empty. It fires exactly in
-// the hazard state the ledger describes — a sibling land that merged into the shared local master
-// and never completed its push — and only when those commits actually reached OUR branch.
-//
-// Deliberately NOT keyed on "local master is ahead of origin/master" alone (the ledger's literal
-// fix shape): that condition is common and harmless on a shared checkout, and refusing on it
-// would guard the input seam the evidence has just ruled out. The graft is the thing to refuse.
-//
-// Returns the offending commits (newest first) as {sha, subject}, or [] — never throws, because a
-// missing local `master` ref (a detached or single-branch checkout) is a legitimate no-foreign
-// state, not an error.
-// Returns { commits, cleanCutoff } — `commits` newest-first (empty ⇒ no graft), `cleanCutoff`
-// true when every foreign commit sits BELOW every commit of our own, so the one-line
-// `rebase --onto origin/master <newest-foreign>` recovery is safe (see rebaseSeam).
-//
-// Throws `GraftCheckError` when the check cannot be EVALUATED (a git failure other than "there is
-// no local master ref"). Fail-CLOSED is deliberate: this is the guard standing between a session
-// and merging another plan's unreviewed work, so "I could not tell" must not read as "all clear"
-// (gpt-review 91a6c1/e0f561/272b33/d2be47). A genuinely absent local `master` — a detached or
-// single-branch checkout — is a real no-foreign state and returns cleanly.
-export class GraftCheckError extends Error {}
-
-export function graftedForeignCommits(wtPath, ontoSha) {
-  const none = { commits: [], cleanCutoff: true };
-  if (!ontoSha) return none;
-  // Is there a local master ref at all? Distinguishing "absent" (legitimate) from "unreadable"
-  // (unknown) is what lets everything below fail closed without making a single-branch checkout
-  // un-landable — and the probe itself must make that distinction, or it reintroduces the very
-  // fail-open it exists to remove (gpt-review round 2: 5ef0ea/b63ebb/012a1c/969ced/d02ad1/c6a754,
-  // caught after round 1 fixed the ENUMERATION but left this probe swallowing every error).
-  // `rev-parse --verify --quiet` and `show-ref --quiet` both exit non-zero for "absent" AND for
-  // "repo is broken", which is exactly the conflation to avoid. `for-each-ref` does not: it exits
-  // 0 with EMPTY output when the ref simply is not there, and non-zero only on a real failure.
-  let localMaster;
-  try {
-    localMaster = run(wtPath, ['for-each-ref', '--format=%(objectname)', 'refs/heads/master']);
-  } catch (e) {
-    throw new GraftCheckError(`could not read refs/heads/master: ${errText(e) || e}`);
-  }
-  if (!localMaster) return none; // genuinely absent — a detached / single-branch checkout
-
-  let ours;
-  let foreignList;
-  try {
-    // --topo-order: the recovery cutoff below is "the newest foreign commit", and default
-    // rev-list ordering is by commit DATE, which in a merge/criss-cross history can emit a
-    // non-tipward commit first (gpt-review 166fac). Topological order makes index 0 genuinely
-    // the tipward-most entry.
-    ours = run(wtPath, ['rev-list', '--topo-order', `${ontoSha}..HEAD`])
-      .split('\n')
-      .filter(Boolean);
-    // Commits carried by the shared local master that have NOT landed on origin/master. Normally
-    // empty. `refs/heads/master` explicitly: a bare `master` could resolve to a remote-tracking
-    // ref under some ambiguity, and this check must speak about the LOCAL ref or nothing.
-    foreignList = run(wtPath, ['rev-list', 'refs/heads/master', `^${ontoSha}`])
-      .split('\n')
-      .filter(Boolean);
-  } catch (e) {
-    throw new GraftCheckError(
-      `could not enumerate the branch/local-master ranges against ${String(ontoSha).slice(0, 9)}: ` +
-        `${errText(e) || e}`,
-    );
-  }
-  if (!ours.length || !foreignList.length) return none;
-
-  const foreign = new Set(foreignList);
-  const flags = ours.map((sha) => foreign.has(sha));
-  if (!flags.some(Boolean)) return none;
-  // `ours` is newest-first, so a "clean cutoff" is every foreign commit occupying the OLDEST
-  // stretch with no commit of ours beneath any of them — i.e. the flags read [false…, true…].
-  // When our own work is interleaved below a foreign commit, the one-line recovery would drop it
-  // along with the graft (gpt-review 14f336), so the seam prints the explicit recipe instead.
-  //
-  // On a LINEAR range that positional test is exact, because "reachable from local master" is
-  // ancestor-closed: if a commit is foreign, everything below it in the range is foreign too. With
-  // a MERGE in the range it is not — topo order is only one of several valid linearisations, so
-  // adjacency in the list proves nothing about ancestry (gpt-review round 2: 67ada6/485424).
-  // Refuse to claim a clean cutoff there rather than infer one from list positions; the explicit
-  // cherry-pick recipe is always correct, just wordier.
-  let hasMerges = true;
-  try {
-    hasMerges = !!run(wtPath, ['rev-list', '-1', '--merges', `${ontoSha}..HEAD`]);
-  } catch (e) {
-    throw new GraftCheckError(`could not test the range for merges: ${errText(e) || e}`);
-  }
-  const firstForeign = flags.indexOf(true);
-  const cleanCutoff = !hasMerges && flags.slice(firstForeign).every(Boolean);
-  const commits = ours
-    .filter((_, i) => flags[i])
-    .map((sha) => {
-      let subject = '';
-      try {
-        subject = run(wtPath, ['log', '-1', '--format=%s', sha]);
-      } catch {
-        /* naming is best-effort — the sha alone is already actionable */
-      }
-      return { sha, subject };
-    });
-  // `ownAbove` names OUR commits sitting above the graft, and it is read from the same topo-list
-  // positions that `cleanCutoff` deliberately refuses to trust once the range contains a merge
-  // (gpt-review round 3: a73095). Positions are exact on a linear range and meaningless across a
-  // merge, so it is populated only in the case where it can be proved — omitted rather than
-  // guessed, and the seam simply drops that clause when it is empty.
-  const ownAbove = hasMerges
-    ? []
-    : ours.filter((_, i) => !flags[i] && i < firstForeign).map((sha) => sha.slice(0, 9));
-  return { commits, cleanCutoff, ownAbove, mergeBearing: hasMerges };
-}
-
-// `opts._rebaseOrMerge` is a TEST SEAM ONLY (mirrors `run`'s `_git` opts convention elsewhere in
-// this file): a real git rebase/merge failure at the EXACT mid-replay "rescheduled pick" instant
-// (a sibling's `git status` grabbing the index.lock between two picks) cannot be provoked
-// deterministically from outside — a plain PRE-existing lock file only ever blocks the rebase's
-// very FIRST step (proven empirically: git leaves no `rebase-merge` state behind then, so it is a
-// different, from-scratch-retriable shape). Letting a test substitute this ONE call lets it
-// exercise the reschedule classification against the REAL captured error text (plan 3974's
-// evidence log) while still driving a REAL `git rebase --continue` against a genuinely-built
-// resumable rebase-merge state — only the FAILURE MESSAGE is synthetic, the resume is real.
-export function syncBranchOntoMaster(wtPath, branch, opts = {}) {
-  run(wtPath, ['fetch', 'origin']);
-  // plan 2433: resolve origin/master ONCE, right after this fetch and before the rebase/merge
-  // below mutates HEAD — the repo's .git is shared by ~7 sessions, so a SIBLING's later
-  // fetch/land can move this same local ref while the rebase's own push gates run (~15-27
-  // min). Returning the sha resolved HERE lets a caller pin a later check (the plan-2274
-  // landed-reversion lint) to the exact tip this sync rebased onto, instead of re-resolving
-  // origin/master after the race window has had time to move it.
-  const rebasedOntoSha = run(wtPath, ['rev-parse', 'origin/master']);
-  // plan 2433 review fix: every git call below that decides WHAT gets rebased onto now
-  // addresses rebasedOntoSha directly, never the literal 'origin/master' ref name — a
-  // ref-by-name re-resolves dynamically, so a sibling's fetch landing between the
-  // rev-parse above and the rebase/merge call below would otherwise rebase onto a NEWER
-  // tip than the one just captured, silently decoupling the returned sha from what
-  // actually happened (the exact gap the pin exists to close).
-  // plan 3080: the graft check runs BEFORE the rebase/merge, not after.
-  //
-  // The first cut checked after, which gpt-review d03b97 showed is unsound: when origin/master has
-  // ADVANCED past the graft point, the rebase REWRITES the foreign commits onto the new tip, so
-  // their SHAs no longer match the ones on local master and the intersection comes out empty —
-  // the guard would miss exactly the busy-fleet case it exists for. Before the rebase the SHAs are
-  // still the ones local master carries, so the comparison is sound.
-  //
-  // Checking first is also strictly safer in two other ways the post-rebase placement was not:
-  // a graft whose rebase CONFLICTS used to return on the conflict arm without ever reaching the
-  // guard (gpt-review 762884/182288), and a grafted branch no longer has its history rewritten by
-  // a rebase we are about to refuse anyway. A rebase/freshen onto `rebasedOntoSha` cannot itself
-  // introduce a local-master-only commit, so nothing is lost by not re-checking afterwards.
-  let graft;
-  try {
-    graft = graftedForeignCommits(wtPath, rebasedOntoSha);
-  } catch (e) {
-    // Fail closed — see GraftCheckError.
-    return {
-      conflicted: false,
-      conflictCommits: 0,
-      abortedOnce: false,
-      mergeBearing: false,
-      rebasedOntoSha,
-      graftBlocked: true,
-      graftUnverifiable: true,
-      graftCommits: [],
-      graftDetail: e.message || String(e),
-    };
-  }
-  if (graft.commits.length) {
-    return {
-      conflicted: false,
-      conflictCommits: 0,
-      abortedOnce: false,
-      mergeBearing: false,
-      rebasedOntoSha,
-      graftBlocked: true,
-      graftCommits: graft.commits,
-      graftCleanCutoff: graft.cleanCutoff,
-      graftOwnAbove: graft.ownAbove,
-      graftMergeBearing: graft.mergeBearing,
-    };
-  }
-
-  const mergeBearing = !!run(wtPath, ['rev-list', '-1', '--merges', `${rebasedOntoSha}..HEAD`]);
-  // plan 1000: capture the merge-base BEFORE the merge/rebase, while HEAD is still the clean
-  // branch tip (mid-rebase HEAD is ambiguous). Used only for conflict attribution.
-  let base = null;
-  try {
-    base = run(wtPath, ['merge-base', 'HEAD', rebasedOntoSha]);
-  } catch {
-    /* attribution is best-effort — a missing base just yields no culprits */
-  }
-  const runRebaseOrMerge =
-    opts._rebaseOrMerge ||
-    (() => {
-      if (mergeBearing) {
-        // --no-ff: always a true merge here (mergeBearing ⇒ HEAD has own commits), and it
-        // neutralizes a user-global `merge.ff=only` config that would otherwise abort the
-        // sync silently ("Already up to date" still short-circuits to a no-op).
-        tryRun(wtPath, [
-          'merge',
-          '--no-ff',
-          rebasedOntoSha,
-          '-m',
-          `freshen ${branch} onto origin/master (pre-land)`,
-        ]);
-      } else {
-        tryRun(wtPath, ['rebase', rebasedOntoSha]);
-      }
-    });
-  // plan 3974 T2a: classify a failed attempt (real conflict vs a lock/reschedule race worth
-  // retrying vs anything else) off the SAME `status` porcelain each time — one call site, no
-  // divergence between the first attempt and a retry's own failure.
-  // Test seam for the merge-abort inside the retry loop (mirrors `_rebaseOrMerge`): the abort is
-  // real git with no other injection point, so its failure branches are pinned deterministically
-  // through this rather than by racing the filesystem from a second process.
-  const runMergeAbort = opts._mergeAbort || (() => tryRun(wtPath, ['merge', '--abort']));
-  const classifyFailure = (e) => {
-    // plan 3974 T2b (gpt-review 6155b4/124aae/6b2dfc/547d0a): this status read must not itself
-    // take the SAME index.lock this whole retry loop exists to survive, and must not let its own
-    // failure escape uncaught — an uncaught throw here would skip the lockish/resumable decision
-    // below entirely and crash the land instead of retrying or reporting a classified result.
-    // `--no-optional-locks` (a GLOBAL option, must precede the subcommand) makes git skip
-    // acquiring the lock for this read outright, so it is called directly via `tryRun` — not
-    // `run`/`gitWithLockRetry`, whose own `waitForIndexLock` pre-poll would otherwise still sit
-    // and wait on a lock this read no longer needs — and wrapped in its OWN try/catch as the
-    // remaining belt-and-braces for whatever narrow failure gets through anyway (the lock held
-    // long enough to blow past even this lock-free read, or an unrelated transient).
-    //
-    // Safe-default choice when the read itself fails: STOP, never continue. An unreadable status
-    // could be masking a genuine unmerged path, so the loop below must not retry or `--continue`
-    // over it (silent data loss). But it is NOT reported as a merge conflict either: that arm
-    // would run conflictCulpritsFor over garbage and tell the author to resolve a conflict that
-    // does not exist. It halts as `syncFailed` (LAND_BLOCKED "failed WITHOUT a merge conflict")
-    // with the unreadable-status text in syncDetail — the accurate label, and the keep-hot
-    // watcher simply re-preps it once the lock holder is gone. Recoverable, never silently wrong.
-    let status = '';
-    let statusUnknown = false;
-    try {
-      status = tryRun(wtPath, ['--no-optional-locks', 'status', '--porcelain']).trim();
-    } catch (statusErr) {
-      statusUnknown = true;
-      status = `<status unreadable: ${errText(statusErr).trim() || String(statusErr)}>`;
-    }
-    // conflictCommits is a REPORTING field only — it never gates the retry/resume decision below
-    // — so a failed read here just degrades to 'unknown count' (defaults to 1) instead of needing
-    // the same fail-closed treatment as `conflicted`.
-    // a merge is ONE conflict pass however long the branch is — never escalate it to
-    // REBASE_UGLY on commit count (that heuristic measures rebase replay length)
-    let conflictCommits = 1;
-    if (!mergeBearing) {
-      try {
-        conflictCommits =
-          (tryRun(wtPath, ['rev-list', '--count', `${rebasedOntoSha}..HEAD`]).trim() || '1') | 0;
-      } catch {
-        /* best-effort — a missing count just reports 1 rather than throwing past classification */
-      }
-    }
-    const conflicted = !statusUnknown && UNMERGED_RE.test(status);
-    return { e, status, conflictCommits, conflicted, statusUnknown };
-  };
-  // plan 3974 T2a: bounded retry loop. `pending` picks the NEXT command: 'start' re-runs the
-  // whole rebase/merge from scratch (git aborted it outright — nothing to resume), 'continue'
-  // resumes a pick git left RESCHEDULED mid-replay (the `rebase-merge` state directory survived
-  // with its todo intact, so restarting from scratch would re-walk already-applied picks and
-  // risk re-colliding on each one). A genuine merge conflict is NEVER retried or auto-continued —
-  // classified and returned to the caller for author resolution, exactly as before this plan.
-  // plan 3974 (gpt-review round 2, 4060f6): the merge-bearing retry below aborts a leftover
-  // MERGE_HEAD on the assumption that it is ITS OWN failed attempt's. That holds only if no merge
-  // was in flight when the sync began — so a pre-existing MERGE_HEAD is refused here, never
-  // aborted (done-worktree's preflight halts on it earlier; this is the belt-and-braces for any
-  // other caller). After this point the spine holds the worktree (plan 2473's worktree lock),
-  // so a MERGE_HEAD that appears after a failed attempt is the attempt's.
-  // Ungated on `mergeBearing` (round 3, 851c95/a3eccb): a LINEAR branch can carry someone's
-  // in-progress merge too, and a plain `git rebase` over it would fail with a generic message
-  // instead of this ownership-preserving refusal.
-  if (mergeHeadExists(wtPath)) {
-    return {
-      conflicted: false,
-      conflictCommits: [],
-      abortedOnce: false,
-      mergeBearing,
-      rebasedOntoSha,
-      syncFailed: true,
-      syncDetail:
-        'a merge is already in progress in this worktree (MERGE_HEAD exists) — not started by ' +
-        'this sync, so it is left untouched: finish it (`git commit`) or discard it ' +
-        '(`git merge --abort`) first',
-      lockRetry: 0,
-    };
-  }
-  // The marker pins the whole rebase identity git itself records — `onto` (rebase-merge/onto),
-  // the pre-rebase tip (rebase-merge/orig-head) and the branch (rebase-merge/head-name) — so
-  // done-worktree's resume matches all three, not the destination sha alone (round 3, 9e9c0e /
-  // fbf68e / c0c94a / a8b176 / 7489e0 / c19015).
-  if (!mergeBearing) {
-    let origHead = null;
-    try {
-      origHead = tryRun(wtPath, ['rev-parse', '--verify', 'HEAD']).trim();
-    } catch {
-      /* no marker then — a killed run's leftover halts instead of resuming */
-    }
-    if (origHead) writeSpineRebaseMarker(wtPath, { onto: rebasedOntoSha, origHead, branch });
-  }
-  let lockRetry = 0;
-  let pending = 'start';
-  let failure = null; // set only when the loop gives up (conflict, exhausted, or non-lock error)
-  for (;;) {
-    try {
-      if (pending === 'continue') {
-        tryRun(wtPath, ['rebase', '--continue']);
-      } else {
-        runRebaseOrMerge();
-      }
-      failure = null;
-      break;
-    } catch (e) {
-      const c = classifyFailure(e);
-      if (c.conflicted || c.statusUnknown) {
-        failure = c;
-        break; // a real conflict is the author's halt — never retried, never auto-continued;
-        // an UNREADABLE tree is stopped the same way (it may hide one), see classifyFailure
-      }
-      const msg = errText(e);
-      // plan 3974 T0 (2026-09-12 repro, 100% hit rate): the SAME mid-replay index.lock
-      // collision surfaces as EITHER git's sequencer catching it and printing an
-      // "It has been rescheduled" hint, OR a bare `fatal:` with NO hint at all — same
-      // index.lock text, same leftover rebase-merge/rebase-apply state either way. The
-      // hint is therefore NOT a reliable signal (an earlier cut of this code keyed the
-      // resume decision on it and silently misclassified the no-hint half of real cases
-      // as a from-scratch restart) — so it is not tested for at all here. Any index.lock-
-      // shaped failure (LOCK_RX) is retriable, and whether to RESUME (`--continue`) or
-      // RESTART depends only on whether real rebase state survived. `!c.conflicted`
-      // (already established above) is exactly `git diff --name-only --diff-filter=U`
-      // being empty; only a plain `git rebase` can leave that resumable state, so gate on
-      // !mergeBearing too.
-      const lockish = LOCK_RX.test(msg);
-      const resumable = lockish && !mergeBearing && rebaseStateExists(wtPath);
-      if (lockish && lockRetry < REBASE_LOCK_RETRY_DELAYS_MS.length) {
-        sleepSync(jitteredDelayMs(REBASE_LOCK_RETRY_DELAYS_MS[lockRetry]));
-        lockRetry++;
-        // plan 3974 T2b (gpt-review 71a161): a merge-bearing branch is never `resumable` above
-        // (`git merge --continue`/`git commit` on unverified partial index state risks silently
-        // committing an INCOMPLETE merge — MERGE_HEAD can survive a lock-shaped failure whether
-        // or not the content merge itself actually finished writing the merged tree, and there is
-        // no cheap way to tell those two cases apart from here), so every merge-bearing retry
-        // restarts with a fresh `git merge --no-ff`. But git refuses to START a new merge while a
-        // previous one's MERGE_HEAD still exists ("You have not concluded your merge") — a message
-        // that matches neither LOCK_RX nor UNMERGED_RE, so left unhandled it would fall straight
-        // through to syncFailed on the very next attempt instead of retrying. `git merge --abort`
-        // is the verified-safe way to clear that stale state: it resets the index/tree back to
-        // the pre-merge HEAD (equivalent to `reset --merge`) regardless of how far the failed
-        // merge got, so the restart below re-attempts the WHOLE merge fresh — exactly mirroring
-        // the rebase side's true restart-from-scratch case, just paying the merge's cost twice
-        // instead of trusting unverifiable partial state.
-        // plan 3974 (gpt-review round 2, 85b322/581629): the abort can hit the SAME lock the
-        // retry is waiting out. Swallowing that would let the next `git merge` fail on "You have
-        // not concluded your merge" — a message that matches neither LOCK_RX nor UNMERGED_RE — and
-        // fall straight through to syncFailed with retry budget unspent. So a lock-shaped abort
-        // failure is itself a counted, backed-off retry of the abort, and any OTHER abort failure
-        // is reported as the sync failure it is (with the abort's own text), never masked.
-        let abortFailure = null;
-        while (mergeBearing && mergeHeadExists(wtPath)) {
-          try {
-            runMergeAbort();
-          } catch (abortErr) {
-            const abortMsg = errText(abortErr);
-            if (LOCK_RX.test(abortMsg) && lockRetry < REBASE_LOCK_RETRY_DELAYS_MS.length) {
-              sleepSync(jitteredDelayMs(REBASE_LOCK_RETRY_DELAYS_MS[lockRetry]));
-              lockRetry++;
-              continue;
-            }
-            abortFailure = { ...c, e: abortErr, conflicted: false };
-            break;
-          }
-        }
-        if (abortFailure) {
-          failure = abortFailure;
-          break;
-        }
-        pending = resumable ? 'continue' : 'start';
-        continue;
-      }
-      failure = c;
-      break;
-    }
-  }
-  // plan 3974: the marker is provenance for a KILLED run only — every classified exit clears it,
-  // a conflict halt included (the author now owns that rebase state, not the spine).
-  clearSpineRebaseMarker(wtPath);
-  if (failure) {
-    if (!failure.conflicted) {
-      // plan 3090: the rebase/freshen failed WITHOUT leaving unmerged paths — an
-      // index.lock/ref-lock race on the shared .git, a rerere failure, a hook error, a
-      // killed child. This is NOT "no conflict" (which would silently read as a clean
-      // sync via `conflicted: false` alone) — it is a distinct failure that must be
-      // surfaced, not swallowed. Never throw from here — the caller expects a
-      // classified result. Channel-flattening goes through coord-git's `errText`
-      // (already imported + used 4x in this file) rather than a third inline copy of
-      // the idiom: a later fix to how git error channels are rendered then lands in
-      // ONE place instead of silently missing this diagnostic path.
-      const syncDetail = [
-        errText(failure.e).trim(),
-        // plan 3974: the classifier could not read the tree, so the halt names that too
-        failure.statusUnknown ? failure.status : '',
-      ]
-        .filter(Boolean)
-        .join('\n');
-      return {
-        conflicted: false,
-        conflictCommits: failure.conflictCommits,
-        abortedOnce: false,
-        mergeBearing,
-        rebasedOntoSha,
-        syncFailed: true,
-        syncDetail,
-        lockRetry,
-      };
-    }
-    return {
-      conflicted: true,
-      conflictCommits: failure.conflictCommits,
-      abortedOnce: false,
-      mergeBearing,
-      rebasedOntoSha,
-      // plan 1000: name the sibling plan(s) that landed each conflicted file (the seam
-      // reporter renders this), so the driver no longer guesses the culprit. Paths come from
-      // the SAME `status` porcelain that set `conflicted` — no second git call, no divergence.
-      culprits: conflictCulpritsFor(wtPath, base, failure.status),
-      lockRetry,
-    };
-  }
-  // plan 3090: belt-and-braces post-condition — the sync's contract is that
-  // rebasedOntoSha (the origin/master tip captured BEFORE the rebase/freshen above,
-  // plan 2433) is now an ancestor of HEAD. A rebase/merge that returns success but
-  // silently did not take (e.g. a swallowed no-op) must not read as a clean sync via
-  // any future path either. Address rebasedOntoSha directly, NEVER the literal
-  // 'origin/master' ref name — see the plan-2433 comment above `rebasedOntoSha`'s
-  // capture: a sibling's fetch landing here would re-resolve a NEWER tip and
-  // silently decouple this check from what the rebase/freshen actually rebased onto.
-  try {
-    tryRun(wtPath, ['merge-base', '--is-ancestor', rebasedOntoSha, 'HEAD']);
-  } catch (e) {
-    const syncDetail = (
-      `sync post-condition failed: captured origin/master tip is not an ancestor of HEAD — ` +
-      `the rebase/freshen did not take. ` +
-      errText(e)
-    ).trim();
-    return {
-      conflicted: false,
-      conflictCommits: 0,
-      abortedOnce: false,
-      mergeBearing,
-      rebasedOntoSha,
-      syncFailed: true,
-      syncDetail,
-      lockRetry,
-    };
-  }
-  // plan 502: the pre-push hooks (lint-board / lint-plan-index) validate the
-  // COMMITTED board/INDEX on origin/master, so a SIBLING's drift there rejects
-  // OUR push — classify it (rebaseSeam → recoverable LAND_BLOCKED) instead of
-  // letting the raw git exit escape as a stack trace.
-  try {
-    tryRun(wtPath, ['push', '--force-with-lease', 'origin', branch]);
-  } catch (e) {
-    const pushDetail = `${e.stderr || ''}${e.stdout || ''}${e.message || ''}`.trim();
-    return {
-      conflicted: false,
-      conflictCommits: 0,
-      abortedOnce: false,
-      mergeBearing,
-      rebasedOntoSha,
-      pushBlocked: true,
-      pushDetail,
-      lockRetry,
-    };
-  }
-  return {
-    conflicted: false,
-    conflictCommits: 0,
-    abortedOnce: false,
-    mergeBearing,
-    rebasedOntoSha,
-    lockRetry,
-  };
-}
-
-// plan 988: classify the output of
-//   git range-diff origin/master..origin/<branch>  origin/master..<branch>
-// (origin's recorded work vs the local branch's work, BOTH relative to the live
-// origin/master). A PURE rebase — the SAME reviewed patches re-applied onto a newer
-// base — yields one entry PER work commit and EVERY entry pairs as '=' (identical).
-// Any other op means the local branch is NOT a clean rebase of origin's work:
-//   '!'  a patch changed content, '>'  a commit exists only locally (new work),
-//   '<'  a commit was dropped vs origin. Empty / unparseable output ⇒ 'new-work'
-// (conservative — never auto-discard commits we cannot prove redundant).
-// Returns 'rebase-unpushed' | 'new-work'.
-export function classifyAheadRangeDiff(rangeDiffOutput) {
-  const lines = (rangeDiffOutput || '')
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (!lines.length) return 'new-work';
-  for (const line of lines) {
-    // each entry line: "<n>:  <sha> <op> <n>:  <sha> <subject>", op ∈ {= ! < >};
-    // a '<'/'>' entry carries a "-:  -------" placeholder on the absent side. A '!'
-    // entry is followed by an interdiff body whose lines do NOT match this shape →
-    // they are caught as unparseable below (we have already returned by then anyway).
-    const m = line.match(/^[\d-]+:\s+\S+\s+([=!<>])\s+[\d-]+:/);
-    if (!m || m[1] !== '=') return 'new-work';
-  }
-  return 'rebase-unpushed';
-}
-
-// plan 3503 gpt-review round 2 (45f0e7/84f6f3): the READ-ONLY classification half shared by
-// ordinary land recovery and `--prep --no-rebase`. This helper has NO reset (or any other
-// worktree/branch write) path: it may refresh remote-tracking refs when `mayFetch` is true, then
-// only reads the ahead range + range-diff. Keeping that one classifier prevents prep from banking
-// proofs under a recovery classification the land itself would reject. A failed range-diff is
-// deliberately `new-work`, the safe refusal direction.
-export function inspectRebasedUnpushed(wtPath, branch, { mayFetch = true } = {}) {
-  if (mayFetch) run(wtPath, ['fetch', 'origin']);
-  const aheadShas = run(wtPath, ['rev-list', `origin/${branch}..${branch}`]);
-  if (!aheadShas) return { ahead: false, classification: 'not-ahead', aheadShas: '' };
-  try {
-    const rd = run(wtPath, [
-      'range-diff',
-      '--no-color',
-      `origin/master..origin/${branch}`,
-      `origin/master..${branch}`,
-    ]);
-    return { ahead: true, classification: classifyAheadRangeDiff(rd), aheadShas };
-  } catch {
-    return { ahead: true, classification: 'new-work', aheadShas };
-  }
-}
-
-// plan 988: self-recover a rebased-but-unpushed worktree branch left by a crashed land.
-// A prior land attempt can rebase the branch onto an advanced origin/master and then DIE
-// before the rebased tip is pushed — origin/<branch> stays at the pre-crash rebase while
-// the local branch is ahead. The next land's preflight then sees `origin/<branch>..<branch>`
-// non-empty and would hard-fail "branch has unpushed commits", even though it is the SAME
-// reviewed diff on a newer base (NOT new un-reviewed work). Distinguish the two via
-// range-diff (classifyAheadRangeDiff): a pure rebase is recovered by resetting the branch
-// to origin/<branch>, so the subsequent syncBranchOntoMaster redoes the rebase + force-push
-// and the land proceeds; genuinely-new/changed unpushed work is left untouched and the
-// caller still blocks. Idempotent: a plain re-run after a crash self-clears.
-// Returns:
-//   { ahead:false }                                   — origin/<branch> == <branch>, nothing to do
-//   { ahead:true,  recovered:true }                   — pure rebase; branch reset to origin/<branch>
-//   { ahead:true,  recovered:false, aheadShas:'…' }   — real unpushed work; caller must BLOCK
-export function recoverRebasedUnpushed(wtPath, branch) {
-  const inspection = inspectRebasedUnpushed(wtPath, branch, { mayFetch: true });
-  if (!inspection.ahead) return { ahead: false };
-  if (inspection.classification !== 'rebase-unpushed') {
-    return { ahead: true, recovered: false, aheadShas: inspection.aheadShas };
-  }
-  // drop the unpushed rebase; syncBranchOntoMaster re-rebases onto the live origin/master
-  // and force-pushes, so origin/<branch> == <branch> again — the land is idempotent.
-  run(wtPath, ['reset', '--hard', `origin/${branch}`]);
-  return { ahead: true, recovered: true };
-}
-
 // Pre-land health-guard. Hard-stops (throws, with .reason) when the shared main
 // tree is in any state that historically COMPOUNDED the wedge instead of failing
 // loudly. The caller converts the throw into a named HANDOFF:LAND_BLOCKED seam.
-//   orphan-autostash : a REAL git autostash entry is undropped — the stash SUBJECT is
-//                      literally `autostash` (the shape rebase/merge `git stash store -m
-//                      autostash` writes). Matched subject-exact via parseStashList ON
-//                      PURPOSE (plan 1863): a human/hook-named park whose message merely
-//                      MENTIONS the word (`wip-park-orphan-autostash-completed-…`) must NOT
-//                      block — the old `/autostash/i` substring test over the raw list
-//                      false-positived on exactly that, machine-wide, twice in session 1713.
 //   unmerged-paths   : the tree has UU/AA/DD/… conflict markers
 //   unpushed-master  : local master is ahead of origin/master by an empty/opaque commit OR a
 //                      commit carrying a non-allowlisted ('other') path (plan 1240 Group B:
@@ -1910,18 +1424,6 @@ export function recoverRebasedUnpushed(wtPath, branch) {
 //                      the exempt sibling commit is preserved)
 // opts.run is an injection seam for tests; defaults to the real git runner.
 export function assertLandable(MAIN, { run: _run = run } = {}) {
-  const stashes = _run(MAIN, [...STASH_LIST_ARGS]);
-  if (parseStashList(stashes).some((s) => /^autostash$/i.test(s.subject))) {
-    const e = new Error(
-      'orphan autostash present on the shared main tree — a prior landing left a `git stash` ' +
-        "undropped. Resolve manually: `git stash show --name-only 'stash@{N}'`, " +
-        "`git restore --source='stash@{N}' -- <paths>` (keep newer working-tree copies on " +
-        "overlap), then `git stash drop 'stash@{N}'` — see docs/coord/land-spine.md " +
-        '(the pre-land guard, `assertLandable`) — before re-landing.',
-    );
-    e.reason = 'orphan-autostash';
-    throw e;
-  }
   const status = _run(MAIN, ['status', '--porcelain']);
   if (UNMERGED_RE.test(status)) {
     const e = new Error(
@@ -1944,17 +1446,23 @@ export function assertLandable(MAIN, { run: _run = run } = {}) {
     .map((s) => s.trim())
     .filter(Boolean);
   if (aheadShas.length) {
+    // project data (coord.config.json); an unreadable config admits nothing extra (fail closed here)
+    let configPaths = [];
+    try {
+      configPaths = loadCoordConfig(MAIN).mainCheckoutConfigPaths;
+    } catch {
+      /* keep [] */
+    }
     const blockingPaths = new Set();
     let opaqueCommit = false; // an empty/no-path ahead commit — cannot be proven queue-exempt
     for (const sha of aheadShas) {
       // Diff each ahead commit against its FIRST parent (`<sha>^`): a normal commit yields its own
       // changes; a MERGE yields the full first-parent diff (everything the merge introduced), where
       // `git diff-tree --name-only` alone would collapse to empty and hide a seed/code payload.
-      // core.quotepath=false keeps non-ASCII paths literal. Classify PER COMMIT (not a flat union)
+      // NUL paths keep non-ASCII paths literal. Classify PER COMMIT (not a flat union)
       // so an empty/no-op commit is caught as opaque rather than washing into an all-exempt union.
-      const out =
-        _run(MAIN, ['-c', 'core.quotepath=false', 'diff', '--name-only', `${sha}^`, sha]) || '';
-      const cls = classifyAheadCommit(out.split('\n'));
+      const paths = changedPaths((args) => _run(MAIN, args) || '', [`${sha}^`, sha]);
+      const cls = classifyAheadCommit(paths, { configPaths });
       if (cls.exempt) continue; // cls.exempt is the block authority (review [0]: no dead field)
       if (cls.empty) opaqueCommit = true;
       else for (const p of cls.nonExempt) blockingPaths.add(p);
@@ -1993,8 +1501,8 @@ export function assertLandable(MAIN, { run: _run = run } = {}) {
 // GUARDED against a diverged local master — the structural fix for the plan-493
 // raw-crash + half-land (2026-06-09).
 //
-// The spine's preflight assertLandable runs BEFORE tryRebase and (on the seed lane)
-// `landing-lock acquire --wait`; in this shared `.git` a sibling session routinely
+// The spine's preflight assertLandable runs BEFORE tryRebase and (until plan 5398, on the seed lane)
+// a same-PC lock acquire; in this shared `.git` a sibling session routinely
 // commits to the SHARED local master during that window (a handoff/coord commit), so
 // by the time the land runs, local master has diverged from origin/master. The old
 // path then merged the branch via landBranchViaEphemeral FIRST (the code reached
@@ -2028,7 +1536,14 @@ export function mergeBranchToMaster(
   MAIN,
   branch,
   summary,
-  { run: _run = run, landFn = landBranchViaEphemeral, syncMain = true, expectedHead = null } = {},
+  {
+    run: _run = run,
+    landFn = landBranchViaEphemeral,
+    syncMain = true,
+    expectedHead = null,
+    recoverMergeTree = null,
+    transformMergeTree = null,
+  } = {},
 ) {
   // plan 502: resume-after-merge — if origin/<branch> is ALREADY an ancestor of
   // origin/master, a prior invocation landed it and only the bookkeeping is left
@@ -2040,11 +1555,9 @@ export function mergeBranchToMaster(
     if (syncMain) syncLocalMaster(MAIN, branch, sha, _run);
     return sha;
   }
-  // TOCTOU re-check — throws .reason on a diverged/dirty master BEFORE the branch lands.
-  assertLandable(MAIN, { run: _run });
   // plan 3972: `expectedHead` (the tip the spine reviewed and gated) rides into the lander, which
   // refuses to merge any other `origin/<branch>` — see assertExpectedBranchTip.
-  const sha = landFn(MAIN, branch, summary, { expectedHead });
+  const sha = landFn(MAIN, branch, summary, { expectedHead, recoverMergeTree, transformMergeTree });
   if (syncMain) syncLocalMaster(MAIN, branch, sha, _run);
   return sha;
 }
@@ -2105,36 +1618,17 @@ export function landedMergeSha(MAIN, branch, { run: _run = run } = {}) {
 // sibling commit sits on local master — the spine converts it to a recoverable
 // LAND_BLOCKED seam; the branch itself is already safe on origin.
 function syncLocalMaster(MAIN, branch, sha, _run) {
-  _run(MAIN, ['switch', 'master']);
-  let detail = null;
   try {
-    _run(MAIN, ['merge', '--ff-only', 'origin/master']);
-  } catch (e) {
-    detail = `${e.stderr || ''}${e.message || ''}`.trim();
-  }
-  if (detail === null) {
-    // plan 502: on the already-landed skip path a sibling commit can leave local
-    // master strictly AHEAD of origin/master — the ff-only then SUCCEEDS ("already
-    // up to date") but the close-out's pushMaster would push the sibling's unpushed
-    // commit. Same hazard class as diverged → same typed error + recovery.
-    const ahead = parseInt(
-      (_run(MAIN, ['rev-list', '--count', 'origin/master..master']) || '0').trim(),
-      10,
+    _run(MAIN, ['checkout', '--detach', 'HEAD']);
+    settleMainMirror(MAIN, 'origin/master');
+  } catch (cause) {
+    const err = new Error(
+      `MAIN mirror could not advance after ${branch} landed at ${sha}. The merge is already ` +
+        'on origin/master; preserve local edits and run node scripts/heal-main.mjs before resuming. ' +
+        String(cause.message || cause),
     );
-    if (!ahead) return;
-    detail = `local master is ${ahead} commit(s) ahead of origin/master after the sync`;
+    err.reason = 'master-diverged-post-land';
+    err.landedSha = sha;
+    throw err;
   }
-  const err = new Error(
-    `local master diverged from origin/master AFTER ${branch} landed — the merge IS already on ` +
-      `origin/master (${sha}); only the post-merge fast-forward sync of the shared local master ` +
-      `failed (a sibling commit landed on it mid-land). The branch is safe; the bookkeeping ` +
-      `(archive/board/claim/teardown) is unfinished. Recover: ` +
-      `\`git -C "${MAIN}" rebase origin/master && git -C "${MAIN}" push origin master\` — this replays ` +
-      `the sibling commit onto the landed tip and pushes it (already-authored work), so local master ` +
-      `is no longer ahead; THEN re-run done-worktree --resume LAND_BLOCKED to finish the bookkeeping. ` +
-      `(A bare rebase WITHOUT the push leaves local master ahead → the resume re-blocks on unpushed-master.) (${detail})`,
-  );
-  err.reason = 'master-diverged-post-land';
-  err.landedSha = sha;
-  throw err;
 }

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { currentPlanIo } from './plan-reader-io.mjs';
+import { gitExec } from './child-env.mjs';
 // scripts/coord/wiki-coverage-sweep.mjs  (plan 1082)
 //
 // A DECOUPLED wiki coverage sweep — the third land-mechanism designed in plan 1074,
@@ -59,7 +61,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { resolveMain, coordWrite, withCoordCheckout, parseFlags } from './coord-git.mjs';
+import { resolveMain, coordWrite, parseFlags } from './coord-git.mjs';
 import { ALL_PLAN_FOLDERS, buildPlanFolderIndex } from './build-index-lib.mjs';
 import { splitFrontmatter } from './wiki-fold.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
@@ -770,19 +772,8 @@ export function loadPages(repoRoot) {
 // ONE git shell-out shape for this module's plan-status / tracked-path reads (round-2 review
 // finding: three call sites had each re-typed the same execFileSync options). stderr is swallowed
 // because every caller has a defined answer for "git could not tell me".
-function git(repoRoot, args, maxBuffer = 64 * 1024 * 1024) {
-  return execFileSync('git', args, {
-    cwd: repoRoot,
-    encoding: 'utf8',
-    maxBuffer,
-    stdio: ['ignore', 'pipe', 'ignore'],
-    // plan 4096: this shell also runs `fetch --quiet origin` (a real network call, see
-    // makePlanFolderOf below), so gitRepoIsolatedEnv() -- repo-selector strip only -- not
-    // gitIsolatedEnv()'s blanket GIT_* strip, which would take transport/credential vars a
-    // fetch needs down with it. An ambient GIT_DIR/GIT_WORK_TREE could otherwise override the
-    // explicit `cwd: repoRoot` above and redirect every one of this module's reads.
-    env: gitRepoIsolatedEnv(),
-  });
+function git(repoRoot, args) {
+  return gitExec(repoRoot, args, { stdio: ['ignore', 'pipe', 'ignore'] });
 }
 
 // plan-id → status folder. `buildPlanFolderIndex` (scripts/coord/build-index-lib.mjs) is the ONE parser
@@ -806,38 +797,9 @@ export function planFolderIndexFromListing(listing) {
 // wiki-size-lint, land-closeout and done-worktree, and a network call on a plain function call
 // makes every one of their tests depend on the network. The impure shell fetches; the library reads.
 export function makePlanFolderOf(repoRoot, { fetch = false } = {}) {
-  try {
-    if (fetch) {
-      try {
-        git(repoRoot, ['fetch', '--quiet', 'origin']);
-      } catch {
-        /* offline, or no remote — read whatever origin/master we already have */
-      }
-    }
-    const listing = git(repoRoot, [
-      'ls-tree',
-      '-r',
-      '--name-only',
-      'origin/master',
-      '--',
-      PLANS_REL,
-    ]);
-    if (String(listing || '').trim()) return planFolderIndexFromListing(listing);
-  } catch {
-    /* no git, no origin/master, or a detached sandbox — fall through to the local walk */
-  }
-  const rels = [];
-  const walk = (abs, rel) => {
-    if (!existsSync(abs)) return;
-    for (const ent of readdirSync(abs, { withFileTypes: true })) {
-      if (ent.isDirectory()) walk(join(abs, ent.name), `${rel}/${ent.name}`);
-      else if (ent.isFile() && ent.name.endsWith('.md')) rels.push(`${rel}/${ent.name}`);
-    }
-  };
-  for (const folder of ALL_PLAN_FOLDERS) {
-    walk(join(repoRoot, 'docs', 'superpowers', 'plans', folder), `${PLANS_REL}/${folder}`);
-  }
-  return planFolderIndexFromListing(rels.join('\n'));
+  return planFolderIndexFromListing(
+    currentPlanIo(repoRoot, { fetch }).list(PLANS_REL, { recursive: true }).join('\n'),
+  );
 }
 
 // "Does this cited path exist in the REPO?" — deliberately not `existsSync` alone (round-1 review
@@ -883,7 +845,7 @@ export function makeRepoPathExists(repoRoot) {
     if (files) return;
     files = new Set();
     try {
-      const out = git(repoRoot, ['ls-files', '-z'], 256 * 1024 * 1024);
+      const out = git(repoRoot, ['ls-files', '-z']);
       for (const f of out.split('\0')) if (f) files.add(f);
     } catch {
       /* no git — the filesystem arm below still answers */
@@ -1043,21 +1005,14 @@ function runOnLand(flags) {
       landingIndex: archiveCount,
       trigger: 'on-land',
     });
-    // plan 1286: commit the report via the DISPOSABLE coord-checkout under the coord-write
-    // lock, never the shared MAIN tree (this was one of the residual direct-MAIN writers).
-    // Inside done-worktree's close-out a set COORD_MAIN_DIR short-circuits withCoordCheckout
-    // to a direct fn(repoRoot) run — already isolated + serialized by the spine.
-    withCoordCheckout(
-      repoRoot,
-      (cdir) =>
-        coordWrite(cdir, {
-          relPaths: [REPORT_REL],
-          mutate: () => writeFileSync(join(cdir, REPORT_REL), content),
-          message: `chore(wiki): coverage sweep (land #${archiveCount}) — ${result.drifted.length} drifted, ${result.orphans.length} orphans`,
-          tool: 'wiki-coverage-sweep',
-        }),
-      { tool: 'wiki-coverage-sweep' },
-    );
+    // plan 5400: publish the report as one object-level commit (coordWrite), never touching the
+    // shared MAIN tree. The report is a constant overwrite, so `mutate` ignores the reader.
+    coordWrite(repoRoot, {
+      relPaths: [REPORT_REL],
+      mutate: () => ({ [REPORT_REL]: content }),
+      message: `chore(wiki): coverage sweep (land #${archiveCount}) — ${result.drifted.length} drifted, ${result.orphans.length} orphans`,
+      tool: 'wiki-coverage-sweep',
+    });
     console.log(
       `wiki-coverage-sweep: swept at archive index ${archiveCount} — ${summaryLine(result)}. Report: ${REPORT_REL}`,
     );
@@ -1099,18 +1054,13 @@ export function main() {
 
   const abs = join(repoRoot, REPORT_REL);
   if (flags.commit) {
-    // plan 1286: same coord-checkout routing as the on-land path (see runOnLand).
-    withCoordCheckout(
-      repoRoot,
-      (cdir) =>
-        coordWrite(cdir, {
-          relPaths: [REPORT_REL],
-          mutate: () => writeFileSync(join(cdir, REPORT_REL), content),
-          message: `chore(wiki): manual coverage sweep — ${result.drifted.length} drifted, ${result.orphans.length} orphans`,
-          tool: 'wiki-coverage-sweep',
-        }),
-      { tool: 'wiki-coverage-sweep' },
-    );
+    // plan 5400: same coordWrite routing as the on-land path (see runOnLand).
+    coordWrite(repoRoot, {
+      relPaths: [REPORT_REL],
+      mutate: () => ({ [REPORT_REL]: content }),
+      message: `chore(wiki): manual coverage sweep — ${result.drifted.length} drifted, ${result.orphans.length} orphans`,
+      tool: 'wiki-coverage-sweep',
+    });
     // Keep the local convenience copy current too (the report is also a read artifact).
     writeFileSync(abs, content);
   } else {

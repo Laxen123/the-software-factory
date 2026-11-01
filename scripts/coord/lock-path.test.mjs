@@ -1,5 +1,7 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/lock-path.test.mjs — unit tests for the shared git-common-dir lock-path resolution
-// (plan 2478) behind landing-lock.mjs, battery-lock.mjs, and worktree-lock.mjs.
+// (plan 2478) behind battery-lock.mjs and worktree-lock.mjs.
 //
 // The invariant every case defends: the resolved path is the one file every worktree of a clone
 // rendezvous on, and a poisoned GIT_DIR (a git hook exports it into every child, sometimes
@@ -40,7 +42,7 @@ test('resolveCommonDirPath: resolves the SHARED common dir from a linked worktre
     // STRICT compare, deliberately not separator-normalized (plan 2490 correction, 2026-07-26):
     // a normalizing compare here would mask the exact divergence plan 2489 fixes -- git spells
     // the main clone's common dir differently from a linked worktree's on Windows, and
-    // landing-lock/battery-lock/worktree-lock use this string AS THEIR LOCKFILE PATH, so the two
+    // battery-lock/worktree-lock use this string AS THEIR LOCKFILE PATH, so the two
     // strings must be byte-identical, not merely equivalent after normalization. Now that
     // resolveCommonDirPath resolves both branches, they already are.
     // path-assert-ok: byte-identity IS the invariant here — these strings are used AS lockfile

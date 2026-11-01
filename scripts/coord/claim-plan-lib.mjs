@@ -42,6 +42,11 @@ import {
 // borrows the ONE classification that board-write-gate.mjs already owns, rather than
 // re-deriving "is this line dead?" a second time here.
 import { dropStaleBlockedBy } from './board-write-gate.mjs';
+// plan 4551 D2: THE lane canonicalizer. exec-model-default-lib.mjs is a leaf (node builtins
+// + scripts-anchor.mjs only) that deliberately does NOT import this module (see its
+// KNOWN_EXEC_LANES comment), so this import cannot cycle; it keeps ONE canonicalizer for the
+// retired `sonnet` / `fable` names instead of a second copy here.
+import { canonicalExecLane } from './exec-model-default-lib.mjs';
 
 // `\d{3,}` not `\d{3}`: plan ids are ≥3 digits (zero-padded), but plan 1000 crossed
 // into 4 digits (the seedwrite-concurrency migration that fixed this). The greedy run
@@ -109,10 +114,8 @@ export function classifyPushResult({ ok, stderr = '' }) {
   return { won: false, lost: false, error: true, stderr };
 }
 
-// `git ls-remote origin 'refs/claims/*'` -> { '<id>': '<sha>' }. Delegates to
-// coord-refs.mjs's dual-namespace parser (plan 3756 step 2) — today only the legacy
-// namespace is ever populated, so the result is byte-identical to the old hand-rolled
-// single-namespace regex.
+// `git ls-remote origin 'refs/heads/coord/claims/*'` -> { '<id>': '<sha>' }. Delegates to
+// coord-refs.mjs's parser (plan 3756 step 2; single-namespace since plan 5364).
 export function parseLsRemote(out) {
   return parseClaimLsRemote(out);
 }
@@ -354,116 +357,39 @@ export function assertBatchSlug(slug) {
 // claim-plan-lib's SLUG_CHARSET_RX / assertSlugCharset keeps working unchanged.
 export { SLUG_CHARSET_RX, assertSlugCharset } from './slug-charset.mjs';
 
-// The lanes a plan's `execModel:` frontmatter can name, and everything downstream code
-// needs to know about each one (plan 3341) — an icon (a board/drain-view display glyph),
-// a drain-claim title label, and the executor-shape flags a caller branches on instead of
-// re-testing `execModel === 'fable'` (or, now, `'sol'`) by hand at each call site.
-//
-//   icon / label: 🟢 sonnet, 🟣 fable, 🔶 sol / 'sonnet drain', 'fable drain', 'sol lane' —
-//     pinned literals from the orchestrator (NOT sourced by reading batches-view.mjs /
-//     ready-board.mjs / cloud-session-hygiene-lib.mjs, which other workers were editing
-//     concurrently while this table was built — see plan 3341 coordination notes).
-//     `sol lane` is drain-claimable (plan 3461) — see `drainClaimable` below.
-//   drainClaimable: can the orchestrator drain (queue-drain.mjs) pick this lane's plans up
-//     on its own? `sol` is drain-claimable too (plan 3461, reversing plan 3341's opt-in-only
-//     clause on operator ruling) — every drain session is already Opus-class (both
-//     `sonnet-full` and `fable-full` cloud triggers, and every local drain, run as an Opus
-//     session; the lane name is only the WORKER tier), so no new session kind is needed to
-//     drive a Sol seat. This flag being `true` is orthogonal to `batchable` being `false`
-//     immediately below — one plan claimed and executed alone is not a batch.
-//   hasNativeRun: is this lane requestable as its own `--lane` CLI value on queue-drain.mjs,
-//     i.e. does it get its own dedicated oracle invocation (a run whose `requestedLane`
-//     matches it one-for-one) rather than riding inside another lane's run? True for
-//     `sonnet` (the default oracle run) and `fable` (`--lane fable`); false for `sol` — plan
-//     3461 made `sol` drain-claimable WITHOUT inventing a `--lane sol` CLI value, so a `sol`
-//     plan is admitted under BOTH the sonnet and the fable oracle run instead of getting a
-//     run of its own.
-//     MUST NOT be conflated with `drainClaimable` above — they coincided only by accident
-//     before this plan, when `sol` was the sole lane with neither. `drainClaimable` answers
-//     "can any drain pick this lane's plans up at all"; `hasNativeRun` answers a narrower,
-//     unrelated question — "does this lane have a `--lane` value of its own to be picked up
-//     BY". A lane can be drain-claimable (`sol` today) with no native run of its own, exactly
-//     because every drain session is already Opus-class regardless of `--lane` — the CLI flag
-//     only selects which WORKER tier's plans an invocation reports on, not whether Sol plans
-//     are reachable. Conflating the two again is the exact plan-3461 defect: it is what let
-//     `ready-board.mjs` and `queue-drain.mjs` each hand-roll their own copy of this axis as a
-//     literal (`NATIVE_RUN_LANES` / `lane !== 'sol'`) instead of reading one shared flag.
-//   batchable: does ANY conductor exist that can run a homogeneous batch of this lane's
-//     plans? True for sonnet (`batch-train`'s mechanical conductor) AND fable (a heavy
-//     session, or the fable-full routine's Fable-batch section — a DIFFERENT conductor
-//     from batch-train, but a real one, per the plan-2556 "ALL-FABLE batch is claimable"
-//     precedent) — false ONLY for `sol`, which has no batch conductor at all, ever (a sol
-//     plan is executed by a single Opus-orchestrated session dispatching `codex exec`,
-//     structurally incompatible with a multi-plan batch). This is the flag BATCH_LANES is
-//     derived from below, so it answers "can this lane batch", never "can it ride
-//     batch-train specifically" — a narrower question this table doesn't need to answer.
-//   thinOrchestrator: does this lane execute under the thin-orchestrator doctrine (a heavy
-//     session driving a worker) rather than queue-drain's plain Sonnet-worker dispatch?
-//   needsCodexTransport: does this lane's conductor need the codex-CLI transport (Luna/Sol
-//     runners) to execute, rather than pure in-process Claude tool calls?
-//
-// plan 3341 review: `orchestratorTier` (which model tier conducts this lane) was dropped —
-// genuinely unread by anything in this codebase (checked via a repo-wide grep before
-// removing); re-add it if a real consumer needs it, rather than carrying a field nothing
-// reads.
-export const EXEC_LANE_TABLE = Object.freeze({
-  sonnet: {
-    lane: 'sonnet',
-    icon: '🟢',
-    label: 'sonnet drain',
-    drainClaimable: true,
-    hasNativeRun: true,
-    batchable: true,
-    thinOrchestrator: false,
-    needsCodexTransport: false,
-  },
-  fable: {
-    lane: 'fable',
-    icon: '🟣',
-    label: 'fable drain',
-    drainClaimable: true,
-    hasNativeRun: true,
-    batchable: true,
-    thinOrchestrator: true,
-    needsCodexTransport: false,
-  },
-  sol: {
-    lane: 'sol',
-    icon: '🔶',
-    label: 'sol lane',
-    drainClaimable: true,
-    hasNativeRun: false,
-    batchable: false,
-    thinOrchestrator: true,
-    needsCodexTransport: true,
-  },
-});
+// The executor-lane table moved to the dependency-free leaf exec-lanes.mjs (plan 5364); re-exported
+// so every existing importer of EXEC_LANE_TABLE from here keeps working.
+import { EXEC_LANE_TABLE } from './exec-lanes.mjs';
+export { EXEC_LANE_TABLE };
 
-// The fail-closed lane resolver (plan 3341). Every ternary elsewhere in this codebase that
-// tests `execModel === 'fable'` (else sonnet) reads ANY unrecognized value as the sonnet
-// default — tolerable when 'fable' was the only alternative to guard against, but not once a
-// THIRD lane exists: a plan mis-stamped `execModel: sol` that a stale ternary doesn't
-// recognize would silently run as an ordinary Sonnet-drain plan instead of refusing, exactly
-// the misroute this plan exists to close off. `resolveExecLane` is the ONE seam a call site
-// should migrate to instead of re-rolling its own ternary: it returns the frozen
-// EXEC_LANE_TABLE entry for a recognized lane, the sonnet entry for an absent/blank value
-// (today's documented default, preserved byte-for-byte), and THROWS for anything else — an
-// unknown lane fails loud at the resolution point instead of silently defaulting.
+// The fail-closed lane resolver (plan 3341, canonicalising since plan 4551). `resolveExecLane`
+// is the ONE seam a call site should use instead of comparing the raw `execModel` against a
+// lane literal: it returns the frozen EXEC_LANE_TABLE entry for the value's CANONICAL lane —
+// `claude` for `claude` / `sonnet` / `fable` and for an absent/blank value (an unstamped plan
+// reads as the claude lane), `sol` for `sol` — and THROWS for anything else, so an unknown
+// lane fails loud at the resolution point instead of silently defaulting into a pool.
 export function resolveExecLane(execModel) {
-  const trimmed = execModel == null ? '' : String(execModel).trim().toLowerCase();
-  if (trimmed === '') return EXEC_LANE_TABLE.sonnet;
-  // Own-property lookup, never a bare `EXEC_LANE_TABLE[trimmed]` — a plain object literal
+  let lane;
+  try {
+    lane = canonicalExecLane(execModel);
+  } catch {
+    lane = null;
+  }
+  // Own-property lookup, never a bare `EXEC_LANE_TABLE[lane]` — a plain object literal
   // inherits `Object.prototype`, so `execModel: constructor` / `toString` / `valueOf` /
   // `hasOwnProperty` would otherwise resolve to a truthy (but nonsensical) "lane" instead of
   // hitting the throw below, defeating the whole point of a resolver whose job is to fail
-  // loud on anything it doesn't recognize.
-  const entry = Object.prototype.hasOwnProperty.call(EXEC_LANE_TABLE, trimmed)
-    ? EXEC_LANE_TABLE[trimmed]
-    : undefined;
+  // loud on anything it doesn't recognize. (canonicalExecLane already refuses those; this is
+  // the second, table-side half of the same guard.)
+  const entry =
+    lane != null && Object.prototype.hasOwnProperty.call(EXEC_LANE_TABLE, lane)
+      ? EXEC_LANE_TABLE[lane]
+      : undefined;
   if (!entry) {
     throw new Error(
       `resolveExecLane: unrecognized execModel "${execModel}" — must be one of ` +
-        `${Object.keys(EXEC_LANE_TABLE).join(' / ')} (or absent, which reads as sonnet).`,
+        `${Object.keys(EXEC_LANE_TABLE).join(' / ')} (absent reads as the claude lane; ` +
+        `sonnet and fable are retired lane names (plan 5390)).`,
     );
   }
   return entry;
@@ -473,17 +399,7 @@ export function resolveExecLane(execModel) {
 // flag — never a second hand-typed literal — so this set can't silently drift from the
 // lane vocabulary above as new lanes are added or a lane's batchability changes.
 //
-// plan 3341 ruling (orchestrator decision, overrides an earlier draft of this comment):
-// `sol` is DELIBERATELY EXCLUDED here, not merely unbatchable by omission — a `sol` plan
-// is executed by a single Opus-orchestrated session dispatching `codex exec`, so there is
-// no batch conductor for it at all, ever (not "not yet"). Including it in BATCH_LANES
-// would make an all-sol batch silently ELIGIBLE, which is the exact defect this exclusion
-// prevents. checkBatchEligibility's `unknown` check below distinguishes "not a recognized
-// lane at all" (a typo — unchanged wording) from "a recognized lane that plainly cannot
-// batch" (sol — its own refusal, naming why) via `resolveExecLane(...).batchable`, so the
-// two vocabularies (this set and the table) can never disagree about WHICH case a value
-// falls into. An ABSENT execModel reads as `sonnet` — the grandfathered default
-// queue-drain's own lane gate applies.
+// Member lanes may combine freely; unknown and non-batchable stamps fail before --force.
 const BATCH_LANES = new Set(
   Object.values(EXEC_LANE_TABLE)
     .filter((entry) => entry.batchable)
@@ -495,7 +411,7 @@ const BATCH_LANES = new Set(
 // order given — `path`/`content` are null when the caller's activePathFor lookup
 // could not resolve the id (this function only judges the results; the git lookup
 // itself lives in claim-plan.mjs, which has repo access). `force` bypasses the
-// execModel/seed-write-homogeneity checks — it NEVER bypasses the 2-8 count or
+// seed-write-homogeneity check — it NEVER bypasses lane validation, the 2-8 count or
 // resolvability, per the plan-1364 design. `stubOk` (plan 1427 Gate 2) is the ONLY
 // thing that bypasses the stage:"specced" requirement — `force` used to bypass stage
 // too, but that left a batch-shaped escape hatch around the exact self-pickup bypass
@@ -545,92 +461,44 @@ export function checkBatchEligibility(
       }
     }
   }
-  // plan 3341: this ONE lookup is shared by the pre-force structural check right below
-  // AND the post-force homogeneity checks further down — computed once, before either.
-  const execModels = members.map(
-    (m) => readFrontmatterScalar(m.content, 'execModel').toLowerCase() || 'sonnet',
+  // Resolve each member once. Absent reads as Claude; unknown stamps fail closed.
+  const lanes = members.map((m) => {
+    const raw = readFrontmatterScalar(m.content, 'execModel').trim().toLowerCase();
+    let canonical;
+    try {
+      canonical = canonicalExecLane(raw);
+    } catch {
+      canonical = null;
+    }
+    return { id: m.id, value: raw || '(absent)', canonical };
+  });
+  // Known, batchable lanes are structural requirements, checked before --force.
+  // The conductor dispatches each member by its own canonical lane.
+  const notBatchable = lanes.filter(
+    (e) => e.canonical != null && !resolveExecLane(e.canonical).batchable,
   );
-  // plan 3341 ruling (orchestrator decision): a `sol` member is refused BEFORE the --force
-  // bypass below, unlike every other check `force` waives. A stamping typo (unrecognized
-  // value) is plausibly a slip `--force` can reasonably wave through on the operator's
-  // say-so, and a mixed SEED-WRITE banner is a policy call — but "there is no batch
-  // conductor for `sol`, ever" is a structural fact, not a policy this session can opt out
-  // of: a `sol` plan is executed by a single Opus-orchestrated session dispatching `codex
-  // exec`, and no `--force` waiver conjures that conductor into existing for a batch-train
-  // run. Letting `--force` through here would recreate exactly the silently-broken state
-  // (a claimed batch nothing can execute) this distinction exists to prevent. Judged via
-  // `resolveExecLane(...).batchable` — the SAME flag BATCH_LANES is derived from above — so
-  // an unrecognized value (a genuine typo) is NOT reported here; it falls through to the
-  // unknown-value check below instead, which — like this one — runs BEFORE `--force` can
-  // apply (see that check's own comment for why).
-  const notBatchable = members
-    .map((m, i) => ({ id: m.id, value: execModels[i] }))
-    .filter((e) => {
-      try {
-        return !resolveExecLane(e.value).batchable;
-      } catch {
-        return false; // unrecognized — a different defect, judged (and refused) below
-      }
-    });
   if (notBatchable.length) {
     return {
       ok: false,
       reason:
         `plan(s) in a non-batchable lane (${notBatchable.map((e) => `${e.id}=${e.value}`).join(', ')}) ` +
-        `— a \`sol\` plan is executed by a single Opus-orchestrated session dispatching ` +
-        `\`codex exec\`; there is no batch conductor for it at all, so it can never ride ` +
-        `\`batch-train\` or any other batch lane. This is not a stamping typo, so \`--force\` ` +
-        `is not the right tool here — claim the sol plan(s) solo instead.`,
+        `— every member must resolve to a batchable lane; --force cannot rescue this.`,
     };
   }
-  // plan 2556: the gate is LANE-HOMOGENEITY, not sonnet-only. It used to refuse any member
-  // whose execModel was not `sonnet`, which made a fable batch unclaimable through the only
-  // sanctioned path — and the cloud-routine prompts forbid `--force` outright, so there was
-  // no escape at all. That was the last link in the dead zone: the plan-2459 hold blocked
-  // every member from a solo claim while the batch claim refused the train.
-  //
-  // An ABSENT execModel normalizes to `sonnet` — the grandfathered default queue-drain's own
-  // lane gate applies (`execModel === 'fable'` inverts, everything else is the sonnet pool),
-  // so an unstamped member batches with sonnet members exactly as it always did.
-  //
-  // Membership in the known BATCHABLE lane set is checked BEFORE the mixed-value check below
-  // (plan 2556 review finding 2) — a bare same-value check would ACCEPT a batch whose members
-  // all share the SAME typo, and queue-drain's lane gate reads anything-not-`fable` as the
-  // sonnet pool, so that batch would silently execute as sonnet with nothing having validated
-  // the value. Every `sol` member was already refused above, so anything still outside
-  // BATCH_LANES here is a genuine unrecognized value.
-  //
-  // plan 3341 correctness fix: this check now runs BEFORE the `--force` early return below,
-  // not after it. `--force` overrides a POLICY judgment (a mixed lane, a mixed SEED-WRITE
-  // banner) — it never rescues a value `resolveExecLane` cannot resolve at all. The prior
-  // ordering ran this check only when `force` was false (a `force`-true call returned `ok`
-  // immediately, right after the `notBatchable` refusal above, before this check ever ran),
-  // so a forced batch could admit a member whose execModel nothing downstream can execute —
-  // exactly the silently-broken state this gate exists to prevent.
-  const unknown = members
-    .map((m, i) => ({ id: m.id, value: execModels[i] }))
-    .filter((e) => !BATCH_LANES.has(e.value));
+  // Unknown stamps cannot be executed, even with an operator policy waiver.
+  const unknown = lanes.filter((e) => !BATCH_LANES.has(e.canonical));
   if (unknown.length) {
     return {
       ok: false,
       reason:
         `unrecognized execModel in batch (${unknown.map((e) => `${e.id}="${e.value}"`).join(', ')}) ` +
-        `— must be one of ${[...BATCH_LANES].join(' / ')} (or absent, which reads as sonnet). ` +
+        `— must be one of ${Object.keys(EXEC_LANE_TABLE).join(' / ')} (absent reads as the claude lane; ` +
+        `sonnet and fable are retired lane names (plan 5390)); batches accept known batchable lanes. ` +
         `Likely a stamping typo; fix the frontmatter — \`--force\` cannot rescue this (it ` +
         `overrides a policy judgment, never a value nothing can resolve at all).`,
     };
   }
   if (force) return { ok: true };
-  if (new Set(execModels).size > 1) {
-    return {
-      ok: false,
-      reason:
-        `mixed execModel in batch (${members.map((m, i) => `${m.id}=${execModels[i]}`).join(', ')}) ` +
-        `— every member must share one lane, because a batch runs under ONE conductor and a ` +
-        `Sonnet batch-train cannot ride a fable member (nor vice versa). Split it, or use ` +
-        `--force to override.`,
-    };
-  }
   const markers = members.map((m) => readSeedMarker(m.content, { seedLane }));
   if (new Set(markers).size > 1) {
     return {

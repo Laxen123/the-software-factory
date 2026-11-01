@@ -1,0 +1,693 @@
+// scripts/coord/codex-transport.test.mjs (plan 5364 Finding 8)
+// Justification (writing-tests.md file rules): name-pair of the NEW leaf module
+// codex-transport.mjs, which the plan names. The behavioural suites for these functions stay
+// in gpt-review.test.mjs (they import through gpt-review's re-exports, which this file also pins).
+// plan 5588: the operator's Codex account switch never reaches this file's Codex spawns.
+import { isolateCodexAccount } from '../test-helpers/codex-account-isolation.mjs';
+isolateCodexAccount();
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { makeNoRepoRoot } from '../test-helpers/no-repo-root.mjs';
+import * as transport from './codex-transport.mjs';
+import { loadCoordConfig } from './coord-config.mjs';
+import * as gptReview from './gpt-review.mjs';
+
+const EXPORTED_FUNCTIONS = [
+  'resolveCodexBin',
+  'resolveCodexTrustRoot',
+  'projectTrustState',
+  'ensureCodexProjectTrust',
+  'codexHookTrustArgs',
+  'ensureCodexBootstrap',
+  'describeExit',
+  'armLivenessProbe',
+  'runCodex',
+  'parseTokensUsed',
+];
+
+test('the leaf exports every moved function, and gpt-review re-exports the SAME bindings', () => {
+  for (const name of EXPORTED_FUNCTIONS) {
+    assert.equal(typeof transport[name], 'function', `${name} missing from the leaf`);
+    assert.equal(gptReview[name], transport[name], `${name} not re-exported by gpt-review`);
+  }
+  for (const name of ['LIVENESS_START_AFTER_S', 'LIVENESS_WINDOW_S', 'EFFORT']) {
+    assert.equal(gptReview[name], transport[name], `${name} not re-exported by gpt-review`);
+  }
+});
+
+test('the leaf never imports gpt-review.mjs and reaches only node: builtins and coord siblings', () => {
+  const src = readFileSync(
+    fileURLToPath(new URL('./codex-transport.mjs', import.meta.url)),
+    'utf8',
+  );
+  const specs = [...src.matchAll(/^import\s[^;]*?from\s+'([^']+)'/gms)].map((m) => m[1]);
+  assert.ok(specs.length > 0);
+  for (const spec of specs) {
+    assert.ok(
+      spec.startsWith('node:') || /^\.\/[\w.-]+\.mjs$/.test(spec),
+      `non-leaf import: ${spec}`,
+    );
+    assert.ok(!/gpt-review/.test(spec), `leaf imports gpt-review: ${spec}`);
+  }
+  assert.ok(!/import\s*\(/.test(src.replace(/\/\/.*$/gm, '')), 'no dynamic imports in the leaf');
+});
+
+test('codexHookTrustArgs: no secret adds nothing; the secret adds the bypass and pins approvals to never', () => {
+  assert.deepEqual(transport.codexHookTrustArgs({}, undefined, 'MY_AUTH'), []);
+  assert.deepEqual(transport.codexHookTrustArgs({ MY_AUTH: 'x' }, undefined, 'MY_AUTH'), [
+    '--dangerously-bypass-hook-trust',
+    '-c',
+    'approval_policy="never"',
+  ]);
+});
+
+test('ensureCodexBootstrap: no secret is a pure no-op that never calls a seam', () => {
+  const boom = () => assert.fail('seam called');
+  const res = transport.ensureCodexBootstrap({
+    env: {},
+    authEnvVar: 'MY_AUTH',
+    installFn: boom,
+    probeFn: boom,
+    prefixFn: boom,
+    trustFn: boom,
+    logFn: boom,
+  });
+  assert.deepEqual(res, { wroteAuth: false, installed: false, wroteTrust: false });
+});
+
+test('ensureCodexBootstrap: an install that leaves codex unrunnable reports runnable:false and names the npm prefix via the injected prefixFn', () => {
+  const logs = [];
+  const res = transport.ensureCodexBootstrap({
+    env: { MY_AUTH: 'invalid-auth', PATH: '/usr/bin' },
+    platform: 'linux',
+    authEnvVar: 'MY_AUTH',
+    authPath: '',
+    installFn: () => {},
+    probeFn: () => false,
+    prefixFn: () => '/fake/prefix',
+    logFn: (m) => logs.push(m),
+    trustFn: () => ({ wroteTrust: false }),
+  });
+  assert.equal(res.installed, true);
+  assert.equal(res.runnable, false);
+  assert.ok(
+    logs.some(
+      (m) => m.includes('npm global bin is /fake/prefix/bin') && m.includes('is not on PATH'),
+    ),
+  );
+});
+
+// plan 5588 (review r3): the bootstrap targets the home the spawns will use, seeds the cloud secret
+// ONLY into the default home, and sets up trust in the target home in every case. Driven through the
+// front door: the real account resolution (process env + a temp registry under a temp HOME), the
+// real secret variable this repo's coord config names, the real trust writer. Only the codex
+// availability probe is stubbed (it would spawn the CLI). A fake login of the right shape:
+const FAKE_LOGIN_B64 = Buffer.from(
+  JSON.stringify({
+    tokens: {
+      id_token: 'i'.repeat(40),
+      access_token: 'a'.repeat(40),
+      refresh_token: 'r'.repeat(40),
+    },
+  }),
+).toString('base64');
+const OWN_REPO = fileURLToPath(new URL('../..', import.meta.url));
+// The secret variable this repo's own coord config names (the kit's default name elsewhere).
+const AUTH_VAR = loadCoordConfig(OWN_REPO).codexAuthEnvVar;
+
+function withProcessEnv(vars, fn) {
+  const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  for (const [k, v] of Object.entries(vars)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+// No env, authEnvVar, authPath or trustFn is passed: the secret name comes from this repo's own
+// coord.config.json and every path from the resolved home, exactly as gpt-review/sol-run call it.
+function bootstrapFromProcess() {
+  return transport.ensureCodexBootstrap({
+    trustAnchor: OWN_REPO,
+    probeFn: () => true,
+    logFn: () => {},
+  });
+}
+
+test('ensureCodexBootstrap: a SELECTED account keeps its own login; trust goes to its home', () => {
+  const f = accountFixture();
+  try {
+    const workAuth = join(f.folders.work, 'auth.json');
+    const defaultAuth = join(f.folders.main, 'auth.json');
+    writeFileSync(workAuth, 'torn — the work login, must survive');
+    writeFileSync(defaultAuth, 'torn — the default login, not this run’s target');
+    const res = withProcessEnv(
+      {
+        HOME: f.home,
+        USERPROFILE: f.home,
+        CODEX_ACCOUNT: 'work',
+        CODEX_HOME: undefined,
+        [AUTH_VAR]: FAKE_LOGIN_B64,
+      },
+      bootstrapFromProcess,
+    );
+    assert.equal(res.codexHome, f.folders.work);
+    assert.equal(res.seededAuth, false);
+    assert.equal(res.wroteAuth, false);
+    assert.equal(readFileSync(workAuth, 'utf8'), 'torn — the work login, must survive');
+    assert.equal(
+      readFileSync(defaultAuth, 'utf8'),
+      'torn — the default login, not this run’s target',
+    );
+    assert.equal(res.wroteTrust, true, 'the selected home still gets project trust');
+    assert.match(
+      readFileSync(join(f.folders.work, 'config.toml'), 'utf8'),
+      /trust_level = "trusted"/,
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('ensureCodexBootstrap: an explicit non-default CODEX_HOME keeps its own login; trust goes there', () => {
+  const f = accountFixture();
+  const other = join(f.home, 'launcher-home');
+  try {
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, 'auth.json'), 'torn — the launcher login');
+    const res = withProcessEnv(
+      {
+        HOME: f.home,
+        USERPROFILE: f.home,
+        CODEX_ACCOUNT: '',
+        CODEX_HOME: other,
+        [AUTH_VAR]: FAKE_LOGIN_B64,
+      },
+      bootstrapFromProcess,
+    );
+    assert.equal(res.seededAuth, false);
+    assert.equal(readFileSync(join(other, 'auth.json'), 'utf8'), 'torn — the launcher login');
+    assert.match(readFileSync(join(other, 'config.toml'), 'utf8'), /trust_level = "trusted"/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('ensureCodexBootstrap: with no switch the DEFAULT home is seeded and trusted, as before', () => {
+  const f = accountFixture();
+  try {
+    const defaultAuth = join(f.folders.main, 'auth.json');
+    writeFileSync(defaultAuth, 'torn — repaired from the secret');
+    const res = withProcessEnv(
+      {
+        HOME: f.home,
+        USERPROFILE: f.home,
+        CODEX_ACCOUNT: '',
+        CODEX_HOME: undefined,
+        [AUTH_VAR]: FAKE_LOGIN_B64,
+      },
+      bootstrapFromProcess,
+    );
+    assert.equal(res.codexHome, f.folders.main);
+    assert.equal(res.seededAuth, true);
+    assert.equal(res.wroteAuth, true);
+    assert.equal(readFileSync(defaultAuth).toString('base64'), FAKE_LOGIN_B64);
+    assert.match(
+      readFileSync(join(f.folders.main, 'config.toml'), 'utf8'),
+      /trust_level = "trusted"/,
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
+// Review r4: the default-home check is by real identity, so an alias of ~/.codex (a symlink or a
+// Windows junction, or a literal `~` form) is still the default home and is seeded.
+test('ensureCodexBootstrap: an alias of the default home is still the default home', (t) => {
+  const f = accountFixture();
+  try {
+    const alias = join(f.home, 'codex-alias');
+    try {
+      symlinkSync(f.folders.main, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    } catch (e) {
+      t.skip(`this OS refused a directory link (${e.code || e.message})`);
+      return;
+    }
+    for (const codexHome of [alias, '~/.codex']) {
+      const defaultAuth = join(f.folders.main, 'auth.json');
+      writeFileSync(defaultAuth, 'torn — repaired from the secret');
+      const res = withProcessEnv(
+        {
+          HOME: f.home,
+          USERPROFILE: f.home,
+          CODEX_ACCOUNT: '',
+          CODEX_HOME: codexHome,
+          [AUTH_VAR]: FAKE_LOGIN_B64,
+        },
+        bootstrapFromProcess,
+      );
+      assert.equal(res.seededAuth, true, `${codexHome} reads as the default home`);
+      assert.equal(readFileSync(defaultAuth).toString('base64'), FAKE_LOGIN_B64, codexHome);
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('ensureCodexBootstrap: an unusable switch names no target, so nothing is written', () => {
+  const f = accountFixture();
+  try {
+    const res = withProcessEnv(
+      {
+        HOME: f.home,
+        USERPROFILE: f.home,
+        CODEX_ACCOUNT: 'no-such-account',
+        CODEX_HOME: undefined,
+        [AUTH_VAR]: FAKE_LOGIN_B64,
+      },
+      bootstrapFromProcess,
+    );
+    assert.equal(res.skipped, 'account-error');
+    assert.equal(existsSync(join(f.folders.main, 'config.toml')), false, 'no trust written');
+    assert.equal(existsSync(join(f.folders.work, 'config.toml')), false, 'no trust written');
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('describeExit renders a signal death honestly', () => {
+  assert.equal(transport.describeExit(null), 'null — killed by signal');
+  assert.equal(transport.describeExit(3), '3');
+});
+
+// ─── plan 5588: the CODEX_ACCOUNT resolver ──────────────────────────────────
+// Every case builds its own registry under a temp home and passes `registryPath`, so nothing
+// here reads the operator's real `~/.codex/accounts.json` or any real login.
+function accountFixture({ signedIn = ['work'], registry } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'codex-account-'));
+  const folders = { main: join(home, '.codex'), work: join(home, '.codex-work') };
+  for (const [name, folder] of Object.entries(folders)) {
+    mkdirSync(folder, { recursive: true });
+    if (signedIn.includes(name)) writeFileSync(join(folder, 'auth.json'), '{}');
+  }
+  const registryPath = join(home, '.codex', 'accounts.json');
+  writeFileSync(
+    registryPath,
+    registry ?? JSON.stringify({ version: 2, primaryAccount: 'main', accounts: folders }),
+  );
+  return {
+    home,
+    folders,
+    registryPath,
+    cleanup: () => rmSync(home, { recursive: true, force: true }),
+  };
+}
+
+test('resolveCodexAccount: unset leaves the env object and argv exactly as they were', () => {
+  const env = { PATH: '/bin' };
+  const res = transport.resolveCodexAccount({
+    env,
+    fileEnv: {},
+    registryPath: '/nonexistent/accounts.json',
+  });
+  assert.equal(res.env, env, 'the very same env object, not a copy');
+  assert.deepEqual(res.args, []);
+  assert.equal(res.source, 'unset');
+  assert.equal(transport.describeCodexAccount(res), 'codex account: default');
+  // An empty value is unset too, and never touches the registry.
+  const empty = transport.resolveCodexAccount({
+    env: { CODEX_ACCOUNT: '  ' },
+    registryPath: '/nonexistent/accounts.json',
+  });
+  assert.equal(empty.source, 'unset');
+});
+
+test('resolveCodexAccount: a known, signed-in name sets CODEX_HOME and the file credential store', () => {
+  const f = accountFixture();
+  try {
+    const env = { PATH: '/bin', CODEX_ACCOUNT: 'work' };
+    const res = transport.resolveCodexAccount({ env, registryPath: f.registryPath });
+    assert.equal(res.account, 'work');
+    assert.equal(res.home, f.folders.work);
+    assert.equal(res.env.CODEX_HOME, f.folders.work);
+    assert.equal(res.env.PATH, '/bin');
+    assert.equal(env.CODEX_HOME, undefined, 'the caller env is not mutated');
+    assert.deepEqual(res.args, ['-c', 'cli_auth_credentials_store="file"']);
+    assert.equal(transport.describeCodexAccount(res), `codex account: work (${f.folders.work})`);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('resolveCodexAccount: an unknown name fails loudly and names the known accounts', () => {
+  const f = accountFixture();
+  try {
+    assert.throws(
+      () =>
+        transport.resolveCodexAccount({
+          env: { CODEX_ACCOUNT: 'wrok' },
+          registryPath: f.registryPath,
+        }),
+      (e) =>
+        e instanceof transport.CodexAccountError &&
+        /unknown Codex account "wrok"/.test(e.message) &&
+        /main, work/.test(e.message),
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('resolveCodexAccount: a folder without auth.json is "not signed in", never a fallback', () => {
+  const f = accountFixture({ signedIn: [] });
+  try {
+    assert.throws(
+      () =>
+        transport.resolveCodexAccount({
+          env: { CODEX_ACCOUNT: 'work' },
+          registryPath: f.registryPath,
+        }),
+      (e) => e instanceof transport.CodexAccountError && /not signed in/.test(e.message),
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('resolveCodexAccount: a missing or malformed registry fails loudly and names the file', () => {
+  const missing = join(tmpdir(), `codex-account-missing-${process.pid}`, 'accounts.json');
+  assert.throws(
+    () => transport.resolveCodexAccount({ env: { CODEX_ACCOUNT: 'work' }, registryPath: missing }),
+    (e) => e instanceof transport.CodexAccountError && e.message.includes(missing),
+  );
+  const f = accountFixture({ registry: '{"version":2}' });
+  try {
+    assert.throws(
+      () =>
+        transport.resolveCodexAccount({
+          env: { CODEX_ACCOUNT: 'work' },
+          registryPath: f.registryPath,
+        }),
+      (e) => e instanceof transport.CodexAccountError && /no "accounts" map/.test(e.message),
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('resolveCodexAccount: an explicit CODEX_HOME wins and is left untouched', () => {
+  const env = { CODEX_HOME: '/launcher/home', CODEX_ACCOUNT: 'work' };
+  const res = transport.resolveCodexAccount({ env, registryPath: '/nonexistent/accounts.json' });
+  assert.equal(res.env, env);
+  assert.deepEqual(res.args, []);
+  assert.equal(res.source, 'codex-home');
+  assert.equal(res.home, '/launcher/home');
+  assert.equal(
+    transport.describeCodexAccount(res),
+    'codex account: CODEX_HOME=/launcher/home (set in the environment, so it wins); CODEX_ACCOUNT=work ignored',
+  );
+});
+
+test('resolveCodexAccount: the process env beats the env file, even when it is empty', () => {
+  const f = accountFixture({ signedIn: ['work', 'main'] });
+  try {
+    const fromFile = transport.resolveCodexAccount({
+      env: {},
+      fileEnv: { CODEX_ACCOUNT: 'work' },
+      registryPath: f.registryPath,
+    });
+    assert.equal(fromFile.account, 'work');
+    assert.equal(fromFile.source, 'env-file');
+    const processWins = transport.resolveCodexAccount({
+      env: { CODEX_ACCOUNT: 'main' },
+      fileEnv: { CODEX_ACCOUNT: 'work' },
+      registryPath: f.registryPath,
+    });
+    assert.equal(processWins.account, 'main');
+    assert.equal(processWins.source, 'process-env');
+    const emptyWins = transport.resolveCodexAccount({
+      env: { CODEX_ACCOUNT: '' },
+      fileEnv: { CODEX_ACCOUNT: 'work' },
+      registryPath: f.registryPath,
+    });
+    assert.equal(emptyWins.source, 'unset', 'CODEX_ACCOUNT= forces the default for one run');
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('codexAccountEnvFilePath: none unless configured; relative paths resolve against the main checkout', () => {
+  const main = resolve('/checkouts/main');
+  assert.equal(
+    transport.codexAccountEnvFilePath({
+      config: { codexAccountEnvFile: null },
+      mainCheckout: main,
+      env: {},
+    }),
+    null,
+  );
+  assert.equal(
+    transport.codexAccountEnvFilePath({
+      config: { codexAccountEnvFile: '../local.env' },
+      mainCheckout: main,
+      env: {},
+    }),
+    resolve(main, '../local.env'),
+  );
+  const absolute = resolve('/elsewhere/local.env');
+  assert.equal(
+    transport.codexAccountEnvFilePath({
+      config: { codexAccountEnvFile: absolute },
+      mainCheckout: main,
+      env: {},
+    }),
+    absolute,
+  );
+});
+
+test('codexAccountEnvFilePath: CODEX_ACCOUNT_ENV_FILE names the file for one run, beating the config', () => {
+  const override = resolve('/tmp-switch/switch.env');
+  assert.equal(
+    transport.codexAccountEnvFilePath({
+      config: { codexAccountEnvFile: '../local.env' },
+      mainCheckout: resolve('/checkouts/main'),
+      env: { CODEX_ACCOUNT_ENV_FILE: override },
+    }),
+    override,
+  );
+});
+
+// The production trigger, not a seam: a checkout from which git resolves no repository at all.
+// No `config`/`mainCheckout` is injected, so the real loadCoordConfig and git lookup run.
+test('codexAccountEnvFilePath: git cannot resolve the main checkout → loud; no file or an absolute one needs no git', () => {
+  const root = makeNoRepoRoot('codex-account-nogit-');
+  try {
+    writeFileSync(join(root, 'coord.config.json'), '{"codexAccountEnvFile": "../.env"}');
+    assert.throws(
+      () => transport.codexAccountEnvFilePath({ repoRoot: root, env: {} }),
+      (e) => e instanceof transport.CodexAccountError && /could not be resolved/.test(e.message),
+    );
+    const absolute = resolve(root, 'abs.env');
+    writeFileSync(
+      join(root, 'coord.config.json'),
+      JSON.stringify({ codexAccountEnvFile: absolute }),
+    );
+    assert.equal(
+      resolve(transport.codexAccountEnvFilePath({ repoRoot: root, env: {} })), // the config folds \ to /
+      absolute,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  const noKey = makeNoRepoRoot('codex-account-nokey-');
+  try {
+    writeFileSync(join(noKey, 'coord.config.json'), '{}');
+    assert.equal(transport.codexAccountEnvFilePath({ repoRoot: noKey, env: {} }), null);
+  } finally {
+    rmSync(noKey, { recursive: true, force: true });
+  }
+});
+
+// The same production path where git DOES resolve: a fresh repository is its own main checkout.
+test('codexAccountEnvFilePath: in a real repository the relative file resolves against its main checkout', () => {
+  const outer = mkdtempSync(join(tmpdir(), 'codex-account-git-'));
+  const repo = join(outer, 'repo');
+  try {
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q', repo]);
+    writeFileSync(join(repo, 'coord.config.json'), '{"codexAccountEnvFile": "../switch.env"}');
+    assert.equal(
+      transport.codexAccountEnvFilePath({ repoRoot: repo, env: {} }).toLowerCase(),
+      resolve(outer, 'switch.env').toLowerCase(),
+    );
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
+  }
+});
+
+// The shared vectors the Python twin (read_codex_account_file_env) runs too, so the two readers
+// provably pick the same account from the same file.
+test('readCodexAccountFileEnv: every shared env-file vector (the Python twin runs the same file)', () => {
+  const { cases } = JSON.parse(
+    readFileSync(
+      fileURLToPath(new URL('./codex-account-env-file-vectors.json', import.meta.url)),
+      'utf8',
+    ),
+  );
+  assert.ok(cases.length >= 20, 'non-vacuity: the vector file carries its cases');
+  const dir = mkdtempSync(join(tmpdir(), 'codex-account-vectors-'));
+  try {
+    for (const [i, c] of cases.entries()) {
+      const path = join(dir, `${i}.env`);
+      writeFileSync(path, Buffer.from(c.text, 'utf8'));
+      assert.deepEqual(transport.readCodexAccountFileEnv(path), c.expect, c.name);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readCodexAccountFileEnv: only the switch line leaves the file; absent file or line is none', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-account-envfile-'));
+  try {
+    const withLine = join(dir, 'with.env');
+    writeFileSync(withLine, 'OTHER_SECRET=abc\nCODEX_ACCOUNT=work\n');
+    assert.deepEqual(transport.readCodexAccountFileEnv(withLine), { CODEX_ACCOUNT: 'work' });
+    const withoutLine = join(dir, 'without.env');
+    writeFileSync(withoutLine, 'OTHER_SECRET=abc\n');
+    assert.deepEqual(transport.readCodexAccountFileEnv(withoutLine), {});
+    assert.deepEqual(transport.readCodexAccountFileEnv(join(dir, 'absent.env')), {});
+    assert.deepEqual(transport.readCodexAccountFileEnv(null), {});
+    assert.throws(
+      () =>
+        transport.readCodexAccountFileEnv(withLine, () => {
+          throw Object.assign(new Error('denied'), { code: 'EACCES' });
+        }),
+      (e) => e instanceof transport.CodexAccountError && /EACCES/.test(e.message),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveCodexAccount: the env file line picks the account when the process env is silent', () => {
+  const f = accountFixture();
+  const envFile = join(f.home, 'local.env');
+  try {
+    writeFileSync(envFile, 'CODEX_ACCOUNT=work\n');
+    const res = transport.resolveCodexAccount({
+      env: {},
+      fileEnv: transport.readCodexAccountFileEnv(envFile),
+      registryPath: f.registryPath,
+    });
+    assert.equal(res.account, 'work');
+    assert.equal(res.source, 'env-file');
+    assert.match(transport.describeCodexAccount(res), /^codex account: work \(/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+// The fake-codex trick gpt-review.test.mjs uses: runCodex's own first argv element is `exec`, so
+// `codexBin = process.execPath` with a FILE named `exec` in the cwd runs that file under node.
+function fakeCodexEcho() {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-account-run-'));
+  writeFileSync(
+    join(dir, 'exec'),
+    "'use strict';\n" +
+      'const args = process.argv.slice(2);\n' +
+      "process.stdin.on('data', () => {});\n" +
+      "process.stdin.on('end', () => {\n" +
+      "  require('fs').writeFileSync(args[args.indexOf('-o') + 1],\n" +
+      '    JSON.stringify({ args, home: process.env.CODEX_HOME ?? null }));\n' +
+      '  process.exit(0);\n' +
+      '});\n',
+  );
+  writeFileSync(join(dir, 'schema.json'), '{"type":"object"}');
+  return dir;
+}
+
+test('runCodex: an account resolution reaches the child as CODEX_HOME plus the file-store argv', async () => {
+  const dir = fakeCodexEcho();
+  try {
+    const call = (codexAccount) =>
+      transport.runCodex({
+        codexBin: process.execPath,
+        model: 'fake-model',
+        prompt: 'probe',
+        schemaPath: join(dir, 'schema.json'),
+        outFile: join(dir, 'out.json'),
+        cwd: dir,
+        liveness: false,
+        codexAccount,
+      });
+    const workHome = join(dir, 'work-home');
+    const picked = await call({
+      account: 'work',
+      home: workHome,
+      source: 'process-env',
+      env: { ...process.env, CODEX_HOME: workHome },
+      args: ['-c', 'cli_auth_credentials_store="file"'],
+    });
+    assert.equal(picked.error, undefined, String(picked.error));
+    assert.equal(picked.data.home, workHome);
+    assert.deepEqual(picked.data.args.slice(0, 2), ['-c', 'cli_auth_credentials_store="file"']);
+    const { CODEX_HOME: _drop, ...plainEnv } = process.env;
+    const plain = await call({
+      account: null,
+      home: null,
+      source: 'unset',
+      env: plainEnv,
+      args: [],
+    });
+    assert.equal(plain.error, undefined, String(plain.error));
+    assert.equal(plain.data.home, null);
+    assert.equal(plain.data.args[0], '-m', 'no account means argv exactly as before');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runCodex: a bad switch is returned as an error, never thrown and never spawned', async () => {
+  const saved = { account: process.env.CODEX_ACCOUNT, home: process.env.CODEX_HOME };
+  process.env.CODEX_ACCOUNT = `no-such-account-${process.pid}`;
+  delete process.env.CODEX_HOME;
+  try {
+    const res = await transport.runCodex({
+      codexBin: join(tmpdir(), 'never-spawned'),
+      model: 'm',
+      prompt: 'p',
+      schemaPath: 's',
+      outFile: join(tmpdir(), `never-${process.pid}.json`),
+      cwd: tmpdir(),
+      liveness: false,
+    });
+    assert.match(res.error, /^codex account: /);
+  } finally {
+    if (saved.account === undefined) delete process.env.CODEX_ACCOUNT;
+    else process.env.CODEX_ACCOUNT = saved.account;
+    if (saved.home !== undefined) process.env.CODEX_HOME = saved.home;
+  }
+});

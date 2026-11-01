@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { currentPlanIo, planDirEntries, readPlanText } from './plan-reader-io.mjs';
 // scripts/read-plan-stamps.mjs — the contracted plan-stamp reader (plan 2423).
 //
 // WHY THIS FILE EXISTS: plan 2396 consolidated the plan-frontmatter stamp read behind
@@ -25,7 +26,7 @@
 // values had to be normalized exactly the way the oracle normalizes them: `readFrontmatterScalar(...)`
 // (frontmatter-scoped, no byte window, CRLF-safe, trailing-inline-comment stripped) lower-cased,
 // `null` when absent. The retired skill's regex `/^execModel:\s*fable\b/m` disagreed with the oracle on a hand-decorated stamp
-// (`execModel: fable CONFIRMED — …`, `execModel: fable.`): the oracle calls those sonnet-lane,
+// (`execModel: fable CONFIRMED — …`, `execModel: fable.`): the oracle calls those claude-lane,
 // the regex called them fable. read-plan-stamps.test.mjs pins it.
 //
 // CITATION CORRECTED 2026-07-26 (plan 2488 review): this header and that test used to call those
@@ -43,7 +44,7 @@
 // the digit; the other three cite it by name (a read-plan-stamps.test.mjs regression test fails if
 // the bare count creeps back into either sibling file).
 //
-// `cloudExec` specifically routes through `readCloudExecStamp` (local-drain-filter.mjs) — the ONE
+// `cloudExec` specifically routes through `readCloudExecStamp` (build-index-lib.mjs) — the ONE
 // normalization `queue-drain.mjs` itself derives its value from — rather than a second
 // `readFrontmatterScalar(content, 'cloudExec')` call, so this reader cannot drift from the two
 // consumers that already share it.
@@ -84,8 +85,9 @@ import {
 // legal directive names) imports it from here rather than reaching past this module into
 // build-index-lib.mjs directly.
 export { PRIORITY_BY_DIRECTIVES };
-import { readCloudExecStamp, UNSET, NO_FRONTMATTER } from './local-drain-filter.mjs';
+import { readCloudExecStamp, UNSET, NO_FRONTMATTER } from './build-index-lib.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
+import { lsTreeBlobs, readBlobsBatched } from './batch-paths.mjs';
 
 const REPO_ROOT = repoRootFrom(path.dirname(fileURLToPath(import.meta.url)));
 export const DEFAULT_PLANS_ROOT = path.join(REPO_ROOT, 'docs', 'superpowers', 'plans');
@@ -157,19 +159,13 @@ export const DECORATED_EXECMODEL_VALUES_MEASURED = 44;
 // itself); the promotion-time REFUSAL for a `latent` product-family plan lives at
 // `move-plan.mjs`'s `assertEvidenceFloorOk`, not here — this reader only ever surfaces the
 // stamp for a consumer (`/ready-plans`, the drain oracle) to display.
-// `landGate` joined at plan 3295 — the per-plan LAND-GATE tier. Same shape as every scalar key
-// here (raw lower-cased frontmatter value, null when absent — and absent is the overwhelming
-// default: it means "use the environment default", which is once-per-land on a LOCAL land and
-// full-every-land on a cloud one). It is on the contract for `cloudEnv`'s reason: a human-facing
-// board row that cannot see the tier has no way to explain why one plan's land ran a diff-scoped
-// selection where its neighbour ran the full suite, short of opening the plan file — the
-// regex-in-the-consumer situation this reader exists to retire. The NORMALIZING read the land
-// spine itself gates on is `readLandGate()` below, not this raw scalar.
+// plan 5282: `landGate` / `landGateBy` (the per-plan land-gate tier, plan 3295 / 4341 / 4777) are
+// RETIRED with the land gates — an old plan body may still carry them; this reader ignores them.
 // `priorityBy` joined at plan 3999 — the provenance stamp `priority: high` now requires (see
 // PRIORITY_BY_DIRECTIVES / priorityStampProblem in build-index-lib.mjs for the vocabulary and
 // the write-time gate). Same shape as every scalar key here: the raw lower-cased frontmatter
 // value, null when absent. A board row showing `⚡` with no way to see WHO authorized it is the
-// same short-of-opening-the-file gap `landGate`/`cloudRepos` closed for their own axes.
+// same short-of-opening-the-file gap `cloudRepos` closed for its own axis.
 export const STAMP_KEYS = [
   'stage',
   'execModel',
@@ -180,19 +176,19 @@ export const STAMP_KEYS = [
   'priorityBy',
   'cloudRepos',
   'evidence',
-  'landGate',
   'lane',
+  // plan 4502 S1: the land spine's delivery fact on an ARCHIVED plan (`delivered` /
+  // `not-delivered`; null = legacy, no fact). Written only by close-out's recordDeliveryFact;
+  // the blocker gate itself reads it through blocked-by-lib's readDeliveryFact.
+  'delivery',
+  // Ordered flow list, kept as a scalar for display (e.g. '[cards]' or '[holdout, apply]').
+  'approvalGates',
 ];
 
-// The ONE stampable `landGate` value (plan 3295). A closed vocabulary of exactly one member is
-// deliberate: the tier exists to OPT OUT of the environment default, and "no stamp" already means
-// the default — so a second spelling for the default would only create a way to disagree with it.
-export const LAND_GATE_SELECTIVE = 'selective';
-
-// The ONE stampable `lane` value (plan 3967) — the opt-in review-round fastlane. Same closed-
-// vocabulary shape as LAND_GATE_SELECTIVE and the same reason: the axis exists to opt OUT of the
+// The ONE stampable `lane` value (plan 3967) — the opt-in review-round fastlane. A closed
+// vocabulary of one member, for this reason: the axis exists to opt OUT of the
 // default review-round cap, so a second spelling for "no stamp" would only invite disagreement
-// with it. NOTE: this is a DIFFERENT axis from `execModel`'s sonnet/fable/sol "lane" — several
+// with it. NOTE: this is a DIFFERENT axis from `execModel`'s claude/sol "lane" — several
 // board renderers (ready-board.mjs, in-progress-board.mjs) already use the bare word "lane" for
 // the execution lane; this stamp's frontmatter key happens to share the English word but not the
 // vocabulary or the code path.
@@ -207,7 +203,7 @@ export function readPlanStamps(content) {
   const out = {};
   for (const key of STAMP_KEYS) {
     if (key === 'cloudExec') {
-      // The ONE cloudExec normalization (local-drain-filter.mjs), collapsed to the null-means-
+      // The ONE cloudExec normalization (build-index-lib.mjs), collapsed to the null-means-
       // absent shape exactly as queue-drain.mjs collapses it.
       const stamp = readCloudExecStamp(text);
       out[key] = stamp === UNSET || stamp === NO_FRONTMATTER ? null : stamp;
@@ -246,33 +242,8 @@ export function readPlanStamps(content) {
   return out;
 }
 
-// The NORMALIZED land-gate tier for ONE plan file's content (plan 3295) — `'selective'` or `null`.
-//
-// Why this exists beside `readPlanStamps().landGate`, which reads the same key: the two answer
-// different questions on purpose. The STAMP_KEYS scalar reports what is WRITTEN (whatever
-// lower-cased string the frontmatter carries), which is what a board renderer wants to show. This
-// one reports what the land gate will DO, and the gate has exactly one non-default behaviour — so
-// every value that is not the stampable one collapses to `null` = "the environment default"
-// (LOCAL: once-per-land; cloud: full every land). A typo (`landGate: selektive`), a retired tier
-// name, or a hand-decorated value must NEVER half-honour the tier: a plan whose author meant
-// `selective` and mistyped it lands under the default, which is the SAFE direction (more testing,
-// not less). The inverse — treating any non-empty value as "selective" — would silently downgrade
-// a land's gate on a typo, which is the failure this narrowing exists to prevent.
-//
-// Reads through `readFrontmatterScalar` like every other stamp: frontmatter-scoped, no byte
-// window, CRLF-safe, trailing-inline-comment stripped (so `landGate: selective # plan 3295`
-// reads as the tier). Tolerant of a null/empty/undefined `content` because the spine calls it on
-// a plan file it may not have found.
-export function readLandGate(content) {
-  if (!content) return null;
-  const raw = readFrontmatterScalar(String(content), 'landGate');
-  const value = raw ? raw.trim().toLowerCase() : '';
-  return value === LAND_GATE_SELECTIVE ? LAND_GATE_SELECTIVE : null;
-}
-
 // The NORMALIZED review-round lane for ONE plan file's content (plan 3967) — `'fast'` or `null`.
-// Mirrors readLandGate exactly, on the same reasoning: `fast` is the only stampable value, so a
-// typo, a retired lane name, or a hand-decorated value all collapse to `null` = the default
+// `fast` is the only stampable value, so a typo, a retired lane name, or a hand-decorated value all collapse to `null` = the default
 // review-round cap, never a half-honoured fastlane. The SAFE direction on a mis-stamp is the
 // default (more review rounds, not fewer).
 export function readLane(content) {
@@ -303,6 +274,16 @@ export function readLane(content) {
 // of a second hand-rolled, one-level-only scan. `isPlanFile` is narrowed to the id's own filename
 // pattern so the walk never has to classify every OTHER plan file in the tree.
 export function readLaneById(repoRoot, planId, { plansRoot } = {}) {
+  if (!repoRoot || !String(planId ?? '').trim()) return null;
+  if (!plansRoot) {
+    const io = currentPlanIo(repoRoot);
+    const id = String(planId ?? '').trim();
+    const paths = io
+      .list('docs/superpowers/plans', { recursive: true })
+      .filter((p) => p.split('/').pop().startsWith(`${id}-`) && p.endsWith('.md'));
+    if (paths.length > 1) throw new Error(`Ambiguous plan ${id}: ${paths.join(', ')}`);
+    return paths.length ? readLane(readPlanText(io, paths[0])) : null;
+  }
   try {
     const id = String(planId ?? '').trim();
     if (!id) return null;
@@ -351,17 +332,51 @@ export function readLaneById(repoRoot, planId, { plansRoot } = {}) {
 // transiently exists in TWO folders (a parallel session mid-`move-plan`) resolves deterministically
 // — last folder in sorted order wins — instead of depending on readdir order, which differs across
 // filesystems. Which of the two you get is arbitrary either way; that it is REPRODUCIBLE is not.
-// `readFile` is injectable for the same reason local-drain-filter.mjs's `stampFor` injects it:
+// `readFile` is injectable for the same reason queue-drain local view's `stampFor` injects it:
 // the mid-walk race below is untestable otherwise (you cannot schedule a deletion between a
 // readdir and a readFileSync from a test).
-export function collectPlanStamps({
+// The ONE plan-file predicate the stamp walk uses (a `.md` with a digit-led basename), shared with
+// collectPlanStampsAtRef's pre-filter so the two cannot drift.
+export const isStampPlanFile = (name) => name.endsWith('.md') && /^\d+/.test(name);
+
+export function collectPlanStamps(options = {}) {
+  if (options.io) return collectPlanStampsFromIo(options.io, options);
+  if (!options.root && !options.readdir && !options.readFile && !options.rootExists) {
+    return collectPlanStampsFromIo(currentPlanIo(REPO_ROOT), options);
+  }
+  return collectPlanStampsLegacy(options);
+}
+
+export function collectPlanStampsFromIo(io, { includeArchive = false, onRead } = {}) {
+  const root = 'docs/superpowers/plans';
+  return collectPlanStampsLegacy({
+    root,
+    includeArchive,
+    rootExists: () => io.exists(root),
+    readdir: (segments) => planDirEntries(io, [root, ...segments].join('/')),
+    readFile: (full) => {
+      const rel = String(full).replace(/\\/g, '/');
+      const body = readPlanText(io, rel);
+      onRead?.(full, body);
+      return body;
+    },
+  });
+}
+
+function collectPlanStampsLegacy({
   root = DEFAULT_PLANS_ROOT,
   includeArchive = false,
   readFile = (p) => readFileSync(p, 'utf8'),
+  // plan 5291: the two seams `collectPlanStampsAtRef` uses to run THIS SAME walk over a git
+  // tree instead of the working tree. `readdir(segments)` returns Dirent-like entries for the
+  // directory at `segments` under `root`; `rootExists()` is the wrong-cwd guard. Defaults are
+  // today's filesystem behaviour, byte for byte.
+  readdir = null,
+  rootExists = () => existsSync(root),
 } = {}) {
-  if (!existsSync(root)) {
+  if (!rootExists()) {
     // A silent `{}` here reads exactly like "the board is empty" to every caller — and the most
-    // likely cause is a wrong cwd, the same systematic failure local-drain-filter.mjs's
+    // likely cause is a wrong cwd, the same systematic failure queue-drain local view's
     // wrong-cwd discrimination exists to stop masquerading as ordinary churn.
     throw new Error(
       `read-plan-stamps: plans root does not exist: ${root} — run from the repo (or pass --root).`,
@@ -378,17 +393,19 @@ export function collectPlanStamps({
     // concurrent `move-plan` can empty (and a close-out can remove) a folder between the
     // parent's readdir and this one. The ROOT itself is not tolerated — that is the
     // wrong-cwd case existsSync above already turns into a loud throw.
-    readdir: (segments) => {
-      try {
-        return readdirSync(path.join(root, ...segments), { withFileTypes: true });
-      } catch (e) {
-        const code = (e && e.code) || 'UNKNOWN';
-        if (segments.length && (code === 'ENOENT' || code === 'ENOTDIR')) return [];
-        throw e;
-      }
-    },
+    readdir:
+      readdir ??
+      ((segments) => {
+        try {
+          return readdirSync(path.join(root, ...segments), { withFileTypes: true });
+        } catch (e) {
+          const code = (e && e.code) || 'UNKNOWN';
+          if (segments.length && (code === 'ENOENT' || code === 'ENOTDIR')) return [];
+          throw e;
+        }
+      }),
     includeArchive,
-    isPlanFile: (name) => name.endsWith('.md') && /^\d+/.test(name),
+    isPlanFile: isStampPlanFile,
   });
   for (const { statusFolder: folder, category, basename: name, rel } of entries) {
     const id = name.match(/^(\d+)/)[1];
@@ -406,7 +423,7 @@ export function collectPlanStamps({
       // Skip it, the same "race with a concurrent archive move — skip, stay conservative"
       // queue-drain.mjs's readArchivedIds takes.
       //
-      // DISCRIMINATED, not swallowed (local-drain-filter.mjs's stampFor precedent): only the
+      // DISCRIMINATED, not swallowed (queue-drain local view's stampFor precedent): only the
       // vanished-path errnos are the race. Any OTHER errno — EACCES, EISDIR, EBUSY — is a
       // real defect, and a reader that quietly reports a plan as absent because it could not
       // be READ is the silent-misreport class this whole plan exists to kill. Those throw.
@@ -421,6 +438,92 @@ export function collectPlanStamps({
     stamps[id] = { ...readPlanStamps(content), path: fullPath, folder, category };
   }
   return stamps;
+}
+
+// plan 5291: the same stamp map as collectPlanStamps, read from a git REF's tree instead of the
+// working tree — so a board reading `origin/master` (as the drain oracle does) never goes stale
+// behind a lagging local checkout. ONE `ls-tree` lists the plans dir and ONE batched
+// `cat-file --batch` reads every body; the virtual readdir below feeds collectPlanStamps's own
+// `walkPlanTree` walk, so the status-folder / category / archive-exclusion / sorted-order
+// semantics are shared, not re-implemented.
+//
+// `path` on each entry is the REPO-RELATIVE path of the plan at `ref` (`relDir` joined with the
+// plan's in-tree path, OS separators) — not a file that exists on disk. Only plan blobs
+// the walk would visit are read, and a listed blob that cannot be read THROWS (no race on a ref).
+export function collectPlanStampsAtRef(options = {}) {
+  if (options.current || (!Object.hasOwn(options, 'ref') && !options._exec))
+    return collectPlanStampsFromIo(
+      currentPlanIo(options.repoRoot ?? REPO_ROOT, {
+        ...(options.planSha && { plansSha: options.planSha }),
+        ...(options.policyRef && { policyRef: options.policyRef }),
+      }),
+      options,
+    );
+  return collectPlanStampsHistorical(options);
+}
+
+function collectPlanStampsHistorical({
+  repoRoot,
+  ref = 'origin/master',
+  relDir = 'docs/superpowers/plans',
+  includeArchive = false,
+  _exec,
+  // Optional `(fullPath, body)` observer called with every body read (`fullPath` is the entry's
+  // `path`), so a caller needing the bytes as well as the stamps (the land-only view) sees
+  // exactly what the stamps were judged on.
+  onRead,
+} = {}) {
+  const opts = _exec ? { _exec } : {};
+  const blobs = lsTreeBlobs(repoRoot, ref, relDir, opts);
+  const prefix = relDir.replace(/\/+$/, '') + '/';
+  const dirs = new Map([['', new Map()]]); // dir (posix, plans-relative) -> Map<name, 'dir'|'file'>
+  const indexByFull = new Map();
+  const shas = [];
+  // The ROOT exists when the ref carries ANY blob under it — judged before the plan-file and
+  // archive filters below, so an archive-only (or plan-free) tree reads as empty, never as a
+  // missing plans root.
+  let rootHasBlobs = false;
+  for (const { sha, path: p } of blobs) {
+    if (!p.startsWith(prefix)) continue;
+    rootHasBlobs = true;
+    const parts = p.slice(prefix.length).split('/');
+    // Request only blobs the walk can use: a plan file (the walk's own predicate), and nothing
+    // under the top-level `archive/` unless asked (walkPlanTree's archive exclusion).
+    if (!isStampPlanFile(parts[parts.length - 1])) continue;
+    if (parts.length > 1 && parts[0] === 'archive' && !includeArchive) continue;
+    let dir = '';
+    for (let i = 0; i < parts.length - 1; i++) {
+      const next = dir ? `${dir}/${parts[i]}` : parts[i];
+      dirs.get(dir).set(parts[i], 'dir');
+      if (!dirs.has(next)) dirs.set(next, new Map());
+      dir = next;
+    }
+    dirs.get(dir).set(parts[parts.length - 1], 'file');
+    indexByFull.set(path.join(relDir, ...parts), shas.length);
+    shas.push(sha);
+  }
+  const bodies = readBlobsBatched(repoRoot, shas, opts);
+  return collectPlanStamps({
+    root: relDir,
+    includeArchive,
+    rootExists: () => rootHasBlobs,
+    readdir: (segments) =>
+      [...(dirs.get(segments.join('/')) ?? new Map())].map(([name, kind]) => ({
+        name,
+        isDirectory: () => kind === 'dir',
+        isFile: () => kind === 'file',
+      })),
+    readFile: (full) => {
+      const body = bodies[indexByFull.get(full)];
+      // An immutable ref has no move race, so a missing object is a real defect (a partial
+      // fetch, a corrupt store) — throw loudly, never the ENOENT the walker would skip.
+      if (body == null) {
+        throw new Error(`read-plan-stamps: blob for ${full} is missing from the object store`);
+      }
+      onRead?.(full, body);
+      return body;
+    },
+  });
 }
 
 // --- CLI --------------------------------------------------------------------
@@ -462,7 +565,15 @@ export function main(argv = process.argv.slice(2), { log = console.log } = {}) {
     log(USAGE);
     return;
   }
-  log(JSON.stringify(collectPlanStamps(opts), null, 2));
+  log(
+    JSON.stringify(
+      argv.includes('--root')
+        ? collectPlanStamps(opts)
+        : collectPlanStamps({ includeArchive: opts.includeArchive }),
+      null,
+      2,
+    ),
+  );
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {

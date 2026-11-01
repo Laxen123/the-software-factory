@@ -31,8 +31,7 @@
 //
 // Fails OPEN: an empty/malformed payload, or any dispatcher-level error, prints nothing.
 
-import { fileURLToPath } from 'node:url';
-import { runHookCli } from './lib/loader-common.mjs';
+import { runIfMain } from './lib/loader-common.mjs';
 import { runGuards } from './lib/hook-dispatch.mjs';
 
 // Claude Code's `"if": "Bash(git *)"` condition, as this repo measured it (commit
@@ -61,7 +60,11 @@ export const PRETOOL_GUARDS = [
     load: () => import('./hand-rolled-step-guard.mjs'),
   },
   { name: 'bash-shape-guard', matcher: 'Bash', load: () => import('./bash-shape-guard.mjs') },
-  { name: 'land-timeout-guard', matcher: 'Bash', load: () => import('./land-timeout-guard.mjs') },
+  {
+    name: 'gate-output-truncation-guard',
+    matcher: 'Bash',
+    load: () => import('./gate-output-truncation-guard.mjs'),
+  },
   {
     name: 'main-checkout-rebase-guard',
     matcher: 'Bash',
@@ -109,11 +112,4 @@ export function evaluateHook(payload, { guards = PRETOOL_GUARDS, ...opts } = {})
   return runGuards(payload, guards, opts);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  try {
-    await runHookCli(evaluateHook);
-  } catch {
-    // fail open — a tool hook must never break the turn
-  }
-  process.exit(0);
-}
+await runIfMain(import.meta.url, evaluateHook);

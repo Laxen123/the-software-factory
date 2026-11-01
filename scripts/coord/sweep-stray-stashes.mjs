@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { gitExec } from './child-env.mjs';
+import { EMPTY_TREE_OID } from './coord-refs.mjs';
 // scripts/sweep-stray-stashes.mjs — clean up orphaned WIP stashes left on the
 // shared `.git` (plan 230 Task 4).
 //
@@ -18,15 +20,8 @@
 //   node scripts/sweep-stray-stashes.mjs            # act: drop subsumed, surface the rest
 //   node scripts/sweep-stray-stashes.mjs --dry-run  # report only, change nothing
 
-import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import {
-  GIT_MAXBUFFER,
-  STASH_LIST_ARGS,
-  SWEEP_SURFACED_EXIT,
-  parseStashList,
-} from './coord-git.mjs';
-import { gitRepoIsolatedEnv } from './child-env.mjs';
+import { STASH_LIST_ARGS, SWEEP_SURFACED_EXIT, parseStashList } from './coord-git.mjs';
 
 // A stash subject is "stray" if it's an auto WIP (`WIP on <branch>: …`) or one
 // of our named pre-yield stashes (`… wip-<slug>-<ts>`).
@@ -38,19 +33,12 @@ export function isStrayStash(subject) {
 // orphan-autostash guard (land-lib.mjs) and this sweep share ONE format + parser.
 
 function git(dir, args, opts = {}) {
-  // plan 850: `git stash show -p` of a stash snapshotting a large working tree can exceed the
-  // 1MB execFileSync default → ENOBUFS. Match the spine's shared GIT_MAXBUFFER (a caller can override).
-  return execFileSync('git', ['-C', dir, ...args], {
-    encoding: 'utf8',
-    maxBuffer: GIT_MAXBUFFER,
-    env: gitRepoIsolatedEnv(),
-    ...opts,
-  });
+  return gitExec(dir, args, opts);
 }
 
 // git's canonical empty-tree object id — what a `--include-untracked` ^3 parent
 // resolves to when nothing was untracked at park time.
-const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+const EMPTY_TREE_SHA = EMPTY_TREE_OID;
 
 // True if the stash's TRACKED changes are already present in HEAD — i.e. dropping it
 // loses nothing. Two guards keep it safe (plan 1108):

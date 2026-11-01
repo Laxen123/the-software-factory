@@ -1,6 +1,8 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // name-pair of a genuinely new module
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +39,9 @@ import {
   validatePastCapReason,
 } from './review-round-cap.mjs';
 import { endRefOf } from './git-range.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
@@ -1643,6 +1648,72 @@ test('resolveReviewTargetBranch: the DEFAULT invocation shape charges a real sib
       worktree.replace(/\\/g, '/').toLowerCase(),
     );
     assert.equal(planIdFromSlug(planSlugFromBranch(result.branch)), '3527');
+  } finally {
+    repo.g('worktree', 'remove', '--force', worktree);
+    repo.cleanup();
+  }
+});
+
+test('resolveReviewTargetBranch: detached MAIN hunts its sibling but detached linked worktree stays its own target', () => {
+  // The shape plan 3545's own probes never covered: no branch token, launched from a REAL main
+  // checkout sitting on master, with a plan worktree checked out beside it.
+  const repo = makeRepo();
+  const worktree = join(repo.dir, 'sibling-worktree');
+  try {
+    writeFileSync(join(repo.dir, 'initial.txt'), 'initial\n');
+    repo.g('add', 'initial.txt');
+    repo.g('commit', '-qm', 'initial');
+    writeFileSync(join(repo.dir, 'second.txt'), 'second\n');
+    repo.g('add', 'second.txt');
+    repo.g('commit', '-qm', 'second');
+    // plan 3618 round 2 finding 5475c1: the hunt only fires when the main checkout's OWN diff
+    // against the resolved base is empty. Point a same-shaped `origin/master` ref at the
+    // current HEAD — this main checkout carries no unpushed work of its own, which is the
+    // realistic precondition for ever reaching the hunt at all (the real Workflow's own diff
+    // materialization would otherwise be non-empty and never call this resolver). The pre-round-
+    // 2 version of this test instead relied on the HEAD~1 last-resort fallback, which is
+    // trivially non-empty against ANY current HEAD and so can never satisfy this precondition.
+    repo.g('update-ref', 'refs/remotes/origin/master', 'HEAD');
+    repo.g('worktree', 'add', '-q', '-b', 'worktree-3527-SOL-cap', worktree);
+    writeFileSync(join(worktree, 'change.txt'), 'change\n');
+    execFileSync('git', ['-C', worktree, 'add', 'change.txt'], { encoding: 'utf8' });
+    execFileSync(
+      'git',
+      [
+        '-C',
+        worktree,
+        '-c',
+        'user.name=Review Test',
+        '-c',
+        'user.email=review@test.invalid',
+        'commit',
+        '-qm',
+        'sibling work',
+      ],
+      { encoding: 'utf8' },
+    );
+    repo.g('switch', '--detach');
+    const result = resolveReviewTargetBranch({
+      tokens: [],
+      cwd: repo.dir,
+      allowSiblingHunt: true,
+    });
+    assert.equal(result.status, 'resolved');
+    assert.equal(result.branch, 'worktree-3527-SOL-cap');
+    // git's own porcelain output may normalize separators/casing differently from Node's
+    // path.join on Windows — compare normalized rather than byte-for-byte.
+    assert.equal(
+      result.path.replace(/\\/g, '/').toLowerCase(),
+      worktree.replace(/\\/g, '/').toLowerCase(),
+    );
+    assert.equal(planIdFromSlug(planSlugFromBranch(result.branch)), '3527');
+    execFileSync('git', ['-C', worktree, 'switch', '--detach'], { encoding: 'utf8' });
+    const linked = resolveReviewTargetBranch({ tokens: [], cwd: worktree, allowSiblingHunt: true });
+    assert.equal(linked.status, 'current');
+    assert.equal(
+      linked.path.replace(/\\/g, '/').toLowerCase(),
+      worktree.replace(/\\/g, '/').toLowerCase(),
+    );
   } finally {
     repo.g('worktree', 'remove', '--force', worktree);
     repo.cleanup();

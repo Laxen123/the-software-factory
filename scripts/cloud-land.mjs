@@ -4,6 +4,13 @@
 // relocated (plan 3962), so skills and runbooks name the flat scripts/ path like every other
 // coord CLI.
 import { main } from './coord/cloud-land.mjs';
+import { importOptional } from './coord/optional-import.mjs';
+// plan 4629: inject the project advisory here so coord imports obey Rule 3. Optional, so a
+// checkout without the project layer (the coord kit) still runs the hand-off.
+const seams = await importOptional(
+  new URL('./project/land-seams.mjs', import.meta.url),
+  () => import('./project/land-seams.mjs'),
+);
 
 try {
   // ASSIGN ONLY A NUMBER. Two entry-point contracts are live in this tree: a `main` that
@@ -11,7 +18,9 @@ try {
   // A bare `process.exitCode = await main(...)` silently RESETS the second kind to 0 - which
   // turned compute-push-diff.mjs's `--drain-status-only` "no" into a "yes" and skipped the
   // pre-push gate battery on a push carrying real code (plan 3962 Phase 2).
-  const code = await main(process.argv.slice(2));
+  const code = await main(process.argv.slice(2), {
+    handoffAdvisories: (ctx) => [seams?.handoffLiveCheckLine?.(ctx)].filter(Boolean),
+  });
   if (typeof code === 'number') process.exitCode = code;
 } catch (e) {
   console.error('cloud-land:', e?.message ?? e);

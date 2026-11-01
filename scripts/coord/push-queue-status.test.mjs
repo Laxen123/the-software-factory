@@ -8,7 +8,7 @@
 // which other live sessions own).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -20,6 +20,9 @@ import {
   classifyPushCmd,
 } from './push-queue-status.mjs';
 import { DEFAULT_CONCURRENCY } from './test-queue.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const CLI = resolve(import.meta.dirname, 'push-queue-status.mjs');
 const NOW = Date.parse('2026-07-13T19:30:00.000Z');
@@ -142,6 +145,29 @@ test('summarize: the waiting list is ordered by tier, then FIFO', () => {
     'high first, then the two lows in arrival order',
   );
   assert.equal(s.testQueue.waiting[0].tier, 'high');
+});
+
+// Plan 4249 r3: the holders/waiting split keys on (host, pid), the queue's admission identity, so
+// a waiter on another host that happens to share a running holder's pid is listed as WAITING.
+test('summarize: a same-pid waiter on another host is listed as waiting, not as a holder', () => {
+  const s = summarize({
+    batteryEntry: undefined,
+    tickets: [
+      { ...ticket(42, 300, { label: 'holder', host: 'box-a' }), startedRunning: NOW - 300_000 },
+      ticket(42, 10, { label: 'waiter', host: 'box-b' }),
+    ],
+    processes: null,
+    now: NOW,
+    concurrency: 1,
+  });
+  assert.deepEqual(
+    s.testQueue.holders.map((t) => t.label),
+    ['holder'],
+  );
+  assert.deepEqual(
+    s.testQueue.waiting.map((t) => t.label),
+    ['waiter'],
+  );
 });
 
 test('summarize: a long-RUNNING low holder keeps its own tier — the guard is waiting-only', () => {
@@ -914,4 +940,20 @@ test('plan 2734 round 6: subcommand + mode flags survive the shapes each review 
   // The real flags still mean what they mean.
   assert.equal(classifyPushCmd(`git push --tags origin`, br), 'other');
   assert.equal(classifyPushCmd(`git push --all origin`, br), 'indeterminate');
+});
+
+test('scanProcesses counts both the legacy shell and the exec node runner in its CIM query', () => {
+  const result = scanProcesses({
+    _platform: 'win32',
+    _exec: (_cmd, args) => {
+      const query = args.at(-1);
+      assert.match(
+        query,
+        /\(\$_.Name -eq 'sh.exe' -and \$_.CommandLine -like '\*pre-push\*'\) -or \(\$_.Name -eq 'node.exe' -and \$_.CommandLine -like '\*push-guards-runner.mjs\*'\)/,
+      );
+      return '{"hooks":2,"rlt":0,"nt":0,"pushes":[]}';
+    },
+  });
+  assert.equal(result.prePushHooks, 2);
+  assert.equal(summarize({ tickets: [], processes: result, now: NOW }).busy, true);
 });

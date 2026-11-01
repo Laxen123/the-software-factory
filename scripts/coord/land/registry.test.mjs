@@ -15,35 +15,35 @@ import {
   normalizeEntry,
   buildRegistry,
   buildRegistries,
-  selectPrepGates,
   runLandSeams,
   runContextExtras,
   runStepRegistry,
-  PREP_GATE_STAGES,
-  prepGateStage,
-  prepGateRunsInPrepPass,
   optionalEntryKeys,
-  PREP_GATE_LIFECYCLES,
 } from './registry.mjs';
 
 const src = (entries, where = 'test') => [{ where, entries }];
 
 // ── the point roster ──────────────────────────────────────────────────────────────────────────
 
-test('EXTENSION_POINTS is the five-point roster and is frozen', () => {
+// plan 5282: four points — `prepGates` (the land's test gates) is retired with the land's test run.
+test('EXTENSION_POINTS is the four-point roster and is frozen', () => {
   assert.deepEqual(
     [...EXTENSION_POINTS],
-    ['contextExtras', 'landSeams', 'prepGates', 'postMerge', 'closeOutExtras'],
+    ['contextExtras', 'landSeams', 'postMerge', 'closeOutExtras'],
   );
   assert.ok(Object.isFrozen(EXTENSION_POINTS));
   for (const p of EXTENSION_POINTS) assert.equal(isExtensionPoint(p), true);
   assert.equal(isExtensionPoint('prepGate'), false);
+  assert.equal(isExtensionPoint('prepGates'), false, 'plan 5282 retired the prepGates point');
   assert.equal(isExtensionPoint(''), false);
 });
 
 test('an unknown point name is refused, naming the valid set', () => {
   assert.throws(() => buildRegistry('gates', []), /unknown extension point "gates"/);
-  assert.throws(() => buildRegistry('gates', []), /contextExtras, landSeams, prepGates/);
+  assert.throws(
+    () => buildRegistry('gates', []),
+    /contextExtras, landSeams, postMerge, closeOutExtras/,
+  );
   assert.throws(() => buildRegistries({ nope: [] }), /sources names "nope"/);
 });
 
@@ -51,28 +51,28 @@ test('an unknown point name is refused, naming the valid set', () => {
 
 test('normalizeEntry requires a name, a finite order, and the point-required functions', () => {
   const run = () => ({ ok: true });
-  assert.throws(() => normalizeEntry('prepGates', null, 'm.mjs'), /is not an object/);
-  assert.throws(() => normalizeEntry('prepGates', [], 'm.mjs'), /is not an object/);
+  assert.throws(() => normalizeEntry('postMerge', null, 'm.mjs'), /is not an object/);
+  assert.throws(() => normalizeEntry('postMerge', [], 'm.mjs'), /is not an object/);
   assert.throws(
-    () => normalizeEntry('prepGates', { order: 1, run }, 'm.mjs'),
+    () => normalizeEntry('postMerge', { order: 1, run }, 'm.mjs'),
     /no non-empty "name"/,
   );
   assert.throws(
-    () => normalizeEntry('prepGates', { name: '  ', order: 1, run }, 'm.mjs'),
+    () => normalizeEntry('postMerge', { name: '  ', order: 1, run }, 'm.mjs'),
     /no non-empty "name"/,
   );
   assert.throws(
-    () => normalizeEntry('prepGates', { name: 'build', run }, 'm.mjs'),
+    () => normalizeEntry('postMerge', { name: 'build', run }, 'm.mjs'),
     /needs a finite numeric "order"/,
   );
   for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, '2.6', null]) {
     assert.throws(
-      () => normalizeEntry('prepGates', { name: 'build', order: bad, run }, 'm.mjs'),
+      () => normalizeEntry('postMerge', { name: 'build', order: bad, run }, 'm.mjs'),
       /needs a finite numeric "order"/,
     );
   }
   assert.throws(
-    () => normalizeEntry('prepGates', { name: 'build', order: 2.6 }, 'm.mjs'),
+    () => normalizeEntry('postMerge', { name: 'build', order: 2.6 }, 'm.mjs'),
     /must define run\(\) as a function/,
   );
   assert.throws(
@@ -83,8 +83,8 @@ test('normalizeEntry requires a name, a finite order, and the point-required fun
 
 test('every error names WHERE the entry came from — the plugin module, not just the entry', () => {
   assert.throws(
-    () => normalizeEntry('prepGates', { name: 'x', order: 1 }, 'scripts/project/land-gates.mjs'),
-    /scripts\/project\/land-gates\.mjs/,
+    () => normalizeEntry('postMerge', { name: 'x', order: 1 }, 'scripts/project/deploy.mjs'),
+    /scripts\/project\/deploy\.mjs/,
   );
 });
 
@@ -94,13 +94,11 @@ test('an unknown key is refused rather than silently ignored', () => {
   assert.throws(
     () =>
       normalizeEntry(
-        'prepGates',
+        'postMerge',
         {
           name: 'mobile',
           order: 2.66,
           run: () => ({ ok: true }),
-          lifecycle: 'custom',
-          step: () => {},
           appliesTo: () => true,
         },
         'm.mjs',
@@ -109,107 +107,13 @@ test('an unknown key is refused rather than silently ignored', () => {
   );
 });
 
-test('optional keys are type-checked; chunkable is the one boolean', () => {
-  const base = {
-    name: 'g',
-    order: 1,
-    run: () => ({ ok: true }),
-    lifecycle: 'custom',
-    step: () => {},
-  };
-  assert.throws(
-    () => normalizeEntry('prepGates', { ...base, applies: 'yes' }, 'm.mjs'),
-    /non-function "applies"/,
-  );
-  assert.throws(
-    () => normalizeEntry('prepGates', { ...base, cacheKey: 42 }, 'm.mjs'),
-    /non-function "cacheKey"/,
-  );
-  assert.throws(
-    () => normalizeEntry('prepGates', { ...base, chunkable: 'true' }, 'm.mjs'),
-    /non-boolean "chunkable"/,
-  );
-  // plan 3961 T3.5b: `passCacheGate` is a STRING, unlike `cacheKey` (a function) — the two look
-  // similar enough to invite conflating them, so both directions are pinned: a non-string is
-  // refused, and a real string round-trips.
-  assert.throws(
-    () => normalizeEntry('prepGates', { ...base, passCacheGate: 42 }, 'm.mjs'),
-    /non-string "passCacheGate"/,
-  );
-  assert.throws(
-    () => normalizeEntry('prepGates', { ...base, passCacheGate: '' }, 'm.mjs'),
-    /non-string "passCacheGate"/,
-  );
-  assert.equal(
-    normalizeEntry('prepGates', { ...base, passCacheGate: 'next-build' }, 'm.mjs').passCacheGate,
-    'next-build',
-  );
-  // undefined optional keys are fine, and chunkable:false is a real value not an absence
-  assert.equal(
-    normalizeEntry('prepGates', { ...base, chunkable: false }, 'm.mjs').chunkable,
-    false,
-  );
-});
-
-test('plan 4042 D-M12: provesGate is a function, like select/reclassify/remainder/invalidatedBy', () => {
-  const base = {
-    name: 'g',
-    order: 1,
-    run: () => ({ ok: true }),
-    lifecycle: 'custom',
-    step: () => {},
-  };
-  assert.throws(
-    () => normalizeEntry('prepGates', { ...base, provesGate: true }, 'm.mjs'),
-    /non-function "provesGate"/,
-  );
-  const provesGate = (result) => result.verified === true;
-  assert.equal(
-    normalizeEntry('prepGates', { ...base, provesGate }, 'm.mjs').provesGate,
-    provesGate,
-  );
-});
-
-test('optionalEntryKeys exposes exactly POINT_SHAPES optional list, and never the live array', () => {
-  // gates-core.mjs's relay (plan 4042) derives its allowlist from this accessor instead of
-  // hand-listing field names a second time — this pins the contract that accessor relies on.
-  const keys = optionalEntryKeys('prepGates');
-  for (const expected of [
-    'applies',
-    'cacheKey',
-    'passCacheGate',
-    'chunkable',
-    'stage',
-    'prepPass',
-    'select',
-    'reclassify',
-    'provesGate',
-    'seams',
-  ]) {
-    assert.ok(
-      keys.includes(expected),
-      `expected optionalEntryKeys('prepGates') to include "${expected}"`,
-    );
-  }
-  // plan 4056 (the seam fold) gave landSeams three optional fields of its own; seams-core.mjs's
-  // relay derives its allowlist from this same accessor, exactly as gates-core.mjs's does.
-  assert.deepEqual(optionalEntryKeys('landSeams').sort(), ['applies', 'markerFamily', 'seamCode']);
-  assert.deepEqual(optionalEntryKeys('contextExtras'), ['applies']);
-  // a caller mutating the returned array must not touch what a later call sees
-  keys.push('bogus');
-  assert.ok(!optionalEntryKeys('prepGates').includes('bogus'));
-  assert.throws(() => optionalEntryKeys('nope'), /unknown extension point "nope"/);
-});
-
 test('normalizeEntry stamps `where` and does not mutate the caller"s object', () => {
   const raw = {
     name: 'g',
     order: 1,
     run: () => ({ ok: true }),
-    lifecycle: 'custom',
-    step: () => {},
   };
-  const norm = normalizeEntry('prepGates', raw, 'm.mjs');
+  const norm = normalizeEntry('postMerge', raw, 'm.mjs');
   assert.equal(norm.where, 'm.mjs');
   assert.equal('where' in raw, false);
 });
@@ -221,12 +125,10 @@ test('entries sort by order ascending, across sources, regardless of source orde
     name,
     order,
     run: () => ({ ok: true }),
-    lifecycle: 'custom',
-    step: () => {},
   });
   // vetapp's real shape: project gates interleave with core ones, and the project source is
   // appended AFTER the core one — the case registration order alone cannot express.
-  const built = buildRegistry('prepGates', [
+  const built = buildRegistry('postMerge', [
     { where: 'core', entries: [g('build', 2.6), g('scripts-battery', 2.662)] },
     { where: 'project', entries: [g('price-trust', 2.59), g('mobile', 2.66), g('pytest', 2.661)] },
   ]);
@@ -256,11 +158,9 @@ test('equal order keys keep registration order (stable) — a golden cannot flap
     name,
     order: 5,
     run: () => ({ ok: true }),
-    lifecycle: 'custom',
-    step: () => {},
   });
   const names = () =>
-    buildRegistry('prepGates', [{ where: 'core', entries: [g('a'), g('b'), g('c'), g('d')] }]).map(
+    buildRegistry('postMerge', [{ where: 'core', entries: [g('a'), g('b'), g('c'), g('d')] }]).map(
       (e) => e.name,
     );
   assert.deepEqual(names(), ['a', 'b', 'c', 'd']);
@@ -272,12 +172,10 @@ test('duplicate names are refused, naming both sources', () => {
     name,
     order,
     run: () => ({ ok: true }),
-    lifecycle: 'custom',
-    step: () => {},
   });
   assert.throws(
     () =>
-      buildRegistry('prepGates', [
+      buildRegistry('postMerge', [
         { where: 'core', entries: [g('build', 2.6)] },
         { where: 'project/land-gates.mjs', entries: [g('build', 9)] },
       ]),
@@ -287,7 +185,7 @@ test('duplicate names are refused, naming both sources', () => {
 
 test('a source that is not an array is refused', () => {
   assert.throws(
-    () => buildRegistry('prepGates', [{ where: 'p.mjs', entries: { name: 'x' } }]),
+    () => buildRegistry('postMerge', [{ where: 'p.mjs', entries: { name: 'x' } }]),
     /source p\.mjs did not provide an array/,
   );
 });
@@ -296,94 +194,24 @@ test('a source that is not an array is refused', () => {
 
 test('buildRegistries: every point present, a missing point is EMPTY not an error', () => {
   const regs = buildRegistries({
-    prepGates: src([
+    postMerge: src([
       {
         name: 'build',
         order: 2.6,
         run: () => ({ ok: true }),
-        lifecycle: 'custom',
-        step: () => {},
       },
     ]),
   });
   for (const p of EXTENSION_POINTS) assert.ok(Array.isArray(regs[p]), `${p} missing`);
-  assert.equal(regs.prepGates.length, 1);
+  assert.equal(regs.postMerge.length, 1);
   assert.deepEqual(regs.landSeams, []);
   assert.deepEqual(regs.closeOutExtras, []);
 });
 
-test('buildRegistries with NO sources at all yields five empty registries', () => {
+test('buildRegistries with NO sources at all yields four empty registries', () => {
   // The config-less repo: it registers nothing and must still build.
   const regs = buildRegistries();
   for (const p of EXTENSION_POINTS) assert.deepEqual(regs[p], []);
-});
-
-// ── selectPrepGates ───────────────────────────────────────────────────────────────────────────
-
-test('selectPrepGates: no applies() means always applies; order is preserved', () => {
-  const gates = buildRegistry('prepGates', [
-    {
-      where: 'core',
-      entries: [
-        {
-          name: 'always',
-          order: 1,
-          run: () => ({ ok: true }),
-          lifecycle: 'custom',
-          step: () => {},
-        },
-        {
-          name: 'never',
-          order: 2,
-          applies: () => false,
-          run: () => ({ ok: true }),
-          lifecycle: 'custom',
-          step: () => {},
-        },
-        {
-          name: 'frontend',
-          order: 3,
-          applies: (diff) => diff.some((f) => f.startsWith('frontend/')),
-          run: () => ({ ok: true }),
-          lifecycle: 'custom',
-          step: () => {},
-        },
-      ],
-    },
-  ]);
-  assert.deepEqual(
-    selectPrepGates(gates, ['frontend/src/app/page.tsx'], {}).map((g) => g.name),
-    ['always', 'frontend'],
-  );
-  assert.deepEqual(
-    selectPrepGates(gates, ['scripts/x.mjs'], {}).map((g) => g.name),
-    ['always'],
-  );
-});
-
-test('selectPrepGates passes BOTH the diff and the ctx to applies()', () => {
-  const seen = [];
-  const gates = buildRegistry('prepGates', [
-    {
-      where: 'core',
-      entries: [
-        {
-          name: 'g',
-          order: 1,
-          applies: (diff, ctx) => {
-            seen.push([diff, ctx]);
-            return true;
-          },
-          run: () => ({ ok: true }),
-          lifecycle: 'custom',
-          step: () => {},
-        },
-      ],
-    },
-  ]);
-  const ctx = { slug: 's' };
-  selectPrepGates(gates, ['a.mjs'], ctx);
-  assert.deepEqual(seen, [[['a.mjs'], ctx]]);
 });
 
 // ── runLandSeams ──────────────────────────────────────────────────────────────────────────────
@@ -683,305 +511,29 @@ test('runStepRegistry honours applies() with the diff it is given', async () => 
 
 // ── the whole thing, once, in the shape the spine will use it ─────────────────────────────────
 
-test('end to end: core + project sources build the five registries the spine consults', async () => {
+test('end to end: core + project sources build the four registries the spine consults', async () => {
   const regs = buildRegistries({
     contextExtras: src([{ name: 'seed-lane', order: 1, run: () => ({ lane: 'seed' }) }], 'project'),
-    prepGates: [
-      {
-        where: 'core',
-        entries: [
-          {
-            name: 'build',
-            order: 2.6,
-            run: () => ({ ok: true }),
-            lifecycle: 'custom',
-            step: () => {},
-          },
-        ],
-      },
+    landSeams: [
+      { where: 'core', entries: [{ name: 'review', order: 2.5, check: () => ({ ok: true }) }] },
       {
         where: 'project',
-        entries: [
-          {
-            name: 'price-trust',
-            order: 2.59,
-            run: () => ({ ok: true }),
-            lifecycle: 'custom',
-            step: () => {},
-          },
-          {
-            name: 'mobile',
-            order: 2.66,
-            chunkable: true,
-            run: () => ({ ok: true }),
-            lifecycle: 'custom',
-            step: () => {},
-          },
-        ],
+        entries: [{ name: 'status-flip', order: 2.67, check: () => ({ ok: true }) }],
       },
     ],
-    landSeams: src([{ name: 'review', order: 2.5, check: () => ({ ok: true }) }], 'core'),
     postMerge: src([{ name: 'deploy', order: 1, run: () => {} }], 'project'),
     closeOutExtras: src([{ name: 'wiki-sweep', order: 1, run: () => {} }], 'project'),
   });
 
   assert.deepEqual(
-    regs.prepGates.map((g) => g.name),
-    ['price-trust', 'build', 'mobile'],
+    regs.landSeams.map((g) => g.name),
+    ['review', 'status-flip'],
   );
-  assert.equal(regs.prepGates.find((g) => g.name === 'mobile').chunkable, true);
-  assert.equal(regs.prepGates.find((g) => g.name === 'build').chunkable, undefined);
-
   const ctx = runContextExtras(regs.contextExtras, { slug: 's' }, []);
   assert.equal(ctx.lane, 'seed');
   assert.equal(runLandSeams(regs.landSeams, ctx).ok, true);
-  assert.deepEqual(
-    selectPrepGates(regs.prepGates, [], ctx).map((g) => g.name),
-    ['price-trust', 'build', 'mobile'],
-  );
   assert.equal((await runStepRegistry(regs.postMerge, ctx)).length, 1);
   assert.equal((await runStepRegistry(regs.closeOutExtras, ctx, { bestEffort: true }))[0].ok, true);
-});
-
-// ── the `prepPass` axis (prepGates only) ──────────────────────────────────────────────────────
-//
-// plan 3961 T1d. `stage` says WHERE in a land a gate runs; `prepPass` says whether the out-of-band
-// `--prep` pre-pass covers it at all. Today exactly one preflight-stage gate declines (vetapp's
-// price-trust gate is land-only), and before this axis existed that fact lived only in a comment
-// and in the shape of a hard-coded array inside runPrepGates.
-
-test('prepPass defaults to true and only false declines the prep pass', () => {
-  const base = {
-    name: 'g',
-    order: 1,
-    run: () => ({ ok: true }),
-    lifecycle: 'custom',
-    step: () => {},
-  };
-  assert.equal(prepGateRunsInPrepPass(normalizeEntry('prepGates', base, 'm.mjs')), true);
-  assert.equal(
-    prepGateRunsInPrepPass(normalizeEntry('prepGates', { ...base, prepPass: true }, 'm.mjs')),
-    true,
-  );
-  assert.equal(
-    prepGateRunsInPrepPass(normalizeEntry('prepGates', { ...base, prepPass: false }, 'm.mjs')),
-    false,
-  );
-});
-
-test('prepPass must be a boolean — a truthy string is a bug, not a yes', () => {
-  const base = { name: 'g', order: 1, run: () => ({ ok: true }) };
-  assert.throws(
-    () => normalizeEntry('prepGates', { ...base, prepPass: 'false' }, 'm.mjs'),
-    /has a non-boolean "prepPass"/,
-  );
-  // The sibling boolean key keeps its own name in the same message.
-  assert.throws(
-    () => normalizeEntry('prepGates', { ...base, chunkable: 1 }, 'm.mjs'),
-    /has a non-boolean "chunkable"/,
-  );
-});
-
-test('prepPass is a prepGates-only key — other points reject it as unknown', () => {
-  assert.throws(
-    () =>
-      buildRegistry(
-        'landSeams',
-        src([{ name: 's', order: 1, prepPass: true, check: () => ({ ok: true }) }]),
-      ),
-    /unknown key\(s\) prepPass/,
-  );
-});
-
-test('selectPrepGates { prepPassOnly } drops the land-only gates, and composes with stage', () => {
-  // The real roster shape at T1d: price-trust (2.59) is preflight-stage but land-only, and sorts
-  // BEFORE the core build gate — so a prep pass that forgot to drop it would not merely run an
-  // extra gate, it would run it FIRST.
-  const gates = buildRegistry(
-    'prepGates',
-    src([
-      {
-        name: 'price-trust',
-        order: 2.59,
-        prepPass: false,
-        run: () => ({ ok: true }),
-        lifecycle: 'custom',
-        step: () => {},
-      },
-      {
-        name: 'build',
-        order: 2.6,
-        run: () => ({ ok: true }),
-        lifecycle: 'custom',
-        step: () => {},
-      },
-      {
-        name: 'scripts-battery',
-        order: 2.662,
-        run: () => ({ ok: true }),
-        lifecycle: 'custom',
-        step: () => {},
-      },
-      { name: 'prettier-drift', order: 3.5, stage: 'lane-merge', run: () => ({ ok: true }) },
-    ]),
-  );
-  assert.deepEqual(
-    selectPrepGates(gates, [], {}, { stage: 'preflight' }).map((g) => g.name),
-    ['price-trust', 'build', 'scripts-battery'],
-  );
-  assert.deepEqual(
-    selectPrepGates(gates, [], {}, { stage: 'preflight', prepPassOnly: true }).map((g) => g.name),
-    ['build', 'scripts-battery'],
-  );
-  // prepPassOnly alone spans every stage — the two options compose rather than one implying the
-  // other, which is why the lane-merge gate (declaring no prepPass) stays in THIS selection even
-  // though the real pre-pass, which asks for the preflight stage, never sees it. See
-  // prepGateRunsInPrepPass's SCOPE note: on a non-preflight gate the `true` default is not a claim
-  // that the pre-pass runs it (gpt-review ebfa7d).
-  assert.deepEqual(
-    selectPrepGates(gates, [], {}, { prepPassOnly: true }).map((g) => g.name),
-    ['build', 'scripts-battery', 'prettier-drift'],
-  );
-  // Default is the whole roster — omitting the option must never quietly mean "true".
-  assert.equal(selectPrepGates(gates, [], {}).length, 4);
-});
-
-test('selectPrepGates REFUSES a non-boolean prepPassOnly instead of coercing it', () => {
-  // Same reason as the unknown-stage refusal below: a caller passing a string has a bug, and
-  // silently reading it as `true` drops gates without a word.
-  const gates = buildRegistry(
-    'prepGates',
-    src([
-      {
-        name: 'g',
-        order: 1,
-        run: () => ({ ok: true }),
-        lifecycle: 'custom',
-        step: () => {},
-      },
-    ]),
-  );
-  assert.throws(
-    () => selectPrepGates(gates, [], {}, { prepPassOnly: 'yes' }),
-    /prepPassOnly must be a boolean/,
-  );
-  assert.equal(selectPrepGates(gates, [], {}, { prepPassOnly: false }).length, 1);
-});
-
-// ── the `stage` axis (prepGates only) ─────────────────────────────────────────────────────────
-
-test('PREP_GATE_STAGES is the three-stage roster and is frozen', () => {
-  assert.deepEqual([...PREP_GATE_STAGES], ['preflight', 'lane-merge', 'deploy-wall']);
-  assert.ok(Object.isFrozen(PREP_GATE_STAGES));
-});
-
-test('stage defaults to preflight and validates against the enum', () => {
-  const base = { name: 'g', order: 1, run: () => ({ ok: true }) };
-  assert.equal(
-    prepGateStage(
-      normalizeEntry('prepGates', { ...base, lifecycle: 'custom', step: () => {} }, 'm.mjs'),
-    ),
-    'preflight',
-  );
-  assert.equal(
-    prepGateStage(normalizeEntry('prepGates', { ...base, stage: 'deploy-wall' }, 'm.mjs')),
-    'deploy-wall',
-  );
-  assert.throws(
-    () => normalizeEntry('prepGates', { ...base, stage: 'preFlight' }, 'm.mjs'),
-    /has stage "preFlight" — expected one of: preflight, lane-merge, deploy-wall/,
-  );
-  assert.throws(
-    () => normalizeEntry('prepGates', { ...base, stage: '' }, 'm.mjs'),
-    /expected one of: preflight, lane-merge, deploy-wall/,
-  );
-});
-
-test('stage is a prepGates-only key — other points reject it as unknown', () => {
-  assert.throws(
-    () =>
-      normalizeEntry(
-        'landSeams',
-        { name: 's', order: 1, stage: 'preflight', check: () => ({ ok: true }) },
-        'm.mjs',
-      ),
-    /unknown key\(s\) stage/,
-  );
-});
-
-test('selectPrepGates filters by stage, and omitting stage returns every stage', () => {
-  // The real roster shape: three stages, and the caller is a different phase of the spine each
-  // time. Ordering is preserved within a stage.
-  const gates = buildRegistry('prepGates', [
-    {
-      where: 'core',
-      entries: [
-        {
-          name: 'build',
-          order: 2.6,
-          run: () => ({ ok: true }),
-          lifecycle: 'custom',
-          step: () => {},
-        },
-        {
-          name: 'scripts-battery',
-          order: 2.662,
-          run: () => ({ ok: true }),
-          lifecycle: 'custom',
-          step: () => {},
-        },
-        { name: 'prettier-drift', order: 3.5, stage: 'lane-merge', run: () => ({ ok: true }) },
-      ],
-    },
-    {
-      where: 'project',
-      entries: [
-        {
-          name: 'price-trust',
-          order: 2.59,
-          run: () => ({ ok: true }),
-          lifecycle: 'custom',
-          step: () => {},
-        },
-        { name: 'market-copy', order: 4, stage: 'deploy-wall', run: () => ({ ok: true }) },
-      ],
-    },
-  ]);
-  assert.deepEqual(
-    selectPrepGates(gates, [], {}, { stage: 'preflight' }).map((g) => g.name),
-    ['price-trust', 'build', 'scripts-battery'],
-  );
-  assert.deepEqual(
-    selectPrepGates(gates, [], {}, { stage: 'lane-merge' }).map((g) => g.name),
-    ['prettier-drift'],
-  );
-  assert.deepEqual(
-    selectPrepGates(gates, [], {}, { stage: 'deploy-wall' }).map((g) => g.name),
-    ['market-copy'],
-  );
-  // no stage filter = the whole roster, which is what a gatesProven roster consumer wants
-  assert.equal(selectPrepGates(gates, [], {}).length, 5);
-});
-
-test('stage and applies() compose — both must pass', () => {
-  const gates = buildRegistry('prepGates', [
-    {
-      where: 'core',
-      entries: [
-        {
-          name: 'build',
-          order: 1,
-          applies: (diff) => diff.some((f) => f.startsWith('frontend/')),
-          run: () => ({ ok: true }),
-          lifecycle: 'custom',
-          step: () => {},
-        },
-      ],
-    },
-  ]);
-  assert.equal(selectPrepGates(gates, ['scripts/a.mjs'], {}, { stage: 'preflight' }).length, 0);
-  assert.equal(selectPrepGates(gates, ['frontend/a.tsx'], {}, { stage: 'preflight' }).length, 1);
-  assert.equal(selectPrepGates(gates, ['frontend/a.tsx'], {}, { stage: 'lane-merge' }).length, 0);
 });
 
 // ── review round 1 fixes ──────────────────────────────────────────────────────────────────────
@@ -1134,54 +686,16 @@ test('bestEffort also catches a throw from applies(), not just from run()', asyn
   await assert.rejects(() => runStepRegistry(steps, {}), /applies blew up/);
 });
 
-test('selectPrepGates REFUSES an unknown stage instead of silently selecting nothing', () => {
-  // Finding 2212df: a typo'd stage at a spine call site returned [] — i.e. every gate silently
-  // skipped, which is the exact failure mode this module's header calls the one with no symptom.
-  const gates = buildRegistry('prepGates', [
-    {
-      where: 'core',
-      entries: [
-        {
-          name: 'build',
-          order: 1,
-          run: () => ({ ok: true }),
-          lifecycle: 'custom',
-          step: () => {},
-        },
-      ],
-    },
-  ]);
-  assert.throws(
-    () => selectPrepGates(gates, [], {}, { stage: 'preFlight' }),
-    /selectPrepGates: unknown stage "preFlight"/,
-  );
-  assert.throws(() => selectPrepGates(gates, [], {}, { stage: '' }), /unknown stage/);
-  // null/omitted still means "every stage"
-  assert.equal(selectPrepGates(gates, [], {}, { stage: null }).length, 1);
-  assert.equal(selectPrepGates(gates, [], {}).length, 1);
-});
-
 test('a source missing its `entries` key is refused, not read as empty', () => {
   // Finding a572d8: `source?.entries ?? []` meant a typo'd key ({ where, gates: [...] }) silently
   // registered nothing.
   assert.throws(
-    () => buildRegistry('prepGates', [{ where: 'p.mjs' }]),
+    () => buildRegistry('postMerge', [{ where: 'p.mjs' }]),
     /source p\.mjs has no "entries"/,
   );
-  assert.throws(() => buildRegistry('prepGates', [null]), /has no "entries"/);
+  assert.throws(() => buildRegistry('postMerge', [null]), /has no "entries"/);
   // an explicitly EMPTY array stays legal — that is a real "this module registers nothing"
-  assert.deepEqual(buildRegistry('prepGates', [{ where: 'p.mjs', entries: [] }]), []);
-});
-
-test('EXTENSION_POINTS lists landSeams BEFORE prepGates — the order the spine runs them', () => {
-  // Finding 2040f1: the roster claimed to be "the order the spine consults them" while listing
-  // prepGates first. Since plan 3499 every seam (2.5, 2.55, 2.67, 2.672, 2.68) runs BEFORE every
-  // preflight gate (2.59, 2.6, 2.66, 2.661, 2.662), so the claim was backwards.
-  const i = (p) => EXTENSION_POINTS.indexOf(p);
-  assert.ok(i('contextExtras') < i('landSeams'), 'context is computed before the seams read it');
-  assert.ok(i('landSeams') < i('prepGates'), 'cheap paperwork seams run before the slow gates');
-  assert.ok(i('prepGates') < i('postMerge'));
-  assert.ok(i('postMerge') < i('closeOutExtras'));
+  assert.deepEqual(buildRegistry('postMerge', [{ where: 'p.mjs', entries: [] }]), []);
 });
 
 // ── review round 2 fixes ──────────────────────────────────────────────────────────────────────
@@ -1190,22 +704,6 @@ test('an async applies() is REFUSED everywhere — a Promise predicate is always
   // Round 2 (cc6ae9/aa3f53/8dfd76/fbf2e7): round 1 refused a thenable from check()/run() but left
   // applies() alone, and `!somePromise` is always false — so an async predicate silently made its
   // gate/extra/step ALWAYS apply. applies() is synchronous everywhere, by contract.
-  const gates = buildRegistry('prepGates', [
-    {
-      where: 'p.mjs',
-      entries: [
-        {
-          name: 'g',
-          order: 1,
-          applies: async () => false,
-          run: () => ({ ok: true }),
-          lifecycle: 'custom',
-          step: () => {},
-        },
-      ],
-    },
-  ]);
-  assert.throws(() => selectPrepGates(gates, [], {}), /applies\(\)[\s\S]*returned a Promise/);
 
   const extras = buildRegistry('contextExtras', [
     {
@@ -1265,9 +763,9 @@ test('refusing a thenable does not leave it as an UNHANDLED rejection', async ()
 
 // ── T2.10 closing sweep: the core carries no project-specific noun in its COMMENTS ──────────────
 //
-// plan 3961's whole point is that scripts/coord/land/** stays generic — a project's mobile /
-// per-file-test / price-trust / market-copy gates register through coord.config.json plugins, and
-// this directory never names them. That discipline is easy to lose one comment at a time (a
+// plan 3961's whole point is that scripts/coord/land/** stays generic — project-specific
+// entries register through the project registration module, and this directory never names them.
+// That discipline is easy to lose one comment at a time (a
 // worked example creeping back in to explain "why", a copy-pasted paragraph from the plan body),
 // so this pins it: every non-test `.mjs` file directly under this directory (never `__golden__/`,
 // which is data, and never `*.test.mjs`, which legitimately exercises project-shaped fixtures) is
@@ -1399,44 +897,11 @@ test('scripts/coord/land/*.mjs comments name no project-specific noun (plan 3961
 // is parsed and checked for an identifier it REFERENCES but never declares, imports, or gets from
 // a JS/Node global — a forgotten rewrite of this shape always leaves exactly one of those behind.
 //
-// This gate needs a real JS parser, and acorn is not a declared dependency of this repo. Two
-// routes, tried in order, and the order is the point: `acorn` BY NAME first, so a checkout that
-// declares it (this repo once it does, or another project adopting this directory as a generic
-// coord kit) resolves it directly and owns its own version; then, only as a fallback, the edge
-// this repo actually has today — frontend -> eslint -> espree -> acorn, no hardcoded store path
-// and no version pinned here.
-//
-// Resolved lazily INSIDE the test, never at module load. At module scope a broken link would be
-// a top-level throw that takes this WHOLE file down, including the no-project-noun gate above —
-// which is one of plan 3961's acceptance criteria. A parser this gate cannot find must fail this
-// gate alone, and say what to install.
-//
-// The fallback edge is the reason to keep this honest: a core module's test reaching through
-// `frontend/` is exactly the coupling this plan exists to remove, so it is a stopgap, not the
-// design. Declaring acorn at the root retires the fallback and the whole comment with it.
+// Load the declared root parser lazily so a missing install fails only this gate.
 async function loadAcorn() {
-  const here = createRequire(import.meta.url);
-  const fromAcornPkg = (req) => {
-    const pkg = req.resolve('acorn/package.json');
-    return import(pathToFileURL(join(dirname(pkg), 'dist/acorn.mjs')).href);
-  };
-  try {
-    return await fromAcornPkg(here);
-  } catch {
-    /* not declared here; fall through to the edge this repo has today */
-  }
-  try {
-    const frontend = createRequire(new URL('../../../frontend/package.json', import.meta.url));
-    const eslint = createRequire(frontend.resolve('eslint/package.json'));
-    const espree = createRequire(eslint.resolve('espree/package.json'));
-    return await fromAcornPkg(espree);
-  } catch (e) {
-    throw new Error(
-      'this gate needs a JS parser and could not resolve acorn — neither by name from this ' +
-        'directory nor through frontend -> eslint -> espree. Install it (`pnpm add -Dw acorn`) ' +
-        `or run the workspace install first. Underlying error: ${e?.message || e}`,
-    );
-  }
+  const req = createRequire(import.meta.url);
+  const pkg = req.resolve('acorn/package.json');
+  return import(pathToFileURL(join(dirname(pkg), 'dist/acorn.mjs')).href);
 }
 
 // Node/JS globals the core modules may reference without a local binding. Kept short and
@@ -1703,121 +1168,4 @@ test('plan 4056: membership of markerFamily.key is NOT the registry’s check �
 
 test('plan 4056: optionalEntryKeys("landSeams") reports the three fields, so a relay derives its allowlist instead of copying one', () => {
   assert.deepEqual(optionalEntryKeys('landSeams').sort(), ['applies', 'markerFamily', 'seamCode']);
-});
-
-// ── plan 4056 (the gate fold): `lifecycle` + `step`, and why the requirement is STAGE-SCOPED ──
-//
-// The two fields are what let the preflight driver execute registered entries instead of calling
-// five project step functions by name. They are REQUIRED on a preflight-stage prepGate and
-// REFUSED at every other stage, and both halves are errors rather than conventions:
-//
-//   - Missing at preflight: the driver would have nothing to call, so the gate would silently
-//     never run — this module's header calls that the failure mode with no symptom.
-//   - Present elsewhere: only the preflight driver reads them. A lane-merge gate is driven from
-//     the post-rebase step and a deploy-wall gate from the deploy wall's own table, so a `step`
-//     declared there is a capability nothing calls — the D-M17 shape ("a declaration nothing
-//     checks is not a contract") that plan 4042 deleted two fields for.
-//
-// The alternative considered and rejected was one contract for all seven registered entries. It
-// forces `prettier-drift` and `market-copy` to declare a step their own drivers never read, which
-// is dishonest; making it honest means rewiring the deploy wall, which is out of this plan's
-// scope. Scoping the requirement and ENFORCING the scope keeps the declaration true everywhere.
-
-const preflightGate = (over = {}) => ({
-  name: 'g',
-  order: 1,
-  run: () => ({ ok: true }),
-  lifecycle: 'custom',
-  step: () => {},
-  ...over,
-});
-
-test('plan 4056: a preflight-stage prepGate MUST declare lifecycle and step', () => {
-  for (const missing of ['lifecycle', 'step']) {
-    const entry = preflightGate();
-    delete entry[missing];
-    assert.throws(
-      () => normalizeEntry('prepGates', entry, 'w'),
-      new RegExp(`runs at stage "preflight" and must declare "${missing}"`),
-      `a preflight gate with no ${missing} must be an error, not a gate the driver skips`,
-    );
-  }
-  // The default matters as much as the explicit value: `stage` defaults to preflight, so an entry
-  // that declares NO stage is subject to the same requirement.
-  const noStage = preflightGate();
-  delete noStage.lifecycle;
-  assert.throws(
-    () => normalizeEntry('prepGates', noStage, 'w'),
-    /runs at stage "preflight" and must declare "lifecycle"/,
-  );
-});
-
-test('plan 4056: lifecycle is an ENUM — the driver dispatches off it, so an unknown value is refused', () => {
-  assert.deepEqual([...PREP_GATE_LIFECYCLES], ['generic', 'custom']);
-  for (const value of ['Generic', 'shared', '', true, null, 0]) {
-    assert.throws(
-      () => normalizeEntry('prepGates', preflightGate({ lifecycle: value }), 'w'),
-      /has lifecycle .* expected one of: generic, custom/,
-      `lifecycle ${JSON.stringify(value)} must be refused`,
-    );
-  }
-  for (const value of PREP_GATE_LIFECYCLES) {
-    assert.equal(
-      normalizeEntry('prepGates', preflightGate({ lifecycle: value }), 'w').lifecycle,
-      value,
-    );
-  }
-});
-
-test('plan 4056: step must be a FUNCTION — the driver calls it', () => {
-  // Refused by the ordinary optional-key type check (every optional key that is neither a
-  // declared boolean/string/enum nor one of the shaped objects must be a function), which is why
-  // the stage-scoped block below it checks only presence: a name spelled as a string would
-  // otherwise register a gate whose step the driver cannot call.
-  assert.throws(
-    () => normalizeEntry('prepGates', preflightGate({ step: 'runTheGate' }), 'w'),
-    /has a non-function "step"/,
-  );
-});
-
-test('plan 4056: a NON-preflight prepGate must declare NEITHER — nothing there would ever call one', () => {
-  for (const stage of ['lane-merge', 'deploy-wall']) {
-    // Both together, and each alone: a half-declaration is the same defect.
-    assert.throws(
-      () => normalizeEntry('prepGates', preflightGate({ stage }), 'w'),
-      new RegExp(`runs at stage "${stage}" and must NOT declare lifecycle/step`),
-    );
-    const onlyStep = preflightGate({ stage });
-    delete onlyStep.lifecycle;
-    assert.throws(
-      () => normalizeEntry('prepGates', onlyStep, 'w'),
-      new RegExp(`runs at stage "${stage}" and must NOT declare step`),
-    );
-    // …and the bare entry at that stage is FINE, which is what keeps prettier-drift/market-copy
-    // registrable exactly as they are today.
-    const bare = { name: 'g', order: 1, stage, run: () => ({ ok: true }) };
-    assert.equal(normalizeEntry('prepGates', bare, 'w').stage, stage);
-  }
-});
-
-test('plan 4056: the requirement is prepGates-only — no other extension point grows a step', () => {
-  // A landSeam/contextExtra/postMerge entry is unaffected, and spelling `step` at one of them is
-  // still the ordinary unknown-key error rather than this plan's stage message.
-  assert.equal(
-    normalizeEntry('landSeams', { name: 's', order: 1, check: () => ({}) }, 'w').name,
-    's',
-  );
-  assert.throws(
-    () => normalizeEntry('postMerge', { name: 'p', order: 1, run: () => {}, step: () => {} }, 'w'),
-    /has unknown key\(s\) step/,
-  );
-});
-
-test('plan 4056: optionalEntryKeys("prepGates") reports both new fields, so a relay derives them instead of copying a list', () => {
-  // gates-core.mjs builds its `RELAYABLE_FIELDS` allowlist FROM this call — a field added here and
-  // forgotten there would be silently dropped off every core-registered entry, which is exactly
-  // what happened to the seam fold's three fields on `coreSeams` before it gained the same relay.
-  const keys = optionalEntryKeys('prepGates');
-  assert.ok(keys.includes('lifecycle'), 'lifecycle must be relayable to a core-registered entry');
-  assert.ok(keys.includes('step'), 'step must be relayable to a core-registered entry');
 });

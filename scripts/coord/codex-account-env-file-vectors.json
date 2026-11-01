@@ -1,0 +1,122 @@
+{
+  "_about": "Plan 5588: the ONE set of vectors both Codex account env-file readers must agree on. scripts/coord/codex-transport.test.mjs runs every case through readCodexAccountFileEnv (JS) and the project's Python twin of the reader runs the same file. `text` is written to a file byte for byte (UTF-8); `expect` is the reader's result: {} when there is no switch line, else {\"CODEX_ACCOUNT\": value}. Add a case here, never in one suite only.",
+  "cases": [
+    { "name": "plain", "text": "CODEX_ACCOUNT=work\n", "expect": { "CODEX_ACCOUNT": "work" } },
+    {
+      "name": "no trailing newline",
+      "text": "CODEX_ACCOUNT=work",
+      "expect": { "CODEX_ACCOUNT": "work" }
+    },
+    { "name": "empty file", "text": "", "expect": {} },
+    { "name": "no switch line", "text": "OTHER=1\nSECRET=abc\n", "expect": {} },
+    { "name": "empty value", "text": "CODEX_ACCOUNT=\n", "expect": { "CODEX_ACCOUNT": "" } },
+    {
+      "name": "double quotes",
+      "text": "CODEX_ACCOUNT=\"work\"\n",
+      "expect": { "CODEX_ACCOUNT": "work" }
+    },
+    {
+      "name": "single quotes",
+      "text": "CODEX_ACCOUNT='work'\n",
+      "expect": { "CODEX_ACCOUNT": "work" }
+    },
+    { "name": "quoted empty", "text": "CODEX_ACCOUNT=\"\"\n", "expect": { "CODEX_ACCOUNT": "" } },
+    {
+      "name": "spaces kept inside quotes",
+      "text": "CODEX_ACCOUNT=\" work \"\n",
+      "expect": { "CODEX_ACCOUNT": " work " }
+    },
+    {
+      "name": "unmatched quote kept",
+      "text": "CODEX_ACCOUNT=\"work\n",
+      "expect": { "CODEX_ACCOUNT": "\"work" }
+    },
+    {
+      "name": "mixed quotes kept",
+      "text": "CODEX_ACCOUNT=\"work'\n",
+      "expect": { "CODEX_ACCOUNT": "\"work'" }
+    },
+    {
+      "name": "export prefix",
+      "text": "export CODEX_ACCOUNT=work\n",
+      "expect": { "CODEX_ACCOUNT": "work" }
+    },
+    {
+      "name": "export prefix with tab",
+      "text": "export\tCODEX_ACCOUNT=work\n",
+      "expect": { "CODEX_ACCOUNT": "work" }
+    },
+    {
+      "name": "export glued to the key is a different key",
+      "text": "exportCODEX_ACCOUNT=work\n",
+      "expect": {}
+    },
+    {
+      "name": "whitespace around key, equals and value",
+      "text": " \tCODEX_ACCOUNT \t= work \t\n",
+      "expect": { "CODEX_ACCOUNT": "work" }
+    },
+    {
+      "name": "export, spaces and quotes together",
+      "text": "export  CODEX_ACCOUNT = 'work' \n",
+      "expect": { "CODEX_ACCOUNT": "work" }
+    },
+    { "name": "comment line is ignored", "text": "# CODEX_ACCOUNT=work\n", "expect": {} },
+    {
+      "name": "indented comment line is ignored",
+      "text": "  # CODEX_ACCOUNT=work\n",
+      "expect": {}
+    },
+    {
+      "name": "inline comment is part of the value",
+      "text": "CODEX_ACCOUNT=work # note\n",
+      "expect": { "CODEX_ACCOUNT": "work # note" }
+    },
+    {
+      "name": "CRLF line endings",
+      "text": "A=1\r\nCODEX_ACCOUNT=work\r\nB=2\r\n",
+      "expect": { "CODEX_ACCOUNT": "work" }
+    },
+    {
+      "name": "CRLF with quotes",
+      "text": "CODEX_ACCOUNT=\"work\"\r\n",
+      "expect": { "CODEX_ACCOUNT": "work" }
+    },
+    {
+      "name": "duplicate key, last wins",
+      "text": "CODEX_ACCOUNT=first\nCODEX_ACCOUNT=second\n",
+      "expect": { "CODEX_ACCOUNT": "second" }
+    },
+    {
+      "name": "duplicate key, last empty wins",
+      "text": "CODEX_ACCOUNT=first\nCODEX_ACCOUNT=\n",
+      "expect": { "CODEX_ACCOUNT": "" }
+    },
+    {
+      "name": "commented duplicate does not win",
+      "text": "CODEX_ACCOUNT=first\n# CODEX_ACCOUNT=second\n",
+      "expect": { "CODEX_ACCOUNT": "first" }
+    },
+    {
+      "name": "UTF-8 byte order mark",
+      "text": "﻿CODEX_ACCOUNT=work\n",
+      "expect": { "CODEX_ACCOUNT": "work" }
+    },
+    {
+      "name": "equals sign inside the value",
+      "text": "CODEX_ACCOUNT=a=b\n",
+      "expect": { "CODEX_ACCOUNT": "a=b" }
+    },
+    {
+      "name": "longer key is a different key",
+      "text": "CODEX_ACCOUNTS=work\nMY_CODEX_ACCOUNT=work\n",
+      "expect": {}
+    },
+    { "name": "lower-case key is a different key", "text": "codex_account=work\n", "expect": {} },
+    {
+      "name": "blank and whitespace-only lines",
+      "text": "\n   \n\t\nCODEX_ACCOUNT=work\n\n",
+      "expect": { "CODEX_ACCOUNT": "work" }
+    }
+  ]
+}

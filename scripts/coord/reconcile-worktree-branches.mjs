@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { currentPlanIo } from './plan-reader-io.mjs';
 // scripts/coord/reconcile-worktree-branches.mjs — read-only worktree/branch/claim-ref hygiene
 // sweeper (plan 1473, the standing-tool follow-up to plan 1407's one-shot manual audit).
 //
@@ -28,7 +29,7 @@ import { git, resolveMain, isAncestorRef, deadSeedVerdict, lsRemoteTimed } from 
 import { planIdOf, parseLsRemote } from './claim-plan-lib.mjs';
 // coord-refs.mjs imports nothing, so this adds no new cross-tree edge (plan 3756 step 2).
 // Legacy constructors only — this step does not flip the namespace.
-import { planIdFromClaimRef, claimRef, CLAIM_GLOB, LEGACY_CLAIM_GLOB } from './coord-refs.mjs';
+import { planIdFromClaimRef, claimRef, CLAIM_GLOB } from './coord-refs.mjs';
 import { heldClaimsMap } from './claim-plan.mjs';
 
 const WORKTREES_DIR = '.claude/worktrees';
@@ -274,12 +275,9 @@ export function listWorktreeBranches(mainDir, { _git = git } = {}) {
 // rather than the namespace we happen to write today (plan 3756).
 export function listLocalClaimRefs(mainDir, { _git = git } = {}) {
   const map = new Map();
-  for (const line of _git(mainDir, [
-    'for-each-ref',
-    '--format=%(refname)',
-    CLAIM_GLOB,
-    LEGACY_CLAIM_GLOB,
-  ]).split('\n')) {
+  for (const line of _git(mainDir, ['for-each-ref', '--format=%(refname)', CLAIM_GLOB]).split(
+    '\n',
+  )) {
     const ref = line.trim();
     const id = planIdFromClaimRef(ref);
     if (id && !map.has(id)) map.set(id, ref);
@@ -288,7 +286,7 @@ export function listLocalClaimRefs(mainDir, { _git = git } = {}) {
 }
 
 export function listLocalClaimIds(mainDir, { _git = git } = {}) {
-  return _git(mainDir, ['for-each-ref', '--format=%(refname)', CLAIM_GLOB, LEGACY_CLAIM_GLOB])
+  return _git(mainDir, ['for-each-ref', '--format=%(refname)', CLAIM_GLOB])
     .split('\n')
     .map((r) => planIdFromClaimRef(r.trim()))
     .filter(Boolean);
@@ -317,6 +315,8 @@ export function listRemoteClaimIds(mainDir, { _git = git } = {}) {
 // replaces an O(ids × ALL_PLAN_FOLDERS.length) `ls-files` loop (review finding, plan 1473).
 // `_git` is the test seam.
 export function listPlanPathsAtOriginMaster(mainDir, { _git = git } = {}) {
+  if (_git === git)
+    return currentPlanIo(mainDir).list(PLANS_PREFIX, { recursive: true }).join('\n');
   return _git(mainDir, ['ls-tree', '-r', '--name-only', 'origin/master', '--', PLANS_PREFIX]);
 }
 

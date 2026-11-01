@@ -325,3 +325,22 @@ export function shellEnv(base = process.env, prefixDirs = [], opts = {}) {
   out[key] = shellChildPath(prefixDirs, { env: base, ...opts });
   return out;
 }
+
+// ── resolvePnpm (plan 5383): the one way a script launches pnpm ─────────────────────────────
+// pnpm is a `pnpm.cmd` shim on Windows, which `spawn`/`spawnSync`/`execFileSync` cannot start
+// without a shell (Node refuses a bare .cmd since CVE-2024-27980), and a plain binary on POSIX.
+// Every pnpm launcher used to roll that fork itself, five different ways. This returns the argv
+// plus the spawn options the platform needs; the caller spreads `options` into its own:
+//
+//   const p = resolvePnpm(['install'], { platform });
+//   spawnSync(p.file, p.args, { cwd, ...p.options });
+//
+// `platform` is a parameter so both arms test on any host (the environment-parameter rule).
+// The args are the caller's literals or repo paths; under the win32 shell they are not escaped,
+// the same exposure every one of these sites had before. A caller that needs the tree-kill seam
+// (`kill-tree.mjs` `spawnWithTreeKill`, which wraps a .cmd shim itself and refuses `shell`)
+// passes `file` and `args` and drops `options`.
+//
+export function resolvePnpm(args = [], { platform = process.platform } = {}) {
+  return { file: 'pnpm', args: [...args], options: { shell: platform === 'win32' } };
+}

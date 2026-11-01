@@ -21,6 +21,7 @@
 // 4069): a session never brings the operator a technical design or plan-scope choice — it
 // decides, records the choice under `## Session decisions`, and proceeds. Only a question that
 // genuinely needs one of these seven axes may still park.
+// `hold` no longer covers a separate-go clause whose named prerequisite plans have landed.
 export const AXIS_TAGS = ['product', 'policy', 'money', 'access', 'data-ruling', 'hold', 'manual'];
 
 // The axis subset each waiting-operator/ `unblock:` value admits: `unblock: decision` is a

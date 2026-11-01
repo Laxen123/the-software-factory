@@ -14,9 +14,9 @@
 // index.lock collision, corrupted rebase state, or one force-push silently losing to the
 // other — a worktree needing manual recovery, in a repo with 5-7 concurrent sessions.
 //
-// The seed `landing-lock` does NOT cover this: that is a cross-worktree, cross-shard mutex on
-// who may merge seed data. This is a same-worktree, two-process overlap — a different axis
-// entirely, and the two are held concurrently by design.
+// The landing queue head does NOT cover this: that is a cross-worktree rule on
+// who may merge. This is a same-worktree, two-process overlap — a different axis
+// entirely, and the two are held concurrently by design (the queue head tenure and this lock).
 //
 // THE MODEL — single-holder, token-owned, PID-proved.
 //   * Single holder per worktree (keyed by land slug — slug↔worktree is 1:1 via
@@ -24,8 +24,8 @@
 //   * Token ownership: `release(token)` unlinks ONLY when the token matches, so a process
 //     that timed out waiting (and never held the lock) can never release the holder's lock.
 //     Same contract as `battery-lock.mjs`.
-//   * Staleness is PID-PROVED FIRST, age-bounded second — deliberately unlike battery-lock /
-//     landing-lock, which are age-only. Those two guard operations whose holder may legitimately
+//   * Staleness is PID-PROVED FIRST, age-bounded second — deliberately unlike battery-lock,
+//     which is age-only. It guards operations whose holder may legitimately
 //     be a short-lived child of an unrelated process; here the holder is ALWAYS a live, long-lived
 //     process on THIS machine that wrote its own pid, so `kill(pid, 0)` is a real proof of death
 //     and beats any age heuristic (a crashed prep is reapable in milliseconds instead of after a
@@ -34,7 +34,7 @@
 //     This mirrors `clear-stale-worktree-lock.mjs`'s rule: never remove a lock a live op holds.
 //
 // RENDEZVOUS: the SHARED `.git` common dir (`git rev-parse --git-common-dir`), the property
-// `landing-lock.mjs` / `battery-lock.mjs` already rely on — every worktree of the one clone sees
+// `battery-lock.mjs` already relies on — every worktree of the one clone sees
 // the one file, and it is never git-tracked nor swept by `git clean -fdx`. Deliberately NOT
 // `MAIN/.scratch` beside the land-prep marker it guards: a swept lock is a LOST lock, i.e. exactly
 // the two-process overlap this module exists to prevent, whereas a swept marker only costs a
@@ -53,7 +53,7 @@ import { resolveCommonDirPath } from './lock-path.mjs';
 // plan 2738: the `/proc/<pid>/stat` reader kill-tree.mjs already owns (see processStartToken).
 // Deliberately reused rather than re-rolled — this repo has one parsing convention for that file
 // and a second copy is exactly the drift excl-lock/atomic-write were extracted to stop.
-import { procStatFields } from './kill-tree.mjs';
+import { procStatFields, isPidAlive, killProcessTreeByPid } from './kill-tree.mjs';
 import {
   tryCreateExclusive,
   readExclusive,
@@ -109,14 +109,12 @@ export function resolveWorktreeLockPath(cwd, slug, { _exec = execFileSync } = {}
 // pid NUMBER — never that it is still OUR holder. The OS recycles pids, so a crashed holder whose
 // number has been reassigned probes ALIVE forever. See `processStartToken` below for the identity
 // half this predicate structurally cannot supply.
+//
+// The probe is kill-tree.mjs's one `isPidAlive` (plan 5383) with its default fail-safe direction
+// (an unprovable read is alive); this wrapper keeps the integer-only pid gate it always had.
 export function pidAlive(pid, { _kill = process.kill } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
-  try {
-    _kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e && e.code === 'ESRCH' ? false : true;
-  }
+  return isPidAlive({ pid, _kill });
 }
 
 // ── plan 2738: PID RECYCLING — the hole that pinned keep-hot off for 36 minutes ───────────────
@@ -500,11 +498,11 @@ export function worktreeLockIsLive(
 // signal, so the caller's two-phase escalation degrades to two idempotent tree-kill attempts, the
 // second a no-op against an already-dead pid.
 //
-// NOT routed through kill-tree.mjs `killProcessTree` deliberately: that seam takes a ChildProcess
-// of OUR OWN (guards on .killed/.exitCode) and swallows failures (best-effort, exit-handler-safe),
-// while this arm kills a FOREIGN pid from a lock entry and must REPORT delivery — the return value
-// gates the caller's SIGKILL escalation. If you harden the taskkill invocation there, mirror it
-// here (and vice versa).
+// The win32 tree-kill goes through kill-tree.mjs `killProcessTreeByPid` (plan 5383), the bare-pid
+// primitive that reports delivery as `{ ok }` (taskkill's own "process not found" exit counts as
+// delivered: the tree is gone either way). Not `killProcessTree`: that one takes a ChildProcess of
+// OUR OWN, while this arm kills a FOREIGN pid from a lock entry and must REPORT delivery — the
+// return value gates the caller's SIGKILL escalation.
 //
 // Returns true iff a kill was delivered by any route (never false while the holder is alive) —
 // the caller's SIGKILL round only runs when the SIGTERM round reported true, so a false-negative
@@ -515,7 +513,7 @@ export function terminateWorktreeLockHolder(
   {
     _kill = process.kill,
     _platform = process.platform,
-    _execFileSync = execFileSync,
+    _killTreeByPid = killProcessTreeByPid,
     _holderIdentity = holderIdentity,
   } = {},
 ) {
@@ -532,12 +530,8 @@ export function terminateWorktreeLockHolder(
   if (_holderIdentity(entry) === 'RECYCLED') return false;
 
   if (_platform === 'win32') {
-    try {
-      _execFileSync('taskkill', ['/PID', String(entry.pid), '/T', '/F']);
-      return true;
-    } catch {
-      /* taskkill failed — already gone, access denied, or no such pid — fall back below */
-    }
+    if (_killTreeByPid(entry.pid, { platform: 'win32', signal }).ok) return true;
+    // the tree-kill failed (access denied, a spawn error) — fall back to the bare pid below
     try {
       _kill(entry.pid, signal);
       return true;

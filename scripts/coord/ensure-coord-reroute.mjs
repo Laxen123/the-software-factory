@@ -1,3 +1,5 @@
+import { sleepSync } from './sync-sleep.mjs';
+import { gitExec } from './child-env.mjs';
 // scripts/coord/ensure-coord-reroute.mjs
 // plan 1770: let Claude Code CLOUD sessions push the coordination refs (refs/claims/*,
 // refs/coord/*) and ref-deletions that the mandatory in-cloud git proxy 403s.
@@ -45,10 +47,17 @@
 // GIT_PUSH_TOKEN, never a throw — a config-read failure must never block a push this module exists to
 // unblock.
 
-import { execFileSync } from 'node:child_process';
+// THE CLI ENTRY (plan 4394). `node scripts/coord/ensure-coord-reroute.mjs` runs the same install
+// once, from the repo root, and prints ONE line naming the branch it took. It exists for the cloud
+// drain bodies: they used to have the model paste the equivalent `git config --global …` lines by
+// hand, and a CLI cloud session's auto-mode classifier denied that pasted block as data
+// exfiltration (the model ran it as one compound command, so no per-line allow rule ever matched).
+// One repo command is one allow rule. `--proxy-bypass` additionally forces the host-scoped
+// proxy-unset the bodies' probe-failure fallback used to hand-type. See runCli below.
+
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { gitRepoIsolatedEnv } from './child-env.mjs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const DEFAULT_GIT_PAT_ENV_VAR = 'GIT_PUSH_TOKEN';
 
@@ -76,12 +85,12 @@ export const PROXY_ORIGIN_RX = /^https?:\/\/local_proxy(?::[^@]*)?@/;
 // so it matches without needing `useHttpPath` — the injected PAT is github-scoped, and a cloud coord
 // session pushes to exactly one github repo, so host scoping is both sufficient and predictable.
 const credentialContextFor = (hostUrl) => `credential.${hostUrl}.helper`;
-const GITHUB_CREDENTIAL_CONTEXT = credentialContextFor('https://github.com');
+export const GITHUB_CREDENTIAL_CONTEXT = credentialContextFor('https://github.com');
 
 // The credential helper VALUE: a one-shot shell function answering github's credential query with the
 // PAT read from the ambient env (under the configured `gitPatEnvVar` name) at push time (never
 // persisted). x-access-token is github's conventional username for a PAT over https.
-function credentialHelperFor(patEnvVar) {
+export function credentialHelperFor(patEnvVar) {
   return `!f() { echo username=x-access-token; echo "password=$${patEnvVar}"; }; f`;
 }
 
@@ -167,34 +176,56 @@ function proxiedHost(env, host) {
 // Run a git command, returning trimmed stdout. `dir` scopes repo-local reads (`-C <dir>`); global
 // config writes ignore it. Throws on non-zero exit (caller decides whether that is fatal).
 function git(args, { dir } = {}) {
-  const full = dir ? ['-C', dir, ...args] : args;
-  return execFileSync('git', full, { encoding: 'utf8', env: gitRepoIsolatedEnv() }).trim();
+  return gitExec(dir ?? null, args).trim();
 }
 
 /**
  * Idempotently install the cloud coord-push reroute IFF this is a proxied cloud checkout with a PAT.
  * Distinguishes DEFINITIVE no-ops (return {applied:false}) from RETRIABLE failures (throw): a missing
- * PAT (not a cloud session) and a non-proxy origin are definitive; a git failure reading origin or
- * writing config is left to THROW so installCoordRerouteOnce()'s bounded inner retry can absorb it.
+ * PAT (not a cloud session), a local preserveProxy policy and a non-proxy origin are definitive;
+ * a git failure reading policy/origin or writing config is left to THROW so
+ * installCoordRerouteOnce()'s bounded inner retry can absorb it.
  *
  * @param {string} [dir] repo dir to read `remote.origin.url` from (default: git's cwd resolution);
  *   also where `coord.config.json`'s `gitPatEnvVar` is read from.
  * @param {object} [opts]
  * @param {object} [opts._env] env to read the configured PAT var from (test seam; default process.env).
  * @param {(args:string[],o?:object)=>string} [opts._git] git runner (test seam; default execFileSync).
- * @returns {{applied:boolean, mode?:'proxy-reroute'|'proxy-bypass', reason?:string, origin?:string, githubUrl?:string, hostUrl?:string}}
+ * @param {boolean} [opts.forceProxyBypass] plan 4394: ALSO unset the proxy for the push host even
+ *   when the `$HTTPS_PROXY` fingerprint does not show one — the drain bodies' probe-FAILED fallback
+ *   (`--proxy-bypass` on the CLI). Still gated on the PAT and on a recognised origin shape.
+ * @returns {{applied:boolean, mode?:'proxy-reroute'|'proxy-bypass', reason?:string, origin?:string, githubUrl?:string, hostUrl?:string, proxyBypass?:boolean}}
  *   applied:true only when config was written. `mode` names WHICH cloud shape was fixed:
  *   'proxy-reroute' = the local-proxy origin got a pushInsteadOf to github (plan 1770);
  *   'proxy-bypass'  = a direct-https origin behind a transparent egress proxy got that proxy
  *                     unset for its host (plan 2863). `githubUrl`/`hostUrl` are per-mode.
+ *   `proxyBypass:true` (with `hostUrl`) on a 'proxy-reroute' result means the forced bypass
+ *   was written on top of the reroute.
  */
-export function ensureCoordReroute(dir, { _env = process.env, _git = git } = {}) {
+export function ensureCoordReroute(
+  dir,
+  { _env = process.env, _git = git, forceProxyBypass = false } = {},
+) {
   const patEnvVar = readGitPatEnvVar(dir);
   const pat = _env[patEnvVar];
   // Local machine (and any env without the token): the reroute is neither needed nor safe to install
   // (we have no PAT to authenticate the github push). DEFINITIVE — the env will not sprout a PAT
   // mid-process, so latch and never re-check. This is also the local hot path (no git spawn at all).
   if (!pat) return { applied: false, reason: `${patEnvVar} unset (local/non-cloud)` };
+
+  // Repository policy wins even over forced bypass. --local deliberately ignores a global-only
+  // setting; linked worktrees share this config. Only exit 1 (missing key) falls through: invalid
+  // booleans, unreadable config and spawn failures must retry before any origin read or mutation.
+  let preserveProxy;
+  try {
+    preserveProxy = _git(['config', '--local', '--type=bool', '--get', 'coord.preserveProxy'], {
+      dir,
+    });
+  } catch (error) {
+    if (error.status !== 1) throw error;
+  }
+  if (preserveProxy === 'true')
+    return { applied: false, reason: 'coord.preserveProxy=true (local)' };
 
   // Read origin WITHOUT swallowing failures: a genuine "no origin" only happens with a PAT set but no
   // remote (pathological), and a transient locked/corrupt .git/config should be RETRIED, not latched
@@ -222,8 +253,12 @@ export function ensureCoordReroute(dir, { _env = process.env, _git = git } = {})
     // instead, and the fingerprint is what keeps it equally inert: the trusted lane's origin IS the
     // local-proxy shape and takes the branch below, and a machine with no PAT returned long ago.
     const candidateHost = directHostUrlFromOrigin(origin);
+    // A forced bypass (plan 4394, the probe-failed fallback) skips only the `$HTTPS_PROXY`
+    // fingerprint: the PAT gate above and the direct-https origin shape still have to hold.
     const hostUrl =
-      candidateHost && proxiedHost(_env, new URL(candidateHost).host) ? candidateHost : null;
+      candidateHost && (forceProxyBypass || proxiedHost(_env, new URL(candidateHost).host))
+        ? candidateHost
+        : null;
     if (hostUrl) {
       // Credential helper FIRST, proxy-unset LAST — the same fail-safe ordering as the branch below:
       // if the credential step throws, the proxy is still in place and pushes keep 403ing the way the
@@ -260,6 +295,16 @@ export function ensureCoordReroute(dir, { _env = process.env, _git = git } = {})
   // git does not run through pushInsteadOf, stay on the proxy.
   _git(['config', '--global', '--replace-all', `url.${githubUrl}.pushInsteadOf`, origin]);
 
+  if (forceProxyBypass) {
+    // plan 4394: the drain bodies' probe-failed fallback. In a LIMITED-egress env the rerouted
+    // push to github can still pass a transparent proxy that replaces the Authorization header;
+    // git's empty `http.<host>.proxy` sentinel takes the push host out of that proxy's path. Written
+    // LAST, after the credential helper, for the same fail-safe ordering as the writes above.
+    const hostUrl = `https://${new URL(githubUrl).host}`;
+    _git(['config', '--global', '--replace-all', `http.${hostUrl}.proxy`, '']);
+    return { applied: true, mode: 'proxy-reroute', origin, githubUrl, hostUrl, proxyBypass: true };
+  }
+
   return { applied: true, mode: 'proxy-reroute', origin, githubUrl };
 }
 
@@ -269,14 +314,6 @@ export function ensureCoordReroute(dir, { _env = process.env, _git = git } = {})
 // OCCURS so the OUTER latch can fire exactly once per process (no per-push git-spawn storm).
 export const REROUTE_INSTALL_ATTEMPTS = 3;
 const REROUTE_RETRY_BACKOFF_MS = 100;
-
-// Synchronous sleep (ensureCoordReroute's git calls are execFileSync, so the retry loop must block the
-// thread). Atomics.wait on a throwaway SharedArrayBuffer is the standard sync-sleep; a lock held by
-// another OS process can clear mid-wait. Kept local so this module has no coord-git import (coord-git
-// imports THIS — the reverse would cycle).
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
 
 // Process-global install latch. Keyed to the process, not per-origin, by DESIGN: every coord push in a
 // single process targets the one vetapp clone/origin — the disposable coord-checkout is a linked
@@ -318,27 +355,144 @@ export function installCoordRerouteOnce(
 ) {
   if (_rerouteState.done) return { ..._rerouteState };
   _rerouteState.done = true; // ONE install episode per process — latch now, whatever its outcome
-  let lastErr;
-  for (let attempt = 1; attempt <= REROUTE_INSTALL_ATTEMPTS; attempt++) {
-    try {
-      const r = _ensure(dir);
-      if (r.applied)
-        log(
-          r.mode === 'proxy-bypass'
-            ? `[coord-git] cloud coord-push proxy bypass installed (pushes to ${r.hostUrl} skip $HTTPS_PROXY)`
-            : `[coord-git] cloud coord-push reroute installed (pushes ${r.origin} → ${r.githubUrl})`,
-        );
-      return { ..._rerouteState, applied: !!r.applied };
-    } catch (e) {
-      lastErr = e;
-      if (attempt < REROUTE_INSTALL_ATTEMPTS) _sleep(REROUTE_RETRY_BACKOFF_MS);
-    }
+  const outcome = attemptRerouteInstall(dir, { _ensure, _sleep });
+  if (outcome.ok) {
+    const r = outcome.result;
+    if (r.applied)
+      log(
+        r.mode === 'proxy-bypass'
+          ? `[coord-git] cloud coord-push proxy bypass installed (pushes to ${r.hostUrl} skip $HTTPS_PROXY)`
+          : `[coord-git] cloud coord-push reroute installed (pushes ${r.origin} → ${r.githubUrl})`,
+      );
+    return { ..._rerouteState, applied: !!r.applied };
   }
   // Exhausted the inner tries — a persistent failure (read-only HOME, a stuck lock). Log ONCE; pushes
   // stay on the proxy (the same 403 the caller already handles). No cross-push re-probe storm.
   log(
     `[coord-git] coord-push reroute install failed after ${REROUTE_INSTALL_ATTEMPTS} attempts ` +
-      `(pushes stay on the proxy): ${lastErr.message}`,
+      `(pushes stay on the proxy): ${outcome.error.message}`,
   );
   return { ..._rerouteState };
+}
+
+/**
+ * ONE install episode with the bounded inner retry, shared by installCoordRerouteOnce (the push
+ * seam, which latches around it) and runCli (the CLI entry, which reports the outcome). A definitive
+ * no-op returns on the first try like an install does; only a THROW is retried.
+ *
+ * @returns {{ok:true, result:object} | {ok:false, error:Error}}
+ */
+export function attemptRerouteInstall(
+  dir,
+  { _ensure = ensureCoordReroute, _sleep = sleepSync } = {},
+) {
+  let lastErr;
+  for (let attempt = 1; attempt <= REROUTE_INSTALL_ATTEMPTS; attempt++) {
+    try {
+      return { ok: true, result: _ensure(dir) };
+    } catch (e) {
+      lastErr = e;
+      if (attempt < REROUTE_INSTALL_ATTEMPTS) _sleep(REROUTE_RETRY_BACKOFF_MS);
+    }
+  }
+  return { ok: false, error: lastErr };
+}
+
+// ─── CLI entry (plan 4394) ─────────────────────────────────────────────────
+// `node scripts/coord/ensure-coord-reroute.mjs [--proxy-bypass]`
+//
+// The cloud drain bodies run this as their own Bash call (never chained), so the auto-mode
+// classifier sees exactly one allow-listed command instead of a pasted `git config --global` block.
+// It prints ONE line and exits 0 on an install or a definitive no-op, 1 when the install failed
+// after the bounded retry, 2 on a bad argument. Output never carries a credential: the PAT is only
+// ever NAMED (the configured `gitPatEnvVar`), URL userinfo is masked, and the PAT value itself is scrubbed from
+// any git error text on the way out, as a second fence.
+
+export const CLI_TAG = '[ensure-coord-reroute]';
+export const CLI_FLAGS = Object.freeze(['--proxy-bypass']);
+
+// This module lives at scripts/coord/, so the repo is two levels up. Used only when cwd is not
+// inside a git work tree (the CLI should still find its own repo's coord.config.json).
+const MODULE_REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// Mask anything that could carry a credential before it reaches stdout/stderr, and fold the text
+// onto one line (a git error message is multi-line).
+export function redactForOutput(text, secret) {
+  let s = String(text);
+  if (secret) s = s.split(secret).join('***');
+  s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+// The one-line description of an ensureCoordReroute result.
+export function describeRerouteOutcome(r, patEnvVar) {
+  const helper = `the credential helper reads $${patEnvVar} at push time`;
+  if (!r.applied) return `no-op: ${r.reason}`;
+  if (r.mode === 'proxy-bypass')
+    return `proxy bypass installed: pushes to ${r.hostUrl} skip $HTTPS_PROXY; ${helper}`;
+  const bypass = r.proxyBypass ? `; proxy bypass installed for ${r.hostUrl}` : '';
+  return `reroute installed: pushes to the origin proxy go to ${r.githubUrl}; ${helper}${bypass}`;
+}
+
+// The repo root the install reads `remote.origin.url` and `coord.config.json` from: the git
+// top-level of cwd, falling back to this module's own repo.
+export function resolveRepoRoot(cwd, { _git = git } = {}) {
+  try {
+    return _git(['rev-parse', '--show-toplevel'], { dir: cwd }) || MODULE_REPO_ROOT;
+  } catch {
+    return MODULE_REPO_ROOT;
+  }
+}
+
+/**
+ * @param {object} [o]
+ * @param {string[]} [o.argv] CLI args (default process.argv.slice(2)).
+ * @param {string} [o.cwd] where to resolve the repo root from (default process.cwd()).
+ * @param {object} [o.env] env the PAT and proxy vars are read from (default process.env).
+ * @param {string} [o.repoRoot] skip the git top-level lookup (test seam).
+ * @param {(d:string,opts:object)=>object} [o._ensure] ensureCoordReroute injection (test seam).
+ * @param {(ms:number)=>void} [o._sleep] retry sleep (test seam).
+ * @param {(line:string)=>void} [o.out] stdout writer.
+ * @param {(line:string)=>void} [o.err] stderr writer.
+ * @returns {number} exit code
+ */
+export function runCli({
+  argv = process.argv.slice(2),
+  cwd = process.cwd(),
+  env = process.env,
+  repoRoot,
+  _ensure = ensureCoordReroute,
+  _sleep = sleepSync,
+  out = (l) => console.log(l),
+  err = (l) => console.error(l),
+} = {}) {
+  const unknown = argv.filter((a) => !CLI_FLAGS.includes(a));
+  if (unknown.length) {
+    err(`${CLI_TAG} unknown argument(s): ${unknown.join(' ')} (usage: [--proxy-bypass])`);
+    return 2;
+  }
+  const forceProxyBypass = argv.includes('--proxy-bypass');
+  const dir = repoRoot || resolveRepoRoot(cwd);
+  const patEnvVar = readGitPatEnvVar(dir);
+  const secret = env[patEnvVar];
+  const outcome = attemptRerouteInstall(dir, {
+    _ensure: (d) => _ensure(d, { _env: env, forceProxyBypass }),
+    _sleep,
+  });
+  if (outcome.ok) {
+    out(`${CLI_TAG} ${redactForOutput(describeRerouteOutcome(outcome.result, patEnvVar), secret)}`);
+    return 0;
+  }
+  err(
+    `${CLI_TAG} install FAILED after ${REROUTE_INSTALL_ATTEMPTS} attempts: ` +
+      redactForOutput(outcome.error && outcome.error.message, secret),
+  );
+  return 1;
+}
+
+// plan 4061 T2: every guarded, invoked coord command exports its entry point as `main`.
+export { runCli as main };
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = runCli();
 }

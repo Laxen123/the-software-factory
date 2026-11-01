@@ -1,19 +1,24 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/release-claim.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acquireRef, readHolder } from './claim-plan.mjs';
 import { buildClaimMessage } from './claim-plan-lib.mjs';
-import { CLAIM_GLOBS, claimRef } from './coord-refs.mjs';
+import { CLAIM_GLOB, claimRef } from './coord-refs.mjs';
 
 // plan 3756: a release no longer DELETES the ref — it appends a tombstone — so "released"
 // is asserted through readHolder (which reads a tombstone as unheld), and "still held"
 // through a pattern built from the seam rather than a pinned legacy literal.
 const claimRx = (id) => new RegExp(claimRef(id).replace(/[/]/g, '\\/'));
 import { releaseDecision, releaseClaim } from './release-claim.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 for (const name of [
   'COORD_SESSION_ID',
@@ -51,7 +56,7 @@ function makeBareOrigin() {
   return {
     dir,
     origin,
-    lsClaims: () => g('ls-remote', origin, ...CLAIM_GLOBS),
+    lsClaims: () => g('ls-remote', origin, CLAIM_GLOB),
     cleanup: () => {
       rmSync(dir, { recursive: true, force: true });
       rmSync(origin, { recursive: true, force: true });

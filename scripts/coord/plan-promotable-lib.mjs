@@ -46,6 +46,7 @@
 
 import { hasParseableCostBanner, costBannerHelp } from './plan-cost-banner.mjs';
 import {
+  readFrontmatterScalar,
   SEED_BANNER_ANCHOR_RX,
   specVerdictRegions,
   stripFencedBlocks,
@@ -58,6 +59,7 @@ import {
   setStatusToken,
   statusTokenForStage,
 } from './plan-body-state.mjs';
+import { parseFilesThisPlanChanges } from './plan-file-list.mjs';
 
 // The folders in which `📋 READY` is the TRUTHFUL Status token for a specced plan, and
 // therefore the only ones whose STUB prose the stamp may complete on its own. A plan
@@ -179,6 +181,52 @@ function findVerdictSectionBlocker(basename, content, { specReview } = {}) {
 }
 
 /**
+ * The plan 4376 blocker: a `spendClass: code-change` plan must carry ONE explicit
+ * `## Files this plan changes` list, because the drain's overlap-in-flight check reads only
+ * that list (queue-drain.mjs `buildOverlapContext`). Refuses when the section is absent, has no
+ * valid bullet, or carries an invalid entry (each offending line named).
+ *
+ * Skipped for `--spec-review exempt-mechanical` (no judgment pass, so no list; same carve-out as
+ * the verdict blocker). Any other spend class (or none) may omit the section, but a section that
+ * IS present is still validated. Parsing and validity live in plan-file-list.mjs, the ONE
+ * definition shared with the drain and the lint.
+ */
+function findFileListBlocker(basename, content, { specReview } = {}) {
+  if (specReview === 'exempt-mechanical') return null;
+  const list = parseFilesThisPlanChanges(content);
+  const codeChange = readFrontmatterScalar(content, 'spendClass') === 'code-change';
+  if (!list.present && !codeChange) return null;
+  const fix =
+    'List each file the plan creates or edits, one backticked repo-relative path per bullet ' +
+    '(a folder needs a trailing / and at least three path segments; no globs), never its ' +
+    'do-not-touch or read-first files (coord/skills/spec-pass/SKILL.md step 4).';
+  if (!list.present) {
+    return {
+      kind: 'files-list-missing',
+      detail:
+        `${basename}: a \`spendClass: code-change\` plan has no \`## Files this plan changes\` ` +
+        `section. The overlap-in-flight check reads only that list. ${fix}`,
+    };
+  }
+  if (list.invalid.length > 0) {
+    return {
+      kind: 'files-list-invalid',
+      detail:
+        `${basename}: \`## Files this plan changes\` has invalid entries:\n` +
+        list.invalid.map((i) => `        ${i.line}  (${i.reason})`).join('\n') +
+        `\n      ${fix}`,
+    };
+  }
+  if (list.paths.length === 0) {
+    return {
+      kind: 'files-list-empty',
+      detail: `${basename}: \`## Files this plan changes\` has no valid bullet. ${fix}`,
+    };
+  }
+  return null;
+}
+
+/**
  * Everything that would block this body from being stamped `stage: specced`, as
  * `{ kind, detail }` — empty when the body is canonical.
  *
@@ -207,6 +255,9 @@ export function findPromotionBlockers(
 
   const verdictBlocker = findVerdictSectionBlocker(basename, content, { specReview });
   if (verdictBlocker) blockers.push(verdictBlocker);
+
+  const fileListBlocker = findFileListBlocker(basename, content, { specReview });
+  if (fileListBlocker) blockers.push(fileListBlocker);
 
   if (!SEED_BANNER_ANCHOR_RX.test(content)) {
     blockers.push({

@@ -3,6 +3,7 @@
   "permissions": {
     "allow": [
       "Bash(node scripts/apply-workflow-file.mjs:*)",
+      "Bash(node scripts/approval-gate.mjs:*)",
       "Bash(node scripts/assert-doc-pointers.mjs:*)",
       "Bash(node scripts/assert-plan-pointers.mjs:*)",
       "Bash(node scripts/batches-view.mjs:*)",
@@ -29,12 +30,10 @@
       "Bash(node scripts/heavy-test-files.mjs:*)",
       "Bash(node scripts/index.mjs:*)",
       "Bash(node scripts/install-main.mjs:*)",
-      "Bash(node scripts/landing-lock.mjs:*)",
       "Bash(node scripts/landing-queue.mjs:*)",
       "Bash(node scripts/landing-queue-board.mjs:*)",
       "Bash(node scripts/landing-queue-watch.mjs:*)",
       "Bash(node scripts/lint-plan-index.mjs:*)",
-      "Bash(node scripts/local-drain-filter.mjs:*)",
       "Bash(node scripts/move-plan.mjs:*)",
       "Bash(node scripts/next-plan-id.mjs:*)",
       "Bash(node scripts/orchestrate-dryrun.mjs:*)",
@@ -42,9 +41,10 @@
       "Bash(node scripts/orchestrator-journal.mjs:*)",
       "Bash(node scripts/orchestrator-usage-refresh.mjs:*)",
       "Bash(node scripts/plan-adopt-branch.mjs:*)",
+      "Bash(node scripts/plan-store-ref.mjs:*)",
       "Bash(node scripts/post-checkout-claim-guard.mjs:*)",
-      "Bash(node scripts/pre-rebase-main-guard.mjs:*)",
       "Bash(node scripts/prettier-check.mjs:*)",
+      "Bash(node scripts/push-master.mjs:*)",
       "Bash(node scripts/push-queue-status.mjs:*)",
       "Bash(node scripts/queue-drain.mjs:*)",
       "Bash(node scripts/queued-run.mjs:*)",
@@ -59,13 +59,16 @@
       "Bash(node scripts/review-diff-scope.mjs:*)",
       "Bash(node scripts/review-fix-brief.mjs:*)",
       "Bash(node scripts/session-priority.mjs:*)",
+      "Bash(node scripts/sol-run.mjs:*)",
       "Bash(node scripts/spec-sweep-lock.mjs:*)",
+      "Bash(node scripts/stamp-blocked-by.mjs:*)",
       "Bash(node scripts/stamp-cloud-exec.mjs:*)",
       "Bash(node scripts/stamp-evidence.mjs:*)",
       "Bash(node scripts/stamp-exec-model.mjs:*)",
       "Bash(node scripts/sweep-deferred-worktrees.mjs:*)",
       "Bash(node scripts/trip-status.mjs:*)",
       "Bash(node scripts/wiki-commit.mjs:*)",
+      "Bash(node scripts/worktree-install.mjs:*)",
       "Write(docs/handoff/sessions/**)",
       "Edit(coord/skills/**)",
       "Write(coord/skills/**)"
@@ -103,12 +106,6 @@
             "shell": "bash",
             "timeout": 10,
             "command": "bash \"$CLAUDE_PROJECT_DIR/scripts/hooks/worktree-owner-guard.sh\""
-          },
-          {
-            "type": "command",
-            "shell": "bash",
-            "timeout": 10,
-            "command": "bash \"$CLAUDE_PROJECT_DIR/scripts/hooks/block-archive-plan-edits.sh\""
           }
         ]
       },
@@ -146,6 +143,17 @@
             "shell": "bash",
             "timeout": 60,
             "command": "bash \"$CLAUDE_PROJECT_DIR/scripts/hooks/park-master-dirt-on-stop.sh\""
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "bash",
+            "timeout": 15,
+            "statusMessage": "Checking the reply for wiki/seed subjects to inject",
+            "command": "node \"$CLAUDE_PROJECT_DIR/scripts/hooks/wiki-loaders-stop.mjs\""
           }
         ]
       },

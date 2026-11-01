@@ -5,6 +5,13 @@ description: Use when the operator asks to grill the lane, empty `waiting-grill/
 
 # /grill-lane — batched grilling of the parked-questions lane
 
+**Current plan reads:** use `node scripts/plan-store-ref.mjs list --repo <checkout>`
+(or `read <id-or-exact-path> --repo <checkout>`) and the read-only renderers below.
+The returned snapshot owns current lifecycle/body and board state; the familiar
+plan folders and board file are rendered views. Never substitute their tracked or
+on-disk copies after an authority fault. Explicit historical Git/source evidence
+keeps its specified commit. Continue using the existing writer commands for edits.
+
 `waiting-grill/` (plan 2034) is where plans go when their correctness criteria live in the
 operator's head. Spec-pass and board-pass are forbidden from asking inline — an autonomous
 10-plan sweep must never block on question one — so they write the open questions into a
@@ -56,6 +63,18 @@ resolve it. The section itself is a NUMBERED LIST ONLY (plan 4069 session decisi
 edit needs to touch an item's own line, keep it opening with `N. ` immediately followed by its
 `[axis: <tag>]` marker, with any context indented underneath — never flatten it into a bullet or bare
 prose while editing.
+
+**Then try to settle each remaining question yourself before asking it (operator instruction
+2026-10-08, plan-4609 sitting, paraphrased and confirmed): anything a lookup can verify never reaches
+the operator.** A question about a world fact (who operates at an address, which site belongs to a
+record, what a page says, whether a proposed value matches its source) is checked first against the
+authoritative source: the business register, the live page, the seed's own provenance. If the evidence
+agrees, record the answer with its source quoted and skip the question. If it can be partly verified,
+verify that part and ask only the rest. The operator gets a question only when the evidence conflicts
+or the choice is genuinely theirs (product, policy, money, access, or an approval the plan reserves for
+them, narrowed to the items the check could not settle). A plan body saying a question goes to the
+operator "whatever the search returns" does not override this: run the check anyway. Misfire: plan
+4609's record-2016 website question was put to the operator, and a two-minute CVR lookup then settled it.
 
 ## D3 — The walk
 

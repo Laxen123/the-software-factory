@@ -12,7 +12,7 @@
 // project seam (`pp_project_doc_pointer_lints` in a project's own pre-push hook, commit
 // ed545cf3750) instead of shipping them in core. This module is the fix: the five helpers those
 // two lints actually need, with no import of `pipeline-doc.mjs` or anything else project-shaped,
-// so their closure can go clean and the check can move back into `pre-push-core.sh`.
+// so their closure stays core-owned and the checks can run as configured push steps.
 //
 // SHIP CONSTRAINT (docs/coord/scripts-layout.md § Rule 3): this module lives under
 // scripts/coord/, which the kit ships verbatim, so it may import ONLY node: builtins and
@@ -27,9 +27,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-// The shared regex-escape one-liner plan 1328 consolidated (four copies → one export) — see
-// segmentMatcher() below for why coord-share-lib's globToRegExp is NOT used despite looking like
-// the closer fit.
+// Shared regex escaping keeps wildcard segments literal apart from `*`.
 import { escapeRegex } from './build-index-lib.mjs';
 import { gitIsolatedEnv } from './child-env.mjs';
 
@@ -85,12 +83,7 @@ export function expandBraces(token) {
 /**
  * `*` → `[^/]*`, every other character literal.
  *
- * Deliberately NOT coord-share-lib's `globToRegExp`, which looks like a drop-in and is not:
- * its escape class is `[.+^${}()|[\]\\]`, which omits `?`, so a segment carrying a literal
- * `?` would match with `?` acting as a REGEX QUANTIFIER — silently widening the matcher and
- * letting a genuinely-missing path read as present. `escapeRegex` is the shared one-liner
- * plan 1328 consolidated and its class DOES include `?`, so this stays de-duplicated without
- * the escaping hole.
+ * Escape `?` too, so it cannot act as a regex quantifier and widen the matcher.
  */
 function segmentMatcher(seg) {
   return new RegExp('^' + seg.split('*').map(escapeRegex).join('[^/]*') + '$');

@@ -1,21 +1,19 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/coord-edit.test.mjs  (plan 646, T2)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  parseCoordEditArgs,
-  capturePatch,
-  coordEdit,
-  coordEditApply,
-  assertNoCorruption,
-} from './coord-edit.mjs';
+import { parseCoordEditArgs, coordEdit, captureEdit, assertNoCorruption } from './coord-edit.mjs';
 import { COORD_TRAILER, git as rawGit } from './coord-git.mjs';
 import { nulBytes as nul } from './corruption-guard.mjs';
-import { injectTransientOnFirst as injectTransientGit } from '../test-helpers/inject-transient-git.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // plan 338: clear inherited GIT_* so `git -C <tmpdir>` honours the temp repo even when
 // this suite runs inside a git hook (which exports those vars and would redirect temp-repo
@@ -77,7 +75,7 @@ function makeBareOrigin(seed = {}) {
   g('config', 'core.autocrlf', 'false');
   for (const [f, content] of Object.entries(seed)) writeFileSync(join(dir, f), content);
   writeFileSync(join(dir, 'base.txt'), 'base\n');
-  // plan 989/1286: ignore the disposable coord-checkout (withCoordCheckout creates
+  // plan 989/1286: ignore a coord-checkout (older coord tools create
   // .claude/coord-worktree under the clone) so status/clean assertions never see it —
   // mirrors the real repo's .gitignore.
   writeFileSync(join(dir, '.gitignore'), '.claude/\n');
@@ -210,18 +208,6 @@ test('coordEdit lands a normal edit fine when nothing is corrupted', () => {
   }
 });
 
-test('capturePatch returns the HEAD→worktree delta of the pathspec', () => {
-  const s = makeBareOrigin({ 'doc.md': 'a\n' });
-  try {
-    writeFileSync(join(s.dir, 'doc.md'), 'b\n');
-    const patch = capturePatch(s.dir, ['doc.md']);
-    assert.match(patch, /-a/);
-    assert.match(patch, /\+b/);
-  } finally {
-    s.cleanup();
-  }
-});
-
 // --- freshen-then-reapply: a sibling's edit to ANOTHER file is absorbed --------
 test('coordEdit freshens onto a sibling commit then replays the patch (both land)', () => {
   const s = makeBareOrigin({ 'doc.md': 'ours-base\n' });
@@ -285,8 +271,8 @@ test('coordEdit fails with PATCH_CONFLICT when a sibling edited the same line', 
     }
     assert.ok(err, 'expected a throw');
     assert.equal(err.code, 'PATCH_CONFLICT');
-    // plan 1286: the hand edit SURVIVES in $MAIN's working tree on a conflict (the land ran in
-    // the disposable coord-checkout, so MAIN was never dirtied with conflict state) — the
+    // plan 1286 / 5400: the hand edit SURVIVES in $MAIN's working tree on a conflict (the publish
+    // runs in object space, so MAIN is never dirtied with conflict state) — the
     // re-author starts from the still-visible edit instead of a wiped tree.
     assert.equal(readFileSync(join(s.dir, 'doc.md'), 'utf8'), 'L1\nOURS\nL3\n');
     assert.ok(!s.g('status', '--porcelain').includes('U'), 'no unmerged entries dangling in $MAIN');
@@ -317,7 +303,7 @@ test('coordEdit reports a clean no-op when our exact edit is already on origin',
 });
 
 // --- foreign dirt outside the pathspec no longer refuses (plan 1286) -----------
-// The land runs in the disposable coord-checkout, so a sibling's uncommitted edit on $MAIN
+// The publish never reads the working tree outside the pathspec, so a sibling's uncommitted edit on $MAIN
 // can't be swept OR fought — the op proceeds, and the foreign dirt survives byte-identical.
 // (Pre-1286 this was a loud assertCleanOutsidePathspec refusal; the isolation makes the
 // refusal class obsolete for every routed writer.)
@@ -346,7 +332,7 @@ test('coordEdit lands despite a dirty tracked file OUTSIDE the pathspec; the for
 // our push) needs two OS processes. Each edits its OWN tracked file, so the loser
 // freshens onto the winner's commit, replays its own (still-clean) patch, and lands.
 // Real-concurrency no-lost-write smoke (the deterministic non-ff RETRY path is covered by
-// the onBeforePush test above). Two OS processes (coord-edit is synchronous), separate
+// the _git push-seam test below). Two OS processes (coord-edit is synchronous), separate
 // clones + files; whoever loses the push race rebases silently and both edits survive.
 test('coordEdit: two concurrent writers both land (no lost write under real concurrency)', async () => {
   const s = makeBareOrigin({ 'a.md': 'a-base\n', 'b.md': 'b-base\n' });
@@ -397,12 +383,12 @@ test('coordEdit: two concurrent writers both land (no lost write under real conc
   }
 });
 
-// --- DETERMINISTIC non-ff retry via the onBeforePush seam ---------------------
-// Forces exactly one non-ff: a sibling lands an unrelated commit AFTER our freshen but
-// BEFORE our push (the seam fires right before `git push`), so attempt 0's push is rejected
-// non-ff; attempt 1 freshens onto the sibling, replays our patch, and lands. Unlike the
-// two-process race below, this ALWAYS exercises the reset+restore+re-apply retry branch.
-test('coordEdit retries deterministically on a non-ff push and lands (onBeforePush seam)', () => {
+// --- DETERMINISTIC lease-rejection retry via the _git push seam ---------------
+// Forces exactly one rejected push: a sibling lands an unrelated commit AFTER our fetch but
+// BEFORE our push (the seam fires right before the first `git push`), so attempt 1's lease is
+// refused; attempt 2 re-fetches, rebuilds on the sibling's tip, and lands. Unlike the
+// two-process race above, this ALWAYS exercises the publish's rebuild-on-reject branch.
+test('coordEdit retries deterministically on a rejected push and lands (_git push seam)', () => {
   const s = makeBareOrigin({ 'doc.md': 'base-doc\n' });
   try {
     const sib = cloneOf(s.origin);
@@ -411,14 +397,14 @@ test('coordEdit retries deterministically on a non-ff push and lands (onBeforePu
     const res = coordEdit(s.dir, {
       relPaths: ['doc.md'],
       message: 'docs: edit doc',
-      onBeforePush: (i) => {
-        pushes++;
-        if (i === 0) {
+      _git: (d, a, o) => {
+        if (a[0] === 'push' && pushes++ === 0) {
           writeFileSync(join(sib, 'sibling.txt'), 'theirs\n');
           execFileSync('git', ['-C', sib, 'add', 'sibling.txt']);
           execFileSync('git', ['-C', sib, 'commit', '-qm', 'sibling']);
           execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
         }
+        return rawGit(d, a, o);
       },
     });
     assert.ok(res.attempts >= 2, `expected a retry (attempts>=2), got ${res.attempts}`);
@@ -498,8 +484,8 @@ test('coordEdit recovers a carve-out file on disk when the post-land ff fails (d
     assert.ok(!res.noop);
     assert.deepEqual(res.changed, [rel]);
 
-    // The land succeeds on origin regardless of MAIN's own divergence — a disposable checkout,
-    // not mainDir's own branch, does the actual push.
+    // The land succeeds on origin regardless of MAIN's own divergence — the publish builds on
+    // origin's tip in object space, never on mainDir's own branch.
     s.g('fetch', '-q', 'origin', 'master');
     assert.equal(showOrigin(s.dir, rel), '# batch-y\n', 'the batch file landed on origin');
 
@@ -551,7 +537,7 @@ test('coordEdit ff-failure recovery does not re-dirty an ordinary tracked path l
 
     // Carve-out file recovered on disk despite the failed ff.
     assert.equal(readFileSync(join(s.dir, rel), 'utf8'), '# batch-z\n');
-    // doc.md must NOT be re-dirtied as a phantom local modification — revertPathsToHead already
+    // doc.md must NOT be re-dirtied as a phantom local modification — the post-land restore already
     // reverted it to (old) HEAD cleanly before the ff attempt, and the recovery step must not
     // touch it at all.
     const status = s.g('status', '--porcelain', '--', 'doc.md').trim();
@@ -635,391 +621,168 @@ test('coordEdit.changed lists only the paths that actually changed (not every --
   }
 });
 
-// --- coordEditApply guards ----------------------------------------------------
-test('coordEditApply throws NO_CHANGES on an empty patch', () => {
-  const s = makeBareOrigin();
+test('coordEdit requires a non-empty message', () => {
+  const s = makeBareOrigin({ 'doc.md': 'a\n' });
   try {
+    writeFileSync(join(s.dir, 'doc.md'), 'b\n');
     assert.throws(
-      () => coordEditApply(s.dir, { relPaths: ['x'], patch: '', message: 'm' }),
-      /no uncommitted changes/,
-    );
-  } finally {
-    s.cleanup();
-  }
-});
-
-test('coordEditApply requires a non-empty message', () => {
-  const s = makeBareOrigin();
-  try {
-    assert.throws(
-      () => coordEditApply(s.dir, { relPaths: ['x'], patch: 'p', message: '' }),
+      () => coordEdit(s.dir, { relPaths: ['doc.md'], message: '' }),
       /non-empty message/,
     );
+    assert.throws(() => coordEdit(s.dir, { relPaths: ['doc.md'] }), /non-empty message/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+// ── plan 5400 Phase 2: content in ────────────────────────────────────────────────────────────
+// coord-edit reads the edited bytes + $MAIN's HEAD and publishes them with publishToMaster; no
+// coord checkout, no local commit, no rollback. These pin the parts of that contract the older
+// tests above do not reach.
+
+test('captureEdit returns the base commit and only the files that differ from HEAD', () => {
+  const s = makeBareOrigin({ 'a.md': 'a\n', 'b.md': 'b\n' });
+  try {
+    writeFileSync(join(s.dir, 'a.md'), 'a-EDITED\n');
+    const edit = captureEdit(s.dir, ['a.md', 'b.md']);
+    assert.equal(edit.base, s.g('rev-parse', 'HEAD').trim(), 'base is $MAIN HEAD');
+    assert.deepEqual(edit.changed, ['a.md']);
+    assert.equal(String(edit.changes['a.md']), 'a-EDITED\n');
+    assert.ok(!('b.md' in edit.changes), 'an unchanged file is not published');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('coordEdit publishes a CRLF working copy as the LF blob git add would make', () => {
+  const s = makeBareOrigin({ 'doc.md': 'a\nb\n' });
+  try {
+    s.g('config', 'core.autocrlf', 'true');
+    // a CRLF copy of the unchanged content is no edit at all
+    writeFileSync(join(s.dir, 'doc.md'), 'a\r\nb\r\n');
     assert.throws(
-      () => coordEditApply(s.dir, { relPaths: ['x'], patch: 'p' }),
-      /non-empty message/,
+      () => coordEdit(s.dir, { relPaths: ['doc.md'], message: 'm' }),
+      (e) => e.code === 'NO_CHANGES',
     );
-  } finally {
-    s.cleanup();
-  }
-});
-
-// ── plan 2519 (porting plan 2393 lever 1): the critical section ends at the commit ────────────
-// coordEditApply duplicated coordWrite's freshen→apply→commit→push shape but never had the
-// early-release optimization. These mirror coord-git.test.mjs's lever-1 tests (the pinned-sha
-// boundary, resilience to a checkout reset in the released window, and the reacquire-on-rollback
-// concurrency guard), adapted to coordEditApply's patch-replay flow. All three call
-// coordEditApply directly with a hand-built lockCtx (bypassing withCoordCheckout), exactly as
-// the coordWrite tests call coordWrite directly — this is the only way to observe the release
-// boundary without a second OS process.
-
-const headOf = (d) =>
-  execFileSync('git', ['-C', d, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-
-// Prepares a hand-edit exactly as coordEdit() does (capture the patch), then restores the
-// working tree to HEAD so the tree is clean at entry — coordEditApply's own contract (see its
-// docstring: "the working tree of relPaths is assumed clean at entry").
-function captureAndClean(dir, relPaths) {
-  const patch = capturePatch(dir, relPaths);
-  execFileSync('git', ['-C', dir, 'checkout', '--', ...relPaths]);
-  return patch;
-}
-
-test('plan 2519: coordEditApply releases the lock AFTER the commit and BEFORE the push', () => {
-  const s = makeBareOrigin({ 'doc.md': 'base\n' });
-  try {
-    let releasedAt = null;
-    let reacquires = 0;
-    const lockCtx = {
-      release: () => {
-        releasedAt = headOf(s.dir); // must already be OUR commit — release happens after commit
-      },
-      reacquire: () => {
-        reacquires++;
-      },
-      held: true,
-    };
-    writeFileSync(join(s.dir, 'doc.md'), 'EDITED\n');
-    const patch = captureAndClean(s.dir, ['doc.md']);
-    const res = coordEditApply(s.dir, {
-      relPaths: ['doc.md'],
-      patch,
-      message: 'test: boundary',
-      lockCtx,
-    });
-    assert.ok(!res.noop && res.attempts === 1);
-    assert.ok(releasedAt, 'release must have run');
+    writeFileSync(join(s.dir, 'doc.md'), 'a\r\nB\r\n');
+    coordEdit(s.dir, { relPaths: ['doc.md'], message: 'docs: crlf edit' });
     s.g('fetch', '-q', 'origin', 'master');
-    assert.equal(
-      s.g('rev-parse', 'origin/master').trim(),
-      releasedAt,
-      'the pushed commit is exactly the one already at HEAD when release ran — commit → release → push',
-    );
-    assert.equal(reacquires, 0, 'no rollback on a clean first-attempt push');
+    assert.equal(showOrigin(s.dir, 'doc.md'), 'a\nB\n', 'origin carries the LF blob');
   } finally {
     s.cleanup();
   }
 });
 
-test('plan 2519: the push names the PINNED sha, so a checkout reset in the released window cannot substitute another commit', () => {
-  const s = makeBareOrigin({ 'doc.md': 'base\n' });
+test('coordEdit lands a deleted tracked file as a delete', () => {
+  const s = makeBareOrigin({ 'doc.md': 'd\n', 'keep.md': 'k\n' });
   try {
-    // A sibling lands an unrelated commit, then — in OUR released window — hard-resets our
-    // checkout onto that tip, exactly as resolveCoordCheckout does at the start of every op.
-    const sib = cloneOf(s.origin);
-    writeFileSync(join(sib, 'sibling.txt'), 'theirs\n');
-    execFileSync('git', ['-C', sib, 'add', 'sibling.txt']);
-    execFileSync('git', ['-C', sib, 'commit', '-qm', 'sibling']);
-    execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
-    let ours;
-    const lockCtx = {
-      release: () => {
-        ours = headOf(s.dir);
-        execFileSync('git', ['-C', s.dir, 'fetch', '-q', 'origin', 'master']);
-        execFileSync('git', ['-C', s.dir, 'reset', '--hard', '-q', 'origin/master']);
-      },
-      reacquire: () => {},
-      held: true,
-    };
-    writeFileSync(join(s.dir, 'doc.md'), 'EDITED\n');
-    const patch = captureAndClean(s.dir, ['doc.md']);
-    coordEditApply(s.dir, {
-      relPaths: ['doc.md'],
-      patch,
-      message: 'test: pinned sha',
-      lockCtx,
-    });
-    assert.ok(ours, 'release must have run');
+    rmSync(join(s.dir, 'doc.md'));
+    const res = coordEdit(s.dir, { relPaths: ['doc.md'], message: 'docs: drop doc' });
+    assert.deepEqual(res.changed, ['doc.md']);
     s.g('fetch', '-q', 'origin', 'master');
-    assert.equal(
-      showOrigin(s.dir, 'doc.md'),
-      'EDITED\n',
-      'our edit landed despite the reset in the released window',
-    );
-    assert.equal(showOrigin(s.dir, 'sibling.txt'), 'theirs\n', "the sibling's commit survived");
+    assert.throws(() => showOrigin(s.dir, 'doc.md'), 'doc.md is gone on origin');
+    assert.equal(showOrigin(s.dir, 'keep.md'), 'k\n');
+    assert.equal(s.g('status', '--porcelain').trim(), '', 'working tree clean after land');
   } finally {
     s.cleanup();
   }
 });
 
-test('plan 2519: a non-ff rollback re-takes the lock and does NOT reset a HEAD that moved under it', () => {
-  const s = makeBareOrigin({ 'doc.md': 'base\n' });
-  try {
-    const sib = cloneOf(s.origin);
-    let pushedSibling = false;
-    let reacquires = 0;
-    // Interferes only on the first attempt's release: lands an unrelated sibling commit AND
-    // hard-resets our checkout onto it (moving our HEAD off the commit we just made). The
-    // rollback must then skip `reset --soft HEAD~1` — resetting would amputate the commit now
-    // at HEAD, which is the sibling's, not ours.
-    const lockCtx = {
-      release: () => {
-        if (pushedSibling) return;
-        writeFileSync(join(sib, 'sibling.txt'), 'theirs\n');
-        execFileSync('git', ['-C', sib, 'add', 'sibling.txt']);
-        execFileSync('git', ['-C', sib, 'commit', '-qm', 'sibling']);
-        execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
-        execFileSync('git', ['-C', s.dir, 'fetch', '-q', 'origin', 'master']);
-        execFileSync('git', ['-C', s.dir, 'reset', '--hard', '-q', 'origin/master']);
-        pushedSibling = true;
-      },
-      reacquire: () => {
-        reacquires++;
-      },
-      held: true,
-    };
-    writeFileSync(join(s.dir, 'doc.md'), 'EDITED\n');
-    const patch = captureAndClean(s.dir, ['doc.md']);
-    const res = coordEditApply(s.dir, {
-      relPaths: ['doc.md'],
-      patch,
-      message: 'test: rollback under concurrency',
-      lockCtx,
-    });
-    assert.equal(
-      reacquires,
-      1,
-      'the rollback must re-take the lock exactly once (the non-ff path)',
-    );
-    assert.ok(res.attempts >= 2, `expected a retry (attempts>=2), got ${res.attempts}`);
-    s.g('fetch', '-q', 'origin', 'master');
-    assert.equal(showOrigin(s.dir, 'doc.md'), 'EDITED\n', 'our edit landed after the retry');
-    assert.equal(
-      showOrigin(s.dir, 'sibling.txt'),
-      'theirs\n',
-      "the sibling's commit was never amputated by our rollback",
-    );
-  } finally {
-    s.cleanup();
-  }
-});
-
-test('plan 2519: a failed reacquire surfaces the original push error, annotated — never masks it', () => {
-  const s = makeBareOrigin({ 'doc.md': 'base\n' });
-  try {
-    const sib = cloneOf(s.origin);
-    // Force a genuine non-ff: sibling lands on origin BEFORE we ever start, so our freshen
-    // brings us onto it, but we then diverge it back off during release (mirroring the
-    // reset-in-the-released-window shape) so the push still fails non-ff.
-    writeFileSync(join(sib, 'sibling.txt'), 'theirs\n');
-    execFileSync('git', ['-C', sib, 'add', 'sibling.txt']);
-    execFileSync('git', ['-C', sib, 'commit', '-qm', 'sibling']);
-    execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
-    const boom = new Error('lock timeout — a sibling holds it');
-    const lockCtx = {
-      release: () => {
-        // land ANOTHER sibling commit so our pinned push is rejected non-ff
-        writeFileSync(join(sib, 'sibling2.txt'), 'theirs2\n');
-        execFileSync('git', ['-C', sib, 'add', 'sibling2.txt']);
-        execFileSync('git', ['-C', sib, 'commit', '-qm', 'sibling2']);
-        execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
-      },
-      reacquire: () => {
-        throw boom;
-      },
-      held: true,
-    };
-    writeFileSync(join(s.dir, 'doc.md'), 'EDITED\n');
-    const patch = captureAndClean(s.dir, ['doc.md']);
-    assert.throws(
-      () =>
-        coordEditApply(s.dir, {
-          relPaths: ['doc.md'],
-          patch,
-          message: 'test: reacquire failure',
-          lockCtx,
-        }),
-      (e) => e.reacquireFailed === boom,
-      'the push/reacquire error must surface with the reacquire failure attached as context',
-    );
-  } finally {
-    s.cleanup();
-  }
-});
-
-// ── plan 2580: coordEditApply now shares coord-git's ONE coord-land protocol
-// (coordLandCommit / assertNoopReachedOrigin / revertPathsToHead) instead of a private near-twin
-// copy. These mirror coord-git.test.mjs's direct coordWrite-level coverage of that shared
-// protocol, adapted to coordEditApply's patch-replay flow (a fixed `patch` captured once, not a
-// re-run `mutate()`).
-
-// plan 2580 review finding 5: the shim lives in scripts/test-helpers/ so this suite and
-// coord-git.test.mjs prove tolerance of the SAME race, not two drifting copies of it. This
-// binding just supplies THIS suite's real-git runner.
-const injectTransientOnFirst = (op) => injectTransientGit(rawGit, op);
-
-test('plan 2580: coordEditApply tolerates a half-land commit and the edit still lands on origin', () => {
-  const s = makeBareOrigin({ 'doc.md': 'base\n' });
-  try {
-    writeFileSync(join(s.dir, 'doc.md'), 'EDITED\n');
-    const patch = captureAndClean(s.dir, ['doc.md']);
-    const res = coordEditApply(s.dir, {
-      relPaths: ['doc.md'],
-      patch,
-      message: 'test: half-land commit',
-      tool: 'unit',
-      _git: injectTransientOnFirst('commit'),
-    });
-    assert.ok(!res.noop, 'coordEditApply returned success, not a noop or a throw');
-    s.g('fetch', '-q', 'origin', 'master');
-    assert.equal(
-      showOrigin(s.dir, 'doc.md'),
-      'EDITED\n',
-      'the edit landed on origin despite the half-land commit',
-    );
-    const body = s.g('log', '-1', '--format=%B', 'origin/master');
-    assert.match(body, new RegExp(`${COORD_TRAILER}: unit`), 'the Coord-Write trailer survived');
-  } finally {
-    s.cleanup();
-  }
-});
-
-test('plan 2580: coordEditApply does NOT silently treat a "nothing to commit" WITHOUT the commit at HEAD as success', () => {
-  const s = makeBareOrigin({ 'doc.md': 'base\n' });
-  try {
-    writeFileSync(join(s.dir, 'doc.md'), 'EDITED\n');
-    const patch = captureAndClean(s.dir, ['doc.md']);
-    // _git throws "nothing to commit" WITHOUT ever actually committing → HEAD subject never
-    // matches → must surface, never tolerated as a half-land.
-    const _git = (d, a, o) => {
-      if (a[0] === 'commit') throw new Error('nothing to commit, working tree clean');
-      return rawGit(d, a, o);
-    };
-    assert.throws(
-      () =>
-        coordEditApply(s.dir, {
-          relPaths: ['doc.md'],
-          patch,
-          message: 'test: never lands',
-          tool: 'unit',
-          _git,
-        }),
-      /nothing to commit/,
-    );
-    s.g('fetch', '-q', 'origin', 'master');
-    assert.equal(showOrigin(s.dir, 'doc.md'), 'base\n', 'nothing landed on origin');
-  } finally {
-    s.cleanup();
-  }
-});
-
-// Captures a BRAND-NEW (untracked) file as a `git diff HEAD` new-file patch — the shape
-// coordEdit()'s docs/superpowers/batches/** carve-out produces via `git add -N` before
-// capturePatch (see stageCarveoutOrThrow in coord-edit.mjs) — then unstages + removes the
-// working-tree copy so the tree is clean at entry (no HEAD blob, no working-tree file either),
-// exactly coordEditApply's "clean at entry" contract for a path absent from HEAD.
-function captureAndCleanNewFile(dir, relPaths) {
-  execFileSync('git', ['-C', dir, 'add', '-N', '--', ...relPaths]);
-  const patch = capturePatch(dir, relPaths);
-  execFileSync('git', ['-C', dir, 'reset', '--', ...relPaths]);
-  for (const p of relPaths) rmSync(join(dir, p), { force: true });
-  return patch;
-}
-
-// plan 2580 (closing the plan-2572 gap): coordEditApply used to call a PRIVATE
-// `restorePathsToHead` that lacked the new-file cleanup loop `revertPathsToHead` (coord-git.mjs)
-// has always had for coordWrite — a rolled-back attempt that CREATED a brand-new file left it
-// dangling untracked in the shared checkout. Now that both callers share the one superset
-// `revertPathsToHead`, this proves the property holds through coordEditApply too. `attempts: 1`
-// forces exactly one non-ff with no successful retry, so the post-rollback disk state can be
-// inspected directly instead of being immediately overwritten by a successful attempt 1.
-test('plan 2580: a coordEditApply attempt that creates a brand-new file leaves no dangling untracked leftover after a non-ff rollback', () => {
+test('coordEdit lands a whole new carve-out directory named as one pathspec', () => {
   const s = makeBareOrigin();
   try {
-    const sib = cloneOf(s.origin);
-    const rel = 'newfile.txt';
-    writeFileSync(join(s.dir, rel), 'brand new\n');
-    const patch = captureAndCleanNewFile(s.dir, [rel]);
-    assert.equal(
-      existsSync(join(s.dir, rel)),
-      false,
-      'sanity: the working tree has no trace of the new file at entry',
-    );
-
-    let err;
-    try {
-      coordEditApply(s.dir, {
-        relPaths: [rel],
-        patch,
-        message: 'test: new-file rollback cleanup',
-        attempts: 1,
-        onBeforePush: () => {
-          // force a non-ff: land an unrelated sibling commit right before our push
-          writeFileSync(join(sib, 'sibling.txt'), 'theirs\n');
-          execFileSync('git', ['-C', sib, 'add', 'sibling.txt']);
-          execFileSync('git', ['-C', sib, 'commit', '-qm', 'sibling']);
-          execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
-        },
-      });
-    } catch (e) {
-      err = e;
-    }
-    assert.ok(err, 'expected the attempt budget to exhaust after the forced non-ff');
-    assert.match(err.message, /blocked after 1 attempts/);
-    assert.equal(
-      existsSync(join(s.dir, rel)),
-      false,
-      'the new file must NOT be left dangling untracked in the working tree after the rollback',
-    );
-    assert.equal(
-      s.g('status', '--porcelain', '--', rel).trim(),
-      '',
-      'git status must show nothing for the new file path after the rollback',
-    );
+    const dir = 'docs/superpowers/batches/batch-d';
+    mkdirSync(join(s.dir, dir), { recursive: true });
+    writeFileSync(join(s.dir, dir, 'batch.md'), '# batch-d\n');
+    writeFileSync(join(s.dir, dir, 'notes.md'), 'n\n');
+    const res = coordEdit(s.dir, { relPaths: [dir], message: 'chore(batch): mint batch-d' });
+    assert.deepEqual(res.changed.sort(), [`${dir}/batch.md`, `${dir}/notes.md`]);
     s.g('fetch', '-q', 'origin', 'master');
-    assert.throws(() => showOrigin(s.dir, rel), 'the new file must not have landed on origin');
+    assert.equal(showOrigin(s.dir, `${dir}/batch.md`), '# batch-d\n');
+    assert.equal(showOrigin(s.dir, `${dir}/notes.md`), 'n\n');
   } finally {
     s.cleanup();
   }
 });
 
-// plan 2580 (gap 3 of plan 2572, re-scoped): "nothing staged" (an idempotent re-apply) only
-// means "already on origin" while local HEAD is CONTAINED in origin. Simulates the failure class
-// directly: a local commit ALREADY carries the exact edit our patch would produce, but was never
-// pushed — re-applying the same patch then stages nothing (proven empirically: `git apply
-// --cached --3way` of an already-satisfied patch applies cleanly with no resulting diff), so the
-// noop short-circuit must not trust that as "already on origin".
-test('plan 2580 (gap 3): coordEditApply does NOT report {noop:true} when the content is already at a local HEAD origin does not contain', () => {
-  const s = makeBareOrigin({ 'doc.md': 'base\n' });
+test('coordEdit publishes only the working-tree delta, not $MAIN unpushed commits', () => {
+  const s = makeBareOrigin({ 'doc.md': 'L1\nL2\nL3\nL4\nL5\n', 'other.md': 'o\n' });
   try {
-    writeFileSync(join(s.dir, 'doc.md'), 'EDITED\n');
-    const patch = captureAndClean(s.dir, ['doc.md']); // captures base→EDITED; tree back at base
-
-    // A local-only commit already carries the SAME edit, never pushed — origin still only has
-    // 'base'.
-    writeFileSync(join(s.dir, 'doc.md'), 'EDITED\n');
-    execFileSync('git', ['-C', s.dir, 'commit', '-aqm', 'local unpushed duplicate of our edit']);
-
-    assert.throws(
-      () => coordEditApply(s.dir, { relPaths: ['doc.md'], patch, message: 'test: gap3' }),
-      (e) => {
-        assert.equal(e.pushUnverified, true, 'must be the pushUnverified class, not a silent noop');
-        assert.match(e.message, /^coordEditApply: refusing to report a no-op/);
-        return true;
-      },
-    );
+    // an unpushed local commit touching another file and doc.md's first line
+    writeFileSync(join(s.dir, 'other.md'), 'o-LOCAL\n');
+    writeFileSync(join(s.dir, 'doc.md'), 'LOCAL1\nL2\nL3\nL4\nL5\n');
+    s.g('commit', '-qam', 'local, never pushed');
+    writeFileSync(join(s.dir, 'doc.md'), 'LOCAL1\nL2\nL3\nL4\nW5\n'); // the hand edit: L5
+    coordEdit(s.dir, { relPaths: ['doc.md'], message: 'docs: edit L5' });
     s.g('fetch', '-q', 'origin', 'master');
-    assert.equal(showOrigin(s.dir, 'doc.md'), 'base\n', 'origin still only has the base content');
+    assert.equal(showOrigin(s.dir, 'doc.md'), 'L1\nL2\nL3\nL4\nW5\n', 'only the L5 edit landed');
+    assert.equal(showOrigin(s.dir, 'other.md'), 'o\n', 'the unpushed commit stayed local');
+  } finally {
+    s.cleanup();
+  }
+});
+
+// --- CLI front door: argv → stdout / exit code ----------------------------------
+const cliPath = fileURLToPath(new URL('./coord-edit.mjs', import.meta.url));
+function runCli(dir, args) {
+  try {
+    const stdout = execFileSync(process.execPath, [cliPath, ...args], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: { ...process.env, COORD_MAIN_DIR: dir },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { code: 0, stdout, stderr: '' };
+  } catch (e) {
+    return { code: e.status, stdout: e.stdout || '', stderr: e.stderr || '' };
+  }
+}
+
+test('coord-edit CLI lands an edit and prints the committed line (exit 0)', () => {
+  const s = makeBareOrigin({ 'doc.md': 'a\n', 'b.md': 'b\n' });
+  try {
+    writeFileSync(join(s.dir, 'doc.md'), 'A\n');
+    const r = runCli(s.dir, ['--paths', 'doc.md', 'b.md', '--message', 'docs: cli edit']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /coord-edit: \[doc\.md\] — committed \+ pushed to master\./);
+    s.g('fetch', '-q', 'origin', 'master');
+    assert.equal(showOrigin(s.dir, 'doc.md'), 'A\n');
+    assert.match(s.g('log', '-1', '--format=%B', 'origin/master'), /^docs: cli edit/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('coord-edit CLI --dry lists the changed files and pushes nothing (exit 0)', () => {
+  const s = makeBareOrigin({ 'doc.md': 'a\n', 'b.md': 'b\n' });
+  try {
+    writeFileSync(join(s.dir, 'doc.md'), 'A\n');
+    const r = runCli(s.dir, ['--paths', 'doc.md', 'b.md', '--message', 'm', '--dry']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /\[dry\] would land edits to:\n {2}doc\.md\n {2}commit "m"/);
+    s.g('fetch', '-q', 'origin', 'master');
+    assert.equal(showOrigin(s.dir, 'doc.md'), 'a\n', 'nothing pushed');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('coord-edit CLI exits 2 when there is no edit, 3 on a same-line conflict', () => {
+  const s = makeBareOrigin({ 'doc.md': 'L1\nL2\nL3\n' });
+  try {
+    const none = runCli(s.dir, ['--paths', 'doc.md', '--message', 'm']);
+    assert.equal(none.code, 2);
+    assert.match(none.stderr, /no uncommitted changes in \[doc\.md\]/);
+
+    const sib = cloneOf(s.origin);
+    writeFileSync(join(sib, 'doc.md'), 'L1\nSIBLING\nL3\n');
+    execFileSync('git', ['-C', sib, 'commit', '-aqm', 'sibling edits L2']);
+    execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
+    writeFileSync(join(s.dir, 'doc.md'), 'L1\nOURS\nL3\n');
+    const clash = runCli(s.dir, ['--paths', 'doc.md', '--message', 'm']);
+    assert.equal(clash.code, 3);
+    assert.match(clash.stderr, /the captured edit no longer applies to \[doc\.md\]/);
+    assert.equal(readFileSync(join(s.dir, 'doc.md'), 'utf8'), 'L1\nOURS\nL3\n', 'edit kept');
   } finally {
     s.cleanup();
   }

@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { applyWindowsCpuCap } from '../coord/win-cpu-cap.mjs';
 import { pwshExe, pwshCandidates } from '../coord/pwsh-exec.mjs';
+import { isCloudSession } from '../coord/session-env.mjs';
 
 const INTEROP_PATH = join(dirname(fileURLToPath(import.meta.url)), '../windows-job-interop.cs');
 const WINDOWS_PROCESS_COMMAND = [
@@ -118,7 +119,7 @@ export function applySessionCpuClass(
     warn = (message) => console.error(message),
   } = {},
 ) {
-  if (platform !== 'win32' || env.CLAUDE_CODE_REMOTE === 'true') return false;
+  if (platform !== 'win32' || isCloudSession(env)) return false;
   if (!Number.isInteger(target?.pid) || target.pid <= 0) return false;
   return applyCpuCap(target, { platform, env, warn });
 }
@@ -126,7 +127,7 @@ export function applySessionCpuClass(
 export function main(argv = process.argv.slice(2), deps = {}) {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
-  if (platform !== 'win32' || env.CLAUDE_CODE_REMOTE === 'true') return false;
+  if (platform !== 'win32' || isCloudSession(env)) return false;
 
   const explicitPid = Number(argv[0]);
   if (Number.isInteger(explicitPid) && explicitPid > 0) {

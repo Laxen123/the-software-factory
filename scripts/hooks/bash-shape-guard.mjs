@@ -14,6 +14,20 @@
 //   2. a command over 10,000 characters (hard cap, classifierApprovable:false;
 //      inline heredocs carrying file content are how commands get there).
 //
+// Forensics (moved here from the global CLAUDE.md by plan 5025, 2026-10-19, so
+// they survive that file's slim): 2.1.232 was installed 2026-08-14 09:16; the
+// string `Cygwin-emulated symlinks` is present in that binary and absent from
+// 2.1.231. In a `cd <path> && …` compound the analyzer cannot check relative
+// write targets for Cygwin-emulated symlinks, so it bails before any
+// permissions.allow prefix (a `Bash(cd *)` entry does NOT help) and the refusal
+// rides as a suffix on an ordinary flag (`brace with quote character
+// (expansion obfuscation)`, `redirect target … path is runtime-determined`).
+// The length cap is `command.length > 1e4` (constant `dge` in the 2.1.232
+// binary), returning behavior:"ask" with classifierApprovable:!1 and the
+// message `Command exceeds the maximum analyzable length; its full text cannot
+// be security-scanned and requires human review.` It downgrades an explicit
+// allow, and auto/bypass modes still stall on it.
+//
 // Instruction files ask every session and subagent to avoid these shapes, but
 // prompts still leaked through whenever an agent forgot — each one parking the
 // whole session on a Yes/No dialog the operator has to click. This hook makes
@@ -22,8 +36,7 @@
 // Same fail-open contract as the sibling hooks: malformed input or an internal
 // error must never break the turn.
 
-import { fileURLToPath } from 'node:url';
-import { denyEnvelope, runHookCli } from './lib/loader-common.mjs';
+import { denyEnvelope, runIfMain } from './lib/loader-common.mjs';
 
 // Effective-first-token `cd`: start of command or right after a separator
 // (; & | && || newline, or an opening subshell paren), with optional
@@ -74,13 +87,6 @@ function evaluateHook(payload) {
   return denyEnvelope(reason);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  try {
-    await runHookCli(evaluateHook);
-  } catch {
-    // fail open — a tool hook must never break the turn
-  }
-  process.exit(0);
-}
+await runIfMain(import.meta.url, evaluateHook);
 
 export { evaluate, evaluateHook, CD_RX, LENGTH_CAP };

@@ -11,7 +11,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import {
@@ -23,8 +23,12 @@ import {
   snapshotDescendants,
   confirmTreeDead,
   isTaskkillAlreadyGoneExit,
+  isPidAlive,
 } from './kill-tree.mjs';
 import { isAlive, getPgid, forceKillPids } from '../test-helpers/kill-tree-test-lib.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 // Collect a child's stdout to completion and return { code, stdout }.
 function collect(child) {
@@ -744,4 +748,63 @@ test('confirmTreeDead: degrades honestly (dead:false, no fabricated survivors) w
   assert.equal(result.dead, false);
   assert.deepEqual(result.survivors, []);
   assert.equal(result.enumerationUnavailable, true);
+});
+
+// ── isPidAlive (plan 5383): the one pid-liveness probe ──────────────────────────────────────
+const errCode = (code) => () => {
+  const e = new Error(code);
+  e.code = code;
+  throw e;
+};
+
+test('isPidAlive: no usable pid is null, never a probe', () => {
+  let probed = 0;
+  const _kill = () => probed++;
+  for (const pid of [undefined, null, 0, -3, 1.5, 'abc', {}]) {
+    assert.equal(isPidAlive({ pid, _kill }), null, `pid ${String(pid)}`);
+  }
+  assert.equal(probed, 0);
+});
+
+test('isPidAlive: ESRCH is dead, EPERM is alive, a clean probe is alive', () => {
+  assert.equal(isPidAlive({ pid: 7, _kill: errCode('ESRCH') }), false);
+  assert.equal(isPidAlive({ pid: 7, _kill: errCode('EPERM') }), true);
+  assert.equal(isPidAlive({ pid: 7, _kill: () => true }), true);
+  assert.equal(isPidAlive({ pid: '7', _kill: () => true }), true, 'a numeric string is probed');
+  assert.equal(isPidAlive({ pid: process.pid }), true, 'this process is alive');
+});
+
+test('isPidAlive: any other error follows otherErrorMeans (default alive)', () => {
+  assert.equal(isPidAlive({ pid: 7, _kill: errCode('EINVAL') }), true);
+  assert.equal(isPidAlive({ pid: 7, _kill: errCode('EINVAL'), otherErrorMeans: false }), false);
+  assert.equal(
+    isPidAlive({ pid: 7, _kill: errCode('EPERM'), otherErrorMeans: false }),
+    true,
+    'EPERM is alive under either direction',
+  );
+});
+
+test('isPidAlive: a recorded startTime that no longer matches is a recycled pid, so dead', () => {
+  const live = () => true;
+  assert.equal(
+    isPidAlive({ pid: 7, startTime: '100', _kill: live, _startTimeOf: () => '200' }),
+    false,
+  );
+  assert.equal(
+    isPidAlive({ pid: 7, startTime: '100', _kill: live, _startTimeOf: () => '100' }),
+    true,
+  );
+  assert.equal(
+    isPidAlive({ pid: 7, startTime: 100, _kill: live, _startTimeOf: () => '100' }),
+    true,
+  );
+  // An unreadable current start time cannot prove recycling: the bare answer stands.
+  assert.equal(
+    isPidAlive({ pid: 7, startTime: '100', _kill: live, _startTimeOf: () => null }),
+    true,
+  );
+  // No recorded start time: the identity check never runs.
+  let read = 0;
+  isPidAlive({ pid: 7, _kill: live, _startTimeOf: () => read++ });
+  assert.equal(read, 0);
 });

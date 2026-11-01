@@ -9,11 +9,39 @@ inherits the lie. The failure this design prevents is exactly that: two agents b
 item is theirs to start, or a scheduler offering an item nobody has actually finished gating,
 because the record of "where is it" drifted from the thing itself.
 
-The fix is to make the location **be** the state. A unit of work is a plain text file with a small
-metadata header (frontmatter), and it lives in exactly one **lane** — one directory — at a time.
-Reading the tree IS reading the board; there is no cache to go stale and no second copy to
-reconcile. Every tool that needs to know an item's state — a lint, a scheduler, a human skimming the
-backlog — lists a directory or greps a frontmatter key, never queries a service.
+The fix is to keep lifecycle with the work record. A unit of work is plain text with a small
+metadata header (frontmatter) and exactly one **lane**. The authoritative snapshot presents that
+lane as a directory path to existing tools; a familiar local folder view is only a projection.
+
+## Plan record authority
+
+Before store activation, proven absence of the whole `refs/heads/coord/plans` ref permits the
+legacy pinned master tree. Once ready, the ref owns plan records and the full board metadata;
+sessions and batch support documents retain their existing master destination. An incomplete
+import, malformed store, failed fetch or missing individual record never falls back to a legacy
+file. The ref constant is owned by `scripts/coord/coord-refs.mjs`.
+
+Use `node scripts/plan-store-ref.mjs list [--status <folder>]`, `read <id/key/path>` and `status`
+for current JSON reads. Results report the source, snapshot SHA and separately pinned policy SHA.
+API readers pin `readPlanSnapshot` and use its `readPlan` / `listPlans` or virtual legacy-path IO;
+explicit historical commits (`--historical-ref <sha>`) keep their historical meaning. IDs retain
+leading zeros; ambiguous historical IDs require an exact key or original path. Support documents
+are not plan records. Mint, body edits, moves and stamps use their existing owning tools and
+publish one plans-ref commit, with no master plan commit. The existing ID-floor ref is separate.
+
+`node scripts/plan-store-ref.mjs refresh --main [--dry-run] [--repo <checkout>]` renders the
+familiar plan tree and board in MAIN only. Successful writes and SessionStart refresh this view;
+code worktrees read authoritative snapshots without generated dirt. Refresh preserves local and
+staged edits, reports conflicts, and never writes view edits back to authority. Until the host
+retires tracked projections, generated MAIN dirt must never be hand-staged or merged into the
+store. A failed refresh does not undo a successful authoritative publication.
+
+Claim projection publishes the session before plans/board and retains its claim on partial
+failure. Resume the original claim command with `--resume-projection`; do not reacquire blindly.
+Full board and stored session Status derivation is a separate phase. During import, readiness is
+also distinct from the host's `phase2Complete` marker: retain source hashes, code-land and tail
+evidence and resume the failed manifest stage. An archived migration plan alone is no proof that
+its cutover tail completed. Adoption never activates the authority merely by copying these tools.
 
 ## The lane set
 
@@ -30,8 +58,8 @@ backlog — lists a directory or greps a frontmatter key, never queries a servic
 | **parked** _(optional)_  | A deliberate long-term freeze: alive and resurrectable, but explicitly not being worked and excluded from every scan (no scheduler sees it, no lint enforces its shape). Distinct from `archive` (not terminal) and from `waiting-*` (nothing is actively watching for it to un-block). | Nobody, until an explicit un-park move.                       |
 
 An item moves between lanes only through a small set of sanctioned moves — promote, claim, block,
-unblock, park, archive — each of which is a single atomic operation that repaths the file (typically
-a version-control move) and updates its header in the same step. There is no "set status to X" write
+unblock, park, archive — each of which is a single atomic operation that updates the record's
+`statusFolder`, virtual path and header in the same step. There is no "set status to X" write
 that leaves the file sitting in the wrong directory; state and location change together or not at
 all. A lint sweeps the whole tree on every push and refuses a file whose header contradicts the
 folder it sits in (for example, a "reviewed" stamp on a file still resting in the unapproved lane).
@@ -101,11 +129,7 @@ frontmatter scalar, in one of two forms:
   this key, so a literal `#` inside the command survives.
 
 A command-form item whose probe is structurally slow may stamp its own budget,
-`tripCheckTimeoutMs: <ms>`, beside the marker. It defaults to 90 seconds when absent, is clamped to
-between 1 second and 10 minutes (with a warning, rather than taken literally), and a malformed value
-falls back to the default instead of crashing the whole table. Raising one item's budget carries no
-risk to the rest of the lane, because probes also share one **total-run budget** (default 15
-minutes): a row whose turn comes after the budget is spent never runs and reads `budget-exhausted`,
+`tripCheckTimeoutMs: <ms>`, beside the marker. Defaults, clamp bounds and total-run budget come from [trip-status.mjs](../../scripts/coord/trip-status.mjs) `PROBE_TIMEOUT_MS`, `TRIP_CHECK_TIMEOUT_CEILING_MS`, `TRIP_CHECK_TIMEOUT_FLOOR_MS` and `TOTAL_RUN_BUDGET_MS`. Out-of-range values warn and clamp; malformed values fall back rather than crashing. Raising one item's budget cannot overrun the shared **total-run budget**: a row whose turn comes after the budget is spent never runs and reads `budget-exhausted`,
 and a row that does start gets the smaller of its own budget and what is left.
 
 `node scripts/trip-status.mjs [--timeout-ms <n>] [--total-budget-ms <n>]` walks the lane (category
@@ -121,9 +145,10 @@ an item missing its stamp: add one.
 
 ## Plan naming
 
-An item's basename is `NNNN-<Category>-<slug>.md`, with an optional executor-lane display segment
-between the id and the category for the non-default lanes (see § Executor lanes and model
-allocation). The name matters because it is load-bearing far beyond display: once an item is
+New items have the basename `NNNN-<Category>-<slug>.md`, without a lane marker. Existing
+`SOL-` and `FABLE-` names stay valid; executor lane lives in frontmatter only, and nothing
+reads lane from a name (see § Executor lanes and model allocation). The name matters because
+it is load-bearing far beyond display: once an item is
 claimed, its branch, landing-queue slug, claim record and worktree directory all key on the
 basename.
 
@@ -177,8 +202,8 @@ tools:
 
 - **priority** — a coarse tier a scheduler drains in order, highest tier first, first-in-first-out
   within a tier. Nothing preempts a job already running.
-- **executor-model lane stamp** — which tier of agent is expected to execute this item (a cheap
-  default worker, or a heavier reasoning model that orchestrates its own sub-dispatches). Set once,
+- **executor-model lane stamp** — which executor lane runs this item (`claude`, where a heavy
+  reasoning model orchestrates and dispatches cheap helpers by the dispatch rule, or `sol`). Set once,
   at review time, so an unattended dispatcher never has to guess which capability class an item
   needs.
 - **stage / review stamp** — has this item passed the review pass yet ("stub" vs "reviewed"), and a
@@ -204,21 +229,29 @@ tools:
 Who executes an item is decided once, at review time, and stamped — never re-derived by whichever
 session happens to pick the item up. The stamp names a **lane**, not a model pin:
 
-- **The cheap default lane** — a dispatched, mechanical worker executes the item. Right when every
-  hard call can be made once, up front.
-- **The heavy-judgment lane** — a heavy reasoning session executes the item as a _thin orchestrator_
-  over cheap workers: it makes the decisions and dispatches the bulk work, instead of doing the bulk
-  work in its own context. Right when judgment recurs step by step through execution.
+- **The Claude lane** — a heavy reasoning session orchestrates the item and decides at run time,
+  by the dispatch rule below, whether to work inline or dispatch cheap helpers. When it dispatches
+  it acts as a _thin orchestrator_: it makes the decisions and hands out the bulk work instead of
+  doing it in its own context.
 - **The alternate-vendor lane** — a different vendor's model writes the code while a heavy session
   orchestrates, so the bulk spend lands on a different subscription. The same thin-orchestrator
   shape applies, with that vendor's CLI dispatches standing in for cheap workers.
 
-The shipped tools spell these `execModel: sonnet | fable | sol`, and an absent key reads as the
-cheap lane (the grandfather clause for items that predate the stamp). The heavy label names the LANE
-— interleaved judgment, not drainable by a cheap worker — never a specific model: the lane's
-default executor is the strongest model that is cost-effective for it, and escalating to a pricier
-tier is a per-item exception the review must EARN by writing down why the default heavy model will
-not do. No written justification means no escalation. Spend the scarce top tier first on the
+Current lane vocabulary is defined by [exec-model-default-lib.mjs](../../scripts/coord/exec-model-default-lib.mjs) `KNOWN_EXEC_LANES` / `canonicalExecLane`. Project model and bulk-worker allocation belong to [Model allocation & spec-pass](../runbooks/plans-workflow.md#model-allocation--spec-pass-plan-1292). Escalation remains a written per-item justification, never an unstated default. **History — 2026-10-06, plan 4551:** the former `sonnet` and `fable` lanes became one Claude lane; since plan 5390 (2026-10-27), `sonnet` and `fable` are retired values, live plans carry `claude` or `sol`, and archived plans keep their old stamps as history. An absent stamp reads as `claude`.
+
+**The dispatch rule** replaces the old stamp-time choice between a cheap and a heavy lane. A pure
+function over the item body (`claudeLaneDispatch` in `scripts/coord/claude-lane-dispatch.mjs`)
+returns one of two verdicts, carried in the drain's pick JSON and printed when a session claims the
+item:
+
+- `whole-plan-worker` — the body carries `## Execution notes for the drain` (the review front-loaded
+  every call) AND names no coordination-spine path. The orchestrator MAY hand the whole item to ONE
+  cheap worker. A worker that hits a judgment fork parks it back; that is reported as mis-spec
+  telemetry, not a reason to re-tier.
+- `orchestrator-held` — anything else. The heavy session holds the judgment: it works inline or
+  dispatches task by task. A small item runs inline.
+
+The orchestrator records its inline-versus-dispatch choice in the run notes. Spend the scarce top tier first on the
 judgment surfaces a human reads live (review passes, grilling sittings), never on unattended
 execution, where a silently worse call surfaces only at review, if then.
 
@@ -232,17 +265,19 @@ flip moves both together. A flip never touches an item that is already stamped.
 
 **The three-case allocation rule** — the review sorts every item into exactly one:
 
-| Judgment shape                                   | Route                                                                                                                                                                                |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Front-loadable (every hard call can be made now) | Stamp reviewed, with whatever lane the toggle names (the alternate-vendor lane only when the item is eligible for it). Who executes follows the STAMP.                               |
-| Interleaved (judgment recurs through execution)  | The heavy lane (or the alternate-vendor lane when eligible), run under the thin-orchestrator doctrine; a small item runs inline.                                                     |
-| Mechanical (no judgment at all)                  | Self-stamp `specReview: exempt-mechanical` — no review pass needed. Every writer into `ready/` then backfills the toggle's lane and adds or omits the basename lane marker to match. |
+| Judgment shape                                   | Route                                                                                                                                                                                       |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Front-loadable (every hard call can be made now) | Stamp reviewed, with whatever lane the toggle names (the alternate-vendor lane only when the item is eligible for it); write the execution notes so the orchestrator may dispatch it whole. |
+| Interleaved (judgment recurs through execution)  | Stamp reviewed with no execution notes (or `sol` when eligible): the orchestrator holds the judgment under the thin-orchestrator doctrine; a small item runs inline.                        |
+| Mechanical (no judgment at all)                  | Self-stamp `specReview: exempt-mechanical` — no review pass needed. Every writer into `ready/` then backfills the toggle's lane and adds or omits the basename lane marker to match.        |
 
-A **hard gate** overrides the table: the coordination mutex and write-spine scripts are never
-executed on the cheap lane, whatever the toggle and the shape say.
+A **hard gate** overrides the table, and it is a run-time refusal: an item touching a coordination
+mutex or write-spine path (`COORD_SPINE_PATHS` in `scripts/coord/claude-lane-dispatch.mjs`) is never
+handed whole to a cheap worker, whatever its execution notes say. The review also refuses to elect
+the alternate-vendor lane for such an item.
 
 **The review's exit test.** A review does not only challenge the framing — it must leave the item
-_drainable_. Before stamping the cheap lane, answer: **could a cheap worker execute this without a
+_drainable_. Before writing the item as dispatchable whole, answer: **could a cheap worker execute this without a
 judgment call on a correctness-critical surface?**
 
 - **No, but the calls can be made now** → make them in the item body, as an
@@ -252,20 +287,19 @@ judgment call on a correctness-critical surface?**
   _do-not-touch_ list scoping the blast radius; (d) a _test-harness pointer_ — which existing test
   file is the pattern.
 - **No, and the calls genuinely cannot be front-loaded** (data-dependent adjudication, taste, design
-  that emerges from what execution uncovers) → the heavy lane. That is what the label is FOR: an
-  earned classification, not a worry-driven default.
+  that emerges from what execution uncovers) → no execution notes; the orchestrator holds it. That
+  is an earned classification, not a worry-driven default.
 - **Yes** → stamp and promote; do not gold-plate.
 
 Four further questions ride the same pass:
 
-- **Shape, not judgment.** A cheap-lane item is executed by a dispatched worker, and a dispatched
-  worker backgrounds nothing while each foreground call is capped. So an item whose work is ONE
-  long-running process — a multi-hour crawl, a detached tool polled across turns — cannot be
-  cheap-lane even with every call pinned: the worker would run it as capped slices, losing in-flight
-  work at every kill and silently starving any unit that needs longer than a slice. It needs a
-  top-level session, i.e. the heavy lane, on shape alone; say so in the cost banner so the lane is
-  not read as a judgment claim. This question only ever moves an item OUT of the dispatched-worker
-  lane.
+- **Shape, not judgment.** A dispatched worker backgrounds nothing while each foreground call is
+  capped. So an item whose work is ONE long-running process — a multi-hour crawl, a detached tool
+  polled across turns — cannot be handed whole to a worker even with every call pinned: the worker
+  would run it as capped slices, losing in-flight work at every kill and silently starving any unit
+  that needs longer than a slice. It needs the top-level orchestrator, so write no execution notes
+  for it (or say so in the cost banner) so it is not read as a judgment claim. This question only
+  ever moves an item OUT of whole-plan dispatch.
 - **Evidence reach.** If step 1 is a premise check, name the committed path it reads and confirm
   that path is on trunk before stamping the item runnable unattended. Evidence that lives only on
   another session's unlanded branch makes the item blocked on that branch's land, not drainable.
@@ -279,13 +313,29 @@ Four further questions ride the same pass:
   mechanism, each naming where it can be verified — copied from the parent's proven-mechanisms list
   at mint time, and the review verifies it like any other claim. The index lint enforces the section
   for a `program:` child in `ready/`.
+- **Files this plan changes.** A plan carries ONE explicit `## Files this plan changes` list
+  (plan 4376): a bullet list, one backticked repo-relative path per bullet, naming the files the
+  plan creates or edits (new files count) and never its do-not-touch or read-first files. A folder
+  is allowed only with a trailing `/` and at least three path segments; no globs, absolute, `.` or
+  `..` paths, no drive letters (`C:/...`); square brackets are allowed (Next.js `[city]` routes);
+  one section only, running to the next `#`/`##` heading; a deeper sub-heading inside it is invalid
+  (one flat list); inside the section list markers are reserved for entries, so ANY other
+  list-marker line (`+`, a bullet glyph, numbered, or indented) is invalid whatever it says, and
+  notes go in plain unmarked sentences, which are ignored. Paths in `coord.config.json`'s
+  `land.overlapIgnorePaths` (typically the whole documentation folder: two plans editing the same
+  doc is no reason to run them one after the other) never count as shared, on top of the
+  coordination-only prefixes. The drain's overlap-in-flight check reads only this list, so a plan without one is never
+  deferred, and the same list doubles as a dispatch's "files you may modify" allowlist. The spec
+  pass writes it and the `--spec-review` stamp refuses a `spendClass: code-change` plan without a
+  valid one (`exempt-mechanical` excepted); the index lint fails a `ready/` plan whose list is
+  malformed or empty. One parser and validator, `scripts/coord/plan-file-list.mjs`, serves all three.
 
 **Shapes that up-tier regardless of how mechanical they read**, because their failure mode is a
 silently wrong conclusion rather than a broken diff: (1) **world-claim items**, whose deliverable is
 a claim about external reality — every named source can agree and the conclusion still be wrong, so
 phrase the question as "establish who or what operates here", never as a yes/no on the named thing;
 (2) **root-cause diagnosis** ("find out why X is broken"); (3) **schema or axis design**. These are
-the judgment failures humans catch and gates do not, so they are where heavy-lane spend pays.
+the judgment failures humans catch and gates do not, so they are where heavy-model spend pays.
 
 **Enforcement points** — skills carry the procedure, but skills can be rationalized around, so these
 make the stamps load-bearing:
@@ -296,17 +346,21 @@ make the stamps load-bearing:
    auto-promotion of a newly unblocked item — runs the same check and the same two banner gates, so
    no path into `ready/` is looser than the interactive one. An unspecced unblocked item routes back
    to `pending-approval/`; a specced one failing a banner gate routes to `waiting-operator/`.
+   A newly unblocked cloud-executable item over the configured spend ceiling on either forecast
+   axis also routes to `waiting-operator/` for a spend decision; the interactive mover refuses the
+   same promotion and prints the command to park it there.
 3. **Drain filter** — the drain oracle reads the lane from the **frontmatter field**, never the
-   filename. A cheap-lane drain skips heavy-lane items; the alternate-vendor lane is admitted by
-   any drain lane (an orchestrating drain session is already heavy-class), except in an environment
-   with no route to that vendor's API, which refuses it permanently.
-4. **Drift lint** — the basename's lane marker must agree with the frontmatter stamp. The marker is
-   display-only (a file tree doubles as a board); the frontmatter is truth. Never rename by hand: the
-   stamp tool and the mint, edit and move tools recompute the marked basename and rename in the same
-   commit whenever their own write flips the stamp.
-5. **Claim gate** — claiming refuses a stub with no `specReview`, closing the self-pickup bypass the
+   filename. The Claude-lane pool is `--lane claude` (`sonnet` and `fable` are accepted aliases);
+   the alternate-vendor lane is admitted by any drain run (an orchestrating drain session is already
+   heavy-class), except in an environment with no route to that vendor's API, which refuses it
+   permanently.
+4. **Claim gate** — claiming refuses a stub with no `specReview`, closing the self-pickup bypass the
    promotion gate cannot see (an item claimed straight out of its own mint window never passes
    through `ready/`). The override is `--stub-ok "<authorization note>"`, recorded in the claim.
+
+A lane stamp never renames a file or branch. `/ready-plans` is the lane view.
+**History — 2026-10-27, plan 5395, operator ruling R1:** retired the 2026-07-02
+file-tree lane-view decision (plan 1292 item 4); existing marked names remain unchanged.
 
 **One commit for the whole verdict.** The stamp tool,
 `node scripts/stamp-exec-model.mjs <id> <lane> --spec-review <sha|exempt-mechanical>`, with an
@@ -326,8 +380,7 @@ it as a stub again and re-review. A raw commit-count trigger does not work in a 
 repository: coordination commits alone move trunk by dozens a day, so a count trips on volume that
 has nothing to do with the item's own drift.
 
-**The alternate-vendor lane's own rules.** It never batches (batch eligibility requires the cheap
-lane, and there is no batch conductor for an orchestrated-vendor session). Its code is reviewed by
+**The alternate-vendor lane's own rules.** It can share all-Sol or mixed Claude/Sol trains, with each Sol member in a fresh pinned Opus car using pickup-plan § 8.7. Train fix-attempt and self-yield caps take precedence over the solo changing-findings allowance; record fallback per member without resetting either budget. Its code is reviewed by
 the normal review lane — cross-vendor diversity is not a routing requirement. And its rework rule
 switches on a **repeated finding, not a round count**: keep the vendor's model while each round's
 finding set shrinks or changes, and switch to the default lane only when the SAME finding (same
@@ -602,8 +655,8 @@ finder fan-out is the same size as ONE solo review's; only the verifier stage sc
 So one four-member batch review runs roughly half the total review agents of the four solo reviews
 it replaces, and it runs before enqueue, off the queue's serialized path — it trades cheap parallel
 tokens for scarce serialized land slots. The argument does hold for heavy-judgment items: a union of
-design-heavy diffs dilutes finder attention and couples fix passes, so heavy-lane batches stay small
-and judgment-dense items prefer solo lands.
+design-heavy diffs dilutes finder attention and couples fix passes, so batches of orchestrator-held
+items stay small and judgment-dense items prefer solo lands.
 
 **Batching is an execution arrangement, never a body merge.** The items stay separate files in
 their own lane folders; only where they execute and when they land are shared. Overlapping or
@@ -611,9 +664,12 @@ duplicate items go through a consolidation (which folds bodies into ONE item) �
 operation.
 
 **Eligibility is script-enforced** by `node scripts/claim-plan.mjs batch <id1> <id2> [...]`: 2–5
-ids, every member reviewed and stamped the cheap lane, and homogeneous mutation banners (all "yes" or
-all "no"). `--force` bypasses the lane and homogeneity checks only — never the member count, id
-resolution, or the reviewed check; a stub member needs `--stub-ok "<authorization note>"` instead,
+ids for ordinary trains (the claim primitive accepts 2–8), every member reviewed, all members
+in known batchable canonical lanes (`claude` or `sol`, mixed allowed), and homogeneous mutation
+banners (all "yes" or all "no"). Resolve the member lane first: Sol always rides a fresh pinned
+Opus car using `pickup-plan` § 8.7; Claude follows its dispatch verdict (Sonnet for whole-plan-worker,
+Opus otherwise). `--force` bypasses mutation-banner homogeneity only — never known/batchable validation, count,
+id resolution, or the reviewed check; a stub member needs `--stub-ok "<authorization note>"` instead,
 recorded in the claim.
 
 **Lifecycle:**
@@ -647,8 +703,8 @@ a batch-prefixed landing-queue entry is pruned once its manifest no longer exist
 `dependencies.md`), and the session that claims a batch deletes its roster entry in the same
 session. `node scripts/batches-view.mjs` is a read-only view of the roster — one row per batch
 with members, the per-member lane, dependencies, and two flags computed off a LIVE re-scan of the
-lane folders rather than the roster's snapshot: a heavy-lane member (the whole row becomes a
-heavy-lane batch, which only a heavy conductor may drain), and **drift** (a member no longer in
+lane folders rather than the roster's snapshot: an unknown or non-batchable lane (shows `✖ refused`, the claim
+gate's lane rule), and **drift** (a member no longer in
 `ready/` since the row was written — the strongest sign a row is stale). Dependencies use a small
 machine-parseable block the parser defines and the writer conforms to:
 

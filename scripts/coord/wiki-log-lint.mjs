@@ -36,10 +36,9 @@
 // ── WHY THE GUARD LIVES AT WRITE TIME, NOT IN A PRE-PUSH LINT ───────────────────────────────
 //
 // A pre-push lint CANNOT catch this class. Wiki pages reach master through
-// `wiki-commit.mjs` → `withCoordCheckout` → `coordWrite`, and **that push executes no git
-// hooks at all** (docs/coord/worktrees.md § "The coord-write critical section":
-// the `.husky/_/` shim is never installed in the disposable checkout, and coordWrite
-// additionally sets `HUSKY=0`). All eight copies arrived through exactly that path. So the
+// `wiki-commit.mjs` → `coordWrite`, and **that push executes no git hooks at all**
+// (docs/coord/worktrees.md § "The coord write path": coordWrite builds the commit in object
+// space with commit-tree, so no commit hook runs, and pushes with `HUSKY=0`). All eight copies arrived through exactly that path. So the
 // load-bearing guard is `checkJournalOrThrow`, called from wiki-commit's mutate() beside the
 // page-budget check — post-merge, on the content that will actually be committed, on every
 // coordWrite retry. The pre-push tier keeps a second, ABSOLUTE copy of the lint for any other

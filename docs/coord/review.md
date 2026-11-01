@@ -1,5 +1,13 @@
 # Review as a costed step, not a ritual
 
+Review identity uses Prettier-normalized blobs on both sides of the reviewed diff
+(`rangePatchId` and `commitPatchIds`). Publishing and landing format changed regular
+text files in object space, using the candidate tree's configuration and ignore
+files. Formatting alone preserves the recorded review identity; authored content
+changes still need review. Ignored files, binary blobs, symlinks and executable
+modes retain their existing behavior. The land composes conflict recovery, the
+close-out overlay and formatting before it creates the merge commit.
+
 Treating every change identically — either a light rubber-stamp for everything, or a full expensive
 audit for everything — fails in both directions. Uniform light review lets a genuine correctness bug
 through on exactly the diff that needed real scrutiny, because nothing distinguished it from a
@@ -32,9 +40,11 @@ reviewer's default settings:
 Re-running every finder against the entire change on every fix round is the single most common way
 calibration gets wasted in practice: one measured audit of a real review pipeline found roughly a
 third of all fan-out runs were repeat runs re-confirming a tiny follow-up rather than a genuine
-first pass. Scope the re-review to exactly what changed since the last one. A follow-up that is docs,
-config, or the verbatim nit fixes the review asked for needs no re-run at all: the review marker is
-pinned to a commit, so record a pass at the new commit and move on.
+first pass. Scope the re-review to exactly what changed since the last one. A recorded review carries across the existing non-reviewable set: docs, plans, tests,
+fixtures, config, CSS and the committed dataset. Deleted tests and reviewable branch deltas block carry.
+Rebases carry unless reviewable master drift overlaps the branch's own files. The no-logic delta-carry generalises
+the live-check delta-carry arm. A carry is a re-pin, not a new round; recording again is optional.
+The wiki marker carries too (plan 4695): a wiki decision recorded at A stays current at B when A..B is a no-logic delta that touches nothing the wiki checkpoint fires on, and `record-wiki.mjs repin` re-pins it instead of refusing. That is the one difference from the review rule: a change to the committed dataset, or any file under a wiki-subject path (a README or a test included), can fire the checkpoint alone, so it keeps the wiki marker stale.
 
 A few rules keep the ladder honest in practice:
 
@@ -175,7 +185,7 @@ attention. Fix it in the current change, riding the current land, when ALL of:
 - **(b) It rides the current land** — no extra land cycle; review cost is at most a delta re-review
   (and a verbatim nit fix costs nothing: record a pass at the new commit).
 - **(c) It does not change the land's risk class** — no flip of the mutation banner, no escalation
-  of the landing mutex scope, no gate the land would not otherwise run, no human ruling needed, no
+  of the data-mutation scope (e.g. a read-only lane to a writing lane), no gate the land would not otherwise run, no human ruling needed, no
   blast-radius jump.
 
 Deferring an item that passes all three is the anti-pattern this test exists to kill, so **every

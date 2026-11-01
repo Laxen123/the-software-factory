@@ -32,7 +32,7 @@ import {
   resolveExecLane,
 } from './claim-plan-lib.mjs';
 import { derivePaths } from './coord-config.mjs';
-import { extractPlanRefs } from './lint-board.mjs';
+import { extractPlanRefs } from './board-lib.mjs';
 import { scriptFile } from '../test-helpers/repo-script-path.mjs';
 import {
   MUTATION_BANNER_LABEL,
@@ -96,7 +96,7 @@ test('planIdOf extracts the plan id (3+ digits); throws on a non-id', () => {
 
 test('refForPlan maps a plan id (or basename) to its claims ref', () => {
   // plan 3756: refForPlan is the WRITE seam, so it names the live (branch-shaped) namespace.
-  // Reads go through claimRefCandidates, which still honours the legacy name.
+  // Reads go through claimRefCandidates (plan 5364: the legacy name is no longer read).
   assert.equal(refForPlan('365'), claimRef('365'));
   assert.equal(refForPlan('365-UI-mobile-nav'), claimRef('365'));
 });
@@ -148,12 +148,12 @@ test('classifyPushResult: a hook/other failure is neither won nor lost (surface 
 });
 
 test('parseLsRemote builds a holder map keyed by plan id', () => {
-  const out = '0a1b\trefs/claims/365\n9f8e\trefs/claims/366\n';
+  const out = '0a1b\trefs/heads/coord/claims/365\n9f8e\trefs/heads/coord/claims/366\n';
   assert.deepEqual(parseLsRemote(out), { 365: '0a1b', 366: '9f8e' });
 });
 
 test('parseLsRemote ignores non-claims refs and blank lines', () => {
-  const out = '0a1b\trefs/claims/365\nDEAD\trefs/heads/master\n\n';
+  const out = '0a1b\trefs/heads/coord/claims/365\nDEAD\trefs/heads/master\n\n';
   assert.deepEqual(parseLsRemote(out), { 365: '0a1b' });
 });
 
@@ -166,10 +166,13 @@ test('parseClaimMessage / parseLsRemote handle 4-digit ids (plan 1000+)', () => 
   });
   assert.equal(parseClaimMessage(msg).planId, '1000');
   assert.equal(refForPlan('1000-Infra-x'), claimRef('1000'));
-  assert.deepEqual(parseLsRemote('0a1b\trefs/claims/1000\n9f8e\trefs/claims/999\n'), {
-    1000: '0a1b',
-    999: '9f8e',
-  });
+  assert.deepEqual(
+    parseLsRemote('0a1b\trefs/heads/coord/claims/1000\n9f8e\trefs/heads/coord/claims/999\n'),
+    {
+      1000: '0a1b',
+      999: '9f8e',
+    },
+  );
 });
 
 test('nextSessionNumber: no counter yet -> 1; else parsed+1', () => {
@@ -191,24 +194,6 @@ test('nextSessionNumber: no counter yet -> 1; else parsed+1', () => {
 // imported binding is the whole check; drift is no longer expressible.
 test('2353: both Status writers share ONE STATUS_BLOCK_RX object (drift structurally impossible)', async () => {
   const shared = await import('./build-index-lib.mjs');
-  const claimSrc = readFileSync(new URL('./claim-plan-lib.mjs', import.meta.url), 'utf8');
-  const bodySrc = readFileSync(new URL('./plan-body-state.mjs', import.meta.url), 'utf8');
-
-  // Neither writer may re-declare a local copy — that is exactly the drift being retired.
-  assert.doesNotMatch(
-    claimSrc,
-    /const (?:STATUS_RX|STATUS_BLOCK_RX)\s*=\s*\//,
-    'claim-plan-lib.mjs must import STATUS_BLOCK_RX, not re-declare a literal',
-  );
-  assert.doesNotMatch(
-    bodySrc,
-    /const STATUS_BLOCK_RX\s*=\s*\//,
-    'plan-body-state.mjs must import STATUS_BLOCK_RX, not re-declare a literal',
-  );
-  // …and both must import it from the shared home.
-  assert.match(claimSrc, /STATUS_BLOCK_RX,?[\s\S]{0,400}?from '\.\/build-index-lib\.mjs'/);
-  assert.match(bodySrc, /STATUS_BLOCK_RX,?[\s\S]{0,400}?from '\.\/build-index-lib\.mjs'/);
-
   // The shared definition still matches a full block, including the annotation kind plan 2353
   // added — the property 2415's byte-comparison existed to protect.
   const block =
@@ -675,7 +660,7 @@ test('checkBatchSoloClaimGate: a non-empty overrideNote WINS over a held plan', 
 
 // ───────────────────── plan 1364 Ship 1: batch claim pure helpers ─────────────
 
-function fm({ stage = 'specced', execModel = 'sonnet' } = {}, seedWrite = 'NO') {
+function fm({ stage = 'specced', execModel = 'claude' } = {}, seedWrite = 'NO') {
   return [
     '---',
     `stage: ${stage}`,
@@ -770,54 +755,24 @@ test('checkBatchEligibility: rejects an unresolved member (path=null)', () => {
 
 test('checkBatchEligibility: rejects a non-specced member', () => {
   const members = [
-    { id: '1', path: 'p', content: fm({ stage: 'specced', execModel: 'sonnet' }) },
-    { id: '2', path: 'p', content: fm({ stage: 'stub', execModel: 'sonnet' }) },
+    { id: '1', path: 'p', content: fm({ stage: 'specced', execModel: 'claude' }) },
+    { id: '2', path: 'p', content: fm({ stage: 'stub', execModel: 'claude' }) },
   ];
   const r = checkBatchEligibility(members);
   assert.equal(r.ok, false);
   assert.match(r.reason, /plan 2 has stage "stub", batch requires "specced"/);
 });
 
-// plan 2556: the gate is LANE-HOMOGENEITY, not sonnet-only. A MIXED batch is still refused —
-// one batch runs under ONE conductor, and a Sonnet batch-train cannot ride a fable member.
-test('checkBatchEligibility: rejects a MIXED-lane batch, naming both members lanes', () => {
-  const members = [
-    { id: '1', path: 'p', content: fm() },
-    { id: '2', path: 'p', content: fm({ execModel: 'fable' }) },
-  ];
-  const r = checkBatchEligibility(members);
-  assert.equal(r.ok, false);
-  assert.match(r.reason, /mixed execModel in batch \(1=sonnet, 2=fable\)/);
-});
-
-// THE BLOCKER THIS PINS: before plan 2556 this returned `batch requires "sonnet"`, so an
-// ALL-FABLE batch was unclaimable through the only sanctioned path — and the cloud-routine
-// prompts forbid `--force`, so there was no escape at all. That was the last link in the dead
-// zone: the plan-2459 hold blocked every member from a solo claim while the batch claim
-// refused the train, leaving a board-pass-grouped fable pair executable by nothing.
-test('checkBatchEligibility: an ALL-FABLE batch is claimable (the plan-2556 unblock)', () => {
-  const members = [
-    { id: '2532', path: 'p', content: fm({ execModel: 'fable' }) },
-    { id: '2533', path: 'p', content: fm({ execModel: 'fable' }) },
-  ];
-  assert.equal(checkBatchEligibility(members).ok, true);
-});
-
-// An absent execModel is the grandfathered sonnet default — the same normalization
-// queue-drain's lane gate applies — so it still batches with sonnet members.
-test('checkBatchEligibility: an ABSENT execModel batches with sonnet, but not with fable', () => {
-  const withSonnet = [
-    { id: '1', path: 'p', content: fm({ execModel: '' }) },
-    { id: '2', path: 'p', content: fm({ execModel: 'sonnet' }) },
-  ];
-  assert.equal(checkBatchEligibility(withSonnet).ok, true);
-
-  const withFable = [
-    { id: '1', path: 'p', content: fm({ execModel: '' }) },
-    { id: '2', path: 'p', content: fm({ execModel: 'fable' }) },
-  ];
-  assert.equal(checkBatchEligibility(withFable).ok, false);
-  assert.match(checkBatchEligibility(withFable).reason, /1=sonnet, 2=fable/);
+// An absent execModel reads as the claude lane and batches with canonical claude stamps.
+test('checkBatchEligibility: an ABSENT execModel batches with claude members', () => {
+  for (const other of ['claude', 'Claude']) {
+    const members = [
+      { id: '1', path: 'p', content: fm({ execModel: '' }) },
+      { id: '2', path: 'p', content: fm({ execModel: other }) },
+    ];
+    const r = checkBatchEligibility(members);
+    assert.equal(r.ok, true, `${other}: ${r.reason}`);
+  }
 });
 
 test('checkBatchEligibility: rejects mixed SEED-WRITE banners', () => {
@@ -830,10 +785,10 @@ test('checkBatchEligibility: rejects mixed SEED-WRITE banners', () => {
   assert.match(r.reason, /mixed SEED-WRITE banners/);
 });
 
-test('checkBatchEligibility: --force bypasses execModel/seed-write but never count, resolvability, or (plan 1427 Gate 2) stage', () => {
+test('checkBatchEligibility: --force bypasses seed-write but never count, resolvability, or (plan 1427 Gate 2) stage', () => {
   const execAndSeedMismatchOnly = [
     { id: '1', path: 'p', content: fm({ stage: 'specced' }, 'NO') },
-    { id: '2', path: 'p', content: fm({ stage: 'specced', execModel: 'fable' }, 'YES') },
+    { id: '2', path: 'p', content: fm({ stage: 'specced', execModel: 'claude' }, 'YES') },
   ];
   assert.equal(checkBatchEligibility(execAndSeedMismatchOnly, { force: true }).ok, true);
 
@@ -875,7 +830,7 @@ test('checkBatchEligibility: --stub-ok DOES bypass a stub-stage member', () => {
   assert.equal(checkBatchEligibility(withStub, { stubOk: true }).ok, true);
 });
 
-test('checkBatchEligibility: a homogeneous specced/sonnet batch is eligible', () => {
+test('checkBatchEligibility: a homogeneous specced/claude batch is eligible', () => {
   const members = [
     { id: '1', path: 'p', content: fm() },
     { id: '2', path: 'p', content: fm() },
@@ -892,7 +847,7 @@ function fmExempt({ seedWrite = 'YES', mentionsField = true } = {}) {
   return [
     '---',
     'stage: specced',
-    'execModel: sonnet',
+    'execModel: claude',
     'specReview: exempt-mechanical',
     '---',
     '',
@@ -1265,10 +1220,10 @@ test('checkBatchEligibility: a UNIFORM but unrecognized execModel is refused (no
   const r = checkBatchEligibility(members);
   assert.equal(r.ok, false);
   assert.match(r.reason, /unrecognized execModel in batch \(1="sonet", 2="sonet"\)/);
-  assert.match(r.reason, /must be one of sonnet \/ fable/);
+  assert.match(r.reason, /must be one of claude \/ sol/);
 });
 
-// plan 3341 correctness fix: `--force` overrides a POLICY judgment (mixed lane, mixed
+// plan 3341 correctness fix: `--force` overrides a POLICY judgment (mixed
 // SEED-WRITE banner) — it never rescues a value `resolveExecLane` cannot resolve at all.
 // This used to pass (the bug this fix closes): the unknown-value check ran only when
 // `force` was false, so a forced batch could admit a member whose execModel nothing
@@ -1297,128 +1252,104 @@ test('checkBatchEligibility: --force does NOT rescue a batch carrying a prototyp
   assert.match(r.reason, /unrecognized execModel in batch/);
 });
 
-// The unrecognized-value check runs BEFORE the mixed-lane check, so a batch that is both
-// mixed AND typo'd reports the typo — the actionable defect.
-test('checkBatchEligibility: an unrecognized value is reported ahead of the mixed-lane verdict', () => {
+// A mixed set with an unknown lane reports the typo, never silently accepts it.
+test('checkBatchEligibility: an unknown member is refused beside a known batchable member', () => {
   const members = [
-    { id: '1', path: 'p', content: fm({ execModel: 'fable' }) },
+    { id: '1', path: 'p', content: fm({ execModel: 'claude' }) },
     { id: '2', path: 'p', content: fm({ execModel: 'sonet' }) },
   ];
   assert.match(checkBatchEligibility(members).reason, /unrecognized execModel/);
 });
 
-// plan 3341 ruling (orchestrator decision, overrides an earlier draft): `sol` is
-// DELIBERATELY EXCLUDED from BATCH_LANES — a sol plan is executed by a single
-// Opus-orchestrated session dispatching `codex exec`, so no batch conductor exists for it
-// at all, ever. Recognized as a real lane (not an "unrecognized" typo) but refused as
-// non-batchable, distinctly, regardless of what it's homogeneous-with or mixed with.
-test('checkBatchEligibility: an ALL-SOL batch is refused as non-batchable, never silently eligible (plan 3341)', () => {
-  const members = [
-    { id: '1', path: 'p', content: fm({ execModel: 'sol' }) },
-    { id: '2', path: 'p', content: fm({ execModel: 'sol' }) },
-  ];
-  const r = checkBatchEligibility(members);
-  assert.equal(r.ok, false);
-  assert.match(r.reason, /non-batchable lane \(1=sol, 2=sol\)/);
-  assert.match(r.reason, /no batch conductor for it at all/);
-  assert.match(r.reason, /not the right tool here/);
-});
+for (const lanes of [
+  ['sol', 'sol'],
+  ['sol', 'claude'],
+  ['claude', 'sol'],
+  ['claude', 'claude'],
+]) {
+  test(`checkBatchEligibility: admits ${lanes.join('+')} without force`, () => {
+    const members = lanes.map((execModel, i) => ({
+      id: String(i + 1),
+      path: 'p',
+      content: fm({ execModel }),
+    }));
+    assert.deepEqual(checkBatchEligibility(members), { ok: true });
+    assert.deepEqual(checkBatchEligibility(members, { force: true }), { ok: true });
+  });
+}
 
-test('checkBatchEligibility: a sol member mixed with a sonnet/fable sibling is STILL refused as non-batchable (not "mixed execModel")', () => {
-  const withSonnet = [
-    { id: '1', path: 'p', content: fm({ execModel: 'sol' }) },
-    { id: '2', path: 'p', content: fm({ execModel: 'sonnet' }) },
-  ];
-  const r1 = checkBatchEligibility(withSonnet);
-  assert.equal(r1.ok, false);
-  assert.match(r1.reason, /non-batchable lane \(1=sol\)/);
-  assert.doesNotMatch(r1.reason, /mixed execModel/);
-
-  const withFable = [
-    { id: '1', path: 'p', content: fm({ execModel: 'sol' }) },
-    { id: '2', path: 'p', content: fm({ execModel: 'fable' }) },
-  ];
-  const r2 = checkBatchEligibility(withFable);
-  assert.equal(r2.ok, false);
-  assert.match(r2.reason, /non-batchable lane \(1=sol\)/);
-});
-
-test('checkBatchEligibility: --force does NOT rescue a sol batch — non-batchable is structural, not a policy override', () => {
-  const members = [
-    { id: '1', path: 'p', content: fm({ execModel: 'sol' }) },
-    { id: '2', path: 'p', content: fm({ execModel: 'sol' }) },
-  ];
-  const r = checkBatchEligibility(members, { force: true });
-  assert.equal(r.ok, false);
-  assert.match(r.reason, /non-batchable lane/);
-});
-
-// plan 3341: EXEC_LANE_TABLE / resolveExecLane — the fail-closed lane resolver every
-// `execModel === 'fable'` ternary elsewhere should migrate to.
-test('EXEC_LANE_TABLE: carries all three lanes with the documented shape', () => {
-  assert.deepEqual(Object.keys(EXEC_LANE_TABLE), ['sonnet', 'fable', 'sol']);
-  assert.equal(EXEC_LANE_TABLE.sonnet.icon, '🟢');
-  assert.equal(EXEC_LANE_TABLE.fable.icon, '🟣');
+// plan 3341: EXEC_LANE_TABLE / resolveExecLane — the fail-closed lane resolver every raw
+// execModel comparison elsewhere should migrate to. plan 4551: two canonical lanes.
+test('EXEC_LANE_TABLE: carries exactly the claude and sol lanes with the documented shape', () => {
+  assert.deepEqual(Object.keys(EXEC_LANE_TABLE), ['claude', 'sol']);
+  assert.deepEqual(EXEC_LANE_TABLE.claude, {
+    lane: 'claude',
+    icon: '🟣',
+    label: 'claude lane',
+    hasNativeRun: true,
+    batchable: true,
+    thinOrchestrator: true,
+    needsCodexTransport: false,
+    // plan 5364: the four behaviour fields (exec-lanes.mjs; exec-lanes.test.mjs pins each).
+    dispatchVerdict: true,
+    claimNotice: 'claude-doctrine',
+    generatedRoutineBody: true,
+    bulkTripwire: true,
+  });
+  assert.equal(EXEC_LANE_TABLE.sol.lane, 'sol');
   assert.equal(EXEC_LANE_TABLE.sol.icon, '🔶');
-  assert.equal(EXEC_LANE_TABLE.sonnet.label, 'sonnet drain');
-  assert.equal(EXEC_LANE_TABLE.fable.label, 'fable drain');
   assert.equal(EXEC_LANE_TABLE.sol.label, 'sol lane');
-  assert.equal(EXEC_LANE_TABLE.sonnet.drainClaimable, true);
-  assert.equal(EXEC_LANE_TABLE.fable.drainClaimable, true);
-  // plan 3461 (operator ruling 2026-08-26) reverses plan 3341's opt-in-only clause: `sol`
-  // is now drain-claimable too — the drains learn to drive a Sol seat instead of refusing
-  // it. `batchable` stays false regardless: batchability is structural (a `sol` plan is one
-  // Opus-orchestrated session dispatching `codex exec`, with no batch conductor at all),
-  // orthogonal to whether a single such plan can be claimed and executed alone.
-  assert.equal(EXEC_LANE_TABLE.sol.drainClaimable, true);
-  // hasNativeRun = "does this lane get its own dedicated `--lane` oracle run" — a DIFFERENT
-  // axis from drainClaimable (see the table's own header comment for why the two must never
-  // be conflated again). True for sonnet (the default run) and fable (`--lane fable`); false
-  // for sol — plan 3461 made it drain-claimable without inventing a `--lane sol` value, so a
-  // sol plan rides BOTH the sonnet and fable runs instead of getting one of its own.
-  assert.equal(EXEC_LANE_TABLE.sonnet.hasNativeRun, true);
-  assert.equal(EXEC_LANE_TABLE.fable.hasNativeRun, true);
+  // Sol plans ride the claude run rather than a dedicated `--lane sol` oracle run.
   assert.equal(EXEC_LANE_TABLE.sol.hasNativeRun, false);
-  // batchable = "does ANY conductor exist for a batch of this lane" — true for both sonnet
-  // (batch-train) and fable (a heavy session / fable-full's Fable-batch section, per the
-  // plan-2556 all-fable-batch precedent); false ONLY for sol, which has none at all.
-  assert.equal(EXEC_LANE_TABLE.sonnet.batchable, true);
-  assert.equal(EXEC_LANE_TABLE.fable.batchable, true);
-  assert.equal(EXEC_LANE_TABLE.sol.batchable, false);
+  assert.equal(EXEC_LANE_TABLE.sol.batchable, true);
+  assert.equal(EXEC_LANE_TABLE.sol.thinOrchestrator, true);
   assert.equal(EXEC_LANE_TABLE.sol.needsCodexTransport, true);
-  assert.equal(EXEC_LANE_TABLE.sonnet.needsCodexTransport, false);
-  assert.equal(EXEC_LANE_TABLE.fable.needsCodexTransport, false);
+  // The retired names are NOT table keys — they resolve through the canonicalizer.
+  assert.equal(Object.prototype.hasOwnProperty.call(EXEC_LANE_TABLE, 'sonnet'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(EXEC_LANE_TABLE, 'fable'), false);
 });
 
 test('EXEC_LANE_TABLE is frozen (a caller cannot mutate a shared entry)', () => {
   assert.throws(() => {
     'use strict';
-    EXEC_LANE_TABLE.sonnet = { lane: 'nope' };
+    EXEC_LANE_TABLE.claude = { lane: 'nope' };
   });
-  assert.equal(EXEC_LANE_TABLE.sonnet.lane, 'sonnet');
+  assert.equal(EXEC_LANE_TABLE.claude.lane, 'claude');
 });
 
-test('resolveExecLane: a recognized lane returns its EXEC_LANE_TABLE entry', () => {
-  assert.equal(resolveExecLane('sonnet'), EXEC_LANE_TABLE.sonnet);
-  assert.equal(resolveExecLane('fable'), EXEC_LANE_TABLE.fable);
+test('resolveExecLane: every readable value returns its CANONICAL EXEC_LANE_TABLE entry', () => {
+  assert.equal(resolveExecLane('claude'), EXEC_LANE_TABLE.claude);
   assert.equal(resolveExecLane('sol'), EXEC_LANE_TABLE.sol);
 });
 
 test('resolveExecLane: is case/whitespace-insensitive', () => {
   assert.equal(resolveExecLane('  SOL  '), EXEC_LANE_TABLE.sol);
-  assert.equal(resolveExecLane('Fable'), EXEC_LANE_TABLE.fable);
+  assert.equal(resolveExecLane(' Claude\n'), EXEC_LANE_TABLE.claude);
 });
 
-test('resolveExecLane: absent/blank reads as sonnet (the documented default)', () => {
-  assert.equal(resolveExecLane(undefined), EXEC_LANE_TABLE.sonnet);
-  assert.equal(resolveExecLane(null), EXEC_LANE_TABLE.sonnet);
-  assert.equal(resolveExecLane(''), EXEC_LANE_TABLE.sonnet);
-  assert.equal(resolveExecLane('   '), EXEC_LANE_TABLE.sonnet);
+test('resolveExecLane: absent/blank reads as the claude lane (the documented default)', () => {
+  assert.equal(resolveExecLane(undefined), EXEC_LANE_TABLE.claude);
+  assert.equal(resolveExecLane(null), EXEC_LANE_TABLE.claude);
+  assert.equal(resolveExecLane(''), EXEC_LANE_TABLE.claude);
+  assert.equal(resolveExecLane('   '), EXEC_LANE_TABLE.claude);
 });
 
-test('resolveExecLane: THROWS on an unrecognized value — never silently defaults to sonnet', () => {
+test('resolveExecLane: sonnet refusal describes retired names accurately (plan 5390)', () => {
+  assert.throws(
+    () => resolveExecLane('sonnet'),
+    (error) => {
+      assert.doesNotMatch(error.message, /sonnet and fable read as claude/);
+      assert.match(error.message, /must be one of claude \/ sol/);
+      assert.match(error.message, /absent reads as the claude lane/);
+      assert.match(error.message, /sonnet and fable are retired lane names \(plan 5390\)/);
+      return true;
+    },
+  );
+});
+
+test('resolveExecLane: THROWS on an unrecognized value — never silently defaults to claude', () => {
   assert.throws(() => resolveExecLane('opus'), /unrecognized execModel "opus"/);
-  assert.throws(() => resolveExecLane('sonet'), /must be one of sonnet \/ fable \/ sol/);
+  assert.throws(() => resolveExecLane('sonet'), /must be one of claude \/ sol/);
 });
 
 // plan 3341 correctness fix: EXEC_LANE_TABLE is a plain object literal, so a bare

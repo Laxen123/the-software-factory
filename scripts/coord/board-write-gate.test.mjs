@@ -1,3 +1,5 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/board-write-gate.test.mjs — plan 2378 step 2/step 5.
 //
 // Two layers, because the plan's acceptance criterion 5 asks for the strong claim
@@ -14,7 +16,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -34,11 +36,59 @@ import {
   isStrictImprovement,
   violationKeys,
 } from './board-write-gate.mjs';
-import { coordWrite } from './coord-git.mjs';
+import { coordWrite, treeReaderAt } from './coord-git.mjs';
+import { ioFromDir, ioFromReader, overlayIo } from './tree-io.mjs';
+// front-door-ok: fixture activation uses the documented public import API, also called by the production CLI.
+import { importPlanStore, planStoreWrite, readPlanSnapshot } from './plan-store-ref.mjs';
+import { readArchivedPlanIds } from './batch-paths.mjs';
 import { scriptFile } from '../test-helpers/repo-script-path.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const SCRIPTS = dirname(fileURLToPath(import.meta.url));
 const PLANS = 'docs/superpowers/plans';
+
+test('authoritative lifecycle ignores historical Status while preserving record policy and failures', () => {
+  const rel = `${PLANS}/ready/5450-Coord-x.md`;
+  const content = '---\nstage: specced\n---\n# Plan\n\n**Status:** 📋 STUB\n';
+  const io = {
+    phase2Complete: true,
+    read: (p) => (p === rel ? content : null),
+    list: () => [rel],
+    config: () => ({}),
+    head: () => null,
+  };
+  assert.deepEqual(assertBoardInvariantsForPending(io, [{ path: rel, content }]), []);
+  const pending = `${PLANS}/pending-approval/5450-Coord-x.md`;
+  assert.throws(
+    () => assertBoardInvariantsForPending(io, [{ path: pending, content }]),
+    (e) => e.boardInvariantViolations.some((v) => v.kind === 'stage-folder'),
+  );
+  assert.throws(
+    () =>
+      assertBoardInvariantsForPending(io, [
+        {
+          path: rel,
+          content: content.replace('stage: specced', 'stage: specced\npriority: high'),
+        },
+      ]),
+    (e) => e.boardInvariantViolations.some((v) => v.kind === 'priority-stamp'),
+  );
+  assert.throws(
+    () =>
+      assertBoardInvariantsForPending(
+        {
+          ...io,
+          list() {
+            throw new Error('store fault');
+          },
+        },
+        [{ path: rel, content }],
+      ),
+    /store fault/,
+  );
+});
 
 // --- real-git harness: bare origin + a work clone (acts as $MAIN on master) ---------
 // Same shape as coord-edit.test.mjs's harness; kept local rather than exported from
@@ -73,6 +123,58 @@ const speccedStub = (id) =>
   `---\nsummary: 'x'\nstage: specced\nspecReview: abc1234\n---\n\n# ${id} a specced plan\n`;
 const properStub = (id) => `---\nsummary: 'x'\nstage: stub\n---\n\n# ${id} a fresh stub\n`;
 
+test('5448: current board guard uses ref-only lifecycle and never resurrects a missing record from master', () => {
+  const s = makeOrigin();
+  try {
+    const blocker = writePlan(s.dir, 'in-progress', '9010-Coord-blocker.md', properStub(9010));
+    const candidate = writePlan(s.dir, 'ready', '9011-Coord-candidate.md', properStub(9011));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'legacy plans');
+    s.g('push', '-q', 'origin', 'master');
+    const master = s.g('rev-parse', 'origin/master').trim();
+    importPlanStore(s.dir, { ready: true, codeLandSha: master });
+    const archived = `${PLANS}/archive/9010-Coord-blocker.md`;
+    const moved = planStoreWrite(s.dir, {
+      refresh: false,
+      tool: 'fixture',
+      message: 'archive blocker',
+      mutate: () => ({
+        [blocker]: null,
+        [archived]: '# Blocker\n\n**Status:** ✅ COMPLETED — shipped.\n',
+      }),
+    });
+    const snapshot = readPlanSnapshot(s.dir);
+    assert.equal(snapshot.source, 'plans');
+    assert.equal(snapshot.sha, moved.sha);
+    assert.equal(snapshot.policySha, master);
+    assert.equal(loadCorpusView(s.dir, []).statusOf('9010'), 'archive');
+    assert.equal(loadCorpusView(s.dir, []).isShipped('9010'), true);
+    assert.deepEqual([...readArchivedPlanIds({ repoRoot: s.dir })], ['9010']);
+    assert.deepEqual(
+      assertBoardInvariantsForPending(s.dir, [
+        {
+          path: candidate,
+          content: `${properStub(9011)}\n**Blocked-by:** plan 9010 — prerequisite\n`,
+        },
+      ]),
+      [],
+    );
+    planStoreWrite(s.dir, {
+      refresh: false,
+      tool: 'fixture',
+      message: 'remove blocker',
+      mutate: () => ({ [archived]: null }),
+    });
+    assert.equal(loadCorpusView(s.dir, []).statusOf('9010'), null);
+    assert.equal(readArchivedPlanIds({ repoRoot: s.dir }).size, 0);
+    assert.deepEqual(collectTouchedPlans(s.dir, [blocker, archived]), []);
+    assert.equal(s.g('show', `${master}:${blocker}`), properStub(9010));
+    assert.equal(s.g('rev-parse', 'origin/master').trim(), master);
+  } finally {
+    s.cleanup();
+  }
+});
+
 // --- layer 1: the gate refuses ------------------------------------------------------
 
 test('2378 A5: a `stage: specced` plan resting in pending-approval/ is REFUSED', () => {
@@ -80,7 +182,7 @@ test('2378 A5: a `stage: specced` plan resting in pending-approval/ is REFUSED',
   try {
     const rel = writePlan(s.dir, 'pending-approval', '2373-Coord-x.md', speccedStub(2373));
     assert.throws(
-      () => assertBoardInvariants(s.dir, [rel], { tool: 'next-plan-id claim' }),
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'next-plan-id claim' }),
       (e) => {
         assert.ok(e instanceof BoardInvariantError);
         assert.equal(e.boardInvariantViolations.length, 1);
@@ -101,7 +203,10 @@ test('2378: a `stage: stub` plan in pending-approval/ passes (the sanctioned res
   const s = makeOrigin();
   try {
     const rel = writePlan(s.dir, 'pending-approval', '2374-Coord-x.md', properStub(2374));
-    assert.deepEqual(assertBoardInvariants(s.dir, [rel], { tool: 'next-plan-id claim' }), []);
+    assert.deepEqual(
+      assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'next-plan-id claim' }),
+      [],
+    );
   } finally {
     s.cleanup();
   }
@@ -121,7 +226,7 @@ test('2378: adding a LIVE Blocked-by to a ready/ plan is REFUSED (axis-A authori
       `---\nsummary: 'x'\nstage: specced\n---\n\n# 2358\n\n**Blocked-by:** plan 2357 — lands first\n`,
     );
     assert.throws(
-      () => assertBoardInvariants(s.dir, [rel], { tool: 'edit-plan' }),
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }),
       (e) => {
         assert.equal(e.boardInvariantViolations[0].kind, 'live-blocked-by');
         assert.match(e.message, /open blockers: 2357/);
@@ -132,7 +237,10 @@ test('2378: adding a LIVE Blocked-by to a ready/ plan is REFUSED (axis-A authori
     assert.ok(blocker);
     // ...and --force (allowLiveBlockedBy) waives exactly that one check.
     assert.deepEqual(
-      assertBoardInvariants(s.dir, [rel], { tool: 'edit-plan', allowLiveBlockedBy: true }),
+      assertBoardInvariants(ioFromDir(s.dir), [rel], {
+        tool: 'edit-plan',
+        allowLiveBlockedBy: true,
+      }),
       [],
     );
   } finally {
@@ -145,7 +253,11 @@ test('2378: --force does NOT waive the stage/folder invariant', () => {
   try {
     const rel = writePlan(s.dir, 'pending-approval', '2373-Coord-x.md', speccedStub(2373));
     assert.throws(
-      () => assertBoardInvariants(s.dir, [rel], { tool: 'edit-plan', allowLiveBlockedBy: true }),
+      () =>
+        assertBoardInvariants(ioFromDir(s.dir), [rel], {
+          tool: 'edit-plan',
+          allowLiveBlockedBy: true,
+        }),
       BoardInvariantError,
     );
   } finally {
@@ -163,7 +275,7 @@ test('2378: the gate is SCOPED to this write — a pre-existing violation elsewh
     // My write touches an entirely different, clean plan.
     const mine = writePlan(s.dir, 'pending-approval', '2400-Coord-mine.md', properStub(2400));
     assert.deepEqual(
-      assertBoardInvariants(s.dir, [mine], { tool: 'edit-plan' }),
+      assertBoardInvariants(ioFromDir(s.dir), [mine], { tool: 'edit-plan' }),
       [],
       'a corpus-wide check here would just move the innocent-session wedge earlier in time',
     );
@@ -185,11 +297,13 @@ test('2378 A5: a coordWrite whose mutate trips the gate leaves origin/master UNC
           relPaths: [rel],
           tool: 'next-plan-id claim',
           message: 'docs(plans): add 2373',
-          mutate: () => {
-            mkdirSync(dirname(join(s.dir, rel)), { recursive: true });
-            writeFileSync(join(s.dir, rel), speccedStub(2373));
-            // exactly how the real tools call it: last statement of mutate()
-            assertBoardInvariants(s.dir, [rel], { tool: 'next-plan-id claim' });
+          mutate: (reader) => {
+            const changes = { [rel]: speccedStub(2373) };
+            // exactly how the real tools call it: the gate over the tip plus the pending changes
+            assertBoardInvariants(overlayIo(ioFromReader(reader), changes), [rel], {
+              tool: 'next-plan-id claim',
+            });
+            return changes;
           },
         }),
       BoardInvariantError,
@@ -198,7 +312,7 @@ test('2378 A5: a coordWrite whose mutate trips the gate leaves origin/master UNC
     assert.equal(
       s.g('rev-parse', 'origin/master').trim(),
       before,
-      'the refusal must land before coordWrite`s add/commit/push, not after',
+      'the refusal must land before coordWrite builds or pushes anything, not after',
     );
     // and nothing was committed locally either
     assert.equal(s.g('log', '--oneline', 'master').trim().split('\n').length, 1);
@@ -215,10 +329,12 @@ test('2378: a clean coordWrite over the same path still lands (the gate is not a
       relPaths: [rel],
       tool: 'next-plan-id claim',
       message: 'docs(plans): add 2374',
-      mutate: () => {
-        mkdirSync(dirname(join(s.dir, rel)), { recursive: true });
-        writeFileSync(join(s.dir, rel), properStub(2374));
-        assertBoardInvariants(s.dir, [rel], { tool: 'next-plan-id claim' });
+      mutate: (reader) => {
+        const changes = { [rel]: properStub(2374) };
+        assertBoardInvariants(overlayIo(ioFromReader(reader), changes), [rel], {
+          tool: 'next-plan-id claim',
+        });
+        return changes;
       },
     });
     assert.ok(!res.noop);
@@ -251,7 +367,7 @@ test('2378: collectTouchedPlans skips the moved-away side of a rename instead of
   try {
     const rel = writePlan(s.dir, 'ready', '2358-Pipe-x.md', properStub(2358));
     const gone = `${PLANS}/waiting-blocked/2358-Pipe-x.md`;
-    const got = collectTouchedPlans(s.dir, [gone, rel]);
+    const got = collectTouchedPlans(ioFromDir(s.dir), [gone, rel]);
     assert.equal(got.length, 1);
     assert.equal(got[0].folder, 'ready');
   } finally {
@@ -273,7 +389,7 @@ test('2426: assertBoardInvariantsForPending refuses a LIVE Blocked-by at the DES
     assert.throws(
       () =>
         assertBoardInvariantsForPending(
-          s.dir,
+          ioFromDir(s.dir),
           [{ path: `${PLANS}/in-progress/2358-Pipe-x.md`, content }],
           { tool: 'claim-plan acquire' },
         ),
@@ -287,7 +403,7 @@ test('2426: assertBoardInvariantsForPending refuses a LIVE Blocked-by at the DES
     // allowLiveBlockedBy (the --blocked-ok override) waives exactly that check.
     assert.deepEqual(
       assertBoardInvariantsForPending(
-        s.dir,
+        ioFromDir(s.dir),
         [{ path: `${PLANS}/in-progress/2358-Pipe-x.md`, content }],
         { tool: 'claim-plan acquire', allowLiveBlockedBy: true },
       ),
@@ -309,7 +425,7 @@ test('2426: a pending move into a waiting-*/ lane is out of scope — the park p
     // drain-run's single movePlanOnMaster choke point cannot break its four park callers.
     assert.deepEqual(
       assertBoardInvariantsForPending(
-        s.dir,
+        ioFromDir(s.dir),
         [
           {
             path: `${PLANS}/waiting-operator/2358-Pipe-x.md`,
@@ -338,7 +454,7 @@ test('2426 Q2: a STALE Blocked-by (blocker archived AND shipped) is dropped', ()
     );
     s.g('add', '-A');
     s.g('commit', '-qm', 'a shipped blocker');
-    const view = loadCorpusView(s.dir, []);
+    const view = loadCorpusView(ioFromDir(s.dir), []);
     const body = `---\nsummary: 'x'\n---\n\n# 2408\n\n**Blocked-by:** plan 2141 — lands first\n\n## Task\n`;
     const out = dropStaleBlockedBy(body, {
       basename: '2408-Pipe-x.md',
@@ -358,7 +474,7 @@ test('2426 Q2: a LIVE Blocked-by is left VERBATIM — claiming is not clearing',
     writePlan(s.dir, 'ready', '2357-Pipe-y.md', properStub(2357));
     s.g('add', '-A');
     s.g('commit', '-qm', 'an open blocker');
-    const view = loadCorpusView(s.dir, []);
+    const view = loadCorpusView(ioFromDir(s.dir), []);
     const body = `---\nsummary: 'x'\n---\n\n# 2358\n\n**Blocked-by:** plan 2357 — lands first\n`;
     assert.equal(
       dropStaleBlockedBy(body, {
@@ -384,7 +500,7 @@ test('2426 Q2: archived-but-NOT-shipped keeps the line live (no ✅ COMPLETED st
     );
     s.g('add', '-A');
     s.g('commit', '-qm', 'an archived-not-shipped blocker');
-    const view = loadCorpusView(s.dir, []);
+    const view = loadCorpusView(ioFromDir(s.dir), []);
     const body = `---\nsummary: 'x'\n---\n\n# 2408\n\n**Blocked-by:** plan 2141 — lands first\n`;
     assert.equal(
       dropStaleBlockedBy(body, {
@@ -411,7 +527,7 @@ test('2426 Q2: an already-CLEARED line is inert — not re-reported, so not drop
     );
     s.g('add', '-A');
     s.g('commit', '-qm', 'a shipped blocker');
-    const view = loadCorpusView(s.dir, []);
+    const view = loadCorpusView(ioFromDir(s.dir), []);
     // The runbook's own cleared-line template. findBlockedByInActiveFolder deliberately
     // skips it, so the claim leaves it alone rather than silently eating the evidence
     // clause a human wrote about WHY the plan is unblocked.
@@ -463,7 +579,7 @@ test('2426 R2: a caller-supplied corpus is USED, not silently rebuilt from disk'
     const corpus = { statusOf: (id) => (id === '2357' ? 'ready' : null), isShipped: () => false };
     assert.throws(
       () =>
-        assertBoardInvariantsForPending(s.dir, pending(body), {
+        assertBoardInvariantsForPending(ioFromDir(s.dir), pending(body), {
           tool: 'claim-plan acquire',
           corpus,
         }),
@@ -471,7 +587,9 @@ test('2426 R2: a caller-supplied corpus is USED, not silently rebuilt from disk'
     );
     // …and omitting it falls back to the on-disk rebuild, which finds no such plan.
     assert.deepEqual(
-      assertBoardInvariantsForPending(s.dir, pending(body), { tool: 'claim-plan acquire' }),
+      assertBoardInvariantsForPending(ioFromDir(s.dir), pending(body), {
+        tool: 'claim-plan acquire',
+      }),
       [],
     );
   } finally {
@@ -504,7 +622,7 @@ test('2587 Check A: `stage: specced` + `**Status:** stub` is REFUSED', () => {
       `---\nsummary: 'x'\nstage: specced\n---\n\n# 2600\n\n**Status:** 📋 stub — filed 2026-07-01.\n`,
     );
     assert.throws(
-      () => assertBoardInvariants(s.dir, [rel], { tool: 'edit-plan' }),
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }),
       (e) => {
         assert.ok(e instanceof BoardInvariantError);
         assert.equal(e.boardInvariantViolations.length, 1);
@@ -529,7 +647,7 @@ test('2587 Check A: the reverse direction — `stage: stub` + `**Status:** READY
       `---\nsummary: 'x'\nstage: stub\n---\n\n# 2601\n\n**Status:** 📋 READY — opened 2026-07-27.\n`,
     );
     assert.throws(
-      () => assertBoardInvariants(s.dir, [rel], { tool: 'edit-plan' }),
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }),
       (e) => {
         assert.equal(e.boardInvariantViolations[0].kind, 'stage-status-prose');
         assert.match(e.message, /stage: stub/);
@@ -598,7 +716,7 @@ test('2587 Check B: the 2576-shaped false positive (own banner clean, task bulle
   const s = makeOrigin();
   try {
     const rel = writePlan(s.dir, 'ready', '2576-FABLE-Infra-x.md', content);
-    assert.deepEqual(assertBoardInvariants(s.dir, [rel], { tool: 'edit-plan' }), []);
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }), []);
   } finally {
     s.cleanup();
   }
@@ -632,7 +750,7 @@ test('2587 Check B: a 2010-shaped verdict-paragraph contradiction is a WARNING, 
     '',
     '# 2010',
     '',
-    '**Spec-pass verdict (twenty-eighth board-pass @ eb8a64ef3):** execModel sonnet; cloudExec false (already stamped).',
+    '**Spec-pass verdict (twenty-eighth board-pass @ eb8a64ef3):** execModel claude; cloudExec false (already stamped).',
   ].join('\n');
   const findings = findStampProseContradictions([
     { path: 'x/2010.md', basename: '2010.md', content },
@@ -646,21 +764,21 @@ test('2587 Check B: a 2010-shaped verdict-paragraph contradiction is a WARNING, 
   try {
     const rel = writePlan(s.dir, 'waiting-date', '2010-Infra-x.md', content);
     // WARN-only: the gate must NOT throw for this — it only console.warns.
-    assert.deepEqual(assertBoardInvariants(s.dir, [rel], { tool: 'edit-plan' }), []);
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }), []);
   } finally {
     s.cleanup();
   }
 });
 
 // plan 3341: before the execModel check's alternation widened to include `sol`, this genuine
-// drift (prose says sol, stamp says sonnet) was UNCOMPARABLE — the regex simply never matched
+// drift (prose says sol, stamp says claude) was UNCOMPARABLE — the regex simply never matched
 // "execModel sol", so no finding was EVER raised for it. Widening makes the comparison
 // possible; it stays warn-only either way.
 test('plan 3341: execModel: sol in prose is now recognized and compared, not permanently invisible', () => {
   const drifted = [
     '---',
     "summary: 'x'",
-    'execModel: sonnet',
+    'execModel: claude',
     'cloudExec: true',
     '---',
     '',
@@ -674,7 +792,7 @@ test('plan 3341: execModel: sol in prose is now recognized and compared, not per
   assert.equal(findings.length, 1);
   assert.equal(findings[0].key, 'execModel');
   assert.equal(findings[0].asserted, 'sol');
-  assert.equal(findings[0].stamped, 'sonnet');
+  assert.equal(findings[0].stamped, 'claude'); // plan 4551: stamps compare by CANONICAL lane
 
   // A sol plan's OWN honest verdict prose, matching its own stamp, stays clean.
   const clean = [
@@ -709,7 +827,7 @@ test('3943: an H2 `## Spec-pass verdict` heading is ALSO recognized by Check B (
     '# 3943',
     '',
     '## Spec-pass verdict (fixture)',
-    'execModel sonnet; cloudExec false (already stamped).',
+    'execModel claude; cloudExec false (already stamped).',
   ].join('\n');
   const findings = findStampProseContradictions([
     { path: 'x/3943.md', basename: '3943.md', content },
@@ -740,7 +858,7 @@ test('3943: an H2 verdict section is scanned through its BODY, not just its head
     '---',
     "summary: 'x'",
     'cloudExec: true',
-    'execModel: sonnet',
+    'execModel: sol',
     '---',
     '',
     '# 3943',
@@ -748,7 +866,7 @@ test('3943: an H2 verdict section is scanned through its BODY, not just its head
     '## Spec-pass verdict (2026-09-11, fable-5.1/high)',
     '',
     '- **C1 premises: PASS.** Verified against origin/master.',
-    '- **execModel litmus.** Every judgment call is made above. **`execModel: fable`**.',
+    '- **execModel litmus.** Every judgment call is made above. **`execModel: claude`**.',
     '',
   ].join('\n');
   const findings = findStampProseContradictions([
@@ -756,8 +874,29 @@ test('3943: an H2 verdict section is scanned through its BODY, not just its head
   ]);
   assert.equal(findings.length, 1, 'the contradiction two lines below the heading must be seen');
   assert.equal(findings[0].key, 'execModel');
-  assert.equal(findings[0].asserted, 'fable');
-  assert.equal(findings[0].stamped, 'sonnet');
+  assert.equal(findings[0].asserted, 'claude'); // current Claude prose differs from the Sol stamp
+  assert.equal(findings[0].stamped, 'sol');
+});
+
+// Current Claude prose uses the absent-stamp default; retired strings compare as raw values.
+test('plan 4551: matching prose agrees with current, absent or raw retired stamps', () => {
+  for (const stamp of ['claude', null, 'sonnet', 'fable']) {
+    const content = [
+      '---',
+      "summary: 'x'",
+      ...(stamp ? [`execModel: ${stamp}`] : []),
+      '---',
+      '',
+      '# 4551',
+      '',
+      `**Spec-pass verdict (…):** execModel ${stamp || 'claude'}; nothing else.`,
+    ].join('\n');
+    assert.deepEqual(
+      findStampProseContradictions([{ path: 'x/4551.md', basename: '4551.md', content }]),
+      [],
+      `stamp ${stamp}`,
+    );
+  }
 });
 
 test('3943: an H2 verdict section stops at the next H2 — later prose is NOT scanned', () => {
@@ -914,7 +1053,7 @@ test('2587: write-scoping preserved — a stage-status-prose violation in a plan
     s.g('commit', '-qm', 'a sibling lands a violation');
     // My write touches an entirely different, clean plan.
     const mine = writePlan(s.dir, 'waiting-blocked', '2606-Coord-mine.md', properStub(2606));
-    assert.deepEqual(assertBoardInvariants(s.dir, [mine], { tool: 'edit-plan' }), []);
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [mine], { tool: 'edit-plan' }), []);
   } finally {
     s.cleanup();
   }
@@ -968,7 +1107,7 @@ test('2892: a write that clears ONE of two stacked violations is ADMITTED (the u
     s.g('commit', '-qm', 'the wedged pre-state reaches master');
     // pre = {stage-folder, stage-status-prose}; the edit fixes only the prose.
     writeFileSync(join(s.dir, rel), wedgedProseFixed(2820));
-    const remaining = assertBoardInvariants(s.dir, [rel], { tool: 'edit-plan' });
+    const remaining = assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' });
     // Admitted, and it REPORTS what still stands rather than swallowing it.
     assert.equal(remaining.length, 1);
     assert.equal(remaining[0].kind, 'stage-folder');
@@ -988,7 +1127,7 @@ test('2892: the improvement survives the plan MOVING folder (pre-image is keyed 
     // strictly fewer than the two at HEAD, so the route-out is admitted.
     const moved = writePlan(s.dir, 'ready', '2821-Coord-x.md', wedged(2821));
     rmSync(join(s.dir, `${PLANS}/pending-approval/2821-Coord-x.md`));
-    const remaining = assertBoardInvariants(s.dir, [moved], { tool: 'move-plan' });
+    const remaining = assertBoardInvariants(ioFromDir(s.dir), [moved], { tool: 'move-plan' });
     assert.equal(remaining.length, 1);
     assert.equal(remaining[0].kind, 'stage-status-prose');
   } finally {
@@ -1005,7 +1144,7 @@ test('2892: a write that changes NOTHING the gate sees is still REFUSED (equal s
     // An edit that touches only prose the gate does not judge: pre === post.
     writeFileSync(join(s.dir, rel), wedged(2822).replace('# 2822 wedged', '# 2822 wedged more'));
     assert.throws(
-      () => assertBoardInvariants(s.dir, [rel], { tool: 'edit-plan' }),
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }),
       (e) => {
         assert.ok(e instanceof BoardInvariantError);
         assert.equal(e.boardInvariantViolations.length, 2);
@@ -1033,7 +1172,7 @@ test('2892: a write that ADDS a violation on top of an existing one is REFUSED',
     // pre = {stage-folder}; post = {stage-folder, stage-status-prose} — strictly worse.
     writeFileSync(join(s.dir, rel), wedged(2823));
     assert.throws(
-      () => assertBoardInvariants(s.dir, [rel], { tool: 'edit-plan' }),
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }),
       (e) => {
         assert.equal(e.boardInvariantViolations.length, 2);
         return true;
@@ -1065,7 +1204,7 @@ test('2892: an equal-COUNT substitution is REFUSED (violation SET, not count)', 
         `**Blocked-by:** plan 2700 — lands first\n`,
     );
     assert.throws(
-      () => assertBoardInvariants(s.dir, [rel], { tool: 'edit-plan' }),
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }),
       (e) => {
         assert.equal(e.boardInvariantViolations.length, 1);
         assert.equal(e.boardInvariantViolations[0].kind, 'live-blocked-by');
@@ -1084,7 +1223,7 @@ test('2892: a plan with NO pre-image (a fresh mint) can never claim an improveme
     // single post-state violation cannot be a strict subset of it.
     const rel = writePlan(s.dir, 'pending-approval', '2825-Coord-x.md', wedged(2825));
     assert.throws(
-      () => assertBoardInvariants(s.dir, [rel], { tool: 'next-plan-id claim' }),
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'next-plan-id claim' }),
       BoardInvariantError,
     );
   } finally {
@@ -1122,4 +1261,336 @@ test('2892: violationKeys reduces the gate’s violation list to its kind vocabu
   );
   assert.deepEqual([...violationKeys([])], []);
   assert.deepEqual([...violationKeys(null)], []);
+});
+
+// --- plan 4395 F1: an unbacked `priority: high` is refused at WRITE time -----------------
+
+const prioPlan = (id, extra = '', body = '') =>
+  `---\nsummary: 'x'\npriority: ${extra.tier || 'medium'}\n${extra.by ? `priorityBy: ${extra.by}\n` : ''}stage: specced\nspecReview: abc1234\n---\n\n# ${id} prio\n${body}`;
+
+test('4395 F1: raising a plan to `priority: high` with no legal priorityBy is REFUSED', () => {
+  const s = makeOrigin();
+  try {
+    writePlan(s.dir, 'ready', '4501-Coord-x.md', prioPlan(4501, { tier: 'medium' }));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'medium on master');
+    const rel = writePlan(s.dir, 'ready', '4501-Coord-x.md', prioPlan(4501, { tier: 'high' }));
+    assert.throws(
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }),
+      (e) => {
+        assert.ok(e instanceof BoardInvariantError);
+        assert.equal(e.boardInvariantViolations[0].kind, 'priority-stamp');
+        assert.match(e.message, /unbacked-high/);
+        assert.match(e.message, /priorityBy/);
+        assert.doesNotMatch(e.message, /--replace "priority: medium"/, 'never suggest demoting');
+        return true;
+      },
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('4395 F1: the same write through the PENDING entry point is refused too', () => {
+  const s = makeOrigin();
+  try {
+    assert.throws(
+      () =>
+        assertBoardInvariantsForPending(
+          ioFromDir(s.dir),
+          [
+            {
+              path: `${PLANS}/ready/4502-Coord-x.md`,
+              content: prioPlan(4502, { tier: 'high' }),
+            },
+          ],
+          { tool: 'claim-plan' },
+        ),
+      (e) => e.boardInvariantViolations.some((v) => v.kind === 'priority-stamp'),
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('4395 F1: a write that adds a LEGAL priorityBy to an already-unbacked high is ADMITTED', () => {
+  const s = makeOrigin();
+  try {
+    writePlan(s.dir, 'ready', '4503-Coord-x.md', prioPlan(4503, { tier: 'high' }));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'unbacked high already on master');
+    const rel = writePlan(
+      s.dir,
+      'ready',
+      '4503-Coord-x.md',
+      prioPlan(4503, { tier: 'high', by: 'operator 2026-09-29' }),
+    );
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }), []);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('4395 F1: an untouched pre-existing unbacked high in ANOTHER file never blocks a write', () => {
+  const s = makeOrigin();
+  try {
+    writePlan(s.dir, 'ready', '4504-Coord-theirs.md', prioPlan(4504, { tier: 'high' }));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'a sibling carries a bare high');
+    const mine = writePlan(s.dir, 'ready', '4505-Coord-mine.md', prioPlan(4505, {}));
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [mine], { tool: 'edit-plan' }), []);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('4395 F1: a body-only edit of a plan whose bare high is INHERITED from HEAD is not blamed', () => {
+  const s = makeOrigin();
+  try {
+    writePlan(s.dir, 'ready', '4506-Coord-x.md', prioPlan(4506, { tier: 'high' }));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'grandfathered bare high');
+    const rel = writePlan(
+      s.dir,
+      'ready',
+      '4506-Coord-x.md',
+      prioPlan(4506, { tier: 'high' }, '\nmore prose\n'),
+    );
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }), []);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('4395 F1: a high plan WITH a legal priorityBy passes', () => {
+  const s = makeOrigin();
+  try {
+    const rel = writePlan(
+      s.dir,
+      'ready',
+      '4507-Coord-x.md',
+      prioPlan(4507, { tier: 'high', by: 'operator 2026-09-29' }),
+    );
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }), []);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('4395 review A: medium + invalid priorityBy raised to high is REFUSED (stamp changed)', () => {
+  const s = makeOrigin();
+  try {
+    writePlan(s.dir, 'ready', '4508-Coord-x.md', prioPlan(4508, { tier: 'medium', by: 'vibes' }));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'medium with junk priorityBy');
+    const rel = writePlan(
+      s.dir,
+      'ready',
+      '4508-Coord-x.md',
+      prioPlan(4508, { tier: 'high', by: 'vibes' }),
+    );
+    assert.throws(
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }),
+      (e) => e.boardInvariantViolations.some((v) => v.kind === 'priority-stamp'),
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('4395 review A: changing one invalid priorityBy to another invalid one is REFUSED', () => {
+  const s = makeOrigin();
+  try {
+    writePlan(s.dir, 'ready', '4509-Coord-x.md', prioPlan(4509, { tier: 'high', by: 'vibes' }));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'high with junk priorityBy');
+    const rel = writePlan(
+      s.dir,
+      'ready',
+      '4509-Coord-x.md',
+      prioPlan(4509, { tier: 'high', by: 'hunch' }),
+    );
+    assert.throws(
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }),
+      (e) => e.boardInvariantViolations.some((v) => v.kind === 'priority-stamp'),
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('4395 review A: a body-only edit with an unchanged invalid stamp is still admitted', () => {
+  const s = makeOrigin();
+  try {
+    writePlan(s.dir, 'ready', '4510-Coord-x.md', prioPlan(4510, { tier: 'high', by: 'vibes' }));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'grandfathered junk');
+    const rel = writePlan(
+      s.dir,
+      'ready',
+      '4510-Coord-x.md',
+      prioPlan(4510, { tier: 'high', by: 'vibes' }, '\nmore prose\n'),
+    );
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }), []);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('4663: write-gate refuses new inherited-premises violations and admits their removal', () => {
+  const s = makeOrigin();
+  try {
+    const body = '---\nprogram: test-program\n---\n# Child\n';
+    const rel = writePlan(s.dir, 'ready', '4663-Coord-child.md', body);
+    assert.throws(
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'test' }),
+      (e) => {
+        assert.deepEqual(
+          e.boardInvariantViolations.map((v) => v.kind),
+          ['inherited-premises'],
+        );
+        return true;
+      },
+    );
+    const stacked =
+      body.replace(
+        'program: test-program',
+        'program: test-program\nstage: specced\nspecReview: abc1234',
+      ) + '\n**Status:** 📋 STUB — filed.\n';
+    writeFileSync(join(s.dir, rel), stacked);
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'violating pre-image');
+    writeFileSync(
+      join(s.dir, rel),
+      stacked + '\n## Inherited premises\nVerified mechanism in scripts/tool.mjs.\n',
+    );
+    const remaining = assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'test' });
+    assert.deepEqual(
+      remaining.map((v) => v.kind),
+      ['stage-status-prose'],
+    );
+    const pending = writePlan(s.dir, 'pending-approval', '4664-Coord-child.md', body);
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [pending], { tool: 'test' }), []);
+  } finally {
+    s.cleanup();
+  }
+});
+
+// plan 5282: `landGate:` / `landGateBy:` are retired with the land's test run, so the plan-4777
+// backing check is gone. A plan that still carries an unbacked `landGate: full` is written like any
+// other plan: the stale key is ignored, never an error, and nothing backfills it.
+test('5282: a stale unbacked landGate stamp no longer blocks a board write', () => {
+  const s = makeOrigin();
+  try {
+    const plan = (body) =>
+      prioPlan(4777, {}, body).replace('stage: specced', 'landGate: full\nstage: specced');
+    writePlan(s.dir, 'ready', '4777-Coord-x.md', plan(''));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'pre-image');
+    const rel = writePlan(s.dir, 'ready', '4777-Coord-x.md', plan('new prose'));
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }), []);
+  } finally {
+    s.cleanup();
+  }
+});
+
+// ── plan 5400 Phase 2 step A: the `io` seam (disk default unchanged) ────────────────────────
+// The same corpus read from the checkout (`ioFromDir`, and the bare dir string) and from the
+// commit with no working tree (`ioFromReader(treeReaderAt(...))`) must agree exactly.
+function headTree(dir) {
+  const sha = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  return ioFromReader(treeReaderAt(dir, sha));
+}
+
+test('5400: loadCorpusView gives the same view from the dir, ioFromDir and a tree reader', () => {
+  const s = makeOrigin();
+  try {
+    writePlan(s.dir, 'in-progress', '2357-Pipe-live.md', properStub(2357));
+    writePlan(s.dir, 'ready', 'infra/2360-Infra-cat.md', properStub(2360));
+    writePlan(
+      s.dir,
+      'archive',
+      '2141-Pipe-done.md',
+      `---\nsummary: 'x'\n---\n\n# 2141\n\n**Status:** ✅ COMPLETED — landed.\n`,
+    );
+    writePlan(
+      s.dir,
+      'archive',
+      '2142-Pipe-super.md',
+      `---\nsummary: 'x'\n---\n\n# 2142\n\n**Status:** 🗄️ SUPERSEDED — closed.\n`,
+    );
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'corpus');
+    const own = [`${PLANS}/ready/2361-Pipe-new.md`];
+    const views = [
+      loadCorpusView(ioFromDir(s.dir), own),
+      loadCorpusView(ioFromDir(s.dir), own),
+      loadCorpusView(headTree(s.dir), own),
+    ];
+    const probe = (v) =>
+      ['2357', '2360', '2141', '2142', '2361', '9999'].map((id) => [
+        v.statusOf(id),
+        v.isShipped(id),
+      ]);
+    const want = [
+      ['in-progress', false],
+      ['ready', false],
+      ['archive', true],
+      ['archive', false],
+      ['ready', false],
+      [null, false],
+    ];
+    for (const v of views) assert.deepEqual(probe(v), want);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('5400: the gate judges a PENDING write against the tree reader exactly as against the checkout', () => {
+  const s = makeOrigin();
+  try {
+    const rel = writePlan(s.dir, 'pending-approval', '2830-Coord-x.md', wedged(2830));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'the wedged pre-state');
+    const entries = [{ path: rel, content: wedgedProseFixed(2830) }];
+    const kinds = (r) => r.map((v) => v.kind);
+    // admitted under the strict-improvement rule, pre-image = HEAD / the commit itself
+    const disk = assertBoardInvariantsForPending(ioFromDir(s.dir), entries, { tool: 't' });
+    const tree = assertBoardInvariantsForPending(headTree(s.dir), entries, { tool: 't' });
+    assert.deepEqual(kinds(tree), kinds(disk));
+    assert.deepEqual(kinds(tree), ['stage-folder']);
+    // the post-mutation form: the tip with this write layered on (overlayIo)
+    const overlay = overlayIo(headTree(s.dir), { [rel]: wedgedProseFixed(2830) });
+    assert.deepEqual(kinds(assertBoardInvariants(overlay, [rel], { tool: 't' })), ['stage-folder']);
+    assert.deepEqual(collectTouchedPlans(overlay, [rel])[0].content, wedgedProseFixed(2830));
+    // a write that changes nothing the gate sees is refused from the tree too
+    assert.throws(
+      () =>
+        assertBoardInvariantsForPending(headTree(s.dir), [{ path: rel, content: wedged(2830) }], {
+          tool: 't',
+        }),
+      BoardInvariantError,
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('5400: collectTouchedPlans skips a path the io does not have (the moved-away side)', () => {
+  const s = makeOrigin();
+  try {
+    const rel = writePlan(s.dir, 'ready', '2831-Coord-x.md', properStub(2831));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'one plan');
+    const gone = `${PLANS}/in-progress/2831-Coord-x.md`;
+    const fromTree = collectTouchedPlans(headTree(s.dir), [rel, gone]);
+    const fromDisk = collectTouchedPlans(ioFromDir(s.dir), [rel, gone]);
+    assert.deepEqual(fromTree, fromDisk);
+    assert.deepEqual(
+      fromTree.map((t) => t.path),
+      [rel],
+    );
+  } finally {
+    s.cleanup();
+  }
 });

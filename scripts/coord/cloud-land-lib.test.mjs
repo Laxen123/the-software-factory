@@ -5,7 +5,6 @@ import {
   CLOUD_LAND_NOTE_HEADING,
   MAX_CLOUD_LAND_HANDOFFS,
   applyHandoff,
-  cloudExecFalseReasons,
   countCloudLandHandoffs,
   isLandHandoff,
   judgeLandRefusals,
@@ -16,7 +15,13 @@ import {
   judgeHandoff,
   runHandoff,
   HANDOFF_STEPS,
+  CLOUD_LAND_BOUNCE_HEADING,
+  cloudWontLand,
+  cloudWontLandEdit,
+  resetCloudLandState,
+  stampCloudWontLandOnConflict,
 } from './cloud-land-lib.mjs';
+import { applyFindReplace } from './edit-plan.mjs';
 import { readFrontmatterScalar } from './build-index-lib.mjs';
 
 const SHA = 'a'.repeat(40);
@@ -42,15 +47,13 @@ function note(sha = SHA, n = 1) {
     branch: 'worktree-9999-X',
     headSha: sha,
     verdict: 'PASS',
-    env: 'full',
     handoffNumber: n,
   });
 }
 
-test('applyHandoff stamps the land-phase carrier + env and appends the note', () => {
-  const out = applyHandoff(planText(), { note: note(), env: 'full', headSha: SHA });
+test('applyHandoff stamps the land-phase carrier and appends the note', () => {
+  const out = applyHandoff(planText(), { note: note(), headSha: SHA });
   assert.equal(readFrontmatterScalar(out, 'landCloudExec'), 'true');
-  assert.equal(readFrontmatterScalar(out, 'landCloudEnv'), 'full');
   assert.equal(
     readFrontmatterScalar(out, 'cloudExec'),
     'false',
@@ -60,24 +63,36 @@ test('applyHandoff stamps the land-phase carrier + env and appends the note', ()
   assert.ok(out.includes(`${CLOUD_LAND_NOTE_HEADING} 2026-09-26T22:00:00Z`));
 });
 
+// plan 5282: the land runs no tests, so the taker has no master-red route and no bounce verb to
+// learn; the note says the land merges as pushed and names the conflict recovery (merge, never
+// rebase).
+test('renderHandoffNote (plan 5282): the land merges as pushed; a conflict is merged, never rebased', () => {
+  const n = note();
+  assert.ok(n.includes('The land runs no tests'));
+  assert.ok(n.includes('merge origin/master into the branch'));
+  assert.ok(n.includes('never rebase'));
+  assert.ok(!n.includes('test-skip-log.json'), 'no skip-log route');
+  assert.ok(!n.includes('cloud-land.mjs bounce'), 'no bounce verb');
+});
+
 test('applyHandoff is idempotent for the same HEAD sha — a re-run never adds a second note', () => {
-  const once = applyHandoff(planText(), { note: note(), env: 'full', headSha: SHA });
-  const twice = applyHandoff(once, { note: note(), env: 'full', headSha: SHA });
+  const once = applyHandoff(planText(), { note: note(), headSha: SHA });
+  const twice = applyHandoff(once, { note: note(), headSha: SHA });
   assert.equal(twice, once);
   assert.equal(countCloudLandHandoffs(twice), 1);
 });
 
 test('applyHandoff at a NEW sha appends a second note (the one allowed bounce)', () => {
-  const once = applyHandoff(planText(), { note: note(), env: 'full', headSha: SHA });
+  const once = applyHandoff(planText(), { note: note(), headSha: SHA });
   const sha2 = 'b'.repeat(40);
-  const twice = applyHandoff(once, { note: note(sha2, 2), env: 'full', headSha: sha2 });
+  const twice = applyHandoff(once, { note: note(sha2, 2), headSha: sha2 });
   assert.equal(countCloudLandHandoffs(twice), MAX_CLOUD_LAND_HANDOFFS);
   assert.ok(noteForSha(twice, SHA) && noteForSha(twice, sha2));
 });
 
 test('applyHandoff preserves CRLF line endings', () => {
   const crlf = planText().replace(/\n/g, '\r\n');
-  const out = applyHandoff(crlf, { note: note(), env: 'full', headSha: SHA });
+  const out = applyHandoff(crlf, { note: note(), headSha: SHA });
   assert.ok(!/[^\r]\n/.test(out), 'no bare LF introduced');
 });
 
@@ -87,7 +102,7 @@ test('noteForSha ignores a sha that appears only outside a hand-off note', () =>
 });
 
 test('isLandHandoff needs all three parts: carrier, adoptBranch, note', () => {
-  const full = applyHandoff(planText(), { note: note(), env: 'full', headSha: SHA });
+  const full = applyHandoff(planText(), { note: note(), headSha: SHA });
   assert.equal(isLandHandoff(full, 'worktree-9999-X'), true);
   assert.equal(isLandHandoff(full, null), false, 'no adoptBranch');
   const noNote = planText({ extraFm: ['landCloudExec: true'] });
@@ -104,14 +119,10 @@ test('missingHandoffParts names what an incomplete hand-off lacks, and nothing w
 });
 
 test('readLandStamps normalizes case and absence', () => {
-  assert.deepEqual(readLandStamps(planText()), { landCloudExec: null, landCloudEnv: null });
-  assert.deepEqual(
-    readLandStamps(planText({ extraFm: ['landCloudExec: TRUE', 'landCloudEnv: Full'] })),
-    {
-      landCloudExec: 'true',
-      landCloudEnv: 'full',
-    },
-  );
+  assert.deepEqual(readLandStamps(planText()), { landCloudExec: null });
+  assert.deepEqual(readLandStamps(planText({ extraFm: ['landCloudExec: TRUE'] })), {
+    landCloudExec: 'true',
+  });
 });
 
 test('judgeLandRefusals: .claude/** is rubric #7, .husky/** is #8, wiki/ refuses', () => {
@@ -135,47 +146,46 @@ test('judgeLandRefusals: a clean scripts diff is admitted', () => {
   );
 });
 
-test('judgeLandRefusals: a cloudExec:false reason naming a key or a route:local host refuses (#2/#3)', () => {
-  for (const reason of [
-    '> ☁️ **cloudExec: false** — needs CLOUDFLARE_API_TOKEN (rubric #3)',
-    '> ☁️ **cloudExec: false** — the host is route: local in the registry',
-    'cloudExec: false — rubric #2 (datacenter-blocked host)',
-  ]) {
-    const r = judgeLandRefusals({ changedPaths: [], planContent: planText({ body: reason }) });
-    assert.equal(r.length, 1, reason);
-    assert.equal(r[0].rubric, '#2/#3');
-  }
-});
-
-test('judgeLandRefusals: --gates-cloud-safe waives #2/#3 but never #7/#8', () => {
-  const body = '> ☁️ **cloudExec: false** — needs CLOUDFLARE_API_TOKEN (#3)';
+// plan 5282 (design rule 13): a priority: high plan lands LOCALLY — it must not wait for a cloud
+// drain — so /cloud-land refuses it, naming the one land command to run instead. The S2
+// local-host/key rubric (#2/#3), its --gates-cloud-safe waiver and the fit verdict are retired:
+// the land runs no gate that could read a local-only host or key.
+test('judgeLandRefusals (plan 5282): a priority: high plan is refused and told to land locally', () => {
   const r = judgeLandRefusals({
-    changedPaths: ['.claude/settings.json'],
-    planContent: planText({ body }),
-    gatesCloudSafe: 'the token is read only by the build step',
+    changedPaths: ['scripts/x.mjs'],
+    planContent: planText({ extraFm: ['priority: high'] }),
+    slug: '9999-X',
   });
   assert.deepEqual(
     r.map((x) => x.rubric),
-    ['#7'],
+    ['priority'],
   );
-});
-
-test('judgeLandRefusals: operator-as-oracle (#6) and machine state (#5) reasons are build-only — admitted', () => {
-  const body =
-    '> ☁️ **cloudExec: false** — operator decides mid-run (#6) and reads ~/.claude-* (#5)';
-  assert.deepEqual(judgeLandRefusals({ changedPaths: [], planContent: planText({ body }) }), []);
-});
-
-test("judgeLandRefusals: a cloudExec:true plan quoting another plan's #3 reason is not refused", () => {
-  const body = '- `cloudExec: false` plans: 4213 (#3 `CLOUDFLARE_API_TOKEN`)';
+  assert.ok(r[0].reason.includes('`node scripts/done-worktree.mjs 9999-X`'));
+  assert.ok(!r[0].reason.includes('timeout 1800'), 'plan 5397: the land arms its own deadline');
   assert.deepEqual(
-    judgeLandRefusals({ changedPaths: [], planContent: planText({ cloudExec: 'true', body }) }),
+    judgeLandRefusals({
+      changedPaths: [],
+      planContent: planText({ extraFm: ['priority: medium'] }),
+    }),
     [],
   );
 });
 
-test('cloudExecFalseReasons skips the frontmatter stamp line itself', () => {
-  assert.deepEqual(cloudExecFalseReasons(planText()), []);
+test('judgeLandRefusals (plan 5282): a cloudExec:false reason naming a key or host no longer refuses', () => {
+  const body = '> ☁️ **cloudExec: false** — needs CLOUDFLARE_API_TOKEN (rubric #3)';
+  assert.deepEqual(judgeLandRefusals({ changedPaths: [], planContent: planText({ body }) }), []);
+});
+
+test('judgeHandoff (plan 5282): a priority: high plan is refused before anything is written', () => {
+  const j = judgeHandoff(facts({ planContent: planText({ extraFm: ['priority: high'] }) }));
+  assert.deepEqual(
+    j.refusals.map((r) => r.rubric),
+    ['priority'],
+  );
+  const { ops, calls } = fakeOps();
+  const r = runHandoff(facts({ planContent: planText({ extraFm: ['priority: high'] }) }), ops);
+  assert.equal(r.ok, false);
+  assert.deepEqual(calls, [], 'nothing written, dequeued, moved or released');
 });
 
 // --- judgeHandoff / runHandoff (T1) -------------------------------------------------------------
@@ -224,6 +234,10 @@ test('judgeHandoff: a clean, claimed, pushed, reviewed branch has no refusals', 
   const j = judgeHandoff(facts());
   assert.deepEqual(j.refusals, []);
   assert.equal(j.handoffNumber, 1);
+  assert.deepEqual(
+    judgeHandoff(facts({ changedPaths: ['frontend/src/components/Prices.tsx'] })).refusals,
+    [],
+  );
 });
 
 test('judgeHandoff: each preflight failure is its own named refusal', () => {
@@ -253,7 +267,6 @@ test('judgeHandoff: a branch not on origin at all is PUSH_UNCONFIRMED', () => {
 test('judgeHandoff (S3): the second bounce refuses; a re-run at the same sha does not count itself', () => {
   const one = applyHandoff(planText(), {
     note: note('e'.repeat(40)),
-    env: 'full',
     headSha: 'e'.repeat(40),
   });
   assert.deepEqual(
@@ -264,14 +277,13 @@ test('judgeHandoff (S3): the second bounce refuses; a re-run at the same sha doe
   assert.equal(judgeHandoff(facts({ planContent: one })).handoffNumber, 2);
   const two = applyHandoff(one, {
     note: note('f'.repeat(40), 2),
-    env: 'full',
     headSha: 'f'.repeat(40),
   });
   assert.deepEqual(
     judgeHandoff(facts({ planContent: two })).refusals.map((r) => r.code),
     ['BOUNCE_LIMIT'],
   );
-  const rerun = applyHandoff(one, { note: note(SHA, 2), env: 'full', headSha: SHA });
+  const rerun = applyHandoff(one, { note: note(SHA, 2), headSha: SHA });
   assert.deepEqual(
     judgeHandoff(facts({ planContent: rerun })).refusals,
     [],
@@ -280,7 +292,7 @@ test('judgeHandoff (S3): the second bounce refuses; a re-run at the same sha doe
 });
 
 test('judgeHandoff: a finished hand-off (ready, stamped, released) reports done, not NOT_CLAIMED', () => {
-  const content = applyHandoff(planText(), { note: note(), env: 'full', headSha: SHA });
+  const content = applyHandoff(planText(), { note: note(), headSha: SHA });
   const j = judgeHandoff(
     facts({
       planContent: content,
@@ -321,7 +333,7 @@ test('runHandoff: a wrong adoptBranch stamp stops before release', () => {
 });
 
 test('runHandoff is idempotent: a re-run after a failed move skips the note and the move already done', () => {
-  const content = applyHandoff(planText(), { note: note(), env: 'full', headSha: SHA });
+  const content = applyHandoff(planText(), { note: note(), headSha: SHA });
   const { ops, calls } = fakeOps();
   const r = runHandoff(facts({ planContent: content, planFolder: 'ready' }), ops);
   assert.equal(r.ok, true);
@@ -331,12 +343,12 @@ test('runHandoff is idempotent: a re-run after a failed move skips the note and 
 
 test('judgeHandoff (S3, review r4 5172df): re-handing the SAME HEAD after a bounce counts as a bounce', () => {
   // The first hand-off at SHA, then a cloud drain bounced it with a plan-3248 hand-back note.
-  const handed = applyHandoff(planText(), { note: note(), env: 'full', headSha: SHA });
+  const handed = applyHandoff(planText(), { note: note(), headSha: SHA });
   const bounced = `${handed}\n## Cloud drain handoff 2026-09-27T01:00:00Z\n\n- cloud-only flake; handed back.\n`;
   const j = judgeHandoff(facts({ planContent: bounced }));
   assert.deepEqual(j.refusals, [], 'one bounce: a second hand-off is allowed');
   assert.equal(j.handoffNumber, 2);
-  const second = applyHandoff(bounced, { note: note(SHA, 2), env: 'full', headSha: SHA });
+  const second = applyHandoff(bounced, { note: note(SHA, 2), headSha: SHA });
   assert.equal(
     countCloudLandHandoffs(second),
     2,
@@ -350,6 +362,268 @@ test('judgeHandoff (S3, review r4 5172df): re-handing the SAME HEAD after a boun
 });
 
 test('applyHandoff (review r4 5172df): a re-run whose own note is still the LAST section stays idempotent', () => {
-  const once = applyHandoff(planText(), { note: note(), env: 'full', headSha: SHA });
-  assert.equal(applyHandoff(once, { note: note(), env: 'full', headSha: SHA }), once);
+  const once = applyHandoff(planText(), { note: note(), headSha: SHA });
+  assert.equal(applyHandoff(once, { note: note(), headSha: SHA }), once);
+});
+
+const handedOff = () => applyHandoff(planText(), { note: note(), headSha: SHA });
+
+test('plan 4398 (review ee9610): cloudWontLand needs a flipped COMPLETED hand-off (plan 5282: the bounce cap is gone)', () => {
+  const flip = (t) => t.replace('---\n', '---\nlandCloudExec: false\n');
+  assert.equal(cloudWontLand(flip(planText())), false, 'a bare flip with no hand-off note');
+  const flipped = handedOff().replace('landCloudExec: true', 'landCloudExec: false');
+  // review e5d450/0d4acb: a flipped hand-off with NO adoptBranch stamp is not "waiting for a local
+  // land" — no local drain could land it — so the cloud must not exclude it either.
+  assert.equal(readFrontmatterScalar(flipped, 'adoptBranch'), '');
+  assert.equal(cloudWontLand(flipped), false);
+  assert.equal(
+    cloudWontLand(flipped.replace('---\n', '---\nadoptBranch: worktree-4255-built\n')),
+    true,
+  );
+  // plan 5282: a stale bounce count no longer keeps a plan off the cloud.
+  assert.equal(cloudWontLand(handedOff().replace('---\n', '---\nlandBounces: 2\n')), false);
+});
+
+// Plan 4828: heartbeat history must not consume a new cycle's hand-offs or bounces.
+test('resetCloudLandState removes stamps and demotes all notes without changing other bytes', () => {
+  const original = planText({
+    extraFm: ['landCloudExec: true', 'adoptBranch: worktree-old', 'landBounces: 2'],
+    body: '## Cloud-land hand-off 2026-10-03\n\nFirst note.\n## Cloud-land bounce 2026-10-04\nBounce text.\n## Cloud-land hand-off 2026-10-12\nSecond note.',
+  });
+  for (const input of [
+    original,
+    original.replaceAll('\n', '\r\n'),
+    original.replace('summary: t\n', 'summary: t\r\n'),
+  ]) {
+    const expected = input
+      .replace(/^landCloudExec: true\r?\n/m, '')
+      .replace(/^adoptBranch: worktree-old\r?\n/m, '')
+      .replace(/^landBounces: 2\r?\n/m, '')
+      .replaceAll('## Cloud-land hand-off', '## Past cloud-land hand-off')
+      .replaceAll('## Cloud-land bounce', '## Past cloud-land bounce');
+    const reset = resetCloudLandState(input);
+    assert.equal(reset, expected);
+    assert.equal(resetCloudLandState(reset), reset);
+    assert.equal(countCloudLandHandoffs(reset), 0);
+    assert.equal(isLandHandoff(reset, 'worktree-old'), false);
+    const judged = judgeHandoff(facts({ planContent: reset }));
+    assert.equal(judged.handoffNumber, 1);
+    assert.deepEqual(judged.refusals, []);
+  }
+  assert.equal(resetCloudLandState(planText()), planText());
+});
+
+test('resetCloudLandState removes duplicated stamps (plan 4828, finding 78d0f9)', () => {
+  const input = planText({
+    extraFm: [
+      'landCloudExec: true',
+      'adoptBranch: worktree-old',
+      'landBounces: 2',
+      'landCloudExec: false',
+      'adoptBranch: worktree-duplicate',
+      'landBounces: 3',
+    ],
+    body: '## Cloud-land hand-off 2026-10-12\nOld hand-off.\n## Cloud-land bounce 2026-10-13\nOld bounce.',
+  });
+  const reset = resetCloudLandState(input);
+  for (const key of ['landCloudExec', 'adoptBranch', 'landBounces']) {
+    assert.doesNotMatch(reset, new RegExp(`^${key}:`, 'm'));
+  }
+  assert.equal(countCloudLandHandoffs(reset), 0);
+  assert.equal(resetCloudLandState(reset), reset);
+});
+
+for (const { name, flag = true, adopt = true, heading = CLOUD_LAND_BOUNCE_HEADING, expected } of [
+  { name: 'bounce plus flip and branch', expected: true },
+  { name: 'bounce plus flip without branch', adopt: false, expected: false },
+  { name: 'bare flip and branch', heading: '', expected: false },
+  { name: 'one bounce without flip', flag: false, expected: false },
+  { name: 'completed hand-off behaviour', heading: CLOUD_LAND_NOTE_HEADING, expected: true },
+  { name: 'past bounce is history', heading: '## Past cloud-land bounce', expected: false },
+]) {
+  test(`plan 4864: cloudWontLand ${name}`, () => {
+    const content = planText({
+      extraFm: [
+        'landBounces: 1',
+        ...(flag ? ['landCloudExec: false'] : []),
+        ...(adopt ? ['adoptBranch: worktree-9999-X'] : []),
+      ],
+      body: heading ? `${heading} 2026-10-14\nBuilt and pushed.` : '',
+    });
+    assert.equal(cloudWontLand(content), expected);
+    if (heading === CLOUD_LAND_BOUNCE_HEADING) assert.equal(countCloudLandHandoffs(content), 0);
+  });
+}
+
+test('R4 partial batch move retries only remaining members', () => {
+  const memberPlans = ['9999', '9998'].map((planId) => ({ ...facts(), planId }));
+  const f = facts({ memberPlans });
+  const moved = [];
+  let fail = true;
+  const { ops } = fakeOps();
+  ops.writePlans = () => {};
+  ops.moveReady = (members = memberPlans) => {
+    for (const member of members) {
+      if (member.planFolder === 'ready') throw new Error('already ready');
+      if (member.planId === '9998' && fail) throw new Error('partial failure');
+      moved.push(member.planId);
+      member.planFolder = 'ready';
+    }
+  };
+  assert.equal(runHandoff(f, ops).failedStep, 'move');
+  assert.deepEqual(moved, ['9999']);
+  fail = false;
+  moved.length = 0;
+  assert.equal(runHandoff(f, ops).ok, true);
+  assert.deepEqual(moved, ['9998']);
+});
+
+// plan 5282 (review e4618e): a cloud land of a hand-off that halts on a merge conflict flips the
+// carrier, so cloudWontLand turns true and the cloud drains stop re-admitting it.
+const completeHandoff = () => handedOff().replace('---\n', '---\nadoptBranch: worktree-9999-X\n');
+
+test('review e4618e: cloudWontLandEdit flips a complete hand-off to cloudWontLand, via edit-plan', () => {
+  const plan = completeHandoff();
+  assert.equal(cloudWontLand(plan), false, 'a live hand-off is not land-only yet');
+  const edit = cloudWontLandEdit(plan);
+  assert.deepEqual(edit, { find: 'landCloudExec: true', replace: 'landCloudExec: false' });
+  // Applied exactly as edit-plan.mjs applies a --find/--replace (first hit only).
+  const after = applyFindReplace(plan, edit.find, edit.replace, false);
+  assert.equal(readFrontmatterScalar(after, 'landCloudExec'), 'false');
+  assert.equal(cloudWontLand(after), true, 'the board and the oracle now read it land-only');
+  assert.ok(
+    after.includes('(`landCloudExec: true`)'),
+    'the hand-off note in the body is history and keeps its text',
+  );
+  assert.equal(cloudWontLandEdit(after), null, 'idempotent: an already-flipped plan has no edit');
+});
+
+test('review e4618e: cloudWontLandEdit leaves anything that is not a complete hand-off alone', () => {
+  assert.equal(cloudWontLandEdit(planText()), null, 'no carrier');
+  assert.equal(cloudWontLandEdit(handedOff()), null, 'no adoptBranch: not a complete hand-off');
+  assert.equal(cloudWontLandEdit(''), null);
+  assert.equal(cloudWontLandEdit(null), null);
+  // A find that would first hit an EARLIER line would flip the wrong text: refuse instead.
+  const shadowed = completeHandoff().replace('summary: t', 'summary: was landCloudExec: true once');
+  assert.equal(cloudWontLandEdit(shadowed), null);
+});
+
+test('review e4618e: cloudWontLandEdit keeps a CRLF plan working', () => {
+  const crlf = completeHandoff().replace(/\n/g, '\r\n');
+  const edit = cloudWontLandEdit(crlf);
+  assert.equal(edit.find, 'landCloudExec: true', 'the find carries no \r');
+  assert.equal(cloudWontLand(applyFindReplace(crlf, edit.find, edit.replace, false)), true);
+});
+
+test('review e4618e: stampCloudWontLandOnConflict stamps a cloud hand-off; a LOCAL land reads and writes nothing', () => {
+  const edits = [];
+  const reads = [];
+  const io = {
+    readPlan: (id) => {
+      reads.push(id);
+      return id === '9999' ? completeHandoff() : planText();
+    },
+    editPlan: (id, e) => edits.push([id, e.find, e.replace]),
+  };
+  const local = stampCloudWontLandOnConflict({ cloud: false, planIds: ['9999'], ...io });
+  assert.deepEqual(local, { stamped: [], skipped: [], failed: [] });
+  assert.deepEqual([reads, edits], [[], []], 'a local conflict touches no plan');
+
+  const cloud = stampCloudWontLandOnConflict({ cloud: true, planIds: ['9999', '9998'], ...io });
+  assert.deepEqual(cloud, { stamped: ['9999'], skipped: ['9998'], failed: [] });
+  assert.deepEqual(edits, [['9999', 'landCloudExec: true', 'landCloudExec: false']]);
+});
+
+test('review e4618e: stampCloudWontLandOnConflict never throws: a failed read or write is reported', () => {
+  const r = stampCloudWontLandOnConflict({
+    cloud: true,
+    planIds: ['1', '2'],
+    readPlan: (id) => {
+      if (id === '1') throw new Error('show failed');
+      return completeHandoff();
+    },
+    editPlan: () => {
+      throw new Error('claimed by another session');
+    },
+  });
+  assert.deepEqual(r.stamped, []);
+  assert.deepEqual(
+    r.failed.map((f) => [f.id, f.error]),
+    [
+      ['1', 'show failed'],
+      ['2', 'claimed by another session'],
+    ],
+  );
+});
+
+import {
+  readCloudHandbacks,
+  cloudHandbacksExhausted,
+  lastCloudHandbackReason,
+  recordCloudHandback,
+  resetCloudHandbacks,
+} from './cloud-land-lib.mjs';
+
+test('cloud hand-backs count separately, retain history, and stop at section boundaries', () => {
+  for (const raw of ['', 'garbage', '-1', '1.5', '2x', '9007199254740992']) {
+    assert.equal(
+      readCloudHandbacks(planText({ extraFm: [`cloudHandbacks: ${raw}`, 'landBounces: 5'] })),
+      0,
+    );
+  }
+  const original = planText({ extraFm: ['landBounces: 5'] });
+  assert.equal(cloudHandbacksExhausted(original), false);
+  assert.equal(resetCloudHandbacks(original), original);
+  assert.equal(lastCloudHandbackReason(original), null);
+  const first = recordCloudHandback(original, {
+    at: '2026-10-30T01:00:00.000Z',
+    session: 'cloud-1',
+    destination: 'ready/',
+    reason: 'needs\nlocal work',
+  });
+  assert.equal(readCloudHandbacks(first), 1);
+  assert.equal(cloudHandbacksExhausted(first), false);
+  assert.equal(lastCloudHandbackReason(first), 'needs local work');
+  const second = recordCloudHandback(first + '\n## Later\n- unrelated — not the reason\n', {
+    at: '2026-10-30T02:00:00.000Z',
+    session: 'cloud-2',
+    destination: 'waiting-blocked/',
+    reason: 'plan 123 landing — then retry',
+  });
+  assert.equal(readCloudHandbacks(second), 2);
+  assert.equal(cloudHandbacksExhausted(second), true);
+  assert.equal(lastCloudHandbackReason(second), 'plan 123 landing — then retry');
+  assert.match(second, /cloud-2 waiting-blocked\/ — plan 123 landing/);
+  assert.match(second, /landBounces: 5/);
+  const reset = resetCloudHandbacks(second);
+  assert.equal(readCloudHandbacks(reset), 0);
+  assert.equal(lastCloudHandbackReason(reset), 'plan 123 landing — then retry');
+  assert.equal(resetCloudHandbacks(reset), reset);
+  const windows = recordCloudHandback((first + '\n## Later\nBody.\n').replace(/\n/g, '\r\n'), {
+    at: 'now',
+    session: 's',
+    destination: 'ready/',
+    reason: 'why',
+  });
+  assert.equal(lastCloudHandbackReason(windows), 'why');
+  assert.equal(windows.replace(/\r\n/g, '').includes('\n'), false);
+});
+
+test('5529: fenced hand-back example is ignored for reading and appending', () => {
+  const example = '```md\n## Cloud hand-backs\n- example — fake reason\n```\n';
+  const body =
+    planText({}) +
+    '\n' +
+    example +
+    '\n## Cloud hand-backs\n\n- earlier cloud ready/ — real reason\n\n## Later\nUnchanged.\n';
+  assert.equal(lastCloudHandbackReason(body), 'real reason');
+  const updated = recordCloudHandback(body, {
+    at: 'now',
+    session: 'cloud',
+    destination: 'ready/',
+    reason: 'new real reason',
+  });
+  assert.ok(updated.includes(example));
+  assert.match(updated, /real reason\n- now cloud ready\/ — new real reason\n\n## Later/);
+  assert.equal(lastCloudHandbackReason(updated), 'new real reason');
 });

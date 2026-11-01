@@ -55,7 +55,7 @@ status; a cross-status fold reaching this file should already carry the operator
 ## Step 2 — Draft body (if not already drafted at propose time)
 
 Body = frontmatter `summary:` (must match the `--blurb` you will pass — `claim`'s idempotency check
-compares them; keep it under the 600-char INDEX brevity cap) + the two reconciled banners + `## Provenance`
+compares them; keep it concise) + the two reconciled banners + `## Provenance`
 
 - the grouped tasks + `## Verification gates`. `consolidate` drafts this to
   `.scratch/consolidate-<slug>.md` at its own step 3; `board-pass` Phase 1 drafts the equivalent inline in
@@ -73,7 +73,7 @@ node scripts/next-plan-id.mjs claim --category <Category> --slug <slug> \
 (`se`/`no`/`dk`/`uk` — prose says `uk`, never `gb`); an unknown category hard-fails the mint gate
 (plan 2329). Table + rules: `docs/coord/plan-lanes.md` § Plan naming.
 
-Reserves the id by push-win, writes to `ready/`, adds the INDEX bullet, commits+pushes atomically.
+Reserves the id by push-win, writes to `pending-approval/`, and commits+pushes atomically. Route the plan only as authorized by the caller’s workflow.
 **Read the minted id from its output** — call it `NNN`. Everything below needs the real `NNN` (you
 cannot pre-stage the supersede edits before it exists).
 
@@ -90,8 +90,8 @@ For each original `<id>`:
 
 ```bash
 # (a) archive: git mv → archive/, stamps body Status → "✅ COMPLETED — archived <date> (move-plan).",
-#     regenerates the INDEX generated region (drops its ready bullet), commits+pushes.
-node scripts/move-plan.mjs <id> archive
+#     stamps archive metadata and commits+pushes.
+node scripts/move-plan.mjs <id> archive --archive-note "Superseded by plan NNN; tasks folded into Group X, not executed standalone."
 
 # (b) make the body HONEST: a folded-in plan was NOT completed — flip the stamped status to SUPERSEDED.
 #     Read the archived file's now-stamped "**Status:** ✅ COMPLETED — archived <date> (move-plan)." line
@@ -104,26 +104,17 @@ node scripts/edit-plan.mjs <id> \
 The find/replace is idempotent (once replaced, the `✅ COMPLETED …` find string is gone, so a re-run
 no-ops via coordWrite's empty-diff short-circuit).
 
-## Step 5 — Write the browsable archive note (one `coord-edit`)
+## Step 5 — Verify the archive note
 
-`move-plan` regenerates only the **generated** INDEX region; archived plans need a one-line **prose**
-note in the archive region (below `<!-- INDEX:PLANS-END -->`). Hand-edit `docs/INDEX.md` in the MAIN
-checkout, adding one line per superseded original:
+Step 4 stores the fold explanation in the archived plan’s `archiveNote` frontmatter. Check that it names the successor and says the original was not executed standalone. If a correction is needed, use `node scripts/index.mjs archive <basename> --note "<corrected note>"`; it updates the archived record through `coordWrite`.
 
-```markdown
-- `654-Infra-….md` — archived 2026-06-15, superseded by plan NNN (`<new-slug>`); not executed standalone, tasks folded into Group A of NNN.
-```
-
-Land all the lines in ONE commit:
-
-```bash
-node scripts/coord-edit.mjs --paths docs/INDEX.md --message "docs(plans): supersede <ids> → NNN (consolidate)"
-```
+`docs/PLANS-INDEX.md` is frozen history. Do not hand-edit it or append a ledger row.
 
 ## Step 6 — Verify
 
 ```bash
-node scripts/build-index.mjs --check          # generated region consistent (exit 0)
+node scripts/build-index.mjs --check          # specs current; active filenames valid
+node scripts/build-index.mjs --print          # verify active and archive views
 git -C "$(git rev-parse --show-toplevel)" status -s   # clean — everything self-committed
 ls docs/superpowers/plans/ready/ docs/superpowers/plans/archive/   # NNN in ready/, originals in archive/
 ```
@@ -141,8 +132,8 @@ attempt).
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Execute this procedure without the caller's confirm gate having fired | You archived never-executed plans on a guess. The confirm gate belongs to the CALLER (consolidate step 3, or the board-pass Phase 1→2 operator turn) — this file has no gate of its own.         |
 | `--find` the **original** Status line for the supersede edit          | `move-plan archive` already rewrote Status to `✅ COMPLETED — archived <date> (move-plan).`; the original line is gone, `edit-plan` exits 2. Read the **post-archive** line and use it verbatim. |
-| Assume `move-plan` writes the archive prose note                      | It writes only the **generated** region. The browsable archive line is hand-edited + landed via `coord-edit.mjs` (step 5).                                                                       |
-| Invent a verification command                                         | Only `build-index.mjs --check` + `git status` + an `ls` are needed. There is no `landing-queue-board.mjs`, no `move-plan --note` flag.                                                           |
+| Append a row to the frozen archive ledger                             | Use `move-plan --archive-note` or `index.mjs archive --note`; the renderer reads archive metadata.                                                                                               |
+| Confuse the two note flags                                            | `move-plan archive` takes `--archive-note`; `index.mjs archive` takes `--note`.                                                                                                                  |
 | Round the merged cost to `$0`                                         | Cost is the **sum**; a member with `$`/SDK spend keeps it. SEED-WRITE is `🟥` if **any** member is.                                                                                              |
 | Leave the body marked `✅ COMPLETED`                                  | A folded-in plan wasn't completed — that lies to the next reader. Step 4(b) flips it to SUPERSEDED.                                                                                              |
 | Do it in a worktree                                                   | Coordination-doc work lands on master; `check-coordination-branch` rejects the branch path. No worktree.                                                                                         |

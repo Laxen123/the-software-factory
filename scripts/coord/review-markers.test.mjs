@@ -17,6 +17,11 @@ import {
   sameCommitSha,
   REVIEW_METHODS,
   REVIEW_FANOUT_METHODS,
+  REVIEW_ENGINES,
+  reviewEngineByName,
+  reviewEngineByCliBasename,
+  reviewEngineByWorkflowName,
+  inferReviewEngineFromStats,
   MARKER_FAMILIES,
   SESSION_BRANCH_LINE_PATTERN,
   normalizeMarkerPatchId,
@@ -1646,6 +1651,37 @@ test('plan 1528: repinDecision — identical patch-ids repin; different = rework
   assert.equal(repinDecision({ markerSha: null, headSha: 'b' }).repin, false);
   assert.equal(repinDecision({ markerSha: 'a1a1a1a1a', headSha: null }).repin, false);
 });
+// plan 4338 R3 / acceptance 5: a catch-up whose range patch-ids differ only because master moved
+// lines next to the branch's hunks keeps the marker (re-pin, slot kept); anything not PROVEN a clean
+// catch-up is still rework (the plan-2517 release).
+test('plan 4338: repinDecision — a proven clean catch-up turns a patch-id difference into a re-pin', () => {
+  const base = {
+    markerSha: 'aaaaaaaaa1',
+    headSha: 'bbbbbbbbb2',
+    oldPatchId: 'p1',
+    newPatchId: 'p2',
+  };
+  const proven = repinDecision({ ...base, catchUp: () => true });
+  assert.equal(proven.repin, true);
+  assert.equal(proven.catchUpOnly, true);
+  assert.ok(!proven.rework, 'no rework claim — the slot is kept');
+  for (const answer of [false, null, undefined, 'true', 1]) {
+    const r = repinDecision({ ...base, catchUp: () => answer });
+    assert.equal(r.repin, false);
+    assert.equal(r.rework, true, `answer ${String(answer)} — the plan-2517 release still fires`);
+  }
+  const threw = repinDecision({
+    ...base,
+    catchUp: () => {
+      throw new Error('git failed');
+    },
+  });
+  assert.equal(threw.rework, true);
+  // Lazy: never consulted when the range patch-ids already agree.
+  let calls = 0;
+  repinDecision({ ...base, newPatchId: 'p1', catchUp: () => (calls++, true) });
+  assert.equal(calls, 0);
+});
 test('REVIEW_METHODS / REVIEW_FANOUT_METHODS: the fixed vocabularies', () => {
   assert.deepEqual(REVIEW_METHODS, [
     'sonnet-review',
@@ -1735,4 +1771,190 @@ test('plan 2844 Task 2: the entry predicate is narrowed back to the dated-only s
   const corpus = { [`${SD}/20260804-session-7.md`]: entry('900-Odd-date') };
   const r = resolveSessionEntry(fakeGrep(corpus), '900-Odd-date', P2838, fakeRead(corpus));
   assert.equal(r.sf, null, 'the non-ISO-shaped file is no longer resolvable as a session entry');
+});
+
+test('plan 4415 markerIdentityMatch: the delta-carry arm is the 6th argument, tried last and lazily', () => {
+  const REBASED = 'deadbeef00112233445566778899aabbccddeeff';
+  const boom = () => {
+    throw new Error('must not be called — an earlier arm already matched');
+  };
+  assert.equal(markerIdentityMatch(SHA, PID, SHA, PID, null, boom), 'sha');
+  assert.equal(markerIdentityMatch(SHA, PID, REBASED, PID, null, boom), 'patch-id');
+  assert.equal(
+    markerIdentityMatch(SHA, PID, REBASED, PID2, () => true, boom),
+    'seed-only',
+  );
+  let calls = 0;
+  const yes = (recordedSha, currentSha) => {
+    calls += 1;
+    assert.equal(recordedSha, SHA);
+    assert.equal(currentSha, REBASED);
+    return true;
+  };
+  assert.equal(markerIdentityMatch(SHA, PID, REBASED, PID2, null, yes), 'delta-carry');
+  assert.equal(calls, 1);
+  assert.equal(
+    markerIdentityMatch(SHA, PID, REBASED, PID2, null, () => false),
+    null,
+  );
+  assert.equal(markerIdentityMatch(SHA, PID, REBASED, PID2, null, false), null);
+  assert.equal(markerIdentityMatch(SHA, PID, REBASED, PID2, null, true), 'delta-carry');
+  // absent carry stays null; no recorded sha means nothing to diff from
+  assert.equal(markerIdentityMatch(SHA, PID, REBASED, PID2), null);
+  assert.equal(markerIdentityMatch(null, null, REBASED, null, null, boom), null);
+});
+
+test('plan 4415 parseMarkerCurrent / markerStatusRow: a delta-carried marker is current, flagged, and rendered as carried', () => {
+  const LC = MARKER_FAMILIES.liveCheck;
+  const Y = 'deadbeef00112233445566778899aabbccddeeff';
+  const doc = upsertMarker(LC, '# entry\n', 'PASS', SHA, 'judge=x recipes=a', PID);
+  const carried = parseMarkerCurrent(LC, doc, Y, PID2, null, () => true);
+  assert.equal(carried?.deltaCarried, true);
+  assert.equal(carried?.sha, SHA);
+  assert.equal(
+    parseMarkerCurrent(LC, doc, Y, PID2, null, () => false),
+    null,
+  );
+  assert.equal(parseMarkerCurrent(LC, doc, Y, PID2), null);
+  assert.equal(parseMarkerCurrent(LC, doc, SHA)?.deltaCarried, undefined);
+  const marker = parseMarkerAny(LC, doc);
+  assert.match(
+    markerStatusRow(LC, marker, Y, PID2, null, () => true),
+    /fresh \(later commits pass the family delta classifier; carried from [0-9a-f]{7}\)/,
+  );
+  assert.match(markerStatusRow(LC, marker, Y, PID2), /STALE/);
+  // review/wiki/conclusion rows unchanged when the argument is omitted
+  const rev = parseMarkerAny(REV, upsertMarker(REV, '', 'PASS', SHA, 'sonnet-review', PID));
+  assert.match(markerStatusRow(REV, rev, Y, PID2), /STALE/);
+  assert.equal(parseMarkerCurrent(REV, upsertMarker(REV, '', 'PASS', SHA, '', PID), Y, PID2), null);
+});
+
+test('plan 4628: marker identity follows a rebased copy only when the pre-copy proof passes', async () => {
+  const SHA = 'a'.repeat(40),
+    REBASED = 'b'.repeat(40),
+    PID = 'c'.repeat(40),
+    PID2 = 'd'.repeat(40);
+  const { makeDeltaCarry } = await import('./land/preflight.mjs');
+  for (const drift of [[], null]) {
+    const io = {
+      isAncestor: () => false,
+      rebasedCopy: () => REBASED,
+      catchUpDrift: () => drift,
+      deltaFiles: () => [],
+    };
+    const carry = makeDeltaCarry('/unused', () => ({ ids: [], recipeFileEdited: false }), io);
+    assert.equal(
+      markerIdentityMatch(SHA, PID, REBASED, PID2, null, carry),
+      Array.isArray(drift) ? 'delta-carry' : null,
+    );
+  }
+});
+
+test('4668 T2 review delegates carry and identity priority', async () => {
+  const M = await import('./review-markers.mjs');
+  const a = 'a'.repeat(40),
+    b = 'b'.repeat(40),
+    patch = 'c'.repeat(40);
+  const text = M.upsertReviewMarker('', 'PASS', a, '', patch);
+  assert.equal(
+    M.parseReviewMarker(text, b, null, null, () => true),
+    'PASS',
+  );
+  assert.equal(M.parseReviewMarkerFull(text, b, null, null, () => true).deltaCarried, true);
+  assert.equal(
+    M.parseReviewMarker(text, b, null, null, () => false),
+    null,
+  );
+  for (const [sha, pid, seed, expected] of [
+    [a, patch, true, 'sha'],
+    [b, patch, true, 'patch-id'],
+    [b, null, true, 'seed-only'],
+    [b, null, false, 'delta-carry'],
+  ])
+    assert.equal(
+      M.markerIdentityMatch(a, patch, sha, pid, seed, () => true),
+      expected,
+    );
+  assert.doesNotMatch(
+    M.markerStatusRow(
+      M.MARKER_FAMILIES.review,
+      M.parseReviewMarkerAny(text),
+      b,
+      null,
+      null,
+      () => true,
+    ),
+    /recipe/,
+  );
+});
+
+test('4668 T2 classifier error leaves a review stale', () => {
+  const text = upsertReviewMarker('', 'PASS', 'a'.repeat(40));
+  assert.equal(
+    parseReviewMarker(text, 'b'.repeat(40), null, null, () => {
+      throw new Error('classifier failed');
+    }),
+    null,
+  );
+});
+test('4668 T4 repinDecision admits carry and refuses failed proof', () => {
+  const args = {
+    markerSha: 'a'.repeat(40),
+    headSha: 'b'.repeat(40),
+    oldPatchId: 'old',
+    newPatchId: 'new',
+  };
+  assert.equal(repinDecision({ ...args, deltaCarry: () => true }).repin, true);
+  assert.equal(repinDecision({ ...args, deltaCarry: () => false }).rework, true);
+  assert.equal(
+    repinDecision({
+      ...args,
+      deltaCarry: () => {
+        throw new Error('failed');
+      },
+    }).rework,
+    true,
+  );
+});
+
+// ── plan 5364 finding 4: the review-engine table ─────────────────────────────────────────────
+test('plan 5364: REVIEW_FANOUT_METHODS is derived from REVIEW_ENGINES and every engine is a method', () => {
+  assert.deepEqual(
+    REVIEW_FANOUT_METHODS,
+    REVIEW_ENGINES.filter((e) => e.fanOut).map((e) => e.name),
+  );
+  for (const e of REVIEW_ENGINES) assert.ok(REVIEW_METHODS.includes(e.name), e.name);
+});
+
+test('plan 5364: REVIEW_METHODS is the engine names plus exactly the two provenance tiers', () => {
+  const tiers = ['substitute', 'self-read'];
+  const engineNames = REVIEW_ENGINES.map((e) => e.name);
+  assert.deepEqual(
+    REVIEW_METHODS.filter((m) => !tiers.includes(m)),
+    engineNames,
+  );
+  assert.deepEqual(REVIEW_METHODS, [...engineNames, ...tiers]);
+});
+
+test('plan 5364: CLI-basename and Workflow-name launches are separate lookups', () => {
+  assert.equal(reviewEngineByCliBasename('gpt-review.mjs')?.name, 'gpt-review');
+  assert.equal(reviewEngineByCliBasename('sonnet-review'), null);
+  assert.equal(reviewEngineByWorkflowName('sonnet-review')?.name, 'sonnet-review');
+  assert.equal(reviewEngineByWorkflowName('code-review')?.name, 'code-review');
+  assert.equal(reviewEngineByWorkflowName('gpt-review'), null);
+  assert.equal(reviewEngineByName('gpt-review')?.cli, 'gpt-review.mjs');
+  assert.equal(reviewEngineByName('nope'), null);
+});
+
+test('plan 5364: inferReviewEngineFromStats recognises each engine and never guesses', () => {
+  const stats = { finders: 3, verifierAgents: 2, escalated: 1 };
+  assert.equal(inferReviewEngineFromStats({ stats, claudeArm: { status: 'ok' } }), 'gpt-review');
+  assert.equal(
+    inferReviewEngineFromStats({ stats, identity: { kind: 'copy-bundle' } }),
+    'gpt-review',
+  );
+  assert.equal(inferReviewEngineFromStats({ findings: [], stats }), 'sonnet-review');
+  assert.equal(inferReviewEngineFromStats(stats), 'sonnet-review');
+  assert.equal(inferReviewEngineFromStats({ something: 'else' }), null);
+  assert.equal(inferReviewEngineFromStats(null), null);
 });

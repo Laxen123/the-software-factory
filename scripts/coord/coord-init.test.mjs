@@ -1,3 +1,5 @@
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/coord/coord-init.test.mjs — unit tests for coord-init.mjs (plan 3958), the
 // adopt-the-kit-into-an-existing-repo command. The kit root under test is a FIXTURE tree this
 // file builds (a handful of files per category, a fake .claude/settings.json with two hook
@@ -12,7 +14,12 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 import {
+  appendLine,
+  cloudEnvFileRel,
   DEFAULT_COORD_CONFIG,
+  gitignoreNamesPath,
+  gitignorePatternFor,
+  stripGitignoreTrailingSpaces,
   laneFolders,
   ledgerSkeletons,
   mergeAllowInto,
@@ -55,6 +62,7 @@ function buildFixtureKit(baseDir) {
   write(kitRoot, 'WIKI.md', '# WIKI\n\nHow the vault works.\n');
   write(kitRoot, '.gitignore', 'node_modules/\n.scratch/\n.claude/worktrees/\n.drain-status/\n');
   write(kitRoot, '.prettierignore', 'node_modules/\n.husky/\npnpm-lock.yaml\n');
+  write(kitRoot, 'drain.env.example', 'GIT_PUSH_TOKEN=\n');
   write(kitRoot, 'wiki/index.md', '# Index\n');
   write(kitRoot, 'wiki/hot.md', '# Hot\n');
   write(kitRoot, 'wiki/log.md', '# Log\n');
@@ -177,6 +185,10 @@ test('coord-init: (a) fresh target — everything created, hooks + allow merged'
   assert.ok(created.has('docs/handoff/board.md'));
   assert.ok(created.has('docs/handoff/sessions/.gitkeep'));
   assert.ok(created.has('docs/INDEX.md'));
+  const index = readFileSync(join(target, 'docs/INDEX.md'), 'utf8');
+  assert.doesNotMatch(index, /INDEX:PLANS/);
+  assert.match(index, /node scripts\/build-index\.mjs --print/);
+  assert.match(index, /INDEX:SPECS-START/);
   assert.ok(created.has('coord.config.json'));
   // plan 4218 T6: the ledger/folder skeletons the shipped skills and tools name by path
   for (const [rel, content] of ledgerSkeletons()) {
@@ -201,6 +213,9 @@ test('coord-init: (a) fresh target — everything created, hooks + allow merged'
   assert.ok(created.has('WIKI.md'));
   assert.ok(created.has('.gitignore'));
   assert.ok(created.has('.prettierignore'));
+  // plan 4491: the cloud-env key-names template rides SINGLE_FILES; a real drain.env never ships
+  assert.ok(created.has('drain.env.example'));
+  assert.ok(!created.has('drain.env'));
   assert.ok(created.has('wiki/index.md'));
   assert.ok(created.has('wiki/hot.md'));
   assert.ok(created.has('wiki/log.md'));
@@ -248,8 +263,161 @@ test('coord-init: an existing target .gitignore/.prettierignore is never overwri
   assert.ok(!created.has('.prettierignore'));
   assert.ok(skippedDiffers.has('.gitignore'));
   assert.ok(skippedDiffers.has('.prettierignore'));
-  assert.equal(readFileSync(join(target, '.gitignore'), 'utf8'), 'my-own-ignore-rule/\n');
+  // plan 4491: the ONE exception — the cloud token file's ignore rule is appended to an existing
+  // .gitignore that lacks it (reported under `merged`); the target's own lines stay untouched.
+  assert.ok(result.summary.merged.includes('.gitignore'));
+  assert.equal(
+    readFileSync(join(target, '.gitignore'), 'utf8'),
+    'my-own-ignore-rule/\ndrain.env\n',
+  );
   assert.equal(readFileSync(join(target, '.prettierignore'), 'utf8'), 'my-own-prettier-ignore/\n');
+});
+
+// ── plan 4491: the cloud token file's .gitignore rule ─────────────────────────────────────────
+
+test('coord-init: an absent .gitignore is created with the drain.env rule folded in, and a rerun is a no-op', () => {
+  const base = mkdtempSync(
+    join(process.env.TEMP || process.env.TMPDIR || '/tmp', 'coord-init-gi-a-'),
+  );
+  const kitRoot = buildFixtureKit(base); // the fixture kit's .gitignore lacks the rule on purpose
+  const target = makeGitRepo(base);
+  const first = run({ target, kitRoot });
+  assert.ok(first.summary.created.includes('.gitignore'));
+  const text = readFileSync(join(target, '.gitignore'), 'utf8');
+  assert.ok(text.split('\n').includes('drain.env'));
+  assert.ok(text.startsWith('node_modules/\n'), 'the kit lines come first, unchanged');
+  const second = run({ target, kitRoot });
+  assert.ok(second.summary.unchanged.includes('.gitignore'));
+  assert.ok(!second.summary.merged.includes('.gitignore'));
+  assert.equal(readFileSync(join(target, '.gitignore'), 'utf8'), text);
+});
+
+test('coord-init: an existing .gitignore WITHOUT the rule gets one line appended, once', () => {
+  const base = mkdtempSync(
+    join(process.env.TEMP || process.env.TMPDIR || '/tmp', 'coord-init-gi-b-'),
+  );
+  const kitRoot = buildFixtureKit(base);
+  const target = makeGitRepo(base);
+  write(target, '.gitignore', 'dist/\r\nbuild/'); // CRLF, no trailing newline
+  const dry = run({ target, kitRoot, dryRun: true });
+  assert.ok(dry.summary.merged.includes('.gitignore'));
+  assert.equal(
+    readFileSync(join(target, '.gitignore'), 'utf8'),
+    'dist/\r\nbuild/',
+    'dry run writes nothing',
+  );
+  run({ target, kitRoot });
+  assert.equal(
+    readFileSync(join(target, '.gitignore'), 'utf8'),
+    'dist/\r\nbuild/\r\ndrain.env\r\n',
+  );
+  const again = run({ target, kitRoot });
+  assert.ok(!again.summary.merged.includes('.gitignore'));
+  assert.equal(
+    readFileSync(join(target, '.gitignore'), 'utf8'),
+    'dist/\r\nbuild/\r\ndrain.env\r\n',
+  );
+});
+
+// Both checks share ONE git fixture (test-cost, plan 4491 round 2): the second check rewrites
+// .gitignore and re-runs coord-init over the already-adopted target, which is exactly the
+// "existing .gitignore" path both checks exercise.
+test('coord-init: an existing .gitignore WITH a covering rule is left alone; a negation does not count', () => {
+  const base = mkdtempSync(
+    join(process.env.TEMP || process.env.TMPDIR || '/tmp', 'coord-init-gi-c-'),
+  );
+  const kitRoot = buildFixtureKit(base);
+  const target = makeGitRepo(base);
+  write(target, '.gitignore', '*.env\n');
+  const r = run({ target, kitRoot });
+  assert.ok(!r.summary.merged.includes('.gitignore'));
+  assert.equal(readFileSync(join(target, '.gitignore'), 'utf8'), '*.env\n');
+
+  write(target, '.gitignore', '*.env\n!drain.env\n');
+  run({ target, kitRoot });
+  assert.equal(readFileSync(join(target, '.gitignore'), 'utf8'), '*.env\n!drain.env\ndrain.env\n');
+});
+
+// One git fixture for every path check (test-cost, plan 4491 round 2): each step rewrites
+// coord.config.json (and .gitignore) before re-running, so no step depends on an earlier one's
+// leftovers beyond the adopted kit files, which none of these assertions read.
+test('coord-init: the configured cloudEnvFile path is the one ignored, special characters escaped; an outside path needs no rule', () => {
+  const base = mkdtempSync(
+    join(process.env.TEMP || process.env.TMPDIR || '/tmp', 'coord-init-gi-d-'),
+  );
+  const kitRoot = buildFixtureKit(base);
+  const target = makeGitRepo(base);
+  write(target, '.gitignore', 'dist/\n');
+  write(target, 'coord.config.json', JSON.stringify({ cloudEnvFile: 'secrets/cloud.env' }));
+  run({ target, kitRoot });
+  assert.equal(readFileSync(join(target, '.gitignore'), 'utf8'), 'dist/\nsecrets/cloud.env\n');
+  assert.equal(cloudEnvFileRel(target), 'secrets/cloud.env');
+
+  // A glob character in the configured name: the line is escaped, so git ignores exactly that
+  // one file and not its glob look-alike.
+  write(target, '.gitignore', 'dist/\n');
+  write(target, 'coord.config.json', JSON.stringify({ cloudEnvFile: 'secrets/[a].env' }));
+  run({ target, kitRoot });
+  assert.equal(readFileSync(join(target, '.gitignore'), 'utf8'), 'dist/\nsecrets/\\[a].env\n');
+  const ignored = (p) =>
+    spawnSync('git', ['check-ignore', '-q', '--no-index', '--', p], { cwd: target }).status;
+  assert.equal(ignored('secrets/[a].env'), 0, 'the literal file is ignored');
+  assert.equal(ignored('secrets/a.env'), 1, 'its glob look-alike is not');
+  const again = run({ target, kitRoot });
+  assert.ok(!again.summary.merged.includes('.gitignore'), 'idempotent with an escaped line');
+
+  write(target, 'coord.config.json', JSON.stringify({ cloudEnvFile: '../shared/cloud.env' }));
+  assert.equal(cloudEnvFileRel(target), null);
+});
+
+test('gitignorePatternFor: escapes globs, backslash, a leading # or !, and trailing spaces', () => {
+  assert.equal(gitignorePatternFor('drain.env'), 'drain.env');
+  assert.equal(gitignorePatternFor('secrets/[a].env'), 'secrets/\\[a].env');
+  assert.equal(gitignorePatternFor('a*b?.env'), 'a\\*b\\?.env');
+  assert.equal(gitignorePatternFor('back\\slash.env'), 'back\\\\slash.env');
+  assert.equal(gitignorePatternFor('#cloud.env'), '\\#cloud.env');
+  assert.equal(gitignorePatternFor('!cloud.env'), '\\!cloud.env');
+  assert.equal(gitignorePatternFor('secrets/#cloud.env'), 'secrets/#cloud.env');
+  assert.equal(gitignorePatternFor('cloud.env  '), 'cloud.env\\ \\ ');
+  assert.ok(gitignoreNamesPath('x\nsecrets/\\[a].env\n', 'secrets/[a].env'));
+  assert.ok(gitignoreNamesPath('cloud.env\\ \n', 'cloud.env '));
+  assert.ok(
+    !gitignoreNamesPath('secrets/[a].env\n', 'secrets/[a].env'),
+    'an unescaped glob is not a match',
+  );
+});
+
+test('appendLine / gitignoreNamesPath: pure helpers', () => {
+  assert.equal(appendLine('', 'drain.env'), 'drain.env\n');
+  assert.equal(appendLine('a\n', 'drain.env'), 'a\ndrain.env\n');
+  assert.equal(appendLine('a', 'drain.env'), 'a\ndrain.env\n');
+  assert.equal(appendLine('a\r\nb\r\n', 'drain.env'), 'a\r\nb\r\ndrain.env\r\n');
+  assert.ok(gitignoreNamesPath('x\n/drain.env  \n', 'drain.env'));
+  assert.ok(gitignoreNamesPath('**/drain.env', 'drain.env'));
+  assert.ok(!gitignoreNamesPath('!drain.env\n# drain.env\n', 'drain.env'));
+  // git's rule: a leading space and a trailing TAB are part of the pattern.
+  assert.ok(!gitignoreNamesPath(' drain.env\n', 'drain.env'));
+  assert.ok(!gitignoreNamesPath('drain.env\t\n', 'drain.env'));
+});
+
+test('stripGitignoreTrailingSpaces: only spaces, and an odd run of backslashes escapes one', () => {
+  assert.equal(stripGitignoreTrailingSpaces('drain.env   '), 'drain.env');
+  assert.equal(stripGitignoreTrailingSpaces('drain.env\t'), 'drain.env\t', 'a tab is kept');
+  assert.equal(stripGitignoreTrailingSpaces('drain.env\t '), 'drain.env\t');
+  assert.equal(stripGitignoreTrailingSpaces('a\\ '), 'a\\ ', 'an escaped space is kept');
+  assert.equal(stripGitignoreTrailingSpaces('a\\  '), 'a\\ ', 'only the unescaped tail goes');
+  assert.equal(
+    stripGitignoreTrailingSpaces('a\\\\ '),
+    'a\\\\',
+    'an escaped backslash, then a strippable space',
+  );
+  assert.equal(
+    stripGitignoreTrailingSpaces('a\\\\\\ '),
+    'a\\\\\\ ',
+    'three backslashes: the space is escaped',
+  );
+  assert.equal(stripGitignoreTrailingSpaces(' lead '), ' lead', 'leading space untouched');
+  assert.equal(stripGitignoreTrailingSpaces('   '), '');
 });
 
 test('coord-init: (b) second run is a total no-op (idempotent)', () => {
@@ -458,4 +626,8 @@ test('coord-init: CLI dry-run against the real (auto-detected) kit root exits 0'
   const parsed = JSON.parse(proc.stdout);
   assert.equal(parsed.ok, true);
   assert.equal(parsed.dryRun, true);
+});
+
+test('5361: coord-init does not generate the retired plugins key', () => {
+  assert.equal(Object.hasOwn(DEFAULT_COORD_CONFIG, 'plugins'), false);
 });

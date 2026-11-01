@@ -1,4 +1,5 @@
-// scripts/test-helpers/tracked-tmpdir.mjs — a `mkdtempSync` that CANNOT leak (plan 2365 T4).
+// scripts/test-helpers/tracked-tmpdir.mjs — a `mkdtempSync` with best-effort suite cleanup (plan 2365 T4).
+// scripts/assert-posix-path-assertions.mjs guards added raw fs imports and direct calls in scripts tests.
 //
 // WHY THIS IS A SHARED HELPER AND NOT A PER-FILE BLOCK. Two suites (install-lock.test.mjs,
 // install-main.test.mjs) each had ~15 and ~20 bare `mkdtempSync(join(tmpdir(), '<prefix>-'))` call
@@ -16,10 +17,9 @@
 //     import { trackedMkdtempSync } from './test-helpers/tracked-tmpdir.mjs';
 //     const mkdtempSync = trackedMkdtempSync();
 //
-// Every pre-existing call site is then captured automatically, with no per-site edit and no way for
-// a NEW call site to silently escape tracking — the raw `node:fs` symbol is no longer in scope at
-// all. An opt-in wrapper alongside a live raw import is what let two sites leak; this shape makes
-// that unrepresentable.
+// Existing calls through that binding are captured automatically. New calls through it are
+// tracked too; raw fs imports and direct calls are checked by the test gate. Dynamic access
+// and other indirection are outside that static check, and cleanup remains best-effort.
 //
 // The sweep runs in ONE `node:test` `after()` hook (registered at construction), each removal in its
 // own try/catch: on Windows a temp dir can still be locked by an AV scanner or a just-exited child

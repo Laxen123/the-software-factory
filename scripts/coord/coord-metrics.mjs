@@ -166,7 +166,7 @@ export function summarizeLandPrepMetrics(records) {
   };
 }
 
-function main() {
+export function main() {
   // CLI: read the metrics file for a given MAIN (default: cwd) and print the hit-rate.
   const mainDir = process.argv[2] || process.cwd();
   let text = '';

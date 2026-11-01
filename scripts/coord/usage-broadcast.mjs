@@ -1,0 +1,662 @@
+#!/usr/bin/env node
+// scripts/coord/usage-broadcast.mjs — the usage broadcast (plan 1970, follow-up to 1958).
+//
+// Cloud routines cannot read the account's 5-hour usage anywhere in the sandbox
+// (plan 1958 closed every token route with live evidence: no .credentials.json,
+// FD-passed session token, 8.0h expiry on a provisioned copy, setup-token 403 on
+// the usage endpoint). But they CAN read the repo they cloned. So the machine
+// that can read usage publishes the NUMBER, and each routine firing decides for
+// itself:
+//
+//   publish  (local, scheduled every ~10 min)
+//     For every local account (~/.claude* config dirs), read five_hour
+//     {utilization, resets_at} — cache-first from <configDir>/.usage_cache.json
+//     (statusline keeps it fresh during active use; the endpoint itself
+//     rate-limits, 429 observed live), else the oauth/usage endpoint. Push one
+//     usage-state.json to the dedicated ref refs/usage-state on origin, from a
+//     dedicated bare repo (NEVER the main checkout: no .husky pre-push every
+//     10 min, no index.lock contention with parallel sessions).
+//
+//   check [--threshold N]  (run by routines as Step 0; also works locally)
+//     Fetch the ref, look up this account (CLAUDE_CODE_ACCOUNT_UUID in the cloud
+//     sandbox, .claude.json locally), and print USAGE-GUARD: STOP (exit 10) /
+//     GO (exit 0).
+//
+// THE DECISION RULE (the monotonicity insight, operator 2026-07-17): within a
+// 5-hour window utilization only ever RISES; it resets at five_hour.resets_at.
+// So a published reading >= threshold with a FUTURE resets_at is trustworthy
+// regardless of publish age — resets_at IS the staleness horizon. There is no
+// mtime/aging cutoff on purpose: a machine that sleeps at 85% keeps the drains
+// skipped until the window actually resets, then fails open.
+//
+// FAIL-OPEN everywhere (same contract as cloud-usage-guard.mjs): missing ref,
+// missing account, parse error, fetch error → GO. A broken broadcast must never
+// dark the drains.
+
+import { execFileSync } from 'node:child_process';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { atomicWriteJsonSync, rmTempPath, TMP_SEP } from './atomic-write.mjs';
+import { getUsage, parseThreshold, verdict, windowFromUsage } from './cloud-usage-guard.mjs';
+import { loadCoordConfig, resolveConfigDir } from './coord-config.mjs';
+import { githubUrlFromProxyOrigin } from './ensure-coord-reroute.mjs';
+import { reapStaleExclusive, releaseOwned, tryCreateExclusive } from './excl-lock.mjs';
+import { tokenFromCredentials } from './orchestrator-usage-refresh.mjs';
+import { repoRootFrom } from './scripts-anchor.mjs';
+import { currentCheckoutRoot, gitRepoIsolatedEnv } from './child-env.mjs';
+
+const BROADCAST_REF = process.env.USAGE_BROADCAST_REF || 'refs/usage-state';
+const LOCAL_REF = 'refs/usage-broadcast-state'; // where `check` fetches the ref locally
+const PAYLOAD_FILE = 'usage-state.json';
+const STOP_EXIT = 10; // same contract as cloud-usage-guard.mjs (threshold default lives there too)
+const CACHE_FRESH_MS = 15 * 60 * 1000; // .usage_cache.json younger than this skips the API
+const GIT_TIMEOUT_MS = 30_000;
+// Resolve lazily: importing the pure helpers must not read the host's config.
+export function resolveStateDir({
+  env = process.env,
+  repoRoot = scriptRepoRoot(),
+  home = homedir(),
+} = {}) {
+  return (
+    env.USAGE_BROADCAST_STATE_DIR ||
+    join(home, loadCoordConfig(repoRoot).usageBroadcastStateDir ?? '.coord-usage-broadcast')
+  );
+}
+
+let stateDir;
+function getStateDir() {
+  return (stateDir ??= resolveStateDir());
+}
+// 429 backoff (plan 1980): the endpoint blocks per-ACCOUNT (Retry-After up to
+// 3600 observed live 2026-07-16/17) and re-poking a blocked account every
+// publish cycle keeps re-tripping the block. Keyed by account UUID — never the
+// config-dir name: two dirs can share one account (gmail's ~/.claude +
+// ~/.claude-home), and a name-keyed horizon would let the sibling dir keep
+// hitting the same blocked account (review 1980 [0]). Persisted in the state directory
+// so the horizon survives across cycles.
+const BACKOFF_FILE_NAME = 'endpoint-backoff.json';
+const BACKOFF_DEFAULT_S = 600; // 429 with no usable Retry-After (statusline uses the same)
+const BACKOFF_CAP_S = 7200; // absurd/hostile header guard — never park an account for days
+const LOG_MAX_BYTES = 1_000_000;
+const LOCK_STALE_MS = 5 * 60 * 1000; // a publish takes seconds; older lock = crashed run
+
+// --- pure helpers (unit-tested) ------------------------------------------------
+
+// Shared timestamp parse: ms since epoch, or null when absent/unparseable
+// (review-2 1970 [8] — one copy instead of the same Date.parse guard in every caller).
+export function parseMs(v) {
+  const t = Date.parse(v ?? '');
+  return Number.isFinite(t) ? t : null;
+}
+
+// One broadcast entry for an account, from a parsed usage payload. null when the
+// payload has no usable five_hour window (seven_day alone can't gate anything).
+export function entryFromUsage(usage, { configDir, sampledAt }) {
+  const five = windowFromUsage(usage, 'five_hour');
+  if (!five) return null;
+  return {
+    configDir,
+    sampledAt,
+    five_hour: five,
+    seven_day: windowFromUsage(usage, 'seven_day'),
+  };
+}
+
+// May a PREVIOUS broadcast entry stand in when this cycle produced no fresh
+// reading for the account? Only while its own resets_at horizon is still ahead —
+// past that, the window it described no longer exists.
+export function entryStillValid(entry, nowMs) {
+  const t = parseMs(entry?.five_hour?.resets_at);
+  return t !== null && t > nowMs;
+}
+
+// Merge this cycle's fresh readings over the previously published accounts.
+// An account with no fresh reading keeps its previous entry while still valid
+// (machine can read some accounts and not others). A fresh reading wins ONLY
+// when its sample is at least as new as the retained previous one — this
+// cycle's reading can be a STALE-CACHE fallback, and letting it overwrite a
+// fresher published entry would downgrade e.g. a live 90% to a pre-spike 70%
+// and flip check() to a false GO (review 1970 [1]).
+export function mergeReadings({ fresh, previous, nowMs }) {
+  const out = {};
+  for (const [uuid, entry] of Object.entries(previous ?? {})) {
+    if (entryStillValid(entry, nowMs)) out[uuid] = entry;
+  }
+  for (const [uuid, entry] of Object.entries(fresh)) {
+    const prevT = parseMs(out[uuid]?.sampledAt);
+    const freshT = parseMs(entry?.sampledAt);
+    if (prevT !== null && (freshT === null || prevT > freshT)) continue;
+    out[uuid] = entry;
+  }
+  return out;
+}
+
+// Did anything gate-relevant change? Compares the utilization/resets_at numbers
+// only — NOT sampledAt — so an unchanged-but-resampled cycle skips the push.
+export function accountsChanged(a, b) {
+  // Sorted keys: JSON.stringify is insertion-order-sensitive, and merge order
+  // shifts when a previous entry expires out and re-enters via fresh — identical
+  // VALUES must never trigger a push (observed live: two byte-equal-value
+  // payloads pushed back-to-back because one account re-entered after another).
+  const gateView = (accounts) => {
+    const v = {};
+    for (const uuid of Object.keys(accounts ?? {}).sort()) {
+      const e = accounts[uuid];
+      v[uuid] = { five_hour: e.five_hour ?? null, seven_day: e.seven_day ?? null };
+    }
+    return v;
+  };
+  return JSON.stringify(gateView(a)) !== JSON.stringify(gateView(b));
+}
+
+// The Step-0 decision for one account's entry. Fail-open: only a usable
+// utilization with a FUTURE resets_at can STOP. sampledAt is deliberately not
+// consulted — resets_at is the staleness horizon (see header).
+export function decide({ entry, nowMs, threshold }) {
+  if (!entry) return { decision: 'GO', reason: 'no-entry-for-account' };
+  const util = entry.five_hour?.utilization;
+  if (typeof util !== 'number' || Number.isNaN(util)) {
+    return { decision: 'GO', reason: 'no-utilization' };
+  }
+  const resetsMs = parseMs(entry.five_hour?.resets_at);
+  if (resetsMs === null) return { decision: 'GO', reason: 'bad-resets-at', util };
+  if (resetsMs <= nowMs) return { decision: 'GO', reason: 'window-reset-since-publish', util };
+  const v = verdict(util, threshold);
+  return {
+    decision: v,
+    reason: v === 'STOP' ? 'over-threshold' : 'under-threshold',
+    util,
+    resetsAt: entry.five_hour.resets_at,
+  };
+}
+
+// Reap orphaned atomic-write temps for the backoff file (`endpoint-backoff.json.tmp.<pid>`
+// a hard-killed publish left behind). atomic-write.mjs's contract leaves orphan
+// sweeping to callers (its header names test-queue as the pattern);
+// TMP_SEP is the shared tmp-naming contract — never re-spell '.tmp.'. We run under
+// the publish lock so no sibling is legitimately mid-write; the LOCK_STALE_MS age
+// gate keeps the sweep conservative anyway. Best-effort — a failed reap never
+// blocks the write (review 1980 [2]).
+function reapOrphanBackoffTemps() {
+  const prefix = `${BACKOFF_FILE_NAME}${TMP_SEP}`;
+  let entries;
+  try {
+    entries = readdirSync(getStateDir());
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!name.startsWith(prefix)) continue;
+    try {
+      const p = join(getStateDir(), name);
+      if (Date.now() - statSync(p).mtimeMs > LOCK_STALE_MS) rmTempPath(p);
+    } catch {
+      /* raced another sweep, or still held — inert either way, retry on the next write */
+    }
+  }
+}
+
+// Is the account's live-endpoint backoff still in force? Keys are account UUIDs. (plan 1980)
+export function backoffActive(map, name, nowMs) {
+  const untilMs = map?.[name]?.untilMs;
+  return typeof untilMs === 'number' && untilMs > nowMs;
+}
+
+// New map with `name` backed off for Retry-After seconds (default when the
+// header was absent/unusable, capped against hostile values). Pure — caller
+// persists. Expired siblings are pruned on the way so the file can't grow
+// monotonically across account renames.
+export function backoffUpdate(map, name, { retryAfterS, status, nowMs }) {
+  const s = Math.min(
+    typeof retryAfterS === 'number' && retryAfterS > 0 ? retryAfterS : BACKOFF_DEFAULT_S,
+    BACKOFF_CAP_S,
+  );
+  const out = {};
+  for (const [k, v] of Object.entries(map ?? {})) {
+    if (backoffActive(map, k, nowMs)) out[k] = v;
+  }
+  out[name] = { untilMs: nowMs + s * 1000, status };
+  return out;
+}
+
+// --- shared plumbing -----------------------------------------------------------
+
+function git(args, { cwd, gitDir, input } = {}) {
+  const full = gitDir ? [`--git-dir=${gitDir}`, ...args] : args;
+  return execFileSync('git', full, {
+    cwd,
+    input,
+    encoding: 'utf8',
+    timeout: GIT_TIMEOUT_MS,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: gitRepoIsolatedEnv({
+      // Deterministic commit ident — never depend on this machine's git config.
+      GIT_AUTHOR_NAME: 'usage-broadcast',
+      GIT_AUTHOR_EMAIL: 'usage-broadcast@local',
+      GIT_COMMITTER_NAME: 'usage-broadcast',
+      GIT_COMMITTER_EMAIL: 'usage-broadcast@local',
+    }),
+  }).trim();
+}
+
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+// The checkout this script file lives in (scripts/ under the repo root) — used
+// only to derive the origin URL for the publisher's bare repo.
+function scriptRepoRoot() {
+  return repoRootFrom(dirname(fileURLToPath(import.meta.url)));
+}
+
+function ensureStateDir() {
+  mkdirSync(getStateDir(), { recursive: true });
+}
+
+// One-line failure detail: first line of the message PLUS the first non-empty
+// stderr line — execFileSync's message alone is just "Command failed: <cmd>",
+// which hides the actual git reason (review 1970 [0]).
+export function errDetail(e) {
+  const msg = String(e?.message ?? e).split('\n')[0];
+  let stderrLine = null;
+  if (typeof e?.stderr === 'string') {
+    // Prefer the fatal:/error: line — git often prints a target/progress line
+    // first (`To https://…`), which is not the reason (review-2 1970 [3]).
+    const lines = e.stderr
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    // `remote: error:` / `remote: fatal:` are GitHub-side rejections (review-3 1970 [2]).
+    stderrLine = lines.find((l) => /^(remote: ?)?(fatal|error):/i.test(l)) ?? lines[0] ?? null;
+  }
+  return stderrLine ? `${msg} — ${stderrLine}` : msg;
+}
+
+function log(line) {
+  const stamped = `${new Date().toISOString()} ${line}`;
+  console.log(stamped);
+  try {
+    ensureStateDir();
+    const logPath = join(getStateDir(), 'publish.log');
+    if (existsSync(logPath) && statSync(logPath).size > LOG_MAX_BYTES) {
+      renameSync(logPath, `${logPath}.old`); // one-generation rotation
+    }
+    appendFileSync(logPath, `${stamped}\n`);
+  } catch {
+    /* logging must never fail the publish */
+  }
+}
+
+// --- publish -------------------------------------------------------------------
+
+// Every ~/.claude* config dir that names an account. Two dirs can point at the
+// same account (gmail's ~/.claude + ~/.claude-home) — the caller dedupes by uuid.
+function discoverConfigDirs() {
+  const home = homedir();
+  const out = [];
+  for (const name of readdirSync(home)) {
+    if (!/^\.claude/.test(name)) continue;
+    const dir = join(home, name);
+    try {
+      if (!statSync(dir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const uuid = readJson(join(dir, '.claude.json'))?.oauthAccount?.accountUuid;
+    if (uuid) out.push({ dir, name, uuid });
+  }
+  return out;
+}
+
+// Best-effort reading for one config dir: fresh statusline cache first (the
+// endpoint rate-limits — 429 observed live even on single calls), then a live
+// endpoint call with the dir's own token (skipped when the token is already past
+// its 8h expiresAt — a guaranteed 401, or while a 429 backoff horizon is in
+// force — re-poking a Cloudflare-blocked account keeps re-tripping the block,
+// plan 1980), then a STALE cache as last resort: by the monotonicity rule a
+// stale reading is still gate-valid while its resets_at is future, and
+// merge/decide judge exactly that — better than dropping the account.
+// A 429 response additionally reports { rateLimited: { retryAfterS } } so the
+// caller can persist the new backoff horizon (single write, under the lock).
+// The backoff map is keyed by account UUID (see the constant block) — the skip
+// must cover every dir that fronts the blocked account, not just the dir that
+// drew the 429.
+async function readAccountUsage({ dir, name, uuid }, backoffMap) {
+  const cacheEntry = readCacheEntry(dir, name);
+  if (cacheEntry && Date.now() - cacheEntry.mtimeMs < CACHE_FRESH_MS) {
+    return { entry: cacheEntry.entry, source: 'cache' };
+  }
+  const creds = readJson(join(dir, '.credentials.json'));
+  const token = tokenFromCredentials(creds);
+  const expiresAt = creds?.claudeAiOauth?.expiresAt;
+  let miss = 'no-token';
+  let rateLimited;
+  if (token && backoffActive(backoffMap, uuid, Date.now())) {
+    miss = 'backoff';
+  } else if (token && !(typeof expiresAt === 'number' && expiresAt <= Date.now())) {
+    const { status, body, retryAfterS } = await getUsage(token, { timeoutMs: 10_000 });
+    if (status === 200) {
+      let usage = null;
+      try {
+        usage = JSON.parse(body);
+      } catch {
+        /* bad JSON — fall through to stale cache */
+      }
+      const entry =
+        usage && entryFromUsage(usage, { configDir: name, sampledAt: new Date().toISOString() });
+      if (entry) return { entry, source: 'endpoint' };
+      miss = 'endpoint-unusable';
+    } else {
+      miss = `http-${status}`;
+      if (status === 429) rateLimited = { retryAfterS };
+    }
+  } else if (token) {
+    miss = 'token-expired';
+  }
+  if (cacheEntry) return { entry: cacheEntry.entry, source: `stale-cache(${miss})`, rateLimited };
+  return { entry: null, source: miss, rateLimited };
+}
+
+function readCacheEntry(dir, name) {
+  try {
+    const cachePath = join(dir, '.usage_cache.json');
+    const mtimeMs = statSync(cachePath).mtimeMs;
+    const usage = readJson(cachePath);
+    const entry =
+      usage &&
+      entryFromUsage(usage, { configDir: name, sampledAt: new Date(mtimeMs).toISOString() });
+    return entry ? { entry, mtimeMs } : null;
+  } catch {
+    return null;
+  }
+}
+
+// The publisher's own bare repo — bootstrap on first run. Bare ⇒ no .husky
+// hooks, no index, no worktree: nothing shared with the sessions' checkouts.
+function ensureBareRepo() {
+  const bare = join(getStateDir(), 'repo.git');
+  if (!existsSync(join(bare, 'HEAD'))) {
+    ensureStateDir();
+    // git-init-env-ok: init --bare <dir> is immune to a leaked GIT_DIR (plan 4876 matrix)
+    git(['init', '--bare', '--quiet', bare]);
+  }
+  return bare;
+}
+
+// Single-machine publish mutex on the repo's shared O_EXCL primitives
+// (excl-lock.mjs — review-2 1970 [0]/[4]/[5]: EEXIST is the ONLY "held" signal,
+// the reap is rename-then-unlink so two stealers can't both win, and release is
+// ownership-checked so a long-stalled run never deletes its stealer's live
+// lock). Two overlapping publishes could otherwise force-push an OLDER snapshot
+// over a fresher one and flip check() to a false GO (review 1970 [2]).
+// Returns { held: true } (skip the cycle), or { lockPath, token }. A
+// non-contention I/O failure (EPERM/ENOSPC/AV) also SKIPS the cycle — but
+// loudly (review-3 1970 [0]: publishing unlocked re-opens the very race the
+// mutex closes, while a skipped cycle only costs ≤10 min of staleness and the
+// check side fails open anyway; the loud log is what round 2's silent-death
+// finding actually required).
+function acquirePublishLock() {
+  const lockPath = join(getStateDir(), 'publish.lock');
+  const token = `${process.pid} ${new Date().toISOString()} ${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    ensureStateDir();
+    if (tryCreateExclusive(lockPath, token)) return { lockPath, token };
+    let stale = false;
+    try {
+      stale = Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS;
+    } catch {
+      /* vanished under us — the holder just released; take the fresh-create path */
+      if (tryCreateExclusive(lockPath, token)) return { lockPath, token };
+      return { held: true };
+    }
+    if (stale && reapStaleExclusive(lockPath, `${process.pid}`)) {
+      if (tryCreateExclusive(lockPath, token)) return { lockPath, token };
+    }
+    return { held: true };
+  } catch (e) {
+    log(`publish: WARN lock unavailable (${errDetail(e)}) — skipped this cycle (fail-closed)`);
+    return { held: true, warned: true };
+  }
+}
+
+// Read PAYLOAD_FILE's JSON out of `ref` via ls-tree + cat-file — one shared
+// blob-read for both the publisher's bare repo and check()'s checkout (review-3
+// 1970 [5]); never the ref:path form (MSYS mangles colon-paths on Windows).
+function readPayloadJson(ref, opts) {
+  const treeLine = git(['ls-tree', ref, PAYLOAD_FILE], opts);
+  const blob = treeLine.split(/\s+/)[2];
+  if (!blob) throw new Error(`no ${PAYLOAD_FILE} in ${ref}`);
+  return JSON.parse(git(['cat-file', 'blob', blob], opts));
+}
+
+function pushPayload(payload, originUrl, bare) {
+  const json = `${JSON.stringify(payload, null, 2)}\n`;
+  const blob = git(['hash-object', '-w', '--stdin'], { gitDir: bare, input: json });
+  const tree = git(['mktree'], { gitDir: bare, input: `100644 blob ${blob}\t${PAYLOAD_FILE}\n` });
+  const commit = git(['commit-tree', tree, '-m', `usage-state ${payload.publishedAt}`], {
+    gitDir: bare,
+  });
+  git(['push', '--quiet', originUrl, `+${commit}:${BROADCAST_REF}`], { gitDir: bare });
+  // Record what was ACTUALLY pushed as a local ref in the bare repo — this is the
+  // next cycle's retention floor. A git ref update is atomic, and because it only
+  // happens after a successful push it can never claim more than reality; if it
+  // fails, the next cycle just re-pushes the same payload (self-healing). This
+  // replaced a state.json whose silently-swallowed write failure could stale the
+  // merge floor and re-open the downgrade race (review-2 1970 [2]/[6]).
+  // Its OWN failure must not report the already-successful publish as failed
+  // (review-3 1970 [1]) — warn and carry on.
+  try {
+    git(['update-ref', BROADCAST_REF, commit], { gitDir: bare });
+  } catch (e) {
+    log(
+      `publish: WARN local retention ref update failed (${errDetail(e)}) — push itself succeeded`,
+    );
+  }
+  return commit;
+}
+
+// The last payload this machine actually pushed (empty on first run / lost repo).
+function lastPublishedAccounts(bare) {
+  try {
+    return readPayloadJson(BROADCAST_REF, { gitDir: bare })?.accounts ?? {};
+  } catch {
+    return {};
+  }
+}
+
+async function publish() {
+  const lock = acquirePublishLock();
+  if (lock.held) {
+    if (!lock.warned) log('publish: another publish holds the lock — skipped this cycle');
+    return 0;
+  }
+  try {
+    return await publishLocked();
+  } finally {
+    releaseOwned(lock.lockPath, (text) => text === lock.token);
+  }
+}
+
+async function publishLocked() {
+  const nowMs = Date.now();
+
+  // Per-account reads are independent — start them FIRST so the network-bound
+  // fetches overlap the synchronous git subprocess reads below (review 1970 [7],
+  // review-3 1970 [4]); cold-cache cycles would otherwise serialize N × 10s.
+  // The 429-backoff map is read ONCE here and new horizons are written ONCE
+  // after the reads settle — the publish lock serializes writers (plan 1980).
+  const backoffPath = join(getStateDir(), BACKOFF_FILE_NAME);
+  let backoffMap = readJson(backoffPath) ?? {};
+  const readingsP = Promise.all(
+    discoverConfigDirs().map(async (cfg) => ({
+      cfg,
+      ...(await readAccountUsage(cfg, backoffMap)),
+    })),
+  );
+  const bare = ensureBareRepo();
+  const previous = lastPublishedAccounts(bare);
+  const readings = await readingsP;
+  const fresh = {};
+  const notes = [];
+  let backoffDirty = false;
+  for (const { cfg, entry, source, rateLimited } of readings) {
+    notes.push(`${cfg.name}=${source}`);
+    if (rateLimited) {
+      backoffMap = backoffUpdate(backoffMap, cfg.uuid, {
+        retryAfterS: rateLimited.retryAfterS,
+        status: 429,
+        nowMs,
+      });
+      backoffDirty = true;
+      log(
+        `publish: 429 from ${cfg.name} — account backoff until ${new Date(backoffMap[cfg.uuid].untilMs).toISOString()}`,
+      );
+    }
+    if (!entry) continue;
+    // Two dirs for one account: keep the newer sample.
+    const seen = fresh[cfg.uuid];
+    if (!seen || Date.parse(entry.sampledAt) > Date.parse(seen.sampledAt)) fresh[cfg.uuid] = entry;
+  }
+  if (backoffDirty) {
+    try {
+      ensureStateDir();
+      reapOrphanBackoffTemps();
+      atomicWriteJsonSync(backoffPath, backoffMap);
+    } catch (e) {
+      // A lost horizon only costs one extra probe next cycle — never fail the publish.
+      log(`publish: WARN backoff state write failed (${errDetail(e)})`);
+    }
+  }
+
+  const accounts = mergeReadings({ fresh, previous, nowMs });
+  if (!accountsChanged(accounts, previous)) {
+    log(
+      `publish: unchanged (${Object.keys(accounts).length} account(s); ${notes.join(', ')}) — skipped push`,
+    );
+    return 0;
+  }
+
+  const payload = { version: 1, publishedAt: new Date(nowMs).toISOString(), accounts };
+  const originUrl = git(['remote', 'get-url', 'origin'], { cwd: scriptRepoRoot() });
+  const commit = pushPayload(payload, originUrl, bare);
+  const summary = Object.values(accounts)
+    .map((e) => `${e.configDir}:${e.five_hour.utilization}%`)
+    .join(' ');
+  log(
+    `publish: pushed ${commit.slice(0, 10)} → ${BROADCAST_REF} (${summary}; ${notes.join(', ')})`,
+  );
+  return 0;
+}
+
+// --- check ---------------------------------------------------------------------
+
+function ownAccountUuid() {
+  if (process.env.CLAUDE_CODE_ACCOUNT_UUID) return process.env.CLAUDE_CODE_ACCOUNT_UUID;
+  return readJson(join(resolveConfigDir(), '.claude.json'))?.oauthAccount?.accountUuid ?? null;
+}
+
+// The repo `check` operates on: the checkout the caller stands in (a routine
+// runs at its clone root — currentCheckoutRoot, review-3 1970
+// [6]), else the checkout this script lives in (review-2 1970 [7]).
+function checkRepoRoot() {
+  try {
+    return currentCheckoutRoot();
+  } catch {
+    return scriptRepoRoot();
+  }
+}
+
+// Read the payload blob without ref:path syntax (MSYS on Windows mangles the
+// colon-path form — memory: git show ref:path is unusable under Git-for-Windows).
+// Retry-once on a failed origin fetch (review-2 1970 [1] — transient blips must
+// not degrade the gate to a false GO): against the github URL DERIVED from a
+// proxy origin (ensure-coord-reroute.mjs's derivation, never hardcoded — the
+// cloud sandbox pins origin to a git proxy only known to serve refs/heads/*,
+// and the routine preamble's credential helper answers github.com), or against
+// origin itself when it isn't the proxy (the local case).
+function fetchPayload(cwd) {
+  try {
+    git(['fetch', '--quiet', 'origin', `+${BROADCAST_REF}:${LOCAL_REF}`], { cwd });
+  } catch {
+    const originUrl = git(['remote', 'get-url', 'origin'], { cwd });
+    const retryUrl = githubUrlFromProxyOrigin(originUrl) ?? 'origin';
+    git(['fetch', '--quiet', retryUrl, `+${BROADCAST_REF}:${LOCAL_REF}`], { cwd });
+  }
+  return readPayloadJson(LOCAL_REF, { cwd });
+}
+
+function check(args) {
+  const threshold = parseThreshold(args);
+  let payload;
+  try {
+    payload = fetchPayload(checkRepoRoot());
+  } catch (e) {
+    console.log(`USAGE-GUARD: GO (usage-unknown — broadcast unreadable: ${errDetail(e)})`);
+    return 0;
+  }
+  const uuid = ownAccountUuid();
+  if (!uuid) {
+    console.log('USAGE-GUARD: GO (usage-unknown — no account uuid on this host)');
+    return 0;
+  }
+  const entry = payload?.accounts?.[uuid] ?? null;
+  const res = decide({ entry, nowMs: Date.now(), threshold });
+  if (res.decision === 'STOP') {
+    console.log(
+      `USAGE-GUARD: STOP (${res.util}% five-hour utilization ≥ ${threshold}%, window resets ${res.resetsAt})`,
+    );
+    return STOP_EXIT;
+  }
+  const detail =
+    res.reason === 'under-threshold'
+      ? `${res.util}% five-hour utilization < ${threshold}%`
+      : `${res.reason}${typeof res.util === 'number' ? ` at ${res.util}%` : ''}`;
+  console.log(`USAGE-GUARD: GO (${detail})`);
+  return 0;
+}
+
+// --- CLI -----------------------------------------------------------------------
+
+async function run() {
+  const [mode, ...rest] = process.argv.slice(2);
+  if (mode === 'publish') return publish();
+  if (mode === 'check') return check(rest);
+  console.error('usage: node scripts/coord/usage-broadcast.mjs <publish|check> [--threshold N]');
+  return 2;
+}
+
+// Exit contract (old CLI guard, kept inside the exported entry so the path-compat shim behaves
+// identically): `check` must stay fail-open even on unexpected crashes; `publish` may fail loudly
+// (exit 1 shows in Task Scheduler history) - distinguished by mode.
+export async function main() {
+  try {
+    return await run();
+  } catch (e) {
+    if (process.argv[2] === 'check') {
+      console.log(`USAGE-GUARD: GO (usage-unknown — check error: ${errDetail(e)})`);
+      return 0;
+    }
+    log(`ERROR: ${errDetail(e)}`);
+    return 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().then((c) => {
+    process.exitCode = c;
+  });
+}

@@ -9,19 +9,30 @@
 // *guards*; this closes the same gap for the battery. The companion axis is the machine-wide
 // mutex in `scripts/battery-lock.mjs`.
 //
+// MODES (plan 4392). `--mode direct` is the DEFAULT: one hop, never the full battery, exit 0
+// always (see § direct mode near the CLI; `--tagged` prints `<tier>\t<path>` lines, and each D3
+// fallback prints `# reason: <token>` on stderr). `--mode closure` is the transitive selection below, byte-identical to the pre-4392 CLI,
+// kept for `landGate: full` lands (D7). The CONTRACT that follows is closure mode's.
+//
 // CONTRACT (the hook depends on both halves):
 //   stdin  — the pushed changed-file list, one repo-relative path per line (the hook's `$CHANGED`,
 //            computed ONCE by `scripts/compute-push-diff.mjs`; we never recompute a diff).
 //   stdout — the `scripts/**/*.test.mjs` files to run, one per line, on exit 0.
 //   exit 3 — "cannot scope this delta: RUN THE FULL BATTERY". Malformed input, no scripts/**/*.mjs
-//            in the delta, a scripts/ path this selector cannot turn into a graph key (a nested
-//            non-module, or a .mjs the key rules exclude), or an empty selection all route here.
-//            Any non-zero exit means the same to the hook, so a crash is fail-SAFE (full
-//            battery), never a test-skip.
+//            in the delta (and no mapped path either), a scripts/ path this selector cannot turn
+//            into a graph key (a nested non-module, or a .mjs the key rules exclude) or an
+//            external-tree path that has NO entry in the battery test map, or an empty selection
+//            all route here. Any non-zero exit means the same to the hook, so a crash is
+//            fail-SAFE (full battery), never a test-skip.
+//
+// Since plan 4489 Part B such an unkeyable or external-tree path no longer forces the full
+// battery when `scripts/coord/battery-test-map.json` maps it: see § the battery test map, near
+// the CLI below. hasNestedScriptChange / touchesExternalTree keep their meaning ("the import graph
+// cannot place this path").
 //
 // SELECTION = union of three rules (operator ruling 2026-07-10: no always-run core list — pairing
-// + import closure suffices, and the full battery stays reachable via PREPUSH_FULL_BATTERY=1),
-// every one of them keyed on the scripts/-relative KEY (`board.mjs` flat, `coord/landing-lock.mjs` (dangling-ok: a scripts/-relative KEY string, not a repo path)
+// + import closure suffices),
+// every one of them keyed on the scripts/-relative KEY (`board.mjs` flat, `coord/battery-lock.mjs` (dangling-ok: a scripts/-relative KEY string, not a repo path)
 // nested) rather than a flat basename:
 //   (a) changed `scripts/**/*.test.mjs` themselves;
 //   (b) `<dir>/X.test.mjs` for each changed `<dir>/X.mjs` (name pairing) — this is what covers
@@ -52,11 +63,11 @@
 // classification as its widen trigger). Keeping the two views in one module is what keeps them
 // from drifting — plan 2560 derailed on a second, private copy of the spawn-shape list.
 //
-// Measured on the 101-file suite: a leaf module (`next-plan-id.mjs`) selects 2, `landing-lock.mjs`
+// Measured on the 101-file suite: a leaf module (`next-plan-id.mjs`) selects 2, `battery-lock.mjs`
 // 19, and the `coord-git.mjs` hub 58 — a hub SHOULD be wide, that is the closure working.
 // Re-measured on the 313-file suite after plan 4085 completed the closure: `next-plan-id.mjs` 34,
 // `hooks/chain-wiki-loader.mjs` 6, `coord/land/spine.mjs` 32, `coord/battery-pass-cache.mjs` 64, (dangling-ok: scripts/-relative KEY strings, not repo paths)
-// `coord/gate-pass-cache.mjs` 64, `board.mjs` 124, `coord/landing-lock.mjs` 145, (dangling-ok: scripts/-relative KEY strings, not repo paths)
+// `coord/gate-pass-cache.mjs` 64, `board.mjs` 124, `coord/battery-lock.mjs` 145, (dangling-ok: scripts/-relative KEY strings, not repo paths)
 // `coord/coord-git.mjs` 211. The big movers are repairs, not width: `board.mjs` was selecting 12 (dangling-ok: scripts/-relative KEY string, not a repo path)
 // while ~115 of 313 tests reach the drain machinery that SPAWNS it (`coord/queue-drain.mjs`, four (dangling-ok: scripts/-relative KEY string, not a repo path)
 // `_exec` sites), so the old 12 was an under-selection the graph could not see.
@@ -95,11 +106,25 @@
 // A changed module that was DELETED still matches rules (b)/(c): rule matching is on the changed
 // NAME, not on the file existing. Only the BFS *traversal* skips unreadable files.
 
+import { moduleReferences, getModuleParser, walkAst } from './module-graph.mjs';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
-import { basename, dirname, join, posix, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readStdinResult } from './stdin-read.mjs';
-import { loadCoordConfig } from './coord-config.mjs';
+import { readSkipLog, skippedTests } from './test-skip-log.mjs';
+import {
+  loadCoordConfig,
+  loadBatteryTestMap,
+  validateBatteryTestMap,
+  BATTERY_TEST_MAP_REL,
+  assertValidDataDependencyMap,
+} from './coord-config.mjs';
+export {
+  loadBatteryTestMap,
+  validateBatteryTestMap,
+  BATTERY_TEST_MAP_REL,
+  assertValidDataDependencyMap,
+};
 import { repoRootFrom } from './scripts-anchor.mjs';
 import { stripJs } from './strip-js.mjs';
 
@@ -144,19 +169,24 @@ export const findRepoRoot = (startDir) => repoRootFrom(startDir);
 // before any importer's own try/catch could run: deploy.mjs's `resolveDeployServicesDefault`
 // already wraps ITS loadCoordConfig call, but deploy.mjs imports ../done-worktree-lib.mjs ->
 // battery-ledger.mjs -> this module, so the throw here happened first, on the way in). Mirrors
-// the fail-open contract `scripts/hooks/land-timeout-guard.mjs`'s resolveLandTimeoutSeconds and
+// the fail-open contract `scripts/coord/land/spine.mjs`'s landTimeoutSeconds and
 // `build-index-lib.mjs`'s equivalent already use; `repoRoot`/`loadConfig` are parameters purely
 // for testability, same reason as those two.
+const unavailableDataMaps = new WeakSet();
+
 export function resolveBatterySelectionConfig(repoRoot, loadConfig = loadCoordConfig) {
   try {
     const cfg = loadConfig(repoRoot);
+    if (cfg.batteryTestMapError) throw new Error(cfg.batteryTestMapError);
     return {
       externalTreePrefixes: cfg.externalTreePrefixes,
       dataDependencyMap: cfg.dataDependencyMap,
     };
   } catch {
     // fail open — a malformed coord.config.json must never crash every importer of this module
-    return { externalTreePrefixes: [], dataDependencyMap: {} };
+    const dataDependencyMap = {};
+    unavailableDataMaps.add(dataDependencyMap);
+    return { externalTreePrefixes: [], dataDependencyMap };
   }
 }
 const REPO_ROOT = findRepoRoot(dirname(fileURLToPath(import.meta.url)));
@@ -168,7 +198,7 @@ const SCRIPTS_DIR = 'scripts';
 export const SCRIPTS_DIR_DEFAULT = SCRIPTS_DIR;
 // A changed path this selector can turn into a graph KEY: a `.mjs` file under scripts/, at ANY
 // depth. Capture group 1 is the scripts/-relative key — `board.mjs` flat,
-// `coord/landing-lock.mjs` nested, `coord/land/spine.mjs` deeper — which is exactly the shape (dangling-ok: scripts/-relative KEY strings, not repo paths)
+// `coord/battery-lock.mjs` nested, `coord/land/spine.mjs` deeper — which is exactly the shape (dangling-ok: scripts/-relative KEY strings, not repo paths)
 // listTestFiles() returns, resolveRefKey() resolves specifiers into, and referenceClosure() keys
 // its BFS nodes by. So a nested key drops straight into selectTests with no special-casing: rule
 // (b) pairs `coord/x.mjs` with `coord/x.test.mjs`, and rule (c) matches the closure node of the (dangling-ok: scripts/-relative KEY strings, not repo paths)
@@ -228,14 +258,7 @@ export const scriptModuleKey = (p) => {
 // `scripts/coord/[x].mjs` reaches this function, keys as null, and forces the full battery rather (dangling-ok: illustrates the literal bracket chars SAFE_PATH_RX admits)
 // than contributing a key the closure would never match.
 //
-// Deliberately NOT an EXTERNAL_TREE_PREFIXES entry: that list is dual-purpose and also defines
-// battery-pass-cache's content-addressed key set (keyedPaths imports it), and a `scripts/hooks`
-// entry there would turn every repo without that directory UNCACHEABLE. Selection bail-out is this
-// guard's job; keying is not.
-// (Keying `scripts/hooks/pre-push.sh` IS needed — plan 2578 narrowed the `scripts` key to the
-// selection's flat-file import closure, so it is no longer covered wholesale. Plan 2598 does that
-// with a dedicated `gateLogic` key component instead, which also avoids collapsing the key's
-// `ls-tree` pathspec. See battery-pass-cache.mjs § gateLogicKey.)
+// Deliberately NOT an EXTERNAL_TREE_PREFIXES entry: selection bail-out is this guard's job.
 const NESTED_SCRIPTS_PATH_RX = /^scripts\/[^/]+\/.+$/;
 // A `.mjs` anywhere under scripts/, at any depth — the shape that IS a module and therefore can
 // own tests, independent of whether this selector manages to key it.
@@ -258,9 +281,6 @@ const SCRIPTS_MODULE_SHAPE_RX = /^scripts\/.*\.mjs$/;
 // has never forced the battery. Keeping it out is what stops this guard from degenerating into
 // "any scripts/ touch runs everything".
 //
-// The name is kept because battery-pass-cache.mjs consumes this exact symbol for its canonical
-// derivation and the two MUST bail identically (plan 4076 D1) — renaming is a separate change, not
-// a hunk in the fix that widened it.
 // The ONE spelling of "this selector cannot turn this path into a graph key". Exported because the
 // CLI's fallback diagnostic names the offending paths and must never disagree with the predicate
 // that actually bailed: a second copy would let a future case bail correctly while printing an
@@ -318,28 +338,13 @@ export const EXTERNAL_TREE_PREFIXES = [
 export const touchesExternalTree = (paths) =>
   paths.some((p) => EXTERNAL_TREE_PREFIXES.some((pre) => p === pre || p.startsWith(pre)));
 
-// The two join-idiom shapes that mean "this test reads the REAL repo tree" — the SINGLE
-// definition shared by the EXTERNAL_TREE_PREFIXES guard in select-battery-tests.test.mjs and by
-// battery-pass-cache's per-selection prefix attribution (plan 2279). Capture group 1 is the
-// first real-tree ARGUMENT. realTreeReadPaths expands further quoted arguments so segment-wise
-// and slash-joined paths have the same full-prefix coverage check.
-// Shared so the guard and the attribution scan can never drift: a new
-// idiom added here widens BOTH in lockstep (a guard-only widening would silently un-key a prefix
-// a real test reads). Safe to share as /g regexes — every consumer uses matchAll, which never
-// mutates lastIndex.
-// `$` is legal in a JS identifier and means end-of-input in a pattern, so every name that reaches
-// an alternation is escaped (/gpt-review round 3, finding 9fa123). Declared here because
-// REAL_TREE_JOIN_IDIOMS below is built with it at module load; `selfDirAlternation` uses the same
-// one further down.
+export {
+  REPO_ROOT_BINDING_NAMES,
+  REAL_TREE_JOIN_IDIOMS,
+  realTreeReadPaths,
+} from './module-graph.mjs';
+import { REPO_ROOT_BINDING_NAMES, REPO_ROOT_NAME_ALT, realTreeReadPaths } from './module-graph.mjs';
 const escapeForRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-// The repo-root binding names, spelled ONCE. Both consumers derive from this list: the idioms
-// below, and the basename fallback's REPO_ROOT_ALT — which excludes these bindings because a join
-// against one of them is already resolved exactly. Spelling the vocabulary twice meant a name
-// added for one consumer silently widened neither the other's regex nor its exclusion
-// (/gpt-review round 4, 2ecec3; round 3's 86dde8 closed the same drift one seam at a time).
-export const REPO_ROOT_BINDING_NAMES = Object.freeze(['REPO', 'REPO_ROOT', 'ROOT', 'repoRoot']);
-const REPO_ROOT_NAME_ALT = REPO_ROOT_BINDING_NAMES.map(escapeForRegExp).join('|');
 
 // The same vocabulary as a ready-made regex alternation, for a consumer that needs the grammar
 // but not the idioms themselves (plan 4071 review round 3): battery-pass-cache.mjs's nested-
@@ -350,59 +355,6 @@ export const repoRootAlt = (withHere = false) =>
   `(?:${[...REPO_ROOT_BINDING_NAMES, ...(withHere ? ['HERE'] : [])]
     .map(escapeForRegExp)
     .join('|')})`;
-
-const STATIC_JOIN_PART = '[\'"`]([^\'"`$]+)[\'"`]';
-const STATIC_TRAVERSAL_PART = '[\'"`]\\.\\.[\'"`]';
-export const REAL_TREE_JOIN_IDIOMS = Object.freeze([
-  new RegExp(`\\bjoin\\(\\s*(?:${REPO_ROOT_NAME_ALT})\\s*,\\s*${STATIC_JOIN_PART}`, 'g'),
-  new RegExp(
-    `\\bjoin\\(\\s*(?:${REPO_ROOT_NAME_ALT}|HERE)\\s*,\\s*${STATIC_TRAVERSAL_PART}\\s*,\\s*${STATIC_JOIN_PART}`,
-    'g',
-  ),
-]);
-
-// Expand consecutive quoted join arguments so a segment-wise spelling has the same full path
-// as a slash-joined literal. A variable argument ends the known prefix conservatively.
-export function realTreeReadPaths(src, testPath = null) {
-  const paths = [];
-  // The shared JS scanner knows regex literals and nested template interpolation. One pass
-  // leaves static path strings intact for matching; the other blanks them so a join written
-  // inside a fixture string cannot masquerade as executable code.
-  const withStrings = stripJs(src, { blankStrings: false });
-  const codeOnly = stripJs(src, { blankStrings: true });
-  for (const [idiomIndex, idiom] of REAL_TREE_JOIN_IDIOMS.entries()) {
-    for (const m of withStrings.matchAll(idiom)) {
-      if (codeOnly[m.index] === ' ') continue;
-      const parts = [m[1]];
-      let at = m.index + m[0].length;
-      while (at < src.length) {
-        const separator = /^\s*,\s*/.exec(src.slice(at));
-        if (!separator) break;
-        at += separator[0].length;
-        const quote = src[at];
-        if (!'\'"`'.includes(quote)) break;
-        at++;
-        let value = '';
-        while (at < src.length && src[at] !== quote) {
-          if (src[at] === '\\' && at + 1 < src.length) at++;
-          value += src[at++];
-        }
-        if (src[at] !== quote) break;
-        at++;
-        parts.push(value);
-      }
-      let path = parts.join('/').replaceAll('\\', '/');
-      // HERE is the test file's own directory, while the second idiom already consumes
-      // one '..' argument. Resolve that known base so a nested test reading scripts/hooks/
-      // is covered by the scripts gate. Other traversal captures still fail closed.
-      if (idiomIndex === 1 && testPath && /^join\(\s*HERE\b/.test(m[0])) {
-        path = posix.normalize(posix.join(posix.dirname(`scripts/${testPath}`), '..', path));
-      }
-      paths.push({ path, viaDotDot: idiomIndex === 1 });
-    }
-  }
-  return paths;
-}
 
 // Coverage is per TEST: a broad mapping for one test cannot hide an unmapped read in another.
 // Traversal captures fail closed even when their textual prefix looks covered.
@@ -453,7 +405,7 @@ export function parseChangedList(stdin) {
 }
 
 // The changed `scripts/**/*.mjs` KEYS (e.g. `coord-git.mjs`, `board.test.mjs`,
-// `coord/landing-lock.mjs`, `coord/select-battery-tests.test.mjs`) — flat and nested, module and (dangling-ok: scripts/-relative KEY strings, not repo paths)
+// `coord/battery-lock.mjs`, `coord/select-battery-tests.test.mjs`) — flat and nested, module and (dangling-ok: scripts/-relative KEY strings, not repo paths)
 // test alike, in the one shape every other half of this module already speaks. A path this
 // selector cannot key contributes nothing here; when it is NESTED, hasNestedScriptChange above has
 // already forced the full battery, so "contributes nothing" is never how an unkeyable nested path
@@ -477,7 +429,7 @@ export function pairedTestFor(basename) {
 
 // A line that is wholly a comment: `// …`, `/* …`, or a ` * …` block-comment continuation. Used to
 // keep the spawned-CLI rule off PROSE — this codebase's module headers are dense cross-references
-// ("see scripts/landing-lock.mjs"). We do NOT strip comments before matching import specifiers: a
+// ("see scripts/battery-lock.mjs"). We do NOT strip comments before matching import specifiers: a
 // mis-stripped line could DROP a real `import`, and under-inclusion is the one error direction this
 // file must never make.
 export function isCommentLine(line) {
@@ -722,24 +674,35 @@ export function buildBasenameIndex(scriptsDir) {
   return index;
 }
 
-// The index MUST describe the same tree the caller's readSource reads, so it is keyed by that
-// tree and defaults to exactly makeReadSource's own default (`scripts`, CWD-relative) rather than
-// to this module's checkout. Anchoring it on REPO_ROOT instead — the first cut — let the index and
-// the read seam disagree whenever the two differ, and resolving a basename against the wrong tree
-// either omits a real dependency or invents an unrelated one. For the pass-cache that is a
-// NARROWER key, i.e. a false green, the one failure mode it may never produce (/gpt-review round 1,
-// finding 4ce00f). extractScriptRefs therefore does NOT fall back to a default at all: with no
-// index the shape is simply not an edge, which is the pre-plan-4085 behaviour and never a guess.
-// Lazy so importing this module still costs no fs walk, memoized per tree so one selection run
-// walks once.
-const basenameIndexCache = new Map();
+// plan 4499: an index lives only as long as the invocation that owns its reader.
 export function basenameIndexFor(scriptsDir = SCRIPTS_DIR) {
-  // Keyed by the RESOLVED directory, not the raw string: `scripts` names a different tree from a
-  // different cwd, and two spellings of one tree must share an index rather than walk it twice
-  // (/gpt-review round 2, finding 000e5b).
-  const key = resolve(scriptsDir);
-  if (!basenameIndexCache.has(key)) basenameIndexCache.set(key, buildBasenameIndex(scriptsDir));
-  return basenameIndexCache.get(key);
+  return buildBasenameIndex(scriptsDir);
+}
+
+export function makeTreeContext(opts = {}) {
+  const scriptsDir = resolve(opts.scriptsDir ?? SCRIPTS_DIR_DEFAULT);
+  const readSource = opts.readSource ?? makeReadSource(scriptsDir);
+  const listTests =
+    opts.listTests ?? (opts.readSource ? undefined : () => listTestFiles(scriptsDir));
+  const suppliedIndex = opts.basenameIndex;
+  const ownsReader = !opts.readSource;
+  let index;
+  let indexed = false;
+  return Object.freeze({
+    scriptsDir,
+    readSource,
+    listTests,
+    ownsReader,
+    loadAcorn: opts.loadAcorn,
+    get basenameIndex() {
+      if (!indexed) {
+        // A custom reader must supply its own tree's index, never borrow the disk tree.
+        index = suppliedIndex ?? (ownsReader ? buildBasenameIndex(scriptsDir) : undefined);
+        indexed = true;
+      }
+      return index;
+    },
+  });
 }
 
 // The index PLUS keys that are not on disk — which for selectTests means the changed set, and
@@ -780,7 +743,7 @@ export function indexWithKeys(index, keys) {
 // contributes nothing.
 //
 // MEASURED (plan 4085 E2/E3, on the 311-test tree): hub widths move +1 (`coord/coord-git.mjs` (dangling-ok: scripts/-relative KEY string, not a repo path)
-// 208->209) to +5 (`coord/landing-lock.mjs` 135->140). The one large move is the LEAF (dangling-ok: scripts/-relative KEY string, not a repo path)
+// 208->209) to +5 (`coord/battery-lock.mjs` 135->140). The one large move is the LEAF (dangling-ok: scripts/-relative KEY string, not a repo path)
 // `next-plan-id.mjs`, 6->22, and all 16 added tests trace to a single real construction site —
 // `drain-run.mjs`'s `join(scriptsDir, 'next-plan-id.mjs')`, a genuine spawn of that CLI. So the
 // pre-shape 6 was an UNDER-selection this shape repairs, not width this shape invents.
@@ -873,8 +836,8 @@ const runBasename = (argRun) => {
 };
 
 // A path the source WRITES is a fixture it CREATES, never a dependency on a real module of that
-// name — `writeFileSync(join(tmp, 'board.mjs'), 'B')` (coord-share-lib.test.mjs:87) builds a fake
-// tree to exercise a sync checker and has nothing to do with the real board CLI. Without this,
+// name — `writeFileSync(join(tmp, 'board.mjs'), 'B')` builds a fake
+// tree and has nothing to do with the real board CLI. Without this,
 // the basename fallback welded ten test files onto whatever hub happened to share their fixture's
 // name (`coord-git.mjs`, `landing-queue.mjs`, `board.mjs`), which is the plan-2578 blob in
 // miniature: 48 such sites in this tree, every one of them obviously synthetic (`a.mjs`, `b.mjs`,
@@ -948,11 +911,11 @@ export function parseScriptsRootSegments(argRun) {
 //      Requiring the spawn call is what keeps this from re-welding the graph: library modules name
 //      sibling scripts constantly inside error-message STRINGS — coord-git.mjs's detached-MAIN error
 //      says "run `node scripts/heal-main.mjs`". Counting those as edges made coord-git → heal-main →
-//      pre-yield-guard → … → landing-lock one strongly connected blob, and a leaf-module delta
+//      pre-yield-guard → … → battery-lock one strongly connected blob, and a leaf-module delta
 //      selected 64 of 99 files — no better than the full battery.
 //
-// All three over-approximate on purpose: a regex can match a token inside a string that is not a
-// real dependency, which only ever ADDS test files. Over-inclusion costs seconds; under-inclusion
+// Import edges use the shared AST verdict (plan 4499). The remaining scans over-approximate:
+// a token inside a string can only ADD test files. Over-inclusion costs seconds; under-inclusion
 // ships a regression. That direction is right for SELECTION and wrong for the pass-cache KEY —
 // see unresolvedScriptRefReason below for the classification the other consumer applies.
 // plan 3959 review (8bd25c): resolve a relative specifier against the importing module's OWN
@@ -978,15 +941,30 @@ export function resolveRefKey(fromDir, spec) {
   return segs.length ? segs.join('/') : null;
 }
 
+// Resolve a literal nested tail only against the caller's tracked-file index.
+// Both views use this strip, so a narrowed classifier always has the same edge.
+function stripNestedScriptTails(source, { basenameIndex } = {}, add = () => {}) {
+  return source.replace(
+    /\$\{[^{}\n]*\}\/scripts\/((?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.mjs)(?=[`'"\s])/g,
+    (match, key) => {
+      if (!isGraphKey(key) || !basenameIndex?.get(key.split('/').pop())?.includes(key))
+        return match;
+      add(key);
+      return '';
+    },
+  );
+}
+
 export function extractScriptRefs(
   source,
-  { entryLiterals = false, fromDir = '', basenameIndex } = {},
+  { entryLiterals = false, fromDir = '', basenameIndex, loadAcorn } = {},
 ) {
   const refs = new Set();
   // The ONE place a key enters this set, so isGraphKey cannot be forgotten by a future shape.
   const addKey = (key) => {
     if (isGraphKey(key)) refs.add(key);
   };
+  stripNestedScriptTails(source, { basenameIndex }, addKey);
 
   const addSpecifier = (spec) => {
     // Relative specifiers only — a bare/package specifier is not a scripts/ edge. `./x.mjs` from a
@@ -997,15 +975,16 @@ export function extractScriptRefs(
     addKey(resolveRefKey(fromDir, spec));
   };
 
-  // `import … from 'x'` and `export … from 'x'` (the `from` keyword is the discriminator).
-  for (const m of source.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)) addSpecifier(m[1]);
-  // Side-effect `import 'x'`.
-  for (const m of source.matchAll(/\bimport\s+['"]([^'"]+)['"]/g)) addSpecifier(m[1]);
-  // Dynamic `import('x')`.
-  for (const m of source.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]/g)) addSpecifier(m[1]);
-  // `new URL('./x.mjs', import.meta.url)` — a source-text read is a dependency the import graph
-  // cannot see, and several tests assert cross-script invariants exclusively this way.
-  for (const m of source.matchAll(/\bnew\s+URL\s*\(\s*['"]([^'"]+)['"]/g)) addSpecifier(m[1]);
+  const parsed = moduleReferences(source, { loadAcorn, selfDirNames: plainSelfDirNames(source) });
+  if (parsed.reason === 'parser-unavailable' || parsed.reason === 'parse-error')
+    throw new Error(parsed.reason);
+  for (const spec of parsed.specs) addSpecifier(spec);
+  for (const { path, selfDir, unknownDir } of parsed.paths) {
+    if (selfDir) addKey(resolveRefKey(fromDir, `./${path}`));
+    else if (path.startsWith('scripts/')) addKey(resolveRefKey('', path.slice(8)));
+    else if (unknownDir && basenameIndex)
+      for (const key of basenameIndex.get(path.slice(path.lastIndexOf('/') + 1)) ?? []) addKey(key);
+  }
 
   const lines = source.split('\n').filter((l) => !isCommentLine(l));
   for (const line of lines) {
@@ -1109,39 +1088,31 @@ export function extractScriptRefs(
 // shape of plan 2560's finding 1. So each rule matches the CONSTRUCTION of a path whose BASENAME is
 // computed, never the mere co-occurrence of `scripts/` or `.mjs` with a dynamic token.
 //
-// `import(x)` / `require(x)` — first argument not a `'`/`"` literal (a BACKTICK argument counts as
-// unresolvable: extractScriptRefs' dynamic-import regex resolves only the two plain quote forms,
-// so `` import(`./${x}.mjs`) `` is exactly the edge it cannot see). No whitespace is tolerated
-// before the paren — prettier runs over every scripts/ file on commit, so a real call is always
-// `import(`, while `… a broken import (standing backlog)` in an error string is prose. An empty
-// `import()` is prose too (the module headers here write it that way), so `)` is excluded.
-const DYNAMIC_SPECIFIER_RX = /\b(?:import|require)\(\s*(?!['"]|\)|\s)/;
-// `new URL(<computed>, import.meta.url)` — the module-relative source-read idiom extractScriptRefs
-// resolves only in its literal spelling. Two discriminators earn their keep: the
-// `, import.meta.url` tail (without it this fires on every ordinary URL parse — `new URL(req.url,
-// …)`, gsc-auth.mjs), and excluding a leading `.` (no real first-argument EXPRESSION starts with a
-// dot, but a prose spelling of the idiom inside a test title does — `'… a `new URL(./x.mjs,
-// import.meta.url)` source read …'`).
-const DYNAMIC_URL_RX = /\bnew\s+URL\(\s*(?!['"]|\s|\.)[^;\n]*?,\s*import\.meta\.url/;
 // A quoted path fragment ENDING at a separator and concatenated onward — `'./' + f`
-// (assert-coord-in-sync.mjs's real sibling-import loop), `'scripts/' + name`, `dir + '.mjs'`. The
+// or `'scripts/' + name`, `dir + '.mjs'`. The
 // literal must be a bare separator prefix or end at `scripts/`: prose paths end at a directory
 // name too (`'…/plans/in-progress/' + slug`, drain-run.mjs) and those are not module paths.
-const CONCAT_PATH_RX = /['"](?:\.{0,2}\/|[^'"\n]*scripts\/)['"]\s*\+|\+\s*['"]\.mjs['"]/;
+const CONCAT_PATH_RX = /['"](?:\.{0,2}\/|[^'"\n]*scripts\/)['"]\s*\+|\+\s*['"]\.(?:test\.)?mjs['"]/;
 // An interpolation INSIDE a .mjs path — `` `scripts/${name}.mjs` ``, `` `${dir}/${n}.mjs` ``.
 // Prose that interpolates NEAR a path (`Run: node scripts/<name>.mjs ${flag}`) does not match: the
 // `${…}` must be part of the path itself. `/` is in the trailing class so a separator between the
 // interpolation and the basename does not hide the shape (/sonnet-review high, plan 2578).
 const TEMPLATE_PATH_RX = /\$\{[^{}]*\}[A-Za-z0-9._\-/]*\.mjs/;
 
-// Drop whole-line comments (this codebase's headers are dense cross-reference PROSE — they name
-// sibling scripts, quote `import()` in backticks, and would trip every rule below). Trailing
-// comments on code lines are kept: stripping them needs a tokenizer, and keeping them can only
-// over-widen.
-const codeLines = (source) =>
-  String(source)
-    .split('\n')
-    .filter((l) => !isCommentLine(l));
+// The text view's single pattern inventory also owns waiver raw-match counting.
+// Import/URL patterns conservatively include text fixtures; resolved literals are
+// excluded, while AST classification handles the semantic argument details.
+function unresolvedTextPatterns(source) {
+  const { dynamicJoin, dynamicSelfDir } = selfDirRefPatterns(source);
+  return [
+    ['concat-path', CONCAT_PATH_RX],
+    ['dynamic-join-segment', dynamicJoin],
+    ['dynamic-self-dir', dynamicSelfDir],
+    ['template-path', TEMPLATE_PATH_RX],
+    ['dynamic-import', /\bimport\s*\(\s*(?!\s|['"])/],
+    ['dynamic-url', /\bnew\s+URL\s*\(\s*(?!\s|['"])/],
+  ];
+}
 
 // Returns a short reason string when this source builds a sibling-script reference
 // `extractScriptRefs` cannot resolve, or `null` when every reference it spells is statically
@@ -1159,26 +1130,98 @@ const codeLines = (source) =>
 // halves honest — a shape the extractor learns to follow stops being a widen trigger in the same
 // edit, and a shape it cannot follow survives into the residue by construction rather than by
 // someone remembering to add a rule (the plan-2560 failure was exactly that memory step).
-export function unresolvedScriptRefReason(source) {
-  const lines = codeLines(source);
-  const { siblingJoin, siblingTpl, dynamicJoin, dynamicSelfDir } = selfDirRefPatterns(
-    lines.join('\n'),
-  );
+export function unresolvedScriptRefReason(source, options = {}) {
+  source = String(source);
+  let parsed = moduleReferences(source, { ...options, selfDirNames: plainSelfDirNames(source) });
+  if (parsed.reason === 'parse-error' || parsed.reason === 'parser-unavailable')
+    return parsed.reason;
+  const waived = new Set();
+  // The AST view also classifies concatenations. Recognize real line comments,
+  // then suppress only nodes wholly on that line; multiline constructs stay uncertain.
+  if (!options.ignoreWaivers && source.includes('test-proof: not-a-module-ref')) {
+    const ranges = [];
+    const ast = getModuleParser(options).parse(source, {
+      ecmaVersion: 'latest',
+      sourceType: 'module',
+      allowHashBang: true,
+      allowAwaitOutsideFunction: true,
+      onComment(block, text, start) {
+        if (block || !/^\s*test-proof: not-a-module-ref[ \t]+\S/.test(text)) return;
+        const lineStart = source.lastIndexOf('\n', start - 1) + 1;
+        ranges.push([lineStart, start]);
+      },
+    });
+    // Both views share one rule: exactly one raw text match and at most one flagged node.
+    // Nested flagged nodes each count separately. A site only the AST sees (a bare
+    // `require(name)` / `import(name)`) has no text match, so its waiver is refused.
+    const patterns = unresolvedTextPatterns(source);
+    const names = plainSelfDirNames(source);
+    const flaggedNodes = [];
+    walkAst(ast, (node) => {
+      // Keep child fields readable by the classifier, but non-enumerable so its
+      // walk visits only this node. Descendants get their own verdict below.
+      const view = Object.defineProperties(
+        {},
+        Object.fromEntries(
+          Object.entries(node).map(([key, value]) => [
+            key,
+            { value, enumerable: !value || typeof value !== 'object' },
+          ]),
+        ),
+      );
+      if (moduleReferences(source, { ...options, ast: view, selfDirNames: names }).reason)
+        flaggedNodes.push(node);
+    });
+    for (let i = ranges.length - 1; i >= 0; i--) {
+      const [start, end] = ranges[i];
+      const line = source.slice(start, end);
+      const textCount = patterns.reduce(
+        (count, [, pattern]) => count + [...line.matchAll(new RegExp(pattern.source, 'g'))].length,
+        0,
+      );
+      const astCount = flaggedNodes.filter((node) => node.start >= start && node.end <= end).length;
+      if (astCount > 1 || textCount !== 1) ranges.splice(i, 1);
+      else waived.add(source.slice(0, start).split('\n').length - 1);
+    }
+    const prune = (node) => {
+      if (!node || typeof node !== 'object') return node;
+      if (
+        node.type &&
+        node.type !== 'Program' &&
+        ranges.some(([start, end]) => node.start >= start && node.end <= end)
+      )
+        return { type: 'Literal', value: null, start: node.start, end: node.end };
+      for (const key of Object.keys(node)) {
+        if (Array.isArray(node[key])) node[key] = node[key].map(prune);
+        else if (node[key] && typeof node[key] === 'object') node[key] = prune(node[key]);
+      }
+      return node;
+    };
+    parsed = moduleReferences(source, {
+      ...options,
+      ast: prune(ast),
+      selfDirNames: plainSelfDirNames(source),
+    });
+  }
+  const lines = source
+    .split('\n')
+    .map((line, i) => (waived.has(i) ? '' : line))
+    .filter((line) => !isCommentLine(line));
+  const { siblingJoin, siblingTpl } = selfDirRefPatterns(lines.join('\n'));
   // The three RESOLVED spellings, blanked out: a self-dir join, a self-dir template, and a plain
   // `scripts/<name>.mjs` literal. The last one matters even inside a template — done-worktree.mjs
   // writes `` `${MAIN}/scripts/build-index.mjs` ``, where the interpolation is the repo root and
   // the basename is fully literal, so extractScriptRefs already has that edge.
   const strip = (s) =>
-    s
+    stripNestedScriptTails(s, options)
       .replace(siblingJoin, '')
       .replace(siblingTpl, '')
       .replace(/scripts\/[A-Za-z0-9._-]+\.mjs/g, '');
   const residual = strip(lines.join('\n'));
+  const patterns = new Map(unresolvedTextPatterns(lines.join('\n')));
   for (const raw of lines) {
     const line = strip(raw);
-    if (DYNAMIC_SPECIFIER_RX.test(line)) return 'dynamic-import';
-    if (DYNAMIC_URL_RX.test(line)) return 'dynamic-url';
-    if (CONCAT_PATH_RX.test(line)) return 'concat-path';
+    if (patterns.get('concat-path').test(line)) return 'concat-path';
   }
   // A self-dir join whose SEGMENT is not a quoted literal — `join(HERE, name)`,
   // `` resolve(HERE, `${n}.mjs`) ``. `join(HERE, '..', …)` is a LITERAL segment and never matches:
@@ -1186,13 +1229,13 @@ export function unresolvedScriptRefReason(source) {
   // the WHOLE residue, not per line — prettier wraps a long call across lines, and a per-line test
   // read `join(\n  HERE,\n  name\n)` as resolvable while the extractor produced no edge for it
   // (/sonnet-review high, plan 2578: a false green in the very function written to close them).
-  if (dynamicJoin.test(residual)) return 'dynamic-join-segment';
+  if (patterns.get('dynamic-join-segment').test(residual)) return 'dynamic-join-segment';
   // A self-dir interpolation that SURVIVED the strip is one the extractor could not follow to a
   // literal basename — `` `${HERE}/${name}` ``, `` `${import.meta.dirname}/${n}.mjs` ``, or a bare
   // `` `${HERE}` `` handed onward. Whole-source, because a template may span lines.
-  if (dynamicSelfDir.test(residual)) return 'dynamic-self-dir';
-  if (TEMPLATE_PATH_RX.test(residual)) return 'template-path';
-  return null;
+  if (patterns.get('dynamic-self-dir').test(residual)) return 'dynamic-self-dir';
+  if (patterns.get('template-path').test(residual)) return 'template-path';
+  return parsed.reason;
 }
 
 // Every `scripts/*.mjs` basename reachable from `entry` (inclusive), BFS over extractScriptRefs.
@@ -1217,7 +1260,7 @@ export function referenceClosure(
   entry,
   readSource,
   refsCache = new Map(),
-  { allLiterals = false, basenameIndex } = {},
+  { allLiterals = false, basenameIndex, loadAcorn } = {},
 ) {
   const seen = new Set([entry]);
   const queue = [entry];
@@ -1243,7 +1286,12 @@ export function referenceClosure(
       refs =
         src == null
           ? new Set()
-          : extractScriptRefs(src, { entryLiterals: entryScan, fromDir: curDir, basenameIndex });
+          : extractScriptRefs(src, {
+              entryLiterals: entryScan,
+              fromDir: curDir,
+              basenameIndex,
+              loadAcorn,
+            });
       if (cacheable) refsCache.set(cur, refs);
     }
 
@@ -1259,7 +1307,13 @@ export function referenceClosure(
 // The core selection. `allTests` is every `scripts/*.test.mjs` basename in the tree.
 // Returns a sorted array of `scripts/<name>` paths. Empty means "cannot scope" — the CLI turns
 // that into EXIT_RUN_FULL rather than running nothing.
-export function selectTests({ changed, allTests, readSource, basenameIndex }) {
+export function selectTests({ changed, allTests, readSource, basenameIndex, treeContext }) {
+  const context =
+    treeContext ?? makeTreeContext({ readSource, basenameIndex, listTests: () => allTests });
+  readSource = context.readSource;
+  basenameIndex = context.basenameIndex;
+  allTests = context.listTests?.() ?? allTests;
+  if (!getModuleParser(context)) throw new Error('parser-unavailable');
   const testSet = new Set(allTests);
   const selected = new Set();
   // A DELETED module is absent from the real-tree index, so fold the changed keys in — see
@@ -1287,10 +1341,14 @@ export function selectTests({ changed, allTests, readSource, basenameIndex }) {
 
   // (c) import/reference closure: any test transitively touching a changed module. One shared
   // cache across all entries — hub modules are parsed once, not once per test.
+  // plan 4499: missing parser edges cannot narrow selection; dynamic references keep their policy.
   const refsCache = new Map();
   for (const t of allTests) {
     if (selected.has(t)) continue;
-    const closure = referenceClosure(t, readSource, refsCache, { basenameIndex: index });
+    const closure = referenceClosure(t, readSource, refsCache, {
+      basenameIndex: index,
+      loadAcorn: context.loadAcorn,
+    });
     for (const basename of changed) {
       if (closure.has(basename)) {
         selected.add(t);
@@ -1311,9 +1369,10 @@ export function selectTests({ changed, allTests, readSource, basenameIndex }) {
 // triggerPaths:, and nothing re-ran the test until an unrelated scripts/-touching push
 // happened to eat the failure. This map is a literal, human-declared "this test reads that
 // data" fact — never inferred — consulted by TWO independent callers, so it is authored once:
-// `scripts/hooks/pre-push.sh`'s data-triggered block (a diff with NO scripts/*.mjs change) and
-// wiki-commit.mjs's coord-checkout mutate() (wiki pages reach master through a path that never
-// runs the pre-push battery at all).
+// the direct battery selection (an exact-file entry is a tier-4 `declared` candidate, plan 4392
+// D6 — the pre-push data-dependency gate that used to read it is gone) and wiki-commit.mjs's
+// coord-checkout mutate() (wiki pages reach master through a path that never runs the pre-push
+// battery at all).
 //
 // Glob vocabulary: an exact repo-relative path, or a `<dir>/**` recursive-directory prefix —
 // the whole vocabulary this repo's data-dependent tests need today (see matchesDataGlob).
@@ -1323,66 +1382,10 @@ export function selectTests({ changed, allTests, readSource, basenameIndex }) {
 // backend/src/data/seed/**), but each already has its OWN dedicated `scripts/hooks/pre-push.sh` tier
 // gated directly on that diff (`seed_data_changed`), independent of the scripts/** gate this
 // map extends — no entry needed here.
-// plan 3962 P1: 'wiki-loader-coverage.test.mjs' (the one row naming a seed-shard
-// glob) moved to coord.config.json's `dataDependencyMap` key — a JSON file, so the SEED_SHARD_GLOB
-// split-literal trick this row used to need (assert-seed-io-seam.mjs's guard scans committed
-// `.{py,mjs,ts,tsx}` sources only, per its own SCOPE comment, never JSON) is no longer needed at
-// all. Every row below is coord-kit convention (Codex registration/lifecycle files, the
-// prettier/wiki-posture gate), so it stays this module's own default; DATA_DEPENDENCY_MAP below
-// merges it with the project's rows.
-export const DEFAULT_DATA_DEPENDENCY_MAP = {
-  // plan 2661. Codex's generated registration and lifecycle adapter read these
-  // real-tree configuration/hook files directly. Keep the name-paired generator
-  // suite selected when a future Claude registration or Codex adapter changes,
-  // even if no scripts/*.mjs file is in that push.
-  'build-codex-skills.test.mjs': [
-    'scripts/codex-skills.json', // dangling-ok: trigger row for a project-side generator test; inert when that test is absent
-    '.agents/skills/**',
-    'coord/skills/**',
-    '.claude/commands/**',
-  ],
-  'build-codex-hooks.test.mjs': [
-    'AGENTS.md',
-    '.claude/settings.json',
-    '.codex/config.toml',
-    '.codex/hooks.json',
-    '.codex/hooks/codex-context.mjs',
-  ],
-  // plan 2389. True inputs: the two CONFIG files that together decide whether prettier
-  // touches the wiki vault — `.prettierignore` (does it cover wiki/) and `package.json`
-  // (lint-staged's `{"*": …}` glob, the thing that runs prettier over every staged file) —
-  // plus `WIKI.md`, the one piece of in-scope wiki content that lives OUTSIDE wiki/ and so
-  // needs its own ignore entry. None of the three is a scripts/*.mjs file, so a diff that
-  // drops the ignore entry would never reach the closure-based gate: exactly the
-  // "test never re-runs on this data class" hole this map exists to close.
-  // `wiki/**` is in the set too. The narrower config-only reading — "the vault's posture is a
-  // property of the ignore entry, and a directory entry already covers pages that do not exist
-  // yet" — is true for the POSTURE assertion but NOT for the would-rewrite scan, which walks
-  // `git ls-files -- wiki WIKI.md` and therefore takes every tracked page as a real input. Under
-  // this map's own stated rule (over-inclusion costs seconds, under-inclusion ships a
-  // regression) the page tree belongs here. It also buys something concrete: wiki-commit.mjs
-  // consults this map on its coord-checkout write-back, so a page landing on master now gets
-  // the posture check at exactly the moment it lands.
-  'assert-wiki-prettier-ignored.test.mjs': [
-    '.prettierignore',
-    'package.json',
-    'WIKI.md',
-    // `wiki/**`, never a bare `wiki/` — matchesDataGlob understands only an exact path or a
-    // `<dir>/**` suffix, and assertValidDataDependencyMap THROWS on a bare-prefix entry
-    // precisely so a silently-dead glob cannot reach here (plan 2176 finding 3).
-    'wiki/**',
-  ],
-};
-
-// The effective map: the generic default rows above, plus this project's own
-// (coord.config.json's `dataDependencyMap` — vetapp's row reproduces the former
-// 'wiki-loader-coverage.test.mjs' entry exactly). A project row can also EXTEND an
-// existing default row's key (last-write-wins on that key, same as any object spread);
-// today's config only adds a new key, never overrides one.
-export const DATA_DEPENDENCY_MAP = {
-  ...DEFAULT_DATA_DEPENDENCY_MAP,
-  ...CFG.dataDependencyMap,
-};
+// plan 4499: all declared rows live in battery-test-map.json; the accessor preserves
+// this test-to-globs API for wiki-commit and other existing callers.
+export const DEFAULT_DATA_DEPENDENCY_MAP = {};
+export const DATA_DEPENDENCY_MAP = CFG.dataDependencyMap;
 
 // A changed path against one glob entry: an exact match, or (for a `<dir>/**` entry) the path
 // equals the bare directory or sits under it.
@@ -1404,81 +1407,100 @@ export function matchesDataGlob(path, glob) {
 // reject beats a second silently-accepted syntax.
 //
 // WHERE this is called matters as much as what it checks (/sonnet-review xhigh finding on plan
-// 2176's own first cut, which called it at MODULE TOP-LEVEL). A module-evaluation throw happens
-// before mainDataTriggered's try/catch — before even the entrypoint's top-level handler — so node
-// dies with an uncaught stack and exit 1, and `scripts/hooks/pre-push.sh`'s `&&` chain reads that
-// identically to "nothing matched" and SKIPS the data-dependency gate. A validator meant to stop
-// a silently-dead map entry would itself have caused a silently-skipped gate: the exact
-// incident class plan 2070 exists to close, reintroduced by its own guard. So the call lives
-// INSIDE mainDataTriggered's fail-safe boundary (loud stderr + fall back to every mapped test),
-// and the LOUD blocking half is owned by select-battery-tests.test.mjs asserting the real map
-// is valid — a red battery test, which is a push blocker that cannot be mistaken for "no match".
-export function assertValidDataDependencyMap(map) {
-  for (const [test, globs] of Object.entries(map)) {
-    for (const glob of globs) {
-      if (glob.endsWith('/')) {
-        throw new Error(
-          `select-battery-tests: DATA_DEPENDENCY_MAP['${test}'] has a bare-prefix glob ` +
-            `${JSON.stringify(glob)} — matchesDataGlob only recognizes an exact path or a ` +
-            `'<dir>/**' recursive suffix, so this entry would silently match nothing. Use ` +
-            `${JSON.stringify(`${glob.slice(0, -1)}/**`)} instead.`,
-        );
-      }
-    }
-  }
-}
-
+// 2176's own first cut, which called it at MODULE TOP-LEVEL). A module-evaluation throw kills the
+// selector before any fail-safe boundary runs, so a validator meant to stop a silently-dead map
+// entry would itself have broken the selection. So the call lives inside the config loader's
+// fail-safe boundary, and the LOUD blocking half is owned by select-battery-tests.test.mjs
+// asserting the real map is valid — a red battery test, which is a push blocker that cannot be
+// mistaken for "no match".
 // Sorted, `scripts/`-prefixed paths for a set of bare test basenames — the one place this
-// mapping convention lives (selectTests, selectDataTriggeredTests, and mainDataTriggered's
-// fail-safe fallback all shared a hand-copy of this before /sonnet-review high flagged it).
+// mapping convention lives (selectTests and selectDataTriggeredTests shared a hand-copy of this
+// before /sonnet-review high flagged it).
 function toScriptPaths(names) {
   return [...names].sort().map((b) => `${SCRIPTS_DIR}/${b}`);
 }
+
+// --- key-only data declarations (plan 4392 D6 / D21) ---------------------------------------
+// The battery test map's top-level `keyOnly` list names the `dataDependencies` globs that are a
+// CACHE-KEY fact only: the package roots `frontend/**`, `backend/**`, `backend/scripts/**` and
+// a backend data-pipeline consensus directory. A test that reads a whole package root (the
+// pre-push hook test drives the real hook over the frontend tree) still has that root in its
+// battery pass-cache key, because the key reads `dataDependencies` itself (coord-config's
+// declaredDataPaths) and `keyOnly` leaves those lists untouched. What `keyOnly` changes is
+// SELECTION: a key-only glob never selects its test, so an ordinary frontend or backend edit no
+// longer drags `pre-push-hook.test.mjs` and `run-land-tests.test.mjs` into every push. Narrow
+// directory globs (`wiki/entities/**`, `coord/skills/**`, the seed, …) and exact files keep
+// selecting (D21: the 4218 build-codex-skills catch rides on one).
+//
+// WHY A SIDE LIST AND NOT A FIELD ON EACH GLOB: every other reader of `dataDependencies` (the
+// pass-cache key, gate-pass-cache, the battery ledger's prose veto, the real-tree read coverage
+// guard, wiki-commit) wants the glob exactly as it is, key-only or not. A separate list leaves
+// all of them byte-identical and puts the one behaviour change in the one function that selects.
+//
+// Shape rules (the rot guard in select-battery-tests.test.mjs runs this same function): a list of
+// `<dir>/**` globs, each of which some `dataDependencies` entry actually carries (a key-only glob
+// nothing declares is dead text). An exact file can never be key-only: D6 keeps every exact-file
+// declaration a direct selection trigger.
+export function keyOnlyGlobsOf(map) {
+  const raw = map?.keyOnly;
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw))
+    throw new Error('battery-test-map: "keyOnly" must be a list of <dir>/** globs');
+  const declared = new Set(Object.values(map?.dataDependencies ?? {}).flat());
+  for (const g of raw) {
+    if (typeof g !== 'string' || !g.endsWith('/**') || g.length <= 3)
+      throw new Error(
+        `battery-test-map: keyOnly entry ${JSON.stringify(g)} is not a <dir>/** glob (an exact ` +
+          'file always selects its test)',
+      );
+    if (!declared.has(g))
+      throw new Error(
+        `battery-test-map: keyOnly entry ${g} is carried by no dataDependencies list (dead entry)`,
+      );
+  }
+  return [...raw];
+}
+
+// The module's own copy, read once like CFG above and failing OPEN to "nothing is key-only": a
+// map this cannot read makes every glob select again, which over-runs and never narrows.
+function resolveKeyOnlyGlobs(scriptsDir) {
+  try {
+    return new Set(keyOnlyGlobsOf(loadBatteryTestMap(scriptsDir)));
+  } catch {
+    return new Set();
+  }
+}
+export const KEY_ONLY_GLOBS = resolveKeyOnlyGlobs(join(REPO_ROOT, SCRIPTS_DIR));
 
 // Which DATA_DEPENDENCY_MAP test basenames does this changed-path list select — independent of
 // changedScriptBasenames/selectTests above (this consults ANY changed path: wiki/, backend/,
 // .codex/, not just scripts/*.mjs). Returns `scripts/<name>` paths, sorted, deduped —
 // same output shape as selectTests. Empty means "none of the mapped data was touched".
-export function selectDataTriggeredTests(paths, map = DATA_DEPENDENCY_MAP) {
+// plan 4392 D6: a `keyOnly` glob never selects; `includeKeyOnly` restores the pre-4392 reading,
+// which only `--mode closure` (today's selection, kept byte-identical) asks for.
+export function selectDataTriggeredTests(
+  paths,
+  map = DATA_DEPENDENCY_MAP,
+  { keyOnly = KEY_ONLY_GLOBS, includeKeyOnly = false } = {},
+) {
+  if (unavailableDataMaps.has(map)) return toScriptPaths(listTestFiles(join(REPO_ROOT, 'scripts')));
+  const skip = includeKeyOnly ? new Set() : new Set(keyOnly);
   const selected = new Set();
   for (const [test, globs] of Object.entries(map)) {
-    if (paths.some((p) => globs.some((g) => matchesDataGlob(p, g)))) selected.add(test);
+    const selecting = globs.filter((g) => !skip.has(g));
+    if (paths.some((p) => selecting.some((g) => matchesDataGlob(p, g)))) selected.add(test);
   }
   return toScriptPaths(selected);
 }
 
-// --- cross-gate battery dedup (plan 2176 finding 1 / plan 2197) -------------
-// The scripts/*.mjs gate and this data-triggered gate select INDEPENDENTLY off the same repo
-// and their sets legitimately overlap (wiki-loader-coverage.test.mjs is both a scripts/ battery
-// member and a DATA_DEPENDENCY_MAP entry). `scripts/hooks/pre-push.sh` hands us the `scripts/<name>` paths
-// its OWN battery gate genuinely ran `node --test` on AND passed in this same push (never a
-// merely-selected or cache-hit file — see readExcludeRanFile), and this pure function drops them
-// from the data-triggered `selected` set so a push touching both never runs the same file twice.
-
-// Pure set-difference: every entry of `selected` not present in `ranFiles`. Both are
-// `scripts/<name>` path lists (the same shape `selectDataTriggeredTests`/`toScriptPaths`
-// produce), so this never needs to know about bare basenames.
-export function subtractRanFiles(selected, ranFiles) {
-  const ran = new Set(ranFiles);
-  return selected.filter((p) => !ran.has(p));
-}
-
-// Reads the hook's `--exclude-ran <path>` file: one `scripts/<name>` path per line, exactly what
-// the scripts battery ran+passed in this push. Fail-safe direction is load-bearing here — a
-// missing path, an unreadable file, an unparseable entry, or no path at all must all return []
-// (subtractRanFiles then removes nothing), NEVER throw or narrow the data-triggered selection on
-// an error path. Reuses parseChangedList (same CRLF-trim-blank-drop parse as the changed-file
-// list, plus its path-shape validation) rather than a third hand-rolled copy of the identical
-// one-path-per-line format (/sonnet-review high finding — the other copy lives in
-// scripts/battery-pass-cache.mjs's normalizeSelection); readFileSync's ENOENT on a missing path
-// is caught by the same try, so no separate existsSync pre-check is needed.
-export function readExcludeRanFile(path) {
-  if (!path) return [];
-  try {
-    return parseChangedList(readFileSync(path, 'utf8'));
-  } catch {
-    return [];
-  }
+// True when a key-only glob covers `path`: the path IS declared (its readers' cache key carries
+// it), it just selects nothing. Direct mode uses this so a backend edit is not reported as an
+// unmapped path.
+export function keyOnlyCovers(path, map = DATA_DEPENDENCY_MAP, keyOnly = KEY_ONLY_GLOBS) {
+  const only = new Set(keyOnly);
+  return Object.values(map).some((globs) =>
+    globs.some((g) => only.has(g) && matchesDataGlob(path, g)),
+  );
 }
 
 // --- fs seam ----------------------------------------------------------------
@@ -1526,15 +1548,15 @@ export function makeReadSource(scriptsDir = SCRIPTS_DIR) {
 // This CLI's stdin is the changed-path list `scripts/hooks/pre-push.sh` pipes in. It used to be
 // its own `readFileSync(0,'utf8')` inside a bare `catch { return '' }` — the exact shape plan
 // 2615 fixed in the wiki-loader hooks — and it bit HARDER here than it did there:
-// an empty read parses to [] WITHOUT throwing, so both entrypoints below sailed straight PAST
-// their fail-safe catch and computed a selection from "nothing changed". main() would report
-// "no scripts/*.mjs in the delta" and mainDataTriggered() would exit 1 ("nothing matched") —
-// silently SKIPPING the gate instead of over-running it, which is the precise inversion of the
-// direction both fallbacks were written to fail in.
+// an empty read parses to [] WITHOUT throwing, so the entrypoints sailed straight PAST their
+// fail-safe catch and computed a selection from "nothing changed" — silently SKIPPING the gate
+// instead of over-running it, which is the precise inversion of the direction the fallbacks were
+// written to fail in.
 //
 // So: retry a transient EAGAIN via the shared reader, and on a genuine failure THROW. Each
-// caller's existing catch then does the right thing (full battery / every mapped test) off a
-// KNOWN read failure rather than a fabricated empty list.
+// caller's existing catch then does the right thing (closure: the full battery; direct: the D3
+// fallback with reason stdin-unreadable) off a KNOWN read failure rather than a fabricated empty
+// list.
 //
 // NAMED `readChangedListOrThrow`, deliberately not `readStdin` (/sonnet-review high finding):
 // stdin-read.mjs already exports a `readStdin` with the OPPOSITE failure contract (fail-open,
@@ -1556,9 +1578,718 @@ export function readChangedListOrThrow(readResult = readStdinResult) {
   return res.raw;
 }
 
+// --- the battery test map (plan 4489 Part B) -----------------------------------
+//
+// WHY. Two classes of changed path cannot be turned into a graph key, and both used to force the
+// WHOLE battery on their own: an unkeyable scripts/ path (a hook shell file such as
+// `scripts/hooks/pre-push.sh`, a `scripts/coord/*.json` data file, a `__golden__` fixture —
+// isUnkeyableScriptPath above) and an external-tree path (EXTERNAL_TREE_PREFIXES: `wiki/`,
+// `CLAUDE.md`, `coord.config.json`, …). On a cloud land the full battery cannot finish inside the
+// push wall, so one review fix to a hook line stranded a built, reviewed branch (plan 4461), and
+// reviewers had started SKIPPING correct hook fixes to avoid that (infra-debt line 41).
+//
+// WHAT. `scripts/coord/battery-test-map.json` is a committed, human-reviewed DATA file naming, for
+// each such path, the tests that genuinely read, execute, or derive literals from it. A delta whose
+// every such path has an entry selects the union of those tests (plus the ordinary closure
+// selection for its keyable .mjs paths). ANY path with no entry still returns the full battery,
+// which is always sound.
+//
+// THE SHAPE (the JSON file is the reference; this is the contract the code below enforces):
+//   { "groups": { "<name>": { "why", "tests": [...] } },
+//     "paths":  { "<repo-relative path, or a directory prefix ending in '/'>":
+//                 { "why", "tests": [...], "groups": [...], "viaModules": [...] } } }
+//   - `tests` are repo-relative `scripts/**/*.test.mjs` paths, the selector's own output shape;
+//   - `groups` name shared test lists (the whole-directory readers, the pre-push gate unit) so one
+//     fact is written once;
+//   - `viaModules` are repo-relative `scripts/**/*.mjs` modules that READ the path at run time: the
+//     entry then also selects whatever this selector would select for a change to that module, so
+//     every test that reaches the reader through the import/spawn closure is covered without being
+//     listed by hand. This is the "via module" form, resolved through selectTests itself.
+//   An exact key wins over a prefix key; among prefixes the longest wins.
+//
+// FAIL-SAFE, at run time as well as in the rot guard. A map that is missing, unparseable, or
+// malformed, an entry naming a test file that no longer exists, or a viaModule that is not on disk
+// all route to EXIT_RUN_FULL — never to a narrower selection. The rot guard in
+// select-battery-tests.test.mjs fails the battery on the same conditions, and on a tracked hook
+// shell file, `scripts/coord/*.json`, or `__golden__` fixture with no entry at all.
+//
+// THE MAP'S OWN GUARD ALWAYS RIDES ALONG. Every map-derived selection also runs
+// MAP_GUARD_TEST (this module's own test file): it is the rot guard, and a delta that adds or
+// deletes a mapped file is exactly the delta that must re-check the map.
+// The shared loader owns BATTERY_TEST_MAP_REL (scripts/-relative).
+export const MAP_GUARD_TEST = 'scripts/coord/select-battery-tests.test.mjs';
+
+// A changed path this selector cannot place through the import graph, so it needs a map entry.
+export const needsBatteryTestMap = (p) => touchesExternalTree([p]) || isUnkeyableScriptPath(p);
+
+// Shape-check a parsed map. THROWS with a message naming the bad key; callers turn a throw into
+// the full battery (main) or a red test (the rot guard). Content checks that need the tree (does
+// the test exist?) live in resolveMappedTests, which sees the tree.
+// The entry governing one changed path: an exact key first, else the longest `<dir>/` prefix key.
+export function batteryTestMapEntryFor(path, map) {
+  const paths = map?.paths ?? {};
+  if (Object.hasOwn(paths, path) && !path.endsWith('/')) return { key: path, entry: paths[path] };
+  let best = null;
+  for (const key of Object.keys(paths))
+    if (key.endsWith('/') && path.startsWith(key) && (!best || key.length > best.length))
+      best = key;
+  return best ? { key: best, entry: paths[best] } : null;
+}
+
+// Resolve the map for every changed path that needs it. Pure over its injected seams (the same
+// three main() hands selectTests). Returns
+//   { ok: true, tests: [sorted scripts/ paths], keys: [map keys used] }
+//   { ok: false, reason, paths: [the paths that could not be placed] }
+// `ok: false` always means "run the full battery".
+export function resolveMappedTests(
+  paths,
+  map,
+  { allTests, readSource, basenameIndex, treeContext },
+) {
+  const context =
+    treeContext ?? makeTreeContext({ readSource, basenameIndex, listTests: () => allTests });
+  readSource = context.readSource;
+  allTests = context.listTests?.() ?? allTests;
+  const need = paths.filter(needsBatteryTestMap);
+  if (need.length === 0) return { ok: true, tests: [], keys: [] };
+  const unmapped = [];
+  const declared = new Set();
+  const keys = new Set();
+  for (const p of need) {
+    const hit = batteryTestMapEntryFor(p, map);
+    if (hit) keys.add(hit.key);
+    // plan 4392: closure mode keeps the pre-4392 reading, key-only globs included.
+    const dataTests = selectDataTriggeredTests([p], map.dataDependencies ?? {}, {
+      includeKeyOnly: true,
+    });
+    for (const t of dataTests) declared.add(t);
+    if (!hit && dataTests.length === 0) unmapped.push(p);
+  }
+  if (unmapped.length > 0) return { ok: false, reason: 'unmapped', paths: unmapped };
+  const testSet = new Set(allTests.map((t) => `${SCRIPTS_DIR}/${t}`));
+  const out = new Set([MAP_GUARD_TEST, ...declared]);
+  const via = new Set();
+  for (const key of keys) {
+    const e = map.paths[key];
+    for (const t of e.tests ?? []) out.add(t);
+    for (const g of e.groups ?? []) for (const t of map.groups[g].tests) out.add(t);
+    for (const m of e.viaModules ?? []) via.add(m);
+  }
+  // A viaModule that is not on disk is rot (renamed or deleted reader): fail safe rather than
+  // select for a module nothing reads any more. Name-matching would still "work" for a deleted
+  // module, which is exactly why it must not be trusted here.
+  const missingVia = [...via].filter((m) => readSource(scriptModuleKey(m)) == null);
+  if (missingVia.length > 0) return { ok: false, reason: 'stale-via-module', paths: missingVia };
+  if (via.size > 0) {
+    const viaKeys = new Set([...via].map(scriptModuleKey));
+    try {
+      for (const t of selectTests({ changed: viaKeys, allTests, treeContext: context })) out.add(t);
+    } catch (e) {
+      return { ok: false, reason: e.message, paths: [...via] };
+    }
+  }
+  const stale = [...out].filter((t) => !testSet.has(t));
+  if (stale.length > 0) return { ok: false, reason: 'stale-test', paths: stale };
+  return { ok: true, tests: [...out].sort(), keys: [...keys].sort() };
+}
+
+// The whole delta decision, pure over its seams so the three required shapes (mapped-only, mixed
+// mapped+unmapped, mapped+keyable) are unit-testable without stdin. `map` is the parsed map, or an
+// Error when loading it failed. Returns { selected } or { full: <stderr reason> }.
+// plan 4669 S3: `skipLog` (the parsed test-skip-log, injectable for tests) deselects the `battery`
+// entries from a scoped selection; the dropped files ride out as `skipLogExcluded` (key absent when
+// nothing was dropped, so every existing result shape is unchanged). A `full` verdict is untouched.
+// plan 4392: `mode` picks the rule set — 'direct' (the default, D1/D3: one hop, never FULL) or
+// 'closure' (today's transitive selection, kept byte-identical behind the flag, D7). A direct
+// result also carries `tagged` (the tier of every candidate, for `--tagged`) and `reasons`.
+export function selectForDelta(
+  paths,
+  {
+    map,
+    allTests,
+    readSource,
+    basenameIndex,
+    treeContext,
+    skipLog = [],
+    mode = DEFAULT_SELECTION_MODE,
+    smoke = [],
+  },
+) {
+  const r = selectForDeltaRaw(paths, {
+    map,
+    allTests,
+    readSource,
+    basenameIndex,
+    treeContext,
+    mode,
+    smoke,
+  });
+  if (!r.selected || skipLog.length === 0) return r;
+  const skipped = new Set(skippedTests(skipLog, 'battery'));
+  const dropped = r.selected.filter((t) => skipped.has(t));
+  if (dropped.length === 0) return r;
+  const out = {
+    ...r,
+    selected: r.selected.filter((t) => !skipped.has(t)),
+    skipLogExcluded: dropped,
+  };
+  if (r.tagged) out.tagged = r.tagged.filter((c) => !skipped.has(c.path));
+  return out;
+}
+
+export function selectForDeltaRaw(
+  paths,
+  { map, allTests, readSource, basenameIndex, treeContext, mode = DEFAULT_SELECTION_MODE, smoke },
+) {
+  assertSelectionMode(mode);
+  if (mode === 'direct')
+    return selectForDeltaDirect(paths, {
+      map,
+      allTests,
+      readSource,
+      basenameIndex,
+      treeContext,
+      smoke,
+    });
+  return selectForDeltaClosure(paths, { map, allTests, readSource, basenameIndex, treeContext });
+}
+
+function selectForDeltaClosure(paths, { map, allTests, readSource, basenameIndex, treeContext }) {
+  const context =
+    treeContext ?? makeTreeContext({ readSource, basenameIndex, listTests: () => allTests });
+  readSource = context.readSource;
+  basenameIndex = context.basenameIndex;
+  allTests = context.listTests?.() ?? allTests;
+  if (!getModuleParser(context))
+    return { full: 'acorn parser unavailable — run node scripts/install-main.mjs' };
+  const need = paths.filter(needsBatteryTestMap);
+  let mapped = [];
+  if (need.length > 0) {
+    if (map instanceof Error || !map)
+      return {
+        full:
+          `the battery test map (scripts/${BATTERY_TEST_MAP_REL}) could not be loaded ` +
+          `(${map?.message ?? 'missing'}), so these paths cannot be placed: ${need.join(', ')}`,
+      };
+    const r = resolveMappedTests(need, map, { allTests, treeContext: context });
+    if (!r.ok) {
+      if (r.reason === 'unmapped') {
+        const ext = r.paths.filter((p) => touchesExternalTree([p]));
+        const unk = r.paths.filter((p) => !touchesExternalTree([p]));
+        return {
+          full:
+            'delta changes a path no import edge reaches and the battery test map has no entry ' +
+            'for it — ' +
+            [
+              ext.length ? `a real-tree path battery tests read directly: ${ext.join(', ')}` : '',
+              unk.length
+                ? 'a scripts/ path this selector cannot turn into a graph key (a nested ' +
+                  'non-module such as shell, JSON or a golden fixture, or a .mjs the key rules ' +
+                  `exclude). Unkeyable: ${unk.join(', ')}`
+                : '',
+            ]
+              .filter(Boolean)
+              .join('; ') +
+            ` — add an entry to scripts/${BATTERY_TEST_MAP_REL} to scope it`,
+        };
+      }
+      return {
+        full: `the battery test map is stale (${r.reason}: ${r.paths.join(', ')}) — fix scripts/${BATTERY_TEST_MAP_REL}`,
+      };
+    }
+    mapped = r.tests;
+  }
+  if (map && !(map instanceof Error)) {
+    const dataTests = selectDataTriggeredTests(paths, map.dataDependencies ?? {}, {
+      includeKeyOnly: true,
+    });
+    mapped.push(...dataTests);
+  }
+  const changed = changedScriptBasenames(paths);
+  if (changed.size === 0 && mapped.length === 0)
+    return { full: 'no scripts/**/*.mjs in the delta' };
+  let closureSel = [];
+  if (changed.size > 0) {
+    try {
+      closureSel = selectTests({ changed, allTests, treeContext: context });
+    } catch (e) {
+      return { full: `module closure unavailable (${e.message})` };
+    }
+    // Unchanged rule: a keyable change that selects NOTHING (not even a name-pair) is treated as
+    // "cannot scope", map or no map — the map never rescues the other half's empty selection.
+    if (closureSel.length === 0) return { full: 'empty selection' };
+  }
+  return { selected: [...new Set([...closureSel, ...mapped])].sort() };
+}
+
+// --- direct mode (plan 4392 D1 / D3 / D6 / D19) ---------------------------------------------
+//
+// WHY. The closure above selects every test whose TRANSITIVE reference closure reaches a changed
+// module, and widens to the whole battery on any doubt. On the measured post-4341 window 87% of
+// battery push time was runs where it picked almost everything. Direct mode keeps only the tests
+// that test the changed files DIRECTLY, and never widens: the daily cloud full-suite run is the
+// backstop for what one hop cannot see (plan 4392 § Risks 1; the two-hop 4629 misses are an
+// accepted price, Q1).
+//
+// THE TIERS (exact strings, as `--tagged` prints them):
+//   changed-test  a changed or added battery test file itself (outside the cap, D16);
+//   name-pair     `<dir>/X.test.mjs` for a changed `<dir>/X.mjs` (pairedTestFor);
+//   old-path      for a DELETED module (a rename's old half included), every test whose own source
+//                 still names the old path — the 3961 shape (D1 3b);
+//   declared      the battery test map's explicit rows: a `paths` entry's `tests` and `groups`
+//                 (exact key first, else the longest prefix key, as in closure mode), the rot guard
+//                 that rides every map-derived selection, an exact-file or narrow-glob
+//                 `dataDependencies` entry (never a `keyOnly` one, D6/D21), and `anyScriptModule`
+//                 (D19: whole-tree scanners that name no file);
+//   importer      a test whose OWN source imports, spawns or names a changed module: ONE hop of
+//                 extractScriptRefs' entry scan, never the referenceClosure walk. A `viaModules`
+//                 reader of a map row contributes its own one-hop importers here too;
+//   smoke         the runner-config case only (D3/D4): coord.config.json directTests.smoke.
+// A pure re-export shim is TRANSPARENT (D1): a test that imports or spawns
+// `scripts/select-battery-tests.mjs` (the plan-3962 path-compat shim) is an importer of
+// `scripts/coord/select-battery-tests.mjs`. See shimTargetsFor.
+//
+// NEVER WIDEN (D3). Every case that returns `{ full }` in closure mode returns the direct set this
+// mode CAN compute plus one reason token per cause (stderr `# reason: <token>` from the CLI):
+//   no-parser         acorn missing: tiers changed-test, name-pair, old-path (text scan), declared;
+//   map-unavailable   the map could not be loaded: its rows contribute nothing, the rest selects;
+//   map-stale         a map row names a test or viaModule no longer on disk: that member drops;
+//   unmapped-path     a path no import edge reaches and no map row (or key-only glob) declares:
+//                     it contributes nothing, the rest still selects;
+//   parse-error       one test's source does not parse: its own text decides (names the module);
+//   runner-config     pnpm-lock.yaml / package.json / .npmrc changed: the smoke list joins;
+//   no-scripts-module nothing in the delta is a scripts/ module and no row selected anything;
+//   empty-selection   modules changed but no test is direct to them;
+//   bad-input / stdin-unreadable / selector-crash   (CLI only) the selector's own test plus any
+//                     changed battery test files, push continues.
+export const SELECTION_MODES = Object.freeze(['direct', 'closure']);
+export const DEFAULT_SELECTION_MODE = 'direct';
+export function assertSelectionMode(mode) {
+  if (!SELECTION_MODES.includes(mode))
+    throw new Error(
+      `select-battery-tests: unknown --mode ${JSON.stringify(mode)} (direct|closure)`,
+    );
+}
+
+// The battery's runner inputs that are not modules: the dependency lockfile (acorn, the parser
+// every selection and many tests load) and the package manifests. A change here can break how the
+// suite runs without touching any test, so it pulls in the smoke list (D4).
+export const BATTERY_RUNNER_CONFIG = Object.freeze(['pnpm-lock.yaml', 'package.json', '.npmrc']);
+export const BATTERY_SUITE = 'scripts-battery';
+
+// A transparent shim only FORWARDS: an `export … from` barrel, or a plan-3962 path-compat shim,
+// whose whole body is one import plus a try/catch around the imported `main()`. Two checks, both
+// required: no token that defines behaviour of its own anywhere (comment-and-string-blanked
+// source), and nothing at the top level but imports, re-exports and forwarding statements — a
+// top-level binding or branch is logic (scripts/coord/git-safe.mjs, a real CLI with no function in it,
+// failed only this second check on the 2026-10-10 tree, where it and the 39 path-compat shims were
+// the only modules passing the first).
+const DEFINITION_RX = /\bfunction\b|\bclass\b|=>/;
+const FORWARDING_TOP_LEVEL = new Set([
+  'ImportDeclaration',
+  'ExportAllDeclaration',
+  'ExportNamedDeclaration',
+  'TryStatement',
+  'ExpressionStatement',
+]);
+function onlyForwards(src, context) {
+  if (DEFINITION_RX.test(stripJs(src))) return false;
+  const acorn = getModuleParser(context);
+  if (!acorn) return false;
+  const ast = acorn.parse(src, {
+    ecmaVersion: 'latest',
+    sourceType: 'module',
+    allowHashBang: true,
+    allowAwaitOutsideFunction: true,
+  });
+  return ast.body.every(
+    (node) =>
+      FORWARDING_TOP_LEVEL.has(node.type) &&
+      (node.type !== 'ExportNamedDeclaration' || node.source != null),
+  );
+}
+
+// Does `source` name the scripts/-relative module `key` in a path literal? The text-only twin of
+// the parser scan: `'./x.mjs'`, a repo-relative coord module path, `join(HERE, 'x.mjs')` all match on the
+// quoted basename. Over-approximate by design (a fixture spelling the same basename also matches),
+// which only adds tests — and it needs no parser, so the old-path tier survives `no-parser`.
+export function sourceNamesModule(source, key) {
+  const base = key.slice(key.lastIndexOf('/') + 1);
+  return new RegExp(`[/'"\`]${escapeForRegExp(base)}['"\`]`).test(String(source));
+}
+
+// The one-hop refs of a module or test, from its OWN source (extractScriptRefs' entry scan).
+function ownRefs(key, src, context, index) {
+  const fromDir = key.includes('/') ? key.slice(0, key.lastIndexOf('/')) : '';
+  return extractScriptRefs(src, {
+    entryLiterals: true,
+    fromDir,
+    basenameIndex: index,
+    loadAcorn: context.loadAcorn,
+  });
+}
+
+// The modules a transparent shim forwards to, or null when `key` is not one. Memoized per key in
+// `memo`; a cycle reads as "not a shim" (the guard entry is null while the key is being decided).
+// Never throws: a module this cannot read or parse is simply not transparent.
+export function shimTargetsFor(key, context, index, memo = new Map()) {
+  if (memo.has(key)) return memo.get(key);
+  memo.set(key, null);
+  let out = null;
+  const src = isTestFile(key) ? null : context.readSource(key);
+  if (src != null) {
+    try {
+      if (onlyForwards(src, context)) {
+        const refs = ownRefs(key, src, context, index);
+        if (refs.size > 0) out = refs;
+      }
+    } catch {
+      out = null;
+    }
+  }
+  memo.set(key, out);
+  return out;
+}
+
+// `refs` plus everything reachable from them through transparent shims only.
+function throughShims(refs, context, index, memo) {
+  const out = new Set(refs);
+  const queue = [...refs];
+  while (queue.length) {
+    const targets = shimTargetsFor(queue.shift(), context, index, memo);
+    for (const t of targets ?? []) {
+      if (out.has(t)) continue;
+      out.add(t);
+      queue.push(t);
+    }
+  }
+  return out;
+}
+
+// The module/test half of direct selection, over changed scripts/-relative KEYS (the shape
+// changedScriptBasenames produces). Returns { tagged: [{ tier, path }], reasons: [token] }, paths
+// `scripts/`-prefixed. Pure over its seams, like selectTests.
+export function selectDirectTests({ changed, allTests, readSource, basenameIndex, treeContext }) {
+  const context =
+    treeContext ?? makeTreeContext({ readSource, basenameIndex, listTests: () => allTests });
+  allTests = context.listTests?.() ?? allTests;
+  const tagged = [];
+  const reasons = new Set();
+  const add = (tier, name) => tagged.push({ tier, path: `${SCRIPTS_DIR}/${name}` });
+  const testSet = new Set(allTests);
+  const modules = [];
+  for (const key of changed) {
+    if (isTestFile(key)) {
+      if (testSet.has(key)) add('changed-test', key);
+      continue;
+    }
+    modules.push(key);
+    const paired = pairedTestFor(key);
+    if (testSet.has(paired)) add('name-pair', paired);
+  }
+  if (modules.length === 0) return { tagged, reasons: [] };
+  const parser = Boolean(getModuleParser(context));
+  if (!parser) reasons.add('no-parser');
+  // A deleted module is absent from the tree walk, so the changed keys join the index exactly as
+  // selectTests does it (indexWithKeys): a test naming the old path must still resolve to it.
+  const index = context.basenameIndex ? indexWithKeys(context.basenameIndex, modules) : undefined;
+  const deleted = new Set(modules.filter((k) => context.readSource(k) == null));
+  const live = new Set(modules.filter((k) => !deleted.has(k)));
+  const memo = new Map();
+  for (const t of allTests) {
+    const src = context.readSource(t);
+    if (src == null) continue;
+    let oldPath = [...deleted].some((k) => sourceNamesModule(src, k));
+    let importer = false;
+    if (parser) {
+      let refs = null;
+      try {
+        refs = throughShims(ownRefs(t, src, context, index), context, index, memo);
+      } catch (e) {
+        reasons.add(e.message === 'parse-error' ? 'parse-error' : 'selector-crash');
+      }
+      if (refs) {
+        for (const k of refs) {
+          if (deleted.has(k)) oldPath = true;
+          else if (live.has(k)) importer = true;
+        }
+      } else if ([...live].some((k) => sourceNamesModule(src, k))) importer = true;
+    }
+    if (oldPath) add('old-path', t);
+    if (importer) add('importer', t);
+  }
+  return { tagged, reasons: [...reasons] };
+}
+
+// D19: the map's `anyScriptModule` row — tests that scan the WHOLE scripts/ tree and so name no
+// module (the land registry noun lint). They select on any changed non-test scripts/ module.
+// Shape-checked here; a malformed row is rot (the guard test fails on the same function).
+export function anyScriptModuleTestsOf(map) {
+  const row = map?.anyScriptModule;
+  if (row === undefined) return [];
+  if (!row || typeof row !== 'object' || Array.isArray(row))
+    throw new Error('battery-test-map: "anyScriptModule" must be an object');
+  if (typeof row.why !== 'string' || !row.why.trim())
+    throw new Error('battery-test-map: "anyScriptModule" needs a "why" naming its evidence');
+  if (
+    !Array.isArray(row.tests) ||
+    row.tests.length === 0 ||
+    row.tests.some((t) => typeof t !== 'string' || !/^scripts\/.+\.test\.mjs$/.test(t))
+  )
+    throw new Error('battery-test-map: "anyScriptModule".tests must list scripts/**/*.test.mjs');
+  return [...row.tests];
+}
+
+// The map half of direct selection. Returns { tagged, reasons }. Every failure is a reason plus a
+// smaller contribution, never a throw and never "run everything".
+function directMappedTests(paths, map, { context, changed }) {
+  const tagged = [];
+  const reasons = new Set();
+  const onDisk = new Set((context.listTests?.() ?? []).map((t) => `${SCRIPTS_DIR}/${t}`));
+  const declare = (tier, t) => {
+    if (onDisk.has(t)) tagged.push({ tier, path: t });
+    else reasons.add('map-stale');
+  };
+  let keyOnly;
+  try {
+    keyOnly = keyOnlyGlobsOf(map);
+  } catch {
+    keyOnly = []; // an unreadable key-only list selects with every glob: over-run, never narrow
+    reasons.add('map-stale');
+  }
+  const data = map.dataDependencies ?? {};
+  const keys = new Set();
+  for (const p of paths) {
+    const dataTests = selectDataTriggeredTests([p], data, { keyOnly });
+    for (const t of dataTests) declare('declared', t);
+    if (!needsBatteryTestMap(p)) continue;
+    const hit = batteryTestMapEntryFor(p, map);
+    if (hit) keys.add(hit.key);
+    else if (dataTests.length === 0 && !keyOnlyCovers(p, data, keyOnly))
+      reasons.add('unmapped-path');
+  }
+  const via = new Set();
+  for (const key of keys) {
+    const e = map.paths[key];
+    for (const t of e.tests ?? []) declare('declared', t);
+    for (const g of e.groups ?? [])
+      for (const t of map.groups?.[g]?.tests ?? []) declare('declared', t);
+    for (const m of e.viaModules ?? []) via.add(m);
+  }
+  if (keys.size > 0) declare('declared', MAP_GUARD_TEST);
+  const viaKeys = new Set();
+  for (const m of via) {
+    const k = scriptModuleKey(m);
+    if (k !== null && context.readSource(k) != null) viaKeys.add(k);
+    else reasons.add('map-stale');
+  }
+  if (viaKeys.size > 0) {
+    const r = selectDirectTests({ changed: viaKeys, treeContext: context });
+    for (const c of r.tagged) tagged.push({ tier: 'importer', path: c.path });
+    for (const x of r.reasons) reasons.add(x);
+  }
+  if ([...changed].some((k) => !isTestFile(k))) {
+    let tests = [];
+    try {
+      tests = anyScriptModuleTestsOf(map);
+    } catch {
+      reasons.add('map-stale');
+    }
+    for (const t of tests) declare('declared', t);
+  }
+  return { tagged, reasons: [...reasons] };
+}
+
+// Unique (tier, path) pairs, sorted by path then tier name: a stable order for the tagged CLI and
+// for tests. The cap CLI dedupes a path to its best tier.
+function uniqueTagged(tagged) {
+  const seen = new Map();
+  for (const c of tagged) seen.set(`${c.path}\t${c.tier}`, c);
+  return [...seen.values()].sort((a, b) =>
+    a.path === b.path ? (a.tier < b.tier ? -1 : 1) : a.path < b.path ? -1 : 1,
+  );
+}
+
+function selectForDeltaDirect(
+  paths,
+  { map, allTests, readSource, basenameIndex, treeContext, smoke = [] },
+) {
+  const context =
+    treeContext ?? makeTreeContext({ readSource, basenameIndex, listTests: () => allTests });
+  const tagged = [];
+  const reasons = new Set();
+  const changed = changedScriptBasenames(paths);
+  if (changed.size > 0) {
+    const r = selectDirectTests({ changed, treeContext: context });
+    tagged.push(...r.tagged);
+    for (const x of r.reasons) reasons.add(x);
+  }
+  if (map && !(map instanceof Error)) {
+    const r = directMappedTests(paths, map, { context, changed });
+    tagged.push(...r.tagged);
+    for (const x of r.reasons) reasons.add(x);
+  } else if (paths.some(needsBatteryTestMap)) {
+    reasons.add('map-unavailable');
+  }
+  if (paths.some((p) => BATTERY_RUNNER_CONFIG.includes(p))) {
+    reasons.add('runner-config');
+    for (const s of smoke ?? []) tagged.push({ tier: 'smoke', path: s });
+  }
+  const unique = uniqueTagged(tagged);
+  const selected = [...new Set(unique.map((c) => c.path))].sort();
+  if (selected.length === 0 && reasons.size === 0)
+    reasons.add(changed.size === 0 ? 'no-scripts-module' : 'empty-selection');
+  const list = [...reasons].sort();
+  return { selected, tagged: unique, reasons: list, reason: list[0] };
+}
+
 // --- CLI --------------------------------------------------------------------
 
-export function main() {
+// A usage error (unknown --mode, --tagged under closure). Distinct from EXIT_RUN_FULL: it is a
+// broken CALLER, not a delta the selector could not scope — though, like every non-zero exit, a
+// closure-era caller still reads it as "run the full battery".
+export const EXIT_USAGE = 2;
+export const TAGGED_FLAG = '--tagged';
+
+// plan 4392: the delta CLI's flags. `--mode direct|closure` (or `--mode=…`, default direct),
+// `--tagged` (direct only). Returns { mode, tagged } or { error }.
+export function parseSelectorArgs(argv = []) {
+  let mode = DEFAULT_SELECTION_MODE;
+  let tagged = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--mode') {
+      mode = argv[i + 1];
+      i += 1;
+    } else if (a.startsWith('--mode=')) mode = a.slice('--mode='.length);
+    else if (a === TAGGED_FLAG) tagged = true;
+  }
+  if (!SELECTION_MODES.includes(mode))
+    return { error: `unknown --mode ${JSON.stringify(mode)} (expected direct or closure)` };
+  if (tagged && mode !== 'direct') return { error: '--tagged is a direct-mode flag' };
+  return { mode, tagged };
+}
+
+export function main(argv = process.argv.slice(2)) {
+  const opts = parseSelectorArgs(argv);
+  if (opts.error) {
+    console.error(`select-battery-tests: ${opts.error}`);
+    return EXIT_USAGE;
+  }
+  if (opts.mode === 'direct') return mainDirect(opts);
+  return mainClosure(argv);
+}
+
+// The selection a crashing or input-starved direct run still owes (D3): the selector's own test
+// file plus every changed battery test file the input names. Never reads the tree — the tree read
+// may be what crashed.
+export function directFallbackSelection(paths, reason) {
+  const tagged = [{ tier: 'declared', path: MAP_GUARD_TEST }];
+  for (const key of changedScriptBasenames(paths))
+    if (isTestFile(key)) tagged.push({ tier: 'changed-test', path: `${SCRIPTS_DIR}/${key}` });
+  const unique = uniqueTagged(tagged);
+  return {
+    selected: [...new Set(unique.map((c) => c.path))].sort(),
+    tagged: unique,
+    reasons: [reason],
+    reason,
+  };
+}
+
+// The lines of a changed-path list that are individually well-formed — what a bad-input direct
+// run can still honour (parseChangedList rejects the whole list on one bad line).
+function salvageChangedList(raw) {
+  const out = [];
+  for (const line of String(raw).split('\n')) {
+    try {
+      out.push(...parseChangedList(line));
+    } catch {
+      /* the malformed line contributes nothing */
+    }
+  }
+  return out;
+}
+
+function mainDirect(opts) {
+  let raw = '';
+  let inputReason = null;
+  try {
+    raw = readChangedListOrThrow();
+  } catch {
+    inputReason = 'stdin-unreadable';
+  }
+  let paths = [];
+  if (!inputReason) {
+    try {
+      paths = parseChangedList(raw);
+    } catch {
+      inputReason = 'bad-input';
+      paths = salvageChangedList(raw);
+    }
+  }
+  let map;
+  try {
+    loadCoordConfig(REPO_ROOT);
+    map = loadBatteryTestMap(SCRIPTS_DIR);
+  } catch (e) {
+    map = e instanceof Error ? e : new Error(String(e));
+  }
+  let skipLog = [];
+  try {
+    skipLog = readSkipLog(REPO_ROOT);
+  } catch (e) {
+    console.error(`select-battery-tests: ${e.message} — skip-log ignored, excluding nothing`);
+  }
+  let smoke = [];
+  try {
+    smoke = loadCoordConfig(REPO_ROOT).directTests?.smoke?.[BATTERY_SUITE] ?? [];
+  } catch {
+    smoke = []; // a smoke list is an addition, never load-bearing for the rest of the selection
+  }
+  let r;
+  if (inputReason) r = directFallbackSelection(paths, inputReason);
+  else {
+    try {
+      r = selectForDelta(paths, {
+        map,
+        treeContext: makeTreeContext({ scriptsDir: SCRIPTS_DIR }),
+        skipLog,
+        mode: 'direct',
+        smoke,
+      });
+    } catch (e) {
+      console.error(`select-battery-tests: ${e?.message ?? e}`);
+      r = directFallbackSelection(paths, 'selector-crash');
+    }
+  }
+  const o = directCliOutcome(r, opts);
+  for (const line of o.stderr) console.error(line);
+  if (o.stdout) console.log(o.stdout);
+  return o.exit;
+}
+
+// Pure render of a direct verdict: { exit: 0, stdout, stderr }. ALWAYS exit 0 (D3: direct mode
+// never asks for the full battery). `tagged` prints `<tier>\t<path>` lines only; otherwise the
+// selected paths one per line (uncapped), as closure mode prints them. An empty selection prints
+// nothing — it means "no battery test is direct to this delta", never "run everything".
+export function directCliOutcome(r, { tagged = false } = {}) {
+  const stderr = (r.reasons ?? []).map((x) => `# reason: ${x}`);
+  if (r.skipLogExcluded) {
+    stderr.push(
+      `select-battery-tests: skip-log excluded ${r.skipLogExcluded.length} file(s): ${r.skipLogExcluded.join(' ')}`,
+    );
+  }
+  if (tagged)
+    return {
+      exit: 0,
+      stdout: (r.tagged ?? []).map((c) => `${c.tier}\t${c.path}`).join('\n'),
+      stderr,
+    };
+  return { exit: 0, stdout: r.selected.join('\n'), stderr };
+}
+
+// Today's delta CLI, byte-for-byte: `--mode closure`.
+function mainClosure(argv) {
   let paths;
   try {
     paths = parseChangedList(readChangedListOrThrow());
@@ -1566,134 +2297,73 @@ export function main() {
     console.error(`select-battery-tests: ${e.message} — falling back to the full battery`);
     return EXIT_RUN_FULL;
   }
-  if (touchesExternalTree(paths)) {
-    console.error(
-      'select-battery-tests: delta touches a real-tree path battery tests read directly ' +
-        '(hook, backend, wiki, package manifest) — falling back to the full battery',
-    );
-    return EXIT_RUN_FULL;
+  // plan 4499: unavailable declarations cannot scope even the module half of a mixed delta.
+  let map;
+  try {
+    loadCoordConfig(REPO_ROOT);
+    map = loadBatteryTestMap(SCRIPTS_DIR);
+  } catch (e) {
+    map = e instanceof Error ? e : new Error(String(e));
   }
-  if (hasNestedScriptChange(paths)) {
-    // Name the path that actually triggered it, and describe the real reason rather than assuming
-    // the commonest one. The old wording said "a NESTED path that is not a .mjs module", which
-    // lies for the two unkeyable-MODULE cases (a `.mjs` under `__golden__`/`node_modules`, and a
-    // flat bracketed `scripts/[x].mjs`) and sent triage looking for a shell file that is not in (dangling-ok: illustrates the literal bracket chars SAFE_PATH_RX admits)
-    // the delta (/gpt-review round 2, finding 39a701).
-    const offenders = paths.filter(isUnkeyableScriptPath);
-    console.error(
-      'select-battery-tests: delta changes a scripts/ path this selector cannot turn into a ' +
-        'graph key — either a nested non-module (shell, JSON, a golden fixture), or a .mjs the ' +
-        'key rules exclude (under __golden__/node_modules, or outside the key charset). Nothing ' +
-        'can reach it through the closure, so the selection would silently omit it: falling back ' +
-        `to the full battery. Unkeyable: ${offenders.join(', ')}`,
-    );
-    return EXIT_RUN_FULL;
-  }
-
-  const changed = changedScriptBasenames(paths);
-  if (changed.size === 0) {
-    console.error(
-      'select-battery-tests: no scripts/**/*.mjs in the delta — falling back to the full battery',
-    );
-    return EXIT_RUN_FULL;
-  }
-
   // One tree, named once and handed to all three seams — the reader, the test list and the
   // basename index — so they cannot describe different checkouts (finding cluster c588f7).
-  const selected = selectTests({
-    changed,
-    allTests: listTestFiles(SCRIPTS_DIR),
-    readSource: makeReadSource(SCRIPTS_DIR),
-    basenameIndex: basenameIndexFor(SCRIPTS_DIR),
+  // plan 4669 S3: a malformed skip-log must never break a push — warn and exclude nothing.
+  let skipLog = [];
+  try {
+    skipLog = readSkipLog(REPO_ROOT);
+  } catch (e) {
+    console.error(`select-battery-tests: ${e.message} — skip-log ignored, excluding nothing`);
+  }
+  const r = selectForDelta(paths, {
+    map,
+    treeContext: makeTreeContext({ scriptsDir: SCRIPTS_DIR }),
+    skipLog,
+    mode: 'closure',
   });
-  if (selected.length === 0) {
-    console.error('select-battery-tests: empty selection — falling back to the full battery');
-    return EXIT_RUN_FULL;
+  const o = deltaCliOutcome(r);
+  for (const line of o.stderr) console.error(line);
+  if (o.exit === 0) console.log(o.stdout);
+  return o.exit;
+}
+
+// Pure render of the delta CLI's verdict: { exit, stdout, stderr: [lines] }. An empty selection
+// that the skip-log did NOT cause is impossible by construction (every other empty answer is a
+// `full` verdict), so it is treated as "cannot scope" — never as "run nothing".
+export function deltaCliOutcome(r) {
+  const stderr = [];
+  if (r.full) {
+    stderr.push(`select-battery-tests: ${r.full} — falling back to the full battery`);
+    return { exit: EXIT_RUN_FULL, stdout: '', stderr };
   }
-  console.log(selected.join('\n'));
-  return 0;
-}
-
-// `--exclude-ran <path>` (plan 2197): the optional second flag on the `--data-triggered` CLI,
-// naming the file of `scripts/<name>` paths the hook's OWN battery gate ran+passed this push (see
-// readExcludeRanFile). Absent when not given — `--data-triggered` with no `--exclude-ran` is a
-// complete, valid invocation (a data-only diff never has a scripts/ gate to dedup against).
-function parseExcludeRanPath(argv) {
-  const i = argv.indexOf('--exclude-ran');
-  return i === -1 ? null : (argv[i + 1] ?? null);
-}
-
-// `--data-triggered` mode (plan 2070 Group B): a SECOND, independent CLI contract over the
-// SAME stdin changed-path list — consults DATA_DEPENDENCY_MAP against the WHOLE list (not just
-// scripts/*.mjs), so it is meaningful even when the delta carries no scripts/*.mjs at all (the
-// exact shape main() above can never see, since the hook only invokes it on a scripts/*.mjs
-// diff). Exit 0 + the matched `scripts/<name>` paths on stdout when at least one test is
-// triggered; exit 1 (never EXIT_RUN_FULL — this contract has no "run everything" fallback,
-// only "run the mapped test or don't") when nothing matches. ANY exception below (a malformed
-// stdin list OR a future selectDataTriggeredTests/DATA_DEPENDENCY_MAP throw) fails SAFE in the
-// opposite direction from "skip": print every mapped test rather than silently running none —
-// the whole body is wrapped in ONE try/catch so a crash past the parse step can't slip through
-// to the top-level handler's EXIT_RUN_FULL(3), which this CLI's caller (scripts/hooks/pre-push.sh's `&&`
-// chain) reads identically to "nothing matched" and silently skips the gate (/sonnet-review
-// high finding — the exact silent-skip incident class plan 2070 exists to close).
-export function mainDataTriggered() {
-  let selected;
-  try {
-    // plan 2176: validate the map HERE, inside the fail-safe boundary — never at module load
-    // (see assertValidDataDependencyMap's docblock for why a top-level throw silently disables
-    // this very gate). An invalid entry lands in the catch below: loud stderr naming the bad
-    // glob, plus the every-mapped-test fallback, so the failure direction stays "over-run".
-    assertValidDataDependencyMap(DATA_DEPENDENCY_MAP);
-    selected = selectDataTriggeredTests(parseChangedList(readChangedListOrThrow()));
-  } catch (e) {
-    console.error(
-      `select-battery-tests --data-triggered: ${e.message} — cannot scope this delta, ` +
-        'falling back to every mapped test',
+  if (r.skipLogExcluded) {
+    stderr.push(
+      `select-battery-tests: skip-log excluded ${r.skipLogExcluded.length} file(s): ${r.skipLogExcluded.join(' ')}`,
     );
-    selected = toScriptPaths(Object.keys(DATA_DEPENDENCY_MAP));
   }
-  // plan 2197 (moved from .husky/pre-push's own grep -vxF set-difference, plan 2176 finding 1):
-  // drop whatever the scripts battery already ran+passed in THIS push. readExcludeRanFile fails
-  // safe to [] (missing path, unreadable file, no --exclude-ran at all) and never throws, so this
-  // can only ever narrow a selection that a green run in the SAME push already proved — never an
-  // unproven one. Its own try/catch (/sonnet-review high finding): a future edit here that DOES
-  // throw must fall back to the wider `selected` as computed above, not propagate past this
-  // function to the CLI's outer handler — which would exit EXIT_RUN_FULL(3), read by
-  // `scripts/hooks/pre-push.sh`'s `&&` chain as "nothing matched" and silently skip the whole gate, the
-  // exact incident class plan 2070 exists to close (mirrors the parse-step boundary above; a
-  // dedup failure narrows to "skip the optimization", never to "skip the gate").
-  try {
-    const ranFiles = readExcludeRanFile(parseExcludeRanPath(process.argv.slice(3)));
-    if (ranFiles.length > 0) {
-      const remaining = subtractRanFiles(selected, ranFiles);
-      if (remaining.length !== selected.length) {
-        console.error(
-          'select-battery-tests --data-triggered: data-dependency selection — dropping test ' +
-            `file(s) the scripts battery already ran green in this push (plan 2176 dedup); ` +
-            `remaining: ${remaining.join(' ')}`,
-        );
-      }
-      selected = remaining;
+  if (r.selected.length === 0) {
+    if (!r.skipLogExcluded) {
+      stderr.push('select-battery-tests: empty selection — falling back to the full battery');
+      return { exit: EXIT_RUN_FULL, stdout: '', stderr };
     }
-  } catch (e) {
-    console.error(
-      `select-battery-tests --data-triggered: --exclude-ran dedup failed (${e.message}) — ` +
-        'skipping the dedup, keeping the full selection (never narrows on an error path)',
-    );
+    return { exit: 0, stdout: '', stderr };
   }
-  if (selected.length === 0) return 1;
-  console.log(selected.join('\n'));
-  return 0;
+  return { exit: 0, stdout: r.selected.join('\n'), stderr };
 }
 
-// THE CLI ENTRY POINT, and the reason it is an export rather than logic inside the guard below:
-// this module has TWO modes, and a path-compat shim (plan 3962 Phase 2 left one at
-// scripts/select-battery-tests.mjs) can only reproduce what it can IMPORT. A shim calling `main`
-// alone silently routed `--data-triggered` into the DELTA selector, which answered "this delta
-// touches backend/, run the full battery" and the pre-push data-dependency gate never fired at
-// all. Guard and shim now call the same function, so the two invocation paths cannot diverge.
+// THE CLI ENTRY POINT. The path-compat shim (scripts/select-battery-tests.mjs, plan 3962 Phase 2)
+// imports `cliMain`, so the guard and the shim call the same function. Plan 4392 D6/T7 deleted the
+// `--data-triggered` mode with the pre-push data-dependency gate that was its only caller (its
+// exact-file declarations are tier-4 `declared` candidates of the direct selector now); a stale
+// caller is refused loudly instead of silently getting a delta selection.
 export function cliMain(argv = process.argv.slice(2)) {
-  return argv[0] === '--data-triggered' ? mainDataTriggered() : main();
+  if (argv[0] === '--data-triggered') {
+    console.error(
+      'select-battery-tests: --data-triggered was removed (plan 4392 D6); the direct selector ' +
+        "selects a data path's declared tests itself",
+    );
+    return EXIT_USAGE;
+  }
+  return main(argv);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

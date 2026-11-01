@@ -14,11 +14,23 @@ import {
   classifyBlocked,
   isShippedArchiveContent,
   makeArchiveIsShipped,
+  makeArchiveIsUndelivered,
+  readDeliveryFact,
+  isUndeliveredArchiveContent,
   ARCHIVE_COMPLETED_RX,
   STRIKETHROUGH_RX,
   BLOCKED_BY_LINE_RE,
   rewriteFirstBlockedByLine,
+  syncBlockedByMirror,
+  stripBlockedByMirror,
+  computeBlockedByMirror,
+  makePlanBasenameResolver,
+  blockedReasonFromText,
+  BLOCKED_REASON_MAX,
+  blockedByNamesPlan,
+  liveBlockedByLines,
 } from './blocked-by-lib.mjs';
+import { readFrontmatterKey, hasFrontmatterKey } from './build-index-lib.mjs';
 // plan 1836: queue-drain.mjs deliberately keeps its OWN copy of this regex rather
 // than importing from blocked-by-lib.mjs (queue-drain.mjs is adopted byte-identical
 // by the tandapp sibling, which does not adopt blocked-by-lib.mjs — see the comment
@@ -600,21 +612,6 @@ test('2378: the retired `**Blocked-by-plan:**` variant stays unmatched (anti-dri
 // IMPORT this module (it is tandapp-adopted byte-identical, blocked-by-lib is not), so it
 // carries a ported copy; this pins the two together.
 
-test('2378: plan-body-state`s BLOCKED_RX is BLOCKED_BY_LINE_RE + `\\n?`, byte-identical', async () => {
-  const src = readFileSync(new URL('./plan-body-state.mjs', import.meta.url), 'utf8');
-  const m = src.match(/const BLOCKED_RX =\s*(\/.*\/[gimsuy]*);/);
-  assert.ok(m, 'BLOCKED_RX literal not found in plan-body-state.mjs');
-  const literal = m[1];
-  const body = literal.slice(1, literal.lastIndexOf('/'));
-  const flags = literal.slice(literal.lastIndexOf('/') + 1);
-  assert.equal(
-    body,
-    `${BLOCKED_BY_LINE_RE.source}\\n?`,
-    'the ported drop regex drifted from the shared matcher',
-  );
-  assert.equal([...flags].sort().join(''), 'gim');
-});
-
 test('2378: dropBlockedBy removes every sanctioned declaration form the matcher accepts', async () => {
   const { dropBlockedBy } = await import('./plan-body-state.mjs');
   const forms = [
@@ -887,4 +884,413 @@ test('rewriteFirstBlockedByLine is frontmatter-scoped: a Blocked-by-shaped line 
     !/~~.*plan 999.*~~/.test(out),
     'the frontmatter decoy (plan 999) is never struck through',
   );
+});
+
+// ── plan 4324: the blockedBy / blockedReason frontmatter mirror ──────────────────────────────
+
+const MIRROR_PLANS = [
+  'docs/superpowers/plans/in-progress/4313-FABLE-Pipe-round2-fixes.md',
+  'docs/superpowers/plans/archive/4299-Pipe-stage63-capture-wix.md',
+  'docs/superpowers/plans/ready/4304-FABLE-Pipe-campaign-flag.md',
+  'docs/superpowers/plans/waiting-blocked/4252-FABLE-Pipe-se-oracle-gap.md',
+];
+const mirrorPlan = (blockedByLine, extraFm = '') =>
+  `---\nsummary: 'x'\nstage: specced\n${extraFm}---\n\n# Title\n\n` +
+  `> 🟩 **SEED-WRITE: NO** — tooling.\n\n` +
+  (blockedByLine == null ? '' : `**Blocked-by:** ${blockedByLine}\n\n`) +
+  `## Body\n\ntext\n`;
+const syncWb = (content, extra = {}) =>
+  syncBlockedByMirror(content, {
+    folder: 'waiting-blocked',
+    basename: '4252-FABLE-Pipe-se-oracle-gap.md',
+    planRels: MIRROR_PLANS,
+    ...extra,
+  });
+
+test('mirror: a Blocked-by line naming ONE plan id → one wikilink to its current basename', () => {
+  const r = syncWb(mirrorPlan('plan 4313 (round-2 fixes) — unblock: 4313 archived'));
+  assert.deepEqual(r.mirror.blockedBy, ['[[4313-FABLE-Pipe-round2-fixes]]']);
+  assert.deepEqual(r.mirror.unresolvedIds, []);
+  assert.match(r.content, /^blockedBy: \["\[\[4313-FABLE-Pipe-round2-fixes\]\]"\]$/m);
+  assert.match(
+    r.content,
+    /^blockedReason: "plan 4313 \(round-2 fixes\) — unblock: 4313 archived"$/m,
+  );
+  // the keys land INSIDE the frontmatter block, the body line is untouched
+  assert.equal(readFrontmatterKey(r.content, 'blockedBy'), '["[[4313-FABLE-Pipe-round2-fixes]]"]');
+  assert.ok(r.content.includes('**Blocked-by:** plan 4313 (round-2 fixes)'));
+  assert.equal(r.changed, true);
+});
+
+test('mirror: TWO plan ids → two wikilinks, sorted by id', () => {
+  const r = syncWb(mirrorPlan('plan 4313 and plan 4304 (the campaign flag)'));
+  assert.deepEqual(r.mirror.blockedBy, [
+    '[[4304-FABLE-Pipe-campaign-flag]]',
+    '[[4313-FABLE-Pipe-round2-fixes]]',
+  ]);
+  assert.match(
+    r.content,
+    /^blockedBy: \["\[\[4304-FABLE-Pipe-campaign-flag\]\]", "\[\[4313-FABLE-Pipe-round2-fixes\]\]"\]$/m,
+  );
+});
+
+test('mirror: ZERO plan ids (a pure external gate) → blockedBy is an EMPTY list, never omitted', () => {
+  const r = syncWb(mirrorPlan('the vendor API contract being signed'));
+  assert.deepEqual(r.mirror.blockedBy, []);
+  assert.match(r.content, /^blockedBy: \[\]$/m);
+  assert.match(r.content, /^blockedReason: "the vendor API contract being signed"$/m);
+});
+
+test('mirror: an ARCHIVED blocker resolves to its archive/ basename', () => {
+  const r = syncWb(mirrorPlan('plan 4299 (the Wix capture)'));
+  assert.deepEqual(r.mirror.blockedBy, ['[[4299-Pipe-stage63-capture-wix]]']);
+});
+
+test('mirror: a blocker id no tracked plan claims is NOT emitted (plan 4357) but reported unresolved', () => {
+  const r = syncWb(mirrorPlan('plan 9876 and plan 4313'));
+  assert.deepEqual(r.mirror.blockedBy, ['[[4313-FABLE-Pipe-round2-fixes]]']);
+  assert.deepEqual(r.mirror.unresolvedIds, ['9876']);
+});
+
+test('mirror: a pass id (20260929-f1453a) never becomes a wikilink (plan 4357, the 4347 entry)', () => {
+  const r = syncWb(mirrorPlan('plan 4313 lands; resume pass 20260929-f1453a from the branch'));
+  assert.deepEqual(r.mirror.blockedBy, ['[[4313-FABLE-Pipe-round2-fixes]]']);
+  assert.deepEqual(r.mirror.unresolvedIds, ['20260929']);
+  assert.doesNotMatch(r.content, /20260929\]\]/);
+});
+
+test('mirror: a line naming no real plan mirrors an empty blockedBy list', () => {
+  const r = syncWb(mirrorPlan('origin/master red on rule 35a, pass 20260929-abc'));
+  assert.deepEqual(r.mirror.blockedBy, []);
+});
+
+// ── plan 4357: blockedByNamesPlan ────────────────────────────────────────────────────────────
+
+const REAL = new Set(['4313', '4345', '4252']);
+const isReal = (id) => REAL.has(id);
+
+test('blockedByNamesPlan: zero ids, a condition-only line, empty/undefined → false', () => {
+  assert.equal(blockedByNamesPlan('master is red on frontend rule 35a', isReal), false);
+  assert.equal(blockedByNamesPlan('', isReal), false);
+  assert.equal(blockedByNamesPlan(undefined, isReal), false);
+});
+
+test('blockedByNamesPlan: one id, two ids → true', () => {
+  assert.equal(blockedByNamesPlan('plan 4345 lands', isReal), true);
+  assert.equal(blockedByNamesPlan('4313 + 4345', isReal), true);
+});
+
+test('blockedByNamesPlan: an id that resolves to no plan does NOT count (typo / pass id)', () => {
+  assert.equal(blockedByNamesPlan('plan 9876 lands', isReal), false);
+  assert.equal(blockedByNamesPlan('resume pass 20260929-f1453a', isReal), false);
+  assert.equal(blockedByNamesPlan('plan 9876 and plan 4345', isReal), true);
+});
+
+test("blockedByNamesPlan: the plan's own id alone does not count", () => {
+  assert.equal(blockedByNamesPlan('plan 4252 itself', isReal, '4252'), false);
+  assert.equal(blockedByNamesPlan('plan 4252 and plan 4345', isReal, '4252'), true);
+});
+
+test('blockedByNamesPlan: an id plus condition text → true', () => {
+  assert.equal(
+    blockedByNamesPlan('plan 4345 lands, then master green on standing-rules-sanity', isReal),
+    true,
+  );
+});
+
+test('blockedByNamesPlan: agrees with referencedBlockerIds on the same text (one extractor)', () => {
+  for (const text of ['plan 4345 lands', 'master red', '4313 + 4345', 'plan 9876']) {
+    assert.equal(
+      blockedByNamesPlan(text, isReal),
+      referencedBlockerIds(`**Blocked-by:** ${text}\n`, isReal).length > 0,
+    );
+  }
+});
+
+test('makePlanBasenameResolver.has: true for a claimed id (ambiguous included), false otherwise', () => {
+  const r = makePlanBasenameResolver([
+    'docs/superpowers/plans/ready/4313-A.md',
+    'docs/superpowers/plans/archive/4313-B.md',
+  ]);
+  assert.equal(r.has('4313'), true);
+  assert.equal(r('4313'), null);
+  assert.equal(r.has('9999'), false);
+});
+
+test('mirror: an id claimed by two DIFFERENT basenames is ambiguous → unresolved, never guessed', () => {
+  const r = syncWb(mirrorPlan('plan 4313'), {
+    planRels: [...MIRROR_PLANS, 'docs/superpowers/plans/archive/4313-Other-dup.md'],
+  });
+  assert.deepEqual(r.mirror.blockedBy, ['[[4313]]']);
+  assert.deepEqual(r.mirror.unresolvedIds, ['4313']);
+});
+
+test('mirror: the plan never lists ITSELF, and struck ids never extract', () => {
+  const r = syncWb(mirrorPlan('~~plan 4304~~ plan 4313 (4252 reruns after)'));
+  assert.deepEqual(r.mirror.blockedBy, ['[[4313-FABLE-Pipe-round2-fixes]]']);
+  assert.doesNotMatch(r.mirror.blockedReason, /~~|4304/);
+});
+
+test('mirror: blockedReason strips emphasis, collapses whitespace, caps at 160 code points', () => {
+  const long = `plan 4313 **must** land — ${'x'.repeat(300)}`;
+  const r = syncWb(mirrorPlan(long));
+  const reason = r.mirror.blockedReason;
+  assert.equal(Array.from(reason).length, BLOCKED_REASON_MAX);
+  assert.ok(reason.endsWith('…'));
+  assert.ok(reason.startsWith('plan 4313 must land'));
+  // an emoji straddling the cap is never split into a lone surrogate
+  const emoji = blockedReasonFromText('🟥'.repeat(200));
+  assert.equal(Array.from(emoji).length, BLOCKED_REASON_MAX);
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(emoji));
+});
+
+test('mirror: the frontmatter quoting survives quotes and backslashes (valid JSON scalar)', () => {
+  const r = syncWb(mirrorPlan('plan 4313 ("the \\ fix")'));
+  const line = r.content.split('\n').find((l) => l.startsWith('blockedReason: '));
+  assert.equal(JSON.parse(line.slice('blockedReason: '.length)), 'plan 4313 ("the \\ fix")');
+});
+
+test('mirror: idempotent — a second sync of the synced content changes nothing', () => {
+  const once = syncWb(mirrorPlan('plan 4313')).content;
+  const twice = syncWb(once);
+  assert.equal(twice.changed, false);
+  assert.equal(twice.content, once);
+});
+
+test('mirror: STRIPPED when the plan is outside waiting-blocked/ (move out)', () => {
+  const synced = syncWb(mirrorPlan('plan 4313')).content;
+  for (const folder of [
+    'ready',
+    'in-progress',
+    'pending-approval',
+    'waiting-operator',
+    'archive',
+  ]) {
+    const r = syncBlockedByMirror(synced, { folder, planRels: MIRROR_PLANS });
+    assert.equal(r.mirror, null, folder);
+    assert.equal(hasFrontmatterKey(r.content, 'blockedBy'), false, folder);
+    assert.equal(hasFrontmatterKey(r.content, 'blockedReason'), false, folder);
+    assert.ok(r.content.includes('**Blocked-by:** plan 4313'), 'body line untouched');
+  }
+  assert.equal(stripBlockedByMirror(synced), mirrorPlan('plan 4313'));
+});
+
+test('mirror: STRIPPED from a waiting-blocked/ plan whose Blocked-by line was removed', () => {
+  const synced = syncWb(mirrorPlan('plan 4313')).content;
+  const lineGone = synced.replace('**Blocked-by:** plan 4313\n\n', '');
+  const r = syncWb(lineGone);
+  assert.equal(r.mirror, null);
+  assert.equal(r.content, mirrorPlan(null));
+});
+
+test('mirror: a waiting-blocked/ plan whose only line self-declares cleared carries no mirror', () => {
+  for (const line of [
+    'none — 4313 landed 2026-09-28 (merge abc).',
+    'RESOLVED — plan 4313 archived',
+    '~~plan 4313~~ CLEARED 2026-09-28',
+    '~~plan 4313 (the fix)~~',
+  ]) {
+    assert.equal(syncWb(mirrorPlan(line)).mirror, null, line);
+  }
+  // …but a later LIVE line on the same body still mirrors
+  const stacked = mirrorPlan('none — 4299 landed').replace(
+    '## Body',
+    '**Blocked-by:** plan 4313\n\n## Body',
+  );
+  assert.deepEqual(syncWb(stacked).mirror.blockedBy, ['[[4313-FABLE-Pipe-round2-fixes]]']);
+});
+
+test('mirror: a strip never fabricates a frontmatter block; a category subfolder is its status', () => {
+  const bare = '# Title\n\n**Blocked-by:** plan 4313\n';
+  assert.equal(syncBlockedByMirror(bare, { folder: 'ready' }).content, bare);
+  // the caller passes the STATUS folder; plan-listing thunk is only read when a mirror is written
+  let listed = 0;
+  const r = syncBlockedByMirror(mirrorPlan('plan 4313'), {
+    folder: 'ready',
+    planRels: () => {
+      listed++;
+      return MIRROR_PLANS;
+    },
+  });
+  assert.equal(r.changed, false);
+  assert.equal(listed, 0, 'a strip must not list the plan corpus');
+});
+
+test('mirror: CRLF bodies round-trip CRLF', () => {
+  const crlf = mirrorPlan('plan 4313').replace(/\n/g, '\r\n');
+  const out = syncWb(crlf).content;
+  assert.ok(out.includes('\r\nblockedBy: '));
+  assert.ok(!/[^\r]\n/.test(out), 'no bare LF introduced');
+});
+
+test('mirror: computeBlockedByMirror is null outside waiting-blocked and resolves lazily', () => {
+  assert.equal(computeBlockedByMirror(mirrorPlan('plan 4313'), { folder: 'ready' }), null);
+  const resolved = [];
+  const m = computeBlockedByMirror(mirrorPlan('plan 4313'), {
+    folder: 'waiting-blocked',
+    resolveBasename: (id) => (resolved.push(id), null),
+  });
+  assert.deepEqual(resolved, ['4313']);
+  assert.deepEqual(m.blockedBy, ['[[4313]]']);
+});
+
+test('makePlanBasenameResolver: ignores a dateless legacy basename and non-.md paths', () => {
+  const resolve = makePlanBasenameResolver([
+    'docs/superpowers/plans/archive/2026-05-17-legacy.md',
+    'docs/superpowers/plans/_dashboard.base',
+    'docs/superpowers/plans/ready/4304-FABLE-Pipe-campaign-flag.md',
+  ]);
+  assert.equal(resolve('2026'), null);
+  assert.equal(resolve('4304'), '4304-FABLE-Pipe-campaign-flag');
+});
+
+test('mirror: hand-duplicated mirror keys collapse to ONE line each (gpt-review 2b6208)', () => {
+  const dup = mirrorPlan(
+    'plan 4313',
+    'blockedBy: ["[[4313-FABLE-Pipe-round2-fixes]]"]\nblockedBy: ["[[stale]]"]\n' +
+      'blockedReason: "plan 4313"\nblockedReason: "stale"\n',
+  );
+  const r = syncWb(dup);
+  assert.equal(r.changed, true, 'a stale duplicate is drift even when the first copy matches');
+  assert.equal((r.content.match(/^blockedBy:/gm) || []).length, 1);
+  assert.equal((r.content.match(/^blockedReason:/gm) || []).length, 1);
+  assert.doesNotMatch(r.content, /stale/);
+  assert.equal(syncWb(r.content).changed, false, 'idempotent after the collapse');
+  // and a strip removes EVERY copy
+  const stripped = syncBlockedByMirror(dup, { folder: 'ready' }).content;
+  assert.doesNotMatch(stripped, /^blocked(By|Reason):/m);
+});
+
+// ── plan 4324: phantom-blocker shapes the shared extractor now ignores ──────────────────────
+// The frontmatter mirror made these visible as wrong links; the fix is in the ONE extractor
+// (idsFromLines → referencedBlockerIds / classifyBlocked), not a mirror-only variant.
+const idsOf = (line) => referencedBlockerIds(`**Blocked-by:** ${line}\n`, () => true);
+
+test('extractor: the real reference forms still count', () => {
+  assert.deepEqual(idsOf('plan 4313'), ['4313']);
+  assert.deepEqual(idsOf('plans 4320 and 4321'), ['4320', '4321']);
+  assert.deepEqual(idsOf('4249 landing'), ['4249']);
+  assert.deepEqual(idsOf('#4313'), ['4313']);
+  assert.deepEqual(idsOf('plan-4313'), ['4313']);
+  assert.deepEqual(idsOf('4313-FABLE-Pipe-round2-fixes'), ['4313']);
+  assert.deepEqual(idsOf('1551/1552/1554 ready'), ['1551', '1552', '1554']);
+  assert.deepEqual(idsOf('plan 2026 lands'), ['2026'], 'a bare 2026 with no date context is an id');
+});
+
+test('extractor: a number inside a letter-led hyphen/slash-joined name is NOT a plan id', () => {
+  // plan 4288's real line: its own branch name used to read back as "blocked by 4281"
+  assert.deepEqual(
+    idsOf(
+      'plan 4320 and plan 4321 — unblock: both land → adopt branch ' +
+        'worktree-4288-FABLE-DQ-se-rerun-4281-booking-twin-cohort, rerun the roster',
+    ),
+    ['4320', '4321'],
+  );
+  assert.deepEqual(idsOf('plan 4313, see docs/superpowers/plans/ready/4299-x.md and record-087'), [
+    '4313',
+  ]);
+  assert.deepEqual(idsOf('plan 4304 — unblock: 4304 lands on origin/master'), ['4304']);
+  // …the same inside a parenthetical (the basename cue no longer grounds a branch-embedded id)
+  assert.deepEqual(idsOf('plan 4299 (lives on its branch worktree-4299-Pipe-x-4281-y)'), ['4299']);
+});
+
+test('extractor: a 19xx/20xx year inside a calendar date is NOT a plan id', () => {
+  for (const line of [
+    'plan 4304 — run batch 1 before 31 October 2026',
+    'plan 4323 landed — run task 2 in October 2026 or task 3 on/after 2026-11-01',
+    'plan 4304 in Oct. 2026',
+    'plan 4304 (2026 oktober)',
+    'plan 4304 due 28/09/2026',
+    'plan 4304 due 2026/09',
+    'plan 4304 due 2026-09',
+    'plan 4304, Sept 30, 2026',
+  ]) {
+    assert.deepEqual(idsOf(line), [line.match(/^plan (\d+)/)[1]], line);
+  }
+});
+
+test('extractor: classifyBlocked stops treating branch/date numerals as blockers', () => {
+  const content = `**Blocked-by:** plan 4320 — adopt branch worktree-4288-x-4281-y before October 2026\n`;
+  const statusOf = (id) => ({ 4320: 'ready', 4281: 'ready', 2026: 'archive' })[id] ?? null;
+  const c = classifyBlocked(content, statusOf, '4288', () => true);
+  assert.deepEqual(c.ids, ['4320']);
+  assert.deepEqual(c.openIds, ['4320']);
+});
+
+// ── plan 4357 review round 1 (5fb9ff / b386e1) ───────────────────────────────────────────────
+
+test('blockedByNamesPlan: an ARRAY is judged line by line (a numeral closing a paren opened on the previous line counts, as in the promoter)', () => {
+  assert.equal(blockedByNamesPlan(['waits (cue', '4345 lands)'], isReal), true);
+  // keep-the-old-case: a plain string and a condition-only array still behave
+  assert.equal(blockedByNamesPlan('plan 4345 lands', isReal), true);
+  assert.equal(blockedByNamesPlan(['master is red', 'still red'], isReal), false);
+});
+
+test('liveBlockedByLines: drops cleared / fully-struck lines, keeps live ones; [] when no line', () => {
+  const c = (...ls) =>
+    `---\nsummary: x\n---\n\n${ls.map((l) => `**Blocked-by:** ${l}`).join('\n')}\n\nBody.\n`;
+  assert.deepEqual(liveBlockedByLines(c('none — 4345 landed')), []);
+  assert.deepEqual(liveBlockedByLines(c('~~4345~~')), []);
+  assert.deepEqual(liveBlockedByLines(c('plan 4345 lands', 'none — x')), ['plan 4345 lands']);
+  assert.deepEqual(liveBlockedByLines('no line here'), []);
+});
+
+// plan 4502 S1/S3: the land spine's objective delivery fact. An archive whose land was recorded
+// `delivery: not-delivered` (a 🟥 SEED-WRITE plan whose merge touched no seed path) is NOT
+// shipped, even though done-worktree stamped it ✅ COMPLETED; a `delivered` archive and a LEGACY
+// archive (no key at all) keep today's meaning.
+const DELIVERY_ARCHIVE = (fact) =>
+  `---\nsummary: 'x'\n${fact ? `delivery: ${fact}\n` : ''}---\n\n` +
+  `**Status:** ✅ COMPLETED — archived 2026-10-04 (done-worktree).\n`;
+
+test('plan 4502: isShippedArchiveContent — a not-delivered archive is not shipped; delivered and legacy are', () => {
+  assert.equal(isShippedArchiveContent(DELIVERY_ARCHIVE('not-delivered')), false);
+  assert.equal(isShippedArchiveContent(DELIVERY_ARCHIVE('delivered')), true);
+  assert.equal(isShippedArchiveContent(DELIVERY_ARCHIVE(null)), true, 'legacy: no key = shipped');
+  // the fact never upgrades an archive that lacks the COMPLETED stamp
+  assert.equal(
+    isShippedArchiveContent('---\ndelivery: delivered\n---\n\n**Status:** 🗄️ SUPERSEDED.\n'),
+    false,
+  );
+});
+
+test('plan 4502: readDeliveryFact reads only the two spine-written values; anything else is legacy (null)', () => {
+  assert.equal(readDeliveryFact(DELIVERY_ARCHIVE('not-delivered')), 'not-delivered');
+  assert.equal(readDeliveryFact(DELIVERY_ARCHIVE('delivered')), 'delivered');
+  assert.equal(readDeliveryFact(DELIVERY_ARCHIVE(null)), null);
+  assert.equal(readDeliveryFact(DELIVERY_ARCHIVE('maybe')), null);
+  // a body line spelled like the key is not frontmatter
+  assert.equal(readDeliveryFact('# x\n\ndelivery: not-delivered\n'), null);
+  assert.equal(isUndeliveredArchiveContent(DELIVERY_ARCHIVE('not-delivered')), true);
+  assert.equal(isUndeliveredArchiveContent(DELIVERY_ARCHIVE(null)), false);
+  // plan 4502 review: `unverified` (the project could not establish delivery) fails closed
+  assert.equal(readDeliveryFact(DELIVERY_ARCHIVE('unverified')), 'unverified');
+  assert.equal(isUndeliveredArchiveContent(DELIVERY_ARCHIVE('unverified')), true);
+  assert.equal(isShippedArchiveContent(DELIVERY_ARCHIVE('unverified')), false);
+});
+
+test('plan 4502: makeArchiveIsShipped / makeArchiveIsUndelivered route through the recorded fact', () => {
+  const relById = new Map([
+    ['3945', 'archive/3945.md'],
+    ['3946', 'archive/3946.md'],
+    ['3947', 'archive/3947.md'],
+  ]);
+  const contents = {
+    'archive/3945.md': DELIVERY_ARCHIVE('not-delivered'),
+    'archive/3946.md': DELIVERY_ARCHIVE('delivered'),
+    'archive/3947.md': DELIVERY_ARCHIVE(null),
+  };
+  const isShipped = makeArchiveIsShipped(relById, (rel) => contents[rel]);
+  const isUndelivered = makeArchiveIsUndelivered(relById, (rel) => contents[rel]);
+  assert.deepEqual(['3945', '3946', '3947'].map(isShipped), [false, true, true]);
+  assert.deepEqual(['3945', '3946', '3947', '9999'].map(isUndelivered), [
+    true,
+    false,
+    false,
+    false,
+  ]);
+  const throwing = makeArchiveIsUndelivered(relById, () => {
+    throw new Error('ENOENT');
+  });
+  assert.equal(throwing('3945'), false, 'an unreadable archive never routes a dependent');
 });

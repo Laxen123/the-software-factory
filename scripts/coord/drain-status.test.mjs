@@ -13,21 +13,25 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { makeNoRepoRoot } from '../test-helpers/no-repo-root.mjs';
+import { DRAIN_STATUS_PATH_RX } from './compute-push-diff.mjs';
 import {
   DRAIN_STATUS_REF_GLOB,
+  main,
   buildStatusPayload,
   clearDrainStatus,
   parseStatusHeads,
   parseStatusPayload,
   planIdFromSlug,
   countHeldCommits,
-  assertNoFlagShapedValues,
   readDrainStatuses,
   statusBranchFor,
   statusPathFor,
   statusRefFor,
   writeDrainStatus,
+  parseGateWalls,
 } from './drain-status.mjs';
 
 const SLUG = '3595-SOL-Infra-recurring-oneoff-archive-sweep';
@@ -36,6 +40,84 @@ const SHA_PREV = 'b'.repeat(40);
 const SHA_BLOB = 'c'.repeat(40);
 const SHA_TREE = 'd'.repeat(40);
 const SHA_COMMIT = 'e'.repeat(40);
+
+const WALL_LOG = [
+  '2026-10-09T01:00:00Z branch=work gate=old result=pass dur_s=99 sel=full',
+  '2026-10-09T02:00:00Z branch=work gate=pytest result=pass dur_s=312 sel=full',
+  '2026-10-09T02:01:00Z branch=other gate=foreign result=pass dur_s=9 sel=full',
+  '2026-10-09T02:02:00Z branch=work gate=battery result=fail dur_s=140 sel=full',
+  '2026-10-09T02:03:00Z branch=work gate=battery result=pass dur_s=12 sel=full',
+  '2026-10-09T02:03:30Z branch=work gate=unknown result=pass dur_s=20 sel=full',
+  '2026-10-09T02:04:00Z branch=work gate=unknown result=fail dur_s=unknown sel=full',
+  '2026-10-09T02:05:00Z branch=work gate=deploy result=pass dur_s=40 sel=full phase=deploy',
+  '# malformed trailing line',
+].join('\n');
+
+test('parseGateWalls: latest push block on this branch, latest gate wins', () => {
+  assert.deepEqual(parseGateWalls(WALL_LOG, 'work'), {
+    gateWalls: { battery: 12, pytest: 312 },
+    gateWallsAt: '2026-10-09T02:04:00.000Z',
+  });
+  assert.equal(parseGateWalls(WALL_LOG, 'absent'), null);
+});
+
+test('parseGateWalls: tolerates old rows, phase=prep rows and hook rows carrying sha= and reason= (plan 4669 T7)', () => {
+  const log = [
+    // old row: no phase/sha/reason
+    '2026-10-09T02:00:00Z branch=work gate=pytest result=pass dur_s=312 sel=full',
+    // prep row (another writer): must be ignored, never counted as push cost
+    '2026-10-09T02:01:00Z branch=work gate=build result=pass dur_s=500 sel=full phase=prep',
+    // new hook rows: sha= always, reason= on FULL verdicts, failed= still last
+    '2026-10-09T02:02:00Z branch=work gate=scripts-battery result=pass dur_s=77 sel=full sha=abc123def456 reason=selector-failed',
+    '2026-10-09T02:03:00Z branch=work gate=mobile-gate result=pass dur_s=21 sel=n/a sha=abc123def456',
+    '2026-10-09T02:04:00Z branch=work gate=data-dependency result=fail dur_s=3 sel=full sha=abc123def456 reason=forced failed=a.test.mjs',
+  ].join('\n');
+  assert.deepEqual(parseGateWalls(log, 'work'), {
+    gateWalls: { pytest: 312, 'scripts-battery': 77, 'mobile-gate': 21, 'data-dependency': 3 },
+    gateWallsAt: '2026-10-09T02:04:00.000Z',
+  });
+});
+
+test('writeDrainStatus: injected telemetry is additive and keeps heartbeat-only path', () => {
+  const root = makeNoRepoRoot('drain-walls-');
+  try {
+    const logPath = join(root, 'telemetry.log');
+    writeFileSync(logPath, WALL_LOG);
+    writeFileSync(join(root, 'gate-outcome-telemetry.log'), WALL_LOG);
+    let published;
+    const { calls, _git } = recordingGit([
+      [(a) => a[0] === 'hash-object', SHA_BLOB],
+      [(a) => a[0] === 'rev-parse' && a[1] === '--abbrev-ref', 'work'],
+      [(a) => a[0] === 'rev-parse' && a[1] === '--git-common-dir', root],
+    ]);
+    const seam = (dir, args, opts) => {
+      if (args[0] === 'hash-object') published = JSON.parse(readFileSync(args[2], 'utf8'));
+      return _git(dir, args, opts);
+    };
+    for (const telemetryLogPath of [logPath, undefined, join(root, 'missing'), root]) {
+      const r = writeDrainStatus(
+        root,
+        SLUG,
+        { branch: 'work' },
+        {
+          _git: seam,
+          telemetryLogPath,
+        },
+      );
+      assert.match(r.path, DRAIN_STATUS_PATH_RX);
+      if (telemetryLogPath === logPath || telemetryLogPath === undefined) {
+        assert.deepEqual(published.gateWalls, { battery: 12, pytest: 312 });
+        assert.equal(published.gateWallsAt, '2026-10-09T02:04:00.000Z');
+      } else {
+        assert.equal('gateWalls' in published, false);
+        assert.equal('gateWallsAt' in published, false);
+      }
+    }
+    assert.equal(calls.filter((a) => a[0] === 'push').length, 4);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('naming: the slug decides the path, the branch and the ref', () => {
   assert.equal(statusPathFor(SLUG), `.drain-status/${SLUG}.json`);
@@ -440,15 +522,27 @@ test('countHeldCommits: counts what this sandbox holds unpushed, and is ADVISORY
   );
 });
 
-test('assertNoFlagShapedValues: a flag-shaped value is REFUSED, not published (round 3)', () => {
-  // `requireValues` does not cover this shape: `--blocked-on --session cse_x` is a MISSING value,
-  // but the shared parser consumes the next token, so the run published `blockedOn: "--session"` —
-  // a heartbeat naming a gate that does not exist, written by an unattended drain with nobody
-  // watching to notice. Reproduced live before this guard existed.
+test('CLI refuses a flag-shaped value before publishing (plan 5394)', () => {
   assert.throws(
-    () => assertNoFlagShapedValues({ 'blocked-on': '--session' }),
+    () => main(['write', '5394-test', '--blocked-on', '--session', 'cse_x']),
     /--blocked-on was given the flag-shaped value/,
   );
-  assert.doesNotThrow(() => assertNoFlagShapedValues({ 'blocked-on': 'scripts-battery' }));
-  assert.doesNotThrow(() => assertNoFlagShapedValues({ note: 'a note - with a dash' }));
+});
+
+test('review e586f6 accepts a single-dash note before checking write operands', () => {
+  // Missing slug stops before any publication; reaching that check proves argv acceptance.
+  assert.throws(() => main(['write', '--note', '- stalled: CI red']), /write needs a <slug>/);
+});
+
+test('review 13e031 refuses negative held commits through the CLI', () => {
+  assert.throws(
+    () => main(['write', '--held-commits', '-3']),
+    /--held-commits is outside min\/max bounds/,
+  );
+});
+
+test('review 13e031 accepts zero and positive held commits before checking write operands', () => {
+  for (const value of ['0', '4']) {
+    assert.throws(() => main(['write', '--held-commits', value]), /write needs a <slug>/);
+  }
 });

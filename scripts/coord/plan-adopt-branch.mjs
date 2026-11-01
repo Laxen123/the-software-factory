@@ -47,17 +47,17 @@
 // an execution branch for a plan id", including its id-canonicalisation discipline.
 
 import { readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // Review fix (plan 3111 round 2, findings 1/13): THE shared atomic replace — never a local
 // temp+rename. See the write site for what the hand-rolled copy was missing.
 import { atomicWriteTextSync } from './atomic-write.mjs';
+import { readPlanSnapshot, planStoreWrite, timedPhase } from './plan-store-ref.mjs';
 import {
   claimedIdOfBasename,
-  escapeRegex,
-  frontmatterEnd,
   readFrontmatterScalar,
   upsertFrontmatterKey,
+  removeFrontmatterKey,
 } from './build-index-lib.mjs';
 import { canonicalPlanId } from './batch-paths.mjs';
 import {
@@ -101,26 +101,8 @@ export function planIdFromBasename(basename) {
   return raw ? canonicalPlanId(raw) : null;
 }
 
-// The DELETE twin of build-index-lib's `upsertFrontmatterKey`, written here rather than there
-// because this axis is its only consumer today (promote it to the shared module the moment a
-// second one appears). It reuses that module's OWN fence rule (`frontmatterEnd`) and key regex
-// shape (`^key:`, so a no-space `key:value` line is matched) instead of a second literal — the
-// exact drift `stripFrontmatter`'s header documents as bug 2 of plan 2368. Removes the FIRST
-// matching line only, mirroring upsert's own first-match semantics; EOL-aware for the same
-// reason (plan 1328's CRLF round-trip).
-export function removeFrontmatterKey(content, key) {
-  const eol = content.includes('\r\n') ? '\r\n' : '\n';
-  const lines = content.split(/\r?\n/);
-  const end = frontmatterEnd(lines);
-  if (end === -1) return content;
-  const rxKey = new RegExp(`^${escapeRegex(key)}:`);
-  for (let i = 1; i < end; i++) {
-    if (!rxKey.test(lines[i])) continue;
-    lines.splice(i, 1);
-    return lines.join(eol);
-  }
-  return content;
-}
+// Plan 4828: keep the existing import path while sharing the remover.
+export { removeFrontmatterKey } from './build-index-lib.mjs';
 
 // The stamp decision, PURE: plan body + the execution branches origin carries for its id →
 // { content, action, branch, branches }. `branches` is the caller's already-resolved list, so
@@ -199,16 +181,29 @@ export function resolveAdoptBranchNames(entries, content) {
   };
 }
 
+// `content` (plan 5476 T3): a writer that is assembling its OWN commit (move-plan, which has no
+// checkout) passes the pending body it is about to publish. The decision is then made on THAT
+// body, nothing is read (no snapshot, no file) and nothing is written: the result carries the
+// stamped body as `content` and the caller's commit publishes it. `planPath` must still name the
+// plan (its basename carries the id); a repo-relative destination path is what move-plan passes.
 export function syncAdoptBranchStamp(
   mainDir,
   planPath,
-  { lsRemote = originExecutedPlanIds, log = console.error } = {},
+  {
+    lsRemote = originExecutedPlanIds,
+    log = console.error,
+    readSnapshot = readPlanSnapshot,
+    content: pending,
+  } = {},
 ) {
   const basename = String(planPath).split(/[\\/]/).pop();
   const id = planIdFromBasename(basename);
+  const pendingMode = typeof pending === 'string';
+  const withContent = (result, body = pending) =>
+    pendingMode ? { ...result, content: body } : result;
   // A legacy date-slugged or otherwise id-less plan has no execution-branch namespace to
   // compare against — silently nothing to do, exactly as the oracle's own gate treats it.
-  if (!id) return { action: 'noop', branch: null, branches: [] };
+  if (!id) return withContent({ action: 'noop', branch: null, branches: [] });
 
   // Review fix (plan 3111, round-1 finding 18 then round-2 finding 14 — both CONFIRMED):
   // a caller that syncs SEVERAL plans in one pass (done-worktree's promoteWaitingBlocked can
@@ -220,7 +215,7 @@ export function syncAdoptBranchStamp(
   // means "origin unreadable" (change nothing), never "no branches found".
   let map = null;
   try {
-    map = lsRemote(mainDir);
+    map = timedPhase('adoptScan', () => lsRemote(mainDir));
   } catch (e) {
     map = null;
     log(`plan-adopt-branch: WARNING — origin read threw (${e?.message || e}).`);
@@ -231,34 +226,38 @@ export function syncAdoptBranchStamp(
         `adoptBranch stamp is left EXACTLY as it is (nothing stamped, nothing stripped). Re-run ` +
         `\`node scripts/plan-adopt-branch.mjs ${id}\` once connectivity is back.`,
     );
-    return { action: 'unavailable', branch: null, branches: [] };
+    return withContent({
+      action: 'unavailable',
+      cause: 'origin-unreachable',
+      branch: null,
+      branches: [],
+    });
+  }
+  // The pending body is decided on directly: nothing to read, and the caller's commit writes.
+  if (pendingMode) {
+    const d = decideAdoptStamp(id, map, pending, log);
+    return withContent(d.result, d.content ?? pending);
   }
 
   const abs = isAbsolute(planPath) ? planPath : join(mainDir, planPath);
+  let snapshot;
+  const rel = relative(mainDir, abs).replace(/\\/g, '/');
   let content;
   try {
-    content = readFileSync(abs, 'utf8');
+    snapshot = readSnapshot(mainDir);
+    content = snapshot.source === 'plans' ? snapshot.io.read(rel) : readFileSync(abs, 'utf8');
+    if (content === null) throw new Error(`authoritative plan absent: ${rel}`);
   } catch (e) {
-    log(`plan-adopt-branch: WARNING — could not read ${planPath} (${e?.message || e}).`);
-    return { action: 'unavailable', branch: null, branches: [] };
+    log(
+      `plan-adopt-branch: WARNING READ_FAILED — could not read ${planPath} (${e?.message || e}).`,
+    );
+    return { action: 'unavailable', cause: 'read-failed', branch: null, branches: [] };
   }
 
-  const { names: branches, duplicates, keepStamp } = resolveAdoptBranchNames(map.get(id), content);
-  if (keepStamp) return { action: 'noop', branch: keepStamp, branches };
-  if (duplicates.length > 0)
-    log(
-      `plan-adopt-branch: collapsed ${duplicates.length} same-sha branch(es) for plan ${id} ` +
-        `(${duplicates.join(', ')}) → adoptBranch: ${branches[0]}`,
-    );
-  const r = applyAdoptBranchStamp(content, branches);
-  if (r.action === 'ambiguous') {
-    log(
-      `plan-adopt-branch: AMBIGUOUS — origin carries ${branches.length} execution branches for ` +
-        `plan ${id} (${branches.join(', ')}). No adoptBranch stamp was written: which one a taker ` +
-        `should continue is a human call. Fold or delete the extras, then re-run.`,
-    );
-    return { action: 'ambiguous', branch: r.branch, branches };
-  }
+  const decided = decideAdoptStamp(id, map, content, log);
+  if (decided.content === undefined) return decided.result;
+  const { branches } = decided.result;
+  const r = { ...decided.result, content: decided.content };
   if (r.content !== content) {
     // Review fix (plan 3111, round-1 finding 14 then round-2 findings 1/13 — both CONFIRMED):
     // the write must be atomic (a plain writeFileSync opens O_TRUNC, so an ENOSPC/EIO partway
@@ -266,21 +265,60 @@ export function syncAdoptBranchStamp(
     // commit while this function only reports 'unavailable'), and the atomicity must come from
     // the SHARED primitive, not a local temp+rename. Round 1 hand-rolled it; `atomic-write.mjs`
     // (plan 1778, itself extracted from a local mirror "before it could drift") already owns
-    // fsync, close-error handling, the pid-scoped temp name landing-lock's orphan sweep knows,
+    // fsync, close-error handling, the pid-scoped temp name an orphan sweep can key on,
     // and rmTempPath's recursive reap — every one of which the local copy omitted.
     try {
-      atomicWriteTextSync(abs, r.content);
+      if (snapshot.source === 'plans') {
+        planStoreWrite(mainDir, {
+          tool: 'plan-adopt-branch',
+          message: `docs(plans): sync ${basename} adoptBranch against origin`,
+          mutate(reader) {
+            const current = reader.read(rel);
+            if (current === null) throw new Error(`authoritative plan absent: ${rel}`);
+            const next = applyAdoptBranchStamp(
+              current,
+              resolveAdoptBranchNames(map.get(id), current).names,
+            );
+            if (next.action === 'ambiguous')
+              throw new Error(`ambiguous execution branches for ${basename}`);
+            return { [rel]: next.content };
+          },
+        });
+      } else atomicWriteTextSync(abs, r.content);
     } catch (e) {
       log(`plan-adopt-branch: WARNING — could not write ${planPath} (${e?.message || e}).`);
-      return { action: 'unavailable', branch: r.branch, branches };
+      return { action: 'unavailable', cause: 'write-failed', branch: r.branch, branches };
     }
   }
   return { action: r.action, branch: r.branch, branches };
 }
 
+// The stamp decision for one body, shared by the in-place sync and the pending-body mode (plan
+// 5476 T3): the same-sha collapse, the keep-a-duplicate-stamp noop, and the ambiguous refusal,
+// each logged exactly once. `content` is the decided body, or undefined when nothing may change.
+function decideAdoptStamp(id, map, body, log) {
+  const { names: branches, duplicates, keepStamp } = resolveAdoptBranchNames(map.get(id), body);
+  if (keepStamp) return { result: { action: 'noop', branch: keepStamp, branches } };
+  if (duplicates.length > 0)
+    log(
+      `plan-adopt-branch: collapsed ${duplicates.length} same-sha branch(es) for plan ${id} ` +
+        `(${duplicates.join(', ')}) → adoptBranch: ${branches[0]}`,
+    );
+  const r = applyAdoptBranchStamp(body, branches);
+  if (r.action === 'ambiguous') {
+    log(
+      `plan-adopt-branch: AMBIGUOUS — origin carries ${branches.length} execution branches for ` +
+        `plan ${id} (${branches.join(', ')}). No adoptBranch stamp was written: which one a taker ` +
+        `should continue is a human call. Fold or delete the extras, then re-run.`,
+    );
+    return { result: { action: 'ambiguous', branch: r.branch, branches } };
+  }
+  return { result: { action: r.action, branch: r.branch, branches }, content: r.content };
+}
+
 // One human-readable line per action, shared by the CLI and by the three writers' warnings so
 // the vocabulary can never drift between them.
-export function describeAdoptAction(basename, { action, branch, branches }) {
+export function describeAdoptAction(basename, { action, branch, branches, cause }) {
   switch (action) {
     case 'stamped':
       return `${basename} → adoptBranch: ${branch}`;
@@ -289,6 +327,10 @@ export function describeAdoptAction(basename, { action, branch, branches }) {
     case 'ambiguous':
       return `${basename} → NOT stamped: origin carries ${branches.length} execution branches (${branches.join(', ')})`;
     case 'unavailable':
+      if (cause === 'read-failed')
+        return `${basename} → WARNING READ_FAILED: plan could not be read; adoptBranch was NOT checked`;
+      if (cause === 'write-failed')
+        return `${basename} → unchanged: adoptBranch could not be written`;
       return `${basename} → unchanged: origin's execution branches could not be read`;
     default:
       return `${basename} → no change needed`;
@@ -313,7 +355,7 @@ export function describeAdoptAction(basename, { action, branch, branches }) {
 // writers import stays cycle-free.
 const USAGE = 'usage: plan-adopt-branch.mjs <id|basename> [--dry]';
 
-export async function main(argv) {
+export async function main(argv, deps = {}) {
   if (argv.includes('--help') || argv.includes('-h')) {
     console.log(USAGE);
     return 0;
@@ -329,8 +371,17 @@ export async function main(argv) {
   const { lsPlans, resolvePlanRel } = await import('./move-plan.mjs');
   const { stampFrontmatterAxis } = await import('./stamp-lib.mjs');
 
-  const mainDir = resolveMain();
-  const rel = resolvePlanRel(lsPlans(mainDir), idOrName);
+  const mainDir = (deps.resolveMain || resolveMain)();
+  let snapshot;
+  try {
+    snapshot = (deps.readSnapshot || readPlanSnapshot)(mainDir);
+  } catch (e) {
+    console.error(
+      `plan-adopt-branch: WARNING READ_FAILED — could not read ${idOrName} (${e.message}).`,
+    );
+    return 1;
+  }
+  const rel = resolvePlanRel(lsPlans(snapshot.io), idOrName);
   const basename = rel.split('/').pop();
   const id = planIdFromBasename(basename);
   if (!id) {
@@ -341,7 +392,7 @@ export async function main(argv) {
   // Resolve origin ONCE, here, so the closure below stays a pure string→string mutation (what
   // stampFrontmatterAxis's contract requires) and a dry run costs the same one round trip a
   // real one does.
-  const map = originExecutedPlanIds(mainDir);
+  const map = (deps.lsRemote || originExecutedPlanIds)(mainDir);
   if (!map) {
     console.error(describeAdoptAction(basename, { action: 'unavailable', branches: [] }));
     return 1;
@@ -350,7 +401,14 @@ export async function main(argv) {
   // map-to-names of its own. This is the operator's documented repair command for the very
   // deadlock the collapse exists to clear, so a CLI that skipped it would answer `ambiguous` on
   // exactly the input the plan was written to fix.
-  const mainContent = readFileSync(join(mainDir, rel), 'utf8');
+  let mainContent;
+  try {
+    mainContent = snapshot.io.read(rel);
+    if (mainContent === null) throw new Error(`authoritative plan absent: ${rel}`);
+  } catch (e) {
+    console.error(`plan-adopt-branch: WARNING READ_FAILED — could not read ${rel} (${e.message}).`);
+    return 1;
+  }
   const { names: branches, keepStamp } = resolveAdoptBranchNames(map.get(id), mainContent);
   if (keepStamp) {
     // The stamp already names one of the same-tip branches — nothing to write, and (as with
@@ -383,7 +441,7 @@ export async function main(argv) {
   // committed bytes say otherwise. Capture what `mutateBody` actually decided and report THAT;
   // the preview keeps its one remaining job — deciding whether to take the coord lock at all.
   let applied = null;
-  const result = await stampFrontmatterAxis({
+  const result = await (deps.stampFrontmatterAxis || stampFrontmatterAxis)({
     tool: 'plan-adopt-branch',
     idOrName,
     dry,
@@ -414,7 +472,7 @@ export async function main(argv) {
   console.log(
     result.dry
       ? `plan-adopt-branch: [dry] ${describeAdoptAction(basename, reported)} (no changes made)`
-      : `plan-adopt-branch: ${describeAdoptAction(basename, reported)} — committed + pushed`,
+      : `plan-adopt-branch: ${describeAdoptAction(basename, reported)} — committed + pushed${result.stampSha ? ` ${result.stampSha.slice(0, 11)}` : ''}`,
   );
   return 0;
 }

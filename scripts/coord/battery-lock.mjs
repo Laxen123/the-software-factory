@@ -12,7 +12,7 @@
 // exactly today's behaviour. Nothing in this file may ever cause a test not to run.
 //
 // RENDEZVOUS: the lockfile lives in the SHARED `.git` common dir (`git rev-parse --git-common-dir`),
-// the same property `scripts/landing-lock.mjs` relies on — every worktree of the one clone sees the
+// the same property the retired same-PC seed lock relied on — every worktree of the one clone sees the
 // one file, and it is never git-tracked nor swept by `git clean -fdx`. Sessions on a DIFFERENT clone
 // have their own lock; that is out of scope (the pathology was one clone's worktree herd).
 //
@@ -54,7 +54,7 @@
 // finding that reshaped the spec): `entry.pid` is the pid of whichever process WROTE the lock
 // file. For this CLI that is the short-lived `acquire` subprocess inside the hook's command
 // substitution — dead milliseconds after a perfectly healthy acquire, in NORMAL operation (the
-// landing-lock.mjs "short-lived holder" insight applies to the acquirer here too). Probing it
+// "short-lived holder" insight of the retired seed lock applies to the acquirer here too). Probing it
 // would reap every legitimately held lock on the first waiter poll and resurrect the exact
 // concurrent-battery herd this lock exists to prevent. Only a pid the caller EXPLICITLY declares
 // long-lived (`--holder-pid`, wired in scripts/hooks/pre-push.sh from the hook shell's own pid — the
@@ -104,8 +104,8 @@ import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { sleepSync } from './coord-git.mjs';
 import { resolveCommonDirPath } from './lock-path.mjs';
-// The file-level O_EXCL create/reap/release mechanism is shared with landing-lock.mjs's registry
-// meta-mutex (plan 1678) — see scripts/coord/excl-lock.mjs for the extraction rationale and the
+// The file-level O_EXCL create/reap/release mechanism is shared via excl-lock.mjs (extracted in plan 1678 for this
+// lock and the same-PC seed lock's registry meta-mutex, since retired by plan 5398) — see scripts/coord/excl-lock.mjs for the extraction rationale and the
 // cross-repo dependency-ordering constraint (a NEW coordShare member, adopted by tandapp ahead of
 // or alongside any dependent). This file's OWN identity model (single-holder, token-owned,
 // age-staled) and exit-code contract are NOT part of that shared module — only the mechanism is.
@@ -114,25 +114,26 @@ import {
   readExclusive,
   reapStaleExclusive,
   releaseOwned,
+  // `ageMinutes` and `parseLockArgs` are the shared lock helpers (moved into excl-lock by plan
+  // 5398), imported rather than re-implemented so the lock CLIs never drift apart.
+  ageMinutes,
+  parseLockArgs,
 } from './excl-lock.mjs';
-// `ageMinutes` and `parseLockArgs` are landing-lock's, imported rather than re-implemented: this
-// lock deliberately follows its identity model, so a divergence between two hand-copied helpers
-// would be a silent behaviour split between the two mutexes. (The import direction is safe:
-// landing-lock.mjs is byte-identical-synced to siblings via coord.config.json, but battery-lock is
-// not adopted by any sibling, so nothing downstream gains a dependency it does not already have.)
-import { ageMinutes, parseLockArgs } from './landing-lock.mjs';
 // Same-host liveness proof (plan 2549) — imported, not re-implemented: its semantics (true = alive
 // incl. EPERM-under-another-user, false = provably dead via ESRCH, null = unprovable) are exactly
 // what a second identity model here would need to duplicate. Import direction is safe: battery-lock
-// already imports from landing-lock, and battery-lock is not in any sibling's adopt set, so no
-// sibling gains a dependency it does not already have.
+// is not in any sibling's adopt set, so no sibling gains a dependency it does not already have.
 import { pidAlive, processStartToken, holderIdentity } from './worktree-lock.mjs';
+// plan 4249 S8 round 4: the push-wide wait deadline's ONE strict parse lives in test-queue.mjs.
+// Import direction battery-lock → test-queue only (test-queue never imports this module, whose
+// graph carries coord-git.mjs, so the vitest configs that load test-queue stay off that graph).
+import { resolveWaitDeadlineMs } from './test-queue.mjs';
 
 export { ageMinutes, parseLockArgs };
 
 // This CLI's own flag surface, passed to the shared cmd-shaped wrapper (plan 1777):
-// parseLockArgs defaults to LANDING-LOCK's spec, and battery-lock's flags differ
-// (`--label`/`--token`; no `--scope`, no `--wait`). An unknown flag throws loudly.
+// parseLockArgs has no default spec, and battery-lock's flags are its own
+// (`--label`/`--token`). An unknown flag throws loudly.
 export const BATTERY_ARG_SPEC = Object.freeze({
   label: 'battery-lock',
   value: Object.freeze([
@@ -214,7 +215,7 @@ export const HARD_STALE_MIN = 360;
 //     exact surface plan 1674 spent a whole plan bounding.
 //   - POSITION-aware scaling (the plan-2734 stub's first candidate). This lock has no queue and
 //     therefore no position: it is a single-holder O_EXCL file and waiters are invisible to each
-//     other. Positions mean a registry behind a meta-mutex (landing-lock's shape) on the hottest
+//     other. Positions mean a registry behind a meta-mutex (the retired seed lock's shape) on the hottest
 //     lock in the repo. Not needed either — ADMISSION (below) closes the simultaneous-expiry
 //     stampede, so waiters no longer need staggering.
 // A handover writes a NEW entry with a fresh `iso`, so patience RESETS by construction: a waiter
@@ -307,7 +308,7 @@ export const OVERFLOW_TEST_CONCURRENCY = 2;
 //                  admission control plan 1679's flat timer lacked: the machine's worst case
 //                  becomes one full battery + one clamped one instead of the measured N-way herd.
 // Why two FILES rather than one file with two slots: excl-lock.mjs is single-holder BY DESIGN, and
-// N-holder semantics mean a registry behind a meta-mutex (landing-lock's shape) on the hottest lock
+// N-holder semantics mean a registry behind a meta-mutex (the retired seed lock's shape) on the hottest lock
 // in this repo — the plan-1678 surface that cost one train four review rounds on lock semantics
 // alone. Two files reuse the proven primitive verbatim, with no new concurrency model.
 // Why NOT test-queue.mjs, which is already a machine-global FIFO semaphore with N slots: its HOLDER
@@ -482,7 +483,7 @@ export function holderProvedLive(
 // read as a brand-new holder and make a waiter sit out a corrupt entry forever, when the reap path
 // already owns that case.
 //
-// NOT built on landing-lock's shared ageMinutes, and that is deliberate (the first cut DID reuse it
+// NOT built on excl-lock's shared ageMinutes, and that is deliberate (the first cut DID reuse it
 // and a test caught this): ageMinutes returns WHOLE minutes via Math.round, so a holder 90s in reads
 // as 2 minutes — 120s — and a 100s patience would declare a healthy 90s holder STUCK. Rounding UP
 // toward "stuck" is the one direction this file must never round, since firing on healthy holders is
@@ -514,6 +515,10 @@ export function holderStuck(entry, nowMs, patienceSec = HOLDER_PATIENCE_SEC) {
 //   'UNADMITTED'    — already in admission and its window expired: run clamped with NO slot.
 // `admissionStartedMs` doubles as the phase flag (null ⇒ still serialized), so there is exactly one
 // piece of loop state and no way for a phase and a timer to disagree.
+// plan 4249 S8 round 4: `waitDeadlineMs` (absolute epoch ms, or null) is the push-wide wait
+// deadline — once `nowMs` passes it the waiter takes EXACTLY the total-wait-ceiling transition
+// ('ADMIT-CEILING': the bounded admission phase, then 'UNADMITTED' → EXIT_TIMEOUT, clamped). No new
+// outcome: the deadline is just an earlier ceiling. null (the default) is the pre-4249 behaviour.
 export function decideWaitStep({
   entry,
   nowMs,
@@ -522,12 +527,49 @@ export function decideWaitStep({
   patienceSec = HOLDER_PATIENCE_SEC,
   maxTotalWaitSec = MAX_TOTAL_WAIT_SEC,
   admissionWaitSec = ADMISSION_WAIT_SEC,
+  waitDeadlineMs = null,
 }) {
   if (admissionStartedMs != null)
     return nowMs - admissionStartedMs > admissionWaitSec * 1000 ? 'UNADMITTED' : 'WAIT';
   if (holderStuck(entry, nowMs, patienceSec)) return 'ADMIT-STUCK';
   if (nowMs - waitStartedMs > maxTotalWaitSec * 1000) return 'ADMIT-CEILING';
+  if (waitDeadlineMs != null && nowMs > waitDeadlineMs) return 'ADMIT-CEILING';
   return 'WAIT';
+}
+
+// ── plan 4249 S8 round 4: the push-wide deadline reaches the battery-lock wait too ────────────────
+// scripts/hooks/pre-push-project.sh stamps ONE deadline per push (TEST_QUEUE_WAIT_DEADLINE_MS, epoch
+// ms) so every wait inside the push — test-queue slots AND this lock — shares one budget and the push
+// fits its fixed backgrounded cap. The hook also exports the directory it stamped it for
+// (TEST_QUEUE_WAIT_DEADLINE_ANCHOR, its own working directory, the one `node scripts/battery-lock.mjs
+// acquire` inherits). The deadline binds only when this process runs in THAT directory: a test
+// battery the push spawns inherits the env but drives this CLI in scratch repos under tmpdir, and an
+// inherited, passed deadline must never push its fixture waits into admission (the mirror of
+// test-queue's scratch-queue rule). Absent / malformed deadline, absent anchor, or another
+// directory → null → the pre-4249 wait, unchanged.
+export const WAIT_DEADLINE_ANCHOR_ENV = 'TEST_QUEUE_WAIT_DEADLINE_ANCHOR';
+
+// Compare two directory spellings the way the same directory can arrive here: Git Bash's `pwd -W`
+// (C:/x/y), MSYS `pwd` (/c/x/y), node's process.cwd() (C:\x\y). Case-insensitive on win32 only.
+export function normalizeAnchorPath(p, platform = process.platform) {
+  if (typeof p !== 'string' || p.trim() === '') return null;
+  let s = p.trim().replace(/\\/g, '/');
+  const msys = /^\/([a-zA-Z])(\/|$)/.exec(s);
+  if (platform === 'win32' && msys) s = `${msys[1]}:/${s.slice(3)}`;
+  s = s.replace(/\/+$/, '');
+  return platform === 'win32' ? s.toLowerCase() : s;
+}
+
+export function pushWaitDeadlineMs({
+  env = process.env,
+  cwd = process.cwd(),
+  platform = process.platform,
+} = {}) {
+  const deadline = resolveWaitDeadlineMs(env);
+  if (deadline == null) return null;
+  const anchor = normalizeAnchorPath(env?.[WAIT_DEADLINE_ANCHOR_ENV], platform);
+  if (anchor == null || anchor !== normalizeAnchorPath(cwd, platform)) return null;
+  return deadline;
 }
 
 // The admission window a waiter actually gets: never longer than its own total-wait ceiling. Plan
@@ -803,6 +845,8 @@ export function main() {
   const token = randomUUID();
   const host = hostname();
   const waitStarted = Date.now();
+  // plan 4249 S8 round 4: read ONCE per acquire (see pushWaitDeadlineMs).
+  const waitDeadlineMs = pushWaitDeadlineMs();
   // The ONE piece of phase state: null ⇒ still in the serialized wait; a timestamp ⇒ in admission
   // (see decideWaitStep, which uses it as both flag and timer so the two can never disagree).
   let admissionStarted = null;
@@ -885,15 +929,25 @@ export function main() {
       patienceSec,
       maxTotalWaitSec,
       admissionWaitSec,
+      waitDeadlineMs,
     });
     if (step === 'ADMIT-STUCK' || step === 'ADMIT-CEILING') {
       admissionStarted = Date.now();
+      const byDeadline =
+        step === 'ADMIT-CEILING' &&
+        waitDeadlineMs != null &&
+        admissionStarted > waitDeadlineMs &&
+        admissionStarted - waitStarted <= maxTotalWaitSec * 1000;
       console.error(
-        step === 'ADMIT-STUCK'
-          ? `battery-lock: holder ${describeEntry(r.entry, admissionStarted)} has held past ${patienceSec}s ` +
+        byDeadline
+          ? `battery-lock: the push-wide wait deadline (${new Date(waitDeadlineMs).toISOString()}) ` +
+              `passed — this push has spent its whole wait budget (plan 4249 S8), so the total-wait ` +
+              `ceiling applies now: entering the ${admissionWaitSec}s admission phase.`
+          : step === 'ADMIT-STUCK'
+            ? `battery-lock: holder ${describeEntry(r.entry, admissionStarted)} has held past ${patienceSec}s ` +
               `(a healthy loaded battery, retry-once included, finishes inside that) — treating it as STUCK and ` +
               `entering the ${admissionWaitSec}s admission phase: tier 1 if it frees, else the single overflow slot.`
-          : `battery-lock: total-wait ceiling ${maxTotalWaitSec}s reached while the queue kept moving ` +
+            : `battery-lock: total-wait ceiling ${maxTotalWaitSec}s reached while the queue kept moving ` +
               `(anti-hang backstop, not the holder's fault) — entering the ${admissionWaitSec}s admission phase.`,
       );
       continue; // re-attempt tier 1, then the overflow slot, before sleeping again

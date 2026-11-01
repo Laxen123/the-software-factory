@@ -2,7 +2,11 @@
 // (plan 3959 T2), alongside the cleanClaudeEnv it name-pairs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanClaudeEnv } from './claude-env.mjs';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ACCOUNT_OVERRIDE_VARS, cleanClaudeEnv } from './claude-env.mjs';
+import { repoRootFrom } from './scripts-anchor.mjs';
 
 test('cleanClaudeEnv strips CLAUDE_CODE_OAUTH_TOKEN and ANTHROPIC_API_KEY, keeps everything else', () => {
   const source = {
@@ -23,3 +27,28 @@ test('cleanClaudeEnv does not mutate the source object', () => {
   cleanClaudeEnv(source);
   assert.equal(source.CLAUDE_CODE_OAUTH_TOKEN, 'foreign-token');
 });
+
+// plan 5383: the account-scrub list exists twice, here and in the Python helper every
+// `claude -p` launcher under backend/scripts uses. They must name the same variables, or one
+// language's children bill a foreign account again. The Python constant is read from its source
+// (no Python runtime in this suite); a checkout without the Python twin (the coord kit copied
+// into another repo) has nothing to drift against.
+const PY_TWIN = join(
+  repoRootFrom(dirname(fileURLToPath(import.meta.url))),
+  'backend',
+  'scripts',
+  'lib',
+  'claude_hooks.py',
+);
+
+test(
+  'ACCOUNT_OVERRIDE_VARS matches claude_hooks.py _ACCOUNT_OVERRIDE_VARS (drift test)',
+  { skip: !existsSync(PY_TWIN) && 'no backend/scripts/lib/claude_hooks.py in this checkout' },
+  () => {
+    const src = readFileSync(PY_TWIN, 'utf8');
+    const m = /^_ACCOUNT_OVERRIDE_VARS\s*=\s*\(([^)]*)\)/m.exec(src);
+    assert.ok(m, 'claude_hooks.py no longer defines _ACCOUNT_OVERRIDE_VARS as a tuple literal');
+    const py = [...m[1].matchAll(/["']([A-Z0-9_]+)["']/g)].map((x) => x[1]);
+    assert.deepEqual([...py].sort(), [...ACCOUNT_OVERRIDE_VARS].sort());
+  },
+);

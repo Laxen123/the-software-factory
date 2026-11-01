@@ -5,7 +5,7 @@
 // marker lifecycle. Removal is injected (rmSync) so no test spawns git/pwsh/cmd.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -16,6 +16,9 @@ import {
   describePrunableHusk,
   describeBranchLeft,
 } from './sweep-deferred-worktrees.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 function freshMain() {
   const main = mkdtempSync(join(tmpdir(), 'sweep-deferred-'));

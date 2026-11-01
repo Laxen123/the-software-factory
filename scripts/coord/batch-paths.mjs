@@ -25,9 +25,10 @@ import { join } from 'node:path';
 // plan 4246 review fix: the ONE filename -> plan-id parser coord already shares (leading digits,
 // minus the dateless `<YYYY>-MM-DD-` legacy shape), instead of a local regex that dropped
 // date-slugged archive names like `029-2026-05-21-….md`.
-import { claimedIdOfBasename } from './build-index-lib.mjs';
+import { claimedIdOfBasename, splitFrontmatter, readFrontmatterKey } from './build-index-lib.mjs';
 // plan 4246 review fix (b35525): the ONE `git cat-file --batch` maxBuffer coord agrees on.
 import { GIT_MAXBUFFER } from './coord-git.mjs';
+import { currentPlanIo } from './plan-reader-io.mjs';
 
 export const BATCHES_DIR_REL = 'docs/superpowers/batches';
 export const LEGACY_BATCH_MANIFEST_DIR_REL = 'docs/handoff/batches';
@@ -38,7 +39,6 @@ export const LEGACY_BATCH_MANIFEST_DIR_REL = 'docs/handoff/batches';
 // lifecycle history, never live batches. Single source of truth so every enumerator agrees.
 export const RESERVED_BATCH_DIRS = new Set(['archive']);
 
-export const batchDirRel = (slug) => `${BATCHES_DIR_REL}/${slug}`;
 export const batchMdRel = (slug) => `${BATCHES_DIR_REL}/${slug}/batch.md`;
 export const newManifestRel = (slug) => `${BATCHES_DIR_REL}/${slug}/manifest.json`;
 export const legacyManifestRel = (slug) => `${LEGACY_BATCH_MANIFEST_DIR_REL}/${slug}.json`;
@@ -188,16 +188,14 @@ export function parseMembersValue(raw) {
 }
 
 export function parseBatchMd(content) {
-  const fm = /^---\n([\s\S]*?)\n---\n?/.exec(content || '');
-  const meta = {};
-  let body = content || '';
-  if (fm) {
-    body = (content || '').slice(fm[0].length);
-    for (const line of fm[1].split('\n')) {
-      const m = /^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$/.exec(line);
-      if (m) meta[m[1]] = m[2].trim();
-    }
-  }
+  content = content || '';
+  const { body } = splitFrontmatter(content);
+  const meta = Object.fromEntries(
+    ['slug', 'lane', 'members', 'gate', 'status'].map((key) => [
+      key,
+      readFrontmatterKey(content, key),
+    ]),
+  );
   const gateRaw = meta.gate;
   const gate = gateRaw == null || gateRaw === '' || gateRaw === 'null' ? null : stripWrap(gateRaw);
   const theme = body
@@ -522,12 +520,21 @@ export function readArchivedPlanIds({
   archiveRel,
   _exec = execFileSync,
   log = console.error,
+  io,
 } = {}) {
   const ids = new Set();
   const add = (name) => {
     const id = planIdOfFilename(name);
     if (id) ids.add(id);
   };
+  // An explicit ref is historical. A repository without a ref asks for current
+  // authority; unlike historical best-effort listing, authority faults propagate.
+  if (io || (repoRoot && ref === undefined)) {
+    const snapshot = io || currentPlanIo(repoRoot);
+    const archive = archiveRel || 'docs/superpowers/plans/archive';
+    for (const path of snapshot.list(archive, { recursive: true })) add(path.split('/').at(-1));
+    return ids;
+  }
   if (repoRoot) {
     if (!ref || !archiveRel) return ids;
     const prefix = `${archiveRel.replace(/\/+$/, '')}/`;

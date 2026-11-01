@@ -4,24 +4,28 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AT_HEAD_STATE,
+  stampAtHead,
+  convergenceInfo as convergenceInfo4338,
+  IN_LAND_STATE as IN_LAND_4338,
+} from './landing-queue-lib.mjs';
+import {
   QUEUE_START,
   QUEUE_END,
   AUDIT_START,
   AUDIT_END,
   DEFAULT_STEAL_STALE_MIN,
-  HOLDING_STATE,
   IN_LAND_STATE,
   UNKNOWN_SESSION,
-  OVERTAKE_CAP,
   setEntryState,
-  overtakeAuditCount,
-  overtakeVerdict,
-  applyOvertake,
+  sharedChangedPaths,
   initialQueueDoc,
   parseQueue,
   renderQueue,
   enqueueEntry,
   insertPriorityEntry,
+  promoteEntry,
+  promoteAuditLine,
   frontBlockEnd,
   dequeueEntry,
   requeueEntry,
@@ -54,7 +58,6 @@ import {
   headHeartbeatLocallyFresh,
   ageIsFresh,
   demoteLocallyEligible,
-  overtakeLocallyEligible,
   reapLocallyEligible,
   parseAuditLine,
   parseAuditRegion,
@@ -610,12 +613,8 @@ test('plan 2517 (supersedes 2328): reenterEntry ignores the priority flag — a 
   assert.equal(frontBlockEnd(r), 2, 'p2 sits behind the front block despite its ⚡ flag');
 });
 
-test('plan 2328 (review fix): requeue/demote to the tail CLEARS the ⚡ flag — a demoted entry cannot wedge overtakes', () => {
-  const q = [
-    entry('hold', '🟥', { state: HOLDING_STATE }),
-    entry('was-prio', '🟥', { priority: true }),
-    entry('me', '🟩'),
-  ];
+test('plan 2328 (review fix): requeue/demote to the tail CLEARS the ⚡ flag', () => {
+  const q = [entry('hold', '🟥'), entry('was-prio', '🟥', { priority: true }), entry('me', '🟩')];
   // the ⚡ entry gets demoted/requeued to the tail — standing revoked, flag cleared
   const rq = requeueEntry(q, 'was-prio', T1);
   assert.equal(rq.entry.priority, false, 'requeue clears the ⚡ flag alongside state/reapArmedIso');
@@ -623,52 +622,6 @@ test('plan 2328 (review fix): requeue/demote to the tail CLEARS the ⚡ flag —
     rq.entries.map((e) => e.slug),
     ['hold', 'me', 'was-prio'],
   );
-  // …and the 🟩 waiter's overtake of the HOLDING head now proceeds (no stale ⚡ block)
-  const v = overtakeVerdict({ entries: rq.entries, overtaker: 'me', nowMs: Date.parse(T1) });
-  assert.equal(v.ok, true);
-  // whereas a ⚡ entry DISPLACED mid-queue through no verb of its own (applyOvertake
-  // parks the holder at position 2, pushing the former front block behind it) keeps
-  // its precedence claim — the guard scans the raw range on purpose.
-  const afterOvertake = [
-    entry('overtaker', '🟩', { state: HOLDING_STATE }), // now head, later parks HOLDING
-    entry('old-hold', '🟥'),
-    entry('p1', '🟩', { priority: true }), // displaced ⚡ — still owed precedence
-    entry('me2', '🟩'),
-  ];
-  const v2 = overtakeVerdict({ entries: afterOvertake, overtaker: 'me2', nowMs: Date.parse(T1) });
-  assert.equal(v2.ok, false);
-  assert.match(v2.reason, /leapfrog/);
-  assert.match(v2.reason, /p1/);
-});
-
-test('plan 2328: overtakeVerdict refuses an overtake that would leapfrog a ⚡ entry — loudly, naming it', () => {
-  const entries = [
-    entry('hold', '🟥', { state: HOLDING_STATE }),
-    entry('p1', '🟥', { priority: true }), // 🟥 ⚡ — itself lane-refused from overtaking
-    entry('me', '🟩'),
-  ];
-  const v = overtakeVerdict({ entries, overtaker: 'me', nowMs: Date.parse(T1) });
-  assert.equal(v.ok, false);
-  assert.match(v.reason, /leapfrog/);
-  assert.match(v.reason, /p1/);
-  // the entry DIRECTLY behind the head has nothing to leapfrog — still eligible
-  const direct = overtakeVerdict({
-    entries: [entry('hold', '🟥', { state: HOLDING_STATE }), entry('me', '🟩')],
-    overtaker: 'me',
-    nowMs: Date.parse(T1),
-  });
-  assert.equal(direct.ok, true);
-  // and a 🟩 ⚡ waiter directly behind the head may overtake as before
-  const prioFirst = overtakeVerdict({
-    entries: [
-      entry('hold', '🟥', { state: HOLDING_STATE }),
-      entry('p1', '🟩', { priority: true }),
-      entry('me', '🟩'),
-    ],
-    overtaker: 'p1',
-    nowMs: Date.parse(T1),
-  });
-  assert.equal(prioFirst.ok, true);
 });
 
 // ── plan 1682: waiter-side auto-demote of a not-ready head ─────────────────────────
@@ -835,16 +788,6 @@ test('plan 2414 review fix: a VERIFIED-ALIVE pid does NOT grant unconditional im
   assert.equal(stillAliveButExpired.head.slug, 'hog');
 });
 
-test('plan 2414: a HOLDING head (not IN_LAND) is untouched by the IN_LAND gate — demote runs its normal course', () => {
-  // HOLDING and IN_LAND share one trailing-state column and are mutually exclusive —
-  // demote's pre-existing behaviour toward a HOLDING head (unaffected by this plan;
-  // the CLI's own board-LANDING gate is what protects a 🟥 hold-through-conflict) must
-  // not accidentally start consulting holderPidAlive too.
-  const q = [entry('hog', '🟥', { state: HOLDING_STATE }), entry('w', '🟩', { session: 'sess-w' })];
-  const v = demoteVerdict({ entries: q, demoter: 'w', nowMs: T_STALE_MS, holderPidAlive: true });
-  assert.equal(v.ok, true, 'holderPidAlive is only ever consulted for an IN_LAND head');
-});
-
 // ── plan 2485: the CONVERGENCE axis ────────────────────────────────────────────────────
 // Clocks for the new axis. The liveness heartbeat stays FRESH throughout every case below
 // (that is the whole point — a non-converging head is one whose heartbeat is being kept
@@ -893,17 +836,6 @@ test('plan 2485 invariant 2: a genuinely-converging slow head stays demote-immun
     false,
     'the bound is inclusive — exactly at it is still converging (ageIsFresh semantics)',
   );
-});
-
-test('plan 2485 invariant 1: a HOLDING head is NEVER convergence-eligible (plan 2275 owns it)', () => {
-  const q = [
-    liveHead('hog', DEFAULT_CONVERGE_STALE_MIN * 10, { state: HOLDING_STATE }),
-    entry('w', '🟩'),
-  ];
-  const v = demoteVerdict({ entries: q, demoter: 'w', nowMs: NOW_MS });
-  assert.equal(v.ok, false, 'a parked-off-spine head is the bounded overtake’s business');
-  assert.match(v.reason, /heartbeat is fresh/);
-  assert.equal(convergenceStaleReason(q[0], NOW_MS), null, 'the axis abstains on HOLDING');
 });
 
 test('plan 2485: an IN_LAND head gets the WIDER merge-window leash, and it still expires', () => {
@@ -976,7 +908,7 @@ test('plan 2485: convergeMin 0/negative disables the axis entirely — for EVERY
   // The operator escape hatch (`demote --converge-min 0`) must take the axis out of the
   // picture on an IN_LAND head too — that is the phase where it is most likely to be reached
   // for during a live incident, and a fixed IN_LAND bound would have silently ignored it.
-  for (const state of [null, IN_LAND_STATE, HOLDING_STATE]) {
+  for (const state of [null, IN_LAND_STATE]) {
     const q = [liveHead('hog', 999, { state }), entry('w', '🟩')];
     for (const convergeMin of [0, -1]) {
       assert.equal(
@@ -1009,7 +941,6 @@ test('plan 2485: the IN_LAND leash SCALES with convergeMin — one bound resolve
     400,
     'a raised bound raises the IN_LAND leash with it',
   );
-  assert.equal(convergenceBoundFor(entry('h', '🟥', { state: HOLDING_STATE }), 45), null);
   assert.equal(convergenceBoundFor(null, 45), null);
   // A widened override really does spare a head the default would have demoted.
   const q = [liveHead('hog', 60), entry('w', '🟩')];
@@ -1181,7 +1112,6 @@ test('plan 2485: demoteLocallyEligible agrees with demoteVerdict on the converge
   const cases = [
     { progressMinAgo: DEFAULT_CONVERGE_STALE_MIN, headState: null, expect: false },
     { progressMinAgo: DEFAULT_CONVERGE_STALE_MIN + 1, headState: null, expect: true },
-    { progressMinAgo: 999, headState: HOLDING_STATE, expect: false },
     { progressMinAgo: IN_LAND_CONVERGE_STALE_MIN, headState: IN_LAND_STATE, expect: false },
     { progressMinAgo: IN_LAND_CONVERGE_STALE_MIN + 1, headState: IN_LAND_STATE, expect: true },
     { progressMinAgo: null, headState: null, expect: false },
@@ -1437,7 +1367,7 @@ test('plan 2266: applySteal — an optional note annotates the audit line (MECHA
 // ── plan 2275: bounded overtake of a LAND_BLOCKED_HOLDING head ──────────────────
 
 test('plan 2275: state column round-trips through render → parse; legacy 7-col row parses with state null', () => {
-  const q = [entry('holder', '🟥', { state: HOLDING_STATE }), entry('waiter', '🟩')];
+  const q = [entry('holder', '🟥', { state: IN_LAND_STATE }), entry('waiter', '🟩')];
   const doc = renderQueue(initialQueueDoc(), q, []);
   const parsed = parseQueue(doc);
   assert.deepEqual(parsed.entries, q);
@@ -1459,88 +1389,12 @@ test('plan 2275: state column round-trips through render → parse; legacy 7-col
 
 test('plan 2275: setEntryState stamps ONLY the named slug and clears with null; absent slug no-op', () => {
   const q = [entry('holder'), entry('waiter', '🟩')];
-  const on = setEntryState(q, 'holder', HOLDING_STATE);
-  assert.equal(on[0].state, HOLDING_STATE);
+  const on = setEntryState(q, 'holder', IN_LAND_STATE);
+  assert.equal(on[0].state, IN_LAND_STATE);
   assert.equal(on[1].state, null, 'other entries untouched');
   const off = setEntryState(on, 'holder', null);
   assert.equal(off[0].state, null);
-  assert.deepEqual(setEntryState(q, 'ghost', HOLDING_STATE), q);
-});
-
-test('plan 2275: overtakeVerdict refuses — empty queue, self, unqueued, non-🟩 lane, non-HOLDING head', () => {
-  const nowMs = Date.parse(T1);
-  assert.match(overtakeVerdict({ entries: [], overtaker: 'w', nowMs }).reason, /queue is empty/);
-  const held = [
-    entry('holder', '🟥', { state: HOLDING_STATE }),
-    entry('w', '🟩'),
-    entry('red', '🟥'),
-  ];
-  assert.match(
-    overtakeVerdict({ entries: held, overtaker: 'holder', nowMs }).reason,
-    /already head/,
-  );
-  assert.match(overtakeVerdict({ entries: held, overtaker: 'ghost', nowMs }).reason, /not queued/);
-  assert.match(overtakeVerdict({ entries: held, overtaker: 'red', nowMs }).reason, /only a 🟩/);
-  const active = [entry('holder', '🟥'), entry('w', '🟩')];
-  const v = overtakeVerdict({ entries: active, overtaker: 'w', nowMs });
-  assert.equal(v.ok, false);
-  assert.match(v.reason, /not parked at LAND_BLOCKED_HOLDING/);
-});
-
-test('plan 2275: overtakeVerdict passes for a 🟩 waiter behind a HOLDING head (any position, not just #2)', () => {
-  const q = [entry('holder', '🟥', { state: HOLDING_STATE }), entry('red', '🟥'), entry('w', '🟩')];
-  const v = overtakeVerdict({ entries: q, overtaker: 'w', nowMs: Date.parse(T1) });
-  assert.equal(v.ok, true);
-  assert.equal(v.head.slug, 'holder');
-});
-
-test('plan 2275: starvation cap — 2 audited overtakes inside the window refuse the third; slug-prefix lines never false-count; unparseable timestamp counts', () => {
-  const q = [entry('holder', '🟥', { state: HOLDING_STATE }), entry('w', '🟩')];
-  const nowMs = Date.parse(T1);
-  const line = (iso, head) => `- ${iso} — overtake: x past HOLDING head ${head} → position 2`;
-  // prefix slug "holder-2" lines must NOT count toward "holder"
-  const audit1 = [line(T0, 'holder-2'), line(T0, 'holder-2')];
-  assert.equal(overtakeAuditCount(audit1, 'holder', nowMs), 0);
-  assert.equal(overtakeVerdict({ entries: q, auditLines: audit1, overtaker: 'w', nowMs }).ok, true);
-  // cap reached
-  const audit2 = [line(T0, 'holder'), line(T0, 'holder')];
-  assert.equal(overtakeAuditCount(audit2, 'holder', nowMs), OVERTAKE_CAP);
-  const v = overtakeVerdict({ entries: q, auditLines: audit2, overtaker: 'w', nowMs });
-  assert.equal(v.ok, false);
-  assert.match(v.reason, /starvation cap/);
-  // outside the 24h window → not counted
-  const old = '2026-06-01T00:00:00.000Z';
-  assert.equal(overtakeAuditCount([line(old, 'holder'), line(old, 'holder')], 'holder', nowMs), 0);
-  // unparseable timestamp is conservative: counts
-  assert.equal(
-    overtakeAuditCount(
-      ['- garbage — overtake: x past HOLDING head holder → position 2'],
-      'holder',
-      nowMs,
-    ),
-    1,
-  );
-});
-
-test('plan 2275: applyOvertake — overtaker → 1, holder → 2 (never tail), others keep relative order; audit line matches the cap matcher', () => {
-  const q = [
-    entry('holder', '🟥', { state: HOLDING_STATE }),
-    entry('a', '🟥'),
-    entry('w', '🟩'),
-    entry('c', '🟩'),
-  ];
-  const r = applyOvertake(q, 'w', T1);
-  assert.deepEqual(
-    r.entries.map((e) => e.slug),
-    ['w', 'holder', 'a', 'c'],
-  );
-  assert.equal(
-    r.entries[1].state,
-    HOLDING_STATE,
-    'holder keeps its HOLDING stamp through the swap',
-  );
-  // the audit line this writes is exactly what overtakeAuditCount counts
-  assert.equal(overtakeAuditCount([r.auditLine], 'holder', Date.parse(T1)), 1);
+  assert.deepEqual(setEntryState(q, 'ghost', IN_LAND_STATE), q);
 });
 
 // ── plan 2331: reapVerdict — arm-then-fire auto-reap of a dead, NOT-landing head ───
@@ -1577,15 +1431,6 @@ test('plan 2331: a fresh head is refused outright — never even reaches the arm
   assert.equal(v.ok, false);
   assert.equal(v.armed, undefined);
   assert.match(v.reason, /fresh/i);
-});
-
-test('plan 2331: a HOLDING head is never reap-eligible however stale — overtake is the recourse, not reap', () => {
-  const q = [entry('holder', '🟥', { heartbeatIso: RT0, state: HOLDING_STATE }), entry('w', '🟩')];
-  const v = reapVerdict({ entries: q, waiter: 'w', nowMs: Date.parse(RT_ARMED_15M) });
-  assert.equal(v.ok, false);
-  assert.equal(v.armed, undefined, 'HOLDING refuses before ever reaching arm/grace');
-  assert.match(v.reason, /LAND_BLOCKED_HOLDING/);
-  assert.match(v.reason, /overtake/);
 });
 
 // ── plan 2414 review fix: reapVerdict needed the SAME IN_LAND + self-session closes as
@@ -1670,11 +1515,11 @@ test('plan 2331: heartbeatEntry, requeueEntry, and setEntryState all clear a sta
   assert.equal(beat[0].reapArmedIso, null, 'a heartbeat clears the arm');
   const rq = requeueEntry([armed(), entry('w', '🟩')], 'hog', RT_ARMED_5M);
   assert.equal(rq.entries.find((e) => e.slug === 'hog').reapArmedIso, null, 'a requeue clears it');
-  const st = setEntryState([armed(), entry('w', '🟩')], 'hog', HOLDING_STATE);
+  const st = setEntryState([armed(), entry('w', '🟩')], 'hog', IN_LAND_STATE);
   assert.equal(
     st.find((e) => e.slug === 'hog').reapArmedIso,
     null,
-    'a state transition clears it too (belt-and-suspenders alongside the HOLDING gate)',
+    'a state transition clears it too (belt-and-suspenders on a state transition)',
   );
 });
 
@@ -1701,7 +1546,7 @@ test('plan 2331: reapArmedIso round-trips through render → parse; a pre-2331 8
   const parsed = parseQueue(doc);
   assert.deepEqual(parsed.entries, q);
   // a plan-2275-era 8-column row (state, no reap-armed) parses with reapArmedIso null
-  const legacyRow = `| old-slug | 🟥 | 431 | H1 | ${T0} | ${T0} | 1234 | HOLDING |`;
+  const legacyRow = `| old-slug | 🟥 | 431 | H1 | ${T0} | ${T0} | 1234 | IN_LAND |`;
   const legacyDoc = [
     '<!-- QUEUE-START -->',
     '| slug | lane | session | host | enqueued | heartbeat | pid | state |',
@@ -1713,7 +1558,7 @@ test('plan 2331: reapArmedIso round-trips through render → parse; a pre-2331 8
   ].join('\n');
   const { entries } = parseQueue(legacyDoc);
   assert.equal(entries[0].pid, '1234');
-  assert.equal(entries[0].state, HOLDING_STATE);
+  assert.equal(entries[0].state, IN_LAND_STATE);
   assert.equal(entries[0].reapArmedIso, null);
 });
 
@@ -1781,18 +1626,8 @@ test('plan 2334: demoteLocallyEligible agrees with demoteVerdict on the fresh/st
   );
 });
 
-test('plan 2334: reapLocallyEligible skips a HOLDING head and a fresh head, spawns for a stale one', () => {
+test('plan 2334: reapLocallyEligible skips a fresh head, spawns for a stale one', () => {
   const nowStale = Date.parse(RT_STALE);
-  // HOLDING — reapVerdict refuses it however stale (overtake is that head's recourse)
-  const holding = [
-    entry('holder', '🟥', { heartbeatIso: RT0, state: HOLDING_STATE }),
-    entry('w', '🟩'),
-  ];
-  assert.equal(reapVerdict({ entries: holding, waiter: 'w', nowMs: nowStale }).ok, false);
-  assert.equal(
-    reapLocallyEligible({ headState: HOLDING_STATE, headHeartbeatIso: RT0, nowMs: nowStale }),
-    false,
-  );
   // fresh heartbeat — refused outright by reapVerdict, so no spawn is worth paying for
   assert.equal(
     reapLocallyEligible({
@@ -1849,20 +1684,6 @@ test('plan 2334 review [2]: ageIsFresh is the ONE comparison — headDisplacemen
   assert.equal(demoteLocallyEligible({ headHeartbeatIso: T0, nowMs: past }), true);
 });
 
-test('plan 2334 review [1]: overtakeLocallyEligible needs a 🟩 waiter AND a HOLDING head — the inverse of reap', () => {
-  assert.equal(overtakeLocallyEligible({ lane: 'free', headState: HOLDING_STATE }), true);
-  assert.equal(overtakeLocallyEligible({ lane: 'seed', headState: HOLDING_STATE }), false);
-  assert.equal(overtakeLocallyEligible({ lane: 'free', headState: null }), false);
-  // the invariant the two predicates jointly guarantee: never both eligible on one head
-  const nowMs = Date.parse(RT_STALE);
-  for (const headState of [HOLDING_STATE, null]) {
-    const both =
-      overtakeLocallyEligible({ lane: 'free', headState }) &&
-      reapLocallyEligible({ headState, headHeartbeatIso: RT0, nowMs });
-    assert.equal(both, false, `overtake and reap must never both fire (headState=${headState})`);
-  }
-});
-
 // ── plan 2482: single-owner audit-line grammar — round-trip tests ─────────────────
 // One test per verb: call the REAL writer (the applyX function, or the new
 // requeueAuditLine/reenterAuditLine builders that replaced landing-queue.mjs's two
@@ -1894,18 +1715,6 @@ test('plan 2482: round-trip — steal', () => {
     actor: 'beta',
     detail: 'stale 50m',
     note: '',
-  });
-});
-
-test('plan 2482: round-trip — overtake', () => {
-  const q = [entry('holder', '🟥', { state: HOLDING_STATE }), entry('w', '🟩')];
-  const r = applyOvertake(q, 'w', T1);
-  const parsed = parseAuditLine(r.auditLine);
-  assert.deepEqual(parsed, {
-    verb: 'overtake',
-    iso: T1,
-    slug: 'holder', // the overtaken HOLDING head — never the overtaker
-    actor: 'w',
   });
 });
 
@@ -1963,12 +1772,10 @@ test('plan 2482: parseAuditLine returns null for an unmatched line, distinguisha
   assert.equal(parseAuditLine(''), null);
 });
 
-test('plan 2482: parseAuditRegion parses a real rendered doc end-to-end (all six verbs, order preserved)', () => {
+test('plan 2482: parseAuditRegion parses a real rendered doc end-to-end (all five verbs, order preserved)', () => {
   const audit = [
     applyDemote([entry('hog'), entry('w', '🟩')], 'w', T0, 20, DEFAULT_DEMOTE_STALE_MIN).auditLine,
     applySteal([entry('alpha'), entry('beta', '🟩')], 'beta', T0, 50).auditLine,
-    applyOvertake([entry('holder', '🟥', { state: HOLDING_STATE }), entry('w', '🟩')], 'w', T0)
-      .auditLine,
     applyReap([entry('hog'), entry('w', '🟩')], 'w', T0, 50, 10).auditLine,
     requeueAuditLine(T0, 'my-slug'),
     reenterAuditLine(T0, 'my-slug'),
@@ -1977,11 +1784,11 @@ test('plan 2482: parseAuditRegion parses a real rendered doc end-to-end (all six
   const parsed = parseAuditRegion(doc);
   assert.deepEqual(
     parsed.map((p) => p.verb),
-    ['demote', 'steal', 'overtake', 'reap', 'requeue', 'reenter'],
+    ['demote', 'steal', 'reap', 'requeue', 'reenter'],
   );
   assert.deepEqual(
     parsed.map((p) => p.slug),
-    ['hog', 'alpha', 'holder', 'hog', 'my-slug', 'my-slug'],
+    ['hog', 'alpha', 'hog', 'my-slug', 'my-slug'],
   );
 });
 
@@ -2285,5 +2092,224 @@ test('plan 3450 (review round 3, H5): requeueEntry enforces the slug grammar on 
     requeueEntry([], 'absent-slug', '2026-06-10T00:00:00.000Z', entry('absent-slug')).entry.slug,
     'absent-slug',
     'and a legitimate fallback still re-enters the queue rather than vanishing',
+  );
+});
+
+// ── plan 4338: AT_HEAD (T2) and the no-progress demote for a heartbeating head (T6) ──────────
+const ISO = (min) => new Date(Date.UTC(2026, 8, 28, 18, 0) + min * 60_000).toISOString();
+const row4338 = (slug, extra = {}) => ({
+  slug,
+  lane: 'free',
+  session: 's',
+  host: 'h',
+  enqueuedIso: ISO(0),
+  heartbeatIso: ISO(0),
+  pid: null,
+  state: null,
+  reapArmedIso: null,
+  priority: false,
+  progressIso: null,
+  ...extra,
+});
+
+test('plan 4338: stampAtHead — arrival sets AT_HEAD + baseline; repeat keeps it; progress moves it; off-head is a no-op', () => {
+  const q = [row4338('head'), row4338('waiter')];
+  const arrived = stampAtHead(q, 'head', ISO(5));
+  assert.equal(arrived[0].state, AT_HEAD_STATE);
+  assert.equal(arrived[0].progressIso, ISO(5), 'the arrival is the progress baseline');
+  assert.equal(arrived[0].heartbeatIso, ISO(5));
+  const again = stampAtHead(arrived, 'head', ISO(9));
+  assert.equal(again[0].progressIso, ISO(5), 'a repeat arrival is liveness only');
+  assert.equal(again[0].heartbeatIso, ISO(9));
+  assert.equal(stampAtHead(again, 'head', ISO(12), { progress: true })[0].progressIso, ISO(12));
+  assert.equal(stampAtHead(q, 'waiter', ISO(5)), q, 'a non-head slug returns the SAME array');
+  assert.equal(stampAtHead(q, 'absent', ISO(5)), q);
+  // A deep-queue progress stamp carried into the head is REPLACED by the arrival baseline.
+  const carried = stampAtHead([row4338('head', { progressIso: ISO(-120) })], 'head', ISO(5));
+  assert.equal(carried[0].progressIso, ISO(5));
+});
+
+test('plan 4338: stampAtHead never downgrades IN_LAND', () => {
+  for (const st of [IN_LAND_4338]) {
+    const out = stampAtHead([row4338('head', { state: st, progressIso: ISO(1) })], 'head', ISO(5));
+    assert.equal(out[0].state, st);
+    assert.equal(out[0].progressIso, ISO(1), 'no progress without --progress');
+  }
+});
+
+// Acceptance 4: a heartbeating AT_HEAD head with no progress for 45 min is demotable on the
+// convergence axis; an IN_LAND head still gets the 90-min leash.
+test('plan 4338: convergenceInfo — AT_HEAD gets the plain 45-min bound, IN_LAND keeps 90', () => {
+  const now = Date.parse(ISO(100));
+  const atHead = row4338('head', {
+    state: AT_HEAD_STATE,
+    heartbeatIso: ISO(99),
+    progressIso: ISO(54),
+  });
+  const a = convergenceInfo4338(atHead, now);
+  assert.equal(a.bound, 45);
+  assert.equal(
+    a.stale,
+    true,
+    '46 min without progress > 45 — demotable though the heartbeat is fresh',
+  );
+  const inLand = { ...atHead, state: IN_LAND_4338 };
+  const b = convergenceInfo4338(inLand, now);
+  assert.equal(b.bound, 90);
+  assert.equal(b.stale, false);
+  // The pre-4338 shape — a null progress stamp — still abstains (fail-safe direction unchanged).
+  assert.equal(convergenceInfo4338({ ...atHead, progressIso: null }, now).stale, false);
+});
+
+// ── plan 4340: the ONE shared path-overlap predicate (overtake probe + drain claim filter) ──
+const COORD_PREFIXES = ['docs/handoff/', 'docs/superpowers/plans/', 'docs/INDEX.md', 'wiki/log.md'];
+
+test('plan 4340: sharedChangedPaths — disjoint sets share nothing', () => {
+  assert.deepEqual(
+    sharedChangedPaths(['a.txt', 'b/c.txt'], ['d.txt', 'b/e.txt'], COORD_PREFIXES),
+    [],
+  );
+  assert.deepEqual(sharedChangedPaths([], ['d.txt'], COORD_PREFIXES), []);
+});
+
+test('plan 4340: sharedChangedPaths — exact file intersection (Set or array inputs)', () => {
+  assert.deepEqual(
+    sharedChangedPaths(
+      new Set(['a.txt', 'docs/PIPELINE.md']),
+      ['docs/PIPELINE.md', 'z'],
+      COORD_PREFIXES,
+    ),
+    ['docs/PIPELINE.md'],
+  );
+});
+
+test('plan 4340: sharedChangedPaths — a coordination-only-only intersection is NOT overlap', () => {
+  assert.deepEqual(
+    sharedChangedPaths(
+      [
+        'docs/INDEX.md',
+        'docs/handoff/board.md',
+        'docs/superpowers/plans/ready/1-x.md',
+        'wiki/log.md',
+      ],
+      [
+        'docs/INDEX.md',
+        'docs/handoff/board.md',
+        'docs/superpowers/plans/ready/1-x.md',
+        'wiki/log.md',
+      ],
+      COORD_PREFIXES,
+    ),
+    [],
+  );
+  // a non-coordination path alongside still counts (wiki/<page>.md and docs/PIPELINE.md are content)
+  assert.deepEqual(
+    sharedChangedPaths(
+      ['docs/INDEX.md', 'wiki/page.md'],
+      ['docs/INDEX.md', 'wiki/page.md'],
+      COORD_PREFIXES,
+    ),
+    ['wiki/page.md'],
+  );
+});
+
+test('plan 4454: sharedChangedPaths — a **/<basename> prefix ignores that exact basename at any depth', () => {
+  const prefixes = [...COORD_PREFIXES, '**/index.ts'];
+  const both = (p) => sharedChangedPaths([p], [p], prefixes);
+  for (const p of [
+    'shared/src/index.ts',
+    'frontend/src/lib/treatment-guides/index.ts',
+    'index.ts',
+  ]) {
+    assert.deepEqual(both(p), [], p);
+  }
+  for (const p of ['shared/src/index.tsx', 'shared/src/reindex.ts', 'shared/src/index.ts.bak']) {
+    assert.deepEqual(both(p), [p], p);
+  }
+  // existing prefix semantics unchanged
+  assert.deepEqual(both('docs/handoff/board.md'), []);
+  assert.deepEqual(both('scripts/a.mjs'), ['scripts/a.mjs']);
+});
+
+test('plan 4340: sharedChangedPaths — a directory-shaped path matches any changed path under it', () => {
+  assert.deepEqual(
+    sharedChangedPaths(
+      ['backend/scripts/data-pipeline/'],
+      ['backend/scripts/data-pipeline/x.py', 'other.py'],
+      COORD_PREFIXES,
+    ),
+    ['backend/scripts/data-pipeline/x.py'],
+  );
+  // symmetric
+  assert.deepEqual(
+    sharedChangedPaths(
+      ['backend/scripts/data-pipeline/x.py'],
+      ['backend/scripts/data-pipeline/'],
+      COORD_PREFIXES,
+    ),
+    ['backend/scripts/data-pipeline/x.py'],
+  );
+  // a sibling with a common string prefix is NOT under the directory
+  assert.deepEqual(
+    sharedChangedPaths(['backend/scripts/'], ['backend/scripts-old/x.py'], COORD_PREFIXES),
+    [],
+  );
+  // a directory declaration over a coordination-only changed path does not overlap
+  assert.deepEqual(
+    sharedChangedPaths(['docs/'], ['docs/INDEX.md', 'docs/handoff/board.md'], COORD_PREFIXES),
+    [],
+  );
+});
+
+test('plan 4340: sharedChangedPaths — prefixes are required', () => {
+  assert.throws(() => sharedChangedPaths(['a'], ['a']), /prefixes/);
+});
+
+// ── plan 4395 F4: promoteEntry — in-place upgrade of a plain entry into the front block ──
+
+test('plan 4395 F4: promoteEntry moves a plain entry at position 4 to position 3 (behind head + one ⚡), keeping its cells', () => {
+  const plain = entry('late', '🟥', {
+    priority: false,
+    enqueuedIso: '2026-06-10T07:00:00.000Z',
+    heartbeatIso: '2026-06-10T07:30:00.000Z',
+    pid: '4242',
+  });
+  const q = [entry('head'), entry('p1', '🟩', { priority: true }), entry('w1'), plain, entry('w2')];
+  // position of `late` is 4 (1-based); it lands at 3 = right after the front block (head + p1)
+  const r = promoteEntry(q, 'late');
+  assert.deepEqual(
+    r.map((e) => e.slug),
+    ['head', 'p1', 'late', 'w1', 'w2'],
+  );
+  const moved = r[2];
+  assert.equal(moved.priority, true);
+  assert.equal(moved.enqueuedIso, plain.enqueuedIso);
+  assert.equal(moved.heartbeatIso, plain.heartbeatIso);
+  assert.equal(moved.pid, plain.pid);
+  assert.equal(moved.lane, plain.lane);
+  assert.equal(q.length, 5, 'input untouched (pure)');
+});
+
+test('plan 4395 F4: promoteEntry is a NO-OP (same array reference) for the head, a front-block entry, and an absent slug', () => {
+  const q = [entry('head'), entry('p1', '🟩', { priority: true }), entry('w1')];
+  assert.equal(promoteEntry(q, 'head'), q, 'the head is never displaced or re-flagged');
+  assert.equal(promoteEntry(q, 'p1'), q, 'already inside the front block');
+  assert.equal(promoteEntry(q, 'ghost'), q, 'absent slug');
+  assert.equal(promoteEntry([], 'x').length, 0);
+  // a plain entry directly behind the head IS outside the block (unflagged) → it gets flagged
+  const q2 = [entry('head'), entry('w1')];
+  const r2 = promoteEntry(q2, 'w1');
+  assert.notEqual(r2, q2);
+  assert.equal(r2[1].priority, true);
+  assert.deepEqual(
+    r2.map((e) => e.slug),
+    ['head', 'w1'],
+  );
+});
+
+test('plan 4395 F4: promoteAuditLine names the slug, the new position and the caller', () => {
+  assert.equal(
+    promoteAuditLine('2026-09-30T00:00:00.000Z', 'x', 3, 'sess-1'),
+    '- 2026-09-30T00:00:00.000Z — promote: x → position 3 by sess-1',
   );
 });

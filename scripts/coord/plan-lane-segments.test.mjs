@@ -1,7 +1,7 @@
 // scripts/plan-lane-segments.test.mjs — the plan-basename exec-model marker vocabulary
 // (plan 3341 code-review follow-up). No prior dedicated test file existed for this leaf
 // module before this one; scripts/exec-model-stamp.test.mjs and
-// scripts/lint-filename-execmodel-drift.test.mjs already exercise LANE_SEGMENTS /
+// historical filename-lint tests exercised LANE_SEGMENTS /
 // LANE_MARKER_ALTERNATION indirectly through their own modules' re-exports — this file
 // covers the leaf's OWN exports and derivation logic directly.
 
@@ -24,12 +24,15 @@ import {
 // letting the expectation drift from the table it is supposed to describe. Structural instead:
 // the two lanes that must exist are pinned by name, and every row (however many there are) is
 // required to be well-formed and correctly ordered.
-test('LANE_SEGMENTS: carries the required fable/sol rows, every row well-formed and longest-marker-first', () => {
-  const byLane = new Map(LANE_SEGMENTS.map((row) => [row.lane, row]));
-  assert.equal(byLane.get('fable')?.marker, 'FABLE-');
-  assert.equal(byLane.get('sol')?.marker, 'SOL-');
-  assert.equal(byLane.get('fable').test('123-FABLE-Pipe-x.md'), true);
-  assert.equal(byLane.get('sol').test('123-SOL-Pipe-x.md'), true);
+test('LANE_SEGMENTS: carries the required legacy-FABLE (claude) and sol rows, every row well-formed and longest-marker-first', () => {
+  const byMarker = new Map(LANE_SEGMENTS.map((row) => [row.marker, row]));
+  // plan 4551: FABLE- is a LEGACY marker of the canonical claude lane; SOL- is the sol lane.
+  assert.equal(byMarker.get('FABLE-')?.lane, 'claude');
+  assert.equal(byMarker.get('FABLE-')?.legacy, true);
+  assert.equal(byMarker.get('SOL-')?.lane, 'sol');
+  assert.equal(byMarker.get('SOL-')?.legacy, false);
+  assert.equal(byMarker.get('FABLE-').test('123-FABLE-Pipe-x.md'), true);
+  assert.equal(byMarker.get('SOL-').test('123-SOL-Pipe-x.md'), true);
 
   // Every row, not just today's two: a non-empty marker, a predicate that matches its OWN
   // marker at the anchored position and rejects a markerless basename.

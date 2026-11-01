@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { gitExec } from './child-env.mjs';
+// git-init-env-ok: every git init/clone here passes env: gitRepoIsolatedEnv() through the git wrapper
 // scripts/coord/smoke.mjs — the coord-kit's fresh-clone smoke test (plan 3958).
 //
 // Proves the seven coordination lanes actually work end to end on a BRAND-NEW repo, not just
@@ -45,12 +47,14 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { spawnEnv, gitRepoIsolatedEnv } from './child-env.mjs';
+import { spawnEnv } from './child-env.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
+import { readFrontmatterScalar } from './build-index-lib.mjs';
+import { resolvePnpm } from './sh-exec.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // This file lives at <kit>/scripts/coord/smoke.mjs — two levels up is the kit root, the same
@@ -152,15 +156,7 @@ function runCommand(baseDir, name, args = [], { cwd = baseDir, timeoutMs } = {})
 }
 
 function git(cwd, args, extraEnv = {}) {
-  // extraEnv is always a literal object at every call site below (e.g. `{ HUSKY: '0' }`), never a
-  // `{ ...process.env, ... }` spread, so layering it straight into gitRepoIsolatedEnv's settings
-  // position is safe (see scripts/coord/coord-git.mjs gitRaw() for why a caller-built
-  // process.env-spread would need stripInheritedRepoSelectors() first). This git() drives real
-  // pushes/fetches against the demo repo's own scratch "origin", so it strips only the ambient
-  // repo-selector vars (GIT_DIR/GIT_WORK_TREE/…), not transport/credential ones — the exact shape
-  // cloud-checkout-preflight.mjs's runGit and git-safe.mjs use (scripts/coord/child-env.mjs
-  // gitRepoIsolatedEnv()).
-  return execFileSync('git', args, { cwd, env: gitRepoIsolatedEnv(extraEnv), encoding: 'utf8' });
+  return gitExec(cwd, args, { env: extraEnv });
 }
 
 // ── the seven real steps ──────────────────────────────────────────────────────────────────────
@@ -346,22 +342,17 @@ function buildSteps() {
             problems.push(`plan file still present under ${lane}/`);
           }
         }
-        // Best-effort INDEX check: if the slug still appears, it must be under the archive
-        // marker, not an active-lane section. The real marker build-index-lib.mjs itself writes
-        // (ACTIVE_END_RX) is the "Moved to `docs/superpowers/plans/archive/…" paragraph, not a
-        // heading — coord-init's own INDEX skeleton (indexSkeleton() in build-coord-kit.mjs)
-        // never writes a bare "Archive" heading either (plan 3958 T7 measurement).
-        const indexPath = join(ctx.demoDir, 'docs', 'INDEX.md');
-        if (existsSync(indexPath)) {
-          const indexText = readFileSync(indexPath, 'utf8');
-          const bulletIdx = indexText.indexOf(ctx.slug);
-          if (bulletIdx !== -1) {
-            const archiveMarkerIdx = indexText.search(
-              /^\s*Moved to `docs\/superpowers\/plans\/archive\//m,
-            );
-            if (archiveMarkerIdx === -1 || bulletIdx < archiveMarkerIdx) {
-              problems.push('INDEX bullet not found under the archive marker');
-            }
+        // Archive provenance belongs to the archived record. The historical ledger is frozen.
+        if (archived) {
+          const archivedName = readdirSync(join(plansDir, 'archive')).find((f) =>
+            f.startsWith(`${ctx.planId}-`),
+          );
+          const archivedText = readFileSync(join(plansDir, 'archive', archivedName), 'utf8');
+          if (
+            !readFrontmatterScalar(archivedText, 'archivedAt') ||
+            !readFrontmatterScalar(archivedText, 'mergedSha')
+          ) {
+            problems.push('archived plan is missing archivedAt or mergedSha provenance');
           }
         }
         const statusR = runCommand(ctx.demoDir, 'claim-plan', ['status', ctx.planId]);
@@ -442,12 +433,14 @@ export async function main(argv) {
       // prettier-drift land gate both already run pnpm, so an npm-installed demo repo could
       // never actually land (PREFLIGHT_FAIL on the first prettier check). `shell: true` on
       // win32 is the same reason cut-worktree's own pnpm install carries it: pnpm resolves to
-      // pnpm.cmd there, and spawnSync needs a shell to find a .cmd shim on PATH.
-      const installRes = spawnSync('pnpm', ['install'], {
+      // pnpm.cmd there, and spawnSync needs a shell to find a .cmd shim on PATH. sh-exec.mjs
+      // `resolvePnpm` owns that fork (plan 5383).
+      const pnpm = resolvePnpm(['install']);
+      const installRes = spawnSync(pnpm.file, pnpm.args, {
         cwd: demoDir,
         env: spawnEnv(),
         encoding: 'utf8',
-        shell: process.platform === 'win32',
+        ...pnpm.options,
       });
       if (installRes.status !== 0) {
         throw new Error(

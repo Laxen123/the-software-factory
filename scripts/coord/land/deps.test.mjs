@@ -154,12 +154,10 @@ function coreOnlyGroups() {
 test('plan 4096: with NO project layer, withProjectGroups completes every group from the core defaults', () => {
   const merged = withProjectGroups(coreOnlyGroups(), null);
   for (const name of LAND_DEPS_GROUPS) assert.ok(merged[name], `group ${name} present`);
-  assert.equal(merged.scriptsBattery, PROJECT_GROUP_DEFAULTS.scriptsBattery);
-  assert.deepEqual(merged.scriptsBattery.BATTERIES, []);
-  assert.deepEqual(merged.scriptsBattery.listScriptsTestFiles('/any'), []);
-  assert.throws(() => merged.scriptsBattery.batteryRunCapMs(10, 2), /project layer/);
+  // plan 5282: the one core-read project group (`scriptsBattery`) left with the land's test run.
   // plan 4096 review b1f480: the core names none of this repo's own groups.
-  assert.deepEqual(Object.keys(PROJECT_GROUP_DEFAULTS), ['scriptsBattery']);
+  assert.deepEqual(Object.keys(PROJECT_GROUP_DEFAULTS), []);
+  assert.ok(!('scriptsBattery' in merged), 'no scriptsBattery group in a core-only boot');
   assert.ok(!('hobbyEnv' in merged), 'no hobbyEnv group in a core-only boot');
   assert.ok(!('nightlyWindowsSuite' in merged), 'no nightlyWindowsSuite group in a core-only boot');
   assert.ok(!LAND_DEPS_GROUPS.includes('hobbyEnv'));
@@ -168,25 +166,28 @@ test('plan 4096: with NO project layer, withProjectGroups completes every group 
     assert.equal(merged.spine[member], value, `spine.${member} takes its core default`);
   }
   assert.equal(typeof merged.spine.emitSeam, 'function', 'the core spine members survive');
-  assert.equal(merged.spine.wikiDiffOnWorktreeBranch('/wt', 'worktree-x'), null);
   assert.deepEqual(merged.spine.SWEEP_CHECKPOINT_PATHSPEC, []);
-  assert.throws(() => merged.spine.changedPriceClinics([], []), /project layer/);
+  assert.equal(merged.spine.landDeliveryFact(), null);
+  // plan 5282: the spine defaults the deleted gates read are gone with them.
+  for (const gone of [
+    'freeMemoryReading',
+    'runNodeDepsPreflight',
+    'preflightInterlude',
+    'changedPriceClinics',
+  ]) {
+    assert.ok(!(gone in PROJECT_SPINE_DEFAULTS), `${gone} has no core default any more`);
+  }
 });
 
-test('plan 4096: a project plugin supplies its groups and spine members over the defaults', () => {
-  const nightly = {
-    BATTERIES: [{ key: 'battery' }],
-    listScriptsTestFiles: () => ['a'],
-    batteryRunCapMs: () => 1,
-  };
-  const reading = () => '1 GB free';
-  const merged = withProjectGroups(coreOnlyGroups(), {
-    scriptsBattery: nightly,
-    spine: { freeMemoryReading: reading },
-  });
-  assert.equal(merged.scriptsBattery, nightly);
-  assert.equal(merged.spine.freeMemoryReading, reading);
-  assert.equal(merged.spine.preflightInterlude, null, 'an unsupplied member keeps its default');
+test('plan 4096: a project plugin supplies its spine members over the defaults', () => {
+  const fact = () => 'delivered';
+  const merged = withProjectGroups(coreOnlyGroups(), { spine: { landDeliveryFact: fact } });
+  assert.equal(merged.spine.landDeliveryFact, fact);
+  assert.deepEqual(
+    merged.spine.SWEEP_CHECKPOINT_PATHSPEC,
+    PROJECT_SPINE_DEFAULTS.SWEEP_CHECKPOINT_PATHSPEC,
+    'an unsupplied member keeps its default',
+  );
 });
 
 test('plan 4096 review round 2: a `__proto__` group name is refused, never silently dropped', () => {
@@ -198,15 +199,18 @@ test('plan 4096 review round 2: a `__proto__` group name is refused, never silen
 });
 
 test('plan 4096 review round 5: an INHERITED spine never reaches the merged spine', () => {
-  const project = Object.create({ spine: { freeMemoryReading: () => 'inherited' } });
+  const project = Object.create({ spine: { landDeliveryFact: () => 'inherited' } });
   const merged = withProjectGroups(coreOnlyGroups(), project);
-  assert.equal(merged.spine.freeMemoryReading, PROJECT_SPINE_DEFAULTS.freeMemoryReading);
+  assert.equal(merged.spine.landDeliveryFact, PROJECT_SPINE_DEFAULTS.landDeliveryFact);
 });
 
 test('plan 4096 review round 4: an INHERITED project-supplied group never overrides the default', () => {
-  const project = Object.create({ scriptsBattery: { BATTERIES: ['inherited'] } });
+  const project = Object.create({ projectPrivate: { x: 'inherited' } });
   const merged = withProjectGroups(coreOnlyGroups(), project);
-  assert.equal(merged.scriptsBattery, PROJECT_GROUP_DEFAULTS.scriptsBattery);
+  assert.ok(
+    !Object.hasOwn(merged, 'projectPrivate'),
+    'an inherited group never reaches the container',
+  );
 });
 
 test('plan 4096 review round 3: Object.prototype names are ordinary private groups, kept as-is', () => {
@@ -224,11 +228,6 @@ test('plan 4096 b1f480: a plugin adds a project-private group without any core d
   const privateGroup = { loadSomething: () => 'x' };
   const merged = withProjectGroups(coreOnlyGroups(), { projectPrivate: privateGroup });
   assert.equal(merged.projectPrivate, privateGroup, 'the private group passes through as-is');
-  assert.equal(
-    merged.scriptsBattery,
-    PROJECT_GROUP_DEFAULTS.scriptsBattery,
-    'an unsupplied core-read group keeps its default',
-  );
   assert.ok(!('projectPrivate' in PROJECT_GROUP_DEFAULTS), 'no core default was needed');
   assert.throws(
     () => withProjectGroups(coreOnlyGroups(), { projectPrivate: 'nope' }),
@@ -259,8 +258,14 @@ test('plan 4096: withProjectGroups refuses a plugin that would replace a core gr
 
 test('plan 4096: withProjectGroups refuses a core group set that also owns a project-supplied name', () => {
   const withShadow = coreOnlyGroups();
-  withShadow.spine = { ...withShadow.spine, freeMemoryReading: () => 'x' };
+  withShadow.spine = { ...withShadow.spine, landDeliveryFact: () => 'x' };
   assert.throws(() => withProjectGroups(withShadow, null), /never both/);
-  const withGroup = { ...coreOnlyGroups(), scriptsBattery: {} };
-  assert.throws(() => withProjectGroups(withGroup, null), /never both/);
+});
+
+test('5285: core has no merge recovery; a project injects it through spine', () => {
+  const core = withProjectGroups(coreOnlyGroups(), null);
+  assert.equal(core.spine.recoverMergeTree({}), null);
+  const recovery = () => 'resolved-tree';
+  const project = withProjectGroups(coreOnlyGroups(), { spine: { recoverMergeTree: recovery } });
+  assert.equal(project.spine.recoverMergeTree, recovery);
 });

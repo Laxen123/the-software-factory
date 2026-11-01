@@ -35,3 +35,39 @@ export function endRefsOf(ranges) {
   }
   return out;
 }
+
+/** Git -z output preserves filename bytes, including whitespace and newlines. */
+export function splitNulPaths(text) {
+  return String(text).split('\0').filter(Boolean);
+}
+
+/**
+ * Every path the commits in `range` touch, de-duplicated: ONE `rev-list --first-parent`, then
+ * `changedPaths` per commit (first-parent diff, so a merge lists what it brings in; NUL-split, so
+ * a trailing-space or non-ASCII name stays intact; both sides of a rename). The one reader behind
+ * push-master and the main-tree push guard (plan 5400 Group B).
+ */
+export function stackCommitPaths(run, range) {
+  const shas = String(run(['rev-list', '--first-parent', range]) ?? '')
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const out = new Set();
+  for (const sha of shas) for (const p of changedPaths(run, [`${sha}^`, sha])) out.add(p);
+  return [...out];
+}
+
+/** List both sides of renames, keeping the caller's range and runner. */
+export function changedPaths(run, revArgs, { pathspecs = [], diffFilter } = {}) {
+  return splitNulPaths(
+    run([
+      'diff',
+      '--name-only',
+      '-z',
+      '--no-renames',
+      ...(diffFilter ? [`--diff-filter=${diffFilter}`] : []),
+      ...revArgs,
+      ...(pathspecs.length ? ['--', ...pathspecs] : []),
+    ]),
+  );
+}

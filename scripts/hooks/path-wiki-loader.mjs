@@ -39,6 +39,8 @@ import {
   markerDirFor,
   alreadyInjected,
   markInjected,
+  unmarkInjected,
+  sentBytes,
   parseInlineList,
   scanEntityPages,
   subjectPageDirs,
@@ -92,7 +94,7 @@ export function pathTriggerHit(filePathRaw, triggerPaths, repoRoot = REPO_ROOT) 
     // 1) repo-relative prefix match (relative path, or abs stripped of this checkout root)
     for (const rel of candidates) if (relMatchesTrigger(rel, T)) return true;
     // 2) boundary-substring `/T` anywhere in the absolute path (file under another checkout)
-    const needle = '/' + T;
+    const needle = '/' + T; // test-proof: not-a-module-ref builds a wiki subject search needle, not a module path
     let idx = P.indexOf(needle);
     while (idx !== -1) {
       const after = idx + needle.length;
@@ -149,7 +151,7 @@ export function selectFresh(filePath, contextId) {
   const shown = [];
   for (const m of matchPaths(filePath)) {
     if (alreadyInjected(markerDir, m.slug)) continue;
-    markInjected(markerDir, m.slug);
+    markInjected(markerDir, m.slug, { hook: 'path-wiki', bytes: sentBytes(m.body, false) });
     shown.push(m);
   }
   return { shown };
@@ -176,7 +178,14 @@ function main() {
     `Injected once per context (triggered by the file path, not a mention). Treat as canonical subject ` +
     `knowledge and reconcile against it (+ the code) before answering. Write back to the page (and ` +
     `wiki/log.md) if you learn something durable.\n`;
-  const blocks = renderPageBlocks(shown.map((page) => ({ ...page, hasFrontmatter: false })));
+  const markerDir = markerDirFor(CACHE_ROOT, parseContextId(payload));
+  const blocks = renderPageBlocks(
+    shown.map((page) => ({
+      ...page,
+      hasFrontmatter: false,
+      unmark: () => unmarkInjected(markerDir, page.slug),
+    })),
+  );
 
   // Same shared envelope as the prompt loaders, but tagged PostToolUse (the event this hook
   // fires on) so a future envelope-contract change lands in one place (loader-common).

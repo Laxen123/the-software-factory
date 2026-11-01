@@ -1,52 +1,43 @@
 #!/usr/bin/env node
 // scripts/coord/atomic-write.mjs — the shared fsync+tmp-then-rename write behind
-// `landing-lock.mjs` (writeRegistry), `test-queue.mjs` (writeTicket) — plan 1761 —
-// and `git-metadata-heal.mjs` (config rebuild; text form, plan 1778).
+// `test-queue.mjs` (writeTicket) — plan 1761 — and, until plan 5398 retired it, the
+// same-PC seed lock's writeRegistry — and `git-metadata-heal.mjs` (config rebuild; text form, plan 1778).
 //
 // WHY: both files independently hand-rolled the same plan-1733 atomic-replace shape
 // (open temp → write → fsync → close → rename over the target, temp cleanup on
 // failure), and the copies had ALREADY drifted: test-queue's copy lacked the fsync
 // ENOTSUP/EINVAL tolerance, the success-path close-error check, the full-buffer
 // fd-form writeFileSync, and the squatter-directory-capable rmSync cleanup that
-// landing-lock's plan-1733 review hardening added. A hardening applied to one copy
+// the (since retired) same-PC seed lock's plan-1733 review hardening added. A hardening applied to one copy
 // silently missing the other is the exact class `excl-lock.mjs` (plan 1678) was
 // extracted to close for the acquire/reap path — this module closes it for the
 // write path. Flagged twice by /sonnet-review on plan 1750; extraction was
-// deliberately deferred out of that plan (landing-lock is tandapp-adopted and
-// mid-plan refactor risk was disproportionate) onto plan 1761.
+// deliberately deferred out of that plan onto plan 1761.
 //
 // SCOPE — deliberately narrow (the excl-lock precedent): this is ONLY the
 // crash-safe single-file replace. It knows nothing about:
-//   - orphan-temp SWEEPING (landing-lock's reapOrphanRegistryTemps owns that,
-//     age-gated under its registry mutex; test-queue's temps are inert to its
-//     ticket regex and self-heal on the next beat) — but the tmp NAMING is a
-//     cross-file contract with that sweep, so TMP_SEP is exported below, never
-//     re-spelled by a caller.
-//   - delete/empty semantics (landing-lock unlinks the registry on release-to-
-//     zero; test-queue unlinks tickets on release/prune) — deletion is not a
+//   - orphan-temp SWEEPING (test-queue's temps are inert to its ticket regex and
+//     self-heal on the next beat; the retired same-PC seed lock had an age-gated sweep)
+//     — but the tmp NAMING is a cross-file contract with any such sweep, so
+//     TMP_SEP is exported below, never re-spelled by a caller.
+//   - delete/empty semantics (test-queue unlinks tickets on release/prune) — deletion is not a
 //     write and stays with each caller.
 //   - retry / fail-open-vs-fail-closed policy. A failed write CLEANS UP its own
-//     temp (best-effort) and RETHROWS; landing-lock propagates fail-closed
-//     (exit 5 / --wait retry, plan 1703), test-queue retries per-poll and
+//     temp (best-effort) and RETHROWS; test-queue retries per-poll and
 //     fails OPEN (its landing-queue lesson). Neither policy belongs here.
-//
-// CROSS-REPO: a NEW coordShare member adopted by tandapp in the same beat
-// (coord.config.json `adopt` list, same commit — the coordShare dependency-ordering rule),
-// because BOTH importers (landing-lock.mjs,
-// test-queue.mjs) are byte-identical-synced to tandapp already.
 
 import { openSync, writeFileSync, fsyncSync, closeSync, renameSync, rmSync } from 'node:fs';
 
 // The tmp-name infix: a write to `<path>` stages at `<path>.tmp.<pid>`. Exported
-// because landing-lock's orphan sweep scans its lock directory for
-// `${basename(lockPath)}${TMP_SEP}` — if the naming here ever changed without the
+// because an orphan sweep scanning a lock directory for
+// `${basename(lockPath)}${TMP_SEP}` (the retired same-PC seed lock had one) — if the naming here ever changed without the
 // sweep following, orphaned temps would accumulate invisibly. One spelling, here.
 export const TMP_SEP = '.tmp.';
 
 // The one temp-path remover — rm (recursive+force), not unlink, so a squatter
-// DIRECTORY at a temp path (landing-lock review 1733 [1]: it would survive unlink
+// DIRECTORY at a temp path (review 1733 [1]: it would survive unlink
 // forever AND wedge every later openSync from the same pid) is reapable too.
-// Shared by the error path below and landing-lock's orphan sweep so the two can't
+// Used by the error path below and by any orphan sweep so the two can't
 // drift. Throws on failure; every caller catches-and-skips (a failed reap never
 // blocks anything — the temp is inert and gets retried later).
 export const rmTempPath = (p) => rmSync(p, { recursive: true, force: true });
@@ -61,8 +52,7 @@ export const rmTempPath = (p) => rmSync(p, { recursive: true, force: true });
 // rely on.
 //
 // The atomicity is against MID-WRITE failure only: concurrent same-target writers
-// are the CALLER's problem (landing-lock excludes them with its registry mutex;
-// test-queue's tickets are per-process files no rival ever writes;
+// are the CALLER's problem (test-queue's tickets are per-process files no rival ever writes;
 // git-metadata-heal's config rebuild runs when every git process on the clone is
 // already dead). Any error still propagates to the caller after best-effort temp
 // cleanup — no retry layer here.
@@ -112,8 +102,7 @@ export function atomicWriteTextSync(path, data) {
   }
 }
 
-// The original entry point (plan 1761) — JSON callers (landing-lock writeRegistry,
-// test-queue writeTicket) serialize here and share the text core's guarantees.
+// The original entry point (plan 1761) — JSON callers (test-queue writeTicket) serialize here and share the text core's guarantees.
 export function atomicWriteJsonSync(path, value) {
   atomicWriteTextSync(path, JSON.stringify(value));
 }

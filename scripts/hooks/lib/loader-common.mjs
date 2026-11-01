@@ -6,6 +6,7 @@
 // sharded-seed row cache) live in the project-only sibling record-loader-common.mjs (plan 4172).
 
 import {
+  appendFileSync,
   readFileSync,
   readdirSync,
   existsSync,
@@ -17,7 +18,8 @@ import {
   readSync,
   closeSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 
 // ── stdin (plan 2615) ────────────────────────────────────────────────────────
@@ -44,33 +46,115 @@ import { readStdin } from '../../coord/stdin-read.mjs';
 // Wiki fold parsing lives in scripts/ so both scripts and hooks can share one
 // implementation without scripts reaching back into scripts/hooks/. Re-exported here so
 // every loader keeps importing from loader-common.
-import { splitFrontmatter, splitFold, foldPointerLine } from '../../coord/wiki-fold.mjs';
-export { splitFrontmatter, splitFold, foldPointerLine };
+import {
+  splitFrontmatter,
+  splitFold,
+  foldPointerLine,
+  PAGE_SEND_CAP,
+  PROMPT_SEND_BUDGET,
+  CACHE_ROOTS,
+  ALL_CACHE_ROOTS,
+} from '../../coord/wiki-fold.mjs';
+export {
+  splitFrontmatter,
+  splitFold,
+  foldPointerLine,
+  PAGE_SEND_CAP,
+  PROMPT_SEND_BUDGET,
+  CACHE_ROOTS,
+  ALL_CACHE_ROOTS,
+};
 
-// Render one or more loader page bodies through the shared fold contract. Every `rel`
-// must be repo-relative so the emitted `Read <rel>` pointer is directly openable.
-export function renderPageBlocks(shown) {
+// Send budgets (plan 4403): PAGE_SEND_CAP / PROMPT_SEND_BUDGET, defined in scripts/coord/wiki-fold.mjs.
+
+// The head a loader would send for one page body, before any byte cap: YAML frontmatter
+// removed (when the caller passes a whole file), everything above the fold marker kept.
+// `totalBytes` is everything the page holds past the frontmatter (trimmed head plus tail).
+export function pageHead(body, hasFrontmatter) {
+  const text = String(body);
+  const { head, tailBytes } = splitFold(text, { hasFrontmatter });
+  const start = hasFrontmatter ? splitFrontmatter(text).end : 0;
+  const headText = head.slice(start);
+  // Trailing whitespace is never sent, so it is never counted as "more on this page".
+  const totalBytes = Buffer.byteLength(headText.trimEnd(), 'utf8') + tailBytes;
+  return { head: headText, tailBytes, totalBytes };
+}
+
+// Cut `head` to at most `cap` bytes on a line boundary (a single over-long first line is
+// cut mid-line rather than dropped). Returns the text unchanged when it already fits.
+function capHead(head, cap) {
+  if (Buffer.byteLength(head, 'utf8') <= cap) return head;
+  let out = '';
+  let used = 0;
+  for (const line of head.split(/(?<=\n)/)) {
+    const n = Buffer.byteLength(line, 'utf8');
+    if (used + n > cap) {
+      if (used === 0) out = Buffer.from(line, 'utf8').subarray(0, cap).toString('utf8');
+      break;
+    }
+    out += line;
+    used += n;
+  }
+  return out;
+}
+
+// Bytes of page text a loader pushes for one body under the per-page cap — what a marker
+// records as `bytes` (pointer lines excluded; they are a rounding error).
+export function sentBytes(body, hasFrontmatter) {
+  const { head } = pageHead(body, hasFrontmatter);
+  return Buffer.byteLength(capHead(head.trimEnd(), PAGE_SEND_CAP), 'utf8');
+}
+
+// Render one or more loader page bodies through the shared fold contract, head-only and
+// budgeted. Every `rel` must be repo-relative so the emitted `Read <rel>` pointer is
+// directly openable. YAML frontmatter never rides along. A head over PAGE_SEND_CAP is cut to
+// it, and once PROMPT_SEND_BUDGET is spent the remaining pages become one pointer line each
+// (the first page of a prompt is always sent). One pointer line per page says how much more it holds.
+// Inside `withPromptBudget` every renderPageBlocks call draws on ONE shared ledger, so a prompt
+// that several loaders answer (the prompt dispatcher runs them all in one process, one after
+// another) still carries at most PROMPT_SEND_BUDGET of heads in total. Outside it, each call
+// keeps its own budget.
+let promptLedger = null;
+export async function withPromptBudget(fn) {
+  const prev = promptLedger;
+  promptLedger = { spent: 0 };
+  try {
+    return await fn();
+  } finally {
+    promptLedger = prev;
+  }
+}
+
+export function renderPageBlocks(shown, { budget = PROMPT_SEND_BUDGET } = {}) {
+  const ledger = promptLedger ?? { spent: 0 };
   return shown
-    .map(({ rel, body, hasFrontmatter }) => {
+    .map(({ rel, body, hasFrontmatter, unmark }, i) => {
       if (typeof hasFrontmatter !== 'boolean') {
         throw new TypeError(`renderPageBlocks entry ${rel} must declare hasFrontmatter`);
       }
-      const { head, tailBytes } = splitFold(body, { hasFrontmatter });
-      const pointer = tailBytes > 0 ? `\n${foldPointerLine(rel, tailBytes)}` : '';
-      return `\n===== ${rel} =====\n${head.trimEnd()}${pointer}\n`;
+      const { head, totalBytes } = pageHead(body, hasFrontmatter);
+      const trimmed = capHead(head.trimEnd(), PAGE_SEND_CAP);
+      const sent = Buffer.byteLength(trimmed, 'utf8');
+      if ((i > 0 || ledger.spent > 0) && ledger.spent + sent > budget) {
+        // Demoted to a pointer: the page's head was NOT sent, so it must not stay marked injected.
+        if (typeof unmark === 'function') unmark();
+        return `\n===== ${rel} =====\n${foldPointerLine(rel, totalBytes)}\n`;
+      }
+      ledger.spent += sent;
+      const rest = totalBytes - sent;
+      const pointer = rest > 0 ? `\n${foldPointerLine(rel, rest)}` : '';
+      return `\n===== ${rel} =====\n${trimmed}${pointer}\n`;
     })
     .join('');
 }
 
-// Sibling-hook audit (plan 2615 task 4) — the two OTHER stdin readers in this tree do not
-// use the shared reader and are deliberately left best-effort:
-//   • scripts/hooks/block-archive-plan-edits.sh — shell; reads the payload with `cat` (a
-//     proper read-to-EOF, not the failing shape) and only re-pipes that buffered string
-//     through a `node -e` extractor. Documented fail-open in its own header.
-//   • .claude/settings.json's PostToolUse lint one-liner — a `node -e` file_path extractor
-//     whose worst case is a skipped ruff/eslint run on one edited file.
-// Neither can silently drop an injection the way the loader family could. The THIRD one that
-// DID matter, scripts/select-battery-tests.mjs, is migrated (/sonnet-review high finding).
+// Sibling-hook audit (plan 2615 task 4): the former archive-edit shell guard read its
+// payload to EOF with `cat` before extracting fields, so it did not need this reader.
+// The remaining .claude/settings.json PostToolUse lint one-liner is deliberately
+// best-effort: its worst case is a skipped ruff/eslint run on one edited file.
+// It cannot silently drop an injection the way the loader family could. The other
+// reader that DID matter, scripts/select-battery-tests.mjs, is migrated
+// (/sonnet-review high finding).
 
 // The session id off a hook payload, tolerating both the snake_case field the Claude
 // Code hooks API sends (`session_id`) and a camelCase fallback. One helper so all five
@@ -145,13 +229,30 @@ export function alreadyInjected(markerDir, key) {
   return existsSync(join(markerDir, key));
 }
 
-export function markInjected(markerDir, key) {
+// The marker body is one JSON line `{hook, bytes, at}` when the caller says which hook fired
+// and how many bytes it pushed (plan 4403, S3) — `wiki-size-lint --report` sums them. A caller
+// with no meta writes the legacy `1`. Readers (`alreadyInjected`) test only for existence.
+export function markInjected(markerDir, key, meta) {
   if (!markerDir) return;
   try {
     mkdirSync(markerDir, { recursive: true });
-    writeFileSync(join(markerDir, key), '1');
+    const body = meta
+      ? JSON.stringify({ hook: meta.hook, bytes: meta.bytes ?? 0, at: new Date().toISOString() })
+      : '1';
+    writeFileSync(join(markerDir, key), body);
   } catch {
     /* best-effort; a failed marker just means it may inject again later */
+  }
+}
+
+// Delete one marker (best-effort). A loader whose page was demoted to a pointer-only block by
+// the prompt budget calls this so a later prompt can still load that page's head (plan 4403 F1).
+export function unmarkInjected(markerDir, key) {
+  if (!markerDir) return;
+  try {
+    rmSync(join(markerDir, key), { force: true });
+  } catch {
+    /* best-effort */
   }
 }
 
@@ -170,13 +271,8 @@ export function markInjected(markerDir, key) {
 //     inspector page) dedupes to a single injection instead of double-firing.
 // plan 4172: the per-record roots were renamed off the project's record noun (a one-time
 // re-injection per live session is the whole cost of moving a marker dir).
-export const CACHE_ROOTS = {
-  chain: join(tmpdir(), 'vetapp-chain-wiki'),
-  special: join(tmpdir(), 'vetapp-special-record'),
-  record: join(tmpdir(), 'vetapp-record-wiki'),
-  subjects: join(tmpdir(), 'vetapp-wiki-subjects'),
-};
-export const ALL_CACHE_ROOTS = Object.values(CACHE_ROOTS);
+// (CACHE_ROOTS / ALL_CACHE_ROOTS are defined in scripts/coord/wiki-fold.mjs, imported above, so the size
+// lint's `--report` shares the one definition; the values are unchanged.)
 
 // Codex subagents do not receive Claude's UserPromptSubmit event for their task
 // text. The Codex Agent PreToolUse adapter therefore appends the selected wiki
@@ -244,6 +340,9 @@ export const OPT_IN_ROOTS = {
   // bulk-fable-zero-dispatch-tripwire-stop.mjs's own CACHE_ROOT — the single source of
   // truth the hook imports rather than re-declaring the literal.
   bulkFableTripwire: join(tmpdir(), 'vetapp-bulk-fable-tripwire'),
+  // wiki-loaders-stop.mjs's record of optional pointers it already OFFERED (plan 4403). Not an
+  // injection marker, so it stays out of CACHE_ROOTS; cleared on compaction like the rest.
+  wikiStopOffered: join(tmpdir(), 'vetapp-wiki-stop-offered'),
 };
 export const OPT_IN_CACHE_ROOTS = Object.values(OPT_IN_ROOTS);
 
@@ -389,7 +488,7 @@ export function pageSlug(file) {
   return String(file).split(/[\\/]/).pop().replace(/\.md$/i, '').toLowerCase();
 }
 
-// The wiki-entity dirs the SUBJECT loaders own — platforms + inspectors + services, the
+// The wiki dirs the SUBJECT loaders own — platforms + inspectors + services + concepts, the
 // pages that share the `subjects` marker root (CACHE_ROOTS.subjects, keyed by page slug).
 // Both subject-wiki-loader (aliases → prompt) and path-wiki-loader (triggerPaths → file
 // touch) scan EXACTLY these, so a page injected by one dedupes against the other.
@@ -408,6 +507,7 @@ export function subjectPageDirs(repoRoot) {
     { dir: join(repoRoot, 'wiki', 'entities', 'platforms'), rel: 'wiki/entities/platforms' },
     { dir: join(repoRoot, 'wiki', 'entities', 'inspectors'), rel: 'wiki/entities/inspectors' },
     { dir: join(repoRoot, 'wiki', 'entities', 'services'), rel: 'wiki/entities/services' },
+    { dir: join(repoRoot, 'wiki', 'concepts'), rel: 'wiki/concepts' },
   ];
 }
 
@@ -775,4 +875,37 @@ export function isHeadlessInvocation(env = process.env) {
 export function emitStopBlock(reason, systemMessage) {
   if (isHeadlessInvocation()) return;
   process.stdout.write(JSON.stringify({ decision: 'block', reason, systemMessage }));
+}
+
+// Finished lines belong to the caller; logging must never interrupt a hook.
+export function appendFiringLog({ logPath, lines }) {
+  try {
+    mkdirSync(dirname(logPath), { recursive: true });
+    appendFileSync(logPath, Array.isArray(lines) ? lines.join('') : lines);
+  } catch {
+    /* best-effort */
+  }
+}
+
+const BACKGROUND_FLAG_TOOLS = new Set(['Bash', 'PowerShell']);
+export function isBackgroundedShellCall(payload) {
+  const input = payload?.tool_input;
+  return Boolean(
+    BACKGROUND_FLAG_TOOLS.has(String(payload?.tool_name ?? '')) &&
+    input &&
+    typeof input === 'object' &&
+    !Array.isArray(input) &&
+    input.run_in_background === true,
+  );
+}
+
+export async function runIfMain(metaUrl, evaluateHook) {
+  if (process.argv[1] && fileURLToPath(metaUrl) === process.argv[1]) {
+    try {
+      await runHookCli(evaluateHook);
+    } catch {
+      /* fail open */
+    }
+    process.exit(0);
+  }
 }

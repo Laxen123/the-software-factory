@@ -1,9 +1,16 @@
 ---
 name: board-pass
-description: Use when the operator asks for a board pass, a plan-board review/sweep, "/board-pass", or a periodic look at all open plans. Heavy-model only (Fable/Opus) — TWO-PHASE: Phase 1 sweeps pending-approval/ + the whole board, chains spec-pass (batch mode) + a batch/fold sweep + a waiting-lane audit into ONE ranked report; Phase 2, on the operator's per-item "go" between phases, executes the approved folds/promotions/stamps/routes IN-SKILL, reusing Phase 1's analysis. Stamps and objectively-met promotions are pre-authorized in Phase 1; everything else is a Phase-1 proposal that only runs once approved. Never executes plan WORK — only board curation.
+description: 'Use when the operator asks for a board pass, a plan-board review/sweep, "/board-pass", or a periodic look at all open plans. Heavy-model only (Fable/Opus) — TWO-PHASE: Phase 1 sweeps pending-approval/ + the whole board, chains spec-pass (batch mode) + a batch/fold sweep + a waiting-lane audit into ONE ranked report; Phase 2, on the operator''s per-item "go" between phases, executes the approved folds/promotions/stamps/routes IN-SKILL, reusing Phase 1''s analysis. Stamps and objectively-met promotions are pre-authorized in Phase 1; everything else is a Phase-1 proposal that only runs once approved. Never executes plan WORK — only board curation.'
 ---
 
 # board-pass — the periodic heavy-model pass over the whole plan board
+
+**Current plan reads:** use `node scripts/plan-store-ref.mjs list --repo <checkout>`
+(or `read <id-or-exact-path> --repo <checkout>`) and the read-only renderers below.
+The returned snapshot owns current lifecycle/body and board state; the familiar
+plan folders and board file are rendered views. Never substitute their tracked or
+on-disk copies after an authority fault. Explicit historical Git/source evidence
+keeps its specified commit. Continue using the existing writer commands for edits.
 
 One command, two phases, one report, one execute pass. Phase 1 is the unchanged sweep-and-propose
 product; Phase 2 is new (plan 1373 D1) — it collapses the old "board-pass proposes, then a SEPARATE
@@ -19,6 +26,8 @@ This pass IS the return path. Why the `pending-approval/` sweep exists: since pl
 mint rests there un-routed by design — board-pass is its ONLY normal exit (see Phase 1 step 2).
 
 ---
+
+Never add, stamp or propose a push-, land- or deploy-time step that can stop on a test result or a wall clock on this pass's own judgment: that needs the operator's yes for that step, by plan (the project `CLAUDE.md`, operator ruling 2026-10-26, plan 5282). An old plan may still carry the retired land-gate stamp; readers ignore it.
 
 ## FIRST ACTION — copy `/rename boardpass` to the clipboard, before anything else
 
@@ -100,8 +109,9 @@ same-afternoon spec sha as 300+ behind, re-speccing the whole board every pass) 
 signal is still wanted alongside the date window, count ONLY commits touching that plan's own
 file-surface (`git rev-list --count <specReview-sha>..origin/master -- <surface>`), never raw master
 distance. Apply the exit test (could Sonnet execute this
-without a judgment call on a correctness-critical surface?): write `## Execution notes for the drain` or
-stamp `execModel: fable`. Stamps are the spec-pass product — pre-authorized, no per-plan ask, and they
+without a judgment call on a correctness-critical surface?): write `## Execution notes for the drain`
+(that earns the `whole-plan-worker` verdict); a plan whose calls cannot be front-loaded stays on the
+Claude lane and runs orchestrator-held. Stamps are the spec-pass product — pre-authorized, no per-plan ask, and they
 execute immediately in Phase 1 (a stamp is a verdict, not a mutation the operator needs to bless).
 
 **Sweep mechanics — verifier fan-out at ≥4 stubs (fourteenth-pass evidence, 2026-07-15).** At ≥4
@@ -146,50 +156,36 @@ category. Table + rules: `docs/coord/plan-lanes.md` § Plan naming.
 
 **FIRST ACTION of this step: Read `batch-train/references/share-a-land.md` IN FULL — with the Read
 tool, this pass, not from memory of a prior pass or the one-line summaries other docs carry.** The
-§ "small-🟩-sonnet class" section is the part passes skip, and skipping it inverts the default the
+§ "small-🟩 execution-notes class" section is the part passes skip, and skipping it inverts the default the
 wrong way (the 43rd pass, 2026-07-27, proposed 2 batches from a secondhand reading; the corrected
-re-sweep against the actual file produced 4 covering 14 of 17 non-fable ready plans).
+re-sweep against the actual file produced 4 covering 14 of 17 ready plans).
 
 **The sweep input is the ENTIRE post-spec `ready/` pool — pre-existing singles included, never just
 the stubs this pass routed.** Invoke **consolidate** in sweep mode over that pool. For each candidate
 cluster, apply **the share-a-land criterion** from the file just read; don't restate it here. Three
-outcomes: leave separate (default OUTSIDE the small-🟩-sonnet class; INSIDE it the default inverts —
+outcomes: leave separate (default OUTSIDE the small-🟩 execution-notes class; INSIDE it the default inverts —
 batch, and solo needs a written reason), propose an
 **execution batch** (plan files stay separate; only the worktree/review/land are shared — plan 1364),
 or propose a **fold** (true duplicates / a work unit that shouldn't be split). Reserve folds for the
 cases the coherence test actually calls for. Coord-machinery plans should essentially always ride one
-batch. Proposing nothing is a valid result only outside the small-🟩-sonnet class.
+batch. Proposing nothing is a valid result only outside the small-🟩 execution-notes class.
 
 **Exit condition (checkable, and the report must state the count):** the sweep is not done until
-every 🟩 `execModel: sonnet` non-hitl plan in `ready/` is either (a) a member of a
+every 🟩 non-hitl plan of either batchable lane with execution notes in `ready/` is either (a) a member of a
 `proposed`/`claimed` batch folder, or (b) listed with a written reason in the batches README
 § "Not batched (ready/ singles), with reasons" — from THIS pass or still-accurate from a prior one.
 Count the leftovers before writing the report; a nonzero uncovered count in the report is a sweep
 bug, not a style choice.
 
-**Persist the rosters — they are NOT report-only.** Since plan 1467 each batch is a FOLDER
-`docs/superpowers/batches/<slug>/batch.md` (the project; frontmatter `slug` / `lane` / `members` / `gate` /
-`status: proposed|claimed|landed`; body = theme + banner reasons), edited via `coord-edit.mjs`, which
-`batch-train` step 1 consumes:
-RECONCILE the folders against the fresh sweep — add a `proposed` folder per new batch, update the
-frontmatter of a batch whose members changed folder/eligibility since the last pass, **keep `gate`
-fields OBJECTIVE-only** ("plan X lands", a date) or `null` — never a subjective/approval marker in
-the gate field: an autonomous drain reads `gate: null` as runnable and anything else as not, so a
-stale marker leaves a runnable batch drain-invisible (the 2026-07-13 pipeline-internals overnight
-miss) — and let a claimed/landed batch keep its folder (its `status` reflects that; claim-plan
-stamps `claimed`, done-worktree moves it to `archive/<slug>/`). Keep the `README.md` "Not batched,
-with reasons" section honest. **Batch composition is AUTO-APPROVED at proposal (standing operator
-directive 2026-07-14** — every per-batch "go" before it had been a rubber-stamp turn): persist each
-new folder already runnable — `gate` objective-only or `null`, body line "AUTO-APPROVED per standing
-operator directive 2026-07-14 — runnable at claim; operator veto via the report". The report still
-lists every new batch (members, per-member execModel, banner reasons) so the operator can VETO or
-amend in their reply — dissolve/amend the folder on a veto, exactly like any other Phase-2 item.
-board-pass still never runs the train (a batch executes via a separate `batch-train` invocation or
-the drain); maintaining the batch folders is part of the sweep, pre-authorized like stamps.
-Criterion for a batch OUTSIDE the small-🟩-sonnet class (operator 2026-07-04): plans that FIT
+**Persist the rosters — they are NOT report-only.** Follow `batch-train/references/persist-batches.md`
+(folder shape, reconcile rules, `gate` discipline, the README "Not batched" section, the 2026-07-14
+auto-approval and the report/veto format); don't restate it here. board-pass still never runs the
+train (a batch executes via a separate `batch-train` invocation or the drain); maintaining the batch
+folders is part of the sweep, pre-authorized like stamps.
+Criterion for a batch OUTSIDE the small-🟩 execution-notes class (operator 2026-07-04): plans that FIT
 TOGETHER (same subsystem, a reviewer's one pass), never "shares a queue slot". For the
-small-🟩-sonnet class that precedent is OVERTURNED and the default inverts — see
-`batch-train/references/share-a-land.md` § The small-🟩-sonnet class (plan 2459 ruling, landed via
+small-🟩 execution-notes class that precedent is OVERTURNED and the default inverts — see
+`batch-train/references/share-a-land.md` § The small-🟩 execution-notes class (plan 2459 ruling, landed via
 plan 2516); don't restate the class rule here.
 
 **`program:` tag (plan 1840).** Independent of batch/fold eligibility, some plans carry only a
@@ -232,17 +228,20 @@ overlapping a NON-batched single plan — e.g. `1371 overlaps 1362`), and land-o
 or across batches. Reconcile the whole block every pass — add, re-shuffle, or drop edges as the board
 changes; don't just append.
 
-**Annotate per-member execModel in the report** (🟢 sonnet / 🟣 fable next to each id) in the same style
+**Annotate per-member execModel in the report** (🟣 claude next to each id; 🟢 where the member has execution notes) in the same style
 `/batches` renders it live from frontmatter — this keeps your own report and the durable view consistent
 even though `/batches` recomputes it independently from each plan's current frontmatter (never from a
-value cached in the roster doc, which would drift). `sol` (🔶) never appears here — it never batches
-(plan 3341: batch eligibility requires `execModel: sonnet`, which already excludes it), so a batch
-member's icon is always one of these two.
+value cached in the roster doc, which would drift). Sol members carry 🔶 and can share all-Sol or mixed trains under the same composition test. Resolve the member lane first: Sol rides a fresh pinned Opus car using `pickup-plan` § 8.7, Claude follows its dispatch verdict.
 
 ### 4. Waiting-lane audit — the return path
 
 - `waiting-blocked/`: for each `Blocked-by`, check whether the blocker has archived on `origin/master`.
+  A `waiting-blocked/` park must name its blocking PLAN by number (plan 4357; `move-plan` refuses a
+  condition-only line) — if only a condition exists, mint the plan for it first and name its number.
   Landed → **promote** (`move-plan <id> ready`, objectively met = pre-authorized) and report it.
+  The mover refuses a cloud plan over the configured spend ceiling on either forecast axis;
+  route that one to `waiting-operator/` with its printed `[axis: money]` command. Spent separate-go
+  prose does not require a second go after the prerequisite lands (operator 2026-10-05).
 - **`ready/` Blocked-by staleness (same rule, different folder) — BODY HYGIENE, not a stopgap:** a
   `ready/` plan can carry a `Blocked-by` line in its BODY; check each against the archive and, where
   the blocker landed, erase the stale line (objectively met, pre-authorized). Since plan 1819 landed
@@ -318,6 +317,8 @@ Session decisions`, satisfying the exit guard without any grilling session.
 
 After `git fetch origin`, run `node scripts/coord/infra-debt-report.mjs --check --ref origin/master`
 and the same command with `--ledger <path> --no-sweep-date-ok` for any other debt ledger the project keeps beside it
+— for the Stage 6 pipeline ledger that is
+`node scripts/coord/infra-debt-report.mjs --check --ref origin/master --ledger docs/handoff/pipeline-debt.md --no-sweep-date-ok`<!-- dangling-ok: the optional project domain ledger; an adopter without one skips this command -->
 — read-only, always exit 0, and `--ref` reads the committed ledger rather than whatever copy this
 checkout holds. Each prints one `INFRA-DEBT: OK|SWEEP DUE (…)` line (entry count, size, oldest entry
 and its age, last-sweep date) and, when a sweep is due, the reasons: last sweep older than 21 days,
@@ -336,7 +337,7 @@ MASTER only, and a delete needs per-line evidence this report does not carry.
 - Sections: newly specced (with execModel split) · fog sweep (patches graduated → minted stub ids,
   patches left in fog) · proposed batches (members + per-member execModel +
   saved land cycles) · proposed folds (members + reconciled banners, drafted per
-  `consolidate/references/fold-procedure.md` step 2 so Phase 2 can mint directly) · fable-class residue
+  `consolidate/references/fold-procedure.md` step 2 so Phase 2 can mint directly) · orchestrator-held residue
   · promotions made (blocker-landed / date / trip / pending-approval routes) · decision digest
   (`waiting-operator`, ranked) · grill-lane size + oldest age (with the ≥3-or-≥7-days nudge when it
   trips) · the two debt-ledger lines from § 4b (plus the sweep proposal when either says

@@ -1,0 +1,564 @@
+// New test file justification: per-file cloud chunk budget (plan 4567)
+// Plan release, respec, archive, parked, and index lifecycle.
+import { test } from 'node:test';
+import { isolatedRepoFactory, runTool } from '../test-helpers/isolated-plan-repo.mjs';
+import {
+  DEFAULT_PLAN_BODY,
+  SPECCED_BODY,
+  assert,
+  assertRespecOk,
+  createMovePlanTestSupport,
+  existsSync,
+  join,
+  readFileSync,
+  rmSync,
+  runMovePlanEnv,
+  sw,
+  writeFileSync,
+} from './move-plan-test-support.mjs';
+const { makeIsolatedRepo, runMovePlan } = createMovePlanTestSupport({
+  isolatedRepoFactory,
+  runTool,
+});
+
+// ── plan 1022/1371: release a stub to the orchestrator (pending-approval → ready) ──
+// The documented release valve — a fresh mint lands in pending-approval/ (not auto-
+// drainable); `move-plan <id> ready` hands it to the autonomous drain. A promotion
+// (non-waiting target): drops no blocker, restamps Status to a READY promotion from
+// pending-approval.
+test('move-plan: pending-approval → ready releases a stub (the plan-1022/1371 orchestrator-handoff path)', () => {
+  const DRAFT_BODY = [
+    '---',
+    'summary: a freshly minted draft',
+    '---',
+    '',
+    sw('> 🟩 **SEED-WRITE: no**'),
+    '> 💰 **Cost forecast:** $0 — no LLM spend.', // plan 1260: needed to release into ready/
+    '',
+    '**Status:** 📋 READY — opened 2026-06-24.',
+    '',
+    '# 050-Infra-foo',
+    '',
+    'Body.',
+    '',
+  ].join('\n');
+  const repo = makeIsolatedRepo({ startFolder: 'pending-approval', body: DRAFT_BODY });
+  try {
+    const res = runMovePlan(repo.dir, ['050', 'ready'], repo.movePlan);
+    assert.equal(res.code, 0, `expected exit 0\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const tree = repo.g('ls-tree', '-r', '--name-only', 'origin/master');
+    assert.match(tree, /ready\/050-Infra-foo\.md/, 'plan should be released into ready/ on origin');
+    assert.doesNotMatch(
+      tree,
+      /pending-approval\/050-Infra-foo\.md/,
+      'plan should no longer be in pending-approval/ on origin',
+    );
+    const body = repo.g('show', `origin/master:docs/superpowers/plans/ready/${repo.basename}`);
+    assert.match(
+      body,
+      /\*\*Status:\*\* 📋 READY — re-filed pending-approval→ready \d{4}-\d{2}-\d{2}\./,
+      'Status restamped as a ready promotion from pending-approval',
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// ── plan 1260: a bannerless promotion into ready/ is refused end-to-end, clean tree ──
+// The whole point of the plan: catch the missing banner AT PROMOTION TIME (so the promoter
+// fixes it), not at the next unrelated session's push (where lint-plan-cost-forecast blocks
+// repo-wide). Fail-fast in the producer BEFORE the `git mv`, so the plan stays put on origin.
+test('move-plan: a bannerless promotion into ready/ is refused AND leaves a clean tree (plan 1260)', () => {
+  const BANNERLESS_BODY = [
+    '---',
+    'summary: a draft without a cost banner',
+    '---',
+    '',
+    sw('> 🟩 **SEED-WRITE: no**'),
+    '',
+    '**Status:** 📋 READY — opened 2026-07-02.',
+    '',
+    '# 050-Infra-foo',
+    '',
+    'Body.',
+    '',
+  ].join('\n');
+  const repo = makeIsolatedRepo({ startFolder: 'pending-approval', body: BANNERLESS_BODY });
+  try {
+    const res = runMovePlan(repo.dir, ['050', 'ready'], repo.movePlan);
+    assert.notEqual(res.code, 0, `expected non-zero\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    assert.match(
+      `${res.stderr}${res.stdout}`,
+      /no parseable 💰 Cost forecast banner/,
+      'the refusal must name the missing banner',
+    );
+    assert.match(
+      `${res.stderr}${res.stdout}`,
+      /Cost forecast:\*\* Cash \$0 · Claude \$0/,
+      'the refusal must show an example banner (shared help)',
+    );
+    repo.g('fetch', '-q', 'origin', 'master');
+    const tree = repo.g('ls-tree', '-r', '--name-only', 'origin/master');
+    assert.match(
+      tree,
+      /pending-approval\/050-Infra-foo\.md/,
+      'plan must remain in pending-approval/ on origin',
+    );
+    assert.doesNotMatch(
+      tree,
+      /ready\/050-Infra-foo\.md/,
+      'plan must NOT have been promoted to ready/',
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// ── plan 3975 (T2b): move-plan <id> pending-approval --respec "<reason>" ──
+// The sanctioned way to send a SPECCED plan back to pending-approval/ for a fresh
+// spec-pass — withdraws stage: specced + specReview + specReviewBy and rewrites the
+// Status line to the stub form, in ONE write/commit. Without --respec, the existing
+// plan-1371 D7 refusal (a specced plan may not rest in pending-approval/) still stands.
+
+test('move-plan: pending-approval --respec withdraws stage: specced + specReview + specReviewBy and stamps the stub Status line, in one write', () => {
+  const repo = makeIsolatedRepo({ startFolder: 'ready', body: SPECCED_BODY });
+  try {
+    const res = runMovePlan(
+      repo.dir,
+      ['050', 'pending-approval', '--respec', 'operator wants a fresh look at scope'],
+      repo.movePlan,
+    );
+    assert.equal(res.code, 0, `expected exit 0\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const tree = repo.g('ls-tree', '-r', '--name-only', 'origin/master');
+    assert.match(
+      tree,
+      /pending-approval\/050-Infra-foo\.md/,
+      'plan lands in pending-approval/ on origin',
+    );
+    assert.doesNotMatch(tree, /ready\/050-Infra-foo\.md/, 'plan left ready/');
+    const body = repo.g(
+      'show',
+      `origin/master:docs/superpowers/plans/pending-approval/${repo.basename}`,
+    );
+    assert.match(body, /^stage: stub$/m, 'stage withdrawn to stub');
+    assert.doesNotMatch(body, /^specReview:/m, 'specReview dropped outright');
+    assert.doesNotMatch(body, /^specReviewBy:/m, 'specReviewBy dropped outright');
+    assert.match(
+      body,
+      /\*\*Status:\*\* 📋 STUB — re-filed ready→pending-approval \d{4}-\d{2}-\d{2} \(--respec: operator wants a fresh look at scope\)\./,
+      'Status line rewritten to the stub form, naming the respec reason',
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('move-plan: WITHOUT --respec, a specced plan sent to pending-approval/ still hits the D7 refusal, tree unchanged', () => {
+  const repo = makeIsolatedRepo({ startFolder: 'ready', body: SPECCED_BODY });
+  try {
+    const res = runMovePlan(repo.dir, ['050', 'pending-approval'], repo.movePlan);
+    assert.notEqual(res.code, 0, `expected non-zero\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    assert.match(
+      `${res.stderr}${res.stdout}`,
+      /stage: specced in pending-approval\//,
+      'the refusal must name the stage/folder violation',
+    );
+    repo.g('fetch', '-q', 'origin', 'master');
+    const tree = repo.g('ls-tree', '-r', '--name-only', 'origin/master');
+    assert.match(tree, /ready\/050-Infra-foo\.md/, 'plan must remain in ready/ on origin');
+    assert.doesNotMatch(
+      tree,
+      /pending-approval\/050-Infra-foo\.md/,
+      'plan must NOT have reached pending-approval/',
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('assertRespecOk: --respec is refused against any target other than pending-approval', () => {
+  assert.throws(() => assertRespecOk('ready', 'some reason'), /only applies to a pending-approval/);
+  assert.throws(
+    () => assertRespecOk('waiting-operator', 'some reason'),
+    /only applies to a pending-approval/,
+  );
+});
+
+test('assertRespecOk: a flag-shaped or empty --respec reason is refused', () => {
+  assert.throws(
+    () => assertRespecOk('pending-approval', '--dry'),
+    /looks like a flag, not a reason/,
+  );
+  assert.throws(() => assertRespecOk('pending-approval', ''), /looks like a flag, not a reason/);
+});
+
+test('assertRespecOk: no-ops when --respec was not passed at all, regardless of target', () => {
+  assert.doesNotThrow(() => assertRespecOk('ready', undefined));
+  assert.doesNotThrow(() => assertRespecOk('pending-approval', undefined));
+});
+
+// ── --no-push is rejected (plan 995; for every caller since plan 5400) ──
+// A move is one coordWrite built from blobs: no checkout ever holds a committed-but-unpushed
+// copy for anyone to push later. The wrapper fails fast instead of pretending to stage it.
+test('move-plan: --no-push under a caller-set COORD_MAIN_DIR is refused too, nothing published (plan 5400)', () => {
+  const repo = makeIsolatedRepo();
+  try {
+    const tip = repo.g('ls-remote', 'origin', 'refs/heads/master').split('\t')[0];
+    const res = runMovePlanEnv(repo.dir, ['050', 'in-progress', '--no-push'], repo.movePlan, {
+      COORD_MAIN_DIR: repo.dir,
+    });
+    assert.equal(res.code, 2, `expected exit 2\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    assert.match(`${res.stderr}${res.stdout}`, /--no-push is not supported/);
+    assert.equal(repo.g('ls-remote', 'origin', 'refs/heads/master').split('\t')[0], tip);
+    assert.equal(repo.g('status', '--porcelain', '--untracked-files=no').trim(), '');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('move-plan: --no-push standalone exits non-zero AND moves nothing (plan 995)', () => {
+  const repo = makeIsolatedRepo();
+  try {
+    const res = runMovePlan(repo.dir, ['050', 'in-progress', '--no-push'], repo.movePlan);
+    assert.notEqual(res.code, 0, `expected non-zero\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    assert.match(`${res.stderr}${res.stdout}`, /--no-push is not supported/);
+    // nothing moved: origin still has the plan in ready/, MAIN tracked tree untouched
+    repo.g('fetch', '-q', 'origin', 'master');
+    const tree = repo.g('ls-tree', '-r', '--name-only', 'origin/master');
+    assert.match(tree, /ready\/050-Infra-foo\.md/, 'plan must remain in ready/ on origin');
+    assert.doesNotMatch(tree, /in-progress\/050-Infra-foo\.md/, 'plan must NOT have moved');
+    assert.equal(
+      repo.g('status', '--porcelain', '--untracked-files=no').trim(),
+      '',
+      'MAIN tracked tree must be untouched',
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// ── archive flips Status → ✅ COMPLETED and drops a LAND_BLOCKED parking note ──
+test('move-plan: archiving flips Status → ✅ COMPLETED and drops a LAND_BLOCKED Blocked-by', () => {
+  const LAND_BLOCKED_BODY = [
+    '---',
+    'summary: x',
+    '---',
+    '',
+    sw('> 🟩 **SEED-WRITE: no**'),
+    '',
+    '**Status:** 📋 READY — opened 2026-06-01.',
+    '**Blocked-by:** drain land seam LAND_BLOCKED 2026-06-14 — held.',
+    '',
+    '# 050-Infra-foo',
+    '',
+    'Body.',
+    '',
+  ].join('\n');
+  const repo = makeIsolatedRepo({ startFolder: 'in-progress', body: LAND_BLOCKED_BODY });
+  try {
+    const res = runMovePlan(repo.dir, ['050', 'archive'], repo.movePlan);
+    assert.equal(res.code, 0, `expected exit 0\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const movedRel = `docs/superpowers/plans/archive/${repo.basename}`;
+    assert.match(
+      repo.g('ls-tree', '-r', '--name-only', 'origin/master'),
+      /archive\/050-Infra-foo\.md/,
+      'plan should be in archive/ on origin',
+    );
+    const body = repo.g('show', `origin/master:${movedRel}`);
+    assert.match(
+      body,
+      /\*\*Status:\*\* ✅ COMPLETED — archived \d{4}-\d{2}-\d{2} \(move-plan\)\./,
+      'archived body must read ✅ COMPLETED',
+    );
+    assert.ok(!body.includes('LAND_BLOCKED'), 'the LAND_BLOCKED parking note must be dropped');
+    assert.ok(!body.includes('**Blocked-by:**'), 'no Blocked-by line should survive into archive/');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// ── --dry reports the planned body rewrite per target (plan 619) ──────────────
+test('move-plan: --dry reports the body rewrite for a promotion and for an archive', () => {
+  const repo = makeIsolatedRepo();
+  try {
+    const promote = runMovePlan(repo.dir, ['050', 'in-progress', '--dry'], repo.movePlan);
+    assert.equal(promote.code, 0);
+    assert.match(promote.stdout, /\[dry\] rewrite body: Status → 🔄 IN PROGRESS promotion stamp/);
+    assert.doesNotMatch(promote.stdout, /regenerate docs\/INDEX\.md/);
+    const archive = runMovePlan(repo.dir, ['050', 'archive', '--dry'], repo.movePlan);
+    assert.equal(archive.code, 0);
+    assert.match(archive.stdout, /\[dry\] rewrite body: Status → ✅ COMPLETED/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// plan 2587 review finding (CONFIRMED): the --dry preview for a ready/ promotion used to
+// hardcode `📋 READY` while the real write goes through the now stage-aware
+// stampPromotedStatus, so a `stage: stub` + `specReview: exempt-mechanical` promotion — a
+// combination assertSpecReviewOk legitimately permits — was PREVIEWED as READY and then
+// WRITTEN as STUB. Both branches now read the same shared statusTokenForStage helper.
+test('move-plan: --dry preview of a ready/ promotion follows the stage stamp, not a hardcoded READY (plan 2587)', () => {
+  const stubBody = [
+    '---',
+    'summary: Test plan for the dry-preview stage split',
+    'stage: stub',
+    'specReview: exempt-mechanical',
+    '---',
+    '',
+    sw('> 🟩 **SEED-WRITE: no**'),
+    '> 💰 **Cost forecast:** $0 — no LLM spend.',
+    '',
+    '**Status:** 📋 STUB — opened 2026-06-01.',
+    '',
+    '# 050-Infra-foo',
+    '',
+    'Body.',
+    '',
+  ].join('\n');
+  const stub = makeIsolatedRepo({ startFolder: 'waiting-blocked', body: stubBody });
+  try {
+    const res = runMovePlan(stub.dir, ['050', 'ready', '--dry'], stub.movePlan);
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, /\[dry\] rewrite body: Status → 📋 STUB promotion stamp/);
+    assert.ok(
+      !/rewrite body: Status → 📋 READY/.test(res.stdout),
+      'a stage: stub promotion must not be previewed as READY',
+    );
+  } finally {
+    stub.cleanup();
+  }
+
+  // …and a specced plan still previews READY, matching what stampPromotedStatus writes.
+  const specced = makeIsolatedRepo({
+    startFolder: 'waiting-blocked',
+    body: stubBody.replace('stage: stub', 'stage: specced'),
+  });
+  try {
+    const res = runMovePlan(specced.dir, ['050', 'ready', '--dry'], specced.movePlan);
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, /\[dry\] rewrite body: Status → 📋 READY promotion stamp/);
+  } finally {
+    specced.cleanup();
+  }
+});
+
+// ── parked/ (plan 1426): a PLAIN move — body untouched, none of archive's terminal
+// treatment (no ✅-COMPLETED stamp, no dropped Blocked-by) ─────────────────────────
+test('move-plan: moving to parked/ is a plain move — body carried over byte-identical', () => {
+  const repo = makeIsolatedRepo({ startFolder: 'in-progress' });
+  try {
+    const res = runMovePlan(repo.dir, ['050', 'parked'], repo.movePlan);
+    assert.equal(res.code, 0, `expected exit 0\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.match(
+      repo.g('ls-tree', '-r', '--name-only', 'origin/master'),
+      /parked\/050-Infra-foo\.md/,
+      'plan should be in parked/ on origin',
+    );
+    const body = repo.g('show', `origin/master:docs/superpowers/plans/parked/${repo.basename}`);
+    assert.equal(body, DEFAULT_PLAN_BODY, 'body must be byte-identical — no stamp of any kind');
+    assert.ok(!body.includes('✅ COMPLETED'), 'parked must never get the archive completion stamp');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('move-plan: --dry for a parked/ target reports a plain move, not a promotion stamp', () => {
+  const repo = makeIsolatedRepo();
+  try {
+    const res = runMovePlan(repo.dir, ['050', 'parked', '--dry'], repo.movePlan);
+    assert.equal(res.code, 0);
+    assert.match(res.stdout, /\[dry\] rewrite body: body untouched \(plain move/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// ── plan 1452: the target status folder may not exist on disk at all — git cannot
+// track an empty directory, so a lane that has never held a file (a fresh sibling's
+// parked/, a sibling with zero archived plans) is simply absent from a fresh
+// checkout, and `git mv` does NOT create the destination directory for you. Delete
+// the target folder from the tracked tree first (simulating that never-yet-populated
+// lane) and confirm the move still succeeds — move-plan must mkdir it before the mv.
+test('move-plan: moving into a target status folder that does not exist on disk succeeds and creates it (plan 1452)', () => {
+  const repo = makeIsolatedRepo({ startFolder: 'in-progress' });
+  try {
+    // Remove parked/ entirely from the tracked tree + disk, then push — origin/master
+    // (and the disposable coord-checkout the standalone move runs in) now has no
+    // parked/ directory at all, exactly like a lane that has never held a file.
+    repo.g('rm', '-rq', 'docs/superpowers/plans/parked/.gitkeep');
+    rmSync(join(repo.dir, 'docs/superpowers/plans/parked'), { recursive: true, force: true });
+    repo.g('commit', '-qm', 'remove parked/ (simulate a never-yet-populated lane)');
+    repo.g('push', '-q', 'origin', 'master');
+    assert.ok(
+      !existsSync(join(repo.dir, 'docs/superpowers/plans/parked')),
+      'sanity: parked/ must be gone before the move',
+    );
+
+    const res = runMovePlan(repo.dir, ['050', 'parked'], repo.movePlan);
+    assert.equal(res.code, 0, `expected exit 0\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.match(
+      repo.g('ls-tree', '-r', '--name-only', 'origin/master'),
+      /parked\/050-Infra-foo\.md/,
+      'plan should be in the freshly created parked/ on origin',
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// Un-parking (parked → any lane) must work as a NORMAL move — driven by the TARGET,
+// not the source folder, so a promotion out of parked/ gets the ordinary promotion
+// stamp exactly like a promotion out of ready/ or waiting-*/.
+test('move-plan: un-parking (parked/ → in-progress/) is a normal promotion move', () => {
+  const repo = makeIsolatedRepo({ startFolder: 'parked' });
+  try {
+    const res = runMovePlan(repo.dir, ['050', 'in-progress'], repo.movePlan);
+    assert.equal(res.code, 0, `expected exit 0\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const body = repo.g(
+      'show',
+      `origin/master:docs/superpowers/plans/in-progress/${repo.basename}`,
+    );
+    assert.match(
+      body,
+      /\*\*Status:\*\* 🔄 IN PROGRESS/,
+      'un-parked plan gets the normal promotion stamp',
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('move-plan: a normal move leaves INDEX unchanged and publishes one move commit', () => {
+  const repo = makeIsolatedRepo();
+  try {
+    const before = repo.g('show', 'origin/master:docs/INDEX.md');
+    const res = runMovePlan(repo.dir, ['050', 'in-progress'], repo.movePlan);
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.equal(repo.g('show', 'origin/master:docs/INDEX.md'), before);
+    assert.match(
+      repo.g('log', 'origin/master', '-1', '--format=%s'),
+      /move 050-Infra-foo\.md ready\/ → in-progress\//,
+    );
+    assert.doesNotMatch(
+      repo.g('show', '--name-only', '--format=', 'origin/master'),
+      /docs\/INDEX\.md/,
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+const ARCHIVE_ROW_050 =
+  '- `050-Infra-foo.md` — archived 2026-10-18 (session 1), merged `9f47628aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.';
+const ARCHIVE_ROW_OTHER =
+  '- `049-Infra-gone.md` — archived 2026-10-17 (session 1), merged `1234567aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.';
+
+function seedArchiveRows(repo, rows) {
+  const p = join(repo.dir, 'docs/PLANS-INDEX.md');
+  const before = readFileSync(p, 'utf8');
+  const anchor = 'Moved to `docs/superpowers/plans/archive/` — nothing yet.\n';
+  assert.ok(before.includes(anchor), 'sanity: scaffold carries the archive intro');
+  writeFileSync(p, before.replace(anchor, `${anchor}\n${rows.join('\n')}\n`));
+  repo.g('commit', '-qam', 'seed archive rows');
+  repo.g('push', '-q', 'origin', 'master');
+}
+
+test('move-plan: unarchive leaves the frozen ledger unchanged', () => {
+  const body = DEFAULT_PLAN_BODY.replace(
+    '---\n',
+    '---\narchivedAt: 2026-10-01\nmergedSha: deadbeef\narchiveNote: Old closure.\n',
+  );
+  const repo = makeIsolatedRepo({ startFolder: 'archive', body });
+  try {
+    seedArchiveRows(repo, [ARCHIVE_ROW_050, ARCHIVE_ROW_OTHER]);
+    const before = repo.g('show', 'origin/master:docs/PLANS-INDEX.md');
+    const dry = runMovePlan(repo.dir, ['050', 'parked', '--dry'], repo.movePlan);
+    assert.equal(dry.code, 0, dry.stderr);
+    assert.doesNotMatch(dry.stdout, /archive row/);
+    const res = runMovePlan(repo.dir, ['050', 'parked'], repo.movePlan);
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.equal(repo.g('show', 'origin/master:docs/PLANS-INDEX.md'), before);
+    assert.doesNotMatch(
+      repo.g('show', 'origin/master:docs/superpowers/plans/parked/050-Infra-foo.md'),
+      /^(archivedAt|mergedSha|archiveNote):/m,
+      'reopening clears the previous closure provenance',
+    );
+    assert.doesNotMatch(
+      repo.g('show', '--name-only', '--format=', 'origin/master'),
+      /docs\/(PLANS-)?INDEX\.md/,
+    );
+    const archived = runMovePlan(repo.dir, ['050', 'archive'], repo.movePlan);
+    assert.equal(archived.code, 0, `${archived.stdout}\n${archived.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const next = repo.g('show', 'origin/master:docs/superpowers/plans/archive/050-Infra-foo.md');
+    assert.match(next, /^archivedAt:/m);
+    assert.doesNotMatch(next, /^(mergedSha|archiveNote):/m);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('move-plan: archive stamps the plan metadata and preserves its body and frozen ledger', () => {
+  const repo = makeIsolatedRepo({
+    body: DEFAULT_PLAN_BODY.replace(
+      '---\n',
+      '---\nmergedSha: deadbeef\narchiveNote: Old closure.\n',
+    ),
+  });
+  try {
+    const before = repo.g('show', 'origin/master:docs/PLANS-INDEX.md');
+    const args = ['050', 'archive', '--archive-note', 'Superseded by plan 999: operator decision.'];
+    const invalid = runMovePlan(
+      repo.dir,
+      ['050', 'ready', '--archive-note', 'reason', '--dry'],
+      repo.movePlan,
+    );
+    assert.equal(invalid.code, 2);
+    assert.match(invalid.stderr, /--archive-note requires an archive target/);
+    const dry = runMovePlan(repo.dir, [...args, '--dry'], repo.movePlan);
+    assert.equal(dry.code, 0, dry.stderr);
+    assert.match(dry.stdout, /stamp archivedAt \+ archiveNote/);
+    const res = runMovePlan(repo.dir, args, repo.movePlan);
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const body = repo.g('show', 'origin/master:docs/superpowers/plans/archive/050-Infra-foo.md');
+    assert.match(body, /^archivedAt: ['"]?\d{4}-\d{2}-\d{2}['"]?$/m);
+    assert.match(body, /^archiveNote: .*Superseded by plan 999: operator decision\./m);
+    assert.doesNotMatch(body, /^mergedSha:/m, 'manual closure carries no previous delivery');
+    assert.match(body, /✅ COMPLETED/);
+    assert.equal(repo.g('show', 'origin/master:docs/PLANS-INDEX.md'), before);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('move-plan: a move that does not start in archive/ leaves the archive region byte-identical (plan 4982)', () => {
+  const repo = makeIsolatedRepo();
+  try {
+    seedArchiveRows(repo, [ARCHIVE_ROW_050, ARCHIVE_ROW_OTHER]);
+    // The archive rows, in order (the scaffold has no specs block yet, so the regen appends one
+    // after the region — compare the rows, not the raw tail).
+    const tail = (s) =>
+      s
+        .slice(s.indexOf('Moved to `docs/superpowers/plans/archive/`'))
+        .split('\n')
+        .filter((l) => l.startsWith('- `'));
+    const before = tail(repo.g('show', 'origin/master:docs/PLANS-INDEX.md').toString());
+    const res = runMovePlan(repo.dir, ['050', 'in-progress'], repo.movePlan);
+    assert.equal(res.code, 0, `expected exit 0\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.deepEqual(tail(repo.g('show', 'origin/master:docs/PLANS-INDEX.md').toString()), before);
+    assert.equal(before.length, 2, 'sanity: both seeded rows were read');
+  } finally {
+    repo.cleanup();
+  }
+});

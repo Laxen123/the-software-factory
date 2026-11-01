@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+import { validationPlanIo, readIntentClaims } from './board-view.mjs';
+import {
+  planStoreWrite as coordWrite,
+  readPlanSnapshot,
+  storedRecordText,
+} from './plan-store-ref.mjs';
 // scripts/coord/stamp-lib.mjs — the ONE atomic frontmatter-axis stamp core (plan 1797).
 //
 // stamp-exec-model.mjs (plan 1292) and stamp-cloud-exec.mjs (plan 1781) each carried a
@@ -23,71 +29,49 @@
 //                   REFUSED — assertStampableStatus, before any filesystem mutation: the
 //                   plan-486 discipline that a disallowed status must never strand a
 //                   half-applied rename).
-//   dry           — print the planned ops (dryPreview lines + the shared regen/commit/push
+//   dry           — print the planned ops (dryPreview lines + the shared commit/push
 //                   tail) and mutate nothing.
-//   renameFor     — optional (basename) => newBasename, computed in the producer and
-//                   applied via `git mv` before the body mutation (stamp-exec-model's
-//                   FABLE- filename mirror). Omit for axes with no filename segment.
 //   preflight     — optional (body, ctx) => void, THROW to refuse. A per-axis gate on the
 //                   plan's own body (stamp-cloud-exec's plan-2151 `.claude/` gate). The lib
 //                   owns only WHEN it runs; the rule itself stays in the axis tool. Three
 //                   properties the axis tool cannot get by reading the plan itself, and the
 //                   reason this hook exists rather than a pre-check in the CLI (plan 2151
-//                   review, findings 1-3): it runs (a) AFTER ffMasterFromOrigin, so the body
-//                   is the ff-synced copy inside the coord checkout, never MAIN's possibly
-//                   stale working tree; (b) AFTER assertStampableStatus, so an in-progress/
-//                   or archive/ plan gets the STATUS refusal rather than a misleading
-//                   axis-gate one; (c) BEFORE the --dry branch and before any mutation, so a
-//                   dry run reports the same refusal a real stamp would and a refusal can
-//                   never strand a half-applied change. A throw here carries no
-//                   `nonFastForward`, so withRetry rethrows it immediately.
-//   postPush       — optional (ctx, result) => void, called ONCE after master's push succeeds,
+//                   review, findings 1-3): it runs (a) on the origin/master tip's body, never
+//                   MAIN's possibly stale working tree; (b) AFTER assertStampableStatus, so an
+//                   in-progress/ or archive/ plan gets the STATUS refusal rather than a
+//                   misleading axis-gate one; (c) BEFORE the --dry branch and before anything
+//                   is published, so a dry run reports the same refusal a real stamp would and
+//                   a refusal publishes nothing. A throw here surfaces immediately.
+//   postPush       — optional (ctx, result) => void, called ONCE after master carries the stamp,
 //                   never on --dry. Plan 3919 puts cross-ref mutation here because preflight is
-//                   re-entered after a non-ff race and sits outside rollback: mutating there could
-//                   leave "origin renamed but the plan file was not." Durable plan bytes come
-//                   first; dependent remote refs follow while the same guarded attempt still owns
-//                   the failure boundary.
+//                   re-run whenever the tip moves: mutating there could leave "origin renamed but
+//                   the plan file was not." Durable plan bytes come first; dependent remote refs
+//                   follow.
 //   mutateBody    — (body, ctx) => newBody. The axis's whole content edit (frontmatter
 //                   upsert + any body banner work), pure string→string.
 //   commitSubject — (ctx) => the one-line commit subject; the lib appends the
 //                   `Coord-Write: <tool>` trailer.
 //   dryPreview    — (ctx) => string[] of axis-specific `[dry]` lines (set-key lines, the
 //                   git-mv/no-rename line, banner lines). The lib prints them, then the
-//                   shared `[dry] regenerate docs/INDEX.md` (when regenIndex) /
-//                   `[dry] commit:` / `[dry] git push` tail.
-//   regenIndex    — regenerate docs/INDEX.md in-process inside the same commit, roll it
-//                   back on failure, and run the post-push healIndexDrift pass
-//                   (stamp-exec-model: the FABLE- rename can move the INDEX bullet's
-//                   path token; stamp-cloud-exec: cloudExec never feeds the bullet, so
-//                   it skips all three).
-//   healLabel     — optional (ctx) => string label for the post-push healIndexDrift
-//                   commit (regenIndex only; defaults to commitSubject(ctx)).
+//                   shared `[dry] commit:` / `[dry] git push` tail.
+//   regenIndex    — accepted for compatibility; plan lists render on read (plan 5401).
+//   healLabel     — accepted for compatibility; there is no post-push heal commit.
 //
-// ctx (built by the withRetry producer, re-derived fresh on every non-ff retry):
-//   { oldRel, newRel, basename, newBasename, status, renamed }.
-// Returns that ctx plus { dry: true } or { pushed: true } — the caller prints its own
-// final summary line from it.
+// ctx (built by the producer, re-derived fresh whenever the origin/master tip moves):
+//   { oldRel, newRel, basename, newBasename, status, renamed, move, mainDir }.
+// Returns that ctx plus { dry: true } or { pushed: true, stampSha } — the caller prints its
+// own final summary line from it.
 //
-// Isolation: the whole stamp runs inside withCoordCheckout (the disposable
-// `.claude/coord-worktree` shadow move-plan uses, plan 989) with COORD_MAIN_DIR pointed
-// at it, so resolveMain()/masterPushSpec()/ffMasterFromOrigin() inside the retry operate
-// on the isolated tree — the stamp lands in the coord-checkout and pushes to origin,
-// never touching MAIN.
+// Isolation (plan 5400 Phase 2 step B): the stamp is ONE coordWrite — computed from blobs
+// against the origin/master tip, never a checkout — so it never touches MAIN, takes no
+// coord-write lock and has no rollback to get wrong (it publishes whole or not at all).
 
-import { readFileSync, writeFileSync, rmSync, readdirSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import {
-  resolveMain,
-  gitWithLockRetry,
-  git,
-  withRetry,
-  ffMasterFromOrigin,
-  COORD_TRAILER,
-  masterPushSpec,
-  withCoordCheckout,
-  isNonFastForward,
-  ensureMvDestDir,
-} from './coord-git.mjs';
+import { resolveMain } from './coord-git.mjs';
+// plan 5400 Phase 2 step B: the stamp reads the origin/master tip through an io (no checkout).
+import { ioFromReader, overlayIo } from './tree-io.mjs';
+import { formatContents } from './format-transform.mjs';
 // statusOf/PLANS_PREFIX come from move-plan.mjs too — the one source of truth for
 // "which folder is this path in" (its own export rationale), never a re-rolled copy.
 // plan 3973 (T2): the combined stamp+move form re-runs move-plan's OWN lane-entry gates
@@ -104,13 +88,17 @@ import {
   PLANS_PREFIX,
   parseMoveTarget,
   assertTripConditionOk,
+  assertBlockedByNamesPlanOk,
   assertUnblockOk,
   assertCostBannerOk,
   assertGrillQuestionsOk,
   assertGrillExitOk,
   assertSpecReviewOk,
   assertEvidenceFloorOk,
-  syncBoardPlanRefs,
+  assertInheritedPremisesOk,
+  reconcileBoardForMove,
+  boardModeFor,
+  describeBoardSync,
   rewriteBlockedByHeader,
   WAITING_RX,
   // plan 3973 review fix (round 2, R1 — findings e5c145/c6fc99): the claim-holder READ
@@ -129,6 +117,8 @@ import { coordinationSessionId } from './coord-session-id.mjs';
 // The ONE authority for a claim ref's name (plan 3973 review fix) — never a hand-built
 // `refs/claims/<id>` string.
 import { claimRef } from './coord-refs.mjs';
+// plan 4324: the ONE writer-side authority for the blockedBy/blockedReason frontmatter mirror.
+import { syncBlockedByMirror } from './blocked-by-lib.mjs';
 // The move body-rewrite for a PROMOTION target (ready/in-progress) — the same authority
 // move-plan.mjs's own promotion branch calls, imported directly from its true owner
 // rather than re-exported through move-plan.mjs (no cycle: plan-body-state.mjs imports
@@ -147,9 +137,8 @@ import { assertBoardInvariants } from './board-write-gate.mjs';
 // a move of a plan another session holds) DOES run for every supported `opts.move` target; see
 // the guard inside stampImpl's `needsPreflight` block below.
 import { STATUS_ORDER } from './build-index-lib.mjs';
-import { regenerateIndex, healIndexDrift } from './build-index.mjs';
 import { assertStampableStatus } from './exec-model-stamp.mjs';
-import { resolveConfigDir, loadCoordConfig } from './coord-config.mjs';
+import { resolveConfigDir } from './coord-config.mjs';
 
 // The move targets `opts.move` (stampImpl, below) accepts: `ready` (a promotion) or any
 // `waiting-*` lane. Deliberately excludes `pending-approval`/`in-progress` (a stamp+move
@@ -340,15 +329,6 @@ function buildCommitSubject(ctx, axes, move) {
   return `docs(plans): stamp+move ${ctx.basename} — ${parts.join('; ')}`;
 }
 
-// healIndexDrift's label: the LAST axis that declares one (mirrors the old
-// per-tool default of "this axis's own label"), else the combined commit subject.
-function buildHealLabel(result, axes) {
-  for (let i = axes.length - 1; i >= 0; i--) {
-    if (axes[i].healLabel) return axes[i].healLabel(result);
-  }
-  return buildCommitSubject(result, axes, result.move);
-}
-
 // The move's own body rewrite (T2): a waiting-*/ target gets the Blocked-by header (+
 // unblock for waiting-operator/), exactly `rewriteBlockedByHeader`/`setUnblock` — the
 // SAME authorities move-plan.mjs's own waiting-*/ branch calls. Any other supported
@@ -356,24 +336,63 @@ function buildHealLabel(result, axes) {
 // move-plan.mjs's own promotion branch calls. Runs AFTER every axis's mutateBody, so it
 // reads whatever `stage:`/frontmatter those axes just wrote (mirrors stamp-exec-model's
 // own preflight, which projects its OWN stage flip before judging promotability).
-function applyLaneMoveBody(body, ctx, move) {
+//
+// plan 4324: the result is then passed through syncBlockedByMirror — the same authority
+// move-plan.mjs's own write uses — so a combined stamp+move INTO waiting-blocked/ carries the
+// blockedBy/blockedReason frontmatter mirror of the Blocked-by line it just wrote, and a move OUT
+// of it strips the mirror. `planRels` (a thunk over the tracked plan list) is read only when a
+// mirror is actually written.
+function applyLaneMoveBody(body, ctx, move, planRels = []) {
   const targetStatus = ctx.move.targetStatus;
   if (WAITING_RX.test(targetStatus)) {
     body = rewriteBlockedByHeader(body, targetStatus, move.blockedBy, { seedLane: true });
     if (targetStatus === 'waiting-operator' && move.unblock !== undefined)
       body = setUnblock(body, move.unblock);
-    return body;
+  } else {
+    const date = new Date().toISOString().slice(0, 10);
+    body = stampPromotedStatus(body, { target: targetStatus, fromStatus: ctx.status, date });
   }
-  const date = new Date().toISOString().slice(0, 10);
-  return stampPromotedStatus(body, { target: targetStatus, fromStatus: ctx.status, date });
+  const mirrored = syncBlockedByMirror(body, {
+    folder: targetStatus,
+    basename: ctx.newBasename,
+    planRels,
+  });
+  // gpt-review dce66e: the same warning move-plan.mjs prints — never a silent bare link.
+  if (mirrored.mirror?.unresolvedIds.length)
+    console.error(
+      `stamp-lib: WARNING — blockedBy names plan id(s) no tracked plan file resolves: ` +
+        `${mirrored.mirror.unresolvedIds.join(', ')} (unknown ids are left out of blockedBy; plan 4357).`,
+    );
+  return mirrored.content;
+}
+
+// plan 4514: the board projection of this combined move — the SAME pure transform
+// move-plan.mjs's boardSyncFor runs (repath, and a waiting lane's 🔄 ACTIVE → ⏸ PAUSED or
+// mixed-row refusal), so the two move paths can never project a destination differently.
+// null when there is no board file. plan 5400 Phase 2 step B: read from the tip `io` the stamp is
+// computed on, with that tip's config (`cfg`).
+function boardReconcileFor(io, cfg, ctx) {
+  const board = io.read(cfg.paths.boardFile);
+  if (board === null) return null;
+  const options = {
+    oldBasename: ctx.basename,
+    newBasename: ctx.newBasename,
+    target: ctx.move.targetPath,
+    mode: boardModeFor(ctx.move.targetStatus),
+    intentClaims: ctx.intentClaims,
+  };
+  const decision = reconcileBoardForMove(io.boardView?.().content ?? board, options);
+  if (decision.refusal) return decision;
+  const result = reconcileBoardForMove(board, options);
+  return result.refusal && io.boardView ? null : result;
 }
 
 // The move-specific `[dry]` lines — the axis-specific lines (including the `git mv`/
 // no-rename line, since ctx.oldRel/ctx.newRel already reflect the move's destination
 // folder) come from each axis's own `dryPreview(ctx)`. Reads the board file for a true
-// preview of `syncBoardPlanRefs` (mirrors move-plan.mjs's own `boardSyncFor`) rather
+// preview of the board reconcile (boardReconcileFor, the same transform) rather
 // than guessing whether a row would change.
-function moveDryPreview(ctx, move, mainDir) {
+function moveDryPreview(ctx, move, io, cfg) {
   const lines = [];
   const targetStatus = ctx.move.targetStatus;
   if (WAITING_RX.test(targetStatus)) {
@@ -385,295 +404,329 @@ function moveDryPreview(ctx, move, mainDir) {
       `[dry] rewrite body: Status → promotion stamp (${targetStatus}/), drop stale Blocked-by`,
     );
   }
+  // plan 4324: name the frontmatter mirror applyLaneMoveBody's real write applies.
+  if (targetStatus === 'waiting-blocked')
+    lines.push('[dry] frontmatter: set blockedBy/blockedReason mirror of the Blocked-by line');
+  else lines.push('[dry] frontmatter: strip any blockedBy/blockedReason mirror');
   try {
-    const cfg = loadCoordConfig(mainDir);
-    const boardAbs = join(mainDir, cfg.paths.boardFile);
-    if (existsSync(boardAbs)) {
-      const synced = syncBoardPlanRefs(readFileSync(boardAbs, 'utf8'), {
-        oldBasename: ctx.basename,
-        newBasename: ctx.newBasename,
-        target: ctx.move.targetPath,
-      });
-      if (synced.changed)
-        lines.push(
-          `[dry] board row sync: ${synced.rows} row(s) in ${cfg.paths.boardFile} → ${ctx.move.targetPath}/${ctx.newRel.split('/').pop()}`,
-        );
-    }
+    const synced = boardReconcileFor(io, cfg, ctx);
+    if (synced?.refusal)
+      lines.push(`[dry] board reconcile: the real run would REFUSE — ${synced.refusal}`);
+    else if (synced?.changed)
+      lines.push(
+        `[dry] board reconcile: ${describeBoardSync(synced, `${ctx.move.targetPath}/${ctx.newRel.split('/').pop()}`)}`,
+      );
   } catch (e) {
-    lines.push(`[dry] board row sync: could not preview (${e.message})`);
+    lines.push(`[dry] board reconcile: could not preview (${e.message})`);
   }
   return lines;
 }
 
-async function stampImpl({ idOrName, dry, axes, move }) {
-  const mainDir = resolveMain();
-  const toolLabel = axes.map((a) => a.tool).join('+');
-  const regenIndex = axes.some((a) => a.regenIndex) || Boolean(move);
+// plan 5400 Phase 2 step B: the stamp is computed from the origin/master tip (a tree reader, no
+// checkout) and published as ONE coordWrite commit. The commit subject names the plan as it
+// sits on the tip, and a publish takes its message before `mutate` runs, so — exactly like
+// move-plan — the write runs in two passes over one computation: a READ pass (a coordWrite
+// whose `mutate` returns `{}`, a fetch and never a push) runs every gate and preflight ONCE and
+// builds the change map + subject (`--dry` stops there); the WRITE pass publishes that map under
+// that subject, reusing pass 1's result on the same tip and recomputing on a newer one. A
+// recompute whose subject differs re-runs the write pass under the new subject.
+const SUBJECT_MOVED = 'STAMP_SUBJECT_MOVED';
+const SUBJECT_TRIES = 4;
 
-  const result = await withRetry(
-    () => {
-      // ff-sync resilient to the transient FETCH_HEAD multi-branch race (plan 868).
-      ffMasterFromOrigin(mainDir);
-      const oldRel = resolvePlanRel(lsPlans(mainDir), idOrName);
-      const basename = oldRel.split('/').pop();
-      const status = statusOf(oldRel);
-      // Fail BEFORE any filesystem mutation (plan-486 discipline): a disallowed status
-      // must never strand a half-applied rename.
-      assertStampableStatus(status, basename, toolLabel);
-      let newBasename = basename;
-      for (const axis of axes) if (axis.renameFor) newBasename = axis.renameFor(newBasename);
-      // plan 3973 (T2): fold a lane move into the SAME rename/commit — the destination
-      // folder becomes the move's target instead of the axis's origin status.
-      let moveCtx = null;
-      if (move) {
-        const parsed = parseMoveTarget(move.target);
-        if (parsed.category)
-          throw Object.assign(
-            new Error(
-              `${toolLabel}: --move does not support a category suffix ("${move.target}") — ` +
-                'pass a bare status.',
-            ),
-            { fatal: true },
-          );
-        if (!SUPPORTED_MOVE_TARGETS.has(parsed.status))
-          throw Object.assign(
-            new Error(
-              `${toolLabel}: --move ${move.target} is not supported here — only ` +
-                `${[...SUPPORTED_MOVE_TARGETS].join('|')} (archive/parked/in-progress/pending-approval ` +
-                'carry terminal-stamp/claim-holder machinery this combined stamp+move does not ' +
-                'replicate; use move-plan.mjs directly for those).',
-            ),
-            { fatal: true },
-          );
-        moveCtx = { targetStatus: parsed.status, targetPath: parsed.path };
-      }
-      const destStatus = moveCtx ? moveCtx.targetPath : status;
-      const newRel = `${PLANS_PREFIX}${destStatus}/${newBasename}`;
-      return {
-        oldRel,
-        newRel,
-        basename,
-        newBasename,
-        status,
-        renamed: newRel !== oldRel,
-        move: moveCtx,
-      };
-    },
-    (ctx) => {
-      const { oldRel, newRel, renamed } = ctx;
-      const env = { ...process.env, HUSKY: '0' };
-      const msg = buildCommitSubject(ctx, axes, move);
-      const commitMsg = `${msg}\n\n${COORD_TRAILER}: ${toolLabel}`;
-
-      // Axes with a `preflight` (plan 2151's `.claude/` gate) or a `move` (T2's own lane-
-      // entry gates) need oldRel's bytes ahead of the --dry branch, so every gate sees the
-      // same ff-synced body a real stamp would mutate and a dry run is gated identically
-      // to a real one. Neither read this early when nothing here needs it (plan 2151
-      // review, finding 5) — every `--dry` invocation used to pay a disk read whose result
-      // it never used.
-      let oldBytes = null;
-      const needsPreflight = axes.some((a) => a.preflight) || Boolean(move);
-      if (needsPreflight) {
-        oldBytes = readFileSync(join(mainDir, oldRel));
-        const body = oldBytes.toString('utf8');
-        for (const axis of axes) if (axis.preflight) axis.preflight(body, ctx);
-        if (move) {
-          // Judge the body AS IT WILL BE WRITTEN — every axis's own mutateBody projected
-          // first (mirrors stamp-exec-model's own --spec-review preflight), so a plan
-          // stamped `stage: specced`/`specReview:` in THIS SAME call is judged promotable
-          // against the value it is about to carry, not the one it arrived with.
-          let projected = body;
-          for (const axis of axes) projected = axis.mutateBody(projected, ctx);
-          const targetStatus = ctx.move.targetStatus;
-          assertTripConditionOk(targetStatus, projected);
-          assertUnblockOk(targetStatus, projected, move.unblock);
-          assertCostBannerOk(targetStatus, projected, ctx.newBasename);
-          assertSpecReviewOk(targetStatus, projected, ctx.newBasename);
-          assertEvidenceFloorOk(
-            targetStatus,
-            projected,
-            ctx.newBasename,
-            loadCoordConfig(mainDir).planCategories.evidenceGated,
-            toolLabel,
-          );
-          assertGrillQuestionsOk(targetStatus, projected);
-          assertGrillExitOk(targetStatus, projected);
-          // plan 3973 review fix (finding 330895/0b905d): the SAME claim-holder guard
-          // move-plan.mjs runs (plan 2082) before ANY move — a plan whose claim ref is
-          // held by ANOTHER session must refuse here too, or a combined stamp+move can
-          // re-file a plan out from under its holder. Unlike move-plan.mjs's own
-          // producer-side latch (which runs at most once per invocation because its
-          // gates sit in withRetry's re-entrant producer callback), this preflight
-          // already lives inside withRetry's pushFn, which is NOT re-entered on its
-          // own — only a whole producer+pushFn retry re-runs it — so no separate latch
-          // is needed here for correctness, only for read-count symmetry with
-          // move-plan.mjs's optimization (out of scope for this fix).
-          //
-          // Round-2 review fix (R1/R2 — findings e5c145/c6fc99/8f28cd): the READ half is
-          // the shared readClaimHolderStatus (move-plan.mjs), never a re-rolled copy.
-          // Round-3 review fix (finding e91eef): the REFUSAL message is now built by that
-          // same module's claimHolderError, parameterized for this combined form (never
-          // branded "move-plan:", never pointing at a --force flag this tool doesn't have)
-          // instead of a second hand-duplicated copy — see combinedMoveGuidance above.
-          const {
-            claimsId,
-            status: claimStatus,
-            readFailed,
-          } = readClaimHolderStatus(mainDir, ctx.basename, {
-            selfId: coordinationSessionId(),
-            warn: (e, id) =>
-              console.error(
-                `${toolLabel}: WARN — claim-holder read failed for ${claimRef(id)} ` +
-                  `(${(e.message || '').slice(0, 200)}); proceeding unguarded.`,
-              ),
-          });
-          if (claimsId && !readFailed) {
-            const err = claimHolderError(claimStatus, {
-              tool: toolLabel,
-              basename: ctx.basename,
-              hasForceOverride: false,
-              guidance: combinedMoveGuidance(claimStatus.planId, ctx.move.targetStatus),
-              selfIdKnown: Boolean(coordinationSessionId()),
-            });
-            if (err) throw Object.assign(new Error(err), { fatal: true });
-          }
-        }
-      }
-
-      if (dry) {
-        for (const axis of axes) for (const line of axis.dryPreview(ctx)) console.log(line);
-        if (move) for (const line of moveDryPreview(ctx, move, mainDir)) console.log(line);
-        if (regenIndex) console.log(`[dry] regenerate docs/INDEX.md (in-process)`);
-        console.log(`[dry] commit: ${msg}`);
-        console.log(`[dry] git push origin master`);
-        return { ...ctx, dry: true };
-      }
-
-      // Snapshot oldRel's bytes BEFORE any `git mv` (plan-492 discipline: preserve any
-      // uncommitted edit `git mv` would carry, and give the rollback below something
-      // byte-exact to restore). The body mutation decodes this same buffer — `git mv`
-      // never changes content, so it IS the post-rename file. A preflight/move axis
-      // already read these bytes above; others read them here, still ahead of the
-      // rename that would otherwise make oldRel unreadable.
-      if (oldBytes === null) oldBytes = readFileSync(join(mainDir, oldRel));
-
-      if (renamed) {
-        ensureMvDestDir(mainDir, newRel);
-        gitWithLockRetry(mainDir, ['mv', oldRel, newRel]);
-      }
-
-      let committed = false;
-      let boardTouched = false;
-      let pushed = false;
-      // Resolved lazily (only when a move is in play — a bare axis stamp never touches
-      // the board file, same as before this plan).
-      const boardRel = move ? loadCoordConfig(mainDir).paths.boardFile : null;
-      try {
-        let body = oldBytes.toString('utf8');
-        for (const axis of axes) body = axis.mutateBody(body, ctx);
-        if (move) body = applyLaneMoveBody(body, ctx, move);
-        writeFileSync(join(mainDir, newRel), body);
-        const addPaths = [newRel];
-        // The commit pathspec also names oldRel so the rename's deletion side is always
-        // covered (a plain no-rename stamp dedupes to the single path).
-        const commitPaths = renamed ? [oldRel, newRel] : [newRel];
-        if (regenIndex) {
-          // Regenerate docs/INDEX.md IN-PROCESS (mirrors move-plan's plan-926 rationale):
-          // normally a no-op diff, but it heals any residual drift at negligible cost.
-          writeFileSync(join(mainDir, 'docs/INDEX.md'), regenerateIndex(mainDir));
-          addPaths.push('docs/INDEX.md');
-          commitPaths.push('docs/INDEX.md');
-        }
-        if (move && boardRel) {
-          // Board-row path sync (plan 2082's invariant, reused here): a moved plan must
-          // never strand a board row pointing at its OLD subfolder/basename.
-          const boardAbs = join(mainDir, boardRel);
-          if (existsSync(boardAbs)) {
-            const synced = syncBoardPlanRefs(readFileSync(boardAbs, 'utf8'), {
-              oldBasename: ctx.basename,
-              newBasename: ctx.newBasename,
-              target: ctx.move.targetPath,
-            });
-            if (synced.changed) {
-              writeFileSync(boardAbs, synced.content);
-              boardTouched = true;
-              addPaths.push(boardRel);
-              commitPaths.push(boardRel);
-              console.log(
-                `${toolLabel}: board row sync — ${synced.rows} row(s) in ${boardRel} repathed to ${ctx.move.targetPath}/`,
-              );
-            }
-          }
-          // Same invariant gate move-plan.mjs runs against its own post-mutation tree
-          // (plan 2378) — judged here identically, so a combined stamp+move can never
-          // leave a board/plan-state contradiction move-plan alone would have caught.
-          assertBoardInvariants(mainDir, [newRel], { tool: toolLabel });
-        }
-        gitWithLockRetry(mainDir, ['add', '-f', '--', ...addPaths]);
-        gitWithLockRetry(mainDir, ['commit', '-m', commitMsg, '--', ...commitPaths], { env });
-        committed = true;
-
-        git(mainDir, ['push', 'origin', masterPushSpec(mainDir, env)], { env });
-        pushed = true;
-        const pushedResult = { ...ctx, pushed: true };
-        for (const axis of axes) if (axis.postPush) axis.postPush(ctx, pushedResult);
-        return pushedResult;
-      } catch (e) {
-        // Once master accepted the plan-file commit it is the durable truth. Rolling the disposable
-        // checkout back after a dependent postPush ref mutation fails would make it lie about origin;
-        // rethrow unchanged and without nonFastForward so withRetry cannot re-enter preflight.
-        if (pushed) throw e;
-        const out = `${e.stdout || ''}${e.stderr || ''}${e.message || ''}`;
-        // Path-scoped rollback — never nukes a sibling session's uncommitted work.
-        if (committed) gitWithLockRetry(mainDir, ['reset', '--soft', 'HEAD~1']);
-        gitWithLockRetry(mainDir, ['reset', '-q', '--', oldRel]);
-        if (renamed) gitWithLockRetry(mainDir, ['reset', '-q', '--', newRel]);
-        if (renamed) rmSync(join(mainDir, newRel), { force: true });
-        writeFileSync(join(mainDir, oldRel), oldBytes);
-        if (regenIndex) gitWithLockRetry(mainDir, ['checkout', 'HEAD', '--', 'docs/INDEX.md']);
-        if (boardTouched) gitWithLockRetry(mainDir, ['checkout', 'HEAD', '--', boardRel]);
-        if (committed) {
-          if (isNonFastForward(e))
-            throw Object.assign(new Error('non-ff'), { nonFastForward: true });
-          throw new Error(
-            `${toolLabel}: push rejected (not non-ff — likely a pre-push hook):\n${out.trim()}`,
-          );
-        }
-        throw e;
-      }
-    },
-  );
-
-  // Same post-move heal move-plan runs (plan 926): a ZERO-commit no-op on the common
-  // clean path; a corrective commit on the rare residual clobber. Never fails the
-  // already-committed(+pushed) stamp.
-  if (!result.dry && result.pushed && regenIndex) {
-    try {
-      healIndexDrift(mainDir, {
-        label: buildHealLabel(result, axes),
-      });
-    } catch (e) {
-      console.error(`${toolLabel}: WARN — INDEX heal after stamp did not converge: ${e.message}`);
-    }
+// A tracked path read through an io; absent is an ENOENT-shaped throw like the old checkout read.
+function readRequired(io, rel) {
+  const content = io.read(rel);
+  if (content === null) {
+    const e = new Error(`ENOENT: no such file or directory, '${rel}'`);
+    e.code = 'ENOENT';
+    throw e;
   }
-
-  return result;
+  return content;
 }
 
-// The public entrypoint: acquire the coord-checkout shadow, point COORD_MAIN_DIR at it
-// (resolveMain()/masterPushSpec()/ffMasterFromOrigin() are COORD_MAIN_DIR-aware), run the
-// stamp, restore. Callers validate their own argv (usage errors exit 2 BEFORE the coord
-// lock is ever touched) and print their own summary from the returned ctx.
+async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
+  // Pinned once before any retry; only a combined move can write PAUSED intent.
+  const intentClaims = move ? readIntentClaims(mainDir) : undefined;
+  const toolLabel = axes.map((a) => a.tool).join('+');
+
+  // The producer: resolve the plan on the tip `io` (re-derived fresh whenever the tip moves).
+  const produce = (io) => {
+    const oldRel = resolvePlanRel(lsPlans(io), idOrName);
+    const basename = oldRel.split('/').pop();
+    const status = statusOf(oldRel);
+    // Fail BEFORE anything is built (plan-486 discipline): a disallowed status is refused
+    // before any axis runs.
+    assertStampableStatus(status, basename, toolLabel);
+    const newBasename = basename;
+    // plan 3973 (T2): fold a lane move into the SAME rename/commit — the destination
+    // folder becomes the move's target instead of the axis's origin status.
+    let moveCtx = null;
+    if (move) {
+      const parsed = parseMoveTarget(move.target);
+      if (parsed.category)
+        throw Object.assign(
+          new Error(
+            `${toolLabel}: --move does not support a category suffix ("${move.target}") — ` +
+              'pass a bare status.',
+          ),
+          { fatal: true },
+        );
+      if (!SUPPORTED_MOVE_TARGETS.has(parsed.status))
+        throw Object.assign(
+          new Error(
+            `${toolLabel}: --move ${move.target} is not supported here — only ` +
+              `${[...SUPPORTED_MOVE_TARGETS].join('|')} (archive/parked/in-progress/pending-approval ` +
+              'carry terminal-stamp/claim-holder machinery this combined stamp+move does not ' +
+              'replicate; use move-plan.mjs directly for those).',
+          ),
+          { fatal: true },
+        );
+      moveCtx = { targetStatus: parsed.status, targetPath: parsed.path };
+    }
+    const destStatus = moveCtx ? moveCtx.targetPath : status;
+    const newRel = `${PLANS_PREFIX}${destStatus}/${newBasename}`;
+    return {
+      oldRel,
+      newRel,
+      basename,
+      newBasename,
+      status,
+      renamed: newRel !== oldRel,
+      move: moveCtx,
+      intentClaims,
+      // The publishing repository is available to axis callbacks.
+      mainDir,
+    };
+  };
+
+  // The consumer: the --dry preview, or the change map + subject for this stamp on the tip `io`.
+  // Never writes anything itself.
+  const consume = (io, cfg, ctx) => {
+    const { oldRel, newRel, renamed } = ctx;
+    const msg = buildCommitSubject(ctx, axes, move);
+    const oldBody = readRequired(io, oldRel);
+
+    // Axes with a `preflight` (plan 2151's `.claude/` gate) or a `move` (T2's own lane-entry
+    // gates) are judged on the tip's body ahead of the --dry branch, so a dry run is gated
+    // identically to a real one.
+    const needsPreflight = axes.some((a) => a.preflight) || Boolean(move);
+    if (needsPreflight) {
+      const body = oldBody;
+      for (const axis of axes) if (axis.preflight) axis.preflight(body, ctx);
+      if (move) {
+        // Judge the body AS IT WILL BE WRITTEN — every axis's own mutateBody projected
+        // first (mirrors stamp-exec-model's own --spec-review preflight), so a plan
+        // stamped `stage: specced`/`specReview:` in THIS SAME call is judged promotable
+        // against the value it is about to carry, not the one it arrived with.
+        let projected = body;
+        for (const axis of axes) projected = axis.mutateBody(projected, ctx);
+        const targetStatus = ctx.move.targetStatus;
+        assertTripConditionOk(targetStatus, projected);
+        assertUnblockOk(targetStatus, projected, move.unblock);
+        assertCostBannerOk(targetStatus, projected, ctx.newBasename);
+        assertSpecReviewOk(targetStatus, projected, ctx.newBasename);
+        assertEvidenceFloorOk(
+          targetStatus,
+          projected,
+          ctx.newBasename,
+          cfg.planCategories.evidenceGated,
+          toolLabel,
+        );
+        assertInheritedPremisesOk(targetStatus, projected, ctx.newBasename);
+        assertGrillQuestionsOk(targetStatus, projected);
+        assertGrillExitOk(targetStatus, projected);
+        // plan 3973 review fix (finding 330895/0b905d): the SAME claim-holder guard
+        // move-plan.mjs runs (plan 2082) before ANY move — a plan whose claim ref is
+        // held by ANOTHER session must refuse here too, or a combined stamp+move can
+        // re-file a plan out from under its holder. Re-read on every computation (a newer
+        // tip recomputes), never latched.
+        //
+        // Round-2 review fix (R1/R2 — findings e5c145/c6fc99/8f28cd): the READ half is
+        // the shared readClaimHolderStatus (move-plan.mjs), never a re-rolled copy.
+        // Round-3 review fix (finding e91eef): the REFUSAL message is built by that
+        // same module's claimHolderError, parameterized for this combined form (never
+        // branded "move-plan:", never pointing at a --force flag this tool doesn't have)
+        // instead of a second hand-duplicated copy — see combinedMoveGuidance above.
+        const {
+          claimsId,
+          status: claimStatus,
+          readFailed,
+        } = readClaimHolderStatus(mainDir, ctx.basename, {
+          selfId: coordinationSessionId(),
+          warn: (e, id) =>
+            console.error(
+              `${toolLabel}: WARN — claim-holder read failed for ${claimRef(id)} ` +
+                `(${(e.message || '').slice(0, 200)}); proceeding unguarded.`,
+            ),
+        });
+        if (claimsId && !readFailed) {
+          const err = claimHolderError(claimStatus, {
+            tool: toolLabel,
+            basename: ctx.basename,
+            hasForceOverride: false,
+            guidance: combinedMoveGuidance(claimStatus.planId, ctx.move.targetStatus),
+            selfIdKnown: Boolean(coordinationSessionId()),
+          });
+          if (err) throw Object.assign(new Error(err), { fatal: true });
+        }
+        // plan 4357: a waiting-blocked/ park must name a real blocking plan (same gate as
+        // move-plan). After the claim-holder guard so a foreign-claimed plan still reports
+        // that refusal first.
+        assertBlockedByNamesPlanOk(targetStatus, move.blockedBy, ctx.newBasename, lsPlans(io));
+      }
+    }
+
+    if (dry) {
+      for (const axis of axes) for (const line of axis.dryPreview(ctx)) console.log(line);
+      if (move) for (const line of moveDryPreview(ctx, move, io, cfg)) console.log(line);
+      console.log(`[dry] commit: ${msg}`);
+      console.log(`[dry] git push origin master`);
+      return { result: { ...ctx, dry: true } };
+    }
+
+    // plan 4514: refuse a waiting move over a mixed-plan 🔄 ACTIVE board row before anything
+    // is built (move-plan.mjs's producer runs the same check).
+    if (move) {
+      const boardCheck = boardReconcileFor(io, cfg, ctx);
+      if (boardCheck?.refusal)
+        throw Object.assign(new Error(`${toolLabel}: refusing the move — ${boardCheck.refusal}`), {
+          fatal: true,
+        });
+    }
+
+    // The change map: a rename is a delete plus a create; everything rides ONE commit. Nothing
+    // touches a working tree, so there is nothing to snapshot or roll back.
+    let body = oldBody;
+    for (const axis of axes) body = axis.mutateBody(body, ctx);
+    const moved = renamed ? { [oldRel]: null, [newRel]: '' } : {};
+    if (move) body = applyLaneMoveBody(body, ctx, move, () => lsPlans(overlayIo(io, moved)));
+    const changes = renamed ? { [oldRel]: null, [newRel]: body } : { [newRel]: body };
+    // Resolved only when a move is in play — a bare axis stamp never touches the board file.
+    const boardRel = move ? cfg.paths.boardFile : null;
+    if (move && boardRel) {
+      // Board-row path sync (plan 2082's invariant, reused here): a moved plan must
+      // never strand a board row pointing at its OLD subfolder/basename.
+      const synced = boardReconcileFor(io, cfg, ctx);
+      if (synced?.refusal)
+        throw Object.assign(new Error(`${toolLabel}: refusing the move — ${synced.refusal}`), {
+          fatal: true,
+        });
+      if (synced?.changed) {
+        changes[boardRel] = synced.content;
+        console.log(
+          `${toolLabel}: board reconcile (${boardRel}) — ${describeBoardSync(synced, `${ctx.move.targetPath}/`)}`,
+        );
+      }
+    }
+    if (move && boardRel) {
+      // Same invariant gate move-plan.mjs runs against its own post-mutation tree
+      // (plan 2378) — judged here identically, so a combined stamp+move can never
+      // leave a board/plan-state contradiction move-plan alone would have caught.
+      assertBoardInvariants(validationPlanIo(io, changes), [newRel], { tool: toolLabel });
+    }
+    return { result: ctx, changes, subject: msg, body, previousBody: oldBody };
+  };
+
+  // Pass 1 (the read pass): compute on the fresh tip; `{}` publishes nothing. `--dry` ends here.
+  const computeOn = (reader) => {
+    const io = reader.io ?? ioFromReader(reader);
+    const cfg = io.config();
+    return { tip: reader.sha, ...consume(io, cfg, produce(io)) };
+  };
+  let computed;
+  coordWrite(mainDir, {
+    tool: toolLabel,
+    message: `docs(plans): ${toolLabel} read pass (publishes nothing)`,
+    mutate: (reader) => {
+      computed = computeOn(reader);
+      return {};
+    },
+  });
+  if (dry) return computed.result;
+
+  // Pass 2: publish pass 1's change map under its subject; a newer tip recomputes.
+  let published;
+  for (let pass = 1; ; pass++) {
+    const subject = computed.subject;
+    try {
+      published = coordWrite(mainDir, {
+        tool: toolLabel,
+        message: subject,
+        mutate: (reader) => {
+          if (reader.sha !== computed.tip) computed = computeOn(reader);
+          if (computed.subject !== subject) {
+            throw Object.assign(
+              new Error(`${toolLabel}: commit subject is now "${computed.subject}"`),
+              { code: SUBJECT_MOVED },
+            );
+          }
+          return computed.changes;
+        },
+      });
+      break;
+    } catch (e) {
+      if (e?.code !== SUBJECT_MOVED || pass >= SUBJECT_TRIES) throw e;
+    }
+  }
+  // plan 4249 (infra-debt stamp-exec-model-reports-pushed-after-lost-nonff-retry): coordWrite
+  // proved origin carries the commit; also prove the plan file at that commit IS the body this
+  // stamp computed, before reporting "pushed" (a no-op publish lands nothing new: the tip
+  // already carries exactly this body, which the same read confirms).
+  const ctx = computed.result;
+  const stampSha = published.sha;
+  const stored =
+    published.source === 'plans'
+      ? readPlanSnapshot(mainDir, {
+          plansSha: stampSha,
+          policyRef: published.policySha,
+          fetch: false,
+        })
+      : readPlanSnapshot(mainDir, { historicalRef: stampSha, fetch: false });
+  const committedBody = stored.io.read(ctx.newRel);
+  if (committedBody === null)
+    throw new Error(`${toolLabel}: published plan missing at ${ctx.newRel}`);
+  // Mirror the writer using the raw body read before publication.
+  const expectedBody =
+    published.source === 'plans'
+      ? storedRecordText({
+          previousText: computed.previousBody,
+          content: computed.body,
+          path: ctx.newRel,
+          phase2Complete: stored.manifest.phase2Complete,
+          plansRoot: stored.manifest.plansRoot,
+          archiveLane: stored.io.config().lanes.archive,
+        })
+      : formatContents(mainDir, {
+          tree: stampSha,
+          contents: { [ctx.newRel]: computed.body },
+        })[ctx.newRel];
+  if (committedBody.replace(/\r\n/g, '\n') !== expectedBody.replace(/\r\n/g, '\n'))
+    throw new Error(
+      `${toolLabel}: stamp ${stampSha} at ${ctx.newRel} differs from the written body`,
+    );
+  // Once master carries the plan-file commit it is the durable truth: a dependent postPush ref
+  // mutation (plan 3919) runs after it and its failure surfaces unchanged — nothing is rolled
+  // back and nothing is retried.
+  const pushedResult = { ...ctx, pushed: true, stampSha };
+  for (const axis of axes) if (axis.postPush) axis.postPush(ctx, pushedResult);
+  return pushedResult;
+}
+
+// The public entrypoint: run the stamp from the resolved main checkout's repo (plan 5400 Phase 2
+// step B: no coord-checkout shadow, no coord-write lock — the stamp is a pure-blob publish that
+// never touches a working tree). Callers validate their own argv (usage errors exit 2 before any
+// git work) and print their own summary from the returned ctx.
 //
-// plan 3973 (T2): accepts a MULTI-axis form — `opts.axes = [{ tool, renameFor, preflight,
+// plan 3973 (T2): accepts a MULTI-axis form — `opts.axes = [{ tool, preflight,
 // postPush, mutateBody, commitSubject, dryPreview, regenIndex, healLabel }, …]` — applied
-// to the same plan inside ONE withCoordCheckout and ONE commit+push, plus an optional
-// `opts.move = { target, blockedBy, unblock }` that folds a lane move (ready/waiting-*)
-// into that same commit (see stampImpl's `move` handling above). `opts.idOrName`/`opts.dry`
-// stay top-level regardless of shape.
+// to the same plan inside ONE commit, plus an optional `opts.move = { target, blockedBy,
+// unblock }` that folds a lane move (ready/waiting-*) into that same commit (see stampImpl's
+// `move` handling above). `opts.idOrName`/`opts.dry` stay top-level regardless of shape.
+// (`regenIndex` and `healLabel` are accepted for compatibility and unused: plan lists render
+// on read, and there is no post-push heal commit.)
 //
 // BACKWARD COMPATIBLE: the pre-3973 single-axis call shape — `opts` itself carrying `tool`/
-// `renameFor`/`preflight`/… alongside `idOrName`/`dry` — keeps working UNCHANGED. Internally
+// `preflight`/… alongside `idOrName`/`dry` — keeps working UNCHANGED. Internally
 // it becomes `axes: [opts]`; with no `move`, stampImpl's combined-subject builder is
 // byte-identical to that one axis's own `commitSubject(ctx)` (see buildCommitSubject above),
 // so every existing caller (stamp-cloud-exec.mjs, stamp-evidence.mjs, plan-adopt-branch.mjs,
@@ -682,14 +735,5 @@ export async function stampFrontmatterAxis(opts) {
   const mainDir = resolveMain();
   const axes = opts.axes ?? [opts];
   const { idOrName, dry, move } = opts;
-  return withCoordCheckout(mainDir, async (cdir) => {
-    const prev = process.env.COORD_MAIN_DIR;
-    process.env.COORD_MAIN_DIR = cdir;
-    try {
-      return await stampImpl({ idOrName, dry, axes, move });
-    } finally {
-      if (prev === undefined) delete process.env.COORD_MAIN_DIR;
-      else process.env.COORD_MAIN_DIR = prev;
-    }
-  });
+  return await stampImpl({ mainDir, idOrName, dry, axes, move });
 }

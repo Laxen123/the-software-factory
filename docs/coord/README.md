@@ -44,6 +44,7 @@ the one above it exists.
 | **Quality**      | [`review.md`](review.md)                       | How is a change reviewed at a cost proportional to its risk?      |
 | **Delegation**   | [`subagents.md`](subagents.md)                 | How does an expensive agent hand bulk work to a cheap one safely? |
 | **Autonomy**     | [`cloud-drains.md`](cloud-drains.md)           | How does an agent run with nobody watching, and fail visibly?     |
+| **Setup**        | [`cloud-setup.md`](cloud-setup.md)             | How do you set up cloud environments, their tokens and routines?  |
 | **Knowledge**    | [`wiki.md`](wiki.md)                           | Where does durable reasoning live, and how does it stay true?     |
 | **Evidence**     | [`bake-offs.md`](bake-offs.md)                 | How do you run a comparison you will still trust in six months?   |
 | **Instructions** | [`rule-tiers.md`](rule-tiers.md)               | Which rules go in which instruction file, and why so few?         |

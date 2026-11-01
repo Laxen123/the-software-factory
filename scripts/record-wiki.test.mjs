@@ -1,3 +1,9 @@
+import {
+  makeOriginFindingsRepo,
+  runRecordCli,
+} from './test-helpers/record-review-test-helpers.mjs';
+import { scrubGitRepoSelectors } from './coord/child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/record-wiki.test.mjs (plan 1074)
 // record-wiki.mjs writes the WIKI_CHECKPOINT decision marker into the worktree's
 // handoff session entry. These tests mirror record-review.test.mjs: commitWikiMarker
@@ -6,11 +12,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, chmodSync } from 'node:fs';
+import { rmSync, writeFileSync, mkdirSync, readFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commitWikiMarker } from './record-wiki.mjs';
+import { trackedMkdtempSync } from './test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 for (const k of [
   'GIT_DIR',
@@ -149,67 +158,25 @@ test('CLI: record-wiki --slug from the MAIN checkout refuses (exit 2) and record
 });
 
 // ── plan 1312 / F-001 (2026-07-02 coord-scripts audit) ────────────────────────────────────
-// record-wiki was the last MAIN-direct pushMasterWithRebase holdout: its default path committed
-// the marker into the shared MAIN checkout and rebased it, so a mid-flight kill left MAIN detached
-// and froze every other coord tool until heal-main. The fix routes the DEFAULT path through the
-// disposable coord-checkout (withCoordCheckout + coordWrite), exactly like record-review (plan 1286).
+// record-wiki was the last MAIN-direct rebase-push holdout: its default path committed the marker
+// into the shared MAIN checkout and rebased it, so a mid-flight kill left MAIN detached and froze
+// every other coord tool until heal-main. The fix routes the DEFAULT path through coordWrite
+// (a disposable coord checkout until plan 5400, an object-level publish since), exactly like
+// record-review (plan 1286).
 // These two mirror record-review.test.mjs's plan-1286 tests: origin-backed harness, routed default.
 
-function runRW(cwd, args) {
-  return execFileSync(process.execPath, [CLI, ...args], {
-    cwd,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, COORD_MAIN_DIR: '' },
-  });
-}
-
 function makeOriginWikiRepo(slug) {
-  const root = mkdtempSync(join(tmpdir(), 'record-wiki-routed-'));
-  const g = (dir, ...a) =>
-    execFileSync(
-      'git',
-      ['-C', dir, '-c', 'user.email=t@t.t', '-c', 'user.name=t', '-c', 'core.hooksPath=', ...a],
-      { encoding: 'utf8' },
-    ).trim();
-  const origin = join(root, 'origin.git');
-  execFileSync('git', ['init', '-q', '--bare', '-b', 'master', origin]);
-  const mainDir = join(root, 'main');
-  execFileSync('git', ['clone', '-q', '-c', 'core.autocrlf=false', origin, mainDir], {
-    stdio: 'ignore',
+  return makeOriginFindingsRepo(slug, {
+    sessionFile: 'docs/handoff/sessions/2026-07-02-session-1312.md',
+    tmpPrefix: 'record-wiki-routed-',
   });
-  writeFileSync(
-    join(mainDir, 'coord.config.json'),
-    '{"handoffLayout":"sessions","handoffDir":"docs/handoff"}\n',
-  );
-  writeFileSync(join(mainDir, '.gitignore'), '.claude/\n');
-  const sf = `docs/handoff/sessions/2026-07-02-session-1312.md`;
-  mkdirSync(dirname(join(mainDir, sf)), { recursive: true });
-  writeFileSync(join(mainDir, sf), `# session\n\nclaim: ${slug}\n`);
-  g(mainDir, 'add', '-A');
-  g(mainDir, 'commit', '-qm', 'init main + session');
-  g(mainDir, 'push', '-q', 'origin', 'master');
-  const wtDir = join(root, 'wt');
-  g(mainDir, 'worktree', 'add', '-q', wtDir, '-b', `worktree-${slug}`);
-  writeFileSync(join(wtDir, 'g.txt'), 'b\n');
-  g(wtDir, 'add', 'g.txt');
-  g(wtDir, 'commit', '-qm', 'branch work');
-  return {
-    root,
-    origin,
-    mainDir,
-    wtDir,
-    sf,
-    g,
-    cleanup: () => rmSync(root, { recursive: true, force: true }),
-  };
 }
 
-test('plan 1312 / F-001: routed record-wiki lands the marker on ORIGIN via the coord-checkout — MAIN gets no commit and stays attached', () => {
+test('plan 1312 / F-001: routed record-wiki lands the marker on ORIGIN via coordWrite — MAIN gets no commit and stays attached', () => {
   const r = makeOriginWikiRepo('plan-routed-wiki');
   try {
     const mainTipBefore = r.g(r.mainDir, 'rev-parse', 'master');
-    runRW(r.wtDir, ['WROTE', 'chain-a.md']); // NO --no-push → the routed default path
+    runRecordCli(CLI, r.wtDir, ['WROTE', 'chain-a.md']); // NO --no-push → the routed default path
     // marker commit is on origin, carrying the coordWrite trailer
     const msg = r.g(r.mainDir, 'log', '-1', '--format=%B', 'origin/master');
     assert.match(msg, /chore\(wiki\): record WROTE @/);
@@ -241,7 +208,7 @@ test('plan 1312 / F-001: a REJECTED push leaves no committed-but-unpushed wiki m
     const mainTipBefore = r.g(r.mainDir, 'rev-parse', 'master');
     const originTipBefore = r.g(r.mainDir, 'rev-parse', 'origin/master');
     assert.throws(
-      () => runRW(r.wtDir, ['WROTE', 'chain-a.md']),
+      () => runRecordCli(CLI, r.wtDir, ['WROTE', 'chain-a.md']),
       /./,
       'the failed push must surface (exit != 0)',
     );
@@ -332,9 +299,10 @@ test('plan 2743: a dual-pinned wiki marker survives a pure rebase with no re-pin
     );
     assert.ok(!doc.includes(shaAfter), 'nothing rewritten');
 
-    // rework refuses exit 4
-    writeFileSync(join(wtDir, 'feature.txt'), 'work\nreworked\n');
-    g(wtDir, 'add', 'feature.txt');
+    // rework refuses exit 4 (plan 4695: the rework must touch reviewable code - a plain-text or
+    // docs edit is a no-logic delta the wiki marker now carries)
+    writeFileSync(join(wtDir, 'app.mjs'), 'export const reworked = 1;\n');
+    g(wtDir, 'add', 'app.mjs');
     g(wtDir, 'commit', '-qm', 'rework');
     let code = 0;
     try {
@@ -350,5 +318,89 @@ test('plan 2743: a dual-pinned wiki marker survives a pure rebase with no re-pin
     assert.equal(code, 4);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// plan 4695 C3: the wiki marker carries across a no-logic delta, like the review marker (plan 4668).
+// A sha-only marker recorded at A, HEAD moved to B by a docs/test-only follow-up commit.
+function makeWikiCarryFixture(slug) {
+  const root = mkdtempSync(join(tmpdir(), 'record-wiki-carry-'));
+  const g = (dir, ...a) =>
+    execFileSync(
+      'git',
+      ['-C', dir, '-c', 'user.email=t@t.t', '-c', 'user.name=t', '-c', 'core.hooksPath=', ...a],
+      { encoding: 'utf8' },
+    ).trim();
+  const bare = join(root, 'origin.git');
+  execFileSync('git', ['init', '-q', '--bare', bare], { stdio: 'ignore' });
+  const mainDir = join(root, 'main');
+  execFileSync('git', ['init', '-q', '-b', 'master', mainDir], { stdio: 'ignore' });
+  writeFileSync(
+    join(mainDir, 'coord.config.json'),
+    '{"handoffLayout":"sessions","handoffDir":"docs/handoff"}\n',
+  );
+  const sf = 'docs/handoff/sessions/2026-07-09-session-3.md';
+  mkdirSync(dirname(join(mainDir, sf)), { recursive: true });
+  writeFileSync(join(mainDir, sf), `# Session 3\n\nClaimed ${slug}.\n`);
+  g(mainDir, 'add', '-A');
+  g(mainDir, 'commit', '-qm', 'init');
+  g(mainDir, 'remote', 'add', 'origin', bare);
+  g(mainDir, 'push', '-qu', 'origin', 'master');
+  const wtDir = join(root, 'wt');
+  g(mainDir, 'worktree', 'add', '-q', wtDir, '-b', `worktree-${slug}`);
+  writeFileSync(join(wtDir, 'app.mjs'), 'export const a = 1;\n');
+  g(wtDir, 'add', 'app.mjs');
+  g(wtDir, 'commit', '-qm', 'branch work');
+  const env = { ...process.env, COORD_MAIN_DIR: '' };
+  execFileSync('node', [CLI, 'WROTE', 'a page', '--no-push'], {
+    cwd: wtDir,
+    encoding: 'utf8',
+    env,
+  });
+  const shaA = g(wtDir, 'rev-parse', 'HEAD');
+  const repin = () => {
+    try {
+      const out = execFileSync('node', [CLI, 'repin', '--no-push'], {
+        cwd: wtDir,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env,
+      });
+      return { code: 0, out };
+    } catch (e) {
+      return { code: e.status, out: String(e.stderr || '') };
+    }
+  };
+  return {
+    mainDir,
+    wtDir,
+    sf,
+    g,
+    shaA,
+    repin,
+    cleanup: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+test('plan 4695 C3: record-wiki repin re-pins a marker carried across a docs/test-only delta (exit 0) and still refuses a logic delta', () => {
+  const r = makeWikiCarryFixture('wiki-carry-fixture');
+  try {
+    writeFileSync(join(r.wtDir, 'followup.md'), 'docs\n');
+    writeFileSync(join(r.wtDir, 'app.test.mjs'), '// test-only followup\n');
+    r.g(r.wtDir, 'add', 'followup.md', 'app.test.mjs');
+    r.g(r.wtDir, 'commit', '-qm', 'docs + test followup');
+    const shaB = r.g(r.wtDir, 'rev-parse', 'HEAD');
+    const first = r.repin();
+    assert.equal(first.code, 0, first.out);
+    const doc = readFileSync(join(r.mainDir, r.sf), 'utf8');
+    assert.match(doc, new RegExp(`Wiki: WROTE:a page @ ${shaB}`), 're-pinned to the new tip');
+    assert.ok(!doc.includes(r.shaA), 'the old sha is gone');
+    // a logic delta after the re-pin still refuses (rework, exit 4)
+    writeFileSync(join(r.wtDir, 'app.mjs'), 'export const a = 2;\n');
+    r.g(r.wtDir, 'add', 'app.mjs');
+    r.g(r.wtDir, 'commit', '-qm', 'logic change');
+    assert.equal(r.repin().code, 4);
+  } finally {
+    r.cleanup();
   }
 });

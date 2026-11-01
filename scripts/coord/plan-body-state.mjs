@@ -16,6 +16,8 @@
 // stays unit-testable. Drain's claim reuses claim-plan-lib's flipStatusToInProgress
 // directly (the ref-CAS claim's own helper); the rest live here.
 
+import { resetCloudLandState } from './cloud-land-lib.mjs';
+
 // build-index-lib is equally pure (no fs, no git), so this import keeps the
 // side-effect-free contract above intact.
 import {
@@ -281,9 +283,18 @@ export function setStatusToken(content, token) {
 // no equivalent branch for a structural reason, not a statistical one: its token is `IN`
 // (from `🔄 IN PROGRESS`), which is neither `STUB` nor `READY`, so Check A's two measured
 // contradiction pairs can never fire on it at ANY stage value.
-export function stampPromotedStatus(content, { target, fromStatus, date }) {
+//
+// plan 4502 S2: `unblockedBy` ({ id, sha }) — the close-out promoter's provenance. Dropping the
+// Blocked-by line used to erase every trace of WHICH land cleared the plan, so a drain or the
+// operator could not re-check the unblocking land; the promoted Status line now names it as
+// `unblocked-by: <id> @ <merge-sha>`. Omitted (every move-plan caller) → the line is unchanged.
+export function stampPromotedStatus(content, { target, fromStatus, date, unblockedBy = null }) {
   const emoji = target === 'in-progress' ? '🔄 IN PROGRESS' : statusTokenForStage(content);
-  const line = `**Status:** ${emoji} — re-filed ${fromStatus}→${target} ${date}.`;
+  const provenance =
+    unblockedBy && unblockedBy.id
+      ? ` (unblocked-by: ${unblockedBy.id} @ ${unblockedBy.sha || 'unknown-sha'})`
+      : '';
+  const line = `**Status:** ${emoji} — re-filed ${fromStatus}→${target} ${date}${provenance}.`;
   return setStatusLine(dropBlockedBy(content), line);
 }
 
@@ -314,7 +325,8 @@ function bumpLeadingDate(content, label, nextDate) {
   return content.replace(rx, (_m, head) => `${head}${nextDate}`);
 }
 export function stampHeartbeatRun(content, { runDate, nextDate, sessionN, mergeSha } = {}) {
-  let out = bumpLeadingDate(content, 'Blocked-by', nextDate);
+  // Plan 4828: reset per-cycle land state in the same heartbeat body write.
+  let out = bumpLeadingDate(resetCloudLandState(content), 'Blocked-by', nextDate);
   out = bumpLeadingDate(out, 'Trip-date', nextDate);
   const ran = [`session ${sessionN ?? '?'}`];
   if (mergeSha) ran.push(`landed \`${mergeSha}\``);
@@ -444,4 +456,47 @@ export function getUnblock(content) {
 // upsertFrontmatterKey (plan 1304) — merge edge cases live there, once.
 export function setUnblock(content, value) {
   return upsertFrontmatterKey(content, 'unblock', value);
+}
+
+/** Keep the stored historical Status block when an existing record is refiled.
+ * Lifecycle is record metadata; only the read view supplies current Status prose.
+ * This boundary also protects callers that still use the legacy body transforms.
+ */
+export function preserveStoredStatus(previous, next) {
+  const old = matchStatusBlock(previous);
+  const current = matchStatusBlock(next);
+  const annotations = (current.block?.[0] || '')
+    .split('\n')
+    .slice(1)
+    .filter(
+      (line) =>
+        /^\*\*(?:Override|Takeover):\*\*/.test(line) && !old.block?.[0].split('\n').includes(line),
+    );
+  const historical = [old.block?.[0], ...annotations].filter(Boolean).join('\n');
+  if (old.block) {
+    if (current.block)
+      return current.prefix + spliceAtMatch(current.body, current.block, historical);
+    return setStatusLine(next, historical);
+  }
+  if (!current.block) return next;
+  return current.prefix + spliceAtMatch(current.body, current.block, historical);
+}
+
+/** Read-only Status overlay; annotations and all historical body text stay intact. */
+export function renderPlanStatus(content, status) {
+  const { prefix, body, block } = matchStatusBlock(content);
+  const line = `**Status:** ${status}`;
+  if (!block) return setStatusLine(content, line);
+  const firstLine = block[0].split('\n')[0];
+  return prefix + body.slice(0, block.index) + line + body.slice(block.index + firstLine.length);
+}
+
+/** Lifecycle label shared by the read view and transitional prose validation. */
+export function lifecyclePlanStatus(folder, archiveFolder = 'archive', lanes = {}) {
+  const waiting =
+    Object.entries(lanes).some(([key, value]) => key.startsWith('waiting') && value === folder) ||
+    folder.startsWith('waiting');
+  return folder === archiveFolder
+    ? '✅ COMPLETED'
+    : `${waiting ? '⏸' : '📋'} ${folder.toUpperCase()}`;
 }

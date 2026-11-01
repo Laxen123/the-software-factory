@@ -107,7 +107,6 @@ function fakeSpec({ lane, env }) {
     lanes: LANES,
     envs: ENVS,
     canonical: CANONICAL,
-    primaryLane: 'alpha',
     isFullEgress: (e) => e === 'high',
     opening: () => 'OPENING',
     fullEgressBlock: () => 'FULL-EGRESS',
@@ -122,8 +121,6 @@ function fakeSpec({ lane, env }) {
     claimWorktree: () => 'CLAIM-WORKTREE',
     primaryBatchBlock: () => 'PRIMARY-BATCH',
     primaryOrchestratorBlock: () => 'PRIMARY-ORCHESTRATOR',
-    secondaryOrchestratorBlock: () => 'SECONDARY-ORCHESTRATOR',
-    secondaryBatchBlock: () => 'SECONDARY-BATCH',
     solLaneBlock: () => 'SOL-LANE',
     execute: () => 'EXECUTE',
     reviewBlock: () => 'REVIEW',
@@ -135,7 +132,7 @@ function fakeSpec({ lane, env }) {
   };
 }
 
-test('renderRoutinePrompt: the primary lane orders claim+worktree/batch/orchestrator before Execute, with no secondary-orchestrator section', () => {
+test('renderRoutinePrompt: claim+worktree/batch/orchestrator come before Execute', () => {
   const body = renderRoutinePrompt(fakeSpec({ lane: 'alpha', env: 'low' }));
   const order = [
     'OPENING',
@@ -165,37 +162,10 @@ test('renderRoutinePrompt: the primary lane orders claim+worktree/batch/orchestr
   for (let i = 1; i < indices.length; i++) {
     assert.ok(indices[i - 1] < indices[i], `${order[i - 1]} must come before ${order[i]}`);
   }
-  assert.ok(
-    !body.includes('SECONDARY-ORCHESTRATOR'),
-    'the primary lane must not carry the secondary orchestrator',
-  );
-  assert.ok(
-    !body.includes('SECONDARY-BATCH'),
-    'the primary lane must not carry the secondary batch block',
-  );
   // Not full-egress (env: 'low') — none of the full-egress-only sections render.
   assert.ok(!body.includes('FULL-EGRESS'));
   assert.ok(!body.includes('CHECKOUT-PREFLIGHT'));
   assert.ok(!body.includes('SOL-LANE'));
-});
-
-test('renderRoutinePrompt: a non-primary lane orders orchestrator doctrine before Execute, then claim+worktree, then its own batch block after Execute', () => {
-  const body = renderRoutinePrompt(fakeSpec({ lane: 'beta', env: 'low' }));
-  const order = [
-    'CONTRACT',
-    'SECONDARY-ORCHESTRATOR',
-    'EXECUTE',
-    'CLAIM-WORKTREE',
-    'SECONDARY-BATCH',
-    'REVIEW',
-  ];
-  const indices = order.map((marker) => body.indexOf(marker));
-  assert.ok(indices.every((i) => i !== -1));
-  for (let i = 1; i < indices.length; i++) {
-    assert.ok(indices[i - 1] < indices[i], `${order[i - 1]} must come before ${order[i]}`);
-  }
-  assert.ok(!body.includes('PRIMARY-BATCH'));
-  assert.ok(!body.includes('PRIMARY-ORCHESTRATOR'));
 });
 
 test('renderRoutinePrompt: full-egress-family sections (and the Sol lane) render only when isFullEgress(env) is true', () => {

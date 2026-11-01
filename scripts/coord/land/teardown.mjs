@@ -1,61 +1,9 @@
-// scripts/coord/land/teardown.mjs — plan 3961 T3.2: the land spine's teardown phase, moved out
-// of scripts/done-worktree.mjs behaviour-identical (parity proven by this migration's
-// parity-test suite against committed goldens, plus the full legacy test suite, both unchanged
-// by this move).
-//
-// WHAT THIS MODULE OWNS. The teardown phase of the file header's five-phase landing sequence:
-// killing processes still running under the just-landed worktree, reclaiming its cwd-keyed
-// auto-memory, removing the worktree directory (with a locked-tree defer to the idle sweep),
-// and deleting the landed branch (local + remote) — all best-effort, a failure recorded into
-// state.teardownErrors rather than thrown, never propagated (the cross-PC mutex is already
-// released by the close-out push by the time teardown runs, so nothing here can block another
-// session). It also owns the `--finish-close-out` resume path (plan 3375): gathering, from
-// origin alone, every fact a DEAD land's resume needs (gatherCloseOutFacts), building the
-// minimal spine state that path runs against (finishCloseOutState), a trimmed worktree-dir
-// clear for a checkout that never hosted the dead land's dev servers (finishRemoveWorktreeDir),
-// and the mode itself (runFinishCloseOut). It is generic — no project-specific vocabulary
-// anywhere in this file.
-//
-// HOW THIS MODULE REACHES THE REST OF THE WORLD. A non-test module under scripts/coord/ may
-// import only scripts/coord/** and node: builtins (Rule 3,
-// docs/coord/scripts-layout.md) — so every one of the plain scripts/*.mjs modules
-// this code used to reach directly is instead read off the bound dependency container,
-// `landDeps()` (scripts/coord/land/deps.mjs), AT CALL TIME, inside each function — never at
-// module top level. `D` (this module's convention: `const D = landDeps();` as the first line of
-// every function that needs it) is the same one-letter binding every other
-// scripts/coord/land/*.mjs core module uses for the same reason.
-//
-// THE `spine` GROUP. `tryStep` — the shared best-effort step wrapper this module's teardown()
-// and runFinishCloseOut both use — is NOT here, deliberately: it also has ~9 call sites outside
-// this module, so it stays in done-worktree.mjs and is reached as `D.spine.tryStep`, exactly
-// like close-out.mjs's own `spine` members. `runCloseOutIsolated`, `pruneCloudDiskHeadroom`,
-// `recoverLandedMergeSha`, and `readCarryForwards` join `spine` with this move — each is called
-// from this module (runFinishCloseOut / finishCloseOutState) but stays in done-worktree.mjs for
-// its own stated reason (see that file's bindLandDeps() call for each one's rationale).
-// `pwshExe` — the local PowerShell-resolution wrapper teardown() and finishRemoveWorktreeDir
-// both shell out through — joins `spawn` instead: it is a spawn-target primitive in the same
-// category as `run`/`gitMain` (which teardown() already used through `spawn`), not spine-wide
-// control-flow policy like `emitSeam`/`tryStep`.
-//
-// EXPORTS. `teardown` is called by done-worktree.mjs's main() (both on a normal land and on the
-// teardown-after-post-land-failure path). `gatherCloseOutFacts` and `runFinishCloseOut` are
-// called by done-worktree.mjs's main() (the `--finish-close-out` branch) as well as, directly,
-// by done-worktree.test.mjs — a deliberate, temporary re-export from done-worktree.mjs (T4 moves
-// those test cases into this module's own teardown.test.mjs and drops it). `finishCloseOutState`
-// and `finishRemoveWorktreeDir` are module-private: nothing outside runFinishCloseOut calls them.
-//
-// A PURE MOVE. Every moved function is byte-identical to its done-worktree.mjs original apart
-// from the mechanical container-access rewrites (`L.foo(` → `D.L.foo(`, `DRY` → `D.env.DRY`,
-// `run(` → `D.spawn.run(`, and so on) — no renames, no reordering, no incidental fixes, with one
-// narrow exception: gatherCloseOutFacts's own comment about the extra landing-queue fetch swaps
-// out a single word this module's acceptance grep (scripts/assert-scripts-self-contained.mjs's
-// noun list) flags as a project term, even though it only ever meant "worth the cost" here — the
-// sentence now reads "one round trip is worth paying for", same meaning, no project vocabulary
-// involved. Every comment moved with its function; they carry the plan history that explains the
-// code.
+// Post-merge resource cleanup and remote-state recovery for completed lands.
+// Archive recovery delegates to the same overlay builder used by normal sealed merges.
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { landDeps } from './deps.mjs';
+import { currentPlanIo } from '../plan-store-ref.mjs';
 
 // plan 4066 task 0: the member-level container-read manifest for this module — see
 // preflight.mjs's own CONTAINER_READS comment for what asserts it and when, and
@@ -70,22 +18,17 @@ export const CONTAINER_READS = Object.freeze({
   ]),
   boardLib: Object.freeze(['findRowLineIndex', 'splitBoard']),
   claimPlanLib: Object.freeze(['isBatchSlug']),
-  coordConfig: Object.freeze(['loadCoordConfig']),
   coordSessionId: Object.freeze(['coordinationSessionId']),
   env: Object.freeze(['DRY']),
   landingQueueLib: Object.freeze(['parseQueue']),
   landingQueueRef: Object.freeze(['readQueueDoc']),
-  reconcileWorktreeBranches: Object.freeze([
-    'buildPlanFolderIndex',
-    'listPlanPathsAtOriginMaster',
-    'listRemoteClaimIds',
-  ]),
+  reconcileWorktreeBranches: Object.freeze(['buildPlanFolderIndex', 'listRemoteClaimIds']),
   spawn: Object.freeze(['gitMain', 'node', 'pwshExe', 'run']),
   spine: Object.freeze([
     'pruneCloudDiskHeadroom',
     'readCarryForwards',
     'recoverLandedMergeSha',
-    'runCloseOutIsolated',
+    'closeOut',
     'tryStep',
   ]),
   sweepDeferredWorktrees: Object.freeze(['recordDeferredRemoval', 'runSweepAndReport']),
@@ -316,7 +259,11 @@ export function teardown(MAIN, wtPath, branch, state) {
 // unknown bookkeeping fact as "attempt the clear anyway" (each clear is itself idempotent), while
 // the two facts that PROVE the land — branchMerged and planFolder — fail toward refusing. An
 // unreadable origin therefore never converts into a teardown.
-export function gatherCloseOutFacts(MAIN, slug, { _git = landDeps().spawn.gitMain } = {}) {
+export function gatherCloseOutFacts(
+  MAIN,
+  slug,
+  { _git = landDeps().spawn.gitMain, readIo = currentPlanIo } = {},
+) {
   const D = landDeps();
   const branch = `worktree-${slug}`;
   // The same direct-match id derivation closeOutSingle uses (plan 822) — never a third regex.
@@ -389,9 +336,11 @@ export function gatherCloseOutFacts(MAIN, slug, { _git = landDeps().spawn.gitMai
     facts.branchLocal = e && e.status === 1 ? false : null;
   }
 
+  let planIo;
+  const currentIo = () => (planIo ??= readIo(MAIN, { _git }));
   if (planId) {
     try {
-      const listing = D.reconcileWorktreeBranches.listPlanPathsAtOriginMaster(MAIN, { _git });
+      const listing = currentIo().list('docs/superpowers/plans', { recursive: true }).join('\n');
       facts.planFolder =
         D.reconcileWorktreeBranches.buildPlanFolderIndex(listing).get(String(planId)) ?? null;
       // The folder index is keyed by ID alone, which a TRUNCATED or mistyped slug still hits —
@@ -411,8 +360,7 @@ export function gatherCloseOutFacts(MAIN, slug, { _git = landDeps().spawn.gitMai
         const base = facts.planBasename.replace(/\.md$/i, '');
         facts.planBasenameMatchesSlug = base.toLowerCase() === String(slug).toLowerCase();
         try {
-          facts.planHeartbeat =
-            D.L.readHeartbeatDays(_git(MAIN, ['show', `origin/master:${rel}`])) != null;
+          facts.planHeartbeat = D.L.readHeartbeatDays(currentIo().read(rel)) != null;
         } catch {
           facts.planHeartbeat = false; // unreadable body → treat as an ordinary (archiving) plan
         }
@@ -431,15 +379,13 @@ export function gatherCloseOutFacts(MAIN, slug, { _git = landDeps().spawn.gitMai
 
   let paths = null;
   try {
-    ({ paths } = D.coordConfig.loadCoordConfig(MAIN));
+    ({ paths } = currentIo().config());
   } catch {
     /* no coord config readable — board/queue stay unknown, i.e. "attempt the clear" */
   }
   if (paths) {
     try {
-      const lines = D.boardLib
-        .splitBoard(_git(MAIN, ['show', `origin/master:${paths.boardFile}`]))
-        .body.split('\n');
+      const lines = D.boardLib.splitBoard(currentIo().read(paths.boardFile)).body.split('\n');
       facts.boardRow = D.boardLib.findRowLineIndex(lines, slug) !== -1;
     } catch {
       facts.boardRow = null;
@@ -483,10 +429,6 @@ export function gatherCloseOutFacts(MAIN, slug, { _git = landDeps().spawn.gitMai
   return facts;
 }
 
-// The minimal spine `state` the close-out path needs. wtPath is null BY CONSTRUCTION — this mode
-// exists precisely because there is no worktree, and runCloseOutIsolated/closeOutSingle never
-// read it (the close-out runs in the plan-971 `_finish-<slug>` ephemeral worktree cut from
-// origin/master, and readCarryForwards reads MAIN's session file, not the plan worktree).
 function finishCloseOutState(MAIN, facts) {
   const D = landDeps();
   return {
@@ -495,10 +437,9 @@ function finishCloseOutState(MAIN, facts) {
     main: MAIN,
     wtPath: null,
     landId: randomUUID(),
-    worktreeLock: null,
     lane: null,
-    landingClaimed: false,
-    landingReleased: false,
+    landingRowSet: false,
+    landingRowReleased: false,
     // Set from the observed residue below, so closeOut's own dequeueQueueIfHeld does the work.
     queued: false,
     dequeued: false,
@@ -531,9 +472,6 @@ function finishCloseOutState(MAIN, facts) {
     host: D.spawn.run('hostname'),
     session: D.coordSessionId.coordinationSessionId() || '?',
     batch: null,
-    landGateId: null,
-    gatesProven: {},
-    landGate: null,
   };
 }
 
@@ -543,37 +481,46 @@ function finishCloseOutState(MAIN, facts) {
 // prune), same never-throws contract.
 function finishRemoveWorktreeDir(MAIN, wtPath, state) {
   const D = landDeps();
-  return D.spine.tryStep(state, 'worktree-remove', () => {
-    const soft = (cmd, args) => {
-      try {
-        D.spawn.run(cmd, args);
-      } catch {
-        /* best-effort; the existsSync gate below decides the real outcome */
-      }
-    };
-    soft('git', ['-C', MAIN, 'worktree', 'remove', '--force', wtPath]);
-    if (existsSync(wtPath))
-      soft('git', ['-C', MAIN, 'worktree', 'remove', '--force', '--force', wtPath]);
-    if (existsSync(wtPath)) {
-      if (process.platform === 'win32') {
-        const wtWin = wtPath.replace(/\//g, '\\');
-        soft(D.spawn.pwshExe(), [
-          '-NoProfile',
-          '-Command',
-          `Remove-Item -LiteralPath '\\\\?\\${wtWin}' -Recurse -Force -ErrorAction SilentlyContinue`,
-        ]);
-        if (existsSync(wtPath)) soft('cmd', ['/c', 'rmdir', '/s', '/q', wtWin]);
-      } else {
-        soft('rm', ['-rf', wtPath]);
-      }
-    }
-    D.spawn.run('git', ['-C', MAIN, 'worktree', 'prune', '-v']);
-    if (existsSync(wtPath)) throw new Error(`dir still present after forced removal: ${wtPath}`);
-    return true;
-  });
+  return D.spine.tryStep(state, 'worktree-remove', () =>
+    removeWorktreeDirLadder(MAIN, wtPath, {
+      run: D.spawn.run,
+      pwshExe: D.spawn.pwshExe,
+      exists: existsSync,
+      platform: process.platform,
+    }),
+  );
 }
 
-// The mode itself. Returns a process exit code; NEVER merges, never enqueues, never runs a gate.
+// Injectable removal primitive, also used by the local cloud-landed reaper.
+export function removeWorktreeDirLadder(MAIN, wtPath, { run, pwshExe, exists, platform }) {
+  const soft = (cmd, args) => {
+    try {
+      run(cmd, args);
+    } catch {
+      /* best-effort; the existsSync gate below decides the real outcome */
+    }
+  };
+  soft('git', ['-C', MAIN, 'worktree', 'remove', '--force', wtPath]);
+  if (exists(wtPath)) soft('git', ['-C', MAIN, 'worktree', 'remove', '--force', '--force', wtPath]);
+  if (exists(wtPath)) {
+    if (platform === 'win32') {
+      const wtWin = wtPath.replace(/\//g, '\\');
+      soft(pwshExe(), [
+        '-NoProfile',
+        '-Command',
+        `Remove-Item -LiteralPath '\\\\?\\${wtWin}' -Recurse -Force -ErrorAction SilentlyContinue`,
+      ]);
+      if (exists(wtPath)) soft('cmd', ['/c', 'rmdir', '/s', '/q', wtWin]);
+    } else {
+      soft('rm', ['-rf', wtPath]);
+    }
+  }
+  run('git', ['-C', MAIN, 'worktree', 'prune', '-v']);
+  if (exists(wtPath)) throw new Error(`dir still present after forced removal: ${wtPath}`);
+  return true;
+}
+
+// The mode itself. Returns a process exit code; NEVER merges and never enqueues.
 export function runFinishCloseOut(MAIN, slug) {
   const D = landDeps();
   const facts = gatherCloseOutFacts(MAIN, slug);
@@ -599,29 +546,8 @@ export function runFinishCloseOut(MAIN, slug) {
     return r || `FAILED: ${(state.teardownErrors || []).slice(-1)[0] || 'unknown'}`;
   };
 
-  // 1. Bookkeeping half — the plan file's archive move, its board row, INDEX, the session entry,
-  //    promotions and carry-forwards. This is the spine's OWN close-out, unchanged and already
-  //    idempotent across a partial prior run (plan 651), ending in verifyCloseOutOnOrigin — so a
-  //    resumed close-out is verified against origin exactly as a live one is. `queued` is set
-  //    from the observed residue so closeOut's own dequeueQueueIfHeld frees the FIFO slot in the
-  //    same pass rather than needing a second, separately-failing call.
   if (need.has('archive')) {
     state.queued = need.has('queue');
-    // gpt-review round 3 (finding aba3d8, CONFIRMED): --finish-close-out returns straight out of
-    // main() (see the `if (a.finishCloseOut)` branch far below) and never reaches
-    // phasePreflight() — so it never reached the plan-3815 disk-headroom prune wired there,
-    // even though this IS the exact failure the plan exists to fix: runCloseOutIsolated's own
-    // `git worktree add` for the `_finish-*` worktree, right below, is precisely what ENOSPCs
-    // under disk pressure (the plan's own "What is wrong" section: every incident so far was
-    // recovered by hand this same way — delete a `.next` directory, then re-invoke with
-    // --finish-close-out). Prune here too, same `L.isCloudLand()` gate, PRUNE ONLY — no floor
-    // refusal: this path is strictly post-merge (planFinishCloseOut only proves when the branch
-    // already merged onto origin/master), so halting on a measured shortfall would strand an
-    // already-merged land unfinished, the same reasoning round 2 applied to an alreadyLanded
-    // retry. No `keep` either (finding 922202): state.wtPath is null by construction on this
-    // path (finishCloseOutState's own comment), so pruneCloudDiskHeadroom reclaims every stray
-    // build cache it finds under MAIN and its worktrees, including a merged worktree's own if it
-    // still happens to be on disk. Wrapped so a prune throw can never be why close-out fails.
     if (D.L.isCloudLand()) {
       try {
         D.spine.pruneCloudDiskHeadroom(MAIN);
@@ -633,7 +559,7 @@ export function runFinishCloseOut(MAIN, slug) {
       }
     }
     try {
-      D.spine.runCloseOutIsolated(MAIN, state, D.spine.readCarryForwards(null, state));
+      D.spine.closeOut(MAIN, state, D.spine.readCarryForwards(null, state));
       outcomes.archive =
         'archived + board row removed + INDEX/session updated (verified on origin)';
       if (need.has('queue')) outcomes.queue = state.dequeued ? 'dequeued' : 'no slot held';

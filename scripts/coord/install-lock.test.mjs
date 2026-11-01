@@ -220,7 +220,7 @@ test('requireRootIfNeeded: gates ONLY when needsRoot is true', () => {
 
 // --- pure helpers -------------------------------------------------------------
 
-test('ageMinutes: whole minutes, clamped ≥0, null on unparseable (re-exported from landing-lock)', () => {
+test('ageMinutes: whole minutes, clamped ≥0, null on unparseable (re-exported from excl-lock)', () => {
   assert.equal(ageMinutes(ISO, at(20)), 20);
   assert.equal(ageMinutes(ISO, at(-5)), 0);
   assert.equal(ageMinutes('not-a-date', at(0)), null);
