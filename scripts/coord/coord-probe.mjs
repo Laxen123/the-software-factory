@@ -48,6 +48,9 @@ import { gitSpawn } from './child-env.mjs';
 // `PROBE_GLOB` alongside the claims sweep — no tombstone requirement, since nothing ever reads
 // a probe ref back, so any ref in the namespace is reap-eligible the moment the sweep sees it.
 // Both sweeps run from the one `--gc-refs` invocation; see reap-dead-claims.mjs's own header.
+// Its scheduled owner is the daily full-suite pass (docs/runbooks/cloud-routines/full-suite.md,
+// STEP 0b item 23, plan 6155): with no owner before that, ~3,500 probe refs piled up by
+// 2026-11-14.
 //
 // WHAT THIS GUARANTEES
 // ---------------------
@@ -99,11 +102,11 @@ import { gitSpawn } from './child-env.mjs';
 // GIT_MAXBUFFER from coord-git.mjs, parseFlags from parse-flags.mjs, gitRepoIsolatedEnv from
 // child-env.mjs) per docs/coord/scripts-layout.md — a non-test `.mjs` module under
 // `scripts/` must not import outside `scripts/` (nor from `scripts/test-helpers/`); a sibling
-// import inside `scripts/` is fine. Follows scripts/coord/stake-drain-marker.mjs's conventions (its
-// own header is the closest sibling and was read before writing this one): `spawnSync` via a
+// import inside `scripts/` is fine. Followed the conventions of the drain-marker staker
+// that plan 5741 deleted (its header was the closest sibling when this one was written): `spawnSync` via a
 // small local `runGit`, the repo-selector env vars stripped via child-env.mjs's SHARED
-// `gitRepoIsolatedEnv` (plan 3812 review round: stake-drain-marker.mjs's own local 4-key copy
-// — GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE — was already known-incomplete against
+// `gitRepoIsolatedEnv` (plan 3812 review round: that staker's own local 4-key copy
+// — GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE — was known-incomplete against
 // the full 10-var GIT_REPO_SELECTOR_VARS set child-env.mjs settled on; this module reuses the
 // shared helper instead of copying that gap a third time) before `GIT_NONINTERACTIVE_ENV` is
 // merged in last (an ambient repo-selector var otherwise overrides `-C` — stake-drain-
@@ -115,7 +118,8 @@ import { gitSpawn } from './child-env.mjs';
 // needs no network, an exported pure function (`coordProbe`) plus a `main()` guarded by the
 // `import.meta.url === pathToFileURL(process.argv[1]).href` idiom.
 //
-// REJECTED ALTERNATIVE: reusing stakeDrainMarker's full collision-safe machinery
+// REJECTED ALTERNATIVE: reusing stakeDrainMarker's full collision-safe machinery (that module
+// was deleted by plan 5741; the note stays as the reason this probe carries none of it)
 // (`--force-with-lease` + an `ls-remote` pre-check + a dead-seed restake path) for this probe
 // too. Not needed: the probe refname carries a fresh random suffix on every call (see
 // `probeRefName` below), so two firings colliding on the SAME probe ref is not a real

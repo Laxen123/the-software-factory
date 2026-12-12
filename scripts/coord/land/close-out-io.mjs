@@ -100,14 +100,6 @@ export function closeOutSession(root, slug, layout) {
   );
   return r.ambiguous || r.ownerConflict ? null : r.sf;
 }
-export function closeOutManifest(root, slug) {
-  const D = landDeps();
-  if (!pendingCloseOut()) return D.batchPaths.resolveManifestRel(root, slug);
-  const rel = [D.batchPaths.newManifestRel(slug), D.batchPaths.legacyManifestRel(slug)].find((p) =>
-    pendingCloseOut().io().exists(p),
-  );
-  return { rel: rel || null };
-}
 export function syncCloseOutAdopt(root, dest, options) {
   const D = landDeps();
   const s = pendingCloseOut();
@@ -165,7 +157,6 @@ export function withCloseOutTree(
 }
 
 export const CONTAINER_READS = Object.freeze({
-  batchPaths: Object.freeze(['legacyManifestRel', 'newManifestRel', 'resolveManifestRel']),
   coordConfig: Object.freeze(['loadCoordConfig']),
   coordGit: Object.freeze(['deleteStaleArchiveDups', 'ensureMvDestDir']),
   planAdoptBranch: Object.freeze(['syncAdoptBranchStamp']),

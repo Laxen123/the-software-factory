@@ -12,7 +12,7 @@ import { changedPaths } from './git-range.mjs';
 // point, lock-retry-wrapped, so the cut is always off the real remote head.
 //
 // ADOPT mode (plan 1957): `--adopt` takes over a DEAD cloud session's already-pushed
-// branch instead of cutting fresh — the branch-hygiene "DEAD CLOUD SESSION variant"
+// branch instead of cutting fresh — the shared-git-safety.md "DEAD CLOUD SESSION adoption"
 // recipe (plan 1830) folded into one command. A fresh cut from origin/master would
 // ORPHAN the cloud's pushed commits; adopt cuts the local worktree branch from
 // `origin/worktree-<slug>` (or an explicit `--adopt=<branch>` override, e.g. a
@@ -21,9 +21,19 @@ import { changedPaths } from './git-range.mjs';
 // gate is deliberately conservative: a claim held by ANOTHER session refuses at ANY
 // age (the "is the holder actually dead?" call stays operator-gated — there is no
 // machine-checkable 6h constant, see the plan-1957 spec pin) and prints the exact
-// `release-claim <id> --force` remediation; a claim you hold YOURSELF proceeds (the
-// plan-1830 recipe re-acquires the claim `--lock-only` BEFORE adopting, so a
-// self-held claim is the sanctioned takeover flow, not a steal).
+// `release-claim <id> --force --expect-holder <sha>` remediation; a claim you hold YOURSELF proceeds.
+// An override source is retired after the cut only when it is an execution branch of the SAME
+// plan id (plan 6307); another plan's branch, or one with no plan id, is always kept on origin.
+//
+// THE CUT HOLDS THE CLAIM (plan 5741 task 3). Every cut of a plan slug — fresh or `--adopt` —
+// goes through ref-lease before it creates the worktree: a claim this session already holds is
+// used as-is; an UNHELD plan is acquired by the cut itself (`ref-lease.acquire`, or one atomic
+// push over every member of a batch, `ref-lease.acquireAll`), before same-branch reclaim,
+// and handed back if any preparation or the add fails; a claim held by another session
+// refuses, naming the holder.
+// So `--adopt` no longer needs the old by-hand `claim-plan acquire --lock-only` first step, and a
+// `.owner` stamp always names the claim it was cut under (`claims[]`), binding the worktree to
+// that session when the claim's session is this process's own Claude Code session.
 //
 // SPARSE plan worktrees (plan 3956): a plan worktree used to be a DENSE checkout of every
 // tracked file -- 131,025 of them, 4.1 GB, 71% under the configured job-output root, which
@@ -44,10 +54,19 @@ import { changedPaths } from './git-range.mjs';
 // path is dirty.
 
 import { pathToFileURL } from 'node:url';
-import { writeFileSync, readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
-import { join, basename as pathBasename } from 'node:path';
+import {
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  readdirSync,
+  statSync,
+  lstatSync,
+  realpathSync,
+} from 'node:fs';
+import { join, resolve, relative, isAbsolute, sep, basename as pathBasename } from 'node:path';
 import { hostname } from 'node:os';
 import {
+  git,
   gitWithLockRetry,
   resolveMain,
   lsRemoteTimed,
@@ -56,13 +75,19 @@ import {
   widenPlanWorktree,
   narrowPlanWorktree,
   planNarrowBlockers,
+  planSparseMarkerIn,
+  planWorktreeIsSparse,
+  readSparseState,
+  refreshPlanSparseCone,
+  validatePlanWorktreeUpdate,
 } from './coord-git.mjs';
 // plan 4071 T2: PLAN_WORKTREE_EXCLUDED_PATHS is no longer a coord-git.mjs module constant — it is
 // coord.config.json's `planWorktreeExcludedPaths` key (empty core default). This CLI entry point
 // is the "nearest caller that legitimately knows the project" (mainDir is already the resolved
 // repo root by the time it reaches cutWorktree/widenWorktree/narrowWorktree below): each resolves
 // `loadCoordConfig(mainDir).planWorktreeExcludedPaths` once and passes it down as `excludes`.
-import { loadCoordConfig } from './coord-config.mjs';
+import { loadCoordConfig, loadCoordConfigAtOrigin } from './coord-config.mjs';
+import { readPlanSnapshot } from './plan-store-ref.mjs';
 import { parseWorktreePorcelain } from './worktree-porcelain.mjs';
 // /gpt-review round-2 key 49589c: the byte formatter is disk-headroom.mjs's exported one, not a
 // second local copy. (Its dirSizeBytes walker is NOT exported and returns no file count, which
@@ -73,26 +98,24 @@ import { reclaimLandDirIfSafe } from './land-lib.mjs';
 import { nodeModulesGatesNeeded } from './done-worktree-lib.mjs';
 // plan 4533 (review round 1): worktree-install owns the pnpm attempt args and options.
 import { pnpmInstallAttempt } from './worktree-install.mjs';
-import { assertSlugCharset, planIdOf, isBatchSlug } from './claim-plan-lib.mjs';
+import {
+  assertSlugCharset,
+  planIdOf,
+  planIdFromBranch,
+  isBatchSlug,
+  buildClaimMessage,
+} from './claim-plan-lib.mjs';
 import { planStatus, activePathFor } from './claim-plan.mjs';
+import { checkStubClaimGate } from './claim-plan-lib.mjs';
+import { currentPlanIo, readPlanText } from './plan-reader-io.mjs';
+// plan 5741 task 3: the cut acquires (and on a failed add, hands back) its claim through the one
+// claim-ref writer, never a hand-rolled push.
+import { acquireAll, releaseOwn, batchMembersFromClaims } from './ref-lease.mjs';
+import { coordinationSessionId } from './coord-session-id.mjs';
+import { randomUUID } from 'node:crypto';
 // plan 3956: the dense-by-class rule reads the SEED-WRITE banner and the category segment through
 // the same readers the INDEX, the mint gate and the evidence floor use -- never a re-rolled regex.
 import { readSeedWriteValue, planCategoryOf } from './build-index-lib.mjs';
-// plan 2599: adoptGates()'s batch branch reads the batch manifest's members[] through the
-// EXISTING shape-validating parser (plan 1364/1467) rather than hand-rolling JSON.parse —
-// it returns null on garbage/empty/non-object/missing-or-empty-members, which is exactly the
-// "torn coord state" signal ruling 3 refuses on. batch-paths.mjs is a pure module (no
-// fs/child_process at import, see its own header) so importing it here carries no IO cost.
-// Manifest LOCATION resolution is also batch-paths' job: it owns the new-path-first /
-// legacy-second precedence every manifest reader must agree on ("never re-roll the candidate
-// loop in a consumer" — its own header). Hand-building the new path here would fork that
-// policy and blind --adopt to grandfathered legacy manifests.
-import {
-  parseBatchManifest,
-  resolveManifestRel,
-  newManifestRel,
-  legacyManifestRel,
-} from './batch-paths.mjs';
 // plan 1616: MAX_DIR_SLUG used to be an independently-declared local `40`, duplicating
 // land-lib.mjs's MAX_LAND_DIR_SLUG — both now alias the one canonical constant.
 import {
@@ -104,6 +127,125 @@ import {
 // leftover dir, which would otherwise fail the `worktree add` below.
 import { runSweepAndReport } from './sweep-deferred-worktrees.mjs';
 import { runReapAndReport } from './reap-cloud-landed-worktrees.mjs';
+
+// Only ignored artifacts recreated by normal project commands are disposable. These are the
+// generic ones; a project adds its own paths and a disposable-cache check through the module
+// coord.config.json `worktreeReplaceRulesModule` names (plan 5958), injected as `replaceRules`.
+const REGENERABLE_IGNORED_DIRECTORIES = Object.freeze([
+  /^\.husky\/_\//, // Git hook shims are regenerated by the hook installer.
+  /^\.scratch\/gpt-review\//, // Review runner resume cache; its record is stored on the reviews ref.
+  /(?:^|\/)test-results\//, // Playwright recreates its per-run output.
+  /(?:^|\/)node_modules\//, // Dependency installs are reproducible.
+  /(?:^|\/)(?:__pycache__|\.pytest_cache)\//, // Python build/test caches are regenerated.
+  /(?:^|\/)\.(?:next|turbo)\//, // Framework and task build caches are regenerated.
+  /^\.scratch\/plan-store\//, // Fingerprint cache keyed off the plans ref (scripts/coord/plan-store-ref.mjs:314).
+]);
+const REGENERABLE_IGNORED_FILES = Object.freeze([
+  /^\.owner$/, // The cut's own owner file is stamped again after creation.
+  /(?:^|\/)next-env\.d\.ts$/, // Next.js regenerates its TypeScript environment declarations.
+  /(?:^|\/)[^/]+\.tsbuildinfo$/, // TypeScript build caches are regenerated.
+  /^\.scratch\/cloud-land-\d+\.md$/, // Hand-off --body copy already pushed to the plans ref (scripts/coord/cloud-land.mjs:362).
+]);
+
+// plan 5958: the rules a cut uses when no project module is configured — no extra paths, and
+// no ignored file is ever cache (an adopter with no module keeps every unknown ignored file).
+const NO_REPLACE_RULES = Object.freeze({
+  directories: Object.freeze([]),
+  files: Object.freeze([]),
+  isDisposableCache: () => false,
+});
+
+function isRegenerableIgnoredPath(
+  path,
+  directory = path.endsWith('/'),
+  replaceRules = NO_REPLACE_RULES,
+) {
+  const candidate = directory && !path.endsWith('/') ? `${path}/` : path;
+  const directories = [...REGENERABLE_IGNORED_DIRECTORIES, ...replaceRules.directories];
+  const files = [...REGENERABLE_IGNORED_FILES, ...replaceRules.files];
+  return (
+    directories.some((pattern) => pattern.test(candidate)) ||
+    (!directory && files.some((pattern) => pattern.test(path)))
+  );
+}
+
+// plan 5958: resolve coord.config.json `worktreeReplaceRulesModule` into the `replaceRules`
+// cutWorktree takes. Null key → null (the core rules). A configured module that fails to load or
+// lacks an export throws naming the key: a silent fall-back would make every heartbeat re-cut
+// refuse with no hint why.
+export async function loadReplaceRules(mainDir, modulePath) {
+  if (modulePath == null) return null;
+  let target;
+  let scriptsDir;
+  try {
+    target = realpathSync(join(mainDir, modulePath));
+    scriptsDir = realpathSync(join(mainDir, 'scripts'));
+  } catch (e) {
+    throw new Error(
+      `worktreeReplaceRulesModule "${modulePath}" failed to load: ${String(e?.message ?? e)}`,
+    );
+  }
+  // coord-config refuses `..` segments; a link inside scripts/ could still lead out of it.
+  const inside = relative(scriptsDir, target);
+  if (!inside || inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside))
+    throw new Error(`worktreeReplaceRulesModule "${modulePath}" resolves outside scripts/`);
+  let mod;
+  try {
+    mod = await import(pathToFileURL(target).href);
+  } catch (e) {
+    throw new Error(
+      `worktreeReplaceRulesModule "${modulePath}" failed to load: ${String(e?.message ?? e)}`,
+    );
+  }
+  const { regenerableIgnoredDirectories, regenerableIgnoredFiles, isDisposableCache } = mod;
+  // A global or sticky pattern keeps lastIndex between test() calls, so it would match by turns.
+  const isPatternList = (list) =>
+    Array.isArray(list) &&
+    list.every((pattern) => pattern instanceof RegExp && !pattern.global && !pattern.sticky);
+  if (
+    !isPatternList(regenerableIgnoredDirectories) ||
+    !isPatternList(regenerableIgnoredFiles) ||
+    typeof isDisposableCache !== 'function'
+  )
+    throw new Error(
+      `worktreeReplaceRulesModule "${modulePath}" must export regenerableIgnoredDirectories and ` +
+        'regenerableIgnoredFiles (arrays of RegExp without the g or y flag) and ' +
+        'isDisposableCache(root, path)',
+    );
+  return {
+    directories: regenerableIgnoredDirectories,
+    files: regenerableIgnoredFiles,
+    isDisposableCache,
+  };
+}
+
+// Message-length cap, not a safety bound: one offender or many causes the same refusal,
+// so the unregistered-directory walk may stop at this cap.
+const REFUSAL_PATH_DISPLAY_LIMIT = 3;
+
+// Without a registration, Git cannot inventory the leftover directory for us.
+function unregisteredNonRegenerablePaths(dir, replaceRules = NO_REPLACE_RULES) {
+  const root = lstatSync(dir, { throwIfNoEntry: false });
+  if (!root) return [];
+  if (!root.isDirectory()) return ['.']; // A root link is a leaf too, never a traversal target.
+  const offenders = [];
+  const walk = (absolute, relative = '') => {
+    for (const entry of readdirSync(absolute, { withFileTypes: true })) {
+      const path = relative ? `${relative}/${entry.name}` : entry.name;
+      const directory = entry.isDirectory() && !entry.isSymbolicLink();
+      // Skip whole reproducible directories and generated files, never same-named links.
+      if ((directory || entry.isFile()) && isRegenerableIgnoredPath(path, directory, replaceRules))
+        continue;
+      if (!directory && replaceRules.isDisposableCache(dir, path)) continue;
+      if (path === '.git' && entry.isFile()) continue; // A removed worktree's stale gitdir pointer.
+      if (directory) walk(join(absolute, entry.name), path);
+      else offenders.push(path);
+      if (offenders.length >= REFUSAL_PATH_DISPLAY_LIMIT) return;
+    }
+  };
+  walk(dir);
+  return offenders;
+}
 
 export function branchFor(slug) {
   return `worktree-${slug}`;
@@ -205,17 +347,43 @@ export function planWorktreeMode({
 // DENSE by rule above, never sparse-by-default on a missing input.
 export function resolvePlanForSlug(mainDir, slug) {
   if (isBatchSlug(slug)) return null;
-  let rel;
+  // plan 6903: the text comes from the store, never the main checkout's generated view, where an
+  // epic's task sits one folder deeper than its store path.
   try {
-    rel = activePathFor(mainDir, planIdOf(slug), { includeInProgress: true });
+    return readPlanTextById(mainDir, planIdOf(slug));
   } catch {
     return null;
   }
-  try {
-    return { rel, basename: rel.split('/').pop(), text: readFileSync(join(mainDir, rel), 'utf8') };
-  } catch {
-    return null;
-  }
+}
+
+// plan 6924: the one plan read both the sparse-cone decision and the stub check make. Throws when
+// the store cannot answer (callers choose their own fallback); `rel` says which folder the plan
+// sits in.
+function readPlanTextById(mainDir, planId) {
+  const io = currentPlanIo(mainDir);
+  const rel = activePathFor(io, planId, { includeInProgress: true });
+  return { rel, basename: rel.split('/').pop(), text: readPlanText(io, rel) };
+}
+
+// plan 6924: the default `textFor` of the stub gate. It reads the plan from ONE plan-store snapshot
+// and pins `seedLane` / `specReviewGatedFields` to that snapshot's policy sha, as claim-plan's own
+// gate does (a stale local coord.config.json must not widen the gate). A plan the store has no
+// active file for is null (unresolvable: the gate skips it, claim-plan does the same); a plan it
+// cannot READ throws, and the gate refuses on that (fail closed).
+function defaultStubPlanText(mainDir) {
+  return (planId) => {
+    const snapshot = readPlanSnapshot(mainDir);
+    let rel;
+    try {
+      rel = activePathFor(snapshot.io, planId, { includeInProgress: true });
+    } catch (e) {
+      if (!e?.code && /no claimable plan file/.test(e?.message ?? '')) return null;
+      throw e;
+    }
+    const text = readPlanText(snapshot.io, rel);
+    const cfg = loadCoordConfigAtOrigin(mainDir, snapshot.policySha);
+    return { rel, text, seedLane: cfg.seedLane, pipelineFields: cfg.land.specReviewGatedFields };
+  };
 }
 
 // plan 5385: list once and compare names byte-for-byte before folding for collisions.
@@ -286,7 +454,19 @@ export function cutWorktree(
     adopt = false,
     adoptBranch = null,
     takenOverFrom = null,
-    planStatusFn = planStatus,
+    // plan 5741 task 3: the claim seams. `planStatusFn` reads a plan's claim (default: the real
+    // ref read; see `statusFn` below for the one test-only skip); `acquireAllFn` / `releaseOwnFn` are ref-lease's writers; `selfId` is
+    // this process's coordination session id; `ownerEnv` is where the `.owner` binding reads the
+    // Claude Code session id from.
+    planStatusFn,
+    acquireAllFn,
+    releaseOwnFn = releaseOwn,
+    selfId,
+    ownerEnv = process.env,
+    // plan 5741 task 4: a batch slug's members, read off the claims (test seam).
+    batchMembersFn = batchMembersFromClaims,
+    // plan 6924: test seam for the stub check's plan text (planId -> text | {text, rel} | null).
+    planTextFn,
     // plan 3956: `dense` is the CLI override; `resolvePlan` / `applySparse` / `runInWorktree`
     // are test seams over the real plan lookup, the real cone application and the real
     // in-worktree git call. A mocked `run` with no `resolvePlan` resolves nothing → DENSE, so
@@ -295,6 +475,9 @@ export function cutWorktree(
     resolvePlan,
     applySparse = ensurePlanSparseCheckout,
     runInWorktree,
+    // plan 5958: a project's extra regenerable paths and disposable-cache check for the
+    // heartbeat re-cut (plan 5870), resolved by `main` from `worktreeReplaceRulesModule`.
+    replaceRules = NO_REPLACE_RULES,
   } = {},
 ) {
   if (!slug) throw new Error('cut-worktree: a <slug> is required');
@@ -304,10 +487,21 @@ export function cutWorktree(
   assertSlugCharset(slug, 'slug');
   // plan 4071 T2: resolved ONCE from the repo root this function already receives
   // (coord.config.json's `planWorktreeExcludedPaths`, empty core default).
+  const coordCfg = loadCoordConfig(mainDir);
   const {
     planWorktreeExcludedPaths: sparseExcludes,
     worktreeExcludeBasenames: sparseExtraBasenames,
-  } = loadCoordConfig(mainDir);
+  } = coordCfg;
+  // plan 6924: the stub check is skipped when a test injected `run` and no plan-text seam (the
+  // same rule as `resolvePlan` below), so a mocked-git test never reads the real plan store.
+  const stubGate =
+    run && !planTextFn
+      ? null
+      : {
+          textFor: planTextFn ?? defaultStubPlanText(mainDir),
+          seedLane: coordCfg.seedLane,
+          pipelineFields: coordCfg.land.specReviewGatedFields,
+        };
   const exec = run || ((args) => gitWithLockRetry(mainDir, args));
   const branch = branchFor(slug);
   const wtPath = worktreePathFor(slug);
@@ -329,9 +523,34 @@ export function cutWorktree(
     ? (ref) =>
         String(run(['ls-remote', 'origin', ...(Array.isArray(ref) ? ref : [ref])]) ?? '').trim()
     : undefined;
+  // plan 5741 task 3: the claim read runs BEFORE any mutating step (refuse-before-mutate); the
+  // acquisition follows the read gate and precedes same-branch reclaim below.
+  // The claim read always runs for `--adopt` (it always did); a FRESH cut skips it only when a
+  // test injected `run` and no claim seam, the same skip the idle sweep below takes.
+  const statusFn = planStatusFn ?? (adopt || !run ? planStatus : null);
+  const self = selfId !== undefined ? selfId : coordinationSessionId();
   const gate = adopt
-    ? adoptGates(mainDir, slug, srcBranch, { exec, planStatusFn, lsRemote })
+    ? adoptGates(mainDir, slug, srcBranch, {
+        exec,
+        planStatusFn: statusFn,
+        lsRemote,
+        selfId: self,
+        batchMembersFn,
+        stubGate,
+      })
     : null;
+  const claimGate = adopt
+    ? gate.claim
+    : statusFn
+      ? readClaimGate(mainDir, slug, {
+          adopt: false,
+          planStatusFn: statusFn,
+          selfId: self,
+          batchMembersFn,
+          stubGate,
+        })
+      : null;
+  const acquireClaims = acquireAllFn ?? acquireAll;
   // plan 1286: when the dir name is a truncation of the slug, SAY so loudly — a session that
   // `cd`s to `.claude/worktrees/<full-slug>` instead of the returned worktreePath gets ENOENT
   // (observed at this very plan's pickup). stderr, NOT stdout — main() prints result JSON.
@@ -349,213 +568,377 @@ export function cutWorktree(
   //    out to `git worktree list --porcelain` once. It still mutates nothing (the husk
   //    scan is report-only; see sweep-deferred-worktrees.mjs's header for why it must
   //    not prune another session's registration), so the added cost is one git read.
-  if (!run) {
-    reap(mainDir);
-    runSweepAndReport(mainDir, 'cut-worktree');
-  }
-  // plan 2465: best-effort self-heal of a torn prior teardown's leftover registration at
-  // wtPath, before `worktree add` below claims this same path. review fix: an orphaned
-  // index.lock is not the only (or even the main) failure mode here — a torn teardown can
-  // leave wtPath REGISTERED (`.git/worktrees/<name>` present, admin dir name NOT derivable
-  // from basename(wtPath) once git has uniquified it on a prior collision), and `worktree
-  // add` refuses outright with "already registered worktree" regardless of any lock file
-  // inside it. reclaimLandDirIfSafe (land-lib.mjs) is the existing, already-tested primitive
-  // for exactly this: it resolves the registration via `git worktree list --porcelain`
-  // (never a basename guess), refuses to touch a DIFFERENT branch's live registration, and
-  // clears a dead one via `worktree remove --force` + `worktree prune` (which also removes
-  // any lock file inside — no separate lock-clear needed). A registration for the SAME
-  // `branch` we are about to create here can only be a torn remnant of this same slug (the
-  // claim mutex rules out a live sibling on the identical branch), so it is reclaimed
-  // unconditionally, not gated on idleness. Same posture + mocked-`run` skip as the sweep
-  // just above; never throws (best-effort — a failed reclaim falls through to the normal
-  // `worktree add` error path, unchanged from before this heal existed).
-  // review fix (surfaced by this plan's own regression test): a torn teardown can be
-  // interrupted BEFORE its `git branch -D` step, leaving the OLD local `branch` ref intact
-  // even after the registration above is reclaimed — `worktree add -b <branch>` then
-  // refuses with "a branch named '<branch>' already exists". Reusing (not re-creating) an
-  // already-existing SAME-name branch is safe for the identical reason the reclaim above
-  // is: branch names are unique per plan slug, so an existing `branch` ref can only be
-  // this exact slug's own leftover — never a different plan's. Plan 5385 also reuses adopt
-  // branches after checking their tips against the fetched source below. Real-git only; every
-  // mocked-`run` test's asserted call shape expects the unconditional `-b`, matching the
-  // common (non-torn) case where the branch never existed.
-  let branchExists = false;
-  if (!run) {
-    try {
-      // reclaimLandDirIfSafe matches against git's OWN `worktree list --porcelain` output,
-      // which reports absolute paths — wtPath here is relative to mainDir, so it must be
-      // resolved to absolute first or the match silently misses (worktreeEntryAt finds
-      // nothing, and existsSync(wtPath) itself resolves against the wrong cwd too).
-      reclaimLandDirIfSafe(mainDir, join(mainDir, wtPath), branch);
-    } catch {
-      /* best-effort — fall through to the normal worktree-add error path */
-    }
-    branchExists = localBranches.includes(branch);
-  }
-  // 1. ALWAYS fetch first — this is the whole point. A stale local origin/master would
-  //    otherwise seed the new branch with an outdated baseline. In adopt mode the same
-  //    rule applies to the ADOPTED branch: fetch it so the cut is off the cloud's true tip
-  //    — unless the divergence gate ALREADY fetched it this invocation (review r2 [3]:
-  //    nothing changes origin between the two calls, so the re-fetch was pure waste).
-  if (!gate?.srcFetched) exec(['fetch', 'origin', adopt ? srcBranch : 'master']);
-  // plan 5385: check both local spellings before changing either remote spelling.
-  const localSource =
-    adopt &&
-    srcBranch !== branch &&
-    srcBranch.toLowerCase() === branch.toLowerCase() &&
-    localBranches.includes(srcBranch);
-  if (localSource) {
-    const checkedOut = parseWorktreePorcelain(exec(['worktree', 'list', '--porcelain'])).some(
-      (entry) => entry.branch === srcBranch,
-    );
-    if (checkedOut) {
-      throw new Error(
-        `cut-worktree: --adopt REFUSED — local branch "${srcBranch}" is checked out in a worktree.`,
-      );
-    }
-  }
-  for (const localBranch of adopt
-    ? [branchExists && branch, localSource && srcBranch].filter(Boolean)
-    : []) {
-    const target = `origin/${srcBranch}`;
-    const ownCount = Number(
-      exec(['rev-list', '--count', `${target}..refs/heads/${localBranch}`]).trim(),
-    );
-    if (ownCount > 0) {
-      throw new Error(
-        `cut-worktree: --adopt REFUSED — local branch "${localBranch}" is ${ownCount} commit(s) ahead of ${target}. ` +
-          `Push it to origin, or delete it with \`git -C "${mainDir}" branch -D ${localBranch}\` and retry.`,
-      );
-    }
-    exec(['merge-base', '--is-ancestor', `refs/heads/${localBranch}`, target]);
-  }
-  // plan 5385: a case-only rename must publish and retire in ONE push before any add.
-  if (adopt && srcBranch !== branch && srcBranch.toLowerCase() === branch.toLowerCase()) {
-    const tip = exec(['rev-parse', `origin/${srcBranch}`]).trim();
-    try {
-      exec([
-        'push',
-        'origin',
-        '--atomic',
-        `--force-with-lease=refs/heads/${branch}:`,
-        `--force-with-lease=refs/heads/${srcBranch}:${tip}`,
-        `${tip}:refs/heads/${branch}`,
-        `:refs/heads/${srcBranch}`,
-      ]);
-    } catch (e) {
-      throw new Error(
-        `cut-worktree: --adopt REFUSED — atomic publish "${branch}" and delete "${srcBranch}" failed ` +
-          `(${e?.message || e}). Origin was not normalised. Run from a local checkout:\n` +
-          `  node scripts/cut-worktree.mjs ${slug} --adopt=${srcBranch}`,
-      );
-    }
-    const retired = srcBranch;
-    srcBranch = branch;
-    try {
-      refreshRetiredTracking(exec, retired, branch, tip);
-      if (localSource) exec(['branch', '-D', retired]);
-    } catch (e) {
-      throw new Error(
-        `cut-worktree: origin was normalised, but local cleanup failed (${e?.message || e}). ` +
-          `Delete the local old-cased branch with \`git -C "${mainDir}" branch -D ${retired}\` if it still exists, then retry with --adopt=${branch}`,
-      );
-    }
-  }
-  if (adopt && branchExists) exec(['branch', '-f', branch, `origin/${srcBranch}`]);
-  // 1b. plan 3233: bound the branchExists reuse above by DISTANCE from the now-fresh
-  // origin/master. Must run HERE — after the fetch, before the `worktree add` below —
-  // because origin/master is only trustworthy post-fetch; probing before it would silently
-  // re-create the exact bug this bound exists to close. The branchExists reuse was authored
-  // for a torn teardown interrupted seconds ago, where "the land-time rebase reconciles any
-  // staleness" holds. It does NOT hold for a `heartbeat:` plan: its slug (and therefore
-  // `branch`) is stable across ticks BY DESIGN, so "this exact slug's own leftover" can be an
-  // arbitrarily old tick rather than a torn teardown — and the land-time rebase happens at the
-  // END, after the whole plan has already run against the stale base. Measured 2026-08-16
-  // (plan 1823): a reused branch sat 8 days / 6,615 commits behind origin/master, caught only
-  // by luck (a pre-push guard happened to name a file the stale base still carried).
-  //   own===0 && behind>0  → the branch is a PURE stale pointer — nothing of its own to lose
-  //                          (rev-list origin/master..branch is empty by the very condition
-  //                          being tested) — re-point the ref onto the fresh tip. A ref-only
-  //                          `branch -f`, never `reset --hard`: no worktree is checked out for
-  //                          `branch` yet, so there is nothing to reset.
-  //   own>0 && behind>0    → AMBIGUOUS — may be real unpushed work from a torn teardown.
-  //                          Never silently reset; refuse with the --adopt remediation.
-  //   behind===0 (at tip, or own>0 ahead — the authored torn-teardown case) → reuse as-is,
-  //                          completely unchanged.
-  if (branchExists && !adopt) {
-    // ONE symmetric traversal, never two separate `rev-list --count` walks (review finding on
-    // this plan; same class already fixed in nightly-windows-suite.mjs `ahead-behind-count` and
-    // used by cloud-checkout-preflight.mjs). Two sequential walks read origin/master at two
-    // different instants, and on this repo's SHARED .git a sibling session's `git fetch` between
-    // them can advance the ref mid-measurement — yielding an inconsistent (own, behind) pair that
-    // either refuses an ahead-only branch as AMBIGUOUS or lets a genuinely ambiguous one through
-    // as a clean re-point (losing local work). `--left-right --count A...B` prints
-    // "<A-only>\t<B-only>" from a single graph read, so with A=origin/master, B=branch the two
-    // numbers are BEHIND then OWN — necessarily consistent with each other.
-    const [behindCount, ownCount] = exec([
-      'rev-list',
-      '--left-right',
-      '--count',
-      `origin/master...${branch}`,
-    ])
-      .trim()
-      .split(/\s+/)
-      .map((n) => Number(n) || 0);
-    if (ownCount === 0 && behindCount > 0) {
-      exec(['branch', '-f', branch, 'origin/master']);
-    } else if (ownCount > 0 && behindCount > 0) {
-      throw new Error(
-        `cut-worktree: leftover local branch "${branch}" is AMBIGUOUS — it is ${behindCount} ` +
-          `commit(s) behind origin/master AND carries ${ownCount} commit(s) of its own. This ` +
-          `could be real unpushed work from a torn teardown, so it is never silently reset. ` +
-          `If the branch's own commits are disposable, delete the local branch by hand ` +
-          `(\`git -C ${mainDir} branch -D ${branch}\`) and re-run this cut. If they are real ` +
-          `work, push the branch to origin first, then take it over explicitly:\n` +
-          `  node scripts/cut-worktree.mjs ${slug} --adopt=${branch}`,
-      );
-    }
-    // own>0 && behind===0 (ahead — the authored torn-teardown case), or own===0 && behind===0
-    // (already at origin/master): reuse as-is, unchanged from before this bound existed.
-  }
-  // 2. Cut from the now-fresh remote-tracking ref (origin/master — NOT local master, which
-  //    can carry a sibling session's unpushed commits in a shared .git). Adopt mode cuts
-  //    from origin/<srcBranch> instead: the pushed commits ARE the point (a fresh
-  //    origin/master cut here is exactly the work-orphaning mistake plan 1957 closes).
-  //    branchExists: attach to the existing leftover branch as-is (no `-b`, no origin ref
-  //    needed — the normal land-time rebase-onto-master step reconciles any staleness).
-  //    plan 3956: decide DENSE/SPARSE from the plan's class BEFORE the add (the decision needs
-  //    only the main checkout), apply the cone right AFTER a successful `--no-checkout` add and
-  //    BEFORE the populating checkout. The cone is best-effort by contract: if applySparse could
-  //    not apply it (it forces the checkout dense itself), the plain `checkout` below simply
-  //    materialises the full tree and the worktree is dense -- slow, never wrong.
-  const plan = resolvePlan
-    ? resolvePlan(mainDir, slug)
-    : run
-      ? null
-      : resolvePlanForSlug(mainDir, slug);
-  const mode = planWorktreeMode({
-    planText: plan?.text ?? null,
-    basename: plan?.basename ?? null,
-    dense,
-    excludes: sparseExcludes,
-    extraBasenames: sparseExtraBasenames ?? [],
-  });
+  //    plan 6099: the cloud-landed reaper no longer runs here; see the end of this function.
+  if (!run) runSweepAndReport(mainDir, 'cut-worktree');
+  // Hold the claim before any spent check or reclaim. The owner check below also protects
+  // against concurrent cuts sharing that claim. Only claims acquired here are handed back.
+  const claims = takeClaims(mainDir, slug, claimGate, { acquireClaims, selfId: self });
+  const branchExists = !run && localBranches.includes(branch);
   const absWt = join(mainDir, wtPath);
   const wtExec = runInWorktree || ((args) => gitWithLockRetry(absWt, args));
-  const noCheckout = mode.dense ? [] : ['--no-checkout'];
-  exec(
-    branchExists
-      ? ['worktree', 'add', ...noCheckout, wtPath, branch]
-      : [
-          'worktree',
-          'add',
-          ...noCheckout,
-          '-b',
-          branch,
-          wtPath,
-          adopt ? `origin/${srcBranch}` : 'origin/master',
-        ],
-  );
+  let plan;
+  let mode;
+  try {
+    // 1. ALWAYS fetch first — this is the whole point. A stale local origin/master would
+    //    otherwise seed the new branch with an outdated baseline. In adopt mode the same
+    //    rule applies to the ADOPTED branch: fetch it so the cut is off the cloud's true tip
+    //    — unless the divergence gate ALREADY fetched it this invocation (review r2 [3]:
+    //    nothing changes origin between the two calls, so the re-fetch was pure waste).
+    if (!gate?.srcFetched) exec(['fetch', 'origin', adopt ? srcBranch : 'master']);
+    // plan 5870: a same-branch checkout can hold unfinished work even under a released
+    // claim. Prove EVERY live checkout spent before reclaiming any path. Unregistered
+    // remnants must contain only regenerable artifacts before the plan-2465 reclaim.
+    if (!run) {
+      const entries = parseWorktreePorcelain(exec(['worktree', 'list', '--porcelain']));
+      const sameBranch = entries.filter((entry) => entry.branch === branch);
+      const live = sameBranch.filter((entry) => existsSync(entry.path));
+      // An ordinary adopt still fetches only its source. Replacing an existing checkout
+      // additionally accepts landed work using fresh master evidence.
+      if (adopt && live.length) exec(['fetch', 'origin', 'master']);
+      const refuse = (dir, reason) =>
+        new Error(
+          `cannot replace worktree ${dir}: ${reason}. ` +
+            `Use --adopt for unlanded work on origin/${branch}, or the manual removal procedure ` +
+            `in docs/coord/worktrees.md § Heartbeat re-cut.`,
+        );
+      const coveredBy = ['origin/master', ...(adopt ? [`origin/${srcBranch}`] : [])];
+      const isCovered = (tip) => {
+        for (const target of coveredBy) {
+          try {
+            exec(['merge-base', '--is-ancestor', tip, target]);
+            return true;
+          } catch (e) {
+            if (e?.status !== 1) throw e;
+          }
+        }
+        return false;
+      };
+      const spent = new Map();
+      for (const entry of live) {
+        // The shared reclaim can remove leftover directories after git refuses a removal.
+        // Never offer it the main checkout when searching for this branch elsewhere.
+        if (resolve(entry.path).toLowerCase() === resolve(mainDir).toLowerCase())
+          throw refuse(entry.path, 'the branch is checked out in the main checkout');
+        let owner;
+        try {
+          owner = JSON.parse(readFileSync(join(entry.path, '.owner'), 'utf8'));
+          if (
+            !owner ||
+            typeof owner !== 'object' ||
+            Array.isArray(owner) ||
+            (owner.claims !== undefined && !Array.isArray(owner.claims))
+          )
+            throw new Error('invalid owner record');
+        } catch {
+          throw refuse(entry.path, 'no readable .owner');
+        }
+        const ownClaim = claims.find(
+          ({ sha }) => sha && owner.claims?.some((claim) => claim?.sha === sha),
+        );
+        if (ownClaim)
+          throw refuse(
+            entry.path,
+            `it was cut under the claim this cut holds (${ownClaim.sha.slice(0, 10)}); use it, do not re-cut`,
+          );
+        const failures = [];
+        let head;
+        try {
+          head = gitWithLockRetry(entry.path, ['rev-parse', 'HEAD']).trim();
+          if (!isCovered(head))
+            failures.push(`HEAD ${head.slice(0, 10)} not in ${coveredBy.join(' or ')}`);
+          // A same-source adopt already fetched the remote tip it will recreate. Other
+          // remote branches must be absent or have all their work in a covered history.
+          if (!(adopt && srcBranch === branch)) {
+            const remote = String(lsRemoteTimed(mainDir, `refs/heads/${branch}`) ?? '').trim();
+            const remoteHead = remote.split(/\s+/)[0];
+            if (remoteHead) {
+              try {
+                exec(['cat-file', '-e', `${remoteHead}^{commit}`]);
+              } catch {
+                exec(['fetch', 'origin', `refs/heads/${branch}`]);
+              }
+              if (!isCovered(remoteHead))
+                failures.push(
+                  `origin/${branch} at ${remoteHead.slice(0, 10)} not in ${coveredBy.join(' or ')}`,
+                );
+            }
+          }
+          const dirt = gitWithLockRetry(entry.path, [
+            'status',
+            '--porcelain',
+            '--untracked-files=all',
+            '-z',
+          ])
+            .split('\0')
+            .filter((line) => line && line.slice(3) !== '.owner');
+          if (dirt.length) failures.push(`${dirt.length} uncommitted/untracked file(s)`);
+          let ignored = gitWithLockRetry(entry.path, [
+            'status',
+            '--porcelain',
+            '--ignored=traditional',
+            '--untracked-files=normal',
+            '-z',
+          ])
+            .split('\0')
+            .filter((line) => line.startsWith('!! '))
+            .map((line) => line.slice(3))
+            .filter((path) => !isRegenerableIgnoredPath(path, undefined, replaceRules))
+            .filter((path) => !replaceRules.isDisposableCache(entry.path, path));
+          // Matching mode expands unignored containers (e.g. frontend/) while leaving
+          // reproducible trees collapsed so we can skip them. Then expand remaining
+          // ignored trees into files: .scratch/ may mix the review cache and personal notes.
+          for (const [ignoredMode, untrackedMode] of [
+            ['matching', 'normal'],
+            ['traditional', 'all'],
+          ]) {
+            if (!ignored.length) break;
+            ignored = gitWithLockRetry(entry.path, [
+              '--literal-pathspecs',
+              'status',
+              '--porcelain',
+              `--ignored=${ignoredMode}`,
+              `--untracked-files=${untrackedMode}`,
+              '-z',
+              '--',
+              ...ignored,
+            ])
+              .split('\0')
+              .filter((line) => line.startsWith('!! '))
+              .map((line) => line.slice(3))
+              .filter((path) => !isRegenerableIgnoredPath(path, undefined, replaceRules))
+              .filter((path) => !replaceRules.isDisposableCache(entry.path, path));
+          }
+          if (ignored.length)
+            failures.push(
+              `${ignored.length} ignored file(s) that are not regenerable: ${ignored.slice(0, REFUSAL_PATH_DISPLAY_LIMIT).join(', ')}${ignored.length > REFUSAL_PATH_DISPLAY_LIMIT ? ', ...' : ''}`,
+            );
+        } catch (e) {
+          failures.push(
+            `could not verify spent checkout: ${String(e.message).replace(/\s+/g, ' ')}`,
+          );
+        }
+        if (failures.length) throw refuse(entry.path, failures.join('; '));
+        spent.set(resolve(entry.path), head);
+      }
+      // Include both the requested path and registrations elsewhere carrying this branch.
+      // Resolve paths before deduplication and before the shared reclaim's absolute-path lookup.
+      const paths = new Set([
+        ...sameBranch.map((entry) => resolve(entry.path)),
+        resolve(mainDir, wtPath),
+      ]);
+      for (const dir of paths) {
+        if (entries.some((entry) => resolve(entry.path).toLowerCase() === dir.toLowerCase()))
+          continue;
+        let offenders;
+        try {
+          offenders = unregisteredNonRegenerablePaths(dir, replaceRules);
+        } catch (e) {
+          throw refuse(
+            dir,
+            `could not inspect unregistered directory: ${String(e.message).replace(/\s+/g, ' ')}`,
+          );
+        }
+        if (offenders.length)
+          throw refuse(
+            dir,
+            `unregistered directory holds non-regenerable paths: ${offenders.join(', ')}`,
+          );
+      }
+      for (const dir of paths) {
+        let reclaimed;
+        let reclaimError;
+        try {
+          reclaimed = reclaimLandDirIfSafe(mainDir, dir, branch);
+        } catch (e) {
+          reclaimError = e;
+        }
+        // Re-list without swallowing probe errors: unreadable registration state is not clear.
+        let remaining;
+        try {
+          remaining = parseWorktreePorcelain(exec(['worktree', 'list', '--porcelain']));
+        } catch (e) {
+          throw refuse(dir, `could not verify reclaim: ${String(e.message).replace(/\s+/g, ' ')}`);
+        }
+        const registered = remaining.some(
+          (entry) => resolve(entry.path).toLowerCase() === dir.toLowerCase(),
+        );
+        if (reclaimed === false || existsSync(dir) || registered)
+          throw refuse(
+            dir,
+            `reclaim could not remove this path${reclaimError ? ` (${String(reclaimError.message).replace(/\s+/g, ' ')})` : ''}`,
+          );
+        if (spent.has(dir))
+          process.stderr.write(
+            `cut-worktree: replaced spent worktree ${dir} (tip ${spent.get(dir).slice(0, 10)}, already in ${coveredBy.join(' or ')})\n`,
+          );
+      }
+    }
+    // plan 5385: check both local spellings before changing either remote spelling.
+    const localSource =
+      adopt &&
+      srcBranch !== branch &&
+      srcBranch.toLowerCase() === branch.toLowerCase() &&
+      localBranches.includes(srcBranch);
+    if (localSource) {
+      const checkedOut = parseWorktreePorcelain(exec(['worktree', 'list', '--porcelain'])).some(
+        (entry) => entry.branch === srcBranch,
+      );
+      if (checkedOut) {
+        throw new Error(
+          `cut-worktree: --adopt REFUSED — local branch "${srcBranch}" is checked out in a worktree.`,
+        );
+      }
+    }
+    for (const localBranch of adopt
+      ? [branchExists && branch, localSource && srcBranch].filter(Boolean)
+      : []) {
+      const target = `origin/${srcBranch}`;
+      const ownCount = Number(
+        exec(['rev-list', '--count', `${target}..refs/heads/${localBranch}`]).trim(),
+      );
+      if (ownCount > 0) {
+        throw new Error(
+          `cut-worktree: --adopt REFUSED — local branch "${localBranch}" is ${ownCount} commit(s) ahead of ${target}. ` +
+            `Push it to origin, or delete it with \`git -C "${mainDir}" branch -D ${localBranch}\` and retry.`,
+        );
+      }
+      exec(['merge-base', '--is-ancestor', `refs/heads/${localBranch}`, target]);
+    }
+    // plan 5385: a case-only rename must publish and retire in ONE push before any add.
+    if (adopt && srcBranch !== branch && srcBranch.toLowerCase() === branch.toLowerCase()) {
+      const tip = exec(['rev-parse', `origin/${srcBranch}`]).trim();
+      try {
+        exec([
+          'push',
+          'origin',
+          '--atomic',
+          `--force-with-lease=refs/heads/${branch}:`,
+          `--force-with-lease=refs/heads/${srcBranch}:${tip}`,
+          `${tip}:refs/heads/${branch}`,
+          `:refs/heads/${srcBranch}`,
+        ]);
+      } catch (e) {
+        throw new Error(
+          `cut-worktree: --adopt REFUSED — atomic publish "${branch}" and delete "${srcBranch}" failed ` +
+            `(${e?.message || e}). Origin was not normalised. Run from a local checkout:\n` +
+            `  node scripts/cut-worktree.mjs ${slug} --adopt=${srcBranch}`,
+        );
+      }
+      const retired = srcBranch;
+      srcBranch = branch;
+      try {
+        refreshRetiredTracking(exec, retired, branch, tip);
+        if (localSource) exec(['branch', '-D', retired]);
+      } catch (e) {
+        throw new Error(
+          `cut-worktree: origin was normalised, but local cleanup failed (${e?.message || e}). ` +
+            `Delete the local old-cased branch with \`git -C "${mainDir}" branch -D ${retired}\` if it still exists, then retry with --adopt=${branch}`,
+        );
+      }
+    }
+    if (adopt && branchExists) exec(['branch', '-f', branch, `origin/${srcBranch}`]);
+    // 1b. plan 3233: bound the branchExists reuse above by DISTANCE from the now-fresh
+    // origin/master. Must run HERE — after the fetch, before the `worktree add` below —
+    // because origin/master is only trustworthy post-fetch; probing before it would silently
+    // re-create the exact bug this bound exists to close. The branchExists reuse was authored
+    // for a torn teardown interrupted seconds ago, where "the land-time rebase reconciles any
+    // staleness" holds. It does NOT hold for a `heartbeat:` plan: its slug (and therefore
+    // `branch`) is stable across ticks BY DESIGN, so "this exact slug's own leftover" can be an
+    // arbitrarily old tick rather than a torn teardown — and the land-time rebase happens at the
+    // END, after the whole plan has already run against the stale base. Measured 2026-08-16
+    // (plan 1823): a reused branch sat 8 days / 6,615 commits behind origin/master, caught only
+    // by luck (a pre-push guard happened to name a file the stale base still carried).
+    //   own===0 && behind>0  → the branch is a PURE stale pointer — nothing of its own to lose
+    //                          (rev-list origin/master..branch is empty by the very condition
+    //                          being tested) — re-point the ref onto the fresh tip. A ref-only
+    //                          `branch -f`, never `reset --hard`: no worktree is checked out for
+    //                          `branch` yet, so there is nothing to reset.
+    //   own>0 && behind>0    → AMBIGUOUS — may be real unpushed work from a torn teardown.
+    //                          Never silently reset; refuse with the --adopt remediation.
+    //   behind===0 (at tip, or own>0 ahead — the authored torn-teardown case) → reuse as-is,
+    //                          completely unchanged.
+    if (branchExists && !adopt) {
+      // ONE symmetric traversal, never two separate `rev-list --count` walks (review finding on
+      // this plan; same class already fixed in nightly-windows-suite.mjs `ahead-behind-count` and
+      // used by cloud-checkout-preflight.mjs). Two sequential walks read origin/master at two
+      // different instants, and on this repo's SHARED .git a sibling session's `git fetch` between
+      // them can advance the ref mid-measurement — yielding an inconsistent (own, behind) pair that
+      // either refuses an ahead-only branch as AMBIGUOUS or lets a genuinely ambiguous one through
+      // as a clean re-point (losing local work). `--left-right --count A...B` prints
+      // "<A-only>\t<B-only>" from a single graph read, so with A=origin/master, B=branch the two
+      // numbers are BEHIND then OWN — necessarily consistent with each other.
+      const [behindCount, ownCount] = exec([
+        'rev-list',
+        '--left-right',
+        '--count',
+        `origin/master...${branch}`,
+      ])
+        .trim()
+        .split(/\s+/)
+        .map((n) => Number(n) || 0);
+      if (ownCount === 0 && behindCount > 0) {
+        exec(['branch', '-f', branch, 'origin/master']);
+      } else if (ownCount > 0 && behindCount > 0) {
+        throw new Error(
+          `cut-worktree: leftover local branch "${branch}" is AMBIGUOUS — it is ${behindCount} ` +
+            `commit(s) behind origin/master AND carries ${ownCount} commit(s) of its own. This ` +
+            `could be real unpushed work from a torn teardown, so it is never silently reset. ` +
+            `If the branch's own commits are disposable, delete the local branch by hand ` +
+            `(\`git -C ${mainDir} branch -D ${branch}\`) and re-run this cut. If they are real ` +
+            `work, push the branch to origin first, then take it over explicitly:\n` +
+            `  node scripts/cut-worktree.mjs ${slug} --adopt=${branch}`,
+        );
+      }
+      // own>0 && behind===0 (ahead — the authored torn-teardown case), or own===0 && behind===0
+      // (already at origin/master): reuse as-is, unchanged from before this bound existed.
+    }
+    // 2. Cut from the now-fresh remote-tracking ref (origin/master — NOT local master, which
+    //    can carry a sibling session's unpushed commits in a shared .git). Adopt mode cuts
+    //    from origin/<srcBranch> instead: the pushed commits ARE the point (a fresh
+    //    origin/master cut here is exactly the work-orphaning mistake plan 1957 closes).
+    //    branchExists: attach to the existing leftover branch as-is (no `-b`, no origin ref
+    //    needed — the normal land-time rebase-onto-master step reconciles any staleness).
+    //    plan 3956: decide DENSE/SPARSE from the plan's class BEFORE the add (the decision needs
+    //    only the main checkout), apply the cone right AFTER a successful `--no-checkout` add and
+    //    BEFORE the populating checkout. The cone is best-effort by contract: if applySparse could
+    //    not apply it (it forces the checkout dense itself), the plain `checkout` below simply
+    //    materialises the full tree and the worktree is dense -- slow, never wrong.
+    plan = resolvePlan
+      ? resolvePlan(mainDir, slug)
+      : run
+        ? null
+        : resolvePlanForSlug(mainDir, slug);
+    mode = planWorktreeMode({
+      planText: plan?.text ?? null,
+      basename: plan?.basename ?? null,
+      dense,
+      excludes: sparseExcludes,
+      extraBasenames: sparseExtraBasenames ?? [],
+    });
+    const noCheckout = mode.dense ? [] : ['--no-checkout'];
+    exec(
+      branchExists
+        ? ['worktree', 'add', ...noCheckout, wtPath, branch]
+        : [
+            'worktree',
+            'add',
+            ...noCheckout,
+            '-b',
+            branch,
+            wtPath,
+            adopt ? `origin/${srcBranch}` : 'origin/master',
+          ],
+    );
+  } catch (e) {
+    for (const c of claims.filter((x) => x.acquiredHere)) {
+      releaseOwnFn(mainDir, {
+        planId: c.planId,
+        expectedSha: c.sha,
+        reason: 'cut-worktree: worktree add failed',
+      });
+    }
+    throw e;
+  }
   // Enable per-worktree config before shielding; this best-effort block never blocks a cut.
   try {
     let enabled = false;
@@ -621,7 +1004,18 @@ export function cutWorktree(
     // identity when known (`--taken-over-from`, pre-filled by the held-claim refusal
     // message), else the literal 'unknown' (the spec-pinned fallback: a released claim's
     // record is already gone, so failing here would be worse than a lossy marker).
-    const owner = { host: hostname(), createdAt: new Date().toISOString(), sessionUuid: null };
+    // plan 5741 task 3: stamped FROM the claim. `claims[]` records the exact claim commit(s)
+    // this worktree was cut under. `sessionUuid` binds the worktree-owner-guard up front only
+    // when every claim's session is this process's own Claude Code session (the id the hook
+    // sees as `session_id`); otherwise it stays null and the hook binds trust-on-first-write.
+    const owner = {
+      host: hostname(),
+      createdAt: new Date().toISOString(),
+      sessionUuid: ownerSessionFor(claims, ownerEnv),
+    };
+    if (claims.length > 0) {
+      owner.claims = claims.map(({ planId, sha, sessionUuid }) => ({ planId, sha, sessionUuid }));
+    }
     if (adopt) owner.takenOverFrom = takenOver;
     writeFileSync(join(mainDir, wtPath, '.owner'), JSON.stringify(owner) + '\n');
     const excludePath = String(
@@ -679,13 +1073,30 @@ export function cutWorktree(
   // A plain `--adopt` (srcBranch === branch — the spine IS the source) skips this block
   // entirely: `sourceRetired` stays absent, and the spine branch is never a delete
   // candidate either way.
+  // SAME-PLAN SOURCES ONLY (plan 6307): the retirement assumes the source is an older
+  // execution branch of the plan being cut. A child plan cut from a PARENT plan's branch (plan
+  // 6195's collect slices adopt `worktree-6195-…`) would otherwise delete someone else's live
+  // branch. Ownership is decided from the parsed plan ids of the two names, never a slug
+  // match; a source with no plan id is kept too (no id, no proof of ownership). The check sits
+  // before the `try` because inside it the probe and the delete push have already started.
+  // A kept source leaves `sourceRetired` absent (never `false`, which prints a retire command).
   let sourceRetired;
   // `srcTip` and `proven` are hoisted for the catch. `proven` is the load-bearing one: it says
   // the spine was SHOWN to carry the source tip, which is the only state in which advertising a
   // manual retire command is safe (gpt-review round 3).
   let srcTip;
   let proven = false;
-  if (adopt && push && !pushError && srcBranch !== branch) {
+  const overrideAdopt = adopt && push && !pushError && srcBranch !== branch;
+  const srcPlanId = overrideAdopt ? planIdFromBranch(srcBranch) : null;
+  const ownPlanId = overrideAdopt ? planIdFromBranch(branch) : null;
+  const samePlanSource = srcPlanId !== null && srcPlanId === ownPlanId;
+  if (overrideAdopt && !samePlanSource) {
+    process.stderr.write(
+      srcPlanId === null
+        ? `cut-worktree: kept source branch "${srcBranch}" on origin: its name carries no plan id\n`
+        : `cut-worktree: kept source branch "${srcBranch}" on origin: it belongs to plan ${srcPlanId}, not plan ${ownPlanId ?? '(none: batch cut)'}\n`,
+    );
+  } else if (overrideAdopt) {
     try {
       // The probe goes through the SAME timed reader the rest of this file uses (`lsRemote` —
       // adoptGates' own seam, defaulting to plan 1475's `lsRemoteTimed` with its 5s fail-fast
@@ -873,6 +1284,8 @@ export function cutWorktree(
     // plan 3956: which cone the worktree got and the rule that decided it.
     sparse,
     modeRule: mode.rule,
+    // plan 5741 task 3: the claim(s) this cut holds, and whether it took them itself.
+    claims: claims.map(({ planId, sha, acquiredHere }) => ({ planId, sha, acquiredHere })),
   };
   if (adopt) {
     result.adopted = true;
@@ -882,6 +1295,12 @@ export function cutWorktree(
     // off; otherwise true/false per the retirement outcome above.
     if (sourceRetired !== undefined) result.sourceRetired = sourceRetired;
   }
+  // plan 6099: the cloud-landed reaper starts only now, after the claim, the cut, the publish
+  // and the install, as one detached sweep (runReapAndReport never throws and returns at once).
+  // The cut uses nothing it finds, and starting it last keeps its `git fetch origin` from racing
+  // the cut's own fetch (seen 2026-11-13: "incorrect old value provided"). Skipped whenever a
+  // caller injected `run`, the mocked test seam.
+  if (!run) reap(mainDir);
   // plan 4533: preserve the thrown error's identity/status and report the install left on disk.
   if (pushError) {
     pushError.message += ` Worktree "${wtPath}" was left on disk with depsInstalled=${depsInstalled}.`;
@@ -1104,16 +1523,269 @@ export function narrowWorktree(
   };
 }
 
+// ONE provenance-formatting helper, shared by the solo and batch claim gates so a held
+// holder's line never drifts between the two (plan 2599).
+function holderLine(h) {
+  const provenance = h ? `session=${h.sessionUuid} host=${h.host} iso=${h.iso}` : null;
+  const who = provenance
+    ? provenance + (h.ageSec != null ? ` (age ${Math.round(h.ageSec / 3600)}h)` : '')
+    : 'UNPARSEABLE claim record';
+  return { provenance, who };
+}
+
+/**
+ * The claim READ of a cut (plan 5741 task 3; for `--adopt` this is the plan-1957 claim gate,
+ * extended to batches by plan 2599). Runs before any mutating step and either throws an
+ * actionable refusal or returns what the cut must hold:
+ *
+ *   null                                   the slug names no plan (a fresh cut of a non-plan
+ *                                          slug, or a fresh batch cut whose manifest MAIN cannot
+ *                                          read yet), so there is no claim to hold
+ *   { held: [{ planId, sha, sessionUuid }],   claims already held: by this session, or (fresh
+ *     unheld: [planId] }                     cut only) by a holder this process cannot disprove
+ *
+ * A claim held by ANOTHER session refuses at any age (operator ruling R2 keeps a human takeover
+ * of a possibly live holder operator-gated). `--adopt` also refuses an unprovable holder (no
+ * coordination session id, or an unparseable claim record); a FRESH cut lets an unprovable
+ * holder through with a note, because the pickup flow claims and cuts from the same process and
+ * a headless run's claim carries a random id that no later read can match.
+ */
+export function readClaimGate(
+  mainDir,
+  slug,
+  { adopt, adoptFlag = '--adopt', planStatusFn, selfId, batchMembersFn, stubGate = null },
+) {
+  const verb = adopt ? '--adopt' : 'cut-worktree';
+  const ids = claimIdsForSlug(mainDir, slug, { adopt, verb, batchMembersFn });
+  if (!ids) return null;
+  const held = [];
+  const unheld = [];
+  const foreign = [];
+  for (const planId of ids) {
+    const status = planStatusFn(mainDir, planId);
+    if (!status.held) {
+      unheld.push(planId);
+      continue;
+    }
+    const entry = {
+      planId,
+      sha: status.sha ?? null,
+      sessionUuid: status.holder?.sessionUuid ?? null,
+    };
+    if (status.youAreHolder) {
+      held.push(entry);
+    } else if (!adopt && !selfId) {
+      process.stderr.write(
+        `cut-worktree: NOTE — plan ${planId} is claimed and this process has no coordination ` +
+          `session id to prove whose claim it is; cutting under it without acquiring.\n`,
+      );
+      held.push(entry);
+    } else {
+      // The holder's claim sha rides along so the release hint names the exact claim this
+      // refusal judged (`--expect-holder`): a release that races a re-claim then refuses.
+      foreign.push({ planId, sha: status.sha ?? null, ...holderLine(status.holder) });
+    }
+  }
+  if (foreign.length > 0) throw foreignClaimError(slug, foreign, { adopt, adoptFlag });
+  // plan 6924: the stub check of `claim-plan acquire`, applied to every claim this cut would take
+  // itself (never a held one: an authorized stub is claimed with --stub-ok first, then cut).
+  if (stubGate && unheld.length > 0) {
+    const refusals = [];
+    for (const planId of unheld) {
+      let found;
+      try {
+        found = stubGate.textFor(planId);
+      } catch (e) {
+        if (e?.code) throw e;
+        refusals.push(
+          `  plan ${planId} — reading its text failed (${e?.message ?? e}), so the stub check cannot run\n` +
+            `    node scripts/claim-plan.mjs acquire ${planId} --slug ${slug}`,
+        );
+        continue;
+      }
+      if (found == null) continue; // not found: unresolvable, claim-plan skips it too
+      const text = typeof found === 'string' ? found : found.text;
+      const gate = checkStubClaimGate(text, {
+        stubOk: false,
+        seedLane: found.seedLane ?? stubGate.seedLane,
+        pipelineFields: found.pipelineFields ?? stubGate.pipelineFields,
+      });
+      if (gate.ok) continue;
+      const resume = typeof found === 'object' && /\/in-progress\//.test(found.rel ?? '');
+      refusals.push(
+        `  plan ${planId} — ${gate.reason}\n` +
+          `    node scripts/claim-plan.mjs acquire ${planId} --slug ${slug} --stub-ok ` +
+          `"<the operator's note>"${resume ? ' --resume' : ''}`,
+      );
+    }
+    if (refusals.length > 0) {
+      throw new Error(
+        `${adopt ? '--adopt' : 'cut-worktree'} REFUSED — "${slug}" would take the claim of a plan ` +
+          `that claim-plan acquire turns down (nothing was claimed or created):\n` +
+          `${refusals.join('\n')}\n` +
+          `With the operator's authorization, claim it first with the line above, then cut again.`,
+      );
+    }
+  }
+  return { held, unheld };
+}
+
+// The plan ids a cut of `slug` must hold: one for a plan slug, every member for a batch slug.
+function claimIdsForSlug(mainDir, slug, { adopt, verb, batchMembersFn = batchMembersFromClaims }) {
+  if (!isBatchSlug(slug)) {
+    try {
+      return [planIdOf(slug)];
+    } catch {
+      if (!adopt) return null; // a fresh cut of a non-plan worktree: nothing to claim
+      throw new Error(
+        `--adopt needs a plan slug with a leading numeric id (got "${slug}") — ` +
+          `the claim gate is keyed on the plan's claim ref.`,
+      );
+    }
+  }
+  // plan 2599 — claims are per MEMBER only, never per batch. plan 5741 task 4: the members are
+  // the claims themselves — every live claim whose `batch` field names this slug (the batch claim
+  // seeds it). An --adopt of a batch whose member claims were all RELEASED (a dead train the
+  // reaper or an operator released) reads the members off the released claims instead, so the
+  // adopter re-takes exactly that set.
+  let members;
+  try {
+    members = batchMembersFn(mainDir, slug);
+    if (!members.length && adopt) members = batchMembersFn(mainDir, slug, { released: true });
+  } catch (e) {
+    if (!adopt) {
+      process.stderr.write(
+        `cut-worktree: NOTE — the member claims of batch "${slug}" could not be read from ` +
+          `origin (${e?.message ?? e}); cutting without the per-member claim check.\n`,
+      );
+      return null;
+    }
+    throw new Error(
+      `--adopt REFUSED — the member claims of batch "${slug}" could not be read from origin ` +
+        `(${e?.message ?? e}). Nothing was changed; re-run once origin answers.`,
+    );
+  }
+  if (!members.length) {
+    if (!adopt) {
+      // A fresh batch cut follows the batch claim; a headless claim-then-cut or a slow mirror can
+      // leave nothing readable yet, and the members were claimed by claim-plan's batch path.
+      process.stderr.write(
+        `cut-worktree: NOTE — no claim names batch "${slug}" yet; cutting without the ` +
+          `per-member claim check.\n`,
+      );
+      return null;
+    }
+    throw new Error(
+      `--adopt REFUSED — no claim, live or released, names batch "${slug}", so there is no ` +
+        `member set to re-take. A batch's members are recorded in their claims (batch=<slug>); ` +
+        `check \`node scripts/claim-plan.mjs status <id>\` for the plans you expected in it.`,
+    );
+  }
+  return members.map((memberId) => planIdOf(memberId));
+}
+
+function foreignClaimError(slug, foreign, { adopt, adoptFlag }) {
+  const releaseLines = foreign.map(
+    (v) =>
+      `  node scripts/release-claim.mjs release ${v.planId} --force --expect-holder ${v.sha ?? '<sha>'}`,
+  );
+  if (!adopt) {
+    const holderLines = foreign.map((v) => `  plan ${v.planId} — claimed by [${v.who}]`);
+    return new Error(
+      `cut-worktree REFUSED — "${slug}" names a plan another session holds:\n` +
+        `${holderLines.join('\n')}\n` +
+        `A worktree is cut only under a claim this session holds or takes. Pick another plan; ` +
+        `or, if the holder is dead (operator judgment), release it and adopt its branch:\n` +
+        `${releaseLines.join('\n')}\n` +
+        `  node scripts/cut-worktree.mjs ${slug} --adopt`,
+    );
+  }
+  if (!isBatchSlug(slug)) {
+    const [{ planId, provenance, who }] = foreign;
+    return new Error(
+      `--adopt REFUSED — the claim on plan ${planId} is still HELD by another session ` +
+        `[${who}]. Adopt never steals a held claim, at any age: confirm the holder is actually ` +
+        `dead (operator judgment — there is no machine 6h gate), then run\n` +
+        `${releaseLines[0]}\n` +
+        `and re-run this adopt with the provenance carried over (it takes the claim itself):\n` +
+        `  node scripts/cut-worktree.mjs ${slug} ${adoptFlag} --taken-over-from "${provenance || 'unknown'}"`,
+    );
+  }
+  // ONE combined re-run line — a single worktree serves the whole batch, so there is one
+  // `.owner` provenance to carry over, pre-filled from the first READABLE held record.
+  const holderLines = foreign.map((v) => `  plan ${v.planId} — HELD by [${v.who}]`);
+  const reRunProvenance = foreign.find((v) => v.provenance)?.provenance || 'unknown';
+  return new Error(
+    `--adopt REFUSED — batch "${slug}" has still-HELD member claims. Adopt never steals ` +
+      `a held claim, at any age, and partial adoption cannot exist (one worktree/branch ` +
+      `serves the whole batch):\n` +
+      `${holderLines.join('\n')}\n` +
+      `Confirm every holder is actually dead (operator judgment — no machine 6h gate), ` +
+      `then release EVERY held member:\n` +
+      `${releaseLines.join('\n')}\n` +
+      `and re-run this adopt with the provenance carried over (it claims every member in one push):\n` +
+      `  node scripts/cut-worktree.mjs ${slug} ${adoptFlag} --taken-over-from "${reRunProvenance}"`,
+  );
+}
+
+/**
+ * Hold what `readClaimGate` found (plan 5741 task 3). Claims already held pass through; the
+ * unheld ones are acquired in ONE ref-lease push (atomic across a batch, S3). A loss means a
+ * rival claimed since the read: refuse, naming that live holder. Returns
+ * `[{ planId, sha, sessionUuid, acquiredHere }]`.
+ */
+function takeClaims(mainDir, slug, gate, { acquireClaims, selfId }) {
+  if (!gate) return [];
+  const out = gate.held.map((h) => ({ ...h, acquiredHere: false }));
+  if (gate.unheld.length === 0) return out;
+  const sessionUuid = selfId || randomUUID();
+  const host = hostname();
+  const iso = new Date().toISOString();
+  // plan 5741 task 4: a batch cut's claims record their batch (see claim-plan's batch claim).
+  const fields = isBatchSlug(slug) ? { batch: slug } : {};
+  const r = acquireClaims(mainDir, {
+    claims: gate.unheld.map((planId) => ({
+      planId,
+      message: buildClaimMessage({ planId, sessionUuid, host, iso, fields }),
+    })),
+  });
+  if (!r.won) {
+    const { who } = holderLine(r.holder ?? null);
+    throw new Error(
+      `cut-worktree REFUSED — the claim acquire lost: plan ${r.lostOn ?? gate.unheld.join(', ')} ` +
+        `was claimed by another session [${r.holder ? who : 'holder unknown'}] after the claim ` +
+        `read. Nothing was cut and no claim was taken.`,
+    );
+  }
+  for (const c of r.claims)
+    out.push({ planId: c.planId, sha: c.sha, sessionUuid, acquiredHere: true });
+  process.stderr.write(
+    `cut-worktree: claimed ${r.claims.map((c) => `plan ${c.planId}`).join(', ')} through ref-lease ` +
+      `(claim ref only: no board row or in-progress move was written).\n`,
+  );
+  return out;
+}
+
+// The `.owner` binding (plan 5741 task 3): the claims' session, but only when every claim's
+// session is this process's own Claude Code session — the identity the worktree-owner-guard hook
+// sees as `session_id`. A Codex/Grok id, a random headless id, or a mixed batch stays null, and
+// the hook binds trust-on-first-write as before.
+function ownerSessionFor(claims, env) {
+  const own = env.CLAUDE_CODE_SESSION_ID;
+  if (!own || claims.length === 0) return null;
+  return claims.every((c) => c.sessionUuid === own) ? own : null;
+}
+
 // The two adopt-mode refusal gates (plan 1957), checked BEFORE any mutating git op.
 // Both throw with an actionable message (the CLI surfaces them as exit 2):
 //   1. Claim gate — refs/claims/<id> held by ANOTHER session (or by an unprovable one:
 //      no CLAUDE_CODE_SESSION_ID in a headless run, or an unparseable claim body) →
-//      REFUSE at any age, printing the holder record + the exact `release-claim --force`
+//      REFUSE at any age, printing the holder record + the exact `release-claim --force --expect-holder`
 //      remediation + a re-run line with `--taken-over-from` PRE-FILLED from the still-
 //      readable claim record (the spec pin: read the prior holder BEFORE printing the
 //      release remediation, so the operator's release doesn't lose the provenance).
-//      Held by YOURSELF proceeds — the plan-1830 takeover recipe re-acquires the claim
-//      (`acquire --lock-only`) before adopting, so self-held is the sanctioned flow.
+//      Held by YOURSELF proceeds — the claim is used as-is (a session that already holds it,
+//      e.g. after `pickup-plan`, adopts under it); an unheld plan is acquired by the cut itself.
 //   2. Branch gate — no `origin/<srcBranch>` → REFUSE and point at the plain fresh-cut
 //      path (that is the zero-work-death case: nothing to preserve, use plain pickup).
 //   3. Divergence gate (override adopts only, review 1957 [0]) — origin ALSO has a
@@ -1134,6 +1806,9 @@ export function adoptGates(
     exec,
     planStatusFn = planStatus,
     lsRemote = (ref) => String(lsRemoteTimed(mainDir, ref) ?? '').trim(),
+    selfId = null,
+    batchMembersFn = batchMembersFromClaims,
+    stubGate = null,
   } = {},
 ) {
   let srcFetched = false;
@@ -1144,152 +1819,18 @@ export function adoptGates(
   // work-orphaning fresh-cut fallback). Computed once, shared by both the solo and batch
   // claim-gate branches below (plan 2599).
   const adoptFlag = srcBranch === spineBranch ? '--adopt' : `--adopt=${srcBranch}`;
-  // ONE provenance-formatting helper, shared by the solo and batch claim gates so a held
-  // holder's line never drifts between the two (plan 2599: was inline in the solo branch
-  // only; the batch branch needs it once per member).
-  const holderLine = (h) => {
-    const provenance = h ? `session=${h.sessionUuid} host=${h.host} iso=${h.iso}` : null;
-    const who = provenance
-      ? provenance + (h.ageSec != null ? ` (age ${Math.round(h.ageSec / 3600)}h)` : '')
-      : 'UNPARSEABLE claim record';
-    return { provenance, who };
-  };
-  if (isBatchSlug(slug)) {
-    // plan 2599 — batch adopt: `refs/claims/<batch-slug>` never exists (claims are per
-    // MEMBER only, never per batch — execution note b2), so the gate reads the batch
-    // manifest's members[] and runs the SAME held-claim check once per member, collecting
-    // every violation before throwing once (refuse-before-mutate, ruling 1).
-    // Resolution goes through batch-paths' SHARED resolver (review 2599 [0]) — new-path-first,
-    // legacy-second — never a hand-built path. A batch claimed before the plan-1467 migration
-    // still carries its manifest at the legacy `docs/handoff/batches/<slug>.json`, and
-    // done-worktree's own readBatchManifest still reads both; a new-path-only probe here would
-    // REFUSE a grandfathered dead batch as "manifest not found" — i.e. reintroduce, for exactly
-    // the batches most likely to need it, the recovery failure this plan exists to fix.
-    const resolved = resolveManifestRel(mainDir, slug);
-    // Read ONCE and treat an unreadable file as absent (review 2599 [5]): resolveManifestRel's
-    // existsSync and a follow-up readFileSync are two syscalls with a window between them, and
-    // both outcomes route to the SAME refusal anyway (ruling 3), so there is nothing to branch on.
-    let manifest = null;
-    if (resolved.rel) {
-      try {
-        manifest = parseBatchManifest(readFileSync(join(mainDir, resolved.rel), 'utf8'));
-      } catch {
-        manifest = null;
-      }
-    }
-    if (!manifest) {
-      // Ruling 3: missing OR unparseable manifest both refuse — a torn manifest means the
-      // batch's coord state is already torn, and falling back to a branch-only adopt would
-      // skip the held-claim gate for every member (the exact steal the gate prevents).
-      // Both candidate paths are named so the operator can see which two were probed. Derived
-      // ONCE (review 2599 r2 [2]) so the displayed "Probed" list and the copy-pasteable
-      // git-log hint below can never drift apart.
-      const candidateRels = [newManifestRel(slug), legacyManifestRel(slug)];
-      const probed = candidateRels.map((rel) => join(mainDir, rel)).join('\n  ');
-      throw new Error(
-        `--adopt REFUSED — batch manifest not found or unparseable. Probed (new-first, ` +
-          `legacy-second):\n  ${probed}\n` +
-          `A dead batch's coord state is already torn: restore the manifest from ` +
-          `origin/master history (\`git log --all -- ${candidateRels.join(' ')}\`) ` +
-          `before re-running --adopt. There is no branch-only fallback — the manifest is how ` +
-          `this gate knows which member claims to check.`,
-      );
-    }
-    // parseBatchManifest only guarantees members[] is a non-empty array of strings — NOT that
-    // each entry is a plan id. planStatus calls planIdOf internally and throws on garbage, so a
-    // malformed member would otherwise escape as a raw low-level error instead of the
-    // torn-manifest refusal above (review 2599 r1 [1]).
-    //
-    // The SHAPE check is deliberately separate from the claim probe (review 2599 r2 [0]): a
-    // blanket try/catch around planStatusFn would relabel a transient `git ls-remote` failure —
-    // network blip, proxy timeout — as "the manifest is torn", sending the operator into
-    // manifest archaeology when the real remedy is to retry. planIdOf is a pure local regex, so
-    // it can only fail on a genuinely malformed entry; the probe runs OUTSIDE the catch and its
-    // errors surface as themselves.
-    // ONE pass, with the catch scoped to the planIdOf call alone (review 2599 r3 [1]) — the
-    // probe is the very next statement, still outside it. A second pass just to pre-validate
-    // would iterate members twice for no added safety.
-    const held = [];
-    for (const memberId of manifest.members) {
-      try {
-        planIdOf(memberId);
-      } catch (e) {
-        throw new Error(
-          `--adopt REFUSED — batch manifest at "${join(mainDir, resolved.rel)}" has an ` +
-            // The regex's own reason travels with the refusal (review 2599 r3 [0]): "not a
-            // plan id" alone leaves an operator to re-derive WHY a stray-whitespace or
-            // wrong-delimiter entry was rejected before they can repair the manifest.
-            `unusable member entry ${JSON.stringify(memberId)} — ${e?.message ?? e}. ` +
-            `The manifest's coord state is torn — restore it from origin/master history ` +
-            `before re-running --adopt. There is no branch-only fallback.`,
-        );
-      }
-      const status = planStatusFn(mainDir, memberId);
-      if (status.held && !status.youAreHolder) {
-        held.push({ memberId, ...holderLine(status.holder) });
-      }
-    }
-    if (held.length > 0) {
-      const holderLines = held.map((v) => `  refs/claims/${v.memberId} — HELD by [${v.who}]`);
-      const releaseLines = held.map(
-        (v) => `  node scripts/release-claim.mjs release ${v.memberId} --force`,
-      );
-      // Ruling 2: the re-claim gap is out of scope, but the per-member `--lock-only`
-      // recipe (plan-1830 recipe, generalized per member) is printed here so it is
-      // discoverable at the point of need. Scoped to the HELD members only (review 2599 [3]):
-      // an unheld member needs no re-acquisition, and printing a line for one contradicts the
-      // message's own HELD list. The manifest carries member plan ids, not each member's own
-      // canonical basename slug, so the id-only form is printed and the operator is told the
-      // slug is each member's own canonical basename.
-      const lockOnlyLines = held.map(
-        (v) =>
-          `  node scripts/claim-plan.mjs acquire ${v.memberId} --slug <that member's own canonical slug> --lock-only`,
-      );
-      // ONE combined re-run line — a single worktree/branch serves the whole batch, so
-      // there is one `.owner` provenance to carry over. Pre-fill from the first held member
-      // whose claim record is actually READABLE (review 2599 [2]: keying on held[0] printed
-      // `--taken-over-from "unknown"` whenever the first member in manifest order happened to
-      // be the unparseable one, discarding provenance the very same message displays two lines
-      // above). 'unknown' only when NO held member's record parsed.
-      const reRunProvenance = held.find((v) => v.provenance)?.provenance || 'unknown';
-      throw new Error(
-        `--adopt REFUSED — batch "${slug}" has still-HELD member claims. Adopt never steals ` +
-          `a held claim, at any age, and partial adoption cannot exist (one worktree/branch ` +
-          `serves the whole batch):\n` +
-          `${holderLines.join('\n')}\n` +
-          `Confirm every holder is actually dead (operator judgment — no machine 6h gate), ` +
-          `then release EVERY held member:\n` +
-          `${releaseLines.join('\n')}\n` +
-          `and re-run this adopt with the provenance carried over:\n` +
-          `  node scripts/cut-worktree.mjs ${slug} ${adoptFlag} --taken-over-from "${reRunProvenance}"\n` +
-          `Before re-running, each member's own claim can be re-acquired lock-only ` +
-          `(the plan-1830 recipe, generalized per member):\n` +
-          `${lockOnlyLines.join('\n')}`,
-      );
-    }
-  } else {
-    let planId;
-    try {
-      planId = planIdOf(slug);
-    } catch {
-      throw new Error(
-        `--adopt needs a plan slug with a leading numeric id (got "${slug}") — ` +
-          `the claim gate is keyed on refs/claims/<id>.`,
-      );
-    }
-    const status = planStatusFn(mainDir, planId);
-    if (status.held && !status.youAreHolder) {
-      const { provenance, who } = holderLine(status.holder); // null holder → still a refusal
-      throw new Error(
-        `--adopt REFUSED — refs/claims/${planId} is still HELD by another session ` +
-          `[${who}]. Adopt never steals a held claim, at any age: confirm the holder is actually ` +
-          `dead (operator judgment — there is no machine 6h gate), then run\n` +
-          `  node scripts/release-claim.mjs release ${planId} --force\n` +
-          `and re-run this adopt with the provenance carried over:\n` +
-          `  node scripts/cut-worktree.mjs ${slug} ${adoptFlag} --taken-over-from "${provenance || 'unknown'}"`,
-      );
-    }
-  }
+  // plan 5741 task 3: the claim half of this gate lives in readClaimGate (shared with the fresh
+  // cut). A null planStatusFn (a test that injected `run` and no claim seam) skips it.
+  const claim = planStatusFn
+    ? readClaimGate(mainDir, slug, {
+        adopt: true,
+        adoptFlag,
+        planStatusFn,
+        selfId,
+        batchMembersFn,
+        stubGate,
+      })
+    : null;
   // Branch-existence gate: ls-remote on the fully-qualified ref returns an empty string
   // when the branch does not exist on origin (never an error), so empty IS the signal.
   const srcLs = lsRemote(`refs/heads/${srcBranch}`);
@@ -1335,15 +1876,76 @@ export function adoptGates(
       }
     }
   }
-  return { srcFetched };
+  return { srcFetched, claim };
+}
+
+export function updateWorktree(dir, { _git = git, attempts, delayMs } = {}) {
+  const absWt = realpathSync(dir);
+  const adminDir = validatePlanWorktreeUpdate(absWt, { _git });
+  const run = (...args) => _git(absWt, args).trim();
+  const retry = `node scripts/cut-worktree.mjs --update --dir ${JSON.stringify(absWt)}`;
+  const before = run('rev-parse', 'HEAD');
+  run('fetch', 'origin');
+  try {
+    run('merge', '--no-edit', 'origin/master');
+  } catch (e) {
+    if (!existsSync(join(adminDir, 'MERGE_HEAD'))) throw e;
+    const detail = [e.stdout, e.stderr].filter(Boolean).join('\n').trim() || e.message;
+    throw new Error(`${detail}\nResolve the merge conflicts, commit, then rerun:\n  ${retry}`, {
+      cause: e,
+    });
+  }
+  const head = run('rev-parse', 'HEAD');
+  const merged = head !== before;
+  let sparse;
+  if (planWorktreeIsSparse(absWt, { _git })) {
+    try {
+      const { planWorktreeExcludedPaths: excludes } = loadCoordConfig(absWt);
+      const refreshed = refreshPlanSparseCone(absWt, { excludes, _git, attempts, delayMs });
+      sparse = refreshed ? 'refreshed' : 'unchanged';
+      if (refreshed && excludes.length === 0) sparse = 'widened';
+    } catch (e) {
+      const outcome = merged
+        ? `merge succeeded, HEAD advanced to ${head}`
+        : `HEAD is already at ${head}`;
+      throw new Error(
+        `${outcome}. The sparse refresh failed: ${e.message}\n` +
+          `Fix the refresh failure and rerun the same command. With origin/master already merged, only the sparse refresh is retried.\n  ${retry}`,
+        { cause: e },
+      );
+    }
+  } else if (readSparseState(absWt, { _git }).enabled) {
+    sparse = 'unmanaged';
+  } else {
+    let disabled = false;
+    try {
+      disabled =
+        run('config', '--worktree', '--type=bool', '--get', 'core.sparseCheckout') === 'false';
+    } catch (e) {
+      if (e.status !== 1) throw e; // an unset worktree option is normal for a dense cut
+    }
+    sparse = disabled || planSparseMarkerIn(adminDir) ? 'widened' : 'dense';
+  }
+  const coneMessage = {
+    refreshed: 'sparse cone refreshed',
+    unchanged: 'sparse cone already current',
+    dense: 'dense worktree, no cone refreshed',
+    widened: 'widened worktree, no cone refreshed',
+    unmanaged: 'unmanaged sparse cone left alone',
+  };
+  console.error(
+    `cut-worktree: ${merged ? 'updated to' : 'already up to date at'} ${head}, ${coneMessage[sparse]}`,
+  );
+  return { updated: true, merged, head, sparse };
 }
 
 const USAGE =
   'cut-worktree: usage: node scripts/cut-worktree.mjs <slug> [--no-push] [--no-install] ' +
   '[--adopt[=<origin-branch>]] [--taken-over-from "<who>"] [--dense] | <slug> --widen | ' +
-  '--widen --dir <worktree-path> | <slug> --narrow | --narrow --dir <worktree-path>';
+  '--widen --dir <worktree-path> | <slug> --narrow | --narrow --dir <worktree-path> | ' +
+  '--update --dir <worktree-path>';
 
-export function main() {
+export async function main() {
   // plan 1957 / review [2]: parse through the ONE shared value-aware parser (parseFlags,
   // plan 1769) so a typo'd flag throws LOUDLY instead of being silently swallowed — a
   // mistyped --taken-over-from would otherwise silently drop the dead session's provenance.
@@ -1354,7 +1956,7 @@ export function main() {
   try {
     parsed = parseFlags(process.argv.slice(2), {
       label: 'cut-worktree',
-      boolean: ['no-push', 'no-install', 'dense', 'widen', 'narrow'],
+      boolean: ['no-push', 'no-install', 'dense', 'widen', 'narrow', 'update'],
       optional: ['adopt'],
       value: ['taken-over-from', 'dir'],
     });
@@ -1374,6 +1976,23 @@ export function main() {
     console.error('cut-worktree: --dir requires a non-empty path');
     console.error(USAGE);
     return 2;
+  }
+  if (flags.update) {
+    if (!flags.dir) {
+      console.error('cut-worktree: --update requires --dir');
+      console.error(USAGE);
+      return 2;
+    }
+    if (
+      positionals.length ||
+      Object.keys(flags).some((flag) => flag !== 'update' && flag !== 'dir')
+    ) {
+      console.error('cut-worktree: --update takes no other flag or positional argument');
+      console.error(USAGE);
+      return 2;
+    }
+    console.log(JSON.stringify(updateWorktree(flags.dir)));
+    return 0;
   }
   if (!slug && !((flags.widen || flags.narrow) && flags.dir)) {
     console.error(USAGE);
@@ -1428,7 +2047,14 @@ export function main() {
     console.log(JSON.stringify(run(mainDir, slug ?? null, { dir: flags.dir ?? null })));
     return 0;
   }
+  // plan 5958: the project's heartbeat re-cut rules, loaded here because cutWorktree is
+  // synchronous and a module import is not.
+  const replaceRules = await loadReplaceRules(
+    mainDir,
+    loadCoordConfig(mainDir).worktreeReplaceRulesModule,
+  );
   const r = cutWorktree(mainDir, slug, {
+    ...(replaceRules ? { replaceRules } : {}),
     // plan 1723: --no-install skips the automatic `pnpm install` (escape hatch for a
     // pure-docs/pure-Python worktree, or a caller that installs itself). Default is install.
     push: !flags['no-push'],
@@ -1444,7 +2070,7 @@ export function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    process.exit(main());
+    process.exit(await main());
   } catch (e) {
     console.error('cut-worktree:', e.message);
     process.exit(2);

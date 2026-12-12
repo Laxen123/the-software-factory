@@ -1,6 +1,6 @@
 // scripts/coord/write-lint-common.mjs — shared machinery for the frontend/src
-// write-time lint hooks (scroll-lock-write-lint.mjs, hover-gate-write-lint.mjs;
-// factored out per plan 2177 review findings F2/F4/F6). Each lint module keeps
+// write-time lint hooks (scroll-lock-write-lint.mjs today; the hover gate moved to a
+// PostCSS step in plan 6110; factored out per plan 2177 review findings F2/F4/F6). Each lint module keeps
 // its own rule logic and exports { lintableExtension, lintFile }; this module
 // owns the pieces that must never drift between them: the tokenizers, the
 // path-scope check, the CSS frame walker, and the hook main() harness.
@@ -181,10 +181,14 @@ export function inFrontendSrc(filePath, root) {
 // payload from stdin, gate on scope + each lint's own extension check BEFORE
 // any disk read (a seed edit must pay nothing), resolve content once (Write
 // payloads carry it in tool_input.content; Edit falls back to one readFileSync),
-// then run every applicable lint in-process and print the combined warnings.
-// ADVISORY ONLY: plain-text warnings on stdout, always exit 0, each lint fails
-// silent on its own parse error.
-export function runWriteLintHook(lints) {
+// then run every applicable lint in-process and emit the combined warnings as a
+// PostToolUse injection envelope (plan 6110): plain stdout of a PostToolUse hook
+// never reaches the model, `hookSpecificOutput.additionalContext` does.
+// ADVISORY ONLY: always exit 0, each lint fails silent on its own parse error.
+// `injectionEnvelope` is PASSED IN by the caller (loader-common's export of that name):
+// scripts/coord/ may import only scripts/coord/** (docs/coord/scripts-layout.md Rule 3),
+// so this module cannot import scripts/hooks/lib/loader-common.mjs itself.
+export function runWriteLintHook(lints, injectionEnvelope) {
   let payload;
   try {
     payload = JSON.parse(readStdin());
@@ -215,5 +219,15 @@ export function runWriteLintHook(lints) {
       // fail silent per lint — one lint's parse error must not mute the others
     }
   }
-  if (warnings.length) process.stdout.write(warnings.join('\n') + '\n');
+  if (warnings.length) {
+    process.stdout.write(
+      JSON.stringify(
+        injectionEnvelope(
+          warnings.join('\n'),
+          'frontend write lint: .vsm-app-shell invariant warning (see context)',
+          'PostToolUse',
+        ),
+      ) + '\n',
+    );
+  }
 }

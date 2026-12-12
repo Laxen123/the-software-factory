@@ -29,32 +29,9 @@ mint rests there un-routed by design — board-pass is its ONLY normal exit (see
 
 Never add, stamp or propose a push-, land- or deploy-time step that can stop on a test result or a wall clock on this pass's own judgment: that needs the operator's yes for that step, by plan (the project `CLAUDE.md`, operator ruling 2026-10-26, plan 5282). An old plan may still carry the retired land-gate stamp; readers ignore it.
 
-## FIRST ACTION — copy `/rename boardpass` to the clipboard, before anything else
+## FIRST ACTION — rename this chat to `boardpass`, before anything else
 
-The moment this skill fires, copy the rename command to the OS clipboard and surface the paste nudge —
-BEFORE `git fetch`, the spec-sweep lock probe, or any inventory. This gives the session a meaningful
-title so `/state`, the session picker, and the CC Watcher widget show `boardpass` instead of the
-launch folder.
-
-**The skill cannot fire `/rename` itself** — it's a built-in, and built-ins are not programmatically
-dispatchable (only custom slash commands are); `sessionTitle` is settable only by a `SessionStart`
-hook on `source: startup|resume`, never mid-session; and no hook can pre-fill the input box. The
-lowest-friction path is the clipboard:
-
-```bash
-# Windows (operator's platform; Set-Clipboard adds no trailing newline):
-powershell -NoProfile -Command "Set-Clipboard -Value '/rename boardpass'"
-# macOS:  printf '%s' '/rename boardpass' | pbcopy
-# Linux:  printf '%s' '/rename boardpass' | (wl-copy 2>/dev/null || xclip -selection clipboard)
-```
-
-```
-📋 Copied  /rename boardpass  to your clipboard — paste (Ctrl+V) + Enter to rename this session.
-```
-
-This must run from the **user-facing session** — never a dispatched subagent (only the top-level
-session's title is the one the operator sees). Skip ONLY if the operator already renamed the session,
-or if the pass is running headless (no clipboard / no operator to paste).
+The moment this skill fires, before `git fetch`, the spec-sweep lock probe (the spec locks of § 2) or any inventory, so `/state`, the session picker and the CC Watcher widget show `boardpass` instead of the launch folder. Run the rename step on `coord/skills/rename-session-step.md` with the name `boardpass`: it renames the chat itself through the `rename-session` skill, and copies `/rename boardpass` to the clipboard only when that fails. The page also says when to skip it (a dispatched subagent, a cloud or headless run, a chat the operator already named).
 
 ---
 
@@ -66,65 +43,72 @@ judgment calls); everything else is a **proposal** that Phase 2 will not touch u
 
 ### 1. Inventory
 
-**Pre-authorized reconcile (plan 3659) — run this first:** `node scripts/reconcile-drain-markers.mjs`.
-Report every plan it projected in the Phase 1 report. This is an idempotent, safely re-runnable
-reality correction before inventory reads `ready/`, not a curation proposal awaiting the operator's
-Phase-2 "go".
+There is no drain-marker reconcile step any more (the plan-3659 tool was deleted): a drain that
+picks a ready plan with a leftover `claude/drain-<slug>` branch on origin adopts that branch itself
+(plan 5741 S26), so nothing needs projecting before inventory reads `ready/`.
 
-Then `git fetch origin` (judge against `origin/master`, never a drifting local ref). List every active
+Start with `git fetch origin` (judge against `origin/master`, never a drifting local ref). List every active
 folder — `pending-approval/`, `ready/`, `in-progress/`, all `waiting-*/` — with counts. Note
 `in-progress/` staleness (a >6h-quiet claim is a liveness question, not yours to break — surface it).
 
 ### 2. Spec sweep
 
-**Spec-sweep lock probe (plan 2144) — before touching `pending-approval/`.** The scheduled cloud
-spec-sweep routine sweeps the same folder on its own cycle; probe its lock before starting so the two
-never double-work the same stubs (the 2026-07-20 collision: a 5-verifier ~370k-token fan-out that
-ended up pure confirmation of what the routine had already stamped minutes earlier). Run
-`node scripts/spec-sweep-lock.mjs acquire` from the the project checkout:
+**Spec locks (plans 2144, 7009) — before touching `pending-approval/`.** The scheduled cloud
+spec-sweep routine sweeps the same folder on its own cycle; take the plans' own locks before starting
+so two passes never double-work the same stub (the 2026-07-20 collision: a 5-verifier ~370k-token
+fan-out that ended up pure confirmation of what the routine had already stamped minutes earlier).
+The lock sits on each plan, so nothing board-wide is held and this pass never waits. For the
+`pending-approval/` phase run `node scripts/spec-sweep-lock.mjs acquire --pending` from the the project
+checkout and keep the printed `run`:
 
-- Exit 0 — you hold the lock. Proceed with the `pending-approval/` sweep below; release it
-  (`node scripts/spec-sweep-lock.mjs release --sha <the acquire sha>`) immediately after routing
-  those stubs, BEFORE continuing to the rest-of-board sweep — hold it only for the duration of the
-  `pending-approval/` pass, never the whole board-pass (a routine firing mid-board-pass then skips
-  cleanly via its own exit-3 path).
-- Exit 3 — the routine is sweeping this cycle right now (holder + start time printed). Re-list
-  `pending-approval/` before reading further — the folder emptying under you is the signal, not an
-  error — and sweep only whatever is still `stage: stub`.
+- Exit 0 — the answer's `taken` and `reacquired` lists are this phase's work; sweep those stubs only. A stub in
+  `heldByOthers` is left to the run that holds it and named in the report. Report the count of
+  `deferred` plans left for the next pass. Release each plan after
+  its last write (`node scripts/spec-sweep-lock.mjs release --run <run> --plans <ids>`), and release
+  any plan you took but will not check right after the re-check (see [spec-pass lock results](../spec-pass/references/locks.md)).
+- Exit 3 — every pending stub is held by another pass: there is nothing to check in this phase.
+  Name the holders in the report and go on to the rest of the board.
 - Exit 4 — locking unavailable (coord-ref push denied). Fall back to a commit-signature scan:
   `git fetch origin`, then scan the last ~30 min of `origin/master` commit subjects for
-  `spec-sweep —` / `board-pass reconcile —`; a hit means treat it like exit 3 (re-list, sweep only
-  what's still unstamped). No hit → proceed unlocked as usual.
+  `spec-sweep —` / `board-pass reconcile —`; a hit means re-list and sweep only what is still
+  unstamped (the guard still refuses helpers for a plan another run holds). No hit → proceed unlocked as usual.
+  In either case, use [the exit-4 lock results](../spec-pass/references/locks.md#read-acquire-results) to label locks still held and leave lost plans to their holders.
 
-**Sweep `pending-approval/` FIRST.** It is the default fresh-mint holding folder (plan 1371) — every
+**Sweep `pending-approval/` first after both acquires.** It is the default fresh-mint holding folder (plan 1371) — every
 `stage: stub` plan there is un-routed until this pass stamps it `specced` and routes it
 (`move-plan <id> ready` or the matching `waiting-*`). This is `pending-approval/`'s ONLY normal exit;
 treat clearing it as this step's first action, ahead of any other stub sitting in `ready/`/`waiting-*/`.
+Route a stub that names an epic like any other stub, under `coord/skills/spec-pass/SKILL.md` § Tasks of an epic.
 
-Then continue the sweep over the rest of the board: invoke **spec-pass** in batch mode over every
-remaining `stage: stub` in any claimable folder, PLUS every `specced` plan whose `specReview` sha is
-stale — **date-based**: >14 days since the `specReview` sha's commit date. Raw commit-distance to
+Right after the `pending-approval/` acquire, and before any helper starts or any plan lock is
+released, list the remaining `stage: stub` plans in claimable folders and the stale `specced`
+plans. Take their locks with
+`node scripts/spec-sweep-lock.mjs acquire --plans <the stubs and stale specced plans it re-checks> --run <run>`
+(plan 7009, S12), if the list has any IDs. This acquire counts the run's live locks toward the cap
+in [spec-pass step 5](../spec-pass/SKILL.md#procedure-per-plan), so both sets share one pass. Use the
+[shared acquire results](../spec-pass/references/locks.md#read-acquire-results) for this set and check
+it in batch mode after the pending stubs. Stale means
+**date-based** (>14 days since the `specReview` sha's commit date). Raw commit-distance to
 `origin/master` is dead-on-arrival under coord-commit churn (~2,000 commits/2 days observed would flag a
 same-afternoon spec sha as 300+ behind, re-speccing the whole board every pass) — if a commit-distance
 signal is still wanted alongside the date window, count ONLY commits touching that plan's own
 file-surface (`git rev-list --count <specReview-sha>..origin/master -- <surface>`), never raw master
 distance. Apply the exit test (could Sonnet execute this
 without a judgment call on a correctness-critical surface?): write `## Execution notes for the drain`
-(that earns the `whole-plan-worker` verdict); a plan whose calls cannot be front-loaded stays on the
-Claude lane and runs orchestrator-held. Stamps are the spec-pass product — pre-authorized, no per-plan ask, and they
+(that earns the `whole-plan-worker` verdict); a plan whose calls cannot be front-loaded follows the
+[spec-pass litmus](../spec-pass/SKILL.md#the-execmodel-litmus-test) and runs orchestrator-held. Stamps are the spec-pass product — pre-authorized, no per-plan ask, and they
 execute immediately in Phase 1 (a stamp is a verdict, not a mutation the operator needs to bless).
 
-**Sweep mechanics — verifier fan-out at ≥4 stubs (fourteenth-pass evidence, 2026-07-15).** At ≥4
-stubs, fan out ONE read-only Sonnet verifier per stub via the Workflow tool — schema-forced returns,
-a `## SCOPE — DO NOT EXCEED` block, an explicit `model: 'sonnet'` pin — running spec-pass step 1's
-claim verification (file:line premises, subsumption, overlap) in parallel while the heavy model reads
-every stub body itself and makes every verdict itself. Below ~4 stubs, verify inline with targeted
-greps — a fan-out costs more than it returns (the fourteenth pass did exactly this for its 3 mid-pass
-mints). Depth: a SINGLE verifier per stub, never adversarial multi-vote panels — premise checks
-confirm cited claims, they don't generate refutable findings (evidence: 8 verifiers / ~790k Sonnet
-tokens / ~10 min produced four routing-changing finds — a refuted hypothesis, a worktree-only test
-baseline, a vocabulary drift, a mislocated evidence file). This is the thin-orchestrator doctrine
-applied to the sweep; it is the DEFAULT mechanism, not gated on an ultracode session.
+**Sweep mechanics — one helper per plan (plan 6486).** The stubs of a board pass go through the
+spec-pass skill's own rule: `coord/skills/spec-pass/SKILL.md` § Before step 1. With two or more
+stubs the main session relates them first, gives every plan its own helper (Opus, xhigh effort,
+both pinned on the dispatch; operator ruling 2026-11-21), and reconciles the returns before it
+stamps and routes. The helper judges each plan and the main session reconciles them, so the older
+rule here (one read-only Sonnet verifier per stub at four or more, with the heavy model making
+every verdict itself) is retired; there is one fan-out rule and it lives in the spec-pass skill.
+A native Codex board pass follows that skill's Codex rule (each plan, one stub included, gets a
+fresh `gpt-6.2-sol` helper at xhigh effort), whose host-specific invocation is
+`coord/skills/codex-runtime.md` § Spec-pass helpers (plan 6822).
 
 **Operator in-session → ask mid-sweep, never defer the question.** Sweep momentum is not a reason to
 skip spec-pass step 3b: when a plan's front-loadable call needs OPERATOR judgment and the operator is
@@ -142,11 +126,11 @@ grouped set (added 2026-07-16, seventeenth pass: plan 1905's frame reversed at q
 Open `docs/superpowers/plans/FOG.md`. For each patch under `## Not yet specified`, apply the wayfinder
 discriminator: **stub when the question can be stated precisely now (even if blocked); fog when it
 can't.** A graduated patch → mint the stub(s) it implies (`next-plan-id.mjs claim`, normal mint-time
-authorship duty) and delete the patch from the section in the same pass — one patch may yield several
+authorship duty; each mint carries an `epic:` key chosen as `coord/skills/author-plan/SKILL.md` says) and delete the patch from the section in the same pass — one patch may yield several <!-- dangling-ok: the sibling skill is not in the kit manifest -->
 plans or none; **never pre-slice fog into stub-sized pieces to force a graduation.** Still-fog → leave
 it (sharpen the wording if the sweep learned something). Minting from graduated fog is pre-authorized
 like stamps (plan authoring is never gated); the fresh stubs then ride this same pass's spec sweep.
-The reverse edge exists too: spec-pass may DEMOTE a stub to fog (its § Escalation) — this sweep is
+The reverse edge exists too: spec-pass may DEMOTE a stub to fog ([Escalation](../spec-pass/references/helper.md#escalation)) — this sweep is
 where those patches get re-tested. FOG.md edits go through `coord-edit.mjs`, master-side.
 **Naming (plan 2329):** `--category` must come from the allowlist and any country-scoped plan carries its
 country token (`se`/`no`/`dk`/`uk` — prose says `uk`, never `gb`); the mint gate hard-fails an unknown
@@ -188,12 +172,12 @@ small-🟩 execution-notes class that precedent is OVERTURNED and the default in
 `batch-train/references/share-a-land.md` § The small-🟩 execution-notes class (plan 2459 ruling, landed via
 plan 2516); don't restate the class rule here.
 
-**`program:` tag (plan 1840).** Independent of batch/fold eligibility, some plans carry only a
-`program: <slug>` frontmatter tag marking them as steps in the same multi-plan mission (e.g. a
-discovery chain that had to fold or split across plans) — group these together in the Phase-1 report
-as one thread rather than N cold standalones, even when they don't qualify for an execution batch or
-fold. The tag is free-form, authoring-time text with no registry or lint of its own — this grouping is
-board-pass's own presentation of it, not a separate check.
+**Epics (plan 6860, replacing the `program` grouping of plan 1840).** Independent of batch/fold eligibility, the report groups plans by the epic they name: one section per open epic, from `node scripts/epics-view.mjs` (tasks by state, the step the work is at, whether an orchestrator holds it), with the warnings the view prints under it, in place of the old thread of plans sharing one tag. The report also names, each on its own line: <!-- dangling-ok: the epic view is a project script, not shipped in the kit yet -->
+
+- every epic whose steps have all landed except the proof step, so the orchestrator can mint the proof plan;
+- every plan outside `archive/` with no `epic:` key, each with a proposed key (`epic: <slug>` and `epicStep: <n>`, or `epic: none`) chosen as `coord/skills/spec-pass/SKILL.md` § Tasks of an epic says. When placement is unclear, propose the nearest existing step when the epic fits and name the uncertainty in the report. Phase 2 applies the keys the operator approves, in one call: `node scripts/edit-plan.mjs <id> --set epic=<slug> --set epicStep=<n> --also <id…>` (a plan another session has claimed needs `--claimed-override "<reason>"`; `--set epic=none` drops the step, so build the call from the current board, never a stale table).
+
+A board pass routes an epic’s tasks under `coord/skills/spec-pass/SKILL.md` § Tasks of an epic whoever holds the claim. The board pass never writes an epic file.
 
 **Emit the `## Dependencies` block (plan 1373 D4).** Reconcile this block into the ONE global
 `docs/superpowers/batches/dependencies.md` every pass (moved out of `proposed.md` by plan 1467) — it is
@@ -235,10 +219,16 @@ value cached in the roster doc, which would drift). Sol members carry 🔶 and c
 
 ### 4. Waiting-lane audit — the return path
 
-- `waiting-blocked/`: for each `Blocked-by`, check whether the blocker has archived on `origin/master`.
+- `waiting-blocked/`: for each `Blocked-by`, check whether the blocker has archived and shipped on `origin/master`, or carries a valid heartbeat whose latest landed tick is strictly after the waiter’s valid `blockedSince` date (missing dates stay blocked; use `lint-stale-blocked.mjs`).
   A `waiting-blocked/` park must name its blocking PLAN by number (plan 4357; `move-plan` refuses a
   condition-only line) — if only a condition exists, mint the plan for it first and name its number.
   Landed → **promote** (`move-plan <id> ready`, objectively met = pre-authorized) and report it.
+  A `stage: stub` plan cannot enter `ready/`: when its every blocker has landed, move it to
+  `pending-approval/` instead (`move-plan <id> pending-approval`, the same exit the land-time mover
+  uses; objectively met = pre-authorized), where it waits for a spec pass. A blocker folded into
+  another plan (`foldedInto`) has landed when that plan has; a blocker whose Status line says it was
+  folded but carries no `foldedInto` key is named by `lint-stale-blocked.mjs`; record the key
+  rather than reading the prose.
   The mover refuses a cloud plan over the configured spend ceiling on either forecast axis;
   route that one to `waiting-operator/` with its printed `[axis: money]` command. Spent separate-go
   prose does not require a second go after the prerequisite lands (operator 2026-10-05).
@@ -252,7 +242,7 @@ value cached in the roster doc, which would drift). Sol members carry 🔶 and c
   (plan 2496) and a `blocked-archived-not-shipped` reason still excludes. The original incident —
   plans 1790/1794/1787/1815 sitting drain-invisible on satisfied blockers until the operator asked —
   is the class 1819 closed, and the reason this line is worth keeping honest.
-- `waiting-date/`: date reached → promote, same rule.
+- `waiting-date/`: run `node scripts/coord/date-status.mjs --promote` (plan 6673) rather than reading dates by eye. It is model-free and routes each due plan like a landed blocker (`ready/`, `pending-approval/` or `waiting-operator/`); the spec sweep runs it too, and this is the second path for cycles when no sweep trigger is on. Plans it lists as UNREADABLE have no date line: give each a line-start `**Trip-date:** YYYY-MM-DD` line naming a real day (correcting an impossible date already there) through `node scripts/edit-plan.mjs <id> --find … --replace …` (never a raw edit of the plan file).
 - `waiting-trip/`: run `node scripts/trip-status.mjs` (plan 2679) — read-only, no network, no
   mutations. Every 🔔 TRIPPED row is a promotion candidate (**promote**, same as a landed
   `waiting-blocked` blocker). A `manual` row stays parked (its trip is human-observed, not
@@ -266,8 +256,7 @@ value cached in the roster doc, which would drift). Sol members carry 🔶 and c
   the promotion via spec-pass step 4's rubric (`node scripts/stamp-cloud-exec.mjs <id> true|false
 --reason "…"`), reading enough of the plan to judge cloud-safety. Pre-authorized like every stamp.
   Unstamped-on-`ready/` is safe (never cloud-picked) but wastes the cloud lane.
-  **Adjudicate per the operator-ratified rubric at the project `docs/coord/cloud-drains.md`
-  § The cloudExec stamping rubric** — concrete false-list only; judgment-work / seed writes / plain HTTP
+  **Adjudicate using the [spec-pass cloud rubric](../spec-pass/references/cloud.md)** — concrete false-list only; judgment-work / seed writes / plain HTTP
   fetches are NEVER false reasons; a mostly-headless plan with a local tail gets the tail carved out
   as a close-out follow-up and stamped true (split-don't-sink); re-adjudicate existing `false`
   stamps whose banner reason the rubric no longer supports.
@@ -290,6 +279,11 @@ value cached in the roster doc, which would drift). Sol members carry 🔶 and c
   refuted or the work already shipped elsewhere, in which case the session-owned close above applies and
   the row is reported as a DONE close, not a proposal. (Phase 2 CAN execute an approved `waiting-operator`
   route or close, once the operator has picked one from this digest — see Phase 2.)
+- **Lane-door stamps (plan 6032), both operator lanes.** Read each resident's `## Operator-lane judge` stamp
+  (`readVerdictStamp`, `scripts/coord/operator-lane-judge.mjs`) in the waiting-lane audit: a plan whose every
+  question was judged `session` is listed as a route-out proposal with the judge's pick; an `--operator-park`
+  override is listed with its reason; a missing or `unjudged` stamp means no independent reader has seen the
+  question yet (the spec-sweep backstop judges those). See `docs/coord/plan-lanes.md` § The lane door.
 - `waiting-grill/` (plan 2034): **NO moves and NO interview in Phase 1** — the lane belongs to
   `/grill-lane`, and asking a grill question here is exactly the inline-blocking this whole taxonomy
   exists to prevent. Same re-triage as `waiting-operator/` above: a plan whose `## Grill questions`
@@ -367,7 +361,7 @@ board-pass and a manually-invoked `consolidate`/`spec-pass`, now inside one skil
 to the Phase 1 report per item ("fold the seed-dental pair", "promote 1319", "close 1245", "route 1356
 to waiting-trip") — Phase 2 carries out exactly those approved items, reusing the Phase-1 analysis:
 
-- **Approved folds** — execute via the shared procedure at
+- **Approved folds** — only once this pass holds the spec lock of every member (`acquire --plans <the members> --fold`; a member another run holds waits for the next pass). Execute via the shared procedure at
   `consolidate/references/fold-procedure.md`, starting from its Step 3 (Mint), using the body Phase 1
   already drafted while proposing it. **No separate `consolidate` invocation needed** for a fold
   proposed in this same board-pass.
@@ -389,6 +383,7 @@ to waiting-trip") — Phase 2 carries out exactly those approved items, reusing 
   `docs/superpowers/plans/FOG.md` § "Out of scope" (plan 1668, via `coord-edit.mjs`). That ledger, not
   the archive body alone, is what stops the idea being re-proposed next sweep; its entries never
   graduate back (return only as a fresh mint if the goal itself is redrawn).
+- **Approved epic keys** — the keys the Phase-1 report proposed for plans with no `epic:` key, applied with `edit-plan.mjs --set … --also …` as the Epics paragraph above says; nothing is keyed on the pass's own call.
 - **Remaining stamps** — call spec-pass's stamp authority (frontmatter `stage`/`execModel`/`specReview`,
   and — since plan 3973 (T2) — `cloudExec`/`cloudEnv` and a lane move in the SAME commit via
   `stamp-exec-model.mjs`'s combined form above) for anything the operator wants re-verdicted on the spot.

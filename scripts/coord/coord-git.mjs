@@ -15,7 +15,7 @@ import { GIT_MAXBUFFER, GIT_NONINTERACTIVE_ENV } from './child-env.mjs';
 // Git runs with HUSKY=0 throughout; the coord docs are in .prettierignore
 // (plan-206 Task 1).
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { installCoordRerouteOnce } from './ensure-coord-reroute.mjs';
 import { resolveCommonDirPath } from './lock-path.mjs';
 import { childEnv, gitRepoIsolatedEnv, GIT_REPO_SELECTOR_VARS } from './child-env.mjs';
@@ -58,6 +58,7 @@ import {
   readdirSync,
   realpathSync,
   mkdtempSync,
+  linkSync,
 } from 'node:fs';
 import { isAbsolute, resolve, join, dirname, basename, relative, sep } from 'node:path';
 import { hostname, tmpdir } from 'node:os';
@@ -69,7 +70,8 @@ import { hostname, tmpdir } from 'node:os';
 import { processStartToken } from './worktree-lock.mjs';
 // plan 4087 T1: killProcessTree is the SAME tree-reap primitive spawnWithTreeKill's exit handler
 // uses — never a second copy (kill-tree.mjs's own file header names this exact drift class).
-import { procStatFields, killProcessTree } from './kill-tree.mjs';
+import { procStatFields, killProcessTree, isPidAlive } from './kill-tree.mjs';
+import { tryCreateExclusive, readExclusive, releaseOwned } from './excl-lock.mjs';
 import { landSyncTimeout } from './land/deadline.mjs';
 
 // Matches git's various "the index is locked by another process" messages.
@@ -192,9 +194,10 @@ export function errSummary(e, { max = 200 } = {}) {
 
 // A `--force-with-lease` compare-and-swap rejection ("stale info"): the remote ref moved
 // between the caller's read and its push — CONTENTION (re-read and re-judge), never an
-// infra failure. Shared by the ref-CAS family (release-claim's lease-pinned delete,
-// spec-sweep-lock's takeover/release — plan 1915) so a future git rewording is fixed in
-// exactly one place instead of silently splitting the two mutexes' behavior.
+// infra failure. Shared by every `--force-with-lease` writer (the coordWrite publish loop below;
+// stake-drain-marker was one until plan 5741 deleted it) so a future git rewording is fixed in
+// exactly one place.
+// (The claim and spec-sweep-lock leases no longer force-push: ref-lease.mjs, plan 5741.)
 export function isStaleInfo(e) {
   return /stale info/i.test(errText(e));
 }
@@ -202,9 +205,9 @@ export function isStaleInfo(e) {
 // Read the commit object a REMOTE ref points at: { sha, body } | null when unheld.
 // The four-step plumbing (ls-remote for the sha → fetch to bring the object local →
 // cat-file commit → body after the first blank line) is the shared read half of every
-// reserve-by-push lock (claim-plan's refs/claims/<id> readHolder, spec-sweep-lock's
-// refs/coord/spec-sweep-lock — plan 1915). Tolerates the ref VANISHING between the
-// ls-remote and the fetch (the holder released in that window): re-checks and returns
+// reserve-by-push lock (ref-lease.mjs's claim readHolder and its ref-generic readRefTip,
+// which the spec-sweep lock reads through — plans 1915, 5741). Tolerates the ref VANISHING
+// between the ls-remote and the fetch (the holder released in that window): re-checks and returns
 // null instead of surfacing a raw fetch error for a ref that is genuinely unheld now.
 export function readRemoteRefCommit(mainDir, ref) {
   const env = { HUSKY: '0' }; // plan 2604: gitRaw's spawnEnv supplies+scrubs process.env
@@ -299,9 +302,9 @@ export function parseStashList(raw) {
 // the orchestrate Opus workers that identity always exists, but an identity-less host — a fresh
 // container running `orchestrate`, a newly-provisioned contributor machine before its first
 // `git config --global user.email`, another CI provider — hits `fatal: empty ident name` on ANY
-// coord commit. Plan 1451 patched this in `.github/workflows/ci.yml` (a global identity step) for
+// coord commit. Plan 1451 patched this in the since-retired ci.yml (a global identity step) for
 // the one CI env; this is the STRUCTURAL fix in the canonical script every sibling repo inherits.
-// The identity is the same github-actions[bot] pair ci.yml uses (plan 1451 review [6]: one
+// The identity is the same github-actions[bot] pair the retired ci.yml used (plan 1451 review [6]: one
 // canonical CI identity, not a second invented bot) — these coord commits are ephemeral bookkeeping
 // on a host that has declined to configure authorship, so the cosmetic value is immaterial; what
 // matters is that the commit SUCCEEDS instead of fatalling.
@@ -543,6 +546,37 @@ export function invalidateIndexLockPath(dir) {
 // age: only an idle, empty lock with no evidence of a live git process may be cleared.
 export const STALE_LOCK_MS = 30_000;
 
+// plan 6577: the long rule. A lock idle this long is judged by process START TIMES, not by the
+// short "any live git process" rule: a git process that started after the lock's last write
+// cannot own it. Source: the longest measured live hold of an untouched `index.lock` is about
+// 5 minutes (an index rebuild over 114,639 files, infra-debt line 2026-08-30
+// `coord-worktree-index-rebuild-reaped-as-stale-lock`), and a cloud deepen fetch, which keeps
+// `shallow.lock` for its whole run, is bounded at 600 s per call
+// (`scripts/project/cloud-routine-specs.mjs`, the checkout preflight text); 20 minutes is four
+// times the first and twice the second. It is a floor under the process proof, never the proof
+// itself, except for an empty `index.lock` whose probe failed. No environment knob.
+export const LONG_STALE_LOCK_MS = 20 * 60_000;
+
+// plan 6577 E3 (plan body, Execution notes E3, spec pass 2026-11-23): a process whose start time
+// is known and is more than this after the lock's mtime cannot own it. `ps` reports whole seconds
+// of elapsed time (procps `etimes`); the margin is that 1 s rounding, doubled.
+const START_AFTER_MTIME_MARGIN_MS = 2_000;
+
+// plan 6577 E4: three timed runs of the probe command on 2026-11-23 took 1405, 1143 and 1145 ms
+// with about ten sessions live (plan 6577, Evidence 7); 6000 ms is about four times the slowest.
+const GIT_PROCESS_PROBE_TIMEOUT_MS = 6_000;
+
+// plan 6577 E4: Windows PowerShell 5.1 prints CIM `CreationDate` as "\/Date(<epoch ms>)\/";
+// PowerShell 7 prints an ISO string. Anything else is an unknown start time (null).
+export function parseCimCreationDate(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value !== 'string' || !value) return null;
+  const m = value.match(/\/Date\((-?\d+)/);
+  if (m) return Number(m[1]);
+  const t = Date.parse(value);
+  return Number.isFinite(t) ? t : null;
+}
+
 // Factory keeps process-table parsing parameterized on both supported platforms.
 // Ancestors include git commands invoking us through hooks; they are not holders.
 export function defaultGitProcessProbe({
@@ -594,16 +628,29 @@ export function defaultGitProcessProbe({
       const rel = relative(root, cwd);
       return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
     };
-    const opts = { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'pipe'] };
+    const opts = {
+      encoding: 'utf8',
+      timeout: GIT_PROCESS_PROBE_TIMEOUT_MS,
+      // the Windows table was about 370 KB on 2026-11-24 with ~730 processes (plan 6577 local
+      // leg); execFileSync's 1 MB default would turn a busier box into a failed probe.
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    };
+    const now = Date.now();
     let rows;
     if (platform === 'win32') {
       // CIM exposes no cwd, so Windows conservatively keeps the box-wide probe.
+      // The command line travels base64-encoded: Windows PowerShell 5.1's ConvertTo-Json wrote an
+      // unescaped `"` inside a long quoted command line (a session's prompt) and every parse of
+      // the whole table failed, on the operator's machine on 2026-11-24 (plan 6577 local leg).
+      // Under fail-closed that would spare every lock. A fixture row with a plain `CommandLine`
+      // still parses.
       const raw = exec(
         'powershell',
         [
           '-NoProfile',
           '-Command',
-          'Get-CimInstance Win32_Process | Select ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress',
+          "Get-CimInstance Win32_Process | Select ProcessId,ParentProcessId,@{n='CommandLine64';e={if ($_.CommandLine) {[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($_.CommandLine))} else {''}}},CreationDate | ConvertTo-Json -Compress",
         ],
         opts,
       );
@@ -611,16 +658,50 @@ export function defaultGitProcessProbe({
       rows = (Array.isArray(parsed) ? parsed : [parsed]).map((p) => ({
         pid: Number(p.ProcessId),
         ppid: Number(p.ParentProcessId),
-        args: p.CommandLine || '',
+        args:
+          typeof p.CommandLine64 === 'string'
+            ? Buffer.from(p.CommandLine64, 'base64').toString('utf8')
+            : p.CommandLine || '',
+        startMs: parseCimCreationDate(p.CreationDate),
       }));
     } else {
-      rows = String(exec('ps', ['-eo', 'pid,ppid,args'], opts))
+      // `etimes` is a procps keyword; a ps without it (BSD/macOS, busybox) throws, so the probe
+      // falls back to the pre-6577 columns with unknown start times (which the long rule reads as
+      // a possible owner) rather than failing closed on every lock (plan 6577 review).
+      let raw;
+      let withElapsed = true;
+      try {
+        raw = exec('ps', ['-eo', 'pid,ppid,etimes,args'], opts);
+      } catch (error) {
+        // a timeout is a failed probe, never a second 6 s run (plan 6577 review)
+        if (error?.code === 'ETIMEDOUT' || error?.signal) throw error;
+        withElapsed = false;
+        raw = exec('ps', ['-eo', 'pid,ppid,args'], opts);
+      }
+      rows = String(raw)
         .split(/\r?\n/)
         .flatMap((line) => {
-          const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);
-          return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), args: m[3] }] : [];
+          if (!withElapsed) {
+            const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);
+            return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), args: m[3], startMs: null }] : [];
+          }
+          const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/);
+          if (!m) return [];
+          const elapsed = /^\d+$/.test(m[3]) ? Number(m[3]) : null;
+          return [
+            {
+              pid: Number(m[1]),
+              ppid: Number(m[2]),
+              args: m[4],
+              startMs: elapsed === null ? null : now - elapsed * 1000,
+            },
+          ];
         });
     }
+    // plan 6577: every in-scope git process, with its start time and a `maintenance` flag, so the
+    // long rule can tell a process that could own a lock from one that started after its last
+    // write. `live`/`detail` keep their old meaning: the first ordinary (non-maintenance) one.
+    const processes = [];
     const ancestors = new Set();
     let pid = process.pid;
     while (pid && !ancestors.has(pid)) {
@@ -628,11 +709,13 @@ export function defaultGitProcessProbe({
       pid = rows.find((p) => p.pid === pid)?.ppid;
     }
     for (const row of rows) {
-      if (ancestors.has(row.pid)) continue;
+      // An ancestor (a git command running us through a hook) is never the short-rule holder of
+      // an index.lock, but it may hold a ref lock: it is listed, flagged, for the long rule.
+      const ancestor = ancestors.has(row.pid);
       const args = row.args.trim();
       const argv0 = args.startsWith('"') ? args.slice(1).split('"')[0] : args.split(/\s+/)[0];
       const binary = argv0.split(/[\\/]/).pop();
-      if (!/^(?:git(?:\.exe)?|git-.+)$/i.test(binary)) continue;
+      if (!/^(?:(?:headless-)?git(?:\.exe)?|git-.+)$/i.test(binary)) continue;
       const tokens =
         args
           .slice(args.indexOf(argv0) + argv0.length)
@@ -662,12 +745,13 @@ export function defaultGitProcessProbe({
         command = token;
         break;
       }
+      const isPlainGit = /^(?:headless-)?git(?:\.exe)?$/i.test(binary);
       if (
         /^git-(?:credential(?:-.*)?|daemon)(?:\.exe)?$/i.test(binary) ||
-        (/^git(?:\.exe)?$/i.test(binary) &&
-          /^(?:fsmonitor--daemon|credential(?:-.*)?|daemon|maintenance)$/i.test(command || ''))
+        (isPlainGit && /^(?:fsmonitor--daemon|credential(?:-.*)?|daemon)$/i.test(command || ''))
       )
         continue;
+      const maintenance = isPlainGit && /^maintenance$/i.test(command || '');
       if (platform !== 'win32' && (roots.length || gitDirs.length)) {
         let cwd;
         try {
@@ -721,9 +805,18 @@ export function defaultGitProcessProbe({
         )
           continue;
       }
-      return { live: true, detail: row.pid + ' ' + args };
+      processes.push({
+        pid: row.pid,
+        args,
+        startMs: Number.isFinite(row.startMs) ? row.startMs : null,
+        maintenance,
+        ancestor,
+      });
     }
-    return { live: false };
+    const holder = processes.find((p) => !p.maintenance && !p.ancestor);
+    return holder
+      ? { live: true, detail: holder.pid + ' ' + holder.args, processes }
+      : { live: false, processes };
   };
 }
 
@@ -740,9 +833,27 @@ export function defaultGitProcessProbe({
 // ever needed the yes/no (heal-main.mjs, waitForIndexLock) — their
 // behaviour is unchanged.
 // Plan 5489 adds a fifth non-removal outcome, `held`, for non-empty locks or live git evidence.
+//
+// Plan 6577 makes this the ONE gate for every git lock kind heal-main sweeps (`kind`):
+// 'index' (default) keeps the short rule for an empty lock (idle past `staleMs` and the probe
+// sees no live ordinary git process); any other kind ('ref' — ref-type locks — or 'maintenance'
+// — `objects/maintenance.lock`) is passed `staleMs = LONG_STALE_LOCK_MS` by its caller, so a
+// younger lock is simply `fresh`. Past LONG_STALE_LOCK_MS the LONG rule applies to every kind: a
+// possible owner is any probed git process whose start time is unknown or not more than 2 s
+// after the lock's mtime (a `git maintenance` process counts for every kind except 'index').
+// A probe that throws, returns nothing, or answers malformed is `held` with reason
+// `probe-unavailable`; the one age-only exit left is an EMPTY index.lock idle past
+// LONG_STALE_LOCK_MS (it was deleted at 30 s on a failed probe before plan 6577). A non-empty
+// index.lock is `held` (`lock-non-empty`, no probe run) until the long rule applies.
 export function clearStaleIndexLockDetailed(
   dir,
-  { staleMs = STALE_LOCK_MS, lockPath, probe = defaultGitProcessProbe(), dry = false } = {},
+  {
+    staleMs = STALE_LOCK_MS,
+    lockPath,
+    probe = defaultGitProcessProbe(),
+    dry = false,
+    kind = 'index',
+  } = {},
 ) {
   let p = lockPath;
   if (!p) {
@@ -763,31 +874,58 @@ export function clearStaleIndexLockDetailed(
   if (ageMs < staleMs) {
     return { removed: false, outcome: 'fresh', path: p, ageMs, error: null }; // still fresh — a live op may hold it
   }
-  let reason = st.size > 0 ? 'lock-non-empty' : null;
-  if (!reason) {
+  const isIndex = kind === 'index';
+  const long = ageMs >= LONG_STALE_LOCK_MS;
+  const nonEmpty = isIndex && st.size > 0;
+  const lockName = basename(p);
+  let reason = null;
+  let holder;
+  if (nonEmpty && !long) {
+    reason = 'lock-non-empty';
+  } else {
+    let evidence;
     try {
-      const evidence = probe({ dir, lockPath: p });
-      if (
-        evidence &&
-        typeof evidence.live === 'boolean' &&
-        (evidence.detail === undefined || typeof evidence.detail === 'string') &&
-        evidence.live
-      ) {
+      evidence = probe({ dir, lockPath: p });
+    } catch {
+      evidence = undefined;
+    }
+    const valid =
+      evidence &&
+      typeof evidence.live === 'boolean' &&
+      (evidence.detail === undefined || typeof evidence.detail === 'string');
+    if (!valid) {
+      // plan 6577 E2: a failed probe never licenses a delete, except the empty index.lock
+      // already idle past the long rule (S2).
+      if (!(isIndex && !nonEmpty && long)) reason = 'probe-unavailable';
+    } else if (long) {
+      if (Array.isArray(evidence.processes)) {
+        holder = evidence.processes.find(
+          (proc) =>
+            proc &&
+            !(isIndex && (proc.maintenance || proc.ancestor)) &&
+            !(
+              typeof proc.startMs === 'number' &&
+              Number.isFinite(proc.startMs) &&
+              proc.startMs > st.mtimeMs + START_AFTER_MTIME_MARGIN_MS
+            ),
+        );
+        if (holder) reason = 'live-git-process: ' + holder.pid + ' ' + holder.args;
+      } else if (evidence.live) {
         reason = 'live-git-process: ' + (evidence.detail || 'git process detected');
       }
-    } catch {
-      /* no evidence: retain the idle rule */
+    } else if (evidence.live) {
+      reason = 'live-git-process: ' + (evidence.detail || 'git process detected');
     }
   }
   if (reason) {
-    console.error('[coord-git] spared index.lock (' + reason + '): ' + p);
+    console.error('[coord-git] spared ' + lockName + ' (' + reason + '): ' + p);
     return { removed: false, outcome: 'held', path: p, ageMs, error: null, reason };
   }
   if (dry) return { removed: false, outcome: 'dry-stale', path: p, ageMs, error: null };
   try {
     rmSync(p, { force: true });
     console.error(
-      `[coord-git] removed ownerless stale index.lock ` +
+      `[coord-git] removed ownerless stale ${lockName} ` +
         `(idle ${Math.round(ageMs / 1000)}s ≥ ${Math.round(staleMs / 1000)}s threshold): ${p}`,
     );
     return { removed: true, outcome: 'removed', path: p, ageMs, error: null };
@@ -826,8 +964,24 @@ export function waitForIndexLock(
   } catch {
     return true; // can't resolve the lock path → don't block the caller
   }
+  // plan 6577 Done-when 4: one probe per wait, not one per poll. A throw is remembered as a
+  // failed probe (undefined), which the gate reads as `probe-unavailable`.
+  const processProbe = probe || defaultGitProcessProbe();
+  let probed = false;
+  let evidence;
+  const onceProbe = (context) => {
+    if (!probed) {
+      probed = true;
+      try {
+        evidence = processProbe(context);
+      } catch {
+        evidence = undefined;
+      }
+    }
+    return evidence;
+  };
   const tryStaleClear = () =>
-    staleMs != null && clearStaleIndexLock(dir, { staleMs, lockPath, probe });
+    staleMs != null && clearStaleIndexLock(dir, { staleMs, lockPath, probe: onceProbe });
   for (let waited = 0; waited < attempts; waited++) {
     if (!existsSync(lockPath)) return true;
     if (tryStaleClear()) return true;
@@ -1090,10 +1244,82 @@ function parseIndexEntries(text) {
   return entries;
 }
 
-// Lock-free compute pass: which changed paths already hold the target bytes (or are already
-// gone, for a deletion) with an index entry that is still HEAD's or the target's. A third
-// staged version is intentional work and is never absorbed.
-function computeMirrorAbsorb(mainDir, head, target, raw) {
+// Every blob each path held in the range `from..to`, as stage-0 entries: the pre- and
+// post-image of each commit that touched it, so every version origin ever published for it
+// since MAIN's HEAD, merge resolutions included (`-m`). One path-limited `log --raw` spawn; a
+// long list reads the whole range. `from` null reads all of `to`'s history. `absence` (plan
+// 6870) also records '' when a commit in the range added or deleted the path, so "absent" counts
+// as one of its states; the HEAD..target caller leaves it off and keeps its plan 5781 meaning.
+const RANGE_PATHSPEC_MAX = 200;
+// plan 6870: how far behind HEAD a staged entry may come from and still count as published
+// history. Source: the MAIN checkout's HEAD reflog measured 2026-11-28 (2,286 moves from
+// 2026-10-29 to 2026-11-28, each counted in first-parent commits of origin/master): median 2,
+// p90 8, p99 46, largest 196 (a checkout to origin/master on 2026-11-06); the 2026-11-27
+// sighting needed 5. The residue sweep clears stale entries at every settle, so one HEAD move is
+// what this window has to cover.
+const MIRROR_HISTORY_WINDOW = 200;
+function rangeBlobs(from, to, paths, raw, { absence = false } = {}) {
+  const seen = new Map(paths.map((p) => [p, new Set()]));
+  if (!paths.length) return seen;
+  const args = [
+    'log',
+    '--format=',
+    '--raw',
+    '-z',
+    '--no-abbrev',
+    '--no-renames',
+    '-m', // a merge's own resolution is a blob origin published too
+    from ? `${from}..${to}` : to,
+  ];
+  if (paths.length <= RANGE_PATHSPEC_MAX) args.push('--', ...paths);
+  const recs = raw(args, { env: { GIT_LITERAL_PATHSPECS: '1' } }).split('\0');
+  for (let i = 0; i + 1 < recs.length; i++) {
+    const rec = recs[i].replace(/^\n+/, '');
+    if (!rec.startsWith(':')) continue;
+    const set = seen.get(recs[++i]);
+    if (!set) continue;
+    const [srcMode, mode, srcOid, oid] = rec.slice(1).split(' ');
+    for (const e of [stageZero(srcMode, srcOid), stageZero(mode, oid)])
+      if (e || absence) set.add(e);
+  }
+  return seen;
+}
+
+// plan 6870: every state each path held in the `window` first-parent commits behind HEAD
+// (absence included). Every commit reachable from HEAD is published once HEAD is an ancestor of
+// the target, which settleMainMirror checks before it computes anything.
+function windowBlobs(head, paths, raw, window) {
+  const base = raw([
+    'rev-list',
+    '--first-parent',
+    '--max-count=1',
+    `--skip=${window}`,
+    head,
+  ]).trim();
+  return rangeBlobs(base || null, head, paths, raw, { absence: true });
+}
+
+const oidOf = (entry) => (entry ? entry.split(' ')[1] : '');
+const REGULAR_MODES = ['100644', '100755'];
+
+// Lock-free compute pass (plan 5781): which changed paths are safe for the mirror to take.
+// A path is safe when its index entry is HEAD's, the target's, or any blob the path had in
+// HEAD..target (the last clears the mirror's own staged residue from a refused settle), AND its
+// work-tree bytes, hashed with filters, are the target's blob (absorbed as is) or any other blob
+// the path had in that range or at HEAD (absorbed with a rewrite to the target bytes, done under
+// the lock by installMirrorIndex). Every such byte string is already on origin, so replacing it
+// loses nothing. Anything else, a third staged version or bytes never published, is `kept` and
+// left to Git's own refusal. A path that is clean against HEAD is left to the native fast-forward.
+//
+// plan 6870: the index side also accepts a state the path held in the `window` commits behind
+// HEAD. MAIN's index has no publish route (hand commits are refused there and push-master
+// publishes disk bytes), so a staged entry that is published history holds no work. The disk
+// side does NOT widen: an old version written to disk is a revert push-master would publish.
+// Paths the range does not change get the same index test (the residue sweep): a staged entry
+// from the window over a file that equals HEAD is put back to HEAD's entry, file untouched.
+// `keptReasons` says per kept path which side failed: 'disk' (bytes never published), 'mode'
+// (an exec-bit mismatch) or 'staged' (a staged entry in no commit of the window).
+function computeMirrorAbsorb(mainDir, head, target, raw, { window = MIRROR_HISTORY_WINDOW } = {}) {
   const diff = raw(['diff', '--raw', '-z', '--no-abbrev', '--no-renames', head, target]).split(
     '\0',
   );
@@ -1108,51 +1334,153 @@ function computeMirrorAbsorb(mainDir, head, target, raw) {
       next: stageZero(mode, oid),
     });
   }
-  if (!changed.length) return [];
+  // Residue candidates: paths the range leaves alone whose staged entry differs from HEAD's.
+  const changedPaths = new Set(changed.map((c) => c.p));
+  const cachedDiff = raw([
+    'diff-index',
+    '--cached',
+    '--raw',
+    '-z',
+    '--no-abbrev',
+    '--no-renames',
+    head,
+  ]).split('\0');
+  const residueRaw = [];
+  for (let i = 0; i + 1 < cachedDiff.length && cachedDiff[i].startsWith(':'); i += 2) {
+    const p = cachedDiff[i + 1];
+    if (changedPaths.has(p)) continue;
+    const [headMode, , headOid] = cachedDiff[i].slice(1).split(' ');
+    const absentAtHead = /^0+$/.test(headMode);
+    if (!absentAtHead && !REGULAR_MODES.includes(headMode)) continue;
+    residueRaw.push({ p, mode: headMode, oid: headOid, before: stageZero(headMode, headOid) });
+  }
+  const none = { absorb: [], kept: [], keptReasons: [], leftStaged: [] };
+  if (!changed.length && !residueRaw.length) return none;
   const staged = parseIndexEntries(raw(['ls-files', '-s', '-z']));
   const absorb = [];
   const hash = [];
+  // { c, disk }: disk is the work-tree hash, or null when the file is absent.
+  const candidates = [];
   for (const c of changed) {
-    const current = staged.get(c.p) ?? '';
-    if (current !== c.before && current !== c.next) continue;
+    c.index = staged.get(c.p) ?? '';
+    const indexOk = c.index === c.before || c.index === c.next;
     const abs = join(mainDir, c.p);
-    if (!c.next) {
-      if (!existsSync(abs)) absorb.push(c);
+    if (!existsSync(abs)) {
+      if (c.next) continue; // a published path missing on disk: Git's own path decides
+      if (indexOk) absorb.push(c);
+      else candidates.push({ c, disk: null });
       continue;
     }
     // Regular files only; symlinks and submodules take Git's ordinary safe refusal path.
-    if (!['100644', '100755'].includes(c.mode) || !existsSync(abs) || !lstatSync(abs).isFile())
-      continue;
+    if (!lstatSync(abs).isFile() || (c.next && !REGULAR_MODES.includes(c.mode))) continue;
     hash.push(c);
   }
-  if (!hash.length) return absorb;
-  // `--stdin-paths` splits on newlines and unquotes a leading C-style quote, so such rare
-  // names are hashed one by one.
-  const odd = (c) => c.p.includes('\n') || c.p.startsWith('"');
-  const batch = hash.filter((c) => !odd(c));
+  // A residue path qualifies only while its work tree equals HEAD: absent where HEAD lacks it,
+  // else a regular file whose bytes (and exec bit) are HEAD's. Its file is never written.
+  const residue = [];
+  const residueHash = [];
+  for (const c of residueRaw) {
+    c.index = staged.get(c.p) ?? '';
+    c.next = c.before;
+    if (c.index === 'conflict') continue; // an unmerged path is never absorbed
+    if (c.index && !REGULAR_MODES.includes(c.index.split(' ')[0])) continue;
+    let st = null;
+    try {
+      st = lstatSync(join(mainDir, c.p));
+    } catch (e) {
+      if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') continue;
+    }
+    if (!c.before) {
+      if (!st) residue.push(c);
+      continue;
+    }
+    if (st?.isFile()) residueHash.push(c);
+  }
+  const toHash = [...hash, ...residueHash];
   const oids = new Map();
-  if (batch.length) {
-    const out = raw(['hash-object', '--stdin-paths'], {
-      input: batch.map((c) => `${c.p}\n`).join(''),
-    })
-      .trim()
-      .split('\n');
-    batch.forEach((c, i) => oids.set(c.p, out[i]));
-  }
-  for (const c of hash.filter(odd)) oids.set(c.p, raw(['hash-object', '--', c.p]).trim());
   let filemode = true;
-  try {
-    filemode = raw(['config', '--bool', 'core.filemode']).trim() === 'true';
-  } catch (e) {
-    if (e.status !== 1) throw e; // unset: Git's own default (true)
+  if (toHash.length) {
+    // `--stdin-paths` splits on newlines and unquotes a leading C-style quote, so such rare
+    // names are hashed one by one.
+    const odd = (c) => c.p.includes('\n') || c.p.startsWith('"');
+    const batch = toHash.filter((c) => !odd(c));
+    if (batch.length) {
+      const out = raw(['hash-object', '--stdin-paths'], {
+        input: batch.map((c) => `${c.p}\n`).join(''),
+      })
+        .trim()
+        .split('\n');
+      batch.forEach((c, i) => oids.set(c.p, out[i]));
+    }
+    for (const c of toHash.filter(odd)) oids.set(c.p, raw(['hash-object', '--', c.p]).trim());
+    try {
+      filemode = raw(['config', '--bool', 'core.filemode']).trim() === 'true';
+    } catch (e) {
+      if (e.status !== 1) throw e; // unset: Git's own default (true)
+    }
   }
-  hash.forEach((c) => {
-    if (oids.get(c.p) !== c.oid) return;
-    if (filemode && Boolean(lstatSync(join(mainDir, c.p)).mode & 0o111) !== (c.mode === '100755'))
-      return;
-    absorb.push(c);
+  const execOk = (c) =>
+    !filemode || Boolean(lstatSync(join(mainDir, c.p)).mode & 0o111) === (c.mode === '100755');
+  for (const c of hash) {
+    const disk = oids.get(c.p);
+    c.modeOk = !c.next || execOk(c);
+    const indexOk = c.index === c.before || c.index === c.next;
+    if (indexOk && c.next && disk === c.oid && c.modeOk) absorb.push(c);
+    else if (c.index === c.before && c.before && disk === oidOf(c.before))
+      continue; // clean
+    else candidates.push({ c, disk });
+  }
+  for (const c of residueHash) if (oids.get(c.p) === c.oid && execOk(c)) residue.push(c);
+  if (!candidates.length && !residue.length)
+    return { absorb, kept: [], keptReasons: [], leftStaged: residueRaw.map((c) => c.p) };
+  const history = rangeBlobs(
+    head,
+    target,
+    candidates.map(({ c }) => c.p),
+    raw,
+  );
+  const judged = candidates.map(({ c, disk }) => {
+    const blobs = history.get(c.p);
+    const published = new Set([...blobs].map(oidOf));
+    if (c.before) published.add(oidOf(c.before));
+    let side = '';
+    if (disk && !published.has(disk)) side = 'disk';
+    else if (disk && c.modeOk === false) side = 'mode';
+    else if (!(c.index === c.before || c.index === c.next || blobs.has(c.index))) side = 'staged';
+    return { c, disk, side };
   });
-  return absorb;
+  // The window look-up runs only when some path needs it: a staged-side failure over a disk side
+  // that passes, or a residue candidate. One spawn for all of them.
+  const needWindow = [
+    ...judged.filter((j) => j.side === 'staged' && j.c.index !== 'conflict').map((j) => j.c.p),
+    ...residue.map((c) => c.p),
+  ];
+  const past = needWindow.length ? windowBlobs(head, needWindow, raw, window) : new Map();
+  const kept = [];
+  const keptReasons = [];
+  for (const { c, disk, side } of judged) {
+    if (side && !(side === 'staged' && past.get(c.p)?.has(c.index))) {
+      kept.push(c.p);
+      keptReasons.push({ path: c.p, side, staged: c.index === 'conflict' ? '' : oidOf(c.index) });
+      continue;
+    }
+    // disk === null: a deletion already gone from disk, only the index entry to take.
+    if (disk && disk !== c.oid) c.rewrite = disk;
+    absorb.push(c);
+  }
+  // A residue entry this settle does not take is normally no bar to the fast-forward (Git keeps
+  // the index entry of a path HEAD and the target agree on); every one is named in `leftStaged`,
+  // whatever stopped it (not published history, a file that differs from HEAD, a conflict).
+  const taken = new Set();
+  for (const c of residue) {
+    if (!past.get(c.p)?.has(c.index)) continue;
+    // HEAD's entry back in the private index; mode 000000 removes a path HEAD lacks.
+    if (!c.before) c.mode = '000000';
+    absorb.push(c);
+    taken.add(c.p);
+  }
+  const leftStaged = residueRaw.filter((c) => !taken.has(c.p)).map((c) => c.p);
+  return { absorb, kept, keptReasons, leftStaged };
 }
 
 // Put `bytes` back as `.git/index` under a fresh lock of our own, only while the index is still
@@ -1183,7 +1511,19 @@ function restoreMirrorIndex(index, lock, bytes, isOurs) {
 // The critical section: everything that must see the index exactly as it is. Every Git writer
 // takes the same lock, so once we hold it the index cannot change under us: no compare, no
 // rebuild loop. Returns 'installed', or 'head-moved' (lock released) for one recompute.
-function installMirrorIndex({ index, lock, head, absorb, run, raw, beforeRename }) {
+function installMirrorIndex({
+  mainDir,
+  index,
+  lock,
+  head,
+  absorb,
+  run,
+  raw,
+  readFiltered,
+  beforeRename,
+  absorbed,
+  rewritten,
+}) {
   let fd;
   let lockId;
   let temp;
@@ -1211,12 +1551,36 @@ function installMirrorIndex({ index, lock, head, absorb, run, raw, beforeRename 
     writeFileSync(privateIndex, original);
     // Re-read only to drop a path staged differently since the lock-free pass.
     const current = parseIndexEntries(raw(['ls-files', '-s', '-z'], { env }));
-    const lines = absorb
-      .filter((a) => {
-        const now = current.get(a.p) ?? '';
-        return now === a.before || now === a.next;
-      })
-      .map((a) => `${a.mode} ${a.oid}\t${a.p}\0`); // mode 000000 removes the path
+    const unchanged = absorb.filter((a) => {
+      const now = current.get(a.p) ?? '';
+      return now === a.index || now === a.before || now === a.next;
+    });
+    // plan 5781: a path proven to hold an already-published blob other than the target's is
+    // rewritten to the target bytes, compare-and-write: re-hash it, and write only while it still
+    // holds the proven blob; a path changed since the proof is dropped and left to Git's refusal.
+    // No Git writer can touch the work tree under our index lock, but an editor can: the window
+    // between this re-hash and the write is the same microsecond class as the accepted
+    // `mirror-settle-residual-lock-races` line in docs/handoff/infra-debt.md.
+    const settled = unchanged.filter((a) => {
+      if (!a.rewrite) return true;
+      const abs = join(mainDir, a.p);
+      let now = '';
+      try {
+        now = lstatSync(abs).isFile() ? raw(['hash-object', '--', a.p]).trim() : '';
+      } catch {
+        return false; // gone or unreadable since the proof
+      }
+      if (now !== a.rewrite) return false;
+      if (!a.next) unlinkSync(abs);
+      else {
+        // Through filters (`* text=auto`, core.autocrlf): the bytes Git itself would check out.
+        writeFileSync(abs, readFiltered(a.p, a.oid));
+      }
+      rewritten.push(a.p);
+      return true;
+    });
+    absorbed.push(...settled.map((a) => a.p));
+    const lines = settled.map((a) => `${a.mode} ${a.oid}\t${a.p}\0`); // mode 000000 removes the path
     if (lines.length) raw(['update-index', '-z', '--index-info'], { env, input: lines.join('') });
     const bytes = readFileSync(privateIndex);
     // Install BEFORE native ff. A crash here leaves only already-published paths staged,
@@ -1293,10 +1657,13 @@ function installMirrorIndex({ index, lock, head, absorb, run, raw, beforeRename 
 
 // Seams (tests only): `_git` replaces the spawn, `afterCompute` runs between the lock-free pass
 // and the lock, `beforeRename` runs after the lock is written and before it is installed.
+// `historyWindow` (plan 6870) is how many first-parent commits behind HEAD a staged entry may
+// come from and still count as published history; tests pass a small one.
 export function settleMainMirror(
   mainDir,
   target,
   {
+    historyWindow = MIRROR_HISTORY_WINDOW,
     beforeFastForward = () => {},
     afterCompute = () => {},
     beforeRename = () => {},
@@ -1306,22 +1673,56 @@ export function settleMainMirror(
   const raw = (args, { env = {}, ...opts } = {}) =>
     String(_git(mainDir, args, { ...opts, env: { GIT_OPTIONAL_LOCKS: '0', ...env } }) ?? '');
   const run = (args, opts) => raw(args, opts).trim();
+  const readFiltered = (p, oid) =>
+    Buffer.from(
+      _git(mainDir, ['cat-file', '--filters', `--path=${p}`, oid], {
+        encoding: 'buffer',
+        env: { GIT_OPTIONAL_LOCKS: '0' },
+      }),
+    );
   const index = resolve(mainDir, run(['rev-parse', '--git-path', 'index']));
   const lock = `${index}.lock`;
   for (let pass = 1; ; pass++) {
     const head = run(['rev-parse', 'HEAD']);
     raw(['merge-base', '--is-ancestor', head, target]);
-    const absorb = computeMirrorAbsorb(mainDir, head, target, raw);
+    const { absorb, kept, keptReasons, leftStaged } = computeMirrorAbsorb(
+      mainDir,
+      head,
+      target,
+      raw,
+      {
+        window: historyWindow,
+      },
+    );
     afterCompute({ pass });
-    if (
-      installMirrorIndex({ index, lock, head, absorb, run, raw, beforeRename }) === 'head-moved'
-    ) {
+    const absorbed = [];
+    const rewritten = [];
+    const installed = installMirrorIndex({
+      mainDir,
+      index,
+      lock,
+      head,
+      absorb,
+      run,
+      raw,
+      readFiltered,
+      beforeRename,
+      absorbed,
+      rewritten,
+    });
+    if (installed === 'head-moved') {
       if (pass < 2) continue;
       throw mirrorError('head-moved', 'MAIN HEAD moved twice while preparing its mirror index');
     }
     beforeFastForward();
-    run(['merge', '--ff-only', '--no-edit', target]);
-    return { settled: true };
+    try {
+      run(['merge', '--ff-only', '--no-edit', target]);
+    } catch (e) {
+      // plan 5781: name the changed paths kept as unpublished work (heal-main reports them);
+      // plan 6870: `keptReasons` says which side of each kept path failed.
+      throw Object.assign(e, { kept, keptReasons, leftStaged, absorbed, rewritten });
+    }
+    return { settled: true, absorbed, rewritten, kept, keptReasons, leftStaged };
   }
 }
 
@@ -1593,13 +1994,92 @@ export function derivedReadTimeoutMs(
 // so the timeout wiring stays unit-testable without spawning a real git process. `timeout`
 // defaults to the DERIVED cap (plan 4087 T2) rather than a bare constant — see
 // derivedReadTimeoutMs's own header for the full mechanism.
-export function lsRemoteTimed(dir, ref, { _git = git, timeout = derivedReadTimeoutMs(dir) } = {}) {
+// plan 5899 S2: the git runner behind lsRemoteTimed. Same env composition as gitRaw, but stdout
+// and stderr go to temp FILES, never pipes: with pipes a surviving transport grandchild
+// (git-remote-https) holds the pipe open and a synchronous spawn waits for it past the cap
+// (measured 16.2 s against a 5 s cap on Windows). With files the spawn returns as soon as git
+// itself is dead. Synchronous by construction, like every caller. Throws the same Error shape
+// execFileSync does ({ status, stdout, stderr }) on a non-zero exit, and { code: 'ETIMEDOUT',
+// pid } on the cap, which lsRemoteTimed's caller reaps.
+function gitToFiles(mainDir, args, opts = {}) {
+  const { env, timeout, ...rest } = opts;
+  const base = join(
+    tmpdir(),
+    `coord-lsrt-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  );
+  const outPath = `${base}.out`;
+  const errPath = `${base}.err`;
+  let outFd;
+  let errFd;
+  try {
+    outFd = openSync(outPath, 'w');
+    errFd = openSync(errPath, 'w');
+    const res = spawnSync('git', ['-C', mainDir, ...args], {
+      ...rest,
+      stdio: ['ignore', outFd, errFd],
+      timeout: landSyncTimeout(timeout),
+      killSignal: 'SIGKILL',
+      windowsHide: true,
+      env: childEnv(
+        gitRepoIsolatedEnv({
+          ...stripInheritedRepoSelectors(env ?? {}),
+          ...GIT_NONINTERACTIVE_ENV,
+        }),
+      ),
+    });
+    closeSync(outFd);
+    closeSync(errFd);
+    outFd = errFd = undefined;
+    const stdout = readFileSync(outPath, 'utf8');
+    const stderr = readFileSync(errPath, 'utf8');
+    if (res.error) {
+      const e = Object.assign(res.error, { pid: res.pid, stdout, stderr });
+      throw e;
+    }
+    if (res.status !== 0) {
+      throw Object.assign(new Error(`Command failed: git ${args.join(' ')}\n${stderr}`), {
+        status: res.status,
+        signal: res.signal,
+        pid: res.pid,
+        stdout,
+        stderr,
+      });
+    }
+    return stdout;
+  } finally {
+    for (const fd of [outFd, errFd]) {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          /* already closed */
+        }
+      }
+    }
+    for (const f of [outPath, errPath]) {
+      try {
+        unlinkSync(f);
+      } catch {
+        /* never created or already gone */
+      }
+    }
+  }
+}
+
+export function lsRemoteTimed(
+  dir,
+  ref,
+  { _git = gitToFiles, timeout = derivedReadTimeoutMs(dir) } = {},
+) {
   // plan 3756: `ref` may be an ARRAY of patterns. Claim refs now live in two namespaces at
   // once (the branch-shaped one and the retired `refs/claims/*` still held by pre-flip
   // sessions), so a claim reader that queries only one of them is wrong — and querying them
   // in two calls would double the round trips on the hottest read in the spine. `git
   // ls-remote` takes any number of patterns natively. A plain string is unchanged.
   const refs = Array.isArray(ref) ? ref : [ref];
+  // plan 5899 S2: the cap is real because gitToFiles redirects stdio to temp files and Node's
+  // timeout SIGKILLs git, so a transport grandchild holding stderr cannot stall the return. The
+  // ETIMEDOUT error is rethrown as is (callers treat it as transient).
   return _git(dir, ['ls-remote', 'origin', ...refs], { timeout });
 }
 
@@ -1769,10 +2249,17 @@ export const DEAD_SEED_MIN_AGE_MS = 6 * 60 * 60 * 1000; // 6h
 // veto: it falls through to the ordinary test, so an abandoned status branch left behind by a dead
 // sandbox cannot pin a plan out of selection forever. Absent, unparsable, or garbage status
 // degrades to null upstream, i.e. to the pre-3619 behaviour exactly.
+//
+// `onMasterTips` (plan 6155) is an optional Set of lower-case commit ids already known to be on
+// origin/master, computed for many tips at once by `tipsOnMasterSet` below. When it is given, it
+// replaces the one `merge-base --is-ancestor` call per tip (about a second each on a crowded object
+// store, 60 tips per drain check on 2026-11-14); a tip missing from the set is "carries-work", the
+// same answer the per-tip call gives for an off-master or missing tip. Absent, this function
+// behaves exactly as before, which is what its one-tip-at-a-time callers rely on.
 export function deadSeedVerdict(
   dir,
   tipSha,
-  { nowMs = Date.now(), _git = git, env, statusHeartbeatMs = null } = {},
+  { nowMs = Date.now(), _git = git, env, statusHeartbeatMs = null, onMasterTips = null } = {},
 ) {
   try {
     if (Number.isFinite(statusHeartbeatMs)) {
@@ -1781,12 +2268,18 @@ export function deadSeedVerdict(
         return { dead: false, ageMs: heartbeatAgeMs, reason: 'status-heartbeat' };
       }
     }
-    try {
-      _git(dir, ['merge-base', '--is-ancestor', tipSha, 'origin/master'], { env });
-    } catch {
-      // This seam conflates exit 1 (carries work) with bad/missing objects and Git failures.
-      // Fail toward keeping the branch in every case.
-      return { dead: false, ageMs: null, reason: 'carries-work' };
+    if (onMasterTips instanceof Set) {
+      if (!onMasterTips.has(String(tipSha).toLowerCase())) {
+        return { dead: false, ageMs: null, reason: 'carries-work' };
+      }
+    } else {
+      try {
+        _git(dir, ['merge-base', '--is-ancestor', tipSha, 'origin/master'], { env });
+      } catch {
+        // This seam conflates exit 1 (carries work) with bad/missing objects and Git failures.
+        // Fail toward keeping the branch in every case.
+        return { dead: false, ageMs: null, reason: 'carries-work' };
+      }
     }
 
     let out;
@@ -1813,6 +2306,52 @@ export function deadSeedVerdict(
   } catch {
     return { dead: false, ageMs: null, reason: 'git-error' };
   }
+}
+
+// plan 6155: answer "is this tip already on origin/master?" for many tips with two git calls
+// instead of one `merge-base --is-ancestor` each. Returns the Set (lower-case ids) of the tips that
+// ARE on origin/master, for `deadSeedVerdict`'s `onMasterTips` option.
+//
+//   1. `cat-file --batch-check` keeps only tips whose commit is on this machine. A missing tip would
+//      make step 2 fail for every tip, and a missing tip is "carries work" anyway.
+//   2. `rev-list --stdin ^origin/master` prints every commit reachable from the present tips that
+//      master lacks; a present tip absent from that output is on master.
+//
+// Tip ids go on stdin, not the command line: a few hundred would overflow a Windows command line.
+// Like `deadSeedVerdict`, it never fetches. It THROWS on any git failure (including a missing
+// origin/master), and the caller must then fall back to the per-tip path, never to "dead".
+export function tipsOnMasterSet(dir, tipShas, { _git = git, env } = {}) {
+  const wanted = [
+    ...new Set(
+      [...tipShas]
+        .map((s) => String(s ?? '').toLowerCase())
+        .filter((s) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(s)),
+    ),
+  ];
+  const onMaster = new Set();
+  if (wanted.length === 0) return onMaster;
+  const check = _git(dir, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], {
+    env,
+    input: `${wanted.join('\n')}\n`,
+  });
+  const present = [];
+  for (const rawLine of String(check).split('\n')) {
+    const [id, type] = rawLine.trim().split(/\s+/u);
+    if (type === 'commit' && wanted.includes(id)) present.push(id);
+  }
+  if (present.length === 0) return onMaster;
+  const out = _git(dir, ['rev-list', '--stdin', '^origin/master'], {
+    env,
+    input: `${present.join('\n')}\n`,
+  });
+  const offMaster = new Set(
+    String(out)
+      .split('\n')
+      .map((l) => l.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  for (const id of present) if (!offMaster.has(id)) onMaster.add(id);
+  return onMaster;
 }
 
 // plan 1663 (review): THE one resolution of the linked-worktree ADMIN root
@@ -2223,6 +2762,9 @@ export function ensureSparseCheckout(
     excludes,
     markerName,
     ref = COORD_CONE_REF,
+    strictRefresh = false,
+    attempts,
+    delayMs,
     env,
     _git = git,
     _existsSync = existsSync,
@@ -2240,7 +2782,8 @@ export function ensureSparseCheckout(
   let adminDir;
   try {
     adminDir = _git(dir, ['rev-parse', '--absolute-git-dir'], { env }).trim();
-  } catch {
+  } catch (e) {
+    if (strictRefresh) throw e;
     return false; // not a usable worktree yet -- the caller's own error path owns this
   }
   const dirs = sparseConeDirs(dir, { excludes: excludesArr, env, _git, ref });
@@ -2257,6 +2800,11 @@ export function ensureSparseCheckout(
       const live = readSparseState(dir, { env, _git });
       if (!live.enabled) return false; // already dense: nothing to do, no git call
       const disabled = forceCoordDense(dir, { env, _git });
+      if (strictRefresh && (!disabled || readSparseState(dir, { env, _git }).enabled)) {
+        throw new Error(
+          'could not switch to dense for empty planWorktreeExcludedPaths (check git sparse-checkout disable)',
+        );
+      }
       if (disabled) {
         const marker = join(adminDir, markerName);
         try {
@@ -2267,6 +2815,7 @@ export function ensureSparseCheckout(
       }
       return disabled;
     }
+    if (strictRefresh) throw new Error('could not calculate a sparse cone from HEAD');
     return false;
   }
   const want = `${dirs.join('\n')}\n`;
@@ -2292,12 +2841,30 @@ export function ensureSparseCheckout(
       gitWithLockRetry(dir, ['sparse-checkout', 'set', '--cone', '--sparse-index', ...dirs], {
         env,
         _git,
+        attempts,
+        delayMs,
       });
-    } catch {
+    } catch (e) {
+      // plan 5898 S2: a lock-class error means gitWithLockRetry already exhausted its window; it
+      // is NOT "git too old for --sparse-index", so never try the plain cone (or go dense) on it.
+      const detail = errText(e);
+      if (LOCK_RX.test(detail)) throw e;
+      if (strictRefresh && !/unknown option.*sparse-index/i.test(detail)) throw e;
       // a git too old for --sparse-index: retry the plain cone
-      gitWithLockRetry(dir, ['sparse-checkout', 'set', '--cone', ...dirs], { env, _git });
+      gitWithLockRetry(dir, ['sparse-checkout', 'set', '--cone', ...dirs], {
+        env,
+        _git,
+        attempts,
+        delayMs,
+      });
     }
-  } catch {
+  } catch (e) {
+    // plan 5898 S2: lock exhaustion propagates loudly and leaves the checkout as it is (sparse);
+    // only a non-lock refusal falls back to dense, and says so with git's own error.
+    if (strictRefresh || LOCK_RX.test(errText(e))) throw e;
+    console.error(
+      `coord-git: sparse-checkout set --cone refused in ${dir}; falling back to a DENSE checkout: ${errText(e).trim().split('\n')[0]}`,
+    );
     forceCoordDense(dir, { env, _git });
     try {
       if (_existsSync(marker)) unlinkSync(marker);
@@ -2306,9 +2873,16 @@ export function ensureSparseCheckout(
     }
     return false;
   }
+  if (strictRefresh) {
+    const live = readSparseState(dir, { env, _git });
+    if (!live.enabled || !sameDirSet(live.dirs, dirs)) {
+      throw new Error('live sparse cone does not match the cone calculated from HEAD');
+    }
+  }
   try {
     _writeFileSync(marker, want, 'utf8');
-  } catch {
+  } catch (e) {
+    if (strictRefresh) throw e;
     // No marker, no cone. The marker is what makes a sparse tree RECOGNISABLE as one this
     // tooling cut (planWorktreeIsSparse below keys on it), so a cone left standing with the
     // marker unwritten would be a sparse worktree the widening gates cannot see. Dense is slow,
@@ -2447,6 +3021,45 @@ const NARROW_BLOCKING_GIT_STATES = Object.freeze([
   'rebase-apply',
 ]);
 
+function blockingWorktreeStates(adminDir, exists = existsSync) {
+  return NARROW_BLOCKING_GIT_STATES.filter((state) => exists(join(adminDir, state))).map(
+    (state) => `(${state} present: an operation is in progress)`,
+  );
+}
+
+export function validatePlanWorktreeUpdate(dir, { _git = git } = {}) {
+  const top = _git(dir, ['rev-parse', '--show-toplevel']).trim();
+  if (realpathSync(dir) !== realpathSync(top)) {
+    throw new Error(`--update requires the exact worktree root: "${top}"`);
+  }
+  if (isMainCheckoutDir(dir, { _git })) {
+    throw new Error('--update requires a linked worktree');
+  }
+  const adminDir = _git(dir, ['rev-parse', '--absolute-git-dir']).trim();
+  const states = blockingWorktreeStates(adminDir);
+  if (states.length) throw new Error(`--update refused: ${states.join(', ')}`);
+  const branch = _git(dir, ['branch', '--show-current']).trim();
+  if (!branch) throw new Error('--update refuses a detached HEAD');
+  if (!branch.startsWith('worktree-')) throw new Error('--update requires a worktree-* branch');
+  return adminDir;
+}
+
+export function refreshPlanSparseCone(dir, { excludes, _git = git, attempts, delayMs }) {
+  const { blockers } = planNarrowBlockers(dir, { excludes, _git });
+  if (blockers.length) {
+    throw new Error(`cannot safely narrow the worktree:\n  ${blockers.join('\n  ')}`);
+  }
+  return ensureSparseCheckout(dir, {
+    excludes,
+    markerName: PLAN_SPARSE_MARKER,
+    ref: 'HEAD',
+    strictRefresh: true,
+    _git,
+    attempts,
+    delayMs,
+  });
+}
+
 // What stands between `dir` and a safe narrow, split into the two classes that differ in kind:
 //   blockers  — tracked content that `sparse-checkout set` WOULD DESTROY: an uncommitted change or
 //               staged content under an excluded path, or an in-progress merge/rebase/cherry-pick/
@@ -2476,10 +3089,7 @@ export function planNarrowBlockers(
     // even interrogate — the whole point of this gate is that being wrong is unrecoverable.
     return { blockers: ['(not a readable git worktree)'], untracked, adminDir: null };
   }
-  for (const state of NARROW_BLOCKING_GIT_STATES) {
-    if (_existsSync(join(adminDir, state)))
-      blockers.push(`(${state} present: an operation is in progress)`);
-  }
+  blockers.push(...blockingWorktreeStates(adminDir, _existsSync));
   let out = '';
   try {
     // `--untracked-files=all` so an untracked file deep inside a store is named individually
@@ -3234,10 +3844,16 @@ function isMissingRemoteRef(e) {
 // Everything is cached for the reader's lifetime (a commit never changes). A null `commitSha`
 // (the ref does not exist yet) is an empty tree. `--full-tree` keeps ls-tree paths root-relative
 // whatever `repoDir` is.
+// plan 6083: the most characters of directory arguments one prefetch `ls-tree` carries; more
+// directories are listed in further batches. 8,191 characters is the cmd.exe command-line limit
+// (https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/command-line-string-limitation),
+// the tightest Windows limit a git child can run under; CreateProcess itself allows 32,767.
+const PREFETCH_DIR_ARGS_MAX_CHARS = 8191;
 export function treeReaderAt(repoDir, commitSha, { _git = git, env = { HUSKY: '0' } } = {}) {
   const sha = commitSha || null;
   const entries = new Map(); // path -> { mode, type, sha } | null (probed absent)
   const listings = new Map(); // `${dir}\0${recursive}` -> path[]
+  const listedDirs = new Set(); // directories whose direct entries are all in `entries` (prefetch)
   const blobs = new Map(); // path -> Buffer | null
   const norm = (p) =>
     slashPath(p)
@@ -3285,16 +3901,62 @@ export function treeReaderAt(repoDir, commitSha, { _git = git, env = { HUSKY: '0
       (p) => p && !blobs.has(p) && !/[\n\r]/.test(p),
     );
     if (!want.length) return;
+    // plan 6083: name each blob by its object id, not by `<commit>:<path>`. git walks the tree
+    // again for every path-named line: on 2026-11-13 the 5,928 plan records took 6.4 s by path
+    // and 0.73 s by id (one `ls-tree` of their directory: 84 ms). The parent directories are
+    // listed once (non-recursive) to learn the ids; a path in a listed directory with no entry
+    // is absent, and a path whose directory was not listed keeps the path-named form.
+    const parent = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
+    const dirs = [...new Set(want.map(parent))];
+    const unlisted = dirs.filter((d) => d && !listedDirs.has(d));
+    // Batches of directories, each batch's `<dir>/` arguments within the character budget. A
+    // single directory longer than the budget is never listed and keeps the path-named form.
+    let batch = [];
+    let chars = 0;
+    const flush = () => {
+      if (!batch.length) return;
+      lsTree([sha, '--', ...batch.map((d) => `${d}/`)]);
+      for (const d of batch) listedDirs.add(d);
+      batch = [];
+      chars = 0;
+    };
+    for (const d of unlisted) {
+      const cost = d.length + 2; // `<dir>/` plus the separating space
+      if (cost > PREFETCH_DIR_ARGS_MAX_CHARS) continue;
+      if (chars + cost > PREFETCH_DIR_ARGS_MAX_CHARS) flush();
+      batch.push(d);
+      chars += cost;
+    }
+    flush();
+    const spec = (p) => {
+      if (!listedDirs.has(parent(p))) return `${sha}:${p}`;
+      const e = entries.get(p);
+      return e && e.type === 'blob' ? e.sha : null;
+    };
+    const specs = want.map(spec);
+    for (let i = 0; i < want.length; i++) {
+      if (specs[i] !== null) continue;
+      blobs.set(want[i], null); // absent from its listed directory, or not a blob
+      if (!entries.has(want[i])) entries.set(want[i], null);
+    }
+    const asked = want.filter((_, i) => specs[i] !== null);
+    if (!asked.length) return;
     const out = Buffer.from(
       _git(repoDir, ['cat-file', '--batch'], {
         env,
         encoding: 'buffer',
         // a Buffer: with `encoding: 'buffer'` a string input would be decoded AS that encoding
-        input: Buffer.from(want.map((p) => `${sha}:${p}\n`).join(''), 'utf8'),
+        input: Buffer.from(
+          specs
+            .filter((s) => s !== null)
+            .map((s) => `${s}\n`)
+            .join(''),
+          'utf8',
+        ),
       }),
     );
     let pos = 0;
-    for (const p of want) {
+    for (const p of asked) {
       const nl = out.indexOf(0x0a, pos);
       if (nl < 0) break;
       const header = out.subarray(pos, nl).toString('utf8');
@@ -3325,6 +3987,16 @@ export function treeReaderAt(repoDir, commitSha, { _git = git, env = { HUSKY: '0
       .filter(([, e]) => e.type === 'blob')
       .map(([p]) => p);
     listings.set(key, paths);
+    // Plan 6315: a listing records every entry of the directory (and, recursive, of every
+    // directory under it), so a later prefetch there names blobs by id without listing again.
+    if (d) {
+      listedDirs.add(d);
+      if (recursive)
+        for (const p of paths) {
+          for (let at = p.lastIndexOf('/'); at > d.length; at = p.lastIndexOf('/', at - 1))
+            listedDirs.add(p.slice(0, at));
+        }
+    }
     return [...paths];
   }
   return {
@@ -3340,7 +4012,160 @@ export function treeReaderAt(repoDir, commitSha, { _git = git, env = { HUSKY: '0
     },
     list,
     prefetch,
+    // Plan 6315: the object id of the blob at `path` (null when absent or not a blob), from
+    // the listing a list() or prefetch() already made, else one ls-tree of that path.
+    blobId: (path) => {
+      const e = entryOf(path);
+      return e && e.type === 'blob' ? e.sha : null;
+    },
   };
+}
+
+// Plan 6315: the publish TURN. Writers on one machine share one git store, and on a busy
+// evening every one of them rebuilt on the same tip and raced to push: one won each round and
+// the rest started over, so an unlucky writer lost round after round (12 in a row on
+// 2026-11-16; 8 of 15 writes needed 5 to 8 attempts in the five-writer fixture). A writer that
+// asks for the turn holds a lock file in the shared git directory for one attempt (read the tip,
+// build, push), so writers on this machine take turns instead of racing; a writer elsewhere
+// (a cloud drain) still meets the push lease as before. The turn is a speed aid, never the
+// guard: the push lease alone keeps every publish correct, so a turn that is skipped, lost or
+// set aside wrongly costs at most a retry. It only ever delays: a writer that waited
+// PUBLISH_TURN_WAIT_MS goes ahead without it, a holder that died or held it past
+// PUBLISH_TURN_STALE_MS is set aside, and a nested publish from the holder's own process
+// passes straight through (the outer one then simply rebuilds on the new tip).
+// Sources: one plan-store attempt measured 2.7-3.7 s outside fetch and push on the real store
+// (plan 6315 timed proof, 2026-11-17, its plan body); a fetch 1.8-2.7 s the same day and 7-19 s
+// on the loaded evening of 2026-11-16 (plan 6315 Evidence); the push p99 is 23.2 s and its
+// bound COORD_PUSH_TIMEOUT_MS. So 60 s covers the slowest attempt seen (a 19 s fetch, a p99 push
+// and the build) with room, and a holder is stale only past the push bound plus that same 60 s.
+export const PUBLISH_TURN_WAIT_MS = 60_000;
+export const PUBLISH_TURN_STALE_MS = COORD_PUSH_TIMEOUT_MS + PUBLISH_TURN_WAIT_MS;
+const turnDirs = new Map();
+// What this machine last saw of origin's ref: a sibling's push or fetch moves it.
+function trackingAt(repoDir, trackingRef, env, _git) {
+  try {
+    return String(
+      _git(repoDir, ['rev-parse', '--verify', `${trackingRef}^{commit}`], { env }),
+    ).trim();
+  } catch {
+    return null;
+  }
+}
+function publishTurnPath(repoDir, ref, { env, _git }) {
+  if (!turnDirs.has(repoDir))
+    turnDirs.set(
+      repoDir,
+      resolve(repoDir, String(_git(repoDir, ['rev-parse', '--git-common-dir'], { env })).trim()),
+    );
+  return join(turnDirs.get(repoDir), `coord-publish-turn-${ref.replace(/[^A-Za-z0-9._-]/g, '_')}`);
+}
+// Set aside the holder this waiter judged dead (`judged`, its raw text). The file is first
+// renamed to a name only this waiter uses (excl-lock's reapStaleExclusive move, so two waiters
+// never both remove it); if what moved is not the judged holder (it was released and a new
+// writer took the turn in between), it is linked back, which fails harmlessly if yet another
+// writer holds the turn by then.
+function setAsideTurn(path, judged, tag) {
+  const parked = `${path}.reap-${tag}`;
+  try {
+    renameSync(path, parked);
+  } catch (e) {
+    // gone already (a rival set it aside, or its holder released it): the turn is free to try;
+    // refused (a scanner holds the file): the caller waits as for a live holder
+    return e?.code === 'ENOENT';
+  }
+  try {
+    if (readFileSync(parked, 'utf8') !== judged) linkSync(parked, path);
+  } catch {
+    // a newer holder exists by now: the lease still keeps both publishes correct
+  }
+  try {
+    unlinkSync(parked);
+  } catch {
+    // inert and uniquely named: never blocks a later turn
+  }
+  return true;
+}
+/** Take this machine's publish turn for `ref`; returns its release (a no-op when not taken). */
+export function acquirePublishTurn(
+  repoDir,
+  ref,
+  { env, _git = git, _now = Date.now, waitMs = PUBLISH_TURN_WAIT_MS } = {},
+) {
+  let path;
+  try {
+    path = publishTurnPath(repoDir, ref, { env, _git });
+  } catch {
+    return () => {}; // no shared git directory to meet in: go ahead without a turn
+  }
+  const started = _now();
+  const me = { pid: process.pid, host: hostname(), token: Math.random().toString(36).slice(2) };
+  const free = () => {};
+  for (let round = 0; ; round++) {
+    let taken;
+    try {
+      taken = tryCreateExclusive(path, JSON.stringify({ ...me, at: _now() }));
+    } catch {
+      // created but not written (a full disk): remove the empty file so nobody waits on it
+      try {
+        unlinkSync(path);
+      } catch {
+        // never created, or already gone
+      }
+      return free;
+    }
+    if (taken)
+      return () => {
+        // Best-effort: a release that cannot read the file (a scanner holds it for a moment) tries
+        // twice more after a short pause, and never turns a publish that reached origin into an
+        // error; a turn still left behind ages out under the stale rule.
+        const mine = (text) => {
+          try {
+            return JSON.parse(text).token === me.token;
+          } catch {
+            return false;
+          }
+        };
+        // plan 6577 E9: a 'FAILED' unlink is retried like a throw; three tries, never throws.
+        for (let tries = 0; tries < 3; tries++) {
+          try {
+            if (releaseOwned(path, mine) !== 'FAILED') return;
+          } catch {
+            /* retried below */
+          }
+          if (tries < 2) sleepSync(50);
+        }
+      };
+    let text;
+    try {
+      text = readExclusive(path);
+    } catch {
+      text = null; // unreadable for a moment (a scanner holds it): look again shortly
+    }
+    if (text === undefined) continue; // released between our create and our read
+    let holder = null;
+    try {
+      holder = JSON.parse(text);
+    } catch {
+      holder = null; // being written right now, or torn
+    }
+    if (holder?.pid === process.pid && holder.host === me.host) return free;
+    // A torn holder (its process died between create and write) has only the file's age.
+    let at = Number(holder?.at || 0);
+    if (!holder && text !== null) {
+      try {
+        at = statSync(path).mtimeMs;
+      } catch {
+        continue;
+      }
+    }
+    const dead =
+      text !== null &&
+      ((holder && holder.host === me.host && isPidAlive({ pid: holder.pid }) === false) ||
+        _now() - at > PUBLISH_TURN_STALE_MS);
+    if (dead && setAsideTurn(path, text, me.token)) continue;
+    if (_now() - started >= waitMs) return free;
+    sleepSync(Math.min(250, 20 + round * 10) + Math.floor(Math.random() * 20));
+  }
 }
 
 export function publishToRef({
@@ -3355,10 +4180,19 @@ export function publishToRef({
   allowPlanProjection = false,
   tool,
   attempts = PUBLISH_ATTEMPTS,
+  deadlineMs = 0,
+  knownTip,
   pushTimeoutMs = COORD_PUSH_TIMEOUT_MS,
   label,
   _git = git,
   _killTree = killProcessTree,
+  _now = Date.now,
+  // Plan 6315 task 1: a caller's phase timer (plan-store-ref's timedPhase). Each attempt's steps
+  // run through it under one name each, so a slow attempt splits into fetch, read-tree, mutate,
+  // the per-path writes, the tree, the push and the check that origin carries it.
+  _phase = (_name, fn) => fn(),
+  // Plan 6315: take this machine's publish turn for each attempt (see acquirePublishTurn).
+  turn = false,
 }) {
   if (!repoDir) throw new Error('publishToRef: repoDir required');
   if (!ref) throw new Error('publishToRef: ref required');
@@ -3370,7 +4204,7 @@ export function publishToRef({
   }
   // Plan 5540: keep the derived read timeout and coord-op-stats fed at the publish seam.
   const journalPath = coordOpJournalPath(repoDir);
-  const startedAt = Date.now();
+  const startedAt = _now();
   const token = `${process.pid}-${hostname()}-${Math.floor(Math.random() * 1e9)}`;
   journalCoordOp(repoDir, { tool, token, phase: 'start', ref }, { path: journalPath });
   let lastAttempt = 0;
@@ -3386,7 +4220,7 @@ export function publishToRef({
         phase,
         ref,
         attempts: lastAttempt,
-        durationMs: Date.now() - startedAt,
+        durationMs: _now() - startedAt,
         ...extra,
       },
       { path: journalPath },
@@ -3403,183 +4237,241 @@ export function publishToRef({
     const idx = (args) => ['-c', 'index.sparse=false', ...args];
     let lastErr;
     try {
-      for (let attempt = 1; attempt <= attempts; attempt++) {
+      // plan 6083: `attempts` is the floor; with `deadlineMs` a writer keeps rebuilding on the
+      // moving tip until that much time has passed since the publish began, so contention is a
+      // wait, never a failure while origin still accepts pushes.
+      const more = (attempt) =>
+        attempt <= attempts || (deadlineMs > 0 && _now() - startedAt < deadlineMs);
+      for (let attempt = 1; more(attempt); attempt++) {
         lastAttempt = attempt;
         if (attempt > 1) sleepSync(backoffMs(attempt - 2));
-        // 1. fetch + read the tip (null: the ref does not exist on origin yet)
-        let tip = null;
+        const releaseTurn = turn
+          ? _phase('publish.turn', () => acquirePublishTurn(repoDir, ref, { env, _git, _now }))
+          : null;
         try {
-          gitWithLockRetry(
-            repoDir,
-            ['fetch', '--quiet', 'origin', `+refs/heads/${ref}:${trackingRef}`],
-            {
-              env,
-              _git,
-            },
+          // 1. fetch + read the tip (null: the ref does not exist on origin yet). plan 6083: a
+          // caller that fetched this ref moments ago passes `knownTip`, and attempt 1 builds on it
+          // without fetching again; if origin moved, the lease below refuses and attempt 2 fetches.
+          let tip = null;
+          if (
+            attempt === 1 &&
+            knownTip &&
+            (!turn || trackingAt(repoDir, trackingRef, env, _git) === knownTip)
+          ) {
+            tip = knownTip;
+          } else {
+            try {
+              tip = _phase('publish.fetch', () => {
+                gitWithLockRetry(
+                  repoDir,
+                  ['fetch', '--quiet', 'origin', `+refs/heads/${ref}:${trackingRef}`],
+                  {
+                    env,
+                    _git,
+                  },
+                );
+                return String(
+                  _git(repoDir, ['rev-parse', '--verify', `${trackingRef}^{commit}`], { env }),
+                ).trim();
+              });
+            } catch (e) {
+              if (!isMissingRemoteRef(e)) throw e;
+            }
+          }
+          // 2. strict CAS: content valid on one tip only
+          if (expectedTip !== undefined && tip !== expectedTip) {
+            close('error', { errorClass: 'expected-tip' });
+            return { ok: false, refused: 'expected-tip', tip, attempts: attempt };
+          }
+          // 3. the tip into the private index
+          _phase('publish.readTree', () =>
+            _git(repoDir, idx(tip ? ['read-tree', tip] : ['read-tree', '--empty']), {
+              env: idxEnv,
+            }),
           );
-          tip = String(
-            _git(repoDir, ['rev-parse', '--verify', `${trackingRef}^{commit}`], { env }),
-          ).trim();
-        } catch (e) {
-          if (!isMissingRemoteRef(e)) throw e;
-        }
-        // 2. strict CAS: content valid on one tip only
-        if (expectedTip !== undefined && tip !== expectedTip) {
-          close('error', { errorClass: 'expected-tip' });
-          return { ok: false, refused: 'expected-tip', tip, attempts: attempt };
-        }
-        // 3. the tip into the private index
-        _git(repoDir, idx(tip ? ['read-tree', tip] : ['read-tree', '--empty']), { env: idxEnv });
-        const reader = { ...treeReaderAt(repoDir, tip, { _git, env }), tip };
-        const extra = mutate
-          ? Object.entries(mutate(reader) || {}).map(([p, c]) => [slashPath(p), c])
-          : [];
-        const fromMutate = new Set(extra.map(([p]) => p));
-        const all = new Map([...given.filter(([p]) => !fromMutate.has(p)), ...extra]);
-        if (ref === 'master')
-          assertPlanProjection(reader, Object.fromEntries(all), allowPlanProjection);
-        const paths = [...all.keys()];
-        // nothing to write (an empty mutate map): a no-op, and never a fresh ref on an absent tip
-        if (!paths.length) {
-          close('done');
-          return { ok: true, noop: true, sha: tip, attempts: attempt, merged: [], formatted: [] };
-        }
-        // 4. per path: take, merge, or conflict
-        const tipE = treeEntriesAt(repoDir, tip, paths, { env, _git });
-        const baseE = base === tip ? tipE : treeEntriesAt(repoDir, base, paths, { env, _git });
-        const merged = [];
-        const conflict = [];
-        let n = 0;
-        for (const [path, content] of all) {
-          const t = tipE.get(path) || null;
-          const b = fromMutate.has(path) ? t : baseE.get(path) || null;
-          if ((t && t.type !== 'blob') || (b && b.type !== 'blob')) {
-            conflict.push(path); // a directory where a file is expected: never guessed at
-            continue;
+          const reader = { ...treeReaderAt(repoDir, tip, { _git, env }), tip };
+          const extra = mutate
+            ? Object.entries(_phase('publish.mutate', () => mutate(reader)) || {}).map(([p, c]) => [
+                slashPath(p),
+                c,
+              ])
+            : [];
+          const fromMutate = new Set(extra.map(([p]) => p));
+          const all = new Map([...given.filter(([p]) => !fromMutate.has(p)), ...extra]);
+          if (ref === 'master')
+            assertPlanProjection(reader, Object.fromEntries(all), allowPlanProjection);
+          const paths = [...all.keys()];
+          // nothing to write (an empty mutate map): a no-op, and never a fresh ref on an absent tip
+          if (!paths.length) {
+            close('done');
+            return { ok: true, noop: true, sha: tip, attempts: attempt, merged: [], formatted: [] };
           }
-          const tipMoved = (b?.sha || null) !== (t?.sha || null);
-          if (content === null || content === undefined) {
-            if (!t) continue; // already absent on the tip
-            if (tipMoved) {
-              conflict.push(path);
-              continue;
-            }
-            _git(repoDir, idx(['update-index', '--force-remove', '--', path]), { env: idxEnv });
-            continue;
-          }
-          let sha = hashBlob(repoDir, toContentBuffer(content), { env, _git, path });
-          if (t && t.sha === sha) continue; // the tip already carries exactly this content
-          if (tipMoved) {
-            if (!t) {
-              conflict.push(path); // modified here, deleted on the tip
-              continue;
-            }
-            const r = mergeFileContents(
-              repoDir,
-              tmp,
-              n++,
-              {
-                baseBuf: b ? readBlob(repoDir, b.sha, { env, _git }) : Buffer.alloc(0),
-                tipBuf: readBlob(repoDir, t.sha, { env, _git }),
-                oursBuf: readBlob(repoDir, sha, { env, _git }),
-              },
-              { env, _git },
-            );
-            if (r.conflict) {
-              conflict.push(path);
-              continue;
-            }
-            sha = hashBlob(repoDir, r.merged, { env, _git, path, filters: false });
-            merged.push(path);
-          }
-          const mode = t?.mode || '100644';
-          _git(repoDir, idx(['update-index', '--add', '--cacheinfo', `${mode},${sha},${path}`]), {
-            env: idxEnv,
-          });
-        }
-        if (conflict.length) {
-          close('error', { errorClass: 'conflict' });
-          return { ok: false, conflict, tip, attempts: attempt };
-        }
-        // 5. tree + commit
-        const rawTree = String(_git(repoDir, idx(['write-tree']), { env: idxEnv })).trim();
-        // Record stores carry their own serialized policy and preserve imported source bytes.
-        // Repository publications retain the committed-tree formatter by default.
-        const tree = preserveFormatting
-          ? rawTree
-          : formatTree(repoDir, { tree: rawTree, base: tip || EMPTY_TREE_SHA, paths });
-        const formatted =
-          tree === rawTree
-            ? []
-            : String(
+          // 4. per path: take, merge, or conflict
+          const tipE = _phase('publish.entries', () =>
+            treeEntriesAt(repoDir, tip, paths, { env, _git }),
+          );
+          const baseE =
+            base === tip
+              ? tipE
+              : _phase('publish.entries', () => treeEntriesAt(repoDir, base, paths, { env, _git }));
+          const merged = [];
+          const conflict = [];
+          let n = 0;
+          _phase(
+            'publish.paths',
+            () => {
+              for (const [path, content] of all) {
+                const t = tipE.get(path) || null;
+                const b = fromMutate.has(path) ? t : baseE.get(path) || null;
+                if ((t && t.type !== 'blob') || (b && b.type !== 'blob')) {
+                  conflict.push(path); // a directory where a file is expected: never guessed at
+                  continue;
+                }
+                const tipMoved = (b?.sha || null) !== (t?.sha || null);
+                if (content === null || content === undefined) {
+                  if (!t) continue; // already absent on the tip
+                  if (tipMoved) {
+                    conflict.push(path);
+                    continue;
+                  }
+                  _git(repoDir, idx(['update-index', '--force-remove', '--', path]), {
+                    env: idxEnv,
+                  });
+                  continue;
+                }
+                let sha = hashBlob(repoDir, toContentBuffer(content), { env, _git, path });
+                if (t && t.sha === sha) continue; // the tip already carries exactly this content
+                if (tipMoved) {
+                  if (!t) {
+                    conflict.push(path); // modified here, deleted on the tip
+                    continue;
+                  }
+                  const r = mergeFileContents(
+                    repoDir,
+                    tmp,
+                    n++,
+                    {
+                      baseBuf: b ? readBlob(repoDir, b.sha, { env, _git }) : Buffer.alloc(0),
+                      tipBuf: readBlob(repoDir, t.sha, { env, _git }),
+                      oursBuf: readBlob(repoDir, sha, { env, _git }),
+                    },
+                    { env, _git },
+                  );
+                  if (r.conflict) {
+                    conflict.push(path);
+                    continue;
+                  }
+                  sha = hashBlob(repoDir, r.merged, { env, _git, path, filters: false });
+                  merged.push(path);
+                }
+                const mode = t?.mode || '100644';
                 _git(
                   repoDir,
-                  ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', rawTree, tree],
-                  { env },
-                ),
-              )
-                .split('\0')
-                .filter(Boolean);
-        const tipTree = tip
-          ? String(_git(repoDir, ['rev-parse', `${tip}^{tree}`], { env })).trim()
-          : EMPTY_TREE_SHA;
-        if (tip && tree === tipTree) {
-          close('done');
-          return { ok: true, noop: true, sha: tip, attempts: attempt, merged, formatted };
-        }
-        const sha = String(
-          _git(repoDir, ['commit-tree', tree, ...(tip ? ['-p', tip] : []), '-m', fullMsg], { env }),
-        ).trim();
-        // 6. CAS push: the lease refuses a moved ref, so the non-fast-forward property holds.
-        // Bounded: a hung push is killed with its tree after `pushTimeoutMs`.
-        try {
-          boundedGitWithLockRetry(
-            repoDir,
-            [
-              'push',
-              `--force-with-lease=refs/heads/${ref}:${tip || ''}`,
-              'origin',
-              `${sha}:refs/heads/${ref}`,
-            ],
-            { env, _git, timeoutMs: pushTimeoutMs, _killTree },
+                  idx(['update-index', '--add', '--cacheinfo', `${mode},${sha},${path}`]),
+                  {
+                    env: idxEnv,
+                  },
+                );
+              }
+            },
+            `paths=${paths.length}`,
           );
-        } catch (e) {
-          if (e?.code === COORD_CHECKOUT_TIMEOUT) {
-            // A killed push is ambiguous: the commit may have reached origin before the kill. Ask.
-            try {
-              assertPushReachedOrigin(repoDir, ref, env, { _git, sha, label: who });
-            } catch (verifyErr) {
+          if (conflict.length) {
+            close('error', { errorClass: 'conflict' });
+            return { ok: false, conflict, tip, attempts: attempt };
+          }
+          // 5. tree + commit
+          const rawTree = _phase('publish.writeTree', () =>
+            String(_git(repoDir, idx(['write-tree']), { env: idxEnv })).trim(),
+          );
+          // Record stores carry their own serialized policy and preserve imported source bytes.
+          // Repository publications retain the committed-tree formatter by default.
+          const tree = preserveFormatting
+            ? rawTree
+            : formatTree(repoDir, { tree: rawTree, base: tip || EMPTY_TREE_SHA, paths });
+          const formatted =
+            tree === rawTree
+              ? []
+              : String(
+                  _git(
+                    repoDir,
+                    ['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', rawTree, tree],
+                    { env },
+                  ),
+                )
+                  .split('\0')
+                  .filter(Boolean);
+          const tipTree = tip
+            ? String(_git(repoDir, ['rev-parse', `${tip}^{tree}`], { env })).trim()
+            : EMPTY_TREE_SHA;
+          if (tip && tree === tipTree) {
+            close('done');
+            return { ok: true, noop: true, sha: tip, attempts: attempt, merged, formatted };
+          }
+          const sha = _phase('publish.commit', () =>
+            String(
+              _git(repoDir, ['commit-tree', tree, ...(tip ? ['-p', tip] : []), '-m', fullMsg], {
+                env,
+              }),
+            ).trim(),
+          );
+          // 6. CAS push: the lease refuses a moved ref, so the non-fast-forward property holds.
+          // Bounded: a hung push is killed with its tree after `pushTimeoutMs`.
+          try {
+            _phase('publish.push', () =>
+              boundedGitWithLockRetry(
+                repoDir,
+                [
+                  'push',
+                  `--force-with-lease=refs/heads/${ref}:${tip || ''}`,
+                  'origin',
+                  `${sha}:refs/heads/${ref}`,
+                ],
+                { env, _git, timeoutMs: pushTimeoutMs, _killTree },
+              ),
+            );
+          } catch (e) {
+            if (e?.code === COORD_CHECKOUT_TIMEOUT) {
+              // A killed push is ambiguous: the commit may have reached origin before the kill. Ask.
+              try {
+                assertPushReachedOrigin(repoDir, ref, env, { _git, sha, label: who });
+              } catch (verifyErr) {
+                const err = new Error(
+                  `${who}: push of ${sha.slice(0, 9)} to origin/${ref} did not finish within ` +
+                    `${Math.round(pushTimeoutMs / 1000)}s and was killed, and origin does not carry ` +
+                    `it. Nothing was published; re-run once the network to origin is healthy.`,
+                );
+                err.pushTimeout = true;
+                err.cause = verifyErr;
+                throw err;
+              }
+              close('done');
+              return { ok: true, sha, attempts: attempt, merged, formatted };
+            }
+            // 7. a permanent refusal surfaces at once; a lease / non-ff rejection rebuilds from the
+            // fetch; anything else surfaces
+            if (isPermanentPushRefusal(e)) {
               const err = new Error(
-                `${who}: push of ${sha.slice(0, 9)} to origin/${ref} did not finish within ` +
-                  `${Math.round(pushTimeoutMs / 1000)}s and was killed, and origin does not carry ` +
-                  `it. Nothing was published; re-run once the network to origin is healthy.`,
+                `${who}: origin refused the push to ${ref} and a retry cannot change that ` +
+                  `(not contention): ${errText(e).trim()}`,
               );
-              err.pushTimeout = true;
-              err.cause = verifyErr;
+              err.pushRefused = true;
+              err.cause = e;
               throw err;
             }
-            close('done');
-            return { ok: true, sha, attempts: attempt, merged, formatted };
+            if (!isNonFastForward(e) && !isStaleInfo(e)) throw e;
+            lastErr = e;
+            continue;
           }
-          // 7. a permanent refusal surfaces at once; a lease / non-ff rejection rebuilds from the
-          // fetch; anything else surfaces
-          if (isPermanentPushRefusal(e)) {
-            const err = new Error(
-              `${who}: origin refused the push to ${ref} and a retry cannot change that ` +
-                `(not contention): ${errText(e).trim()}`,
-            );
-            err.pushRefused = true;
-            err.cause = e;
-            throw err;
-          }
-          if (!isNonFastForward(e) && !isStaleInfo(e)) throw e;
-          lastErr = e;
-          continue;
+          // 8. prove origin carries the pinned sha (never trust a local push exit alone)
+          _phase('publish.verifyPush', () =>
+            assertPushReachedOrigin(repoDir, ref, env, { _git, sha, label: who }),
+          );
+          close('done');
+          return { ok: true, sha, attempts: attempt, merged, formatted };
+        } finally {
+          releaseTurn?.();
         }
-        // 8. prove origin carries the pinned sha (never trust a local push exit alone)
-        assertPushReachedOrigin(repoDir, ref, env, { _git, sha, label: who });
-        close('done');
-        return { ok: true, sha, attempts: attempt, merged, formatted };
       }
     } finally {
       try {
@@ -3589,8 +4481,9 @@ export function publishToRef({
       }
     }
     const err = new Error(
-      `${who}: push to origin/${ref} still rejected after ${attempts} attempts — origin kept ` +
-        `advancing. Transient contention; re-run.`,
+      `${who}: push to origin/${ref} still rejected after ${lastAttempt} attempts` +
+        (deadlineMs > 0 ? ` over ${Math.round((_now() - startedAt) / 1000)} s` : '') +
+        ` — origin kept advancing. Transient contention; re-run.`,
     );
     err.cause = lastErr;
     err.publishExhausted = true;

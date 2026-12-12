@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { planIdOfRowSlug } from './board-lib.mjs';
 // plan 3967: the ONE stampable lane value + its vocabulary constant — never a second `'fast'`
 // literal here that could drift from the stamp reader/writer.
-import { LANE_FAST } from './read-plan-stamps.mjs';
+import { LANE_FAST, readHeartbeatRunAnchor } from './read-plan-stamps.mjs';
 
 import { slugFromBranch } from './redgreen-lib.mjs';
 import {
@@ -133,10 +133,29 @@ export function reviewRoundsRef(planId) {
   return `refs/review-rounds/${planId}`;
 }
 
-export function readLaunchCount(repoRoot, planId) {
-  const ref = reviewRoundsRef(planId);
-  if (!currentRefValue(repoRoot, ref)) return 0;
-  return countRevision(repoRoot, ref);
+// Resolve once per operation; an anchor-read failure must retain the lifetime cap.
+function runAnchor(
+  repoRoot,
+  planId,
+  { anchor, readHeartbeatRunAnchorFn = readHeartbeatRunAnchor } = {},
+) {
+  try {
+    const value = anchor ?? readHeartbeatRunAnchorFn(planId, repoRoot);
+    return value?.heartbeat && Number.isFinite(Date.parse(value.windowStart))
+      ? value
+      : { heartbeat: value?.heartbeat ?? false, windowStart: null };
+  } catch {
+    return { heartbeat: false, windowStart: null };
+  }
+}
+
+export function readLaunchCount(repoRoot, planId, options = {}) {
+  const anchor = runAnchor(repoRoot, planId, options);
+  if (!anchor.windowStart) {
+    const ref = reviewRoundsRef(planId);
+    return currentRefValue(repoRoot, ref) ? countRevision(repoRoot, ref) : 0;
+  }
+  return readLedgerBodies(repoRoot, planId, anchor).length;
 }
 
 export function effectiveLaunchFloor(ledgerCount, markerRoundFloor = 0) {
@@ -151,8 +170,16 @@ export function effectiveLaunchFloor(ledgerCount, markerRoundFloor = 0) {
 // `past-cap-reason:` marker line and treats EVERYTHING after it (to end of body) as the reason
 // text; a `review-identity:` line placed after that marker would be swallowed into the reason
 // instead of being read back as an identity.
-function launchCommitMessage({ ordinal, branch, timestamp, pastCapReason, identityKey }) {
+function launchCommitMessage({
+  ordinal,
+  branch,
+  timestamp,
+  pastCapReason,
+  identityKey,
+  denied = false,
+}) {
   let message = `review-launch:${ordinal}\n` + `branch:${branch}\n` + `launched-at:${timestamp}`;
+  if (denied) message += '\ndenied:true';
   if (identityKey) {
     message += `\nreview-identity:${identityKey}`;
   }
@@ -186,15 +213,24 @@ export function ledgerEntryIdentityKey(body) {
 // name, a raw sha, or null/falsy for an empty ledger. `git log` accepts a raw sha exactly like a
 // ref name, so this same reader serves both the "current ref tip" public API below AND
 // recordLaunch's per-CAS-attempt snapshot (finding D2/00f90c: one read, derives both signals).
-function ledgerBodiesForRevision(repoRoot, revision) {
+function ledgerBodiesForRevision(repoRoot, revision, anchor = {}) {
   if (!revision) return [];
   // %x00 between entries: a commit body can itself contain blank lines, so a newline-based
   // split cannot tell "end of this entry" from "blank line inside it".
   const raw = runGit(repoRoot, ['log', '--format=%B%x00', revision]);
   return raw
     .split('\0')
+    .slice(0, -1)
     .map((body) => body.replace(/^\n+/, '').replace(/\n+$/, ''))
-    .filter((body) => body.length > 0);
+    .filter((body) => body.length > 0 || anchor.windowStart)
+    .filter((body) => {
+      if (!anchor.windowStart) return true;
+      const metadata = body.split('\npast-cap-reason:')[0];
+      const timestamp = metadata.match(/^launched-at:(.*)$/m)?.[1]?.trim();
+      const instant = timestamp ? Date.parse(timestamp) : NaN;
+      // Missing or malformed metadata cannot make a launch disappear.
+      return !Number.isFinite(instant) || instant >= Date.parse(anchor.windowStart);
+    });
 }
 
 function ledgerEntryPastCapReason(body) {
@@ -224,6 +260,7 @@ export function recordLaunch(
     launchFloor = 0,
     pastCapReason,
     identityKey,
+    beforeCharge,
     // plan 3967 fix round 1 (findings 8/9/10/13/14): defaults to `null` so every pre-existing
     // caller (this file's own tests included) that never passes it keeps its EXACT default-cap
     // behaviour — `isPastCap(ordinal, null) === isPastCap(ordinal)` numerically. Threaded into
@@ -232,17 +269,21 @@ export function recordLaunch(
     // (round 5) — the gap the six findings above all named the same way: the ledger path
     // (`recordLaunch`) stayed lane-blind even after `isPastCap` itself learned the `lane` arg.
     lane = null,
+    anchor,
+    readHeartbeatRunAnchorFn,
     _beforeUpdate,
     _sleep = sleepSync,
     _maxAttempts = MAX_CAS_ATTEMPTS,
   } = {},
 ) {
   const ref = reviewRoundsRef(planId);
+  const window = runAnchor(repoRoot, planId, { anchor, readHeartbeatRunAnchorFn });
   let lastError;
 
   for (let attempt = 0; attempt < _maxAttempts; attempt++) {
     const oldSha = currentRefValue(repoRoot, ref);
-    const oldCount = oldSha ? countRevision(repoRoot, oldSha) : 0;
+    const bodies = window.windowStart ? ledgerBodiesForRevision(repoRoot, oldSha, window) : null;
+    const oldCount = bodies ? bodies.length : oldSha ? countRevision(repoRoot, oldSha) : 0;
 
     // plan 3757: key the round-cap ledger on the REVIEW IDENTITY, not on invocation count.
     // Resuming a review whose (range, end sha) — the SAME identity `gpt-review.mjs` fingerprints
@@ -252,8 +293,14 @@ export function recordLaunch(
     // commit, no ref update, and (since this returns before the ordinal/isPastCap check below)
     // no risk of a resume alone tripping the cap — the plan-3632 symptom this closes.
     if (identityKey && oldSha) {
-      const newestBody = ledgerBodiesForRevision(repoRoot, oldSha)[0];
-      if (newestBody && ledgerEntryIdentityKey(newestBody) === identityKey) {
+      const newestBody = bodies
+        ? bodies[0]
+        : runGit(repoRoot, ['log', '-1', '--format=%B', oldSha]);
+      if (
+        newestBody &&
+        !newestBody.split('\npast-cap-reason:')[0].split('\n').includes('denied:true') &&
+        ledgerEntryIdentityKey(newestBody) === identityKey
+      ) {
         // plan 3757 fix round 1 (gpt-review keys 624ddf / 5b9a8e): report the FLOOR-ADJUSTED
         // ordinal, not the raw ledger count. `effectiveLaunchFloor` is the same clamp the normal
         // path applies one block below; skipping it here would let a resume silently un-apply a
@@ -289,10 +336,10 @@ export function recordLaunch(
     // pre-existing "at cap, no --past-cap at all" denial is a DIFFERENT, deliberately-recorded
     // case decided by the caller from the returned ordinal — untouched by this). Only bother
     // reading the ledger at all once this launch is actually past the cap — the common case
-    // (ordinals 1..AT_CAP_ROUND) never pays for it.
+    // (ordinals 1..AT_CAP_ROUND) never needs the escape-state calculation.
     if (isPastCap(ordinal, lane)) {
       const { consecutiveEscapes, lastExit } = escapeStateFromBodies(
-        ledgerBodiesForRevision(repoRoot, oldSha),
+        bodies ?? ledgerBodiesForRevision(repoRoot, oldSha),
       );
       if (
         pastCapEscapeDecision({
@@ -307,14 +354,32 @@ export function recordLaunch(
       }
     }
 
+    // The runner's brief denial is decided before any ledger write. Plain cap denials
+    // still write below and are decided by the caller from the returned ordinal.
+    const refusal = beforeCharge?.({ ordinal });
+    if (refusal) return { ...refusal, ordinal };
+
     let newSha = oldSha;
-    for (let currentOrdinal = oldCount + 1; currentOrdinal <= ordinal; currentOrdinal += 1) {
+    // Ledger identities stay monotonic across runs; the returned round is windowed.
+    const lifetimeCount = window.windowStart && oldSha ? countRevision(repoRoot, oldSha) : oldCount;
+    const ledgerOrdinal = lifetimeCount + ordinal - oldCount;
+    for (
+      let currentOrdinal = lifetimeCount + 1;
+      currentOrdinal <= ledgerOrdinal;
+      currentOrdinal += 1
+    ) {
       const message = launchCommitMessage({
         ordinal: currentOrdinal,
+        // Ordinary cap denials already consumed a round before this change. Keep
+        // that accounting, but never authorize a resume of a denied identity.
+        denied:
+          currentOrdinal === ledgerOrdinal &&
+          isPastCap(ordinal, lane) &&
+          !validatePastCapReason(pastCapReason).accepted,
         branch,
         timestamp: new Date().toISOString(),
-        identityKey: currentOrdinal === ordinal ? identityKey : null,
-        pastCapReason: currentOrdinal === ordinal ? pastCapReason : null,
+        identityKey: currentOrdinal === ledgerOrdinal ? identityKey : null,
+        pastCapReason: currentOrdinal === ledgerOrdinal ? pastCapReason : null,
       });
       const commitArgs = ['commit-tree', EMPTY_TREE_SHA];
       if (newSha) commitArgs.push('-p', newSha);
@@ -365,15 +430,23 @@ export function capDenialMessage({
   pastCapFlagName,
   consecutiveEscapes,
   lane = null,
+  repoRoot = process.cwd(),
+  anchor,
+  readHeartbeatRunAnchorFn,
 }) {
+  const { windowStart } = runAnchor(repoRoot, planId, { anchor, readHeartbeatRunAnchorFn });
+  const previousRun = windowStart
+    ? new Date(Date.parse(windowStart) - 86400000).toISOString().slice(0, 10)
+    : null;
+  const windowNote = previousRun ? `Counting launches since the ${previousRun} run.\n` : '';
   const laneNote =
     lane === LANE_FAST
-      ? `plan ${planId} is \`lane: fast\`: one review round, then park the rest with ` +
-        `\`scripts/park-review-findings.mjs\`.\n`
+      ? `plan ${planId} is \`lane: fast\`: one review round; that round's end already parked the ` +
+        `rest (retry a failed park with \`scripts/park-review-findings.mjs\`).\n`
       : '';
   const header =
     `review-round cap: denying launch ${launchOrdinal} for plan ${planId}; ` +
-    `local launch ledger: ${reviewRoundsRef(planId)}.\n${laneNote}`;
+    `local launch ledger: ${reviewRoundsRef(planId)}.\n${laneNote}${windowNote}`;
   // plan 3618: a SECOND consecutive `run:` denial gets its own wording — the ordinary at-cap
   // message still offers "escape with --past-cap", which is exactly the escape this denial
   // exists to close. `consecutiveEscapes` here is the INCLUSIVE count (this attempt counted).
@@ -414,29 +487,20 @@ export function capDenialMessage({
 // recordLaunch's own in-CAS decision uses (finding 00f90c: one read, both signals, one
 // implementation). `recordLaunch` itself never calls these — it reads its OWN oldSha snapshot
 // directly, which is what keeps its decision atomic with the CAS (finding D2).
-function readLedgerBodies(repoRoot, planId) {
+function readLedgerBodies(repoRoot, planId, anchor) {
   const ref = reviewRoundsRef(planId);
-  return currentRefValue(repoRoot, ref) ? ledgerBodiesForRevision(repoRoot, ref) : [];
+  return currentRefValue(repoRoot, ref) ? ledgerBodiesForRevision(repoRoot, ref, anchor) : [];
 }
 
 // plan 3618 round 2 (R3, findings 72779b/4ab4b6/90a435): the ONE combined read — both signals
-// from ONE ledger walk. `readConsecutiveEscapes`/`lastEscapeExit` below are now thin wrappers
-// over this, kept (and still independently callable/injectable) because existing callers and
-// tests already depend on the two names; a caller that wants BOTH signals should call this
-// instead of both wrappers, which would otherwise re-walk the ledger once per wrapper.
-export function readEscapeState(repoRoot, planId) {
-  return escapeStateFromBodies(readLedgerBodies(repoRoot, planId));
-}
-
-// The number of TRAILING ledger entries (newest backwards) that carry a past-cap-reason.
-export function readConsecutiveEscapes(repoRoot, planId) {
-  return readEscapeState(repoRoot, planId).consecutiveEscapes;
-}
-
-// The exit prefix ('run' / 'simplify' / 'park') of the ledger's newest entry, or null when the
-// ledger is empty or its newest entry did not escape.
-export function lastEscapeExit(repoRoot, planId) {
-  return readEscapeState(repoRoot, planId).lastExit;
+// from ONE ledger walk: `consecutiveEscapes` is the number of TRAILING ledger entries (newest
+// backwards) that carry a past-cap-reason; `lastExit` is the exit prefix ('run' / 'simplify' /
+// 'park') of the newest entry, or null when the ledger is empty or its newest entry did not
+// escape. (plan 5742 B1 deleted the two one-signal wrappers with their last caller.)
+export function readEscapeState(repoRoot, planId, options = {}) {
+  return escapeStateFromBodies(
+    readLedgerBodies(repoRoot, planId, runAnchor(repoRoot, planId, options)),
+  );
 }
 
 // The ONE deny predicate for "a second consecutive run: escape" — both callers
@@ -469,10 +533,9 @@ export function pastCapEscapeDecision({
 // intact, which is what let a malformed token still parse as a (wrong) plan branch before.
 
 // plan 3618 finding D3: ONE base-ref chain, matching the Workflow scope phase's own step-a
-// verbatim (`.claude/workflows/sonnet-review.js`: "'git merge-base origin/master HEAD' (fall
+// verbatim (`.claude/workflows/claude-review.js`: "'git merge-base origin/master HEAD' (fall
 // back to the upstream branch, then 'main', then 'HEAD~1' if origin/master is unavailable)") —
-// never local `master` bare (branch-hygiene.md: "never local master — it carries other
-// sessions' unpushed commits"; `origin/master` here IS the remote-tracking ref, not the local
+// never local `master` bare (a local master can carry commits origin does not have; `origin/master` here IS the remote-tracking ref, not the local
 // branch). Each candidate must ALSO have a usable merge base with HEAD (finding 3b89eb) — a
 // ref that merely exists but shares no history with this checkout must not win.
 const BASE_REF_CANDIDATES = ['origin/master', '@{upstream}', 'main', 'HEAD~1'];
@@ -566,7 +629,7 @@ export function hasTrackedChanges(cwd, runGitFn) {
 // this checkout's own history (routine in an actively-landing shared repo: local `master` lags a
 // freshly fetched `origin/master`), the diff is non-empty purely from origin's LATER, unrelated
 // commits, even though `revSpec` carries none of its own work. The Workflow's own reviewed diff
-// is always `merge-base(origin/master, HEAD)..HEAD` (`.claude/workflows/sonnet-review.js` step
+// is always `merge-base(origin/master, HEAD)..HEAD` (`.claude/workflows/claude-review.js` step
 // a), never a raw two-dot compare — so this must diff from that SAME merge-base, not from
 // `baseRef`'s tip. A `merge-base` failure (no common ancestry at all) degrades to "no committed
 // diff" here rather than throwing — same fail-open spirit as every other seam in this resolver.
@@ -869,7 +932,7 @@ function shellQuote(value) {
 }
 
 // ─── CLI: resolve-target-branch (plan 3618, addendum item A) ──────────────────────────────
-// `.claude/workflows/sonnet-review.js` is prompt text, not code that runs in this process, so
+// `.claude/workflows/claude-review.js` is prompt text, not code that runs in this process, so
 // it cannot import resolveReviewTargetBranch directly — this is its one sanctioned way to call
 // the SAME resolver the guard hook uses instead of hand-rolling its own worktree hunt in prose.
 // Only the no-explicit-token shape is exposed here: the Workflow's explicit-TARGET path builds
@@ -882,7 +945,7 @@ function runResolveTargetBranchCli(argv) {
   const cwdIndex = argv.indexOf('--cwd');
   const cwd = cwdIndex === -1 ? process.cwd() : (argv[cwdIndex + 1] ?? process.cwd());
   // plan 3618 round 3 finding fb87ce: an optional --base <sha>, passed by the Workflow's
-  // recovery step (via `.claude/workflows/sonnet-review.js`, step f) as step a's ALREADY-
+  // recovery step (via `.claude/workflows/claude-review.js`, step f) as step a's ALREADY-
   // resolved BASE_REF sha — reused verbatim (see `resolveReviewTargetBranch`'s `baseRefOverride`
   // header) rather than re-resolved here, which the declined finding d49ff6 also happens to make
   // cheaper on the recovery path (no fresh `rev-parse`/`merge-base` chain).
@@ -900,17 +963,20 @@ function runResolveTargetBranchCli(argv) {
   process.stdout.write(JSON.stringify(result ?? { status: 'none' }));
 }
 
-if (
-  process.argv[1] &&
-  fileURLToPath(import.meta.url) === process.argv[1] &&
-  process.argv[2] === 'resolve-target-branch'
-) {
+// Entry point (plan 4061 T2): the CLI body as an exported function, so a closure move can call it.
+export function main(argv = process.argv.slice(2)) {
+  if (argv[0] !== 'resolve-target-branch') return;
   try {
-    runResolveTargetBranchCli(process.argv.slice(3));
+    runResolveTargetBranchCli(argv.slice(1));
   } catch (error) {
     process.stderr.write(
       `review-round-cap: resolve-target-branch failed: ${error?.message || error}\n`,
     );
     process.exitCode = 1;
   }
+}
+
+// CLI only (not when imported by tests).
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  main();
 }

@@ -42,6 +42,7 @@ import {
   lsRemoteTimed,
   derivedReadTimeoutMs,
   boundedGit,
+  treeReaderAt,
 } from './coord-git.mjs';
 import { coordRef } from './coord-refs.mjs';
 import { randomUUID } from 'node:crypto';
@@ -51,7 +52,6 @@ import { formatContents } from './format-transform.mjs';
 import {
   parsePlanMeta,
   readFrontmatterSummary,
-  specReviewGateError,
   upsertFrontmatterKey,
   escapeRegex,
   PLAN_FILENAME_RX,
@@ -59,7 +59,6 @@ import {
   SEED_BANNER_RX,
   H1_RX,
   spliceAtMatch,
-  assertEvidenceFloorOk,
   cloudExecUnstampedWarning,
   priorityStampProblem,
   priorityStampFixHint,
@@ -72,7 +71,13 @@ import {
 // (stampPromotedStatus) so the two can never drift into disagreeing about one body.
 import { statusTokenForStage, readStatusState, setStatusToken } from './plan-body-state.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
-import { readyCostBannerError } from './plan-cost-banner.mjs';
+import {
+  admissionBlockers,
+  readPlanRecord,
+  ADMISSION_GATE_ORDER,
+  epicKeyProblem,
+} from './plan-record.mjs';
+import { EPIC_STATUSES, listEpicFiles, parseEpicFile } from './epic-file.mjs';
 // Review fix round (4071 T2, one config snapshot per claim): a thin counting-testable seam
 // over loadCoordConfig(mainDir) — buildClaimOps resolves the ONE config load a claim needs
 // through this function, and doClaim reuses buildClaimOps's own resolved `planCategories`
@@ -1029,6 +1034,8 @@ export function buildClaimOps(mainDir, flags, config) {
     // could otherwise let category validation (here) and the evidence-floor gate (doClaim)
     // disagree about the SAME invocation's policy.
     planCategories,
+    // plan 6860: the epic-key switch, from the same ONE config read.
+    requireEpicKey: resolvedConfig.requireEpicKey === true,
     // R5: exposed so doClaim can run the evidence-floor gate itself, AFTER the idempotent
     // re-claim short-circuit — see the R5 comment above this function's evidence-flag handling.
     mintFolder,
@@ -1057,7 +1064,12 @@ export function buildClaimOps(mainDir, flags, config) {
 // ALREADY-LOADED snapshot (review fix round 2, finding 65b196) that this call passes straight
 // through to buildClaimOps instead of letting it load one of its own — see buildClaimOps' own
 // comment on the parameter for why `main()` needs to resolve one before flags even exist.
-export async function doClaim(mainDir, flags, config) {
+export async function doClaim(
+  mainDir,
+  flags,
+  config,
+  { readOpenEpics = readOpenEpicsAtOrigin } = {},
+) {
   const ops = buildClaimOps(mainDir, flags, config);
   // plan 4071 (T2/D1/D2): evidenceGated comes from coord.config.json's
   // planCategories.evidenceGated (core default `[]` — no category gated) rather than the
@@ -1133,41 +1145,64 @@ export async function doClaim(mainDir, flags, config) {
     // buildClaimOps so it runs AFTER the idempotent-re-claim short-circuit just above (an
     // already-filed `evidence: latent` plan re-claims as a clean no-op, exactly like every other
     // claim path already treats a re-claim, instead of being wrongly refused).
-    assertEvidenceFloorOk(
-      READY_FOLDER,
-      ops.planBody,
-      ops.placeholderBasename,
-      planCategories.evidenceGated,
-      'next-plan-id',
-    );
-    const msg = readyCostBannerError(
-      `${ops.category}-${ops.slug}.md`,
-      ops.planBody,
-      'next-plan-id: a --ready mint requires a parseable 💰 Cost forecast banner in the plan ' +
-        'body (it enters ready/, which the autonomous drain reads and lint-plan-cost-forecast ' +
-        'gates repo-wide). Add one, then re-mint:',
-    );
-    if (msg) throw new Error(msg);
-    // plan 1292 bugfix: `claim --ready` used to skip the stage/specReview gate entirely —
-    // move-plan.mjs's assertSpecReviewOk only runs on a pending-approval/ → ready/ PROMOTE, so a
-    // `--ready` mint went straight into ready/ with a fresh `stage: stub` (ensureStageFrontmatter
-    // always stamps that unless the --body already carries a `stage`/`specReview` key) and NO
-    // spec-pass had ever challenged it — an unreviewed stub the autonomous drain could pick up
-    // immediately. Run the SAME shared gate move-plan uses, against the FINAL stamped body
-    // (ops.planBody, post ensureStageFrontmatter/ensureSummaryFrontmatter), so a bare `--ready`
-    // mint now refuses just like a bare promote would.
-    const specMsg = specReviewGateError(
-      `${ops.category}-${ops.slug}.md`,
-      ops.planBody,
-      'next-plan-id: refusing a --ready mint —',
-    );
-    if (specMsg)
+    // plan 5730: the three ready/ gates this mint runs (and ONLY these three) come from the one
+    // lane-admission predicate, asked one gate at a time in this mint's own order (evidence floor,
+    // cost banner, spec review) so the first refusal is the one it has always printed. The
+    // evidence floor names the placeholder basename; the other two the real one.
+    const askGate = (code, basename, extra) => {
+      const [b] = admissionBlockers(readPlanRecord(ops.planBody, { basename }), {
+        to: READY_FOLDER,
+        skip: ADMISSION_GATE_ORDER.filter((c) => c !== code),
+        ...extra,
+      });
+      return b ?? null;
+    };
+    const evidenceBlock = askGate('evidence-floor', ops.placeholderBasename, {
+      evidenceGated: planCategories.evidenceGated,
+      label: 'next-plan-id',
+    });
+    if (evidenceBlock) throw Object.assign(new Error(evidenceBlock.message), { fatal: true });
+    const realName = `${ops.category}-${ops.slug}.md`;
+    const bannerBlock = askGate('cost-banner', realName, {
+      costBannerIntro:
+        'next-plan-id: a --ready mint requires a parseable 💰 Cost forecast banner in the plan ' +
+        'body (it enters ready/, where the autonomous drain pauses on a missing banner). ' +
+        'Add one, then re-mint:',
+    });
+    if (bannerBlock) throw new Error(bannerBlock.message);
+    // plan 1292 bugfix: `claim --ready` used to skip the stage/specReview gate entirely, so a
+    // bare `--ready` mint went straight into ready/ as an unreviewed stub the drain could pick
+    // up. Run the shared gate against the FINAL stamped body (ops.planBody).
+    const specBlock = askGate('spec-review', realName, {
+      specReviewIntro: 'next-plan-id: refusing a --ready mint —',
+    });
+    if (specBlock)
       throw new Error(
-        `${specMsg} Mint to the default (pending-approval/) instead and promote via move-plan ` +
-          `after /spec-pass.`,
+        `${specBlock.message} Mint to the default (pending-approval/) instead and promote via ` +
+          `move-plan after /spec-pass.`,
       );
+    // plan 6580 (review round 1): a plan that waits only for the operator's yes (cloudExec:
+    // false, rubric [6-yes]) never enters ready/ by a mint either; it is minted to the default
+    // folder and parked in waiting-operator/, where the yes is given.
+    const yesBlock = askGate('operator-yes', realName);
+    if (yesBlock)
+      throw new Error(
+        `next-plan-id: refusing a --ready mint — ${yesBlock.message} Mint to the default ` +
+          '(pending-approval/) instead.',
+      );
+    // plan 6860: with the repo's switch on, a --ready mint names its epic or says `none`, like a
+    // move into ready/ from pending-approval/. A mint has no lane to come from, so it is judged.
+    const epicBlock = askGate('epic-key', realName, { requireEpicKey: ops.requireEpicKey });
+    if (epicBlock) throw new Error(`next-plan-id: refusing a --ready mint — ${epicBlock.message}`);
   }
   const result = await allocatePlanId(ops);
+  // plan 6860: a fresh mint into pending-approval/ with the switch on and no legal `epic:` key
+  // still succeeds; one warning names the open epics so the author can pick. WARN only.
+  if (ops.requireEpicKey && flags.mintFolder !== READY_FOLDER) {
+    const epic = readPlanRecord(ops.planBody).epic;
+    if (epic === null || epicKeyProblem(epic))
+      console.error(epicKeyMintWarning(result.id, epic, readOpenEpics, mainDir));
+  }
   if (flags.mintFolder === READY_FOLDER) {
     // Plan 2973 fix round 2 (review): a `--ready` mint writes DIRECTLY into ready/ — a FOURTH
     // ready/-entry point the cloudExecUnstampedWarning composer's three original call sites
@@ -1202,6 +1237,43 @@ export async function doClaim(mainDir, flags, config) {
     }
   }
   return result;
+}
+
+// plan 6860: the open epics as named on origin/master, read through plan 6858's own parser.
+// Throws when the tip or the folder cannot be read; the caller turns that into the warning's
+// "could not read" line, never into a failed mint.
+export function readOpenEpicsAtOrigin(mainDir) {
+  const sha = git(mainDir, ['rev-parse', 'origin/master']).trim();
+  const { files, problems } = listEpicFiles(treeReaderAt(mainDir, sha));
+  const unreadable = problems.find((p) => p.kind === 'unreadable-folder');
+  if (unreadable) throw new Error(unreadable.detail ?? unreadable.message ?? 'unreadable folder');
+  return files
+    .filter((f) => {
+      // review 995566: the same rule as epics-view: a missing or unrecognised status reads as open
+      const status = parseEpicFile(f.text, { basename: `${f.slug}.md` }).frontmatter?.status;
+      return (status && EPIC_STATUSES.includes(status) ? status : 'open') === 'open';
+    })
+    .map((f) => f.slug)
+    .sort();
+}
+
+export function epicKeyMintWarning(id, epic, readOpenEpics, mainDir) {
+  const why =
+    epic === null
+      ? 'has no `epic:` key'
+      : `has a malformed \`epic:\` key (${epicKeyProblem(epic)})`;
+  let listing;
+  try {
+    const open = readOpenEpics(mainDir);
+    listing = open.length ? `Open epics: ${open.join(', ')}.` : 'No epic is open on origin/master.';
+  } catch (e) {
+    listing = `The open epics could not be read from origin/master (${e.message}), so none are listed.`;
+  }
+  return (
+    `next-plan-id: WARN — plan ${id} ${why}. It is refused at its move into ready/ until it names ` +
+    `an epic or says \`none\`. ${listing} Set it with: node scripts/edit-plan.mjs ${id} --set ` +
+    'epic=<slug>   (or --set epic=none)'
+  );
 }
 
 // plan 1022 (A), reworded by plan 1371 (D2/D4/D9): a loud banner printed (to STDERR —

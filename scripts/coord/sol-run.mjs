@@ -8,7 +8,7 @@
 // (INTERNAL_ERROR) = the wrapper could not start or supervise the child.
 //
 // Usage:
-//   node scripts/sol-run.mjs --model gpt-6.1-sol --sandbox danger-full-access \
+//   node scripts/sol-run.mjs --model gpt-6.2-sol --sandbox danger-full-access \
 //     --cwd <worktree> --prompt-file <prompt.txt> --log <dispatch.log>
 // Optional: --quiet-min 10 (default), --max-resumes 3, --sessions-dir <dir>.
 
@@ -31,6 +31,7 @@ import {
   ensureCodexBootstrap,
   resolveCodexAccount,
   resolveCodexBin,
+  stripApiKeys,
 } from './codex-transport.mjs';
 import {
   confirmTreeDead,
@@ -346,7 +347,7 @@ async function superviseChild(options, resume, sessionId, log) {
   if (resume) log.write(`sol-run: resume target ${sessionId ?? '--last'}\n`);
   const child = spawnWithTreeKill(invocation.command, invocation.args, {
     cwd: options.cwd,
-    env: options.codexAccount?.env,
+    env: stripApiKeys(options.codexAccount?.env ?? process.env),
     stdio: [invocation.input == null ? 'ignore' : 'pipe', 'pipe', 'pipe'],
   });
   if (invocation.input != null) {

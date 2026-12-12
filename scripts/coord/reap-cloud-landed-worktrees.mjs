@@ -12,9 +12,16 @@ import { planStatus } from './claim-plan.mjs';
 import { readQueueDoc } from './landing-queue-ref.mjs';
 import { listAllProcessRows, commandLineTargetsPath } from './coord-child-probe.mjs';
 import { pwshExe, pwshCandidates } from './pwsh-exec.mjs';
-import { recordDeferredRemoval } from './sweep-deferred-worktrees.mjs';
+import {
+  recordDeferredRemoval,
+  spawnDetachedReapRemoval,
+  spawnDetachedReapSweep,
+  reapSweepMarkerDir,
+  clearReapInflight,
+} from './sweep-deferred-worktrees.mjs';
 import { removeWorktreeDirLadder } from './land/teardown.mjs';
 import { currentPlanIo } from './plan-reader-io.mjs';
+import { fetchRetryingRefClash } from './git-fetch-retry.mjs';
 const canon = (p, platform) => {
   const s = String(p).replace(/\\/g, '/').replace(/\/+$/, '');
   return platform === 'win32' ? s.toLowerCase() : s;
@@ -86,6 +93,25 @@ export function classifyWorktrees(entries, facts) {
   });
 }
 
+// The reaper's one command runner (the parent and the detached child share it).
+const defaultRun =
+  (exec = execFileSync) =>
+  (cmd, args, extra = {}) =>
+    exec(cmd, args, {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: gitRepoIsolatedEnv({ GIT_OPTIONAL_LOCKS: '0' }),
+      maxBuffer: 32 * 1024 * 1024,
+      ...extra,
+    }).trimEnd();
+
+// plan 6924 S6: the fetch runs in the C locale with stderr piped, because the ref-clash
+// classifiers match git's English text read from the thrown error (as fetch-origin.mjs does).
+const FETCH_OPTS = {
+  stdio: ['ignore', 'pipe', 'pipe'],
+  env: gitRepoIsolatedEnv({ GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', LANG: 'C' }),
+};
+
 const safe = (fn) => {
   try {
     return fn();
@@ -98,17 +124,11 @@ export function reapCloudLandedWorktrees(
   { apply = false, deps = {}, maxRemovals = Infinity } = {},
 ) {
   const platform = deps.platform ?? process.platform;
-  const run =
-    deps.run ||
-    ((cmd, args, extra = {}) =>
-      (deps.exec || execFileSync)(cmd, args, {
-        encoding: 'utf8',
-        windowsHide: true,
-        env: gitRepoIsolatedEnv({ GIT_OPTIONAL_LOCKS: '0' }),
-        maxBuffer: 32 * 1024 * 1024,
-        ...extra,
-      }).trimEnd());
-  const git = deps.git || ((dir, args) => run('git', ['-C', dir, ...args]));
+  const run = deps.run || defaultRun(deps.exec);
+  const git = deps.git || ((dir, args, extra) => run('git', ['-C', dir, ...args], extra));
+  // plan 6924 Task 6: the removal child's own process row names the folder it was started to
+  // remove (`--remove <folder>`); it is never "another session at work" there.
+  const selfPid = deps.selfPid ?? process.pid;
   const exists = deps.exists || existsSync,
     psExe =
       deps.pwshExe ||
@@ -116,7 +136,9 @@ export function reapCloudLandedWorktrees(
   const root = join(MAIN, '.claude', 'worktrees');
   const fetchFailed =
     safe(() => {
-      git(MAIN, ['fetch', 'origin']);
+      fetchRetryingRefClash(() => git(MAIN, ['fetch', 'origin'], FETCH_OPTS), {
+        sleep: deps.sleep,
+      });
       return true;
     }) !== true;
   const entries = parseWorktreePorcelain(git(MAIN, ['worktree', 'list', '--porcelain']));
@@ -217,8 +239,9 @@ export function reapCloudLandedWorktrees(
         Array.isArray(processes)
           ? processes.filter(
               (row) =>
-                commandLineTargetsPath(row.commandLine, e.path, { platform }) ||
-                canon(row.commandLine, platform).includes(key),
+                Number(row.pid) !== selfPid &&
+                (commandLineTargetsPath(row.commandLine, e.path, { platform }) ||
+                  canon(row.commandLine, platform).includes(key)),
             )
           : null,
       );
@@ -281,13 +304,21 @@ export function reapCloudLandedWorktrees(
     }
   };
   for (const [key, e] of all) if (key.startsWith(canon(root, platform) + '/')) gather(e);
-  const rows = classifyWorktrees(entries, facts).filter((r) =>
-    canon(r.dir, platform).startsWith(canon(root, platform) + '/'),
+  // deps.onlyDir (plan 5921): the detached child re-runs the whole classification and recheck
+  // for the one dir it was handed, and acts on nothing else.
+  const only = deps.onlyDir ? canon(resolve(String(deps.onlyDir)), platform) : null;
+  const rows = classifyWorktrees(entries, facts).filter(
+    (r) =>
+      canon(r.dir, platform).startsWith(canon(root, platform) + '/') &&
+      (!only || canon(resolve(r.dir), platform) === only),
   );
   const result = {
     rows,
     removed: [],
     deferred: [],
+    // Plan 5921: the wired path hands each removal to a detached child (deps.spawnRemoval).
+    spawned: [],
+    inflight: [],
     leftForLater: 0,
     fetchFailed,
     planReadFailed: facts.planReadFailed,
@@ -299,7 +330,7 @@ export function reapCloudLandedWorktrees(
     for (const row of rows.filter((r) => r.class !== 'report-only')) {
       // Each removal takes minutes on a node_modules tree; a wired call site removes a few and
       // leaves the rest to the next run so it never blocks /cloud-land or cut-worktree for long.
-      if (result.removed.length + result.deferred.length >= maxRemovals) {
+      if (result.removed.length + result.deferred.length + result.spawned.length >= maxRemovals) {
         result.leftForLater++;
         continue;
       }
@@ -314,6 +345,25 @@ export function reapCloudLandedWorktrees(
       }
       if (!canon(resolve(row.dir), platform).startsWith(canon(resolve(root), platform) + '/'))
         throw new Error('removal target escaped worktrees root');
+      if (deps.spawnRemoval) {
+        // Plan 5921: the safety rechecks above ran here, in the parent; the child adds its own
+        // containment and registration checks and runs the same ladder.
+        try {
+          const s = deps.spawnRemoval(MAIN, { dir: row.dir, slug: row.slug, branch: row.branch });
+          row.pid = s?.pid ?? null;
+          if (s?.status === 'in-flight') result.inflight.push(row);
+          else result.spawned.push(row);
+        } catch {
+          (deps.recordDeferred || recordDeferredRemoval)(MAIN, {
+            dir: row.dir,
+            slug: row.slug,
+            branch: row.branch,
+            reason: 'cloud-landed-reap',
+          });
+          result.deferred.push(row);
+        }
+        continue;
+      }
       try {
         (deps.remove || removeWorktreeDirLadder)(MAIN, row.dir, {
           run,
@@ -336,15 +386,51 @@ export function reapCloudLandedWorktrees(
   return result;
 }
 export function reapSummary(r) {
-  return `reap: removed ${r.removed.filter((e) => e.class === 'A').length} cloud-landed worktree(s), ${r.removed.filter((e) => e.class === 'B').length} husk(s); ${r.deferred.length} deferred; ${r.rows.filter((e) => e.class === 'report-only').length} report-only${r.leftForLater ? `; ${r.leftForLater} left for a later run` : ''}${r.fetchFailed ? '; fetch failed' : ''}`;
+  const spawned = r.spawned?.length || 0,
+    inflight = r.inflight?.length || 0;
+  return `reap: removed ${r.removed.filter((e) => e.class === 'A').length} cloud-landed worktree(s), ${r.removed.filter((e) => e.class === 'B').length} husk(s); ${spawned ? `${spawned} removal(s) running detached; ` : ''}${inflight ? `${inflight} in-flight skipped; ` : ''}${r.deferred.length} deferred; ${r.rows.filter((e) => e.class === 'report-only').length} report-only${r.leftForLater ? `; ${r.leftForLater} left for a later run` : ''}${r.fetchFailed ? '; fetch failed' : ''}`;
 }
 export const WIRED_MAX_REMOVALS = 2;
+// The wired call sites (cut-worktree, /cloud-land). Plan 6099: by default the whole reap runs in
+// ONE detached child (`--sweep`), so the caller never waits on the per-worktree git reads
+// (measured 2026-11-13: one cut took 13.5 min, all but a minute of it the inline reap). A live
+// sweep makes a later call skip; a dry run (apply: false) reaps nothing and says how to list.
+// `detach: false` is the inline reap, which the detached sweep child itself runs.
 export function runReapAndReport(
   MAIN,
-  { apply = true, deps, maxRemovals = WIRED_MAX_REMOVALS } = {},
+  {
+    apply = true,
+    deps,
+    maxRemovals = WIRED_MAX_REMOVALS,
+    detach = true,
+    cwd = process.cwd(),
+    spawnSweep = spawnDetachedReapSweep,
+  } = {},
 ) {
+  if (detach) {
+    try {
+      if (!apply) {
+        process.stderr.write(
+          'reap: not run on a dry run; list candidates with `node scripts/coord/reap-cloud-landed-worktrees.mjs --dry-run`\n',
+        );
+        return null;
+      }
+      const s = spawnSweep(MAIN, { cwd });
+      if (s?.status === 'in-flight')
+        process.stderr.write(
+          `reap: a sweep is already running${s.pid ? ` (pid ${s.pid})` : ''}; not started again\n`,
+        );
+      return s;
+    } catch (e) {
+      process.stderr.write(`reap: skipped (${e.message})\n`);
+      return null;
+    }
+  }
   try {
-    const r = reapCloudLandedWorktrees(MAIN, { apply, deps, maxRemovals });
+    // Plan 5921: the wired call sites (cut-worktree, /cloud-land) never delete inline; each
+    // removal runs in a detached child. A caller may pass spawnRemoval: null for the inline path.
+    const wired = { spawnRemoval: spawnDetachedReapRemoval, cwd, ...deps };
+    const r = reapCloudLandedWorktrees(MAIN, { apply, deps: wired, maxRemovals });
     for (const row of r.removed)
       process.stderr.write(
         `reap: REMOVED ${row.dir}; untracked files: ${row.untracked.length}${row.untracked.length ? ` (${row.untracked.slice(0, 5).join(', ')}${row.untracked.length > 5 ? ', …' : ''})` : ''}; plus ignored files\n`,
@@ -356,15 +442,126 @@ export function runReapAndReport(
     return null;
   }
 }
+
+// Plan 5921: the detached child's one job. Checks that the dir sits directly under
+// <MAIN>/.claude/worktrees/ and that `git worktree list` registers it to no branch other than
+// the one the parent classified, then RE-RUNS the reaper's whole classification and removal
+// recheck for that one dir (fetch, archive, claim, queue, processes, open-file holders, tip
+// coverage) and removes it inline only if it still passes. Seconds or minutes may separate the
+// parent's recheck from this moment, so the parent's verdict alone never authorizes a delete.
+// A ladder throw records one `cloud-landed-reap` deferral (the reaper's own path; the sweep
+// re-spawns it); a refusal records nothing. The in-flight marker this child owns (`token`) is
+// cleared on every exit.
+export function removeOneDetachedTarget(MAIN, dir, opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const run = opts.run || defaultRun();
+  const exists = opts.exists || existsSync;
+  const branch = opts.branch || null;
+  const root = join(MAIN, '.claude', 'worktrees');
+  try {
+    const key = canon(resolve(String(dir)), platform),
+      rootKey = canon(resolve(root), platform) + '/';
+    const rest = key.startsWith(rootKey) ? key.slice(rootKey.length) : '';
+    if (!rest || rest.includes('/'))
+      throw new Error(`refused: ${dir} is not a directory directly under ${root}`);
+    const entries = parseWorktreePorcelain(
+      run('git', ['-C', MAIN, 'worktree', 'list', '--porcelain']),
+    );
+    const other = entries.find(
+      (e) => canon(resolve(e.path), platform) === key && (e.branch || null) !== branch,
+    );
+    if (other)
+      throw new Error(
+        `refused: ${dir} is registered to ${other.branch || 'a detached HEAD'}, not ${branch || 'no branch'}`,
+      );
+    const r = (opts.reap || reapCloudLandedWorktrees)(MAIN, {
+      apply: true,
+      maxRemovals: 1,
+      deps: {
+        ...opts.reapDeps,
+        run,
+        exists,
+        platform,
+        ...(opts.pwshExe ? { pwshExe: opts.pwshExe } : {}),
+        onlyDir: dir,
+        spawnRemoval: null,
+      },
+    });
+    const mine = (list) => (list || []).find((x) => canon(resolve(x.dir), platform) === key);
+    if (mine(r.removed)) return { status: 'removed', dir };
+    if (mine(r.deferred)) return { status: 'deferred', dir, error: 'removal ladder failed' };
+    const row = mine(r.rows);
+    return {
+      status: 'refused',
+      dir,
+      error: row
+        ? `recheck refused: ${row.reasons.join('; ') || row.class}`
+        : 'recheck refused: dir not found by the reaper',
+    };
+  } finally {
+    clearReapInflight(MAIN, dir, opts.token ?? null);
+  }
+}
+
+const flagValue = (argv, flag) => {
+  const i = argv.indexOf(flag);
+  return i === -1 ? undefined : argv[i + 1];
+};
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const common = execFileSync(
-      'git',
-      ['rev-parse', '--path-format=absolute', '--git-common-dir'],
-      { encoding: 'utf8', env: gitRepoIsolatedEnv() },
-    ).trim();
+    const common = () =>
+      execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+        encoding: 'utf8',
+        env: gitRepoIsolatedEnv(),
+      }).trim();
+    const removeDir = flagValue(process.argv, '--remove');
+    if (removeDir !== undefined) {
+      const slug = process.argv[2] && !process.argv[2].startsWith('--') ? process.argv[2] : null;
+      const stamp = () => new Date().toISOString();
+      console.log(`${stamp()} reap-child: pid ${process.pid} removing ${removeDir}`);
+      // --main: the parent's own MAIN spelling, so containment is judged on the same root.
+      const r = removeOneDetachedTarget(
+        flagValue(process.argv, '--main') || resolve(common(), '..'),
+        removeDir,
+        {
+          branch: flagValue(process.argv, '--branch') || null,
+          token: flagValue(process.argv, '--token') || null,
+          slug,
+        },
+      );
+      console.log(
+        `${stamp()} reap-child: ${r.status} ${removeDir}${r.error ? ` (${r.error}${r.status === 'deferred' ? '; cloud-landed-reap deferral recorded' : ''})` : ''}`,
+      );
+      process.exit(0);
+    }
+    if (process.argv.includes('--sweep')) {
+      // Plan 6099: the detached sweep child. It runs the wired inline reap (same cap, same
+      // detached per-dir removals, same safety checks) and always clears the sweep marker it
+      // was handed, so the next call can start a new sweep.
+      const main = flagValue(process.argv, '--main') || resolve(common(), '..');
+      const stamp = () => new Date().toISOString();
+      const started = Date.now();
+      console.log(`${stamp()} reap-sweep: pid ${process.pid} started`);
+      try {
+        runReapAndReport(main, {
+          detach: false,
+          cwd: flagValue(process.argv, '--cwd') || process.cwd(),
+        });
+      } finally {
+        clearReapInflight(
+          main,
+          reapSweepMarkerDir(main),
+          flagValue(process.argv, '--token') || null,
+        );
+      }
+      console.log(
+        `${stamp()} reap-sweep: finished in ${Math.round((Date.now() - started) / 1000)} s`,
+      );
+      process.exit(0);
+    }
     const apply = !process.argv.includes('--dry-run');
-    const r = reapCloudLandedWorktrees(resolve(common, '..'), { apply });
+    const r = reapCloudLandedWorktrees(resolve(common(), '..'), { apply });
     console.log(reapSummary(r));
     for (const e of r.rows)
       console.log(

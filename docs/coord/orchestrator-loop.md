@@ -43,10 +43,10 @@ stub, not here: take the arguments from the stub's invocation.
 3. **Window-paced, not money-paced.** The budget is the five-hour usage-window utilization, read by
    `scripts/orchestrator-budget.mjs`. Dispatch while it says `dispatch`; stop starting new work at
    `hold`; wind down and schedule a resume at `stop`.
-4. **Land to the trunk, NEVER deploy.** Call `done-worktree.mjs <slug>` **without** its deploy flag.
-   The trunk is staging; the operator's own deploy is the user-facing gate. Every land — above all
-   one whose mutation banner says it writes the shared dataset — goes on the journal's
-   `pending_deploy` list for the operator to review and then deploy.
+4. **Land to the trunk without deploying.** Call `done-worktree.mjs <slug>` **without** its deploy
+   flag. The only deploy the loop may run is one the project's handbook makes the last step of a
+   named plan's work. Run it once after that plan lands, using the command in the plan's body.
+   Record every land in the journal's `pending_deploy` list.
 5. **Star topology; worker tier follows the dispatch rule.** For a Claude-lane plan
    (`execModel: claude`; an old `sonnet`/`fable` stamp or none reads the same) the claim print and
    the pick JSON carry the verdict of `scripts/coord/claude-lane-dispatch.mjs`
@@ -265,8 +265,9 @@ When a worker returns, branch on `status`:
        findings are frequently one bug; dispatching before triage wastes agents on the same fix and
        produces conflicting edits.
     2. **One FRESH worker per cluster** — never the worker that wrote the diff, whose context is
-       already swollen. For a review-finding round, generate the must-fix-only brief with
-       `node scripts/review-fix-brief.mjs <slug> --round <n>` and dispatch that. Each dispatch
+       already swollen. For a review-finding round, dispatch the must-fix-only brief `gpt-review`
+       wrote at `.scratch/gpt-review/<slug>/review-fix-brief.md` (plan 5738; on the Workflow lane,
+       generate it with `node scripts/review-fix-brief.mjs <slug> --round <n>`). Each dispatch
        carries the cluster's file allowlist as its scope block, every OTHER cluster's files as
        must-not-touch, the exact failing command(s), the previous worker's handoff, and the Step-3
        budget + yield block. A worker that yields under budget has not failed: dispatch its
@@ -301,7 +302,9 @@ node scripts/done-worktree.mjs <slug>          # NEVER the deploy flag
 ```
 
 On success: record `plans_landed` and add the plan to `pending_deploy` with the `mergeSha` from
-`.scratch/done-worktree-<slug>.result.json`. On a named seam (`HANDOFF:<CODE>`): do that seam's
+`.scratch/done-worktree-<slug>.result.json`. If the project's handbook makes a deploy the last
+step of this named plan's work, run the plan body's deploy command once in the foreground after
+the land and report its result. On a named seam (`HANDOFF:<CODE>`): do that seam's
 documented, bounded recovery — read `mergeSha` first, verify patch-ids — **or park the land**
 (record it in `lands_parked`). Never freelance a merge.
 

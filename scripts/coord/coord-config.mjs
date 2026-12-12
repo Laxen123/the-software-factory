@@ -62,6 +62,14 @@ const DEFAULT_SCOPE_MAX_KEYS = 500;
 // an invalid value here is tolerated rather than a hard config-authoring error: normalization
 // below silently falls back instead of throwing, exactly matching the ad-hoc read it replaces.
 const DEFAULT_OPERATOR_SPEND_CEILING_USD = 5;
+export const OPERATOR_LANE_JUDGE_MODES = Object.freeze(['off', 'stamp', 'refuse']);
+export const DEFAULT_OPERATOR_LANE_JUDGE = Object.freeze({
+  mode: 'off',
+  model: 'sonnet',
+  // about ten times the 5.3 s one judge call took in a cloud drain sandbox, 2026-11-12 (plan 6032
+  // execution decisions, in the plan body), and the 6.5 s mean of its 276-call calibration run.
+  timeoutMs: 60000,
+});
 
 // mutationBanner.label — the plan-body banner text (🟥/🟩 **<label>:**) build-index-lib.mjs's
 // SEED_BANNER_ANCHOR_RX anchors on, and every other banner reader looks for. mutationBanner.flag
@@ -206,8 +214,8 @@ export const DEFAULT_MAIN_CHECKOUT_CONFIG_PATHS = Object.freeze([]);
 export const DEFAULT_DATA_DEPENDENCY_MAP = Object.freeze({});
 
 // gitPatEnvVar / codexAuthEnvVar (plan 3958): the env var NAMES two coord tools read a secret
-// from — a cloud drain's github push PAT (ensure-coord-reroute.mjs, spec-sweep-lock.mjs,
-// drain-status.mjs, queue-drain.mjs) and a cloud env's codex/ChatGPT login blob (gpt-review.mjs's
+// from — a cloud drain's github push PAT (ensure-coord-reroute.mjs, which coord-git installs at
+// push time for every coordination push: ref-lease.mjs, drain-status.mjs, queue-drain.mjs) and a cloud env's codex/ChatGPT login blob (gpt-review.mjs's
 // codex self-bootstrap). Neither value is a secret itself — it is the NAME of the env var that
 // carries one — but the name is project vocabulary the public kit must not hardcode. Generic
 // defaults below are plain, unclaimed names; a project sets its own in coord.config.json.
@@ -230,6 +238,10 @@ export const DEFAULT_CLOUD_ENV_FILE = 'drain.env';
 // key means "no switch file". A blank string or any non-string value throws, because reading a
 // malformed value as "no switch" would quietly bill the default account.
 export const DEFAULT_CODEX_ACCOUNT_ENV_FILE = null;
+
+// Plan 7077 (operator direction, 2026-11-30): the cloud login comes from a configured
+// registry account independently of the local switch. Null means no configured cloud account.
+export const DEFAULT_CODEX_CLOUD_ACCOUNT = null;
 
 // cloudRepos[] (plan 3962 P1; consumed directly by scripts/coord/cloud-repos-lib.mjs since plan
 // 3958): the EXTRA-repo registry (which repos besides this one a cloud drain may clone, and
@@ -344,9 +356,50 @@ const DEFAULT_SWEEP_CHECKPOINT_PATTERN = null;
 const DEFAULT_WIKI_ALIAS_DENY = null;
 const DEFAULT_BULK_ITEM_NOUNS = null;
 
+// plan 5958: worktreeReplaceRulesModule — a repo-relative module (inside scripts/) that adds a
+//   project's own regenerable paths and a disposable-cache check to the rules cut-worktree.mjs uses
+//   to decide whether a spent same-branch checkout may be replaced (plan 5870's heartbeat re-cut).
+//   It exports `regenerableIgnoredDirectories` and `regenerableIgnoredFiles` (RegExp arrays) and
+//   `isDisposableCache(root, path)`. Core default `null` = not configured: only the generic
+//   regenerable patterns apply, and every other ignored file keeps the checkout.
+const DEFAULT_WORKTREE_REPLACE_RULES_MODULE = null;
+
 // guard-table is the runner's fail-closed loader check, never a configurable row.
-// The later pin is ['guard-table', ...steps.filter(block).map(name)]: 17 names.
+// EXPECTED_GUARDS in scripts/hooks/pre-push.test.mjs pins the refusal names and order. (dangling-ok: this guard table's own test in the source project, the kit ships hooks without their tests)
 // Missing tables stay null for unrelated legacy config callers; loadPrePushConfig refuses them.
+//
+// Plan 5687: the two plan lints read the plans-ref snapshot and docs/INDEX.md, never the pushed
+// commits, and a code push can never carry a plan file (plan folders are ignored since plan
+// 5450). So they run only on a push that changes what they read or the modules they are made of
+// (the whole local import closure). coord-config.test.mjs guards closure coverage in both rows.
+const PLAN_LINT_CHANGED = [
+  '^docs/superpowers/plans/',
+  '^docs/INDEX\\.md$',
+  '^docs/superpowers/specs/',
+  '^coord\\.config\\.json$',
+  '^scripts/coord/battery-test-map\\.json$',
+  '^scripts/coord/(' +
+    'atomic-write|axis-tags|batch-paths|blocked-by-lib|blocker-ids|board-lib|board-view|board-write-gate|' +
+    'build-handoff-lib|build-index-lib|build-index|child-env|claim-plan-lib|claim-plan|' +
+    'claude-env|claude-lane-dispatch|codex-auth-lib|codex-transport|cloud-env-rungs|cloud-exec-banner|cloud-land-lib|compute-push-diff|' +
+    'coord-child-probe|coord-config|coord-git|coord-metrics|coord-op-stats|coord-refs|' +
+    'coord-session-id|cut-worktree|dir-basename-truncate|disk-headroom|done-worktree-lib|' +
+    'drain-run|headless-claude|drain-status|drift-attribution-lib|ensure-coord-reroute|env-file|excl-lock|exec-lanes|' +
+    'exec-model-default-lib|exec-model-stamp|format-transform|git-blob-batch|git-fetch-retry|git-range|' +
+    'index-archive-row|junction-guard|kill-tree|land-lib|landing-queue-lib|landing-queue-ref|' +
+    'lint-plan-index|lint-stale-blocked|lock-path|' +
+    'main-checkout-allowlist|module-graph|move-plan|operator-lane-judge|parse-flags|plan-adopt-branch|' +
+    'plan-archive-meta|plan-body-state|plan-cost-banner|plan-file-list|plan-id-index|' +
+    'plan-lane-segments|plan-reader-io|plan-record|plan-store-paths|plan-store-ref|push-telemetry-lib|' +
+    'pwsh-exec|queue-drain|reap-cloud-landed-worktrees|redgreen-lib|ref-lease|release-claim|' +
+    'review-markers|reviewable-paths|scripts-anchor|select-battery-tests|session-env|sh-exec|sol-run|slug-charset|spawn-detached-worktree-child|' +
+    'stamp-lib|stdin-read|strip-js|sweep-deferred-worktrees|sync-sleep|test-skip-log|' +
+    'token-list-lib|tree-io|worktree-install|worktree-lock|worktree-porcelain' +
+    ')\\.mjs$',
+  '^scripts/coord/land/(deadline-watchdog|deadline|deps|seam-exit|teardown)\\.mjs$',
+  '^scripts/lint-plan-index\\.mjs$',
+].join('|');
+
 export const DEFAULT_PRE_PUSH = Object.freeze({
   steps: [
     {
@@ -377,20 +430,13 @@ export const DEFAULT_PRE_PUSH = Object.freeze({
       owner: 'core',
     },
     {
-      name: 'lint-plan-cost-forecast',
-      mode: 'block',
-      argv: ['node', 'scripts/lint-plan-cost-forecast.mjs'],
-      refs: 'any',
-      args: 'none',
-      owner: 'core',
-    },
-    {
       name: 'lint-plan-index',
       mode: 'print',
       argv: ['node', 'scripts/lint-plan-index.mjs'],
       refs: 'any',
       args: 'none',
       owner: 'core',
+      changed: PLAN_LINT_CHANGED,
     },
     {
       name: 'assert-posix-path-assertions',
@@ -399,6 +445,7 @@ export const DEFAULT_PRE_PUSH = Object.freeze({
       refs: 'any',
       args: 'ranges',
       owner: 'core',
+      changed: '\\.test\\.mjs$',
     },
     {
       name: 'assert-scripts-self-contained',
@@ -458,6 +505,9 @@ export const DEFAULTS = {
   externalTreePrefixes: DEFAULT_EXTERNAL_TREE_PREFIXES,
   dataDependencyMap: DEFAULT_DATA_DEPENDENCY_MAP,
   cloudRepos: DEFAULT_CLOUD_REPOS,
+  // plan 6858: files many plans edit at once (name, path prefixes, the rule that governs them);
+  // a core repo has none. Read by the epic view's --files mode.
+  sharedSurfaces: [],
   wikiSubjectPatterns: DEFAULT_WIKI_SUBJECT_PATTERNS,
   handoffLayout: 'single',
   handoffDir: null,
@@ -465,6 +515,13 @@ export const DEFAULTS = {
   shardIdPattern: DEFAULT_SHARD_ID_PATTERN,
   scopeMaxKeys: DEFAULT_SCOPE_MAX_KEYS,
   operatorSpendCeilingUsd: DEFAULT_OPERATOR_SPEND_CEILING_USD,
+  // plan 6860: the `epic-key` admission gate (plan-record.mjs) refuses a move into ready/ from
+  // pending-approval/ or parked/ (or a --ready mint) for a plan with no legal `epic:` key. Off by
+  // default: a repo that does not run epics is unaffected.
+  requireEpicKey: false,
+  operatorLaneJudge: DEFAULT_OPERATOR_LANE_JUDGE,
+  // plan 6902: null = no field-aware shard merge (see normalizeSeedShardFields).
+  seedShardFields: null,
   mutationBanner: DEFAULT_MUTATION_BANNER,
   lanes: DEFAULT_LANES,
   land: DEFAULT_LAND,
@@ -479,6 +536,7 @@ export const DEFAULTS = {
   codexAuthEnvVar: DEFAULT_CODEX_AUTH_ENV_VAR,
   cloudEnvFile: DEFAULT_CLOUD_ENV_FILE,
   codexAccountEnvFile: DEFAULT_CODEX_ACCOUNT_ENV_FILE,
+  codexCloudAccount: DEFAULT_CODEX_CLOUD_ACCOUNT,
   // Optional home-directory name; null keeps the usage broadcaster's neutral default.
   usageBroadcastStateDir: null,
   wikiRecordDir: DEFAULT_WIKI_RECORD_DIR,
@@ -486,6 +544,7 @@ export const DEFAULTS = {
   sweepCheckpointPattern: DEFAULT_SWEEP_CHECKPOINT_PATTERN,
   wikiAliasDeny: DEFAULT_WIKI_ALIAS_DENY,
   bulkItemNouns: DEFAULT_BULK_ITEM_NOUNS,
+  worktreeReplaceRulesModule: DEFAULT_WORKTREE_REPLACE_RULES_MODULE,
 };
 
 // plan 4172: shared shape for the nullable token lists above — null stays null ("not
@@ -506,6 +565,19 @@ function normalizeNullablePath(raw, key) {
   if (typeof raw !== 'string' || !raw.trim())
     throw new Error(`coord-config: ${key} must be null or a non-empty string`);
   return raw.replace(/\\/g, '/');
+}
+
+// plan 5958: same inside-scripts/ rule as approvalGates.kindsModule (approval-gate.mjs) — the
+// module is imported dynamically, so it must live in the shipped scripts tree. Every segment
+// after `scripts/` must be a plain name: a `.` or `..` segment could step back out of scripts/
+// behind the prefix.
+function normalizeWorktreeReplaceRulesModule(raw) {
+  const path = normalizeNullablePath(raw, 'worktreeReplaceRulesModule');
+  if (path === null) return null;
+  const [top, ...rest] = path.split('/');
+  if (top !== 'scripts' || !rest.length || rest.some((s) => !s || s === '.' || s === '..'))
+    throw new Error('coord-config: worktreeReplaceRulesModule must be inside scripts/');
+  return path;
 }
 
 function normalizeUsageBroadcastStateDir(raw) {
@@ -625,6 +697,44 @@ function normalizeDataDependencyMap(raw) {
     });
   }
   return out;
+}
+
+// plan 6858: sharedSurfaces[] rows are { name, prefixes[], rule }. Same loud-fail posture as the
+// other list keys: a malformed list or row throws, never silently drops. Prefixes keep their
+// trailing slash (they are matched as path prefixes, like jobOutputPrefixes).
+function normalizeSharedSurfaces(rows) {
+  if (!Array.isArray(rows)) {
+    throw new Error('coord-config: sharedSurfaces must be an array');
+  }
+  const seenNames = new Set();
+  return rows.map((row) => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      throw new Error('coord-config: sharedSurfaces has a non-object entry');
+    }
+    for (const field of ['name', 'rule']) {
+      if (typeof row[field] !== 'string' || !row[field].trim()) {
+        throw new Error(`coord-config: a sharedSurfaces row is missing a non-empty "${field}"`);
+      }
+    }
+    if (seenNames.has(row.name)) {
+      throw new Error(`coord-config: sharedSurfaces lists name "${row.name}" more than once`);
+    }
+    seenNames.add(row.name);
+    if (!Array.isArray(row.prefixes) || row.prefixes.length === 0) {
+      throw new Error(
+        `coord-config: sharedSurfaces row "${row.name}" needs "prefixes" as a non-empty array`,
+      );
+    }
+    const prefixes = row.prefixes.map((p) => {
+      if (typeof p !== 'string' || !p.trim()) {
+        throw new Error(
+          `coord-config: sharedSurfaces row "${row.name}" has an empty/non-string prefix — remove or fix it`,
+        );
+      }
+      return p.replace(/\\/g, '/');
+    });
+    return { name: row.name, prefixes, rule: row.rule };
+  });
 }
 
 // plan 3962 P1: cloudRepos row shape mirrors scripts/coord/cloud-repos-lib.mjs's former CLOUD_REPOS
@@ -761,6 +871,93 @@ function normalizeScopeMaxKeys(value) {
 // used to live directly in drain-run.mjs (PAUSE_COST_THRESHOLD_USD === DEFAULT_OPERATOR_SPEND_
 // CEILING_USD, both $5) — a soft safety knob a malformed value should degrade past, not a
 // structural config error worth a hard refusal.
+// plan 6032: the operator-lane door judge (operator-lane-judge.mjs). `mode` is `off` (no judge
+// call), `stamp` (judge, stamp the verdict, never refuse) or `refuse` (a `session` verdict refuses
+// the park). The generic default is `off`; a project turns it on in its own coord.config.json.
+// Same soft-degrade posture as operatorSpendCeilingUsd: a malformed value never refuses an
+// unrelated coord command's startup. `timeoutMs`: 60000 is about ten times the 5.3 s one judge
+// call took in a cloud drain sandbox on 2026-11-12 (plan 6032 session entry).
+function normalizeOperatorLaneJudge(value) {
+  const v = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  const mode = OPERATOR_LANE_JUDGE_MODES.includes(v.mode)
+    ? v.mode
+    : DEFAULT_OPERATOR_LANE_JUDGE.mode;
+  const model =
+    typeof v.model === 'string' && /^[A-Za-z0-9._[\]-]+$/.test(v.model)
+      ? v.model
+      : DEFAULT_OPERATOR_LANE_JUDGE.model;
+  const timeoutMs =
+    Number.isInteger(v.timeoutMs) && v.timeoutMs > 0
+      ? v.timeoutMs
+      : DEFAULT_OPERATOR_LANE_JUDGE.timeoutMs;
+  return Object.freeze({ mode, model, timeoutMs });
+}
+
+// plan 6902: seedShardFields — the ONE table both the land's field-by-field merge of a record
+// shard (scripts/project/seed-shard-merge.mjs) and the drain's overlap-in-flight field rule read.
+// `bookkeeping` names fields many writers touch, merged INSIDE the value (never a conflict on their
+// own account); `groups` names fields tied to each other (derived, kept in step by a writer or a
+// schema rule), judged as one unit. A field in neither is an independent fact. CORE default null =
+// "no field-aware merge": the recovery returns null and the overlap rule counts every shared shard,
+// i.e. today's behaviour. Loud-fail on a malformed table, same posture as seedShardDir: a silently
+// mis-read table would merge facts that are tied.
+export const SEED_SHARD_BOOKKEEPING_MERGES = Object.freeze(['entries', 'subkeys', 'latest']);
+const SEED_FIELD_RX = /^[A-Za-z_][A-Za-z0-9_]*$/;
+export function normalizeSeedShardFields(value) {
+  if (value == null) return null;
+  const fail = (why) => {
+    throw new Error(`coord-config: seedShardFields ${why}`);
+  };
+  if (typeof value !== 'object' || Array.isArray(value)) fail('must be an object or null');
+  const why = (v, where) => {
+    if (typeof v !== 'string' || !v.trim()) fail(`${where} needs a non-empty "why"`);
+    return v;
+  };
+  const rawBk = value.bookkeeping ?? {};
+  if (typeof rawBk !== 'object' || Array.isArray(rawBk)) fail('.bookkeeping must be an object');
+  const bookkeeping = {};
+  for (const [field, spec] of Object.entries(rawBk)) {
+    if (!SEED_FIELD_RX.test(field)) fail(`.bookkeeping has a bad field name "${field}"`);
+    if (!spec || typeof spec !== 'object' || !SEED_SHARD_BOOKKEEPING_MERGES.includes(spec.merge))
+      fail(
+        `.bookkeeping.${field}.merge must be one of ${SEED_SHARD_BOOKKEEPING_MERGES.join(', ')}`,
+      );
+    bookkeeping[field] = Object.freeze({
+      merge: spec.merge,
+      why: why(spec.why, `.bookkeeping.${field}`),
+    });
+  }
+  const rawGroups = value.groups ?? [];
+  if (!Array.isArray(rawGroups)) fail('.groups must be an array');
+  const seen = new Map();
+  const names = new Set();
+  const groups = rawGroups.map((g, i) => {
+    if (!g || typeof g !== 'object' || Array.isArray(g)) fail(`.groups[${i}] must be an object`);
+    if (typeof g.name !== 'string' || !SEED_FIELD_RX.test(g.name) || names.has(g.name))
+      fail(`.groups[${i}].name must be a unique identifier`);
+    names.add(g.name);
+    if (!Array.isArray(g.fields) || g.fields.length < 2)
+      fail(`.groups[${i}] (${g.name}) needs at least two fields`);
+    for (const f of g.fields) {
+      if (typeof f !== 'string' || !SEED_FIELD_RX.test(f))
+        fail(`.groups[${i}] (${g.name}) has a bad field name`);
+      if (Object.hasOwn(bookkeeping, f))
+        fail(`field "${f}" is both bookkeeping and in group ${g.name}`);
+      if (seen.has(f)) fail(`field "${f}" is in two groups (${seen.get(f)}, ${g.name})`);
+      seen.set(f, g.name);
+    }
+    return Object.freeze({
+      name: g.name,
+      fields: Object.freeze([...g.fields]),
+      why: why(g.why, `.groups[${i}] (${g.name})`),
+    });
+  });
+  return Object.freeze({
+    bookkeeping: Object.freeze(bookkeeping),
+    groups: Object.freeze(groups),
+  });
+}
+
 function normalizeOperatorSpendCeilingUsd(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
     ? value
@@ -815,6 +1012,14 @@ function normalizeCodexAccountEnvFile(value) {
     );
   }
   return value.trim().replace(/\\/g, '/');
+}
+
+function normalizeCodexCloudAccount(value) {
+  if (value == null) return DEFAULT_CODEX_CLOUD_ACCOUNT;
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error('coord-config: codexCloudAccount must be null or a non-empty account name');
+  }
+  return value.trim();
 }
 
 function normalizeMutationBanner(raw) {
@@ -1252,20 +1457,8 @@ export function normalizeConfig(raw) {
       }`,
     );
   }
-  // Plan 5361: the operator retired the loader on 2026-10-27. Configured entries
-  // must fail loudly rather than silently skip steps; legacy empty objects still load.
-  if (
-    raw != null &&
-    Object.hasOwn(raw, 'plugins') &&
-    (raw.plugins === null ||
-      typeof raw.plugins !== 'object' ||
-      Array.isArray(raw.plugins) ||
-      Object.keys(raw.plugins).length > 0)
-  ) {
-    throw new Error(
-      'coord-config: plugins was retired by plan 5361; remove the key from coord.config.json',
-    );
-  }
+  // Plan 5740 retired plan 5361's `plugins` refusal: a stray `plugins` key is now ignored like any
+  // other unknown top-level key (the land's one plugin seam is scripts/project/land-plugin.mjs).
   const merged = { ...DEFAULTS, ...(raw || {}) };
   if (!VALID_LAYOUTS.has(merged.handoffLayout)) {
     throw new Error(
@@ -1275,7 +1468,7 @@ export function normalizeConfig(raw) {
   const seedLaneFile = merged.seedLaneFile ?? null;
   // Normalize to POSIX + no trailing slash (matched against git diff paths). A defined-but-
   // empty value is a config ERROR, not "no shard dir": silently collapsing "" to null would
-  // drop shard-only diffs out of the seed lane and skip the LANDING row entirely (plan-1300
+  // drop shard-only diffs out of the seed lane and skip the LANDING mark entirely (plan-1300
   // review finding 4) — fail loudly instead.
   if (merged.seedShardDir != null && !String(merged.seedShardDir).trim()) {
     throw new Error(
@@ -1332,10 +1525,12 @@ export function normalizeConfig(raw) {
   const paths = derivePaths(merged.handoffDir);
   const deployServices = normalizeDeployServices(merged.deployServices);
   const cloudRepos = normalizeCloudRepos(merged.cloudRepos);
+  const sharedSurfaces = normalizeSharedSurfaces(merged.sharedSurfaces);
   const wikiSubjectPatterns = normalizeWikiSubjectPatterns(merged.wikiSubjectPatterns);
   const shardIdPattern = normalizeShardIdPattern(merged.shardIdPattern);
   const scopeMaxKeys = normalizeScopeMaxKeys(merged.scopeMaxKeys);
   const operatorSpendCeilingUsd = normalizeOperatorSpendCeilingUsd(merged.operatorSpendCeilingUsd);
+  const operatorLaneJudge = normalizeOperatorLaneJudge(merged.operatorLaneJudge);
   const mutationBanner = normalizeMutationBanner(merged.mutationBanner);
   const lanes = normalizeLanes(merged.lanes);
   const land = normalizeLand(merged.land);
@@ -1401,12 +1596,16 @@ export function normalizeConfig(raw) {
     externalTreePrefixes,
     dataDependencyMap,
     cloudRepos,
+    sharedSurfaces,
     wikiSubjectPatterns,
     handoffLayout: merged.handoffLayout,
     deployServices,
     shardIdPattern,
     scopeMaxKeys,
     operatorSpendCeilingUsd,
+    requireEpicKey: merged.requireEpicKey === true,
+    operatorLaneJudge,
+    seedShardFields: normalizeSeedShardFields(merged.seedShardFields),
     mutationBanner,
     lanes,
     land,
@@ -1422,6 +1621,7 @@ export function normalizeConfig(raw) {
     codexAuthEnvVar,
     cloudEnvFile,
     codexAccountEnvFile: normalizeCodexAccountEnvFile(merged.codexAccountEnvFile),
+    codexCloudAccount: normalizeCodexCloudAccount(merged.codexCloudAccount),
     usageBroadcastStateDir: normalizeUsageBroadcastStateDir(merged.usageBroadcastStateDir),
     wikiRecordDir: normalizeNullablePath(merged.wikiRecordDir, 'wikiRecordDir'),
     worktreeExcludeBasenames: normalizeNullableTokenList(
@@ -1434,6 +1634,9 @@ export function normalizeConfig(raw) {
     ),
     wikiAliasDeny: normalizeNullableTokenList(merged.wikiAliasDeny, 'wikiAliasDeny'),
     bulkItemNouns: normalizeNullableTokenList(merged.bulkItemNouns, 'bulkItemNouns'),
+    worktreeReplaceRulesModule: normalizeWorktreeReplaceRulesModule(
+      merged.worktreeReplaceRulesModule,
+    ),
     // Plan 1867 (xhigh review F3): the derived scope roots also constitute a lane —
     // seedScopeOf treats their diffs as lockable scope, so every seedLane consumer
     // (plan 🟥/🟩 banners, queue-drain's mutex sort, claim-plan) must agree, or a
@@ -1499,9 +1702,33 @@ export function loadCoordConfigAtOrigin(repoRoot, sha) {
   if (!sha) return loadCoordConfig(repoRoot);
   let content;
   try {
-    content = git(repoRoot, ['show', `${sha}:coord.config.json`]);
+    content = git(repoRoot, ['show', `${sha}:coord.config.json`], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }); // stderr captured into err.message, never leaked to the CLI
   } catch (err) {
     if (PATH_ABSENT_AT_SHA_RX.test(err.message || '')) return loadCoordConfig(repoRoot);
+    throw err;
+  }
+  return normalizeConfig(JSON.parse(content));
+}
+
+/**
+ * IO: plan 5729 — the STRICT twin of loadCoordConfigAtOrigin, for the land's policy read. The land
+ * reads its policy only at the master tip it fetched; a fallback to the local working tree would
+ * re-open the MAIN-lag this read exists to close. So a missing sha, a path absent at the sha, any
+ * git-show failure and malformed JSON all THROW (the land turns that into one typed refusal).
+ * The lenient reader above keeps its contract for claim-plan and landing-queue.
+ */
+export function loadCoordConfigAtOriginStrict(repoRoot, sha) {
+  if (!sha) throw new Error('loadCoordConfigAtOriginStrict: no sha to read the policy at');
+  let content;
+  try {
+    content = git(repoRoot, ['show', `${sha}:coord.config.json`], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }); // stderr captured into err.message, never leaked to the CLI
+  } catch (err) {
+    if (PATH_ABSENT_AT_SHA_RX.test(err.message || ''))
+      throw new Error(`coord.config.json is absent at ${sha}`, { cause: err });
     throw err;
   }
   return normalizeConfig(JSON.parse(content));
@@ -1612,13 +1839,13 @@ export function assertValidDataDependencyMap(map) {
   for (const [test, globs] of Object.entries(map)) {
     for (const glob of globs) {
       const base = glob.endsWith('/**') ? glob.slice(0, -3) : glob;
-      if (/[?*\[\]{}]/.test(base))
+      if (/[?\[\]{}]/.test(base) || base.includes('**'))
         throw new Error(`select-battery-tests: unsupported data dependency glob ${glob}`);
       if (glob.endsWith('/')) {
         throw new Error(
           `select-battery-tests: DATA_DEPENDENCY_MAP['${test}'] has a bare-prefix glob ` +
-            `${JSON.stringify(glob)} — matchesDataGlob only recognizes an exact path or a ` +
-            `'<dir>/**' recursive suffix, so this entry would silently match nothing. Use ` +
+            `${JSON.stringify(glob)} — matchesDataGlob requires a ` +
+            `'<dir>/**' form for recursive directory matching. Use ` +
             `${JSON.stringify(`${glob.slice(0, -1)}/**`)} instead.`,
         );
       }
@@ -1644,6 +1871,7 @@ export function validatePrePushConfig(raw) {
     'name',
     'mode',
     'argv',
+    'publishArgv',
     'refs',
     'changed',
     'args',
@@ -1676,6 +1904,13 @@ export function validatePrePushConfig(raw) {
       row.argv.some((a) => typeof a !== 'string' || !a || /[\0\r\n]/.test(a))
     )
       fail(`${row.name}: argv must be a non-empty string array`);
+    if (
+      row.publishArgv !== undefined &&
+      (!Array.isArray(row.publishArgv) ||
+        !row.publishArgv.length ||
+        row.publishArgv.some((a) => typeof a !== 'string' || !a || /[\0\r\n]/.test(a)))
+    )
+      fail(`${row.name}: publishArgv must be a non-empty string array`);
     if (row.changed !== undefined) {
       if (typeof row.changed !== 'string' || !row.changed)
         fail(`${row.name}: changed must be a regex string`);
@@ -1702,6 +1937,7 @@ export function validatePrePushConfig(raw) {
     return {
       ...row,
       argv: [...row.argv],
+      ...(row.publishArgv ? { publishArgv: [...row.publishArgv] } : {}),
       ...(row.refuseOn ? { refuseOn: [...row.refuseOn] } : {}),
     };
   });

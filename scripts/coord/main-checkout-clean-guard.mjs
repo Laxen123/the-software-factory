@@ -34,7 +34,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { readStdin } from './stdin-read.mjs';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { classifyAllowlist, normalizeRel } from './main-checkout-allowlist.mjs';
+import { classifyAllowlist, movedDocFolder, normalizeRel } from './main-checkout-allowlist.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 
@@ -157,6 +157,8 @@ export function decide({
     if (!same) return { allow: true, reason: 'cross-repo', rel: norm };
   }
   const rel = norm.startsWith(`${normRoot}/`) ? norm.slice(normRoot.length + 1) : norm;
+  const movedTo = movedDocFolder(rel);
+  if (movedTo) return { allow: false, rel, movedTo };
   if (classifyAllowlist(rel, { configPaths: configPathsFn(root) }) !== 'other')
     return { allow: true, reason: 'allowlisted', rel };
   if (isIgnored(root, rel)) return { allow: true, reason: 'ignored', rel };
@@ -208,8 +210,11 @@ function runGuard() {
     : repoRootOf(fileURLToPath(import.meta.url));
   const res = decide({ filePath, cleanAuthorized, isIgnored: isGitIgnored, hookRoot, cwd });
   if (res.allow) return; // empty stdout = allow
-  const reason =
-    res.reason === 'mangled-scratchpad' ? MANGLED_DENY_REASON(res.rel) : DENY_REASON(res.rel);
+  const reason = res.movedTo
+    ? `main-checkout-clean-guard: refusing to edit "${res.rel}". Use "${res.movedTo}" for the moved files.`
+    : res.reason === 'mangled-scratchpad'
+      ? MANGLED_DENY_REASON(res.rel)
+      : DENY_REASON(res.rel);
   process.stdout.write(
     JSON.stringify({
       hookSpecificOutput: {

@@ -1,13 +1,14 @@
-// scripts/hooks/lib/loader-common.mjs — shared helpers for the UserPromptSubmit wiki
-// loaders: the generic subject loaders (subject-wiki-loader, path-wiki-loader) that ship in
-// the kit, and a project's own per-record loaders. Extracted to one source of truth (plan-1074
-// review NIT): these were byte-identical across the loaders. Pure / fail-open; no
-// module-level state. The helpers only per-record loaders use (record-name matching, the
-// sharded-seed row cache) live in the project-only sibling record-loader-common.mjs (plan 4172).
+// scripts/hooks/lib/loader-common.mjs — shared helpers for the wiki hook entries: stdin and
+// envelope plumbing, the fold/head cut every page goes through, the frontmatter/alias parsing,
+// the transcript tail reader, the headless guard, the marker primitives other hooks reuse, and the
+// compaction reset. Extracted to one source of truth (plan-1074 review NIT). Pure / fail-open; no
+// module-level state. Which subjects a hook event names, which are already in context and what
+// text carries the rest is scripts/hooks/lib/subject-index.mjs (plan 6111); a project's own
+// record-name matching and sharded-seed row cache live in the project-only sibling
+// record-loader-common.mjs (plan 4172).
 
 import {
   appendFileSync,
-  readFileSync,
   readdirSync,
   existsSync,
   mkdirSync,
@@ -49,103 +50,33 @@ import { readStdin } from '../../coord/stdin-read.mjs';
 import {
   splitFrontmatter,
   splitFold,
+  pageHead,
+  capHead,
   foldPointerLine,
   PAGE_SEND_CAP,
   PROMPT_SEND_BUDGET,
-  CACHE_ROOTS,
   ALL_CACHE_ROOTS,
 } from '../../coord/wiki-fold.mjs';
+// pageHead and capHead moved to wiki-fold.mjs in plan 6592 so the size lint measures the cut with
+// this exact code; re-exported here so every loader keeps importing them from loader-common.
 export {
   splitFrontmatter,
   splitFold,
+  pageHead,
+  capHead,
   foldPointerLine,
   PAGE_SEND_CAP,
   PROMPT_SEND_BUDGET,
-  CACHE_ROOTS,
   ALL_CACHE_ROOTS,
 };
 
 // Send budgets (plan 4403): PAGE_SEND_CAP / PROMPT_SEND_BUDGET, defined in scripts/coord/wiki-fold.mjs.
-
-// The head a loader would send for one page body, before any byte cap: YAML frontmatter
-// removed (when the caller passes a whole file), everything above the fold marker kept.
-// `totalBytes` is everything the page holds past the frontmatter (trimmed head plus tail).
-export function pageHead(body, hasFrontmatter) {
-  const text = String(body);
-  const { head, tailBytes } = splitFold(text, { hasFrontmatter });
-  const start = hasFrontmatter ? splitFrontmatter(text).end : 0;
-  const headText = head.slice(start);
-  // Trailing whitespace is never sent, so it is never counted as "more on this page".
-  const totalBytes = Buffer.byteLength(headText.trimEnd(), 'utf8') + tailBytes;
-  return { head: headText, tailBytes, totalBytes };
-}
-
-// Cut `head` to at most `cap` bytes on a line boundary (a single over-long first line is
-// cut mid-line rather than dropped). Returns the text unchanged when it already fits.
-function capHead(head, cap) {
-  if (Buffer.byteLength(head, 'utf8') <= cap) return head;
-  let out = '';
-  let used = 0;
-  for (const line of head.split(/(?<=\n)/)) {
-    const n = Buffer.byteLength(line, 'utf8');
-    if (used + n > cap) {
-      if (used === 0) out = Buffer.from(line, 'utf8').subarray(0, cap).toString('utf8');
-      break;
-    }
-    out += line;
-    used += n;
-  }
-  return out;
-}
 
 // Bytes of page text a loader pushes for one body under the per-page cap — what a marker
 // records as `bytes` (pointer lines excluded; they are a rounding error).
 export function sentBytes(body, hasFrontmatter) {
   const { head } = pageHead(body, hasFrontmatter);
   return Buffer.byteLength(capHead(head.trimEnd(), PAGE_SEND_CAP), 'utf8');
-}
-
-// Render one or more loader page bodies through the shared fold contract, head-only and
-// budgeted. Every `rel` must be repo-relative so the emitted `Read <rel>` pointer is
-// directly openable. YAML frontmatter never rides along. A head over PAGE_SEND_CAP is cut to
-// it, and once PROMPT_SEND_BUDGET is spent the remaining pages become one pointer line each
-// (the first page of a prompt is always sent). One pointer line per page says how much more it holds.
-// Inside `withPromptBudget` every renderPageBlocks call draws on ONE shared ledger, so a prompt
-// that several loaders answer (the prompt dispatcher runs them all in one process, one after
-// another) still carries at most PROMPT_SEND_BUDGET of heads in total. Outside it, each call
-// keeps its own budget.
-let promptLedger = null;
-export async function withPromptBudget(fn) {
-  const prev = promptLedger;
-  promptLedger = { spent: 0 };
-  try {
-    return await fn();
-  } finally {
-    promptLedger = prev;
-  }
-}
-
-export function renderPageBlocks(shown, { budget = PROMPT_SEND_BUDGET } = {}) {
-  const ledger = promptLedger ?? { spent: 0 };
-  return shown
-    .map(({ rel, body, hasFrontmatter, unmark }, i) => {
-      if (typeof hasFrontmatter !== 'boolean') {
-        throw new TypeError(`renderPageBlocks entry ${rel} must declare hasFrontmatter`);
-      }
-      const { head, totalBytes } = pageHead(body, hasFrontmatter);
-      const trimmed = capHead(head.trimEnd(), PAGE_SEND_CAP);
-      const sent = Buffer.byteLength(trimmed, 'utf8');
-      if ((i > 0 || ledger.spent > 0) && ledger.spent + sent > budget) {
-        // Demoted to a pointer: the page's head was NOT sent, so it must not stay marked injected.
-        if (typeof unmark === 'function') unmark();
-        return `\n===== ${rel} =====\n${foldPointerLine(rel, totalBytes)}\n`;
-      }
-      ledger.spent += sent;
-      const rest = totalBytes - sent;
-      const pointer = rest > 0 ? `\n${foldPointerLine(rel, rest)}` : '';
-      return `\n===== ${rel} =====\n${trimmed}${pointer}\n`;
-    })
-    .join('');
 }
 
 // Sibling-hook audit (plan 2615 task 4): the former archive-edit shell guard read its
@@ -202,7 +133,7 @@ export function parseContextId(payload) {
   const agentId = parseAgentId(payload);
   if (!sessionId || !agentId) return sessionId;
   const suffix = `-agent-${safeMarkerKey(agentId)}`;
-  // IDEMPOTENT on purpose. The Codex PreToolUse adapter (`.codex/hooks/codex-context.mjs`
+  // IDEMPOTENT on purpose. The Codex PostToolUse adapter (`.codex/hooks/codex-context.mjs`
   // `pathOutput`) already folds the agent into `session_id` before it forwards the payload,
   // and it KEEPS `agent_id` — so a blind append gives that transport
   // `<s>-agent-<a>-agent-<a>`, a second namespace for one context, and the path loader
@@ -256,93 +187,29 @@ export function unmarkInjected(markerDir, key) {
   }
 }
 
-// ── Centralized per-loader marker cache roots (plan 1254) ────────────────────
-// The ONE source of truth for every wiki-loader's tmpdir marker root. Previously
-// each loader defined its own `join(tmpdir(), 'vetapp-…')` literal; centralizing them
-// here lets the compaction-reset hook (wiki-markers-compact-reset.mjs) and the coverage
-// lint enumerate EVERY root, so a new loader can't be forgotten by the reset.
-//
-//   chain / special / record — per-loader roots, keyed by the loader's own key
-//     (chain.key / record id). Distinct page namespaces, no cross-loader overlap.
-//   subjects — a SHARED root keyed by PAGE SLUG, used by the three subject loaders
-//     (a dedicated-subject prompt loader, subject-wiki prompt, path-wiki PostToolUse).
-//     Because they all key on the page slug in ONE root, an overlap (e.g. a pipeline term
-//     in a prompt AND a later Edit under that pipeline's triggerPath both point at the same
-//     inspector page) dedupes to a single injection instead of double-firing.
-// plan 4172: the per-record roots were renamed off the project's record noun (a one-time
-// re-injection per live session is the whole cost of moving a marker dir).
-// (CACHE_ROOTS / ALL_CACHE_ROOTS are defined in scripts/coord/wiki-fold.mjs, imported above, so the size
-// lint's `--report` shares the one definition; the values are unchanged.)
-
-// Codex subagents do not receive Claude's UserPromptSubmit event for their task
-// text. The Codex Agent PreToolUse adapter therefore appends the selected wiki
-// context directly to the spawned task plus this compact marker. SubagentStop
-// can recover the marker from the agent transcript and seed the normal loader
-// caches before checking the final reply, so it only reopens for NEW subjects.
-// The marker contains keys only, never page contents or operator data.
-export const CODEX_WIKI_CONTEXT_MARKER_RX = /<!-- CODEX_WIKI_CONTEXT_MARKERS ([A-Za-z0-9_-]+) -->/g;
-
-export function renderCodexWikiContextMarker(markers) {
-  const clean = {};
-  for (const key of Object.keys(CACHE_ROOTS)) {
-    const values = Array.isArray(markers?.[key]) ? markers[key] : [];
-    if (values.length) clean[key] = [...new Set(values.map(String))].sort();
-  }
-  if (Object.keys(clean).length === 0) return '';
-  const encoded = Buffer.from(JSON.stringify(clean), 'utf8').toString('base64url');
-  return `<!-- CODEX_WIKI_CONTEXT_MARKERS ${encoded} -->`;
-}
-
-export function parseCodexWikiContextMarkers(text) {
-  const merged = Object.fromEntries(Object.keys(CACHE_ROOTS).map((key) => [key, new Set()]));
-  for (const match of String(text || '').matchAll(CODEX_WIKI_CONTEXT_MARKER_RX)) {
-    try {
-      const parsed = JSON.parse(Buffer.from(match[1], 'base64url').toString('utf8'));
-      for (const key of Object.keys(CACHE_ROOTS)) {
-        for (const value of Array.isArray(parsed?.[key]) ? parsed[key] : []) {
-          if (/^[A-Za-z0-9_.-]+$/.test(String(value))) merged[key].add(String(value));
-        }
-      }
-    } catch {
-      // A torn/untrusted transcript marker is ignored; the stop loader may
-      // redundantly reconcile a page, which is safer than suppressing one.
-    }
-  }
-  return Object.fromEntries(
-    Object.entries(merged)
-      .map(([key, values]) => [key, [...values].sort()])
-      .filter(([, values]) => values.length),
-  );
-}
-
-export function seedCodexWikiContextMarkers(text, sessionId) {
-  if (!sessionId) return {};
-  const markers = parseCodexWikiContextMarkers(text);
-  for (const [rootKey, values] of Object.entries(markers)) {
-    const markerDir = markerDirFor(CACHE_ROOTS[rootKey], sessionId);
-    for (const value of values) markInjected(markerDir, value);
-  }
-  return markers;
-}
+// ── Marker store and compaction reset (plan 6111) ────────────────────────────
+// Every wiki subject page reaches a session through scripts/hooks/lib/subject-index.mjs, which
+// owns the ONE marker store (`<tmpdir>/coord-subject-index`: heads / offered / inflight). Its
+// roots are defined in scripts/coord/wiki-fold.mjs (ALL_CACHE_ROOTS, re-exported above) so the
+// size lint's `--report` and the compaction reset read the same names. The marker PRIMITIVES
+// above (markInjected, alreadyInjected, unmarkInjected, markerDirFor) stay here: other hooks
+// (the bulk-fable tripwire, run-width-guard, the backgrounding guards) keep their own roots.
 
 // ── Opt-in cache roots for the compaction reset (plan 1754 folded finding) ──────
-// A hook OUTSIDE the wiki-loader family — its marker cache lives under its own
-// tmpdir root, not one of CACHE_ROOTS above — can still want its per-session markers
-// cleared after a compaction. It registers its root HERE, in a SEPARATE object, never
-// merged into CACHE_ROOTS/ALL_CACHE_ROOTS: those are walked as the wiki-coverage
-// lint's own inventory of wiki loaders, and mixing a non-wiki root in there was the
-// REVERTED 1747 wrong-depth mistake (it made bulk-fable-zero-dispatch-tripwire-stop's
-// marker look like a fifth wiki loader to that lint). `clearAllRegisteredMarkers` is
-// the union-clearing entry point for a compact-reset hook that wants BOTH families
-// swept; `clearSessionMarkers`'s own default stays wiki-only and UNCHANGED below, so
-// every existing wiki-only caller (and its tests) keeps its exact current behavior.
+// A hook OUTSIDE the wiki subject index — its marker cache lives under its own tmpdir root, not the
+// subject index's store (ALL_CACHE_ROOTS above) — can still want its per-session markers cleared
+// after a compaction. It registers its root HERE, in a SEPARATE object, never merged into
+// ALL_CACHE_ROOTS: that list is the subject index's own store (the size lint's --report and the
+// coverage lint read it as such), and mixing a non-wiki root in there was the REVERTED 1747
+// wrong-depth mistake. `clearAllRegisteredMarkers` is the union-clearing entry point for a
+// compact-reset hook that wants BOTH swept; `clearSessionMarkers`'s own default stays
+// store-only and UNCHANGED below.
 export const OPT_IN_ROOTS = {
+  momentLead: join(tmpdir(), 'coord-moment-lead'),
+  runWidth: join(tmpdir(), 'coord-run-width'),
   // bulk-fable-zero-dispatch-tripwire-stop.mjs's own CACHE_ROOT — the single source of
   // truth the hook imports rather than re-declaring the literal.
   bulkFableTripwire: join(tmpdir(), 'vetapp-bulk-fable-tripwire'),
-  // wiki-loaders-stop.mjs's record of optional pointers it already OFFERED (plan 4403). Not an
-  // injection marker, so it stays out of CACHE_ROOTS; cleared on compaction like the rest.
-  wikiStopOffered: join(tmpdir(), 'vetapp-wiki-stop-offered'),
 };
 export const OPT_IN_CACHE_ROOTS = Object.values(OPT_IN_ROOTS);
 
@@ -488,17 +355,15 @@ export function pageSlug(file) {
   return String(file).split(/[\\/]/).pop().replace(/\.md$/i, '').toLowerCase();
 }
 
-// The wiki dirs the SUBJECT loaders own — platforms + inspectors + services + concepts, the
-// pages that share the `subjects` marker root (CACHE_ROOTS.subjects, keyed by page slug).
-// Both subject-wiki-loader (aliases → prompt) and path-wiki-loader (triggerPaths → file
-// touch) scan EXACTLY these, so a page injected by one dedupes against the other.
-// Chains/records are DELIBERATELY excluded: they have their own loaders keyed under
-// separate roots (CACHE_ROOTS.chain / .record), so scanning them here would inject the same
-// page under two different (root,key) spaces and double-fire (plan 1254 review). `repoRoot`
-// is the caller's repo root (loader-common can't compute it — it lives one dir deeper than
-// the hooks).
+// The wiki dirs the generic SUBJECT sources scan — platforms + inspectors + services + concepts.
+// Both subject-wiki-loader (aliases → prompt) and path-wiki-loader (triggerPaths → file touch)
+// build their page-dir source from EXACTLY these. Chains and records have their own adapters
+// (their keys come from a registry and the seed, not page frontmatter). Since plan 6111 every
+// source shares one identity space (the page path), so a page two sources both reach injects once
+// whichever came first. `repoRoot` is the caller's repo root (loader-common can't compute it — it
+// lives one dir deeper than the hooks).
 //
-// This list is the SINGLE source of the loader scope: wiki-loader-coverage.test.mjs derives
+// This list is the SINGLE source of the loader scope: wiki-page-checks.test.mjs derives
 // both its aliases-coverage set and its triggerPaths scope check from these `rel` values, so
 // the scanner and the lint can never silently disagree (plan 2718 — services/ had been
 // scanned by NOTHING, so its pages auto-injected nowhere).
@@ -509,48 +374,6 @@ export function subjectPageDirs(repoRoot) {
     { dir: join(repoRoot, 'wiki', 'entities', 'services'), rel: 'wiki/entities/services' },
     { dir: join(repoRoot, 'wiki', 'concepts'), rel: 'wiki/concepts' },
   ];
-}
-
-// Scan the given wiki-entity dirs (each { dir, rel }) for *.md pages; return one record per
-// page: { slug, file, rel, frontmatter, body }. readDir/readFile are injectable for tests.
-// Fail-open: a missing dir contributes nothing; an unreadable page is skipped. The shared
-// dir-scan + frontmatter-split boilerplate for subject-wiki-loader (reads `aliases:`) and
-// path-wiki-loader (reads `triggerPaths:`), so a change to how pages are enumerated/parsed
-// lands in ONE place (plan 1254 review). Bounded set (a few dozen platform + inspector +
-// service pages, well under 100 KB total), so no disk cache — the cost is a handful of small
-// reads, dwarfed by node startup. If subjectPageDirs ever grows a dir with hundreds of pages,
-// revisit that: this runs on EVERY prompt (subject-wiki-loader) and every file touch
-// (path-wiki-loader).
-export function scanEntityPages(
-  dirs,
-  { readDir = readdirSync, readFile = (p) => readFileSync(p, 'utf8') } = {},
-) {
-  const out = [];
-  for (const { dir, rel } of dirs) {
-    let files;
-    try {
-      files = readDir(dir).filter((f) => /\.md$/i.test(String(f)));
-    } catch {
-      continue; // dir missing → skip (fail-open)
-    }
-    for (const file of files) {
-      let text = '';
-      try {
-        text = readFile(join(dir, file));
-      } catch {
-        continue;
-      }
-      const { frontmatter, body } = splitFrontmatter(text);
-      out.push({
-        slug: pageSlug(file),
-        file,
-        rel: `${rel}/${file}`,
-        frontmatter,
-        body: String(body).trimEnd(),
-      });
-    }
-  }
-  return out;
 }
 
 // ── Shared injection envelope ────────────────────────────────────────────────
@@ -859,6 +682,22 @@ const HEADLESS_ENTRYPOINT_RX = /^sdk(-|$)/;
 
 export function isHeadlessInvocation(env = process.env) {
   return HEADLESS_ENTRYPOINT_RX.test(String(env?.CLAUDE_CODE_ENTRYPOINT ?? '').trim());
+}
+
+// Plan 6591: the review runner switches the wiki text loaders (prompt and Stop entries) off for
+// a worker by setting WIKI_PUSH=off in that worker's environment, and labels the run with
+// WIKI_RUN=<label>. Both take the environment as a parameter, like isHeadlessInvocation.
+export function isWikiPushOff(env = process.env) {
+  return (
+    String(env?.WIKI_PUSH ?? '')
+      .trim()
+      .toLowerCase() === 'off'
+  );
+}
+
+// The run label the send record carries, or '' when the run set none.
+export function wikiRunLabel(env = process.env) {
+  return String(env?.WIKI_RUN ?? '').trim();
 }
 
 // Stop-hook output envelope: `decision:"block"` reopens the turn and feeds `reason`

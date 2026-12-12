@@ -18,14 +18,15 @@
 
 import { landDeps } from './deps.mjs';
 import { sealCloseOutMergeTree } from './close-out.mjs';
-import { worktreeHeadSha } from './rebase-sync.mjs';
 import {
   queueHeartbeat,
   queueEnqueueAndGate,
   requeueOnConflictOrReturn,
   dequeueQueueIfHeld,
+  setLandClaimStates,
 } from './queue.mjs';
 import { foreignStackedBranch } from './queue-probe.mjs';
+import { isSeamExit } from './seam-exit.mjs';
 // A cycle (spine.mjs imports this module) that is safe: the binding is only read at call time.
 import { stampCloudConflictLandOnly } from './spine.mjs';
 
@@ -37,50 +38,86 @@ export const CONTAINER_READS = Object.freeze({
     'EXCLUSIVE_LANE',
     'SEAM',
     'branchTipMovedReason',
-    'enqueueReadinessRefusal',
     'ephemeralMergeConflictReason',
     'ephemeralPushExhaustedReason',
     'planIdForSlug',
-    'preflightTipDriftReason',
     'readHeartbeatDays',
   ]),
-  dry: Object.freeze(['headMoved', 'mergeFault', 'throwAt']),
+  dry: Object.freeze(['mergeFault', 'throwAt']),
   env: Object.freeze(['DRY']),
   landLib: Object.freeze(['mergeBranchToMaster']),
   spawn: Object.freeze(['gitMain', 'node', 'run']),
-  spine: Object.freeze([
-    'emitSeam',
-    'emitSeamWithMarkerTable',
-    'landingBoardSlug',
-    'recoverMergeTree',
-    'stepLog',
-  ]),
+  spine: Object.freeze(['emitSeam', 'landingBoardSlug', 'recoverMergeTree', 'stepLog']),
 });
+
+// plan 872: derive the plan id ROBUSTLY — never `planIdOf(state.slug)` directly. A bare /
+// prefix-less slug makes planIdOf THROW. planIdForSlug falls back to the LIVE plan file (which
+// always carries the id) for a bare slug; an unresolvable id is null. Shared by the snapshot's
+// claim read (spine.mjs) and the release below, so both look up the SAME id (plan 5741 task 2).
+export function landPlanIdForSlug(MAIN, slug) {
+  const D = landDeps();
+  if (D.env.DRY) return '<id>';
+  try {
+    return (
+      D.L.planIdForSlug(
+        slug,
+        D.spawn.run('git', ['-C', MAIN, 'ls-files', 'docs/superpowers/plans']),
+      ) || null
+    );
+  } catch {
+    return null; // git ls-files failed — handled uniformly by the callers
+  }
+}
+
+// One release of one plan's claim, naming the holder this land judged at preflight (plan 5741
+// task 2, S5/S6). `--force` stays: a lander is often not the holder's session (a cloud adopter,
+// a re-invoke), so the owner check alone would refuse it as `foreign`; `--expect-holder` is what
+// keeps a claim acquired AFTER the preflight read from being released. A null sha means no live
+// claim at preflight, so there is nothing of this land's to release. An id the preflight never
+// read (its plan-id lookup failed then and worked now) throws: the claim is left held and named in
+// teardownErrors, never skipped as "no claim" (review round 4, 3e67eb / cba5ab). A non-zero exit
+// (holder-changed 3, a push failure 1) throws into the caller's teardownErrors too.
+function releaseOneClaim(state, id, label) {
+  const D = landDeps();
+  const shas = state.snapshot?.claimShas ?? {};
+  if (!Object.hasOwn(shas, String(id))) {
+    throw new Error(
+      `no claim sha was read for plan ${id} at preflight, so this land cannot name the holder ` +
+        `it would release; the claim is left held (reconcile-board surfaces it; release it with ` +
+        `release-claim.mjs release ${id} --force --expect-holder <sha> once confirmed dead)`,
+    );
+  }
+  const sha = shas[String(id)];
+  if (!sha) {
+    D.spine.stepLog(state, `${label}: no live claim at preflight — nothing to release`);
+    return;
+  }
+  D.spawn.node('release-claim.mjs', 'release', id, '--force', '--expect-holder', sha);
+}
 
 // Release the refs/claims/<id> lock the moment the merge has landed on
 // origin/master (plan 399). Routed through the CLI (not a direct import) so it is
 // greppable under --dry-run and consistent with the board/index calls.
-// Best-effort + --force + exit-0 (release-claim never blocks a land); a leaked ref
-// is healed by reconcile-board. Idempotent via state.claimReleased.
+// Best-effort + --force + --expect-holder (a release failure never blocks a land, it is
+// recorded); a leaked ref is healed by reconcile-board. Idempotent via state.claimReleased.
 function releaseClaimAfterMerge(MAIN, state) {
-  const D = landDeps();
   if (state.claimReleased) return;
   // plan 1364 Ship 3: batch mode — there is no single derivable pid (every member WON its own
-  // refs/claims/<id> independently in claim-plan.mjs batch's all-or-release loop). Loop the
-  // manifest's member ids and release each with the SAME best-effort + --force call the
-  // single-plan path uses (release-claim.mjs is idempotent/never-blocking) so ONE member's
-  // release failure can never strand the rest of the batch's post-merge close-out — errors
-  // collect into teardownErrors (a leaked ref self-heals via reconcile-board), never a throw.
+  // claim ref independently in claim-plan.mjs batch's all-or-release loop). Loop the manifest's
+  // member ids and release each with the SAME best-effort call the single-plan path uses so ONE
+  // member's release failure can never strand the rest of the batch's post-merge close-out —
+  // errors collect into teardownErrors (a leaked ref self-heals via reconcile-board), never a throw.
   if (state.batch) {
-    if (!state.batch.manifest) {
-      // Manifest already gone (see main()'s batch detection): a PRIOR successful close-out
-      // commit released every member's claim ref in that same run — idempotent no-op here.
+    if (!state.batch.manifest || state.batch.membersReleased) {
+      // No members, or members recovered from their RELEASED claims (plan 5741 task 4: a
+      // re-invoke after a prior run's post-merge release; see main()'s batch detection) — every
+      // member's claim is already released, so this is an idempotent no-op.
       state.claimReleased = true;
       return;
     }
     for (const id of state.batch.manifest.members) {
       try {
-        D.spawn.node('release-claim.mjs', 'release', id, '--force');
+        releaseOneClaim(state, id, `claim-release (batch member ${id})`);
       } catch (e) {
         (state.teardownErrors ||= []).push(`claim-release (batch member ${id}): ${e.message || e}`);
       }
@@ -88,21 +125,9 @@ function releaseClaimAfterMerge(MAIN, state) {
     state.claimReleased = true;
     return;
   }
-  // plan 872: derive the plan id ROBUSTLY — never `planIdOf(state.slug)` directly. A bare /
-  // prefix-less slug makes planIdOf THROW, and this runs POST-merge. planIdForSlug falls back to
-  // the LIVE plan file (which always carries the id) for a bare slug; a genuinely unresolvable id
-  // logs + skips (the ref leak is healed by reconcile-board) rather than crashing the landing.
-  let pid = null;
-  try {
-    pid = D.env.DRY
-      ? '<id>'
-      : D.L.planIdForSlug(
-          state.slug,
-          D.spawn.run('git', ['-C', MAIN, 'ls-files', 'docs/superpowers/plans']),
-        );
-  } catch {
-    /* git ls-files failed — pid stays null, handled uniformly below */
-  }
+  // This runs POST-merge: an unresolvable id logs + skips (the ref leak is healed by
+  // reconcile-board) rather than crashing the landing.
+  const pid = landPlanIdForSlug(MAIN, state.slug);
   if (!pid) {
     (state.teardownErrors ||= []).push(
       `claim-release: cannot derive a plan id from slug "${state.slug}" — claim ref left ` +
@@ -111,7 +136,7 @@ function releaseClaimAfterMerge(MAIN, state) {
     return;
   }
   try {
-    D.spawn.node('release-claim.mjs', 'release', pid, '--force');
+    releaseOneClaim(state, pid, 'claim-release');
     state.claimReleased = true;
   } catch (e) {
     (state.teardownErrors ||= []).push(`claim-release: ${e.message || e}`);
@@ -123,8 +148,9 @@ function releaseClaimAfterMerge(MAIN, state) {
 // of them needs the slot.
 //
 // Two releases move TOGETHER, in this order:
-//   1. the exclusive lane's 🟢 LANDING board row — the queue's stale-heartbeat demote reads that
-//      row for liveness, so a freed slot must not leave one behind;
+//   1. the exclusive lane's 🟢 LANDING — the queue's stale-heartbeat demote reads it for
+//      liveness, so a freed slot must not leave one behind (plan 5741 task 4: LANDING is the plans'
+//      CLAIM state, put back to ACTIVE here; the sealed close-out removes the board row itself);
 //   2. the FIFO queue entry (dequeueQueueIfHeld — itself state-guarded and idempotent). The queue
 //      head is the one merge-window owner (plan 5398 retired the same-PC lane lock).
 // Close-out keeps its own calls for both; each is a no-op once the flag set here says it ran
@@ -135,7 +161,17 @@ export function releaseSlotAfterMerge(state) {
   const D = landDeps();
   if (state.closeOutSealed) {
     state.landingRowRemoved = D.spine.landingBoardSlug(state);
-    state.landingRowReleased = true;
+    if (state.landingRowSet && !state.landingRowReleased) {
+      try {
+        setLandClaimStates(state, 'ACTIVE');
+        state.landingRowReleased = true;
+      } catch (e) {
+        // A claim is still LANDING: the finally's demote retries it (head-lock releaseMutexIfHeld).
+        (state.teardownErrors ||= []).push(`claim demote after merge: ${e.message || e}`);
+      }
+    } else {
+      state.landingRowReleased = true;
+    }
   }
   dequeueQueueIfHeld(state);
   D.spine.stepLog(
@@ -205,8 +241,7 @@ function mergeToMaster(MAIN, branch, summary, { expectedHead = null, state } = {
 /** Lane-merge phase in the file header's five-phase landing sequence. */
 export async function phaseLaneMerge(ctx) {
   const D = landDeps();
-  const { a, MAIN, wtPath, branch, slug, state, changed, cfg, alreadyLanded, recordedVerdict } =
-    ctx;
+  const { a, MAIN, wtPath, branch, slug, state, alreadyLanded } = ctx;
 
   // 2.7 LANDING QUEUE (plan 504) — ALL lanes enqueue; proceed only at head. Skipped when resuming
   // a POST-MERGE seam (deploy / carry-forward / promote): the branch is already on origin/master
@@ -221,39 +256,21 @@ export async function phaseLaneMerge(ctx) {
   // plan 651: an already-landed re-run also skips the queue — re-enqueueing at the tail would
   // block pure bookkeeping behind unrelated lands for zero correctness gain.
   if (!postMergeResume && !alreadyLanded) {
-    // plan 2170 Ship 1: queue position ≠ readiness — REFUSE the enqueue when the land diff is
-    // reviewable but carries no CURRENT sha-pinned review verdict for HEAD. Deliberately NOT
-    // resume-guarded: `--resume REVIEW_NEEDED` skipping the 2.5 seam and enqueueing verdict-less
-    // IS the hole this closes. A clean, current verdict emits nothing.
-    const enqRefusal = D.L.enqueueReadinessRefusal(changed, recordedVerdict, cfg.handoffLayout);
-    if (enqRefusal) {
-      // Release any slot left over from a PRIOR residency (idempotent, exit 0).
-      try {
-        D.spawn.node('landing-queue.mjs', 'dequeue', slug);
-      } catch {
-        /* best-effort — no slot to release is the normal case */
-      }
-      D.spine.emitSeamWithMarkerTable(
-        D.L.SEAM.REVIEW_NEEDED,
-        enqRefusal,
-        MAIN,
-        slug,
-        wtPath,
-        cfg.handoffLayout,
-        state,
-      );
-    }
+    // plan 5742 B1: the enqueue-time REVIEW_NEEDED re-check (plan 2170 Ship 1) is gone. It re-read
+    // the session-entry review marker; the review seam now reads the one review record, keyed by
+    // the reviewable-path patch-id of merge-base..tip, before this phase runs.
     queueEnqueueAndGate(state, a.wait, a.resume, a.waitChunk);
   }
 
-  // EXCLUSIVE-LANE LANDING ROW — set at the head, never across the queue wait. The queue head
-  // plus the merge push's non-fast-forward refusal is the merge-window guard (plan 5398 R1); the
-  // row is the advisory cross-PC signal the queue's stale-heartbeat demote reads.
+  // EXCLUSIVE-LANE LANDING — set at the head, never across the queue wait. The queue head plus
+  // the merge push's non-fast-forward refusal is the merge-window guard (plan 5398 R1); LANDING is
+  // the advisory cross-PC signal the queue's stale-heartbeat demote reads. plan 5741 task 4: it is
+  // each landing plan's CLAIM state (queue.mjs setLandClaimStates), not a board row.
   if (state.lane === D.L.EXCLUSIVE_LANE && !alreadyLanded) {
-    // plan 810: mark the row SET before the write, so the finally always demotes a row that a
-    // partially-failed set-state may have left behind.
+    // plan 810: mark it SET before the write, so the finally always demotes a LANDING that a
+    // partially-failed write (one batch member of several) may have left behind.
     state.landingRowSet = true;
-    (() => D.spawn.node('board.mjs', 'set-state', D.spine.landingBoardSlug(state), 'LANDING'))();
+    setLandClaimStates(state, 'LANDING');
   }
   // test-only fault injection: prove the finally demotes+releases on a throw
   // between LANDING-claim and release. DW_TEST_THROW=1, read by the dry group: inert on a real land.
@@ -279,29 +296,21 @@ export async function phaseLaneMerge(ctx) {
   // 3c MERGE
   D.spine.stepLog(state, `merge: landing branch ${branch} onto master`);
   try {
-    // plan 3972: pin the merge to the tip this land reviewed — the worktree's HEAD at preflight
-    // (state.preflightTip). With no rebase anywhere on the path nothing legitimately moves it, so a
-    // commit made after preflight is the review seam: the new tip has to pass the marker preflight
-    // from the top. DW_FAKE_HEAD_MOVED=1 (dry-run only) stands in for such a commit.
-    const headNow =
-      D.env.DRY && D.dry.headMoved() === '1' ? '<moved-after-preflight>' : worktreeHeadSha(wtPath);
-    if (state.preflightTip && headNow !== state.preflightTip) {
-      D.spine.emitSeamWithMarkerTable(
-        D.L.SEAM.REVIEW_NEEDED,
-        D.L.preflightTipDriftReason(branch, slug, state.preflightTip, headNow),
-        MAIN,
-        slug,
-        wtPath,
-        cfg.handoffLayout,
-        state,
-      );
-    }
+    // plan 3972 / plan 5729: the merge is pinned to the tip this land reviewed — the snapshot's
+    // `branchSha` (state.preflightTip), the pushed tip preflight proved equal to the worktree HEAD.
+    // assertExpectedBranchTip refuses a moved origin/<branch> (`branch-tip-moved`). The land
+    // reads nothing from the worktree after preflight, so a commit made there afterwards is not
+    // this land's input (§ Session decisions 1: the old worktree-HEAD drift halt is deleted);
+    // teardown keeps any local commit it cannot prove landed.
     state.mergeSha = mergeToMaster(MAIN, branch, `done ${slug}`, {
-      expectedHead: state.preflightTip || headNow,
+      expectedHead: state.preflightTip,
       state,
     });
     D.spine.stepLog(state, `merge: landed as ${state.mergeSha}`);
   } catch (e) {
+    // plan 5736: mergeToMaster can halt itself (a batch close-out sealed into the merge tree emits
+    // ARCHIVE_UNRESOLVED); that SeamExit passes through untouched.
+    if (isSeamExit(e)) throw e;
     // plan 5282 (design § 4.2): master moved after the pre-queue merge test and the merge now
     // CONFLICTS. The land halts LAND_BLOCKED and RELEASES the queue slot — the author merges
     // origin/master into the branch, pushes, re-records the review, and re-runs the land, which

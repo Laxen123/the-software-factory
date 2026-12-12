@@ -2,20 +2,18 @@
 // scripts/plan-adopt-branch.mjs — the SINGLE authority for a plan's `adoptBranch:` stamp
 // (plan 3111).
 //
-// WHY the stamp exists. Plan 2863 taught `queue-drain.mjs --cloud` to EXCLUDE a plan whose
-// execution branch already sits on origin (`already-on-origin`), because on 2026-08-05 four
-// independent cloud firings each executed plan 2855 end-to-end inside ~70 minutes. That gate
-// is correct and must not be weakened. But it cannot separate two states that look identical
-// from origin:
+// WHY the stamp exists. Plan 2863 taught `queue-drain.mjs --cloud` to exclude a plan whose
+// execution branch already sat on origin, because on 2026-08-05 four unclaimed cloud firings
+// each executed plan 2855 end-to-end inside ~70 minutes; a live rival's branch and a dead
+// hand-off look identical from origin, so the stamp was the explicit assertion, made by whoever
+// re-files the plan into `ready/`, that the branch is inherited work.
 //
-//   • a RIVAL is executing right now — the branch is a live marker → exclude (correct today);
-//   • a prior execution is DEAD and its branch is a HAND-OFF — the branch is inherited work
-//     → must be SELECTED, with an adopt instruction (wrongly excluded before this plan).
-//
-// Nothing in the branch itself distinguishes them, so the discriminator has to be an explicit
-// assertion by whoever declares the prior execution dead — which IS the act of re-filing the
-// plan into `ready/`. `adoptBranch: <branch>` is that assertion, and this module is the one
-// place that writes it.
+// Since plan 5741 (R1, S26) every run claims before it works, the claim keeps a second run off
+// the plan, and the oracle no longer excludes on a branch: it hands the plan out with an
+// `adoptBranch` — this stamp when origin carries it, else a branch it derives (listing the rest
+// as `adoptAlternatives`). The stamp still records WHICH branch the re-filer meant, so the oracle
+// prefers it, and a land-only hand-off lands only the branch its stamp names. This module is the
+// one place that writes it.
 //
 // WHY a shared leaf rather than one command. There are THREE live writers into `ready/` —
 // `move-plan.mjs` (target `ready`), `next-plan-id.mjs --ready`, and `promoteWaitingBlocked`
@@ -32,8 +30,9 @@
 //                   send a drain at `cut-worktree --adopt=<gone>`.
 //   'noop'        — nothing to do (already correct, or nothing on either side).
 //   'ambiguous'   — origin carries MORE THAN ONE branch for the id. Nothing is written and
-//                   every branch is named: plan 2855 had three at once, and "which one do I
-//                   continue" is a human call, never an unattended one.
+//                   every branch is named: plan 2855 had three at once, and the stamp records a
+//                   human choice, never a guess (the oracle then derives its own `adoptBranch`
+//                   and names the rest as `adoptAlternatives`, plan 5741 S26).
 //   'unavailable' — the origin read failed. Nothing is written, NOTHING IS STRIPPED, and a
 //                   warning is logged. Fails OPEN, matching the oracle's own posture
 //                   (`queue-drain.mjs`'s originExecutedPlanIds): a re-file must never be
@@ -215,7 +214,8 @@ export function syncAdoptBranchStamp(
   // means "origin unreadable" (change nothing), never "no branches found".
   let map = null;
   try {
-    map = timedPhase('adoptScan', () => lsRemote(mainDir));
+    // plan 6083: the decision below reads only this plan's entry, so the scan is narrowed to it.
+    map = timedPhase('adoptScan', () => lsRemote(mainDir, { onlyPlanId: id }));
   } catch (e) {
     map = null;
     log(`plan-adopt-branch: WARNING — origin read threw (${e?.message || e}).`);

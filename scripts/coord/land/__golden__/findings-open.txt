@@ -1,11 +1,11 @@
 EXIT 28
 --- stdout ---
-DRY git -C <dry:demo-slug> rev-parse HEAD
+DRY git -C <main> fetch --quiet origin +refs/heads/master:refs/remotes/origin/master +refs/heads/worktree-demo-slug:refs/remotes/origin/worktree-demo-slug
 done-worktree: review seam cleared — verdict BUGS-FOUND, provenance undeclared
 HANDOFF:FINDINGS_OPEN
 {
   "code": "FINDINGS_OPEN",
-  "reason": "a BUGS-FOUND review verdict is recorded for HEAD but no findings are attached for this tip — record-review BUGS-FOUND now requires --findings (the review's findings as JSON) so each can be dispositioned before landing. Re-run /sonnet-review to produce them (it writes the findings sidecar), or, if the review was genuinely clean, record PASS instead.",
+  "reason": "every review finding must be dispositioned before landing (operator directive 2026-06-30 — \"pre-existing\" is not an exemption). For each open finding choose one:\n  • file a plan and link it:  node scripts/record-review.mjs disposition <key> --plan <id>\n  • it was fixed in this diff: node scripts/record-review.mjs disposition <key> --fixed\n  • consciously not doing it:  node scripts/record-review.mjs disposition <key> --wontfix \"<reason>\"\nthen re-invoke done-worktree (bare — the gate re-reads the record; there is no --resume skip).\n\n1 review finding not yet dispositioned:\n  [k1] scripts/foo.mjs:5 — an off-by-one",
   "state": {
     "slug": "demo-slug",
     "branch": "worktree-demo-slug",

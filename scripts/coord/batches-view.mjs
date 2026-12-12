@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { currentPlanIo, readPlanText } from './plan-reader-io.mjs';
-// scripts/batches-view.mjs (plan 1373, Task 5)
+// scripts/coord/batches-view.mjs (plan 1373, Task 5; `scripts/batches-view.mjs` is now a path shim)
 //
 // READ-ONLY render helper for the operator-approved batch roster
 // (`docs/superpowers/batches/proposed.md`, plan 1364; moved from
@@ -12,12 +12,11 @@ import { currentPlanIo, readPlanText } from './plan-reader-io.mjs';
 //   slug · lane(🟩/🟥) · members · model-per-member(🟣 claude/🔶 sol) ·
 //   dependencies · drift-flag
 //
-// The `/batches` skill (D5, a separate coord-skill deliverable in the parent
-// umbrella repo — NOT part of this project's slice) is the operator-facing entry that shells
-// this script; this file is the parser + table.
+// The `/batches` skill (D5; master `coord/skills/batches/SKILL.md` in this repo) is the
+// operator-facing entry that shells this script; this file is the parser + table.
 //
 // ── The `## Dependencies` block format (D4) ─────────────────────────────────
-// board-pass (edited separately, in the parent umbrella repo) is expected to EMIT this
+// board-pass (master `coord/skills/board-pass/SKILL.md` in this repo) is expected to EMIT this
 // format into proposed.md; this script is written FIRST and DEFINES it, since
 // the live proposed.md at authoring time carries no such section yet — the
 // parser below is REQUIRED to degrade gracefully (empty deps, no crash) when
@@ -101,7 +100,7 @@ import { currentPlanIo, readPlanText } from './plan-reader-io.mjs';
 // Graceful degrade throughout: no 💰 line → "no 💰 line", unparseable
 // basename → category `?`, unreadable file → title falls back to the slug.
 
-import { readFileSync, existsSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, dirname, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 // Frontmatter supplies the lane; legacy marker parsing supplies display titles only.
@@ -116,7 +115,7 @@ import { resolveExecLane, EXEC_LANE_TABLE } from './claim-plan-lib.mjs';
 import { resolvePlanRel, lsPlans, statusOf } from './move-plan.mjs';
 import { currentCheckoutRoot } from './child-env.mjs';
 // Canonical plan-metadata parses (review 1496): H1 + plan-id shape from
-// build-index-lib, the 💰 cost-banner line from queue-drain's parsePlanMeta
+// build-index-lib, the 💰 cost-banner line from queue-drain's parseDrainMeta
 // (the plan-1260 "SINGLE authority" the drain/lint already branch on) — never
 // re-rolled copies that could drift from what the other surfaces read.
 import {
@@ -126,7 +125,7 @@ import {
   multiSectionBounds,
   READY_FOLDER,
 } from './build-index-lib.mjs';
-import { parsePlanMeta } from './queue-drain.mjs';
+import { parseDrainMeta } from './queue-drain.mjs';
 // Canonical HTML escape — import this instead of copying (review F8: this module used
 // to carry its own byte-identical copy). Re-exported so existing callers/tests importing
 // escapeHtml from batches-view.mjs keep working unchanged.
@@ -136,11 +135,7 @@ import { escapeHtml } from './html-escape.mjs';
 export { escapeHtml };
 // plan 1467: the batch-folder ABI (per-batch folders + batch.md grammar). The folder tree is
 // now the PRIMARY roster source; proposed.md is the transition-window fallback (below).
-import {
-  BATCHES_DIR_REL,
-  LEGACY_BATCH_MANIFEST_DIR_REL,
-  walkBatchFolders,
-} from './batch-paths.mjs';
+import { BATCHES_DIR_REL, walkBatchFolders } from './batch-paths.mjs';
 // The emoji-width accounting (plan 2524) lives in box-table.mjs — this module used to carry
 // its own copy (dispWidth + padCell + a local WIDE_BMP_GLYPHS set), reimplemented "so this
 // module has no coupling to the landing-queue family". That rationale went stale once
@@ -501,7 +496,7 @@ export function parsePlanBasename(basename) {
   return { id: String(idNum), category: m[1], rest: m[2] };
 }
 
-// The banner line itself comes from parsePlanMeta (queue-drain) — the exact
+// The banner line itself comes from parseDrainMeta (queue-drain) — the exact
 // signal the drain's cost-pause and the pre-push cost lint branch on, so this
 // view can never disagree with them about WHICH line is the banner. cost is
 // content-only in that parse (plan-cost-banner precedent), so the placeholder
@@ -509,7 +504,7 @@ export function parsePlanBasename(basename) {
 // variant ("Cost forecast (per pass):") leaves its parenthetical + colon/bold
 // at the head of cost.raw — strip it here, it's presentation, not parsing.
 export function extractCostLine(content) {
-  const raw = parsePlanMeta('0-placeholder.md', content).cost.raw;
+  const raw = parseDrainMeta('0-placeholder.md', content).cost.raw;
   if (raw == null) return null;
   return raw
     .replace(/^\([^)]*\)[:*\s]*/, '')
@@ -715,22 +710,6 @@ export function loadFolderRoster(root) {
       : [],
     dependencies: depsText ? parseDependenciesBlock(depsText) : [],
   };
-}
-
-// Transition-window fallback (plan 1467): slugs of any manifest still at the legacy
-// docs/handoff/batches/*.json path — a grandfathered in-flight batch claimed before
-// the folder migration. Surfaced as a deprecation note only when the folder tree is
-// the active source. [] on a missing/unreadable dir.
-export function legacyManifestSlugs(root) {
-  const dir = join(root, LEGACY_BATCH_MANIFEST_DIR_REL);
-  try {
-    return readdirSync(dir)
-      .filter((f) => f.endsWith('.json'))
-      .map((f) => f.replace(/\.json$/, ''))
-      .sort();
-  } catch {
-    return [];
-  }
 }
 
 // ── Table rendering ──────────────────────────────────────────────────────
@@ -946,9 +925,6 @@ export function main() {
   const parsed = roster.parsed;
   const rows = parsed.batches.map((b) => annotateBatch(root, b, parsed.dependencies, { io }));
   const memberBatch = batchMembershipMap(parsed.batches);
-  // Transition-window (plan 1467): any manifest still at the legacy path is a
-  // grandfathered in-flight batch — note it so the operator knows the old dir isn't empty yet.
-  const legacySlugs = roster.source === 'folders' ? legacyManifestSlugs(root) : [];
 
   const args = process.argv.slice(2);
   const htmlIdx = args.indexOf('--html');
@@ -996,12 +972,6 @@ export function main() {
   if (parsed.notBatched.length) {
     console.log('\nNot batched (ready/ singles):');
     for (const l of parsed.notBatched) console.log(`  - ${l}`);
-  }
-  if (legacySlugs.length) {
-    console.error(
-      `batches-view: ${legacySlugs.length} manifest(s) still at the legacy ${LEGACY_BATCH_MANIFEST_DIR_REL}/ path ` +
-        `(grandfathered in-flight, deleted at land): ${legacySlugs.join(', ')}`,
-    );
   }
   console.log('\n' + renderReadyRoster(readyEntries, memberBatch));
   return 0;

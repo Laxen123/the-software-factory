@@ -59,6 +59,7 @@ import {
 // but broken → the load error fails the wrapper, never a silent serial run.
 import { importOptional } from './optional-import.mjs';
 import { isCloudSession } from './session-env.mjs';
+import { joinHeavyCpuCap } from './win-cpu-cap.mjs';
 
 const USAGE = 'usage: node scripts/queued-run.mjs [--label <name>] [--] <cmd> [args...]';
 
@@ -464,7 +465,13 @@ export function parseArgs(argv) {
 // the matching override (default false). `opts.headWidths` is a test seam for the whole-box widths
 // (see widenHeadCommand); `opts.pytestWorkerCount` is the optionally-loaded pytest policy the CLI
 // hands in for the production widths.
+//
+// plan 6991: `opts.joinCap` joins this run to the shared Windows CPU cap. It is the FIRST statement,
+// above resolveSchedulingClass() (which can start git): only a process that has made no
+// non-detached spawn is in no job, and only such a process may join the shared cap. main() wires
+// the real join; in-process callers and tests get the no-op default.
 export async function runQueued({ label, cmd, args }, opts = {}) {
+  (opts.joinCap ?? (() => false))();
   const scheduling =
     opts.tier !== undefined
       ? {
@@ -687,6 +694,7 @@ export async function main(argv = process.argv.slice(2)) {
       }),
     };
     const code = await runQueued(parsed, {
+      joinCap: () => joinHeavyCpuCap(),
       pytestWorkerCount: policy?.pytestWorkerCount ?? null,
       withVitestSlotWorkers: policy?.withVitestSlotWorkers ?? null,
     });

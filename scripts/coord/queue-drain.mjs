@@ -5,6 +5,7 @@ import {
   lastCloudHandbackReason,
 } from './cloud-land-lib.mjs';
 import { currentPlanIo, planEntries } from './plan-reader-io.mjs';
+import { blockerIdsOfLine } from './blocker-ids.mjs';
 // scripts/queue-drain.mjs — read-only eligibility oracle for the autonomous
 // `ready/`-queue drain (plan 231, Phase 1).
 //
@@ -32,9 +33,11 @@ import { currentPlanIo, planEntries } from './plan-reader-io.mjs';
 //     that start-time drop): lands already serialize at land time, through the
 //     FIFO landing queue (plan 504): only the head merges, and the merge push is
 //     refused if master moved (plan 5398 retired the shard-scoped seed lock).
-//   - (cloud path, plan 2863) plans that ALREADY have an execution branch on
-//     origin (`claude/drain-<id>-…` / `worktree-<id>-…`) are excluded — an earlier
-//     firing did the work and it awaits adoption, not a second execution.
+//   - (cloud path, plan 5741 R1 / S26) a plan that already has an execution
+//     branch on origin (`claude/drain-<id>-…` / `worktree-<id>-…`) is SELECTED
+//     with that branch as `adoptBranch`, so the run adopts the existing work
+//     instead of cutting fresh over it. The claim, not this oracle, keeps two
+//     runs off one plan.
 //   - survivors sort 🟩-before-🟥, then cost ascending (cheapest forecast first;
 //     an unknown-cost plan sorts last since the drain pauses on it anyway), then
 //     plan-id ascending as the final tiebreak.
@@ -42,7 +45,7 @@ import { currentPlanIo, planEntries } from './plan-reader-io.mjs';
 // Output (stdout, always JSON):
 //   exit 0:  { next: {slug,path,seedWrite,cost}, eligible: [ … ], runnableBatches: [ … ] }
 //   exit 1:  { reason: empty|all_blocked|all_need_operator|all_fable_or_stub|
-//             all_not_cloud_eligible|all_cloud_handbacks|all_already_on_origin|all_batch_held|
+//             all_not_cloud_eligible|all_cloud_handbacks|all_batch_held|
 //             all_batch_held_none_runnable|all_overlap_in_flight,
 //             excluded: [ … ], runnableBatches: [ … ], skippedBatches: [ … ] }
 //             (no SINGLE plan runnable right now)
@@ -130,8 +133,8 @@ import { currentPlanIo, planEntries } from './plan-reader-io.mjs';
 // `browser`, so the reconciler renders a generated `--env browser` body for all six
 // (the browser-lane routine prompts for this project). WHICH of
 // those bodies is actually PUSHED onto its live trigger, and which routines are
-// ENABLED to run it, are both LIVE state — read this project's own dated
-// fleet log and ask the project's own trigger-body sync tool (`--dry-run`);
+// ENABLED to run it, are both LIVE state — read the routine live
+// and ask the project's own trigger-body sync tool (`--dry-run`);
 // never assert either here. The
 // chromium-egress PASS behind the rung was measured on ONE env (one account, run
 // `cse_012Fc6JeHtjvuh4zkdMMPq3e`), and the operator decided on 2026-09-08 that a box
@@ -176,7 +179,7 @@ import { currentPlanIo, planEntries } from './plan-reader-io.mjs';
 // through to the generic `exclude: 'blocked'` bucket, indistinguishable from a
 // blocker that is simply still open in `ready/`. It now gets its OWN named reason,
 // `exclude: 'blocker_archived_unshipped'` — see the classification block in
-// parsePlanMeta and readArchivedIds's `unshipped` Set below.
+// parseDrainMeta and readArchivedIds's `unshipped` Set below.
 //
 // Runnable-batch hold (plan 2459 Task 2, leak B): a member of a `status: proposed,
 // gate: null` batch (docs/superpowers/batches/<slug>/batch.md) must not be claimable
@@ -184,8 +187,8 @@ import { currentPlanIo, planEntries } from './plan-reader-io.mjs';
 // recorded "landed/claimed solo before any train ran" dissolutions,
 // docs/superpowers/batches/README.md). `readReadyMetas` precomputes the held-by map ONCE
 // per scan (batch-paths.mjs's `readRunnableBatchMembers`, the shared helper claim-plan.mjs's
-// single-claim path also consumes) and threads it through `parsePlanMeta`'s options bag —
-// same shape as the `archivedIds` precompute below — so parsePlanMeta itself stays pure (no
+// single-claim path also consumes) and threads it through `parseDrainMeta`'s options bag —
+// same shape as the `archivedIds` precompute below — so parseDrainMeta itself stays pure (no
 // fs read inside it). A `gate:` non-null batch's members are NEVER in the map (a gate must
 // never freeze them); a stale roster whose members have all long since moved on never
 // excludes anything either, by construction — this oracle only ever consults the map for
@@ -194,27 +197,39 @@ import { currentPlanIo, planEntries } from './plan-reader-io.mjs';
 // needs a spec-pass regardless of batch membership) and BEFORE Blocked-by (a batch hold
 // names an alternative claim PATH, not an upstream dependency).
 //
-// The pure functions (parsePlanMeta / selectEligible / parseCost) take strings (plus,
+// The pure functions (parseDrainMeta / selectEligible / parseCost) take strings (plus,
 // for the archive check, a precomputed `archivedIds` Set, and for the batch-hold check, a
 // precomputed `batchHeldBy` Map — no fs read inside the pure function itself), touch no
 // fs/git, and carry the unit tests (queue-drain.test.mjs).
 
 // plan 4534: expose the canonical stamp reader to the land dependency container.
 export { readCloudExecStamp } from './build-index-lib.mjs';
-import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, mkdirSync } from 'node:fs';
+import { atomicWriteJsonSync } from './atomic-write.mjs';
 import { join, dirname, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findScriptsDir } from './scripts-anchor.mjs';
 import { execFileSync } from 'node:child_process';
-import { resolveMain, parseFlags, deadSeedVerdict, DEAD_SEED_MIN_AGE_MS } from './coord-git.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import {
+  resolveMain,
+  parseFlags,
+  deadSeedVerdict,
+  tipsOnMasterSet,
+  git as coordGit,
+  DEAD_SEED_MIN_AGE_MS,
+} from './coord-git.mjs';
 import { DRAIN_STATUS_REF_GLOB, parseStatusHeads, readDrainStatuses } from './drain-status.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
+import { parseCost, costFromBody } from './plan-cost-banner.mjs';
+import { readPlanRecord } from './plan-record.mjs';
+export { parseCost };
 import {
   readFrontmatterScalar,
   readSeedWriteValue,
   specReviewGateErrorFromValues,
   // plan 4202: distinguishes the 'stub' exclude code from the new 'provenance' one — see
-  // the specGateCode comment at its call site (parsePlanMeta) for why this can't drift.
+  // the specGateCode comment at its call site (parseDrainMeta) for why this can't drift.
   specReviewGateCode,
   stripFrontmatter,
   HEADING_LEVEL_RX,
@@ -232,7 +247,12 @@ import {
   READY_FOLDER,
   ARCHIVE_FOLDER,
 } from './build-index-lib.mjs';
-import { readCloudExecStamp, UNSET, NO_FRONTMATTER } from './build-index-lib.mjs';
+import {
+  readCloudExecStamp,
+  readFrontmatterKey,
+  UNSET,
+  NO_FRONTMATTER,
+} from './build-index-lib.mjs';
 // plan 4255: the land-phase axis a /cloud-land hand-off stamps (landCloudExec).
 import { isLandHandoff, cloudWontLand, missingHandoffParts } from './cloud-land-lib.mjs';
 import {
@@ -258,21 +278,10 @@ import {
 // (`validCloudRepoKeys`, threaded from main()'s already-loaded coord.config.json `cloudRepos`
 // rows — see main() below), never looked up here.
 import { parseAndValidateTokenList } from './token-list-lib.mjs';
-// plan 3443: cellsOf (held-row column parsing) + the reaper's pure verdict — board-lib.mjs
-// carries zero imports of its own, so pulling it in here creates no import-cycle risk with
-// landing-queue-lib.mjs below (which already imports board-lib.mjs itself).
-// LANDING_STATE / batchSlugOfCell / isBatchMemberCell (review round, Fixes 3/4): the same
-// column-exact state literal and the batch-marker reader/predicate board-lib.mjs's own writer
-// (claim-plan-lib.mjs's boardBatchPlanClaimCell) stamps into a batch member's claim cell — read
-// from here, never re-derived, so the reaper's batch-routing can never drift from the marker's
-// actual grammar.
-import {
-  cellsOf,
-  landingRowReapVerdict,
-  LANDING_STATE,
-  batchSlugOfCell,
-  isBatchMemberCell,
-} from './board-lib.mjs';
+// plan 3443 / plan 5741 task 4: the reaper's pure verdict and the landing-held line grammar (the
+// LANDING state is on the plan claims; board.mjs prints it) — board-lib.mjs carries no import
+// cycle with landing-queue-lib.mjs below, so reading the writer's own grammar here is safe.
+import { landingRowReapVerdict, parseLandingHeldLine } from './board-lib.mjs';
 // plan 3443: the ONE freshness predicate + its default staleness bound (matches
 // `landing-queue.mjs steal --confirm-holder-gone`'s own default) — the reaper's queue-side
 // staleness input is computed through the SAME rule `steal`/`demote`/`reap` themselves use,
@@ -404,13 +413,16 @@ export function operatorGatedByText(body) {
 // operator must do. Returns null when no marker matches.
 //
 // Takes text and strips nothing itself: `operatorInteractiveReasonInBody` below is the
-// body-scoped entry point parsePlanMeta uses, and other callers may pass text that is
+// body-scoped entry point parseDrainMeta uses, and other callers may pass text that is
 // already scoped.
 export function operatorInteractiveReason(content) {
   const m = content.match(OPERATOR_INTERACTIVE_RX);
   if (!m) return null;
   const marker = m[0].replace(/\s+/g, ' ').trim().slice(0, 50);
-  return `operator-interactive: needs the operator's live browser/session (matched "${marker}")`;
+  return (
+    `operator-interactive: needs the operator's live browser/session (matched "${marker}")` +
+    '; if the plan needs no live operator: reword the line, stamp cloudExec: true through the spec pass, or stamp operatorGated: false'
+  );
 }
 
 // First operator-interactive marker in any scannable span of `body`, as a reason
@@ -423,45 +435,25 @@ export function operatorInteractiveReasonInBody(body) {
   return null;
 }
 
-// A Blocked-by clause that names another plan ("018", "plan 230", "230-P07-…", "1001-Other").
-// `\d{3,}` (not `\d{3}`) so a 4-digit plan id (1000+) is recognized as a plan-blocker (plan 1002).
-// Capturing + global (plan 1819 review fix): a single regex used for BOTH detection
-// (via extractBlockedPlanIds(...).length > 0) and extraction, so there is no second,
-// independently-maintained literal that can silently desync from this one. `/g` lets
-// `matchAll` walk every blocker named on a MULTI-blocker line ("plan 1055 and plan
-// 1541") instead of stopping at the first — `String.prototype.matchAll` clones the
-// regex per the spec, so reusing this module-level `/g` instance across calls never
-// leaks `lastIndex` state between them.
-//
-// plan 1836 parity check: this stays a SEPARATE extractor from blocked-by-lib.mjs's
-// `referencedBlockerIds` on purpose. That helper GROUNDS every `\d{3,}` token against
-// a real id→folder corpus (`statusOf(id) != null`) — safe only when the caller can
-// afford to know the folder of EVERY plan id, not just the archived ones. This oracle
-// deliberately reads only `ready/` (+ `archive/` on demand, see readArchivedIds below)
-// for perf (archive/ is a scan of 1000s of files); grounding a bare `\d{3,})\b` token
-// here without a full corpus would readmit exactly the prose-noise false-positives
-// blocked-by-lib's own tests guard against ("~$227 remaining = 648 clinics"), while a
-// syntactic id→folder-map build over the WHOLE plans tree (every status folder, not
-// just ready/archive) would be a materially bigger fs-scan than this oracle does
-// today — so `BLOCKED_PLAN_ID_RX`/`extractBlockedPlanIds` are kept (verified against
-// every Blocked-by case in queue-drain.test.mjs, including the bare-id "009-common-
-// services-backfill-v2" case that has no matching real plan file in these tests'
-// fixtures and must still classify as 'blocked', which grounded extraction would miss).
-// The shipped-vs-closed content test (readArchivedIds below) is kept in sync with
-// blocked-by-lib.mjs's `isShippedArchiveContent`; tests pin the two regexes identical.
-const BLOCKED_PLAN_ID_RX = /\b(\d{3,})-[A-Za-z]|\bplan[\s-]*(\d{3,})\b/gi;
-
-// All plan ids named in a Blocked-by clause (sorted-stable insertion order, deduped).
-// Empty array ⇒ no plan-shaped blocker was found (falls through to the operator/
-// malformed checks below).
-function extractBlockedPlanIds(text) {
-  const ids = [];
-  for (const m of text.matchAll(BLOCKED_PLAN_ID_RX)) {
-    const id = m[1] ?? m[2];
-    if (id && !ids.includes(id)) ids.push(id);
-  }
-  return ids;
+export function cloudStampSilencesBrowserWords({ cloudExec, loop }) {
+  return (
+    cloudExec === 'true' &&
+    String(loop ?? '')
+      .trim()
+      .toLowerCase() !== 'hitl'
+  );
 }
+
+// Plan ids are read through `blockerIdsOfLine` (blocker-ids.mjs, plan 6923), the ONE reader the
+// promoter in blocked-by-lib.mjs uses too, so the two cannot disagree about what a Blocked-by line
+// names. plan 1836 parity: only EXTRACTION is shared; grounding stays separate on purpose. The
+// lib grounds every id against a full id->folder corpus, which this oracle does not build (it reads
+// only `ready/` and, on demand, the archive, for perf), so here an id no plan claims is treated as
+// still blocking (the bare-id "009-common-services-backfill-v2" case in queue-drain.test.mjs has no
+// matching plan file and must still classify as 'blocked'). The shipped-vs-closed content test
+// (readArchivedIds below) is kept in sync with blocked-by-lib.mjs's `isShippedArchiveContent`; tests
+// pin the two regexes identical.
+
 // A Blocked-by clause that points at the operator rather than a sibling plan.
 const BLOCKED_OPERATOR_RX = /operator|green-light|account|export|supply|decision/i;
 // A Blocked-by value that explicitly declares NO upstream block — an informational
@@ -476,7 +468,7 @@ const BLOCKED_NONE_RX = /^(none|n\/?a)\b|^[—–-]\s*$/i;
 // extraction ever runs, would wrongly admit a multi-blocker line whose FIRST clause
 // clears but a LATER un-struck clause names a genuinely open blocker —
 // "~~2123~~ CLEARED (spec-sweep) — 2123 landed. Still blocked by plan 2200." — since
-// the whole classification block would short-circuit before extractBlockedPlanIds
+// the whole classification block would short-circuit before blockerIdsOfBody
 // ever sees the "plan 2200" reference. Checking it last, only once extraction+operator
 // both come back empty, keeps that reference live.
 const BLOCKED_CLEARED_RX = /^cleared\b/i;
@@ -669,7 +661,7 @@ const SOL_ENV_EXCLUDE_CODES = new Set([SOL_ENV_EXCLUDE_TRUSTED, SOL_ENV_EXCLUDE_
 // `~~struck text~~` spans in a Blocked-by line are semantically DELETED prose — a
 // spec-sweep / board-pass "clears" a stale blocker by striking it through rather than
 // erasing it (plan 2174). Strip every such span before classification so a struck
-// plan id can never feed extractBlockedPlanIds (which would resurrect the plan-1819
+// plan id can never feed blockerIdsOfBody (which would resurrect the plan-1819
 // archived-blocker path with noisy `staleBlockedBy` warnings) and a struck bare-id
 // line's remainder is judged on its own, un-struck text instead of being counted as
 // unparseable. Any UN-struck plan reference in the remainder still extracts normally
@@ -681,7 +673,7 @@ function stripStrikethrough(text) {
 
 // The raw **Blocked-by:** line text(s), ALL matched lines joined by ' ' (mirroring
 // blocked-by-lib.mjs's `blockedByText`, plan 2180), or null when the plan carries no
-// such line at all. Shared by parsePlanMeta and readReadyMetas's archive-scan
+// such line at all. Shared by parseDrainMeta and readReadyMetas's archive-scan
 // pre-check below (plan 1819 review fix) so the two can never disagree about what
 // counts as "this plan has a Blocked-by line". Joining (rather than reading only the
 // first match) means a second Blocked-by line naming a still-open blocker is never
@@ -708,7 +700,7 @@ function stripStrikethrough(text) {
 // safe and is exactly the pattern it already uses for closeoutTailSpans. Only
 // `BLOCKED_BY_LINE_RE` itself stays a ported literal, pinned byte-identical by
 // blocked-by-lib.test.mjs. Exported (plan 2543) for that import; callers in THIS
-// file that scan the same body twice (parsePlanMeta) compute it once and pass the
+// file that scan the same body twice (parseDrainMeta) compute it once and pass the
 // result to extractBlockedByLine/tailOnlyBlockedByLines instead of recomputing.
 export function tailScopedBody(body) {
   return closeoutTailSpans(body).join('\n');
@@ -736,6 +728,20 @@ function extractBlockedByLine(scopedBody) {
   return lines.length ? lines.join(' ') : null;
 }
 
+// plan 6923: the plan ids a body's Blocked-by line(s) name, read PER LINE through the shared reader
+// (struck spans removed first), then concatenated and deduplicated in order. Per line, never on
+// joined text: the leading-id case and the `unblock:` cut both need one line at a time. Feeds ONLY
+// id extraction; the none/operator/cleared checks and every message keep the raw `blockedBy` text.
+function blockerIdsOfBody(scopedBody) {
+  const ids = [];
+  for (const line of rawBlockedByLinesQD(scopedBody)) {
+    for (const id of blockerIdsOfLine(stripStrikethrough(line))) {
+      if (!ids.includes(id)) ids.push(id);
+    }
+  }
+  return ids;
+}
+
 // plan 2446: the tail-scoping's unsafe direction (a real blocker mis-parked in a
 // close-out tail silently never gates) is answered with VISIBILITY, not silence — a
 // `**Blocked-by:**` line present in the raw body but dropped by the tail scope above
@@ -747,7 +753,7 @@ function extractBlockedByLine(scopedBody) {
 // independent copy of the same multiset-diff — see tailScopedBody above.
 // `scopedBody` defaults to a fresh tailScopedBody(body) call so an external caller
 // (blocked-by-lib.mjs, or a test) can still call this with just `body`; a caller
-// that already computed it (parsePlanMeta) passes it to skip the recompute.
+// that already computed it (parseDrainMeta) passes it to skip the recompute.
 export function tailOnlyBlockedByLines(body, scopedBody = tailScopedBody(body)) {
   const all = rawBlockedByLinesQD(body);
   if (all.length === 0) return [];
@@ -761,197 +767,6 @@ export function tailOnlyBlockedByLines(body, scopedBody = tailScopedBody(body)) 
     else out.push(l);
   }
   return out;
-}
-
-// --- pure: cost forecast ------------------------------------------------------
-
-// The real banner is always a `💰`-marked line, but its formatting varies
-// widely across the corpus: "> 💰 **Cost forecast:** …", "**💰 Cost
-// forecast:**" (no blockquote), "> **💰 Cost forecast:**" (emoji inside the
-// bold run), a bracketed qualifier like "(FIRMED)", OR — common, ~8+ archived
-// plans — no bold markup at all ("> 💰 Cost forecast: ~$0 — …",
-// "💰 Cost forecast: ~1 short session."). Round 2 of this plan's review
-// tightened the anchor to require a `**` bold-open alongside 💰, reasoning
-// that plain prose could otherwise combine "cost forecast" with an unrelated
-// 💰 on one line; round 3 caught that this BROKE every real non-bold banner
-// (they'd fall through to the unguarded loose fallback, reopening exactly the
-// shadowing bug this plan exists to close, for the more common shape). A
-// corpus check settled it: comparing this 💰-shares-a-line anchor against the
-// bold-required one across all 2339 plan files under docs/superpowers/plans/
-// found ZERO behavioral differences — the round-2 "adversarial prose" case
-// and the round-3 "non-bold regression" case are BOTH synthetic, but the
-// bold requirement's failure mode sits on a real, currently-used banner
-// style while the loose anchor's failure mode requires a coincidence
-// (💰 emoji + the literal phrase "cost forecast" in ordinary prose) nothing
-// in the corpus does today. Anchoring on 💰-shares-a-line, unqualified, is
-// the corpus-validated choice. The trailing peel (`[:*\s]*` then
-// capture-to-end-of-line) is unchanged from the pre-2360 loose match, so
-// every banner shape's VALUE — including one written inside a bold run, e.g.
-// "**Cost forecast: ~$0**" — still resolves correctly regardless of where
-// bold formatting (if any) falls.
-// Shared trailing peel — "Cost forecast", any run of `:`/`*`/whitespace (the
-// label's own punctuation), then everything to end-of-line is the value. Used
-// by BOTH the anchored primary match and the loose fallback below so the two
-// can never silently diverge on how a value is extracted once a banner LINE
-// is found (only how that line is found differs between them).
-const COST_LABEL_TAIL_SRC = 'Cost forecast[:*\\s]*\\s*(.+?)\\s*$';
-const ANCHORED_COST_BANNER_RX = new RegExp(`^.*💰.*${COST_LABEL_TAIL_SRC}`, 'imu');
-const LOOSE_COST_BANNER_RX = new RegExp(COST_LABEL_TAIL_SRC, 'im');
-
-// Scan `text` for dollar/ceiling figures and return the DOMINANT (max-valued)
-// one as { usd, over }, or null when the text carries no figure at all.
-// Shared by the split-banner Cash/Claude slices (parseCost below) and the
-// legacy whole-line scan, so the two paths can never diverge on what counts
-// as a figure.
-function extractDominantFigure(text) {
-  // Collect every figure, tagged by whether it is a ceiling bound. Two scans:
-  const figures = []; // { usd:number, over:boolean }
-  //  1. dollar figures, incl. BOTH ends of a "$X–Y" / "$X–$Y" range
-  //     ("$3", "$0.40", "$6–18", "$8–$10").
-  const DOLLAR_RX = /\$\s*(\d+(?:\.\d+)?)(?:\s*[–—-]\s*\$?\s*(\d+(?:\.\d+)?))?/g;
-  for (let m; (m = DOLLAR_RX.exec(text)); ) {
-    figures.push({ usd: Number(m[1]), over: false });
-    if (m[2] != null) figures.push({ usd: Number(m[2]), over: false });
-  }
-  //  2. ceiling figures ("> $5", "≥ 15") — the $ is optional in this form.
-  const CEIL_RX = /[>≥]\s*\$?\s*(\d+(?:\.\d+)?)/g;
-  for (let m; (m = CEIL_RX.exec(text)); ) {
-    figures.push({ usd: Number(m[1]), over: true });
-  }
-  if (figures.length === 0) return null;
-  const usd = Math.max(...figures.map((f) => f.usd));
-  // `over` iff the dominant (max-valued) figure came from a ceiling match.
-  const over = figures.some((f) => f.usd === usd && f.over);
-  return { usd, over };
-}
-
-// Parse the text following a "Cost forecast:" line into a spend signal the
-// driver can branch on. Returns { raw, usd, over, unknown, split, claude }:
-//   usd      — the gated figure. On a legacy (unsplit) banner, the MAX of
-//              every dollar/ceiling figure in the text (0 when the plan
-//              declares no LLM spend) — max-of-figures, NOT first-figure:
-//              this parser feeds pause-gates (drain `shouldPauseForCost`, $5;
-//              `lint-plan-cost-forecast`), and UNDER-reporting is the dangerous
-//              direction — a plan whose true spend is >$5 but parses low would
-//              skip the pause and (Phase 3) auto-land, spending unforecast money.
-//              So we take the worst-case figure: a leading "render $0" can't
-//              mask a later "$6–18", and a "$8–$10" range resolves to its high
-//              end (10). On a SPLIT banner (plan 3748), `usd` is narrowed to
-//              the max figure inside the **Cash** part only — a prose-tail or
-//              Claude-axis figure can no longer trip the gate.
-//   over     — the dominant (max-valued) Cash-axis figure was a ceiling
-//              ("> $5" / "≥ $5")
-//   unknown  — no Cash-axis figure at all and no "no LLM" phrase (TBD /
-//              prose-only / absent), OR a malformed split (see `split` below)
-//   split    — true iff the banner used the `Cash … · Claude …` grammar
-//   claude   — `{ usd, over }` for the Claude axis on a split banner
-//              (informational only — never gates), else `null`
-export function parseCost(text) {
-  if (text == null) {
-    return { raw: null, usd: null, over: false, unknown: true, split: false, claude: null };
-  }
-  const raw = String(text).trim();
-  const lower = raw.toLowerCase();
-
-  // Split-grammar detection: case-insensitive `Cash` and `Claude` LABELS —
-  // anchored to where the grammar actually allows them (line-start for Cash;
-  // line-start or right after the ' · ' separator for Claude), not a bare
-  // \bclaude\b anywhere on the line. A loose anywhere-on-the-line match would
-  // misfire on ordinary legacy prose that mentions a "claude -p" fan-out
-  // (extremely common in this corpus — e.g. "$0 setup, then ~$12 of claude
-  // -p"), which carries no "Cash" label at all and must keep parsing via the
-  // legacy max-of-figures path below, not fall into the split/malformed branch.
-  const CASH_LABEL_RX = /^cash\b/i;
-  const CLAUDE_LABEL_RX = /^claude\b/i;
-  // A LONE label (the other axis absent) counts as a half-written split ONLY
-  // when the part is NOTHING BUT that label and its figure — `Claude ~$4`,
-  // `Cash $0`, `Cash > 5`. Ordinary legacy prose that merely OPENS with the
-  // word (`Claude -p fan-out … ~$12`, `Cash outlay ~$3 for Places`,
-  // `Claude $85 fan-out; no cash cost`) keeps parsing on the legacy path.
-  // Anchoring on "the whole part is label+figure" is what separates the two:
-  // a genuine half-written split has nothing after the figure, while prose
-  // always continues. Getting this wrong is repo-wide in the dangerous
-  // direction — an unparseable banner both pauses the drain and makes
-  // lint-plan-cost-forecast block every session's next push. Only the lone
-  // case consults this: once BOTH labels are present the ` · ` grammar is
-  // unambiguous, and a label there with no figure is malformed by design.
-  const LONE_LABEL_FIGURE_RX =
-    /^[a-z]+\s*(?:[~>≥]\s*)?\$?\s*\d+(?:\.\d+)?(?:\s*[–—-]\s*\$?\s*\d+(?:\.\d+)?)?\s*$/i;
-  const hasCash = CASH_LABEL_RX.test(raw);
-  let claudeIdx = -1;
-  if (CLAUDE_LABEL_RX.test(raw)) {
-    claudeIdx = 0; // a Claude-only malformed split ("Claude ~$4", no Cash at all)
-  } else {
-    const dotMatch = raw.match(/·\s*/);
-    if (dotMatch) {
-      const afterDot = dotMatch.index + dotMatch[0].length;
-      if (CLAUDE_LABEL_RX.test(raw.slice(afterDot))) claudeIdx = afterDot;
-    }
-  }
-  const hasClaude = claudeIdx !== -1;
-
-  if (hasCash && hasClaude) {
-    // Slice BEFORE extracting figures — a prose tail (e.g. "… at $0.025/call")
-    // must never leak into either axis's max. Cash runs from its label (line
-    // start) to the ' · ' separator (or the Claude label, if the separator is
-    // missing); Claude runs from its label to the ' — ' prose break (or end
-    // of line).
-    const cashIdx = 0;
-    const dotIdx = raw.indexOf(' · ');
-    const cashEnd = dotIdx !== -1 && dotIdx < claudeIdx ? dotIdx : claudeIdx;
-    const cashPart = raw.slice(cashIdx, cashEnd);
-    const dashIdx = raw.indexOf(' — ', claudeIdx);
-    const claudePart = dashIdx !== -1 ? raw.slice(claudeIdx, dashIdx) : raw.slice(claudeIdx);
-
-    const cashFigure = extractDominantFigure(cashPart);
-    // plan 4534: subscription/no-spend prose supplies zero only on the Claude axis.
-    const claudeFigure =
-      extractDominantFigure(claudePart) ??
-      (/^claude(?:\/model)?\b\s*:?\s*(?:not billed|subscription|no (?:claude|llm|model) spend)\b/i.test(
-        claudePart,
-      ) && !/\b(?:TBD|unknown|unsure|estimate)\b|\?/i.test(claudePart)
-        ? { usd: 0, over: false }
-        : null);
-
-    // A half-written split (either axis present with no figure after it) is
-    // malformed, not a silent fall-back to a legacy max-of-figures read —
-    // otherwise an author writing "Cash $0 · Claude" with no number could
-    // have the gate pick up a stray figure from the prose tail.
-    if (cashFigure == null || claudeFigure == null) {
-      return { raw, usd: null, over: false, unknown: true, split: true, claude: null };
-    }
-    return {
-      raw,
-      usd: cashFigure.usd,
-      over: cashFigure.over,
-      unknown: false,
-      split: true,
-      claude: { usd: claudeFigure.usd, over: claudeFigure.over },
-    };
-  }
-
-  if (hasCash !== hasClaude) {
-    // Exactly one label present. It is a half-written split ONLY if a figure
-    // follows the label directly (`Claude ~$4`, `Cash $0`); otherwise the word
-    // is just the opening of legacy prose (`Claude -p fan-out …`, `Cash outlay
-    // ~$3 …`) and falls through to the legacy path below, unchanged.
-    const loneLabelPart = hasCash ? raw : raw.slice(claudeIdx);
-    if (LONE_LABEL_FIGURE_RX.test(loneLabelPart)) {
-      return { raw, usd: null, over: false, unknown: true, split: true, claude: null };
-    }
-  }
-
-  // Neither label present: today's legacy single-figure grammar, byte-identical.
-  const figure = extractDominantFigure(raw);
-  if (figure != null) {
-    return { raw, usd: figure.usd, over: figure.over, unknown: false, split: false, claude: null };
-  }
-
-  // No figure: "no LLM spend" is an explicit prose zero; anything else is unknown.
-  if (/\bno\s+llm\b/.test(lower)) {
-    return { raw, usd: 0, over: false, unknown: false, split: false, claude: null };
-  }
-  return { raw, usd: null, over: false, unknown: true, split: false, claude: null };
 }
 
 // --- pure: per-plan metadata --------------------------------------------------
@@ -1010,7 +825,7 @@ export function parseCost(text) {
 // consumer follows.
 export const PLAN_BASENAME_ID_RX = /^(\d{3,})-(?=[A-Za-z])/;
 
-export function parsePlanMeta(
+export function parseDrainMeta(
   filename,
   content,
   {
@@ -1023,12 +838,12 @@ export function parsePlanMeta(
     batchHeldBy = new Map(),
     // plan 2543 review fix: readReadyMetas' needsArchiveCheck pass already computes
     // this exact plan's tail-scoped body (to decide whether its Blocked-by line names
-    // a plan id) before calling parsePlanMeta for the SAME content — without this,
-    // parsePlanMeta always re-derives it from scratch, so the corpus scan below still
+    // a plan id) before calling parseDrainMeta for the SAME content — without this,
+    // parseDrainMeta always re-derives it from scratch, so the corpus scan below still
     // ran closeoutTailSpans twice per ready/ file, the exact cross-function duplication
     // this plan's own comment at readReadyMetas flagged but left unfixed. Optional and
     // unvalidated against `content` (like `archivedIds` above, callers are trusted) —
-    // omitted by every OTHER caller (direct parsePlanMeta calls in tests, etc.), which
+    // omitted by every OTHER caller (direct parseDrainMeta calls in tests, etc.), which
     // fall back to computing it themselves exactly as before.
     precomputedScopedBody = null,
     // plan 2678: the optional one-level category subfolder this plan sits in below its
@@ -1088,8 +903,7 @@ export function parsePlanMeta(
   // frontmatter `summary:` mentioning the phrase was still shadowed via this
   // path), so pre-banner-era legacy plans keep parsing by the same rule, just
   // never against metadata.
-  const costM = body.match(ANCHORED_COST_BANNER_RX) || body.match(LOOSE_COST_BANNER_RX);
-  const cost = parseCost(costM ? costM[1] : null);
+  const cost = costFromBody(body);
 
   // Operator-gating (plan 2368 — two changes, both in the frontmatter-shadow class
   // plan 2360 opened):
@@ -1104,9 +918,9 @@ export function parsePlanMeta(
   //
   // 2. A DECLARED-INTENT STAMP beats the text heuristic. `operatorGated: false` in
   //    frontmatter means "this plan needs no operator" even if its prose *describes*
-  //    operator-gating; `operatorGated: true` forces the gate on. This is the only
-  //    mechanism that separates a plan that NEEDS an operator from one that TALKS
-  //    ABOUT operator-gating — plan 2368's own Background sentence quotes the gate
+  //    operator-gating; `operatorGated: true` forces the gate on. This stamp
+  //    separates a plan that NEEDS an operator from one that TALKS ABOUT
+  //    operator-gating — plan 2368's own Background sentence quotes the gate
   //    phrases to describe the defect, i.e. writing down what the bug is trips the
   //    bug, and no amount of regex narrowing fixes that class.
   //
@@ -1126,13 +940,17 @@ export function parsePlanMeta(
   //    plan a human can check, instead of a plan that inexplicably drains (review
   //    finding). Nothing writes this key today; the runbook records that it is a
   //    deliberate per-plan act.
+  //
+  // 3. CLOUD STAMP (plan 7011). `cloudExec: true` silences the browser reader unless
+  //    the plan says `loop: hitl`. Keep the skipped reason on the meta and oracle item
+  //    for audit. The gate reader still checks for operator-supplied inputs or decisions.
   const operatorGatedFm = readFrontmatterScalar(content, 'operatorGated');
   const operatorGatedStamp = operatorGatedFm ? operatorGatedFm.toLowerCase() : null;
   const operatorGated =
     operatorGatedStamp === 'false'
       ? false
       : operatorGatedStamp === 'true' || operatorGatedByText(body);
-  const interactiveReason =
+  const browserWordsReason =
     operatorGatedStamp === 'false' ? null : operatorInteractiveReasonInBody(body);
 
   // Plan-lifecycle stage/execModel gates (plan 1292). These are read from the
@@ -1152,7 +970,10 @@ export function parsePlanMeta(
   // reads as the claude lane (eligible; 'sonnet' before plan 4551) and absent stage is
   // treated as 'specced'
   // (eligible), so the existing ready/ pool is never bounced by this change.
-  const execModelFm = readFrontmatterScalar(content, 'execModel');
+  // plan 5730: stage / execModel / specReview / specReviewBy / cloudExec are lifecycle facts, read
+  // through the typed plan record (same `|| null` semantics; the drain adds its own lowercasing).
+  const record = readPlanRecord(content, { basename: filename });
+  const execModelFm = record.execModel;
   const execModel = execModelFm ? execModelFm.toLowerCase() : null;
   // execLaneInfo / execLaneMalformed (plan 3341): resolveExecLane throws on an
   // unrecognized execModel value BY DESIGN — the whole point of a fail-closed
@@ -1171,15 +992,13 @@ export function parsePlanMeta(
   } catch (err) {
     execLaneMalformed = err && err.message ? err.message : String(err);
   }
-  const stageFm = readFrontmatterScalar(content, 'stage');
+  const stageFm = record.stage;
   const stage = stageFm ? stageFm.toLowerCase() : null;
-  const specReviewFm = readFrontmatterScalar(content, 'specReview');
-  const specReview = specReviewFm || null;
+  const specReview = record.specReview;
   // plan 4202: the provenance-of-the-spec-pass axis (plan 3943/3004) — read here so the
   // shared gate below (specReviewGateErrorFromValues) can refuse a real specReview sha
   // stamped with specReviewBy: undeclared the same way the claim gate already does.
-  const specReviewByFm = readFrontmatterScalar(content, 'specReviewBy');
-  const specReviewBy = specReviewByFm || null;
+  const specReviewBy = record.specReviewBy;
   // plan 1781: the cloud-safety axis. Read from frontmatter ONLY (like execModel/
   // stage). 'true' | 'false' | null (absent — never stamped). In --cloud mode
   // anything but an explicit 'true' is excluded (see the gate below); off-cloud
@@ -1190,9 +1009,14 @@ export function parsePlanMeta(
   // caller's pre-existing null-means-absent contract) is DERIVED from it rather than an
   // independent second readFrontmatterScalar call + frontmatter-fence rescan — the two-read
   // shape review found here duplicated the exact same parse this line already does.
-  const cloudExecStamp = readCloudExecStamp(content);
+  const cloudExecStamp = record.cloudExec;
   const cloudExec =
     cloudExecStamp === UNSET || cloudExecStamp === NO_FRONTMATTER ? null : cloudExecStamp;
+  const browserWordsSilenced =
+    browserWordsReason && cloudStampSilencesBrowserWords({ cloudExec, loop: record.loop })
+      ? browserWordsReason
+      : null;
+  const interactiveReason = browserWordsSilenced ? null : browserWordsReason;
   // plan 1925 (values extended by plans 2250/2313): the cloud ENV-routing axis.
   // 'trusted' | 'full' | 'webkit' | 'browser' | null (absent — reads as trusted,
   // the stamp-tool contract). Only the literal ladder values route upward; any
@@ -1372,7 +1196,15 @@ export function parsePlanMeta(
     // still matches `^none\b`. This was a live gap the multi-line join itself
     // introduced — sonnet-review CONFIRMED finding on this same diff. A named plan id
     // anywhere in the joined text now always wins over a leading none/n-a/dash idiom.
-    const blockedIds = extractBlockedPlanIds(strippedBlockedBy);
+    // plan 6765: ids come from the context-stripped per-line text, and a plan never blocks itself.
+    const namedIds = blockerIdsOfBody(scopedBody);
+    const blockedIds = namedIds.filter(
+      (bid) => !idM || canonicalPlanId(bid) !== canonicalPlanId(idM[1]),
+    );
+    // Review rounds 1-2 (02c4ad, 2mugqt): a line that names ONLY this plan falls through to the
+    // none/operator/cleared checks like a line naming no plan; where it would read 'malformed' it
+    // is a stale line instead (nothing left to wait on), included with a warning.
+    const selfOnly = namedIds.length > 0 && blockedIds.length === 0;
     if (blockedIds.length > 0) {
       // plan 1819 (review fix): resolve EVERY named id against archivedIds — a
       // multi-blocker line ("plan 1055 and plan 1541") is stale only when ALL of
@@ -1442,6 +1274,13 @@ export function parsePlanMeta(
       // nothing live, so a still-open reference elsewhere in the same line (caught by
       // blockedIds/BLOCKED_OPERATOR_RX first) still blocks as usual.
       return { exclude: null, excludeReason: null, staleBlockedBy: null };
+    }
+    if (selfOnly) {
+      return {
+        exclude: null,
+        excludeReason: null,
+        staleBlockedBy: `blocked-by names only this plan itself — stale Blocked-by line: "${blockedBy}"`,
+      };
     }
     return {
       exclude: 'malformed', // present but unparseable → conservative exclude
@@ -1556,13 +1395,16 @@ export function parsePlanMeta(
     blockedBy,
     cost,
     execModel,
+    // plan 6902: the clinic fields this plan declares it writes (null = undeclared = every field);
+    // read by applyOverlapInFlight to free a plan from a shared clinic file it never touches.
+    seedFields: record.seedFields,
     // plan 3461 round 2: the plan's OWN resolved lane ('claude' | 'sol' since plan 4551 — a
     // legacy `sonnet` / `fable` stamp resolves to 'claude'; `execModel` above keeps the raw
     // value), read straight off `execModel` via the one fail-closed resolver — never inferred
     // by a consumer from which pool/oracle-run happened to report the plan. `execLaneInfo` is
     // null only when execModel is malformed (caught above), in which case `exclude` is set
     // to 'exec-lane-malformed' and this meta never reaches `candidates`/`toItem` at all; the
-    // `?? null` here is defense-in-depth for the few direct `parsePlanMeta` callers (tests)
+    // `?? null` here is defense-in-depth for the few direct `parseDrainMeta` callers (tests)
     // that read a raw, still-excluded meta.
     lane: execLaneInfo ? execLaneInfo.lane : null,
     // plan 4551: the claude lane's dispatch verdict (null for any other lane) — see above.
@@ -1582,6 +1424,7 @@ export function parsePlanMeta(
     priority,
     priorityTier,
     operatorGatedStamp,
+    browserWordsSilenced,
     exclude,
     excludeReason,
     staleBlockedBy,
@@ -1652,7 +1495,7 @@ function toItem(m) {
         `misroute this plan to the wrong worker tier.`,
     );
   }
-  // plan 4551: every claude-lane item carries the run-time dispatch verdict parsePlanMeta read
+  // plan 4551: every claude-lane item carries the run-time dispatch verdict parseDrainMeta read
   // off the plan body. Missing on a claude-lane candidate is the same class of broken invariant
   // as an unrecognized lane above — fail loud rather than let the drain guess, since a guess of
   // `whole-plan-worker` would hand a spine plan to a Sonnet worker.
@@ -1665,7 +1508,7 @@ function toItem(m) {
   ) {
     throw new Error(
       `queue-drain internal invariant violated: claude-lane candidate ${m.slug} reached toItem() ` +
-        `without a dispatch verdict (m.dispatch is ${JSON.stringify(m.dispatch)}). parsePlanMeta ` +
+        `without a dispatch verdict (m.dispatch is ${JSON.stringify(m.dispatch)}). parseDrainMeta ` +
         'computes it from the plan body via claudeLaneDispatch for every claude-lane plan.',
     );
   }
@@ -1693,6 +1536,7 @@ function toItem(m) {
   // text heuristics for this plan, so it must be visible next to the plan that drained
   // — a wrong stamp should be auditable, not silent (review finding).
   if (m.operatorGatedStamp) item.operatorGated = m.operatorGatedStamp;
+  if (m.browserWordsSilenced) item.browserWordsSilenced = m.browserWordsSilenced;
   // plan 2446: only present when a **Blocked-by:** line sat in a close-out tail and
   // was NOT counted — the plan still drains (the tail rule is skip, not gate), but a
   // human/sweep reading the oracle JSON needs to see that an author may have parked
@@ -1709,9 +1553,15 @@ function toItem(m) {
   // non-cloud oracle call (drain-run.mjs's driver) never reads origin at all, and gating the field
   // on that read would make the whole adopt instruction dead code in the local lane. Consumers are
   // told what to do if the branch turns out to be gone (the stamp is stale ⇒ cut normally), which
-  // is the one state a present-but-unverified stamp can be in: an EXISTING but DIFFERENT branch is
-  // already excluded above, so it never reaches here.
+  // is the one state a present-but-unverified stamp can be in. When origin WAS read, selectEligible
+  // has already replaced a stamp origin does not carry with the branch it does (plan 5741 S26).
   if (m.adoptBranch) item.adoptBranch = m.adoptBranch;
+  // plan 5741 S26: only present when origin carried more than one execution branch for the id
+  // (after the same-tip collapse) — the branches the run did NOT adopt, for its report to name.
+  if (m.adoptAlternatives?.length) item.adoptAlternatives = m.adoptAlternatives;
+  // plan 5741 S26: only present when the plan's `adoptBranch:` stamp named a branch origin no
+  // longer carries while origin carried another one; `adoptBranch` is then the derived target.
+  if (m.adoptStaleStamp) item.adoptStaleStamp = m.adoptStaleStamp;
   // plan 4255: only present on a COMPLETE /cloud-land hand-off. It means "the build is DONE —
   // adopt `adoptBranch` and LAND it; never re-execute the plan". queue-drain local view routes it
   // away from a local drain (the whole point of the hand-off is that the land leaves the box).
@@ -1858,14 +1708,14 @@ function computeRunnableBatches(metas, batchRoster, { seedLane, dissolvedBatches
       // The ALREADY-COMPUTED per-member cloudExec stamps, in member order (plan 2556 review
       // finding 6) — the same optimization plan 2421 applied to `eligible[]` entries, for the
       // same consumer: local view's batch partitioner would otherwise re-read and
-      // re-parse every member file that parsePlanMeta just read on this very scan.
+      // re-parse every member file that parseDrainMeta just read on this very scan.
       memberCloudExec: members.map((m) => m.cloudExecStamp),
       memberCloudHandbacksExhausted: members.map((m) => m.cloudHandbacksHere),
       // Same treatment for the plan-2577 extra-repo axis, and for the same reason: without it
       // a drain taking a train had to re-grep every member body for `cloudRepos:` to learn
       // whether it must clone a second repo — a hand-rolled frontmatter read the standing
       // "call the oracle, never grep plan frontmatter" rule exists to prevent (sonnet-review
-      // finding, plan 2577). parsePlanMeta already computed this on this very scan.
+      // finding, plan 2577). parseDrainMeta already computed this on this very scan.
       memberCloudRepos: members.map((m) => m.cloudRepos),
       seedWrite: seedWrite ? 'yes' : 'no',
       // The member whose rank the train inherits — surfaced so a drain (or a human reading
@@ -1928,10 +1778,10 @@ function dissolvedBatchSkips(dissolvedBatches) {
 // The branch shapes a prior execution leaves on origin. `claude/drain-<id>-…` is the unclaimed
 // escape-hatch branch; `worktree-<id>-…` is the ordinary claimed-execution branch.
 //
-// The id must be followed by `-<letter>` or by end-of-branch — the SAME discipline `parsePlanMeta`'s
+// The id must be followed by `-<letter>` or by end-of-branch — the SAME discipline `parseDrainMeta`'s
 // own `/^(\d{3,})-(?=[A-Za-z])/` applies to plan FILENAMES, and it is load-bearing, not cosmetic.
 // A bare `\d{3,}` prefix also matches the LEGACY date-prefixed slugs (`worktree-2026-05-17-vetpris-…`)
-// and would add `2026` to the id-set — while `parsePlanMeta` gives those same legacy plans
+// and would add `2026` to the id-set — while `parseDrainMeta` gives those same legacy plans
 // `id = Infinity`, so the two sides disagree about what "2026" means. The live consequence is a FALSE
 // EXCLUSION: `docs/superpowers/plans/archive/2026-FABLE-Price-…` is a real plan whose id IS 2026, and
 // one unrelated date-slugged branch on origin would have withheld it from every cloud firing.
@@ -2009,8 +1859,8 @@ function executionHeadsByPlanId(heads) {
 // otherwise the list is returned UNCHANGED with `duplicates: []`, byte-for-byte identical to
 // pre-3767 behaviour. A missing sha never collapses: `planIdsFromRemoteHeads`'s pure parser and a
 // hand-built test list both legitimately carry no sha, and a null value can prove nothing about
-// equality — the genuinely-divergent case (plan 2855: three branches, three different tips) must
-// keep refusing as a human call exactly as it always has.
+// equality — the genuinely-divergent case (plan 2855: three branches, three different tips) keeps
+// every branch, so `selectEligible` names the ones it did not pick as `adoptAlternatives`.
 //
 // `worktree-` beats `claude/drain-` among equal-sha candidates: the canonical spine branch name is
 // always the one worth keeping (cut-worktree.mjs's normalization push already made it the
@@ -2026,8 +1876,8 @@ export function collapseSameShaBranches(list) {
   // of its own — so two rival firings that both staked for one id are same-sha BY CONSTRUCTION
   // while being exactly the "two sessions racing" case the ambiguity guard exists to catch.
   // Folding one away would hand a taker a branch another session is still executing on. Same-sha
-  // means "one finished branch" only among DEAD heads; a live stake is never collapsed, and the
-  // pre-3767 answer (hands-off unstamped, adopt-ambiguous stamped) stands for it unchanged.
+  // means "one finished branch" only among DEAD heads; a live stake is never collapsed, so its
+  // twin stays visible as an `adoptAlternatives` entry (plan 5741 S26).
   // gpt-review round 2 (plan 3767): the same refusal for a head whose liveness probe THREW.
   // `originExecutedPlanIds` renders that as `fresh: false`, which is indistinguishable from a
   // genuinely finished head — collapsing on it would read a failed probe as proof of death.
@@ -2060,41 +1910,17 @@ export function planIdsFromRemoteHeads(stdout) {
   return executionHeadsByPlanId(parseExecutionHeads(stdout));
 }
 
-// The adoption command DIFFERS by branch shape and the reason line must not misdirect: a
-// `worktree-<slug>` branch adopts with a bare `--adopt`, but a `claude/drain-<slug>` branch has to
-// NAME itself (`--adopt=claude/drain-<slug>`) — `cut-worktree.mjs` looks for `origin/worktree-<slug>`
-// by default and refuses when only the drain branch exists.
-const ALREADY_ON_ORIGIN_REASON =
-  'already-on-origin: an execution branch for this plan id already exists on origin — the work was ' +
-  'done by an earlier firing and awaits adoption, not redoing. Adopt it: ' +
-  '`cut-worktree.mjs <slug> --adopt` for a `worktree-<slug>` branch, or ' +
-  '`cut-worktree.mjs <slug> --adopt=claude/drain-<slug>` for an unclaimed drain branch. ' +
-  'If that branch is DEAD work this plan should INHERIT (a cap-killed session re-filed to ready/), ' +
-  'stamp it so a drain can take the plan instead of skipping it forever: ' +
-  '`node scripts/plan-adopt-branch.mjs <id>` (plan 3111)';
-
-const HANDS_OFF_ON_ORIGIN_REASON =
-  'already-on-origin: this branch carries NO commits of its own and is not yet provably older ' +
-  'than the dead-seed threshold of ' +
-  `${DEAD_SEED_MIN_AGE_MS / (60 * 60 * 1000)}h, so a drain may be staking it right now — hands ` +
-  'off. It is NOT adoptable and NOT deletable; re-check after that threshold. On a ' +
-  'PAT-limited account a drain ' +
-  'runs UNCLAIMED by design, so the absence of `refs/claims/<id>` is NOT evidence the session ' +
-  'is gone.';
-
 // `fresh` is an empty marker provably younger than DEAD_SEED_MIN_AGE_MS. `age-unknown` is an
 // empty marker whose tip is an ancestor of origin/master with an EMPTY `<tip>..origin/master`
 // ancestry path: a marker sitting AT the current tip. That is the COMMON fresh stake produced by
 // the plan-2863 writer before master next moves, not an edge case. `carries-work` and `git-error`
-// deliberately retain today's non-hands-off wording. This errs toward one delayed cleanup because
-// mislabeling a genuinely old age-unknown marker as hands-off costs only that delay, while calling
-// a LIVE marker adoptable recreates the plan-3562 near-miss plan 3583 exists to prevent. An
-// age-unknown head is never dead, so this changes neither dead-head dropping nor the excluded-id set.
+// are not fresh. An age-unknown head is never dead, so this changes no dead-head dropping. Since
+// plan 5741 R1 the `fresh` bit no longer excludes anything (the claim keeps two runs off one plan);
+// it still stops `collapseSameShaBranches` from folding a live stake into a twin.
 //
 // plan 3619 adds `status-heartbeat`: an empty marker whose drain is publishing a FRESH heartbeat on
-// the gate-exempt status channel. That is the strongest hands-off evidence of the three — the other
-// two only fail to prove the session is gone, while this one is the session actively saying it is
-// alive and holding work it cannot push.
+// the gate-exempt status channel — the session actively saying it is alive and holding work it
+// cannot push. Its `gateBlocked` bit keeps the branch in flight for the overlap check (plan 4340).
 export const GATE_BLOCKED_VERDICT_REASON = 'status-heartbeat';
 export const HANDS_OFF_VERDICT_REASONS = new Set([
   'fresh',
@@ -2108,59 +1934,41 @@ export const HANDS_OFF_VERDICT_REASONS = new Set([
 // asks a DIFFERENT question, "is this head provably a dead duplicate?", and for that a failed probe
 // is not a yes. `git-error` is the returned form (ancestry unreadable for that sha); a THROWN
 // `_deadSeed` is the other, marked at its own call site. Deliberately NOT a hands-off reason: this
-// changes nothing about which heads are dropped, excluded, or rendered — only what may collapse.
+// changes nothing about which heads are dropped or rendered — only what may collapse.
 export const UNKNOWN_LIVENESS_VERDICT_REASONS = new Set(['git-error']);
 
-// plan 3619: its OWN exclude code, not another reason string under `already-on-origin`. The
-// ready-board renders the exclude CODE in its Cloud cell (`⛔ gate-blocked`) and the reason only as
-// a footnote, and the whole point of this state is that it must not read as "already-on-origin,
-// hands off" — that is the exact misreading that let the plan-3595 stall sit 3.5h looking like a
-// drain that never started. The operator action differs too: this plan is not awaiting adoption and
-// not awaiting a threshold, it is awaiting a HUMAN look at a named failing gate.
-const gateBlockedReason = (status) => {
-  const held = Number.isFinite(status?.heldCommits) ? status.heldCommits : null;
-  const heldText =
-    held === null ? 'an unreported number of commits' : `${held} commit${held === 1 ? '' : 's'}`;
-  const gateText = status?.blockedOn ? `\`${status.blockedOn}\`` : 'an unnamed gate';
-  const sessionText = status?.session ? ` Session: ${status.session}.` : '';
-  // The WORK branch, not just the status branch. The reader's next move is to look at the commits
-  // the drain is holding, and the payload carries the branch they are on — omitting it sent them to
-  // the heartbeat and left them to guess the rest.
-  const workBranchText = status?.branch ? ` Its work is on \`${status.branch}\`.` : '';
-  return (
-    "gate-blocked: a LIVE drain is holding this plan's work in its sandbox behind a failing " +
-    `pre-push gate — it published a fresh heartbeat on \`claude/status/${status?.slug ?? '<slug>'}\` ` +
-    `reporting ${heldText} it cannot push, blocked on ${gateText}.${workBranchText}${sessionText} This is NOT a dead ` +
-    'seed and NOT a plan awaiting adoption: the work exists, it is just quarantined behind the gate. ' +
-    'Do not stake, adopt, or delete anything — read the failing gate and unblock it (the branch the ' +
-    'heartbeat names carries the commits). The dead-seed clock is suspended while the heartbeat ' +
-    'stays fresh, and resumes on its own once it goes stale.'
-  );
-};
+// plan 5741 S26: the branch a selected plan adopts, given its `adoptBranch:` stamp (or null) and the
+// execution branches origin carries for its id (non-empty). Returns the fields to merge onto the
+// meta: `adoptBranch` always, `adoptAlternatives` when origin carried more than one branch after
+// the same-tip collapse, `adoptStaleStamp` when a stamp named a branch origin does not carry.
+//   1. the stamp, when origin carries that exact name or a same-tip duplicate folded into one
+//      (the stamp value is kept unchanged, never rewritten to the collapsed name);
+//   2. otherwise the first `worktree-` branch — the spine's canonical name, the one a fresh cut
+//      would collide with;
+//   3. otherwise the first branch in list order.
+function adoptTargetFor(stamped, branches) {
+  const { branches: collapsed, duplicates } = collapseSameShaBranches(branches);
+  const names = collapsed.map((b) => b.name);
+  let pickedIdx = -1;
+  let adoptBranch = null;
+  if (stamped) {
+    pickedIdx = names.indexOf(stamped);
+    // A duplicate exists only when the whole set collapsed to ONE branch, so the match is index 0.
+    if (pickedIdx === -1 && duplicates.some((b) => b.name === stamped)) pickedIdx = 0;
+    if (pickedIdx !== -1) adoptBranch = stamped;
+  }
+  if (pickedIdx === -1) {
+    pickedIdx = names.findIndex((n) => n.startsWith('worktree-'));
+    if (pickedIdx === -1) pickedIdx = 0;
+    adoptBranch = names[pickedIdx];
+  }
+  const fields = { adoptBranch };
+  if (names.length > 1) fields.adoptAlternatives = names.filter((_, i) => i !== pickedIdx);
+  if (stamped && adoptBranch !== stamped) fields.adoptStaleStamp = stamped;
+  return fields;
+}
 
-// plan 3111: the stamp is set but names a branch origin does NOT carry, while origin carries a
-// DIFFERENT one for the same id. The stamp is stale (the named branch landed or was renamed), so
-// the plan-2863 exclusion STANDS — the carve-out only ever fires on an exact match, which is what
-// keeps a stale sticker from waving a live rival's branch through. Same exclude CODE as the plain
-// case (the operator action is still "adopt or re-stamp"), a different reason string so the reader
-// is not left comparing two branch names by hand.
-const adoptStaleReason = (stamped, branches) =>
-  `${ALREADY_ON_ORIGIN_REASON}. NOTE: this plan carries \`adoptBranch: ${stamped}\`, which origin ` +
-  `does NOT carry — origin has ${branches.join(', ')}. The stamp is STALE, so the plan-2863 ` +
-  `exclusion stands rather than the adopt carve-out.`;
-
-// plan 3111: more than one execution branch for one id. Plan 2855 had three at once; "which one do
-// I continue" is a human call, never an unattended one, so the plan stays excluded and every branch
-// is named. Distinct exclude code from `already-on-origin` because the operator action differs —
-// fold/delete the extras, not adopt one at random (the precedent this file's own history sets: plan
-// 2459's `all_batch_held`, plan 2556's split of it, and plan 2863's own reason).
-const adoptAmbiguousReason = (stamped, branches) =>
-  `adopt-ambiguous: this plan carries \`adoptBranch: ${stamped}\` but origin holds ` +
-  `${branches.length} execution branches for its id (${branches.join(', ')}) — which one a taker ` +
-  'should continue is a human call. Fold or delete the extras, then re-stamp with ' +
-  '`node scripts/plan-adopt-branch.mjs <id>` and re-run.';
-
-// Given parsed plan metas + whether a LANDING row is held, return either the
+// Given parsed plan metas, return either the
 // ordered eligible set ({ next, eligible }) or a { reason, … } when nothing is
 // runnable. Pure — no fs, no git.
 //
@@ -2172,9 +1980,10 @@ const adoptAmbiguousReason = (stamped, branches) =>
 // all read exit 0 as "`.next` exists". Consumers that can take a train check
 // `.runnableBatches` regardless of the exit code, and only stop when it is empty too.
 //
-// `onOriginIds` (plan 2863, widened by plans 3111/3583): `Map<id, {name, fresh}[]>` — the execution
-// branches origin carries per plan id — or `null` when the caller could not (or does not) read origin, which
-// turns the gate OFF. A `Set` is NOT accepted any more: the adopt carve-out needs `.get(id)`.
+// `onOriginIds` (plan 2863, widened by plans 3111/3583): `Map<id, {name, sha, fresh, …}[]>` — the
+// execution branches origin carries per plan id — or `null` when the caller could not (or does not)
+// read origin. A non-null map gives each plan with branches there its adopt target (plan 5741 S26)
+// and feeds the land-only hand-off check; `null` derives nothing. A `Set` is NOT accepted.
 //
 // `seedLane` (default true): when false (config-less / non-vetapp repo), the
 // SEED-WRITE sort split (🟩 before 🟥) is disabled and nothing is flagged seed-write.
@@ -2206,122 +2015,24 @@ export function selectEligible(
     { seedLane, dissolvedBatches },
   );
 
-  // plan 2863: stamp the already-on-origin exclusion onto a COPY of each affected meta, so this
-  // function stays pure (its inputs are never mutated) while the exclusion flows through the normal
-  // excluded/toExcluded path — the plan is REPORTED with a reason, never silently vanished.
+  // plan 5741 R1 / S26 — a plan with execution branch(es) on origin is SELECTED, never excluded,
+  // and carries the branch to adopt (`adoptTargetFor` above: stamp if origin carries it, else the
+  // `worktree-` branch, else the first), so the run adopts (`cut-worktree <slug> --adopt=<branch>`)
+  // instead of cutting fresh over existing work. The pre-R1 exclusions (plans 2863/3111/3583/3619/
+  // 3767) were the only duplication defence while drains ran unclaimed; now every run claims first,
+  // so a live run's plan is not in ready/ and `claim-plan acquire` refuses a second taker.
   //
-  // `onOriginIds === null` means the caller could not read origin (or is a non-cloud/dry-run caller)
-  // and the gate is OFF: this is duplication DEFENSE, so failing closed would brick the whole drain
-  // on a transient network blip, which is strictly worse than the duplicate it prevents. Since plan
-  // 3111/3583 it is a `Map<id, {name, fresh}[]>`; `.size`/`.has` behave
-  // exactly as the old Set's did.
-  //
-  // Bounded on purpose: applied to SINGLE-plan candidates only, never to `computeRunnableBatches`
-  // above. A batch train is one co-executed unit with its own claim-all-or-release semantics, and
-  // withholding a whole train because one member has a branch on origin is a different decision than
-  // the one measured here — that stays with the train's own adoption path.
-  //
-  // plan 3111 — THE ADOPT CARVE-OUT. The 2863 gate could not tell a LIVE rival's branch from a DEAD
-  // predecessor's hand-off, and defaulted to exclude for both. That is right for the rival and wrong
-  // for the hand-off: a cap-killed cloud session's plan, deliberately re-filed to `ready/` with its
-  // branch preserved and its body saying CONTINUE IT, was excluded here and told to "adopt it" — an
-  // instruction whose only possible taker IS the drain this gate just withheld it from. Measured
-  // live on 3073/3084/3092. The discriminator is an explicit `adoptBranch:` stamp naming the exact
-  // branch (written by scripts/plan-adopt-branch.mjs, the one authority all three ready/-writers
-  // call), and the carve-out fires ONLY on an exact name match. Four outcomes, no silent
-  // fall-through:
-  //
-  //   stamp matches origin's single branch  → SELECTED, `next.adoptBranch` carries it through
-  //   stamp set, origin has >1 branch       → excluded 'adopt-ambiguous', naming every branch
-  //   stamp set, origin has a DIFFERENT one → excluded 'already-on-origin' (the stamp is stale)
-  //   no stamp, branch on origin            → excluded 'already-on-origin', EXACTLY as before
-  //
-  // A plan whose stamp names a branch origin no longer carries at all is not in this map, so no
-  // exclusion fires and the stamp is simply inert — asserted by a test so a future refactor cannot
-  // quietly turn an inert stamp into an exclusion.
-  //
-  // RESIDUAL RACE, accepted and not closed: if a rival firing is genuinely still alive when a human
-  // re-files its plan to `ready/`, the authority stamps `adoptBranch` and this carve-out hands the
-  // plan out. That is not a new hole — re-filing INTO `ready/` has always been the board's assertion
-  // that a plan is free, and the header above says plainly that this gate IS NOT A MUTEX. The mutex
-  // is and remains `refs/claims/<id>`. Do not "harden" the carve-out into one.
+  // Pure: the derived fields land on a COPY of the meta. `onOriginIds` null (origin unreadable, or a
+  // non-cloud caller) derives nothing and passes the stamp through. A stamp whose id has NO branch on
+  // origin is not in the map, so it is likewise inert. Single-plan candidates only; batch trains keep
+  // their own adoption path.
   const gated =
     onOriginIds && onOriginIds.size > 0
       ? metas.map((m) => {
           if (m.exclude) return m;
           const branches = onOriginIds.get(canonicalPlanId(m.id));
           if (!branches || branches.length === 0) return m;
-          // plan 3619: a live gate-blocked drain outranks every other reading of this id's
-          // branches, stamped or not. It is the one case where origin's branch state is KNOWN to be
-          // lagging a live sandbox, so neither "adopt it" nor "hands off until the threshold" is
-          // true — and an `adoptBranch` stamp must not wave a drain into a worktree over the top of
-          // a session that is still working. Checked before the stamp dispatch for exactly that.
-          const gateBlockedBranch = branches.find((b) => b.gateBlocked);
-          if (gateBlockedBranch)
-            return {
-              ...m,
-              exclude: 'gate-blocked',
-              excludeReason: gateBlockedReason(gateBlockedBranch.status),
-            };
-          // plan 3767: collapse AFTER the gate-blocked check (a live gate-blocked drain must
-          // never be hidden behind its own same-sha twin) and BEFORE every dispatch below, so
-          // neither the unstamped nor the stamped arm has to special-case a same-sha pair —
-          // they just see ONE branch (or the genuinely divergent list, unchanged).
-          const { branches: collapsed, duplicates } = collapseSameShaBranches(branches);
-          const stamped = m.adoptBranch;
-          if (!stamped)
-            return {
-              ...m,
-              exclude: 'already-on-origin',
-              // Review fix (plan 3111, finding 4 — CONFIRMED): when origin holds MORE THAN ONE
-              // branch for an unstamped id, the bare reason tells the reader to "adopt it" while
-              // withholding the fact that there is more than one "it" — and following that
-              // guidance can resume the wrong rival branch. The stamped path already refuses that
-              // choice as a human call (`adopt-ambiguous`); the unstamped path cannot refuse
-              // (plan 2863's exclusion is correct here regardless), but it can at least NAME the
-              // branches so the choice is made with the facts. One branch keeps the exact
-              // pre-3111 sentence, byte-for-byte.
-              // plan 3583: keep fresh stakes distinct. On 2026-08-31 `/ready-plans` read the old
-              // adoption wording and proposed deleting plan 3562's marker while its live cloud
-              // drain was mid-run; collapsing this split recreates that near-miss.
-              // plan 3767: a same-sha COLLAPSE (duplicates.length > 0) is ONE finished branch,
-              // not an unresolved rival — it gets the plain single-branch sentence plus a
-              // footnote naming what else origin still carries at that identical tip, never the
-              // "decide which one is the truth" NOTE (there is nothing to decide).
-              excludeReason: collapsed.every((b) => b.fresh)
-                ? HANDS_OFF_ON_ORIGIN_REASON
-                : duplicates.length > 0
-                  ? `${ALREADY_ON_ORIGIN_REASON} (origin also carries ` +
-                    `${duplicates.map((b) => b.name).join(', ')} at the same tip)`
-                  : collapsed.length > 1
-                    ? `${ALREADY_ON_ORIGIN_REASON}. NOTE: origin holds ${collapsed.length} execution ` +
-                      `branches for this id (${collapsed.map((b) => b.name).join(', ')}) — decide ` +
-                      `which one is the truth before adopting either.`
-                    : ALREADY_ON_ORIGIN_REASON,
-            };
-          if (collapsed.length > 1)
-            return {
-              ...m,
-              exclude: 'adopt-ambiguous',
-              excludeReason: adoptAmbiguousReason(
-                stamped,
-                collapsed.map((b) => b.name),
-              ),
-            };
-          // collapsed.length === 1 here — either origin genuinely carried one branch, or a
-          // same-sha set just collapsed to its preferred name. Plan 3767: the stamp matches if
-          // it names EITHER the preferred branch or one of the duplicates folded into it (the
-          // stamp may have been written against the exact branch the collapse just retired —
-          // the plan-3652 shape). `next.adoptBranch` stays whatever the stamp already was: a
-          // match is a match, never rewritten to the preferred name just because it collapsed.
-          const sameTipNames = [collapsed[0].name, ...duplicates.map((b) => b.name)];
-          if (!sameTipNames.includes(stamped))
-            return {
-              ...m,
-              exclude: 'already-on-origin',
-              excludeReason: adoptStaleReason(stamped, sameTipNames),
-            };
-          return m; // the hand-off case: selected, with the branch to adopt on the payload.
+          return { ...m, ...adoptTargetFor(m.adoptBranch ?? null, branches) };
         })
       : metas;
 
@@ -2338,7 +2049,13 @@ export function selectEligible(
   // the plan in ready/ to fail the same way on every firing.
   const landChecked = gated.map((m) => {
     if (m.exclude || !m.landHandoff) return m;
-    const onOrigin = onOriginIds ? (onOriginIds.get(canonicalPlanId(m.id)) || []).length > 0 : null;
+    // plan 5741 S26: a stale stamp (`adoptStaleStamp`) means the BUILT branch the hand-off names is
+    // not on origin, even though origin carries another branch for the id. The adopt derivation
+    // above re-targets execution to that other branch; a land must never merge a branch the
+    // hand-off did not name, so for this check the built branch counts as absent.
+    const onOrigin = onOriginIds
+      ? (onOriginIds.get(canonicalPlanId(m.id)) || []).length > 0 && !m.adoptStaleStamp
+      : null;
     if (!m.landPhaseAdmit) return onOrigin === false ? { ...m, landHandoff: false } : m;
     if (!onOriginIds)
       return {
@@ -2358,7 +2075,7 @@ export function selectEligible(
       };
     return m;
   });
-  // plan 4340: AFTER the already-on-origin / adopt gating, BEFORE the sort; single-plan candidates only.
+  // plan 4340: AFTER the adopt derivation and land-only check, BEFORE the sort; single-plan candidates only.
   const overlapChecked = applyOverlapInFlight(landChecked, overlap);
   const excluded = overlapChecked.filter((m) => m.exclude);
   const candidates = overlapChecked.filter((m) => !m.exclude);
@@ -2376,25 +2093,9 @@ export function selectEligible(
     // for a phantom upstream.
     else if (excluded.length > 0 && excluded.every((m) => m.exclude === 'cloud'))
       reason = 'all_not_cloud_eligible';
-    // plan 2863: its OWN reason when the pool is excluded purely by the origin gate, following the
-    // 'cloud' precedent directly above rather than being folded into all_fable_or_stub. The operator
-    // action here is ADOPT the finished branches (`cut-worktree.mjs <slug> --adopt`) — a different
-    // action from "route to /spec-pass or a Fable session", and this file's own history (plan 2459's
-    // all_batch_held, plan 2556's review finding 1) is that conflating distinct operator actions into
-    // one reason misdirects whoever reads it. It still joins the lifecycle set below for MIXED pools,
-    // where the alternative would be the outright-wrong 'all_blocked'.
-    else if (excluded.length > 0 && excluded.every((m) => m.exclude === 'already-on-origin'))
-      reason = 'all_already_on_origin';
-    // plan 3111: its OWN reason for the same reason all_already_on_origin got one — the operator
-    // action differs. `all_already_on_origin` says "adopt the finished branch"; this says "origin
-    // holds SEVERAL branches for these ids, decide which one is the truth (fold or delete the
-    // rest), then re-stamp". Folding the two would send a reader to adopt a branch that has not
-    // been chosen yet.
-    else if (excluded.length > 0 && excluded.every((m) => m.exclude === 'adopt-ambiguous'))
-      reason = 'all_adopt_ambiguous';
     // plan 4340: a pool excluded purely by overlap-in-flight — the action is "wait for the in-flight
     // plan to land" (re-evaluated every pass), neither adopt nor route; in a MIXED pool it joins the
-    // lifecycle set below like already-on-origin did.
+    // lifecycle set below.
     else if (excluded.length > 0 && excluded.every((m) => m.exclude === 'overlap-in-flight'))
       reason = 'all_overlap_in_flight';
     // plan 2459 Task 2: a pool excluded ONLY by the runnable-batch hold gets its OWN
@@ -2426,12 +2127,6 @@ export function selectEligible(
           m.exclude === 'cloud' ||
           m.exclude === 'cloud-handbacks' ||
           m.exclude === 'sol' ||
-          m.exclude === 'already-on-origin' ||
-          // plan 3111: joins the same MIXED-pool set already-on-origin joined, for the same
-          // reason — in a mixed pool the alternative is the outright-wrong 'all_blocked' (there
-          // is no upstream plan to go hunting for). The pure-pool case still gets its own
-          // all_adopt_ambiguous reason above.
-          m.exclude === 'adopt-ambiguous' ||
           m.exclude === 'overlap-in-flight' ||
           CLOUD_ENV_EXCLUDE_CODES.has(m.exclude) ||
           SOL_ENV_EXCLUDE_CODES.has(m.exclude),
@@ -2483,12 +2178,253 @@ const OVERLAP_TIP_CLOCK_SKEW_MS = 10 * 60 * 1000;
 // on origin. Returns `{ prefixes, inFlight: Map<id,{branch,paths}>, surfaceById: Map<id,string[]> }`
 // for selectEligible's `overlap` option, or `null` (check off) when there is nothing to compare or
 // anything at all goes wrong. A branch that cannot be fetched/diffed contributes no paths.
-export function buildOverlapContext(
+// plan 6263: `planIo` (a plan reader from ./plan-reader-io.mjs, pinned to the plan-store snapshot
+// readReadyMetas read) supplies the in-progress listing and the ready bodies — since the Phase 2
+// cutover master carries no plan files, and the plan store holds records, not plan-file paths, so
+// neither can be read with `git` at a ref. `ref` then only bases the branch diff (branches are
+// cut from master). Without `planIo` (legacy pre-Phase-2 read, fixture mode) the git reads run.
+// plan 6316: the two halves are separate exports so `--board` builds the branch half (fetch, tip
+// ages, diffs) ONCE and applies it to each view's own candidates. This composition is unchanged.
+export function buildOverlapContext(repoRoot, metas, onOriginIds, prefixes, opts = {}) {
+  const branches = buildOverlapInFlight(repoRoot, onOriginIds, prefixes, opts);
+  return branches ? overlapSurfaces(branches, repoRoot, metas, opts) : null;
+}
+
+// plan 6316: the overlap diff cache. A three-dot diff `<master>...<tip>` is a function of the merge
+// base and the tip alone, so its file list is stored under `<merge-base> <tip>` and an unchanged tip
+// is neither fetched nor diffed again. Keyed on the merge base, not the master sha: master moves
+// many times a day and a master-keyed entry would never hit. `mergeBases` memoises
+// `<master sha> <tip>` -> merge base, so a run at the same master as an earlier one needs no
+// `git merge-base` either. Only a SUCCESSFUL diff is ever stored (a failed one contributes no
+// paths this pass, exactly as before, and stays uncached). Lives in MAIN's gitignored `.scratch/`
+// beside the plan store's own disk cache; any unreadable, unparsable or foreign file is a miss, and
+// a write is atomic and best-effort (two sessions racing lose at most one write's entries).
+// No size cap: a write keeps exactly the entries the pass used (the live in-flight tips), so the
+// file holds one pass's worth and an entry for a moved or landed tip simply drops out.
+const OVERLAP_DIFF_CACHE_VERSION = 1;
+const OVERLAP_SHA_RX = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+const OVERLAP_PAIR_RX = /^[0-9a-f]{40}([0-9a-f]{24})? [0-9a-f]{40}([0-9a-f]{24})?$/;
+
+export function overlapDiffCachePath(repoRoot) {
+  return join(repoRoot, '.scratch', 'queue-drain', 'overlap-diff-cache.json');
+}
+
+function readOverlapDiffCache(file) {
+  const empty = { diffs: new Map(), mergeBases: new Map(), shardFields: new Map() };
+  if (!file) return empty;
+  try {
+    const value = JSON.parse(readFileSync(file, 'utf8'));
+    if (value?.version !== OVERLAP_DIFF_CACHE_VERSION) return empty;
+    // plan 6902: a sibling map, same `<merge-base> <tip>` key — the RAW changed top-level fields
+    // per clinic shard path (bookkeeping not yet dropped, so a changed table needs no flush). A
+    // cache written before this key existed simply has none and measures afresh.
+    // An entry also carries `keys` (every top-level key either blob has, per shard) so a typo'd
+    // declared field name can be told from a real one; an entry without them is a cache miss.
+    // Older measurements folded verification names into value changes. Measure them again.
+    const shardFields = new Map();
+    const isNameMap = (o) =>
+      o &&
+      typeof o === 'object' &&
+      !Array.isArray(o) &&
+      Object.values(o).every((f) => Array.isArray(f) && f.every((x) => typeof x === 'string'));
+    for (const e of Array.isArray(value.shardFields) ? value.shardFields : []) {
+      if (
+        OVERLAP_PAIR_RX.test(e?.key ?? '') &&
+        isNameMap(e.shards) &&
+        isNameMap(e.keys) &&
+        isNameMap(e.named)
+      )
+        shardFields.set(e.key, { fields: e.shards, keys: e.keys, named: e.named });
+    }
+    const diffs = new Map();
+    for (const e of Array.isArray(value.diffs) ? value.diffs : []) {
+      if (
+        OVERLAP_PAIR_RX.test(e?.key ?? '') &&
+        Array.isArray(e.paths) &&
+        e.paths.every((p) => typeof p === 'string')
+      )
+        diffs.set(e.key, e.paths);
+    }
+    const mergeBases = new Map();
+    for (const e of Array.isArray(value.mergeBases) ? value.mergeBases : []) {
+      if (OVERLAP_PAIR_RX.test(e?.key ?? '') && OVERLAP_SHA_RX.test(e?.base ?? ''))
+        mergeBases.set(e.key, e.base);
+    }
+    return { diffs, mergeBases, shardFields };
+  } catch {
+    return empty;
+  }
+}
+
+// Keeps only the entries this pass used; nothing is written when the pass learned nothing new.
+function writeOverlapDiffCache(
+  file,
+  cache,
+  { usedDiffs, newDiffs, usedBases, newBases, usedShards, newShards },
+) {
+  if (!file || (newDiffs.size === 0 && newBases.size === 0 && newShards.size === 0)) return;
+  const kept = (map, used) => [...used].filter((k) => map.has(k)).map((k) => [k, map.get(k)]);
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    atomicWriteJsonSync(file, {
+      version: OVERLAP_DIFF_CACHE_VERSION,
+      diffs: kept(cache.diffs, usedDiffs).map(([key, paths]) => ({ key, paths })),
+      mergeBases: kept(cache.mergeBases, usedBases).map(([key, base]) => ({ key, base })),
+      shardFields: kept(cache.shardFields, usedShards).map(([key, m]) => ({
+        key,
+        shards: m.fields,
+        keys: m.keys,
+        named: m.named,
+      })),
+    });
+  } catch {
+    // best effort: a lost write only means the next pass diffs that branch again
+  }
+}
+
+// plan 6902: the field-aware half of the overlap check. `overlapSeedConfig(cfg)` turns the project's
+// config (seedShardDir + shardIdPattern + the seedShardFields table, all project data) into
+// `{ shardRx, table }`, or null when any of the three is absent (= every shared shard counts, today's
+// behaviour). A clinic shard is a `.json` under the seed dir matching the pattern; its `.sidecar`
+// sibling counts as the same shard. order.json, chains.json and derived dirs never match.
+export function overlapSeedConfig(cfg) {
+  const dir = cfg?.seedShardDir;
+  const pattern = cfg?.shardIdPattern;
+  const table = cfg?.seedShardFields;
+  if (!dir || !pattern || !table) return null;
+  const escaped = String(dir)
+    .replace(/\/+$/, '')
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  try {
+    return { shardRx: new RegExp(`^${escaped}/${pattern}$`), table };
+  } catch {
+    return null;
+  }
+}
+
+// The clinic shard `.json` path a changed path belongs to (`.sidecar` -> its `.json`), or null.
+function seedShardJsonPath(path, seed) {
+  const json = path.endsWith('.sidecar') ? `${path.slice(0, -'.sidecar'.length)}.json` : path;
+  return seed.shardRx.test(json) ? json : null;
+}
+
+// Measure which top-level fields differ between the merge-base and branch-tip blob of each shard
+// path, in ONE `git cat-file --batch`. Returns `{ fields: Map<path, string[]>, complete }`: a path
+// whose blobs cannot be read or parsed is simply absent (unmeasured -> the check defers, fail open).
+// A shard added or removed by the branch changes every key it has. Key-by-key deep compare, so a
+// field present on only one side counts as changed. Also returns `keys`: every top-level key either
+// blob has, so a declared name no shard carries (a typo) can be told from a real field.
+// `named` tracks fields named by a changed verification entry without a value change.
+function measureShardFields(repoRoot, paths, baseSpec, tipSpec, _exec) {
+  const fields = new Map();
+  const keys = new Map();
+  const named = new Map();
+  if (paths.length === 0) return { fields, keys, named, complete: true };
+  const blobs = readBlobsBatched(
+    repoRoot,
+    [...paths.map((p) => `${baseSpec}:${p}`), ...paths.map((p) => `${tipSpec}:${p}`)],
+    { _exec },
+  );
+  let complete = true;
+  const parse = (text) => {
+    if (text === null) return {};
+    const v = JSON.parse(text);
+    if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('not an object');
+    return v;
+  };
+  paths.forEach((p, i) => {
+    try {
+      const [b, t] = [blobs[i], blobs[paths.length + i]];
+      if (b === null && t === null) throw new Error('both blobs missing');
+      const [base, tip] = [parse(b), parse(t)];
+      const allKeys = [...new Set([...Object.keys(base), ...Object.keys(tip)])];
+      const changed = new Set(allKeys.filter((k) => !isDeepStrictEqual(base[k], tip[k])));
+      const names = verificationNamesChanged(base[VERIFICATIONS], tip[VERIFICATIONS]);
+      named.set(p, [...new Set(names.filter((name) => !changed.has(name)))].sort());
+      fields.set(p, [...changed].sort());
+      keys.set(p, allKeys.sort());
+    } catch {
+      complete = false;
+    }
+  });
+  return { fields, keys, named, complete };
+}
+
+// plan 6902 S11: the shard's verification list is the one bookkeeping field whose entries are hand
+// locks and trust claims on the fields they name. Mirrors seed-shard-merge.mjs entryNames: the
+// strings of verifiedFields and retractedFields plus the keys of priorValues, each cut at the first
+// `.` or `[`. (scripts/coord imports no project code, so the rule is restated here.)
+const VERIFICATIONS = 'verifications';
+function verificationEntryNames(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
+  const names = [];
+  for (const list of [entry.verifiedFields, entry.retractedFields])
+    if (Array.isArray(list)) names.push(...list.filter((n) => typeof n === 'string'));
+  if (
+    entry.priorValues &&
+    typeof entry.priorValues === 'object' &&
+    !Array.isArray(entry.priorValues)
+  )
+    names.push(...Object.keys(entry.priorValues));
+  return names.map((n) => n.split(/[.[]/)[0]).filter(Boolean);
+}
+
+// Names of every entry present in only one of the two lists (multiset difference both ways).
+function verificationNamesChanged(baseList, tipList) {
+  const rest = Array.isArray(tipList) ? [...tipList] : [];
+  const oneSided = [];
+  for (const entry of Array.isArray(baseList) ? baseList : []) {
+    const at = rest.findIndex((e) => isDeepStrictEqual(e, entry));
+    if (at >= 0) rest.splice(at, 1);
+    else oneSided.push(entry);
+  }
+  oneSided.push(...rest);
+  return oneSided.flatMap(verificationEntryNames);
+}
+
+// A declared name is KNOWN when the table names it (a group member or a bookkeeping field) or a
+// measured shard blob of the in-flight branch carries it as a top-level key. An unknown name is
+// most likely a typo, and the drain must not free a shared shard on a name nothing can collide with.
+function seedFieldsKnown(declared, table, keySets) {
+  const known = new Set(Object.keys(table.bookkeeping ?? {}));
+  for (const g of table.groups ?? []) for (const f of g.fields) known.add(f);
+  for (const ks of keySets) for (const k of ks) known.add(k);
+  return declared.every((f) => known.has(f));
+}
+
+// The declared field a measured in-flight field collides with: the same field, or one of the same
+// group (S2: tied fields are one fact). Verification names collide only on the same field.
+// Bookkeeping fields never collide.
+function seedFieldsCollide(declared, measured, named, table) {
+  const groupOf = new Map();
+  for (const g of table.groups ?? []) for (const f of g.fields) groupOf.set(f, g.name);
+  const keyOf = (f) => (groupOf.has(f) ? `group:${groupOf.get(f)}` : `field:${f}`);
+  const live = (f) => !Object.hasOwn(table.bookkeeping ?? {}, f);
+  const mine = new Set(declared.filter(live).map(keyOf));
+  return (
+    measured.some((f) => live(f) && mine.has(keyOf(f))) ||
+    named.some((f) => live(f) && declared.includes(f))
+  );
+}
+
+// The branch half: which in-progress plans are in flight on origin, and the paths each one's live
+// branches change. Returns `{ prefixes, inFlight }`, or null when the check is off (nothing to
+// compare, or any error). `cacheFile` (plan 6316) defaults to the MAIN cache on a real run and to
+// none under an injected git, so fixture tests never touch the disk unless they ask to.
+export function buildOverlapInFlight(
   repoRoot,
-  metas,
   onOriginIds,
   prefixes,
-  { ref = 'origin/master', _exec = execFileSync, log = console.error, nowMs = Date.now() } = {},
+  {
+    ref = 'origin/master',
+    planIo = null,
+    _exec = execFileSync,
+    log = console.error,
+    nowMs = Date.now(),
+    cacheFile = _exec === execFileSync && repoRoot ? overlapDiffCachePath(repoRoot) : null,
+    // plan 6902: `{ shardRx, table }` from overlapSeedConfig, or null = today's check (no fields)
+    seed = null,
+  } = {},
 ) {
   if (!repoRoot || !onOriginIds || onOriginIds.size === 0) return null;
   try {
@@ -2503,13 +2439,24 @@ export function buildOverlapContext(
     // `-z`: paths come back NUL-separated and UNQUOTED — without it git C-quotes a non-ASCII
     // path ("d\303\266/…") and the in-progress plan filenames below would never match.
     const nulList = (out) => String(out).split('\0').filter(Boolean);
-    const tracked = nulList(git(['ls-tree', '-r', '-z', '--name-only', ref]));
+    const tracked = planIo
+      ? planIo.list(OVERLAP_IN_PROGRESS_PREFIX.slice(0, -1), { recursive: true })
+      : nulList(git(['ls-tree', '-r', '-z', '--name-only', ref]));
     const inProgressIds = new Set();
     for (const p of tracked) {
       if (!p.startsWith(OVERLAP_IN_PROGRESS_PREFIX)) continue;
       // the module's ONE plan-filename id rule: a date-slugged legacy `2026-05-16-foo.md` has no id
       const hit = PLAN_BASENAME_ID_RX.exec(p.slice(p.lastIndexOf('/') + 1));
       if (hit) inProgressIds.add(canonicalPlanId(hit[1]));
+    }
+    // plan 6263: branches are on origin but nothing reads as in progress — a wrong source (master
+    // after the plan-store cutover) looked exactly like "nothing in flight"; say the check is off.
+    if (inProgressIds.size === 0) {
+      const at = planIo ? `${planIo.source ?? 'plans'} ${String(planIo.sha ?? '?')}` : `git ${ref}`;
+      log(
+        `queue-drain: WARNING — overlap-in-flight check is OFF for this pass (no plan in progress at ${at.slice(0, 60)}).`,
+      );
+      return null;
     }
     // LIVENESS BOUND: an in-flight branch defers others only while it is LIVE. `deadSeedVerdict`
     // reports `carries-work` (`fresh: false`) for EVERY branch with commits of its own, so `fresh`
@@ -2527,49 +2474,151 @@ export function buildOverlapContext(
       if (cand.length > 0) candidateBranches.set(id, cand);
     }
     if (candidateBranches.size === 0) return null;
-    // ONE fetch for every in-flight branch (explicit refspecs); on failure fall back to the
-    // per-branch fetch, each still fail-open.
     const allNames = [...new Set([...candidateBranches.values()].flat().map((b) => b.name))];
+
+    // plan 6316: the local pass (cache mode only). A branch whose ls-remote tip is already a local
+    // commit needs no fetch: its age is read from that commit object (the ls-remote sha IS the
+    // remote tip, so it is the date the fetched ref would carry) and its diff, if it is live, comes
+    // from the cache or runs locally against that sha. A dead tip is then judged without a fetch
+    // as well, so an unchanged board run fetches nothing. Any doubt in this pass (a git error, a
+    // missing date) leaves the branch to today's fetch path.
+    const cache = readOverlapDiffCache(cacheFile);
+    const refSha = OVERLAP_SHA_RX.test(String(ref)) ? String(ref) : null;
+    const used = {
+      usedDiffs: new Set(),
+      newDiffs: new Set(),
+      usedBases: new Set(),
+      newBases: new Set(),
+      usedShards: new Set(),
+      newShards: new Set(),
+    };
+    const mergeBaseOf = (tip) => {
+      const memoKey = refSha ? `${refSha} ${tip}` : null;
+      if (memoKey && cache.mergeBases.has(memoKey)) {
+        used.usedBases.add(memoKey);
+        return cache.mergeBases.get(memoKey);
+      }
+      const base = String(git(['merge-base', ref, tip])).trim();
+      if (!OVERLAP_SHA_RX.test(base)) throw new Error(`unreadable merge base for ${tip}`);
+      if (memoKey) {
+        cache.mergeBases.set(memoKey, base);
+        used.usedBases.add(memoKey);
+        used.newBases.add(memoKey);
+      }
+      return base;
+    };
+    const tipAgeMs = new Map();
+    const tipOf = new Map(); // branch name -> the exact commit its diff names
+    const local = new Set(); // names judged from a local tip object, never fetched
+    if (cacheFile) {
+      // plan 6316 review round 4: the tips are read FRESH here, in one ls-remote of exactly these
+      // branches, not taken from the pass's opening ls-remote. Before the cache this pass fetched,
+      // which saw any commit pushed since that opening read (the dead-seed pass sits in between and
+      // can take tens of seconds); judging the older sha would miss such a commit. A failed or
+      // partial read sends the unread branches to today's fetch path.
+      const tipByName = new Map();
+      try {
+        const out = git(['ls-remote', 'origin', ...allNames.map((n) => `refs/heads/${n}`)], {
+          timeout: 20000,
+        });
+        const wanted = new Set(allNames);
+        for (const line of String(out).split('\n')) {
+          const [sha, refname] = line.trim().split(/\s+/);
+          const name = refname?.startsWith('refs/heads/')
+            ? refname.slice('refs/heads/'.length)
+            : null;
+          if (name && wanted.has(name) && OVERLAP_SHA_RX.test(sha ?? '')) tipByName.set(name, sha);
+        }
+      } catch {
+        tipByName.clear(); // no fresh tips -> every branch takes the fetch path
+      }
+      if (tipByName.size > 0) {
+        try {
+          const present = new Set();
+          for (const line of String(
+            git(['cat-file', '--batch-check'], {
+              input: [...new Set(tipByName.values())].map((t) => `${t}\n`).join(''),
+              stdio: ['pipe', 'pipe', 'pipe'],
+            }),
+          ).split('\n')) {
+            const [sha, type] = line.trim().split(/\s+/);
+            if (type === 'commit') present.add(sha);
+          }
+          const presentTips = [...new Set([...tipByName.values()].filter((t) => present.has(t)))];
+          if (presentTips.length > 0) {
+            const dates = new Map();
+            for (const line of String(
+              git(['log', '--no-walk', '--format=%H%x00%ct', ...presentTips]),
+            ).split('\n')) {
+              const [sha, unix] = line.trim().split('\0');
+              const t = Number(unix);
+              if (sha && unix && Number.isFinite(t)) dates.set(sha, t);
+            }
+            for (const [name, tip] of tipByName) {
+              if (!present.has(tip) || !dates.has(tip)) continue;
+              local.add(name);
+              tipOf.set(name, tip);
+              tipAgeMs.set(name, nowMs - dates.get(tip) * 1000);
+            }
+          }
+        } catch {
+          for (const n of local) {
+            tipOf.delete(n);
+            tipAgeMs.delete(n);
+          }
+          local.clear(); // any doubt -> every branch takes today's fetch path
+        }
+      }
+    }
+
+    // ONE fetch for every in-flight branch the local pass did not answer (explicit refspecs); on
+    // failure fall back to the per-branch fetch, each still fail-open.
+    const fetchNames = allNames.filter((n) => !local.has(n));
     const refspec = (n) => `+refs/heads/${n}:refs/remotes/origin/${n}`;
     const fetched = new Set();
-    try {
-      git(['fetch', '--quiet', 'origin', ...allNames.map(refspec)]);
-      for (const n of allNames) fetched.add(n);
-    } catch {
-      for (const n of allNames) {
-        try {
-          git(['fetch', '--quiet', 'origin', refspec(n)]);
-          fetched.add(n);
-        } catch {
-          // this branch contributes nothing (fail open)
+    if (fetchNames.length > 0) {
+      try {
+        git(['fetch', '--quiet', 'origin', ...fetchNames.map(refspec)]);
+        for (const n of fetchNames) fetched.add(n);
+      } catch {
+        for (const n of fetchNames) {
+          try {
+            git(['fetch', '--quiet', 'origin', refspec(n)]);
+            fetched.add(n);
+          } catch {
+            // this branch contributes nothing (fail open)
+          }
         }
       }
     }
     // Tip ages (committer time of origin/<name>) in ONE call, after the fetch. A name missing from
     // the output or a thrown read leaves the age unknown -> only a gate-blocked head still counts.
-    const tipAgeMs = new Map();
-    const fetchedNames = allNames.filter((n) => fetched.has(n));
+    // plan 6316: the same call reports each fetched tip's sha, so the diff below names that exact
+    // commit (a concurrent fetch moving the ref in between can no longer mismatch the cache key).
+    const fetchedNames = fetchNames.filter((n) => fetched.has(n));
     if (fetchedNames.length > 0) {
       try {
         const out = git([
           'for-each-ref',
-          '--format=%(refname:strip=3)%00%(committerdate:unix)',
+          '--format=%(refname:strip=3)%00%(committerdate:unix)%00%(objectname)',
           ...fetchedNames.map((n) => `refs/remotes/origin/${n}`),
         ]);
         for (const line of String(out).split('\n')) {
-          const [n, unix] = line.split('\0');
+          const [n, unix, tip] = line.split('\0');
           const t = Number(unix);
           if (n && unix && Number.isFinite(t)) tipAgeMs.set(n, nowMs - t * 1000);
+          if (n && OVERLAP_SHA_RX.test(String(tip ?? '').trim())) tipOf.set(n, String(tip).trim());
         }
       } catch {
         // ages unreadable -> no non-gate-blocked head counts (fail open)
       }
     }
+    const known = (name) => fetched.has(name) || local.has(name);
     const liveBranches = new Map();
     for (const [id, branches] of candidateBranches) {
       const live = branches.filter(
         (b) =>
-          fetched.has(b.name) &&
+          known(b.name) &&
           (b.gateBlocked === true ||
             (tipAgeMs.has(b.name) &&
               tipAgeMs.get(b.name) >= -OVERLAP_TIP_CLOCK_SKEW_MS &&
@@ -2580,36 +2629,161 @@ export function buildOverlapContext(
     const inFlight = new Map();
     for (const [id, branches] of liveBranches) {
       const paths = new Set();
+      // plan 6902: path -> raw changed top-level fields, for the clinic shards this id's branches
+      // changed and could be measured; `unmeasured` holds a shard path any branch could not read.
+      const shardFields = new Map();
+      const shardNamed = new Map();
+      const shardKeys = new Map(); // path -> every top-level key either blob carries
+      const unmeasured = new Set();
       let branchName = null;
       for (const b of branches) {
-        if (!fetched.has(b.name)) continue;
+        if (!known(b.name)) continue;
         try {
-          for (const t of nulList(
-            git(['diff', '-z', '--no-renames', '--name-only', `${ref}...origin/${b.name}`]),
-          ))
-            paths.add(t);
-          branchName ??= b.name;
+          const tip = tipOf.get(b.name) ?? null;
+          // plan 6316: the cache key, when this run can name one (cache mode and a known tip)
+          let key = null;
+          if (cacheFile && tip) {
+            try {
+              key = `${mergeBaseOf(tip)} ${tip}`;
+            } catch {
+              key = null; // no merge base -> neither looked up nor stored
+            }
+          }
+          let changed;
+          if (key && cache.diffs.has(key)) {
+            changed = cache.diffs.get(key);
+            used.usedDiffs.add(key);
+          } else {
+            changed = nulList(
+              git([
+                'diff',
+                '-z',
+                '--no-renames',
+                '--name-only',
+                `${ref}...${tip ?? `origin/${b.name}`}`,
+              ]),
+            );
+            // plan 6316: store only a diff that succeeded, under the exact tip it named
+            if (key) {
+              cache.diffs.set(key, changed);
+              used.usedDiffs.add(key);
+              used.newDiffs.add(key);
+            }
+          }
+          for (const t of changed) paths.add(t);
+          if (seed) {
+            const shardPaths = [
+              ...new Set(changed.map((t) => seedShardJsonPath(t, seed)).filter(Boolean)),
+            ];
+            if (shardPaths.length > 0) {
+              // its own try: a measure failure must never drop the branch's paths (fail open to
+              // today's deferral for these shards only)
+              try {
+                const tipSpec = tip ?? `origin/${b.name}`;
+                let measured = key ? cache.shardFields.get(key) : null;
+                if (
+                  measured &&
+                  shardPaths.every(
+                    (p) => Object.hasOwn(measured.fields, p) && Object.hasOwn(measured.named, p),
+                  )
+                ) {
+                  used.usedShards.add(key);
+                } else {
+                  const base = tip
+                    ? mergeBaseOf(tip)
+                    : String(git(['merge-base', ref, tipSpec])).trim();
+                  if (!OVERLAP_SHA_RX.test(base)) throw new Error('unreadable merge base');
+                  const m = measureShardFields(repoRoot, shardPaths, base, tipSpec, _exec);
+                  measured = {
+                    fields: Object.fromEntries(m.fields),
+                    keys: Object.fromEntries(m.keys),
+                    named: Object.fromEntries(m.named),
+                  };
+                  // only a COMPLETE read is stored (a failed read is retried next pass)
+                  if (key && m.complete) {
+                    cache.shardFields.set(key, measured);
+                    used.usedShards.add(key);
+                    used.newShards.add(key);
+                  }
+                }
+                for (const p of shardPaths) {
+                  if (!Object.hasOwn(measured.fields, p)) unmeasured.add(p);
+                  else {
+                    shardFields.set(p, [
+                      ...new Set([...(shardFields.get(p) ?? []), ...measured.fields[p]]),
+                    ]);
+                    shardNamed.set(p, [
+                      ...new Set([...(shardNamed.get(p) ?? []), ...measured.named[p]]),
+                    ]);
+                    shardKeys.set(p, [
+                      ...new Set([...(shardKeys.get(p) ?? []), ...(measured.keys[p] ?? [])]),
+                    ]);
+                  }
+                }
+              } catch {
+                for (const p of shardPaths) unmeasured.add(p);
+              }
+            }
+          }
+          // plan 6263 review: name a branch only once its diff actually contributed paths
+          if (paths.size > 0) branchName ??= b.name;
         } catch {
           // this branch contributes nothing (fail open); another branch of the id may still
         }
       }
-      if (paths.size > 0)
-        inFlight.set(canonicalPlanId(id), { branch: branchName, paths: [...paths] });
+      if (paths.size > 0) {
+        const entry = { branch: branchName, paths: [...paths] };
+        for (const p of unmeasured) {
+          shardFields.delete(p);
+          shardKeys.delete(p);
+          shardNamed.delete(p);
+        }
+        if (shardFields.size > 0) {
+          entry.shardFields = Object.fromEntries(shardFields);
+          entry.shardKeys = Object.fromEntries(shardKeys);
+          entry.shardNamed = Object.fromEntries(shardNamed);
+        }
+        inFlight.set(canonicalPlanId(id), entry);
+      }
     }
+    writeOverlapDiffCache(cacheFile, cache, used);
     if (inFlight.size === 0) return null;
+    return seed ? { prefixes, inFlight, seed } : { prefixes, inFlight };
+  } catch (e) {
+    log(`queue-drain: WARNING — overlap-in-flight check is OFF for this pass (${e.message}).`);
+    return null;
+  }
+}
+
+// The candidate half: each not-excluded candidate's declared file surface, read from its body, over
+// a branch half `buildOverlapInFlight` returned. Per view under `--board` (each view has its own
+// candidates); `buildOverlapContext` above composes the two for every other caller.
+export function overlapSurfaces(
+  branches,
+  repoRoot,
+  metas,
+  { ref = 'origin/master', planIo = null, _exec = execFileSync, log = console.error } = {},
+) {
+  if (!branches) return null;
+  try {
     const surfaceById = new Map();
     // ONE `git cat-file --batch` for every candidate body (a vanished blob -> null -> empty surface)
     const cands = metas.filter((m) => !m.exclude);
     let bodies = [];
     try {
-      bodies = readBlobsBatched(
-        repoRoot,
-        cands.map(
-          (m) =>
-            `${ref}:docs/superpowers/plans/${READY_FOLDER}/${m.category ? `${m.category}/` : ''}${m.slug}.md`,
-        ),
-        { _exec },
-      );
+      if (planIo) {
+        // plan 6263: read each candidate at its exact path in the plan-store snapshot (the same
+        // path the legacy read names), so two records sharing an id never swap bodies.
+        const paths = cands.map(readyPlanPath);
+        planIo.prefetch?.(paths);
+        bodies = paths.map((p) => planIo.read(p));
+      } else {
+        bodies = readBlobsBatched(
+          repoRoot,
+          cands.map((m) => `${ref}:${readyPlanPath(m)}`),
+          { _exec },
+        );
+      }
     } catch {
       // unreadable bodies -> empty surfaces -> never deferred
     }
@@ -2618,7 +2792,12 @@ export function buildOverlapContext(
       const surface = parseFilesThisPlanChanges(bodies[i]).paths;
       if (surface.length > 0) surfaceById.set(canonicalPlanId(m.id), surface);
     });
-    return { prefixes, inFlight, surfaceById };
+    return {
+      prefixes: branches.prefixes,
+      inFlight: branches.inFlight,
+      surfaceById,
+      ...(branches.seed ? { seed: branches.seed } : {}),
+    };
   } catch (e) {
     log(`queue-drain: WARNING — overlap-in-flight check is OFF for this pass (${e.message}).`);
     return null;
@@ -2642,7 +2821,28 @@ function applyOverlapInFlight(metas, overlap) {
       const hits = [];
       for (const [inId, inf] of inFlight) {
         if (inId === id) continue;
-        const shared = sharedChangedPaths(surface, inf.paths, overlap.prefixes);
+        let shared = sharedChangedPaths(surface, inf.paths, overlap.prefixes);
+        // plan 6902: a shared clinic shard (or its sidecar) the in-flight branch changed only in
+        // fields this plan never declared writing, nor shares a group with, is not a clash. A shard
+        // whose fields could not be measured, any other shared path, and a plan with no
+        // `seedFields` all keep today's verdict.
+        // A declared name nothing knows (not in the table, in no measured shard of that branch) is
+        // treated as no declaration at all for this pair: the land cannot vouch for a typo.
+        if (
+          shared.length > 0 &&
+          overlap.seed &&
+          m.seedFields?.length > 0 &&
+          seedFieldsKnown(m.seedFields, overlap.seed.table, Object.values(inf.shardKeys ?? {}))
+        )
+          shared = shared.filter((p) => {
+            const json = seedShardJsonPath(p, overlap.seed);
+            const measured = json ? inf.shardFields?.[json] : null;
+            const named = json ? inf.shardNamed?.[json] : null;
+            return !(
+              measured &&
+              !seedFieldsCollide(m.seedFields, measured, named ?? [], overlap.seed.table)
+            );
+          });
         if (shared.length > 0) hits.push({ inId, branch: inf.branch, shared });
       }
       if (hits.length === 0) return m;
@@ -2694,17 +2894,25 @@ export function originExecutedPlanIds(
   {
     _exec = execFileSync,
     log = console.error,
-    // Keep `now` before `_deadSeed`: the latter's default closes over it and would hit the TDZ if
-    // an alphabetising refactor reversed these destructuring defaults.
     now = Date.now,
-    // plan 3619: `_deadSeed` now takes the head's status heartbeat as a second argument. Kept
+    // plan 3619: `_deadSeed` takes the head's status heartbeat as a second argument. Kept
     // positional-optional so every existing caller and test that injects a one-arg stub is
     // unaffected — an injected stub that ignores it simply behaves as it did before.
-    _deadSeed = (sha, statusHeartbeatMs = null) =>
-      deadSeedVerdict(repoRoot, sha, { nowMs: now(), statusHeartbeatMs }),
+    // plan 6155: left null, the default verdict below runs, and it first answers "is this tip on
+    // master" for every judged head with two git calls (`tipsOnMasterSet`) instead of one
+    // `merge-base` per head. An injected stub skips that batch entirely.
+    _deadSeed = null,
+    // plan 6155: the git runner of the DEFAULT verdict path (the batch and the per-tip verdicts), so
+    // a test can count the spawns. Unused when `_deadSeed` is injected.
+    _git = coordGit,
     _readStatuses = readDrainStatuses,
+    // plan 6083: a caller that needs ONE plan's branches (move-plan's adopt stamp) names it, and
+    // the per-head liveness verdicts (one git call each, ~60 open heads on 2026-11-13) run only
+    // for that plan's heads. The result for that id is the same as from the full scan.
+    onlyPlanId = null,
   } = {},
 ) {
+  const only = onlyPlanId == null ? null : canonicalPlanId(String(onlyPlanId));
   try {
     // Ask origin for ONLY the two execution-branch namespaces rather than every head. Same single
     // round trip, but the server filters instead of us: on a repo carrying hundreds of heads (this
@@ -2741,7 +2949,10 @@ export function originExecutedPlanIds(
       // Re-keyed through `canonicalPlanId`, the same normaliser `parseExecutionHeads` runs its ids
       // through, so a zero-padded slug (`0912-…`) and a bare head id (`912`) cannot miss each other
       // — the identical trap plan 3111 called out for the branch map.
-      const raw = _readStatuses(repoRoot, parseStatusHeads(out), { log }) ?? new Map();
+      const statusHeads = parseStatusHeads(out).filter(
+        (h) => only === null || (h.planId != null && canonicalPlanId(String(h.planId)) === only),
+      );
+      const raw = _readStatuses(repoRoot, statusHeads, { log }) ?? new Map();
       for (const [planId, status] of raw) statusesByPlanId.set(canonicalPlanId(planId), status);
     } catch (e) {
       // Fail OPEN in the SAME direction as the enclosing gate: an unreadable status channel must
@@ -2750,9 +2961,33 @@ export function originExecutedPlanIds(
         `queue-drain: WARNING — drain statuses unreadable (${e.message}); dead-seed clock unchanged.`,
       );
     }
+    const heads = parseExecutionHeads(out).filter((head) => only === null || head.id === only);
+    let deadSeed = _deadSeed;
+    if (!deadSeed) {
+      // plan 6155: one batched answer for the heads about to be judged (onlyPlanId respected). Any
+      // failure leaves `onMasterTips` null, which is the old one-call-per-tip path for this run —
+      // never "dead": calling a branch dead frees its plan for a second drain to redo the work.
+      let onMasterTips = null;
+      if (heads.length > 0) {
+        try {
+          onMasterTips = tipsOnMasterSet(
+            repoRoot,
+            heads.map((h) => h.sha),
+            { _git },
+          );
+        } catch (e) {
+          log(
+            `queue-drain: WARNING — batched ancestry check failed (${String(e.message).split('\n')[0]}); ` +
+              'checking each branch on its own.',
+          );
+        }
+      }
+      deadSeed = (sha, statusHeartbeatMs = null) =>
+        deadSeedVerdict(repoRoot, sha, { nowMs: now(), statusHeartbeatMs, onMasterTips, _git });
+    }
     const survivors = [];
     const verdictsBySha = new Map();
-    for (const head of parseExecutionHeads(out)) {
+    for (const head of heads) {
       const status = statusesByPlanId.get(head.id) ?? null;
       // The memo key is (sha, heartbeat), not sha alone: the verdict now depends on the status too,
       // and two heads can share a sha while belonging to different plan ids with different statuses
@@ -2762,7 +2997,7 @@ export function originExecutedPlanIds(
       let cached = verdictsBySha.get(verdictKey);
       if (!cached) {
         try {
-          cached = { verdict: _deadSeed(head.sha, status?.heartbeatMs ?? null), threw: false };
+          cached = { verdict: deadSeed(head.sha, status?.heartbeatMs ?? null), threw: false };
         } catch {
           cached = { verdict: null, threw: true };
         }
@@ -2798,9 +3033,9 @@ export function originExecutedPlanIds(
     return executionHeadsByPlanId(survivors);
   } catch (e) {
     log(
-      `queue-drain: WARNING — could not list origin heads (${e.message}). The duplicate-execution ` +
-        `gate is OFF for this firing: a plan whose work already exists on origin may be picked and ` +
-        `redone. Check connectivity/credentials before trusting this selection.`,
+      `queue-drain: WARNING — could not list origin heads (${e.message}). The adopt-target and ` +
+        `overlap gate is OFF for this firing: a plan whose work already exists on origin is handed ` +
+        `out with no branch to adopt. Check connectivity/credentials before trusting this selection.`,
     );
     return null;
   }
@@ -2811,7 +3046,7 @@ export function originExecutedPlanIds(
 // listPlansFromOrigin (the plan-3247 shape this fix was told to mirror). The pre-fix listing
 // (`--name-only`) plus a PER-FILE `git show origin/master:<path>` had two problems: (1) a
 // concurrent fetch could advance `origin/master` between the listing and a later file's content
-// read (ready-board.mjs runs TWO oracles concurrently, each now fetching), so the oracle could
+// read (before plan 6316 ready-board.mjs ran TWO oracles concurrently, each fetching; concurrent drains still do), so the oracle could
 // list one snapshot and read contents from another, or throw when a listed file had since
 // vanished from the ref it re-resolves at each `git show`; (2) it was one subprocess per ready
 // file, not one for the whole scan. A blob sha names an IMMUTABLE git object — reading its
@@ -2892,10 +3127,10 @@ export function queueStateFor(scriptsDir, slug, nowMs, { _exec = execFileSync } 
 }
 
 // plan 3443 Fix 1: the reaper's BRANCH input — has the plan's execution branch moved since
-// the `landing@` stamp? Two candidate origin refs (worktree-<slug> / claude/drain-<slug>);
-// neither resolving is "no progress" (false), a git error other than "ref doesn't exist" is
-// "unknown" (null, never toward reaping), and a resolved ref's tip committer time strictly
-// after the stamp is "progress" (true).
+// the LANDING time (the claim's `stateAt`; it was the row's `landing@` stamp)? Two candidate
+// origin refs (worktree-<slug> / claude/drain-<slug>); neither resolving is "no progress"
+// (false), a git error other than "ref doesn't exist" is "unknown" (null, never toward
+// reaping), and a resolved ref's tip committer time strictly after the stamp is "progress" (true).
 export function branchProgressedSince(repoRoot, slug, landingIso, { _exec = execFileSync } = {}) {
   const landingMs = landingIso ? Date.parse(landingIso) : NaN;
   const refs = [`refs/remotes/origin/worktree-${slug}`, `refs/remotes/origin/claude/drain-${slug}`];
@@ -2918,8 +3153,8 @@ export function branchProgressedSince(repoRoot, slug, landingIso, { _exec = exec
       // and `%cI` renders the same value as `2026-08-25T15:52:59+00:00`, never with a fraction
       // (verified against real git, not assumed; an earlier pass "fixed" this by switching to
       // `%cI` and pinned it with a stub emitting `…:00.750Z`, output git cannot produce — the
-      // change was inert and the test fictional). `landing@`, by contrast, is a full-precision
-      // ISO stamp from `new Date().toISOString()`, so it carries milliseconds.
+      // change was inert and the test fictional). The claim's `stateAt`, by contrast, is a
+      // full-precision ISO stamp from `new Date().toISOString()`, so it carries milliseconds.
       //
       // Comparing `tipSec * 1000 > landingMs` therefore loses every commit made in the SAME
       // second as the claim: `stampLanding` at `…:00.812Z` against a commit at `…:00` compares
@@ -2951,89 +3186,62 @@ export function branchProgressedSince(repoRoot, slug, landingIso, { _exec = exec
   }
 }
 
-// plan 3443 review Fix 5: the row's `landing@` stamp lives in cell 4 ("Last touched" —
-// `stampLanding`'s own write target) ONLY. Scanning the WHOLE row line (the pre-fix approach)
-// can pick up an unrelated `landing@…` token surviving in another cell — notably the resume
-// cell (cell 5), where the reaper's own prior REAPED note quotes the stamp it acted on. Reading
-// only cell 4 means an ABSENT cell-4 stamp reads as `landingIso: null` (cannot prove staleness)
-// even when an old token lingers elsewhere in the row.
-function landingIsoFromRow(rowLine) {
-  const cells = cellsOf(rowLine);
-  const touchedCell = cells ? cells[4] : null;
-  const stampMatch = touchedCell ? touchedCell.match(/landing@(\S+)/) : null;
-  return stampMatch ? stampMatch[1] : null;
+// Run `board.mjs landing-held` and parse its lines (board-lib's grammar). Exit 1 is the documented
+// "nothing is LANDING" → []. Any other failure returns null: the caller cannot judge and must not
+// reap. A line that does not parse is dropped (never reap what cannot be read).
+function readLandingHeld(scriptsDir, _exec) {
+  try {
+    const out = _exec('node', [join(scriptsDir, 'board.mjs'), 'landing-held'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+    });
+    return String(out)
+      .split('\n')
+      .map((l) => parseLandingHeldLine(l))
+      .filter(Boolean);
+  } catch (e) {
+    if (e.status === 1) return [];
+    return { error: e };
+  }
 }
 
-// plan 3443 Fix 1 / review Fixes 3-5: gathers the three staleness inputs for ONE held row, asks
-// board-lib's pure landingRowReapVerdict, and — on `stale: true` — flips the row to ⏸ PAUSED via
-// the normal `board.mjs update` CLI (the existing coordWrite mutate/retry path; a non-ff retry
-// there is expected, never an error). Returns true iff the row was actually reaped this call. A
-// board-write failure logs and leaves the row HELD for this firing — it never "succeeds" into a
-// reaped state it didn't actually achieve.
+// plan 3443 Fix 1 / review Fixes 3-5, plan 5741 task 4: gathers the three staleness inputs for
+// ONE plan whose CLAIM is 🟢 LANDING (`held`: a parsed landing-held line), asks board-lib's pure
+// landingRowReapVerdict, and on `stale: true` sets the claim ⏸ PAUSED through
+// `board.mjs set-state <id> PAUSED --expect-holder <claim>` (a claim event that is refused if
+// another claim holds the plan now). Returns true iff the claim was actually paused this call.
 //
-// review Fix 3: a batch MEMBER row's board row carries the MEMBER plan's own slug (cell 0), but
-// the batch QUEUES and EXECUTES under the batch's own slug — the member slug was never enqueued
-// and never has its own execution branch, so probing the queue/branch state by the member slug
-// for a member row always reads "no entry" / "no branch", pushing a LIVE batch's member rows
-// toward reaping. `batchSlugOfCell`/`isBatchMemberCell` (board-lib.mjs, the same marker
-// `claim-plan-lib.mjs`'s `boardBatchPlanClaimCell` writes) redirect the queue/branch LOOKUPS to
-// the batch slug for a member row; the board WRITE below still targets the row's own slug (cell
-// 0) — only the liveness lookups move. A `batch=` marker present but unparseable (a corrupted
-// cell) is treated as UNKNOWN rather than guessed at either way: `queueEntryPresent: null` fails
-// toward "never reap" via `landingRowReapVerdict`'s own contract, without ever shelling out for
-// a lookup keyed on a slug this function cannot trust.
+// The LANDING time is the claim's `stateAt` (the board row's old `landing@` stamp is gone). A
+// batch member lands under the batch slug, so the queue and branch LOOKUPS use `batch` when the
+// claim carries one (review Fix 3: probing a member slug always reads "no entry" / "no branch"
+// and would push a live batch toward reaping); the plan slug is used otherwise. A plan whose
+// slug cannot be resolved (`plan=-`, no batch) is UNKNOWN: never reaped.
 export function reapRowIfStale(
   scriptsDir,
   repoRoot,
-  slug,
-  rowLine,
+  held,
   nowMs,
   { _exec = execFileSync, log = console.error } = {},
 ) {
-  const landingIso = landingIsoFromRow(rowLine);
-
-  const cells = cellsOf(rowLine);
-  const planClaimCell = cells ? cells[3] : '';
-  let queueBranchSlug = slug;
-  let queueUnknown = false;
-  if (isBatchMemberCell(planClaimCell)) {
-    const batchSlug = batchSlugOfCell(planClaimCell);
-    if (batchSlug) {
-      queueBranchSlug = batchSlug;
-    } else {
-      queueUnknown = true;
-      log(
-        `queue-drain: reaper — row "${slug}" carries a batch= marker that could not be parsed ` +
-          '(no slug value); queue/branch state UNKNOWN, never reaping off an unparseable marker',
-      );
-    }
-  }
-
+  const { planId, claimSha, stateAt: landingIso } = held;
+  const lookupSlug = held.batch || held.planSlug;
   let queueEntryPresent = null;
   let queueHeartbeatFresh = null;
   let branchProgressed = null;
-  if (!queueUnknown) {
-    ({ queueEntryPresent, queueHeartbeatFresh } = queueStateFor(
-      scriptsDir,
-      queueBranchSlug,
-      nowMs,
-      {
-        _exec,
-      },
-    ));
-    // plan 3443 re-review round 2: a batch-member row with NO queue entry is treated as
-    // genuinely ABSENT, exactly like an ordinary row — deliberately NOT forced to "unknown".
-    //
-    // An earlier pass did force it to unknown, reasoning that a mis-resolved batch slug looks
-    // like a dead batch. That trade was wrong in both directions. It bought nothing: a LIVE
-    // batch is already protected by the branch check below, which now probes the BATCH slug's
-    // execution branch — a live batch's branch exists and is progressing, so `branchProgressed`
-    // comes back true and the row is not stale regardless of the queue answer. And it cost a
-    // PERMANENT wedge: a genuinely dead batch member row's queue entry is gone for good
-    // (`landing-queue.mjs` dequeue removes it), so "unknown" would never resolve and that row
-    // could never be reaped at all — re-creating, for batch rows specifically, the indefinite
-    // seed-lane wedge this whole plan exists to end.
-    branchProgressed = branchProgressedSince(repoRoot, queueBranchSlug, landingIso, { _exec });
+  if (lookupSlug) {
+    ({ queueEntryPresent, queueHeartbeatFresh } = queueStateFor(scriptsDir, lookupSlug, nowMs, {
+      _exec,
+    }));
+    // plan 3443 re-review round 2: a batch member with NO queue entry is treated as genuinely
+    // ABSENT, exactly like a solo plan — a live batch is protected by the branch check, which
+    // probes the BATCH slug's execution branch; forcing "unknown" would wedge a dead batch member
+    // forever (its queue entry is gone for good).
+    branchProgressed = branchProgressedSince(repoRoot, lookupSlug, landingIso, { _exec });
+  } else {
+    log(
+      `queue-drain: reaper — plan ${planId}'s claim is LANDING but its slug could not be resolved ` +
+        '(not in in-progress/, no batch); queue/branch state UNKNOWN, never reaping',
+    );
   }
 
   const verdict = landingRowReapVerdict({
@@ -3045,89 +3253,73 @@ export function reapRowIfStale(
   });
   if (!verdict.stale) return false;
 
-  // plan 3443 review Fix 4 (TOCTOU): the verdict above was computed from a landing-held
-  // SNAPSHOT that may already be stale itself — a session can resume and re-stamp LANDING
-  // between that read and this write. Re-read the held rows ONE more time, immediately before
-  // the write, and confirm the target row is still present, still exactly 🟢 LANDING, and still
-  // carries the SAME cell-4 `landing@` stamp the verdict was computed from; abort the reap
-  // otherwise. This narrows the clobber window from minutes to milliseconds without touching
-  // board.mjs's write contract at all — the write below is unchanged, only gated behind one
-  // extra read.
-  let freshRows;
-  try {
-    const out = _exec('node', [join(scriptsDir, 'board.mjs'), 'landing-held'], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      encoding: 'utf8',
-    });
-    freshRows = out
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-  } catch (e) {
-    if (e.status === 1) {
-      freshRows = []; // documented "not held" — nothing is held any more
-    } else {
-      log(
-        `queue-drain: reaper — TOCTOU re-check errored for "${slug}" (${e.message}); aborting ` +
-          'the reap, leaving the row HELD for this firing',
-      );
-      return false;
-    }
-  }
-  const freshLine = freshRows.find((l) => {
-    const c = cellsOf(l);
-    return c && c[0] === slug;
-  });
-  if (!freshLine) {
-    log(`queue-drain: reaper — row "${slug}" is no longer held at write time; aborting the reap`);
+  // plan 3443 review Fix 4 (TOCTOU): the verdict was computed from a snapshot that may already be
+  // stale — a session can resume and re-enter LANDING between that read and this write. Re-read
+  // ONE more time, immediately before the write, and confirm the plan is still LANDING on the SAME
+  // claim with the SAME LANDING time the verdict judged; abort otherwise. The write itself names
+  // the judged claim (--expect-holder), so a takeover in between is refused by the event's CAS.
+  const fresh = readLandingHeld(scriptsDir, _exec);
+  if (!Array.isArray(fresh)) {
+    log(
+      `queue-drain: reaper — TOCTOU re-check errored for plan ${planId} (${fresh.error.message}); ` +
+        'aborting the reap, leaving it LANDING for this firing',
+    );
     return false;
   }
-  const freshCells = cellsOf(freshLine);
-  if (!freshCells || freshCells[2] !== LANDING_STATE) {
+  const now = fresh.find((h) => h.planId === planId);
+  if (!now) {
     log(
-      `queue-drain: reaper — row "${slug}" is no longer exactly 🟢 LANDING at write time; ` +
+      `queue-drain: reaper — plan ${planId} is no longer LANDING at write time; aborting the reap`,
+    );
+    return false;
+  }
+  if (now.claimSha !== claimSha || now.stateAt !== landingIso) {
+    log(
+      `queue-drain: reaper — plan ${planId}'s LANDING changed between the verdict and the write ` +
+        `(claim ${claimSha} since ${landingIso}, now claim ${now.claimSha} since ${now.stateAt}); ` +
         'aborting the reap',
     );
     return false;
   }
-  const freshLandingIso = landingIsoFromRow(freshLine);
-  if (freshLandingIso !== landingIso) {
-    log(
-      `queue-drain: reaper — row "${slug}"'s landing@ stamp changed between the verdict and the ` +
-        `write (was ${landingIso}, now ${freshLandingIso}); aborting the reap`,
-    );
-    return false;
-  }
 
-  const note = `REAPED ${new Date(nowMs).toISOString()}: ${verdict.reason} — auto-flipped by queue-drain`;
+  const note = `REAPED ${new Date(nowMs).toISOString()}: ${verdict.reason} — auto-paused by queue-drain`;
   try {
     _exec(
       'node',
-      [join(scriptsDir, 'board.mjs'), 'update', slug, '--state', 'PAUSED', '--resume', note],
+      [join(scriptsDir, 'board.mjs'), 'set-state', planId, 'PAUSED', '--expect-holder', claimSha],
       { stdio: 'pipe' },
     );
-    log(`queue-drain: reaper — ${note} (row "${slug}")`);
-    return true;
   } catch (e) {
     log(
-      `queue-drain: reaper — board update to PAUSED failed for "${slug}" (${e.message}); ` +
-        'leaving the row HELD for this firing',
+      `queue-drain: reaper — setting plan ${planId}'s claim PAUSED failed (${e.message}); ` +
+        'leaving it LANDING for this firing',
     );
     return false;
   }
+  log(`queue-drain: reaper — ${note} (plan ${planId})`);
+  // The operator-facing why, on the plan's board row. Best effort: the claim is already paused.
+  if (held.planSlug) {
+    try {
+      _exec('node', [join(scriptsDir, 'board.mjs'), 'update', held.planSlug, '--resume', note], {
+        stdio: 'pipe',
+      });
+    } catch (e) {
+      log(
+        `queue-drain: reaper — could not write the REAPED note on row "${held.planSlug}" (${e.message})`,
+      );
+    }
+  }
+  return true;
 }
 
-// plan 3443 reaper, kept by plan 4532 as BOARD HYGIENE: reads the held 🟢 LANDING rows and flips
-// every provably-stale one (dead session, no live queue entry, no branch progress — see
-// reapRowIfStale above) to ⏸ PAUSED. It used to be the first half of the drain's start-time
-// "is the seed lane held?" read; plan 4532 retired that read, but the reaper itself still earns
-// its keep, because a stranded 🟢 LANDING row is still READ elsewhere: landing-queue.mjs's
-// steal check refuses while one stands (readBoardFresh, plan 1462), the done-worktree skill's
-// `board.mjs landing-held --except` bail waits on it, and landing-queue.mjs's own `sweep`
-// deliberately leaves this corpse class to THIS reaper ("two reapers for one class is debt").
-// Returns the slugs it reaped (empty when nothing was held or nothing was stale).
+// plan 3443 reaper, kept by plan 4532 as hygiene: reads the plans whose claim is 🟢 LANDING and
+// pauses every provably-stale one (dead session, no live queue entry, no branch progress — see
+// reapRowIfStale above). A stranded LANDING is still READ elsewhere: landing-queue.mjs's steal,
+// demote and reap refuse while one stands, the done-worktree skill's `board.mjs landing-held
+// --except` bail waits on it, and landing-queue.mjs's own `sweep` deliberately leaves this corpse
+// class to THIS reaper ("two reapers for one class is debt"). Returns the plan ids it paused.
 //
-// Fails toward NOT reaping on every unknown: a board read error, or a failed `git fetch` (the
+// Fails toward NOT reaping on every unknown: a claim read error, or a failed `git fetch` (the
 // branch-progress input reads local refs/remotes/origin/* that only a fetch refreshes, and a
 // stale ref could misjudge a LIVE land as dead), skips the reap for this firing with a named
 // stderr line. A missing `repoRoot` (the `--ready` fixture/test mode) has no origin to judge
@@ -3140,22 +3332,14 @@ export function reapStaleLandingRows({
 }) {
   if (!repoRoot) return [];
 
-  let rows;
-  try {
-    const out = _exec('node', [join(scriptsDir, 'board.mjs'), 'landing-held'], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      encoding: 'utf8',
-    });
-    rows = out
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-  } catch (e) {
-    if (e.status === 1) return []; // documented "not held" — nothing to reap
-    log(`queue-drain: reaper — board landing-held check errored (${e.message}); not reaping`);
+  const held = readLandingHeld(scriptsDir, _exec);
+  if (!Array.isArray(held)) {
+    log(
+      `queue-drain: reaper — board landing-held check errored (${held.error.message}); not reaping`,
+    );
     return [];
   }
-  if (rows.length === 0) return [];
+  if (held.length === 0) return [];
 
   // plan 3443 review Fix 2: fetch origin ONCE, before any staleness reading — CLAUDE.md
   // § Coordination: "Fetch before judging a plan landed/blocked or a queue slot free". The
@@ -3175,14 +3359,10 @@ export function reapStaleLandingRows({
     );
     return [];
   }
-
   const nowMs = Date.now();
   const reaped = [];
-  for (const line of rows) {
-    const cells = cellsOf(line);
-    const slug = cells ? cells[0] : null;
-    if (!slug) continue; // unparseable — leave it in place, never reap what cannot be read
-    if (reapRowIfStale(scriptsDir, repoRoot, slug, line, nowMs, { _exec, log })) reaped.push(slug);
+  for (const h of held) {
+    if (reapRowIfStale(scriptsDir, repoRoot, h, nowMs, { _exec, log })) reaped.push(h.planId);
   }
   return reaped;
 }
@@ -3192,7 +3372,7 @@ export function reapStaleLandingRows({
 // SAME `<plans>` root, read from the SAME on-disk snapshot readyDir itself is
 // read from — no separate ref/checkout to drift out of sync with). Returns
 // `{ shipped, unshipped }`, each a Set of id STRINGS (matching the same
-// `\d{3,}-(?=[A-Za-z])` shape used for the `id` field above) so parsePlanMeta's
+// `\d{3,}-(?=[A-Za-z])` shape used for the `id` field above) so parseDrainMeta's
 // archive checks stay plain Set lookups.
 //
 // Review fix: `archive/` holds plans that are "shipped OR closed"
@@ -3204,22 +3384,97 @@ export function reapStaleLandingRows({
 // PARTIALLY SHIPPED, a stray non-terminal row, …) lands in `unshipped` instead —
 // NOT stale, but (plan 2496) also not the plain "still open" case: it gets its
 // own named exclude reason (`blocker_archived_unshipped`) rather than silently
-// reusing the generic 'blocked' bucket. See parsePlanMeta's classification block.
+// reusing the generic 'blocked' bucket. See parseDrainMeta's classification block.
 //
 // plan 1836: blocked-by-lib.mjs's `classifyBlocked` (shared by done-worktree.mjs's
 // promoteWaitingBlocked and lint-stale-blocked.mjs) now applies this SAME shipped
 // test via its own `isShippedArchiveContent`/`ARCHIVE_COMPLETED_RX` — ported
-// verbatim from this regex, not imported (see the BLOCKED_PLAN_ID_RX comment above
-// for why: this file is adopted byte-identical by the tandapp sibling, which does
-// not adopt blocked-by-lib.mjs). All three consumers now agree on what "shipped"
+// verbatim from this regex, not imported (this file is adopted byte-identical by the tandapp
+// sibling, which does not adopt blocked-by-lib.mjs). All three consumers now agree on what "shipped"
 // means; queue-drain.test.mjs and blocked-by-lib.test.mjs each assert it directly.
 // Exported (plan 1836) solely so a test can assert this stays byte-identical to
 // blocked-by-lib.mjs's own `ARCHIVE_COMPLETED_RX` — the two literals are
 // independently maintained (see the comment above) but must never drift apart.
 export const ARCHIVE_COMPLETED_RX = /^\*\*Status:\*\*\s*✅\s*COMPLETED\b/im;
 
+// plan 6442: THE fold rule — one copy, here, because blocked-by-lib.mjs already imports this
+// module (tailScopedBody) and this one cannot import it back. A plan archived with
+// `foldedInto: <N>` was folded into plan N: its work lands with N, so it is judged by where its
+// fold chain ends, never by its own archive's stamp (`move-plan archive` writes ✅ COMPLETED on
+// every archive, a fold included). blocked-by-lib's makeFoldChainWalker and this file's archive
+// readers both call resolveFoldChain with their own view of a link.
+export const FOLDED_INTO_KEY = 'foldedInto';
+
+/** `{ id, malformed }` for the `foldedInto` key: id is the plan id it names, as written (or null);
+ * malformed is true when the key is present with a value that is not a plan id. */
+export function readFoldTarget(content) {
+  const raw = readFrontmatterKey(String(content || ''), FOLDED_INTO_KEY).trim();
+  if (!raw) return { id: null, malformed: false };
+  return /^\d{3,}$/.test(raw) ? { id: raw, malformed: false } : { id: null, malformed: true };
+}
+
+/**
+ * Where `start`'s fold chain ends. `linkOf(id)` describes one plan, or returns null when it is
+ * unknown or unreadable: `{ archived, shipped, fold, malformed }` — `shipped` is that plan's own
+ * shipped test, `fold` its `foldedInto` target (or null). A link that names a fold is judged by the
+ * fold, never by its own stamp. Returns `{ shipped, chain, stop }`: chain is the fold targets in
+ * order; stop is 'shipped', 'no-fold' (an unshipped link names no fold), 'cycle', 'unreadable',
+ * 'malformed' (a foldedInto value that is not a plan id) or 'not-archived' (a target outside
+ * archive/: it has not landed, so neither has the folded work).
+ */
+export function resolveFoldChain(start, linkOf) {
+  const chain = [];
+  const seen = new Set([start]);
+  let cur = start;
+  let stop;
+  for (;;) {
+    const link = linkOf(cur);
+    if (!link) {
+      stop = 'unreadable';
+      break;
+    }
+    if (cur !== start && !link.archived) {
+      stop = 'not-archived';
+      break;
+    }
+    if (link.malformed) {
+      stop = 'malformed';
+      break;
+    }
+    if (!link.fold) {
+      stop = link.shipped ? 'shipped' : 'no-fold';
+      break;
+    }
+    chain.push(link.fold);
+    if (seen.has(link.fold)) {
+      stop = 'cycle';
+      break;
+    }
+    seen.add(link.fold);
+    cur = link.fold;
+  }
+  return { shipped: stop === 'shipped', chain, stop };
+}
+
+/** One archived plan's link for resolveFoldChain, from its content (the drain's shipped test). */
+function archiveLink(content) {
+  const { id, malformed } = readFoldTarget(content);
+  const fold = id ? canonicalPlanId(id) : null; // this file keys archive ids canonically
+  return { archived: true, shipped: ARCHIVE_COMPLETED_RX.test(content), fold, malformed };
+}
+
+/** The `{ shipped, unshipped }` partition of archived ids, each judged by resolveFoldChain. */
+function partitionArchive(links) {
+  const shipped = new Set();
+  const unshipped = new Set();
+  const linkOf = (id) => links.get(id) ?? null;
+  for (const id of links.keys())
+    (resolveFoldChain(id, linkOf).shipped ? shipped : unshipped).add(id);
+  return { shipped, unshipped };
+}
+
 // plan 2496: one archive/ scan, partitioned into the two disjoint Sets
-// parsePlanMeta needs — `shipped` (the pre-existing `archivedIds`, unchanged
+// parseDrainMeta needs — `shipped` (the pre-existing `archivedIds`, unchanged
 // selection: carries the ✅ COMPLETED stamp) and `unshipped` (present in archive/
 // but WITHOUT that stamp — 🗄️ SUPERSEDED, abandoned, or no terminal Status line at
 // all). Splitting here rather than adding a second directory scan keeps the
@@ -3227,8 +3482,7 @@ export const ARCHIVE_COMPLETED_RX = /^\*\*Status:\*\*\s*✅\s*COMPLETED\b/im;
 // relies on (see needsArchiveCheck below).
 function readArchivedIds(archiveDir) {
   if (!existsSync(archiveDir)) return { shipped: new Set(), unshipped: new Set() };
-  const shipped = new Set();
-  const unshipped = new Set();
+  const links = new Map();
   // plan 2678: `archive/` is lint-enforced FLAT, so this scan was already correct — but it
   // routes through the shared walker anyway, so a hand-created category folder there shows
   // up as a loud lint violation on a plan the oracle CAN see, never as a plan the oracle
@@ -3246,9 +3500,9 @@ function readArchivedIds(archiveDir) {
     } catch {
       continue; // race with a concurrent archive move — skip, stay conservative
     }
-    (ARCHIVE_COMPLETED_RX.test(content) ? shipped : unshipped).add(id);
+    links.set(id, archiveLink(content));
   }
-  return { shipped, unshipped };
+  return partitionArchive(links);
 }
 
 // plan 4246 review fix (b89c44): the origin twin of readArchivedIds above — the SAME `{ shipped,
@@ -3265,27 +3519,37 @@ function readArchivedIdsAtRef(
   wantedIds,
   { _exec = execFileSync, log = console.error } = {},
 ) {
-  const shipped = new Set();
-  const unshipped = new Set();
-  if (wantedIds.size === 0) return { shipped, unshipped };
+  if (wantedIds.size === 0) return { shipped: new Set(), unshipped: new Set() };
   const prefix = `docs/superpowers/plans/${ARCHIVE_FOLDER}/`;
+  const links = new Map();
   try {
-    const hits = [];
+    const shaById = new Map();
     for (const { sha, path } of lsTreeBlobs(repoRoot, ref, prefix, { _exec })) {
       const segs = path.startsWith(prefix) ? path.slice(prefix.length).split('/') : [];
       const name = segs.length && segs.length <= 2 ? segs[segs.length - 1] : '';
       const id = planIdOfFilename(name);
-      if (id && wantedIds.has(id)) hits.push({ id, sha });
+      if (id && !shaById.has(id)) shaById.set(id, sha);
     }
-    const contents = readBlobsBatched(
-      repoRoot,
-      hits.map((h) => h.sha),
-      { _exec },
-    );
-    hits.forEach((h, i) => {
-      if (typeof contents[i] !== 'string') return; // unreadable blob — skip, stay conservative
-      (ARCHIVE_COMPLETED_RX.test(contents[i]) ? shipped : unshipped).add(h.id);
-    });
+    // plan 6442: read the named blockers, then each round's new fold targets (an archive a
+    // folded blocker points at), until no unread target remains — never the whole lane.
+    const read = new Set();
+    let want = [...wantedIds].filter((id) => shaById.has(id));
+    while (want.length) {
+      for (const id of want) read.add(id);
+      const contents = readBlobsBatched(
+        repoRoot,
+        want.map((id) => shaById.get(id)),
+        { _exec },
+      );
+      const next = [];
+      want.forEach((id, i) => {
+        if (typeof contents[i] !== 'string') return; // unreadable blob — skip, stay conservative
+        const link = archiveLink(contents[i]);
+        links.set(id, link);
+        if (link.fold && shaById.has(link.fold) && !read.has(link.fold)) next.push(link.fold);
+      });
+      want = [...new Set(next)];
+    }
   } catch (e) {
     log(
       `queue-drain: readReadyMetas — archive read at ${String(ref).slice(0, 12)} failed ` +
@@ -3293,7 +3557,10 @@ function readArchivedIdsAtRef(
     );
     return { shipped: new Set(), unshipped: new Set() };
   }
-  return { shipped, unshipped };
+  // Only the named blockers are reported; a fold target read on their behalf answers for them.
+  const all = partitionArchive(links);
+  const keep = (set) => new Set([...set].filter((id) => wantedIds.has(id)));
+  return { shipped: keep(all.shipped), unshipped: keep(all.unshipped) };
 }
 
 // plan 2678: enumerate ONE status folder recursively (its flat files plus any one-level
@@ -3333,7 +3600,7 @@ function walkPlanDir(dir, { pattern = /\.md$/ } = {}) {
 //
 // `rawContents[i]` may be `null` (fix round 2, Fix B): readBlobsBatched returns `null` for a
 // missing/malformed blob, and the string-only parsers downstream (stripFrontmatter/
-// tailScopedBody/parsePlanMeta) would throw a TypeError on anything else — crashing the WHOLE
+// tailScopedBody/parseDrainMeta) would throw a TypeError on anything else — crashing the WHOLE
 // oracle over one bad blob. SKIP that entry entirely (neither the entry nor its content is
 // pushed) and log ONE named line so the drop is loud rather than silent; every other ready/ plan
 // is unaffected.
@@ -3398,7 +3665,15 @@ function readyEntriesFromOrigin(repoRoot, ref, { _exec = execFileSync, log = con
 // runnableBatches/skippedBatches pass can never judge archive membership differently.
 function batchRosterFor(
   readyDir,
-  { repoRoot = null, ref = () => null, planRef = () => null, _exec = execFileSync } = {},
+  {
+    repoRoot = null,
+    ref = () => null,
+    planRef = () => null,
+    // plan 6316: a getter for the plan reader readReadyMetas already loaded (null before that read
+    // or when it did not run); the archive listing then reads it instead of a fresh store load.
+    planIo = () => null,
+    _exec = execFileSync,
+  } = {},
 ) {
   return lazyBatchRoster(join(dirname(dirname(readyDir)), 'batches'), {
     // Review fix b35525: the batch.md roster is read at that SAME commit too (batch-paths.mjs's
@@ -3420,7 +3695,10 @@ function batchRosterFor(
     archivedIds: () =>
       repoRoot && _exec === execFileSync
         ? new Set(
-            currentPlanIo(repoRoot, { ...(planRef() && { plansSha: planRef() }), fetch: false })
+            (
+              planIo() ??
+              currentPlanIo(repoRoot, { ...(planRef() && { plansSha: planRef() }), fetch: false })
+            )
               .list(`docs/superpowers/plans/${ARCHIVE_FOLDER}`, { recursive: true })
               .map((p) => planIdOfFilename(p.split('/').pop()))
               .filter(Boolean),
@@ -3449,7 +3727,7 @@ function batchRosterFor(
 // REQUIRED for that path (listReadyBlobsFromOrigin/readBlobsBatched both need one
 // to run `git -C repoRoot …`). `source: 'tree'` is the explicit opt-in for a repo-less read of
 // the LOCAL working tree — every existing option (`cloudOnly`/`requestedLane`/`lane`/`batchRoster`)
-// is unchanged and additive either way; both sources feed the SAME parsePlanMeta/frontmatter
+// is unchanged and additive either way; both sources feed the SAME parseDrainMeta/frontmatter
 // path below, so which one ran can never change how a plan's own content is parsed.
 export function readReadyMetas(
   readyDir,
@@ -3472,9 +3750,13 @@ export function readReadyMetas(
     // purpose — this rides alongside it as a callback rather than widening the return shape, so
     // every existing caller (orchestrate-dryrun.mjs's pacer included) keeps working unmodified.
     onSnapshot = null,
-    // plan 3962 P1: threaded straight through to parsePlanMeta (see its own comment) — this
+    // plan 3962 P1: threaded straight through to parseDrainMeta (see its own comment) — this
     // function carries no project registry either, only the pass-through.
     validCloudRepoKeys = [],
+    // plan 6316: a plan reader the caller already holds (the `io` an earlier call handed its
+    // onSnapshot). The origin read then reuses it instead of loading the whole plan store again;
+    // `--board` reads its second view this way. Null keeps the one fresh load per call.
+    planIo = null,
   } = {},
 ) {
   let entries;
@@ -3485,7 +3767,7 @@ export function readReadyMetas(
   let authoritativeIo = null;
   if (source === 'origin' && _exec === execFileSync) {
     if (!repoRoot) throw new Error('readReadyMetas: current origin read requires repoRoot');
-    authoritativeIo = currentPlanIo(repoRoot);
+    authoritativeIo = planIo ?? currentPlanIo(repoRoot);
     snapshotSha = authoritativeIo.policySha;
     const rows = planEntries(authoritativeIo, 'docs/superpowers/plans/ready');
     entries = rows.map(({ path: p }) => {
@@ -3503,6 +3785,9 @@ export function readReadyMetas(
       planSource: authoritativeIo.source,
       fetchFailed: false,
       skippedUnreadable: 0,
+      // plan 6316: the reader itself, so the caller's later reads (the overlap check, the batch
+      // roster's archive listing) use this same snapshot instead of loading the store again.
+      io: authoritativeIo,
     });
   } else if (source === 'origin') {
     if (!repoRoot) {
@@ -3522,8 +3807,8 @@ export function readReadyMetas(
     // all, so a stale-but-authoritative origin/master ref is still strictly BETTER than the
     // working-tree read this plan replaced — degrading to "whatever origin/master the local ref
     // already has" is correct here, not a refusal. Without this guard, a transient network blip
-    // or a concurrent-oracle FETCH_HEAD lock race (ready-board.mjs runs TWO oracles concurrently,
-    // each now fetching) throws out of readReadyMetas, the CLI's main() never prints its JSON,
+    // or a concurrent-oracle FETCH_HEAD lock race (ready-board.mjs ran TWO oracles, each fetching, until plan 6316;
+    // concurrent drains still do) throws out of readReadyMetas, the CLI's main() never prints its JSON,
     // and ready-board.mjs's runOracle then fails to parse stdout — so a purely transient hiccup
     // renders NO BOARD AT ALL on /ready-plans.
     //
@@ -3603,8 +3888,8 @@ export function readReadyMetas(
     throw new Error(`readReadyMetas: unsupported source "${source}" (must be "origin" or "tree")`);
   }
   const files = entries.map((e) => e.basename);
-  // plan 2543 review fix: computed ONCE per file here and threaded into parsePlanMeta
-  // below via precomputedScopedBody — previously this scan and parsePlanMeta each ran
+  // plan 2543 review fix: computed ONCE per file here and threaded into parseDrainMeta
+  // below via precomputedScopedBody — previously this scan and parseDrainMeta each ran
   // closeoutTailSpans independently on the same content, the exact per-corpus-scan
   // duplication this plan's own perf fix elsewhere was supposed to close.
   const scopedBodies = contents.map((c) => tailScopedBody(stripFrontmatter(c)));
@@ -3613,12 +3898,11 @@ export function readReadyMetas(
   // plan-shaped Blocked-by line. Only pay for readArchivedIds when at least one
   // ready/ file's Blocked-by line actually names a plan id.
   const needsArchiveCheck = scopedBodies.some((sb) => {
-    // BODY, matching parsePlanMeta's call exactly (plan 2368) — the two must never
+    // BODY, matching parseDrainMeta's call exactly (plan 2368) — the two must never
     // disagree about whether a plan "has a Blocked-by line". extractBlockedByLine
     // takes the tail-scoped body (plan 2543), not raw body — same scoping
-    // parsePlanMeta applies, off the same precomputed scopedBodies array.
-    const bb = extractBlockedByLine(sb);
-    return bb && extractBlockedPlanIds(bb).length > 0;
+    // parseDrainMeta applies, off the same precomputed scopedBodies array.
+    return blockerIdsOfBody(sb).length > 0;
   });
   // plan 4246 review fix (b89c44): on the origin read, resolve Blocked-by archive status at the
   // SAME commit ready/ was read at (readArchivedIdsAtRef) instead of the local checkout — and
@@ -3632,16 +3916,12 @@ export function readReadyMetas(
         ? readArchivedIdsAtRef(
             repoRoot,
             snapshotSha,
-            new Set(
-              scopedBodies.flatMap((sb) =>
-                extractBlockedPlanIds(extractBlockedByLine(sb) ?? '').map(canonicalPlanId),
-              ),
-            ),
+            new Set(scopedBodies.flatMap((sb) => blockerIdsOfBody(sb).map(canonicalPlanId))),
             { _exec, log },
           )
         : readArchivedIds(join(dirname(readyDir), ARCHIVE_FOLDER));
   // plan 2459 Task 2: batch-hold membership, computed at most ONCE per scan (mirrors the
-  // archivedIds precompute above) so parsePlanMeta never touches fs. Batches live as a
+  // archivedIds precompute above) so parseDrainMeta never touches fs. Batches live as a
   // SIBLING of the plans root (docs/superpowers/batches), one level up from where
   // archive/ sits (…/plans/ready → …/plans → …/superpowers/{plans,batches}) — the same
   // one-level-up sibling derivation readArchivedIds uses above, applied one level
@@ -3666,7 +3946,7 @@ export function readReadyMetas(
       _exec,
     });
   return files.map((f, i) =>
-    parsePlanMeta(f, contents[i], {
+    parseDrainMeta(f, contents[i], {
       category: entries[i].category,
       cloudOnly,
       requestedLane,
@@ -3681,13 +3961,12 @@ export function readReadyMetas(
 }
 
 function archiveStatusFromIo(io) {
-  const shipped = new Set();
-  const unshipped = new Set();
+  const links = new Map();
   for (const { path, content } of planEntries(io, `docs/superpowers/plans/${ARCHIVE_FOLDER}`)) {
     const id = planIdOfFilename(path.split('/').pop());
-    if (id) (ARCHIVE_COMPLETED_RX.test(content) ? shipped : unshipped).add(id);
+    if (id) links.set(id, archiveLink(content));
   }
-  return { shipped, unshipped };
+  return partitionArchive(links);
 }
 
 // Local view retains missing-file race and unreadable-file diagnostics.
@@ -3864,6 +4143,17 @@ export function localEligibility(result, options = {}) {
   return { ...plans, ...batches, warnings: [...plans.warnings, ...batches.warnings] };
 }
 
+// plan 6316: the `--board` payload. The full view is already computed; the browser view is
+// computed here and is TOLERANT: a throw leaves `browser: null` plus its message, so the board
+// still prints the full view (ready-board.mjs then warns that the browser tier is missing).
+export function boardViews(full, computeBrowser) {
+  try {
+    return { full, browser: computeBrowser() };
+  } catch (e) {
+    return { full, browser: null, browserError: String(e?.message ?? e) };
+  }
+}
+
 export function main(argv) {
   try {
     return runQueueDrain(argv);
@@ -3886,6 +4176,12 @@ function runQueueDrain(argv) {
   // between two spellings of the same pool).
   // `no-heal` (plan 3443): the reaper is DEFAULT ON — this opts a deliberately read-only
   // consumer out of it.
+  // `board` (plan 6316): ONE run evaluates both cloud env views the /ready-plans board shows
+  // (`full` and `browser`) over the same inputs — one fetch, one plan-store load, one origin
+  // listing, one dead-seed pass, one overlap branch pass — and prints
+  // `{ full, browser, browserError? }`, each half the object `--env <that env>` prints. A failure
+  // computing the browser half leaves `browser: null` with its message; the exit code is the full
+  // half's. Requires `--cloud`; never combined with `--env`. No other invocation changes.
   // Preserve the existing case-insensitive, whitespace-trimmed lane spellings.
   const laneArgv = argv.map((token, i) =>
     argv[i - 1] === '--lane'
@@ -3897,7 +4193,7 @@ function runQueueDrain(argv) {
   const { flags } = parseFlags(laneArgv, {
     label: 'queue-drain',
     value: ['ready', 'lane', 'env'],
-    boolean: ['cloud', 'local', 'no-heal'],
+    boolean: ['cloud', 'local', 'no-heal', 'board'],
     strict: {
       requireValues: true,
       exclusive: [['local', 'cloud']],
@@ -3926,10 +4222,16 @@ function runQueueDrain(argv) {
     // on the operator's full-egress machine and reads the unchanged full pool.
     throw new Error('queue-drain: --env requires --cloud (cloudEnv only routes cloud drains)');
   }
+  if (flags.board && (!flags.cloud || flags.env !== undefined)) {
+    throw new Error(
+      'queue-drain: --board requires --cloud and takes no --env (it evaluates the full and the ' +
+        'browser view in one run)',
+    );
+  }
   const repoRoot = flags.ready ? null : resolveMain();
   const readyDir = flags.ready || join(repoRoot, 'docs', 'superpowers', 'plans', READY_FOLDER);
   const cloudOnly = !!flags.cloud;
-  const lane = flags.env; // undefined (trusted) | 'full' | 'browser'
+  const lane = flags.board ? 'full' : flags.env; // undefined (trusted) | 'full' | 'browser'
 
   // plan 4246 review fix: `ref` reads main()'s own `originSha`, which readReadyMetas's onSnapshot
   // sets to the commit it pinned ready/ to — so the archive listing names that same snapshot
@@ -3938,6 +4240,7 @@ function runQueueDrain(argv) {
     repoRoot,
     ref: () => originSha,
     planRef: () => planSha,
+    planIo: () => planIo,
   });
   // fix round 2, Fix A/D: `originSha`/`originFetchFailed` are reported through readReadyMetas's
   // `onSnapshot` callback (invoked once, from INSIDE the origin read) rather than by main()
@@ -3949,6 +4252,10 @@ function runQueueDrain(argv) {
   let originSha = null;
   let planSha = null;
   let planSource = null;
+  // plan 6316: the plan reader readReadyMetas loaded, handed back through onSnapshot. Every later
+  // plan read of this run (the batch roster's archive listing, the overlap check, the second
+  // `--board` view) uses it, so one run loads the plan store once.
+  let planIo = null;
   let originFetchFailed = repoRoot ? false : null;
   // fix round 3: same additive shape as originFetchFailed above — a real number once a real
   // origin read ran, `null` in `--ready`/tree fixture mode where no origin snapshot exists at all.
@@ -3964,30 +4271,35 @@ function runQueueDrain(argv) {
   // (see the import comment near the top of this file for why). `[]` in `--ready` test mode,
   // matching seedLane's fallback right above.
   const validCloudRepoKeys = cfg ? cfg.cloudRepos.map((r) => r.key) : [];
-  const metas = readReadyMetas(readyDir, {
-    cloudOnly,
-    requestedLane,
-    lane,
-    batchRoster,
-    repoRoot,
-    source: repoRoot ? undefined : 'tree',
-    onSnapshot: repoRoot
-      ? ({
-          originSha: sha,
-          planSha: plansTip = null,
-          planSource: authority = null,
-          fetchFailed,
-          skippedUnreadable,
-        }) => {
-          originSha = sha;
-          planSha = plansTip;
-          planSource = authority;
-          originFetchFailed = fetchFailed;
-          originSkippedUnreadable = skippedUnreadable;
-        }
-      : undefined,
-    validCloudRepoKeys,
-  });
+  const readView = (viewLane) =>
+    readReadyMetas(readyDir, {
+      cloudOnly,
+      requestedLane,
+      lane: viewLane,
+      batchRoster,
+      repoRoot,
+      source: repoRoot ? undefined : 'tree',
+      planIo,
+      onSnapshot: repoRoot
+        ? ({
+            originSha: sha,
+            planSha: plansTip = null,
+            planSource: authority = null,
+            fetchFailed,
+            skippedUnreadable,
+            io = null,
+          }) => {
+            originSha = sha;
+            planSha = plansTip;
+            planSource = authority;
+            originFetchFailed = fetchFailed;
+            originSkippedUnreadable = skippedUnreadable;
+            planIo = io;
+          }
+        : undefined,
+      validCloudRepoKeys,
+    });
+  const metas = readView(lane);
   // plan 3443 reaper, board hygiene only since plan 4532: heals a stranded 🟢 LANDING row (see
   // reapStaleLandingRows). Its result feeds NO selection gate. Skipped under `--no-heal` and on
   // a repo with no seed lane (no exclusive 🟥 lands there, so no LANDING row to strand).
@@ -3999,25 +4311,51 @@ function runQueueDrain(argv) {
   // `metas.some(m => m.exclude === 'batch')`, which is false in exactly the case that most
   // needs reporting — a runnable batch ALL of whose members have left ready/ — so that batch
   // appeared in neither runnableBatches nor skippedBatches and rotted with no trace.
-  // plan 2863: the duplicate-execution gate, CLOUD path only — that is where the measured incident
-  // happened (a cloud firing that cannot claim still executes the plan unclaimed, per the routine's
-  // escape hatch), and it is where one network round trip per firing is clearly worth its cost.
-  // `repoRoot` is null under `--ready` (the fixture/test mode), which correctly leaves the gate off.
+  // plan 2863 / 5741 S26: the origin read, CLOUD path only — it gives each plan with branches on
+  // origin its adopt target and feeds the overlap and land-only checks; one network round trip per
+  // firing. `repoRoot` is null under `--ready` (the fixture/test mode), which leaves it off.
   const onOriginIds = cloudOnly && repoRoot ? originExecutedPlanIds(repoRoot) : null;
   // plan 4340: one more read per pass, fail-open (null when off / nothing in flight / any git error).
-  const overlap =
+  // plan 6316: the branch half (fetch, tip ages, diffs) runs once; each view applies it to its own
+  // candidates — the same composition buildOverlapContext makes for a single view.
+  const overlapOpts = {
+    ref: originSha || 'origin/master',
+    // plan 6902: the field-aware clinic-shard rule; null (no table in the config) = today's check
+    seed: overlapSeedConfig(cfg),
+    // plan 6263: the same plan-store snapshot readReadyMetas just read (never a fresh tip);
+    // plan 6316: the very reader it loaded, not a second load of that snapshot.
+    planIo: planSha
+      ? (planIo ?? currentPlanIo(repoRoot, { plansSha: planSha, fetch: false }))
+      : undefined,
+  };
+  const overlapBranches =
     cfg && onOriginIds
-      ? buildOverlapContext(repoRoot, metas, onOriginIds, overlapIgnorePrefixes(cfg.land), {
-          ref: originSha || 'origin/master',
-        })
+      ? buildOverlapInFlight(repoRoot, onOriginIds, overlapIgnorePrefixes(cfg.land), overlapOpts)
       : null;
-  const result = selectEligible(metas, {
-    seedLane,
-    batchRoster: batchRoster.list(),
-    dissolvedBatches: batchRoster.dissolved(),
-    onOriginIds,
-    overlap,
+  const evaluate = (viewMetas) =>
+    selectEligible(viewMetas, {
+      seedLane,
+      batchRoster: batchRoster.list(),
+      dissolvedBatches: batchRoster.dissolved(),
+      onOriginIds,
+      overlap: overlapSurfaces(overlapBranches, repoRoot, viewMetas, overlapOpts),
+    });
+  const result = evaluate(metas);
+  const provenance = () => ({
+    originSha,
+    planSha,
+    planSource,
+    originFetchFailed,
+    originSkippedUnreadable,
   });
+  if (flags.board) {
+    const out = boardViews({ ...result, ...provenance() }, () => ({
+      ...evaluate(readView('browser')),
+      ...provenance(),
+    }));
+    console.log(JSON.stringify(out, null, 2));
+    return result.reason ? 1 : 0;
+  }
 
   // plan 3816 fix round (review Fix 3), narrowed in fix round 2 (Fix A/D), extended in fix round
   // 3 (review keys f5ba3e/1494a6): each oracle call reports the ORIGIN SNAPSHOT it actually

@@ -60,6 +60,31 @@ export function planIdOf(idOrName) {
   return m[1];
 }
 
+// Execution-branch prefixes: a plan's branch is `worktree-<slug>` (cut-worktree) or
+// `claude/drain-<slug>` (a cloud drain's fallback branch).
+export const BRANCH_PREFIX = 'worktree-';
+export const DRAIN_BRANCH_PREFIX = 'claude/drain-';
+
+// The plan id embedded in a `worktree-<slug>` or `claude/drain-<slug>` short name, or null when
+// the name has neither execution prefix or its slug isn't plan-id-prefixed. A date-led slug
+// (`claude/drain-2026-05-23-…`, `worktree-2026-07-12-…`) is a date, not plan 2026 (plan 6307
+// review): reading it as an id would let cut-worktree retire it on a plan-id coincidence.
+const DATE_SLUG_RX = /^\d{4}-\d{2}-\d{2}(?:-|$)/;
+export function planIdFromBranch(branchName) {
+  const name = String(branchName);
+  const prefix = [BRANCH_PREFIX, DRAIN_BRANCH_PREFIX].find((candidate) =>
+    name.startsWith(candidate),
+  );
+  if (!prefix) return null;
+  const slug = name.slice(prefix.length);
+  if (DATE_SLUG_RX.test(slug)) return null;
+  try {
+    return planIdOf(slug);
+  } catch {
+    return null;
+  }
+}
+
 // THE write seam for a claim ref — plan 3756 step 3 flips the namespace by editing this
 // one function, which is the whole reason step 2 routed every other file through it.
 //
@@ -72,10 +97,148 @@ export function refForPlan(idOrName) {
 
 // The claim commit message IS the holder record. One key=value per line so it is
 // trivially parseable and greppable in `git cat-file commit`.
-export function buildClaimMessage({ planId, sessionUuid, host, iso }) {
+//
+// plan 5741 task 4: `fields` seeds the claim's typed state (CLAIM_STATE_FIELDS) in the claim
+// commit itself — a batch claim records `batch=<slug>` atomically with the claim, so batch
+// membership needs no second write and no manifest file to agree with.
+export function buildClaimMessage({ planId, sessionUuid, host, iso, fields = {} }) {
   return (
-    [`claim plan=${planId}`, `session=${sessionUuid}`, `host=${host}`, `iso=${iso}`].join('\n') +
-    '\n'
+    [
+      `claim plan=${planId}`,
+      `session=${sessionUuid}`,
+      `host=${host}`,
+      `iso=${iso}`,
+      ...stateFieldLines(fields),
+    ].join('\n') + '\n'
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The typed event chain on the claim ref (plan 5741 task 4)
+// ---------------------------------------------------------------------------
+//
+// A live claim ref is a chain: the claim commit, then zero or more EVENT commits parented on it,
+// then (on release) a tombstone. Every event commit is self-contained:
+//
+//   claim EVENT plan=<id> event=<type>
+//   claim=<sha of the claim commit this event belongs to>
+//   session=… host=… iso=…        the HOLDER's lines, copied from the claim commit
+//   by=<writer session> at=<event iso>
+//   <state field>=<value>…        the claim's whole typed state AFTER this event
+//
+// Copying the holder and folding the state into every event is the point: each reader keeps
+// reading only the TIP (readHolder, the bulk namespace sweep, the board projection), and a tip
+// that is an event still answers "who holds this, since when, in what state" without a history
+// walk. The chain below the tip is the audit trail.
+//
+// The claim's identity stays the CLAIM commit's sha (`claim=`), never the tip's: every lease
+// (releaseExpected, the land's recorded claimSha, `.owner.claims`)
+// names the claim it judged, and an event appended since must not read as a new holder.
+
+// The typed state a claim can carry, and the values a field may take (null = free text, one
+// line). `state` is the session state the board used to store beside the claim (absent = ACTIVE);
+// `stateAt` the time `state` last CHANGED (the event's `at`, set by the builder, never by a caller;
+// the land's staleness math reads it, as it read the board row's old `landing@` stamp); `batch`
+// the batch-train slug that claimed the plan; `handoff` the cloud-land hand-off of this claim.
+export const CLAIM_STATE_FIELDS = Object.freeze({
+  state: Object.freeze(['ACTIVE', 'PAUSED', 'LANDING']),
+  stateAt: null,
+  batch: null,
+  handoff: null,
+});
+
+// Which fields each event type may set. An event of a type not listed here is refused at write
+// time and ignored (fields and all) at read time, so a newer writer cannot smuggle state past an
+// older reader.
+export const CLAIM_EVENT_TYPES = Object.freeze({
+  state: Object.freeze(['state']),
+  batch: Object.freeze(['batch']),
+  handoff: Object.freeze(['handoff']),
+});
+
+// The session state of a claim record (a ref-lease lease or a heldClaimsMap entry): null
+// when the plan is not held, else its `state` field, which an untouched claim lacks (ACTIVE).
+// This replaces the board row's State cell, its PAUSED intent stamp and its `landing@` stamp: the
+// state rides on the claim it belongs to, so a new claim starts ACTIVE by construction and a
+// PAUSED or LANDING left behind by a dead holder ends with that holder's claim.
+export function claimState(record) {
+  if (!record || record.released || record.held === false) return null;
+  return record.fields?.state || 'ACTIVE';
+}
+
+// When the claim's state last changed (ISO), or null (an untouched claim, or not held).
+export function claimStateAt(record) {
+  return claimState(record) ? (record.fields?.stateAt ?? null) : null;
+}
+
+const ONE_LINE_RX = /^[^\n\r=][^\n\r]*$/;
+
+function stateFieldLines(fields) {
+  const lines = [];
+  for (const [k, v] of Object.entries(fields ?? {})) {
+    if (v == null || v === '') continue;
+    assertStateField(k, v);
+    lines.push(`${k}=${v}`);
+  }
+  return lines;
+}
+
+function assertStateField(key, value) {
+  if (!Object.hasOwn(CLAIM_STATE_FIELDS, key)) {
+    throw new Error(`claim state: unknown field "${key}"`);
+  }
+  const allowed = CLAIM_STATE_FIELDS[key];
+  const v = String(value);
+  if (allowed ? !allowed.includes(v) : !ONE_LINE_RX.test(v)) {
+    throw new Error(`claim state: "${key}" cannot be ${JSON.stringify(v)}`);
+  }
+}
+
+/**
+ * The message of an event commit appended to a live claim. `holder` is the claim's parsed holder
+ * (its session/host/iso are copied unchanged), `prior` the claim's state before this event, `set`
+ * the fields this event changes (a null value clears the field).
+ */
+export function buildClaimEventMessage({
+  planId,
+  claimSha,
+  holder,
+  type,
+  by,
+  at,
+  prior = {},
+  set,
+}) {
+  const keys = CLAIM_EVENT_TYPES[type];
+  if (!keys) throw new Error(`claim event: unknown type "${type}"`);
+  if (!/^[0-9a-f]{40}$/.test(String(claimSha))) {
+    throw new Error(`claim event: claim sha ${JSON.stringify(claimSha)} is not a full sha`);
+  }
+  for (const k of Object.keys(set ?? {})) {
+    if (!keys.includes(k)) throw new Error(`claim event: a "${type}" event cannot set "${k}"`);
+  }
+  const fields = { ...prior };
+  for (const [k, v] of Object.entries(set ?? {})) {
+    if (v == null) delete fields[k];
+    else fields[k] = v;
+  }
+  // `stateAt` follows `state`: stamped when the value changes, kept when it does not (so a
+  // repeated LANDING is an unchanged event, not a fresh one), dropped with it.
+  if (type === 'state' && fields.state !== prior.state) {
+    if (fields.state) fields.stateAt = at;
+    else delete fields.stateAt;
+  }
+  return (
+    [
+      `claim EVENT plan=${planId} event=${type}`,
+      `claim=${claimSha}`,
+      `session=${holder?.sessionUuid ?? 'unknown'}`,
+      `host=${holder?.host ?? 'unknown'}`,
+      `iso=${holder?.iso ?? 'unknown'}`,
+      `by=${by || 'unknown'}`,
+      `at=${at}`,
+      ...stateFieldLines(fields),
+    ].join('\n') + '\n'
   );
 }
 
@@ -92,15 +255,40 @@ export function buildClaimMessage({ planId, sessionUuid, host, iso }) {
 export function parseClaimMessage(msg) {
   const s = String(msg ?? '');
   const released = /^claim RELEASED plan=(\d{3,})$/m.exec(s);
-  const planId = released ? released[1] : (s.match(/^claim plan=(\d{3,})$/m) || [])[1];
+  // plan 5741 task 4: an EVENT commit on a live claim. It carries the holder's lines and the
+  // folded state, so it parses to the same holder as the claim commit it names in `claim=`.
+  const event = released ? null : /^claim EVENT plan=(\d{3,}) event=([a-z-]+)$/m.exec(s);
+  const planId = released
+    ? released[1]
+    : event
+      ? event[1]
+      : (s.match(/^claim plan=(\d{3,})$/m) || [])[1];
   if (!planId) return null;
   const get = (k) => (s.match(new RegExp(`^${k}=(.+)$`, 'm')) || [])[1] ?? null;
+  const claimSha = get('claim');
+  // An event of an unknown type contributes no state (see CLAIM_EVENT_TYPES): it still names its
+  // holder, so the claim keeps reading HELD, but nothing it says about state is trusted.
+  const trusted = !event || Object.hasOwn(CLAIM_EVENT_TYPES, event[2]);
+  const fields = {};
+  if (trusted) {
+    for (const [k, allowed] of Object.entries(CLAIM_STATE_FIELDS)) {
+      const v = get(k);
+      if (v == null) continue;
+      if (allowed && !allowed.includes(v)) continue; // an out-of-vocabulary value is no value
+      fields[k] = v;
+    }
+  }
   return {
     planId,
     sessionUuid: get('session'),
     host: get('host'),
     iso: get('iso'),
     released: Boolean(released),
+    // Present only when there is something to say, so a plain claim parses to the same record
+    // (and prints the same JSON in release-claim's output) as it did before the event chain.
+    ...(event ? { event: event[2] } : {}),
+    ...(claimSha && /^[0-9a-f]{40}$/.test(claimSha) ? { claimSha } : {}),
+    ...(Object.keys(fields).length ? { fields } : {}),
   };
 }
 

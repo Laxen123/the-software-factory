@@ -1,5 +1,5 @@
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
-import { scrubGitRepoSelectors } from './child-env.mjs';
+import { GIT_REPO_SELECTOR_VARS, scrubGitRepoSelectors } from './child-env.mjs';
 scrubGitRepoSelectors();
 const mkdtempSync = trackedMkdtempSync();
 // Justification: the name-pair rule selects X.test.mjs for X.mjs; without it a later change to the runner selects no test at push (plan 5396 S6).
@@ -77,7 +77,8 @@ function fixture(t) {
     rmSync(join(root, '.git/gate-outcome-telemetry.log'), { force: true });
     const r = spawnSync(process.execPath, [cli, ...args], {
       cwd: root,
-      env: { ...env, ...overrides },
+      // plan 6991 S9: a test spawn of the CLI never pays a PowerShell start for the CPU cap join.
+      env: { ...env, VETAPP_CPU_CAP: '0', ...overrides },
       input,
       encoding: 'utf8',
     });
@@ -330,4 +331,198 @@ test('detached mirror pushes run guards without a retired warning', (t) => {
   r = f.run();
   assert.equal(r.status, 0, r.text);
   assert.doesNotMatch(r.text, /DETACHED main checkout/);
+});
+
+// plan 5899: the runner spawns every step through spawnWithTreeKill (in-process, seams injected).
+async function runInProcess(f, opts) {
+  const { main } = await import(pathToFileURL(cli).href + `?t=${Math.random()}`);
+  const cwd = process.cwd();
+  process.chdir(f.root);
+  const lines = [];
+  const log = console.log;
+  console.log = (...a) => lines.push(a.join(' '));
+  try {
+    const code = await main(['scratch', '/tmp/local-only.git'], {
+      stdin: f.refs(),
+      env: { ...cleanGitEnv() },
+      ...opts,
+    });
+    return { code, text: lines.join('\n') };
+  } finally {
+    console.log = log;
+    process.chdir(cwd);
+  }
+}
+test('plan 7150: every step gets push metadata without git repo selectors', async (t) => {
+  const f = fixture(t);
+  f.config([f.row('worktree-step', 0, { refs: 'worktree' }), f.row('any-step')]);
+  const seen = [];
+  const { EventEmitter } = await import('node:events');
+  const r = await runInProcess(f, {
+    env: {
+      ...cleanGitEnv(),
+      GIT_DIR: join(f.root, '.git'),
+      GIT_WORK_TREE: f.root,
+      GIT_INDEX_FILE: join(f.root, 'no-such-index'),
+      GIT_PREFIX: '',
+    },
+    _spawn: (_file, _args, opts) => {
+      seen.push({ ...opts.env });
+      const child = new EventEmitter();
+      child.stdin = { on() {}, end() {} };
+      child.pid = 1;
+      queueMicrotask(() => child.emit('close', 0, null));
+      return child;
+    },
+  });
+  assert.equal(r.code, 0, r.text);
+  assert.equal(seen.length, 2);
+  for (const env of seen) {
+    const selectors = Object.keys(env).filter((key) =>
+      GIT_REPO_SELECTOR_VARS.includes(key.toUpperCase()),
+    );
+    assert.deepEqual(selectors, [], 'step environment contains git repo selectors');
+    assert.equal(typeof env.PUSH_REFS_FILE, 'string');
+    assert.ok(env.PUSH_REFS_FILE);
+    assert.equal(env.COORD_DRIFT_BRANCH, 'worktree-fixture');
+  }
+});
+test('plan 7150: a linked-worktree hook step finds the same git top from a subfolder', (t) => {
+  const f = fixture(t);
+  const linked = join(f.root, 'linked');
+  const remote = join(f.root, 'remote.git');
+  const hooks = join(f.root, 'hooks');
+  f.git('worktree', 'add', '-b', 'linked', linked, f.base);
+  f.write('linked/sub/x.txt', 'linked worktree change');
+  f.git('-C', linked, 'add', 'sub/x.txt');
+  f.git('-C', linked, 'commit', '-m', 'add sub/x.txt');
+  const step = [
+    "const { execFileSync } = require('node:child_process');",
+    "const top = (cwd) => execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8' }).trim();",
+    "const rootTop = top('.');",
+    "const subTop = top('sub');",
+    "console.log('root top: ' + rootTop);",
+    "console.log('subfolder top: ' + subTop);",
+    'process.exitCode = rootTop === subTop ? 0 : 3;',
+  ].join(' ');
+  const row = f.row('check-git-top', 0, { argv: ['node', '-e', step], refuseOn: [3] });
+  f.write('linked/coord.config.json', JSON.stringify({ prePush: { steps: [row] } }));
+  f.git('init', '--bare', remote);
+  mkdirSync(hooks);
+  writeFileSync(
+    join(hooks, 'pre-push'),
+    `#!/bin/sh\nexec node "${cli.replaceAll('\\', '/')}" "$@"\n`,
+    {
+      mode: 0o755,
+    },
+  );
+  f.git('config', 'core.hooksPath', hooks);
+  const expectedTop = f.git('-C', linked, 'rev-parse', '--show-toplevel');
+  const r = spawnSync(
+    'git',
+    ['-C', linked, 'push', '--dry-run', remote, 'HEAD:refs/heads/fixture-linked'],
+    {
+      env: { ...cleanGitEnv(), VETAPP_CPU_CAP: '0' },
+      encoding: 'utf8',
+      // The linked-worktree test took 0.4 s in plan 7150's red run. Allow 30 s on slower hosts.
+      timeout: 30_000,
+    },
+  );
+  assert.ifError(r.error);
+  const output = r.stdout + r.stderr;
+  assert.equal(r.status, 0, output);
+  const lines = output.split(/\r?\n/);
+  assert.ok(lines.includes(`root top: ${expectedTop}`), output);
+  assert.ok(lines.includes(`subfolder top: ${expectedTop}`), output);
+  assert.doesNotMatch(output, /BLOCKED by/);
+});
+test('a pnpm-led row resolves through resolvePnpm on a fake win32 platform', async (t) => {
+  const f = fixture(t);
+  f.config([f.preflight, f.row('tsc-fake', 1, { mode: 'print', argv: ['pnpm', '--filter', 'x'] })]);
+  const seen = [];
+  const { EventEmitter } = await import('node:events');
+  const fakeSpawn = (file, args) => {
+    seen.push([file, ...args]);
+    const c = new EventEmitter();
+    c.stdin = { on() {}, end() {} };
+    c.pid = 1;
+    queueMicrotask(() => c.emit('close', 0, null));
+    return c;
+  };
+  const r = await runInProcess(f, { platform: 'win32', _spawn: fakeSpawn });
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual(seen, [['pnpm', '--filter', 'x']]);
+});
+test('a print row that cannot start prints "could not start", is not a finding and counts as not run', (t) => {
+  const f = fixture(t);
+  f.config([
+    f.preflight,
+    f.row('ghost', 0, { mode: 'print', argv: ['definitely-not-a-real-binary-5899'] }),
+    f.row('later', 0, { mode: 'print' }),
+  ]);
+  const r = f.run();
+  assert.equal(r.status, 0, r.text);
+  assert.match(r.text, /pre-push: ghost could not start: ENOENT/);
+  assert.doesNotMatch(r.text, /ghost reported a problem/);
+  assert.match(r.telemetry, /gate=ghost result=skipped/);
+  assert.equal(r.calls, 'later\n');
+});
+test('a block row that cannot start still refuses (fail-closed, as before)', (t) => {
+  const f = fixture(t);
+  f.config([f.preflight, f.row('ghost', 0, { argv: ['definitely-not-a-real-binary-5899'] })]);
+  const r = f.run();
+  assert.equal(r.status, 1, r.text);
+  assert.match(r.text, /BLOCKED by ghost/);
+});
+test('plan 6991: only a push sending a commit to a worktree-* ref joins the shared CPU cap', async () => {
+  const { pushesWorktreeBranch } = await import(pathToFileURL(cli).href);
+  const { parseRefLines } = await import(diff);
+  const sha = 'a'.repeat(40);
+  const line = (ref, local = sha) => `refs/heads/l ${local} refs/heads/${ref} ${'b'.repeat(40)}\n`;
+  for (const [stdin, expected] of [
+    [line('worktree-x'), true],
+    [line('worktree-x') + line('master'), true],
+    [line('master'), false],
+    [line('coord/plans'), false],
+    [line('worktree-x', '0'.repeat(40)), false],
+    ['', false],
+  ])
+    assert.equal(pushesWorktreeBranch(parseRefLines(stdin)), expected, stdin);
+});
+test('plan 6991: main joins once on a worktree push, never on a master push, and before anything else', async (t) => {
+  const f = fixture(t);
+  f.config([f.row('printed', 0, { mode: 'print' })]);
+  const { EventEmitter } = await import('node:events');
+  const fakeSpawn = () => {
+    const c = new EventEmitter();
+    c.stdin = { on() {}, end() {} };
+    c.pid = 1;
+    queueMicrotask(() => c.emit('close', 0, null));
+    return c;
+  };
+  for (const [stdin, expected] of [
+    [f.refs(), 1],
+    [f.refs('master'), 0],
+  ]) {
+    let joins = 0;
+    await runInProcess(f, {
+      stdin,
+      _spawn: fakeSpawn,
+      _joinCap: () => {
+        joins += 1;
+        return false;
+      },
+    });
+    assert.equal(joins, expected, stdin);
+  }
+  // The join is the first act: a join that throws stops main before its first git call or step.
+  await assert.rejects(
+    runInProcess(f, {
+      _spawn: () => assert.fail('no step may start before the join'),
+      _joinCap: () => {
+        throw new Error('join-first');
+      },
+    }),
+    /join-first/,
+  );
 });

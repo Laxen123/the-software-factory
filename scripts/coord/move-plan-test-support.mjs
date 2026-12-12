@@ -29,7 +29,6 @@ import {
   assertEvidenceFloorOk,
   assertGrillQuestionsOk,
   assertGrillExitOk,
-  GRILL_BLOCKED_BY_DEFAULT,
   // plan 4069
   AXIS_TAGS,
   AXIS_TAGS_BY_UNBLOCK,
@@ -69,7 +68,6 @@ export {
   assertEvidenceFloorOk,
   assertGrillQuestionsOk,
   assertGrillExitOk,
-  GRILL_BLOCKED_BY_DEFAULT,
   AXIS_TAGS,
   AXIS_TAGS_BY_UNBLOCK,
   GRILL_AXIS_TAGS,

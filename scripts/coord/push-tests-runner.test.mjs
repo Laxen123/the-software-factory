@@ -363,3 +363,37 @@ test('runPushTests --trigger deploy: same results, but the deploy command decide
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('runPushTests: a folder test runs at push, never in a tested deploy (plan 6217 S2)', async () => {
+  const dir = tempRepo();
+  try {
+    mkdirSync(join(dir, 'backend', 'scripts', '__tests__'), { recursive: true });
+    const scan = 'backend/scripts/__tests__/test_scan.py';
+    writeFileSync(join(dir, scan), 'def test_x():\n    pass\n');
+    const suite = normalizeSuite({
+      name: 'pytest-backend-scripts',
+      family: 'pytest',
+      roots: ['backend/scripts/'],
+      testPattern: '^backend/scripts/(.*/)?(test_[^/]*|[^/]*_test)\\.py$',
+      run: ['python', '-m', 'pytest', '{files}'],
+      folderTests: [{ test: scan, roots: ['backend/scripts/'], match: '\\.py$' }],
+    });
+    const selected = async (trigger) => {
+      const report = await runPushTests({
+        files: ['backend/scripts/x.py'],
+        repoRoot: dir,
+        config: { suites: [suite] },
+        wallSeconds: 0,
+        trigger,
+        dryRun: true,
+        log: () => {},
+        telemetry: false,
+      });
+      return report.suites[0].files.map((f) => f.file);
+    };
+    assert.deepEqual(await selected('session'), [scan]);
+    assert.deepEqual(await selected('deploy'), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

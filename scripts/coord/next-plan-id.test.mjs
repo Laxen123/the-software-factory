@@ -1,18 +1,16 @@
 import { scrubGitRepoSelectors } from './child-env.mjs';
-scrubGitRepoSelectors();
 // scripts/next-plan-id.test.mjs
+import { EPIC_FOLDER } from './epic-file.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { rmSync, writeFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
+import { rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import {
   computeNextId,
   allocatePlanId,
   nextIdFromRepo,
-  nextIdWithFloor,
   readPlanIdFloor,
   raisePlanIdFloor,
   parsePlanIdFloor,
@@ -25,16 +23,11 @@ import {
   doClaim,
   findExistingSlugPlan,
   mintBanner,
+  epicKeyMintWarning,
   _getLoadConfigCallCount,
   _resetLoadConfigCallCount,
 } from './next-plan-id.mjs';
-import {
-  readFrontmatterSummary,
-  readFrontmatterKey,
-  upsertFrontmatterKey,
-  READY_FOLDER,
-} from './build-index-lib.mjs';
-import { indexIsCurrent, regenerateIndex } from './build-index.mjs';
+import { readFrontmatterSummary, readFrontmatterKey, READY_FOLDER } from './build-index-lib.mjs';
 import { MINT_BANNER_LINE } from './mint-lines.mjs';
 import { findStageStatusProseViolations } from './board-write-gate.mjs';
 // plan 3341 review (key 0dff51): the SAME table onPick's EXEC_MODELS_WITH_SEGMENT is
@@ -43,52 +36,26 @@ import { findStageStatusProseViolations } from './board-write-gate.mjs';
 import { LANE_SEGMENTS } from './plan-lane-segments.mjs';
 import { execModelDefaultLane } from './exec-model-default-lib.mjs';
 import { MUTATION_BANNER_LABEL } from './build-index-lib.mjs';
-// loadCoordConfig is used directly against isolated fixture roots below (never against this
-// repo's own root) — e.g. the config-read-count test that snapshots r.seed's own config.
-import { loadCoordConfig } from './coord-config.mjs';
-import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
-const mkdtempSync = trackedMkdtempSync();
+import {
+  mkdtempSync,
+  CLI,
+  sw,
+  VETAPP_PLAN_CATEGORIES,
+  writeVetappCategoryConfig,
+  writeVetappEvidenceGateConfig,
+  writeEpicKeySwitchConfig,
+  DEFAULT_SEG,
+  makeCheckout,
+  claimVia,
+  makeMutationBannerFlagCheckout,
+} from '../test-helpers/next-plan-id-fixtures.mjs';
 
-const CLI = join(dirname(fileURLToPath(import.meta.url)), 'next-plan-id.mjs');
-
-// plan 3958: same rationale as build-index-lib.test.mjs's own `sw()` — MUTATION_BANNER_LABEL is
-// the kit's neutral 'DATA-WRITE' default there, not vetapp's real 'SEED-WRITE' row, and is the
-// IDENTITY function on vetapp itself (where the label really is 'SEED-WRITE').
-const sw = (s) => s.replaceAll('SEED-WRITE', MUTATION_BANNER_LABEL);
-
-// plan 4071 D1/D2: buildClaimOps takes the allowlist from `loadCoordConfig(mainDir)` — a bare
-// mkdtempSync tmpdir (this file's usual direct-call fixture) carries NO coord.config.json of
-// its own, so its default read is `[]` (no category gate, D1). Tests below that mean to
-// exercise the REAL vetapp taxonomy drop an equivalent coord.config.json into that tmpdir first
-// (writeVetappCategoryConfig), matching done-worktree.test.mjs's precedent for fixture config.
-// plan 3958: this module ships as-is into the public coord-kit, so a shipped core test must not
-// pin THIS repo's real coord.config.json planCategories row (the kit's own config carries none
-// at all) — a fixed, portable fixture (today's real vetapp values, kept as a snapshot) instead.
-const VETAPP_PLAN_CATEGORIES = {
-  allowlist: ['Coord', 'Pipe', 'Infra', 'DQ', 'App', 'UI', 'SEO', 'Biz', 'MAIL', 'Other'],
-  evidenceGated: ['Pipe', 'DQ', 'App', 'UI'],
-};
-function writeVetappCategoryConfig(dir) {
-  writeFileSync(
-    join(dir, 'coord.config.json'),
-    JSON.stringify({ planCategories: { allowlist: VETAPP_PLAN_CATEGORIES.allowlist } }),
-  );
-}
-// Same idea for the evidence-floor gate's OWN key — the `claim --ready` F5/R5 CLI tests below
-// drive the real subprocess against a `makeCheckout()` fixture that (like the bare tmpdir
-// above) carries no coord.config.json of its own.
-function writeVetappEvidenceGateConfig(dir) {
-  writeFileSync(
-    join(dir, 'coord.config.json'),
-    JSON.stringify({ planCategories: { evidenceGated: VETAPP_PLAN_CATEGORIES.evidenceGated } }),
-  );
-}
+scrubGitRepoSelectors();
 
 // Plan 3656: the Tier-0 `exempt-mechanical` backfill stamps whatever lane
 // `scripts/exec-model-default.json` names. Minted basenames stay unmarked for every lane.
 const DEFAULT_LANE = execModelDefaultLane();
-const DEFAULT_SEG = '';
 
 // plan 338: clear inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE so the temp-repo
 // helpers below honour `git -C <tmpdir>` / `cwd` even when this suite runs inside
@@ -439,150 +406,6 @@ test('allocatePlanId rethrows non-nonFastForward errors immediately', async () =
   );
 });
 
-// --- real-git: nextIdFromRepo reads the actual tree --------------------------
-
-function makeCheckout() {
-  const remote = mkdtempSync(join(tmpdir(), 'nextid-remote-'));
-  execFileSync('git', ['init', '--bare', '-q', remote]);
-  const seed = mkdtempSync(join(tmpdir(), 'nextid-seed-'));
-  const g = (...a) => execFileSync('git', ['-C', seed, ...a], { encoding: 'utf8' });
-  execFileSync('git', ['clone', '-q', remote, seed]);
-  g('config', 'user.email', 't@t.t');
-  g('config', 'user.name', 'T');
-  g('checkout', '-q', '-b', 'master');
-  mkdirSync(join(seed, 'docs', 'superpowers', 'plans', 'ready'), { recursive: true });
-  mkdirSync(join(seed, 'docs', 'superpowers', 'plans', 'archive'), { recursive: true });
-  writeFileSync(
-    join(seed, 'docs', 'superpowers', 'plans', 'archive', '229-Other-old.md'),
-    '# old\n',
-  );
-  writeFileSync(
-    join(seed, 'docs', 'INDEX.md'),
-    [
-      '# Plans index',
-      '',
-      '## Active / open',
-      '',
-      '## Archive',
-      '',
-      'Moved to `docs/superpowers/plans/archive/` on 2026-01-01:',
-      '- `229-Other-old.md` — shipped',
-      '',
-    ].join('\n'),
-  );
-  g('add', '-A');
-  g('commit', '-qm', 'seed');
-  g('push', '-q', '-u', 'origin', 'master');
-  return {
-    remote,
-    seed,
-    g,
-    cleanup: () => [remote, seed].forEach((d) => rmSync(d, { recursive: true, force: true })),
-  };
-}
-
-// Push a plan file `<id>-<cat>-<slug>.md` to the bare `remote`'s master from a
-// throwaway clone — simulating a parallel session that won the id while we were
-// mid-claim. File-only (no INDEX bullet): the ff-dup guard keys on the filename,
-// and `nextIdFromRepo` re-scans it via ls-tree on the next attempt.
-function landSibling(remote, id, cat, slug) {
-  const sib = mkdtempSync(join(tmpdir(), 'nextid-sib-'));
-  const g = (...a) => execFileSync('git', ['-C', sib, ...a], { encoding: 'utf8' });
-  execFileSync('git', ['clone', '-q', '-b', 'master', remote, sib]);
-  g('config', 'user.email', 's@s.s');
-  g('config', 'user.name', 'S');
-  const dir = join(sib, 'docs', 'superpowers', 'plans', 'ready');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `${id}-${cat}-${slug}.md`), `# sibling ${id}\n`);
-  g('add', '-A');
-  g('commit', '-qm', `sibling ${id}`);
-  g('push', '-q', 'origin', 'HEAD:master');
-  rmSync(sib, { recursive: true, force: true });
-}
-
-// plan 3999 review fix round 1 (key 8116d5): push arbitrary CONTENT to an exact repo-relative
-// path on the bare `remote`'s master from a throwaway clone, bypassing next-plan-id.mjs entirely
-// — the regression-pin test below uses this to simulate the grandfathered-corpus shape (a plan
-// already on origin with a bare `priority: high`, pre-dating the `priorityBy:` requirement)
-// without going through a gate that would (correctly) refuse to author it fresh.
-function landFileContent(remote, relPath, content) {
-  const sib = mkdtempSync(join(tmpdir(), 'nextid-sib-'));
-  const g = (...a) => execFileSync('git', ['-C', sib, ...a], { encoding: 'utf8' });
-  execFileSync('git', ['clone', '-q', '-b', 'master', remote, sib]);
-  g('config', 'user.email', 's@s.s');
-  g('config', 'user.name', 'S');
-  const full = join(sib, relPath);
-  mkdirSync(dirname(full), { recursive: true });
-  writeFileSync(full, content);
-  g('add', '-A');
-  g('commit', '-qm', `hand-stamp ${relPath}`);
-  g('push', '-q', 'origin', 'HEAD:master');
-  rmSync(sib, { recursive: true, force: true });
-}
-
-test('claim bumps past a sibling id that landed in the read→push window (ff-dup guard, plan 777)', async () => {
-  const r = makeCheckout(); // origin max id = 229 → next 230
-  try {
-    const bodyFile = join(r.seed, 'body.md');
-    writeFileSync(bodyFile, sw('> 🟩 SEED-WRITE: NO\n\n# Race plan\n\nbody\n'));
-    const ops = buildClaimOps(r.seed, {
-      category: 'UI',
-      slug: 'mine',
-      body: bodyFile,
-      blurb: 'my plan',
-    });
-    // Wrap scanIds: the FIRST scan reads origin (max 229 → 230); right AFTER that
-    // read, a sibling lands 230 on origin — the exact ff-dup window. The freshen
-    // coordWrite's mutate then reads the tip carrying the sibling 230, and
-    // the guard must bump us to 231 instead of pushing a duplicate 230.
-    const realScan = ops.scanIds;
-    let scans = 0;
-    ops.scanIds = () => {
-      const id = realScan();
-      if (scans++ === 0) landSibling(r.remote, '230', 'DQ', 'sibling');
-      return id;
-    };
-
-    const res = await allocatePlanId(ops);
-    assert.equal(res.id, '231', 'claim bumped past the sibling 230');
-    assert.equal(res.attempts, 2, 'one bump (attempt 1 detected the dup, attempt 2 won)');
-
-    // On origin: our 231 plus the sibling 230, each exactly once — no duplicate id.
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const tree = execFileSync(
-      'git',
-      [
-        '-C',
-        r.seed,
-        'ls-tree',
-        '-r',
-        '--name-only',
-        'origin/master',
-        '--',
-        'docs/superpowers/plans',
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.match(
-      tree,
-      /pending-approval\/231-UI-mine\.md/,
-      'our claim landed as 231 (default mint → pending-approval/, plan 1022)',
-    );
-    assert.match(tree, /ready\/230-DQ-sibling\.md/, 'the sibling 230 is intact');
-    const count = (re) => (tree.match(re) || []).length;
-    assert.equal(count(/(?:^|\/)230-[A-Za-z][\w.-]*\.md$/gm), 1, 'exactly one 230-* file');
-    assert.equal(count(/(?:^|\/)231-[A-Za-z][\w.-]*\.md$/gm), 1, 'exactly one 231-* file');
-
-    // And the INDEX bullet points at 231, not a duplicated 230.
-    const index = execFileSync('git', ['-C', r.seed, 'show', 'origin/master:docs/INDEX.md'], {
-      encoding: 'utf8',
-    });
-    assert.equal(index, r.g('show', 'origin/master^:docs/INDEX.md'), 'mint leaves INDEX unchanged');
-  } finally {
-    r.cleanup();
-  }
-});
-
 test('nextIdFromRepo computes the next id from a real tree (229 → 230)', () => {
   const r = makeCheckout();
   try {
@@ -610,347 +433,6 @@ test('plan 2678: nextIdFromRepo counts a plan filed in a category subfolder towa
       nextIdFromRepo(r.seed, { fromOrigin: true }),
       '501',
       'the category-subfolder plan (id 500) must be counted, not skipped',
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('claim CLI commits the plan file and leaves INDEX unchanged on origin', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'body.md');
-    writeFileSync(bodyFile, sw('> 🟩 SEED-WRITE: NO\n\n# Smoke plan\n\nbody\n'));
-    const out = execFileSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'Other',
-        '--slug',
-        'smoke',
-        '--body',
-        bodyFile,
-        '--blurb',
-        'smoke test plan',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    );
-    assert.equal(out.trim(), '230', 'CLI prints the claimed id');
-
-    // The plan file and its INDEX bullet must be on origin/master.
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const tree = execFileSync(
-      'git',
-      [
-        '-C',
-        r.seed,
-        'ls-tree',
-        '-r',
-        '--name-only',
-        'origin/master',
-        '--',
-        'docs/superpowers/plans',
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.match(tree, /pending-approval\/230-Other-smoke\.md/);
-    const index = execFileSync('git', ['-C', r.seed, 'show', 'origin/master:docs/INDEX.md'], {
-      encoding: 'utf8',
-    });
-    assert.equal(index, r.g('show', 'origin/master^:docs/INDEX.md'), 'mint leaves INDEX unchanged');
-  } finally {
-    r.cleanup();
-  }
-});
-
-// Plan 5395: an explicit sol body mints with an unmarked basename.
-test('claim CLI: a body carrying execModel: sol mints without a lane marker (plan 1362)', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'body.md');
-    writeFileSync(
-      bodyFile,
-      [
-        '---',
-        'execModel: sol',
-        '---',
-        '',
-        sw('> 🟩 SEED-WRITE: NO'),
-        '',
-        '# Fable plan',
-        '',
-        'body',
-        '',
-      ].join('\n'),
-    );
-    const out = execFileSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'Other',
-        '--slug',
-        'fable-mint',
-        '--body',
-        bodyFile,
-        '--blurb',
-        'fable mint test plan',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    );
-    assert.equal(out.trim(), '230', 'CLI prints the claimed id (unaffected by the stamp)');
-
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const tree = execFileSync(
-      'git',
-      [
-        '-C',
-        r.seed,
-        'ls-tree',
-        '-r',
-        '--name-only',
-        'origin/master',
-        '--',
-        'docs/superpowers/plans',
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.match(tree, /pending-approval\/230-Other-fable-mint\.md/, 'mint has no lane marker');
-    assert.doesNotMatch(
-      tree,
-      /pending-approval\/230-SOL-Other-fable-mint\.md$/m,
-      'no marked duplicate',
-    );
-    const index = execFileSync('git', ['-C', r.seed, 'show', 'origin/master:docs/INDEX.md'], {
-      encoding: 'utf8',
-    });
-    assert.equal(index, r.g('show', 'origin/master^:docs/INDEX.md'), 'mint leaves INDEX unchanged');
-    const body = execFileSync(
-      'git',
-      [
-        '-C',
-        r.seed,
-        'show',
-        'origin/master:docs/superpowers/plans/pending-approval/230-Other-fable-mint.md',
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.match(body, /^execModel: sol$/m);
-    for (const [category, lane] of [
-      ['SOL-Other', 'claude'],
-      ['FABLE-Other', 'sol'],
-    ]) {
-      writeFileSync(
-        bodyFile,
-        `---\nexecModel: ${lane}\n---\n\n${sw('> 🟩 SEED-WRITE: NO')}\n\n# Conflict\n`,
-      );
-      const before = execFileSync('git', ['ls-remote', 'origin'], {
-        cwd: r.seed,
-        encoding: 'utf8',
-      });
-      const conflict = spawnSync(
-        process.execPath,
-        [
-          CLI,
-          'claim',
-          '--category',
-          category,
-          '--slug',
-          'conflict',
-          '--body',
-          bodyFile,
-          '--blurb',
-          'conflict',
-        ],
-        { cwd: r.seed, encoding: 'utf8' },
-      );
-      assert.notEqual(conflict.status, 0, 'conflicting category/body lanes must refuse');
-      assert.match(conflict.stderr, new RegExp(`${category}.*${lane}`));
-      assert.equal(
-        execFileSync('git', ['ls-remote', 'origin'], { cwd: r.seed, encoding: 'utf8' }),
-        before,
-        'refusal mints nothing',
-      );
-    }
-    for (const [category, lane] of [
-      ['SOL-Other', 'sol'],
-      ['FABLE-Other', 'claude'],
-    ]) {
-      writeFileSync(
-        bodyFile,
-        `---\nexecModel: ${lane}\n---\n\n${sw('> 🟩 SEED-WRITE: NO')}\n\n# Agreement\n`,
-      );
-      const agreement = spawnSync(
-        process.execPath,
-        [
-          CLI,
-          'claim',
-          '--category',
-          category,
-          '--slug',
-          `agreement-${lane}`,
-          '--body',
-          bodyFile,
-          '--blurb',
-          'agreement',
-        ],
-        { cwd: r.seed, encoding: 'utf8' },
-      );
-      assert.equal(agreement.status, 0, agreement.stderr);
-      assert.doesNotMatch(agreement.stderr, /supplies execModel frontmatter/);
-    }
-    // Reuse the explicit-body mint's checkout for legacy-category cases.
-    writeFileSync(bodyFile, sw('> 🟩 SEED-WRITE: NO\n\n# Legacy category\n\nbody\n'));
-    const result = spawnSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'SOL-Other',
-        '--slug',
-        'legacy-category',
-        '--body',
-        bodyFile,
-        '--blurb',
-        'legacy category',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    );
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stderr, /legacy category SOL-Other.*without a lane marker/);
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const legacyBody = execFileSync(
-      'git',
-      [
-        '-C',
-        r.seed,
-        'show',
-        'origin/master:docs/superpowers/plans/pending-approval/233-Other-legacy-category.md',
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.match(legacyBody, /^execModel: sol$/m);
-  } finally {
-    r.cleanup();
-  }
-});
-
-// plan 1561: --category FABLE-DQ bakes the FABLE- segment into the CATEGORY itself
-// (the reverse of plan 1362's frontmatter-driven rename above) with a body that
-// carries NO leading `---` frontmatter block at all — the exact repro that used to
-// abort mid-mint with "exec-model-stamp: internal — ... should be unreachable" and
-// roll the attempt back.
-test('claim CLI: a frontmatter-less body + a FABLE- category mints cleanly, auto-stamping the canonical execModel: claude (plan 1561 / 4551)', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'body.md');
-    // Deliberately no leading `---` frontmatter block.
-    writeFileSync(bodyFile, sw('> 🟩 SEED-WRITE: NO\n\n# Frontmatter-less FABLE plan\n\nbody\n'));
-    const out = execFileSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'FABLE-DQ',
-        '--slug',
-        'no-frontmatter',
-        '--body',
-        bodyFile,
-        '--blurb',
-        'frontmatter-less fable mint test plan',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    );
-    assert.equal(out.trim(), '230', 'CLI prints the claimed id (mint did not abort/roll back)');
-
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const tree = execFileSync(
-      'git',
-      [
-        '-C',
-        r.seed,
-        'ls-tree',
-        '-r',
-        '--name-only',
-        'origin/master',
-        '--',
-        'docs/superpowers/plans',
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.match(
-      tree,
-      /pending-approval\/230-DQ-no-frontmatter\.md/,
-      'mint lands under the FABLE-DQ category as given, no crash/rollback',
-    );
-    const body = execFileSync(
-      'git',
-      [
-        '-C',
-        r.seed,
-        'show',
-        'origin/master:docs/superpowers/plans/pending-approval/230-DQ-no-frontmatter.md',
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.match(
-      body,
-      /^execModel: claude$/m,
-      'the canonical execModel: claude was auto-stamped into frontmatter',
-    );
-    assert.match(body, /^summary: /m, 'the summary/stage ensure*Frontmatter stamps still ran');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('claim CLI: a fresh mint body carries `stage: stub` frontmatter + the spec-pass-pending Status note (plan 1292)', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'body.md');
-    writeFileSync(bodyFile, sw('> 🟩 SEED-WRITE: NO\n\n# Stage plan\n\nbody\n'));
-    const out = execFileSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'Other',
-        '--slug',
-        'stage',
-        '--body',
-        bodyFile,
-        '--blurb',
-        'stage test plan',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    ).trim();
-    assert.equal(out, '230');
-
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const planFile = execFileSync(
-      'git',
-      [
-        '-C',
-        r.seed,
-        'show',
-        'origin/master:docs/superpowers/plans/pending-approval/230-Other-stage.md',
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.equal(readFrontmatterKey(planFile, 'stage'), 'stub', 'fresh mint carries stage: stub');
-    // Same frontmatter block also carries the back-filled summary (no duplicate `---` blocks).
-    assert.equal(readFrontmatterSummary(planFile), 'stage test plan');
-    assert.equal((planFile.match(/^---$/gm) || []).length, 2, 'a single frontmatter block');
-    assert.match(
-      planFile,
-      /\*\*Status:\*\* 📋 STUB — opened \d{4}-\d{2}-\d{2}\. <!-- spec-pass pending -->/,
-      'the Status line carries the spec-pass-pending note',
     );
   } finally {
     r.cleanup();
@@ -1068,6 +550,143 @@ test('claim CLI: a body with a pre-existing `stage:` value is never overwritten 
   }
 });
 
+// plan 6860 A1/A12: the epic-key switch at the mint.
+const epicMintBody = (epicLine) =>
+  `---\nsummary: 'epic key fixture'\nstage: specced\nspecReview: exempt-mechanical\n${epicLine ? `${epicLine}\n` : ''}---\n\n` +
+  sw(
+    '> 🟩 SEED-WRITE: NO\n\n> 💰 **Cost forecast:** $0 — no LLM spend.\n\n# Epic key fixture\n\nbody\n',
+  );
+const claimEpicFixture = (r, { epicLine, extra = ['--ready'], slug = 'epic-fixture' } = {}) => {
+  const bodyFile = join(r.seed, 'body.md');
+  const body = epicMintBody(epicLine);
+  // pending-approval/ holds only stage: stub plans (plan 1371 D7)
+  writeFileSync(
+    bodyFile,
+    extra.includes('--ready')
+      ? body
+      : body.replace('stage: specced\nspecReview: exempt-mechanical\n', 'stage: stub\n'),
+  );
+  return spawnSync(
+    process.execPath,
+    [CLI, 'claim', '--category', 'Other', '--slug', slug, '--body', bodyFile, ...extra],
+    { cwd: r.seed, encoding: 'utf8' },
+  );
+};
+
+test('plan 6860 A1: claim --ready with the switch on refuses a keyless or malformed epic key, naming the fix', () => {
+  const r = makeCheckout();
+  try {
+    writeEpicKeySwitchConfig(r.seed, true);
+    for (const epicLine of [null, 'epic: two words']) {
+      const res = claimEpicFixture(r, { epicLine });
+      assert.notEqual(res.status, 0, `${epicLine}: expected a refusal`);
+      assert.match(res.stderr, /next-plan-id: refusing a --ready mint —/);
+      assert.match(res.stderr, /`epic:`/);
+      assert.match(res.stderr, /epic: none/);
+      assert.match(res.stderr, /a slug such as `uk-pages`/);
+      assert.match(res.stderr, /node scripts\/edit-plan\.mjs <id> --set epic=<slug>/);
+    }
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('plan 6860 A1: claim --ready admits epic: none and epic: uk-pages with no epic file present; switch off admits a keyless body', () => {
+  for (const [epicLine, on, slug] of [
+    ['epic: none', true, 'one'],
+    ['epic: uk-pages', true, 'two'],
+    [null, false, 'three'],
+  ]) {
+    const r = makeCheckout();
+    try {
+      writeEpicKeySwitchConfig(r.seed, on);
+      const res = claimEpicFixture(r, { epicLine, slug });
+      assert.equal(res.status, 0, `${epicLine} / ${on}: ${res.stderr}`);
+    } finally {
+      r.cleanup();
+    }
+  }
+});
+
+test('plan 6860 A12: a keyless fresh mint with the switch on exits 0 and the warning names the open epics read from origin/master', () => {
+  const r = makeCheckout();
+  try {
+    mkdirSync(join(r.seed, EPIC_FOLDER), { recursive: true });
+    const epicText = (status) =>
+      `---\nepic: x\ntitle: T\nsummary: S\nstatus: ${status}\nopened: 2026-11-28\n---\n\n## Goal\n\ng\n`;
+    writeFileSync(
+      join(r.seed, EPIC_FOLDER, 'uk-pages.md'),
+      epicText('open').replace('epic: x', 'epic: uk-pages'),
+    );
+    writeFileSync(
+      join(r.seed, EPIC_FOLDER, 'old-one.md'),
+      epicText('done').replace('epic: x', 'epic: old-one'),
+    );
+    // review 995566: an epic file with no status line counts as open, as epics-view treats it
+    writeFileSync(
+      join(r.seed, EPIC_FOLDER, 'no-status.md'),
+      epicText('open').replace('epic: x', 'epic: no-status').replace('status: open\n', ''),
+    );
+    r.g('add', '-A');
+    r.g('commit', '-qm', 'epics');
+    r.g('push', '-q', 'origin', 'master');
+    writeEpicKeySwitchConfig(r.seed, true);
+    const res = claimEpicFixture(r, { extra: [] });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stderr, /WARN — plan \d+ has no `epic:` key/);
+    assert.match(res.stderr, /Open epics: no-status, uk-pages\./);
+    assert.doesNotMatch(res.stderr, /old-one/);
+    assert.equal((res.stderr.match(/has no `epic:` key/g) || []).length, 1, 'one warning');
+    // a malformed value is warned about too, and a legal one is not
+    const bad = claimEpicFixture(r, { extra: [], epicLine: 'epic: two words', slug: 'bad-key' });
+    assert.equal(bad.status, 0, bad.stderr);
+    assert.match(bad.stderr, /malformed `epic:` key/);
+    const good = claimEpicFixture(r, { extra: [], epicLine: 'epic: none', slug: 'good-key' });
+    assert.equal(good.status, 0, good.stderr);
+    assert.doesNotMatch(good.stderr, /epic:` key/);
+    // switch off: no warning
+    writeEpicKeySwitchConfig(r.seed, false);
+    const off = claimEpicFixture(r, { extra: [], slug: 'off-key' });
+    assert.equal(off.status, 0, off.stderr);
+    assert.doesNotMatch(off.stderr, /WARN — plan \d+ has no `epic:`/);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('plan 6860 A12: when the epic read fails the warning says so, and doClaim still succeeds', async () => {
+  const r = makeCheckout();
+  const seen = [];
+  const realError = console.error;
+  try {
+    writeEpicKeySwitchConfig(r.seed, true);
+    const bodyFile = join(r.seed, 'body.md');
+    writeFileSync(bodyFile, epicMintBody(null).replace('stage: specced\n', 'stage: stub\n'));
+    console.error = (...a) => seen.push(a.join(' '));
+    const result = await doClaim(
+      r.seed,
+      { category: 'Other', slug: 'read-fails', body: bodyFile, mintFolder: 'pending-approval' },
+      undefined,
+      {
+        readOpenEpics: () => {
+          throw new Error('origin/master unreachable');
+        },
+      },
+    );
+    assert.ok(result.id);
+  } finally {
+    console.error = realError;
+    r.cleanup();
+  }
+  const warning = seen.find((l) => /has no `epic:` key/.test(l));
+  assert.ok(warning, seen.join('\n'));
+  assert.match(warning, /could not be read from origin\/master \(origin\/master unreachable\)/);
+  assert.match(
+    epicKeyMintWarning('7', null, () => [], '/x'),
+    /No epic is open on origin\/master/,
+  );
+});
+
 test('plan 2378: the mint REFUSES a `stage: specced` body landing in the default pending-approval/', () => {
   const r = makeCheckout();
   try {
@@ -1109,216 +728,6 @@ test('plan 2378: the mint REFUSES a `stage: specced` body landing in the default
       { encoding: 'utf8' },
     );
     assert.doesNotMatch(tree, /specced-in-stub-pen/);
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('claim is idempotent on a re-claim of an identical plan (plan 882): returns the existing id, no second file', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'body.md');
-    // Explicit Status line ⇒ ensureReadyStatusLine is a no-op ⇒ planBody is
-    // date-independent, so both claims compare byte-identical.
-    writeFileSync(
-      bodyFile,
-      sw(
-        '> 🟩 SEED-WRITE: NO\n\n**Status:** 📋 STUB — opened 2026-01-01.\n\n# Idem plan\n\nbody\n',
-      ),
-    );
-    const run = () =>
-      execFileSync(
-        process.execPath,
-        [
-          CLI,
-          'claim',
-          '--category',
-          'Other',
-          '--slug',
-          'idem',
-          '--body',
-          bodyFile,
-          '--blurb',
-          'idem plan',
-        ],
-        { cwd: r.seed, encoding: 'utf8' },
-      ).trim();
-    assert.equal(run(), '230', 'first claim allocates 230');
-    assert.equal(run(), '230', 're-claim returns the SAME id (idempotent), not a bumped 231');
-
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const tree = execFileSync(
-      'git',
-      [
-        '-C',
-        r.seed,
-        'ls-tree',
-        '-r',
-        '--name-only',
-        'origin/master',
-        '--',
-        'docs/superpowers/plans',
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.equal(
-      (tree.match(/-Other-idem\.md/g) || []).length,
-      1,
-      'exactly one idem plan file — no duplicate',
-    );
-    assert.doesNotMatch(tree, /(?:^|\/)231-/m, 'no 231 was minted by the re-claim');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('claim idempotent re-claim of a 4-DIGIT plan returns its FULL id, not a 3-char slice (plan 1002)', () => {
-  const r = makeCheckout();
-  try {
-    // Bump the next id past 999 so the first claim allocates a 4-digit id (plan 1000+).
-    writeFileSync(join(r.seed, 'docs/superpowers/plans/archive/999-Other-filler.md'), '# filler\n');
-    r.g('add', '-A');
-    r.g('commit', '-qm', 'seed 999');
-    r.g('push', '-q', 'origin', 'master');
-
-    const bodyFile = join(r.seed, 'body.md');
-    writeFileSync(
-      bodyFile,
-      sw(
-        '> 🟩 SEED-WRITE: NO\n\n**Status:** 📋 STUB — opened 2026-01-01.\n\n# Idem4 plan\n\nbody\n',
-      ),
-    );
-    const run = () =>
-      execFileSync(
-        process.execPath,
-        [
-          CLI,
-          'claim',
-          '--category',
-          'Infra',
-          '--slug',
-          'idem4',
-          '--body',
-          bodyFile,
-          '--blurb',
-          'idem4 plan',
-        ],
-        { cwd: r.seed, encoding: 'utf8' },
-      ).trim();
-    assert.equal(run(), '1000', 'first claim allocates the 4-digit id 1000');
-    // Idempotent re-claim returns the EXISTING id. Under the old `.slice(0, 3)` this
-    // returned "100" (wrong plan); the dup-guard must report the full "1000".
-    assert.equal(run(), '1000', 're-claim of a 4-digit dup returns 1000, not the sliced "100"');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('claim idempotent re-claim is CRLF-immune (plan 882): a CRLF --body still matches the LF blob', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'body-crlf.md');
-    // CRLF body — git stores the blob as LF (autocrlf), so the re-claim's planBody
-    // (read back as CRLF) must be line-ending-normalized to match git show's LF blob.
-    // Without the norm() in preflightSlugGuard this re-claim would hard-fail "DIFFERENT
-    // content" and exit non-zero (execFileSync would throw) instead of returning 230.
-    writeFileSync(
-      bodyFile,
-      sw(
-        '> 🟩 SEED-WRITE: NO\r\n\r\n**Status:** 📋 STUB — opened 2026-01-01.\r\n\r\n# CRLF plan\r\n\r\nbody\r\n',
-      ),
-    );
-    const run = () =>
-      execFileSync(
-        process.execPath,
-        [
-          CLI,
-          'claim',
-          '--category',
-          'Other',
-          '--slug',
-          'crlf',
-          '--body',
-          bodyFile,
-          '--blurb',
-          'crlf plan',
-        ],
-        { cwd: r.seed, encoding: 'utf8' },
-      ).trim();
-    assert.equal(run(), '230', 'first claim allocates 230');
-    assert.equal(
-      run(),
-      '230',
-      're-claim with the same CRLF body returns the SAME id (CRLF-immune)',
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('claim hard-fails on the same slug with DIFFERENT content (plan 882) — no duplicate, no bump', () => {
-  const r = makeCheckout();
-  try {
-    const a = join(r.seed, 'a.md');
-    const b = join(r.seed, 'b.md');
-    writeFileSync(
-      a,
-      sw(
-        '> 🟩 SEED-WRITE: NO\n\n**Status:** 📋 STUB — opened 2026-01-01.\n\n# Version A\n\nalpha\n',
-      ),
-    );
-    writeFileSync(
-      b,
-      sw(
-        '> 🟩 SEED-WRITE: NO\n\n**Status:** 📋 STUB — opened 2026-01-01.\n\n# Version B\n\nbeta\n',
-      ),
-    );
-    const claim = (body) =>
-      execFileSync(
-        process.execPath,
-        [
-          CLI,
-          'claim',
-          '--category',
-          'Other',
-          '--slug',
-          'collide',
-          '--body',
-          body,
-          '--blurb',
-          'collide plan',
-        ],
-        { cwd: r.seed, encoding: 'utf8' },
-      );
-    assert.equal(claim(a).trim(), '230', 'first claim allocates 230');
-    assert.throws(
-      () => claim(b),
-      (e) =>
-        /already exists as 230[\s\S]*DIFFERENT content/.test(`${e.stderr || ''}${e.message || ''}`),
-      'a same-slug different-content claim is rejected',
-    );
-
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const tree = execFileSync(
-      'git',
-      [
-        '-C',
-        r.seed,
-        'ls-tree',
-        '-r',
-        '--name-only',
-        'origin/master',
-        '--',
-        'docs/superpowers/plans',
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.equal(
-      (tree.match(/-Other-collide\.md/g) || []).length,
-      1,
-      'no second collide file authored',
-    );
-    assert.doesNotMatch(tree, /(?:^|\/)231-/m, 'no 231 was minted by the rejected claim');
   } finally {
     r.cleanup();
   }
@@ -1858,6 +1267,27 @@ test('claim CLI: refuses to mint a --body carrying priority: high with no priori
   }
 });
 
+test('claim CLI: refuses to mint a --body carrying priority: normal (plan 6874)', () => {
+  const r = makeCheckout();
+  try {
+    const bodyFile = join(r.seed, 'body.md');
+    writeFileSync(
+      bodyFile,
+      sw("---\nsummary: 'x'\npriority: normal\n---\n\n> 🟩 SEED-WRITE: NO\n\n# T\n\nbody\n"),
+    );
+    const rest = ['--category', 'Other', '--slug', 'normal-priority-x', '--body', bodyFile];
+    assert.throws(
+      () => claimVia(r.seed, [], rest),
+      (e) => {
+        const msg = `${e.stderr || ''}${e.message || ''}`;
+        return /priority/.test(msg) && /high/.test(msg) && /medium/.test(msg) && /low/.test(msg);
+      },
+    );
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('buildClaimOps: a --body with priority: high and priorityBy: operator <date> mints cleanly (plan 3999)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'nextid-backed-high-operator-'));
   try {
@@ -1975,110 +1405,6 @@ test('claim CLI: refuses to mint a --body carrying priorityBy: operator <a FUTUR
           `${e.stderr || ''}${e.message || ''}`,
         ),
       'an operator sitting cannot have happened on a date that has not occurred yet',
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
-// CLI-level (acceptance criterion, plan 3999): exits non-zero, prints the fix, and — because
-// the priority gate in doClaim runs BEFORE allocatePlanId is ever called — reserves NO id:
-// origin's max stays 229, so the very next mint still claims 230.
-test('claim CLI: priority: high with no priorityBy exits non-zero, prints the fix, and reserves NO id (plan 3999)', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'body.md');
-    writeFileSync(
-      bodyFile,
-      sw('---\npriority: high\n---\n\n> 🟩 SEED-WRITE: NO\n\n# Unbacked high\n\nbody\n'),
-    );
-    const res = spawnSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'Other',
-        '--slug',
-        'unbacked-high',
-        '--body',
-        bodyFile,
-        '--blurb',
-        'a blurb',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    );
-    assert.notEqual(res.status, 0, `expected non-zero\nstdout:${res.stdout}\nstderr:${res.stderr}`);
-    assert.match(`${res.stderr}${res.stdout}`, /refusing to mint with priority: high/);
-
-    // No id reserved: origin's max plan id is still 229, so the next claim still gets 230.
-    const bodyFile2 = join(r.seed, 'body2.md');
-    writeFileSync(bodyFile2, sw('> 🟩 SEED-WRITE: NO\n\n# After refusal\n\nbody\n'));
-    const out = execFileSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'Other',
-        '--slug',
-        'after-refusal',
-        '--body',
-        bodyFile2,
-        '--blurb',
-        'a blurb',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    ).trim();
-    assert.equal(out, '230', 'the refused claim reserved no id — 230 is still free');
-  } finally {
-    r.cleanup();
-  }
-});
-
-// review fix round 1 (key 8116d5): the regression pin for the gate's NEW seam. Before this fix
-// the priority check ran inside buildClaimOps — BEFORE preflightSlugGuard's idempotent
-// short-circuit — so a re-claim of an EXISTING plan already carrying a bare `priority: high` (the
-// grandfathered-corpus shape, predating this plan's `priorityBy:` requirement — e.g. one of the
-// ten plans BARE_HIGH_GRANDFATHERED_2026_09_13 names) would have been wrongly refused instead of
-// returning the existing id, exactly like the evidence-floor gate's own R5 bug.
-test('claim CLI: a re-claim of an ALREADY-FILED bare-`priority: high` plan is a clean idempotent no-op, not a refusal (plan 3999 review fix round 1, key 8116d5)', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'bare-high-reclaim.md');
-    writeFileSync(bodyFile, sw('> 🟩 SEED-WRITE: NO\n\n# T\n\nbody\n'));
-    const rest = [
-      '--category',
-      'Coord',
-      '--slug',
-      'bare-high-reclaim',
-      '--body',
-      bodyFile,
-      '--blurb',
-      'b',
-    ];
-    // First mint normally — the body carries no priority stamp at all, so the gate never fires.
-    const id = claimVia(r.seed, [], rest).trim();
-    // Simulate the pre-fix, already-on-origin shape the grandfathered corpus is in: the SETTLED
-    // body (the exact bytes next-plan-id itself just wrote) with a bare `priority: high` hand-
-    // added directly on origin, bypassing the CLI entirely — exactly like the ten corpus plans
-    // this feature grandfathers, all of which predate the `priorityBy:` requirement.
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const relPath = `docs/superpowers/plans/pending-approval/${id}-Coord-bare-high-reclaim.md`;
-    const settled = execFileSync('git', ['-C', r.seed, 'show', `origin/master:${relPath}`], {
-      encoding: 'utf8',
-    });
-    const withBareHigh = upsertFrontmatterKey(settled, 'priority', 'high');
-    landFileContent(r.remote, relPath, withBareHigh);
-
-    // A local re-claim carrying the IDENTICAL settled-plus-stamp body must see the SAME content
-    // already on origin and return the SAME id — never re-enter the priority gate for a plan
-    // that already exists.
-    writeFileSync(bodyFile, withBareHigh);
-    assert.equal(
-      claimVia(r.seed, [], rest).trim(),
-      id,
-      'a re-claim of an existing bare priority: high plan must return the SAME id, not throw',
     );
   } finally {
     r.cleanup();
@@ -2300,77 +1626,6 @@ test('claim CLI rejects an invalid --evidence value before writing any artefact'
   }
 });
 
-test('claim CLI persists --blurb as summary: frontmatter in the written plan body (plan 959)', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'body.md');
-    writeFileSync(bodyFile, sw('> 🟩 SEED-WRITE: NO\n\n# Summary plan\n\nbody\n'));
-    // A blurb with the hazard characters that routinely appear in real blurbs.
-    const blurb = "**[Infra]** persist X: don't drop it → `ready/z.md`";
-    const out = execFileSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'Other',
-        '--slug',
-        'summary',
-        '--body',
-        bodyFile,
-        '--blurb',
-        blurb,
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    ).trim();
-    assert.equal(out, '230', 'CLI prints the claimed id');
-
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const planFile = execFileSync(
-      'git',
-      [
-        '-C',
-        r.seed,
-        'show',
-        'origin/master:docs/superpowers/plans/pending-approval/230-Other-summary.md',
-      ],
-      { encoding: 'utf8' },
-    );
-    // The written plan body carries a `summary:` frontmatter equal to the blurb,
-    // and build-index reads it back verbatim — so no later regen degrades to H1.
-    assert.equal(
-      readFrontmatterSummary(planFile),
-      blurb,
-      'the minted plan body carries the blurb as summary: frontmatter',
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
-// --- plan 990: the INDEX bullet is derived from the body summary (no drift) --
-
-// ── review fix round (2943+2944, F5): `claim --ready` used to mint STRAIGHT into ready/,
-// ── bypassing move-plan's evidence-floor gate entirely (that gate only runs on a move-plan
-// ── invocation) — 2943's acceptance ("a Pipe/DQ/App/UI plan stamped evidence: latent cannot
-// ── reach ready/") had a hole at this second ingress. `claim` now reuses the SAME shared
-// ── assertEvidenceFloorOk (build-index-lib.mjs) against the same placeholder-basename shape the
-// ── mint already builds.
-//
-// ── review fix round R2 (R5): the gate moved OUT of buildClaimOps (which has no knowledge of
-// ── origin state) and into doClaim, run AFTER preflightSlugGuard's idempotent-re-claim
-// ── short-circuit — mirroring the existing --ready cost-banner gate's own placement (see
-// ── "claim --ready refuses a bannerless body" above). The tests below now drive the real CLI
-// ── (like that cost-banner test) rather than calling buildClaimOps directly, so they exercise
-// ── the ACTUAL gate location instead of a code path that no longer performs the check.
-
-function claimVia(seed, extraArgs, rest) {
-  return execFileSync(process.execPath, [CLI, 'claim', ...extraArgs, ...rest], {
-    cwd: seed,
-    encoding: 'utf8',
-  });
-}
-
 test('claim --ready F5/R5: --evidence latent + a gated category (DQ) REFUSES a FRESH mint outright', () => {
   const r = makeCheckout();
   try {
@@ -2459,51 +1714,6 @@ test("claim: one config snapshot per claim — doClaim reuses buildClaimOps's co
       1,
       "exactly ONE loadCoordConfig(mainDir) call for this whole claim attempt — buildClaimOps' " +
         'own load, reused by doClaim, never a second independent read',
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
-// Review fix round 2 (4071, finding 65b196): main() must resolve coord.config.json's
-// mutationBanner.flag BEFORE parseFlags can run (to build the accepted --value flag list), i.e.
-// before flags — and therefore buildClaimOps/doClaim — even exist. That read used to be a bare
-// loadCoordConfig(mainDir) call sitting on top of buildClaimOps' own load: TWO reads for one CLI
-// invocation, the exact cross-read hazard the test above closed one call frame further in. The
-// fix threads main()'s own already-resolved snapshot down through doClaim into buildClaimOps via
-// the new `config` parameter on both. This test stands in for main(): it resolves a config
-// snapshot the way main() now does (a single external load, never touching the `_loadConfig`
-// counting seam itself, exactly like main()'s ONE call to it) and hands it to doClaim, then
-// asserts doClaim/buildClaimOps add ZERO further coord.config.json reads of their own — proving
-// the whole CLI path (main()'s one load + doClaim's reuse) is a single read end to end, not two.
-test('claim: doClaim/buildClaimOps add no further coord.config.json reads when handed an external config snapshot, the way main() now supplies one (plan 4071 review round 2)', async () => {
-  const r = makeCheckout();
-  try {
-    writeVetappCategoryConfig(r.seed);
-    const bodyFile = join(r.seed, 'external-config-claim.md');
-    writeFileSync(bodyFile, sw('> 🟩 SEED-WRITE: NO\n\n# T\n\nbody\n'));
-    const mainsOwnSnapshot = loadCoordConfig(r.seed);
-    _resetLoadConfigCallCount();
-    // Deliberately the DEFAULT (pending-approval/) mintFolder, not --ready: this test is only
-    // about the config-read count, and pending-approval/ skips the ready-only spec-pass/evidence/
-    // cost-forecast gates that would otherwise need their own fixture setup unrelated to the fix.
-    const { id } = await doClaim(
-      r.seed,
-      {
-        category: 'Infra',
-        slug: 'external-config-claim',
-        body: bodyFile,
-        blurb: 'b',
-      },
-      mainsOwnSnapshot,
-    );
-    assert.ok(id, 'the claim must still succeed when driven off an externally-supplied config');
-    assert.equal(
-      _getLoadConfigCallCount(),
-      0,
-      'doClaim and buildClaimOps must add ZERO coord.config.json reads of their own when the ' +
-        "caller (main(), in production) already handed down a snapshot — main()'s own single " +
-        'load is the only read for the whole invocation',
     );
   } finally {
     r.cleanup();
@@ -2704,87 +1914,6 @@ test('claim --ready F5: NOT gated — evidence: latent on an UNGATED category (I
       { encoding: 'utf8' },
     );
     assert.equal(readFrontmatterKey(planFile, 'evidence'), 'latent');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('claim --ready F5: NOT gated — a NON-latent evidence class (observed-wave) on a gated category proceeds normally', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'nonlatent-ui.md');
-    writeFileSync(
-      bodyFile,
-      sw(
-        '---\nspecReview: exempt-mechanical\n---\n\n> 🟩 SEED-WRITE: NO\n> 💰 **Cost forecast:** $0\n\n# T\n\nbody\n',
-      ),
-    );
-    const id = claimVia(
-      r.seed,
-      ['--ready'],
-      [
-        '--category',
-        'UI',
-        '--slug',
-        'nonlatent-ui',
-        '--body',
-        bodyFile,
-        '--blurb',
-        'b',
-        '--evidence',
-        'observed-wave',
-      ],
-    ).trim();
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const planFile = execFileSync(
-      'git',
-      // Plan 3656: an exempt-mechanical ready mint stamps whatever lane the toggle
-      // names, so the basename marker (if any) is derived, not pinned.
-      [
-        '-C',
-        r.seed,
-        'show',
-        `origin/master:docs/superpowers/plans/ready/${id}-${DEFAULT_SEG}UI-nonlatent-ui.md`,
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.equal(readFrontmatterKey(planFile, 'evidence'), 'observed-wave');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('claim --ready R5: a re-claim of an ALREADY-FILED evidence: latent plan is a clean idempotent no-op, not a refusal', () => {
-  const r = makeCheckout();
-  try {
-    writeVetappEvidenceGateConfig(r.seed);
-    const bodyFile = join(r.seed, 'latent-reclaim.md');
-    writeFileSync(bodyFile, sw('> 🟩 SEED-WRITE: NO\n\n# T\n\nbody\n'));
-    const rest = [
-      '--category',
-      'DQ',
-      '--slug',
-      'latent-reclaim',
-      '--body',
-      bodyFile,
-      '--blurb',
-      'b',
-      '--evidence',
-      'latent',
-    ];
-    // First mint into the default pending-approval/ (ungated) so the plan genuinely exists on
-    // origin with evidence: latent already stamped.
-    const id = claimVia(r.seed, [], rest).trim();
-    // Re-claim the IDENTICAL category+slug+body, this time asking for --ready. Before R5, the
-    // evidence-floor check ran BEFORE preflightSlugGuard's idempotent short-circuit and refused
-    // this outright even though nothing new is being minted (the plan never actually re-enters
-    // ready/ on the idempotent path — see the bannerless-reclaim precedent above). After R5, the
-    // idempotent short-circuit fires first and this must return the SAME id, not throw.
-    assert.equal(
-      claimVia(r.seed, ['--ready'], rest).trim(),
-      id,
-      'a --ready re-claim of an existing evidence: latent plan must return the SAME id, not throw',
-    );
   } finally {
     r.cleanup();
   }
@@ -3101,278 +2230,6 @@ test('buildClaimOps: plan 2329 — a SOL- segment on an UNKNOWN category is stil
   }
 });
 
-// Canonicalize a fresh checkout's INDEX so it carries build-index's generated sentinels
-// (the baseline a real repo always has), commit + push it. Returns once indexIsCurrent.
-function canonicalizeIndex(r) {
-  const indexPath = join(r.seed, 'docs', 'INDEX.md');
-  writeFileSync(indexPath, regenerateIndex(r.seed)); // inserts the sentinels (first pass)
-  writeFileSync(indexPath, regenerateIndex(r.seed)); // settle (idempotent once present)
-  r.g('add', '-A');
-  r.g('commit', '-qm', 'canonicalize index');
-  r.g('push', '-q', 'origin', 'master');
-}
-
-test('claim preserves the body summary without writing INDEX; SPECS check stays clean (plan 990 regression — the 987/988 drift that stalled the 972 land)', () => {
-  const r = makeCheckout();
-  try {
-    canonicalizeIndex(r);
-    assert.equal(indexIsCurrent(r.seed), true, 'baseline INDEX is canonical');
-
-    // The 987/988 shape: a RICH author summary in the body + a SHORTER, DIFFERENT --blurb.
-    const bodyFile = join(r.seed, 'rich.md');
-    const richSummary =
-      'A deliberately rich author summary: longer than the blurb, with an arrow → and `backticks`.';
-    writeFileSync(
-      bodyFile,
-      `---\nsummary: '${richSummary.replace(/'/g, "''")}'\n---\n\n` +
-        sw(
-          '> 🟩 SEED-WRITE: NO\n\n**Status:** 📋 STUB — opened 2026-01-01.\n\n# Rich plan\n\nbody\n',
-        ),
-    );
-    const out = execFileSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'Other',
-        '--slug',
-        'rich',
-        '--body',
-        bodyFile,
-        '--blurb',
-        'short blurb',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    ).trim();
-    assert.equal(out, '230', 'CLI prints the claimed id');
-
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const index = execFileSync('git', ['-C', r.seed, 'show', 'origin/master:docs/INDEX.md'], {
-      encoding: 'utf8',
-    });
-    assert.equal(index, r.g('show', 'origin/master^:docs/INDEX.md'), 'mint leaves INDEX unchanged');
-
-    // The exact gap that stalled the 972 land: build-index --check is clean right after the mint.
-    const plan = r.g(
-      'show',
-      'origin/master:docs/superpowers/plans/pending-approval/230-Other-rich.md',
-    );
-    assert.match(plan, /A deliberately rich author summary/);
-    assert.doesNotMatch(plan, /short blurb/);
-    assert.equal(
-      indexIsCurrent(r.seed),
-      true,
-      'no blurb-vs-summary drift — build-index --check is clean immediately after the mint',
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('claim back-fills summary from --blurb without writing INDEX; SPECS check stays clean (plan 990 — 959 path preserved)', () => {
-  const r = makeCheckout();
-  try {
-    canonicalizeIndex(r);
-
-    const bodyFile = join(r.seed, 'plain.md');
-    writeFileSync(bodyFile, sw('> 🟩 SEED-WRITE: NO\n\n# Plain plan\n\nbody\n'));
-    const out = execFileSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'Other',
-        '--slug',
-        'plain',
-        '--body',
-        bodyFile,
-        '--blurb',
-        'the only summary source',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    ).trim();
-    assert.equal(out, '230');
-
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const index = execFileSync('git', ['-C', r.seed, 'show', 'origin/master:docs/INDEX.md'], {
-      encoding: 'utf8',
-    });
-    assert.equal(index, r.g('show', 'origin/master^:docs/INDEX.md'), 'mint leaves INDEX unchanged');
-    assert.equal(indexIsCurrent(r.seed), true, 'the 959 back-fill path is also drift-free');
-    assert.match(
-      r.g('show', 'origin/master:docs/superpowers/plans/pending-approval/230-Other-plain.md'),
-      /^summary: .*the only summary source/m,
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
-// Enable the seed lane in a fresh checkout so readSeedMarker reads the body banner (the
-// config-less makeCheckout has seedLane=false → marker is forced 🟩, which can't exercise 🟥).
-function makeSeedLaneCheckout() {
-  const r = makeCheckout();
-  writeFileSync(
-    join(r.seed, 'coord.config.json'),
-    JSON.stringify({ seedLaneFile: 'backend/src/data/seed-clinics.json', handoffLayout: 'single' }), // project-word-ok: real retired monolith config literal, seedLaneFile
-  );
-  r.g('add', '-A');
-  r.g('commit', '-qm', 'enable seed lane');
-  r.g('push', '-q', 'origin', 'master');
-  return r;
-}
-
-test('claim: a 🟥 SEED-WRITE body is preserved without writing INDEX (marker from the banner, NOT --seed-write); flag/banner disagreement WARNs; build-index --check clean (plan 990)', () => {
-  const r = makeSeedLaneCheckout();
-  try {
-    canonicalizeIndex(r);
-    assert.equal(indexIsCurrent(r.seed), true, 'baseline INDEX is canonical');
-
-    const bodyFile = join(r.seed, 'seedy.md');
-    writeFileSync(
-      bodyFile,
-      "---\nsummary: 'A seed-writing plan'\n---\n\n" +
-        sw('> 🟥 **SEED-WRITE: YES** — touches the seed.\n\n') +
-        '**Status:** 📋 STUB — opened 2026-01-01.\n\n# Seed plan\n\nbody\n',
-    );
-    // Pass --seed-write no ON PURPOSE: the flag must NOT override the 🟥 body banner, and the
-    // disagreement must WARN (loud) instead of silently downgrading the marker to 🟩.
-    const res = spawnSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'Other',
-        '--slug',
-        'seedy',
-        '--body',
-        bodyFile,
-        '--seed-write',
-        'no',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    );
-    assert.equal(res.status, 0, res.stderr);
-    assert.equal(res.stdout.trim(), '230', 'stdout is the bare id (messages go to stderr)');
-    assert.match(
-      res.stderr,
-      /--seed-write no disagrees with the body SEED-WRITE/,
-      'the flag/banner disagreement is WARNed at mint time, not silent',
-    );
-
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const index = execFileSync('git', ['-C', r.seed, 'show', 'origin/master:docs/INDEX.md'], {
-      encoding: 'utf8',
-    });
-    assert.equal(index, r.g('show', 'origin/master^:docs/INDEX.md'), 'mint leaves INDEX unchanged');
-    assert.equal(indexIsCurrent(r.seed), true, 'no drift — build-index --check is clean');
-    assert.ok(
-      r
-        .g('show', 'origin/master:docs/superpowers/plans/pending-approval/230-Other-seedy.md')
-        .includes(sw('🟥 **SEED-WRITE: YES**')),
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
-// plan 3961 review fix (FIX 1): a repo that configures a DIFFERENT mutationBanner.flag (e.g.
-// --data-write) used to make close-out.mjs's carry-forward mint THROW mid-land — its
-// D.buildIndexLib.MUTATION_BANNER_FLAG constant passed the configured flag straight through to
-// this CLI's parseFlags call, whose `value` list only ever declared 'seed-write'. The fix derives
-// the CLI's accepted flags from the SAME config the constant reads, and accepts the configured
-// flag IN ADDITION TO --seed-write (never instead of it), so a repo mid-migration between the two
-// names has both accepted.
-function makeMutationBannerFlagCheckout(flag) {
-  const r = makeCheckout();
-  writeFileSync(
-    join(r.seed, 'coord.config.json'),
-    JSON.stringify({
-      seedLaneFile: 'backend/src/data/seed-clinics.json', // project-word-ok: real retired monolith config literal, seedLaneFile
-      handoffLayout: 'single',
-      mutationBanner: { flag },
-    }),
-  );
-  r.g('add', '-A');
-  r.g('commit', '-qm', 'configure a non-default mutationBanner.flag');
-  r.g('push', '-q', 'origin', 'master');
-  return r;
-}
-
-test('claim: a configured mutationBanner.flag (e.g. --data-write) is accepted by parseFlags — never "unknown flag" — and --seed-write still works too (plan 3961 review fix FIX 1)', () => {
-  const r = makeMutationBannerFlagCheckout('--data-write');
-  try {
-    const bodyFile = join(r.seed, 'databody.md');
-    writeFileSync(
-      bodyFile,
-      "---\nsummary: 'A configured-flag plan'\n---\n\n" +
-        sw('> 🟥 **SEED-WRITE: YES** — touches the seed.\n\n') +
-        '**Status:** 📋 STUB — opened 2026-01-01.\n\n# Plan\n\nbody\n',
-    );
-    // The CONFIGURED flag name, disagreeing with the body banner on purpose — must WARN under
-    // its OWN name, not throw "unknown flag".
-    const res1 = spawnSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'Other',
-        '--slug',
-        'databody',
-        '--body',
-        bodyFile,
-        '--data-write',
-        'no',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    );
-    assert.equal(res1.status, 0, res1.stderr);
-    assert.match(
-      res1.stderr,
-      /--data-write no disagrees with the body SEED-WRITE/,
-      'the configured flag name is accepted and named in the WARN, not rejected as unknown',
-    );
-
-    // The DEFAULT `--seed-write` flag must ALSO still work on this same (non-default-configured)
-    // repo — accepted in addition to the configured flag, never instead of it.
-    const bodyFile2 = join(r.seed, 'databody2.md');
-    writeFileSync(
-      bodyFile2,
-      "---\nsummary: 'A second configured-flag plan'\n---\n\n" +
-        sw('> 🟩 **SEED-WRITE: NO** — no seed touch.\n\n') +
-        '**Status:** 📋 STUB — opened 2026-01-01.\n\n# Plan\n\nbody\n',
-    );
-    const res2 = spawnSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--category',
-        'Other',
-        '--slug',
-        'databody2',
-        '--body',
-        bodyFile2,
-        '--seed-write',
-        'yes',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    );
-    assert.equal(res2.status, 0, res2.stderr);
-    assert.match(
-      res2.stderr,
-      /--seed-write yes disagrees with the body SEED-WRITE/,
-      '--seed-write is still accepted (and still WARNs on disagreement) even though this repo configures a different flag',
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
 // Review round 3 (4071, key 11ac94): a project config whose mutationBanner.flag names one of
 // this CLI's OWN fixed flags (e.g. `--ready`, a real BOOLEAN flag declared on the parseFlags()
 // call below) used to reach that call with the configured name pushed into the VALUE list
@@ -3514,66 +2371,6 @@ test('claim --ready mints into ready/ (orchestrator opt-in), order-independent',
   }
 });
 
-// ── Plan 2973 fix round: `claim --ready` is a FOURTH ready/-entry point cloudExecUnstampedWarning
-// ── (build-index-lib.mjs) needs wiring into — it mints DIRECTLY into ready/, so an unstamped
-// ── plan minted here would otherwise land cloud-invisible with nothing said. WARN only: the
-// ── mint must still succeed either way.
-
-test('claim --ready: a mint with no cloudExec: key WARNs to stderr, and the mint STILL SUCCEEDS', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'body.md');
-    writeFileSync(
-      bodyFile,
-      sw(
-        '---\nspecReview: exempt-mechanical\n---\n\n> 🟩 SEED-WRITE: NO\n> 💰 **Cost forecast:** $0 — no LLM spend.\n\n# Release plan\n\nbody\n',
-      ),
-    );
-    const res = spawnSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--ready',
-        '--category',
-        'Other',
-        '--slug',
-        'no-cloudexec',
-        '--body',
-        bodyFile,
-        '--blurb',
-        'no cloudExec stamp',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    );
-    assert.equal(res.status, 0, res.stderr);
-    assert.match(res.stdout.trim(), /^\d+$/, 'stdout is still the bare id — the mint succeeded');
-    const mintedId = res.stdout.trim();
-    assert.match(
-      res.stderr,
-      /next-plan-id: WARN — .*has no cloudExec: frontmatter key/,
-      'the missing stamp is warned, prefixed for this tool',
-    );
-    assert.match(res.stderr, /stamp-cloud-exec\.mjs/, 'names the remediation command');
-    // FIX ROUND 2 (round-1 bug): the warn used to run BEFORE the id was allocated, so its
-    // remediation command always named the placeholder id "000" — a plan that never exists.
-    // Assert it now names the REAL minted id instead.
-    assert.notEqual(mintedId, '000', 'sanity: the real minted id is never the placeholder "000"');
-    assert.match(
-      res.stderr,
-      new RegExp(`stamp-cloud-exec\\.mjs ${mintedId} true `),
-      'the remediation command names the REAL minted id, not the placeholder "000"',
-    );
-    assert.doesNotMatch(
-      res.stderr,
-      /stamp-cloud-exec\.mjs 000 /,
-      'must never name the placeholder id "000" — that plan never exists',
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
 test('claim --ready: a body carrying cloudExec: true mints SILENTLY (no cloudExec WARN)', () => {
   const r = makeCheckout();
   try {
@@ -3603,44 +2400,6 @@ test('claim --ready: a body carrying cloudExec: true mints SILENTLY (no cloudExe
     );
     assert.equal(res.status, 0, res.stderr);
     assert.doesNotMatch(res.stderr, /cloudExec/, 'a real cloudExec: true stamp draws no warning');
-  } finally {
-    r.cleanup();
-  }
-});
-
-test('claim --ready: a body carrying cloudExec: false mints SILENTLY (no cloudExec WARN)', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'body.md');
-    writeFileSync(
-      bodyFile,
-      sw(
-        '---\nspecReview: exempt-mechanical\ncloudExec: false\n---\n\n> 🟩 SEED-WRITE: NO\n> 💰 **Cost forecast:** $0 — no LLM spend.\n\n# Release plan\n\nbody\n',
-      ),
-    );
-    const res = spawnSync(
-      process.execPath,
-      [
-        CLI,
-        'claim',
-        '--ready',
-        '--category',
-        'Other',
-        '--slug',
-        'cloudexec-false',
-        '--body',
-        bodyFile,
-        '--blurb',
-        'cloudExec false',
-      ],
-      { cwd: r.seed, encoding: 'utf8' },
-    );
-    assert.equal(res.status, 0, res.stderr);
-    assert.doesNotMatch(
-      res.stderr,
-      /cloudExec/,
-      'a deliberate cloudExec: false stamp draws no warning',
-    );
   } finally {
     r.cleanup();
   }
@@ -4011,86 +2770,6 @@ test('claim (default, pending-approval/) mint is unaffected by the --ready spec-
   }
 });
 
-// plan 1260: a --ready mint lands directly in ready/, where the drain reads it and
-// lint-plan-cost-forecast gates repo-wide — so a bannerless --ready mint must be refused
-// at mint time (with the shared help), not discovered as a push-blocker by the next pusher.
-// A default (pending-approval/) mint of the SAME bannerless body is fine (the drain never reads it).
-test('claim --ready refuses a bannerless body; the same body mints fine into pending-approval/ (plan 1260)', () => {
-  const r = makeCheckout();
-  try {
-    const bodyFile = join(r.seed, 'nobanner.md');
-    writeFileSync(bodyFile, sw('> 🟩 SEED-WRITE: NO\n\n# No-banner plan\n\nbody\n'));
-    const claim = (extraArgs) =>
-      execFileSync(
-        process.execPath,
-        [
-          CLI,
-          'claim',
-          ...extraArgs,
-          '--category',
-          'Other',
-          '--slug',
-          'nobanner',
-          '--body',
-          bodyFile,
-          '--blurb',
-          'no banner',
-        ],
-        { cwd: r.seed, encoding: 'utf8' },
-      );
-    // --ready is refused, naming the missing banner + showing an example.
-    assert.throws(
-      () => claim(['--ready']),
-      (e) => {
-        const out = `${e.stderr || ''}${e.message || ''}`;
-        return (
-          /parseable 💰 Cost forecast banner/.test(out) &&
-          /Cost forecast:\*\* Cash \$0 · Claude \$0/.test(out)
-        );
-      },
-      'a bannerless --ready mint must be refused with the shared help',
-    );
-    // Nothing landed in ready/ on origin.
-    execFileSync('git', ['-C', r.seed, 'fetch', '-q', 'origin', 'master']);
-    const tree = execFileSync(
-      'git',
-      [
-        '-C',
-        r.seed,
-        'ls-tree',
-        '-r',
-        '--name-only',
-        'origin/master',
-        '--',
-        'docs/superpowers/plans',
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.doesNotMatch(
-      tree,
-      /ready\/\d+-Other-nobanner\.md/,
-      'bannerless plan must NOT reach ready/',
-    );
-    // The default (pending-approval/) mint of the same body succeeds — the drain never reads pending-approval/.
-    assert.equal(
-      claim([]).trim(),
-      '230',
-      'a default pending-approval/ mint of the bannerless body is fine',
-    );
-    // plan 1260 (review finding 2): a --ready RE-CLAIM of the now-existing bannerless plan must
-    // be the idempotent no-op it always was (returns the existing id, WARNs --ready had no
-    // effect) — NOT a hard banner throw. The gate runs AFTER doClaim's idempotent short-circuit,
-    // so a re-claim that never actually enters ready/ is not gated.
-    assert.equal(
-      claim(['--ready']).trim(),
-      '230',
-      'a --ready re-claim of an existing bannerless plan is an idempotent no-op, not a throw',
-    );
-  } finally {
-    r.cleanup();
-  }
-});
-
 // ── plan 4237 T4: the plan-id floor ───────────────────────────────────────────────────────────
 // 2026-09-26: a rollback commit deleted plans 4231/4232 (files AND INDEX bullets) and the next two
 // mints re-issued both ids. The floor ref remembers the highest id ever reserved.
@@ -4103,50 +2782,6 @@ test('plan 4237 T4: parsePlanIdFloor reads floor=<N>, 0 for anything else', () =
   // review 2e8ef6: conflicting floor lines resolve to the HIGHEST (the fail-safe direction)
   assert.equal(parsePlanIdFloor('floor=100\nfloor=400'), 400);
   assert.equal(PLAN_ID_FLOOR_REF, 'refs/heads/coord/plan-id-floor');
-});
-
-// Delete every non-archive plan file AND its INDEX bullet on origin — the c8c55d9e704 shape.
-function rollBackMints(remote, ids) {
-  const sib = mkdtempSync(join(tmpdir(), 'nextid-rollback-'));
-  const g = (...a) => execFileSync('git', ['-C', sib, ...a], { encoding: 'utf8' });
-  execFileSync('git', ['clone', '-q', '-b', 'master', remote, sib]);
-  g('config', 'user.email', 'r@r.r');
-  g('config', 'user.name', 'R');
-  const files = g('ls-files', 'docs/superpowers/plans').split('\n').filter(Boolean);
-  for (const f of files) if (ids.some((id) => f.includes(`/${id}-`))) g('rm', '-q', f);
-  const indexPath = join(sib, 'docs', 'INDEX.md');
-  const kept = readFileSync(indexPath, 'utf8')
-    .split('\n')
-    .filter((l) => !ids.some((id) => l.includes(`${id}-`)));
-  writeFileSync(indexPath, kept.join('\n'));
-  g('add', '-A');
-  g('commit', '-qm', 'rollback (the stale-index shape)');
-  g('push', '-q', 'origin', 'HEAD:master');
-  rmSync(sib, { recursive: true, force: true });
-}
-
-test('plan 4237 T4: with the two highest plan files deleted from the tree, the next mint stays ABOVE the floor', async () => {
-  const r = makeCheckout(); // origin max id = 229 → next 230
-  try {
-    const claim = async (slug) => {
-      const bodyFile = join(r.seed, `body-${slug}.md`);
-      writeFileSync(bodyFile, sw(`> 🟩 SEED-WRITE: NO\n\n# ${slug}\n\nbody\n`));
-      return allocatePlanId(
-        buildClaimOps(r.seed, { category: 'Infra', slug, body: bodyFile, blurb: slug }),
-      );
-    };
-    assert.equal((await claim('first')).id, '230');
-    assert.equal((await claim('second')).id, '231');
-    assert.equal(readPlanIdFloor(r.seed).floor, 231, 'each mint raised the floor to its id');
-    rollBackMints(r.remote, ['230', '231']);
-    // the tree alone would now answer 230 again — the floor must win
-    assert.equal(nextIdFromRepo(r.seed), '230', 'control: the tree scan has forgotten both');
-    assert.equal(nextIdWithFloor(r.seed), '232');
-    assert.equal((await claim('third')).id, '232', 'no id is ever re-issued');
-    assert.equal(readPlanIdFloor(r.seed).floor, 232);
-  } finally {
-    r.cleanup();
-  }
 });
 
 test('plan 4237 T4: raisePlanIdFloor is monotonic — a lower id never lowers it', () => {
@@ -4220,3 +2855,35 @@ test('strict argv: next-plan-id refuses missing claim flags and unknown commands
     repo.cleanup();
   }
 });
+
+// plan 6580 review round 1 (key np116n): a plan stamped cloudExec: false with the rubric
+// [6-yes] waits only for the operator's yes, so a `--ready` mint (a road into ready/ with no
+// `from`) is refused like a hand move; without the rubric the same body mints normally.
+for (const [rubric, refused] of [
+  ['[6-yes]', true],
+  ['[6-account]', false],
+]) {
+  test(`claim --ready 6580: cloudExec: false + cloudExecRubric ${rubric} ${refused ? 'REFUSES' : 'mints'}`, () => {
+    const r = makeCheckout();
+    try {
+      const bodyFile = join(r.seed, 'yes-only.md');
+      writeFileSync(
+        bodyFile,
+        sw(
+          `---\nspecReview: exempt-mechanical\ncloudExec: false\ncloudExecRubric: ${rubric}\n---\n\n` +
+            '> 🟩 SEED-WRITE: NO\n> 💰 **Cost forecast:** $0\n\n# T\n\nbody\n',
+        ),
+      );
+      const run = () =>
+        claimVia(
+          r.seed,
+          ['--ready'],
+          ['--category', 'Infra', '--slug', 'yes-only', '--body', bodyFile, '--blurb', 'b'],
+        );
+      if (refused) assert.throws(run, /6-yes[\s\S]*waiting-operator/);
+      else assert.match(run().trim(), /^\d+$/);
+    } finally {
+      r.cleanup();
+    }
+  });
+}

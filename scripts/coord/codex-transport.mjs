@@ -6,6 +6,8 @@
 // widens theirs. gpt-review.mjs imports these names from here AND re-exports them, so an
 // importer that still points at gpt-review keeps working.
 //
+// The cloud login mint and check also resolve the configured cloud account here (plan 7077).
+//
 // A LEAF: imports only `node:` builtins and coord siblings, and must never import
 // gpt-review.mjs (codex-transport.test.mjs reads this file's source to pin that).
 import {
@@ -206,18 +208,29 @@ function namedAccount(env, fileEnv) {
   return { name: '', source: 'unset' };
 }
 
+/** Copy a child environment, excluding API billing credentials by default. */
+export function stripApiKeys(env, { allowApiKey = false } = {}) {
+  const childEnv = { ...env };
+  if (!allowApiKey) {
+    delete childEnv.CODEX_API_KEY;
+    delete childEnv.OPENAI_API_KEY;
+  }
+  return childEnv;
+}
+
 /**
  * Resolve which Codex account a spawn uses (precedence above). Returns
  *   { account, home, source, env, args, ignoredAccount? }
- * where `env` is the child environment to spawn with (the input env itself when nothing
- * changes) and `args` the extra codex arguments (empty unless an account was selected).
+ * where `env` is a copy of the child environment with API keys stripped by default,
+ * and `args` the extra codex arguments (empty unless an account was selected).
  * `source` is 'codex-home' | 'process-env' | 'env-file' | 'unset'. Throws CodexAccountError.
- * Never reads or returns a credential: only the presence of `<home>/auth.json` is checked.
+ * Only the presence of `<home>/auth.json` is checked; its credentials are never read.
  */
 export function resolveCodexAccount({
   env = process.env,
   fileEnv,
   registryPath = codexAccountRegistryPath(),
+  allowApiKey = false,
   readFile = (path) => readFileSync(path, 'utf8'),
   exists = existsSync,
 } = {}) {
@@ -233,22 +246,50 @@ export function resolveCodexAccount({
       account: null,
       home: explicitHome,
       source: 'codex-home',
-      env,
+      env: stripApiKeys(env, { allowApiKey }),
       args: [],
       ...(picked.name ? { ignoredAccount: picked.name } : {}),
     };
   }
-  if (!picked.name) return { account: null, home: null, source: 'unset', env, args: [] };
+  if (!picked.name)
+    return {
+      account: null,
+      home: null,
+      source: 'unset',
+      env: stripApiKeys(env, { allowApiKey }),
+      args: [],
+    };
 
   const name = picked.name;
   const from = picked.source === 'process-env' ? 'the process environment' : 'the env file';
   const fix = `fix ${CODEX_ACCOUNT_ENV_VAR} (set in ${from}) or the registry`;
+  const { account, home } = lookupCodexAccount(name, {
+    from,
+    fix,
+    setting: CODEX_ACCOUNT_ENV_VAR,
+    registryPath,
+    readFile,
+    exists,
+  });
+  return {
+    account,
+    home,
+    source: picked.source,
+    env: stripApiKeys({ ...env, CODEX_HOME: home }, { allowApiKey }),
+    args: [...CODEX_FILE_STORE_ARGS],
+  };
+}
+
+function lookupCodexAccount(
+  name,
+  { from, fix, setting, detail = '', registryPath, readFile, exists },
+) {
   let raw;
   try {
     raw = readFile(registryPath);
   } catch (e) {
     throw new CodexAccountError(
-      `${CODEX_ACCOUNT_ENV_VAR}=${name} needs the Codex account registry ${registryPath}, ` +
+      `${setting}=${name} needs the Codex account registry ${registryPath}, ` +
         `which could not be read (${e.code || e.message}); ${fix}`,
     );
   }
@@ -269,30 +310,49 @@ export function resolveCodexAccount({
   const known = Object.keys(accounts).sort();
   if (!Object.hasOwn(accounts, name)) {
     throw new CodexAccountError(
-      `unknown Codex account "${name}" (${CODEX_ACCOUNT_ENV_VAR}, from ${from}); the registry ` +
+      `unknown Codex account "${name}" (${setting}, from ${from}); the registry ` +
         `${registryPath} knows: ${known.length ? known.join(', ') : '(none)'}`,
     );
   }
   const home = accounts[name];
   if (typeof home !== 'string' || home.trim() === '') {
     throw new CodexAccountError(
-      `Codex account "${name}" in ${registryPath} has no folder path; known accounts: ${known.join(', ')}`,
+      `Codex account "${name}" in ${registryPath} has no folder path; known accounts: ${known.join(', ')}${detail}`,
     );
   }
   const authPath = join(home, 'auth.json');
   if (!exists(authPath)) {
     throw new CodexAccountError(
       `Codex account "${name}" (${home}) is not signed in: ${authPath} does not exist. Sign it ` +
-        `in with that account's launcher, or pick another account (known: ${known.join(', ')})`,
+        `in with that account's launcher, or pick another account (known: ${known.join(', ')})${detail}`,
     );
   }
-  return {
-    account: name,
-    home,
-    source: picked.source,
-    env: { ...env, CODEX_HOME: home },
-    args: [...CODEX_FILE_STORE_ARGS],
-  };
+  return { account: name, home };
+}
+
+/** Resolve the configured cloud login independently of the local account switch. */
+export function resolveCodexCloudAccount({
+  config,
+  repoRoot = OWN_REPO_ROOT,
+  registryPath = codexAccountRegistryPath(),
+  readFile = (path) => readFileSync(path, 'utf8'),
+  exists = existsSync,
+} = {}) {
+  const name = (config ?? loadCoordConfig(repoRoot)).codexCloudAccount;
+  if (name == null) return null;
+  const setting = 'codexCloudAccount';
+  const from = 'coord.config.json';
+  const fix = `fix ${from} ${setting} or the registry`;
+  const { account, home } = lookupCodexAccount(name, {
+    from,
+    fix,
+    setting,
+    detail: `; ${fix}`,
+    registryPath,
+    readFile,
+    exists,
+  });
+  return { account, home, source: 'cloud-config', args: [...CODEX_FILE_STORE_ARGS] };
 }
 
 /** The one start-of-run line naming the account a run's Codex calls use. */
@@ -318,7 +378,7 @@ export function describeCodexAccount(resolution) {
 // present — a local machine never carries it, so this never installs
 // or writes anything locally. The secret's value is never logged. Failures are
 // non-fatal here: the run proceeds and the normal transport-failure exit (2)
-// triggers the /sonnet-review fallback.
+// triggers the /claude-review fallback.
 // plan 3380 — the MAIN checkout, which is what codex keys project/hook trust on
 // (never the worktree: `~/.codex/config.toml` carries no worktree entries at all,
 // codex resolves the project layer through the shared Git directory, so every
@@ -537,12 +597,25 @@ function npmGlobalBinOnPath(globalBin, env, platform) {
     .some((entry) => entry !== '' && normalize(entry) === normalize(globalBin));
 }
 
+// The install call's time limit, shared by the plain install and the one repair (plan 6578 adds no new number).
+const CODEX_INSTALL_TIMEOUT_MS = 300_000;
+// The text the codex wrapper prints when npm skipped its optional platform package (plan 6296, 2026-11-18).
+const MISSING_PLATFORM_PACKAGE_RX = /Missing optional dependency (@openai\/codex-[\w.-]+)/;
+// A probe may return a plain boolean (injected seams) or `{ ok, text }` (the default probe).
+const readProbe = (r) =>
+  r !== null && typeof r === 'object'
+    ? { ok: !!r.ok, text: String(r.text ?? '') }
+    : { ok: !!r, text: '' };
+
 export function ensureCodexBootstrap({
   env = process.env,
   platform = process.platform,
   // plan 5588: undefined = `<target home>/auth.json` (see below); a test may pin it.
   authPath,
   installFn,
+  // plan 6578: a plain pass/fail boolean still works; the default probe returns `{ ok, text }` so the
+  // bootstrap can name a missing platform package.
+  repairFn,
   probeFn = codexAvailable,
   prefixFn = () =>
     execFileSync(platform === 'win32' ? 'npm.cmd' : 'npm', ['prefix', '-g'], {
@@ -699,22 +772,44 @@ export function ensureCodexBootstrap({
     }
   }
   let installed = false;
-  let runnable = probeFn();
+  let probed = readProbe(probeFn());
+  let runnable = probed.ok;
   if (!runnable) {
-    const install =
-      installFn ??
-      (() =>
-        execFileSync(
-          platform === 'win32' ? 'npm.cmd' : 'npm',
-          ['install', '-g', '@openai/codex'],
-          // A hung registry/DNS/lock must not hang the whole runner past the
-          // documented exit-2 → /sonnet-review fallback (findings 8c86b1/b30c10).
-          { timeout: 300_000, stdio: 'pipe', shell: platform === 'win32' },
-        ));
+    const npmBin = platform === 'win32' ? 'npm.cmd' : 'npm';
+    // A hung registry/DNS/lock must not hang the whole runner past the
+    // documented exit-2 → /claude-review fallback (findings 8c86b1/b30c10).
+    const npmInstall = (args) =>
+      execFileSync(npmBin, args, {
+        timeout: CODEX_INSTALL_TIMEOUT_MS,
+        stdio: 'pipe',
+        shell: platform === 'win32',
+      });
+    const install = installFn ?? (() => npmInstall(['install', '-g', '@openai/codex']));
     try {
       install();
       installed = true;
-      runnable = probeFn();
+      probed = readProbe(probeFn());
+      runnable = probed.ok;
+      if (!runnable && MISSING_PLATFORM_PACKAGE_RX.test(probed.text)) {
+        // plan 6578: a box whose install skipped the optional platform package (plan 6296, 2026-11-18).
+        // Reproduced 2026-11-23: `npm install --omit=optional` gives the same error and
+        // `npm install --include=optional` repairs it. One repair, no pin, the install's own time limit.
+        // One repair, not more: in that 2026-11-23 reproduction the first --include=optional install repaired it (plan 6578 E5).
+        const missing = MISSING_PLATFORM_PACKAGE_RX.exec(probed.text)[1].replace(/\.$/, '');
+        logFn(
+          `codex bootstrap: ${missing} (the platform package) is missing from the install; running one repair install with --include=optional`,
+        );
+        try {
+          (
+            repairFn ?? (() => npmInstall(['install', '-g', '@openai/codex', '--include=optional']))
+          )();
+          probed = readProbe(probeFn());
+          runnable = probed.ok;
+          if (runnable) logFn('codex bootstrap: the repair install made "codex" runnable');
+        } catch (e) {
+          logFn(`codex bootstrap: the repair install failed (${e.message})`);
+        }
+      }
       if (runnable) {
         logFn('codex bootstrap: installed @openai/codex globally');
       } else {
@@ -755,17 +850,18 @@ export function ensureCodexBootstrap({
 // first-run wrapper must not hang the bootstrap (finding db3cca).
 function codexAvailable() {
   const bin = resolveCodexBin();
-  if (!bin) return false;
+  if (!bin) return { ok: false, text: '' };
   try {
-    execFileSync(bin, ['--version'], {
+    const out = execFileSync(bin, ['--version'], {
       encoding: 'utf8',
       stdio: 'pipe',
       timeout: 30_000,
       shell: process.platform === 'win32',
     });
-    return true;
-  } catch {
-    return false;
+    // plan 6578: a wrapper that prints the missing-package text and still exits 0 is not runnable.
+    return { ok: !MISSING_PLATFORM_PACKAGE_RX.test(String(out)), text: String(out) };
+  } catch (e) {
+    return { ok: false, text: `${e?.stderr ?? ''}\n${e?.stdout ?? ''}\n${e?.message ?? ''}` };
   }
 }
 
@@ -932,6 +1028,17 @@ function classifyCodexFailure(stderr, stdout, code) {
   return { failureClass: cls.class, failureClassReportedResetAt: cls.reportedResetAt, suffix };
 }
 
+// plan 6591: the child environment for a call that carries `wiki`. `env` undefined means the
+// child inherits the process environment, so the result starts from it.
+function withWikiEnv(env, { run, push }) {
+  const out = { ...(env ?? process.env) };
+  if (run) out.WIKI_RUN = String(run);
+  else delete out.WIKI_RUN;
+  if (push === false) out.WIKI_PUSH = 'off';
+  else delete out.WIKI_PUSH;
+  return out;
+}
+
 // One codex call: spawn, feed the prompt on stdin, watch it via a liveness
 // probe (armLivenessProbe, above — no fixed wall-clock kill since plan 3966),
 // parse tokens-used, read the --output-schema JSON. Returns { data, tokens,
@@ -954,6 +1061,11 @@ export async function runCodex({
   // process environment, then the configured env file), so a flipped switch reaches the next call.
   // A resolution failure is returned as an error, never thrown (this function never throws).
   codexAccount,
+  // plan 6591: { run, push } for the wiki loaders the child's hooks run. `run` labels the send
+  // records (WIKI_RUN); `push: false` switches the text loaders off (WIKI_PUSH=off) and `push: true`
+  // removes an inherited WIKI_PUSH so a kept seat is never switched off by its parent. Omitted, the
+  // child's environment is account.env exactly. This function never reads an angle name.
+  wiki,
 }) {
   const t0 = Date.now();
   let account = codexAccount;
@@ -1009,7 +1121,7 @@ export async function runCodex({
   try {
     child = spawnWithTreeKill(codexBin, args, {
       cwd,
-      env: account.env,
+      env: wiki ? withWikiEnv(account.env, wiki) : account.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });

@@ -60,6 +60,14 @@ import {
   statusTokenForStage,
 } from './plan-body-state.mjs';
 import { parseFilesThisPlanChanges } from './plan-file-list.mjs';
+import {
+  readPlanRecord,
+  LIFECYCLE_STAMP_OWNERS,
+  VALID_SPEND_CLASSES,
+  VALID_EVIDENCE,
+  VALID_LOOP,
+  VALID_CLOUD_EXEC_RUBRIC,
+} from './plan-record.mjs';
 
 // The folders in which `📋 READY` is the TRUTHFUL Status token for a specced plan, and
 // therefore the only ones whose STUB prose the stamp may complete on its own. A plan
@@ -82,13 +90,20 @@ const READY_TOKEN_FOLDERS = new Set([PENDING_APPROVAL_FOLDER, READY_FOLDER]);
  * Status line at all is returned unchanged: inventing one is move-plan's job on promotion
  * (`stampPromotedStatus`), not the stamp's.
  *
- * `status` is the plan's CURRENT status folder — the completion is skipped outside
+ * `status` is the plan's CURRENT status folder and `move` the combined stamp's move context
+ * (`move.targetStatus` wins when present) — the completion is skipped outside
  * READY_TOKEN_FOLDERS (see above), leaving the contradiction for Check A to refuse rather
  * than guessing which waiting token a waiting-lane plan should carry.
  */
-export function completeSpeccedStatusProse(content, { status = PENDING_APPROVAL_FOLDER } = {}) {
+export function completeSpeccedStatusProse(
+  content,
+  { status = PENDING_APPROVAL_FOLDER, move = null } = {},
+) {
   if (readStatusToken(content) !== 'STUB') return content;
-  if (!READY_TOKEN_FOLDERS.has(status)) return content;
+  // plan 5896 S3: a combined `--move` stamp judges the folder the plan is GOING to, so a stub
+  // parked in waiting-operator/ is stamped and routed to ready/ in one call; a bare stamp
+  // (no move) keeps the current-folder gate.
+  if (!READY_TOKEN_FOLDERS.has(move?.targetStatus ?? status)) return content;
   // statusTokenForStage reads the body's OWN `stage:` stamp — already flipped to `specced`
   // by the projection this runs inside — rather than a token literal duplicated here, so
   // the stamp and every mover share ONE stage→token mapping (review finding, round 1).
@@ -226,6 +241,46 @@ function findFileListBlocker(basename, content, { specReview } = {}) {
   return null;
 }
 
+// plan 6580 T1: the stamp values a spec-review stamp refuses to leave unknown. A plan stamped
+// `specced` with a missing `spendClass`, or a value outside its closed list, is read a different
+// way by the drain and the files-list check than the stamper meant. Values come from the
+// plan record's own `problems` list (plan-record.mjs owns the closed lists); only the four
+// fields below are asked here, so nothing else starts refusing on `problems`.
+const STAMP_VALUE_FIELDS = ['spendClass', 'evidence', 'loop', 'cloudExecRubric'];
+const KNOWN_VALUES = {
+  spendClass: VALID_SPEND_CLASSES,
+  evidence: VALID_EVIDENCE,
+  loop: VALID_LOOP,
+  cloudExecRubric: VALID_CLOUD_EXEC_RUBRIC,
+};
+
+function findStampValueBlockers(basename, content, { specReview } = {}) {
+  if (specReview === 'exempt-mechanical') return [];
+  const record = readPlanRecord(content, { basename });
+  const blockers = [];
+  const owner = (field) => LIFECYCLE_STAMP_OWNERS[field] ?? 'node scripts/edit-plan.mjs --body';
+  if (!record.spendClass) {
+    blockers.push({
+      kind: 'spend-class-missing',
+      detail:
+        `${basename}: no \`spendClass:\` stamp. The drain reads it to price the plan ` +
+        `(known values: ${VALID_SPEND_CLASSES.join(', ')}). Add it to the frontmatter with ` +
+        `node scripts/edit-plan.mjs --body (coord/skills/spec-pass/SKILL.md step 4), then re-run this stamp.`,
+    });
+  }
+  for (const p of record.problems) {
+    if (!STAMP_VALUE_FIELDS.includes(p.field)) continue;
+    blockers.push({
+      kind: 'stamp-value-unknown',
+      detail:
+        `${basename}: ${p.detail}. Known ${p.field} values: ${KNOWN_VALUES[p.field].join(', ')}. ` +
+        `Fix it with ${owner(p.field)}, then re-run this stamp.`,
+    });
+  }
+  return blockers;
+}
+
+// Not a plan-record view (plan 5730): this answers "may a stage: specced stamp be WRITTEN" (verdict section, Status token, Files list shape), not "may this plan ENTER a lane" — that is plan-record.mjs admissionBlockers.
 /**
  * Everything that would block this body from being stamped `stage: specced`, as
  * `{ kind, detail }` — empty when the body is canonical.
@@ -258,6 +313,8 @@ export function findPromotionBlockers(
 
   const fileListBlocker = findFileListBlocker(basename, content, { specReview });
   if (fileListBlocker) blockers.push(fileListBlocker);
+
+  blockers.push(...findStampValueBlockers(basename, content, { specReview }));
 
   if (!SEED_BANNER_ANCHOR_RX.test(content)) {
     blockers.push({

@@ -39,9 +39,17 @@
 // landed through the spine rather than hand-pushed. Keep the distinction in mind when
 // changing either. Paths are matched repo-relative with forward slashes.
 
+const escapeRx = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const EPIC_FOLDER = 'docs/superpowers/plans/1.epics';
+const RETIRED_EPIC_FOLDER_NAME = '2.epics';
+
 // 'doc' — commit-safe (auto-commit + push to master is allowed).
 export const DOC_RX = [
-  /^docs\/superpowers\/plans\//,
+  new RegExp(
+    `^docs/superpowers/plans/(?!(?:${escapeRx(EPIC_FOLDER.split('/').at(-1))}|${escapeRx(RETIRED_EPIC_FOLDER_NAME)})/)`,
+  ),
+  // Plan 6858: epic docs are top-level Markdown named for their slug.
+  new RegExp(`^${escapeRx(EPIC_FOLDER)}/[a-z0-9]+(?:-[a-z0-9]+)*\\.md$`),
   /^docs\/superpowers\/specs\//,
   /^docs\/superpowers\/batches\//,
   /^docs\/handoff\//,
@@ -97,7 +105,6 @@ export const CONFIG_RX = [
 // below, which derive classification and stash exclusions from the SAME list so the two can
 // never drift apart — divergence would silently re-open the plan-3498 clobber by
 // classifying output as protected while still stashing it.
-const escapeRx = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 export function jobOutputRxFor(prefixes) {
   return prefixes.map((prefix) => new RegExp(`^${escapeRx(prefix)}`));
 }
@@ -110,6 +117,16 @@ export function normalizeRel(p) {
   return String(p == null ? '' : p)
     .replace(/\\/g, '/')
     .replace(/^\.\//, '');
+}
+
+const MOVED_DOC_FOLDERS = [
+  ['docs/superpowers/epics/', `${EPIC_FOLDER}/`],
+  [`docs/superpowers/plans/${RETIRED_EPIC_FOLDER_NAME}/`, `${EPIC_FOLDER}/`],
+];
+
+export function movedDocFolder(relPath) {
+  const path = normalizeRel(relPath);
+  return MOVED_DOC_FOLDERS.find(([previous]) => path.startsWith(previous))?.[1] ?? null;
 }
 
 export function isJobOutput(relPath, prefixes) {

@@ -21,14 +21,16 @@ import {
   coordRefCandidates,
   planIdFromClaimRef,
   isCoordRef,
-  isLegacyCoordRef,
   isCoordBranch,
   buildTombstoneMessage,
   isTombstoneMessage,
   claimIsHeld,
-  releaseStrategyFor,
   parseClaimLsRemote,
   parseClaimLsRemoteEntries,
+  SPEC_LOCK_PREFIX,
+  canonicalPlanId,
+  specLockRef,
+  specLockSubjectFromRef,
 } from './coord-refs.mjs';
 import { buildClaimMessage, parseClaimMessage } from './claim-plan-lib.mjs';
 
@@ -54,9 +56,9 @@ test('legacy names are still constructible — the dual-read window needs them',
   assert.equal(legacyCoordRef('session-counter'), 'refs/coord/session-counter');
   // plan 5364: the claim readers no longer try the legacy namespace.
   assert.deepEqual(claimRefCandidates('3756'), ['refs/heads/coord/claims/3756']);
-  assert.deepEqual(coordRefCandidates('spec-sweep-lock'), [
-    'refs/heads/coord/spec-sweep-lock',
-    'refs/coord/spec-sweep-lock',
+  assert.deepEqual(coordRefCandidates('session-counter'), [
+    'refs/heads/coord/session-counter',
+    'refs/coord/session-counter',
   ]);
 });
 
@@ -101,7 +103,7 @@ test('planIdFromClaimRef reads the claim namespace and canonicalises leading zer
   assert.equal(planIdFromClaimRef('refs/heads/coord/claims/3756'), '3756');
   // plan 5364: a legacy refs/claims ref is no longer a claim ref to any reader.
   assert.equal(planIdFromClaimRef('refs/claims/3756'), null);
-  // reconcile-drain-markers.mjs used to strip these itself; the rule lives here now.
+  // Leading zeros are stripped here (the drain-marker reconciler did it itself until plan 5741).
   assert.equal(planIdFromClaimRef('refs/heads/coord/claims/0365'), '365');
 });
 
@@ -113,6 +115,51 @@ test('planIdFromClaimRef returns null for anything that is not a claim ref', () 
   assert.equal(planIdFromClaimRef('refs/heads/coord/claims/zzz-probe'), null);
   assert.equal(planIdFromClaimRef('refs/claims/12'), null);
   assert.equal(planIdFromClaimRef(null), null);
+});
+
+// --- canonical plan ids and the spec-lock refs (plan 7009 S10, Design 1) -------------
+
+test('canonicalPlanId: leading digits, leading zeros stripped, from a number, an id or a basename', () => {
+  for (const x of [7, '7', '007', '0007-x', '0007-Coord-foo.md'])
+    assert.equal(canonicalPlanId(x), '7');
+  assert.equal(canonicalPlanId('7009'), '7009');
+  assert.equal(canonicalPlanId(0), '0');
+  assert.equal(canonicalPlanId('000'), '0');
+  for (const x of ['upkeep', 'x7', '', null, undefined, -7, 7.5])
+    assert.equal(canonicalPlanId(x), null);
+});
+
+test('specLockRef: 7, 007 and 0007-x name ONE ref; upkeep is the one named subject', () => {
+  assert.equal(SPEC_LOCK_PREFIX, 'refs/heads/coord/spec-locks/');
+  assert.ok(
+    !SPEC_LOCK_PREFIX.startsWith(CLAIM_PREFIX) && !CLAIM_PREFIX.startsWith(SPEC_LOCK_PREFIX),
+  );
+  for (const x of [7, '7', '007', '0007-x'])
+    assert.equal(specLockRef(x), 'refs/heads/coord/spec-locks/7');
+  assert.equal(specLockRef('upkeep'), 'refs/heads/coord/spec-locks/upkeep');
+  assert.ok(isCoordRef(specLockRef('7')), 'a lock push skips the gate battery');
+});
+
+test('specLockRef refuses anything that is not a plan id or upkeep', () => {
+  for (const x of ['', null, undefined, 'UPKEEP', 'upkeep2', 'x7', '0', 0, '000-x', -1, 1.5]) {
+    assert.throws(() => specLockRef(x), /neither a plan id nor "upkeep"/, String(x));
+  }
+});
+
+test('specLockSubjectFromRef inverts specLockRef and ignores every other ref', () => {
+  assert.equal(specLockSubjectFromRef(specLockRef('0007-x')), '7');
+  assert.equal(specLockSubjectFromRef(specLockRef('upkeep')), 'upkeep');
+  assert.equal(specLockSubjectFromRef(`${SPEC_LOCK_PREFIX}0042`), '42');
+  for (const r of [
+    `${SPEC_LOCK_PREFIX}0`,
+    `${SPEC_LOCK_PREFIX}7-x`,
+    `${SPEC_LOCK_PREFIX}`,
+    `${CLAIM_PREFIX}7`,
+    'refs/heads/coord/' + 'spec-sweep-lock', // the retired board-wide ref (split so the plan-7009 retirement grep stays empty)
+    null,
+  ]) {
+    assert.equal(specLockSubjectFromRef(r), null, String(r));
+  }
 });
 
 test('isCoordRef covers every namespace whose push must SKIP the gate battery', () => {
@@ -129,13 +176,6 @@ test('isCoordRef does NOT exempt ordinary branches — including a coord-ish pre
   // The boundary that matters: "coordination" is not "coord/".
   assert.equal(isCoordRef('refs/heads/coordination-rewrite'), false);
   assert.equal(isCoordRef('refs/heads/coord'), false);
-});
-
-test('isLegacyCoordRef separates the pre-3756 namespaces from the new one', () => {
-  assert.ok(isLegacyCoordRef('refs/claims/3756'));
-  assert.ok(isLegacyCoordRef('refs/coord/session-counter'));
-  assert.equal(isLegacyCoordRef('refs/heads/coord/claims/3756'), false);
-  assert.equal(isLegacyCoordRef('refs/heads/master'), false);
 });
 
 test('isCoordBranch lets branch-hygiene sweeps skip claim refs BY PREFIX', () => {
@@ -232,16 +272,6 @@ test('only the exact tombstone subject frees a ref — near-misses stay held', (
   assert.equal(claimIsHeld('RELEASED plan=3756'), true);
   assert.equal(claimIsHeld('claim RELEASED plan=abc'), true);
   assert.equal(claimIsHeld('claim RELEASED plan=99'), true);
-});
-
-// --- release strategy ------------------------------------------------------------
-
-test('release strategy is chosen by the ref NAMESPACE, not by the environment', () => {
-  assert.equal(releaseStrategyFor(claimRef('3756')), 'tombstone');
-  assert.equal(releaseStrategyFor(coordRef('session-counter')), 'tombstone');
-  // Claims taken before the flip release the way their holders already expect.
-  assert.equal(releaseStrategyFor(legacyClaimRef('3756')), 'delete');
-  assert.equal(releaseStrategyFor(legacyCoordRef('session-counter')), 'delete');
 });
 
 // --- ls-remote parsing -----------------------------------------------------------

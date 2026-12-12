@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { currentPlanIo, planDirEntries, readPlanText } from './plan-reader-io.mjs';
+import { git } from './coord-git.mjs';
 // scripts/read-plan-stamps.mjs — the contracted plan-stamp reader (plan 2423).
 //
 // WHY THIS FILE EXISTS: plan 2396 consolidated the plan-frontmatter stamp read behind
@@ -251,6 +252,62 @@ export function readLane(content) {
   const raw = readFrontmatterScalar(String(content), 'lane');
   const value = raw ? raw.trim().toLowerCase() : '';
   return value === LANE_FAST ? LANE_FAST : null;
+}
+
+// Offline, fail-closed boundary for a recurring plan's review ledger. The land day
+// belongs to the previous run, so the new window starts at the following midnight.
+export function readHeartbeatRunAnchor(
+  planId,
+  repoRoot,
+  { currentPlanIoFn = currentPlanIo, now = Date.now() } = {},
+) {
+  let heartbeat = false;
+  try {
+    const id = String(planId ?? '').trim();
+    if (!repoRoot || !id) return { heartbeat, windowStart: null };
+    const io = currentPlanIoFn(repoRoot, {
+      fetch: false,
+      // fetch:false still probes the remote when the plans tracking ref is absent.
+      // An unavailable local snapshot must fail closed without that network probe.
+      _git: (root, args, ...rest) => {
+        if (args[0] === 'fetch' || args[0] === 'ls-remote') {
+          throw new Error('Heartbeat anchor requires a local plans snapshot');
+        }
+        return git(root, args, ...rest);
+      },
+    });
+    const paths = io
+      .list('docs/superpowers/plans', { recursive: true })
+      .filter((p) => p.split('/').pop().startsWith(`${id}-`) && p.endsWith('.md'));
+    if (paths.length !== 1) return { heartbeat, windowStart: null };
+    const content = readPlanText(io, paths[0]);
+    const raw = readFrontmatterScalar(content, 'heartbeat');
+    heartbeat = /^\d+$/.test(String(raw || '').trim()) && Number.parseInt(raw, 10) > 0;
+    if (!heartbeat) return { heartbeat, windowStart: null };
+    const status = content.match(/^\*\*Status:\*\*[^\r\n]*$/m)?.[0];
+    const parseDate = (date) => {
+      const instant = new Date(`${date}T00:00:00.000Z`);
+      return Number.isFinite(instant.getTime()) && instant.toISOString().slice(0, 10) === date
+        ? instant
+        : null;
+    };
+    let instant = parseDate(status?.match(/\bLast run: (\d{4}-\d{2}-\d{2})(?=\s|$)/)?.[1]);
+    if (!instant) {
+      // Promotion/claim replaces Status, but the next trip date survives. Invert
+      // the land's UTC calendar addition to recover the previous run's land day.
+      const tripDate = content.match(/^\*\*Trip-date:\*\*\s*(\d{4}-\d{2}-\d{2})/m)?.[1];
+      instant = parseDate(tripDate);
+      if (!instant) return { heartbeat, windowStart: null };
+      instant.setUTCDate(instant.getUTCDate() - Number.parseInt(raw, 10));
+    }
+    instant.setUTCDate(instant.getUTCDate() + 1);
+    if (!Number.isFinite(instant.getTime()) || instant.getTime() > now) {
+      return { heartbeat, windowStart: null };
+    }
+    return { heartbeat, windowStart: instant.toISOString() };
+  } catch {
+    return { heartbeat, windowStart: null };
+  }
 }
 
 // `readLane`, resolved by PLAN ID against a checkout's plans tree rather than against

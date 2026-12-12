@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// @ts-check
 // scripts/done-worktree.mjs (plan 333)
 // Single-call deterministic spine for done-worktree. One invocation runs
 // preflight → lane merge → deploy check → close-out → teardown in ONE process
@@ -7,16 +8,16 @@
 // the agent resolves that one thing and re-invokes with `--resume <CODE>`.
 //
 // Lanes (done-worktree-lib.detectLane):
-//   free  (no seed)  → NO 🟢 LANDING row; merge via
+//   free  (no seed)  → NO 🟢 LANDING mark; merge via
 //                      pull --ff-only + merge --no-ff + push, retry on non-ff.
-//   seed  (touches the sharded seed data) → board LANDING row (an advisory
+//   seed  (touches the sharded seed data) → LANDING on the plans' claims (an advisory
 //                      cross-PC signal; plan 5398 retired the same-PC seed lock) →
 //                      merge → push.
 // Either lane merges only at the landing-queue head, and the merge push is a plain
 // non-fast-forward refspec push, so git refuses it if master moved.
 //
-// HARD SAFETY INVARIANT (the "finally"): any exit while the LANDING row is set
-// — success, seam, or throw — first demotes the board row,
+// HARD SAFETY INVARIANT (the "finally"): any exit while the LANDING mark is set
+// — success, seam, or throw — first demotes it (the claims back to ACTIVE),
 // then surfaces. Never leave 🟢 LANDING on origin. See lib.mutexHeld.
 //
 // --dry-run prints the command sequence it WOULD run without touching git.
@@ -26,9 +27,10 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
+import { listTreeEntries, readBlobBuffers } from './coord/git-blob-batch.mjs';
 import { pwshExe as sharedPwshExe, pwshCandidates } from './coord/pwsh-exec.mjs';
-import { unlinkNodeModulesJunction, disarmJunction } from './coord/junction-guard.mjs';
 import { extractLocalImportTargets } from './coord/local-imports.mjs';
+import { scanFences } from './coord/assert-doc-pointers.mjs';
 import {
   readFileSync,
   lstatSync,
@@ -36,7 +38,6 @@ import {
   existsSync,
   mkdirSync,
   rmSync,
-  symlinkSync,
   openSync,
   writeSync,
 } from 'node:fs';
@@ -128,13 +129,12 @@ import {
 } from './coord/coord-git.mjs';
 // plan 2218: teardown defers a LOCKED worktree dir to the idle sweep instead of
 // retry-storming it (plan 2198 correlated the storms with the main-checkout store tears).
-import { loadCoordConfig, normalizeConfig } from './coord/coord-config.mjs';
+import { loadCoordConfig } from './coord/coord-config.mjs';
 // plan 3961 T1d: the land spine's extension-point registries. These three are PURE modules under
 // scripts/coord/land/ with resolvable closures, so importing them here costs nothing.
-import { buildRegistries } from './coord/land/registry.mjs';
+import { buildRegistries, checkPluginModule } from './coord/land/registry.mjs';
 import { coreSeams, seamResult } from './coord/land/seams-core.mjs';
 import { closeOut } from './coord/land/close-out.mjs';
-export { unlinkNodeModulesJunction };
 export function landingBoardSlug(state) {
   return (state.batch && state.batch.landingRowSlug) || state.slug;
 }
@@ -205,7 +205,6 @@ import { releaseMutexIfHeld } from './coord/land/head-lock.mjs';
 // for done-worktree.test.mjs, until plan 3961 T4 dropped that bridge — done-worktree.test.mjs now
 // imports it directly from rebase-sync.mjs, the same module this file's own import already reads
 // it from.
-import { changedFiles } from './coord/land/rebase-sync.mjs';
 // plan 3961 T3.6b: the lane-merge phase (merge to master, claim release, resume-graft holds)
 // moved to scripts/coord/land/lane-merge.mjs — see that file's own header for the full list and
 // why each piece moved. plan 4066 task 2a: the preflight phase (argv parsing through the
@@ -225,22 +224,14 @@ import { main } from './coord/land/spine.mjs';
 // each piece moved. `runLandPrep` is called by this file's own main() (imported back); none of its
 // private cluster has a done-worktree.test.mjs direct-import case, so this move needs no re-export
 // bridge.
-// plan 4042 T2: the preflight-markers/repin cluster and the `preflight()` state machine itself
-// joined the same module (see preflight.mjs's own header). plan 4066 task 2a: every name this
-// import used to carry for phasePreflight's/main()'s own bare call sites (`runLandPrep`,
-// `preflight`, `unpushedMasterRetryClears`, `recordedReviewMarker`,
-// `makeSeamTimeMarkerRepin`, `recordedFindings`, `planExistsAtLand`, `makeSeedOnlyDelta`,
-// `recordPreflightMarkers`, `emitReworkHaltWithRelease`) is GONE — phasePreflight moved whole to
-// spine.mjs (imported back below), which imports every one of them directly from this same
-// module instead. Three remain, none for a bare call site of their own:
-// `recordedConclusionVerdict` (the conclusion-review marker reader, declared as that seam's own
-// `markerFamily.lookup` in coreSeamImpls() below), and `repinAndReprove`/`worktreeMutationInProgress`
-// (the bindLandDeps() call below still needs a local binding to pass into the `spine` group for
-// their OUTSIDE consumers — lane-merge.mjs/queue.mjs/queue-probe.mjs for `repinAndReprove`,
-// queue-probe.mjs for `worktreeMutationInProgress`). `emitSeamWithMarkerTable` stays too, for the
-// SAME reason (lane-merge.mjs's two outside call sites through the `spine` group) — spine.mjs
-// imports it again directly, for its own now-only remaining bare call site (the review marker).
-import { recordedConclusionVerdict, emitSeamWithMarkerTable } from './coord/land/preflight.mjs';
+// Preflight record readers live in core. The conclusion seam and review reason adapter
+// below read the same family records as the spine.
+import {
+  readAcceptanceOutcome,
+  recordedConclusionVerdict,
+  staleReviewRecordFacts,
+} from './coord/land/preflight.mjs';
+import { SeamExit, isSeamExit } from './coord/land/seam-exit.mjs';
 // plan 4066 task 2a: `isBatchSlug` (owned by claim-plan-lib.mjs, single "batch-" prefix
 // authority) is GONE from this file's own imports — its only call site was inside phasePreflight,
 // which moved whole to spine.mjs (imported back below); spine.mjs imports it directly.
@@ -275,6 +266,7 @@ import { slugFromBranch } from './coord/redgreen-lib.mjs';
 // their argv scanner, the override trailer) were retired with the halt they existed to release.
 import { branchAlreadyLanded, landedMergeSha } from './coord/land-lib.mjs';
 import * as L from './coord/done-worktree-lib.mjs';
+import { readPlanSnapshot } from './coord/plan-store-ref.mjs';
 // plan 4021: imported straight from its home module (not re-exported through done-worktree-lib).
 import {
   resolveSessionChainOverRefs,
@@ -442,6 +434,11 @@ export async function runDryRun() {
   return await main();
 }
 
+/**
+ * @param {string} cmd
+ * @param {string[]} [args]
+ * @param {Record<string, any>} [opts]
+ */
 export function run(cmd, args = [], opts = {}) {
   if (DRY) {
     process.stdout.write(`DRY ${[cmd, ...args].join(' ')}\n`);
@@ -502,7 +499,8 @@ const gitEnv = () => L.spawnEnv(GIT_NONINTERACTIVE_ENV);
 // supplies the value explicitly, it just imports it from its new home.
 function pwshExe() {
   if (DRY) return 'pwsh'; // dry-run: keep the greppable label, never probe
-  return sharedPwshExe({ candidates: pwshCandidates(process.platform) });
+  // The shared resolver's JSDoc-less signature infers its options from its defaults only.
+  return sharedPwshExe(/** @type {any} */ ({ candidates: pwshCandidates(process.platform) }));
 }
 
 // plan 971: while the post-merge close-out runs in the ephemeral finish worktree, every
@@ -530,18 +528,27 @@ export function installLandLogTee(main, slug, landId, streams = [process.stdout,
     const fd = openSync(logPath, 'a');
     for (const stream of streams) {
       const original = stream.write;
-      stream.write = function (chunk, encoding, callback) {
-        try {
-          if (typeof chunk === 'string') {
-            writeSync(fd, chunk, null, typeof encoding === 'string' ? encoding : undefined);
-          } else {
-            writeSync(fd, chunk);
+      stream.write = /** @type {typeof stream.write} */ (
+        /** @type {unknown} */ (
+          /**
+           * @param {string | Uint8Array} chunk
+           * @param {BufferEncoding | ((err?: Error) => void)} [encoding]
+           * @param {(err?: Error) => void} [callback]
+           */
+          function (chunk, encoding, callback) {
+            try {
+              if (typeof chunk === 'string') {
+                writeSync(fd, chunk, null, typeof encoding === 'string' ? encoding : undefined);
+              } else {
+                writeSync(fd, chunk);
+              }
+            } catch {
+              /* fail open */
+            }
+            return original.call(this, chunk, encoding, callback);
           }
-        } catch {
-          /* fail open */
-        }
-        return original.call(this, chunk, encoding, callback);
-      };
+        )
+      );
     }
     return logPath;
   } catch {
@@ -559,6 +566,13 @@ export function installLandLogTee(main, slug, landId, streams = [process.stdout,
 function writeResultSidecar(state, { code, exitCode }) {
   if (DRY || !state || !state.slug || !state.main) return;
   try {
+    // plan 5741 task 2 (S6): the claim sha of every plan this land releases, as the snapshot read
+    // it at preflight. `--finish-close-out` (a fresh process with no snapshot) reads it back from
+    // here to name the holder on its own release. A run that halted before taking its snapshot
+    // carries the previous run's record forward rather than erasing it.
+    const claimShas = state.snapshot?.claimShas
+      ? { ...state.snapshot.claimShas }
+      : (readResultSidecar(state.main, state.slug)?.claimShas ?? null);
     mkdirSync(`${state.main}/.scratch`, { recursive: true });
     writeFileSync(
       `${state.main}/.scratch/done-worktree-${state.slug}.result.json`,
@@ -577,6 +591,8 @@ function writeResultSidecar(state, { code, exitCode }) {
           // crash with mergeSha+planArchived+closedOut but a teardown error reads as "landed,
           // teardown incomplete" (re-run finishes it), never "nothing merged" (hand-merge).
           claimReleased: state.claimReleased,
+          claimShas,
+          acceptance: state.acceptance ?? null,
           planArchived: state.planArchived, // archive basename once the plan file was git-mv'd to archive/
           // plan 1364 Ship 3: member ids + per-member disposition for a batch land, so a resumed
           // session (or a human reading the sidecar) can see what the close-out actually did without
@@ -662,6 +678,11 @@ function readResultSidecar(main, slug) {
 // optional `opts.env` merges over gitEnv() so a caller can add
 // `HUSKY: '0'` to a specific commit (the close-out) — keeping lint-staged from running mid-commit and
 // WIDENING that very race window — without disabling the GCM-suppression env or affecting other ops.
+/**
+ * @param {string} MAIN
+ * @param {string[]} args
+ * @param {{ env?: Record<string, string> }} [opts]
+ */
 export function gitMain(MAIN, args, { env: extraEnv } = {}) {
   for (let i = 0; ; i++) {
     try {
@@ -876,20 +897,45 @@ function stampStepLogClock() {
 }
 
 // opts (plan 504): keepQueue — the queue slot survives this halt (QUEUE_WAIT, QUEUE_AT_HEAD, a
-// lost merge-push race at the head). The default halt demotes the LANDING row AND releases the slot.
+// lost merge-push race at the head). The default halt demotes the LANDING mark AND releases the slot.
 // plan 5282: the "holding" variant (LAND_BLOCKED_HOLDING: keep row + slot through a
 // conflict) is gone — a merge conflict now releases the slot and the author re-enters at the tail.
+// plan 5736: a halt is a VALUE — after its side effects this throws a SeamExit (never returns, never
+// exits); main()'s catches rethrow it first and the entry exits through exitLandProcess.
 function emitSeam(code, reason, state, { keepQueue = false } = {}) {
-  // the "finally" also runs on the way out, but demote+release HERE first so the HANDOFF the agent
-  // reads is already mutex-clean. (process.exit skips finally — which is exactly what lets the
-  // keepQueue variant retain its slot.)
+  // main()'s "finally" also runs on the way out, but demote+release HERE first so the HANDOFF the
+  // agent reads is already mutex-clean. That finally skips its release when the in-flight SeamExit
+  // says keepQueue, which is what lets the keepQueue variant retain its slot (plan 5736).
   releaseMutexIfHeld(state);
   if (!keepQueue) dequeueQueueIfHeld(state);
   process.stdout.write(`HANDOFF:${code}\n`);
   process.stdout.write(JSON.stringify({ code, reason, state }, null, 2) + '\n');
   emitDoNotClose(code, state); // plan 692: 🔴 close-safety banner — the last line a halt prints
   writeResultSidecar(state, { code, exitCode: L.EXIT[code] }); // plan 665 G4.1: record before exit
-  process.exit(L.EXIT[code]);
+  throw new SeamExit(code, L.EXIT[code], { keepQueue });
+}
+
+// plan 5736: the ONE place a land process exits with a code (the entry's seam and crash paths, the
+// pre-work usage/re-exec returns, and the deadline timer's LAND_TIMEOUT halt, which cannot throw
+// into main() from a timer callback). process.exit also fires the 'exit' listeners that stop the
+// deadline watchdog, which main() skips (`deadline?.disarm()`) on any halt.
+function exitLandProcess(exitCode) {
+  printLandLogLast();
+  process.exit(exitCode);
+}
+
+// plan 6925: the land's log path is its LAST line on every real exit (clean, halted, crashed, timed
+// out), so a land piped into `tail` or `head` still names its full log. The first line stays (it
+// is printed as soon as the tee is installed); `landLogPath` is null in --dry-run and when the
+// scratch folder is unwritable, and then nothing prints. Never throws: a diagnostic line must not
+// change an exit.
+function printLandLogLast() {
+  if (!landLogPath) return;
+  try {
+    process.stdout.write(`Land log: ${landLogPath}\n`);
+  } catch {
+    /* diagnostic only */
+  }
 }
 
 // plan 1605: derive the CANONICAL board/plan slug from a resolved worktree BRANCH name. plan 4066
@@ -899,8 +945,8 @@ function emitSeam(code, reason, state, { keepQueue = false } = {}) {
 // The worktree-resolve test's "canonical slug derivation" cases now import
 // canonicalSlugFromBranch from spine.mjs instead of this file.
 
-// plan 3961 T3.6: changedFiles moved to scripts/coord/land/rebase-sync.mjs (imported
-// back below) — see that file's own header.
+// plan 5729: the branch diff is the land snapshot's (scripts/coord/land/land-snapshot.mjs);
+// the old worktree `origin/master...HEAD` reader (rebase-sync's changedFiles) is deleted.
 
 // plan 3682: a worktree branch must never carry a committed sweep-checkpoint file. The
 // checkpoint (`backend/data/data-pipeline/sweep-checkpoints/<date>.json`) is COMMITTED (not
@@ -950,84 +996,9 @@ export function sweepCheckpointOnWorktreeBranch(wtPath, branch, baseSha = 'origi
   return files.length ? files : null;
 }
 
-// plan 3295: the REVIEW-only seed-only-delta predicate, `git diff --name-only`'s IO shell for
-// L.isSeedOnlyDelta (the pure path-list check lives in done-worktree-lib.mjs, which is
-// fs-/git-free by contract). Lazy + memoized on `<recordedSha>..<currentSha>` the same way
-// rangePatchIdOnce memoizes the patch-id: markerIdentityMatch only ever calls this AFTER both
-// the sha fast path and the patch-id fallback have already failed, so a fresh marker (the
-// overwhelmingly common case) never spawns this git call at all. `.describe()` re-exposes the
-// same cached result with the file count, for the `review-carry:` log line below.
-// The checkout's CONFIGURED seed root (`coord.config.json` → `seedShardDir`, the value every other
-// seed matcher in this spine keys on), honouring main()'s own DW_FAKE_SEED_SHARD_DIR test hook so
-// the two can never disagree about which tree is "seed". Null (a repo with no sharded seed layout)
-// turns the review carry OFF — the same `Boolean(seedShardDir)` posture every seed gate takes in
-// the isolated plan-repo scaffold, and the safe direction here (the strict sha/patch-id rule).
-// plan 4057 defects 1+2: the seed LANE inputs. plan 4066 task 2a: seedLaneInputs moved whole to
-// scripts/coord/land/spine.mjs (imported back above) — see that file's own header for the
-// DW_FAKE_*-leak-hazard history this comment used to carry.
-
-// plan 4057 defect 2: the DW_FAKE_SEED_SHARD_DIR read is `DRY &&`-gated now, exactly like every
-// sibling test hook in this spine (DW_FAKE_INDEX_WRITE, DW_FAKE_REF_LOCK,
-// DW_FAKE_UNPUSHED_MASTER, DW_FAKE_HANDOFF_LAYOUT). It was the one that was
-// not, and it decides which tree counts as "seed" for the review carry — so a leaked value could
-// steer a real land's review-carry classification at a directory the land is not touching. Every
-// key in the cloud-drain env file is exported in every cloud sandbox, which is exactly how a
-// value leaks into a process that never meant to read it. Exported so the gate itself is
-// unit-testable without performing a real land.
-export function resolveSeedShardDir(wtPath) {
-  if (DRY && DRY_FAKES.seedShardDir()) return DRY_FAKES.seedShardDir();
-  try {
-    return loadCoordConfig(wtPath).seedShardDir;
-  } catch {
-    return null;
-  }
-}
-
-// plan 4057 defect 4: the MERGE-BASE twin of resolveSeedShardDir, for the review-carry
-// classification. resolveSeedShardDir reads the BRANCH checkout's coord.config.json — the branch
-// under review therefore gets to choose the value that decides which of its own files count as
-// "seed", and so whether its diff is seed-only and may CARRY a stale review marker forward
-// instead of being re-reviewed. Widening `seedShardDir` on the branch would let arbitrary changes
-// classify as seed-only and skip the review gate. The classification is read from the merge base
-// with origin/master instead: config the branch has not modified reads identically, and a branch
-// that DID modify it is judged by the value master already agreed to.
-//
-// The value is run through `normalizeConfig` (gpt-review r1 e31197/b6c3cf/1c309b/60fd02): a
-// committed `seedShardDir` spelled with backslashes or a trailing slash is normalized by every
-// other reader in this spine, and a raw `JSON.parse` result is not — so `isSeedOnlyDelta`'s POSIX
-// prefix test could never match git's slash-separated paths, and a genuinely seed-only delta
-// would be classified non-seed and the land blocked for an unnecessary fresh review.
-//
-// It calls `normalizeConfig` directly rather than the `loadCoordConfigAtOrigin` seam, even though
-// that seam pairs the same read with the same normalization (gpt-review r2 740569/871146/a8417f/
-// da280a/1f4276/dc0bda — six finders, independently). That seam falls back to the LOCAL read when
-// coord.config.json is absent at the requested sha, which here means the BRANCH's own config: a
-// branch whose merge base predates the file could add one naming `seedShardDir: "scripts"`, have
-// its own `scripts/**` changes classified seed-only, and carry a stale review marker past the
-// review gate — precisely the hole this function exists to close, reintroduced through the
-// fallback. An absent config at the merge base is therefore null (carry OFF), never the branch's.
-//
-// Under --dry-run this defers to resolveSeedShardDir entirely (gpt-review r1 1604ec/0fc1f9): DRY
-// stubs `run`, so reaching for git here would both emit a stray `DRY git …` trace line into the
-// output the parity goldens pin AND resolve no sha, silently turning the review carry off in every
-// dry-run. The dry-run path keeps exactly the behaviour it had before this function existed.
-//
-// EVERY failure — no merge base, no config at that commit, unreadable, unparseable — yields null,
-// which turns the review carry OFF. That is the safe direction (the strict sha/patch-id rule
-// stands and the marker is simply not carried), the same posture as resolveSeedShardDir's own
-// catch, and the reason this function can treat "absent" and "broken" identically instead of
-// needing to tell them apart.
-export function resolveSeedShardDirAtMergeBase(wtPath) {
-  if (DRY) return resolveSeedShardDir(wtPath);
-  try {
-    const base = run('git', ['-C', wtPath, 'merge-base', 'origin/master', 'HEAD']).trim();
-    if (!base) return null; // no sha to pin against — never fall back to the branch's own config
-    const raw = run('git', ['-C', wtPath, 'show', `${base}:coord.config.json`]);
-    return normalizeConfig(JSON.parse(raw)).seedShardDir ?? null;
-  } catch {
-    return null;
-  }
-}
+// plan 5742 B1: resolveSeedShardDir and its merge-base twin (the REVIEW-only seed-only carry's
+// seed root, plan 3295 / plan 4057 defects 2+4) are gone with that carry: the review record's key
+// covers reviewable paths only, so nothing reads a seed root to decide review currency.
 
 // plan 1300: the sharded-layout analogue of the retired monolith-ref seed reader (deleted,
 // plan 3078; its replacement MONOLITH_RESURRECTED refusal was retired by plan 5390)
@@ -1035,11 +1006,33 @@ export function resolveSeedShardDirAtMergeBase(wtPath) {
 // (status-flip / price-trust / chains + paged-record wiki checkpoint). Those gates
 // compare base↔head PER RECORD ID (statusFlipSeam / changedPriceClinics /
 // pagedClinicChanged all map by id), so a view holding ONLY the records whose shard
-// files are in the diff is semantically identical to the full corpus — an unchanged
-// record contributes nothing on either side — and costs a handful of `git show`s
-// instead of assembling ~2k shards at a ref. chains[] is read only when chains.json
-// itself changed; unchanged ⇒ both sides see [] ⇒ chainsChanged stays false.
-function readShardGateViews(wtPath, baseRef, changed, seedShardDir, shardIdPattern) {
+// files are in the diff is semantically identical to the full corpus: an unchanged
+// record contributes nothing on either side. chains[] is read only when chains.json
+// itself changed.
+// Plan 6952 reads each pinned side with one tree listing per argv slice and one
+// `cat-file --batch` per 256 objects. The base is the snapshot's merge-base and
+// the head is its pushed tip. The tree lookup still decides absence (plan 5729).
+// Read failures throw with the path so the context can report PREFLIGHT_FAIL.
+function shardViewGit(wtPath) {
+  return (args, opts = {}) =>
+    execFileSync('git', ['-C', wtPath, ...args], {
+      encoding: 'utf8',
+      maxBuffer: GIT_MAXBUFFER,
+      env: gitEnv(),
+      timeout: landSyncTimeout(),
+      ...opts,
+    });
+}
+
+export function readShardGateViews(
+  wtPath,
+  baseSha,
+  headSha,
+  changed,
+  seedShardDir,
+  shardIdPattern,
+  { git: gitRun = shardViewGit(wtPath) } = {},
+) {
   // One layout encoding for all gates: L.shardFileRx (plan-1300 review finding 9).
   // plan 3960 review fix: `shardIdPattern` (cfg.shardIdPattern) now reaches this reader too — a
   // configured non-default pattern used to recognize a changed custom shard only in seedScopeOf's
@@ -1051,32 +1044,88 @@ function readShardGateViews(wtPath, baseRef, changed, seedShardDir, shardIdPatte
   const shardPaths = changed.filter((f) => shardRx.test(f));
   const chainsPath = `${seedShardDir}/chains.json`;
   const chainsInDiff = changed.includes(chainsPath);
-  const readAt = (ref, p) => {
-    try {
-      return JSON.parse(
-        ref === 'WORKTREE'
-          ? readFileSync(`${wtPath}/${p}`, 'utf8')
-          : run('git', ['-C', wtPath, 'show', `${ref}:${p}`]),
-      );
-    } catch {
-      return null; // added-at-head (no base version) / deleted-at-head — absent from that side
+  const wanted = chainsInDiff ? [...shardPaths, chainsPath] : shardPaths;
+  const view = (sha) => {
+    if (!wanted.length) return { records: [], chains: [] };
+    const tip = String(sha).slice(0, 9);
+    const cannotRead = (path, reason, suffix = '') => {
+      const text = String(reason?.stderr || reason?.message || reason).trim();
+      return new Error(`seed gate view: cannot read ${path} at ${tip}: ${text}${suffix}`);
+    };
+    const wantedSet = new Set(wanted);
+    const listed = listTreeEntries(
+      (args) => {
+        try {
+          return gitRun(args, { stdio: 'pipe' });
+        } catch (error) {
+          const sliceLength = args.slice(4).length;
+          throw cannotRead(
+            args[4] ?? wanted[0],
+            error,
+            ` (ls-tree slice of ${sliceLength} paths starting at this path)`,
+          );
+        }
+      },
+      sha,
+      wanted,
+    );
+    const byPath = new Map(
+      listed.filter((entry) => wantedSet.has(entry.path)).map((entry) => [entry.path, entry]),
+    );
+    const entries = [];
+    const pathByObject = new Map();
+    for (const path of wantedSet) {
+      const entry = byPath.get(path);
+      if (!entry) continue;
+      if (entry.type !== 'blob') throw cannotRead(path, `expected a blob, found ${entry.type}`);
+      entries.push(entry);
+      if (!pathByObject.has(entry.sha)) pathByObject.set(entry.sha, path);
     }
-  };
-  const view = (ref) => {
+
+    let blobs;
+    let firstPathInBatch;
+    try {
+      blobs = readBlobBuffers(
+        (args, opts) => {
+          const [firstSha] = opts.input.toString('ascii').split('\n', 1);
+          firstPathInBatch = pathByObject.get(firstSha);
+          return gitRun(args, { stdio: 'pipe', ...opts });
+        },
+        entries.map((entry) => entry.sha),
+      );
+    } catch (error) {
+      const namedShas = String(error?.message ?? error).match(
+        /\b[0-9a-f]{40}(?:[0-9a-f]{24})?\b/gi,
+      );
+      const failedPath = namedShas
+        ?.map((objectSha) => pathByObject.get(objectSha.toLowerCase()))
+        .find(Boolean);
+      if (failedPath) throw cannotRead(failedPath, error);
+      throw cannotRead(firstPathInBatch, error, ' (batch starting at this path)');
+    }
+
+    const parsed = new Map();
+    for (const [index, { path, sha: objectSha }] of entries.entries()) {
+      const blob = blobs[index];
+      if (blob === null) throw cannotRead(path, `missing git object ${objectSha}`);
+      try {
+        parsed.set(path, JSON.parse(blob.toString('utf8').trim()));
+      } catch (error) {
+        throw new Error(`seed gate view: ${path} at ${tip} is not JSON: ${error.message}`);
+      }
+    }
     const records = [];
     for (const p of shardPaths) {
-      const c = readAt(ref, p);
+      const c = parsed.get(p);
       if (c) records.push(c);
     }
-    return { records, chains: (chainsInDiff && readAt(ref, chainsPath)) || [] };
+    return { records, chains: (chainsInDiff && parsed.get(chainsPath)) || [] };
   };
-  return { base: baseRef ? view(baseRef) : null, head: view('WORKTREE') };
+  return { base: view(baseSha), head: view(headSha) };
 }
 
-// plan 3961 T3.6: mergeBaseRef moved to scripts/coord/land/rebase-sync.mjs — see that file's own
-// header. Plan 4042 (T1 tail): its one remaining call site in this file (the SEED GATE VIEWS
-// block) moved to land-gate-seed.mjs's `runSeedGateViewsContextExtra`, which imports this name
-// directly from rebase-sync.mjs instead, so it is no longer imported back into this file at all.
+// plan 5729: the old merge-base reader (its swallowed fetch, its null contract) is deleted; the seed gate
+// views read the land snapshot's pinned base (land-gate-seed.mjs's runSeedGateViewsContextExtra).
 
 // plan 3961 T3.6: tryRebase, the sync-skip primitives (SYNC_SKIP_SUBJECTS_SHOWN, SYNC_SITE,
 // trySkipSync, logSyncSkipped), the land-prep/land-spec scratch-marker quartet
@@ -1119,13 +1168,6 @@ function clearLandAttempt(main, slug) {
 // dequeueForRework) moved to scripts/coord/land/queue.mjs (queueStatusView imported back below;
 // dequeueForRework's last caller here followed it into the core at plan 4042, so this file no
 // longer imports it at all) — see that file's own header.
-
-// plan 4042 (D-M15): emitReworkHaltWithRelease moved to scripts/coord/land/preflight.mjs and is
-// imported back for phasePreflight's own call site (the review marker — its
-// status-flip/conclusion-review/wiki-checkpoint siblings moved to land-gate-seed.mjs in the
-// D-A tail, which imports this same name directly from that module too). Its body reached
-// nothing spine-resident, so it never needed a dependency-container hop — see that file's own
-// header.
 
 // plan 3961 T3.6b: holdOnResumeGraft and holdOnGraftPayload moved to
 // scripts/coord/land/lane-merge.mjs (module-private there — their only caller, phaseLaneMerge,
@@ -1211,10 +1253,13 @@ function recoverLandedMergeSha(MAIN, branch) {
  * spine-internal helper a project step uses has to arrive as a parameter. Memoized: one bag per
  * process. plan 5282: the gate members (the chunk-cap, ledger, pass-cache, test-queue, build,
  * battery and price-trust helpers) are gone with the gates; what is left is what the deploy step,
- * the close-out extras and the seed-views context extra read (each factory's own
- * SPINE_MEMBERS_* list, checked by requireSpine at registration time).
+ * the close-out extras and the seed-views context extra read (each
+ * factory's `spine` parameter, typed as registry.mjs's `SpineBag` — plan 5740 retired the per-factory
+ * SPINE_MEMBERS_* lists and their requireSpine check).
  */
+/** @type {import('./coord/land/registry.mjs').SpineBag | null} */
 let SPINE_BAG = null;
+/** @returns {import('./coord/land/registry.mjs').SpineBag} */
 function spineBag() {
   if (!SPINE_BAG) {
     SPINE_BAG = Object.freeze({
@@ -1222,7 +1267,6 @@ function spineBag() {
       run,
       stepLog,
       emitSeam,
-      changedFiles,
       // plan 4042 (T1 tail, land-gate-seed.mjs's SPINE_MEMBERS_SEED_GATE): the seed-gate-views
       // contextExtras entry's own reader — it lives, unexported, in this file.
       readShardGateViews,
@@ -1240,21 +1284,26 @@ function spineBag() {
  * land.worldClaimFields`) as a parameter rather than reading a hardcoded constant. Was previously
  * registered by this module's own (now-deleted) `vetappLandSeamEntries()` under
  * `where: 'spine (vetapp, pre-T2)'` — see the § landRegistries() header above for the history.
+ *
+ * @returns {import('./coord/land/seams-core.mjs').CoreSeamImpls}
  */
 function coreSeamImpls() {
   return {
-    review: { check: (c) => seamResult(L.reviewSeam(c.changed, c.recordedVerdict)) },
+    // plan 5742 B1: both read the land's ONE review-record read (`c.reviewRecord`, preflight.mjs
+    // recordedReviewRecord): the review seam its current verdict (and, for the reason, the stale
+    // record's facts); the findings gate the current record's findings. Currency is decided once.
+    review: {
+      check: (c) =>
+        seamResult(
+          L.reviewSeam(c.changed, c.recordedVerdict, {
+            stale: staleReviewRecordFacts(c.reviewRecord),
+          }),
+        ),
+    },
     findings: {
       check: (c) =>
         seamResult(
-          L.findingsGate(
-            c.recordedVerdict,
-            c.record,
-            c.headSha,
-            c.planExists,
-            c.headPatchId,
-            c.seedOnlyDelta,
-          ),
+          L.findingsGate(c.reviewRecord?.current ? c.reviewRecord.record : null, c.planExists),
         ),
     },
     // plan 4056 (the seam fold): the one CORE-registered adopter of the three new landSeams
@@ -1262,16 +1311,15 @@ function coreSeamImpls() {
     // `runStatusFlipAndConclusionReviewGates`; they are declared here instead, and
     // `runLandSeamStep` runs them. The guard is verbatim — the same
     // !DRY/!alreadyLanded/shardsInDiff outer condition the wrapper shared with status-flip, PLUS
-    // the handoff-layout condition only this seam carried (its marker can live ONLY in a session
-    // entry, so a 'single'-layout consumer could never satisfy it and the gate would be
-    // unwinnable).
+    // the handoff-layout condition only this seam carried. Verdicts now live on coord/reviews;
+    // the layout condition remains to preserve which consumers run this gate.
     conclusion: {
       applies: (_diff, c) =>
         !c.DRY && !c.alreadyLanded && c.shardsInDiff && c.handoffLayout === 'sessions',
       seamCode: L.SEAM.CONCLUSION_REVIEW,
       markerFamily: {
         key: 'conclusion',
-        lookup: (c) => recordedConclusionVerdict(c.MAIN, c.slug, c.wtPath, c.handoffLayout),
+        lookup: (c) => recordedConclusionVerdict(c.MAIN, c.slug, c.wtPath, c.state),
         recorder: 'record-conclusion.mjs',
       },
       check: (c) =>
@@ -1286,6 +1334,37 @@ function coreSeamImpls() {
             c.seedLaneFile,
           ),
         ),
+    },
+    acceptance: {
+      applies: (_diff, c) => !c.DRY && !c.alreadyLanded,
+      seamCode: 'ACCEPTANCE_CHECK',
+      check: (c) => {
+        const outcome = readAcceptanceOutcome(c.MAIN, c.slug, c.wtPath, c.state);
+        c.state.acceptance = outcome;
+        if (outcome.status === 'current') {
+          const { counts, verdict, notMet, unplannedFiles, shardChangeCount } = outcome;
+          const summary = verdict === 'NOTHING-TO-COMPARE' ? 'nothing to compare against' : verdict;
+          console.log(
+            `acceptance-check: ${summary} — ${counts.met} met, ${counts.notMet} not met, ` +
+              `${counts.cannotTell} cannot tell from the branch; ${unplannedFiles} unplanned files; ` +
+              `${shardChangeCount} shard changes`,
+          );
+          for (const { label, planId, answer, text } of notMet) {
+            const shortText = text.replace(/\s+/g, ' ').trim();
+            console.log(
+              `acceptance-check: ${label} (plan ${planId}) — ${answer}: ` +
+                (shortText.length > 160 ? `${shortText.slice(0, 157)}…` : shortText),
+            );
+          }
+        } else if (outcome.status === 'stale') {
+          console.log(`acceptance-check: stale (${outcome.staleBecause.join(', ')})`);
+        } else if (outcome.status === 'fault') {
+          console.error(`acceptance-check: could not read record or plan: ${outcome.error}`);
+        } else {
+          console.log('acceptance-check: missing');
+        }
+        return seamResult(null);
+      },
     },
   };
 }
@@ -1312,6 +1391,20 @@ const LAND_PLUGIN = await importOptional(
   new URL('./project/land-plugin.mjs', import.meta.url),
   () => import('./project/land-plugin.mjs'),
 );
+// plan 5740 S1: the ONE bag check kept on purpose. The public coord kit promises this seam to
+// repos whose plugin the typecheck never sees, so the loaded module is checked here, at the
+// boundary (it exports landPlugin(); its result carries only the four points and
+// containerGroups). Everything behind this line trusts the types.
+const callLandPlugin = LAND_PLUGIN
+  ? checkPluginModule(LAND_PLUGIN, 'scripts/project/land-plugin.mjs', {
+      markerFamilyKeys: Object.keys(L.MARKER_FAMILIES),
+    })
+  : null;
+// plan 5740: the plugin's registrations, built ONCE per process (it used to be built twice — at
+// the container bind and again per registry build). Assigned at the bind below, before any land
+// phase reads it; every entry is a stateless closure over the memoized spine bag.
+/** @type {import('./coord/land/registry.mjs').LandPluginResult | null} */
+let LAND_PLUGIN_RESULT = null;
 
 // plan 4096 T1/S9: the body of landRegistries(), as a synchronous builder — nothing in it awaits
 // (the project plugin is loaded ONCE at boot, before bindLandDeps).
@@ -1321,9 +1414,9 @@ function landRegistriesSync(mainDir, wtPath = null) {
   const hit = LAND_REGISTRY_CACHE.get(key);
   if (hit) return hit;
   // plan 4096 T1: the project's registrations come from the optional plugin (LAND_PLUGIN, loaded
-  // above); absent, the core rosters stand alone. Called per build, so each registry gets freshly
-  // constructed entries exactly as the inline factory calls this replaces did.
-  const plugin = LAND_PLUGIN ? LAND_PLUGIN.landPlugin(spineBag) : null;
+  // above); absent, the core rosters stand alone. plan 5740: built once per process
+  // (LAND_PLUGIN_RESULT); the registry merges them with the core's by `order`.
+  const plugin = LAND_PLUGIN_RESULT;
   const built = buildRegistries({
     landSeams: [
       // core: review-marker (2.5), findings-open (2.55), conclusion-review (2.672 — joined at
@@ -1377,8 +1470,8 @@ function landRegistriesSync(mainDir, wtPath = null) {
 // is written before any land reaches these readers.
 // plan 4021: the cache holds the whole resolution CHAIN, `{ sf, older }` — `sf` the newest owned
 // entry (the write target, what findSessionFile has always returned) and `older` the remaining
-// anchored candidates NEWEST-first, which only the per-family marker READS consult
-// (markerSourceEntry). Legacy / single-layout / DRY resolutions have no older entries.
+// anchored candidates NEWEST-first, retained for session ownership resolution.
+// Legacy / single-layout / DRY resolutions have no older entries.
 // plan 4021 review round 3 (6b4c33): the path is stable for a run, but the CHAIN is not — a
 // freshen or retry that fetches a newer claim entry changes which entry is newest. The chain is a
 // pure function of the two refs it greps, so the cache key carries their tips and any ref move
@@ -1482,11 +1575,13 @@ function findSessionFileUncached(MAIN, slug, paths, onRefused = () => {}) {
   return chain || none;
 }
 
-// best-effort; a failure is recorded, never thrown.
+// best-effort; a failure is recorded, never thrown. A seam halt is not a failure: it passes
+// through untouched (plan 5736).
 function tryStep(state, label, fn) {
   try {
     return fn();
   } catch (e) {
+    if (isSeamExit(e)) throw e;
     (state.teardownErrors ||= []).push(`${label}: ${e.message || e}`);
     return null;
   }
@@ -1790,7 +1885,7 @@ function pruneCloudDiskHeadroom(MAIN, keep) {
 // Read the "Carry-forward" / "What's left" bullets from this session's handoff
 // entry. Empty (→ no ambiguity) when not found; disposition-named bullets
 // auto-execute, bare ones raise CARRYFORWARD_AMBIGUOUS (classifyCarryForwards).
-function readCarryForwards(wtPath, state) {
+function readSessionCarryForwards(wtPath, state) {
   // test-only hook (mirrors DW_FAKE_DIFF): `|`-separated bullets so the dry-run can
   // exercise the close-out carry-forward classify + mint without a scratch handoff.
   // Honoured ONLY under --dry-run (like DW_FAKE_INDEX_WRITE) — a leaked env
@@ -1854,9 +1949,35 @@ function readCarryForwards(wtPath, state) {
         return [];
       }
     }
-    const m = txt.match(/##\s*(Carry-forward|What'?s left|Remaining)[\s\S]*?(?=\n##\s|$)/i);
-    if (!m) return [];
-    return m[0].split('\n').filter((l) => /^\s*[-*]\s+/.test(l));
+    // plan 6574: the shared fence-aware scanner (carryForwardSections), never a regex of its own.
+    // First level-2 section, else the first deeper one (a nested `### Remaining ...` never wins
+    // over the real level-2 section).
+    const lines = txt.split('\n').map((l) => l.replace(/\r$/, ''));
+    const fenced = scanFences(lines).map((f) => f.fence || f.inFence);
+    const sections = L.carryForwardSections(lines, fenced);
+    const section = sections.find((x) => x.level === 2) ?? sections[0];
+    if (!section) return [];
+    // plan 6460: dash/star items are returned as before; a numbered item is returned (as a `- `
+    // bullet) only when it names a disposition. A bare numbered item is warned once, never sent
+    // to the ambiguity gate (the plan-body reader's plan-5897 D4 treatment).
+    const { items, numbered, isNumbered } = L.carryForwardSectionItems(lines, fenced, section);
+    const bareNumbered = L.classifyCarryForwards(numbered).ask.length;
+    if (bareNumbered > 0) {
+      // plan 6574: the land report names what nobody owns (stderr is read by nobody in a drain).
+      state.unownedFollowUps = {
+        sessionNumbered: bareNumbered,
+        bodySection: 0,
+        bodyOtherHeadings: 0,
+      };
+      process.stderr.write(
+        `done-worktree: WARNING — the session hand-off entry's Carry-forward list has ` +
+          `${bareNumbered} numbered item(s) with no disposition (→ open new plan / shipped in / ` +
+          `won't fix / folded into / already); they are NOT minted or gated. Add a disposition ` +
+          `if one is a real follow-up.\n`,
+      );
+    }
+    // A numbered item is kept iff the shared classifier puts it in `auto` (no second regex).
+    return items.filter((l, i) => !isNumbered[i] || L.classifyCarryForwards([l]).auto.length > 0);
   } catch (e) {
     // review-fix round 3 (finding d39244): this used to be a bare `catch { return []; }`,
     // swallowing ANY unexpected throw from this whole block — resolveMain() failing,
@@ -1881,6 +2002,218 @@ function readCarryForwards(wtPath, state) {
   }
 }
 
+// plan 5897 (review round 4): the body and the session entry are never matched by TEXT. Three
+// rounds of normalised-text dedup each traded one wrong merge for another (a restated bullet
+// minting twice, two distinct follow-ups collapsing to one, a body-only `(seed)` hint lost). The
+// rule is now structural: when the session hand-off entry names ANY `→ open new plan` bullet,
+// the session entry governs the mints and body mint bullets are skipped (warned) — exactly
+// master's behaviour, which reads only the session entry. When it names none, the body's mint
+// bullets are used verbatim. So a follow-up can never mint twice across the two sources, and the
+// only thing ever skipped is what master skips already. Non-mint body records mint nothing and
+// are merged, skipping an exact (trimmed) repeat of a session bullet.
+const cfIsMint = (b) => L.carryForwardMints([b]).length > 0;
+
+// plan 6574: the plan BODY's carry-forward sections are found by the shared scanner
+// (L.carryForwardSections): every level-2 section, fence-aware. Body items are never gated.
+function bodyScan(lines) {
+  const fenced = scanFences(lines).map((f) => f.fence || f.inFence);
+  const sections = L.carryForwardSections(lines, fenced).filter((x) => x.level === 2);
+  return { fenced, sections };
+}
+
+// plan 6496: items a plan body carries under OTHER headings (plan 5902 carried 49 items under
+// dated level-3 headings "... their open items are carried here", which the exact section above
+// never reads). A level-2+ heading whose text holds one of CARRIED_PHRASE_RX, or a level-3+
+// heading that is exactly one of the three section names, opens a block running to the next
+// heading of the same or a higher level. PRINT-ONLY: these items are never minted and never gated
+// (a land halt on them would be a new land-time blocking step, and plan 5897 D4 ruled that
+// plan-body prose never halts a land). Headings inside the exact section, inside an already-open
+// block, or inside a fenced code block are skipped.
+// plan 6574: `carried over` / `still owed` / `carried forward` open a block only at the START of a
+// title (a mid-title phrase such as "Acceptance, carried over from plan N" is inherited content).
+const CARRIED_ANYWHERE_RX = /carried here|open items are carried/i;
+const CARRIED_START_RX = /^(?:carried[- ](?:forward|over)|still owed)(?![\w-])/i;
+const CF_NAME_RX =
+  /^(?:Carry-forwards?|What['\u2019]?s left|Remaining)(?![\w'\u2019-])(?:[ \t]*(?:[(\u2014\u2013:\-].*)?)?$/i;
+const MD_HEADING_RX = /^(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/;
+
+/**
+ * plan 6496: carried blocks of a plan body outside its exact Carry-forward section. Pure.
+ * @param {string|null|undefined} text
+ * @returns {{ heading: string, bullets: string[] }[]} only blocks with at least one item
+ */
+export function planBodyCarriedBlocks(text) {
+  const lines = String(text ?? '')
+    .split('\n')
+    .map((l) => l.replace(/\r$/, ''));
+  const { fenced, sections } = bodyScan(lines);
+  const inSection = (i) => sections.some((x) => i >= x.start && i < x.end);
+  // Prose lines: outside fenced code (the shared fence scanner) and outside the level-2
+  // sections (read by planBodyCarryForwards already).
+  const prose = new Array(lines.length).fill(false);
+  const headings = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (fenced[i] || inSection(i)) continue;
+    prose[i] = true;
+    const m = MD_HEADING_RX.exec(lines[i]);
+    if (m) headings.push({ i, level: m[1].length, title: m[2] });
+  }
+  const blocks = [];
+  let coveredUntil = -1;
+  for (let h = 0; h < headings.length; h++) {
+    const { i, level, title } = headings[h];
+    if (i < coveredUntil) continue;
+    // Level 1 is the plan's own title, never a carried block (it would run to EOF).
+    const opens =
+      (level >= 2 && (CARRIED_ANYWHERE_RX.test(title) || CARRIED_START_RX.test(title))) ||
+      (level >= 3 && CF_NAME_RX.test(title));
+    if (!opens) continue;
+    // The exact section's own heading ends no block here (it is not in `headings`), so the
+    // section's lines are dropped by `prose` instead.
+    const next = headings.slice(h + 1).find((x) => x.level <= level);
+    const end = next ? next.i : lines.length;
+    coveredUntil = end;
+    const body = [];
+    for (let k = i + 1; k < end; k++) if (prose[k]) body.push(lines[k]);
+    const { items } = L.carryForwardItemLines(body);
+    if (items.length) blocks.push({ heading: lines[i].trim(), bullets: items });
+  }
+  return blocks;
+}
+
+/**
+ * plan 5897: the bullets of a plan BODY's Carry-forward section, split by whether they name a
+ * disposition. Pure. Only `decided` bullets may feed the close-out (D4: a bare body bullet is
+ * prose never written for the ambiguity gate, so it is warned, never gated).
+ * @param {string|null|undefined} text
+ * @returns {{ hasSection: boolean, decided: string[], bare: string[] }}
+ */
+export function planBodyCarryForwards(text) {
+  const lines = String(text ?? '')
+    .split('\n')
+    .map((l) => l.replace(/\r$/, ''));
+  const { fenced, sections } = bodyScan(lines);
+  if (!sections.length) return { hasSection: false, decided: [], bare: [] };
+  // A numbered item is rewritten to a `- ` bullet by the shared item reader (plan 6460), so the
+  // classifier and the minted plan title never keep its `1. ` prefix.
+  const bullets = sections.flatMap((x) => L.carryForwardSectionItems(lines, fenced, x).items);
+  const { auto, ask } = L.classifyCarryForwards(bullets);
+  return { hasSection: true, decided: auto, bare: ask };
+}
+
+// Default plan-body read: the plan STORE snapshot (never a MAIN disk path — MAIN's plan folders
+// are a generated read-only view), keyed by the id parsed from the slug.
+function readPlanBodyFromStore(planId) {
+  const snapshot = readPlanSnapshot(resolveMain());
+  const plan = snapshot.readPlan(planId);
+  if (!plan) return null;
+  return plan.text ?? snapshot.io.read(plan.path);
+}
+
+/**
+ * Carry-forward bullets for the close-out: the session hand-off entry first (unchanged), then
+ * the plan body's Carry-forward section — ONLY bullets that name a disposition; body
+ * `→ open new plan` bullets are used only when the session entry names none (see cfIsMint). Warns (never gates) on bare body bullets and
+ * on a body section the session entry does not mirror. `seams` injects both reads for tests.
+ * @param {string|null} wtPath
+ * @param {{ slug: string, teardownErrors?: string[], unownedFollowUps?: { sessionNumbered: number, bodySection: number, bodyOtherHeadings: number }, bodyMintsSkipped?: number, bodyFollowUpsUnread?: string }} state
+ * @param {{ readSession?: Function, readPlanText?: (planId: string) => string|null }} [seams]
+ */
+export function readCarryForwards(wtPath, state, seams = {}) {
+  // plan 6574: the three report fields exist only when there is something to say and never add
+  // up across calls, so clear them before the session reader may set one.
+  if (state) {
+    delete state.unownedFollowUps;
+    delete state.bodyMintsSkipped;
+    delete state.bodyFollowUpsUnread;
+  }
+  const session = (seams.readSession ?? readSessionCarryForwards)(wtPath, state);
+  if (DRY) return session; // DW_FAKE_CARRYFORWARDS / dry runs read no plan store
+  try {
+    const planId = L.planIdForSlug(state?.slug);
+    if (!planId) return session;
+    const text = (seams.readPlanText ?? readPlanBodyFromStore)(planId);
+    const body = planBodyCarryForwards(text);
+    // plan 6496: print (never mint, never gate) items carried under other headings.
+    const carried = planBodyCarriedBlocks(text);
+    const noteUnowned = (key, n) => {
+      if (!(n > 0) || !state) return;
+      state.unownedFollowUps ||= { sessionNumbered: 0, bodySection: 0, bodyOtherHeadings: 0 };
+      state.unownedFollowUps[key] = n;
+    };
+    noteUnowned('bodySection', body.bare.length);
+    // A printed item is unowned unless it records a decision (`→ shipped in`, `→ folded into`).
+    noteUnowned(
+      'bodyOtherHeadings',
+      carried.reduce((a, b) => {
+        // Printed items are never minted, so a `→ open new plan` item here has no owner either.
+        const { auto, ask } = L.classifyCarryForwards(b.bullets);
+        return a + ask.length + L.carryForwardMints(auto).length;
+      }, 0),
+    );
+    if (carried.length) {
+      const n = carried.reduce((a, b) => a + b.bullets.length, 0);
+      process.stderr.write(
+        `done-worktree: WARNING — plan ${planId}'s body carries ${n} item(s) under ` +
+          `${carried.length} heading(s) outside a level-2 "## Carry-forward" section; they are ` +
+          `NOT minted or gated. Give each an owner (a plan, a ledger line, or "not doing this") ` +
+          `or move it under "## Carry-forward" with a disposition:\n` +
+          carried
+            .map((b) => `  ${b.heading}\n` + b.bullets.map((x) => `    ${x.trim()}\n`).join(''))
+            .join(''),
+      );
+    }
+    if (!body.hasSection) return session;
+    if (body.bare.length) {
+      process.stderr.write(
+        `done-worktree: WARNING — plan ${planId}'s body Carry-forward section has ` +
+          `${body.bare.length} bullet(s) with no disposition (→ open new plan / shipped in / ` +
+          `won't fix / folded into / already); they are NOT minted or gated. Add a disposition ` +
+          `if one is a real follow-up:\n` +
+          body.bare.map((x) => `    ${String(x).trim()}\n`).join(''),
+      );
+    }
+    if (!session.length) {
+      process.stderr.write(
+        `done-worktree: NOTE — plan ${planId}'s body has a Carry-forward section but the ` +
+          `session hand-off entry has no Carry-forward bullets; body bullets with a disposition ` +
+          `are used.\n`,
+      );
+    }
+    const sessionMints = session.some(cfIsMint);
+    const seen = new Set(session.map((b) => String(b).trim()));
+    const merged = [...session];
+    let skippedMints = 0;
+    for (const b of body.decided) {
+      if (cfIsMint(b)) {
+        if (sessionMints) {
+          skippedMints++;
+          continue;
+        }
+      } else if (seen.has(String(b).trim())) continue;
+      seen.add(String(b).trim());
+      merged.push(b);
+    }
+    if (skippedMints) {
+      if (state) state.bodyMintsSkipped = skippedMints;
+      process.stderr.write(
+        `done-worktree: NOTE — plan ${planId}'s body Carry-forward section has ${skippedMints} ` +
+          `→ open new plan bullet(s) that were NOT minted: the session hand-off entry governs ` +
+          `because it names its own → open new plan bullet(s). Move a missing follow-up into the ` +
+          `session entry if it is not already there.\n`,
+      );
+    }
+    return merged;
+  } catch (e) {
+    const msg = `readCarryForwards: plan-body read failed: ${e?.message || e}`;
+    (state.teardownErrors ||= []).push(msg);
+    state.bodyFollowUpsUnread = msg; // plan 6574: its own report line, the teardown entry stays
+    process.stdout.write(msg + '\n');
+    return session;
+  }
+}
+
+LAND_PLUGIN_RESULT = callLandPlugin ? callLandPlugin(spineBag) : null;
 bindLandDeps(
   withProjectGroups(
     {
@@ -1915,7 +2248,7 @@ bindLandDeps(
       dry: DRY_FAKES,
       spine: {
         emitSeam,
-        emitSeamWithMarkerTable,
+        exitLandProcess,
         findSessionFile,
         tryStep,
         resolvePlanRelForSlug,
@@ -1934,12 +2267,11 @@ bindLandDeps(
         landRegistries,
         gitDeltaFiles,
         sweepCheckpointOnWorktreeBranch,
-        resolveSeedShardDirAtMergeBase,
         resolveSessionEntryChain,
         maybeReexecSpineFromMain,
       },
     },
-    LAND_PLUGIN ? LAND_PLUGIN.landPlugin(spineBag).containerGroups : null,
+    LAND_PLUGIN_RESULT?.containerGroups ?? null,
   ),
 );
 // plan 4066 task 0: assert every core module's declared container-read manifest against the REAL
@@ -1963,13 +2295,23 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       /* diagnostic failure must never block a land */
     }
   }
-  main().catch((e) => {
-    try {
-      emitDoNotClose('CRASH', {});
-    } catch {
-      /* never let banner emission mask the original crash */
-    }
-    process.stderr.write(String((e && e.stack) || e) + '\n');
-    process.exit(1);
-  });
+  main().then(
+    // plan 5736: main() resolves an exit code only for a pre-work return (usage refusal, the MAIN
+    // re-exec's child status, --finish-close-out); a clean land resolves undefined and exits 0.
+    (exitCode) => {
+      if (exitCode !== undefined) exitLandProcess(exitCode);
+      else printLandLogLast(); // clean land: plan 6925 last line
+    },
+    (e) => {
+      // plan 5736: a seam halt already printed, released and wrote its sidecar — just exit.
+      if (isSeamExit(e)) return exitLandProcess(e.exitCode);
+      try {
+        emitDoNotClose('CRASH', {});
+      } catch {
+        /* never let banner emission mask the original crash */
+      }
+      process.stderr.write(String((e && e.stack) || e) + '\n');
+      exitLandProcess(1);
+    },
+  );
 }

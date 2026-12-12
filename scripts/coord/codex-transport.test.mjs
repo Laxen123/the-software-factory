@@ -112,6 +112,59 @@ test('ensureCodexBootstrap: an install that leaves codex unrunnable reports runn
   );
 });
 
+// plan 6578: a probe that reports the missing platform package gets a named log line and ONE repair install.
+// Verbatim first line of the real wrapper's error: codex-cli 0.171.0 after `npm install --omit=optional`,
+// captured 2026-11-23 in this plan's reproduction (plan 6578 E5), exit 1.
+const MISSING_TEXT =
+  'Error: Missing optional dependency @openai/codex-linux-x64. Reinstall Codex: npm install -g @openai/codex@latest';
+
+function bootstrapWithProbe(probeResults) {
+  const logs = [];
+  const calls = { install: 0, repair: 0, probe: 0 };
+  const res = transport.ensureCodexBootstrap({
+    env: { MY_AUTH: 'invalid-auth', PATH: '/usr/bin' },
+    platform: 'linux',
+    authEnvVar: 'MY_AUTH',
+    authPath: '',
+    installFn: () => {
+      calls.install++;
+    },
+    repairFn: () => {
+      calls.repair++;
+    },
+    probeFn: () => probeResults[Math.min(calls.probe++, probeResults.length - 1)],
+    prefixFn: () => '/fake/prefix',
+    logFn: (m) => logs.push(m),
+    trustFn: () => ({ wroteTrust: false }),
+  });
+  return { res, logs, calls };
+}
+
+test('ensureCodexBootstrap: a missing platform package is named in the log and repaired once, then probed again', () => {
+  const { res, logs, calls } = bootstrapWithProbe([
+    { ok: false, text: MISSING_TEXT },
+    { ok: false, text: MISSING_TEXT },
+    { ok: true, text: 'codex-cli 1.0.0' },
+  ]);
+  assert.equal(calls.install, 1);
+  assert.equal(calls.repair, 1);
+  assert.equal(calls.probe, 3);
+  assert.equal(res.runnable, true);
+  assert.ok(logs.some((m) => m.includes('@openai/codex-linux-x64') && m.includes('missing')));
+});
+
+test('ensureCodexBootstrap: the repair runs at most once even when codex stays broken', () => {
+  const { res, calls } = bootstrapWithProbe([{ ok: false, text: MISSING_TEXT }]);
+  assert.equal(calls.repair, 1);
+  assert.equal(res.runnable, false);
+});
+
+test('ensureCodexBootstrap: any other probe failure runs no repair', () => {
+  const { calls } = bootstrapWithProbe([{ ok: false, text: 'spawn codex ENOENT' }]);
+  assert.equal(calls.install, 1);
+  assert.equal(calls.repair, 0);
+});
+
 // plan 5588 (review r3): the bootstrap targets the home the spawns will use, seeds the cloud secret
 // ONLY into the default home, and sets up trust in the target home in every case. Driven through the
 // front door: the real account resolution (process env + a temp registry under a temp HOME), the
@@ -325,14 +378,82 @@ function accountFixture({ signedIn = ['work'], registry } = {}) {
   };
 }
 
-test('resolveCodexAccount: unset leaves the env object and argv exactly as they were', () => {
+test('resolveCodexCloudAccount: the configured home wins with every local selector present', (t) => {
+  const f = accountFixture({ signedIn: ['main', 'work'] });
+  t.after(f.cleanup);
+  const envPath = join(f.home, 'switch.env');
+  writeFileSync(envPath, 'CODEX_ACCOUNT=work\n');
+  const saved = { ...process.env };
+  t.after(() => {
+    for (const key of ['CODEX_ACCOUNT', 'CODEX_HOME', 'CODEX_ACCOUNT_ENV_FILE']) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+  process.env.CODEX_ACCOUNT = 'work';
+  process.env.CODEX_HOME = f.folders.work;
+  process.env.CODEX_ACCOUNT_ENV_FILE = envPath;
+  const readFile = (path) => {
+    assert.equal(path, f.registryPath);
+    return JSON.stringify({ accounts: { home: f.folders.main, work: f.folders.work } });
+  };
+  assert.deepEqual(
+    transport.resolveCodexCloudAccount({
+      config: { codexCloudAccount: 'home' },
+      registryPath: f.registryPath,
+      readFile,
+    }),
+    {
+      account: 'home',
+      home: f.folders.main,
+      source: 'cloud-config',
+      args: ['-c', 'cli_auth_credentials_store="file"'],
+    },
+  );
+});
+
+test('resolveCodexCloudAccount: absent setting skips lookup, invalid registry selections name the setting', (t) => {
+  const f = accountFixture();
+  t.after(f.cleanup);
+  const options = { registryPath: f.registryPath, readFile: (path) => readFileSync(path, 'utf8') };
+  assert.equal(
+    transport.resolveCodexCloudAccount({
+      ...options,
+      config: { codexCloudAccount: null },
+      readFile: () => assert.fail('no registry lookup without a configured account'),
+    }),
+    null,
+  );
+  for (const [name, registryPath, reason] of [
+    ['missing', f.registryPath, /unknown Codex account/],
+    ['work', join(f.home, 'missing.json'), /could not be read/],
+    ['main', f.registryPath, /auth\.json does not exist/],
+  ]) {
+    assert.throws(
+      () =>
+        transport.resolveCodexCloudAccount({
+          ...options,
+          registryPath,
+          config: { codexCloudAccount: name },
+        }),
+      (error) =>
+        error instanceof transport.CodexAccountError &&
+        /codexCloudAccount/.test(error.message) &&
+        /coord\.config\.json/.test(error.message) &&
+        reason.test(error.message),
+    );
+  }
+});
+
+test('resolveCodexAccount: unset copies the env and leaves argv unchanged', () => {
   const env = { PATH: '/bin' };
   const res = transport.resolveCodexAccount({
     env,
     fileEnv: {},
     registryPath: '/nonexistent/accounts.json',
   });
-  assert.equal(res.env, env, 'the very same env object, not a copy');
+  assert.deepEqual(res.env, env);
+  assert.notEqual(res.env, env);
   assert.deepEqual(res.args, []);
   assert.equal(res.source, 'unset');
   assert.equal(transport.describeCodexAccount(res), 'codex account: default');
@@ -420,7 +541,7 @@ test('resolveCodexAccount: a missing or malformed registry fails loudly and name
 test('resolveCodexAccount: an explicit CODEX_HOME wins and is left untouched', () => {
   const env = { CODEX_HOME: '/launcher/home', CODEX_ACCOUNT: 'work' };
   const res = transport.resolveCodexAccount({ env, registryPath: '/nonexistent/accounts.json' });
-  assert.equal(res.env, env);
+  assert.deepEqual(res.env, env);
   assert.deepEqual(res.args, []);
   assert.equal(res.source, 'codex-home');
   assert.equal(res.home, '/launcher/home');
@@ -621,7 +742,7 @@ function fakeCodexEcho() {
       "process.stdin.on('data', () => {});\n" +
       "process.stdin.on('end', () => {\n" +
       "  require('fs').writeFileSync(args[args.indexOf('-o') + 1],\n" +
-      '    JSON.stringify({ args, home: process.env.CODEX_HOME ?? null }));\n' +
+      '    JSON.stringify({ args, home: process.env.CODEX_HOME ?? null, keys: [process.env.CODEX_API_KEY ?? null, process.env.OPENAI_API_KEY ?? null], wiki: [process.env.WIKI_RUN ?? null, process.env.WIKI_PUSH ?? null] }));\n' +
       '  process.exit(0);\n' +
       '});\n',
   );
@@ -648,11 +769,19 @@ test('runCodex: an account resolution reaches the child as CODEX_HOME plus the f
       account: 'work',
       home: workHome,
       source: 'process-env',
-      env: { ...process.env, CODEX_HOME: workHome },
+      env: transport.resolveCodexAccount({
+        env: {
+          ...process.env,
+          CODEX_HOME: workHome,
+          CODEX_API_KEY: 'fake',
+          OPENAI_API_KEY: 'fake',
+        },
+      }).env,
       args: ['-c', 'cli_auth_credentials_store="file"'],
     });
     assert.equal(picked.error, undefined, String(picked.error));
     assert.equal(picked.data.home, workHome);
+    assert.deepEqual(picked.data.keys, [null, null]);
     assert.deepEqual(picked.data.args.slice(0, 2), ['-c', 'cli_auth_credentials_store="file"']);
     const { CODEX_HOME: _drop, ...plainEnv } = process.env;
     const plain = await call({
@@ -665,6 +794,43 @@ test('runCodex: an account resolution reaches the child as CODEX_HOME plus the f
     assert.equal(plain.error, undefined, String(plain.error));
     assert.equal(plain.data.home, null);
     assert.equal(plain.data.args[0], '-m', 'no account means argv exactly as before');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runCodex: the wiki parameter labels the child and switches the text loaders off, or removes an inherited switch (plan 6591)', async () => {
+  const dir = fakeCodexEcho();
+  try {
+    const baseEnv = { ...process.env };
+    delete baseEnv.WIKI_RUN;
+    delete baseEnv.WIKI_PUSH;
+    const call = (env, wiki) =>
+      transport.runCodex({
+        codexBin: process.execPath,
+        model: 'fake-model',
+        prompt: 'probe',
+        schemaPath: join(dir, 'schema.json'),
+        outFile: join(dir, 'out.json'),
+        cwd: dir,
+        liveness: false,
+        codexAccount: { account: null, home: null, source: 'unset', env, args: [] },
+        ...(wiki ? { wiki } : {}),
+      });
+    const none = await call(baseEnv);
+    assert.equal(none.error, undefined, String(none.error));
+    assert.deepEqual(none.data.wiki, [null, null], 'no parameter: neither key');
+    const labelled = await call(baseEnv, { run: 'review:angle-A', push: true });
+    assert.deepEqual(labelled.data.wiki, ['review:angle-A', null], 'label only');
+    const off = await call(baseEnv, { run: 'review:reuse', push: false });
+    assert.deepEqual(off.data.wiki, ['review:reuse', 'off'], 'label plus off');
+    const inherited = await call(
+      { ...baseEnv, WIKI_PUSH: 'off', WIKI_RUN: 'parent' },
+      { run: 'review:angle-B', push: true },
+    );
+    assert.deepEqual(inherited.data.wiki, ['review:angle-B', null], 'inherited switch removed');
+    const untouched = await call({ ...baseEnv, WIKI_PUSH: 'off' });
+    assert.deepEqual(untouched.data.wiki, [null, 'off'], 'no parameter leaves the env as given');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -690,4 +856,48 @@ test('runCodex: a bad switch is returned as an error, never thrown and never spa
     else process.env.CODEX_ACCOUNT = saved.account;
     if (saved.home !== undefined) process.env.CODEX_HOME = saved.home;
   }
+});
+
+test('Codex environments strip only API billing keys, with an explicit opt-in and no input mutation', () => {
+  const f = accountFixture();
+  try {
+    for (const selection of [{}, { CODEX_HOME: '/explicit/home' }, { CODEX_ACCOUNT: 'work' }]) {
+      const env = Object.freeze({
+        PATH: process.env.PATH,
+        CODEX_API_KEY: 'fake-codex-key',
+        OPENAI_API_KEY: 'fake-openai-key',
+        OPENAI_BATCH_API_KEY: 'fake-batch-key',
+        ...selection,
+      });
+      const options = { env, fileEnv: {}, registryPath: f.registryPath };
+      const resolved = transport.resolveCodexAccount(options);
+      for (const child of [resolved.env, transport.stripApiKeys(env)]) {
+        assert.equal(Object.hasOwn(child, 'CODEX_API_KEY'), false);
+        assert.equal(Object.hasOwn(child, 'OPENAI_API_KEY'), false);
+        assert.equal(child.OPENAI_BATCH_API_KEY, 'fake-batch-key');
+        assert.notEqual(child, env);
+      }
+      if (selection.CODEX_ACCOUNT) assert.equal(resolved.env.CODEX_HOME, f.folders.work);
+      if (selection.CODEX_HOME) assert.equal(resolved.env.CODEX_HOME, selection.CODEX_HOME);
+      for (const child of [
+        transport.resolveCodexAccount({ ...options, allowApiKey: true }).env,
+        transport.stripApiKeys(env, { allowApiKey: true }),
+      ]) {
+        assert.equal(child.CODEX_API_KEY, 'fake-codex-key');
+        assert.equal(child.OPENAI_API_KEY, 'fake-openai-key');
+        assert.notEqual(child, env);
+      }
+      assert.equal(env.CODEX_API_KEY, 'fake-codex-key');
+      assert.equal(env.OPENAI_API_KEY, 'fake-openai-key');
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('ensureCodexBootstrap: the log names the platform package the probe reported, not a fixed one', () => {
+  const arm = MISSING_TEXT.replace('codex-linux-x64', 'codex-linux-arm64');
+  const { logs } = bootstrapWithProbe([{ ok: false, text: arm }]);
+  assert.ok(logs.some((m) => m.includes('@openai/codex-linux-arm64') && m.includes('missing')));
+  assert.ok(!logs.some((m) => m.includes('@openai/codex-linux-x64')));
 });

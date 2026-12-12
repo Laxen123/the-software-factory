@@ -1,8 +1,9 @@
 import { readFileSync as _readFileSync } from 'node:fs';
+import { scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 // scripts/coord/drain-run.test.mjs — unit tests for the drain driver's deterministic
 // core (plan 231 Phase 2). Pure functions only; the claude -p spawn + git ops
 // are exercised via the dry-run runner in the live smoke, not here.
-
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -17,7 +18,6 @@ import {
   makeClaudeRunner,
   buildClaudeArgs,
   dryRunner,
-  runDrain as runStoredDrain,
   blockedHasShippedWork,
   mintableCarryForwards,
   classifyCarryForwardKinds,
@@ -43,59 +43,50 @@ import {
   MAX_QUARANTINES,
   PAUSE_COST_THRESHOLD_USD,
   readOperatorSpendCeilingUsd,
-  classifyPlanSpend as classifyStoredPlanSpend,
-  // plan 4069 fix round 1 (finding F): the carry-forward stub's --blocked-by text, extracted so
-  // the fix can be tested directly against move-plan.mjs's real gate.
   carryForwardBlockedByText,
-  // review round 2 (R2-1): the frontmatter-safe Blocked-by insertion fallback, exported for a
-  // direct unit test.
   insertBlockedByLine,
 } from './drain-run.mjs';
-import { parsePlanMeta } from './queue-drain.mjs';
+import { parseDrainMeta } from './queue-drain.mjs';
 // plan 4069 fix round 1 (finding F): the real waiting-operator/ entry gate carryForwardBlockedByText
 // must pass — a hand-copied regex here could silently disagree with the actual gate.
 import { assertBlockedByAxisTagOk } from './move-plan.mjs';
 import { extractPlanRefs } from './board-lib.mjs';
-import {
-  ALL_PLAN_FOLDERS,
-  MUTATION_BANNER_LABEL,
-  readFrontmatterScalar,
-} from './build-index-lib.mjs';
-
-// plan 3958: MUTATION_BANNER_LABEL self-resolves to 'SEED-WRITE' in vetapp's real checkout and
-// the public coord-kit's neutral 'DATA-WRITE' default in the built kit — every fixture below that
-// a parser/anchor under test actually READS (not a test title or a comment) must use it instead
-// of the literal 'SEED-WRITE' text, or it silently stops matching in the kit.
-const sw = (s) => s.replaceAll('SEED-WRITE', MUTATION_BANNER_LABEL);
+import { ALL_PLAN_FOLDERS, MUTATION_BANNER_LABEL } from './build-index-lib.mjs';
 // plan 3960 cluster-2/3 review fixes: a REAL isolated repo (a fresh module graph, same
 // precedent as the plan-3960 T3 test) is the only way to prove a coord.config.json VALUE
 // actually reaches drain-run.mjs's config-derived constants — this test file's own
 // already-imported module is vetapp's own unconfigured instance.
 import { spawnSync } from 'node:child_process';
-import { isolatedRepoFactory } from '../test-helpers/isolated-plan-repo.mjs';
 // plan 3961 T3.1b fix-now: a bare Windows path (e.g. under a non-C: drive scratch/worktree
-// root) embedded as an import specifier in a generated probe script throws
-// ERR_UNSUPPORTED_ESM_URL_SCHEME — Node parses the drive letter as a URL scheme. This is the
-// same ambient-machine-state bug class coord-config.test.mjs's plan-3961 T2.7c fix names;
-// `pathToFileURL(...).href` is the fix there and here. Any new probe script written in this
-// file should embed a `pathToFileURL(...).href` specifier too, never a raw fs path.
+// root) embedded as an
 import { pathToFileURL } from 'node:url';
+// ── plan 1312 (2026-07-02 coord audit): F-003 + F-002 origin-backed fixtures ──────────────────
+// F-003's regression survived the suite precisely BECAUSE every board read was DI-seamed —
+// the seam hid that the DEFAULT read was MAIN's stale working-tree copy. These tests use a
+// REAL bare origin + work clone and leave the read path unseamed.
+// `test`/`assert` come from this file's top-of-file imports; only the fixture deps are new.
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { publishPlanMove } from './drain-run.mjs';
+import { BoardInvariantError, assertBoardInvariantsForPending } from './board-write-gate.mjs';
+import { claimPlan, parkCostPausePlan, quarantineBlockedToOperator } from './drain-run.mjs';
 
-const plan = {
-  slug: '203-UI-x',
-  path: 'docs/superpowers/plans/ready/203-UI-x.md',
-  cost: { usd: 0, unknown: false },
-};
-
-// Loop fixtures supply their oracle and worker outcomes. Claim publication is exercised
-// separately with real repositories below, so it must never probe these fake main paths.
-const runDrain = (options) =>
-  runStoredDrain({
-    claim: () => {},
-    parkCostPause: () => {},
-    classifySpend: (plan) => classifyPlanSpend(options.mainDir, plan.path),
-    ...options,
-  });
+import {
+  sw,
+  plan,
+  runDrain,
+  P,
+  scriptedOracle,
+  ok,
+  makeCoordLabelRepo,
+  boardWith,
+  makeCoordRepo,
+  SCRIPTS_DIR_FOR_TEST,
+  mkdtempSync,
+  classifyPlanSpend,
+} from '../test-helpers/drain-run-fixtures.mjs';
 
 // --- buildPlanPrompt ---------------------------------------------------------
 
@@ -113,11 +104,35 @@ test('buildPlanPrompt: instructs the sha-pinned record-review marker after the f
   const p = buildPlanPrompt(plan);
   assert.match(p, /record-review\.mjs <PASS\|NITS\|BUGS-FOUND>/);
   assert.match(p, /AFTER your final commit/);
-  assert.match(p, /\/sonnet-review/);
   // plan 1205: a non-PASS verdict must carry + disposition findings, or the driver land halts
   // at FINDINGS_OPEN with no worker left to clear it.
   assert.match(p, /--findings/);
   assert.match(p, /FINDINGS_OPEN/);
+});
+
+test('local worker prompts use the pickup entry point, cutter install and local review lane', () => {
+  const adoptBranch = 'worktree-203-UI-x';
+  for (const [mode, prompt] of [
+    ['plain', buildPlanPrompt(plan)],
+    ['adopted', buildPlanPrompt({ ...plan, adoptBranch })],
+    ['land-only', buildPlanPrompt({ ...plan, adoptBranch, landOnly: true })],
+    ['continuation', buildContinuationPrompt(plan, 'ce3ce3e4')],
+  ]) {
+    assert.doesNotMatch(prompt, /pnpm install|git worktree add/, mode);
+    assert.match(prompt, /node scripts\/worktree-install\.mjs <worktree>/, mode);
+    assert.ok(
+      prompt.includes(
+        '`coord/skills/pickup-plan/SKILL.md` § "7. Work in the worktree by absolute path"',
+      ),
+      mode,
+    );
+    assert.match(
+      prompt,
+      /run \/gpt-review and fall back to \/claude-review only on Codex transport failure/,
+      mode,
+    );
+    assert.equal(prompt.match(/\/claude-review\b/g)?.length, 1, mode);
+  }
 });
 
 // --- parsePlanResult ---------------------------------------------------------
@@ -202,6 +217,42 @@ test('buildClaudeArgs: extraArgs are appended after the advisor pair', () => {
     if (prevAdvisor === undefined) delete process.env.DRAIN_ADVISOR;
     else process.env.DRAIN_ADVISOR = prevAdvisor;
   }
+});
+
+function withDrainEnv(env, fn) {
+  const prev = { adv: process.env.DRAIN_ADVISOR, mcp: process.env.DRAIN_MCP_CONFIG };
+  process.env.DRAIN_ADVISOR = '';
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [k, v] of [
+      ['DRAIN_ADVISOR', prev.adv],
+      ['DRAIN_MCP_CONFIG', prev.mcp],
+    ]) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+test('buildClaudeArgs (plan 6585): strict MCP, skills kept, no --mcp-config when DRAIN_MCP_CONFIG is unset or empty', () => {
+  for (const value of [undefined, '']) {
+    const args = withDrainEnv({ DRAIN_MCP_CONFIG: value }, () => buildClaudeArgs('x'));
+    assert.ok(args.includes('--strict-mcp-config'));
+    assert.ok(!args.includes('--disable-slash-commands'));
+    assert.ok(!args.includes('--mcp-config'));
+  }
+});
+
+test('buildClaudeArgs (plan 6585): DRAIN_MCP_CONFIG puts --mcp-config <path> directly before --strict-mcp-config', () => {
+  const args = withDrainEnv({ DRAIN_MCP_CONFIG: 'C:/x.json' }, () => buildClaudeArgs('x'));
+  const i = args.indexOf('--mcp-config');
+  assert.ok(i >= 0);
+  assert.deepEqual(args.slice(i, i + 3), ['--mcp-config', 'C:/x.json', '--strict-mcp-config']);
 });
 
 test('dryRunner: no-spend, reports completed without spawning', async () => {
@@ -887,21 +938,6 @@ test('shouldHalt: under all limits → no halt', () => {
 // --- runDrain loop (injected oracle/runner/quarantine seams; no git/spawn) ---
 
 const NOWHERE = '.drain-test-nonexistent'; // loadState → emptyState (path absent)
-const P = (slug, cost = { usd: 0, unknown: false }) => ({
-  slug,
-  path: `docs/superpowers/plans/ready/${slug}.md`,
-  cost,
-});
-function scriptedOracle(plans) {
-  let i = 0;
-  return () => (i < plans.length ? { next: plans[i++] } : { reason: 'empty' });
-}
-const ok =
-  (extra = {}) =>
-  async (p) => ({
-    result: { status: 'completed', slug: p.slug, ...extra },
-    spendUsd: extra.spendUsd ?? 0,
-  });
 
 test('runDrain: phase 3 drains all eligible plans then terminates empty', async () => {
   const r = await runDrain({
@@ -1312,6 +1348,7 @@ test('buildContinuationPrompt: granted checkpoint, resume pushed branch, never l
   const p = buildContinuationPrompt(plan, 'ce3ce3e4');
   assert.match(p, /GRANTED/);
   assert.match(p, /worktree-203-UI-x/);
+  assert.ok(p.includes('`node scripts/cut-worktree.mjs 203-UI-x --adopt=worktree-203-UI-x`'));
   assert.match(p, /ce3ce3e4/);
   assert.match(p, /in-progress\/203-UI-x\.md/);
   assert.match(p, /DO NOT run done-worktree/);
@@ -1868,14 +1905,14 @@ test('renderCarryForwardPlanBody: 🟩 stub carries banners, provenance, trip-co
   assert.match(body, /372-Other-foo/); // provenance back-link to the parent plan
   assert.match(body, /## Trip-condition/);
   assert.match(body, /\*\*Follow-up:\*\* render\.yaml TZ/);
-  // The brief ready/ window must be cost-lint-clean: parsePlanMeta (the same parser
+  // The brief ready/ window must be cost-lint-clean: parseDrainMeta (the same parser
   // the drain + lint-plan-cost-forecast use) must read a parseable, non-unknown cost.
-  const meta = parsePlanMeta('999-Other-pin-tz-at-deploy.md', body);
+  const meta = parseDrainMeta('999-Other-pin-tz-at-deploy.md', body);
   assert.equal(meta.cost.unknown, false);
   assert.equal(meta.seedWrite, 'no');
   // SAFETY (defense-in-depth): even if a mint half-fails and strands the stub in
   // ready/, the oracle must NOT auto-execute it — the body's operator-gate phrase
-  // makes parsePlanMeta exclude it as operator-gated.
+  // makes parseDrainMeta exclude it as operator-gated.
   assert.equal(meta.exclude, 'operator');
   // plan 2587: the body carries its OWN **Status:** line, so next-plan-id's
   // ensureReadyStatusLine heal leaves it alone while ensureStageFrontmatter still stamps
@@ -1886,26 +1923,38 @@ test('renderCarryForwardPlanBody: 🟩 stub carries banners, provenance, trip-co
   assert.doesNotMatch(body, /\*\*Status:\*\* 📋 READY/);
 });
 
+test('renderCarryForwardPlanBody: copies the closing plan epic and epicStep, or gives neither (plan 6860 S7)', () => {
+  const item = { kind: 'open-new-plan', title: 'T', blurb: 'b', seed_write: 'no' };
+  const front = (parentEpic) =>
+    renderCarryForwardPlanBody(item, { parentSlug: '1-A-x', date: '2026-11-28', parentEpic }).split(
+      '\n---\n',
+    )[0];
+  const keyed = front({ epic: 'uk-pages', epicStep: 3 });
+  assert.match(keyed, /^epic: uk-pages$/m);
+  assert.match(keyed, /^epicStep: 3$/m);
+  const none = front({ epic: 'none', epicStep: null });
+  assert.match(none, /^epic: none$/m);
+  assert.doesNotMatch(none, /^epicStep:/m);
+  assert.doesNotMatch(front(null), /^epic(Step)?:/m);
+  assert.doesNotMatch(front(undefined), /^epic(Step)?:/m);
+  // review 162dbd: a malformed parent epic gives neither key; a bad step rides with no epicStep
+  for (const epic of ['Bad Slug', 'UK_Pages', ' ']) {
+    assert.doesNotMatch(front({ epic, epicStep: 2 }), /^epic(Step)?:/m, JSON.stringify(epic));
+  }
+  const badStep = front({ epic: 'uk-pages', epicStep: 'x' });
+  assert.match(badStep, /^epic: uk-pages$/m);
+  assert.doesNotMatch(badStep, /^epicStep:/m);
+});
+
 test('renderCarryForwardPlanBody: 🟥 stub flips the SEED-WRITE banner', () => {
   const body = renderCarryForwardPlanBody(
     { kind: 'open-new-plan', title: 'FAQ phone format', seed_write: 'yes' },
     { parentSlug: '380-Other-bar', date: '2026-06-06' },
   );
   assert.match(body, new RegExp(`${MUTATION_BANNER_LABEL}: YES`));
-  const meta = parsePlanMeta('999-Other-faq.md', body);
+  const meta = parseDrainMeta('999-Other-faq.md', body);
   assert.equal(meta.seedWrite, 'yes');
   assert.equal(meta.cost.unknown, false);
-});
-
-// plan 3960 cluster-2 review fix: renderCarryForwardPlanBody used to hardcode the "SEED-WRITE"
-// literal even after SEED_BANNER_ANCHOR_RX (build-index-lib.mjs) was made to read
-// mutationBanner.label — so a repo configuring a different label would still get an UNPARSEABLE
-// stub (its own SEED_BANNER_ANCHOR_RX would never match the hardcoded old name). Proven with a
-// REAL isolated repo, not this file's already-loaded (vetapp-default) module instance.
-const makeCoordLabelRepo = isolatedRepoFactory({
-  prefix: 'drain-label-iso',
-  basename: '900-Coord-label-plan.md',
-  body: '---\nsummary: plan 3960 cluster-2 label fixture\n---\n\n# 900-Coord-label-plan\n',
 });
 
 test('renderCarryForwardPlanBody: a configured mutationBanner.label is what the stub banner actually carries (cluster-2 review fix)', () => {
@@ -2247,18 +2296,6 @@ test('repathPlanClaimCell behaves identically to the pre-1447 hand-listed BOARD_
   );
 });
 
-const boardWith = (slug, planClaim, state = '⏸ PAUSED') =>
-  [
-    'intro narration',
-    '<!-- BOARD-START -->',
-    '',
-    '| Worktree | Branch tip | State | Plan / claim | Last touched | Resume |',
-    '| --- | --- | --- | --- | --- | --- |',
-    `| ${slug} | \`abc1234\` | ${state} | ${planClaim} | 2026-06-07 | resume |`,
-    '<!-- BOARD-END -->',
-    '',
-  ].join('\n');
-
 test('repathBoardRow: no board file → no-op, never calls update', () => {
   let calls = 0;
   const r = repathBoardRow('/x', '/scripts', SLUG_422, 'waiting-operator', {
@@ -2332,6 +2369,7 @@ test('repathBoardRow: re-throws a non-row-not-found board.mjs failure', () => {
 // --- driver-side board row at claim time (plan 506) --------------------------
 
 const SLUG_506 = '506-Infra-drain-worker-board-row-lint-clean';
+
 const PLAN_506 = (seedWrite) => ({
   slug: SLUG_506,
   path: `docs/superpowers/plans/ready/${SLUG_506}.md`,
@@ -2352,46 +2390,6 @@ test('buildClaimPlanCell: seed marker is 🟩 only for an explicit "no" — yes/
   assert.match(buildClaimPlanCell(PLAN_506('yes'), 'h'), /🟥/);
   assert.match(buildClaimPlanCell(PLAN_506('unknown'), 'h'), /🟥/); // oracle's null-banner shape
   assert.match(buildClaimPlanCell(PLAN_506(undefined), 'h'), /🟥/);
-});
-
-// plan 3960 review fix (finding 22): buildClaimPlanCell used to hardcode the literal
-// `in-progress/<slug>.md` cell text even though claimPlan (drain-run.mjs) moves the file to the
-// CONFIGURED IN_PROGRESS_FOLDER — a `lanes.inProgress` rename (e.g. to `active`) made claimPlan
-// move the file to `active/<slug>.md` while this cell kept naming `in-progress/<slug>.md`,
-// deterministically writing a nonexistent path into the board's Plan/claim cell. Proven with a
-// REAL isolated repo (a fresh module graph, per this file's own cluster-2 precedent above) whose
-// coord.config.json renames the lane — this test file's own already-imported buildClaimPlanCell
-// is vetapp's own unconfigured instance and would trivially pass without proving anything.
-test('buildClaimPlanCell: a configured lanes.inProgress rename is what the cell actually names (review fix)', () => {
-  const repo = makeCoordLabelRepo();
-  try {
-    writeFileSync(
-      join(repo.dir, 'coord.config.json'),
-      JSON.stringify({ lanes: { inProgress: 'active' } }),
-    );
-    // A real probe SCRIPT FILE (not `-e`) — see the cluster-2 test above for why: drain-run.mjs's
-    // own CLI main is guarded by a `process.argv[1] === import.meta.url` self-invocation check.
-    const probePath = join(repo.dir, 'probe.mjs');
-    const drainRunUrl = pathToFileURL(repo.toolPath('drain-run.mjs')).href;
-    writeFileSync(
-      probePath,
-      [
-        `import { buildClaimPlanCell } from ${JSON.stringify(drainRunUrl)};`,
-        "const cell = buildClaimPlanCell({ slug: '9700-Infra-x', seedWrite: 'no' }, 'h');",
-        'process.stdout.write(JSON.stringify({',
-        "  namesConfiguredFolder: cell.includes('`active/9700-Infra-x.md`'),",
-        "  namesOldFolder: cell.includes('in-progress/9700-Infra-x.md'),",
-        '}));',
-      ].join('\n'),
-    );
-    const probe = spawnSync(process.execPath, [probePath], { cwd: repo.dir, encoding: 'utf8' });
-    assert.equal(probe.status, 0, probe.stderr);
-    const result = JSON.parse(probe.stdout.trim());
-    assert.equal(result.namesConfiguredFolder, true);
-    assert.equal(result.namesOldFolder, false);
-  } finally {
-    repo.cleanup();
-  }
 });
 
 test('verifyBoardRowPresent: missing board / missing row throw loudly', () => {
@@ -2454,7 +2452,7 @@ test('buildPlanPrompt: worker is told its board row exists and must NEVER compos
   // Single unconditional prompt since plan 518 (the old test looped phase 2/3;
   // phase no longer exists in the prompt).
   const p = buildPlanPrompt(plan);
-  assert.match(p, /wrote your ACTIVE board row/i); // driver-side write announced
+  assert.match(p, /wrote your board row/i); // driver-side write announced
   assert.match(p, /set-state/); // the sanctioned state-flip path
   assert.match(p, /never --plan-claim/i); // the cell is driver-owned
   // The old instruction — the root cause — must be gone: the worker no longer
@@ -2799,32 +2797,6 @@ test('runDrain landing: an UNKNOWN not-merged seam PARKS for the operator (dispo
   assert.equal(r.reason, 'empty');
 });
 
-// ── plan 629: park-path wiring (Task 2 status stamp + Task 4 board PAUSED) ──
-// parkToWaitingOperator / resumeInProgressLandSeam shell out to git+board, so assert
-// the wiring at the source level (the pure stamps are unit-tested in plan-body-state).
-
-test('plan 629 Task 2/4: parking stamps Status and pauses the active board row', () => {
-  const slug = '2358-Coord-status-and-pause';
-  const from = `docs/superpowers/plans/ready/${slug}.md`;
-  const to = `docs/superpowers/plans/waiting-operator/${slug}.md`;
-  const s = makeCoordRepo({
-    [from]: sw(
-      '---\nsummary: park fixture\n---\n\n> 🟩 **SEED-WRITE: NO** — coordination only.\n\n# 2358\n',
-    ),
-    'handoff-board.md': boardWith(slug, `\`ready/${slug}.md\``, '🔄 ACTIVE'),
-  });
-  try {
-    parkCostPausePlan(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-10-28', 'cost');
-    s.g('fetch', '-q', 'origin', 'master');
-    assert.match(s.g('show', `origin/master:${to}`), /\*\*Status:\*\*.*WAITING/);
-    const board = s.g('show', 'origin/master:handoff-board.md');
-    assert.match(board, /⏸ PAUSED/);
-    assert.ok(board.includes(`waiting-operator/${slug}.md`));
-  } finally {
-    s.cleanup();
-  }
-});
-
 // plan 3960 review fix (findings 8/9): parkToWaitingOperator used to hardcode BOTH the
 // destination folder (`docs/superpowers/plans/waiting-operator/...`, ignoring a configured
 // `lanes.waitingOperator` rename) and the Blocked-by insertion anchor (`/(^>.*SEED-WRITE.*$)/im`,
@@ -2903,6 +2875,7 @@ test('5448: legacy park pauses before move', () => {
   }
   assert.deepEqual(events, ['pause', 'move']);
 });
+
 // Fix (R3-4, key 1206 angle-P): the park-failure catch block prints a recovery `move-plan`
 // command that hardcoded the literal destination folder name `waiting-operator`, ignoring the
 // CONFIGURED `WAITING_OPERATOR_FOLDER` this same function already uses for the actual move's own
@@ -2942,6 +2915,7 @@ test('5448: failed park observes source and rethrows', () => {
   assert.match(errors.join('\n'), /in BOTH ready\/ and waiting-operator\//);
   assert.match(errors.join('\n'), /CHECK the row/);
 });
+
 test('5448: plans park uses atomic publication', () => {
   const events = [];
   const errors = [];
@@ -2968,6 +2942,7 @@ test('5448: plans park uses atomic publication', () => {
   }
   assert.deepEqual(events, ['move']);
 });
+
 test('5448: failed pause prevents publication', () => {
   const events = [];
   const errors = [];
@@ -2995,47 +2970,6 @@ test('5448: failed pause prevents publication', () => {
   }
   assert.deepEqual(events, ['pause']);
 });
-
-// ── plan 1312 (2026-07-02 coord audit): F-003 + F-002 origin-backed fixtures ──────────────────
-// F-003's regression survived the suite precisely BECAUSE every board read was DI-seamed —
-// the seam hid that the DEFAULT read was MAIN's stale working-tree copy. These tests use a
-// REAL bare origin + work clone and leave the read path unseamed.
-// `test`/`assert` come from this file's top-of-file imports; only the fixture deps are new.
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
-import { publishPlanMove } from './drain-run.mjs';
-
-// NOTE: near-twin of coord-git.test.mjs makeBareOrigin / heal-main.test.mjs makeRepo, kept
-// local on purpose — each suite seeds slightly different repo shapes and none exports its
-// fixture; unifying them is a test-only refactor with real fixture-drift risk across 200+
-// tests (reviewed and consciously skipped, plan 1312).
-function makeCoordRepo(files) {
-  const root = mkdtempSync(join(tmpdir(), 'drain-1312-'));
-  const origin = join(root, 'origin.git');
-  execFileSync('git', ['init', '-q', '--bare', '-b', 'master', origin]);
-  const dir = join(root, 'work');
-  execFileSync('git', ['clone', '-q', '-c', 'core.autocrlf=false', origin, dir]);
-  const g = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
-  g('config', 'user.email', 't@t.t');
-  g('config', 'user.name', 't');
-  g('config', 'commit.gpgsign', 'false');
-  for (const [rel, content] of Object.entries(files)) {
-    mkdirSync(dirname(join(dir, rel)), { recursive: true });
-    writeFileSync(join(dir, rel), content);
-  }
-  g('add', '-A');
-  g('commit', '-qm', 'base');
-  g('push', '-q', 'origin', 'master');
-  return {
-    root,
-    dir,
-    origin,
-    g,
-    cleanup: () => rmSync(root, { recursive: true, force: true }),
-  };
-}
 
 test("F-003 (plan 1312): verifyBoardRowPresent's DEFAULT read is the AUTHORITATIVE origin board, not MAIN's stale working-tree copy", () => {
   const cell = buildClaimPlanCell(PLAN_506('no'), 'host-x');
@@ -3091,8 +3025,11 @@ test("F-003 (plan 1312): repathBoardRow's DEFAULT read sees a row that exists on
 // Replaces the F-002 (plan 1312) lock-window test: the window it guarded (git mv + commit +
 // push-with-rebase + an INDEX drop-rebase loop on the shared MAIN checkout) no longer exists.
 const MOVE_FROM = 'docs/superpowers/plans/ready/999-Other-moved.md';
+
 const MOVE_TO = 'docs/superpowers/plans/in-progress/999-Other-moved.md';
+
 const INDEX_SEED = '# Index\n\nMoved to `docs/superpowers/plans/archive/` — see PLANS-INDEX.\n';
+
 const ARCHIVE_INDEX_SEED = '# Frozen archived plans\n\nHistorical narrative.\n';
 
 test('publishPlanMove: one commit carries only the plan move, preserves both INDEX documents; MAIN follows', () => {
@@ -3331,20 +3268,6 @@ test('2426 Q2: stampClaimInProgress drops a STALE Blocked-by via the shared seam
   assert.match(stampClaimInProgress(body, args), /\*\*Blocked-by:\*\* plan 2141/);
 });
 
-import { BoardInvariantError, assertBoardInvariantsForPending } from './board-write-gate.mjs';
-import {
-  claimPlan,
-  parkCostPausePlan,
-  parkLandSeamPlan,
-  quarantineBlockedToOperator,
-} from './drain-run.mjs';
-// `pathToFileURL` is already imported at the top of this file (see its note there).
-import { fileURLToPath } from 'node:url';
-
-// claimPlan's scriptsDir is only reached by the post-move board repath, which neither test
-// below gets to; the real path keeps the argument honest anyway.
-const SCRIPTS_DIR_FOR_TEST = dirname(fileURLToPath(import.meta.url));
-
 test('5448: a claim CAS retry rebuilds its blocker transform and gate corpus', () => {
   const ready = 'docs/superpowers/plans/ready/2408-Coord-replay.md';
   const blocker = 'docs/superpowers/plans/archive/2141-Coord-blocker.md';
@@ -3545,27 +3468,6 @@ test('fix (finding 7f22d1): parkCostPausePlan states a DATA-PASS reason, never f
   }
 });
 
-test('fix (finding 7f22d1): parkCostPausePlan names the amount and the ceiling for a genuine over-ceiling pause', () => {
-  const readyRel = 'docs/superpowers/plans/ready/2358-Coord-overceil.md';
-  const waitingRel = 'docs/superpowers/plans/waiting-operator/2358-Coord-overceil.md';
-  const s = makeCoordRepo({ [readyRel]: "---\nsummary: 'x'\n---\n\n# 2358\n" });
-  try {
-    parkCostPausePlan(
-      s.dir,
-      SCRIPTS_DIR_FOR_TEST,
-      { slug: '2358-Coord-overceil' },
-      '2026-07-26',
-      'declares $120, over the $100 ceiling',
-    );
-    s.g('fetch', '-q', 'origin', 'master');
-    const committed = s.g('show', `origin/master:${waitingRel}`);
-    assert.match(committed, /\$120/);
-    assert.match(committed, /\$100/);
-  } finally {
-    s.cleanup();
-  }
-});
-
 // plan 2500: this test replaces a vacuous predecessor. The original fixture seeded the
 // plan at in-progress/, but parkCostPausePlan only ever reads from ready/ — so
 // existsSync(from) was false and it returned via its "not found (already moved?)" guard
@@ -3632,165 +3534,6 @@ test('parkCostPausePlan (fix, finding c01265): a malformed config field UNRELATE
     s.cleanup();
   }
 });
-
-// plan 2500 hygiene item 6: parkCostPausePlan was the only one of the four structurally
-// identical "outside the gate's blast radius" park helpers with a test at this level.
-// Table-driven so all four are pinned the same way the fixed test above pins
-// parkCostPausePlan, without four near-duplicate test bodies.
-const PARK_HELPER_CASES = [
-  {
-    name: 'parkCostPausePlan',
-    fromSubfolder: 'ready',
-    run: (s, slug) => parkCostPausePlan(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-07-26'),
-  },
-  {
-    name: 'parkLandSeamPlan',
-    fromSubfolder: 'in-progress',
-    run: (s, slug) =>
-      parkLandSeamPlan(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-07-26', 'FIXTURE_SEAM', 'x'),
-  },
-  {
-    name: 'quarantineBlockedToOperator',
-    fromSubfolder: 'in-progress',
-    run: (s, slug) =>
-      quarantineBlockedToOperator(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-07-26', null),
-  },
-];
-
-for (const { name, fromSubfolder, run } of PARK_HELPER_CASES) {
-  test(`2500: ${name} parks a plan carrying a LIVE Blocked-by without ever entering the gate`, () => {
-    const slug = '2358-Coord-x';
-    const fromRel = `docs/superpowers/plans/${fromSubfolder}/${slug}.md`;
-    const waitingRel = `docs/superpowers/plans/waiting-operator/${slug}.md`;
-    const s = makeCoordRepo({
-      [fromRel]: `---\nsummary: 'x'\n---\n\n# 2358\n\n**Blocked-by:** plan 2357 — must land first.\n`,
-      'docs/superpowers/plans/ready/2357-Coord-blocker.md': "---\nsummary: 'y'\n---\n\n# 2357\n",
-    });
-    try {
-      run(s, slug);
-      assert.equal(
-        existsSync(join(s.dir, waitingRel)),
-        true,
-        `${name} must actually move the file to waiting-operator/`,
-      );
-      assert.equal(existsSync(join(s.dir, fromRel)), false, `and leave ${fromSubfolder}/`);
-    } finally {
-      s.cleanup();
-    }
-  });
-}
-
-// Fix round 1 (finding G, keys 818ed3/34aae6): quarantineBlockedToOperator, parkLandSeamPlan, and
-// parkBoardLintPlan build their Blocked-by text with no `[axis: …]` marker while bypassing the
-// move-plan.mjs CLI gate entirely (a direct git write) — coherent only if the text itself carries
-// the marker for downstream tooling (/unblock-lane) to classify. Exercises the REAL insertion
-// path: `cfg.seedLane` true (so parkToWaitingOperator's Blocked-by insertion fires) and NO
-// pre-existing Blocked-by line in the fixture body (so its own template text is what lands),
-// unlike the 2500 table above whose fixture already carries a live Blocked-by and never reaches
-// the insertion branch at all.
-const AXIS_PARK_CASES = [
-  {
-    name: 'quarantineBlockedToOperator',
-    fromSubfolder: 'in-progress',
-    run: (s, slug) =>
-      quarantineBlockedToOperator(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-07-26', null),
-  },
-  {
-    name: 'parkLandSeamPlan',
-    fromSubfolder: 'in-progress',
-    run: (s, slug) =>
-      parkLandSeamPlan(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-07-26', 'FIXTURE_SEAM', 'x'),
-  },
-];
-
-for (const { name, fromSubfolder, run } of AXIS_PARK_CASES) {
-  test(`fix round 1 (finding G): ${name}'s Blocked-by carries an [axis: …] marker`, () => {
-    const slug = '2358-Coord-z';
-    const fromRel = `docs/superpowers/plans/${fromSubfolder}/${slug}.md`;
-    const waitingRel = `docs/superpowers/plans/waiting-operator/${slug}.md`;
-    const s = makeCoordRepo({
-      [fromRel]: sw(
-        "---\nsummary: 'x'\n---\n\n> 🟩 **SEED-WRITE: NO** — no seed touched.\n\n# 2358\n",
-      ),
-    });
-    try {
-      writeFileSync(
-        join(s.dir, 'coord.config.json'),
-        JSON.stringify({ seedShardDir: 'backend/src/data/seed' }),
-      );
-      run(s, slug);
-      s.g('fetch', '-q', 'origin', 'master');
-      const committed = s.g('show', `origin/master:${waitingRel}`);
-      assert.match(committed, /\*\*Blocked-by:\*\* `?\[axis: [a-z-]+\]`?/, name);
-    } finally {
-      s.cleanup();
-    }
-  });
-}
-
-// Fix round 3 (item 11): quarantinePlan (the gate-failure park) is a private, unexported helper
-// — asserted at the source level like the other parkToWaitingOperator-internals tests above,
-// since it shells out to git/board and the WIRING (the blockedBy text it builds) is the property
-// under test. Its text carried NO `[axis: …]` marker, unlike the three exported park helpers
-// (finding G above) — which meant BOTH the park's own Blocked-by line AND the recovery command
-// parkToWaitingOperator prints on a failed move (it interpolates this SAME string) were refused
-// by move-plan.mjs's own assertBlockedByAxisTagOk gate, since both reuse the one `blockedBy` value.
-
-// Fix round 3 (item 12) preserved a stale existing Blocked-by line's TEXT, only splicing this
-// park's own tag onto its front — superseded by the post-S1 review finding below (ce8ec7): the
-// parked body must state the CURRENT park reason, not an old one with a fresh tag glued on.
-// parkToWaitingOperator now REPLACES the whole line whenever one already exists. Reuses
-// PARK_HELPER_CASES' own fixture (a LIVE, untagged Blocked-by) to prove it.
-for (const { name, fromSubfolder, run } of PARK_HELPER_CASES) {
-  test(`fix (finding ce8ec7): ${name} REPLACES an existing untagged Blocked-by line with THIS park's own reason and axis`, () => {
-    const slug = '2358-Coord-w';
-    const fromRel = `docs/superpowers/plans/${fromSubfolder}/${slug}.md`;
-    const waitingRel = `docs/superpowers/plans/waiting-operator/${slug}.md`;
-    const s = makeCoordRepo({
-      [fromRel]: `---\nsummary: 'x'\n---\n\n# 2358\n\n**Blocked-by:** plan 2357 — must land first.\n`,
-      'docs/superpowers/plans/ready/2357-Coord-blocker.md': "---\nsummary: 'y'\n---\n\n# 2357\n",
-    });
-    try {
-      run(s, slug);
-      s.g('fetch', '-q', 'origin', 'master');
-      const committed = s.g('show', `origin/master:${waitingRel}`);
-      assert.match(committed, /\*\*Blocked-by:\*\*.*\[axis: [a-z0-9-]+\]/, name);
-      // the OLD reason must be GONE — the current park's own reason is what's shown, never a
-      // stale one from a different, earlier blocker.
-      assert.doesNotMatch(committed, /must land first/, name);
-    } finally {
-      s.cleanup();
-    }
-  });
-}
-
-// Review fix (findings 866415/11f9ab/7c83d6): presence-only validation — an EXISTING marker that
-// IS shaped like `[axis: …]` (so the old AXIS_TAG_PRESENT_RX presence check treated it as "fine")
-// but names a bogus tag, or an axis wrong for this park's lane, used to be preserved untouched.
-// Now that every re-park REPLACES the whole line (finding ce8ec7's fix), a bogus/wrong-lane
-// existing marker can no longer survive either — proven directly rather than inferred from the
-// ce8ec7 case above, since AXIS_TAG_PRESENT_RX's "presence" bar (which the fix deletes) was only
-// ever a problem for a line that DID look tagged.
-for (const { name, fromSubfolder, run } of PARK_HELPER_CASES) {
-  test(`fix (findings 866415/11f9ab/7c83d6): ${name} REPLACES an existing BOGUS-tagged Blocked-by line, not just an untagged one`, () => {
-    const slug = '2358-Coord-bogus';
-    const fromRel = `docs/superpowers/plans/${fromSubfolder}/${slug}.md`;
-    const waitingRel = `docs/superpowers/plans/waiting-operator/${slug}.md`;
-    const s = makeCoordRepo({
-      [fromRel]: `---\nsummary: 'x'\n---\n\n# 2358\n\n**Blocked-by:** \`[axis: bogus]\` stale unrelated reason.\n`,
-    });
-    try {
-      run(s, slug);
-      s.g('fetch', '-q', 'origin', 'master');
-      const committed = s.g('show', `origin/master:${waitingRel}`);
-      assert.doesNotMatch(committed, /axis: bogus/, name);
-      assert.doesNotMatch(committed, /stale unrelated reason/, name);
-      assert.match(committed, /\*\*Blocked-by:\*\*.*\[axis: [a-z0-9-]+\]/, name);
-    } finally {
-      s.cleanup();
-    }
-  });
-}
 
 // Review fix (finding 703f27): the insertion branch only ever fired when `cfg.seedLane` was true
 // (it needs the SEED-WRITE banner as an anchor) — a config-less / non-seedLane repo with NO
@@ -3864,51 +3607,6 @@ test('R2-1: insertBlockedByLine anchors after the H1 when there is no banner, fr
   assert.match(out, /# 2358 title\n\n\*\*Blocked-by:\*\* test reason/);
 });
 
-// The end-to-end park path, not just the pure helper: a real park through quarantineBlockedToOperator
-// against a body with NO H1 and NO banner must leave the plan's YAML frontmatter parseable/intact.
-test('R2-1: a real park that INSERTS a Blocked-by line into a body with no H1/banner preserves the YAML summary and body', () => {
-  const slug = '2358-Coord-nofm-anchor';
-  const fromRel = `docs/superpowers/plans/in-progress/${slug}.md`;
-  const waitingRel = `docs/superpowers/plans/waiting-operator/${slug}.md`;
-  const originalFrontmatter = "---\nsummary: 'plan 4069 R2-1 fixture'\n---\n";
-  const s = makeCoordRepo({
-    [fromRel]: `${originalFrontmatter}\nJust body prose with no heading and no Blocked-by line at all.\n`,
-  });
-  try {
-    quarantineBlockedToOperator(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-07-26', null);
-    s.g('fetch', '-q', 'origin', 'master');
-    const committed = s.g('show', `origin/master:${waitingRel}`);
-    const fmMatch = committed.match(/^---\n([\s\S]*?)\n---\n/);
-    assert.ok(
-      fmMatch,
-      'the frontmatter fence must still parse — a corrupted park loses it entirely',
-    );
-    assert.equal(
-      readFrontmatterScalar(committed, 'summary'),
-      'plan 4069 R2-1 fixture',
-      'the original summary value survives publication inside the fence',
-    );
-    assert.equal(readFrontmatterScalar(committed, 'unblock'), 'manual');
-    assert.doesNotMatch(
-      fmMatch[1],
-      /Blocked-by/,
-      'the Blocked-by line must never land INSIDE the frontmatter fence',
-    );
-    assert.match(
-      committed.slice(fmMatch[0].length),
-      /\*\*Blocked-by:\*\*/,
-      'the Blocked-by line is present in the body, after the fence',
-    );
-    assert.match(
-      committed.slice(fmMatch[0].length),
-      /^Just body prose with no heading and no Blocked-by line at all\.$/m,
-      'the original body prose survives the insertion',
-    );
-  } finally {
-    s.cleanup();
-  }
-});
-
 // Review round 2 (R2-2, key 1102): an existing `unblock:` value is preserved only when it is
 // BOTH valid AND compatible with the axis THIS park is about to declare — never blindly, which
 // let a park write e.g. `[axis: money]` onto a plan still carrying `unblock: manual` (a pair
@@ -3970,7 +3668,7 @@ test('R2-2: an invalid legacy "unblock: cost" value is corrected, never preserve
   }
 });
 
-// Review round 2 (R2-3, key 1036): flipBoardPaused/repathBoardRow must read the REPO'S REAL
+// Review round 2 (R2-3, key 1036): repathBoardRow (once flipBoardPaused) must read the REPO'S REAL
 // configured board path even when an UNRELATED coord.config.json field is malformed elsewhere —
 // never substitute a fabricated whole-config default (round 1's loadCoordConfigOrDefault, which
 // silently fell back to normalizeConfig(null)'s LEGACY board path, ignoring a real configured
@@ -4054,33 +3752,6 @@ test('R2-3: a malformed unrelated coord.config.json field still parks the plan (
   }
 });
 
-// Review fix (finding 88908f): the detector only matched the exactly-bolded `**Blocked-by:**`
-// form — an unbolded `Blocked-by: …` or blockquoted `> **Blocked-by:** …` line (both sanctioned,
-// corpus-attested forms per plan-body-state.mjs's own BLOCKED_RX) went undetected, so the
-// insertion branch ran ANYWAY and produced a SECOND Blocked-by-shaped line rather than replacing
-// the first.
-for (const { name, fromSubfolder, run } of PARK_HELPER_CASES) {
-  test(`fix (finding 88908f): ${name} detects an UNBOLDED existing Blocked-by line and replaces it (never duplicates)`, () => {
-    const slug = '2358-Coord-unbold';
-    const fromRel = `docs/superpowers/plans/${fromSubfolder}/${slug}.md`;
-    const waitingRel = `docs/superpowers/plans/waiting-operator/${slug}.md`;
-    const s = makeCoordRepo({
-      [fromRel]: `---\nsummary: 'x'\n---\n\n# 2358\n\nBlocked-by: plan 2357 — must land first.\n`,
-      'docs/superpowers/plans/ready/2357-Coord-blocker.md': "---\nsummary: 'y'\n---\n\n# 2357\n",
-    });
-    try {
-      run(s, slug);
-      s.g('fetch', '-q', 'origin', 'master');
-      const committed = s.g('show', `origin/master:${waitingRel}`);
-      const blockedByCount = (committed.match(/Blocked-by/g) || []).length;
-      assert.equal(blockedByCount, 1, `${name}: exactly one Blocked-by line, never a duplicate`);
-      assert.match(committed, /\*\*Blocked-by:\*\*.*\[axis: [a-z0-9-]+\]/, name);
-    } finally {
-      s.cleanup();
-    }
-  });
-}
-
 // Review fix (finding 969306/996adf/438ee8, F6): parkToWaitingOperator wrote a Blocked-by and a
 // Status line but never an `unblock:` frontmatter field, so waiting-operator-status.mjs buckets
 // the parked plan under "no unblock marker" and /unblock-lane can never route it. Fixed by
@@ -4097,28 +3768,6 @@ test('fix (finding 969306): parkCostPausePlan (axis: money) stamps unblock: deci
     s.g('fetch', '-q', 'origin', 'master');
     const committed = s.g('show', `origin/master:${waitingRel}`);
     assert.match(committed, /^unblock:\s*decision\s*$/m);
-  } finally {
-    s.cleanup();
-  }
-});
-
-test('fix (finding 969306): quarantineBlockedToOperator (axis: manual) stamps unblock: manual when the field is absent', () => {
-  const fromRel = 'docs/superpowers/plans/in-progress/2358-Coord-unblock2.md';
-  const waitingRel = 'docs/superpowers/plans/waiting-operator/2358-Coord-unblock2.md';
-  const s = makeCoordRepo({
-    [fromRel]: "---\nsummary: 'x'\n---\n\n# 2358\n",
-  });
-  try {
-    quarantineBlockedToOperator(
-      s.dir,
-      SCRIPTS_DIR_FOR_TEST,
-      { slug: '2358-Coord-unblock2' },
-      '2026-07-26',
-      null,
-    );
-    s.g('fetch', '-q', 'origin', 'master');
-    const committed = s.g('show', `origin/master:${waitingRel}`);
-    assert.match(committed, /^unblock:\s*manual\s*$/m);
   } finally {
     s.cleanup();
   }
@@ -4234,15 +3883,6 @@ test('buildPlanPrompt (round-2 finding 7): adopt mode fetches origin/master befo
     /git fetch origin master && git log --oneline origin\/master\.\.origin\/worktree-203-UI-x/,
   );
 });
-
-// plan 5400 Phase 2: syncIndexOnMaster (and its plan-4237 replay-guard / plan-4249 push-verify
-// tests) is gone — a drain move publishes only the plan paths, tested above.
-import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
-
-const mkdtempSync = trackedMkdtempSync();
-// Explicit disk fixture input: production reads the authoritative plan snapshot.
-const classifyPlanSpend = (dir, rel) =>
-  classifyStoredPlanSpend(dir, rel, { io: { read: (p) => _readFileSync(join(dir, p), 'utf8') } });
 
 // plan 4398 C1: the land-only arm of the adopt prompt — a bounced-out plan admitted locally is
 // LANDED by the driver, never re-executed by the worker.
@@ -4383,92 +4023,22 @@ test('plan 4816: QUEUE_AT_HEAD is retryable by seam and exit code', () => {
   }
 });
 
-import { importPlanStore, readPlanSnapshot } from './plan-store-ref.mjs';
-
-test('claim intent: drain direct PAUSED write stamps the authoritative board', async () => {
-  const { buildClaimMessage } = await import('./claim-plan-lib.mjs');
-  const { claimRef } = await import('./coord-refs.mjs');
-  const slug = '5449-Direct-Pause';
-  const planPath = `docs/superpowers/plans/in-progress/${slug}.md`;
-  const boardPath = 'docs/handoff/board.md';
-  const s = makeCoordRepo({
-    'coord.config.json': JSON.stringify({ handoffDir: 'docs/handoff' }),
-    [planPath]: sw('---\nstage: specced\n---\n# Direct pause\n'),
-    [boardPath]: boardWith(slug, `\`in-progress/${slug}.md\``, '🔄 ACTIVE'),
-  });
-  try {
-    const sha = s
-      .g(
-        'commit-tree',
-        s.g('rev-parse', 'HEAD^{tree}').trim(),
-        '-m',
-        buildClaimMessage({
-          planId: '5449',
-          sessionUuid: 'fixture',
-          host: 'fixture',
-          iso: '2020-01-01T00:00:00Z',
-        }),
-      )
-      .trim();
-    s.g('update-ref', claimRef('5449'), sha);
-    s.g('push', '-q', 'origin', claimRef('5449'));
-    importPlanStore(s.dir, { ready: true });
-    const result = await runDrain({
-      phase: 3,
-      mainDir: s.dir,
-      scriptsDir: SCRIPTS_DIR_FOR_TEST,
-      oracle: scriptedOracle([{ ...P(slug), path: planPath }]),
-      claim: () => {},
-      runner: ok(),
-      land: async () => ({ code: 14, stdout: 'HANDOFF:DEPLOY_FAILED\n{}' }),
-      isBranchMerged: () => true,
-      finishLand: async () => ({ code: 16, stdout: 'HANDOFF:PROMOTE_AMBIGUOUS\n{}' }),
-      quarantine: () => {},
-      persist: () => {},
-    });
-    assert.equal(result.state.lands_parked[0].disposition, 'resume');
-    const snapshot = readPlanSnapshot(s.dir);
-    assert.ok(snapshot.io.read(boardPath).includes(`<!-- intent-claim:5449=${sha} -->`));
-    assert.match(snapshot.io.read(planPath), /RESUME-NEEDED/);
-  } finally {
-    s.cleanup();
-  }
-});
-
-test('S8: publishPlanMove pins PAUSED claim provenance across fresh-base retries', async () => {
-  const { buildClaimMessage } = await import('./claim-plan-lib.mjs');
-  const { claimRef } = await import('./coord-refs.mjs');
+// plan 5741 task 4 (S24): the park's board write only repaths the row, on every fresh-base retry
+// alike; the pause goes on the plan's CLAIM through `_pause`, once, after the publish. (This
+// replaces the S8 pin of the row's PAUSED intent stamp, which no longer exists.)
+test('S24: publishPlanMove repaths the row on every retry and pauses the claim once, after the publish', () => {
   const s = makeCoordRepo({ 'plan.md': '# plan' });
   const from = 'docs/superpowers/plans/in-progress/506-Test-One.md';
   const to = 'docs/superpowers/plans/waiting-operator/506-Test-One.md';
   const board =
     '<!-- BOARD-START -->\n| Worktree | Tip | State | Plan | Touched | Resume |\n|---|---|---|---|---|---|\n| 506-Test-One | tip | 🔄 ACTIVE | `in-progress/506-Test-One.md` | today | resume |\n<!-- BOARD-END -->';
-  const claim = (owner) => {
-    const sha = s
-      .g(
-        'commit-tree',
-        s.g('rev-parse', 'HEAD^{tree}').trim(),
-        '-m',
-        buildClaimMessage({
-          planId: '506',
-          sessionUuid: owner,
-          host: 'fixture',
-          iso: '2026-01-01T00:00:00Z',
-        }),
-      )
-      .trim();
-    s.g('update-ref', claimRef('506'), sha);
-    s.g('push', '-q', '--force', 'origin', claimRef('506'));
-    return sha;
-  };
+  const calls = [];
   try {
-    const pinned = claim('first');
     publishPlanMove(s.dir, {
       from,
       to,
       message: 'fixture',
       _publish: (_dir, { mutate }) => {
-        claim('takeover');
         for (const resume of ['first base', 'fresh base']) {
           const reader = {
             read: (p) =>
@@ -4481,12 +4051,63 @@ test('S8: publishPlanMove pins PAUSED claim provenance across fresh-base retries
             io: { source: 'plans', config: () => ({ paths: { boardFile: 'board.md' } }) },
           };
           const changes = mutate(reader);
-          assert.ok(changes['board.md'].includes(`<!-- intent-claim:506=${pinned} -->`));
-          assert.ok(changes['board.md'].includes(resume));
+          const out = changes['board.md'];
+          assert.match(
+            out,
+            /\| 506-Test-One \| tip \| 🔄 ACTIVE \| `waiting-operator\/506-Test-One\.md` \|/,
+          );
+          assert.doesNotMatch(out, /PAUSED|intent-claim/, 'no session state is written to the row');
+          assert.ok(out.includes(resume));
+          assert.equal(calls.length, 0, 'the claim is not paused inside the publish');
         }
+        calls.push('published');
         return { noop: true };
       },
+      _pause: (dir, slug) => calls.push(['pause', dir, slug]),
     });
+    assert.deepEqual(calls, ['published', ['pause', s.dir, '506-Test-One']]);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('S24: publishPlanMove pauses only a waiting park, and a failed pause never fails the move', () => {
+  const s = makeCoordRepo({ 'plan.md': '# plan' });
+  const from = 'docs/superpowers/plans/in-progress/506-Test-One.md';
+  const fakePublish = () => ({ noop: true });
+  try {
+    let paused = 0;
+    publishPlanMove(s.dir, {
+      from,
+      to: 'docs/superpowers/plans/ready/506-Test-One.md',
+      message: 'fixture',
+      _publish: fakePublish,
+      _pause: () => paused++,
+    });
+    assert.equal(paused, 0, 'a non-waiting move pauses nothing');
+    const errors = [];
+    const origError = console.error;
+    console.error = (m) => errors.push(String(m));
+    let res;
+    try {
+      res = publishPlanMove(s.dir, {
+        from,
+        to: 'docs/superpowers/plans/waiting-blocked/506-Test-One.md',
+        message: 'fixture',
+        _publish: fakePublish,
+        _pause: () => {
+          throw new Error('claim namespace unreachable');
+        },
+      });
+    } finally {
+      console.error = origError;
+    }
+    assert.deepEqual(res, { noop: true }, 'the published move is still returned');
+    assert.ok(
+      errors.some((m) =>
+        /could not mark the parked plan's claim PAUSED: claim namespace unreachable/.test(m),
+      ),
+    );
   } finally {
     s.cleanup();
   }
@@ -4527,139 +4148,3 @@ test('F4: publishPlanMove skips projection-only metadata rows', () => {
     s.cleanup();
   }
 });
-
-test('F4: land-blocked resume publishes without a raw metadata row', async (t) => {
-  // This isolated origin has its own fixture owner, independent of native host IDs.
-  const priorOwner = process.env.COORD_SESSION_ID;
-  process.env.COORD_SESSION_ID = 'fixture';
-  t.after(() => {
-    if (priorOwner === undefined) delete process.env.COORD_SESSION_ID;
-    else process.env.COORD_SESSION_ID = priorOwner;
-  });
-  const { buildClaimMessage } = await import('./claim-plan-lib.mjs');
-  const { claimRef } = await import('./coord-refs.mjs');
-  const slug = '5449-Direct-Pause';
-  const planPath = `docs/superpowers/plans/in-progress/${slug}.md`;
-  const boardPath = 'docs/handoff/board.md';
-  const s = makeCoordRepo({
-    'coord.config.json': JSON.stringify({ handoffDir: 'docs/handoff' }),
-    [planPath]: sw('---\nstage: specced\n---\n# Direct pause\n'),
-    [boardPath]: boardWith('unrelated', '`ready/999-Other.md`', '🔄 ACTIVE'),
-  });
-  try {
-    const sha = s
-      .g(
-        'commit-tree',
-        s.g('rev-parse', 'HEAD^{tree}').trim(),
-        '-m',
-        buildClaimMessage({
-          planId: '5449',
-          sessionUuid: 'fixture',
-          host: 'fixture',
-          iso: '2020-01-01T00:00:00Z',
-        }),
-      )
-      .trim();
-    s.g('update-ref', claimRef('5449'), sha);
-    s.g('push', '-q', 'origin', claimRef('5449'));
-    importPlanStore(s.dir, { ready: true });
-    const { updatePlanStoreManifest } = await import('./plan-store-ref.mjs');
-    updatePlanStoreManifest(s.dir, {
-      ready: true,
-      phase2Complete: true,
-      evidence: { fixture: true },
-    });
-    const result = await runDrain({
-      phase: 3,
-      mainDir: s.dir,
-      scriptsDir: SCRIPTS_DIR_FOR_TEST,
-      oracle: scriptedOracle([{ ...P(slug), path: planPath }]),
-      claim: () => {},
-      runner: ok(),
-      land: async () => ({ code: 14, stdout: 'HANDOFF:DEPLOY_FAILED\n{}' }),
-      isBranchMerged: () => true,
-      finishLand: async () => ({ code: 16, stdout: 'HANDOFF:PROMOTE_AMBIGUOUS\n{}' }),
-      quarantine: () => {},
-      persist: () => {},
-    });
-    assert.equal(result.state.lands_parked[0].disposition, 'resume');
-    const snapshot = readPlanSnapshot(s.dir);
-    assert.doesNotMatch(snapshot.io.read(boardPath), /5449-Direct-Pause/);
-    assert.match(snapshot.io.read(planPath), /RESUME-NEEDED/);
-  } finally {
-    s.cleanup();
-  }
-});
-
-import { readCloudHandbacks, lastCloudHandbackReason } from './cloud-land-lib.mjs';
-for (const remote of ['true', 'false']) {
-  test(`5529: operator-checkpoint park cloud=${remote} counts only a cloud hand-back`, () => {
-    const slug = '2358-Coord-handback';
-    const fromRel = `docs/superpowers/plans/in-progress/${slug}.md`;
-    const waitingRel = `docs/superpowers/plans/waiting-operator/${slug}.md`;
-    const s = makeCoordRepo({ [fromRel]: "---\nsummary: 'x'\ncloudHandbacks: 1\n---\n\n# 2358\n" });
-    const previous = process.env.CLAUDE_CODE_REMOTE;
-    const previousId = process.env.COORD_SESSION_ID;
-    try {
-      process.env.CLAUDE_CODE_REMOTE = remote;
-      process.env.COORD_SESSION_ID = '5529-cloud-park';
-      quarantineBlockedToOperator(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-10-30', 'abc1234');
-      s.g('fetch', '-q', 'origin', 'master');
-      const body = s.g('show', `origin/master:${waitingRel}`);
-      assert.equal(readCloudHandbacks(body), remote === 'true' ? 2 : 1);
-      if (remote === 'true') {
-        assert.match(
-          lastCloudHandbackReason(body),
-          /operator approval — blocked at the plan's own operator checkpoint/,
-        );
-        assert.match(lastCloudHandbackReason(body), /abc1234/);
-        assert.match(body, /waiting-operator\/ —/);
-      } else assert.equal(lastCloudHandbackReason(body), null);
-    } finally {
-      if (previous === undefined) delete process.env.CLAUDE_CODE_REMOTE;
-      else process.env.CLAUDE_CODE_REMOTE = previous;
-      if (previousId === undefined) delete process.env.COORD_SESSION_ID;
-      else process.env.COORD_SESSION_ID = previousId;
-      s.cleanup();
-    }
-  });
-}
-
-for (const remoteSession of ['5529-remote-fallback', undefined]) {
-  test(`5529: session-id conflict does not abort a cloud park (remote label=${remoteSession ?? 'unknown'})`, () => {
-    const slug = '2358-Coord-handback';
-    const fromRel = `docs/superpowers/plans/in-progress/${slug}.md`;
-    const waitingRel = `docs/superpowers/plans/waiting-operator/${slug}.md`;
-    const s = makeCoordRepo({ [fromRel]: "---\nsummary: 'x'\ncloudHandbacks: 1\n---\n\n# 2358\n" });
-    const overrides = {
-      CLAUDE_CODE_REMOTE: 'true',
-      COORD_SESSION_ID: undefined,
-      CLAUDE_CODE_SESSION_ID: '5529-claude',
-      CODEX_SESSION_ID: '5529-codex',
-      CODEX_THREAD_ID: '5529-codex-thread',
-      GROK_SESSION_ID: undefined,
-      CLAUDE_CODE_REMOTE_SESSION_ID: remoteSession,
-    };
-    const previous = Object.fromEntries(
-      Object.keys(overrides).map((key) => [key, process.env[key]]),
-    );
-    try {
-      for (const [key, value] of Object.entries(overrides)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-      quarantineBlockedToOperator(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-10-30', 'abc1234');
-      s.g('fetch', '-q', 'origin', 'master');
-      const body = s.g('show', `origin/master:${waitingRel}`);
-      assert.equal(readCloudHandbacks(body), 2);
-      assert.match(body, new RegExp(` ${remoteSession ?? 'unknown'} waiting-operator/ —`));
-      assert.equal(s.g('ls-tree', 'origin/master', '--', fromRel), '');
-    } finally {
-      for (const [key, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-      s.cleanup();
-    }
-  });
-}

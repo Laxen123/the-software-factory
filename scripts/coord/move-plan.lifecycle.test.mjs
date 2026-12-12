@@ -541,6 +541,68 @@ test('move-plan: archive stamps the plan metadata and preserves its body and fro
   }
 });
 
+test('move-plan: archive --folded-into writes the foldedInto key; refused off archive or for an unknown id (plan 6442)', () => {
+  const repo = makeIsolatedRepo();
+  try {
+    const target = 'docs/superpowers/plans/in-progress/060-Infra-target.md';
+    writeFileSync(join(repo.dir, target), DEFAULT_PLAN_BODY);
+    repo.g('add', '-A');
+    repo.g('commit', '-qm', 'seed fold target');
+    repo.g('push', '-q', 'origin', 'master');
+    const offArchive = runMovePlan(
+      repo.dir,
+      ['050', 'ready', '--folded-into', '060', '--dry'],
+      repo.movePlan,
+    );
+    assert.equal(offArchive.code, 2);
+    assert.match(offArchive.stderr, /--folded-into requires an archive target/);
+    const notAnId = runMovePlan(
+      repo.dir,
+      ['050', 'archive', '--folded-into', 'soon'],
+      repo.movePlan,
+    );
+    assert.equal(notAnId.code, 2);
+    assert.match(notAnId.stderr, /--folded-into takes a plan id/);
+    for (const bad of ['999', '050']) {
+      const res = runMovePlan(repo.dir, ['050', 'archive', '--folded-into', bad], repo.movePlan);
+      assert.notEqual(res.code, 0, `--folded-into ${bad} must be refused`);
+      assert.match(res.stderr, new RegExp(`--folded-into ${bad} refused`));
+    }
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.match(
+      repo.g('ls-tree', '-r', '--name-only', 'origin/master'),
+      /plans\/ready\/050-Infra-foo\.md/,
+      'a refused fold moves nothing',
+    );
+    const dry = runMovePlan(
+      repo.dir,
+      ['050', 'archive', '--folded-into', '060', '--dry'],
+      repo.movePlan,
+    );
+    assert.equal(dry.code, 0, dry.stderr);
+    assert.match(dry.stdout, /\+ foldedInto 060/);
+    const res = runMovePlan(
+      repo.dir,
+      ['050', 'archive', '--folded-into', '060', '--archive-note', 'Folded into plan 060.'],
+      repo.movePlan,
+    );
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const body = repo.g('show', 'origin/master:docs/superpowers/plans/archive/050-Infra-foo.md');
+    assert.match(body, /^foldedInto: "060"$/m);
+    const reopened = runMovePlan(repo.dir, ['050', 'parked'], repo.movePlan);
+    assert.equal(reopened.code, 0, `${reopened.stdout}\n${reopened.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.doesNotMatch(
+      repo.g('show', 'origin/master:docs/superpowers/plans/parked/050-Infra-foo.md'),
+      /^foldedInto:/m,
+      'reopening clears the fold with the rest of the closure provenance',
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
 test('move-plan: a move that does not start in archive/ leaves the archive region byte-identical (plan 4982)', () => {
   const repo = makeIsolatedRepo();
   try {

@@ -1,9 +1,12 @@
 // scripts/plan-body-state.test.mjs  (plan 619)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { ALL_PLAN_FOLDERS } from './build-index-lib.mjs';
 import {
   setStatusLine,
   preserveStoredStatus,
+  renderStatusLine,
+  renderStoredStatus,
   renderPlanStatus,
   lifecyclePlanStatus,
   dropBlockedBy,
@@ -16,6 +19,7 @@ import {
   stampWaitingOperatorStatus,
   stampLandBlockedResume,
   stampHeartbeatRun,
+  readWaitingDate,
   hasTripCondition,
   hasGrillQuestions,
   hasOperatorRulings,
@@ -23,6 +27,7 @@ import {
   grillQuestionsSection,
   getUnblock,
   setUnblock,
+  clearUnblock,
   VALID_UNBLOCK,
 } from './plan-body-state.mjs';
 
@@ -627,6 +632,145 @@ test('stampHeartbeatRun omits the sha clause when no mergeSha (DRY / pre-merge)'
   assert.match(out, /Last run: 2026-07-11 \(session 1400\)\./, 'no `landed` clause without a sha');
 });
 
+// Plan 6871: a recurring body with no Trip-date line gets one from the writer.
+const NO_TRIP_BODY = [
+  '---',
+  'summary: x',
+  'heartbeat: 7',
+  '---',
+  '',
+  '**Status:** 🔄 IN PROGRESS',
+  '',
+  '# Title',
+  'body',
+].join('\n');
+
+test('stampHeartbeatRun writes a missing Trip-date line directly under the Status line (plan 6871)', () => {
+  const out = stampHeartbeatRun(NO_TRIP_BODY, {
+    runDate: '2026-11-28',
+    nextDate: '2026-12-05',
+    sessionN: '1',
+  });
+  assert.deepEqual(readWaitingDate(out), { date: '2026-12-05', label: 'Trip-date' });
+  const lines = out.split('\n');
+  const i = lines.findIndex((l) => l.startsWith('**Status:**'));
+  assert.equal(lines[i + 1], '**Trip-date:** 2026-12-05');
+  const again = stampHeartbeatRun(out, {
+    runDate: '2026-12-05',
+    nextDate: '2026-12-12',
+    sessionN: '2',
+  });
+  assert.equal((again.match(/^\*\*Trip-date:\*\*/gm) || []).length, 1);
+  assert.equal(readWaitingDate(again).date, '2026-12-12');
+  const a = stampHeartbeatRun(NO_TRIP_BODY, {
+    runDate: '2026-11-28',
+    nextDate: '2026-12-05',
+    sessionN: '1',
+  });
+  assert.equal(a, out, 'same inputs, same bytes');
+});
+
+test('stampHeartbeatRun re-dates a malformed Trip-date line in place, never adds a second (plan 6871 r1)', () => {
+  for (const [old, tail] of [
+    ['TBD', ' \\(was: TBD\\)'],
+    ['', ''],
+  ]) {
+    const body = NO_TRIP_BODY.replace(
+      '**Status:** 🔄 IN PROGRESS',
+      `**Status:** 🔄 IN PROGRESS\n**Trip-date:** ${old}`,
+    );
+    const out = stampHeartbeatRun(body, {
+      runDate: '2026-11-28',
+      nextDate: '2026-12-05',
+      sessionN: '1',
+    });
+    assert.equal((out.match(/^\*\*Trip-date:\*\*/gm) || []).length, 1, 'one Trip-date line');
+    assert.match(out, new RegExp(`^\\*\\*Trip-date:\\*\\* 2026-12-05${tail}$`, 'm'));
+    assert.deepEqual(readWaitingDate(out), { date: '2026-12-05', label: 'Trip-date' });
+    const again = stampHeartbeatRun(out, {
+      runDate: '2026-12-05',
+      nextDate: '2026-12-12',
+      sessionN: '2',
+    });
+    assert.equal(
+      (again.match(/^\*\*Trip-date:\*\*/gm) || []).length,
+      1,
+      'still one after a re-stamp',
+    );
+    assert.equal(readWaitingDate(again).date, '2026-12-12');
+  }
+});
+
+test('stampHeartbeatRun leaves a frontmatter Trip-date-looking line alone and dates the body (plan 6871 r2)', () => {
+  const fm = ['---', 'summary: |', '  intro', '**Trip-date:** TBD', 'heartbeat: 7', '---'].join(
+    '\n',
+  );
+  const body = ['', '**Status:** 🔄 IN PROGRESS', '', '# Title', 'body'].join('\n');
+  const out = stampHeartbeatRun(fm + body, {
+    runDate: '2026-11-28',
+    nextDate: '2026-12-05',
+    sessionN: '1',
+  });
+  assert.ok(out.startsWith(fm), 'frontmatter byte-identical');
+  assert.deepEqual(readWaitingDate(out), { date: '2026-12-05', label: 'Trip-date' });
+  const lines = out.split('\n');
+  const i = lines.findIndex((l) => l.startsWith('**Status:**'));
+  assert.equal(lines[i + 1], '**Trip-date:** 2026-12-05');
+});
+
+test('stampHeartbeatRun leaves frontmatter and fenced date lines unchanged and re-dates the real line (plan 6923)', () => {
+  const fm = ['---', 'summary: x', '**Trip-date:** 2026-11-01', 'heartbeat: 7', '---'].join('\n');
+  const body = [
+    '',
+    '**Status:** 🔄 IN PROGRESS',
+    '',
+    '```',
+    '**Trip-date:** 2026-11-02',
+    '```',
+    '',
+    '**Trip-date:** 2026-11-03',
+    '',
+  ].join('\n');
+  const out = stampHeartbeatRun(fm + body, {
+    runDate: '2026-11-28',
+    nextDate: '2026-12-05',
+    sessionN: '1',
+  });
+  assert.ok(out.startsWith(fm), 'frontmatter byte-identical');
+  assert.ok(out.includes('```\n**Trip-date:** 2026-11-02\n```'), 'fenced line byte-identical');
+  assert.ok(out.includes('\n**Trip-date:** 2026-12-05\n'), 'real line re-dated');
+  assert.ok(!out.includes('2026-11-03'));
+});
+
+test('a Trip-date label followed by a line break and then a date is not read as dated (plan 6923)', () => {
+  const body = '---\nheartbeat: 7\n---\n\n**Trip-date:**\n2026-12-05\n';
+  assert.equal(readWaitingDate(body), null);
+  const out = stampHeartbeatRun(body, { runDate: '2026-11-28', nextDate: '2026-12-12' });
+  assert.ok(out.includes('\n2026-12-05\n'), 'the date on the next line is left alone');
+});
+
+test('readWaitingDate ignores a fenced Trip-date line (plan 6923)', () => {
+  const body = '---\nheartbeat: 7\n---\n\n```\n**Trip-date:** 2026-12-05\n```\n';
+  assert.equal(readWaitingDate(body), null);
+});
+
+test('stampHeartbeatRun never rewrites a fenced Trip-date line when no real one exists (plan 6923)', () => {
+  const fenced = '```\n**Trip-date:** 2026-12-05\n```';
+  const body = `---\nheartbeat: 7\n---\n\n**Status:** 🔄 IN PROGRESS\n\n${fenced}\n`;
+  const out = stampHeartbeatRun(body, { runDate: '2026-11-28', nextDate: '2026-12-12' });
+  assert.ok(out.includes(fenced), 'fenced line byte-identical');
+  assert.equal(readWaitingDate(out)?.date, '2026-12-12');
+});
+
+test('clearUnblock removes the unblock: key and is idempotent (plan 6923)', () => {
+  const withKey = setUnblock('---\nsummary: x\n---\n\n# T\n', 'decision');
+  assert.equal(getUnblock(withKey), 'decision');
+  const cleared = clearUnblock(withKey);
+  assert.equal(getUnblock(cleared), null);
+  assert.equal(clearUnblock(cleared), cleared);
+  assert.equal(clearUnblock('# no frontmatter\n'), '# no frontmatter\n');
+});
+
 // ── hasGrillQuestions / hasOperatorRulings (plan 2034) ───────────────────────
 // The waiting-grill/ entry/exit substance checks: heading present AND at least one
 // non-blank line before the next heading (or EOF). Format inside the section is
@@ -869,7 +1013,259 @@ test('Status preservation retains new explicit override history without replacin
   assert.equal(preserveStoredStatus(stored, rewritten), stored);
 });
 
+// plan 5896 S1: the store's write transform — token from stage + folder, authored tail kept.
+test('renderStatusLine: store token, authored tail kept, any case or prefix of a stale token replaced', () => {
+  assert.equal(
+    renderStatusLine('specced', 'ready', '**Status:** 📋 stub — minted 2026-11-07.'),
+    '**Status:** 📋 READY — minted 2026-11-07.',
+  );
+  assert.equal(
+    renderStatusLine('stub', 'ready', '**Status:** 🟢 Ready — x'),
+    '**Status:** 📋 STUB — x',
+  );
+  assert.equal(
+    renderStatusLine('specced', 'in-progress', '**Status:** 🔄 IN PROGRESS — claimed.'),
+    '**Status:** 🔄 IN PROGRESS — claimed.',
+  );
+  assert.equal(
+    renderStatusLine('specced', 'waiting-operator', '**Status:** ⏸ WAITING-DATE — note'),
+    '**Status:** ⏸ WAITING-OPERATOR — note',
+  );
+  assert.equal(
+    renderStatusLine('specced', 'pending-approval', '**Status:** READY'),
+    '**Status:** 📋 PENDING-APPROVAL',
+  );
+});
+
+// plan 6874 A1-A3: two-word folder tokens are read whole and a doubled word is dropped.
+test('renderStatusLine: the space form of a two-word folder token renders as the store token', () => {
+  assert.equal(
+    renderStatusLine('stub', 'pending-approval', '**Status:** 📋 PENDING APPROVAL (minted)'),
+    '**Status:** 📋 PENDING-APPROVAL (minted)',
+  );
+  assert.equal(
+    renderStatusLine('specced', 'waiting-date', '**Status:** ⏸ WAITING DATE 2026-12-01 (x)'),
+    '**Status:** ⏸ WAITING-DATE 2026-12-01 (x)',
+  );
+  assert.equal(
+    renderStatusLine('stub', 'pending-approval', '**Status:** pending approval (fresh mint).'),
+    '**Status:** 📋 PENDING-APPROVAL (fresh mint).',
+  );
+  for (const folder of ALL_PLAN_FOLDERS.filter((f) => f.includes('-'))) {
+    for (const word of [folder.toUpperCase(), folder.toLowerCase()]) {
+      const spaced = word.replace(/-/g, ' ');
+      const out = renderStatusLine('specced', folder, `**Status:** ⏸ ${spaced} (tail)`);
+      const hyphen = renderStatusLine('specced', folder, `**Status:** ⏸ ${word} (tail)`);
+      assert.equal(out, hyphen, spaced);
+      assert.ok(out.endsWith(' (tail)') && !out.includes(' ) '), out);
+    }
+  }
+});
+
+test('renderStatusLine: nothing else moves', () => {
+  const same = (stage, folder, line) => assert.equal(renderStatusLine(stage, folder, line), line);
+  same('stub', 'pending-approval', '**Status:** 📋 PENDING-APPROVAL (minted)');
+  same('specced', 'ready', '**Status:** 📋 READY APPROVAL x');
+  assert.equal(
+    renderStatusLine('specced', 'in-progress', '**Status:** 🔄 IN-PROGRESS x'),
+    '**Status:** 🔄 IN PROGRESS x',
+  );
+  assert.equal(
+    renderStatusLine('stub', 'pending-approval', '**Status:** 📋 PENDING APPROVALS'),
+    '**Status:** 📋 PENDING-APPROVAL APPROVALS',
+  );
+});
+
+test('renderStatusLine: a doubled word after a two-word token is dropped, once and for good', () => {
+  const cases = [
+    [
+      'stub',
+      'pending-approval',
+      '**Status:** 📋 PENDING-APPROVAL APPROVAL (minted)',
+      '**Status:** 📋 PENDING-APPROVAL (minted)',
+    ],
+    [
+      'specced',
+      'waiting-blocked',
+      '**Status:** 📋 PENDING-APPROVAL APPROVAL (minted)',
+      '**Status:** ⏸ WAITING-BLOCKED (minted)',
+    ],
+    [
+      'specced',
+      'waiting-date',
+      '**Status:** ⏸ WAITING-DATE DATE 2026-12-01',
+      '**Status:** ⏸ WAITING-DATE 2026-12-01',
+    ],
+    [
+      'specced',
+      'waiting-operator',
+      '**Status:** ⏸ WAITING-OPERATOR operator yes',
+      '**Status:** ⏸ WAITING-OPERATOR operator yes',
+    ],
+    ['specced', 'ready', '**Status:** 📋 READY READY', '**Status:** 📋 READY READY'],
+  ];
+  for (const [stage, folder, input, want] of cases) {
+    const once = renderStatusLine(stage, folder, input);
+    assert.equal(once, want, input);
+    assert.equal(renderStatusLine(stage, folder, once), once, `idempotent: ${input}`);
+  }
+});
+
+test('renderStoredStatus: Status-line presence follows today: re-added from the store, never invented', () => {
+  const stored = '---\nstage: specced\n---\n# P\n\n**Status:** 📋 READY — note.\n\nBody\n';
+  assert.equal(
+    renderStoredStatus(stored, '---\nstage: specced\n---\n# P\n\nBody 2\n', { folder: 'ready' }),
+    '---\nstage: specced\n---\n# P\n\n**Status:** 📋 READY — note.\n\nBody 2\n',
+  );
+  const bare = '# P\n\nBody\n';
+  assert.equal(renderStoredStatus(bare, '# P\n\nBody 2\n', { folder: 'ready' }), '# P\n\nBody 2\n');
+  // A fixpoint: rendering an already-rendered record changes nothing (an unchanged write noops).
+  assert.equal(renderStoredStatus(stored, stored, { folder: 'ready' }), stored);
+});
+
+// plan 5896 review round 1 (8038bf/2920df/25f519): every bare view label keeps the stored
+// tail, and no multi-word label is split into token + tail.
+test('renderStoredStatus: a bare in-progress view label (PAUSED/LANDING/UNAVAILABLE/UNCLAIMED) keeps the stored tail', () => {
+  const head = '---\nstage: specced\n---\n# P\n\n';
+  const stored =
+    head + '**Status:** 🔄 IN PROGRESS — claimed 2026-11-07, hand-back pending\n\nBody\n';
+  const kept =
+    head + '**Status:** 🔄 IN PROGRESS — claimed 2026-11-07, hand-back pending\n\nBody 2\n';
+  for (const label of [
+    '⏸ PAUSED',
+    '🟢 LANDING',
+    '⚠ STATUS UNAVAILABLE',
+    '⚠ UNCLAIMED',
+    '🔄 IN PROGRESS',
+  ]) {
+    const viewBody = head + `**Status:** ${label}\n\nBody 2\n`;
+    assert.equal(renderStoredStatus(stored, viewBody, { folder: 'in-progress' }), kept, label);
+  }
+  // No stored Status block: the multi-word label is never split into a "UNAVAILABLE" tail.
+  const bare = head + 'Body\n';
+  assert.equal(
+    renderStoredStatus(bare, head + '**Status:** ⚠ STATUS UNAVAILABLE\n\nBody\n', {
+      folder: 'in-progress',
+    }),
+    head + '**Status:** 🔄 IN PROGRESS\n\nBody\n',
+  );
+  assert.equal(
+    renderStatusLine('specced', 'in-progress', '**Status:** ⚠ status unavailable — x'),
+    '**Status:** 🔄 IN PROGRESS — x',
+  );
+  // Keep-the-old-case: a real authored tail on a view label still wins over the stored tail,
+  // and a Status-only edit (new tail) is a real change.
+  assert.equal(
+    renderStoredStatus(stored, head + '**Status:** ⏸ PAUSED — new note\n\nBody\n', {
+      folder: 'in-progress',
+    }),
+    head + '**Status:** 🔄 IN PROGRESS — new note\n\nBody\n',
+  );
+  assert.notEqual(
+    renderStoredStatus(stored, stored.replace('hand-back pending', 'handed back'), {
+      folder: 'in-progress',
+    }),
+    stored,
+  );
+});
+
+// plan 6874 A4: the second way in (stored doubled line + bare-token body line).
+test('renderStoredStatus: a bare token body line over a stored doubled line gives the repaired line', () => {
+  const head = '---\nstage: stub\n---\n# P\n\n';
+  const stored = head + '**Status:** 📋 PENDING-APPROVAL APPROVAL (minted 2026-11-27)\n\nBody\n';
+  const viewBody = head + '**Status:** 📋 PENDING-APPROVAL\n\nBody 2\n';
+  assert.equal(
+    renderStoredStatus(stored, viewBody, { folder: 'pending-approval' }),
+    head + '**Status:** 📋 PENDING-APPROVAL (minted 2026-11-27)\n\nBody 2\n',
+  );
+});
+
 test('lifecycle labels honor configured waiting folder names', () => {
   assert.equal(lifecyclePlanStatus('frozen', 'archive', { waitingBlocked: 'frozen' }), '⏸ FROZEN');
   assert.equal(lifecyclePlanStatus('archive'), '✅ COMPLETED');
+});
+
+// ── plan 6244 A3: the weekly re-file restores a one-cycle local-leg stamp ──────────────────
+const LOCAL_LEG_BODY = HEARTBEAT_BODY.replace(
+  'heartbeat: 7\n',
+  'heartbeat: 7\ncloudExec: false\ncloudEnv: full\ncloudExecRestore: true\n',
+).replace(
+  '> 💰 **Cost forecast:** $0',
+  "> 💰 **Cost forecast:** $0\n> ☁️ **cloudExec: false** — local leg left for a session on the operator's machine — x",
+);
+const HEARTBEAT_ARGS = { runDate: '2026-07-11', nextDate: '2026-07-18', sessionN: '1400' };
+
+test('6244: stampHeartbeatRun puts a local-leg plan back on the cloud lane (marker + reason gone)', () => {
+  const out = stampHeartbeatRun(LOCAL_LEG_BODY, HEARTBEAT_ARGS);
+  assert.match(out, /^cloudExec: true$/m);
+  assert.doesNotMatch(out, /^cloudExec: false$/m);
+  assert.doesNotMatch(out, /cloudExecRestore/);
+  assert.doesNotMatch(out, /\*\*cloudExec:/, 'the false-reason banner is removed');
+  assert.match(out, /^cloudEnv: full$/m, 'cloudEnv unchanged');
+});
+
+test('6244: stampHeartbeatRun keeps a plain cloudExec: false (no marker) as stored', () => {
+  const plain = LOCAL_LEG_BODY.replace('cloudExecRestore: true\n', '');
+  const out = stampHeartbeatRun(plain, HEARTBEAT_ARGS);
+  assert.match(out, /^cloudExec: false$/m);
+  assert.match(out, /\*\*cloudExec: false\*\*/, 'its reason banner stays too');
+});
+
+// ── readWaitingDate (plan 6673) ──────────────────────────────────────────────
+const FM = '---\nsummary: x\n---\n\n';
+const FM_HB = '---\nsummary: x\nheartbeat: 7\n---\n\n';
+
+test('readWaitingDate: a line-start Trip-date wins over a Blocked-by date', () => {
+  const body = `${FM}**Blocked-by:** 2026-12-01 x\n\n**Trip-date:** 2026-11-23\n`;
+  assert.deepEqual(readWaitingDate(body), { date: '2026-11-23', label: 'Trip-date' });
+});
+
+test('readWaitingDate: reads the Blocked-by date when there is no Trip-date line', () => {
+  const body = `${FM}**Blocked-by:** 2026-12-01 x\n`;
+  assert.deepEqual(readWaitingDate(body), { date: '2026-12-01', label: 'Blocked-by' });
+});
+
+test('readWaitingDate: a label that does not start its line reads nothing', () => {
+  for (const line of [
+    'see **Trip-date:** 2026-11-23 here',
+    '- **Trip-date:** 2026-11-23',
+    '> **Trip-date:** 2026-11-23',
+    '7. `heartbeat: 7` and the **Trip-date:** 2026-11-23 line',
+  ]) {
+    assert.equal(readWaitingDate(`${FM}${line}\n`), null, line);
+  }
+});
+
+test('readWaitingDate: a prose mention first does not hide the later line-start date', () => {
+  const body = `${FM}7. the **Trip-date:** 2026-01-01 line\n\n**Trip-date:** 2026-11-23\n`;
+  assert.equal(readWaitingDate(body)?.date, '2026-11-23');
+});
+
+test('readWaitingDate: an impossible calendar day reads null', () => {
+  assert.equal(readWaitingDate(`${FM}**Trip-date:** 2026-02-30\n`), null);
+});
+
+test('readWaitingDate: a frontmatter line is never read', () => {
+  assert.equal(readWaitingDate('---\nsummary: x\n**Trip-date:** 2026-11-23\n---\nbody\n'), null);
+});
+
+test('readWaitingDate: a heartbeat body with a date only on its Blocked-by line reads null', () => {
+  assert.equal(readWaitingDate(`${FM_HB}**Blocked-by:** 2026-12-01 x\n`), null);
+  assert.equal(readWaitingDate(`${FM_HB}**Trip-date:** 2026-12-01\n`)?.date, '2026-12-01');
+});
+
+test('readWaitingDate agrees with stampHeartbeatRun: the date it reads is the date the writer moves', () => {
+  const fixtures = [
+    HEARTBEAT_BODY,
+    `${FM_HB}**Trip-date:** 2026-07-10 (weekly)\n\n# T\n`,
+    `${FM_HB}**Blocked-by:** 2026-07-10 x\n**Trip-date:** 2026-07-10\n\n# T\n`,
+  ];
+  for (const body of fixtures) {
+    const out = stampHeartbeatRun(body, {
+      runDate: '2026-07-11',
+      nextDate: '2026-07-18',
+      sessionN: '1',
+    });
+    assert.equal(readWaitingDate(out)?.date, '2026-07-18');
+  }
 });

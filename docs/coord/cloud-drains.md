@@ -165,6 +165,10 @@ renumbered or reused for a different meaning.
    A mid-run approval of a committed proposal, declared as an approval gate and applied by an
    allow-listed tool from a committed approval record, is a park, not human-as-oracle; #6 still
    covers live back-and-forth, the human's own accounts, and decisions that change what gets built.
+   A project may let such a card carry the human's yes for a large run (a run roster: the items,
+   the cost and what the run proves). A plan whose only #6 reason is that yes is then stamped
+   `true` and stops at its card; a run estimated over the spend ceiling is not released by a card
+   and keeps its yes in chat. The project's own runbook names which runs qualify.
 7. **Work that writes under `.claude/**`** — settings, commands, workflows. The harness raises a
 safety ask with no approver in an unattended run, and the session freezes until its window dies
 (observed freezes ran for hours). Do not rely on remembering this one: the stamp tool REFUSES a
@@ -200,7 +204,16 @@ routed through `node scripts/apply-workflow-file.mjs`, a tool call that raises n
    reads as intent and gets a benign command denied, where a positive recipe is admitted.
 
 **A `false` stamp cites its number(s) in the banner**, for example
-`false — #3 <which credential>, #6 <which decision>`. Adjudication is a checklist pass against these reasons and nothing else: a rationale
+`false — #3 <which credential>, #6 <which decision>`. It may also record them as data with
+`--rubric <list>` (plan 6197), written as frontmatter `cloudExecRubric: [6-yes, 3]` from the closed
+list 1 to 8 with #6 split in two: `6-yes` for a decision that needs the operator's yes, `6-account`
+for the operator's own accounts or sign-ins (a bare `6` is refused, because it cannot say which).
+A `true` stamp removes the key; a `false` restamp without `--rubric` keeps it. A plan whose list is exactly `[6-yes]` waits for that yes in the
+operator lane when its last blocker lands; any other list, or none, routes as before. A `true`
+stamp also settles the browser question unless the plan says `loop: hitl`. It still
+prints a warning naming the line when the reader for an operator-supplied input or
+decision would exclude the plan, and on browser-reader matches for `loop: hitl` plans.
+Adjudication is a checklist pass against these reasons and nothing else: a rationale
 that maps to no number is not a reason, and the item is `true`.
 
 **Never valid `false` reasons**, each over-applied once and corrected:
@@ -224,6 +237,14 @@ that need a local vantage are a COUNTED remainder. The unattended part executes 
 its close-out mints the remainder as a new `false` (#2) item carrying the exact residue roster. When
 the split cannot be measured in advance, the first unattended batch IS the measurement, and its
 failure ledger is the remainder.
+
+**Split the capture head, too:** when an item's only attended need is a read in a browser only a local
+machine has, and the later steps only consume that read, the item becomes two. A short attended
+capture item saves the read into stores an unattended clone can read and writes one small committed
+record (roster, one outcome per record, a freshness budget); the original item keeps its id, waits
+blocked on the capture item's land, is stamped `true`, and its first step checks the record, refusing
+a missing, partial or stale one. The test and the project's record format: the rubric paragraph
+"Split the capture head" in `docs/runbooks/cloud-drain-autonomy.md` (plan 6172).
 
 **Re-adjudication duty, every sweep.** For each `ready/` item already stamped `false`, compare its
 cited reason against the current list; a reason no longer valid, or a body since restructured, is
@@ -355,6 +376,8 @@ run duplicating the other's effort, and worse, they can produce conflicting resu
 side notices. The standard fix is a lightweight **marker**: the moment a session decides which unit
 of work it is taking, before it has done any of the work, it stakes a small, visible marker naming
 that unit and that session. A second firing checking the same unit sees the marker and skips it.
+Here the claim itself is that marker (plan 5741): every run claims before it works, a run whose
+claim push fails stops and reports, and no separate branch marker is staked.
 
 Two details make this reliable rather than a race condition of its own:
 

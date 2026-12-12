@@ -38,7 +38,9 @@ import {
   ADVISORY_KINDS,
   summarizeMarkers,
   formatReport,
+  fmtKB,
 } from './wiki-size-lint.mjs';
+import { sentBytes } from '../hooks/lib/loader-common.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
 const mkdtempSync = trackedMkdtempSync();
@@ -1524,6 +1526,161 @@ test('plan 4403: an injected page over 8 KB with NO fold warns UNFOLDED; a folde
   }
 });
 
+// ── plan 6592: the size warning names what the loaders do not send ───────────
+
+// A page built from `## ` sections of 100-char lines, so only the sections decide where the
+// loaders' line-boundary cut falls. `lines` per section; `extra` replaces a section's body.
+function sectionedPage(
+  root,
+  rel,
+  sections,
+  { frontmatter = 'aliases: [x]', tail = 'tail\n' } = {},
+) {
+  const abs = join(root, ...rel.split('/'));
+  mkdirSync(dirname(abs), { recursive: true });
+  let text = `---\n${frontmatter}\n---\n# fixture\n`;
+  for (const s of sections) {
+    text += `\n## ${s.title}\n\n`;
+    text += s.body ?? `${'y'.repeat(99)}\n`.repeat(s.lines);
+  }
+  text += `\n<!-- fold -->\n${tail}`;
+  writeFileSync(abs, text);
+  return text;
+}
+
+const plainWarn = (warns, rel) => warns.find((w) => w.rel === rel && w.kind === undefined);
+
+test('plan 6592: a cut inside the first long section names the warnings section and Related as never sent', () => {
+  const { root, cleanup } = makeRepo();
+  try {
+    const rel = 'wiki/entities/records/rec-cut-early.md';
+    sectionedPage(root, rel, [
+      { title: 'Current state', lines: 90 },
+      { title: 'Gotchas / invariants', lines: 3 },
+      { title: 'Related', lines: 1 },
+    ]);
+    const { warns } = checkPages(root, [rel]);
+    const w = plainWarn(warns, rel);
+    assert.ok(w, 'the plain top-part warning fires');
+    assert.equal(w.sendCut.cutInside, 'Current state');
+    assert.deepEqual(w.sendCut.neverSent, ['Gotchas / invariants', 'Related']);
+    const { message } = formatBudgetWarning(w);
+    assert.match(message, /budget warns above 8\.0 KB\)/);
+    assert.ok(
+      message.endsWith(
+        `The loaders send ${(w.sendCut.sentBytes / KB).toFixed(1)} KB of this top part: ` +
+          '"## Current state" is cut partway; "## Gotchas / invariants" and "## Related" are never sent.',
+      ),
+      message,
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test('plan 6592: a cut inside the warnings section names it as cut partway', () => {
+  const { root, cleanup } = makeRepo();
+  try {
+    const rel = 'wiki/entities/records/rec-cut-gotchas.md';
+    sectionedPage(root, rel, [
+      { title: 'Current state', lines: 40 },
+      { title: 'Gotchas / invariants', lines: 60 },
+      { title: 'Related', lines: 1 },
+    ]);
+    const { warns } = checkPages(root, [rel]);
+    const { message } = formatBudgetWarning(plainWarn(warns, rel));
+    assert.match(
+      message,
+      /: "## Gotchas \/ invariants" is cut partway; "## Related" is never sent\.$/,
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test('plan 6592: one long line crossing the limit is dropped whole, and the smaller sent size is printed', () => {
+  const { root, cleanup } = makeRepo();
+  try {
+    const rel = 'wiki/entities/records/rec-long-line.md';
+    const text = sectionedPage(root, rel, [
+      { title: 'Current state', body: `${'y'.repeat(99)}\n`.repeat(30) + `${'z'.repeat(6000)}\n` },
+      { title: 'Gotchas / invariants', lines: 3 },
+    ]);
+    const { warns } = checkPages(root, [rel]);
+    const w = plainWarn(warns, rel);
+    assert.ok(w.sendCut.sentBytes < 4 * KB, `sent ${w.sendCut.sentBytes} B`);
+    // Parity: the lint reports exactly what the loaders' own sentBytes measures.
+    assert.equal(w.sendCut.sentBytes, sentBytes(text, true));
+    assert.match(
+      formatBudgetWarning(w).message,
+      new RegExp(
+        `The loaders send ${(w.sendCut.sentBytes / KB).toFixed(1).replace('.', '\\.')} KB of this top part`,
+      ),
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test("plan 6592: a page over the count only through its frontmatter carries no cut and prints today's text", () => {
+  const { root, cleanup } = makeRepo();
+  try {
+    const rel = 'wiki/entities/records/rec-fat-frontmatter.md';
+    const frontmatter = `aliases: [x]\nsources:\n${'  - https://example.test/source-entry\n'.repeat(80)}updated: 2026-11-24`;
+    sectionedPage(root, rel, [{ title: 'Current state', lines: 60 }], { frontmatter });
+    const { warns } = checkPages(root, [rel]);
+    const w = plainWarn(warns, rel);
+    assert.ok(w, 'the lint still counts the frontmatter and warns');
+    assert.equal('sendCut' in w, false);
+    assert.equal(
+      formatBudgetWarning(w).message,
+      `${rel} — ${fmtKB(w.size)} (injected head budget warns above 8.0 KB)`,
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test('plan 6592: a "## " line inside a code fence past the cut is not named', () => {
+  const { root, cleanup } = makeRepo();
+  try {
+    const rel = 'wiki/entities/records/rec-fenced.md';
+    sectionedPage(root, rel, [
+      {
+        title: 'Current state',
+        body: `${'y'.repeat(99)}\n`.repeat(90) + '```\n## Not a heading\n```\n',
+      },
+      { title: 'Related', lines: 1 },
+    ]);
+    const { warns } = checkPages(root, [rel]);
+    const w = plainWarn(warns, rel);
+    assert.deepEqual(w.sendCut.neverSent, ['Related']);
+    assert.doesNotMatch(formatBudgetWarning(w).message, /Not a heading/);
+  } finally {
+    cleanup();
+  }
+});
+
+test('plan 6592: a NEAR-CAP page carries the cut sentence after its existing words', () => {
+  const { root, cleanup } = makeRepo();
+  try {
+    const rel = 'wiki/entities/records/rec-near-cap.md';
+    sectionedPage(root, rel, [
+      { title: 'Current state', lines: 300 },
+      { title: 'Gotchas / invariants', lines: 3 },
+    ]);
+    const { warns } = checkPages(root, [rel]);
+    const w = warns.find((x) => x.rel === rel && x.nearCap);
+    assert.ok(w, 'the NEAR-CAP warning fires');
+    const { severity, message } = formatBudgetWarning(w);
+    assert.equal(severity, 'NEAR-CAP');
+    assert.match(message, /soft ceiling \(no edit is refused on size\)/);
+    assert.match(message, /"## Gotchas \/ invariants" is never sent\.$/);
+  } finally {
+    cleanup();
+  }
+});
+
 test('plan 4403: a 40 KB head is accepted at the full-tree walk too (warn, zero failures)', () => {
   const { root, cleanup } = makeRepo();
   try {
@@ -1566,6 +1723,37 @@ test('plan 4403: summarizeMarkers sums loads and bytes per page per day; legacy 
     assert.match(text, /day\s+page\s+hook\s+loads\s+bytes/);
     assert.match(text, /total: 4 load\(s\), 15500 bytes/);
     assert.match(formatReport([]), /no loader markers found/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('plan 6591: the report splits rows by run, prints a run column and shows ? for a record without one', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vetapp-markers-run-'));
+  try {
+    const now = Date.parse('2026-10-01T12:00:00Z');
+    const put = (session, run) => {
+      const dir = join(root, session);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'pi'),
+        JSON.stringify({ hook: 'subject-wiki', bytes: 100, at: '2026-10-01T08:00:00Z', run }),
+      );
+    };
+    put('s1', 'review:reuse');
+    put('s2', 'review:reuse');
+    put('s3', 'review:angle-A');
+    put('s4', undefined);
+    const rows = summarizeMarkers([root], { days: 30, now });
+    assert.deepEqual(rows.map((r) => `${r.run}=${r.loads}`).sort(), [
+      '?=1',
+      'review:angle-A=1',
+      'review:reuse=2',
+    ]);
+    const text = formatReport(rows);
+    assert.match(text, /day\s+page\s+hook\s+loads\s+bytes\s+run/);
+    assert.match(text, /review:reuse/);
+    assert.match(text, /total: 4 load\(s\), 400 bytes/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -544,3 +544,140 @@ test('cloudExecShapeMismatch counts claude-stamped plans (and old sonnet/fable/a
     null,
   );
 });
+
+import { main as mineTelemetry } from './mine-sonnet-lane-executor-telemetry.mjs';
+import { makeBareOrigin } from '../test-helpers/coord-git-fixtures.mjs';
+import { buildReviewRecord, writeReviewRecord } from './review-record-store.mjs';
+
+test('miner reads verdict, counts and dispositions from coord/reviews before legacy markers', () => {
+  const o = makeBareOrigin();
+  try {
+    mkdirSync(join(o.dir, 'docs/superpowers/plans/archive'), { recursive: true });
+    const sessions = join(o.dir, 'docs/handoff/sessions');
+    mkdirSync(sessions, { recursive: true });
+    const name = '2026-11-08-session-5800.md';
+    writeFileSync(
+      join(sessions, name),
+      '**Plan:** `docs/superpowers/plans/archive/5800-x.md`\n' +
+        '**Status:** ✅ COMPLETED — closed via done-worktree\nReview: PASS:self-read @ abc1234\n',
+    );
+    writeReviewRecord(
+      o.dir,
+      buildReviewRecord({
+        planId: '5800',
+        patchId: 'abc1234',
+        method: { lane: 'gpt-review', counts: { f: 12, v: 4, adj: 1 } },
+        writer: { kind: 'runner' },
+        findings: [
+          { file: 'scripts/a.mjs', summary: 'fixed issue', disposition: { type: 'fixed' } },
+          { file: 'scripts/b.mjs', summary: 'open issue' },
+          {
+            file: 'scripts/advisory.mjs',
+            summary: 'style only',
+            verdict: 'PLAUSIBLE',
+            kind: 'style',
+          },
+          {
+            file: 'scripts/c.mjs',
+            summary: 'accepted issue',
+            disposition: { type: 'wontfix', reason: 'accepted' },
+          },
+          {
+            file: 'scripts/d.mjs',
+            summary: 'filed issue',
+            disposition: { type: 'plan', planId: '5801' },
+          },
+        ],
+      }),
+    );
+    const out = [];
+    mineTelemetry({ repoDir: o.dir, json: true, log: (s) => out.push(s) });
+    const report = JSON.parse(out[0]);
+    const rec = report.records[0];
+    assert.equal(rec.reviewVerdict, 'BUGS-FOUND');
+    assert.equal(rec.reviewMethod, 'gpt-review');
+    assert.equal(rec.finders, 12);
+    assert.equal(rec.verifiers, 4);
+    assert.equal(rec.adjudicated, 1);
+    assert.equal(rec.findingsTotal, 5);
+    assert.equal(rec.findingsFixed, 1);
+    assert.equal(rec.findingsWontfix, 1);
+    assert.equal(rec.findingsFiledPlan, 1);
+    assert.equal(rec.findingsOpen, 1);
+  } finally {
+    o.cleanup();
+  }
+});
+
+test('miner keeps legacy marker and sidecar fallback when no review record exists', () => {
+  const o = makeBareOrigin();
+  try {
+    mkdirSync(join(o.dir, 'docs/superpowers/plans/archive'), { recursive: true });
+    const sessions = join(o.dir, 'docs/handoff/sessions');
+    mkdirSync(sessions, { recursive: true });
+    const name = '2026-11-08-session-5800.md';
+    writeFileSync(
+      join(sessions, name),
+      '**Plan:** `docs/superpowers/plans/archive/5800-x.md`\n' +
+        '**Status:** ✅ COMPLETED — closed via done-worktree\nReview: NITS:sonnet-review f=9 v=1 adj=0 @ abc1234\n',
+    );
+    writeFileSync(
+      join(sessions, name.replace('.md', '.findings.json')),
+      JSON.stringify({ findings: [{ disposition: { type: 'fixed' } }, { disposition: null }] }),
+    );
+    const out = [];
+    mineTelemetry({ repoDir: o.dir, json: true, log: (s) => out.push(s) });
+    const rec = JSON.parse(out[0]).records[0];
+    assert.equal(rec.reviewVerdict, 'NITS');
+    assert.equal(rec.reviewMethod, 'sonnet-review');
+    assert.equal(rec.finders, 9);
+    assert.equal(rec.findingsTotal, 2);
+    assert.equal(rec.findingsFixed, 1);
+    assert.equal(rec.findingsOpen, 1);
+  } finally {
+    o.cleanup();
+  }
+});
+
+test('miner reads a batch subject record for every member session row', () => {
+  const o = makeBareOrigin();
+  try {
+    mkdirSync(join(o.dir, 'docs/superpowers/plans/archive'), { recursive: true });
+    const sessions = join(o.dir, 'docs/handoff/sessions');
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(
+      join(sessions, '2026-11-08-session-batch.md'),
+      '**Branch:** `worktree-batch-5800-5801`\n' +
+        '**Members:**\n- `docs/superpowers/plans/archive/5800-x.md` (plan 5800)\n' +
+        '- `docs/superpowers/plans/archive/5801-y.md` (plan 5801)\n\n' +
+        '**Status:** ✅ COMPLETED — closed via done-worktree\n',
+    );
+    writeReviewRecord(
+      o.dir,
+      buildReviewRecord({
+        planId: 'batch-5800-5801',
+        patchId: 'abc1234',
+        findings: [],
+        method: { lane: 'self-read' },
+        writer: { kind: 'self-attested' },
+      }),
+    );
+    const out = [];
+    mineTelemetry({ repoDir: o.dir, json: true, log: (s) => out.push(s) });
+    const records = JSON.parse(out[0]).records;
+    assert.deepEqual(
+      records.map((r) => r.planId),
+      ['5800', '5801'],
+    );
+    assert.deepEqual(
+      records.map((r) => r.reviewVerdict),
+      ['PASS', 'PASS'],
+    );
+    assert.deepEqual(
+      records.map((r) => r.findingsTotal),
+      [0, 0],
+    );
+  } finally {
+    o.cleanup();
+  }
+});

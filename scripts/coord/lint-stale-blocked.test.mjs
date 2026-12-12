@@ -4,15 +4,78 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+import { gitRepoIsolatedEnv, scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
 import {
   findStaleBlocked,
   findCostMisfiledOperator,
   findStrikethroughBlocked,
   findBlockedByInActiveFolder,
   findTailBlockedBy,
+  // front-door-ok: the lint's pure finders are its seam; main() only prints their results.
+  findUnfollowableFolds,
 } from './lint-stale-blocked.mjs';
+import { makeArchiveIsShipped, makeFoldChainWalker } from './blocked-by-lib.mjs';
 
 const corpus = (map) => (id) => map[id] ?? null;
+
+const tickTemp = trackedMkdtempSync();
+test('5712 F2: real git heartbeat tick uses the UTC commit date', () => {
+  const repoRoot = tickTemp(join(tmpdir(), 'heartbeat-tick-utc-'));
+  const git = (...args) =>
+    execFileSync('git', ['-C', repoRoot, ...args], {
+      encoding: 'utf8',
+      env: {
+        ...gitRepoIsolatedEnv(),
+        GIT_AUTHOR_NAME: 'Fixture',
+        GIT_AUTHOR_EMAIL: 'fixture@example.test',
+        GIT_COMMITTER_NAME: 'Fixture',
+        GIT_COMMITTER_EMAIL: 'fixture@example.test',
+        GIT_AUTHOR_DATE: '2026-11-06T00:30:00+01:00',
+        GIT_COMMITTER_DATE: '2026-11-06T00:30:00+01:00',
+      },
+    });
+  try {
+    git('init', '-q');
+    git(
+      '-c',
+      'core.hooksPath=/dev/null',
+      'commit',
+      '--allow-empty',
+      '-qm',
+      'Merge worktree-1823-x: done 1823-x',
+    );
+    git('update-ref', 'refs/remotes/origin/master', 'HEAD');
+    for (const [since, expected] of [
+      ['2026-11-05', 0],
+      ['2026-11-04', 1],
+    ]) {
+      const found = findStaleBlocked(
+        [
+          {
+            basename: '5661-Coord-waiter.md',
+            content: `---\nblockedSince: ${since}\n---\n\n**Blocked-by:** plan 1823\n`,
+          },
+        ],
+        corpus({ 1823: 'waiting-date' }),
+        shippedAll,
+        {
+          repoRoot,
+          readBlockerContent: () => '---\nheartbeat: 7\n---\n',
+        },
+      );
+      assert.equal(found.length, expected, `wait since ${since}`);
+      if (expected) assert.equal(found[0].kind, 'promotable');
+    }
+  } finally {
+    rmSync(repoRoot, { recursive: true, force: true });
+  }
+});
 
 // isShipped stub for tests exercising the pre-1836 "archive/ = cleared" shape — every
 // archived id in this test's corpus is treated as shipped, isolating the test's intent
@@ -26,7 +89,7 @@ const wb = (basename, blockedBy) => ({
 
 test('flags a plan whose every named blocker has archived-and-shipped → promotable', () => {
   const entries = [
-    wb('484-INTL-x.md', 'plan 477 and the 474 family. Revive when BOTH have landed.'),
+    wb('484-INTL-x.md', 'plan 477 and plan 474 family. Revive when BOTH have landed.'),
   ];
   const found = findStaleBlocked(entries, corpus({ 474: 'archive', 477: 'archive' }), shippedAll);
   assert.equal(found.length, 1);
@@ -35,7 +98,7 @@ test('flags a plan whose every named blocker has archived-and-shipped → promot
 });
 
 test('does NOT flag a plan with a still-open blocker', () => {
-  const entries = [wb('484-INTL-x.md', 'plan 477 and the 474 family.')];
+  const entries = [wb('484-INTL-x.md', 'plan 477 and plan 474 family.')];
   assert.deepEqual(
     findStaleBlocked(entries, corpus({ 474: 'in-progress', 477: 'archive' }), shippedAll),
     [],
@@ -374,4 +437,210 @@ test('2378: a body stacking a cleared line AND a live one is still classified (t
   );
   assert.equal(live.length, 1);
   assert.ok(live[0].ids.includes('2357'));
+});
+
+test('5712: landed heartbeat ticks release only older dated waits, with cached lookups', () => {
+  const entry = (since) => ({
+    basename: '5661-Coord-waiter.md',
+    content: `---\nblockedSince: ${since}\n---\n\n**Blocked-by:** plan 1823\n`,
+  });
+  const status = corpus({ 1823: 'waiting-date' });
+  for (const [tick, expected] of [
+    ['2026-11-05', 1],
+    ['2026-11-02', 0],
+    ['2026-11-03', 0],
+    [null, 0],
+  ]) {
+    const found = findStaleBlocked([entry('2026-11-03')], status, shippedAll, {
+      readBlockerContent: () => '---\nheartbeat: 7\n---\n',
+      landedTick: () => tick,
+    });
+    assert.equal(found.length, expected);
+    if (expected) assert.equal(found[0].kind, 'promotable');
+  }
+  let calls = 0;
+  const options = {
+    readBlockerContent: () => '---\nheartbeat: 7\n---\n',
+    landedTick: () => {
+      calls++;
+      return '2026-11-05';
+    },
+  };
+  assert.equal(
+    findStaleBlocked([entry('2026-11-03'), entry('2026-11-04')], status, shippedAll, options)
+      .length,
+    2,
+  );
+  assert.equal(calls, 1);
+  assert.deepEqual(
+    findStaleBlocked([wb('5661-Coord-waiter.md', 'plan 1823')], status, shippedAll, options),
+    [],
+  );
+  for (const readBlockerContent of [
+    () => '',
+    () => '---\nheartbeat: 0\n---\n',
+    () => {
+      throw new Error('unreadable');
+    },
+  ]) {
+    assert.deepEqual(
+      findStaleBlocked([entry('2026-11-03')], status, shippedAll, {
+        readBlockerContent,
+        landedTick: () => {
+          assert.fail('non-heartbeat must not read git');
+        },
+      }),
+      [],
+    );
+  }
+  assert.deepEqual(
+    findStaleBlocked([entry('2026-11-03')], status, shippedAll, {
+      readBlockerContent: options.readBlockerContent,
+      landedTick: () => {
+        throw new Error('git failed');
+      },
+    }),
+    [],
+  );
+});
+
+test('5712: both lint readers share the injected tick cache', () => {
+  let calls = 0;
+  const options = {
+    readBlockerContent: () => '---\nheartbeat: 7\n---\n',
+    landedTick: () => {
+      calls++;
+      return '2026-11-05';
+    },
+    tickCache: new Map(),
+  };
+  const entry = {
+    basename: '5661-Coord-waiter.md',
+    content: '---\nblockedSince: 2026-11-03\n---\n\n**Blocked-by:** plan 1823\n',
+  };
+  const status = corpus({ 1823: 'waiting-date' });
+  assert.equal(findStaleBlocked([entry], status, shippedAll, options).length, 1);
+  const found = findBlockedByInActiveFolder(
+    [{ ...entry, folder: 'ready' }],
+    status,
+    shippedAll,
+    options,
+  );
+  assert.deepEqual(found.live, []);
+  assert.equal(found.stale.length, 1);
+  assert.equal(calls, 1);
+});
+
+// ── plan 6442: a folded blocker is judged by its fold target; an unfollowable fold is named ──
+const SHIPPED = '**Status:** ✅ COMPLETED 2026-11-19\n';
+const FOLDED = (t) => `---\nfoldedInto: "${t}"\n---\n\n**Status:** 🗄️ FOLDED into plan ${t}\n`;
+const PROSE_FOLD = '**Status:** 🗄️ SUPERSEDED by plan 6418 — tasks folded into it.\n';
+const WAITER = (blockers) => ({
+  basename: '6411-Coord-waiter.md',
+  content: `**Status:** waiting-blocked\n\n**Blocked-by:** ${blockers}\n`,
+});
+
+// files: { 'folder/NNNN-x.md': content } → the lint's corpus view over them.
+function foldLintCorpus(files) {
+  const folder = new Map();
+  const relById = new Map();
+  const contents = {};
+  for (const [short, content] of Object.entries(files)) {
+    const rel = `docs/superpowers/plans/${short}`;
+    const id = short.match(/\/(\d{3,})-/)[1];
+    folder.set(id, short.split('/')[0]);
+    relById.set(id, rel);
+    contents[rel] = content;
+  }
+  const read = (rel) => contents[rel];
+  const walkFold = makeFoldChainWalker(relById, read);
+  return {
+    statusOf: (id) => folder.get(id) ?? null,
+    isShipped: makeArchiveIsShipped(relById, read, { walkFold }),
+    walkFold,
+    readContent: (id) => (relById.has(id) ? read(relById.get(id)) : null),
+  };
+}
+const staleOf = (c, blockers) => findStaleBlocked([WAITER(blockers)], c.statusOf, c.isShipped);
+const foldsOf = (c, blockers) =>
+  findUnfollowableFolds([WAITER(blockers)], c.statusOf, c.walkFold, c.readContent);
+
+for (const blockers of ['plan 6406', 'plans 6406 and 6418']) {
+  test(`6442: A blocked by folded B — not stale before C lands, stale after (names: ${blockers})`, () => {
+    const before = foldLintCorpus({
+      'archive/6406-folded.md': FOLDED('6418'),
+      'in-progress/6418-target.md': '**Status:** 🔄 IN PROGRESS\n',
+    });
+    assert.deepEqual(staleOf(before, blockers), []);
+    assert.deepEqual(foldsOf(before, blockers), []);
+    const after = foldLintCorpus({
+      'archive/6406-folded.md': FOLDED('6418'),
+      'archive/6418-target.md': SHIPPED,
+    });
+    const stale = staleOf(after, blockers);
+    assert.equal(stale.length, 1);
+    assert.equal(stale[0].kind, 'promotable');
+    assert.deepEqual(foldsOf(after, blockers), []);
+  });
+}
+
+test('6442: fold target archived without the shipped stamp → A stays blocked, nothing named', () => {
+  const c = foldLintCorpus({
+    'archive/6406-folded.md': FOLDED('6418'),
+    'archive/6418-target.md': '**Status:** 🗄️ SUPERSEDED by plan 1\n',
+  });
+  assert.deepEqual(staleOf(c, 'plan 6406'), []);
+  assert.deepEqual(foldsOf(c, 'plan 6406'), []);
+});
+
+test('6442: a chain B → C → D clears; a cycle stays blocked and the lint names it', () => {
+  const chain = foldLintCorpus({
+    'archive/100-b.md': FOLDED('200'),
+    'archive/200-c.md': FOLDED('300'),
+    'archive/300-d.md': SHIPPED,
+  });
+  assert.equal(staleOf(chain, 'plan 100').length, 1);
+  const cycle = foldLintCorpus({
+    'archive/100-b.md': FOLDED('200'),
+    'archive/200-c.md': FOLDED('100'),
+  });
+  assert.deepEqual(staleOf(cycle, 'plan 100'), []);
+  const named = foldsOf(cycle, 'plan 100');
+  assert.equal(named.length, 1);
+  assert.equal(named[0].reason, 'cycle');
+  assert.equal(named[0].blocker, '100');
+  assert.equal(named[0].basename, '6411-Coord-waiter.md');
+});
+
+test('6442: a fold status line with no key → A stays blocked; the lint names the blocker and A', () => {
+  const c = foldLintCorpus({
+    'archive/6406-folded.md': PROSE_FOLD,
+    'archive/6418-target.md': SHIPPED,
+  });
+  assert.deepEqual(staleOf(c, 'plan 6406'), []);
+  assert.deepEqual(foldsOf(c, 'plan 6406'), [
+    { basename: '6411-Coord-waiter.md', id: '6411', blocker: '6406', chain: [], reason: 'no-key' },
+  ]);
+});
+
+test('6442: a malformed foldedInto value is named as malformed, not as a missing key', () => {
+  const c = foldLintCorpus({
+    'archive/6406-folded.md': `---\nfoldedInto: soon\n---\n\n${PROSE_FOLD}`,
+  });
+  assert.deepEqual(staleOf(c, 'plan 6406'), []);
+  assert.deepEqual(
+    foldsOf(c, 'plan 6406').map((f) => f.reason),
+    ['malformed'],
+  );
+});
+
+test('6442: a fold target that names no tracked plan is named; a plain SUPERSEDED is not', () => {
+  const c = foldLintCorpus({
+    'archive/6406-folded.md': FOLDED('9999'),
+    'archive/1760-closed.md': '**Status:** 🗄️ SUPERSEDED by plan 1900\n',
+  });
+  assert.deepEqual(
+    foldsOf(c, 'plans 6406 and 1760').map((f) => [f.blocker, f.reason]),
+    [['6406', 'unknown-target']],
+  );
 });

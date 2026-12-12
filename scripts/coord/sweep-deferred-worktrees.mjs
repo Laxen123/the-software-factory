@@ -22,25 +22,39 @@
 // `scripts/coord/reconcile-worktree-branches.mjs` audit still surfaces as a worktree-dir husk
 // — the backstop, not this file, owns the no-lost-dir guarantee.
 //
-// A deferred dir is usually STILL REGISTERED in `git worktree list`: the failed
-// `git worktree remove` keeps the admin entry, and `git worktree prune` only clears
-// entries whose dir is GONE. So "registered" alone cannot mean "live". The sweep
-// discriminates by AGE: a dir whose creation time is NEWER than its marker entry was
-// re-created after the deferral (a legitimate live worktree — a nonempty leftover dir
-// can never be re-adopted by `git worktree add`, so re-creation implies it was removed
-// first) and is dropped as moot; an OLDER registered dir is the deferred husk itself and
-// is removed through the git primitive (`git worktree remove --force --force`, ONE
-// attempt — the same escalation teardown 3a uses), which clears dir + registration
-// together. Unknown age (no birthtime) on a registered dir → skip, keep the entry.
+// A deferred dir may or may not still be REGISTERED in `git worktree list`. The usual
+// locked-tree deferral (teardown step 3a ran) leaves an UNREGISTERED leftover: a failed
+// `git worktree remove --force --force` on a held file exits 255, keeps the folder and still
+// deletes the copy's admin folder `.git/worktrees/<name>` (measured on git 2.53, plan 6940). A
+// REGISTERED leftover comes from the armed-link deferral (teardown skips git's removal) or from a
+// teardown killed between steps. So "registered" alone cannot mean "live", and neither can age:
+// a copy re-cut at the same path inside a couple of seconds is indistinguishable by creation time.
+//
+// Plan 6940 — IDENTITY, not age. When the deferral is recorded, `recordDeferredRemoval` finds the
+// copy's admin folder (the `.git/worktrees/<name>` whose `gitdir` file points at `<dir>/.git`,
+// never matched by folder name: git reuses `s1` and makes `s11`) and writes a random stamp file
+// `deferred-removal-stamp.json` into it (kept if already there, so a repeated deferral records
+// the same stamp), and stores the stamp in the entry. A re-cut always gets a fresh admin folder
+// (git refuses to add at a registered path without `-f`, and `-f` deletes the old admin folder
+// first), so it can never carry the stamp. For a registered dir the sweep then judges:
+//   - admin stamp equals the entry's stamp → the deferred husk itself: removed through the git
+//     primitive (`git worktree remove --force --force`, ONE attempt, as teardown 3a does);
+//   - entry `stamp: null` (no admin folder when recorded), or the admin stamp is missing or
+//     different → not the copy the deferral was written for (re-cut since): the entry is
+//     dropped, the dir is never removed;
+//   - entry with no `stamp` key (written before this plan), or no admin folder found → keep
+//     the entry untouched (UNKNOWN = SKIP).
+// An unregistered dir is re-checked the same way right before the forced removal, in case a copy
+// was registered there after the start-of-run list was read.
 //
 // Safety invariants (each is load-bearing — do not relax):
 //   - CONTAINMENT: only dirs under `<main>/.claude/worktrees/` are ever removed. An
 //     entry outside that root is refused and dropped loudly (corrupt marker), the dir
 //     untouched.
-//   - RECREATED = LIVE: a registered dir newer than its marker entry is a live worktree
-//     — never removed; the stale deferral is dropped as moot.
+//   - RECREATED = LIVE: a registered dir whose admin folder does not carry its marker entry's
+//     stamp is a live (re-cut) worktree — never removed; the stale deferral is dropped as moot.
 //   - UNKNOWN = SKIP: if the porcelain listing fails, NOTHING is removed this
-//     invocation; if a registered dir's age can't be read, that entry is kept untouched.
+//     invocation; if a registered dir's identity can't be read, that entry is kept untouched.
 //     No removal without knowing what's live.
 //   - ONE attempt per entry per invocation. The attempts counter + lastAttemptAt are
 //     kept for the plan-2218 trip-condition forensics (correlate against
@@ -81,15 +95,12 @@
 // place it surfaces. Every entry is therefore named by path, dir-already-gone ones
 // included: those are exactly the ones a human must `git worktree prune` by hand.
 //
-// This matches what the rest of the module already does: nothing here deletes on a flag
-// alone — the marker-driven pass above only removes dirs a teardown explicitly recorded,
-// and even then re-checks age (RECREATED = LIVE). ONE pre-plan-3092 exception survives
-// and is deliberately left alone: after that marker-driven pass successfully removes a
-// REGISTERED husk it recorded, it runs a global `git worktree prune` (see `sweptRegistered`
-// below). It carries a smaller version of the same cross-session hazard, but it is
-// conditional on this session having just removed its own recorded worktree rather than
-// firing on every invocation, it predates this plan, and narrowing it is a separate change
-// — tracked in `docs/handoff/infra-debt.md` (2026-08-11).
+// This matches what the rest of the module does: nothing here deletes on a flag alone — the
+// marker-driven pass above only removes dirs a teardown explicitly recorded, and even then
+// re-checks identity (RECREATED = LIVE). Plan 6940 ended the one exception: after removing a
+// REGISTERED husk the sweep no longer runs a global `git worktree prune`; if an admin folder
+// still points at the gone folder it runs git's own per-path removal once more, which removes
+// that one entry and no other.
 //
 // Plan 3238 — the branch-delete retry: `done-worktree.mjs`'s teardown step
 // `branch-delete-local` is one-shot. When the preceding `worktree-remove` defers on a
@@ -126,15 +137,30 @@
 // left-behind branch is named rather than silently forgotten a second time.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicWriteTextSync } from './atomic-write.mjs';
 import { appendJsonl } from './coord-metrics.mjs';
-import { disarmJunction } from './junction-guard.mjs';
+import { disarmWorktreeLinks } from './junction-guard.mjs';
 import { pwshExe, pwshCandidates } from './pwsh-exec.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 import { parseWorktreePorcelain } from './worktree-porcelain.mjs';
+import { spawnDetachedWorktreeChild } from './spawn-detached-worktree-child.mjs';
+import { isPidAlive, processStartTime } from './kill-tree.mjs';
 
 export const MARKER_BASENAME = 'deferred-worktree-removals.jsonl';
 
@@ -150,10 +176,377 @@ function canon(p) {
   return IS_WIN ? r.toLowerCase() : r;
 }
 
+// Plan 5921 — the detached cloud-landed reap removal. `cut-worktree` and `/cloud-land` call the
+// reaper (and this sweep) inline, and one recursive delete of a full `node_modules` tree takes
+// minutes (2026-10-12: 44 removals did not finish inside 55 minutes; 2026-11-08: one half-removed
+// husk outlasted a caller's 540 s wrapper, so the cut was killed before its own steps). So a
+// wired reap removal, and the sweep's retry of a `cloud-landed-reap` entry, never delete inline:
+// each hands the dir to ONE detached child (`reap-cloud-landed-worktrees.mjs --remove <dir>`)
+// that runs the same `removeWorktreeDirLadder` and records a fresh `cloud-landed-reap` deferral
+// if it still fails. These helpers live HERE rather than in the reaper because the reaper
+// already imports this module (recordDeferredRemoval); the reverse import would be a cycle.
+//
+// One remover per dir: an in-flight marker `<main>/.scratch/reap-inflight/<sha1(dir)>.json`
+// ({pid, startTime, token, dir, slug, startedAt}) names the SPAWNER (alive for the whole spawn
+// window) and a random claim token. After the spawn the spawner writes the child's pid into a
+// sidecar `<sha1(dir)>.<token>.pid` that only that claim ever writes, so the marker itself is
+// never rewritten. The claim is live while its child is alive (or, before the sidecar exists,
+// while its spawner is); a caller that finds a live claim skips the dir (`in-flight`). A claim
+// whose holder is dead (or which cannot be read) is stale: it is cleared and the dir is a
+// candidate again.
+//
+// Every write is race-shaped on purpose. The marker appears whole or not at all (written to a
+// private temp file, then hard-linked into place: the link is the exclusive create). Every
+// clear is compare-and-delete: the marker is first RENAMED aside (atomic), the moved file is
+// compared with what the caller judged, and a file that is not the one it judged is linked
+// back. Correctness never rests on the marker: the child re-runs the reaper's full recheck
+// before deleting anything, so a lost race costs at most a second remover of a dir that is
+// genuinely reapable, which then fails softly (a spurious deferral the next sweep drops as
+// already-gone).
+export const REAP_LOG_BASENAME = 'reap-cloud-landed.log';
+export const REAP_CLI = fileURLToPath(
+  new URL('./reap-cloud-landed-worktrees.mjs', import.meta.url),
+);
+
+export function reapLogPath(mainDir) {
+  return join(mainDir, '.scratch', REAP_LOG_BASENAME);
+}
+
+export function reapInflightPath(mainDir, dir) {
+  const key = createHash('sha1').update(canon(dir)).digest('hex');
+  return join(mainDir, '.scratch', 'reap-inflight', `${key}.json`);
+}
+const sidecarPath = (mainDir, dir, token) =>
+  reapInflightPath(mainDir, dir).replace(/\.json$/, `.${token}.pid`);
+const tmpBeside = (path) => `${path}.${process.pid}.${randomUUID()}.tmp`;
+const tryUnlink = (p) => {
+  try {
+    unlinkSync(p);
+  } catch {
+    /* already gone */
+  }
+};
+const readText = (p) => {
+  try {
+    return readFileSync(p, 'utf8');
+  } catch {
+    return null;
+  }
+};
+const parse = (text) => {
+  try {
+    return text == null ? null : JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+
+// The marker as JSON, with the child pid from its claim's sidecar folded in as `childPid`.
+export function readReapInflight(mainDir, dir) {
+  const cur = parse(readText(reapInflightPath(mainDir, dir)));
+  if (cur?.token) {
+    const child = parse(readText(sidecarPath(mainDir, dir, cur.token)));
+    if (child?.pid) Object.assign(cur, { childPid: child.pid, childStartTime: child.startTime });
+  }
+  return cur;
+}
+
+// Compare-and-delete. `matches(text)` judges the file that was actually moved aside.
+function removeMarkerIf(path, matches, link = linkSync) {
+  const aside = tmpBeside(path);
+  try {
+    renameSync(path, aside);
+  } catch {
+    return false; // nothing there (or not ours to move)
+  }
+  const text = readText(aside);
+  if (matches(text)) {
+    tryUnlink(aside);
+    return true;
+  }
+  // Not the marker this caller judged: put it back unless a newer claim already took the slot
+  // (EEXIST; the displaced claim's child still runs and re-checks). A filesystem without hard
+  // links puts it back with the same exclusive direct write the create falls back to.
+  try {
+    link(aside, path);
+  } catch (e) {
+    if (e?.code !== 'EEXIST' && text != null)
+      try {
+        writeFileSync(path, text, { flag: 'wx' });
+      } catch {
+        /* EEXIST: as above */
+      }
+  }
+  tryUnlink(aside);
+  return false;
+}
+
+// `token` names one claim: a clear that carries it removes the marker only while the marker
+// still holds that token, so a child that exits late can never erase a newer claim.
+// A null token (a hand run of a child) touches nothing (plan 6940): it names no claim.
+export function clearReapInflight(mainDir, dir, token = null) {
+  if (token == null) return;
+  const path = reapInflightPath(mainDir, dir);
+  removeMarkerIf(path, (text) => parse(text)?.token === token);
+  tryUnlink(sidecarPath(mainDir, dir, token));
+}
+
+function safeStartTime(startTimeOf, pid) {
+  try {
+    return startTimeOf(pid) ?? null;
+  } catch {
+    return null;
+  }
+}
+const pidBody = (pid, startTimeOf) =>
+  JSON.stringify({ pid, startTime: safeStartTime(startTimeOf, pid) }) + '\n';
+
+// Whole-or-nothing exclusive create; a filesystem without hard links falls back to a direct
+// exclusive write (one write call, so the torn window is only that call).
+function createMarkerExclusive(path, body, link = linkSync) {
+  const tmp = tmpBeside(path);
+  writeFileSync(tmp, body, { flag: 'wx' });
+  try {
+    link(tmp, path);
+    return true;
+  } catch (e) {
+    if (e?.code === 'EEXIST') return false;
+    try {
+      writeFileSync(path, body, { flag: 'wx' });
+      return true;
+    } catch (e2) {
+      if (e2?.code === 'EEXIST') return false;
+      throw e2;
+    }
+  } finally {
+    tryUnlink(tmp);
+  }
+}
+
+// Plan 6940: a claim whose holder has no readable start time (every local claim on Windows, where
+// `processStartTime` reads /proc) is judged by pid alone, and Windows reuses pids, so such a claim
+// counts as live only while it is younger than this. Source: 305 detached sweep children measured
+// in MAIN's `.scratch/reap-cloud-landed.log` (2026-11-09 to 2026-11-28) ran p50 128 s, p90 571 s,
+// p99 1426 s, max 3112 s; 690 removal children p50 109 s, p90 386 s, p99 1114 s, max 2069 s. 7200 s
+// is more than twice the longest run (plan 6940, S9).
+const PID_ONLY_CLAIM_MAX_MS = 7200 * 1000;
+
+// Returns { claimed: true, token } when this caller now owns the dir's removal, or
+// { claimed: false, pid } when a live remover already holds it (pid null = lost a create race
+// right after clearing a stale marker; the next call tries again).
+// opts: isAlive, startTimeOf, pid, link, now (ms) (seams).
+export function claimReapInflight(mainDir, { dir, slug = null }, opts = {}) {
+  const path = reapInflightPath(mainDir, dir);
+  const isAlive = opts.isAlive || isPidAlive;
+  const startTimeOf = opts.startTimeOf || processStartTime;
+  const link = opts.link || linkSync;
+  const pid = opts.pid ?? process.pid;
+  const token = randomUUID();
+  const body =
+    JSON.stringify({
+      pid,
+      startTime: safeStartTime(startTimeOf, pid),
+      token,
+      dir: resolve(String(dir)),
+      slug: slug ?? null,
+      startedAt: new Date().toISOString(),
+    }) + '\n';
+  mkdirSync(dirname(path), { recursive: true });
+  if (createMarkerExclusive(path, body, link)) return { claimed: true, token };
+  const judgedText = readText(path);
+  const cur = parse(judgedText);
+  const alive = (p, st) => p != null && isAlive({ pid: p, startTime: st ?? undefined }) === true;
+  // Once the child's pid is recorded, the child alone keeps the claim live (the spawner may
+  // run on for minutes, e.g. a cut's install); before that, the spawner does.
+  const child = cur?.token ? parse(readText(sidecarPath(mainDir, dir, cur.token))) : null;
+  const holder = child?.pid ? child : cur;
+  // A holder with no start time is trusted only while the claim is young (see the constant).
+  const startedMs = Date.parse(cur?.startedAt);
+  const now = opts.now ?? Date.now();
+  const young = Number.isFinite(startedMs) && now - startedMs <= PID_ONLY_CLAIM_MAX_MS;
+  if (holder && alive(holder.pid, holder.startTime) && (holder.startTime != null || young))
+    return { claimed: false, pid: holder.pid };
+  // Stale. Clear exactly the marker judged above (compare-and-delete), then one exclusive retry.
+  if (judgedText != null) {
+    removeMarkerIf(path, (text) => text === judgedText, link);
+    if (cur?.token) tryUnlink(sidecarPath(mainDir, dir, cur.token));
+  }
+  if (createMarkerExclusive(path, body, link)) return { claimed: true, token };
+  return { claimed: false, pid: null };
+}
+
+// Hand ONE dir's removal to a detached child. Returns { status: 'spawned', pid, log } or
+// { status: 'in-flight', pid }; throws (after clearing its own marker) when the spawn fails, so
+// the caller records the deferral exactly as an inline removal failure would.
+// opts: spawn (spawnDetachedWorktreeChild's shape), openLog (path → fd), log (progress writer),
+// isAlive / startTimeOf / pid / link (the marker seams above).
+export function spawnDetachedReapRemoval(mainDir, { dir, slug = null, branch = null }, opts = {}) {
+  return spawnDetachedReapChild(
+    mainDir,
+    {
+      markerDir: dir,
+      slug: slug || basename(String(dir)),
+      // --main: the child judges containment against the parent's own MAIN spelling.
+      childArgs: (token) => [
+        '--remove',
+        resolve(String(dir)),
+        '--branch',
+        branch || '',
+        '--main',
+        mainDir,
+        '--token',
+        token,
+      ],
+      starting: `removing ${dir} detached`,
+      running: `removal of ${dir} running detached`,
+    },
+    opts,
+  );
+}
+
+// Plan 6099: the key of the one in-flight marker a whole detached reap SWEEP holds. It is the
+// worktrees root itself, which is never a removal target (those sit strictly under it), so the
+// sweep's marker can never collide with a per-dir removal marker.
+export function reapSweepMarkerDir(mainDir) {
+  return join(mainDir, '.claude', 'worktrees');
+}
+
+// Plan 6099: hand the whole reap (classification plus the capped removal hand-offs) to ONE
+// detached child (`reap-cloud-landed-worktrees.mjs --sweep`), so `cut-worktree` and
+// `/cloud-land` never wait on its per-worktree git reads (13.5 min for one cut on 2026-11-13).
+// One sweep at a time: a live sweep's marker makes this return { status: 'in-flight', pid }.
+// `cwd` is the CALLER's working directory, passed through so the sweep still refuses the
+// caller's own worktree exactly as the inline reap did. Same return and throw shape as the
+// removal spawn above.
+export function spawnDetachedReapSweep(mainDir, { cwd = process.cwd() } = {}, opts = {}) {
+  return spawnDetachedReapChild(
+    mainDir,
+    {
+      markerDir: reapSweepMarkerDir(mainDir),
+      slug: 'sweep',
+      childArgs: (token) => [
+        '--sweep',
+        '--main',
+        mainDir,
+        '--cwd',
+        resolve(String(cwd)),
+        '--token',
+        token,
+      ],
+      starting: 'sweep starting detached',
+      running: 'sweep running detached',
+    },
+    opts,
+  );
+}
+
+function spawnDetachedReapChild(mainDir, { markerDir, slug, childArgs, starting, running }, opts) {
+  const claim = claimReapInflight(mainDir, { dir: markerDir, slug }, opts);
+  if (!claim.claimed) return { status: 'in-flight', pid: claim.pid };
+  const log = reapLogPath(mainDir);
+  const say = opts.log || ((s) => process.stderr.write(s));
+  // Printed BEFORE the spawn, so a caller killed mid-call still shows which child it was in.
+  say(`reap: ${starting} (log ${log})\n`);
+  let fd = null;
+  try {
+    mkdirSync(dirname(log), { recursive: true });
+    fd = (opts.openLog || ((p) => openSync(p, 'a')))(log);
+    const child = (opts.spawn || spawnDetachedWorktreeChild)({
+      MAIN: mainDir,
+      cli: REAP_CLI,
+      slug,
+      // The child's cwd is MAIN, never a dir it may delete.
+      wtPath: mainDir,
+      childArgs: childArgs(claim.token),
+      shimLabel: 'reap-cloud-landed',
+      fd,
+      env: gitRepoIsolatedEnv(),
+    });
+    // A failed spawn surfaces as an async 'error' event; unhandled, it would crash the caller.
+    child?.on?.('error', () => {});
+    if (!child?.pid) throw new Error('detached reap child did not start');
+    child.unref?.();
+    // The child's pid goes to this claim's own sidecar; the marker is never rewritten. A child
+    // that already exited leaves a sidecar naming a dead pid, which reads as stale.
+    // A failed write here is logged, never rethrown: the child runs, so the claim stays (plan 6940).
+    try {
+      if (readReapInflight(mainDir, markerDir)?.token === claim.token) {
+        // Whole or not at all (temp + rename), so a reader never sees an empty sidecar.
+        const side = sidecarPath(mainDir, markerDir, claim.token),
+          tmp = tmpBeside(side);
+        writeFileSync(tmp, pidBody(child.pid, opts.startTimeOf || processStartTime));
+        renameSync(tmp, side);
+      }
+    } catch (e) {
+      say(`reap: could not write the child pid sidecar (${e?.message || e}); claim kept\n`);
+    }
+    say(`reap: ${running} (pid ${child.pid})\n`);
+    return { status: 'spawned', pid: child.pid, log };
+  } catch (e) {
+    clearReapInflight(mainDir, markerDir, claim.token);
+    throw e;
+  } finally {
+    if (fd != null && typeof fd === 'number')
+      try {
+        closeSync(fd);
+      } catch {
+        /* the child holds its own copy */
+      }
+  }
+}
+
+// Plan 6940 — the copy's identity stamp. The admin folder is found by the content of its `gitdir`
+// file (never by name: git reuses `s1` and makes `s11`). Null when `<mainDir>/.git` is not a
+// folder (a linked checkout), or when nothing points at `dir` (a definite "none"). UNSURE when
+// something could not be read, so no admin folder can be ruled out (UNKNOWN = SKIP).
+const STAMP_BASENAME = 'deferred-removal-stamp.json';
+const UNSURE = Symbol('unsure');
+function findWorktreeAdminDir(mainDir, dir) {
+  const base = join(mainDir, '.git', 'worktrees');
+  let names;
+  try {
+    if (!statSync(join(mainDir, '.git')).isDirectory()) return null;
+    names = readdirSync(base);
+  } catch (e) {
+    return e?.code === 'ENOENT' ? null : UNSURE; // no .git or no worktrees folder = none
+  }
+  const want = canon(dir);
+  let unsure = false;
+  for (const name of names) {
+    const text = readText(join(base, name, 'gitdir'));
+    if (text == null) unsure = true;
+    else if (canon(text.trim().replace(/[\\/]\.git$/, '')) === want) return join(base, name);
+  }
+  return unsure ? UNSURE : null;
+}
+// The recorded stamp string; null when the file is absent (ENOENT); UNSURE when it exists but
+// cannot be read or parsed, or holds no string stamp.
+function readDeferralStamp(adminDir) {
+  let text;
+  try {
+    text = readFileSync(join(adminDir, STAMP_BASENAME), 'utf8');
+  } catch (e) {
+    return e?.code === 'ENOENT' ? null : UNSURE;
+  }
+  const stamp = parse(text)?.stamp;
+  return typeof stamp === 'string' && stamp ? stamp : UNSURE;
+}
+// Writes a fresh stamp unless one is already there (a repeat deferral records the same stamp).
+function ensureDeferralStamp(adminDir) {
+  const body = { stamp: randomUUID(), at: new Date().toISOString(), pid: process.pid };
+  try {
+    writeFileSync(join(adminDir, STAMP_BASENAME), JSON.stringify(body) + '\n', { flag: 'wx' });
+    return body.stamp;
+  } catch (e) {
+    const seen = e?.code === 'EEXIST' ? readDeferralStamp(adminDir) : null;
+    return typeof seen === 'string' ? seen : null;
+  }
+}
+
 export function recordDeferredRemoval(mainDir, { dir, slug = null, branch = null, reason }) {
   if (!dir) throw new Error('sweep-deferred-worktrees: recordDeferredRemoval requires a dir');
   // ts is stamped HERE (not left to appendJsonl's default) so the caller and the
-  // written line agree on the deferral time the sweep's age discrimination reads.
+  // written line agree on the deferral time.
   const entry = {
     ts: new Date().toISOString(),
     dir: resolve(String(dir)),
@@ -162,6 +555,14 @@ export function recordDeferredRemoval(mainDir, { dir, slug = null, branch = null
     reason: reason || 'locked-tree teardown defer (plan 2218)',
     attempts: 0,
   };
+  // `stamp: null` = no admin folder when recorded; a stamp that cannot be written leaves the key out
+  // (reads as unknown, never as null).
+  const admin = findWorktreeAdminDir(mainDir, dir);
+  if (admin === null) entry.stamp = null;
+  else if (admin !== UNSURE) {
+    const stamp = ensureDeferralStamp(admin);
+    if (stamp) entry.stamp = stamp;
+  }
   // appendJsonl swallows failures (telemetry contract); the marker is load-bearing state,
   // so surface a failed write to the caller — teardown then says "remove by hand".
   if (!appendJsonl(markerPath(mainDir), entry)) {
@@ -192,6 +593,9 @@ export function readDeferredEntries(mainDir) {
       // dedupe by dir: keep the earliest deferral timestamp, the largest attempt count
       prev.attempts = Math.max(prev.attempts || 0, e.attempts || 0);
       prev.lastAttemptAt = e.lastAttemptAt || prev.lastAttemptAt;
+      // the latest record's stamp state counts (a value, null, or no key at all)
+      if ('stamp' in e) prev.stamp = e.stamp;
+      else delete prev.stamp;
     } else {
       byDir.set(key, { attempts: 0, ...e });
     }
@@ -220,7 +624,7 @@ export function defaultRemove(dir) {
   // `git worktree remove --force` in defaultGitRemove), which is exactly how plan 2401's store
   // tear destroyed MAIN's real node_modules. A second unguarded traversal path is precisely the
   // shape that let that bug survive its own fix, so it does not get to sit here unarmed.
-  if (disarmJunction(dir) === 'failed') {
+  if (disarmWorktreeLinks(dir) === 'failed') {
     // A junction is present and still armed — every deleter here would traverse it. Leave the
     // dir for the next sweep (the marker entry is kept when the dir survives).
     return;
@@ -245,7 +649,7 @@ function defaultGitRemove(mainDir, dir) {
   // plan 2697: `git worktree remove --force` is THE traversing deleter of plan 2401's incident —
   // git-for-windows reads a junction as a plain directory and deletes through it. Same defence
   // in depth as defaultRemove above; a still-armed junction means we do not run it at all.
-  if (disarmJunction(dir) === 'failed') return;
+  if (disarmWorktreeLinks(dir) === 'failed') return;
   soft('git', ['-C', mainDir, 'worktree', 'remove', '--force', '--force', resolve(dir)]);
 }
 
@@ -261,24 +665,9 @@ function listPorcelainEntries(mainDir) {
   return parseWorktreePorcelain(out);
 }
 
-// Creation time in ms, or null when the platform/filesystem can't say (POSIX fs without
-// birthtime reports 0 — treated as unknown, never as "old").
-function defaultBirthtimeOf(dir) {
-  try {
-    const b = statSync(dir).birthtimeMs;
-    return b > 0 ? b : null;
-  } catch {
-    return null;
-  }
-}
-
-// A registered dir must be strictly newer than its marker entry (plus skew slack) to be
-// judged re-created; ties/clock-jitter fall to the husk side only past this margin.
-const RECREATE_SKEW_MS = 2000;
-
 // Plan 3238 — local git primitives for the branch-delete retry (see module header). Kept
 // as three small, independently-injectable seams (mirroring `remove`/`gitRemove`/
-// `birthtimeOf` above) rather than a single "handle the branch" function, so a test can
+// above) rather than a single "handle the branch" function, so a test can
 // force exactly one failure mode without faking the others.
 function defaultBranchExists(mainDir, branch) {
   try {
@@ -367,6 +756,19 @@ function retryBranchDelete(mainDir, e, registeredBranchDirs, opts) {
   return { ...outcome, deleted: true };
 }
 
+// Plan 6940: is this registered dir the copy the deferral was written for? `adminDir` is its
+// admin folder (or null when none was found). Returns { kind: 'remove' | 'drop' | 'keep', why? }.
+function judgeRegistered(e, adminDir) {
+  if (!adminDir || adminDir === UNSURE || !('stamp' in e)) return { kind: 'keep' }; // UNKNOWN = SKIP
+  const seen = readDeferralStamp(adminDir);
+  if (seen === UNSURE) return { kind: 'keep' };
+  if (e.stamp != null && seen === e.stamp) return { kind: 'remove' };
+  return {
+    kind: 'drop',
+    why: 'not the copy this deferral was written for (re-cut since); never removed',
+  };
+}
+
 /**
  * Retry removal of teardown-deferred worktree dirs — one attempt each, no storm —
  * PLUS (plan 3092) a marker-independent, REPORT-ONLY scan of every `prunable`
@@ -390,7 +792,7 @@ function retryBranchDelete(mainDir, e, registeredBranchDirs, opts) {
  * checked-out-elsewhere guard exercised must pass porcelainEntries),
  * porcelainEntriesAfter (the same shape, standing in for the POST-cleanup re-read the husk
  * scan does whenever this invocation removed anything), remove (fn dir), gitRemove (fn
- * mainDir,dir), birthtimeOf (fn dir → ms|null), branchExists (fn mainDir,branch →
+ * mainDir,dir), branchExists (fn mainDir,branch →
  * boolean), branchMergedToOriginMaster (fn mainDir,branch → boolean), deleteBranch (fn
  * mainDir,branch), dry (report only), now (() => iso).
  */
@@ -417,8 +819,34 @@ export function sweepDeferredWorktrees(mainDir, opts = {}) {
   const root = canon(join(mainDir, '.claude', 'worktrees')) + '/';
   const remove = opts.remove || defaultRemove;
   const gitRemove = opts.gitRemove || defaultGitRemove;
-  const birthtimeOf = opts.birthtimeOf || defaultBirthtimeOf;
+  const spawnReapRemoval = opts.spawnReapRemoval || spawnDetachedReapRemoval;
   const now = opts.now || (() => new Date().toISOString());
+  // Plan 5921: a `cloud-landed-reap` entry is retried through the detached child, never an
+  // inline delete, so a removal that failed once cannot turn the next cut into the same wait.
+  // The entry stays KEPT: the child appends a fresh deferral if it fails again, and a removed
+  // dir drops out at the next sweep as already-gone. (Dropping it here would let rewriteMarker
+  // erase a deferral the child appended between now and the rewrite.) Teardown entries keep
+  // the inline one attempt: their profile is "retry once the locker is gone", short by design.
+  const detach = (e) => {
+    let outcome;
+    try {
+      outcome = spawnReapRemoval(mainDir, {
+        dir: e.dir,
+        slug: e.slug ?? null,
+        branch: e.branch ?? null,
+      });
+    } catch {
+      outcome = { status: 'spawn-failed' };
+    }
+    const kept =
+      outcome?.status === 'in-flight'
+        ? { ...e }
+        : { ...e, attempts: (e.attempts || 0) + 1, lastAttemptAt: now() };
+    // Report-only fact, non-enumerable so rewriteMarker never writes it into the marker.
+    if (outcome?.status === 'spawned' || outcome?.status === 'in-flight')
+      Object.defineProperty(kept, 'detached', { value: outcome, enumerable: false });
+    result.kept.push(kept);
+  };
   const processed = new Set();
   let sweptRegistered = false;
   // Plan 3238: (canonical dir → branch) for every REGISTERED worktree, from the same
@@ -446,25 +874,38 @@ export function sweepDeferredWorktrees(mainDir, opts = {}) {
       result.dropped.push({ ...e, why: 'outside-worktrees-root — refused, remove by hand' });
       continue;
     }
-    const isRegistered = registered.includes(dir);
-    if (isRegistered) {
-      const born = birthtimeOf(e.dir);
-      const recordedAt = Date.parse(e.ts || e.at || '');
-      if (born != null && recordedAt && born > recordedAt + RECREATE_SKEW_MS) {
-        // RECREATED = LIVE: removed since the deferral and freshly re-cut — a live tree.
-        result.dropped.push({ ...e, why: 'recreated since deferral — live worktree, moot' });
+    if (e.reason === 'cloud-landed-reap') {
+      // Plan 5921: no age gate here. The detached child re-runs the reaper's whole
+      // classification for this one dir (claim, queue, processes, tip coverage, registration)
+      // before it deletes anything, which is a stronger liveness test than RECREATED = LIVE.
+      if (opts.dry) result.kept.push(e);
+      else detach(e);
+      continue;
+    }
+    // Registered at the start of the run, or found registered now (a copy cut at this path since).
+    const adminNow = findWorktreeAdminDir(mainDir, e.dir);
+    if (registered.includes(dir) || adminNow) {
+      const verdict = judgeRegistered(e, adminNow);
+      if (verdict.kind === 'drop') {
+        // RECREATED = LIVE: removed since the deferral and re-cut — a live tree.
+        result.dropped.push({ ...e, why: verdict.why });
         continue;
       }
-      if (born == null || !recordedAt) {
-        // UNKNOWN = SKIP: registered and can't prove it predates the deferral.
-        result.kept.push(e);
-        continue;
-      }
-      if (opts.dry) {
-        result.kept.push(e);
+      if (verdict.kind === 'keep' || opts.dry) {
+        result.kept.push(e); // UNKNOWN = SKIP, or report only
         continue;
       }
       gitRemove(mainDir, e.dir); // the registered-husk primitive: dir + admin entry
+      // One-entry removal, not a prune: if git left this path's registration behind, ask git to
+      // remove that one entry (it removes only the entry it is given).
+      // Only while the folder found still carries the recorded stamp: a copy re-cut in between is live.
+      const left = existsSync(e.dir) ? null : findWorktreeAdminDir(mainDir, e.dir);
+      if (
+        typeof left === 'string' &&
+        typeof e.stamp === 'string' &&
+        readDeferralStamp(left) === e.stamp
+      )
+        gitRemove(mainDir, e.dir);
       if (existsSync(e.dir)) {
         result.kept.push({ ...e, attempts: (e.attempts || 0) + 1, lastAttemptAt: now() });
       } else {
@@ -488,9 +929,6 @@ export function sweepDeferredWorktrees(mainDir, opts = {}) {
   }
 
   if (!opts.dry) {
-    // a registered-husk sweep that raced git's own cleanup can leave a stale admin
-    // entry; prune is cheap and idempotent
-    if (sweptRegistered && !opts.gitRemove) soft('git', ['-C', mainDir, 'worktree', 'prune']);
     rewriteMarker(mainDir, result.kept, processed);
   }
 
@@ -603,6 +1041,7 @@ export function runSweepAndReport(mainDir, label) {
     const sw = sweepDeferredWorktrees(mainDir);
     const branchesDeleted = sw.branches.filter((b) => b.deleted);
     const branchesLeft = sw.branches.filter((b) => !b.deleted);
+    const detached = sw.kept.filter((e) => e.detached).length;
     if (
       sw.swept.length ||
       sw.kept.length ||
@@ -612,7 +1051,7 @@ export function runSweepAndReport(mainDir, label) {
     ) {
       process.stderr.write(
         `${label}: deferred-worktree sweep — ${sw.swept.length} removed, ` +
-          `${sw.kept.length} still locked, ${sw.dropped.length} dropped, ` +
+          `${sw.kept.length} still locked${detached ? ` (${detached} removing detached)` : ''}, ${sw.dropped.length} dropped, ` +
           `${branchesDeleted.length} stranded branch(es) deleted, ${branchesLeft.length} branch(es) left, ` +
           `${sw.prunable.length} prunable registration(s) REPORTED (none removed)\n` +
           // plan 3238: a left branch is named, not folded into a count — the same reasoning

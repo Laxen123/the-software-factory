@@ -4,6 +4,10 @@
 // point so any hook, skill, runbook or allow-list still invoking this path by name keeps
 // working unchanged.
 import { main } from './coord/cloud-checkout-preflight.mjs';
+import { main as printSetupStatus } from './coord/cloud-setup-status.mjs';
+
+// plan 6578: the drains call this shim, so it prints the box's SETUP- lines first; the return value is dropped.
+printSetupStatus();
 
 try {
   // ASSIGN ONLY A NUMBER. Two entry-point contracts are live in this tree: a `main` that

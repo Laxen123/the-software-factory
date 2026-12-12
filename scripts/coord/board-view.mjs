@@ -2,13 +2,12 @@
 // The board on the plans ref is session metadata, never proof of ownership.
 import { extractPlanRefs } from './board-lib.mjs';
 import { git } from './coord-git.mjs';
-import { heldClaimsMap } from './claim-plan.mjs';
-import { readQueueDoc } from './landing-queue-ref.mjs';
+import { heldClaimsMap, claimState, CLAIM_SNAPSHOT_REFSPEC } from './ref-lease.mjs';
+import { readQueueDoc, QUEUE_FETCH_REFSPEC } from './landing-queue-ref.mjs';
 import { claimedIdOfBasename } from './plan-id-index.mjs';
 import { IN_LAND_STATE, firstHostLabel } from './landing-queue-lib.mjs';
 import {
   splitBoard,
-  intentClaimIds,
   dataRowsOf,
   boardSessionMetadata,
   formatBoardRows,
@@ -16,9 +15,14 @@ import {
   PAUSED_STATE,
   batchSlugOfCell,
 } from './board-lib.mjs';
-import { renderPlanStatus, lifecyclePlanStatus } from './plan-body-state.mjs';
+import {
+  renderPlanStatus,
+  lifecyclePlanStatus,
+  UNCLAIMED_STATE,
+  STATUS_UNAVAILABLE_STATE,
+} from './plan-body-state.mjs';
 import { ioFromReader, overlayIo } from './tree-io.mjs';
-import { readPlanSnapshot, planStoreWrite } from './plan-store-ref.mjs';
+import { readPlanSnapshot, planStoreWrite, timedPhase } from './plan-store-ref.mjs';
 
 const EMPTY_BOARD =
   '<!-- BOARD-START -->\n| Worktree | Branch tip | State | Plan / claim | Last touched | Resume |\n|---|---|---|---|---|---|\n<!-- BOARD-END -->\n';
@@ -35,44 +39,64 @@ function statusForRecord(rec, cfg, statuses) {
   if (rec.statusFolder !== cfg.lanes.inProgress)
     return lifecyclePlanStatus(rec.statusFolder, cfg.lanes.archive, cfg.lanes);
   const state = statuses.get(rec.key);
-  return state === '🔄 ACTIVE' ? '🔄 IN PROGRESS' : state || '⚠ UNCLAIMED';
+  return state === '🔄 ACTIVE' ? '🔄 IN PROGRESS' : state || UNCLAIMED_STATE;
 }
 
 /** Fetch the namespace once, then read immutable claim commits (including tombstones).
  * A failed fetch is never a free claim. The private tracking namespace is the same
  * one used by the public claim sweep; it is not a claim-acquisition mechanism.
  */
-export function readBoardClaims(repoDir, { _git = git, heldClaims = heldClaimsMap } = {}) {
+export function readBoardClaims(
+  repoDir,
+  { _git = git, heldClaims = heldClaimsMap, fetch = true } = {},
+) {
   return new Map(
     Object.entries(
       heldClaims(repoDir, {
         _git,
         includeReleased: true,
         includePayload: true,
+        fetch,
       }),
     ),
   );
 }
 
-/** Optional write provenance: faults remain visible, never masquerade as no claims.
- * Existing command guards retain responsibility for strict/fault policy. */
-export function readIntentClaims(repoDir) {
-  try {
-    return new Map(
-      [...readBoardClaims(repoDir)].filter(([, c]) => !c.released).map(([id, c]) => [id, c.sha]),
-    );
-  } catch (e) {
-    console.error(`board: PAUSED intent unavailable: ${e.message}`);
-    return { fault: true };
-  }
+// Plan 6083: what a writer's snapshot fetch carries for the board, so a run makes ONE fetch. A
+// writer passes a `boardSources` holder; the snapshot read adds these refspecs to its combined
+// fetch (with `--prune`, which the claim sweep needs) and, when that fetch succeeds, marks the
+// holder `prefetched`. The board then reads claims and queue from the refs just fetched.
+// A function, not a constant: these modules import each other, and a module-level read of the
+// two refspecs fails when ref-lease.mjs is the first module a process loads.
+export function boardSourceRefspecs() {
+  return [QUEUE_FETCH_REFSPEC, CLAIM_SNAPSHOT_REFSPEC];
+}
+
+/** Plan 6083: drop a run's claims and queue, so the next board build reads them again. A writer
+ * calls this whenever it rebuilds on a moved tip: its decisions on the new tip must not rest on
+ * claims read before another session published. */
+export function forgetBoardSources(boardSources) {
+  if (!boardSources) return;
+  delete boardSources.claims;
+  delete boardSources.queue;
+  delete boardSources.prefetched;
 }
 
 /** Assemble once per operation. No global transaction across refs is claimed. */
-export function readBoardView(repoDir, { snapshot, claims, queue, ...opts } = {}) {
+export function readBoardView(repoDir, { snapshot, claims, queue, boardSources, ...opts } = {}) {
   snapshot ??= readPlanSnapshot(repoDir, opts);
+  // Plan 6083: one writer run builds this view several times (its read pass, a rebuild on a
+  // moved tip, the MAIN view refresh after its publish). `boardSources` is that run's holder:
+  // the claims and queue are read once (about 6 s of fetches on 2026-11-13) and reused by every
+  // later build in the same run. A failed read is never kept, so the next build reads again.
+  claims ??= boardSources?.claims;
+  queue ??= boardSources?.queue;
+  const prefetched = boardSources?.prefetched === true;
   if (claims == null) {
     try {
-      claims = readBoardClaims(repoDir, opts);
+      claims = timedPhase('boardClaims', () =>
+        readBoardClaims(repoDir, { ...opts, fetch: !prefetched }),
+      );
     } catch (cause) {
       throw Object.assign(
         new Error(`board-view: claim authority unavailable: ${cause.message}`, { cause }),
@@ -82,7 +106,12 @@ export function readBoardView(repoDir, { snapshot, claims, queue, ...opts } = {}
       );
     }
   }
-  queue ??= readQueueDoc(repoDir, { fetch: true, gitImpl: opts._git || git });
+  queue ??= timedPhase('boardQueue', () =>
+    prefetched
+      ? // The queue ref was fetched by the run's snapshot fetch moments ago (see above).
+        { ...readQueueDoc(repoDir, { fetch: false, gitImpl: opts._git || git }), fetched: true }
+      : readQueueDoc(repoDir, { fetch: true, gitImpl: opts._git || git }),
+  );
   if (queue.fault || queue.fetched === false)
     throw Object.assign(
       new Error(
@@ -90,6 +119,7 @@ export function readBoardView(repoDir, { snapshot, claims, queue, ...opts } = {}
       ),
       { code: 'BOARD_AUTHORITY_UNAVAILABLE' },
     );
+  if (boardSources) Object.assign(boardSources, { claims, queue });
   const cfg = snapshot.io.config();
   const boardPath = snapshot.manifest?.boardPath || cfg.paths.boardFile;
   const metadata = snapshot.reader.read(boardPath);
@@ -158,21 +188,9 @@ export function readBoardView(repoDir, { snapshot, claims, queue, ...opts } = {}
     const owners = members.map((r) => claims.get(r.id)).filter((c) => c && !c.released);
     const meta = sessions[cells[0]];
     const metaHost = meta?.host;
-    const marker = /<!-- intent-claim:([^ >]+) -->/.exec(cells[3]);
-    const ids = intentClaimIds(cells);
-    const stamped = new Map((marker?.[1] || '').split(',').map((pair) => pair.split('=')));
-    // Legacy metadata retains its pre-projection behavior. Explicit intent is
-    // valid only for the exact live claim commits observed when PAUSED was written.
-    const intentCurrent =
-      !marker ||
-      (marker[1] !== '?' &&
-        stamped.size === ids.length &&
-        ids.every((id) => {
-          const claim = claims.get(id);
-          return (
-            stamped.has(id) && stamped.get(id) === (!claim || claim.released ? 'none' : claim.sha)
-          );
-        }));
+    // plan 5741 task 4: the session state is the owners' claim state (ref-lease claimState), never
+    // the row's State cell — a PAUSED or LANDING ends with the claim it was written on.
+    const ownerStates = owners.map((o) => claimState(o));
     const entry = queue.parsed?.entries?.find(
       (e) =>
         e.slug === cells[0] ||
@@ -191,14 +209,14 @@ export function readBoardView(repoDir, { snapshot, claims, queue, ...opts } = {}
       )
     )
       state = lifecycleStatus(members[0].statusFolder);
-    else if (cells[2] === LANDING_STATE) state = LANDING_STATE;
+    else if (ownerStates.includes('LANDING')) state = LANDING_STATE;
     else if (
       signal?.state === IN_LAND_STATE &&
       (!owners.length || owners.some((o) => hostsMatch(o.host, signal.host)))
     )
       state = LANDING_STATE;
-    else if (!owners.length) state = '⚠ UNCLAIMED';
-    else if (intentCurrent && cells[2] === PAUSED_STATE) state = PAUSED_STATE;
+    else if (!owners.length) state = UNCLAIMED_STATE;
+    else if (ownerStates.every((st) => st === 'PAUSED')) state = PAUSED_STATE;
     else state = '🔄 ACTIVE';
     cells[2] = state;
     // Replace plan references from records, retaining session/host/provenance and batch prose.
@@ -267,7 +285,7 @@ export function boardViewIo(repoDir, snapshot, opts = {}) {
           return get().renderPlan(rec);
         } catch (err) {
           if (err.code !== 'BOARD_AUTHORITY_UNAVAILABLE') throw err;
-          return renderPlanStatus(rec.text, '⚠ STATUS UNAVAILABLE');
+          return renderPlanStatus(rec.text, STATUS_UNAVAILABLE_STATE);
         }
       }
       const status = statusForRecord(rec, cfg);

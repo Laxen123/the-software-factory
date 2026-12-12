@@ -64,6 +64,8 @@ edit needs to touch an item's own line, keep it opening with `N. ` immediately f
 `[axis: <tag>]` marker, with any context indented underneath — never flatten it into a bullet or bare
 prose while editing.
 
+**Sweden first (operator instruction 2026-11-23, plan 6554 grill sitting, paraphrased and confirmed: other markets do what Sweden already does unless something real makes them different).** A policy question about another market is first checked against how Sweden already does the same thing (`docs/PIPELINE.md`, the wiki, the runbooks). If a Swedish rule covers it, record it under `## Session decisions` naming that rule and do not ask; ask only when the market differs in a way you can name. Misfire: plan 6554 (2026-11-23) parked "may a UK booking system's fee be shown when no page prints it?" although Sweden already reads what three booking systems charge straight from the booking data (the catalog of record, plan 4153); the operator answered by asking why we would not do what we do in Sweden. <!-- dangling-ok: the source project's pipeline spec, not shipped in the kit -->
+
 **Then try to settle each remaining question yourself before asking it (operator instruction
 2026-10-08, plan-4609 sitting, paraphrased and confirmed): anything a lookup can verify never reaches
 the operator.** A question about a world fact (who operates at an address, which site belongs to a
@@ -75,6 +77,11 @@ or the choice is genuinely theirs (product, policy, money, access, or an approva
 them, narrowed to the items the check could not settle). A plan body saying a question goes to the
 operator "whatever the search returns" does not override this: run the check anyway. Misfire: plan
 4609's record-2016 website question was put to the operator, and a two-minute CVR lookup then settled it.
+
+Since plan 6032 every park carries an `## Operator-lane judge` stamp: read it first. An item the judge read
+as `session` is the first candidate for the re-route above (to `## Session decisions`, with the judge's pick
+as the starting option); an item it read as `operator` still gets this check. Detail:
+`docs/coord/plan-lanes.md` § The lane door.
 
 ## D3 — The walk
 

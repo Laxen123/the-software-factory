@@ -82,6 +82,8 @@ test('stamp-exec-model: strict grammar refuses malformed argv before writes', ()
     [['1000', 'sol', '--blocked-by', '--dry'], 'flag-shaped'],
     [['1000', 'sol', '--unblock', '--dry'], 'flag-shaped'],
     [['1000', 'sol', '--reason', '--dry'], 'flag-shaped'],
+    [['1000', 'sol', '--typo'], 'unknown flag'],
+    [['--help'], 'unknown flag'],
   ];
   for (const [argv, message] of cases) {
     const result = spawnStrictCli(
@@ -92,5 +94,93 @@ test('stamp-exec-model: strict grammar refuses malformed argv before writes', ()
     assert.equal(result.status, 2, `${JSON.stringify(argv)}: ${result.stderr}`);
     assert.ok(result.stderr.includes(message), `${JSON.stringify(argv)}: ${result.stderr}`);
     assert.ok(result.stderr.includes('usage:'), result.stderr);
+  }
+});
+
+// --- plan 5896: the plan tools tell the truth -----------------------------------------------
+import { rmSync as rmFixtureFile } from 'node:fs';
+import { join as joinFixture } from 'node:path';
+import {
+  stubProseBody,
+  DEFAULT_BODY,
+  withVetappMutationBanner,
+} from '../test-helpers/stamp-exec-model-fixtures.mjs';
+
+// S3 + task 5: a stub parked in waiting-operator/ is stamped and routed to ready/ in ONE call,
+// judged against the --move target; ready/ holds no file at all (plan 5400 Phase 2: no git mv).
+test('stamp-exec-model: a stub in waiting-operator/ is spec-stamped and moved to an EMPTY ready/ in one call (plan 5896 S3)', () => {
+  const repo = withVetappMutationBanner(
+    makeIsolatedRepo({ startFolder: 'waiting-operator', body: stubProseBody() }),
+  );
+  try {
+    rmFixtureFile(joinFixture(repo.dir, 'docs/superpowers/plans/ready/.gitkeep'));
+    repo.g('add', '-A');
+    repo.g('commit', '-qm', 'empty ready/');
+    repo.g('push', '-q', 'origin', 'master');
+    assert.equal(
+      repo.g('ls-tree', '--name-only', 'origin/master', 'docs/superpowers/plans/ready/'),
+      '',
+    );
+    const r = runTool(
+      repo.dir,
+      [
+        '1000',
+        'claude',
+        '--spec-review',
+        'abc1234',
+        '--provenance',
+        'test/high',
+        '--move',
+        'ready',
+      ],
+      repo.toolPath('stamp-exec-model.mjs'),
+    );
+    assert.equal(r.code, 0, r.stderr);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const after = repo.g('show', 'origin/master:docs/superpowers/plans/ready/1000-Other-foo.md');
+    assert.match(after, /^stage: specced$/m);
+    assert.match(after, /^\*\*Status:\*\* 📋 READY/m);
+    assert.doesNotMatch(after, /STUB/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// S4: the combined form forwards --claude-dir-ok / --husky-ok to the folded cloud-exec axis.
+test('stamp-exec-model: the combined --cloud-exec form forwards --claude-dir-ok and --husky-ok (plan 5896 S4)', () => {
+  const body = DEFAULT_BODY.replace(
+    'Body.',
+    'Edits `.claude/settings.json` and `.husky/pre-push`.',
+  );
+  const repo = makeIsolatedRepo({ body });
+  try {
+    const tool = repo.toolPath('stamp-exec-model.mjs');
+    const refused = runTool(repo.dir, ['1000', 'claude', '--cloud-exec', 'true'], tool);
+    assert.notEqual(refused.code, 0, refused.stdout);
+    assert.match(refused.stderr, /REFUSING cloudExec: true/);
+    const r = runTool(
+      repo.dir,
+      [
+        '1000',
+        'claude',
+        '--cloud-exec',
+        'true',
+        '--claude-dir-ok',
+        'operator runs it attended',
+        '--husky-ok',
+        'operator runs it attended',
+      ],
+      tool,
+    );
+    assert.equal(r.code, 0, r.stderr);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const after = repo.g('show', 'origin/master:docs/superpowers/plans/ready/1000-Other-foo.md');
+    assert.match(after, /^cloudExec: true$/m);
+    assert.match(after, /operator runs it attended/);
+    const bare = runTool(repo.dir, ['1000', 'claude', '--claude-dir-ok', 'why'], tool);
+    assert.equal(bare.code, 2);
+    assert.match(bare.stderr, /--claude-dir-ok requires --cloud-exec/);
+  } finally {
+    repo.cleanup();
   }
 });

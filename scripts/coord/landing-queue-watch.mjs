@@ -123,6 +123,18 @@ export function setDeadLandToast(fn) {
   deadLandToast = fn;
 }
 
+// plan 6902: the project's merge-recovery callback for the stale-while-queued probe, injected by
+// the shim the same way as the toast (this core module imports no project code). Default null =
+// no recovery, so a checkout without a project layer probes exactly as before. With it, a
+// conflict the land's recovery step would resolve (a data shard merged field by field) is not
+// reported as stale.
+let mergeRecovery = null;
+/** Inject the recoverMergeTree-shaped callback the advisory probe hands conflicts to. */
+export function setMergeRecovery(fn) {
+  if (typeof fn !== 'function') throw new TypeError('setMergeRecovery: expected a function');
+  mergeRecovery = fn;
+}
+
 // Each poll shells `landing-queue.mjs status`, which `git fetch`es origin/master AND the
 // queue ref (plan 3973: the doc lives on refs/heads/coord/landing-queue; this file never
 // reads it directly — the status subprocess is the one reader it needs).
@@ -649,6 +661,7 @@ function staleWhileQueuedProbe(masterTip) {
     (args) => execFileSync('git', args, { encoding: 'utf8', env: gitRepoIsolatedEnv() }),
     masterTip,
     'HEAD',
+    { recoverMergeTree: mergeRecovery, repo: process.cwd() },
   );
 }
 

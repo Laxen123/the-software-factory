@@ -31,6 +31,7 @@ import {
   REAP_RETRY_MS,
   reapSentinelStep,
   fakeStatusFor,
+  setMergeRecovery,
 } from './landing-queue-watch.mjs';
 // plan 3274 (review round, F3 review fix): PREP_EXIT — the shared home (done-worktree-lib.mjs,
 // beside EXIT/SEAM) both done-worktree.mjs and this watcher's own PREP_EXITS table now key their
@@ -43,6 +44,14 @@ import {
 } from './landing-queue-lib.mjs';
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), 'landing-queue-watch.mjs');
+
+// plan 6902: the shim injects the project's merge-recovery callback the way it injects the toast;
+// the probe's use of it is covered by done-worktree-lib.test.mjs and seed-shard-merge.test.mjs.
+test('plan 6902: setMergeRecovery takes a function and refuses anything else', () => {
+  assert.throws(() => setMergeRecovery(null), /setMergeRecovery: expected a function/);
+  assert.throws(() => setMergeRecovery('x'), TypeError);
+  assert.doesNotThrow(() => setMergeRecovery(() => null));
+});
 
 test('watchVerdict — head (position 1) is terminal, code 0', () => {
   const v = watchVerdict({ position: 1, total: 5 });

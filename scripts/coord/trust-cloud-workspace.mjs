@@ -13,8 +13,8 @@
 // true in /root/.claude.json". That is why plan 4261's narrow `railway-staging.mjs` rule never
 // pre-empted the auto-mode classifier in the plan-4256 drain: no committed allow rule did, ever.
 //
-// WHO RUNS IT: the cloud ENVIRONMENT setup script (the canonical block in
-// docs/runbooks/cloud-drain-landing.md), which runs as root after the clone and BEFORE Claude Code
+// WHO RUNS IT: the cloud ENVIRONMENT setup script (described in
+// `docs/runbooks/cloud-drain-landing.md` § Full-egress env fleet), which runs as root after the clone and BEFORE Claude Code
 // starts; the env cache snapshot then keeps the entry for later sessions. The documented fix for a
 // `-p` run is exactly this entry (https://code.claude.com/docs/en/errors.md § Workspace has not been
 // trusted). A session must never run this on itself mid-session: trust is read at session start, and

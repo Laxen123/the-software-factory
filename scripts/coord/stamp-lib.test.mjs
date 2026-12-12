@@ -14,24 +14,18 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, rmSync } from 'node:fs';
-import { join, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
-import { spawnSync, execFileSync } from 'node:child_process';
-import {
-  isolatedRepoFactory,
-  seedPlanStore,
-  runTool as runStamp,
-} from '../test-helpers/isolated-plan-repo.mjs';
-// The ONE authority for a claim ref's name (plan 3973 round-2 review fix, finding 438030) —
-// never a hand-built `refs/claims/<id>` string. `pushTestClaim` pushes into the live
-// branch-shaped namespace (round-3 review fix, findings f4c9b3/12ef2c/06453e) — the refusal
-// message must name the ref a claim actually sits in.
-import { updatePlanStoreManifest } from './plan-store-ref.mjs'; // front-door-ok: plan 5518 prescribes flipping the retired-view manifest in fixtures.
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { runTool as runStamp } from '../test-helpers/isolated-plan-repo.mjs';
 import { claimRef } from './coord-refs.mjs';
-import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+import {
+  DEFAULT_BODY,
+  makeIsolatedRepo,
+  axisSnippet,
+  writeHarness,
+} from '../test-helpers/stamp-lib-fixtures.mjs';
 
-const mkdtempSync = trackedMkdtempSync();
 // plan 4071 review fix (T2 caller): assertEvidenceFloorOk's evidenceGatedCategories now
 // comes from coord.config.json (the removed EVIDENCE_GATED_CATEGORIES literal) — a fixed,
 // portable literal matching today's real vetapp row (plan 3958: same precedent as
@@ -41,127 +35,6 @@ const mkdtempSync = trackedMkdtempSync();
 // DEFAULT_PLAN_CATEGORIES) — a live read would silently stop gating "Pipe" and the refusal
 // this test exists to pin would never fire.
 const VETAPP_PLAN_CATEGORIES = { evidenceGated: ['Pipe', 'DQ', 'App', 'UI'] };
-
-// Same 💰/🟩-banner fixture shape stamp-exec-model.test.mjs uses (assertCostBannerOk /
-// rewriteBlockedByHeader's SEED-WRITE anchor both need it); no `stage:` frontmatter key,
-// so assertSpecReviewOk's grandfather clause (a missing stage always passes) applies and
-// the tests below don't need to fabricate a spec-pass to reach ready/.
-const DEFAULT_BODY = [
-  '---',
-  'summary: Test plan for stamp-lib',
-  'seedWrite: false',
-  '---',
-  '',
-  '> 🟩 **SEED-WRITE: no**',
-  '',
-  '> 💰 **Cost forecast:** $0 — no LLM/API spend.',
-  '',
-  '**Status:** 📋 READY — opened 2026-07-02.',
-  '',
-  '# 1000-Other-foo',
-  '',
-  'Body.',
-  '',
-].join('\n');
-
-const makeIsolatedRepo = isolatedRepoFactory({
-  prefix: 'stamplib',
-  basename: '1000-Other-foo.md',
-  body: DEFAULT_BODY,
-});
-
-// Plan 5387: origin containment and committed blob identity are separate promises.
-for (const rewrite of [false, true]) {
-  test(`plan 5387: ${rewrite ? 'rewritten commit fails before postPush' : 'CRLF working body with LF attributes carries stampSha'}`, () => {
-    const repo = makeIsolatedRepo();
-    const aux = mkdtempSync(join(tmpdir(), 'stamplib-blob-'));
-    try {
-      writeFileSync(join(repo.dir, '.gitattributes'), '* text=auto eol=lf\n');
-      repo.g('config', 'core.attributesFile', join(repo.dir, '.gitattributes'));
-      repo.g('add', '.gitattributes');
-      repo.g('commit', '-qm', 'configure LF normalization');
-      repo.g('push', '-q', 'origin', 'master');
-      if (rewrite) {
-        // plan 5400 Phase 2 step B: the stamp is a blob-level publish (no `git commit`, so no
-        // post-commit hook can amend it any more). What can still make the published blob differ
-        // from the body the stamp computed is a clean filter applied when the blob is hashed —
-        // here one that replaces every plan file's content outright.
-        writeFileSync(
-          join(repo.dir, '.gitattributes'),
-          '* text=auto eol=lf\ndocs/superpowers/plans/** filter=rewrite\n',
-        );
-        repo.g(
-          'config',
-          'filter.rewrite.clean',
-          "cat >/dev/null; printf 'rewritten committed body\\n'",
-        );
-      }
-      const axis = axisSnippet('axis-a', 'cloudExec', 'true')
-        .replace(
-          "seedWrite: false\\ncloudExec: true')",
-          "seedWrite: false\\ncloudExec: true').replace(/\\r?\\n/g, '\\r\\n')",
-        )
-        .replace(
-          'preflight: () => {},',
-          "preflight: () => {}, postPush: () => console.log('POST_PUSH_RAN'),",
-        );
-      const harness = writeHarness(
-        repo,
-        [
-          "import { stampFrontmatterAxis } from './stamp-lib.mjs';",
-          `const result = await stampFrontmatterAxis({ idOrName: '1000', dry: false, axes: [${axis}] });`,
-          "console.log('STAMP_SHA:' + result.stampSha);",
-        ].join('\n'),
-      );
-      const res = runStamp(repo.dir, [], harness);
-      repo.g('fetch', '-q', 'origin', 'master');
-      const sha = repo.g('rev-parse', 'origin/master').trim();
-      if (rewrite) {
-        assert.notEqual(res.code, 0);
-        assert.ok(res.stderr.includes(sha), res.stderr);
-        assert.ok(res.stderr.includes(repo.srcRel), res.stderr);
-        assert.match(res.stderr, /differs from the written body/);
-        assert.doesNotMatch(res.stdout, /POST_PUSH_RAN/);
-      } else {
-        assert.equal(res.code, 0, res.stderr);
-        assert.ok(res.stdout.includes('STAMP_SHA:' + sha), res.stdout);
-        assert.match(res.stdout, /POST_PUSH_RAN/);
-      }
-    } finally {
-      repo.cleanup();
-      rmSync(aux, { recursive: true, force: true });
-    }
-  });
-}
-
-// plan 4357: commit + push a tracked plan 777 so a `blockedBy: 'plan 777 …'` resolves to a real plan.
-function addBlockerPlan(repo) {
-  const rel = 'docs/superpowers/plans/ready/777-Other-blocker.md';
-  writeFileSync(join(repo.dir, rel), '---\nsummary: x\n---\n\n# 777\n');
-  repo.g('add', rel);
-  repo.g('commit', '-qm', 'add blocker plan 777');
-  repo.g('push', '-q', 'origin', 'master');
-}
-
-// A minimal axis literal, inlined into a generated harness script (functions can't cross
-// a subprocess boundary, so every harness below is a small standalone .mjs file — same
-// shape as writeSpineHarness in stamp-exec-model.test.mjs).
-function axisSnippet(name, key, value) {
-  return (
-    `{ tool: '${name}', regenIndex: false, preflight: () => {}, ` +
-    `mutateBody: (body) => body.replace('seedWrite: false', 'seedWrite: false\\n${key}: ${value}'), ` +
-    `commitSubject: () => 'docs(plans): stamp 1000-Other-foo.md ${key}: ${value}', ` +
-    `dryPreview: () => ['[dry] set ${key}: ${value}'] }`
-  );
-}
-
-function writeHarness(repo, body) {
-  // Written BESIDE the copied stamp-lib.mjs (which plan 3962 Phase 2 moved to scripts/coord/),
-  // because the harness source below imports it with a bare './stamp-lib.mjs'.
-  const harness = join(dirname(repo.toolPath('stamp-lib.mjs')), 'stamp-lib-t2-harness.mjs');
-  writeFileSync(harness, body);
-  return harness;
-}
 
 // plan 3973 review fix (findings 330895/0b905d): push a parentless claim commit for a plan,
 // mirroring move-plan.test.mjs's own pushTestClaim/claim-guard fixture, into the live
@@ -227,33 +100,6 @@ test('T2: two axes in one call produce exactly ONE new commit on master', () => 
   }
 });
 
-test('T2: a single-axis call (no `axes`, no `move`) is byte-identical to the pre-3973 shape', () => {
-  const repo = makeIsolatedRepo();
-  try {
-    const harness = writeHarness(
-      repo,
-      [
-        "import { stampFrontmatterAxis } from './stamp-lib.mjs';",
-        "await stampFrontmatterAxis({ idOrName: '1000', dry: false, tool: 'legacy-tool', regenIndex: false,",
-        '  preflight: () => {},',
-        "  mutateBody: (body) => body.replace('seedWrite: false', 'seedWrite: false\\nexecModel: fable'),",
-        "  commitSubject: () => 'docs(plans): stamp 1000-Other-foo.md execModel: fable',",
-        "  dryPreview: () => ['[dry] set execModel: fable'] });",
-        '',
-      ].join('\n'),
-    );
-    const res = runStamp(repo.dir, [], harness);
-    assert.equal(res.code, 0, res.stderr);
-    const subject = repo.g('log', '-1', '--format=%s', 'origin/master').trim();
-    // The COMBINED-form subject builder must never engage for a single axis with no move —
-    // the commit subject is that one axis's own commitSubject(ctx) output, unchanged.
-    assert.equal(subject, 'docs(plans): stamp 1000-Other-foo.md execModel: fable');
-    assert.match(repo.g('log', '-1', '--format=%B', 'origin/master'), /Coord-Write: legacy-tool/);
-  } finally {
-    repo.cleanup();
-  }
-});
-
 test('T2: --move to an unsupported target refuses before any mutation — no commit', () => {
   const repo = makeIsolatedRepo();
   try {
@@ -280,6 +126,45 @@ test('T2: --move to an unsupported target refuses before any mutation — no com
     repo.cleanup();
   }
 });
+
+// plan 5730 Task 2: regression pin on the EXACT refusal text for every target the combined form
+// never supports (the text lives in move-plan.mjs's assertCombinedMoveTarget, called by setStatus).
+for (const target of ['archive', 'parked', 'in-progress', 'pending-approval']) {
+  test(`plan 5730: --move ${target} is refused with the combined-form message, no commit`, () => {
+    const repo = makeIsolatedRepo();
+    try {
+      const before = repo.g('rev-parse', 'origin/master').trim();
+      const harness = writeHarness(
+        repo,
+        [
+          "import { stampFrontmatterAxis } from './stamp-lib.mjs';",
+          'try {',
+          `  await stampFrontmatterAxis({ idOrName: '1000', dry: false, axes: [${axisSnippet('axis-a', 'execModel', 'fable')}], move: { target: '${target}' } });`,
+          "  console.error('UNEXPECTED_SUCCESS');",
+          '} catch (e) {',
+          "  console.error('CAUGHT:' + e.message);",
+          '  process.exitCode = 1;',
+          '}',
+          '',
+        ].join('\n'),
+      );
+      const res = runStamp(repo.dir, [], harness);
+      assert.equal(res.code, 1);
+      assert.ok(
+        res.stderr.includes(
+          `CAUGHT:axis-a: --move ${target} is not supported here — only ` +
+            'ready|waiting-blocked|waiting-operator|waiting-grill|waiting-date|waiting-trip' +
+            ' (archive/parked/in-progress/pending-approval carry terminal-stamp/claim-holder ' +
+            'machinery this combined stamp+move does not replicate; use move-plan.mjs directly for those).',
+        ),
+        res.stderr,
+      );
+      assert.equal(repo.g('rev-parse', 'origin/master').trim(), before);
+    } finally {
+      repo.cleanup();
+    }
+  });
+}
 
 test('T2: --move ready folds an axis stamp + lane move into ONE commit', () => {
   const repo = makeIsolatedRepo();
@@ -495,129 +380,6 @@ test('T2 review fix: --move ready refuses a Pipe/DQ/App/UI plan stamped evidence
   }
 });
 
-// plan 4249 — infra-debt 2026-09-26 `stamp-exec-model-reports-pushed-after-lost-nonff-retry`:
-// stamp-exec-model printed `! [rejected] HEAD -> master (non-fast-forward)`, then on its retry
-// `Everything up-to-date`, then "committed + pushed", exit 0 — with the commit on origin nowhere.
-// Reproduced here with REAL git end to end, through a pre-push hook in the isolated repo (plan
-// 5400 Phase 2 step B: the stamp is a coordWrite, which never runs `git commit`, so the old
-// post-commit hooks never fire; its pushes still run pre-push):
-//   push #1: a sibling lands on origin first (the lease push is rejected, a genuine non-ff), and
-//     the hook redirects later pushes (remote.origin.pushurl) to a decoy cloned from origin
-//     AFTER the sibling;
-//   push #2 (the retry, recomputed on the sibling's tip): lands on the decoy, exits 0, while
-//     ORIGIN never receives it.
-// Before plan 4249 the stamp exited 0 here; now the post-push verify must fail it.
-test('plan 4249: a non-ff retry whose push lands somewhere other than origin FAILS the stamp (infra-debt stamp-exec-model shape)', () => {
-  const repo = makeIsolatedRepo();
-  const aux = mkdtempSync(join(tmpdir(), 'stamplib-lost-'));
-  try {
-    const fwd = (p) => p.replace(/\\/g, '/');
-    const sib = join(aux, 'sib');
-    execFileSync('git', ['clone', '-q', repo.origin, sib]);
-    const sg = (...a) => execFileSync('git', ['-C', sib, ...a], { encoding: 'utf8' });
-    sg('config', 'user.email', 'sib@t.t');
-    sg('config', 'user.name', 'sib');
-    writeFileSync(join(sib, 'sibling.txt'), 'sibling\n');
-    sg('add', 'sibling.txt');
-    sg('commit', '-qm', 'sibling lands first');
-    const decoy = join(aux, 'decoy.git');
-    const hooks = join(aux, 'hooks');
-    mkdirSync(hooks);
-    const state = join(aux, 'count');
-    writeFileSync(
-      join(hooks, 'pre-push'),
-      [
-        '#!/bin/sh',
-        `n=$(cat "${fwd(state)}" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${fwd(state)}"`,
-        'if [ "$n" = 1 ]; then',
-        `  (unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX; git -C "${fwd(sib)}" push -q origin master && git clone -q --bare "${fwd(repo.origin)}" "${fwd(decoy)}") || exit 1`,
-        `  git config remote.origin.pushurl "${fwd(decoy)}"`,
-        'fi',
-        '',
-      ].join('\n'),
-      { mode: 0o755 },
-    );
-    repo.g('config', 'core.hooksPath', fwd(hooks));
-    const harness = writeHarness(
-      repo,
-      [
-        "import { stampFrontmatterAxis } from './stamp-lib.mjs';",
-        `await stampFrontmatterAxis({ idOrName: '1000', dry: false, axes: [${axisSnippet('stamp-exec-model', 'execModel', 'fable')}] });`,
-        '',
-      ].join('\n'),
-    );
-    const res = runStamp(repo.dir, [], harness);
-    assert.notEqual(
-      res.code,
-      0,
-      `a lost commit must fail the stamp, never report pushed:\n${res.stdout}`,
-    );
-    assert.match(
-      res.stderr,
-      /coordWrite\(stamp-exec-model\): pushed [0-9a-f]+ but origin\/master .*does NOT contain it/,
-    );
-    repo.g('fetch', '-q', 'origin', 'master');
-    assert.match(
-      repo.g('log', '--format=%s', 'origin/master'),
-      /sibling lands first/,
-      'the non-ff was real',
-    );
-    assert.doesNotMatch(
-      repo.g('show', 'origin/master:docs/superpowers/plans/ready/1000-Other-foo.md'),
-      /^execModel: fable$/m,
-      'origin never received the stamp',
-    );
-  } finally {
-    repo.cleanup();
-    rmSync(aux, { recursive: true, force: true });
-  }
-});
-
-// plan 4324: applyLaneMoveBody runs the moved body through blocked-by-lib's syncBlockedByMirror
-// (the same authority move-plan.mjs uses), so the combined stamp+move sets the
-// blockedBy/blockedReason frontmatter mirror on a waiting-blocked/ target and strips it on
-// any other target.
-test('plan 4324: --move waiting-blocked sets the blockedBy/blockedReason mirror in the same commit', () => {
-  // A config-less fixture's mutation-banner label is coord-config's neutral default
-  // (DATA-WRITE), and rewriteBlockedByHeader anchors the Blocked-by line on that banner.
-  const repo = makeIsolatedRepo({ body: DEFAULT_BODY.replace('SEED-WRITE', 'DATA-WRITE') });
-  try {
-    addBlockerPlan(repo);
-    const boardRel = 'handoff-board.md';
-    writeFileSync(
-      join(repo.dir, boardRel),
-      '<!-- BOARD-START -->\n| Worktree | Tip | State | Plan | Touched | Resume |\n|---|---|---|---|---|---|\n| 1000-Other-foo | tip | 🔄 ACTIVE | `ready/1000-Other-foo.md` | today | resume |\n<!-- BOARD-END -->',
-    );
-    repo.g('add', boardRel);
-    repo.g('commit', '-qm', 'active metadata');
-    repo.g('push', '-q', 'origin', 'master');
-
-    const harness = writeHarness(
-      repo,
-      [
-        "import { stampFrontmatterAxis } from './stamp-lib.mjs';",
-        `await stampFrontmatterAxis({ idOrName: '1000', dry: false, axes: [${axisSnippet('axis-a', 'execModel', 'fable')}], move: { target: 'waiting-blocked', blockedBy: 'plan 777 landing' } });`,
-        '',
-      ].join('\n'),
-    );
-    const res = runStamp(repo.dir, [], harness);
-    assert.equal(res.code, 0, res.stderr);
-    const body = repo.g(
-      'show',
-      'origin/master:docs/superpowers/plans/waiting-blocked/1000-Other-foo.md',
-    );
-    assert.match(body, /^\*\*Blocked-by:\*\* plan 777 landing$/m);
-    assert.match(body, /^blockedBy: \["\[\[777-Other-blocker\]\]"\]$/m);
-    assert.match(body, /^blockedReason: "plan 777 landing"$/m);
-    assert.match(
-      repo.g('show', 'origin/master:handoff-board.md'),
-      /<!-- intent-claim:1000=none -->/,
-    );
-  } finally {
-    repo.cleanup();
-  }
-});
-
 // plan 4357: the combined stamp+move enforces the same "names a real plan" rule as move-plan.
 test('plan 4357: --move waiting-blocked with a plan-less --blocked-by refuses and commits nothing', () => {
   const repo = makeIsolatedRepo({ body: DEFAULT_BODY.replace('SEED-WRITE', 'DATA-WRITE') });
@@ -648,6 +410,63 @@ test('plan 4357: --move waiting-blocked with a plan-less --blocked-by refuses an
   }
 });
 
+// plan 5728: the combined stamp+move asks the SAME lane-entry predicate move-plan does
+// (plan-record.mjs admissionBlockers). Before it, this preflight replayed a subset that skipped
+// the Blocked-by axis tag and the grill-shape gates, so these two moves were admitted here
+// while the standalone move-plan refused them. Each must refuse with move-plan's own text.
+function runRefusedMove(repo, moveLiteral) {
+  const before = repo.g('rev-parse', 'origin/master').trim();
+  const harness = writeHarness(
+    repo,
+    [
+      "import { stampFrontmatterAxis } from './stamp-lib.mjs';",
+      'try {',
+      `  await stampFrontmatterAxis({ idOrName: '1000', dry: false, axes: [${axisSnippet('axis-a', 'execModel', 'fable')}], move: ${moveLiteral} });`,
+      "  console.error('UNEXPECTED_SUCCESS');",
+      '} catch (e) {',
+      "  console.error('CAUGHT:' + e.message);",
+      '  process.exitCode = 1;',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  const res = runStamp(repo.dir, [], harness);
+  repo.g('fetch', '-q', 'origin', 'master');
+  return { res, landed: repo.g('rev-parse', 'origin/master').trim() !== before };
+}
+
+// Both refusals share one isolated repo: a refused move commits nothing, so the second runs on
+// the same untouched tip.
+test('plan 5728: --move refuses a Blocked-by lacking an [axis: …] tag and a malformed ## Grill questions, like move-plan', () => {
+  const body = DEFAULT_BODY.replace(
+    '**Status:** 📋 READY — opened 2026-07-02.',
+    '**Status:** 📋 READY — opened 2026-07-02.\n\n## Grill questions\n\n- [axis: product] a bullet, not a numbered item\n',
+  );
+  const repo = makeIsolatedRepo({ body });
+  try {
+    const axis = runRefusedMove(
+      repo,
+      "{ target: 'waiting-operator', blockedBy: 'operator go needed', unblock: 'decision' }",
+    );
+    assert.notEqual(axis.res.code, 0);
+    assert.match(
+      axis.res.stderr,
+      /CAUGHT:move-plan: --blocked-by must carry an \[axis: <tag>\] marker/,
+    );
+    assert.equal(axis.landed, false, 'nothing landed');
+    const grill = runRefusedMove(repo, "{ target: 'waiting-grill' }");
+    assert.notEqual(grill.res.code, 0);
+    assert.match(
+      grill.res.stderr,
+      /CAUGHT:move-plan: "## Grill questions" must be a NUMBERED LIST ONLY/,
+    );
+    assert.equal(grill.landed, false, 'nothing landed');
+    for (const { res } of [axis, grill]) assert.doesNotMatch(res.stderr, /UNEXPECTED_SUCCESS/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
 test('plan 4324: --move ready out of waiting-blocked strips the blockedBy/blockedReason mirror', () => {
   const stamped = DEFAULT_BODY.replace(
     'seedWrite: false\n',
@@ -673,125 +492,81 @@ test('plan 4324: --move ready out of waiting-blocked strips the blockedBy/blocke
   }
 });
 
-test('4663: stamp+move checks the projected program child before any write', () => {
-  const repo = makeIsolatedRepo({ startFolder: 'pending-approval' });
+// plan 6860 A1: the combined stamp+move asks the same epic-key gate move-plan does.
+const stampMoveReady = ({ epicLine, on }) => {
+  const repo = makeIsolatedRepo({
+    startFolder: 'pending-approval',
+    body: epicLine ? DEFAULT_BODY.replace('---\n', `---\n${epicLine}\n`) : DEFAULT_BODY,
+  });
   try {
+    writeFileSync(join(repo.dir, 'coord.config.json'), JSON.stringify({ requireEpicKey: on }));
+    repo.g('add', 'coord.config.json');
+    repo.g('commit', '-qm', 'plan 6860 test fixture: requireEpicKey switch');
+    repo.g('push', '-q', 'origin', 'master');
     const before = repo.g('rev-parse', 'origin/master').trim();
     const harness = writeHarness(
       repo,
       [
         "import { stampFrontmatterAxis } from './stamp-lib.mjs';",
-        `await stampFrontmatterAxis({ idOrName: '1000', dry: false, axes: [${axisSnippet('axis-program', 'program', 'test-program')}], move: { target: 'ready' } });`,
+        `await stampFrontmatterAxis({ idOrName: '1000', dry: false, axes: [${axisSnippet('axis-a', 'execModel', 'claude')}], move: { target: 'ready' } });`,
       ].join('\n'),
     );
     const res = runStamp(repo.dir, [], harness);
-    assert.notEqual(res.code, 0);
-    assert.match(res.stderr, /has a `program:` tag but no `## Inherited premises`/);
-    assert.equal(repo.g('rev-parse', 'origin/master').trim(), before);
-    assert.equal(
-      repo.g('show', 'origin/master:docs/superpowers/plans/pending-approval/1000-Other-foo.md'),
-      DEFAULT_BODY,
-    );
+    return { res, wrote: repo.g('rev-parse', 'origin/master').trim() !== before };
   } finally {
     repo.cleanup();
   }
+};
+
+test('6860 A1: stamp+move refuses a keyless or malformed epic key before any write, naming the fix', () => {
+  for (const epicLine of [null, 'epic: two words']) {
+    const { res, wrote } = stampMoveReady({ epicLine, on: true });
+    assert.notEqual(res.code, 0, `${epicLine}: expected a refusal`);
+    assert.match(res.stderr, /`epic:`/);
+    assert.match(res.stderr, /node scripts\/edit-plan\.mjs 1000 --set epic=<slug>/);
+    assert.equal(wrote, false);
+  }
 });
 
-test('plan 5448: stamp, edit and move publish records while master and a dirty projection stay unchanged', () => {
-  const repo = makeIsolatedRepo();
+test('6860 A1: stamp+move admits epic: none and epic: uk-pages, and any key with the switch off', () => {
+  for (const [epicLine, on] of [
+    ['epic: none', true],
+    ['epic: uk-pages', true],
+    [null, false],
+  ]) {
+    const { res } = stampMoveReady({ epicLine, on });
+    assert.equal(res.code, 0, `${epicLine} / ${on}: ${res.stderr}`);
+  }
+});
+
+// plan 6765: the combined stamp+move into waiting-blocked/ prints the same waits move-plan does.
+test('plan 6765: --move waiting-blocked prints the waits with lanes and a NOTE for a blocker resting in waiting-date/', () => {
+  const repo = makeIsolatedRepo({ body: DEFAULT_BODY.replace('SEED-WRITE', 'DATA-WRITE') });
   try {
-    const master = repo.g('rev-parse', 'origin/master').trim();
+    const blockerRel = 'docs/superpowers/plans/waiting-date/2000-Other-monthly.md';
+    writeFileSync(join(repo.dir, blockerRel), '---\nsummary: x\n---\n\n# 2000 monthly\n');
+    repo.g('add', blockerRel);
+    repo.g('commit', '-qm', 'add blocker plan 2000');
+    repo.g('push', '-q', 'origin', 'master');
     const harness = writeHarness(
       repo,
       [
-        // front-door-ok: the real harness activates its fixture through the documented public import API.
-        "import { importPlanStore, readPlanSnapshot } from './plan-store-ref.mjs';",
         "import { stampFrontmatterAxis } from './stamp-lib.mjs';",
-        "import { writeFileSync } from 'node:fs';",
-        'importPlanStore(process.cwd(), { ready: true });',
-        `writeFileSync(${JSON.stringify(repo.srcRel)}, ${JSON.stringify('local projection draft\n')});`,
-        `const result = await stampFrontmatterAxis({ idOrName: '1000', dry: false, axes: [${axisSnippet('axis-a', 'cloudExec', 'true')}] });`,
-        "console.log('STAMP:' + result.stampSha);",
-        "console.log('BODY:' + readPlanSnapshot(process.cwd()).readPlan('1000').text);",
+        `await stampFrontmatterAxis({ idOrName: '1000', dry: false, axes: [${axisSnippet('axis-a', 'execModel', 'fable')}], move: { target: 'waiting-blocked', blockedBy: 'plan 2000 lands' } });`,
+        '',
       ].join('\n'),
     );
-    const stamped = runStamp(repo.dir, [], harness);
-    assert.equal(stamped.code, 0, stamped.stdout + stamped.stderr);
-    assert.match(stamped.stdout, /cloudExec: true/);
-    const stampedSha = /STAMP:([a-f0-9]+)/.exec(stamped.stdout)[1];
-    assert.equal(repo.g('rev-parse', 'origin/master').trim(), master);
-    assert.equal(repo.g('rev-list', '--count', `${master}..origin/master`).trim(), '0');
-    const edited = runStamp(
-      repo.dir,
-      ['1000', '--find', 'Body.', '--replace', 'Edited body.'],
-      repo.toolPath('edit-plan.mjs'),
+    const res = runStamp(repo.dir, [], harness);
+    assert.equal(res.code, 0, `stdout:${res.stdout}\nstderr:${res.stderr}`);
+    assert.match(
+      res.stderr,
+      /stamp-lib: 1000-Other-foo\.md waits on 2000 \(waiting-date\); these are the ids/,
     );
-    assert.equal(edited.code, 0, edited.stdout + edited.stderr);
-    const moved = runStamp(
-      repo.dir,
-      [
-        '1000',
-        'waiting-operator',
-        '--blocked-by',
-        '[axis: manual] test operator decision',
-        '--unblock',
-        'manual',
-      ],
-      repo.toolPath('move-plan.mjs'),
+    assert.match(
+      res.stderr,
+      /stamp-lib: NOTE: blocker 2000 rests in waiting-date\/, so it reaches a land only when that lane lets it go\./,
     );
-    assert.equal(moved.code, 0, moved.stdout + moved.stderr);
-    const inspect = writeHarness(
-      repo,
-      [
-        "import { readPlanSnapshot } from './plan-store-ref.mjs';",
-        "const s = readPlanSnapshot(process.cwd()); console.log(JSON.stringify(s.readPlan('1000')));",
-      ].join('\n'),
-    );
-    const observed = runStamp(repo.dir, [], inspect);
-    assert.equal(observed.code, 0, observed.stderr);
-    const record = JSON.parse(observed.stdout.trim());
-    assert.equal(record.statusFolder, 'waiting-operator');
-    assert.match(record.text, /Edited body\./);
-    assert.equal(repo.g('rev-parse', 'origin/master').trim(), master);
-    assert.equal(
-      repo.g('rev-list', '--count', `${stampedSha}..refs/remotes/origin/coord/plans`).trim(),
-      '2',
-    );
-    assert.equal(repo.g('status', '--porcelain', '--', repo.srcRel).trim().slice(0, 1), 'M');
   } finally {
     repo.cleanup();
   }
 });
-
-for (const phase2Complete of [false, true]) {
-  test(`plan 5518: raw STUB status verifies after a store stamp + move (phase2=${phase2Complete})`, () => {
-    const repo = makeIsolatedRepo();
-    try {
-      // The 5519 shape: a STUB-minted Status line and a lane move. The move rewrites the Status
-      // line in the computed body, while the store writer keeps the stored raw Status block.
-      const pendingRel = 'docs/superpowers/plans/pending-approval/1000-Other-foo.md';
-      repo.g('mv', repo.srcRel, pendingRel);
-      writeFileSync(
-        join(repo.dir, pendingRel),
-        DEFAULT_BODY.replace('READY — opened', 'STUB — opened'),
-      );
-      repo.g('add', pendingRel);
-      repo.g('commit', '-qm', 'mint STUB status in pending-approval/');
-      repo.g('push', '-q', 'origin', 'master');
-      seedPlanStore(repo.dir);
-      updatePlanStoreManifest(repo.dir, { phase2Complete, evidence: { fixture: true } });
-      const harness = writeHarness(
-        repo,
-        [
-          "process.env.COORD_SESSION_ID = 'fixture-5518';",
-          "import { stampFrontmatterAxis } from './stamp-lib.mjs';",
-          `await stampFrontmatterAxis({ idOrName: '1000', dry: false, axes: [${axisSnippet('axis-a', 'cloudExec', 'true')}], move: { target: 'ready' } });`,
-        ].join('\n'),
-      );
-      const r = runStamp(repo.dir, [], harness);
-      assert.equal(r.code, 0, r.stderr);
-    } finally {
-      repo.cleanup();
-    }
-  });
-}

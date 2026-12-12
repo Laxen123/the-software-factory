@@ -26,7 +26,7 @@ import { join } from 'node:path';
 // runs no IO at import (it only defines git-wrapping functions), so importing it here is
 // consistent with the coord-git re-export rationale above and keeps this module's
 // total-function contract.
-import { formatConflictCulprits } from './land-lib.mjs';
+import { formatConflictCulprits, mergeTreeWriteTree } from './land-lib.mjs';
 // Reuse build-index's frontmatter parser so the archive note's summary is byte-
 // identical to the docs/INDEX.md bullet's (same quote-unwrap, same single-line
 // scalar handling) — see planSummary below (plan 427).
@@ -51,7 +51,7 @@ import { parseWorktreePorcelain } from './worktree-porcelain.mjs';
 // plan 2891 T4: the shared session-entry date shape. build-handoff-lib.mjs imports NOTHING
 // (a pure renderer core), so this import keeps this module's fs-/child_process-free contract.
 // plan 3961 T3.3b: the lane is an opaque token everywhere except this producer and the two
-// spine comparisons that branch on it (the LANDING row set at the head and
+// spine comparisons that branch on it (the LANDING mark set at the head and
 // releaseHeadTenureAfterRequeue's early-return) — those three sites, plus this producer, are the
 // ONLY ones rewritten to the constants below. Every OTHER 'seed' string literal in this file and
 // in landing-queue*.mjs (recorded in the plan 3961 body) is deliberate and stays untouched: the
@@ -213,8 +213,8 @@ export const SCOPE_MAX_RECORDS = DEFAULTS.scopeMaxKeys;
 /**
  * The land's SEED SCOPE (plan 1300; plan 1867 derived-data extension). Pure. Since plan
  * 5398 retired the same-PC seed lock it serializes nothing: only the head merges, and the scope
- * decides the lane (null = free, anything else = the seed lane and its LANDING row).
- *   null                      → no seed/derived surface touched (free lane, no LANDING row)
+ * decides the lane (null = free, anything else = the seed lane and its LANDING mark).
+ *   null                      → no seed/derived surface touched (free lane, no LANDING mark)
  *   {global:true}             → the monolith, chains.json, anything under a shard root
  *                               that is NOT a per-record shard, a derived
  *                               global-on-touch file, or a record set past the
@@ -716,7 +716,7 @@ export const SEAM = {
   STATUS_FLIP: 'STATUS_FLIP',
   // WIKI_CHECKPOINT — the land diff touched a subject the wiki OWNS (a platform
   // adapter, the data-pipeline inspectors, a pricing-concept module, or the seed
-  // chains[] registry) but no fresh `Wiki: WROTE|SKIP @ <sha>` decision was recorded.
+  // chains[] registry) but no current wiki decision record exists on coord/reviews.
   // Forces the "did this teach the wiki something durable?" decision
   // (scripts/record-wiki.mjs); a SKIP is allowed but logged VISIBLY so the checkpoint
   // keeps its teeth (a silent always-skip would decay it to a toothless advisory).
@@ -731,15 +731,15 @@ export const SEAM = {
   // plan 1528 Phase B: the head-holder kept losing the merge push race (six lost non-ff races,
   // twice) or held the head past the progress-aware hold clock while ≥1 waiter sat behind it — so
   // the spine RELEASED the head: the queue entry moved to the tail (dequeue+enqueue in ONE atomic
-  // coordWrite commit — landing-queue.mjs requeue), and the board
-  // LANDING row flipped back to ACTIVE. Re-invoke (bare or --resume LAND_BLOCKED_REQUEUED — both
+  // coordWrite commit — landing-queue.mjs requeue), and the plans' claims
+  // flipped back from LANDING to ACTIVE. Re-invoke (bare or --resume LAND_BLOCKED_REQUEUED — both
   // re-enter at the queue-wait step, never the merge step). Capped at 2 requeues per land attempt.
   LAND_BLOCKED_REQUEUED: 'LAND_BLOCKED_REQUEUED',
   // plan 2033: pre-merge conclusion-review gate for world-claim seed writes. The seed
   // diff OVERWRITES an established world-claim field (coord.config.json's
   // land.worldClaimFields — a claim about external reality: liveness / record type /
-  // chain attribution / booking identity) but no fresh `Conclusion: UPHELD @ <sha>`
-  // adversarial-review verdict is recorded (scripts/record-conclusion.mjs). --resume
+  // chain attribution / booking identity) but no current UPHELD adversarial-review
+  // conclusion record exists (scripts/record-conclusion.mjs). --resume
   // CONCLUSION_REVIEW is the explicit operator-waiver valve.
   CONCLUSION_REVIEW: 'CONCLUSION_REVIEW',
   // plan 3078: the land diff RE-INTRODUCES the retired seedLaneFile monolith, which CLAUDE.md
@@ -747,14 +747,9 @@ export const SEAM = {
   // seed under seedShardDir is the only seed surface. Fires pre-merge/pre-queue; --resume
   // plan 3832: LANDED_REVERSION (seam string + exit 32) was here and is RETIRED. The
   // landed-work-reversion lint is ADVISORY now — done-worktree prints its findings and merges.
-  // plan 3282: `mergeBaseRef` returns null when the merge-base against origin/master cannot be
-  // resolved (a shared-checkout git hiccup, or a shallow cloud checkout — plan 3239). Fed into
-  // readShardGateViews, that null base would read as "nothing changed" to every base-vs-head seed
-  // seam (STATUS_FLIP / CONCLUSION_REVIEW / WIKI_CHECKPOINT), so a genuine status flip or
-  // world-claim overwrite could land ungated. This seam refuses at the ONE call site that feeds
-  // them. No --resume skip code: the way through is a repaired checkout (fetch / --unshallow) and a
-  // plain re-invoke, never a conscious override.
-  SEED_BASE_UNRESOLVED: 'SEED_BASE_UNRESOLVED',
+  // plan 5729: SEED_BASE_UNRESOLVED (plan 3282, exit 38) was here and is RETIRED. The land
+  // snapshot (land/land-snapshot.mjs) resolves the merge-base once for EVERY land and refuses an
+  // unresolvable one as a typed PREFLIGHT_FAIL, so the seed-only seam had nothing left to guard.
   // plan 5397: the land reached its own deadline (land.localTimeoutSeconds, armed in-process by
   // land/deadline.mjs; the caller types no `timeout` prefix any more). Before the merge it is a
   // stuck seam with a bare re-invoke; after it, state.mergeSha routes it as merged (plan 629).
@@ -772,7 +767,7 @@ export const SEAM = {
 //   44 BUILD_CHUNKED, 45 MOBILE_CHUNKED, 46 HEAD_LOCK_CHUNKED, 47 DISK_HEADROOM_LOW,
 //   48 PYTEST_STARVED, 49 BATTERY_STARVED, 50 PYTEST_DIRTIED_TREE, 51 SYNC_PUSH_CHUNKED,
 //   52 SEED_SANITY_FAILED, 54 PRICE_TRUST_CHUNKED, 55 LAND_FIT_LOCAL — every one retired by
-//   plan 5282 unless noted.
+//   plan 5282 unless noted; 38 SEED_BASE_UNRESOLVED (plan 5729).
 export const EXIT = {
   [SEAM.PREFLIGHT_FAIL]: 10,
   [SEAM.REVIEW_NEEDED]: 11,
@@ -789,8 +784,7 @@ export const EXIT = {
   [SEAM.FINDINGS_OPEN]: 28, // plan 1205
   [SEAM.LAND_BLOCKED_REQUEUED]: 29, // plan 1528
   [SEAM.CONCLUSION_REVIEW]: 31, // plan 2033
-  // Exit 37 is retired (plan 5390); never reuse it.
-  [SEAM.SEED_BASE_UNRESOLVED]: 38, // plan 3282
+  // Exits 37 (plan 5390) and 38 (plan 5729) are retired; never reuse them.
   [SEAM.LAND_TIMEOUT]: 56, // plan 5397
 };
 
@@ -837,9 +831,6 @@ export const LAND_STUCK_SEAMS = new Set([
   SEAM.LAND_BLOCKED_REQUEUED,
   // plan 2033: pre-merge conclusion gate — --resume CONCLUSION_REVIEW is the operator waiver.
   SEAM.CONCLUSION_REVIEW,
-  // plan 3282: fires PRE-merge/pre-queue — an unresolvable merge-base is a MECHANICAL checkout
-  // repair (`git fetch origin master` / `git fetch --unshallow`), never an operator decision.
-  SEAM.SEED_BASE_UNRESOLVED,
   // plan 5397: a pre-merge deadline halt — the land did not complete; a bare re-invoke runs it again.
   SEAM.LAND_TIMEOUT,
 ]);
@@ -870,15 +861,16 @@ export function landResumeCode(seam) {
     // plan 5282: LAND_BLOCKED is fixed on the branch (merge origin/master, resolve, push) or on the
     // shared main tree, then the land runs again from the top — never a skip of anything.
     seam === SEAM.LAND_BLOCKED ||
-    // plan 3282: SEED_BASE_UNRESOLVED heals by REPAIRING THE CHECKOUT (fetch / --unshallow), and
-    // nothing checks resumedPast(SEED_BASE_UNRESOLVED) — so a `--resume SEED_BASE_UNRESOLVED`
-    // recipe would be both inert and actively misleading.
-    seam === SEAM.SEED_BASE_UNRESOLVED ||
     // plan 5397: a deadline halt skips nothing on the way back in — the land simply runs again.
-    seam === SEAM.LAND_TIMEOUT
+    seam === SEAM.LAND_TIMEOUT ||
+    // plan 5742 S16: the review seam has no resume skip. The way through is to review the tip
+    // (/gpt-review, or a self-attested verdict for a tier with no runner) and run the land again.
+    seam === SEAM.REVIEW_NEEDED ||
+    // Findings must be dispositioned, then checked again; this seam has no resume skip.
+    seam === SEAM.FINDINGS_OPEN
   )
     return null;
-  return seam; // REVIEW_NEEDED / STATUS_FLIP / … resume on their own code
+  return seam; // STATUS_FLIP / … resume on their own code
 }
 
 // The done-worktree command a land-stuck plan's RESUME-NEEDED marker names, so the
@@ -1228,7 +1220,18 @@ export function parseMergeTreeConflicts(stdout) {
 // a written-tree OID — git also exits 1 for an unresolvable merge parent, "not something we
 // can merge" / help_unknown_ref, with empty stdout) — callers treat null as "skip this round",
 // never as "clean" (fail-open).
-export function mergeTreeConflictProbe(execGit, masterRef, branchRef) {
+//
+// plan 6902: an optional `recoverMergeTree` (the land's project callback, the shape
+// land-lib.mjs mergeTreeWriteTree takes) makes the probe agree with the land: a conflict the
+// callback resolves reads `{ conflicted: false, files: [], recovered: true }`. Both refs are
+// pinned to commit shas first and the callback runs in `repo` (default: this process's cwd, the
+// worktree the watcher was launched from). Any failure in that step keeps the conflict result.
+export function mergeTreeConflictProbe(
+  execGit,
+  masterRef,
+  branchRef,
+  { recoverMergeTree = null, repo = process.cwd() } = {},
+) {
   try {
     execGit(['merge-tree', '--write-tree', '--name-only', masterRef, branchRef]);
     return { conflicted: false, files: [] };
@@ -1240,7 +1243,19 @@ export function mergeTreeConflictProbe(execGit, masterRef, branchRef) {
       .split(/\r?\n/, 1)[0]
       .trim();
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(first)) return null;
-    return { conflicted: true, files: parseMergeTreeConflicts(e.stdout) };
+    const conflict = { conflicted: true, files: parseMergeTreeConflicts(e.stdout) };
+    if (typeof recoverMergeTree !== 'function') return conflict;
+    try {
+      const pin = (ref) => String(execGit(['rev-parse', '--verify', `${ref}^{commit}`])).trim();
+      const tree = mergeTreeWriteTree(repo, pin(masterRef), pin(branchRef), {
+        run: (_repo, args) => execGit(args),
+        recoverMergeTree,
+      });
+      if (tree) return { conflicted: false, files: [], recovered: true };
+    } catch {
+      /* the recovery step is best-effort here: the conflict result stands */
+    }
+    return conflict;
   }
 }
 
@@ -1253,25 +1268,32 @@ function culpritBlock(culprits) {
 
 // plan 5282 (design § 4.2): the ONE recovery for a merge conflict, at the pre-queue merge test or
 // at the head. The land never rebases, so the author resolves with a MERGE COMMIT on the branch
-// (one push; the merge commit contributes no files to the push-time tests), re-records the review
-// when the resolution changed the patch-id, and re-runs the land, which enters the queue at the
-// tail. The recovery is LANE-SPECIFIC (plan-1239 review finding): a 🟥 seed file is rewritten
-// whole-file by its apply script, so it is never hand-merged; a DERIVED-data file takes the
-// branch's copy; everything else is an ordinary file conflict.
+// (one push; the merge commit contributes no files to the push-time tests), then re-runs the land,
+// which enters the queue at the tail and checks whether the review is current. The recovery is
+// LANE-SPECIFIC (plan-1239 review finding): a 🟥 seed shard goes through the field merge first;
+// any shard left is rewritten by its apply script. A render-store file is never settled
+// by taking either side's copy (its merge-up tool resolves it); the other DERIVED-data files take
+// the branch's copy; everything else is an ordinary file conflict.
 function mergeConflictRecovery(slug, lane) {
   const seedLine =
     lane === 'seed'
-      ? ` For a SEED file (the configured seed root) keep YOUR branch's copy ` +
-        `(\`git checkout --ours\`) and RE-RUN the plan's apply script — never hand-merge the JSON; ` +
-        `a DERIVED-data file (render-fingerprints / render-store _meta / observations) also takes ` +
+      ? ` For a seed shard, first run \`node scripts/project/seed-shard-merge.mjs resolve\` in this merge. ` +
+        `For each shard it leaves (every conflicted shard if the command is refused), even if only its sidecar conflicted, ` +
+        `take both paths (\`git checkout origin/master -- <both paths>\`; \`git checkout --theirs\` for unmerged paths) and ` +
+        `RE-RUN the plan's apply script — never hand-merge the JSON; ` +
+        `a render-store file is NEVER settled by taking either side's copy (it loses stored page ` +
+        `pointers): run \`node scripts/project/render-store-merge-up.mjs\`, which resolves the ` +
+        `store's files in the merge in progress and lists what it leaves for a human; ` +
+        `a DERIVED-data file (render-fingerprints / observations) takes ` +
         `the branch's copy, and the next pipeline run re-derives it.`
       : '';
   return (
-    `Recover in the worktree: \`git merge origin/master\`, resolve the conflicted file(s), commit ` +
-    `the merge and push the branch (\`git push origin HEAD\`).${seedLine} Re-record the review if ` +
-    `the resolution changed the patch (\`node scripts/record-review.mjs repin\` says whether it ` +
-    `did), then re-run the land: \`node scripts/done-worktree.mjs ${slug}\` — it re-enters the ` +
-    `queue at the tail. Never rebase: the review markers are pinned to the pushed tip.`
+    `Recover in the worktree: run \`node scripts/cut-worktree.mjs --update --dir <worktree>\` to fetch, ` +
+    `merge origin/master and refresh the sparse cone. Resolve the conflicted file(s), commit the merge, ` +
+    `rerun the same command, then push once (\`git push origin HEAD\`).${seedLine} A merge of origin/master ` +
+    `keeps the review record, which is keyed by the reviewable patch-id. Re-run the land: ` +
+    `\`node scripts/done-worktree.mjs ${slug}\` — it re-enters the queue at the tail. Re-record the ` +
+    `review only if the re-run land says it is out of date. Never rebase.`
   );
 }
 
@@ -1331,21 +1353,6 @@ export function ephemeralMergeConflictReason(
     `after the pre-queue merge test. NOT merged; the queue slot is RELEASED. ` +
     mergeConflictRecovery(slug, lane) +
     `\nConflicted files:\n${conflictedPaths.map((f) => `  - ${f}`).join('\n')}${culpritBlock(culprits)}`
-  );
-}
-
-// plan 3972 (round 2): the worktree HEAD at merge time is not the tip preflight validated — a
-// commit landed in the worktree after preflight. REVIEW_NEEDED, from the top: the new tip has to
-// pass the marker preflight like any other.
-export function preflightTipDriftReason(branch, slug, preflightTip, head) {
-  return (
-    `REVIEW_NEEDED (plan 3972): the worktree HEAD of ${branch} moved after preflight validated ` +
-    `${preflightTip} (now ${head}) — a commit was made in the worktree after the review/marker ` +
-    `checks ran, so the tip about to be merged is not the one those checks covered. NOT merged. ` +
-    `Recover: if the new commit is intended, push it, re-record the review for it and re-run the ` +
-    `land from the top: \`node scripts/done-worktree.mjs ${slug}\` (never --resume: the new tip ` +
-    `must pass the marker preflight again); if it was not intended, reset the worktree to ` +
-    `${preflightTip} and re-run.`
   );
 }
 
@@ -1594,7 +1601,7 @@ export function requeueTrip({
 export function requeuedReason(arms, lane, queue = null, slug = null) {
   const released =
     lane === 'seed'
-      ? 'the board LANDING row flipped back to ACTIVE and the queue entry moved to the TAIL'
+      ? 'the plan claims were put back to ACTIVE and the queue entry moved to the TAIL'
       : 'the queue entry moved to the TAIL';
   // position 0 is positionOf's "absent" sentinel — deliberately omitted, not a falsy slip.
   const pos = queue && queue.position > 0 ? ` (now position ${queue.position}/${queue.total})` : '';
@@ -1630,20 +1637,10 @@ export function reworkDequeuedNote() {
   );
 }
 
-const SOURCE_RE = /\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|rb)$/;
-// plan 3765: hook logic moved from .claude/hooks/ into scripts/hooks/, so a hook is app
-// source on the review axis too. SOURCE_RE is extension-keyed and carries no `.sh`, which
-// left the five relocated SHELL guards — worktree-guard.sh above all, the one that gates
-// every hand push to master — landable with no recorded verdict at all.
-//
-// Scoped to `scripts/**`, not to `scripts/hooks/`: the mandatory-review surface in
-// your project's `CLAUDE.md` is the whole of scripts/**, so a future project-side maintenance
-// script needs a verdict for exactly the same reason a hook does, and a hooks-only rule would be a
-// second, narrower answer to a question the repo has already answered once. A committed
-// `.sh` OUTSIDE scripts/ (docs/runbooks/, .husky/) keeps its own class and is untouched.
-const SCRIPTS_SHELL_RE = /^scripts\/.*\.sh$/;
-const REVIEW_EXCLUDE_RE =
-  /(\.test\.|\.spec\.|\/tests?\/|\/__tests__\/|\/fixtures\/|\/node_modules\/|\/seed-[^/]*\.json)/;
+// plan 5742 S8: the reviewable-source regexes (SOURCE_RE, SCRIPTS_SHELL_RE, REVIEW_EXCLUDE_RE)
+// and the per-path predicate moved to scripts/coord/reviewable-paths.mjs, so the land's
+// review-needed decision and the review record's key read ONE definition.
+import { isReviewableDiff as isReviewablePathList } from './reviewable-paths.mjs';
 
 // plan 3961 T2.5: exported (was module-private) so scripts/project/land-seams.mjs can build the
 // SAME `{code,reason,payload}` shape for the two seams that moved there (statusFlipSeam,
@@ -1652,99 +1649,7 @@ export function seam(code, reason, payload = {}) {
   return { code, reason, payload };
 }
 
-// plan 3959 T2: checkRecordBranch + sameCommitSha moved to scripts/coord/review-markers.mjs.
-
-// plan 3959 T2: the marker-family table (REVIEW_METHODS, REVIEW_FANOUT_METHODS,
-// REVIEW_PROVENANCE_UNDECLARED, MARKER_FAMILIES) moved to scripts/coord/review-markers.mjs.
-
-// ── plan 2743: the rebase-STABLE half of a marker's identity ──────────────────────
-// A marker pinned to the branch tip sha alone is invalidated by every rebase, and plan
-// 1528's mechanical re-pin heals that by pushing a commit to master — which advances
-// master, which invalidates the rebase base of every land currently prepping, including
-// the one that just emitted it. Measured 2026-08-03: 326 re-pin commits on origin/master
-// in ONE day, whose entire semantic content is "the same reviewed patch now has a
-// different sha". The re-pin's own subject already says `(patch-id-identical rebase)`.
-//
-// So the marker carries a SECOND, rebase-stable identity alongside the sha: the range
-// patch-id (land-lib.rangePatchId — the branch's whole content-diff vs its merge-base with
-// origin/master), written as a trailing ` patch-id:<value>` token:
-//
-//   Review: PASS:sonnet-review f=6 v=4 adj=1 @ <sha> patch-id:<hex|empty>
-//
-// The token is OPTIONAL in the grammar — the same backward-compat trick plan 2162 used for
-// the detail group. A legacy sha-only marker still parses (patchId null) and still takes
-// the plan-1528 repin path unchanged; forward-only migration, no backfill.
-//
-// plan 3959 T2: the PATCH_ID_VALUE/PATCH_ID_GROUP/PATCH_ID_VALUE_RX consts moved to
-// scripts/coord/review-markers.mjs alongside normalizeMarkerPatchId/markerRegExp below.
-
-// ── plan 3295: the seed-only carry (REVIEW family only) ────────────────────────────────
-// Operator ruling 2026-08-19 ("Review stamp CARRIES across seed-data-only commits" — verbatim
-// "yes" to "carry it"): a review marker recorded at sha X is honored at tip Y when EVERY path
-// in `git diff --name-only X..Y` is seed data (backend/src/data/seed/**, incl.
-// per-country order.json / chains.json — no code). Any other path in the delta keeps today's strict
-// sha/patch-id rule. `isSeedOnlyDelta` is the ONE pure predicate over an already-computed path
-// list (this module is fs-/git-free by contract — see the header) — the caller (done-worktree.mjs
-// / record-review.mjs) spawns the actual `git diff --name-only`, lazily, only when both the sha
-// fast path and the plan-2743 patch-id fallback have already failed.
-//
-// The seed root is CONFIG, not a literal this predicate owns: `coord.config.json`'s `seedShardDir`
-// — the SAME value `seedScopeOf` / `shardFileRx` key on — is threaded in by every production
-// caller (gpt-review finding 9bd383: a second hard-coded vocabulary here would silently stop
-// recognizing seed commits the day that config moves). plan 3961 T2.7b: `isSeedOnlyDelta` itself
-// no longer defaults to a fallback literal — every production caller already threads its own
-// configured (or explicitly null) `seedShardDir`, and a repo with none (`null`) is simply "no
-// path can be seed-only" (the strict sha/patch-id rule stands), never a silently-guessed root.
-// plan 3961 T2.7b follow-up: the FALLBACK_SEED_SHARD_DIR constant this comment used to describe
-// is retired — record-review.mjs's one remaining use (a display-string default for its own
-// wikiDecisionNudge helper, unrelated to this predicate) now reads `cfg.seedShardDir` directly
-// off config, with the chains-path/seed-only logic skipped outright when a repo configures none.
-
-// seedShardDir has NO DEFAULT: every caller passes it explicitly. `null`/`undefined` means "this
-// repo has no configured seed shard dir" and the predicate returns `false` (doubt keeps the
-// strict sha/patch-id pin — nothing can be seed-only); any other non-string throws, since a
-// caller passing e.g. an object or number is a bug at the call site, not a repo with no seed root.
-export function isSeedOnlyDelta(paths, seedShardDir) {
-  if (seedShardDir === null || seedShardDir === undefined) return false;
-  if (typeof seedShardDir !== 'string') {
-    throw new Error('isSeedOnlyDelta: seedShardDir must be a string, null, or undefined');
-  }
-  const prefix = `${seedShardDir.replace(/\/+$/, '')}/`;
-  return Array.isArray(paths) && paths.length > 0 && paths.every((p) => p.startsWith(prefix));
-}
-
-// plan 4668: return the paths that prevent a no-logic review carry.
-export function noLogicDelta({ delta, drift, branchPaths, wtPath, existsSync: exists }) {
-  if (![delta, drift, branchPaths].every(Array.isArray)) throw new Error('unknown review delta');
-  const own = new Set(branchPaths);
-  return [
-    ...new Set([
-      ...delta.filter(
-        (p) =>
-          isReviewableDiff([p]) ||
-          (/(\.test\.|\.spec\.|\/tests?\/|\/__tests__\/|\/fixtures\/)/.test(p) &&
-            !exists(join(wtPath, p))),
-      ),
-      ...drift.filter((p) => own.has(p) && isReviewableDiff([p])),
-    ]),
-  ];
-}
-
-// plan 3959 T2: normalizeMarkerPatchId through buildReviewProvenance (markerRegExp,
-// parseMarkerAny, markerStatusRow, markerIdentityMatch, parseMarkerCurrent, upsertMarker, the
-// review-family delegates, repinDecision, upsertReviewMarker, buildReviewProvenance) moved to
-// scripts/coord/review-markers.mjs. MARKER_FAMILIES/parseMarkerCurrent/parseMarkerAny/
-// upsertMarker/markerIdentityMatch are imported back below for the wiki/conclusion delegates and
-// findingsGate, which stay here (land-spine, SEAM-coded).
-import {
-  classifyAndBlocks,
-  findingWithCanonicalKey,
-  markerIdentityMatch,
-  MARKER_FAMILIES,
-  parseMarkerCurrent,
-  parseMarkerAny,
-  upsertMarker,
-} from './review-markers.mjs';
+import { classifyAndBlocks, findingWithCanonicalKey } from './review-markers.mjs';
 
 // ── plan 3972: the coordination-only master delta ──────────────────────────────────────
 // Operator ruling 2026-09-12 (paraphrased in the plan body): a branch that merges cleanly must not
@@ -1765,7 +1670,7 @@ import {
 // `coord.config.json`'s `land.coordinationOnlyPathPrefixes` (normalizeLand validates shape: an
 // array of non-empty, non-duplicate strings) and is threaded in by the one production caller
 // (done-worktree.mjs's trySkipSync). `prefixes` is REQUIRED here — a caller with no list in hand
-// is a bug, not a repo with no coordination paths (unlike isSeedOnlyDelta's seedShardDir, there
+// is a bug, not a repo with no coordination paths (there
 // is no meaningful "no config" fallback: an empty coordination-path list makes the predicate
 // return false for any non-empty delta, which is a valid config choice, not the null case). A
 // trailing `/` on an entry marks a directory prefix, a bare path matches exactly.
@@ -1805,7 +1710,6 @@ export {
   assertSessionEntryOwner,
   sessionEntryOwnerMessage,
   ambiguousSessionEntryMessage,
-  checkRecordBranch,
   sameCommitSha,
   REVIEW_METHODS,
   REVIEW_FANOUT_METHODS,
@@ -1814,47 +1718,46 @@ export {
   normalizeMarkerPatchId,
   markerRegExp,
   parseMarkerAny,
-  markerStatusRow,
   markerIdentityMatch,
-  parseMarkerCurrent,
-  upsertMarker,
-  parseReviewMarker,
-  parseReviewMarkerAny,
-  parseReviewMarkerFull,
-  repinDecision,
-  upsertReviewMarker,
-  buildReviewProvenance,
   normalizeFindingIdentity,
   findingKey,
   malformedFindingPathText,
   malformedFindingEntry,
   normalizeRounds,
-  buildFindingsRecord,
   normalizeFindingTags,
   isMustFixFinding,
   deferredByTagDisposition,
-  sidecarOwnedBy,
-  sidecarOwnerConflict,
   classifyFinding,
   findingBlocksLand,
   normalizeDisposition,
   parseFindingsRecord,
-  dispositionFinding,
   findingsSidecarPath,
   planIdInTree,
 } from './review-markers.mjs';
 
 // The single "this diff carries source-code that needs a code-review verdict" predicate, shared by
-// reviewSeam (the land gate) and enqueueReadinessWarning (the enqueue nudge) so the two can NEVER
-// drift (a drift would silently disagree on whether a diff needs review — review [2]/[4]/[6]).
+// reviewSeam (the land gate) and every other caller that asks whether a diff needs review, so they
+// can NEVER drift (a drift would silently disagree on whether a diff needs review — review
+// [2]/[4]/[6]). The body lives in scripts/coord/reviewable-paths.mjs (plan 5742 S8); this export
+// stays so every existing importer of done-worktree-lib keeps its door.
 export function isReviewableDiff(changedFiles) {
-  return (changedFiles || []).some(
-    (f) => (SOURCE_RE.test(f) || SCRIPTS_SHELL_RE.test(f)) && !REVIEW_EXCLUDE_RE.test(f),
-  );
+  return isReviewablePathList(changedFiles);
 }
 
-/** Mirrors the SKILL.md step-2.5 trigger probe. recordedVerdict: 'PASS'|'NITS'|'BUGS-FOUND'|null */
-export function reviewSeam(changedFiles, recordedVerdict) {
+// How a review verdict gets recorded (plan 5742 R1/S13), named by the REVIEW_NEEDED halt: the
+// /gpt-review runner records its own verdict; the tiers with no runner write a self-attested record.
+export const RECORD_REVIEW_HOWTO =
+  'Run /gpt-review (its runner records the verdict itself) or /claude-review (its Workflow finish step writes the runner record; nothing to record by hand), or, for a review tier with no runner, ' +
+  'record it after reviewing: node scripts/record-review.mjs <PASS|NITS|BUGS-FOUND> ' +
+  '--review-method <self-read|substitute|code-review> [--findings <file>].';
+
+/**
+ * Mirrors the SKILL.md step-2.5 trigger probe. recordedVerdict: 'PASS'|'NITS'|'BUGS-FOUND'|null —
+ * the verdict of a review record that is CURRENT for the tip (plan 5742 B1), else null.
+ * `stale` (optional, reason text only): `{ verdict, recordedPatchId, tipPatchId }` when a record
+ * exists but reviewed other reviewable content than the tip carries.
+ */
+export function reviewSeam(changedFiles, recordedVerdict, { stale = null } = {}) {
   if (!isReviewableDiff(changedFiles)) return null;
   // plan 1205: ANY recorded verdict (PASS / NITS / BUGS-FOUND) clears the review-needed
   // seam — a verdict means the review ran. BUGS-FOUND no longer hard-blocks HERE (it used
@@ -1862,137 +1765,43 @@ export function reviewSeam(changedFiles, recordedVerdict) {
   // about a bug they did not fix). Instead the findings-as-data gate (findingsGate, below)
   // now requires each reported finding to be DISPOSITIONED — filed as a plan, fixed, or
   // waved — so a known bug can land iff a plan is filed for it ("file a plan, then land").
-  // Only the ABSENCE of any verdict (null — review not yet run) still halts here.
+  // Only the ABSENCE of any current verdict (null) still halts here.
   if (recordedVerdict === 'PASS' || recordedVerdict === 'NITS' || recordedVerdict === 'BUGS-FOUND')
     return null;
-  return seam(
-    SEAM.REVIEW_NEEDED,
-    'source-code paths in diff need a code-review verdict — run /code-review, then re-invoke with --resume REVIEW_NEEDED. ' +
-      'To skip this halt next time, record the verdict after reviewing (before landing): node scripts/record-review.mjs <PASS|NITS|BUGS-FOUND>.',
-    { recordedVerdict },
-  );
+  const why = stale
+    ? `the recorded review (${stale.verdict} @ patch-id ${stale.recordedPatchId}) covers other ` +
+      `reviewable content than this tip (patch-id ${stale.tipPatchId}): commits changed reviewable ` +
+      `paths after it, so the delta needs a review.`
+    : 'source-code paths in diff need a code-review verdict and no review is recorded for this plan.';
+  return seam(SEAM.REVIEW_NEEDED, `${why} ${RECORD_REVIEW_HOWTO} Then re-invoke done-worktree.`, {
+    recordedVerdict,
+  });
 }
 
-// plan 2170 Ship 1: enqueue-time readiness REFUSAL — queue position ≠ readiness. The FIFO
-// landing slot must mean "reviewed + done, merge NOW". Plan 1219 took a slot after one review
-// and ran a third on the head slot (~23 min); plan 2150 enqueued 67 minutes before it was
-// land-ready and priced the head slot with its full Sonnet review while up to 6 waiters sat
-// behind it. Plan 1240 shipped this check as a WARN; 2170 upgrades it to a hard refuse.
-//
-// The gate fires when the land diff is reviewable but carries NO current sha-pinned review
-// verdict for HEAD — i.e. no marker yet, OR a STALE marker whose sha predates HEAD (the reopen
-// signal; recordedVerdict is null in BOTH cases because parseReviewMarker returns null on a sha
-// mismatch). A clean, current verdict returns null (the sha-pin is honored → NO redundant
-// re-fan-out). The refusal deliberately does NOT honor `--resume REVIEW_NEEDED` at its call
-// site — that resume token skipping the 2.5 review seam and reaching the enqueue verdict-less
-// IS the 2150 hole (a resume asserting "review done" is verifiable: the marker either exists
-// for HEAD or it doesn't).
-//
-// The plan-1240 warn-not-refuse objections, addressed rather than inherited:
-//   - keep-hot --prep REBASE (marker sha legitimately predates a patch-identical re-sha):
-//     the caller hoists tryMarkerRepin BEFORE this check (including on --resume runs), so a
-//     pure rebase self-heals and never reaches the refusal.
-//   - Group D-prep's in-mutex seed re-apply commit moves HEAD AFTER enqueue — an enqueue-time
-//     gate never sees it.
-//   - "auto-release-at-head machinery": Ship 2's dequeue-on-rework with position-preserving
-//     re-entry (reenterEntry / landing-queue reenter) is that machinery, non-thrashy by
-//     construction (re-entry keeps the original enqueuedIso, never displaces an in-flight head).
-//   - handoffLayout: in a 'single'-layout consumer (a sibling repo adopting these scripts) the
-//     marker convention doesn't exist — recordedVerdict is ALWAYS null there, so a refusal
-//     would make every reviewable land unlandable. Those repos keep `--resume REVIEW_NEEDED`
-//     as their way past; the refusal is sessions-layout only. Pure; returns reason or null.
-export function enqueueReadinessRefusal(changedFiles, recordedVerdict, handoffLayout) {
-  if (handoffLayout !== 'sessions') return null;
-  if (!isReviewableDiff(changedFiles)) return null;
-  if (recordedVerdict === 'PASS' || recordedVerdict === 'NITS' || recordedVerdict === 'BUGS-FOUND')
-    return null;
-  return (
-    'REFUSING to enqueue for a FIFO landing slot: the land diff carries source paths but NO ' +
-    'CURRENT sha-pinned review verdict for HEAD (no marker recorded, or a marker whose sha ' +
-    'predates HEAD = reworked-after-review). A queue slot means "reviewed + done, merge NOW" ' +
-    '(plan 2170 — the plan-2150 67-min head hold; review time must never price the head slot). ' +
-    'Run the review OUT of the queue, record it (node scripts/record-review.mjs ' +
-    '<PASS|NITS|BUGS-FOUND> [--findings …]), then re-invoke done-worktree. A marker stale from ' +
-    'a pure rebase auto-repins before this gate; genuine rework re-reviews the delta.'
-  );
-}
+// plan 5742 B1: the enqueue-time readiness refusal (plan 2170 Ship 1) is gone with the session-entry
+// review marker it re-checked. The review seam above reads the ONE review record, keyed by the
+// reviewable-path patch-id; a branch that changes after review changes the key and halts there.
 
-// plan 3959 T2: the findings-sidecar/disposition machinery (normalizeFindingIdentity through
-// dispositionFinding below) moved to scripts/coord/review-markers.mjs.
-// True when the record is pinned to the current HEAD (same staleness rule as the review/wiki
-// markers — the shared sameCommitSha predicate). A record for an older tip does not gate.
-// plan 2743: the sidecar twin of parseMarkerCurrent's rebase-stable fallback, and deliberately
-// the same shape — sha fast path first (no git), then, only on a mismatch and only when the
-// record carries a patch-id, the content identity. `headPatchId` is a value or a thunk; omitted
-// ⇒ sha-only, exactly the pre-2743 behavior (which is what a legacy sidecar gets).
-// plan 3295: `seedOnlyDelta` (optional 4th arg) is the findings-sidecar twin of the review
-// marker's seed-only carry — threaded straight into markerIdentityMatch's 5th param, same
-// value-or-function contract as headPatchId, tried lazily only after sha+patch-id both fail.
-// "Findings dispositions ride along (no re-disposition)" (operator ruling 2026-08-19): a
-// dispositioned NITS/BUGS-FOUND sidecar recorded at X must not re-open at a seed-only tip Y
-// just because the marker above it was honored and the sidecar was not.
-function findingsRecordIsCurrent(
-  record,
-  currentSha,
-  headPatchId = null,
-  seedOnlyDelta = null,
-  deltaCarry = null,
-) {
-  if (!record) return false;
-  return Boolean(
-    markerIdentityMatch(
-      record.sha,
-      record.patchId,
-      currentSha,
-      headPatchId,
-      seedOnlyDelta,
-      deltaCarry ?? seedOnlyDelta?.reviewDeltaCarry,
-    ),
-  );
-}
-
+// plan 3959 T2: the findings-sidecar/disposition machinery moved to scripts/coord/review-markers.mjs.
 // plan 3959 T2: findingsSidecarPath + planIdInTree moved to scripts/coord/review-markers.mjs.
 
 // The findings-as-data land gate (plan 1205). Returns a FINDINGS_OPEN seam when the land
-// must halt, else null. Inputs:
-//   recordedVerdict — parseReviewMarker(currentSha): 'PASS'|'NITS'|'BUGS-FOUND'|null
-//   record          — parseFindingsRecord(sidecar) or null
-//   currentSha      — HEAD the land covers
+// must halt, else null. Inputs (plan 5742 B1):
+//   record          — the review record that is CURRENT for the tip (the land's one record read
+//                     decides currency, once), or null (none recorded, or stale: REVIEW_NEEDED owns
+//                     that). Its `findings[]` carry their own dispositions.
 //   planExists(id)  — boolean: does plan <id> exist (refs/plans or a plan folder)? Defaults to
 //                     `() => false` (CONSERVATIVE — an unverified plan ref counts as dangling, so
 //                     a caller that forgets a real checker FAILS CLOSED, never silently passes).
-// Missing, open, dangling, and malformed findings all halt; PASS/null never gate here.
-export function findingsGate(
-  recordedVerdict,
-  record,
-  currentSha,
-  planExists = () => false,
-  headPatchId = null, // plan 2743: rebase-stable identity, same contract as parseMarkerCurrent's
-  seedOnlyDelta = null, // plan 3295: the review-only seed-only carry, same contract as headPatchId
-  deltaCarry = null, // plan 4668: no-logic review carry, including findings dispositions
-) {
-  if (recordedVerdict !== 'NITS' && recordedVerdict !== 'BUGS-FOUND') return null;
-  const current = findingsRecordIsCurrent(
-    record,
-    currentSha,
-    headPatchId,
-    seedOnlyDelta,
-    deltaCarry,
-  );
-  if (!current) {
-    return seam(
-      SEAM.FINDINGS_OPEN,
-      `a ${recordedVerdict} review verdict is recorded for HEAD but no findings are attached for this tip — ` +
-        `record-review ${recordedVerdict} now requires --findings (the review's findings as JSON) so each can be ` +
-        `dispositioned before landing. Re-run /sonnet-review to produce them (it writes the findings sidecar), or, ` +
-        `if the review was genuinely clean, record PASS instead.`,
-      { recordedVerdict, reason: 'no-findings-attached' },
-    );
-  }
+// Open, dangling and malformed findings halt; a record with no findings (PASS) never gates here.
+// There is no "no findings attached" branch: a non-PASS record carries its findings in the same
+// write (S13), and its verdict is computed from them (S9).
+export function findingsGate(record, planExists = () => false) {
+  if (!record || !Array.isArray(record.findings) || record.findings.length === 0) return null;
   const open = [];
   const dangling = [];
   const malformed = [];
-  for (const [index, rawFinding] of (record.findings || []).entries()) {
+  for (const [index, rawFinding] of record.findings.entries()) {
     const f = findingWithCanonicalKey(rawFinding, index);
     // plan 3623 item 4/5: the halt decision goes through the SAME predicate record-review's
     // openCount uses (findingBlocksLand) — the old `if (!isMustFixFinding(f)) continue;` here
@@ -2023,7 +1832,7 @@ export function findingsGate(
     );
   if (malformed.length > 0)
     parts.push(
-      `${malformed.length} malformed finding ${malformed.length === 1 ? 'entry blocks' : 'entries block'} landing and cannot be dispositioned; repair the findings sidecar:\n` +
+      `${malformed.length} malformed finding ${malformed.length === 1 ? 'entry blocks' : 'entries block'} landing and cannot be dispositioned; repair the review record:\n` +
         malformed.map((f) => `  ${f.malformedReason}`).join('\n'),
     );
   return seam(
@@ -2122,35 +1931,6 @@ export function seedGateSurfaces(changedFiles, seedShardDir, seedLaneFile = null
 // plan 3961 T2.5: statusFlipSeam moved to scripts/project/land-seams.mjs alongside
 // findStatusFlipViolations — see that module's own header for the full move rationale.
 
-// Pure: the SEED_BASE_UNRESOLVED seam (plan 3282). `mergeBaseRef` (done-worktree.mjs) returns
-// null on any failure to resolve the branch's merge-base against origin/master — its own
-// documented contract. Passed straight into readShardGateViews, a null baseRef produces a null
-// base VIEW, and every one of the four base-vs-head seed gates fed by that one call
-// (findStatusFlipViolations / findWorldClaimFlips / changedPriceClinics / pagedClinicChanged)
-// treats a non-array as "no violations" — deliberately, for a DIFFERENT case (an unreadable/
-// malformed seed on one side must not over-gate a normal land; see each function's own
-// comment). This seam closes the merge-base-specific case at its ONE feeder call site instead:
-// baseRef === null on a land whose diff touches seed shards refuses HERE, before any of those
-// four gates run, rather than let all four silently see nothing.
-//
-// Only baseRef === null refuses — an EMPTY base view (`records: []`, e.g. a shard file added at
-// head with no base version) is a real, resolved comparison and must not be conflated with an
-// unresolved lookup. shardsInDiff mirrors the call site's own guard so this predicate never
-// fires when there is no seed-shard diff to gate in the first place.
-export function seedBaseUnresolvedSeam(baseRef, { shardsInDiff }) {
-  if (baseRef !== null || !shardsInDiff) return null;
-  return seam(
-    SEAM.SEED_BASE_UNRESOLVED,
-    `the seed diff's merge-base against origin/master could not be resolved (git merge-base ` +
-      `failed), so the base-vs-head seed gates (STATUS_FLIP / CONCLUSION_REVIEW / ` +
-      `PRICE_GATE_FAILED / WIKI_CHECKPOINT) cannot see what actually changed and must not run ` +
-      `blind against an empty base. Repair the checkout — \`git -C <worktree> fetch origin ` +
-      `master\`, or \`git fetch --unshallow\` on a shallow cloud checkout (plans 3239/3274) — ` +
-      `then re-invoke \`node scripts/done-worktree.mjs <slug>\` PLAINLY. There is no --resume ` +
-      `waiver for this seam: skipping it would re-open the exact fail-open it exists to close.`,
-  );
-}
-
 // ── plan 2033: conclusion-review gate for world-claim seed writes ─────────────
 // The fields whose seed value IS a claim about external reality — liveness, record
 // type, chain/brand attribution, booking-platform identity — used to live here as one exported
@@ -2184,8 +1964,8 @@ const UNESTABLISHED_VALUES = new Set([null, undefined, '', 'unknown', 'unverifie
 // baseRows/headRows are parsed seed record arrays; a non-array (unreadable seed)
 // yields [] so the gate fails OPEN (validate-seed guards parse errors separately,
 // same contract as STATUS_FLIP).
-// plan 3282: the caller guarantees baseRows is never null-from-an-unresolved-merge-base —
-// that case now refuses via SEED_BASE_UNRESOLVED before this runs.
+// plan 3282 / plan 5729: the caller guarantees baseRows is never null-from-an-unresolved-merge-base —
+// the land snapshot refuses that case (PREFLIGHT_FAIL) before any seed gate runs.
 // `worldClaimFields` (plan 3961 T2.6): REQUIRED, no default — the guarded field list moved to
 // `coord.config.json -> land.worldClaimFields`, so a caller that forgets to pass it gets a thrown
 // Error naming the parameter rather than silently seeing "the five" (a stale hardcode) or
@@ -2239,28 +2019,19 @@ export function findWorldClaimFlips(baseRows, headRows, worldClaimFields) {
   return flips;
 }
 
-// The conclusion-review marker scripts/record-conclusion.mjs leaves in the worktree's
-// handoff session entry: `Conclusion: <UPHELD|REFUTED|UNDERDETERMINED>:<detail> @ <sha>`.
-// The detail is MANDATORY at record time (the missing-source / unanswered-question
-// line IS the audit-trail artifact); the parse still tolerates its absence so a
-// hand-trimmed marker degrades to a parseable verdict rather than a silent re-halt.
-// Conclusion-family delegates of the plan-2042 generics above.
-export function parseConclusionMarker(text, currentSha, headPatchId = null) {
-  const m = parseMarkerCurrent(MARKER_FAMILIES.conclusion, text, currentSha, headPatchId);
-  return m ? { verdict: m.verdict, detail: m.detail } : null;
-}
+// scripts/record-conclusion.mjs stores the verdict and mandatory audit detail on coord/reviews.
+// A record is current when its key equals the tip’s conclusion key.
 
-export function parseConclusionMarkerAny(text) {
-  return parseMarkerAny(MARKER_FAMILIES.conclusion, text);
-}
-
-export function upsertConclusionMarker(content, verdict, sha, detail = '', patchId = null) {
-  return upsertMarker(MARKER_FAMILIES.conclusion, content, verdict, sha, detail, patchId);
-}
+// plan 6563: the refuter settles the doubts it can before it records one. The project runbook
+// lists the checks for each world-claim field; the long form lives there.
+export const UNDERDETERMINED_RULE =
+  'Before recording UNDERDETERMINED, the refuter runs the checks the project runbook lists for the ' +
+  'changed field; UNDERDETERMINED names a check that could not be run or that disagrees, never one ' +
+  'that was not tried.';
 
 // Pure: the CONCLUSION_REVIEW seam. Fires when the seed diff overwrites an established
 // world-claim field AND no fresh UPHELD verdict covers the current tip. recordedVerdict
-// is the parsed marker for HEAD ({ verdict, detail }) or null. Only UPHELD clears: a
+// is the current record verdict or null. Only UPHELD clears: a
 // recorded REFUTED must not land (the conclusion failed its own review — fix the seed
 // or re-review), and an UNDERDETERMINED names the missing source to chase; both halt
 // loudly with the recorded verdict named, leaving --resume CONCLUSION_REVIEW as the
@@ -2288,11 +2059,13 @@ export function conclusionReviewSeam(
       (recordedVerdict.detail ? ` (${recordedVerdict.detail})` : '') +
       (recordedVerdict.verdict === 'REFUTED'
         ? ` — a REFUTED conclusion must not land: fix the seed rows (or re-run the refuter if the refutation was wrong), re-record, and re-invoke.`
-        : ` — chase the named missing source, re-run the refuter, and re-record; only UPHELD clears the gate.`)
+        : ` — chase the named missing source, re-run the refuter, and re-record; only UPHELD clears the gate. ` +
+          UNDERDETERMINED_RULE)
     : `No conclusion review is recorded for this tip. Run ONE adversarial refuter (Sonnet-tier) over the ` +
       `plan body + the seed diff + the verification note, prompted to REFUTE the conclusion: name a source ` +
       `that could contradict the claim, and state what question the gathered evidence does NOT answer ` +
-      `(the plan-767 template: sources proved the named brand absent, not the premises empty). Then record ` +
+      `(the plan-767 template: sources proved the named brand absent, not the premises empty). ` +
+      `${UNDERDETERMINED_RULE} Then record ` +
       `the verdict: node scripts/record-conclusion.mjs <UPHELD|REFUTED|UNDERDETERMINED> "<missing-source / ` +
       `unanswered-question line>" (run from inside the worktree, after the final commit).`;
   return seam(
@@ -2307,37 +2080,9 @@ export function conclusionReviewSeam(
   );
 }
 
-// The wiki growth-checkpoint marker scripts/record-wiki.mjs leaves in the worktree's
-// handoff session entry: `Wiki: WROTE:<detail> @ <sha>` / `Wiki: SKIP:<detail> @ <sha>`
-// (sha = the branch HEAD the decision covered). The detail is optional but encouraged
-// (the pages written, or why nothing was). Parsed to satisfy WIKI_CHECKPOINT.
-// Wiki-family delegates of the plan-2042 generics above (historical contract: the
-// verdict key is `decision`).
-// plan 4695 C2: `deltaCarry` (optional 4th arg, same value-or-predicate contract as review's) is the
-// no-logic carry — the SAME classifier the review family uses — so a wiki decision recorded at A
-// stays current at B when A..B cannot change the decision. Omitted => byte-identical to before.
-export function parseWikiMarker(text, currentSha, headPatchId = null, deltaCarry = null) {
-  const m = parseMarkerCurrent(
-    MARKER_FAMILIES.wiki,
-    text,
-    currentSha,
-    headPatchId,
-    null,
-    deltaCarry,
-  );
-  if (!m) return null;
-  return m.deltaCarried
-    ? { decision: m.decision, detail: m.detail, deltaCarried: true }
-    : { decision: m.decision, detail: m.detail };
-}
-
-export function parseWikiMarkerAny(text) {
-  return parseMarkerAny(MARKER_FAMILIES.wiki, text);
-}
-
-export function upsertWikiMarker(content, decision, sha, detail = '', patchId = null) {
-  return upsertMarker(MARKER_FAMILIES.wiki, content, decision, sha, detail, patchId);
-}
+// scripts/record-wiki.mjs stores WROTE or SKIP and its detail on coord/reviews.
+// A record is current when its key equals the tip’s wiki key; a pure rebase or
+// merge of origin/master needs no repin. SKIP requires a reason.
 
 // plan 3961 T2.5: WIKI_SUBJECT_PATTERNS and wikiCheckpointNeeded moved to
 // scripts/project/land-seams.mjs alongside wikiCheckpointSeam — see that module's own header.
@@ -2368,8 +2113,8 @@ export function canonicalJSON(value) {
 // paged subset, so it stays cheap and can't normalise SKIP across the plain rows.
 // Compares a canonical (sorted-key) serialization, so a key-reorder-only seed
 // re-serialization does not spuriously trip the checkpoint (finding [6]).
-// plan 3282: the caller guarantees baseClinics is never null-from-an-unresolved-merge-base —
-// that case now refuses via SEED_BASE_UNRESOLVED before this runs.
+// plan 3282 / plan 5729: the caller guarantees baseClinics is never null-from-an-unresolved-merge-base —
+// the land snapshot refuses that case (PREFLIGHT_FAIL) before any seed gate runs.
 export function pagedClinicChanged(baseClinics, headClinics, hasPage) {
   if (!Array.isArray(baseClinics) || !Array.isArray(headClinics)) return false;
   const subset = (rows) => {
@@ -2528,11 +2273,98 @@ export function crashResultMergeSha(state, recovered) {
 const DISPOSITION_RE =
   /(→|->)\s*(open new plan|shipped in|won't fix|won’t fix|folded into|already)|\bwon['’]t fix\b/i;
 
+// plan 6460: the ONE owner of "which lines of a Carry-forward section are items", shared by the
+// session-entry reader and the plan-body reader in done-worktree.mjs so the two cannot drift.
+// Keeps `-`, `*`, `1.` and `1)` lines in order; a numbered marker is rewritten to `- `
+// (indentation kept) so the classifier and the minted plan title see one shape. `numbered` is
+// the subset of `items` that came from a numbered line; `isNumbered[i]` flags `items[i]` (so a
+// dash item and a numbered item with the same text are never confused).
+const CF_ITEM_RE = /^\s*(?:[-*]|\d+[.)])\s+/;
+const CF_NUMBERED_RE = /^(\s*)\d+[.)]\s+/;
+export function carryForwardItemLines(lines) {
+  const items = [];
+  const numbered = [];
+  const isNumbered = [];
+  for (const raw of lines ?? []) {
+    const l = String(raw);
+    if (!CF_ITEM_RE.test(l)) continue;
+    const num = CF_NUMBERED_RE.test(l);
+    const item = num ? l.replace(CF_NUMBERED_RE, '$1- ') : l;
+    items.push(item);
+    isNumbered.push(num);
+    if (num) numbered.push(item);
+  }
+  return { items, numbered, isNumbered };
+}
+
+// plan 6574: the ONE owner of "where a carry-forward section starts and stops", shared by the
+// session-entry reader and the plan-body reader in done-worktree.mjs. Pure: `fenced[i]` is a
+// per-line boolean (true on a fence line or inside fenced code) the caller builds from its fence
+// scanner, so this file imports nothing new. A heading counts when it starts a line outside
+// fenced code, has level 2 to 6 and a space or tab after the hashes, and its title starts with
+// one of the section names with no word character, apostrophe or hyphen straight after.
+// `listEnd` is the next heading of any level; `end` is the next heading of the same or a higher
+// level. A heading inside an open section opens no second section.
+const CF_SECTION_HEAD_RX = /^(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/;
+const CF_SECTION_NAME_RX = /^(?:Carry-forwards?|What['\u2019]?s left|Remaining)(?![\w'\u2019-])/i;
+export function carryForwardSections(lines, fenced) {
+  const ls = lines ?? [];
+  const heads = [];
+  for (let i = 0; i < ls.length; i++) {
+    if (fenced?.[i]) continue;
+    const m = CF_SECTION_HEAD_RX.exec(String(ls[i]).replace(/\r$/, ''));
+    if (m) heads.push({ i, level: m[1].length, title: m[2] });
+  }
+  const out = [];
+  let coveredUntil = -1;
+  for (let h = 0; h < heads.length; h++) {
+    const { i, level, title } = heads[h];
+    if (i < coveredUntil) continue;
+    if (level < 2 || !CF_SECTION_NAME_RX.test(title)) continue;
+    const nextAny = heads[h + 1];
+    const nextSame = heads.slice(h + 1).find((x) => x.level <= level);
+    const section = {
+      level,
+      title,
+      start: i,
+      listEnd: nextAny ? nextAny.i : ls.length,
+      end: nextSame ? nextSame.i : ls.length,
+    };
+    out.push(section);
+    coveredUntil = section.end;
+  }
+  return out;
+}
+
+// plan 6574: the items of one section from carryForwardSections. Every item between `start` and
+// `listEnd` counts as carryForwardItemLines returns it; between `listEnd` and `end` (under a
+// sub-heading) only an item that names a disposition counts. Fenced lines are never items.
+export function carryForwardSectionItems(lines, fenced, section) {
+  const ls = lines ?? [];
+  const take = (from, to) => {
+    const part = [];
+    for (let i = from; i < to; i++) if (!fenced?.[i]) part.push(ls[i]);
+    return carryForwardItemLines(part);
+  };
+  const head = take(section.start + 1, section.listEnd);
+  const sub = take(section.listEnd, section.end);
+  const items = [...head.items];
+  const numbered = [...head.numbered];
+  const isNumbered = [...head.isNumbered];
+  sub.items.forEach((item, k) => {
+    if (classifyCarryForwards([item]).auto.length === 0) return;
+    items.push(item);
+    isNumbered.push(sub.isNumbered[k]);
+    if (sub.isNumbered[k]) numbered.push(item);
+  });
+  return { items, numbered, isNumbered };
+}
+
 export function classifyCarryForwards(bullets) {
   const auto = [];
   const ask = [];
   for (const b of bullets) {
-    if (DISPOSITION_RE.test(b)) auto.push(b);
+    if (DISPOSITION_RE.test(stripEmphasis(String(b)))) auto.push(b);
     else ask.push(b);
   }
   return { auto, ask };
@@ -2546,6 +2378,10 @@ export function classifyCarryForwards(bullets) {
 // selects the mintable ones and parses each into the inputs the IO shell hands to
 // `next-plan-id.mjs claim` (the same race-safe mint path the drain uses, plan 388).
 const OPEN_NEW_PLAN_RE = /(→|->)\s*open new plan\b/i;
+// plan 6574: a marker followed by (filed) / (filed as <id>) / (already filed) is a record of a
+// follow-up already filed: it stays decided and mints nothing. Only these parenthesised forms:
+// colon variants (`: filed as …`, seen once, 2026-06) collide with real titles (review rounds 2-3).
+const FILED_MARKER_RE = /(?:→|->)\s*open new plan\s*\(\s*(?:already\s+)?filed\b[^)]*\)/i;
 // Explicit hints only — a bracketed/parenthesised `(seed)` / `(seed, ready)` token,
 // the literal `seed-write`, or a 🟥 — never a bare "seed"/"ready" word in prose (a
 // title like "re-validate seed records" must NOT flip SEED-WRITE; the operator
@@ -2561,20 +2397,36 @@ const READY_HINT_RE = /[([][^)\]]*\bready\b[^)\]]*[)\]]|ready-to-start|fully[- ]
 // the list bullet + any strike-through). When the marker leads the bullet (no
 // prose before it), fall back to the descriptor after the marker, dropping a bare
 // trailing plan-id token the operator may have jotted (`open new plan 340` → "").
+// Emphasis (plan 6460 review): `**x**` spans are unwrapped wherever they sit (whole title,
+// mid-prose, or wrapping the marker as in `1. **→ open new plan: x** — y`). A span only counts
+// when its opener starts a word (line start, space or opening punctuation) and its closer ends
+// one, and neither touches `/` or `*`, so a glob like `scripts/**/*.mjs` is kept. Single-star
+// italic and underscore emphasis are left alone: every italic rule tried broke single-star globs
+// (`*foo*`, `(*.mjs)`), and master never unwrapped them. A leading task-list checkbox
+// (`[ ]` / `[x]`) is dropped too, and a title that is only markup falls back like an empty one.
+const BOLD_SPAN_RE =
+  /(^|[\s([\u2014\u2013:;,])\*\*(?![\s/*])(.+?)(?<![\s/*])\*\*(?=$|[\s)\]\u2014\u2013:;,.!?])/g;
+const MARKUP_ONLY_RE = /^[*_\s]*$/;
+function stripEmphasis(t) {
+  return t.replace(BOLD_SPAN_RE, '$1$2');
+}
 export function carryForwardTitle(bullet) {
-  let s = String(bullet)
-    .replace(/^\s*[-*]\s+/, '')
-    .replace(/~~/g, '')
-    .trim();
+  let s = stripEmphasis(
+    String(bullet)
+      .replace(/^\s*(?:[-*]|\d+[.)])\s+/, '')
+      .replace(/^\[[ xX]\]\s+/, '')
+      .replace(/~~/g, '')
+      .trim(),
+  );
   const idx = s.search(OPEN_NEW_PLAN_RE);
   let title = (idx >= 0 ? s.slice(0, idx) : s).replace(/[\s—–:;,-]+$/u, '').trim();
-  if (!title) {
-    title =
-      s
-        .replace(/^.*?(?:→|->)\s*open new plan\b[:\s-]*/i, '')
-        .replace(/^\d{3,}\b[\s:.-]*/, '') // drop a bare jotted plan-id
-        .replace(/^[([][^)\]]*[)\]][\s:.-]*/, '') // drop a leading (seed)/(ready) hint token
-        .trim() || 'carry-forward';
+  if (MARKUP_ONLY_RE.test(title)) {
+    title = s
+      .replace(/^.*?(?:→|->)\s*open new plan\b[:\s-]*/i, '')
+      .replace(/^\d{3,}\b[\s:.-]*/, '') // drop a bare jotted plan-id
+      .replace(/^[([][^)\]]*[)\]][\s:.-]*/, '') // drop a leading (seed)/(ready) hint token
+      .trim();
+    if (MARKUP_ONLY_RE.test(title)) title = 'carry-forward';
   }
   return title;
 }
@@ -2587,7 +2439,8 @@ export function carryForwardTitle(bullet) {
 export function carryForwardMints(autoBullets) {
   const out = [];
   for (const b of autoBullets || []) {
-    if (!OPEN_NEW_PLAN_RE.test(b)) continue;
+    const t = stripEmphasis(String(b));
+    if (!OPEN_NEW_PLAN_RE.test(t) || FILED_MARKER_RE.test(t)) continue;
     out.push({
       title: carryForwardTitle(b),
       mutation: SEED_HINT_RE.test(b) ? 'yes' : 'no',
@@ -2711,8 +2564,6 @@ export function seamShortReason(code, state = {}) {
       return 'Coordination contention';
     case SEAM.ARCHIVE_UNRESOLVED:
       return 'Plan file not found — cannot archive';
-    case SEAM.SEED_BASE_UNRESOLVED:
-      return 'Seed merge-base unresolved — seed gates cannot run blind';
     case SEAM.LAND_TIMEOUT:
       return 'Land deadline reached — re-invoke';
     case 'CRASH':
@@ -2763,6 +2614,12 @@ export function formatReport(s) {
     // plan 1329: a heartbeat plan is re-filed to waiting-date/ for its next run, NOT archived —
     // report it as such so the operator's post-land skim isn't misled into a false "archived".
     lines.push(`Plan re-filed (heartbeat): ${s.heartbeatReparked} → waiting-date/`);
+  } else if (s.planArchived == null) {
+    // plan 6871: a close-out that moved no plan file (e.g. its receipt was already recorded)
+    // must not read as an archive, and must not send a finished non-recurring plan to waiting-date.
+    lines.push(
+      'Plan: this close-out moved no plan file (its receipt may already be recorded). Only if this is a recurring (heartbeat) plan left in in-progress/: re-file it by hand (edit-plan for the Trip-date, then move-plan <id> waiting-date).',
+    );
   } else {
     lines.push(`Plan archived: ${s.planArchived} → archive/`);
   }
@@ -2785,6 +2642,13 @@ export function formatReport(s) {
     lines.push(
       `Unblocked → waiting-operator/ (specced, but a ready/ gate failed): ` +
         `${s.promotedToOperator.join(', ')}`,
+    );
+  }
+  // plan 5897 (c): a waiting-blocked/ candidate the promotion pass could not read was NOT routed.
+  if (s.unreadableBlocked && s.unreadableBlocked.length) {
+    lines.push(
+      `Unreadable waiting-blocked/ candidates (NOT routed this land): ` +
+        `${s.unreadableBlocked.join(', ')}`,
     );
   }
   // plan 1419: every mint rests in pending-approval/ now, so name the resting folder
@@ -2811,6 +2675,23 @@ export function formatReport(s) {
   if (s.mintErrors && s.mintErrors.length) {
     lines.push(`Carry-forward mint FAILED (open these by hand from the handoff entry):`);
     for (const e of s.mintErrors) lines.push(`  - ${e}`);
+  }
+  // plan 6574: follow-ups nobody owns, plan-body mint bullets the session entry overrode, and a
+  // failed plan-body read. Each line exists only when its state field is set.
+  if (s.unownedFollowUps) {
+    const u = s.unownedFollowUps;
+    const total = (u.sessionNumbered || 0) + (u.bodySection || 0) + (u.bodyOtherHeadings || 0);
+    lines.push(
+      `Follow-ups with no owner (printed above, not filed): ${total} (session entry numbered items: ${u.sessionNumbered || 0}; plan body Carry-forward: ${u.bodySection || 0}; plan body other headings: ${u.bodyOtherHeadings || 0})`,
+    );
+  }
+  if (s.bodyMintsSkipped) {
+    lines.push(
+      `Plan-body mint bullets not minted (the session entry governs): ${s.bodyMintsSkipped}`,
+    );
+  }
+  if (s.bodyFollowUpsUnread) {
+    lines.push(`Plan-body follow-ups NOT read (read failed): ${s.bodyFollowUpsUnread}`);
   }
   lines.push(`Killed: ${s.killed || 0} processes`);
   lines.push(
@@ -3189,20 +3070,18 @@ export function planFinishCloseOut(facts) {
     alreadyClosed: false,
   });
 
-  // A batch train's slug owns N member plans, N claim refs and one manifest; its close-out
-  // is closeOutBatch, not closeOutSingle. Resuming that from origin state alone would have to
-  // re-derive the member set from a manifest the archive commit has usually already deleted —
-  // the plan-1384 hazard of guessing an incomplete batch member set. Out of scope here:
-  // refuse by name and point at the batch recovery path rather than guess a member set.
+  // A batch train's slug owns N member plans and N claim refs; its close-out is closeOutBatch,
+  // not closeOutSingle, and this single-plan seam does not drive it. Plan 5741 task 4: the bare
+  // re-invoke DOES recover a batch now — it reads the members off their released claims and
+  // re-runs the idempotent close-out — so this refusal only routes there.
   if (f.isBatch) {
     return refuse(
       FINISH_REFUSAL.BATCH_SLUG,
-      `"${slug}" is a BATCH slug — its close-out spans N member plans, N claim refs and a ` +
-        `manifest, which cannot be re-derived from origin state once the archive commit ` +
-        `deleted the manifest. Recover a batch land with a bare re-invoke of ` +
-        `done-worktree.mjs ${slug} from a checkout that still has the worktree (it is ` +
-        `idempotent by manifest presence), or by the per-member checklist in ` +
-        `docs/coord/land-spine.md § Landing recovery under contention.`,
+      `"${slug}" is a BATCH slug — its close-out spans N member plans and N claim refs, which ` +
+        `this single-plan seam does not drive. Recover a batch land with a bare re-invoke of ` +
+        `done-worktree.mjs ${slug}: it reads the members off their claims (released ones ` +
+        `included) and re-runs the idempotent batch close-out, or follow the per-member ` +
+        `checklist in docs/coord/land-spine.md § Landing recovery under contention.`,
     );
   }
   if (!f.planId) {

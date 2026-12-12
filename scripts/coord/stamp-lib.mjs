@@ -1,5 +1,13 @@
 #!/usr/bin/env node
-import { validationPlanIo, readIntentClaims } from './board-view.mjs';
+import {
+  JUDGED_LANES,
+  makeLaneVerdictMemo,
+  judgeRunnerFromEnv,
+  stampVerdict,
+} from './operator-lane-judge.mjs';
+import { validationPlanIo } from './board-view.mjs';
+import { pauseClaimIfActive } from './ref-lease.mjs';
+import { planIdOf } from './claim-plan-lib.mjs';
 import {
   planStoreWrite as coordWrite,
   readPlanSnapshot,
@@ -68,9 +76,14 @@ import {
 
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { homedir } from 'node:os';
+// plan 6822: the exact-thread rollout lookup Sol's watchdog already uses (filename suffix
+// `-<threadId>.jsonl`, never "the newest file").
+import { rolloutForThread } from './sol-run.mjs';
 import { resolveMain } from './coord-git.mjs';
 // plan 5400 Phase 2 step B: the stamp reads the origin/master tip through an io (no checkout).
 import { ioFromReader, overlayIo } from './tree-io.mjs';
+import { blockerSetNotes } from './blocked-by-lib.mjs';
 import { formatContents } from './format-transform.mjs';
 // statusOf/PLANS_PREFIX come from move-plan.mjs too — the one source of truth for
 // "which folder is this path in" (its own export rationale), never a re-rolled copy.
@@ -87,19 +100,14 @@ import {
   statusOf,
   PLANS_PREFIX,
   parseMoveTarget,
-  assertTripConditionOk,
-  assertBlockedByNamesPlanOk,
-  assertUnblockOk,
-  assertCostBannerOk,
-  assertGrillQuestionsOk,
-  assertGrillExitOk,
-  assertSpecReviewOk,
-  assertEvidenceFloorOk,
-  assertInheritedPremisesOk,
-  reconcileBoardForMove,
+  previousOperatorLaneParks,
+  projectedBoardSync,
   boardModeFor,
   describeBoardSync,
-  rewriteBlockedByHeader,
+  setStatus,
+  stampOperatorExitSpendYes,
+  printOperatorExitSpendYes,
+  assertCombinedMoveTarget,
   WAITING_RX,
   // plan 3973 review fix (round 2, R1 — findings e5c145/c6fc99): the claim-holder READ
   // sequence (claimedIdOfBasename → planStatus) lives in ONE place, shared with
@@ -114,39 +122,30 @@ import {
 // The SAME coordination-identity resolver move-plan.mjs's own guard uses, so a self-held
 // claim is recognized identically by both the standalone and combined move paths.
 import { coordinationSessionId } from './coord-session-id.mjs';
+// plan 5728: the one lane-entry predicate, shared with move-plan.
+import {
+  readPlanRecord,
+  admissionBlockers,
+  blockedByNamesPlanBlocker,
+  throwFirstBlocker,
+} from './plan-record.mjs';
+import { readOperatorSpendCeilingUsd } from './drain-run.mjs';
 // The ONE authority for a claim ref's name (plan 3973 review fix) — never a hand-built
 // `refs/claims/<id>` string.
 import { claimRef } from './coord-refs.mjs';
-// plan 4324: the ONE writer-side authority for the blockedBy/blockedReason frontmatter mirror.
-import { syncBlockedByMirror } from './blocked-by-lib.mjs';
-// The move body-rewrite for a PROMOTION target (ready/in-progress) — the same authority
-// move-plan.mjs's own promotion branch calls, imported directly from its true owner
-// rather than re-exported through move-plan.mjs (no cycle: plan-body-state.mjs imports
-// nothing from this file or from move-plan.mjs).
-import { stampPromotedStatus, setUnblock } from './plan-body-state.mjs';
 // The same board-invariant gate move-plan.mjs runs against its own post-mutation tree
 // (plan 2378) — judged here against the SAME post-mutation tree, so a combined
 // stamp+move can never leave a board/plan-state contradiction move-plan alone would
 // have caught.
 import { assertBoardInvariants } from './board-write-gate.mjs';
-// The status-folder vocabulary a move target may name (never a second hand-typed list —
-// VALID_TARGETS in move-plan.mjs is this plus 'archive'/'parked', which stampFrontmatterAxis's
-// `opts.move` deliberately does NOT support: those two need machinery — terminal stamping,
-// stale-archive-dup cleanup, and the plan-2818 "a terminal park releases its own claim" nudge —
-// this combined-commit form doesn't carry. The ORDINARY claim-holder guard (plan 2082 — refuse
-// a move of a plan another session holds) DOES run for every supported `opts.move` target; see
-// the guard inside stampImpl's `needsPreflight` block below.
-import { STATUS_ORDER } from './build-index-lib.mjs';
+// Which `opts.move` targets this combined form supports is move-plan.mjs's COMBINED_MOVE_TARGETS
+// (plan 5730: setStatus / assertCombinedMoveTarget own it). archive/parked need machinery —
+// terminal stamping, stale-archive-dup cleanup, the plan-2818 "a terminal park releases its own
+// claim" nudge — and in-progress/pending-approval re-enter or freeze; this form carries none.
+// The ORDINARY claim-holder guard (plan 2082) DOES run for every supported target; see the guard
+// inside stampImpl's `needsPreflight` block below.
 import { assertStampableStatus } from './exec-model-stamp.mjs';
 import { resolveConfigDir } from './coord-config.mjs';
-
-// The move targets `opts.move` (stampImpl, below) accepts: `ready` (a promotion) or any
-// `waiting-*` lane. Deliberately excludes `pending-approval`/`in-progress` (a stamp+move
-// never re-enters or freezes there) and `archive`/`parked` (terminal machinery this combined
-// form doesn't replicate — see the STATUS_ORDER import comment above).
-const SUPPORTED_MOVE_TARGETS = new Set(
-  STATUS_ORDER.filter((s) => s === 'ready' || WAITING_RX.test(s)),
-);
 
 // Round-3 review fix (finding e91eef): the combined stamp+move claim-holder refusal now
 // reuses move-plan.mjs's own claimHolderError (parameterized for exactly this) instead of
@@ -202,8 +201,20 @@ function combinedMoveGuidance(planId, targetStatus) {
 // own copy and could drift apart. `configDir` stays injectable for the fixture tests; it simply
 // DEFAULTS through the shared seam instead of re-deriving it. No cycle: coord-config.mjs imports
 // only coord-git.mjs, which this module already depends on (orchestrator-budget.mjs does the same).
+//
+// Plan 6486 (S1): a spec pass that gives each plan its own helper stamps that HELPER's work, not
+// the main session's running total. The main session passes the helper's `agentId` (the Agent
+// tool's result names it); the helper's transcript is then
+//   ${configDir}/projects/<any-slug>/${CLAUDE_CODE_SESSION_ID}/subagents/agent-<agentId>.jsonl
+// (measured 2026-11-21 on a local Windows box and again on a cloud box by plan 6486's T0 — the
+// same path both places; scripts/hooks/lib/subject-index.mjs builds the same one). It is summed
+// with the same loop, and the result carries `agentId` so specCostFrontmatterValue stamps it as
+// one plan's whole cost (`cumulative: false`). A helper file that cannot be found warns and
+// returns null like a missing session file: it NEVER falls back to the main session's total.
+const AGENT_ID_RX = /^[A-Za-z0-9_-]+$/;
 export function resolveSpecPassCost({
   sessionId = process.env.CLAUDE_CODE_SESSION_ID,
+  agentId = null,
   configDir = resolveConfigDir(),
   readdir = readdirSync,
   readFile = readFileSync,
@@ -212,6 +223,12 @@ export function resolveSpecPassCost({
 } = {}) {
   try {
     if (!sessionId) throw new Error('CLAUDE_CODE_SESSION_ID is not set');
+    if (agentId != null && !AGENT_ID_RX.test(String(agentId)))
+      throw new Error(`helper id ${JSON.stringify(agentId)} is not a plain agent id`);
+    const transcriptName =
+      agentId != null
+        ? join(sessionId, 'subagents', `agent-${agentId}.jsonl`)
+        : `${sessionId}.jsonl`;
     const projectsDir = join(configDir, 'projects');
     let slugs;
     try {
@@ -221,14 +238,18 @@ export function resolveSpecPassCost({
     }
     let transcriptPath = null;
     for (const slug of slugs) {
-      const candidate = join(projectsDir, slug.name, `${sessionId}.jsonl`);
+      const candidate = join(projectsDir, slug.name, transcriptName);
       if (exists(candidate)) {
         transcriptPath = candidate;
         break;
       }
     }
     if (!transcriptPath)
-      throw new Error(`no transcript found for session ${sessionId} under ${projectsDir}`);
+      throw new Error(
+        agentId != null
+          ? `no transcript found for helper ${agentId} of session ${sessionId} under ${projectsDir}`
+          : `no transcript found for session ${sessionId} under ${projectsDir}`,
+      );
     const text = readFile(transcriptPath, 'utf8');
     let inSum = 0;
     let outSum = 0;
@@ -266,7 +287,7 @@ export function resolveSpecPassCost({
         model = m;
       }
     }
-    return {
+    const usage = {
       in: inSum,
       out: outSum,
       cacheRead: cacheReadSum,
@@ -274,6 +295,8 @@ export function resolveSpecPassCost({
       model,
       sessionId,
     };
+    if (agentId != null) usage.agentId = String(agentId);
+    return usage;
   } catch (e) {
     warn(
       `stamp-lib: WARN — could not resolve spec-pass cost (${e.message}) — recording specCost: null`,
@@ -287,19 +310,211 @@ export function resolveSpecPassCost({
 // the bare literal `null` when it is not — never a quoted `"null"`, which would read back as the
 // STRING "null" rather than the YAML null every consumer expects. `usd` stays `null` until a
 // committed per-model price table exists (out of scope for this plan — see its § Out of scope).
+//
+// Plan 6486: a helper-resolved usage (it carries `agentId`) is one plan's WHOLE cost, so it is
+// stamped with that `agentId` and `cumulative: false`; a main-session usage keeps today's form
+// byte for byte.
 export function specCostFrontmatterValue(usage) {
   if (!usage) return 'null';
-  const { in: inTok, out, cacheRead, cacheWrite, model, sessionId } = usage;
-  return `'${JSON.stringify({
-    in: inTok,
-    out,
-    cacheRead,
-    cacheWrite,
-    model,
-    sessionId,
-    cumulative: true,
-    usd: null,
-  })}'`;
+  const { in: inTok, out, cacheRead, cacheWrite, model, sessionId, agentId } = usage;
+  const value = { in: inTok, out, cacheRead, cacheWrite, model, sessionId };
+  if (agentId != null) {
+    value.agentId = agentId;
+    value.cumulative = false;
+  } else {
+    value.cumulative = true;
+  }
+  value.usd = null;
+  return `'${JSON.stringify(value)}'`;
+}
+
+// --- plan 6822: a native Codex spec-pass helper's review identity and cost --------------
+//
+// A Codex spec pass gives each plan a fresh `gpt-6.2-sol` helper at xhigh effort. Its work is
+// recorded in that child's own rollout, `${CODEX_HOME ?? ~/.codex}/sessions/**/rollout-*-<child
+// thread id>.jsonl`, found by the exact thread id (rolloutForThread), never by recency. This path
+// is SEPARATE from resolveSpecPassCost: a missing Codex record never falls back to a Claude
+// transcript or to the parent's own usage.
+//
+// Identity (all must hold, or the review is INCOMPLETE and the caller stamps nothing):
+//   - a `session_meta` record whose payload.id is the child thread id;
+//   - its spawn source names the parent: payload.source.subagent.thread_spawn.parent_thread_id
+//     equals the parent's own CODEX_THREAD_ID;
+//   - its agent path (thread_spawn.agent_path, or payload.agent_path) equals the path the
+//     parent's spawn returned;
+//   - every `turn_context` record ran the expected model and effort (payload.model,
+//     payload.effort), and there is at least one;
+//   - the child's last turn completed without an error (event_msg task_complete).
+// (Checked against codex-cli 0.172.0: a real rollout's turn_context carries `model` and
+// `effort`, its turns are bracketed by task_started/task_complete; the binary's
+// SubAgentSource::ThreadSpawn serializes as source.subagent.thread_spawn with parent_thread_id
+// and agent_path. A real spawned-child rollout is still to be read by the local smoke.)
+// The field names are the Codex rollout's own; one place reads them (codexRolloutIdentity).
+//
+// Usage: the LAST complete `event_msg` token_count snapshot (payload.info.total_token_usage is
+// cumulative for the child). Disjoint channels: in = input - cached, cacheRead = cached,
+// out = output (reasoning tokens are already inside output), cacheWrite = 0; the stored channels
+// must sum to the snapshot's own total_tokens. Missing, unreadable or inconsistent usage on a
+// verified child leaves the cost unknown (null), with one warn line: the stamp still goes ahead.
+export function codexSessionsDir(env = process.env) {
+  return join(env.CODEX_HOME || join(homedir(), '.codex'), 'sessions');
+}
+
+const CODEX_TOKEN_FIELDS = [
+  'input_tokens',
+  'cached_input_tokens',
+  'output_tokens',
+  'reasoning_output_tokens',
+  'total_tokens',
+];
+
+// Review round 1: only the FINAL line may be partial (a live rollout mid-append); a malformed
+// line anywhere before it is counted, so a truncated snapshot never passes as the last one.
+function codexRolloutRecords(text) {
+  const records = [];
+  const lines = String(text).split('\n');
+  let malformedBeforeEnd = 0;
+  let partialTail = false;
+  lines.forEach((line, i) => {
+    if (!line.trim()) return;
+    try {
+      const rec = JSON.parse(line);
+      if (rec && typeof rec === 'object') records.push(rec);
+    } catch {
+      if (i < lines.length - 1) malformedBeforeEnd++;
+      else partialTail = true;
+    }
+  });
+  return { records, malformedBeforeEnd, partialTail };
+}
+
+// Review round 1: the child's last turn must have finished cleanly. A real rollout (codex-cli
+// 0.172.0) brackets every turn with event_msg task_started / task_complete, and a failed turn
+// still writes task_complete, carrying `error`.
+function codexCompletion(records, childId) {
+  let last = null;
+  for (const r of records) {
+    const t = r.type === 'event_msg' ? r.payload?.type : null;
+    if (t === 'task_started' || t === 'task_complete' || t === 'turn_aborted') last = r.payload;
+  }
+  if (!last || last.type !== 'task_complete')
+    return `child ${childId}'s last turn did not complete`;
+  if (last.error) return `child ${childId}'s last turn ended with an error`;
+  return null;
+}
+
+// Returns null when the identity holds, else the reason it does not.
+function codexRolloutIdentity(records, { childId, parentId, agentPath, model, effort }) {
+  const meta = records.find((r) => r.type === 'session_meta' && r.payload?.id === childId);
+  if (!meta) return `no session_meta for child ${childId}`;
+  const spawn = meta.payload?.source?.subagent?.thread_spawn;
+  if (!spawn) return `child ${childId} was not spawned as a sub-agent thread`;
+  if (spawn.parent_thread_id !== parentId)
+    return `child ${childId} has parent ${JSON.stringify(spawn.parent_thread_id ?? null)}, not ${parentId}`;
+  const path = spawn.agent_path ?? meta.payload.agent_path ?? null;
+  if (path !== agentPath)
+    return `child ${childId} has agent path ${JSON.stringify(path)}, not ${JSON.stringify(agentPath)}`;
+  const turns = records.filter((r) => r.type === 'turn_context');
+  if (turns.length === 0) return `child ${childId} has no turn_context record`;
+  for (const t of turns) {
+    if (t.payload?.model !== model || t.payload?.effort !== effort)
+      return (
+        `child ${childId} ran ${JSON.stringify(t.payload?.model ?? null)}/` +
+        `${JSON.stringify(t.payload?.effort ?? null)}, not ${model}/${effort}`
+      );
+  }
+  return null;
+}
+
+function codexLastUsage(records) {
+  let last = null;
+  for (const r of records) {
+    if (r.type !== 'event_msg' || r.payload?.type !== 'token_count') continue;
+    const total = r.payload?.info?.total_token_usage;
+    if (total && typeof total === 'object') last = total;
+  }
+  if (!last) throw new Error('no token_count snapshot');
+  for (const f of CODEX_TOKEN_FIELDS)
+    if (!Number.isInteger(last[f]) || last[f] < 0)
+      throw new Error(`token_count field ${f} is not a non-negative integer`);
+  const t = last;
+  if (t.cached_input_tokens > t.input_tokens) throw new Error('cached input exceeds input');
+  if (t.reasoning_output_tokens > t.output_tokens) throw new Error('reasoning exceeds output');
+  const inTok = t.input_tokens - t.cached_input_tokens;
+  if (inTok + t.cached_input_tokens + t.output_tokens !== t.total_tokens)
+    throw new Error(`channels sum to ${t.input_tokens + t.output_tokens}, not ${t.total_tokens}`);
+  return { in: inTok, out: t.output_tokens, cacheRead: t.cached_input_tokens, cacheWrite: 0 };
+}
+
+/**
+ * @returns {{verified: false, reason: string, transient?: true} | {verified: true, usage: object|null}}
+ * `transient` marks an operational read failure (search or read error) the caller may retry,
+ * as opposed to an identity refusal.
+ */
+export function resolveCodexSpecPassReview({
+  childId,
+  parentId = process.env.CODEX_THREAD_ID,
+  agentPath,
+  model,
+  effort,
+  sessionsDir = codexSessionsDir(),
+  findRollout = rolloutForThread,
+  readFile = readFileSync,
+  warn = (msg) => console.error(msg),
+} = {}) {
+  if (!childId || !AGENT_ID_RX.test(String(childId)))
+    return { verified: false, reason: `child id ${JSON.stringify(childId)} is not a thread id` };
+  if (!parentId)
+    return { verified: false, reason: 'CODEX_THREAD_ID (the parent thread) is not set' };
+  if (!agentPath) return { verified: false, reason: 'no agent path given' };
+  let found;
+  try {
+    found = findRollout(sessionsDir, childId);
+  } catch (e) {
+    return {
+      verified: false,
+      transient: true,
+      reason: `cannot search ${sessionsDir}: ${e.message}`,
+    };
+  }
+  if (!found)
+    return { verified: false, reason: `no rollout for child ${childId} under ${sessionsDir}` };
+  let records;
+  let malformedBeforeEnd;
+  let partialTail;
+  try {
+    ({ records, malformedBeforeEnd, partialTail } = codexRolloutRecords(
+      readFile(found.path, 'utf8'),
+    ));
+  } catch (e) {
+    return { verified: false, transient: true, reason: `cannot read ${found.path}: ${e.message}` };
+  }
+  // Review round 2: a malformed interior line could hide a turn_context or a turn marker, so the
+  // identity cannot be judged over the gap. An unfinished append may start a new turn,
+  // even if the previous turn has a valid completion record.
+  if (malformedBeforeEnd > 0)
+    return {
+      verified: false,
+      reason: `${malformedBeforeEnd} malformed rollout line(s) before the end of ${found.path}`,
+    };
+  if (partialTail)
+    return { verified: false, transient: true, reason: 'last rollout line still being written' };
+  const idWhy = codexRolloutIdentity(records, { childId, parentId, agentPath, model, effort });
+  if (idWhy) return { verified: false, reason: idWhy };
+  const doneWhy = codexCompletion(records, childId);
+  if (doneWhy) return { verified: false, reason: doneWhy };
+  try {
+    const u = codexLastUsage(records);
+    return {
+      verified: true,
+      usage: { ...u, model, sessionId: parentId, agentId: String(childId) },
+    };
+  } catch (e) {
+    warn(
+      `stamp-lib: WARN — Codex helper ${childId} usage unavailable (${e.message}) — recording specCost: null`,
+    );
+    return { verified: true, usage: null };
+  }
 }
 
 // The `docs(plans): stamp <basename> <axis-specific text>` prefix every axis's own
@@ -342,28 +557,45 @@ function buildCommitSubject(ctx, axes, move) {
 // blockedBy/blockedReason frontmatter mirror of the Blocked-by line it just wrote, and a move OUT
 // of it strips the mirror. `planRels` (a thunk over the tracked plan list) is read only when a
 // mirror is actually written.
-function applyLaneMoveBody(body, ctx, move, planRels = []) {
-  const targetStatus = ctx.move.targetStatus;
-  if (WAITING_RX.test(targetStatus)) {
-    body = rewriteBlockedByHeader(body, targetStatus, move.blockedBy, { seedLane: true });
-    if (targetStatus === 'waiting-operator' && move.unblock !== undefined)
-      body = setUnblock(body, move.unblock);
-  } else {
-    const date = new Date().toISOString().slice(0, 10);
-    body = stampPromotedStatus(body, { target: targetStatus, fromStatus: ctx.status, date });
-  }
-  const mirrored = syncBlockedByMirror(body, {
-    folder: targetStatus,
+function applyLaneMoveBody(body, ctx, move, planRels = [], read = undefined) {
+  const result = setStatus(body, {
+    from: ctx.status,
+    to: ctx.move.targetStatus,
+    blockedBy: move.blockedBy,
+    unblock: move.unblock,
+    seedLane: true,
+    date: new Date().toISOString().slice(0, 10),
     basename: ctx.newBasename,
     planRels,
+    combined: true,
+    tool: 'stamp-lib',
+    rawTarget: move.target,
+    spendCeilingUsd: () => readOperatorSpendCeilingUsd(ctx.mainDir),
   });
+  const { content, unresolvedIds } = result;
+  printOperatorExitSpendYes(result, { tool: 'stamp-lib' });
   // gpt-review dce66e: the same warning move-plan.mjs prints — never a silent bare link.
-  if (mirrored.mirror?.unresolvedIds.length)
+  if (unresolvedIds.length)
     console.error(
       `stamp-lib: WARNING — blockedBy names plan id(s) no tracked plan file resolves: ` +
-        `${mirrored.mirror.unresolvedIds.join(', ')} (unknown ids are left out of blockedBy; plan 4357).`,
+        `${unresolvedIds.join(', ')} (unknown ids are left out of blockedBy; plan 4357).`,
     );
-  return mirrored.content;
+  // plan 6765: print-only, same lines move-plan prints for a waiting-blocked/ target.
+  if (ctx.move.targetStatus === 'waiting-blocked') {
+    try {
+      for (const line of blockerSetNotes(content, {
+        tool: 'stamp-lib',
+        basename: ctx.newBasename,
+        planRels,
+        statusOf,
+        read,
+      }))
+        console.error(line);
+    } catch {
+      /* print-only */
+    }
+  }
+  return content;
 }
 
 // plan 4514: the board projection of this combined move — the SAME pure transform
@@ -379,12 +611,8 @@ function boardReconcileFor(io, cfg, ctx) {
     newBasename: ctx.newBasename,
     target: ctx.move.targetPath,
     mode: boardModeFor(ctx.move.targetStatus),
-    intentClaims: ctx.intentClaims,
   };
-  const decision = reconcileBoardForMove(io.boardView?.().content ?? board, options);
-  if (decision.refusal) return decision;
-  const result = reconcileBoardForMove(board, options);
-  return result.refusal && io.boardView ? null : result;
+  return projectedBoardSync(io, board, options);
 }
 
 // The move-specific `[dry]` lines — the axis-specific lines (including the `git mv`/
@@ -445,9 +673,11 @@ function readRequired(io, rel) {
 }
 
 async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
-  // Pinned once before any retry; only a combined move can write PAUSED intent.
-  const intentClaims = move ? readIntentClaims(mainDir) : undefined;
   const toolLabel = axes.map((a) => a.tool).join('+');
+  // plan 6032: the lane-door judge, as move-plan runs it — one memo per invocation, the model
+  // called at most once (the read pass) and frozen before the publishing pass. The combined form
+  // has no --operator-park: a park the judge refuses goes through move-plan.
+  let judgeMemo = null;
 
   // The producer: resolve the plan on the tip `io` (re-derived fresh whenever the tip moves).
   const produce = (io) => {
@@ -471,16 +701,7 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
           ),
           { fatal: true },
         );
-      if (!SUPPORTED_MOVE_TARGETS.has(parsed.status))
-        throw Object.assign(
-          new Error(
-            `${toolLabel}: --move ${move.target} is not supported here — only ` +
-              `${[...SUPPORTED_MOVE_TARGETS].join('|')} (archive/parked/in-progress/pending-approval ` +
-              'carry terminal-stamp/claim-holder machinery this combined stamp+move does not ' +
-              'replicate; use move-plan.mjs directly for those).',
-          ),
-          { fatal: true },
-        );
+      assertCombinedMoveTarget(toolLabel, move.target, parsed.status);
       moveCtx = { targetStatus: parsed.status, targetPath: parsed.path };
     }
     const destStatus = moveCtx ? moveCtx.targetPath : status;
@@ -493,7 +714,6 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
       status,
       renamed: newRel !== oldRel,
       move: moveCtx,
-      intentClaims,
       // The publishing repository is available to axis callbacks.
       mainDir,
     };
@@ -505,6 +725,7 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
     const { oldRel, newRel, renamed } = ctx;
     const msg = buildCommitSubject(ctx, axes, move);
     const oldBody = readRequired(io, oldRel);
+    let projected = oldBody;
 
     // Axes with a `preflight` (plan 2151's `.claude/` gate) or a `move` (T2's own lane-entry
     // gates) are judged on the tip's body ahead of the --dry branch, so a dry run is gated
@@ -518,23 +739,32 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
         // first (mirrors stamp-exec-model's own --spec-review preflight), so a plan
         // stamped `stage: specced`/`specReview:` in THIS SAME call is judged promotable
         // against the value it is about to carry, not the one it arrived with.
-        let projected = body;
         for (const axis of axes) projected = axis.mutateBody(projected, ctx);
         const targetStatus = ctx.move.targetStatus;
-        assertTripConditionOk(targetStatus, projected);
-        assertUnblockOk(targetStatus, projected, move.unblock);
-        assertCostBannerOk(targetStatus, projected, ctx.newBasename);
-        assertSpecReviewOk(targetStatus, projected, ctx.newBasename);
-        assertEvidenceFloorOk(
-          targetStatus,
-          projected,
-          ctx.newBasename,
-          cfg.planCategories.evidenceGated,
-          toolLabel,
-        );
-        assertInheritedPremisesOk(targetStatus, projected, ctx.newBasename);
-        assertGrillQuestionsOk(targetStatus, projected);
-        assertGrillExitOk(targetStatus, projected);
+        // plan 5728: the SAME lane-entry list move-plan runs (plan-record.mjs
+        // admissionBlockers) — before this, this preflight replayed a hand-picked subset and
+        // skipped the Blocked-by axis tag, the spend hold and the four grill-shape gates, so a
+        // combined stamp+move could admit a plan the standalone move refuses. The
+        // names-a-plan gate is held back to run after the claim-holder guard below, so a
+        // foreign-claimed plan still reports that refusal first.
+        const admission = {
+          basename: ctx.newBasename,
+          from: ctx.status,
+          to: targetStatus,
+          blockedBy: move.blockedBy,
+          unblock: move.unblock,
+          evidenceGated: cfg.planCategories.evidenceGated,
+          requireEpicKey: cfg.requireEpicKey === true,
+          label: toolLabel,
+          spendCeilingUsd: () => readOperatorSpendCeilingUsd(mainDir),
+          previousParks: () => previousOperatorLaneParks(mainDir, ctx.oldRel, { rev: io.sha }),
+          operatorLaneVerdict: (judgeMemo ??= makeLaneVerdictMemo({
+            runner: judgeRunnerFromEnv(cfg.operatorLaneJudge),
+            model: cfg.operatorLaneJudge?.model ?? null,
+          })),
+          operatorLaneJudgeMode: cfg.operatorLaneJudge?.mode ?? 'off',
+        };
+        throwFirstBlocker(admissionBlockers(projected, admission));
         // plan 3973 review fix (finding 330895/0b905d): the SAME claim-holder guard
         // move-plan.mjs runs (plan 2082) before ANY move — a plan whose claim ref is
         // held by ANOTHER session must refuse here too, or a combined stamp+move can
@@ -572,13 +802,29 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
         // plan 4357: a waiting-blocked/ park must name a real blocking plan (same gate as
         // move-plan). After the claim-holder guard so a foreign-claimed plan still reports
         // that refusal first.
-        assertBlockedByNamesPlanOk(targetStatus, move.blockedBy, ctx.newBasename, lsPlans(io));
+        const namesPlan = blockedByNamesPlanBlocker(readPlanRecord(projected, admission), {
+          to: targetStatus,
+          blockedBy: move.blockedBy,
+          planRels: lsPlans(io),
+        });
+        throwFirstBlocker(namesPlan ? [namesPlan] : []);
       }
     }
 
     if (dry) {
       for (const axis of axes) for (const line of axis.dryPreview(ctx)) console.log(line);
-      if (move) for (const line of moveDryPreview(ctx, move, io, cfg)) console.log(line);
+      if (move) {
+        for (const line of moveDryPreview(ctx, move, io, cfg)) console.log(line);
+        printOperatorExitSpendYes(
+          stampOperatorExitSpendYes(projected, {
+            from: ctx.status,
+            to: ctx.move.targetStatus,
+            date: new Date().toISOString().slice(0, 10),
+            spendCeilingUsd: () => readOperatorSpendCeilingUsd(mainDir),
+          }),
+          { tool: 'stamp-lib', dry },
+        );
+      }
       console.log(`[dry] commit: ${msg}`);
       console.log(`[dry] git push origin master`);
       return { result: { ...ctx, dry: true } };
@@ -599,7 +845,16 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
     let body = oldBody;
     for (const axis of axes) body = axis.mutateBody(body, ctx);
     const moved = renamed ? { [oldRel]: null, [newRel]: '' } : {};
-    if (move) body = applyLaneMoveBody(body, ctx, move, () => lsPlans(overlayIo(io, moved)));
+    if (move)
+      body = applyLaneMoveBody(
+        body,
+        ctx,
+        move,
+        () => lsPlans(overlayIo(io, moved)),
+        (p) => overlayIo(io, moved).read(p),
+      );
+    if (move && JUDGED_LANES.includes(ctx.move.targetStatus) && judgeMemo?.last)
+      body = stampVerdict(body, judgeMemo.last, { mode: cfg.operatorLaneJudge?.mode });
     const changes = renamed ? { [oldRel]: null, [newRel]: body } : { [newRel]: body };
     // Resolved only when a move is in play — a bare axis stamp never touches the board file.
     const boardRel = move ? cfg.paths.boardFile : null;
@@ -642,6 +897,7 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
       return {};
     },
   });
+  judgeMemo?.freeze();
   if (dry) return computed.result;
 
   // Pass 2: publish pass 1's change map under its subject; a newer tip recomputes.
@@ -695,6 +951,7 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
           phase2Complete: stored.manifest.phase2Complete,
           plansRoot: stored.manifest.plansRoot,
           archiveLane: stored.io.config().lanes.archive,
+          lanes: stored.io.config().lanes,
         })
       : formatContents(mainDir, {
           tree: stampSha,
@@ -707,6 +964,15 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
   // Once master carries the plan-file commit it is the durable truth: a dependent postPush ref
   // mutation (plan 3919) runs after it and its failure surfaces unchanged — nothing is rolled
   // back and nothing is retried.
+  // plan 5741 task 4: a combined move into a waiting lane pauses an ACTIVE plan claim (move-plan
+  // does the same after its own publish). Best effort: the stamp+move already published.
+  if (move && boardModeFor(ctx.move.targetStatus) === 'waiting') {
+    try {
+      pauseClaimIfActive(mainDir, planIdOf(ctx.basename));
+    } catch (e) {
+      console.error(`${toolLabel}: could not mark the plan's claim PAUSED: ${e.message}`);
+    }
+  }
   const pushedResult = { ...ctx, pushed: true, stampSha };
   for (const axis of axes) if (axis.postPush) axis.postPush(ctx, pushedResult);
   return pushedResult;

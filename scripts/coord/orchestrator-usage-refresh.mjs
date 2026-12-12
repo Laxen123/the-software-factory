@@ -33,27 +33,6 @@ export function tokenFromCredentials(creds) {
   return creds?.claudeAiOauth?.accessToken ?? null;
 }
 
-// The cloud-session promo credit (plan 4232). The usage response carries it under the
-// opaque key `iguana_necktie` — the same balance as the "Cloud session credits" bar in
-// claude.ai Settings → Usage (proven 2026-09-27: this endpoint and the claude.ai cookie
-// endpoint returned the identical object). Returns null when the field is absent or has no
-// dollar limit, so a caller can never mistake "no credit on this account" for "$0 left".
-export const CLOUD_CREDIT_KEY = 'iguana_necktie';
-
-export function cloudCreditFromUsage(usage) {
-  const c = usage?.[CLOUD_CREDIT_KEY];
-  if (!c || typeof c.limit_dollars !== 'number' || typeof c.remaining_dollars !== 'number') {
-    return null;
-  }
-  return {
-    limitDollars: c.limit_dollars,
-    usedDollars: typeof c.used_dollars === 'number' ? c.used_dollars : null,
-    remainingDollars: c.remaining_dollars,
-    expiresAt: c.resets_at ?? null,
-    lockedReason: c.locked_reason ?? null,
-  };
-}
-
 // --- fs / network ------------------------------------------------------------
 
 function cfgDir() {
@@ -90,28 +69,6 @@ async function fetchUsage(token, { timeoutMs = 8000 } = {}) {
   } catch (e) {
     throw new Error(`usage API bad JSON: ${e.message}`);
   }
-}
-
-// The cloud-session credit of the account whose config dir is `configDir` (plan 4232).
-// Never throws: `{ credit }` on a readable balance, `{ credit: null, reason }` otherwise —
-// the launcher refuses on any null, so an unreadable balance can never start a drain that
-// quietly bills the plan. The token is read and sent, never returned or printed.
-export async function readCloudCredit(
-  configDir,
-  { readToken = readCredsToken, fetchUsageFn = fetchUsage } = {},
-) {
-  const token = readToken(configDir);
-  if (!token) return { credit: null, reason: `no OAuth token in ${configDir}` };
-  let usage;
-  try {
-    usage = await fetchUsageFn(token);
-  } catch (e) {
-    return { credit: null, reason: e.message };
-  }
-  const credit = cloudCreditFromUsage(usage);
-  return credit
-    ? { credit }
-    : { credit: null, reason: `usage response carries no ${CLOUD_CREDIT_KEY} credit` };
 }
 
 // Fetch the live usage meter and overwrite .usage_cache.json. Returns the parsed

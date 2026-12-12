@@ -11,6 +11,7 @@ import { dirname, join, posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renderReviewFixBrief, toRepoRelative, writeBriefOutput } from './review-fix-brief.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+import { buildReviewRecord, writeReviewRecord } from './review-record-store.mjs';
 import { makeNoRepoRoot } from '../test-helpers/no-repo-root.mjs';
 
 const mkdtempSync = trackedMkdtempSync();
@@ -252,7 +253,8 @@ test('E1: canonical classification keeps semantically open dispositions in the b
   assert.match(brief, /scripts\/dangling-plan\.mjs/);
 });
 
-function routedSidecarRepo(slug, sidecarRecord) {
+// plan 5742: the prior review record lives on origin's coord/reviews ref (records/<planId>/review.json).
+function routedRecordRepo(slug, record, files = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'review-fix-brief-routed-'));
   const git = (args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
   git(['init', '-q', '-b', 'master']);
@@ -262,15 +264,24 @@ function routedSidecarRepo(slug, sidecarRecord) {
     join(dir, 'coord.config.json'),
     JSON.stringify({ handoffLayout: 'sessions', handoffDir: 'docs/handoff' }),
   );
-  const session = join(dir, 'docs', 'handoff', 'sessions', '2026-01-01-fixture.md');
-  mkdirSync(dirname(session), { recursive: true });
-  writeFileSync(session, `# fixture\n\n**Branch:** \`worktree-${slug}\`\n`);
-  const sidecar = session.replace(/\.md$/, '.findings.json');
-  writeFileSync(sidecar, JSON.stringify(sidecarRecord));
+  for (const [rel, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, rel)), { recursive: true });
+    writeFileSync(join(dir, rel), text);
+  }
   git(['add', '-A']);
   git(['commit', '-qm', 'fixture']);
   publishFixtureAuthority(dir);
-  rmSync(sidecar);
+  writeReviewRecord(
+    dir,
+    buildReviewRecord({
+      planId: /^(\d+)/.exec(slug)[1],
+      patchId: 'abc1234def',
+      findings:
+        typeof record.findings === 'function' ? record.findings(dir) : (record.findings ?? []),
+      method: { lane: 'gpt-review' },
+      writer: { kind: 'runner' },
+    }),
+  );
   return dir;
 }
 
@@ -423,53 +434,34 @@ test('an ordinary repo-relative path is still allowlisted, present or not yet wr
   }
 });
 
-test('a sidecar stamped for another plan is REFUSED, not merged (round 2, finding :646)', () => {
-  // The write path has refused this since plan 2838; the read path did not, so another plan's
-  // dispositions could be merged in and silently suppress a matching finding of ours.
-  const slug = '3545-SOL-owner-check';
-  const dir = routedSidecarRepo(slug, {
-    slug: '9999-SOME-other-plan',
-    rounds: 1,
-    findings: [MUST_FIX],
-  });
+test('a --record file stamped for another plan is REFUSED, not merged', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-fix-brief-owner-'));
+  const file = join(dir, 'other.json');
+  writeFileSync(file, JSON.stringify({ planId: '9999', findings: [MUST_FIX] }));
   try {
-    const result = spawnSync(process.execPath, [SCRIPT, slug, '--round', '1'], {
-      cwd: dir,
-      encoding: 'utf8',
-    });
+    const result = spawnSync(
+      process.execPath,
+      [SCRIPT, '3545-SOL-owner-check', '--round', '1', '--record', file],
+      { cwd: dir, encoding: 'utf8' },
+    );
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /REFUSED/);
-    assert.match(result.stderr, /9999-SOME-other-plan/);
+    assert.match(result.stderr, /plan 9999/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('a fresher working-tree sidecar beats a stale origin one (round 2, finding :173)', () => {
-  // readSidecarForSlug only prefers the record matching HEAD when it is TOLD what HEAD is.
-  // Without headSha it falls through to first-parseable, which is origin/master.
-  const slug = '3545-SOL-freshness';
-  const dir = routedSidecarRepo(slug, {
-    slug,
-    sha: 'stale00000000000000000000000000000000000',
-    rounds: 1,
-    findings: [{ ...MUST_FIX, disposition: { type: 'wontfix', reason: 'stale origin decision' } }],
-  });
-  const head = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  const sidecar = join(dir, 'docs', 'handoff', 'sessions', '2026-01-01-fixture.findings.json');
-  writeFileSync(
-    sidecar,
-    JSON.stringify({ slug, sha: head, rounds: 2, findings: [{ ...MUST_FIX }] }),
-  );
+test('a plan with no review record on the store and no round artifact fails loudly', () => {
+  const slug = '3545-SOL-no-record';
+  const dir = routedRecordRepo(slug, { findings: [] });
   try {
-    const result = spawnSync(process.execPath, [SCRIPT, slug, '--round', '1'], {
+    const result = spawnSync(process.execPath, [SCRIPT, '3546-SOL-other', '--round', '1'], {
       cwd: dir,
       encoding: 'utf8',
     });
-    assert.equal(result.status, 0, result.stderr);
-    // The fresh record leaves the finding undispositioned, so it must still be briefed.
-    assert.match(result.stdout, /## Must-fix findings/);
-    assert.doesNotMatch(result.stdout, /must-fix set is empty/);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /no review record exists for 3546-SOL-other/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -480,10 +472,10 @@ test('repository discovery ignores an inherited GIT_DIR (round 2, finding :171)'
   // points at, so a launcher's exported GIT_DIR silently swapped which repo the tool read.
   // Since round 2, finding :171, repoRoot() strips the repo selectors; the coord spine's shared
   // git() helper now does too. An ambient GIT_DIR therefore redirects neither repository
-  // discovery nor the sidecar lookup: the tool reads OUR checkout, not the foreign one.
+  // discovery nor the record lookup: the tool reads OUR checkout, not the foreign one.
   const slug = '3545-SOL-ambient-git';
-  const dir = routedSidecarRepo(slug, { slug, rounds: 1, findings: [MUST_FIX] });
-  const foreign = routedSidecarRepo('9999-FOREIGN-checkout', {
+  const dir = routedRecordRepo(slug, { slug, rounds: 1, findings: [MUST_FIX] });
+  const foreign = routedRecordRepo('9999-FOREIGN-checkout', {
     slug: '9999-FOREIGN-checkout',
     rounds: 1,
     findings: [],
@@ -506,10 +498,10 @@ test('repository discovery ignores an inherited GIT_DIR (round 2, finding :171)'
   }
 });
 
-test('an inherited GIT_DIR does not redirect the sidecar lookup either (plan 3586)', () => {
+test('an inherited GIT_DIR does not redirect the record lookup either (plan 3586)', () => {
   const slug = '3545-SOL-ambient-git-full';
-  const dir = routedSidecarRepo(slug, { slug, rounds: 1, findings: [MUST_FIX] });
-  const foreign = routedSidecarRepo('9999-FOREIGN-checkout', {
+  const dir = routedRecordRepo(slug, { slug, rounds: 1, findings: [MUST_FIX] });
+  const foreign = routedRecordRepo('9999-FOREIGN-checkout', {
     slug: '9999-FOREIGN-checkout',
     rounds: 1,
     findings: [],
@@ -528,9 +520,9 @@ test('an inherited GIT_DIR does not redirect the sidecar lookup either (plan 358
   }
 });
 
-test('exact dogfood command finds a normally routed sidecar on origin/master', () => {
+test('exact dogfood command finds the plan review record on the reviews ref', () => {
   const slug = '3545-SOL-Infra-review-must-fix-tags-and-fresh-context-fix-rounds';
-  const dir = routedSidecarRepo(slug, { rounds: 1, findings: [MUST_FIX] });
+  const dir = routedRecordRepo(slug, { rounds: 1, findings: [MUST_FIX] });
   try {
     const result = spawnSync(process.execPath, [SCRIPT, slug, '--round', '1'], {
       cwd: dir,
@@ -545,7 +537,7 @@ test('exact dogfood command finds a normally routed sidecar on origin/master', (
 
 test('prior decisions merge by canonical finding identity, not stored raw key', () => {
   const slug = '3545-SOL-canonical-identity';
-  const dir = routedSidecarRepo(slug, {
+  const dir = routedRecordRepo(slug, {
     rounds: 1,
     findings: [
       {
@@ -557,6 +549,7 @@ test('prior decisions merge by canonical finding identity, not stored raw key', 
   });
   const roundDir = join(dir, 'round-2');
   mkdirSync(roundDir);
+  writeFileSync(join(roundDir, 'stats.json'), JSON.stringify({ round: 2, tip: 'a'.repeat(40) }));
   writeFileSync(
     join(roundDir, 'findings.json'),
     JSON.stringify([{ ...MUST_FIX, key: 'new-raw-key', disposition: undefined }]),
@@ -580,7 +573,7 @@ test('E1b: prior carry preserves decisions only and never overwrites an explicit
   const planned = { ...MUST_FIX, file: 'scripts/planned-regression.mjs' };
   const reopened = { ...MUST_FIX, file: 'scripts/explicitly-reopened.mjs' };
   const decided = { ...MUST_FIX, file: 'scripts/accepted-decision.mjs' };
-  const dir = routedSidecarRepo(slug, {
+  const dir = routedRecordRepo(slug, {
     rounds: 1,
     findings: [
       { ...fixed, disposition: { type: 'fixed' } },
@@ -591,6 +584,7 @@ test('E1b: prior carry preserves decisions only and never overwrites an explicit
   });
   const roundDir = join(dir, 'round-2');
   mkdirSync(roundDir);
+  writeFileSync(join(roundDir, 'stats.json'), JSON.stringify({ round: 2, tip: 'a'.repeat(40) }));
   writeFileSync(
     join(roundDir, 'findings.json'),
     JSON.stringify([fixed, planned, { ...reopened, disposition: null }, decided]),
@@ -647,7 +641,7 @@ test('E3: malformed entries are listed as un-briefable — never a synthetic fix
         { root },
       );
     });
-    assert.match(brief, /## Cannot brief — fix the sidecar/);
+    assert.match(brief, /## Cannot brief — fix the review record/);
     assert.match(brief, /malformed finding entry at index 0/);
     assert.match(brief, /malformed finding entry at index 1/);
     assert.match(brief, /malformed finding entry at index 2/);
@@ -673,20 +667,20 @@ test('D: an entirely-malformed findings set is reported as un-briefable, not as 
     findings: [ADVISORY, { file: 'scripts/no-summary.mjs' }, null],
   });
   assert.match(brief, /the must-fix set is empty/);
-  assert.match(brief, /## Cannot brief — fix the sidecar/);
+  assert.match(brief, /## Cannot brief — fix the review record/);
   assert.match(brief, /1\. malformed finding entry at index 1/);
   assert.match(brief, /2\. malformed finding entry at index 2/);
   assert.doesNotMatch(brief, /## SCOPE — DO NOT EXCEED/);
 });
 
-test('--sidecar rejects a shape-invalid findings record through the canonical parser', () => {
+test('--record rejects a shape-invalid findings record through the canonical parser', () => {
   const dir = mkdtempSync(join(tmpdir(), 'review-fix-brief-invalid-'));
-  const sidecar = join(dir, 'invalid.findings.json');
+  const sidecar = join(dir, 'invalid.json');
   writeFileSync(sidecar, '[]');
   try {
     const result = spawnSync(
       process.execPath,
-      [SCRIPT, '3545-SOL-invalid-sidecar', '--round', '1', '--sidecar', sidecar],
+      [SCRIPT, '3545-SOL-invalid-sidecar', '--round', '1', '--record', sidecar],
       { cwd: process.cwd(), encoding: 'utf8' },
     );
     assert.equal(result.status, 2);
@@ -718,7 +712,7 @@ test('empty must-fix set says no fix round is owed and emits no worker brief', (
   const output = renderReviewFixBrief('3545-SOL-review-fix-brief', { findings: [ADVISORY] });
   assert.equal(
     output,
-    'No fix round is owed for 3545-SOL-review-fix-brief: the must-fix set is empty.\n',
+    '<!-- review-fix-brief round=unknown tip=unknown -->\nNo fix round is owed for 3545-SOL-review-fix-brief: the must-fix set is empty.\n',
   );
   assert.doesNotMatch(output, /## Must-fix findings/);
 });
@@ -863,6 +857,7 @@ test("acceptance 1: the default path resolves against gpt-review's real flat --o
   const outDir = join(dir, '.scratch', 'gpt-review', slug);
   mkdirSync(outDir, { recursive: true });
   writeFileSync(join(outDir, 'findings.json'), JSON.stringify([MUST_FIX]));
+  writeFileSync(join(outDir, 'stats.json'), JSON.stringify({ round: 1, tip: 'a'.repeat(40) }));
   try {
     const result = spawnSync(process.execPath, [SCRIPT, slug, '--round', '1'], {
       cwd: dir,
@@ -876,16 +871,16 @@ test("acceptance 1: the default path resolves against gpt-review's real flat --o
   }
 });
 
-test('B: falling back to the routed sidecar announces the source out loud (finding 1yw98m2, acceptance bullet 2)', () => {
+test('B: falling back to the plan review record announces the source out loud (finding 1yw98m2, acceptance bullet 2)', () => {
   const slug = '3624-SOL-loud-fallback';
-  const dir = routedSidecarRepo(slug, { rounds: 1, findings: [MUST_FIX] });
+  const dir = routedRecordRepo(slug, { rounds: 1, findings: [MUST_FIX] });
   try {
     const result = spawnSync(process.execPath, [SCRIPT, slug, '--round', '1'], {
       cwd: dir,
       encoding: 'utf8',
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stderr, /brief source: routed session sidecar/);
+    assert.match(result.stderr, /brief source: plan review record/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -893,32 +888,12 @@ test('B: falling back to the routed sidecar announces the source out loud (findi
 
 test('E: plan-disposition filtering recognizes a plan published to current authority', () => {
   const slug = '3624-SOL-head-plan-check';
-  const dir = mkdtempSync(join(tmpdir(), 'review-fix-brief-headplan-'));
-  const git = (args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
-  git(['init', '-q', '-b', 'master']);
-  git(['config', 'user.email', 'fixture@example.test']);
-  git(['config', 'user.name', 'fixture']);
-  writeFileSync(
-    join(dir, 'coord.config.json'),
-    JSON.stringify({ handoffLayout: 'sessions', handoffDir: 'docs/handoff' }),
-  );
-  const session = join(dir, 'docs', 'handoff', 'sessions', '2026-01-01-fixture.md');
-  mkdirSync(dirname(session), { recursive: true });
-  writeFileSync(session, `# fixture\n\n**Branch:** \`worktree-${slug}\`\n`);
-  writeFileSync(
-    session.replace(/\.md$/, '.findings.json'),
-    JSON.stringify({
-      rounds: 1,
-      findings: [{ ...MUST_FIX, disposition: { type: 'plan', planId: '9101' } }],
-    }),
-  );
   // The plan is published to current authority before the brief reads it.
-  const planPath = join(dir, 'docs', 'superpowers', 'plans', 'ready', '9101-Infra-example.md');
-  mkdirSync(dirname(planPath), { recursive: true });
-  writeFileSync(planPath, '# example\n');
-  git(['add', '-A']);
-  git(['commit', '-qm', 'fixture + plan 9101 minted on this branch']);
-  publishFixtureAuthority(dir);
+  const dir = routedRecordRepo(
+    slug,
+    { findings: [{ ...MUST_FIX, disposition: { type: 'plan', planId: '9101' } }] },
+    { 'docs/superpowers/plans/ready/9101-Infra-example.md': '# example\n' },
+  );
   try {
     const result = spawnSync(process.execPath, [SCRIPT, slug, '--round', '1'], {
       cwd: dir,
@@ -936,10 +911,10 @@ test('E: plan-disposition filtering recognizes a plan published to current autho
 });
 
 test('planIdsTreeText runs through the isolated git env, so an ambient GIT_DIR cannot redirect the plan-existence check to a foreign repository (finding 090415)', () => {
-  // Driven through --sidecar (not --round) deliberately: the --round default path resolves the
-  // session/sidecar through the coord spine's OWN git() helper, which has a separate, already-
+  // Driven through --record (not --round) deliberately: the --round default path reads the
+  // review record through the coord spine's OWN git() helper, which has a separate, already-
   // known ambient-GIT_DIR leak of its own (see "an inherited GIT_DIR does not redirect the
-  // sidecar lookup either (plan 3586)" above, skipped, owned by a different plan). --sidecar
+  // record lookup either (plan 3586)" above, skipped, owned by a different plan). --record
   // skips that helper entirely, so this test isolates planIdsTreeText's OWN git call — the one
   // this fix actually touches — from that unrelated pre-existing leak.
   const slug = '3624-SOL-isolated-plantree-env';
@@ -977,7 +952,7 @@ test('planIdsTreeText runs through the isolated git env, so an ambient GIT_DIR c
   try {
     const result = spawnSync(
       process.execPath,
-      [SCRIPT, slug, '--round', '1', '--sidecar', sidecar],
+      [SCRIPT, slug, '--round', '1', '--record', sidecar],
       {
         cwd: dir,
         encoding: 'utf8',
@@ -998,39 +973,18 @@ test('planIdsTreeText runs through the isolated git env, so an ambient GIT_DIR c
 
 test('mergePriorDispositions normalizes both sides before computing identity — a wontfix recorded with an ABSOLUTE path still carries onto the same finding recorded relative (findings 94a23c/b9994a)', () => {
   const slug = '3624-SOL-abs-carry';
-  const dir = mkdtempSync(join(tmpdir(), 'review-fix-brief-abscarry-'));
-  const git = (args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
-  git(['init', '-q', '-b', 'master']);
-  git(['config', 'user.email', 'fixture@example.test']);
-  git(['config', 'user.name', 'fixture']);
-  writeFileSync(
-    join(dir, 'coord.config.json'),
-    JSON.stringify({ handoffLayout: 'sessions', handoffDir: 'docs/handoff' }),
-  );
-  const session = join(dir, 'docs', 'handoff', 'sessions', '2026-01-01-fixture.md');
-  mkdirSync(dirname(session), { recursive: true });
-  writeFileSync(session, `# fixture\n\n**Branch:** \`worktree-${slug}\`\n`);
-  const sidecar = session.replace(/\.md$/, '.findings.json');
-  writeFileSync(
-    sidecar,
-    JSON.stringify({
-      rounds: 1,
-      findings: [
-        {
-          ...MUST_FIX,
-          file: join(dir, 'scripts', 'abs-carry.mjs'),
-          disposition: { type: 'wontfix', reason: 'accepted decision' },
-        },
-      ],
-    }),
-  );
-  git(['add', '-A']);
-  git(['commit', '-qm', 'fixture']);
-  publishFixtureAuthority(dir);
-  rmSync(sidecar);
-
+  const dir = routedRecordRepo(slug, {
+    findings: (d) => [
+      {
+        ...MUST_FIX,
+        file: join(d, 'scripts', 'abs-carry.mjs'),
+        disposition: { type: 'wontfix', reason: 'accepted decision' },
+      },
+    ],
+  });
   const roundDir = join(dir, 'round-2');
   mkdirSync(roundDir);
+  writeFileSync(join(roundDir, 'stats.json'), JSON.stringify({ round: 2, tip: 'a'.repeat(40) }));
   writeFileSync(
     join(roundDir, 'findings.json'),
     JSON.stringify([{ ...MUST_FIX, file: 'scripts/abs-carry.mjs' }]),
@@ -1048,29 +1002,8 @@ test('mergePriorDispositions normalizes both sides before computing identity —
   }
 });
 
-test('F: --sidecar applies the same same-plan ownership check as the default path (finding hdosru)', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'review-fix-brief-sidecar-owner-'));
-  const sidecar = join(dir, 'foreign.findings.json');
-  writeFileSync(
-    sidecar,
-    JSON.stringify({ slug: '9999-SOME-other-plan', rounds: 1, findings: [MUST_FIX] }),
-  );
-  try {
-    const result = spawnSync(
-      process.execPath,
-      [SCRIPT, '3624-SOL-sidecar-owner', '--round', '1', '--sidecar', sidecar],
-      { cwd: process.cwd(), encoding: 'utf8' },
-    );
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /REFUSED/);
-    assert.match(result.stderr, /9999-SOME-other-plan/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('--sidecar announces its source and briefs unresolved plans outside a repository', () => {
-  const dir = makeNoRepoRoot('review-fix-brief-sidecar-source-', { _mkdtempSync: mkdtempSync });
+test('--record announces its source and briefs unresolved plans outside a repository', () => {
+  const dir = makeNoRepoRoot('review-fix-brief-record-source-', { _mkdtempSync: mkdtempSync });
   const sidecar = join(dir, 'round.findings.json');
   writeFileSync(
     sidecar,
@@ -1082,7 +1015,7 @@ test('--sidecar announces its source and briefs unresolved plans outside a repos
   try {
     const result = spawnSync(
       process.execPath,
-      [SCRIPT, '3624-SOL-sidecar-source', '--round', '1', '--sidecar', sidecar],
+      [SCRIPT, '3624-SOL-record-source', '--round', '1', '--record', sidecar],
       { cwd: dir, encoding: 'utf8' },
     );
     assert.equal(result.status, 0, result.stderr);
@@ -1096,7 +1029,7 @@ test('--sidecar announces its source and briefs unresolved plans outside a repos
 
 test('repository authority never accepts a HEAD-only plan or falls back after a fetch fault', () => {
   const slug = '5448-Coord-current-brief';
-  const dir = routedSidecarRepo(slug, {
+  const dir = routedRecordRepo(slug, {
     slug,
     findings: [{ ...MUST_FIX, disposition: { type: 'plan', planId: '9101' } }],
   });
@@ -1118,7 +1051,7 @@ test('repository authority never accepts a HEAD-only plan or falls back after a 
     git('remote', 'set-url', 'origin', join(dir, 'gone.git'));
     const offline = run();
     assert.equal(offline.status, 2, offline.stderr);
-    assert.match(offline.stderr, /plan-store fetch-fault/);
+    assert.match(offline.stderr, /reviews ref fetch and remote probe failed/);
     assert.doesNotMatch(offline.stdout, /must-fix set is empty/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1201,11 +1134,31 @@ test('CLI strict grammar refuses missing slug, unknown flags, malformed values a
     [['plan', '--round', '1.2'], /invalid --round|integer/],
     [['plan', '--round', '9007199254740992'], /integer/],
     [['plan', '--round', '1', '--out', '--bad'], /invalid --out/],
-    [['plan', '--round', '1', '--sidecar'], /missing its value/],
-    [['plan', '--round', '1', '--round-dir', 'dir', '--sidecar', 'file'], /exclusive/],
+    [['plan', '--round', '1', '--record'], /missing its value/],
+    [['plan', '--round', '1', '--round-dir', 'dir', '--record', 'file'], /exclusive/],
   ]) {
     const result = spawnSync(process.execPath, [SCRIPT, ...argv], { encoding: 'utf8' });
     assert.equal(result.status, 2, JSON.stringify(argv));
     assert.match(result.stderr, message, JSON.stringify(argv));
   }
+});
+
+test('brief binding accepts only its reviewed round and tip', async () => {
+  const { hasCurrentFixBrief } = await import('./review-fix-brief.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'brief-binding-'));
+  const file = join(dir, 'brief.md');
+  const tip = 'a'.repeat(40);
+  const record = join(dir, 'record.json');
+  writeFileSync(record, JSON.stringify({ planId: '5800', round: 2, tip, findings: [] }));
+  const generated = spawnSync(
+    process.execPath,
+    [SCRIPT, '5800-test', '--round', '2', '--record', record, '--out', file],
+    { encoding: 'utf8' },
+  );
+  assert.equal(generated.status, 0, generated.stderr);
+  assert.equal(hasCurrentFixBrief([file], { round: 2, tip }), true);
+  assert.equal(hasCurrentFixBrief([file], { round: 3, tip }), false);
+  assert.equal(hasCurrentFixBrief([file], { round: 2, tip: 'b'.repeat(40) }), false);
+  writeFileSync(file, '# legacy brief');
+  assert.equal(hasCurrentFixBrief([file], { round: 2, tip }), false);
 });

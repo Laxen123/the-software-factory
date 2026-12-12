@@ -3,7 +3,7 @@
 //
 // WHY this exists (plan 1974): some coord work is UI-only and per-account — cloud-environment
 // creation and routine enable/disable/cadence flips (there is no scriptable HTTP path; see
-// docs/runbooks/cloud-drain-landing.md § How flips are made). `claude-in-chrome` cannot reach
+// the project's routine-flip procedure). `claude-in-chrome` cannot reach
 // across accounts (extension pairs a browser to ONE Claude account), and Chrome v136+ refuses
 // `--remote-debugging-port` on the DEFAULT user-data-dir. The fix is a dedicated NON-default
 // user-data-dir holding the four claude.ai accounts as four Chrome profiles, driven over CDP.

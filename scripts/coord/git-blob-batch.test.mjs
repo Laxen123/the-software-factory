@@ -2,7 +2,42 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { GIT_MAXBUFFER } from './child-env.mjs';
-import { readBlobBuffers } from './git-blob-batch.mjs';
+import { listTreeEntries, readBlobBuffers } from './git-blob-batch.mjs';
+
+test('lists tree entries in argv slices that fit the path budget', () => {
+  const paths = Array.from({ length: 1000 }, (_, i) => `path-${i.toString().padStart(35, '0')}`);
+  const calls = [];
+  const sha = 'a'.repeat(40);
+  const git = (args) => {
+    calls.push(args);
+    return args
+      .slice(4)
+      .map((path) => `100644 blob ${sha}\t${path}\0`)
+      .join('');
+  };
+  assert.deepStrictEqual(
+    listTreeEntries(git, 'tree', paths),
+    paths.map((path) => ({ path, mode: '100644', type: 'blob', sha })),
+  );
+  assert.ok(calls.length > 1);
+  for (const args of calls) {
+    assert.deepEqual(args.slice(0, 4), ['ls-tree', '-z', 'tree', '--']);
+    assert.ok(args.slice(4).reduce((cost, path) => cost + path.length + 3, 0) <= 16000);
+  }
+});
+
+test('lists the top level in one call when there are no path arguments', () => {
+  const calls = [];
+  const sha = 'b'.repeat(40);
+  const git = (args) => {
+    calls.push(args);
+    return Buffer.from(`040000 tree ${sha}\tfolder\0`);
+  };
+  assert.deepStrictEqual(listTreeEntries(git, 'tree', []), [
+    { path: 'folder', mode: '040000', type: 'tree', sha },
+  ]);
+  assert.deepStrictEqual(calls, [['ls-tree', '-z', 'tree', '--']]);
+});
 
 function response(shas, contents) {
   return Buffer.concat(

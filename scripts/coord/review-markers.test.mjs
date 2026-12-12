@@ -7,13 +7,9 @@
 // plumbing, so this file never imports them.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { buildReviewRecord } from './review-record-store.mjs';
 import { derivePaths, LEGACY_PATHS } from './coord-config.mjs';
-// findingsGate itself stays in done-worktree-lib.mjs (land-spine, SEAM-coded) — imported here only
-// because a few of the moved buildFindingsRecord tests cross-check its behavior on the built
-// record. Legal from a TEST file (Rule 3 binds only non-test scripts/coord/ modules).
-import { findingsGate, SEAM } from './done-worktree-lib.mjs';
 import {
-  checkRecordBranch,
   sameCommitSha,
   REVIEW_METHODS,
   REVIEW_FANOUT_METHODS,
@@ -27,27 +23,14 @@ import {
   normalizeMarkerPatchId,
   markerRegExp,
   parseMarkerAny,
-  markerStatusRow,
   markerIdentityMatch,
-  parseMarkerCurrent,
-  upsertMarker,
-  parseReviewMarker,
-  parseReviewMarkerAny,
-  parseReviewMarkerFull,
-  repinDecision,
-  upsertReviewMarker,
-  buildReviewProvenance,
   findingKey,
   malformedFindingPathText,
   normalizeRounds,
-  buildFindingsRecord,
   normalizeDisposition,
   parseFindingsRecord,
-  dispositionFinding,
   isMustFixFinding,
   classifyFinding,
-  sidecarOwnedBy,
-  sidecarOwnerConflict,
   planIdInTree,
   findingsSidecarPath,
   isArchiveSessionPath,
@@ -58,20 +41,17 @@ import {
   rankSessionFiles,
   pickSessionFile,
   resolveSessionEntry,
-  pickMarkerSourceEntry,
   markerLineOf,
-  carryMarkerLine,
   resolveSessionChainOverRefs,
   originFirstCandidates,
-  repinMarkerLine,
   isGitPathAbsentError,
   isFsPathAbsentError,
   gitGrepNoMatch,
-  markerLineIdentity,
-  markerIdentityUnchanged,
   assertSessionEntryOwner,
   sessionEntryOwnerMessage,
   ambiguousSessionEntryMessage,
+  REVIEW_LANE_ALIASES,
+  canonicalReviewLane,
 } from './review-markers.mjs';
 
 // ── shared fixtures (module scope, mirroring done-worktree-lib.test.mjs's own) ──────────────
@@ -124,191 +104,6 @@ const fakeRead = (corpus) => (p) => {
 const entry = (slug, extra = '') =>
   `# session\n\n**Branch:** \`worktree-${slug}\` · worktree \`.claude/worktrees/x\`\n${extra}`;
 
-test('checkRecordBranch: ok when on the slug branch', () => {
-  assert.deepEqual(checkRecordBranch('worktree-foo-plan', 'foo-plan'), { ok: true });
-});
-
-test('checkRecordBranch: refuses from master (the from-MAIN footgun) naming the expected branch', () => {
-  const r = checkRecordBranch('master', 'foo-plan', 'record-review');
-  assert.equal(r.ok, false);
-  assert.match(r.message, /^record-review:/);
-  assert.match(r.message, /worktree-foo-plan/);
-});
-
-test('checkRecordBranch: refuses on a DIFFERENT worktree branch', () => {
-  assert.equal(checkRecordBranch('worktree-bar-plan', 'foo-plan').ok, false);
-});
-
-test('checkRecordBranch: detached HEAD gets an accurate (not "cd in") message', () => {
-  const r = checkRecordBranch('HEAD', 'foo-plan', 'record-wiki');
-  assert.equal(r.ok, false);
-  assert.match(r.message, /^record-wiki:/);
-  assert.match(r.message, /detached HEAD/);
-});
-
-test('checkRecordBranch: tool name defaults to "record"', () => {
-  assert.match(checkRecordBranch('master', 'foo').message, /^record:/);
-});
-
-test('parseReviewMarker: PASS @ matching sha → PASS', () => {
-  assert.equal(parseReviewMarker(`work\n**Review:** clean. Review: PASS @ ${SHA}\n`, SHA), 'PASS');
-});
-
-test('parseReviewMarker: NITS @ matching sha → NITS', () => {
-  assert.equal(parseReviewMarker(`Review: NITS @ ${SHA}`, SHA), 'NITS');
-});
-
-test('parseReviewMarker: BUGS-FOUND @ matching sha → BUGS-FOUND', () => {
-  assert.equal(parseReviewMarker(`Review: BUGS-FOUND @ ${SHA}`, SHA), 'BUGS-FOUND');
-});
-
-test('parseReviewMarker: short (7-char) marker sha is a prefix of full HEAD → honored', () => {
-  assert.equal(parseReviewMarker(`Review: PASS @ ${SHA.slice(0, 7)}`, SHA), 'PASS');
-});
-
-test('parseReviewMarker: stale sha (different commit) → null (re-review)', () => {
-  assert.equal(parseReviewMarker(`Review: PASS @ ${SHA}`, 'f00ba12' + SHA.slice(7)), null);
-});
-
-test('parseReviewMarker: no marker in text → null', () => {
-  assert.equal(parseReviewMarker('just a normal handoff entry, no verdict', SHA), null);
-});
-
-test('parseReviewMarker: bare marker with no @sha → null (cannot verify freshness)', () => {
-  assert.equal(parseReviewMarker('Review: PASS — looks good', SHA), null);
-});
-
-test('parseReviewMarker: multiple markers → the LAST (most recent) wins', () => {
-  const old = 'dead' + SHA.slice(4);
-  const txt = `Review: BUGS-FOUND @ ${old}\n...later, fixed...\nReview: PASS @ ${SHA}\n`;
-  assert.equal(parseReviewMarker(txt, SHA), 'PASS');
-});
-
-test('parseReviewMarker: missing text or currentSha → null', () => {
-  assert.equal(parseReviewMarker('', SHA), null);
-  assert.equal(parseReviewMarker(`Review: PASS @ ${SHA}`, ''), null);
-});
-
-test('upsertReviewMarker: appends a marker when none exists; parseReviewMarker round-trips it', () => {
-  const out = upsertReviewMarker('# session entry\n\nWhat shipped.\n', 'PASS', SHA);
-  assert.match(out, new RegExp(`Review: PASS @ ${SHA}`));
-  assert.equal(parseReviewMarker(out, SHA), 'PASS');
-});
-
-test('upsertReviewMarker: replaces a stale marker (idempotent — exactly one marker remains)', () => {
-  const stale = `entry\nReview: PASS @ ${'0'.repeat(40)}\n`;
-  const out = upsertReviewMarker(stale, 'NITS', SHA);
-  assert.equal((out.match(/Review:\s*(?:PASS|NITS|BUGS-FOUND)\s*@/g) || []).length, 1);
-  assert.equal(parseReviewMarker(out, SHA), 'NITS');
-});
-
-test('upsertReviewMarker: running twice is idempotent (still one marker)', () => {
-  const once = upsertReviewMarker('entry\n', 'PASS', SHA);
-  const twice = upsertReviewMarker(once, 'PASS', SHA);
-  assert.equal((twice.match(/Review:\s*(?:PASS|NITS|BUGS-FOUND)\s*@/g) || []).length, 1);
-});
-
-test('upsertReviewMarker: leaves a prose **Review:** line (no @sha) untouched', () => {
-  const prose = '**Review:** clean, looks good\n';
-  const out = upsertReviewMarker(prose, 'PASS', SHA);
-  assert.match(out, /\*\*Review:\*\* clean, looks good/);
-  assert.equal(parseReviewMarker(out, SHA), 'PASS');
-});
-
-test('buildReviewProvenance: method + counts → compact token', () => {
-  assert.equal(
-    buildReviewProvenance({ method: 'sonnet-review', finders: 6, verifiers: 4, adjudicated: 1 }),
-    'sonnet-review f=6 v=4 adj=1',
-  );
-});
-
-test('buildReviewProvenance: substitute / self-read carry the bare method token', () => {
-  assert.equal(buildReviewProvenance({ method: 'substitute' }), 'substitute');
-  assert.equal(buildReviewProvenance({ method: 'self-read' }), 'self-read');
-});
-
-test('buildReviewProvenance: counts are DROPPED for a non-fan-out method (review [1])', () => {
-  // a stale --review-stats attached to substitute must not forge a `substitute f=6 …` token
-  assert.equal(
-    buildReviewProvenance({ method: 'substitute', finders: 6, verifiers: 4, adjudicated: 1 }),
-    'substitute',
-  );
-  assert.equal(buildReviewProvenance({ method: 'self-read', finders: 3 }), 'self-read');
-});
-
-test('buildReviewProvenance: no method → empty (provenance undeclared)', () => {
-  assert.equal(buildReviewProvenance({}), '');
-  assert.equal(buildReviewProvenance(), '');
-});
-
-test('buildReviewProvenance: null/empty/negative/non-integer counts are DROPPED, not coerced to 0 (review [0]/[3])', () => {
-  // null / '' must NOT become adj=0 (a coerced 0 would falsely certify zero adjudications)
-  assert.equal(
-    buildReviewProvenance({ method: 'sonnet-review', adjudicated: null }),
-    'sonnet-review',
-  );
-  assert.equal(
-    buildReviewProvenance({ method: 'sonnet-review', adjudicated: '' }),
-    'sonnet-review',
-  );
-  assert.equal(buildReviewProvenance({ method: 'sonnet-review', verifiers: -1 }), 'sonnet-review');
-  // non-integer dropped (parseReviewProvenance's `\d+` couldn't read it back → keep marker in sync)
-  assert.equal(buildReviewProvenance({ method: 'sonnet-review', finders: 6.5 }), 'sonnet-review');
-  assert.equal(buildReviewProvenance({ method: 'sonnet-review', finders: '6.5' }), 'sonnet-review');
-  // a genuine 0 (integer) IS emitted — 0 finders is a real, declarable count
-  assert.equal(
-    buildReviewProvenance({ method: 'sonnet-review', adjudicated: 0 }),
-    'sonnet-review adj=0',
-  );
-  // integer-valued strings from the CLI still coerce
-  assert.equal(buildReviewProvenance({ method: 'code-review', finders: '5' }), 'code-review f=5');
-});
-
-test('upsertReviewMarker: threads provenance detail; round-trips via parseReviewMarkerFull', () => {
-  const detail = 'sonnet-review f=6 v=4 adj=1';
-  const out = upsertReviewMarker('# entry\n', 'PASS', SHA, detail);
-  assert.match(
-    out,
-    new RegExp(`Review: PASS:${detail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} @ ${SHA}`),
-  );
-  // bare-verdict parse is unchanged; the full parse surfaces the provenance
-  assert.equal(parseReviewMarker(out, SHA), 'PASS');
-  // plan 2743: `patchId` is always on the parse result — null for a sha-only marker.
-  assert.deepEqual(parseReviewMarkerFull(out, SHA), {
-    verdict: 'PASS',
-    detail,
-    sha: SHA,
-    patchId: null,
-  });
-});
-
-test('upsertReviewMarker: re-record replaces marker AND its provenance (one marker remains)', () => {
-  const first = upsertReviewMarker('entry\n', 'PASS', SHA, 'substitute');
-  const second = upsertReviewMarker(first, 'PASS', SHA, 'sonnet-review f=6 v=4 adj=1');
-  assert.equal((second.match(/Review:\s*(?:PASS|NITS|BUGS-FOUND)/g) || []).length, 1);
-  assert.equal(parseReviewMarkerFull(second, SHA).detail, 'sonnet-review f=6 v=4 adj=1');
-});
-
-test('parseReviewMarkerFull: honors the staleness guard (stale sha → null)', () => {
-  const out = upsertReviewMarker('entry\n', 'PASS', SHA, 'substitute');
-  assert.equal(parseReviewMarkerFull(out, 'f00ba12' + SHA.slice(7)), null);
-});
-
-test('markerStatusRow: review with provenance shows it; without → "provenance undeclared"', () => {
-  const fam = MARKER_FAMILIES.review;
-  const withProv = { verdict: 'PASS', detail: 'sonnet-review f=6 v=4 adj=1', sha: SHA };
-  assert.match(markerStatusRow(fam, withProv, SHA), /PASS \(sonnet-review f=6 v=4 adj=1\) @/);
-  const undeclared = { verdict: 'PASS', detail: '', sha: SHA };
-  assert.match(markerStatusRow(fam, undeclared, SHA), /PASS \(provenance undeclared\) @/);
-});
-
-test('markerStatusRow: legacy provenance-less review marker reads as undeclared, not fresh-blank', () => {
-  // a marker recorded before plan 2162 parses with detail '' → visibly undeclared
-  const legacy = parseReviewMarkerAny(`Review: PASS @ ${SHA}\n`);
-  assert.equal(legacy.detail, '');
-  assert.match(markerStatusRow(MARKER_FAMILIES.review, legacy, SHA), /provenance undeclared/);
-});
-
 test('findingKey: stable + sensitive to file/line/summary', () => {
   const k = findingKey(F1.file, F1.line, F1.summary);
   assert.equal(k, findingKey(F1.file, F1.line, F1.summary)); // deterministic
@@ -316,19 +111,6 @@ test('findingKey: stable + sensitive to file/line/summary', () => {
   assert.notEqual(k, findingKey('other.ts', F1.line, F1.summary)); // file matters
   assert.notEqual(k, findingKey(F1.file, F1.line, 'different')); // summary matters
   assert.equal(k, findingKey(F1.file, F1.line, '  ' + F1.summary + '  ')); // summary trimmed
-});
-
-test('buildFindingsRecord: rounds defaults to 1 when omitted; stamps whatever integer it is given', () => {
-  assert.equal(buildFindingsRecord('NITS', SHA, [F1]).rounds, 1);
-  assert.equal(buildFindingsRecord('NITS', SHA, [F1], null, { rounds: 3 }).rounds, 3);
-  // non-integer input is NOT trusted either — same "absent ⇒ 1" fallback as a missing value.
-  assert.equal(buildFindingsRecord('NITS', SHA, [F1], null, { rounds: 2.5 }).rounds, 1);
-  assert.equal(buildFindingsRecord('NITS', SHA, [F1], null, { rounds: 'nope' }).rounds, 1);
-  // gpt-review [5]/[8]/[9]: the counter's domain is the POSITIVE integers — round 1 is the
-  // initial review. A zero or negative from a corrupt/hand-edited sidecar is out of domain and
-  // falls back to 1, so it can never suppress the cap warning by counting downward.
-  assert.equal(buildFindingsRecord('NITS', SHA, [F1], null, { rounds: 0 }).rounds, 1);
-  assert.equal(buildFindingsRecord('NITS', SHA, [F1], null, { rounds: -7 }).rounds, 1);
 });
 
 test('normalizeRounds: the one coercion — positive integers pass, everything else floors to 1', () => {
@@ -355,66 +137,6 @@ test('parseFindingsRecord: rounds absent (legacy) or non-integer parses as 1, ne
     parseFindingsRecord(JSON.stringify({ sha: SHA, findings: [], rounds: 2.7 })).rounds,
     1,
   );
-});
-
-test('buildFindingsRecord: keys, defaults undispositioned, preserves malformed, dedups', () => {
-  const rec = buildFindingsRecord('NITS', SHA, [F1, F2, { file: '', summary: 'no file' }, F1]);
-  assert.equal(rec.sha, SHA);
-  assert.equal(rec.verdict, 'NITS');
-  assert.equal(rec.findings.length, 3); // malformed survives, dup F1 collapses
-  assert.equal(rec.findings[0].disposition, null);
-  assert.equal(rec.findings[0].key, findingKey(F1.file, F1.line, F1.summary));
-  assert.equal(rec.findings[0].kind, 'correctness');
-  assert.deepEqual(rec.findings[2], {
-    key: null,
-    file: '',
-    line: null,
-    summary: 'Malformed finding entry at index 2: expected non-empty file and summary',
-    disposition: null,
-  });
-});
-
-test('buildFindingsRecord: malformed current findings survive for the gate to block', () => {
-  const malformed = { file: '', summary: 'no file' };
-  const rec = buildFindingsRecord('NITS', SHA, [F1, malformed]);
-
-  assert.deepEqual(rec.findings[1], {
-    key: null,
-    file: '',
-    line: null,
-    summary: 'Malformed finding entry at index 1: expected non-empty file and summary',
-    disposition: null,
-  });
-  const s = findingsGate('NITS', rec, SHA);
-  assert.equal(s.code, SEAM.FINDINGS_OPEN);
-  assert.deepEqual(s.payload.malformed, [1]);
-});
-
-test('buildFindingsRecord: malformed non-object findings become undispositionable placeholders', () => {
-  const rec = buildFindingsRecord('NITS', SHA, [null, F1]);
-
-  assert.deepEqual(rec.findings[0], {
-    key: null,
-    file: '',
-    line: null,
-    summary: 'Malformed finding entry at index 0: expected non-empty file and summary',
-    disposition: null,
-  });
-  assert.doesNotThrow(() => rec.findings.filter((finding) => finding.preExisting));
-  assert.equal(dispositionFinding(rec, 'null', { type: 'fixed' }).found, false);
-  const s = findingsGate('NITS', rec, SHA);
-  assert.equal(s.code, SEAM.FINDINGS_OPEN);
-  assert.deepEqual(s.payload.malformed, [0]);
-  assert.doesNotMatch(s.reason, /\[undefined\]/);
-});
-
-test('buildFindingsRecord: honors a pre-set valid disposition; drops an invalid one', () => {
-  const rec = buildFindingsRecord('NITS', SHA, [
-    { ...F1, disposition: { type: 'fixed' } },
-    { ...F2, disposition: { type: 'bogus' } },
-  ]);
-  assert.deepEqual(rec.findings[0].disposition, { type: 'fixed' });
-  assert.equal(rec.findings[1].disposition, null);
 });
 
 test('normalizeDisposition: plan requires planId, wontfix requires reason, fixed bare', () => {
@@ -484,22 +206,17 @@ test('plan 2942: normalizeDisposition keeps a STRING observed pointer and drops 
   );
 });
 
-test('parseFindingsRecord: round-trips a built record; null on garbage/shape', () => {
-  const rec = buildFindingsRecord('NITS', SHA, [F1]);
+test('parseFindingsRecord: round-trips a keyed record; null on garbage/shape', () => {
+  const rec = {
+    sha: SHA,
+    verdict: 'NITS',
+    rounds: 1,
+    findings: [{ ...F1, key: findingKey(F1.file, F1.line, F1.summary), disposition: null }],
+  };
   assert.deepEqual(parseFindingsRecord(JSON.stringify(rec)), rec);
   assert.equal(parseFindingsRecord('not json'), null);
   assert.equal(parseFindingsRecord(JSON.stringify({ sha: SHA })), null); // no findings array
   assert.equal(parseFindingsRecord(''), null);
-});
-
-test('dispositionFinding: sets one by key; found=false for unknown key', () => {
-  const rec = buildFindingsRecord('NITS', SHA, [F1, F2]);
-  const k = rec.findings[0].key;
-  const { record, found } = dispositionFinding(rec, k, { type: 'plan', planId: '1300' });
-  assert.equal(found, true);
-  assert.deepEqual(record.findings[0].disposition, { type: 'plan', planId: '1300' });
-  assert.equal(record.findings[1].disposition, null); // untouched
-  assert.equal(dispositionFinding(rec, 'nope', { type: 'fixed' }).found, false);
 });
 
 test('isMustFixFinding: UNVERIFIED fails closed while explicit weak/refuted verdicts do not', () => {
@@ -536,16 +253,6 @@ test('isMustFixFinding: plan 3623 item 2 — an unsettled verdict fails closed o
   // unsettled-verdict fail-closed and the tag defaults — blocksLand:true, preExisting:false —
   // agree here).
   assert.equal(isMustFixFinding({}), true);
-});
-
-test('buildFindingsRecord: a malformed entry persists the path it claimed', () => {
-  const rec = buildFindingsRecord('NITS', SHA, [{ file: 'scripts/written.mjs', summary: '' }]);
-  assert.equal(rec.findings[0].malformedFile, 'scripts/written.mjs');
-  assert.match(rec.findings[0].summary, /scripts\/written\.mjs/);
-  // …and it survives the round trip a real land makes: write, read back, gate.
-  const reread = parseFindingsRecord(JSON.stringify(rec));
-  assert.equal(reread.findings[0].malformedFile, 'scripts/written.mjs');
-  assert.match(findingsGate('NITS', reread, SHA).reason, /scripts\/written\.mjs/);
 });
 
 test('malformedFindingPathText: flattens control characters and caps the length', () => {
@@ -585,82 +292,6 @@ test('findingsSidecarPath: derives the .findings.json sibling of the session ent
     findingsSidecarPath('docs/handoff/sessions/2026-06-30-session-1.md'),
     'docs/handoff/sessions/2026-06-30-session-1.findings.json',
   );
-});
-
-test('buildFindingsRecord: prior-merge carries forward a disposition for an OMITTED field at same sha', () => {
-  const prior = buildFindingsRecord('NITS', SHA, [{ ...F1, disposition: { type: 'fixed' } }, F2]);
-  // re-record the same findings (no disposition field — the /sonnet-review export shape)
-  const next = buildFindingsRecord('NITS', SHA, [F1, F2], prior);
-  assert.deepEqual(next.findings[0].disposition, { type: 'fixed' }, 'prior fixed carried forward');
-  assert.equal(next.findings[1].disposition, null, 'still-open stays open');
-});
-
-test('buildFindingsRecord: a malformed prior sibling is skipped without discarding valid carry-forward', () => {
-  const prior = buildFindingsRecord('NITS', SHA, [{ ...F1, disposition: { type: 'fixed' } }]);
-  prior.findings.push(null, 'broken entry');
-  let next;
-  assert.doesNotThrow(() => {
-    next = buildFindingsRecord('NITS', SHA, [F1], prior);
-  });
-  assert.deepEqual(
-    next.findings[0].disposition,
-    { type: 'fixed' },
-    'the valid sibling still carries forward',
-  );
-});
-
-test('buildFindingsRecord: an EXPLICIT null disposition reopens (wins over the prior-merge)', () => {
-  const prior = buildFindingsRecord('NITS', SHA, [
-    { ...F1, disposition: { type: 'wontfix', reason: 'x' } },
-  ]);
-  const next = buildFindingsRecord('NITS', SHA, [{ ...F1, disposition: null }], prior);
-  assert.equal(
-    next.findings[0].disposition,
-    null,
-    'explicit null reopens, not restored from prior',
-  );
-});
-
-test('buildFindingsRecord: a STALE prior (different sha) is ignored — no merge', () => {
-  const prior = buildFindingsRecord('NITS', '0'.repeat(40), [
-    { ...F1, disposition: { type: 'fixed' } },
-  ]);
-  const next = buildFindingsRecord('NITS', SHA, [F1], prior);
-  assert.equal(
-    next.findings[0].disposition,
-    null,
-    'stale prior does not leak a disposition forward',
-  );
-});
-
-test('buildFindingsRecord: carryAcrossSha merges a prior at a DIFFERENT sha by finding key', () => {
-  const prior = buildFindingsRecord('NITS', '0'.repeat(40), [
-    { ...F1, disposition: { type: 'fixed' } },
-    F2,
-  ]);
-  const next = buildFindingsRecord('NITS', SHA, [F1, F2], prior, { carryAcrossSha: true });
-  assert.equal(next.sha, SHA, 'record is pinned to the NEW sha');
-  assert.deepEqual(
-    next.findings[0].disposition,
-    { type: 'fixed' },
-    'disposition carried across the sha bump (findingKey is sha-independent)',
-  );
-  assert.equal(next.findings[1].disposition, null, 'still-open stays open');
-});
-
-test('buildFindingsRecord: carryAcrossSha — explicit disposition still wins; vanished/new keys behave as today', () => {
-  const prior = buildFindingsRecord('NITS', '0'.repeat(40), [
-    { ...F1, disposition: { type: 'wontfix', reason: 'x' } },
-    { ...F2, disposition: { type: 'fixed' } },
-  ]);
-  const fresh = { file: 'backend/src/c.ts', line: 30, summary: 'new finding this round' };
-  // F2 vanished from the incoming set; F1 arrives with an EXPLICIT null (reopen); one new key.
-  const next = buildFindingsRecord('NITS', SHA, [{ ...F1, disposition: null }, fresh], prior, {
-    carryAcrossSha: true,
-  });
-  assert.equal(next.findings.length, 2, 'vanished prior key drops, not resurrected by the carry');
-  assert.equal(next.findings[0].disposition, null, 'explicit null reopens — wins over the carry');
-  assert.equal(next.findings[1].disposition, null, 'a new key starts undispositioned');
 });
 
 test('classifyFinding: ok / open / dangling', () => {
@@ -818,132 +449,6 @@ const REVIEW_LINE = `Review: BUGS-FOUND:sonnet-review f=27 v=12 adj=1 @ ${SHA} p
 const WIKI_LINE = `Wiki: WROTE:wiki/foo.md @ ${SHA}`;
 const readAll = (corpus) => (p) => (p in corpus ? [corpus[p]] : []);
 
-test('plan 4021: pickMarkerSourceEntry — a marker-less newest entry falls back to the older entry holding the marker', () => {
-  const corpus = { [S_OLD]: entry(W4021, `${REVIEW_LINE}\n`), [S_NEW]: entry(W4021) };
-  const src = pickMarkerSourceEntry(REV, W4021, [S_NEW, S_OLD], readAll(corpus));
-  assert.equal(src.path, S_OLD);
-  assert.equal(src.fallback, true);
-  assert.equal(parseMarkerAny(REV, src.contents[0]).verdict, 'BUGS-FOUND');
-});
-
-test('plan 4021: pickMarkerSourceEntry — a newest entry carrying a STALE marker still wins (no resurrection)', () => {
-  const stale = `Review: PASS @ ${'0'.repeat(40)}`;
-  const corpus = { [S_OLD]: entry(W4021, `${REVIEW_LINE}\n`), [S_NEW]: entry(W4021, `${stale}\n`) };
-  const src = pickMarkerSourceEntry(REV, W4021, [S_NEW, S_OLD], readAll(corpus));
-  assert.equal(src.path, S_NEW);
-  assert.equal(src.fallback, false);
-});
-
-test('plan 4021: pickMarkerSourceEntry — family-scoped: a Wiki marker never makes an entry the Review source', () => {
-  const corpus = {
-    [S_OLD]: entry(W4021, `${REVIEW_LINE}\n`),
-    [S_MID]: entry(W4021, `${WIKI_LINE}\n`),
-    [S_NEW]: entry(W4021),
-  };
-  const order = [S_NEW, S_MID, S_OLD];
-  assert.equal(pickMarkerSourceEntry(REV, W4021, order, readAll(corpus)).path, S_OLD);
-  assert.equal(
-    pickMarkerSourceEntry(MARKER_FAMILIES.wiki, W4021, order, readAll(corpus)).path,
-    S_MID,
-  );
-  // nothing recorded for the family anywhere → the newest entry, not a fallback
-  const none = pickMarkerSourceEntry(MARKER_FAMILIES.conclusion, W4021, order, readAll(corpus));
-  assert.equal(none.path, S_NEW);
-  assert.equal(none.fallback, false);
-});
-
-test('plan 4021: pickMarkerSourceEntry — an older entry whose content names ANOTHER owner halts the walk (never used, never skipped past)', () => {
-  const corpus = {
-    [S_OLD]: entry(W4021, `${REVIEW_LINE}\n`),
-    [S_MID]: entry('someone-else', `${REVIEW_LINE}\n`),
-    [S_NEW]: entry(W4021),
-  };
-  // the mid entry's own Branch line disagrees with the grep that listed it → contested → halt,
-  // so the still-older owned marker is NOT resurrected past an entry nobody could attribute
-  for (const order of [
-    [S_NEW, S_MID, S_OLD],
-    [S_NEW, S_MID],
-  ]) {
-    const src = pickMarkerSourceEntry(REV, W4021, order, readAll(corpus));
-    assert.equal(src.path, S_NEW);
-    assert.equal(src.fallback, false);
-    assert.deepEqual(src.contents, [], 'a halted family supplies no marker');
-    assert.deepEqual(src.halted, { reason: 'owner', path: S_MID });
-  }
-});
-
-test('plan 4021 review 321957: a NEWEST entry copy declaring another slug never supplies a marker, and never enables fallback', () => {
-  const foreign = entry('someone-else', `${REVIEW_LINE}\n`);
-  const read = (p) =>
-    p === S_NEW ? [entry(W4021), foreign] : p === S_OLD ? [entry(W4021, `${REVIEW_LINE}\n`)] : [];
-  const src = pickMarkerSourceEntry(REV, W4021, [S_NEW, S_OLD], read);
-  assert.equal(src.path, S_NEW);
-  assert.equal(src.fallback, false);
-  assert.deepEqual(src.contents, [], "the foreign copy's Review marker is not selected");
-  assert.deepEqual(src.halted, { reason: 'owner', path: S_NEW });
-  // a sole foreign copy that carries the marker is refused the same way
-  const alone = pickMarkerSourceEntry(REV, W4021, [S_NEW], () => [foreign]);
-  assert.deepEqual(alone.contents, []);
-  // LEGACY resolution (no Branch line at all): an owner-less copy still reads, a foreign one does not
-  const legacy = `# session\n\nclaim ${W4021}\n${REVIEW_LINE}\n`;
-  const ok = pickMarkerSourceEntry(REV, W4021, [S_NEW], () => [legacy], { anchored: false });
-  assert.equal(parseMarkerAny(REV, ok.contents[0]).verdict, 'BUGS-FOUND');
-  const bad = pickMarkerSourceEntry(REV, W4021, [S_NEW], () => [legacy, foreign], {
-    anchored: false,
-  });
-  assert.deepEqual(bad.contents, []);
-});
-
-test('plan 4021 review 0b3b0d: an UNREADABLE entry halts the walk — the newest never falls back, an older one is never skipped past', () => {
-  const older = { [S_OLD]: [entry(W4021, `${REVIEW_LINE}\n`)], [S_MID]: [entry(W4021)] };
-  const throwsFor = (bad) => (p) => {
-    if (p === bad) throw new Error(`EIO ${p}`);
-    return p === S_NEW ? [entry(W4021)] : older[p];
-  };
-  // newest throws
-  let src = pickMarkerSourceEntry(REV, W4021, [S_NEW, S_OLD], throwsFor(S_NEW));
-  assert.deepEqual(src.contents, []);
-  assert.equal(src.fallback, false);
-  assert.deepEqual(src.halted, { reason: 'unreadable', path: S_NEW });
-  // newest yields no content at all — equally "could not find out"
-  src = pickMarkerSourceEntry(REV, W4021, [S_NEW, S_OLD], (p) => (p === S_NEW ? [] : older[p]));
-  assert.deepEqual(src.halted, { reason: 'unreadable', path: S_NEW });
-  // an older candidate throws BETWEEN the newest and a still-older valid marker
-  src = pickMarkerSourceEntry(REV, W4021, [S_NEW, S_MID, S_OLD], throwsFor(S_MID));
-  assert.equal(src.fallback, false);
-  assert.deepEqual(src.contents, []);
-  assert.deepEqual(src.halted, { reason: 'unreadable', path: S_MID });
-  // a READABLE marker-less owned middle entry is still skipped (the adoption shape itself)
-  src = pickMarkerSourceEntry(REV, W4021, [S_NEW, S_MID, S_OLD], throwsFor(null));
-  assert.equal(src.path, S_OLD);
-  assert.equal(src.fallback, true);
-});
-
-test('plan 4021 review fb94f6: carryMarkerLine copies the last marker line unaltered (round + scope tokens kept) and replaces a same-family line', () => {
-  const src = entry(
-    W4021,
-    `Review: PASS @ ${'1'.repeat(40)}\n${REVIEW_LINE} scope:narrowed review-round:3\nWiki: SKIP:x @ ${SHA}\n`,
-  );
-  assert.equal(markerLineOf(REV, src), `${REVIEW_LINE} scope:narrowed review-round:3`);
-  assert.equal(markerLineOf(REV, entry(W4021)), null);
-  const carried = carryMarkerLine(REV, entry(W4021, 'notes\n'), src);
-  assert.ok(carried.endsWith(`notes\n${REVIEW_LINE} scope:narrowed review-round:3\n`));
-  assert.ok(!carried.includes('Wiki:'), 'family-scoped: the wiki line is not carried');
-  assert.equal(parseMarkerAny(REV, carried).verdict, 'BUGS-FOUND');
-  const replaced = carryMarkerLine(REV, entry(W4021, `Review: PASS @ ${'2'.repeat(40)}`), src);
-  assert.equal((replaced.match(/Review:/g) || []).length, 1);
-  assert.equal(carryMarkerLine(REV, entry(W4021), entry(W4021)), null);
-});
-
-test('plan 4021: pickMarkerSourceEntry — a newest entry with the marker never reads older entries; empty input is null', () => {
-  const read = (p) => {
-    if (p !== S_NEW) throw new Error(`older entry ${p} must not be read`);
-    return [entry(W4021, `${REVIEW_LINE}\n`)];
-  };
-  assert.equal(pickMarkerSourceEntry(REV, W4021, [S_NEW, S_OLD], read).path, S_NEW);
-  assert.equal(pickMarkerSourceEntry(REV, W4021, [], read), null);
-});
-
 // ── plan 4021 review round 2 ─────────────────────────────────────────────────────────────────
 // Cluster A: an unreadable or contested anchored candidate must REACH the picker as an explicit
 // state, so its halt rules fire; the resolver's WRITE target (`sf`) is unchanged.
@@ -960,43 +465,6 @@ const chainFor = (corpus, throwFor = []) =>
       return corpus[p];
     },
   });
-
-test('plan 4021 r2 b4b258/71e883/6d93aa: an UNREADABLE newest anchored candidate stays in the chain and halts the marker walk', () => {
-  const corpus = { [S_OLD]: entry(W4021, `${REVIEW_LINE}\n`), [S_NEW]: entry(W4021) };
-  const chain = chainFor(corpus, [S_NEW]);
-  assert.equal(chain.sf, S_OLD, 'the write target is still the newest READABLE owned entry');
-  assert.deepEqual(chain.entries, [{ path: S_NEW, halt: 'unreadable' }, S_OLD]);
-  const src = pickMarkerSourceEntry(REV, W4021, chain.entries, readAll(corpus));
-  assert.deepEqual(src.contents, []);
-  assert.deepEqual(src.halted, { reason: 'unreadable', path: S_NEW });
-});
-
-test('plan 4021 r2 71e883: a contested (another-owner) candidate OLDER than the write target halts the fallback; a NEWER one is not ours and is skipped', () => {
-  const contested = `# s\n\n**Branch:** \`worktree-other\` then \`worktree-${W4021}\`\n${REVIEW_LINE}\n`;
-  const older = {
-    [S_OLD]: entry(W4021, `${REVIEW_LINE}\n`),
-    [S_MID]: contested,
-    [S_NEW]: entry(W4021),
-  };
-  const chain = chainFor(older);
-  assert.equal(chain.sf, S_NEW);
-  assert.deepEqual(chain.entries, [S_NEW, { path: S_MID, halt: 'owner' }, S_OLD]);
-  assert.deepEqual(pickMarkerSourceEntry(REV, W4021, chain.entries, readAll(older)).halted, {
-    reason: 'owner',
-    path: S_MID,
-  });
-  // a NEWER `**Branch:** none` prose mention declares no worktree: never ours, never a halt
-  const newer = {
-    [S_OLD]: entry(W4021, `${REVIEW_LINE}\n`),
-    [S_NEW]: `# s\n\n**Branch:** none — reviewed \`worktree-${W4021}\`\n`,
-  };
-  const c2 = chainFor(newer);
-  assert.equal(c2.sf, S_OLD);
-  assert.deepEqual(c2.entries, [S_OLD]);
-  const src = pickMarkerSourceEntry(REV, W4021, c2.entries, readAll(newer));
-  assert.equal(src.path, S_OLD);
-  assert.equal(src.fallback, false);
-});
 
 test('plan 4021 r2 1b7464/4dbea7/a50dd4: originFirstCandidates skips only a genuine absence; strict mode throws on any other read failure', () => {
   const fail = (message, code) => () => {
@@ -1033,40 +501,10 @@ test('plan 4021 r2 1b7464/4dbea7/a50dd4: originFirstCandidates skips only a genu
 });
 
 // Cluster D: an explicit `**Branch:** none` is NOT an ownerless legacy entry.
-test('plan 4021 r2 bb4455: a legacy resolution never takes a marker from a copy declaring `**Branch:** none`', () => {
-  const legacy = `# session\n\nclaim ${W4021}\n${REVIEW_LINE}\n`;
-  const none = `# session\n\n**Branch:** none — main checkout\n${REVIEW_LINE}\n`;
-  const mixed = pickMarkerSourceEntry(REV, W4021, [S_NEW], () => [legacy, none], {
-    anchored: false,
-  });
-  assert.deepEqual(mixed.contents, []);
-  assert.deepEqual(mixed.halted, { reason: 'owner', path: S_NEW });
-  const alone = pickMarkerSourceEntry(REV, W4021, [S_NEW], () => [none], { anchored: false });
-  assert.deepEqual(alone.contents, []);
-});
 
 // Cluster E: one marker grammar for recognising and stripping a line.
-test('plan 4021 r2 f4cea5: stripMarkerLines and markerLineOf share ONE grammar, so a carry never duplicates a line', () => {
-  const src = entry(W4021, `xReview: NITS @ ${SHA}\n`);
-  const carried = carryMarkerLine(REV, src, src);
-  assert.equal((carried.match(/Review: NITS/g) || []).length, 1);
-});
 
 // Cluster C: a re-pin moves only the sha + patch-id and keeps every trailing token.
-test('plan 4021 r2 998229/59ba2e: repinMarkerLine re-pins in place, keeping review-round / scope / past-cap tokens', () => {
-  const tail = ' scope-narrowed[excluded=2] review-round:3 past-cap-reason="r"';
-  const line = `Review: BUGS-FOUND:gpt-review f=3 @ ${SHA}${tail}`;
-  const NEW = 'f'.repeat(40);
-  const out = repinMarkerLine(REV, entry(W4021, `${line}\nnotes\n`), NEW, PID2);
-  assert.ok(
-    out.endsWith(`notes\nReview: BUGS-FOUND:gpt-review f=3 @ ${NEW} patch-id:${PID2}${tail}\n`),
-    out,
-  );
-  const again = repinMarkerLine(REV, out, SHA, PID);
-  assert.ok(again.includes(`@ ${SHA} patch-id:${PID}${tail}`), again);
-  assert.equal((again.match(/patch-id:/g) || []).length, 1);
-  assert.equal(repinMarkerLine(REV, entry(W4021), SHA, PID), null);
-});
 
 // ── plan 4021 review round 3: ONE strict read classification ─────────────────────────────────
 // A read error is never absence. Absence is only git saying the path/ref does not exist, or the
@@ -1149,88 +587,6 @@ test('plan 4021 r3 5ffd98/41f896: a lookup ERROR on a ref halts the chain with a
   assert.match(reports[0], /unable to read tree/);
 });
 
-test('plan 4021 r3 939d7d: candidates rejected on a fresher ref that resolved NOTHING still reach the marker walk', () => {
-  // origin holds both entries but cannot read either; MAIN's HEAD lags and has only the older one
-  const origin = { [S_OLD]: entry(W4021, `${REVIEW_LINE}\n`), [S_NEW]: entry(W4021) };
-  const head = { [S_OLD]: entry(W4021, `${REVIEW_LINE}\n`) };
-  const chain = resolveSessionChainOverRefs({
-    refs: ['origin/master', 'HEAD'],
-    slug: W4021,
-    paths: P2838,
-    tool: 'test',
-    report: () => {},
-    grepFor: (ref) => fakeGrep(ref === 'HEAD' ? head : origin),
-    readEntryFor: (ref) => (p) => {
-      if (ref !== 'HEAD') throw new Error(`EIO ${p}`);
-      return head[p];
-    },
-  });
-  assert.equal(chain.sf, S_OLD, 'the write target is unchanged');
-  assert.deepEqual(chain.entries, [
-    { path: S_NEW, halt: 'unreadable' },
-    { path: S_OLD, halt: 'unreadable' },
-  ]);
-  assert.deepEqual(pickMarkerSourceEntry(REV, W4021, chain.entries, readAll(head)).halted, {
-    reason: 'unreadable',
-    path: S_NEW,
-  });
-  // a provably-foreign NEWER candidate on the fresher ref stays skipped, as on a single ref
-  const noneNewer = {
-    [S_OLD]: entry(W4021, `${REVIEW_LINE}\n`),
-    [S_NEW]: `# s\n\n**Branch:** none — reviewed \`worktree-${W4021}\`\n`,
-  };
-  const c2 = resolveSessionChainOverRefs({
-    refs: ['origin/master', 'HEAD'],
-    slug: W4021,
-    paths: P2838,
-    tool: 'test',
-    report: () => {},
-    grepFor: (ref) => fakeGrep(ref === 'HEAD' ? head : { [S_NEW]: noneNewer[S_NEW] }),
-    readEntryFor: (ref) => (p) => (ref === 'HEAD' ? head : noneNewer)[p],
-  });
-  assert.deepEqual(c2.entries, [S_OLD]);
-});
-
-test('plan 4021 r3 ac5821: repinMarkerLine keeps only grammar-defined trailing tokens; marker-shaped metadata never becomes the parsed marker', () => {
-  const NEW = 'f'.repeat(40);
-  const OTHER = 'e'.repeat(40);
-  const line =
-    `Review: PASS:gpt-review f=1 @ ${SHA} scope-narrowed[excluded=2] review-round:4 ` +
-    `past-cap-reason="run: Review: NITS @ ${OTHER}" trailing prose`;
-  const out = repinMarkerLine(REV, entry(W4021, `${line}\n`), NEW, PID2);
-  const parsed = parseMarkerAny(REV, out);
-  assert.equal(parsed.sha, NEW, out);
-  assert.equal(parsed.verdict, 'PASS');
-  assert.ok(
-    out.endsWith(`@ ${NEW} patch-id:${PID2} scope-narrowed[excluded=2] review-round:4\n`),
-    out,
-  );
-  const benign = `Review: PASS @ ${SHA} review-round:4 past-cap-reason="run: fix \\"x\\" now"`;
-  const kept = repinMarkerLine(REV, entry(W4021, `${benign}\n`), NEW, PID2);
-  assert.ok(kept.endsWith(`review-round:4 past-cap-reason="run: fix \\"x\\" now"\n`), kept);
-});
-
-test('plan 4021 r3 3ba933/4de3b4: the apply-time identity covers patch-id and trailing identity tokens, not only verdict/detail/sha', () => {
-  const NEW = 'f'.repeat(40);
-  const base = `Review: NITS:gpt-review f=2 @ ${SHA} patch-id:${PID} scope-narrowed[excluded=1] review-round:2`;
-  const idOf = (l) => markerLineIdentity(REV, entry(W4021, `${l}\n`));
-  const gate = idOf(base);
-  assert.equal(markerIdentityUnchanged(gate, idOf(base), NEW, PID2), true);
-  const siblingRepinned = base.replace(`@ ${SHA} patch-id:${PID}`, `@ ${NEW} patch-id:${PID2}`);
-  assert.equal(markerIdentityUnchanged(gate, idOf(siblingRepinned), NEW, PID2), true);
-  for (const changed of [
-    base.replace(`patch-id:${PID}`, `patch-id:${PID2}`),
-    base.replace(' scope-narrowed[excluded=1]', ''),
-    base.replace('review-round:2', 'review-round:3'),
-    base.replace('NITS', 'BUGS-FOUND'),
-    base.replace('f=2', 'f=3'),
-    `${base} past-cap-reason="run: x"`,
-  ])
-    assert.equal(markerIdentityUnchanged(gate, idOf(changed), NEW, PID2), false, changed);
-  assert.equal(markerIdentityUnchanged(gate, null, NEW, PID2), false);
-  assert.equal(markerLineIdentity(REV, entry(W4021)), null);
-});
-
 test('plan 2838: resolveSessionEntry — a LEGACY entry (no Branch line) still resolves via the fallback', () => {
   // ~95 of 2296 live entries predate the Branch line; dropping the substring fallback would
   // strand every one of them.
@@ -1288,22 +644,6 @@ test('plan 2838: rankSessionFiles orders oldest-first and pickSessionFile is its
     `${SD}/2026-06-15-session-100.md`,
   ]);
   assert.equal(pickSessionFile(out, P2838), `${SD}/2026-06-15-session-100.md`);
-});
-
-test('plan 2838: sidecarOwnerConflict refuses a cross-owner write and waves the legacy/own cases', () => {
-  const rel = `${SD}/2026-08-04-session-2698.findings.json`;
-  // owned by someone else → refuse, naming BOTH owners
-  const msg = sidecarOwnerConflict({ slug: '2816-Coord-worktree-lock' }, '2808-Pipe', rel);
-  assert.ok(msg, 'a cross-owner write is refused');
-  assert.match(msg, /2816-Coord-worktree-lock/);
-  assert.match(msg, /2808-Pipe/);
-  assert.match(msg, /REFUSED/);
-  // own sidecar → allowed
-  assert.equal(sidecarOwnerConflict({ slug: '2808-Pipe' }, '2808-Pipe', rel), null);
-  // legacy sidecar (pre-2838, no slug) → un-ownable, so allowed: failing closed would wedge
-  // every branch whose sidecar predates this plan
-  assert.equal(sidecarOwnerConflict({ sha: 'abc' }, '2808-Pipe', rel), null);
-  assert.equal(sidecarOwnerConflict(null, '2808-Pipe', rel), null);
 });
 
 test('plan 2838: sessionEntryOwnerSlug — worktree slug, explicit none, and legacy all read distinctly', () => {
@@ -1386,29 +726,6 @@ test('plan 2838 re-review [0]/[1]: a `**Branch:** none` line’s prose worktree 
   assert.equal(r.sf, null, 'verified against the file, the entry declares no worktree');
 });
 
-test('plan 2838 re-review [15]: sidecarOwnedBy is the boolean twin of sidecarOwnerConflict', () => {
-  const rel = `${SD}/x.findings.json`;
-  for (const [rec, slug] of [
-    [{ slug: 'a' }, 'a'],
-    [{ sha: 'z' }, 'a'],
-    [null, 'a'],
-  ]) {
-    assert.equal(sidecarOwnedBy(rec, slug), true);
-    assert.equal(sidecarOwnerConflict(rec, slug, rel), null, 'the two agree');
-  }
-  assert.equal(sidecarOwnedBy({ slug: 'b' }, 'a'), false);
-  assert.ok(sidecarOwnerConflict({ slug: 'b' }, 'a', rel), 'the two agree');
-});
-
-test('plan 2838: buildFindingsRecord stamps the owning slug (and omits it when unknown)', () => {
-  const f = [{ file: 'a.ts', line: 1, summary: 's' }];
-  const owned = buildFindingsRecord('NITS', 'abc123', f, null, { slug: '2838-Coord-x' });
-  assert.equal(owned.slug, '2838-Coord-x');
-  assert.equal(owned.verdict, 'NITS');
-  assert.equal(owned.findings.length, 1);
-  assert.ok(!('slug' in buildFindingsRecord('NITS', 'abc123', f)), 'no slug ⇒ no key written');
-});
-
 test('plan 2743 normalizeMarkerPatchId: accepts a hex digest and the literal "empty"; refuses anything else', () => {
   assert.equal(normalizeMarkerPatchId(PID), PID);
   assert.equal(normalizeMarkerPatchId(PID.toUpperCase()), PID, 'normalized to lower case');
@@ -1419,120 +736,9 @@ test('plan 2743 normalizeMarkerPatchId: accepts a hex digest and the literal "em
     assert.equal(normalizeMarkerPatchId(bad), null, `refuses ${JSON.stringify(bad)}`);
 });
 
-test('plan 2743 upsertMarker: writes the patch-id token after the sha, round-trips, and drops a value outside the vocabulary', () => {
-  const out = upsertMarker(REV, '# entry\n', 'PASS', SHA, 'sonnet-review f=6', PID);
-  assert.match(out, new RegExp(`Review: PASS:sonnet-review f=6 @ ${SHA} patch-id:${PID}`));
-  const back = parseMarkerAny(REV, out);
-  assert.equal(back.patchId, PID);
-  assert.equal(back.sha, SHA);
-  assert.equal(back.detail, 'sonnet-review f=6', 'the detail is unaffected by the new token');
-
-  // omitted ⇒ the legacy line, byte for byte
-  assert.equal(upsertMarker(REV, '# entry\n', 'PASS', SHA, ''), `# entry\nReview: PASS @ ${SHA}\n`);
-  // a value the parser could not read back is DROPPED, never written
-  assert.equal(
-    upsertMarker(REV, '# entry\n', 'PASS', SHA, '', 'not-a-patch-id'),
-    `# entry\nReview: PASS @ ${SHA}\n`,
-  );
-  // re-record still leaves exactly ONE marker (the strip regex sees the trailing token)
-  const second = upsertMarker(REV, out, 'NITS', SHA, 'substitute', PID2);
-  assert.equal((second.match(/Review:\s*(?:PASS|NITS|BUGS-FOUND)/g) || []).length, 1);
-  assert.equal(parseMarkerAny(REV, second).patchId, PID2);
-});
-
 test('plan 2743 parseMarkerAny: a legacy sha-only marker parses with patchId null (no backfill, still readable)', () => {
   assert.equal(parseMarkerAny(REV, `Review: PASS @ ${SHA}\n`).patchId, null);
   assert.equal(parseMarkerAny(REV, `Review: PASS:substitute @ ${SHA}\n`).patchId, null);
-});
-
-test('plan 2743 parseMarkerCurrent: a patch-id-identical rebase keeps the marker CURRENT — the halt (and its re-pin commit) never happens', () => {
-  const doc = upsertMarker(REV, '# entry\n', 'PASS', SHA, 'sonnet-review', PID);
-  const REBASED = 'deadbeef00112233445566778899aabbccddeeff';
-
-  // sha fast path is unchanged and never consults the patch-id
-  assert.equal(parseMarkerCurrent(REV, doc, SHA).verdict, 'PASS');
-  assert.equal(parseMarkerCurrent(REV, doc, SHA).rebasePinned, undefined);
-
-  // stale sha + SAME content identity ⇒ current, flagged as rebase-pinned
-  const viaRebase = parseMarkerCurrent(REV, doc, REBASED, PID);
-  assert.equal(viaRebase.verdict, 'PASS');
-  assert.equal(viaRebase.rebasePinned, true);
-  assert.equal(viaRebase.sha, SHA, 'still reports the sha it was recorded at — honest');
-
-  // a thunk works too (that is how the spine avoids spawning git on the fast path)
-  assert.equal(parseMarkerCurrent(REV, doc, REBASED, () => PID).verdict, 'PASS');
-
-  // DIFFERENT content ⇒ stale. This is the safety property: a rework still invalidates.
-  assert.equal(parseMarkerCurrent(REV, doc, REBASED, PID2), null);
-  // uncomputable HEAD patch-id ⇒ stale, exactly the pre-2743 behavior
-  assert.equal(parseMarkerCurrent(REV, doc, REBASED, null), null);
-  assert.equal(
-    parseMarkerCurrent(REV, doc, REBASED, () => null),
-    null,
-  );
-  // a LEGACY marker has no rebase-stable identity to honor ⇒ stale, repin path intact
-  const legacy = upsertMarker(REV, '# entry\n', 'PASS', SHA, '');
-  assert.equal(parseMarkerCurrent(REV, legacy, REBASED, PID), null);
-});
-
-test('plan 2743 parseMarkerCurrent: the fast path never invokes the patch-id thunk (no git spawn for a fresh marker)', () => {
-  const doc = upsertMarker(REV, '# entry\n', 'PASS', SHA, '', PID);
-  let calls = 0;
-  const thunk = () => {
-    calls += 1;
-    return PID;
-  };
-  assert.equal(parseMarkerCurrent(REV, doc, SHA, thunk).verdict, 'PASS');
-  assert.equal(calls, 0, 'a marker already pinning HEAD must cost nothing extra');
-});
-
-test('plan 2743 re-review [1]: markerIdentityMatch is the ONE comparator behind both the marker and the findings-sidecar reads', () => {
-  const REBASED = 'deadbeef00112233445566778899aabbccddeeff';
-  // reports HOW it matched, so parseMarkerCurrent can flag rebasePinned and the sidecar can't drift
-  assert.equal(
-    markerIdentityMatch(SHA, PID, SHA, PID),
-    'sha',
-    'sha wins first, no patch-id needed',
-  );
-  assert.equal(markerIdentityMatch(SHA, PID, SHA, null), 'sha', 'fast path needs no head patch-id');
-  assert.equal(markerIdentityMatch(SHA, PID, REBASED, PID), 'patch-id');
-  assert.equal(
-    markerIdentityMatch(SHA, PID, REBASED, () => PID),
-    'patch-id',
-    'thunk accepted',
-  );
-  assert.equal(markerIdentityMatch(SHA, PID, REBASED, PID2), null, 'content changed ⇒ stale');
-  assert.equal(markerIdentityMatch(SHA, null, REBASED, PID), null, 'legacy ⇒ sha-only');
-  assert.equal(markerIdentityMatch(SHA, PID, REBASED, null), null, 'uncomputable ⇒ stale');
-  // plan 2743 grill Q2: a MISSING recorded sha must fall THROUGH to the patch-id comparison
-  // (what the three inline implementations did) — not short-circuit to stale. `sameCommitSha`
-  // already rejects a falsy sha, so the fast path simply misses.
-  assert.equal(
-    markerIdentityMatch(null, PID, REBASED, PID),
-    'patch-id',
-    'no recorded sha but a matching patch-id ⇒ still current',
-  );
-  assert.equal(
-    markerIdentityMatch(null, PID, REBASED, PID2),
-    null,
-    'no recorded sha and a differing patch-id ⇒ stale',
-  );
-  assert.equal(markerIdentityMatch(null, null, REBASED, PID), null, 'no identity at all ⇒ stale');
-  assert.equal(markerIdentityMatch(SHA, PID, null, PID), null);
-  // and it is what parseMarkerCurrent reports through
-  const doc = upsertMarker(REV, '', 'PASS', SHA, '', PID);
-  assert.equal(parseMarkerCurrent(REV, doc, REBASED, PID).rebasePinned, true);
-  assert.equal(parseMarkerCurrent(REV, doc, SHA, PID).rebasePinned, undefined);
-});
-
-test('plan 2743 markerStatusRow: a rebase-pinned marker reads as fresh, not STALE', () => {
-  const marker = parseMarkerAny(REV, upsertMarker(REV, '', 'PASS', SHA, 'sonnet-review', PID));
-  const REBASED = 'deadbeef00112233445566778899aabbccddeeff';
-  assert.match(markerStatusRow(REV, marker, REBASED, PID), /fresh \(patch-id .* across a rebase\)/);
-  assert.match(markerStatusRow(REV, marker, REBASED, PID2), /STALE/);
-  // omitted ⇒ unchanged output (no caller is forced to compute a patch-id to render a row)
-  assert.match(markerStatusRow(REV, marker, REBASED), /STALE/);
-  assert.match(markerStatusRow(REV, marker, SHA), /fresh \(pins HEAD\)/);
 });
 
 test('plan 3295 markerIdentityMatch: the seed-only fallback is REVIEW-only, tried lazily only after sha AND patch-id both fail', () => {
@@ -1568,139 +774,28 @@ test('plan 3295 markerIdentityMatch: the seed-only fallback is REVIEW-only, trie
   assert.equal(markerIdentityMatch(SHA, PID, REBASED, PID2, false), null);
 });
 
-test('plan 3295 parseReviewMarkerFull / parseReviewMarker: a marker recorded at X is honored at Y for a seed-only X..Y delta, and STALE for any non-seed path in the delta', () => {
-  const doc = upsertMarker(REV, '# entry\n', 'PASS', SHA, 'sonnet-review', PID);
-  const Y = 'deadbeef00112233445566778899aabbccddeeff';
-  const seedOnly = () => true;
-  const notSeedOnly = () => false;
-
-  // valid: a seed-only delta carries the review
-  const carried = parseReviewMarkerFull(doc, Y, PID2, seedOnly);
-  assert.equal(carried?.verdict, 'PASS');
-  assert.equal(carried?.seedOnlyCarried, true);
-  assert.equal(carried?.rebasePinned, undefined, 'this is the seed-only path, not the rebase path');
-  assert.equal(carried?.sha, SHA, 'still reports the sha it was recorded at — honest');
-  assert.equal(parseReviewMarker(doc, Y, PID2, seedOnly), 'PASS');
-
-  // stale: any non-seed path in the delta (the predicate returning false) refuses, same as before
-  assert.equal(parseReviewMarkerFull(doc, Y, PID2, notSeedOnly), null);
-  assert.equal(parseReviewMarker(doc, Y, PID2, notSeedOnly), null);
-
-  // omitted ⇒ unchanged (pre-3295) behavior — no caller is forced to pass it
-  assert.equal(parseReviewMarkerFull(doc, Y, PID2), null);
-  assert.equal(parseReviewMarker(doc, Y, PID2), null);
-
-  // a LEGACY marker with no recorded sha to diff FROM never seed-only-carries
-  const legacy = upsertMarker(REV, '# entry\n', 'PASS', SHA, '');
-  assert.equal(parseReviewMarkerFull(legacy, Y, PID2, seedOnly)?.seedOnlyCarried, true);
-  assert.equal(
-    parseReviewMarkerFull(legacy, Y, null, seedOnly)?.seedOnlyCarried,
-    true,
-    'a legacy sha-only marker still carries via seed-only — it has a sha to diff from, just no patch-id',
-  );
-});
-
-test('plan 3295 markerStatusRow: seed-only carry reads as fresh with its own label; wiki/conclusion rows are unaffected (they never pass seedOnlyDelta)', () => {
-  const marker = parseMarkerAny(REV, upsertMarker(REV, '', 'PASS', SHA, 'sonnet-review', PID));
-  const Y = 'deadbeef00112233445566778899aabbccddeeff';
-  assert.match(
-    markerStatusRow(REV, marker, Y, PID2, () => true),
-    /fresh \(seed-only delta carries HEAD .* from .*\)/,
-  );
-  assert.match(
-    markerStatusRow(REV, marker, Y, PID2, () => false),
-    /STALE/,
-  );
-  // omitted (the wiki/conclusion rows never pass it) ⇒ unchanged output
-  assert.match(markerStatusRow(REV, marker, Y, PID2), /STALE/);
-
-  const wikiFam = MARKER_FAMILIES.wiki;
-  const wikiMarker = parseMarkerAny(wikiFam, upsertMarker(wikiFam, '', 'WROTE', SHA, '', PID));
-  // even if a caller mistakenly passed a truthy seedOnlyDelta to a wiki row, the family label
-  // stays 'Wiki' and the row still renders — this just documents that nothing here special-cases
-  // the family internally; the opt-in is structural (only review's delegate exposes the param).
-  assert.match(
-    markerStatusRow(wikiFam, wikiMarker, Y, PID2, () => true),
-    /^Wiki: /,
-  );
-});
-
-test('plan 1528: repinDecision — identical patch-ids repin; different = rework; uncomputable refuses without the rework claim', () => {
-  const base = { markerSha: 'aaaaaaaaa1', headSha: 'bbbbbbbbb2' };
-  assert.deepEqual(repinDecision({ ...base, oldPatchId: 'p1', newPatchId: 'p1' }), { repin: true });
-  const differ = repinDecision({ ...base, oldPatchId: 'p1', newPatchId: 'p2' });
-  assert.equal(differ.repin, false);
-  assert.equal(differ.rework, true, 'different patch-ids PROVE rework (Phase B arm b)');
-  const uncomputable = repinDecision({ ...base, oldPatchId: null, newPatchId: 'p2' });
-  assert.equal(uncomputable.repin, false);
-  assert.ok(!uncomputable.rework, 'an unresolvable old tip must NOT claim rework');
-  // empty ranges compare equal via the stable 'empty' literal
-  assert.deepEqual(repinDecision({ ...base, oldPatchId: 'empty', newPatchId: 'empty' }), {
-    repin: true,
-  });
-  // marker already current / missing inputs all refuse
-  assert.equal(
-    repinDecision({
-      markerSha: 'aaaaaaaaa1',
-      headSha: 'aaaaaaaaa1',
-      oldPatchId: 'p',
-      newPatchId: 'p',
-    }).repin,
-    false,
-  );
-  assert.equal(repinDecision({ markerSha: null, headSha: 'b' }).repin, false);
-  assert.equal(repinDecision({ markerSha: 'a1a1a1a1a', headSha: null }).repin, false);
-});
 // plan 4338 R3 / acceptance 5: a catch-up whose range patch-ids differ only because master moved
 // lines next to the branch's hunks keeps the marker (re-pin, slot kept); anything not PROVEN a clean
 // catch-up is still rework (the plan-2517 release).
-test('plan 4338: repinDecision — a proven clean catch-up turns a patch-id difference into a re-pin', () => {
-  const base = {
-    markerSha: 'aaaaaaaaa1',
-    headSha: 'bbbbbbbbb2',
-    oldPatchId: 'p1',
-    newPatchId: 'p2',
-  };
-  const proven = repinDecision({ ...base, catchUp: () => true });
-  assert.equal(proven.repin, true);
-  assert.equal(proven.catchUpOnly, true);
-  assert.ok(!proven.rework, 'no rework claim — the slot is kept');
-  for (const answer of [false, null, undefined, 'true', 1]) {
-    const r = repinDecision({ ...base, catchUp: () => answer });
-    assert.equal(r.repin, false);
-    assert.equal(r.rework, true, `answer ${String(answer)} — the plan-2517 release still fires`);
-  }
-  const threw = repinDecision({
-    ...base,
-    catchUp: () => {
-      throw new Error('git failed');
-    },
-  });
-  assert.equal(threw.rework, true);
-  // Lazy: never consulted when the range patch-ids already agree.
-  let calls = 0;
-  repinDecision({ ...base, newPatchId: 'p1', catchUp: () => (calls++, true) });
-  assert.equal(calls, 0);
-});
+
 test('REVIEW_METHODS / REVIEW_FANOUT_METHODS: the fixed vocabularies', () => {
   assert.deepEqual(REVIEW_METHODS, [
-    'sonnet-review',
+    'claude-review',
     'code-review',
     'gpt-review',
     'substitute',
     'self-read',
   ]);
-  assert.deepEqual(REVIEW_FANOUT_METHODS, ['sonnet-review', 'code-review', 'gpt-review']);
+  assert.deepEqual(REVIEW_FANOUT_METHODS, ['claude-review', 'code-review', 'gpt-review']);
 });
 
-test('keyless finding identity is normalized exactly like the writer before key derivation', () => {
+test('keyless finding identity is normalized (trimmed, numeric line) before key derivation', () => {
   const raw = { file: ` ${F1.file} `, line: String(F1.line), summary: ` ${F1.summary} ` };
   const parsed = parseFindingsRecord(
     JSON.stringify({ sha: SHA, verdict: 'NITS', findings: [raw] }),
   );
-  const written = buildFindingsRecord('NITS', SHA, [raw]);
 
-  assert.equal(parsed.findings[0].key, written.findings[0].key);
+  assert.equal(parsed.findings[0].key, findingKey(F1.file, F1.line, F1.summary));
 });
 
 test('plan 642: a non-numbered session file (drain orchestrate meta-log) never out-ranks a real numbered per-plan entry on the same date', () => {
@@ -1804,119 +899,6 @@ test('plan 4415 markerIdentityMatch: the delta-carry arm is the 6th argument, tr
   assert.equal(markerIdentityMatch(null, null, REBASED, null, null, boom), null);
 });
 
-test('plan 4415 parseMarkerCurrent / markerStatusRow: a delta-carried marker is current, flagged, and rendered as carried', () => {
-  const LC = MARKER_FAMILIES.liveCheck;
-  const Y = 'deadbeef00112233445566778899aabbccddeeff';
-  const doc = upsertMarker(LC, '# entry\n', 'PASS', SHA, 'judge=x recipes=a', PID);
-  const carried = parseMarkerCurrent(LC, doc, Y, PID2, null, () => true);
-  assert.equal(carried?.deltaCarried, true);
-  assert.equal(carried?.sha, SHA);
-  assert.equal(
-    parseMarkerCurrent(LC, doc, Y, PID2, null, () => false),
-    null,
-  );
-  assert.equal(parseMarkerCurrent(LC, doc, Y, PID2), null);
-  assert.equal(parseMarkerCurrent(LC, doc, SHA)?.deltaCarried, undefined);
-  const marker = parseMarkerAny(LC, doc);
-  assert.match(
-    markerStatusRow(LC, marker, Y, PID2, null, () => true),
-    /fresh \(later commits pass the family delta classifier; carried from [0-9a-f]{7}\)/,
-  );
-  assert.match(markerStatusRow(LC, marker, Y, PID2), /STALE/);
-  // review/wiki/conclusion rows unchanged when the argument is omitted
-  const rev = parseMarkerAny(REV, upsertMarker(REV, '', 'PASS', SHA, 'sonnet-review', PID));
-  assert.match(markerStatusRow(REV, rev, Y, PID2), /STALE/);
-  assert.equal(parseMarkerCurrent(REV, upsertMarker(REV, '', 'PASS', SHA, '', PID), Y, PID2), null);
-});
-
-test('plan 4628: marker identity follows a rebased copy only when the pre-copy proof passes', async () => {
-  const SHA = 'a'.repeat(40),
-    REBASED = 'b'.repeat(40),
-    PID = 'c'.repeat(40),
-    PID2 = 'd'.repeat(40);
-  const { makeDeltaCarry } = await import('./land/preflight.mjs');
-  for (const drift of [[], null]) {
-    const io = {
-      isAncestor: () => false,
-      rebasedCopy: () => REBASED,
-      catchUpDrift: () => drift,
-      deltaFiles: () => [],
-    };
-    const carry = makeDeltaCarry('/unused', () => ({ ids: [], recipeFileEdited: false }), io);
-    assert.equal(
-      markerIdentityMatch(SHA, PID, REBASED, PID2, null, carry),
-      Array.isArray(drift) ? 'delta-carry' : null,
-    );
-  }
-});
-
-test('4668 T2 review delegates carry and identity priority', async () => {
-  const M = await import('./review-markers.mjs');
-  const a = 'a'.repeat(40),
-    b = 'b'.repeat(40),
-    patch = 'c'.repeat(40);
-  const text = M.upsertReviewMarker('', 'PASS', a, '', patch);
-  assert.equal(
-    M.parseReviewMarker(text, b, null, null, () => true),
-    'PASS',
-  );
-  assert.equal(M.parseReviewMarkerFull(text, b, null, null, () => true).deltaCarried, true);
-  assert.equal(
-    M.parseReviewMarker(text, b, null, null, () => false),
-    null,
-  );
-  for (const [sha, pid, seed, expected] of [
-    [a, patch, true, 'sha'],
-    [b, patch, true, 'patch-id'],
-    [b, null, true, 'seed-only'],
-    [b, null, false, 'delta-carry'],
-  ])
-    assert.equal(
-      M.markerIdentityMatch(a, patch, sha, pid, seed, () => true),
-      expected,
-    );
-  assert.doesNotMatch(
-    M.markerStatusRow(
-      M.MARKER_FAMILIES.review,
-      M.parseReviewMarkerAny(text),
-      b,
-      null,
-      null,
-      () => true,
-    ),
-    /recipe/,
-  );
-});
-
-test('4668 T2 classifier error leaves a review stale', () => {
-  const text = upsertReviewMarker('', 'PASS', 'a'.repeat(40));
-  assert.equal(
-    parseReviewMarker(text, 'b'.repeat(40), null, null, () => {
-      throw new Error('classifier failed');
-    }),
-    null,
-  );
-});
-test('4668 T4 repinDecision admits carry and refuses failed proof', () => {
-  const args = {
-    markerSha: 'a'.repeat(40),
-    headSha: 'b'.repeat(40),
-    oldPatchId: 'old',
-    newPatchId: 'new',
-  };
-  assert.equal(repinDecision({ ...args, deltaCarry: () => true }).repin, true);
-  assert.equal(repinDecision({ ...args, deltaCarry: () => false }).rework, true);
-  assert.equal(
-    repinDecision({
-      ...args,
-      deltaCarry: () => {
-        throw new Error('failed');
-      },
-    }).rework,
-    true,
-  );
-});
-
 // ── plan 5364 finding 4: the review-engine table ─────────────────────────────────────────────
 test('plan 5364: REVIEW_FANOUT_METHODS is derived from REVIEW_ENGINES and every engine is a method', () => {
   assert.deepEqual(
@@ -1938,8 +920,15 @@ test('plan 5364: REVIEW_METHODS is the engine names plus exactly the two provena
 
 test('plan 5364: CLI-basename and Workflow-name launches are separate lookups', () => {
   assert.equal(reviewEngineByCliBasename('gpt-review.mjs')?.name, 'gpt-review');
-  assert.equal(reviewEngineByCliBasename('sonnet-review'), null);
-  assert.equal(reviewEngineByWorkflowName('sonnet-review')?.name, 'sonnet-review');
+  assert.equal(reviewEngineByCliBasename('claude-review'), null);
+  assert.equal(reviewEngineByWorkflowName('claude-review')?.name, 'claude-review');
+  // plan 6059: the ONE legacy alias table reads the old name as the current engine.
+  assert.equal(reviewEngineByWorkflowName('sonnet-review')?.name, 'claude-review');
+  assert.equal(reviewEngineByName('sonnet-review')?.name, 'claude-review');
+  assert.equal(canonicalReviewLane('sonnet-review'), 'claude-review');
+  assert.equal(canonicalReviewLane('claude-review'), 'claude-review');
+  assert.equal(canonicalReviewLane('gpt-review'), 'gpt-review');
+  assert.deepEqual(REVIEW_LANE_ALIASES, { 'sonnet-review': 'claude-review' });
   assert.equal(reviewEngineByWorkflowName('code-review')?.name, 'code-review');
   assert.equal(reviewEngineByWorkflowName('gpt-review'), null);
   assert.equal(reviewEngineByName('gpt-review')?.cli, 'gpt-review.mjs');
@@ -1953,8 +942,30 @@ test('plan 5364: inferReviewEngineFromStats recognises each engine and never gue
     inferReviewEngineFromStats({ stats, identity: { kind: 'copy-bundle' } }),
     'gpt-review',
   );
-  assert.equal(inferReviewEngineFromStats({ findings: [], stats }), 'sonnet-review');
-  assert.equal(inferReviewEngineFromStats(stats), 'sonnet-review');
+  assert.equal(inferReviewEngineFromStats({ findings: [], stats }), 'claude-review');
+  assert.equal(inferReviewEngineFromStats(stats), 'claude-review');
   assert.equal(inferReviewEngineFromStats({ something: 'else' }), null);
   assert.equal(inferReviewEngineFromStats(null), null);
+});
+
+test('A4: only a complete plan decision clears a must-fix finding and its blocking verdict', () => {
+  const planDecision = { planId: '7531', section: 'S1', quote: 'The step only reports.' };
+  const finding = { ...F1, preExisting: false, blocksLand: true };
+  const record = (decision) =>
+    buildReviewRecord({
+      planId: '7531',
+      patchId: PID,
+      method: { lane: 'gpt-review' },
+      writer: { kind: 'runner' },
+      findings: [{ ...finding, planDecision: decision }],
+    });
+
+  const tagged = record(planDecision);
+  assert.equal(isMustFixFinding(tagged.findings[0]), false);
+  assert.equal(tagged.verdict, 'NITS');
+  for (const field of Object.keys(planDecision)) {
+    const malformed = { ...planDecision, [field]: ' ' };
+    assert.equal(isMustFixFinding({ ...finding, planDecision: malformed }), true, field);
+    assert.equal(record(malformed).verdict, 'BUGS-FOUND', field);
+  }
 });

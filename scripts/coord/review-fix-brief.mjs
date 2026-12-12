@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { currentPlanIo } from './plan-reader-io.mjs';
 // Fresh-context review fix brief (plan 3545 T2). `--round N` reads that round's artifact and the
-// routed session sidecar; `--round-dir` / `--sidecar` override input and `--out` overrides stdout.
+// plan's review record (plan 5742: records/<planId>/review.json on refs/heads/coord/reviews);
+// `--round-dir` / `--record <file>` override input and `--out` overrides stdout.
 
 import { execFileSync } from 'node:child_process';
 import {
@@ -17,17 +18,15 @@ import { pathToFileURL } from 'node:url';
 import { parseFlags } from './parse-flags.mjs';
 import { culpritTestTargets } from './assert-no-landed-reversion.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
-import { loadCoordConfig } from './coord-config.mjs';
-// plan 3959 T2: the findings-sidecar machinery moved to scripts/coord/review-markers.mjs.
+// plan 3959 T2: the finding-classification machinery lives in scripts/coord/review-markers.mjs.
 import {
   findingKey,
   findingBlocksLand,
-  sidecarOwnerConflict,
   normalizeDisposition,
   parseFindingsRecord,
   planIdInTree,
 } from './review-markers.mjs';
-import { readSidecarForSlug } from './gpt-review.mjs';
+import { readReviewRecord, reviewSubjectId } from './review-record-store.mjs';
 import { normalizeRel } from './main-checkout-allowlist.mjs';
 import { reviewFindingsPath } from './review-round-cap.mjs';
 
@@ -193,7 +192,26 @@ function typescriptSiblingTest(root, file) {
 function cannotBriefLines(unbriefable) {
   return unbriefable.length === 0
     ? []
-    : ['', '## Cannot brief — fix the sidecar', '', ...unbriefable.map((r, i) => `${i + 1}. ${r}`)];
+    : [
+        '',
+        '## Cannot brief — fix the review record',
+        '',
+        ...unbriefable.map((r, i) => `${i + 1}. ${r}`),
+      ];
+}
+
+// A brief describes the review that produced the findings, not the next launch's tip.
+export function hasCurrentFixBrief(candidates, { round, tip }, { read = readFileSync } = {}) {
+  if (!Number.isInteger(round) || round < 1 || !/^[0-9a-f]{40,64}$/i.test(tip ?? '')) return false;
+  return candidates.some((file) => {
+    try {
+      return (
+        read(file, 'utf8').split('\n')[0] === `<!-- review-fix-brief round=${round} tip=${tip} -->`
+      );
+    } catch {
+      return false;
+    }
+  });
 }
 
 export function renderReviewFixBrief(
@@ -201,6 +219,7 @@ export function renderReviewFixBrief(
   record,
   { root = process.cwd(), planExists = () => false } = {},
 ) {
+  const binding = `<!-- review-fix-brief round=${record?.round ?? 'unknown'} tip=${record?.tip ?? 'unknown'} -->`;
   const findings = canonicalizeFindings(record?.findings);
   const byIdentity = new Map();
   const unbriefable = [];
@@ -225,6 +244,7 @@ export function renderReviewFixBrief(
   const mustFix = [...byIdentity.values()];
   if (mustFix.length === 0) {
     const lines = [
+      binding,
       `No fix round is owed for ${slug}: the must-fix set is empty.`,
       ...cannotBriefLines(unbriefable),
     ];
@@ -276,6 +296,7 @@ export function renderReviewFixBrief(
     ];
   });
   const lines = [
+    binding,
     '## SCOPE — DO NOT EXCEED',
     '',
     `**Goal:** Fix the listed must-fix findings for ${slug}, nothing else.`,
@@ -324,12 +345,12 @@ function parseArgs(argv) {
   const { flags } = parseFlags(argv, {
     label: 'review-fix-brief',
     subcommand: true,
-    value: ['round', 'round-dir', 'sidecar', 'out'],
+    value: ['round', 'round-dir', 'record', 'out'],
     strict: {
       subcommands:
         slug && !/^--/.test(slug)
           ? {
-              [slug]: { min: 0, max: 0, value: ['round', 'round-dir', 'sidecar', 'out'] },
+              [slug]: { min: 0, max: 0, value: ['round', 'round-dir', 'record', 'out'] },
             }
           : {},
       required: ['round'],
@@ -337,12 +358,12 @@ function parseArgs(argv) {
       domains: {
         round: { int: true, min: 1, pattern: /^[1-9]\d*$/ },
         'round-dir': { pattern: /^(?!--)/ },
-        sidecar: { pattern: /^(?!--)/ },
+        record: { pattern: /^(?!--)/ },
         out: { pattern: /^(?!--)/ },
       },
-      exclusive: [['round-dir', 'sidecar']],
+      exclusive: [['round-dir', 'record']],
       usage:
-        '<plan slug> --round <positive integer> [--round-dir <dir> | --sidecar <file>] [--out <file>]',
+        '<plan slug> --round <positive integer> [--round-dir <dir> | --record <file>] [--out <file>]',
     },
   });
   return { slug, ...flags, rounddir: flags['round-dir'], round: Number(flags.round) };
@@ -359,6 +380,21 @@ function readFindingsRecord(file) {
   const record = parseFindingsRecord(readFileSync(file, 'utf8'));
   if (!record) throw new Error(`invalid findings record: ${file}`);
   return record;
+}
+
+// The record id a slug names (plan 5742 S15: its plan id, or the whole slug for a batch-train).
+function planIdOfSlug(slug) {
+  const id = reviewSubjectId(slug);
+  if (!id) throw new Error(`cannot read a plan id from the slug ${JSON.stringify(slug)}`);
+  return id;
+}
+
+// A local record file stamped for another plan must not brief this plan (the store lookup is keyed
+// by plan id, so only the explicit --record override can reach the wrong plan's findings).
+function recordOwnerConflict(record, slug, source) {
+  const stamped = record?.planId == null ? null : String(record.planId);
+  if (stamped === null || stamped === planIdOfSlug(slug)) return null;
+  return `REFUSED: ${source} is stamped for plan ${stamped}, not ${slug}`;
 }
 
 // plan 3624 finding g7ywnq: this used to hand-roll findings normalization — an independent copy
@@ -437,70 +473,51 @@ export function main(argv = process.argv.slice(2)) {
     let record;
     let root;
     let fileOnly = false;
-    let headSha = null;
-    const captureHeadSha = () => {
-      try {
-        return execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], {
-          encoding: 'utf8',
-          env: gitRepoIsolatedEnv(),
-        }).trim();
-      } catch {
-        return null; // detached/empty repo: the reviewed-HEAD half of the plan-listing is skipped.
-      }
-    };
-    if (args.sidecar) {
-      record = readFindingsRecord(resolve(args.sidecar));
-      // plan 3624 finding hdosru: the explicit override used to skip the same-plan-sidecar check
-      // the default path applies below — a brief could be built from another plan's sidecar.
-      const ownerConflict = sidecarOwnerConflict(record, args.slug, args.sidecar);
+    if (args.record) {
+      record = readFindingsRecord(resolve(args.record));
+      const ownerConflict = recordOwnerConflict(record, args.slug, args.record);
       if (ownerConflict) throw new Error(ownerConflict);
-      // plan 3624 finding 7ecc67: the acceptance-bullet-2 "state the source out loud" line was
-      // only ever printed on the default path — the explicit --sidecar override stayed silent
-      // about where its brief came from. Same wording, same site in the flow.
-      console.error(`review-fix-brief: brief source: explicit --sidecar ${resolve(args.sidecar)}`);
+      console.error(`review-fix-brief: brief source: explicit --record ${resolve(args.record)}`);
       try {
         root = repoRoot();
       } catch (error) {
         if (!/not a git repository/i.test(`${error.stderr || ''} ${error.message || ''}`))
           throw error;
-        root = process.cwd(); // --sidecar has never required running inside a git checkout.
-        fileOnly = true; // Explicit sidecar input outside a repository has no plan authority.
+        root = process.cwd(); // --record has never required running inside a git checkout.
+        fileOnly = true; // Explicit record input outside a repository has no plan authority.
       }
-      headSha = captureHeadSha();
     } else {
       root = repoRoot();
-      headSha = captureHeadSha();
-      const priorRead = readSidecarForSlug(root, args.slug, loadCoordConfig(root).paths, {
-        headSha,
-      });
-      if (priorRead?.refuse) throw new Error(priorRead.refuse);
-      const prior = priorRead?.rec || null;
-      const ownerConflict = sidecarOwnerConflict(prior, args.slug, 'the routed findings sidecar');
-      if (ownerConflict) throw new Error(ownerConflict);
-      // plan 3624 findings 1yw98m2 + m57y8f: reviewFindingsPath is the ONE place gpt-review's
-      // real (flat, slug-keyed) --out layout is derived; --round no longer selects a directory,
-      // since the writer never creates one per round. --round-dir stays a full override.
+      const prior = readReviewRecord(root, planIdOfSlug(args.slug)).record;
       const findingsFile = args.rounddir
         ? join(resolve(args.rounddir), 'findings.json')
         : reviewFindingsPath(root, args.slug);
       const usingRoundArtifact = existsSync(findingsFile);
       if (!usingRoundArtifact && !prior) {
         throw new Error(
-          `no findings at ${findingsFile} and no session sidecar exists for ${args.slug}`,
+          `no findings at ${findingsFile} and no review record exists for ${args.slug}`,
         );
       }
       // plan 3624 acceptance bullet 2: state the source out loud, every time — a silent fallback
-      // to the sidecar is indistinguishable from success and can brief a worker on a stale round.
+      // to the record is indistinguishable from success and can brief a worker on a stale round.
       console.error(
         usingRoundArtifact
           ? `review-fix-brief: brief source: round artifact at ${findingsFile}`
-          : `review-fix-brief: brief source: routed session sidecar (no round artifact at ${findingsFile})`,
+          : `review-fix-brief: brief source: plan review record (no round artifact at ${findingsFile})`,
       );
       record = usingRoundArtifact
-        ? { findings: JSON.parse(readFileSync(findingsFile, 'utf8')) }
+        ? {
+            ...JSON.parse(readFileSync(join(nodePath.dirname(findingsFile), 'stats.json'), 'utf8')),
+            findings: JSON.parse(readFileSync(findingsFile, 'utf8')),
+          }
         : prior;
       record = mergePriorDispositions(record, prior, root);
     }
+    if (record.round != null && record.round !== args.round)
+      throw new Error(
+        `requested round ${args.round} does not match reviewed round ${record.round}`,
+      );
+    record = { ...record, round: args.round, tip: record.tip ?? record.endSha };
     const planFiles = fileOnly ? '' : planIdsTreeText(root);
     const brief = renderReviewFixBrief(args.slug, record, {
       root,

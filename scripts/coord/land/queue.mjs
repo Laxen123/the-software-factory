@@ -31,7 +31,6 @@ export const CONTAINER_READS = Object.freeze({
     'eventKindForReason',
     'freshTallies',
     'headHoldMinutes',
-    'isRowAbsentError',
     'normalizeTallies',
     'queueWaitAtHeadReason',
     'queueWaitChunkReason',
@@ -52,13 +51,7 @@ export const CONTAINER_READS = Object.freeze({
     'stealLocallyEligible',
   ]),
   spawn: Object.freeze(['node', 'run']),
-  spine: Object.freeze([
-    'emitSeam',
-    'landingBoardSlug',
-    'nowIso',
-    'resolvePlanRelForSlug',
-    'stepLog',
-  ]),
+  spine: Object.freeze(['emitSeam', 'nowIso', 'resolvePlanRelForSlug', 'stepLog']),
 });
 
 // plan 504: FIFO landing-queue bookkeeping. The slot is released on success and
@@ -463,8 +456,8 @@ function originReader(run, main) {
 // plan 2328: does this land carry the operator's `priority: high` stamp? Read at
 // ENQUEUE time (plan-body reads otherwise happen only at archive, long after the
 // queue insert). Single plan: resolvePlanRelForSlug above. Batch slug: priority if
-// ANY manifest member is stamped — resolved via the batch manifest ids through
-// buildPlanIdIndex, never slug-parsing. Fail-safe: an unresolved/unreadable plan
+// ANY member is stamped — resolved via the batch's member ids (read off their claims since
+// plan 5741) through buildPlanIdIndex, never slug-parsing. Fail-safe: an unresolved/unreadable plan
 // file reads as NOT priority — a lost stamp only ever costs queue position (a plain
 // tail append), never correctness.
 //
@@ -730,7 +723,7 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
       // demote budget clock at the chunk boundary instead of leaving the entry
       // heartbeat-frozen for the whole inter-chunk re-arm gap. Gated on the SAME
       // near-head window as the in-loop self-arm below (line ~2066/2141 —
-      // duplicated inline here because this branch's emitSeam process-exits before
+      // duplicated inline here because this branch's emitSeam halts (throws) before
       // that later computation runs): only a near/at-head entry's own heartbeat is
       // ever judged by the demote/steal/reap ladder, so a deep-position stamp buys
       // no protection and would just be an extra coordWrite against the shared
@@ -906,7 +899,7 @@ export function landAttemptPath(main, slug) {
 }
 
 // A record older than this is an ABANDONED attempt (review 1528 [2]): clearLandAttempt only
-// runs on the clean-land path (every seam emitSeam→process.exit()s past it), so a torn-down/
+// runs on the clean-land path (every seam's SeamExit unwinds past it), so a torn-down/
 // redone land would otherwise bequeath its requeueCount to an unrelated future attempt of the
 // same slug — silently pre-capping its requeues. 24h is far beyond any live halt-resume cycle.
 const LAND_ATTEMPT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -1091,24 +1084,49 @@ function markHeadAcquired(state, { pidAlreadyStamped = false } = {}) {
   }
 }
 
-// After a successful requeue, nothing of the head TENURE may stay held: flip the board
-// LANDING row back to ACTIVE (plan 1528 B4(b): no stranded LANDING rows; ACTIVE is honest —
-// the session is actively reworking). Free lane never set a row — clean no-op.
+// plan 5741 task 4: the land's session state is each landing plan's CLAIM state (ref-lease
+// setClaimState), written through `board.mjs set-state <id> <STATE> --expect-holder <sha>` with
+// the claim sha the preflight read (state.snapshot.claimShas) — one call per plan, so a batch
+// marks every member, and a claim taken over since the preflight refuses the write (exit 2). A
+// plan with no live claim at preflight has nothing to mark: LANDING (the strict cross-session
+// signal) refuses, a demote skips it. A demote of a claim the land already released is a no-op.
+export function setLandClaimStates(state, target) {
+  const D = landDeps();
+  const shas = state.snapshot?.claimShas ?? {};
+  const ids = Object.keys(shas);
+  if (target === 'LANDING' && !ids.length) {
+    throw new Error(
+      'done-worktree: the preflight read no plan claim, so this land cannot set LANDING',
+    );
+  }
+  for (const id of ids) {
+    const sha = shas[id];
+    if (!sha) {
+      if (target === 'LANDING') {
+        throw new Error(
+          `done-worktree: plan ${id} held no claim at preflight, so this land cannot set LANDING ` +
+            `(claim it, or hand it to its holder, and re-invoke)`,
+        );
+      }
+      continue;
+    }
+    D.spawn.node('board.mjs', 'set-state', id, target, '--expect-holder', sha);
+  }
+}
+
+// After a successful requeue, nothing of the head TENURE may stay held: flip the plans' claims
+// from LANDING back to ACTIVE (plan 1528 B4(b): no stranded LANDING; ACTIVE is honest — the
+// session is actively reworking). The free lane never set LANDING — clean no-op.
 function releaseHeadTenureAfterRequeue(state) {
   const D = landDeps();
   if (state.lane !== D.L.EXCLUSIVE_LANE) return;
   try {
-    (() => D.spawn.node('board.mjs', 'set-state', D.spine.landingBoardSlug(state), 'ACTIVE'))();
+    setLandClaimStates(state, 'ACTIVE');
   } catch (e) {
-    const msg = `${e.stderr || ''}${e.stdout || ''}${e.message || ''}`;
-    if (!D.L.isRowAbsentError(msg)) {
-      (state.teardownErrors ||= []).push(
-        `board ACTIVE after requeue ${D.spine.landingBoardSlug(state)}: ${e.message || e}`,
-      );
-      // The row is still 🟢 LANDING: keep it marked held so the finally demotes it (plan 5398
-      // review) instead of stranding a LANDING row that demote/reap/steal all refuse.
-      return;
-    }
+    (state.teardownErrors ||= []).push(`claim ACTIVE after requeue: ${e.message || e}`);
+    // A claim is still 🟢 LANDING: keep it marked held so the finally demotes it (plan 5398
+    // review) instead of stranding a LANDING that demote/reap/steal all refuse.
+    return;
   }
   state.landingRowSet = false;
   state.landingRowReleased = true;

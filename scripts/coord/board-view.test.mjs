@@ -15,22 +15,23 @@ import {
   readPlanSnapshot,
   planStoreWrite,
   currentPlanIo,
+  readPlanSnapshotForWrite,
 } from './plan-store-ref.mjs';
 import {
   readBoardView,
   boardViewIo,
   mutateBoardMetadata,
   validationPlanIo,
-  readIntentClaims,
+  forgetBoardSources,
 } from './board-view.mjs';
 import { planEntries } from './plan-reader-io.mjs';
 import { isShippedArchiveContent } from './blocked-by-lib.mjs';
 import { assertBoardInvariants } from './board-write-gate.mjs';
 import { annotateBatch } from './batches-view.mjs';
-import { buildClaimMessage } from './claim-plan-lib.mjs';
+import { buildClaimMessage, buildClaimEventMessage, parseClaimMessage } from './claim-plan-lib.mjs';
 import { claimRef } from './coord-refs.mjs';
 import { initialQueueDoc, enqueueEntry, renderQueue } from './landing-queue-lib.mjs';
-import { publishToRef } from './coord-git.mjs';
+import { publishToRef, git as gitRun } from './coord-git.mjs';
 import { QUEUE_REF, QUEUE_DOC_NAME } from './landing-queue-ref.mjs';
 import { setRowState, updateRow } from './board-lib.mjs';
 
@@ -91,6 +92,7 @@ function fixture(setup = () => {}) {
   g('push', '-qu', 'origin', 'master');
   importPlanStore(dir, { ready: true });
   updatePlanStoreManifest(dir, { ready: true, phase2Complete: true, evidence: { fixture: true } });
+  const holders = new Map();
   const claim = (
     id,
     {
@@ -111,8 +113,32 @@ function fixture(setup = () => {}) {
     const sha = g('commit-tree', tree, '-m', message).trim();
     g('update-ref', claimRef(id), sha);
     g('push', '-q', '--force', 'origin', claimRef(id));
+    holders.set(id, { sha, tip: sha, holder: { sessionUuid: owner, host, iso }, fields: {} });
     return sha;
   };
+  // plan 5741 task 4: the session state is a `state` event commit on the claim's tip. `stamp:
+  // false` drops the `stateAt` line, the shape of a LANDING with no recorded time.
+  const state = (id, value, { at = '2026-10-28T01:00:00Z', stamp = true } = {}) => {
+    const h = holders.get(id);
+    let message = buildClaimEventMessage({
+      planId: id,
+      claimSha: h.sha,
+      holder: h.holder,
+      type: 'state',
+      by: h.holder.sessionUuid,
+      at,
+      prior: h.fields,
+      set: { state: value },
+    });
+    if (!stamp) message = message.replace(/^stateAt=.*\n/m, '');
+    const tip = g('commit-tree', g('mktree').trim(), '-p', h.tip, '-m', message).trim();
+    g('update-ref', claimRef(id), tip);
+    g('push', '-q', '--force', 'origin', claimRef(id));
+    h.tip = tip;
+    h.fields = parseClaimMessage(message).fields ?? {};
+    return tip;
+  };
+  const claimSha = (id) => holders.get(id).sha;
   const queue = (entries) =>
     publishToRef({
       repoDir: dir,
@@ -122,7 +148,7 @@ function fixture(setup = () => {}) {
       preserveFormatting: true,
       mutate: () => ({ [QUEUE_DOC_NAME]: entries }),
     });
-  return { root, dir, g, put, claim, queue };
+  return { root, dir, g, put, claim, state, claimSha, queue };
 }
 
 test('projection ignores stale tracked board, honors foreign claims, pause, release, missing metadata and archive', () => {
@@ -130,6 +156,9 @@ test('projection ignores stale tracked board, honors foreign claims, pause, rele
   try {
     for (const id of ['001', '003', '004', '005']) f.claim(id);
     f.claim('006', { host: 'other-host', owner: 'other-session' });
+    f.state('001', 'PAUSED');
+    f.state('004', 'LANDING');
+    f.state('006', 'PAUSED');
     f.put(boardPath, 'deliberately stale local table');
     const io = currentPlanIo(f.dir);
     const text = io.read(boardPath);
@@ -147,6 +176,55 @@ test('projection ignores stale tracked board, honors foreign claims, pause, rele
     // Existing facade keeps its pinned observations, even after a release.
     assert.match(io.read(path('001')), /Status:\*\* ⏸ PAUSED/);
     assert.equal(readPlanSnapshot(f.dir).readPlan('001').text, original);
+    // plan 5741 task 4: a new claim starts ACTIVE; the row's ⏸ PAUSED cell is not its state.
+    f.claim('001');
+    assert.match(currentPlanIo(f.dir).read(path('001')), /Status:\*\* 🔄 IN PROGRESS/);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('plan 6083: a writer run fetches claims and queue with its snapshot, then builds the board with no fetch', () => {
+  const f = fixture();
+  try {
+    f.claim('001');
+    f.state('001', 'PAUSED');
+    f.claim('005');
+    f.queue(initialQueueDoc());
+    const expected = readBoardView(f.dir).content;
+    const boardSources = {};
+    const fetches = [];
+    const counting = (dir, args, opts) => {
+      if (args[0] === 'fetch') fetches.push(args.join(' '));
+      return gitRun(dir, args, opts);
+    };
+    const snapshot = readPlanSnapshotForWrite(f.dir, { boardSources, _git: counting });
+    assert.equal(fetches.length, 1, 'one fetch for master, plans, queue and claims');
+    assert.match(fetches[0], /--prune/);
+    assert.match(fetches[0], /claim-snapshot/);
+    assert.equal(boardSources.prefetched, true);
+    const noFetch = (dir, args, opts) => {
+      if (args[0] === 'fetch') throw new Error('the board must not fetch again');
+      return gitRun(dir, args, opts);
+    };
+    const view = readBoardView(f.dir, { snapshot, boardSources, _git: noFetch });
+    assert.equal(view.content, expected);
+    assert.ok(boardSources.claims instanceof Map, 'the run keeps the claims it read');
+    // A second build in the same run reuses them, again without a fetch.
+    assert.equal(readBoardView(f.dir, { snapshot, boardSources, _git: noFetch }).content, expected);
+    // A writer rebuilding on a moved tip forgets them, so the rebuild sees a claim taken since.
+    f.claim('002');
+    assert.equal(
+      readBoardView(f.dir, { snapshot, boardSources }).content,
+      expected,
+      'still cached',
+    );
+    forgetBoardSources(boardSources);
+    assert.equal(boardSources.prefetched, undefined);
+    assert.match(
+      readBoardView(f.dir, { snapshot, boardSources }).content,
+      /002-Test-One \| pending \| 🔄 ACTIVE/,
+    );
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
@@ -163,7 +241,7 @@ test('fresh-base metadata replay imports siblings, preserves identity, and canno
     );
     const one = readPlanSnapshot(f.dir);
     assert.doesNotMatch(one.io.read(boardPath), /intent-claim:/);
-    assert.equal(one.boardSessions['004-Test-One'].landing, true);
+    assert.equal('landing' in one.boardSessions['004-Test-One'], false);
     const before = one.boardSessions['002-Test-One'];
     mutateBoardMetadata(f.dir, (text) => setRowState(text, '001-Test-One', '🔄 ACTIVE'), {
       tool: 'fixture',
@@ -268,12 +346,20 @@ test('every board CLI mode uses authority and preserves strict sentinel and abse
     });
   try {
     f.claim('001');
+    f.state('001', 'PAUSED');
     f.claim('004');
+    // A LANDING written before the claim carried `stateAt` has no age.
+    f.state('004', 'LANDING', { stamp: false });
     f.put(boardPath, 'stale tracked view');
     assert.equal(call('list').status, 0);
     assert.match(call('get', '001-Test-One').stdout, /⏸ PAUSED/);
     assert.equal(call('get', 'missing').status, 1);
-    assert.equal(call('landing-held', '--strict').status, 0);
+    const held = call('landing-held', '--strict');
+    assert.equal(held.status, 0, held.stderr);
+    assert.equal(
+      held.stdout.trim(),
+      `004 LANDING since unknown claim=${f.claimSha('004')} plan=004-Test-One batch=-`,
+    );
     assert.equal(call('landing-age', '004-Test-One').stdout.trim(), 'unknown');
     const claimed = call(
       'claim',
@@ -286,16 +372,24 @@ test('every board CLI mode uses authority and preserves strict sentinel and abse
     assert.equal(claimed.status, 0, claimed.stderr);
     assert.equal(call('update', '001-Test-One', '--resume', 'continue here').status, 0);
     assert.match(call('get', '001-Test-One').stdout, /continue here/);
-    assert.equal(
-      call('set-state', '001-Test-One', 'LANDING', '--landing-at', '2026-10-28T00:00:00Z').status,
-      0,
-    );
+    const landing = call('set-state', '001-Test-One', 'LANDING');
+    assert.equal(landing.status, 0, landing.stderr);
     assert.match(call('landing-age', '001-Test-One').stdout, /^\d+\s*$/);
+    assert.match(
+      call('landing-held', '--except', '004-Test-One').stdout,
+      new RegExp(
+        `^001 LANDING since \\S+ claim=${f.claimSha('001')} plan=001-Test-One batch=-$`,
+        'm',
+      ),
+    );
     assert.equal(call('set-state', '001-Test-One', 'PAUSED').status, 0);
     assert.equal(call('landing-age', '001-Test-One').status, 1);
     assert.equal(call('set-state', 'missing', 'LANDING').status, 2);
     assert.equal(call('remove', '004-Test-One').status, 0);
     assert.equal(call('remove', '004-Test-One').status, 0);
+    // The LANDING lives on the claim: removing the row does not free it, the demote does.
+    assert.equal(call('landing-held', '--strict').status, 0);
+    assert.equal(call('set-state', '004-Test-One', 'ACTIVE').status, 0);
     const free = call('landing-held', '--strict');
     assert.equal(free.status, 1);
     assert.equal(free.stdout.trim(), 'LANDING_HELD=no');
@@ -381,7 +475,9 @@ test('a ready batch member with a live claim is refused, and release makes the s
   }
 });
 
-test('transitional guards validate current lifecycle without rewriting the stored historical Status', () => {
+// plan 5896 S1: the store re-derives the Status token for the destination folder and keeps the
+// authored (historical) tail; the transitional guards still judge the current lifecycle.
+test('transitional guards validate current lifecycle; the store renders the token and keeps the historical Status tail', () => {
   const f = fixture();
   try {
     const dest = path('002', 'pending-approval');
@@ -395,13 +491,16 @@ test('transitional guards validate current lifecycle without rewriting the store
       }),
     });
     const snapshot = readPlanSnapshot(f.dir);
-    assert.match(snapshot.io.read(dest), /Status:\*\* 📋 READY — historical source/);
+    assert.match(snapshot.io.read(dest), /Status:\*\* 📋 PENDING-APPROVAL — historical source/);
     const pending = validationPlanIo(snapshot.io, {
       [dest]: snapshot.io.read(dest) + '\nEdit after respec.\n',
     });
     assert.doesNotThrow(() => assertBoardInvariants(pending, [dest], { tool: 'edit-plan' }));
     assert.match(pending.read(dest), /Status:\*\* 📋 PENDING-APPROVAL/);
-    assert.match(readPlanSnapshot(f.dir).io.read(dest), /Status:\*\* 📋 READY — historical source/);
+    assert.match(
+      readPlanSnapshot(f.dir).io.read(dest),
+      /Status:\*\* 📋 PENDING-APPROVAL — historical source\.\n\*\*Previous status:\*\* historical note/,
+    );
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
@@ -519,60 +618,44 @@ test('a87df0: dated basename is not a numeric plan id', () => {
   }
 });
 
+// plan 5741 task 4: the session state rides on the claim, so a PAUSED or LANDING survives any
+// board write and ends with the claim it was written on (a takeover starts ACTIVE).
 for (const [label, state] of [
   ['PAUSED', '⏸ PAUSED'],
   ['LANDING', '🟢 LANDING'],
 ]) {
-  test(`claim intent: ${label} survives sibling writes and projects takeover safely`, () => {
+  test(`claim state: ${label} survives sibling writes and ends with its claim on a takeover`, () => {
     const f = fixture();
-    const stamp = () => {
-      const intentClaims = readIntentClaims(f.dir);
-      return mutateBoardMetadata(
-        f.dir,
-        (text) => setRowState(text, '001-Test-One', state, { intentClaims }),
-        {
-          tool: 'fixture',
-          message: 'state intent',
-        },
-      );
-    };
     try {
       f.claim('001');
-      stamp();
-      const before = readPlanSnapshot(f.dir).io.read(boardPath);
-      if (label === 'PAUSED') assert.match(before, /<!-- intent-claim:001=[a-f0-9]+ -->/);
-      else assert.doesNotMatch(before, /intent-claim:/);
-      assert.match(currentPlanIo(f.dir).read(path('001')), new RegExp(label));
+      const rowOf = () =>
+        readPlanSnapshot(f.dir)
+          .io.read(boardPath)
+          .split('\n')
+          .find((l) => l.startsWith('| 001-'));
+      const before = rowOf();
+      f.state('001', label);
+      assert.equal(rowOf(), before, 'a claim state write never touches the board row');
+      assert.doesNotMatch(readPlanSnapshot(f.dir).io.read(boardPath), /intent-claim:/);
+      assert.match(currentPlanIo(f.dir).read(path('001')), new RegExp(`Status:\\*\\* ${state}`));
       mutateBoardMetadata(f.dir, (text) => updateRow(text, '002-Test-One', { resume: 'sibling' }), {
         tool: 'fixture',
         message: 'sibling',
       });
-      assert.equal(
-        readPlanSnapshot(f.dir)
-          .io.read(boardPath)
-          .split('\n')
-          .find((l) => l.startsWith('| 001-')),
-        before.split('\n').find((l) => l.startsWith('| 001-')),
-      );
+      assert.match(currentPlanIo(f.dir).read(path('001')), new RegExp(`Status:\\*\\* ${state}`));
       f.claim('001', { owner: 'takeover', iso: '2026-10-27T02:00:00Z' });
-      assert.match(
-        currentPlanIo(f.dir).read(path('001')),
-        label === 'LANDING' ? /Status:\*\* 🟢 LANDING/ : /Status:\*\* 🔄 IN PROGRESS/,
-      );
-      stamp();
-      assert.match(currentPlanIo(f.dir).read(path('001')), new RegExp(label));
-      mutateBoardMetadata(f.dir, (text) => setRowState(text, '001-Test-One', '🔄 ACTIVE'), {
-        tool: 'fixture',
-        message: 'active',
-      });
-      assert.doesNotMatch(readPlanSnapshot(f.dir).io.read(boardPath), /intent-claim:/);
+      assert.match(currentPlanIo(f.dir).read(path('001')), /Status:\*\* 🔄 IN PROGRESS/);
+      f.state('001', label);
+      assert.match(currentPlanIo(f.dir).read(path('001')), new RegExp(`Status:\\*\\* ${state}`));
+      f.state('001', 'ACTIVE');
+      assert.match(currentPlanIo(f.dir).read(path('001')), /Status:\*\* 🔄 IN PROGRESS/);
     } finally {
       rmSync(f.root, { recursive: true, force: true });
     }
   });
 }
 
-test('markerless legacy pause survives a foreign holder and sibling write', () => {
+test('a legacy PAUSED State cell is ignored: a foreign ACTIVE claim projects IN PROGRESS', () => {
   const f = fixture();
   try {
     f.claim('001', { host: 'foreign-host', owner: 'foreign' });
@@ -580,13 +663,15 @@ test('markerless legacy pause survives a foreign holder and sibling write', () =
       tool: 'fixture',
       message: 'sibling',
     });
+    assert.match(currentPlanIo(f.dir).read(path('001')), /Status:\*\* 🔄 IN PROGRESS/);
+    f.state('001', 'PAUSED');
     assert.match(currentPlanIo(f.dir).read(path('001')), /Status:\*\* ⏸ PAUSED/);
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
 });
 
-test('S8: batch PAUSED requires every live member commit; release cannot pass intent to a takeover', () => {
+test('S8: batch PAUSED needs every member claim PAUSED, LANDING any one; the row cell decides nothing', () => {
   const f = fixture((put) =>
     put(
       boardPath,
@@ -596,57 +681,37 @@ test('S8: batch PAUSED requires every live member commit; release cannot pass in
   try {
     f.claim('001');
     f.claim('002');
-    const intentClaims = readIntentClaims(f.dir);
-    const pause = (text) => setRowState(text, 'batch-test', '⏸ PAUSED', { intentClaims });
-    mutateBoardMetadata(f.dir, pause, { tool: 'fixture', message: 'pause batch' });
+    f.state('001', 'PAUSED');
+    assert.match(readBoardView(f.dir).content, /batch-test \| tip \| 🔄 ACTIVE/);
+    f.state('002', 'PAUSED');
     assert.match(readBoardView(f.dir).content, /batch-test \| tip \| ⏸ PAUSED/);
     f.claim('002', { owner: 'takeover', iso: '2020-01-01T00:00:00Z' });
     assert.match(readBoardView(f.dir).content, /batch-test \| tip \| 🔄 ACTIVE/);
-    // Replay the exact transform against a fresh board: it must retain the old sha.
-    mutateBoardMetadata(
-      f.dir,
-      (text) => pause(updateRow(text, 'batch-test', { resume: 'fresh base' })),
-      { tool: 'fixture', message: 'retry' },
-    );
-    assert.match(readBoardView(f.dir).content, /batch-test \| tip \| 🔄 ACTIVE/);
+    f.state('001', 'LANDING');
+    assert.match(readBoardView(f.dir).content, /batch-test \| tip \| 🟢 LANDING/);
     f.claim('001', { released: true });
     f.claim('002', { released: true });
-    const released = readIntentClaims(f.dir);
-    assert.equal(released.size, 0);
-    mutateBoardMetadata(
-      f.dir,
-      (text) => setRowState(text, 'batch-test', '⏸ PAUSED', { intentClaims: released }),
-      { tool: 'fixture', message: 'released pause' },
-    );
-    assert.match(readPlanSnapshot(f.dir).io.read(boardPath), /intent-claim:001=none,002=none/);
     assert.match(readBoardView(f.dir).content, /batch-test \| tip \| ⚠ UNCLAIMED/);
     mutateBoardMetadata(f.dir, (text) => setRowState(text, 'batch-test', '🟢 LANDING'), {
       tool: 'fixture',
-      message: 'landing without owner',
+      message: 'landing cell without owner',
     });
-    assert.match(readBoardView(f.dir).content, /batch-test \| tip \| 🟢 LANDING/);
+    assert.match(readBoardView(f.dir).content, /batch-test \| tip \| ⚠ UNCLAIMED/);
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
 });
 
-for (const mode of ['absent', 'released', 'fault']) {
-  test(`F1: PAUSED with ${mode} claims cannot become a legacy pause`, () => {
+for (const mode of ['absent', 'released']) {
+  test(`F1: a PAUSED cell written with ${mode} claims never pauses a later claim`, () => {
     const f = fixture();
     try {
       if (mode === 'released') f.claim('001', { released: true });
-      if (mode === 'fault') f.g('remote', 'set-url', 'origin', join(f.root, 'missing.git'));
-      const intentClaims = readIntentClaims(f.dir);
-      if (mode === 'fault') f.g('remote', 'set-url', 'origin', join(f.root, 'origin.git'));
-      mutateBoardMetadata(
-        f.dir,
-        (text) => setRowState(text, '001-Test-One', '⏸ PAUSED', { intentClaims }),
-        { tool: 'fixture', message: 'pause without observed owner' },
-      );
-      assert.match(
-        readPlanSnapshot(f.dir).io.read(boardPath),
-        mode === 'fault' ? /<!-- intent-claim:\? -->/ : /<!-- intent-claim:001=none -->/,
-      );
+      mutateBoardMetadata(f.dir, (text) => setRowState(text, '001-Test-One', '⏸ PAUSED'), {
+        tool: 'fixture',
+        message: 'pause without observed owner',
+      });
+      assert.doesNotMatch(readPlanSnapshot(f.dir).io.read(boardPath), /intent-claim:/);
       f.claim('001', { owner: 'later-owner' });
       assert.match(
         readBoardView(f.dir).renderPlan(readPlanSnapshot(f.dir).readPlan('001')),
@@ -822,7 +887,7 @@ test('archive consumer receives stored Status through planEntries', () => {
 });
 
 for (const slug of ['batch-members', '2026-05-17-x']) {
-  test(`R3-2 R3-3: ${slug} invalidates PAUSED after membership changes`, () => {
+  test(`R3-2 R3-3: ${slug} re-reads PAUSED after membership changes`, () => {
     const f = fixture((put) =>
       put(
         boardPath,
@@ -833,16 +898,11 @@ for (const slug of ['batch-members', '2026-05-17-x']) {
     try {
       f.claim('001');
       f.claim('002');
-      const intentClaims = readIntentClaims(f.dir);
-      mutateBoardMetadata(f.dir, (text) => setRowState(text, slug, '⏸ PAUSED', { intentClaims }), {
-        tool: 'fixture',
-        message: 'pause',
-      });
+      f.state('001', 'PAUSED');
       assert.match(readBoardView(f.dir).content, new RegExp(`${slug} \\| tip \\| ⏸ PAUSED`));
       mutateBoardMetadata(
         f.dir,
-        (text) =>
-          updateRow(text, slug, { planClaim: '`in-progress/002-Test-One.md`' }, { intentClaims }),
+        (text) => updateRow(text, slug, { planClaim: '`in-progress/002-Test-One.md`' }),
         { tool: 'fixture', message: 'new membership' },
       );
       assert.match(readBoardView(f.dir).content, new RegExp(`${slug} \\| tip \\| 🔄 ACTIVE`));
@@ -873,31 +933,20 @@ for (const [stamp, shipped] of [
   });
 }
 
-test('R4-3: planClaim-only update preserves PAUSED intent when claim read faults', () => {
+test('R4-3: a planClaim-only update leaves the claim PAUSED and stamps no intent', () => {
   const f = fixture();
   try {
     f.claim('001');
-    const intentClaims = readIntentClaims(f.dir);
-    mutateBoardMetadata(
-      f.dir,
-      (text) => setRowState(text, '001-Test-One', '⏸ PAUSED', { intentClaims }),
-      { tool: 'fixture', message: 'pause' },
-    );
-    const before = readPlanSnapshot(f.dir).io.read(boardPath);
-    const marker = /<!-- intent-claim:[^>]* -->/.exec(before)[0];
+    f.state('001', 'PAUSED');
     mutateBoardMetadata(
       f.dir,
       (text) =>
-        updateRow(
-          text,
-          '001-Test-One',
-          { planClaim: '`in-progress/001-Test-One.md` updated metadata' },
-          { intentClaims: { fault: true } },
-        ),
-      { tool: 'fixture', message: 'metadata with faulted claims' },
+        updateRow(text, '001-Test-One', {
+          planClaim: '`in-progress/001-Test-One.md` updated metadata',
+        }),
+      { tool: 'fixture', message: 'metadata only' },
     );
-    const after = readPlanSnapshot(f.dir).io.read(boardPath);
-    assert.equal(/<!-- intent-claim:[^>]* -->/.exec(after)[0], marker);
+    assert.doesNotMatch(readPlanSnapshot(f.dir).io.read(boardPath), /intent-claim:/);
     assert.match(currentPlanIo(f.dir).read(path('001')), /Status:\*\* ⏸ PAUSED/);
   } finally {
     rmSync(f.root, { recursive: true, force: true });
@@ -939,20 +988,14 @@ test('plan reads rethrow malformed board metadata but tolerate authority faults'
   }
 });
 
-test('faulted membership update marks a legacy pause unknown and projects a live claim ACTIVE', () => {
+test('a membership update over a legacy PAUSED cell projects the live ACTIVE claim', () => {
   const f = fixture();
   try {
     f.claim('001');
     mutateBoardMetadata(
       f.dir,
-      (text) =>
-        updateRow(
-          text,
-          '001-Test-One',
-          { planClaim: '`in-progress/001-Test-One.md`' },
-          { intentClaims: { fault: true } },
-        ),
-      { tool: 'fixture', message: 'faulted membership' },
+      (text) => updateRow(text, '001-Test-One', { planClaim: '`in-progress/001-Test-One.md`' }),
+      { tool: 'fixture', message: 'membership update' },
     );
     assert.match(readBoardView(f.dir).content, /001-Test-One \| pending \| 🔄 ACTIVE/);
   } finally {
@@ -963,54 +1006,38 @@ test('faulted membership update marks a legacy pause unknown and projects a live
 test('F2: metadata cannot transfer pause to takeover', () => {
   const f = fixture();
   try {
-    const sha = f.claim('001');
-    mutateBoardMetadata(
-      f.dir,
-      (text) =>
-        setRowState(text, '001-Test-One', '⏸ PAUSED', { intentClaims: new Map([['001', sha]]) }),
-      { tool: 'fixture', message: 'pause A' },
-    );
+    f.claim('001');
+    f.state('001', 'PAUSED');
+    assert.match(readBoardView(f.dir).content, /001-Test-One \| pending \| ⏸ PAUSED/);
     f.claim('001', { owner: 'takeover' });
-    const intentClaims = readIntentClaims(f.dir);
     mutateBoardMetadata(
       f.dir,
       (text) =>
-        updateRow(
-          text,
-          '001-Test-One',
-          { planClaim: '`in-progress/001-Test-One.md` metadata' },
-          { intentClaims },
-        ),
+        updateRow(text, '001-Test-One', { planClaim: '`in-progress/001-Test-One.md` metadata' }),
       { tool: 'fixture', message: 'metadata B' },
     );
-    assert.match(readPlanSnapshot(f.dir).io.read(boardPath), new RegExp('intent-claim:001=' + sha));
+    assert.doesNotMatch(readPlanSnapshot(f.dir).io.read(boardPath), /intent-claim:/);
     assert.match(readBoardView(f.dir).content, /001-Test-One \| pending \| 🔄 ACTIVE/);
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
 });
-test('stamped member removed from a PAUSED row invalidates intent while its record exists', () => {
+
+test('a member removed from a row re-reads the remaining member claims while its record exists', () => {
   const f = fixture();
   try {
-    const intentClaims = new Map([
-      ['001', f.claim('001')],
-      ['002', f.claim('002')],
-    ]);
+    f.claim('001');
+    f.claim('002');
+    f.state('001', 'PAUSED');
     mutateBoardMetadata(
       f.dir,
       (text) =>
-        updateRow(
-          text,
-          '001-Test-One',
-          {
-            state: '⏸ PAUSED',
-            planClaim: '`in-progress/001-Test-One.md` `in-progress/002-Test-One.md`',
-          },
-          { intentClaims },
-        ),
-      { tool: 'fixture', message: 'pause both members' },
+        updateRow(text, '001-Test-One', {
+          planClaim: '`in-progress/001-Test-One.md` `in-progress/002-Test-One.md`',
+        }),
+      { tool: 'fixture', message: 'two members, one paused' },
     );
-    assert.match(readBoardView(f.dir).content, /001-Test-One \| pending \| ⏸ PAUSED/);
+    assert.match(readBoardView(f.dir).content, /001-Test-One \| pending \| 🔄 ACTIVE/);
     mutateBoardMetadata(
       f.dir,
       (text) =>
@@ -1018,40 +1045,30 @@ test('stamped member removed from a PAUSED row invalidates intent while its reco
           '`in-progress/001-Test-One.md` `in-progress/002-Test-One.md`',
           '`in-progress/001-Test-One.md`',
         ),
-      { tool: 'fixture', message: 'strip member while retaining pause marker' },
+      { tool: 'fixture', message: 'strip the active member' },
     );
     assert.ok(
       readPlanSnapshot(f.dir)
         .listPlans()
         .some((r) => r.id === '002'),
     );
-    assert.match(readBoardView(f.dir).content, /001-Test-One \| pending \| 🔄 ACTIVE/);
+    assert.match(readBoardView(f.dir).content, /001-Test-One \| pending \| ⏸ PAUSED/);
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
 });
 
-test('F3: unresolved stamped member preserves matching resolved pause', () => {
+test('F3: an unresolved member reference keeps the resolved member claim PAUSED', () => {
   const f = fixture();
   try {
-    const sha = f.claim('001');
+    f.claim('001');
+    f.state('001', 'PAUSED');
     mutateBoardMetadata(
       f.dir,
       (text) =>
-        updateRow(
-          text,
-          '001-Test-One',
-          {
-            state: '⏸ PAUSED',
-            planClaim: '`in-progress/001-Test-One.md` `in-progress/999-Missing.md`',
-          },
-          {
-            intentClaims: new Map([
-              ['001', sha],
-              ['999', 'none'],
-            ]),
-          },
-        ),
+        updateRow(text, '001-Test-One', {
+          planClaim: '`in-progress/001-Test-One.md` `in-progress/999-Missing.md`',
+        }),
       { tool: 'fixture', message: 'pause with absent member' },
     );
     assert.match(readBoardView(f.dir).content, /001-Test-One \| pending \| ⏸ PAUSED/);
@@ -1064,27 +1081,21 @@ for (const [label, reference] of [
   ['ambiguous historical id', 'archive/024-Missing.md'],
   ['basename outside PLAN_REF_RX', 'archive/001-2026-05-21-something.md'],
 ]) {
-  test(`fresh writer PAUSED intent survives ${label}`, () => {
+  test(`a PAUSED claim survives a row reference with an ${label}`, () => {
     const f = fixture((put) => {
       put(path('024-First', 'archive'), original);
       put(path('024-Second', 'archive'), original);
     });
     try {
       f.claim('002');
-      const intentClaims = readIntentClaims(f.dir);
+      f.state('002', 'PAUSED');
       mutateBoardMetadata(
         f.dir,
         (text) =>
-          updateRow(
-            text,
-            '002-Test-One',
-            {
-              state: '⏸ PAUSED',
-              planClaim: '`in-progress/002-Test-One.md` `' + reference + '`',
-            },
-            { intentClaims },
-          ),
-        { tool: 'fixture', message: 'fresh pause with exceptional reference' },
+          updateRow(text, '002-Test-One', {
+            planClaim: '`in-progress/002-Test-One.md` `' + reference + '`',
+          }),
+        { tool: 'fixture', message: 'exceptional reference' },
       );
       assert.match(readBoardView(f.dir).content, /002-Test-One \| pending \| ⏸ PAUSED/);
     } finally {

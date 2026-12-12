@@ -34,6 +34,7 @@ import {
   landTimeoutVerdict,
   mergeTestFetchFailedReason,
   preQueueMergeTest,
+  settleMainBeforeReexec,
 } from './spine.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -93,11 +94,16 @@ test('plan 5282: rebase-sync.mjs carries no sync/rebase machinery any more', () 
     'prepPassEndSha',
     'prepMarkerStampSha',
     'SYNC_SITE',
+    // plan 5729: the land snapshot pins these once; their per-site re-derivations are gone.
+    'changedFiles',
+    'mergeBaseRef',
+    'originMasterTip',
+    'remoteBranchTip',
   ])
     assert.equal(rebaseSync[gone], undefined, `rebase-sync.mjs must not export ${gone}`);
   // what it keeps: the pure git reads the merge-only preflight needs, and the push trigger env
   // gpt-review.mjs imports.
-  for (const kept of ['worktreeHeadSha', 'remoteBranchTip', 'isAncestor', 'pushTriggerEnv'])
+  for (const kept of ['worktreeHeadSha', 'isAncestor', 'pushTriggerEnv'])
     assert.equal(typeof rebaseSync[kept], 'function', `rebase-sync.mjs keeps ${kept}`);
 });
 
@@ -217,7 +223,7 @@ test('review 77671d: mergeTestFetchFailedReason names the fetch, its error and t
 });
 
 const STAMP_RX =
-  /DRY node scripts\/edit-plan\.mjs 5282 --find landCloudExec: true --replace landCloudExec: false/;
+  /DRY node scripts\/edit-plan\.mjs 5282 --find \nlandCloudExec: true\n --replace \nlandCloudExec: false\n/;
 
 test('review e4618e: a CLOUD hand-off land whose merge test conflicts stamps landCloudExec: false', () => {
   const { status, out } = dryLand('5282-stamp-pin', {
@@ -267,27 +273,113 @@ test('review e4618e: a LOCAL land that conflicts AT THE HEAD stamps nothing', ()
   assert.doesNotMatch(out, /edit-plan\.mjs/);
 });
 
-test('5285: pre-queue probe forwards the recovery callback and reviewed tip', async () => {
-  const { bindLandDeps, LAND_DEPS_GROUPS } = await import('./deps.mjs');
+// ONE file-level bind of the land container (bindLandDeps refuses a second bind in a process);
+// each test swaps the members it needs through `h` and restores it in a finally.
+const { bindLandDeps, LAND_DEPS_GROUPS } = await import('./deps.mjs');
+const recoverMergeTree = () => null;
+const h = {
+  dry: false,
+  gitMain: () => '',
+  settle: () => ({}),
+  mergeTest: () => ({ clean: true }),
+};
+{
   const groups = Object.fromEntries(LAND_DEPS_GROUPS.map((name) => [name, {}]));
-  const recoverMergeTree = () => null;
-  const state = { preflightTip: 'reviewed-tip' };
-  let seen;
-  groups.env = { DRY: false };
-  groups.L = { planIdInTree };
-  groups.spine = { recoverMergeTree, stepLog: () => {} };
-  groups.spawn = { gitMain: () => 'git-result' };
-  groups.landLib = {
-    mergeTestOntoMaster: (...args) => {
-      seen = args;
-      return { clean: true, masterTip: 'pinned-master' };
+  groups.env = {
+    get DRY() {
+      return h.dry;
     },
   };
+  groups.L = { planIdInTree, SPINE_REEXEC_ENV: 'DW_SPINE_REEXEC_TEST_6939' };
+  groups.spine = { recoverMergeTree, stepLog: () => {} };
+  groups.spawn = { gitMain: (...a) => h.gitMain(...a) };
+  groups.landLib = { mergeTestOntoMaster: (...a) => h.mergeTest(...a) };
+  groups.coordGit = { settleMainMirror: (...a) => h.settle(...a) };
   bindLandDeps(groups);
+}
+
+test('5285 / plan 5729: pre-queue probe merges the SNAPSHOT shas and forwards the recovery callback', () => {
+  const state = { preflightTip: 'reviewed-tip' };
+  Object.defineProperty(state, 'snapshot', {
+    value: { branchSha: 'reviewed-tip', masterTip: 'pinned-master' },
+  });
+  let seen;
+  h.gitMain = () => 'git-result';
+  h.mergeTest = (...args) => {
+    seen = args;
+    return { clean: true, masterTip: 'pinned-master' };
+  };
   assert.equal(preQueueMergeTest(state, '/repo', 'worktree-5285', '5285'), 'pinned-master');
-  assert.deepEqual(seen.slice(0, 3), ['/repo', 'worktree-5285', 'reviewed-tip']);
+  assert.deepEqual(seen.slice(0, 3), ['/repo', 'reviewed-tip', 'pinned-master']);
   assert.equal(seen[3].recoverMergeTree, recoverMergeTree);
   assert.equal(seen[3].run('/repo', []), 'git-result');
+});
+
+function runSettle({ dry = false, settle, attached = false } = {}) {
+  const calls = [];
+  const lines = [];
+  const realWrite = process.stderr.write;
+  h.dry = dry;
+  h.gitMain = (_m, args) => {
+    if (args[0] === 'symbolic-ref' && !attached) throw new Error('detached');
+    return '';
+  };
+  h.settle = (...a) => {
+    calls.push(a);
+    return settle(...a);
+  };
+  process.stderr.write = (chunk) => {
+    lines.push(String(chunk));
+    return true;
+  };
+  try {
+    settleMainBeforeReexec('/main');
+  } finally {
+    process.stderr.write = realWrite;
+    h.dry = false;
+  }
+  return { calls, lines };
+}
+
+test('6939: a settle that left staged paths prints one line naming each and the land continues', () => {
+  const { lines } = runSettle({
+    settle: () => ({ leftStaged: ['a.md', 'b.md'], kept: ['k.md'], keptReasons: [] }),
+  });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^done-worktree: the settle of MAIN left work in place/);
+  assert.match(lines[0], /a\.md, b\.md/);
+  assert.match(lines[0], /k\.md/);
+  assert.match(lines[0], /land continues/);
+});
+
+test('6939: a settle that left nothing prints nothing', () => {
+  const { calls, lines } = runSettle({ settle: () => ({ leftStaged: [], kept: [] }) });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(lines, []);
+});
+
+test('6939: a refused settle prints the existing line plus each path note, and returns', () => {
+  const { lines } = runSettle({
+    settle: () => {
+      throw Object.assign(new Error('refused\nsecond line'), {
+        kept: ['gone.md'],
+        keptReasons: [{ path: 'gone.md', side: 'staged', staged: '' }],
+        leftStaged: ['s.md'],
+      });
+    },
+  });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /MAIN was not settled to origin\/master before the land \(refused\)/);
+  assert.doesNotMatch(lines[0], /second line/);
+  assert.match(lines[0], /gone\.md: no stage-0 entry/);
+  assert.match(lines[0], /s\.md/);
+  assert.match(lines[0], /heal-main\.mjs/);
+});
+
+test('6939: under --dry-run no settle is called', () => {
+  const { calls, lines } = runSettle({ dry: true, settle: () => ({ leftStaged: ['x'] }) });
+  assert.equal(calls.length, 0);
+  assert.deepEqual(lines, []);
 });
 
 test('5448: finding plan existence uses the injected current authority and propagates faults', () => {
@@ -370,4 +462,8 @@ test('plan 5397: initialLandState names the slug and MAIN so a preflight expiry 
 
 test('plan 5282: advisory live-check has no halt seam', () => {
   assert.equal(SEAM.LIVE_CHECK, undefined);
+});
+
+test('plan 7531: advisory acceptance-check has no halt seam', () => {
+  assert.equal(SEAM.ACCEPTANCE_CHECK, undefined);
 });

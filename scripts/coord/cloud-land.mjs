@@ -2,7 +2,7 @@
 import {
   planStoreWrite as coordWrite,
   readPlanSnapshot,
-  resolvePlanBase,
+  readPlanSnapshotForWrite,
 } from './plan-store-ref.mjs';
 import { parseFlags } from './parse-flags.mjs';
 import { changedPaths as listChangedPaths } from './git-range.mjs';
@@ -11,13 +11,19 @@ import { gitExec } from './child-env.mjs';
 // (plan 4255; the `/cloud-land` skill, coord/skills/cloud-land/SKILL.md, wraps it).
 //
 // This command hands a built, reviewed, pushed branch to a cloud drain to land: it checks the
-// branch is ready to land, stamps the land-phase axis (`landCloudExec: true`),
-// writes the hand-off note, frees the queue slot, re-files the plan to `ready/` (which stamps
-// `adoptBranch`, plan 3111) and only then releases the claim. A cloud drain's oracle
+// branch is ready to land, then (plan 6527) publishes ONE plans-store commit through move-plan's
+// own code (the hand-off note, the land-phase axis `landCloudExec: true`, the move to `ready/`
+// and the `adoptBranch` stamp, plan 3111), frees the queue slot if this session holds one, and
+// only then releases the claim. A cloud drain's oracle
 // (`queue-drain.mjs --cloud`) then selects the plan as `landOnly`: adopt the branch, land it,
 // never re-execute. Operator ruling R2 (2026-09-26): this is the DEFAULT for a local land; a plain
 // `done-worktree` land is the override for a refusal below, an urgent land, or an operator ask.
 // plan 5282 (rule 13): a plan stamped `priority: high` is REFUSED here and lands locally.
+//
+// plan 6527 S3: started from any copy but MAIN's own (a plan worktree's, say), the command
+// re-runs MAIN's `scripts/cloud-land.mjs` once with the same arguments and returns its exit
+// code, so every step runs MAIN's current coordination code (plan 5485) without a child process
+// per step. One fetch up front carries master, the plans store, the queue and the claims.
 //
 // Not to be confused with scripts/hooks/cloud-land-backgrounding-guard.mjs (plan 4218), a hook
 // about backgrounding INSIDE a cloud land. Unrelated to this hand-off.
@@ -30,18 +36,23 @@ import { gitExec } from './child-env.mjs';
 // plan 5282 RETIRED the `bounce` and `route-local` subcommands and the `--gates-cloud-safe` /
 // `--fit-override` flags (no land runs a gate or overruns a cloud round); each is refused by name.
 //
-// Exit codes: 0 handed off (or already handed off for this HEAD), 2 refused (nothing written),
-// 1 a step failed (the report names it; every step before `release` leaves the claim held, so
-// fix the cause and re-run — each step is idempotent).
+// Exit codes: 0 handed off (or already handed off for this HEAD), 2 refused (nothing written:
+// a preflight refusal, or a move-plan lane gate refusing the commit), 1 a step failed (the
+// report names it; every step before `release` leaves the claim held, so fix the cause and
+// re-run — each step is idempotent).
 //
-// Pure decisions live in cloud-land-lib.mjs (judgeHandoff / runHandoff); this file only gathers
-// facts from git and calls the repo's own coord CLIs for the writes.
+// Pure decisions live in cloud-land-lib.mjs (judgeHandoff / runHandoff); this file gathers facts
+// from git and runs the writes in process (a batch's member moves and the already-in-ready/
+// adopt repair still call MAIN's own coord CLIs).
 
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveManifestAtRef, parseBatchManifest } from './batch-paths.mjs';
+import { appendClaimEvent, batchMembersFromClaims, releaseExpected } from './ref-lease.mjs';
+import { movePlanInProcess } from './move-plan.mjs';
+import { dequeueSlug } from './landing-queue.mjs';
+import { readQueueDoc } from './landing-queue-ref.mjs';
 import { resolveMain } from './coord-git.mjs';
 import { runReapAndReport } from './reap-cloud-landed-worktrees.mjs';
 
@@ -50,19 +61,10 @@ import { loadCoordConfig } from './coord-config.mjs';
 import { readFrontmatterScalar } from './build-index-lib.mjs';
 import { planIdFromBasename } from './plan-adopt-branch.mjs';
 import { slugFromBranch } from './redgreen-lib.mjs';
-import {
-  MARKER_FAMILIES,
-  findingsSidecarPath,
-  parseFindingsRecord,
-  planIdInTree,
-} from './review-markers.mjs';
-import {
-  ORIGIN_FIRST_REFS,
-  pickFreshestMarker,
-  readSessionCandidates,
-  resolveMarkerSource,
-} from './record-marker-cli.mjs';
+import { planIdInTree } from './review-markers.mjs';
 import { findingsGate } from './done-worktree-lib.mjs';
+import { readCurrentReviewRecord } from './land/preflight.mjs';
+import { reviewSubjectId } from './review-record-store.mjs';
 import { planStatus } from './claim-plan.mjs';
 import { judgeHandoff, runHandoff } from './cloud-land-lib.mjs';
 
@@ -103,7 +105,7 @@ function claimStatus(MAIN, planId) {
 }
 
 // The plan file for `planId` on origin/master: { path, folder, content } or null.
-function planOnOrigin(MAIN, planId, snapshot = readPlanSnapshot(MAIN)) {
+function planOnOrigin(MAIN, planId, snapshot) {
   const paths = snapshot.io.list('docs/superpowers/plans', { recursive: true });
   const record = snapshot.readPlan(planId);
   if (!record || record.statusFolder === 'archive') return null;
@@ -116,34 +118,32 @@ function planOnOrigin(MAIN, planId, snapshot = readPlanSnapshot(MAIN)) {
   };
 }
 
-// The review marker + findings verdict for HEAD, read the way record-review's own pre-gate does
-// (origin-first). Exact-sha only: the hand-off must describe the tip it hands over.
-function reviewFacts(MAIN, cfg, slug, headSha, plansListing) {
-  const fam = MARKER_FAMILIES.review;
-  let src;
-  try {
-    src = resolveMarkerSource(MAIN, slug, cfg.paths, fam, TOOL, {
-      refs: ORIGIN_FIRST_REFS,
-      read: (p) => readSessionCandidates(MAIN, p, { strict: true }),
-    });
-  } catch (e) {
-    return { review: null, findingsOpen: `could not read the session entry: ${e.message}` };
-  }
-  if (!src || !src.src || src.src.halted) return { review: null, findingsOpen: null };
-  const marker = pickFreshestMarker(fam, src.src.contents || [], headSha);
-  const review = marker ? { verdict: marker.verdict, sha: marker.sha } : null;
-  if (!review || review.sha !== headSha) return { review, findingsOpen: null };
-  let record = null;
-  try {
-    const rel = findingsSidecarPath(src.src.path);
-    const parsed = readSessionCandidates(MAIN, rel).map((c) => parseFindingsRecord(c));
-    record = parsed.find((r) => r && r.sha === headSha) || parsed.find(Boolean) || null;
-  } catch {
-    record = null;
-  }
-  const seam = findingsGate(review.verdict, record, headSha, (id) =>
-    planIdInTree(plansListing, id),
-  );
+// The review record + findings verdict for the tip this hand-off names (plan 5742 B1): the SAME
+// reader the land uses (preflight.mjs readCurrentReviewRecord), keyed by the reviewable-path
+// patch-id of merge-base..HEAD. The hand-off must describe the tip it hands over, so only a record
+// current for that key counts. A store read that failed is reported, never read as "no review".
+function reviewFacts(MAIN, { slug, headSha, mergeBase, keyDir, plansListing }) {
+  // S15: the one record-id rule the writers and the land use (a plan id, or a whole batch slug).
+  const planId = reviewSubjectId(slug);
+  const rr = readCurrentReviewRecord(MAIN, planId, {
+    tip: headSha,
+    base: mergeBase || undefined,
+    keyDir,
+  });
+  if (rr.fault)
+    return {
+      review: null,
+      findingsOpen: `could not read the review record for plan ${planId} (${rr.fault.code}: ${rr.fault.message})`,
+    };
+  if (!rr.record) return { review: null, findingsOpen: null };
+  const review = {
+    verdict: rr.record.verdict,
+    patchId: rr.record.patchId,
+    tipPatchId: rr.patchId,
+    current: rr.current,
+  };
+  if (!rr.current) return { review, findingsOpen: null };
+  const seam = findingsGate(rr.record, (id) => planIdInTree(plansListing, id));
   return { review, findingsOpen: seam ? seam.reason : null };
 }
 
@@ -171,6 +171,32 @@ export function dirtyPathsFromPorcelain(text) {
     }
   }
   return out;
+}
+
+// plan 6527 S3: the environment marker that tells the re-run it IS MAIN's copy (loop guard).
+export const MAIN_RERUN_ENV = 'CLOUD_LAND_MAIN_RERUN';
+
+// Is `self` MAIN's own scripts/coord/cloud-land.mjs? Real paths, case-insensitive on Windows. A
+// MAIN without that file (a test's temp directory) has nothing to re-run: run here. The re-run
+// starts MAIN's root shim, which also injects the project's live-check advisory; a MAIN copy with
+// no shim beside it is refused loudly by main, never skipped (review 13tkyax, rounds 1-3).
+export function needsMainRerun(
+  self,
+  MAIN,
+  { env = process.env, platform = process.platform } = {},
+) {
+  if (env[MAIN_RERUN_ENV] === '1') return false;
+  const mainCopy = join(MAIN, 'scripts', 'coord', 'cloud-land.mjs');
+  if (!existsSync(mainCopy)) return false;
+  const real = (p) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  const fold = (p) => (platform === 'win32' ? p.toLowerCase() : p);
+  return fold(real(self)) !== fold(real(mainCopy));
 }
 
 function parseArgs(argv) {
@@ -204,6 +230,7 @@ function parseArgs(argv) {
 }
 
 export function main(argv, hooks = {}) {
+  const started = (hooks.now || Date.now)();
   let args;
   try {
     args = parseArgs(argv);
@@ -212,9 +239,28 @@ export function main(argv, hooks = {}) {
     return 2;
   }
   const MAIN = (hooks.resolveMain || resolveMain)({ assertMaster: false });
+  const spawn = hooks.spawnSync || spawnSync;
+  // plan 6527 S3: run MAIN's current coordination code, never a plan worktree's older copy
+  // (plan 5485). One node start, no network call; the re-run carries the loop-guard marker.
+  const self = hooks.selfPath || fileURLToPath(import.meta.url);
+  if (needsMainRerun(self, MAIN, { env: hooks.env || process.env })) {
+    const shim = join(MAIN, 'scripts', 'cloud-land.mjs');
+    if (!(hooks.exists || existsSync)(shim)) {
+      console.error(
+        `${TOOL}: MAIN's ${shim} is missing, so MAIN's copy cannot be re-run; nothing was written. ` +
+          'Bring MAIN up to date (node scripts/heal-main.mjs) and re-run.',
+      );
+      return 1;
+    }
+    const r = spawn(process.execPath, [shim, ...argv], {
+      cwd: process.cwd(),
+      stdio: 'inherit',
+      env: { ...process.env, [MAIN_RERUN_ENV]: '1' },
+    });
+    return typeof r.status === 'number' ? r.status : 1;
+  }
   const scriptsDir = join(MAIN, 'scripts');
-  const runMainScript = (cwd, script, args) =>
-    runScript(scriptsDir, hooks.spawnSync || spawnSync, cwd, script, args);
+  const runMainScript = (cwd, script, args) => runScript(scriptsDir, spawn, cwd, script, args);
   const git =
     hooks.git ||
     ((cwd, args, options) => gitExec(cwd, args, { stdio: ['pipe', 'pipe', 'pipe'], ...options }));
@@ -225,9 +271,13 @@ export function main(argv, hooks = {}) {
       return null;
     }
   };
-  const readSnapshot = hooks.readSnapshot || readPlanSnapshot;
+  const readSnapshot = hooks.readSnapshot || readPlanSnapshotForWrite;
   const readClaim = hooks.claimStatus || claimStatus;
-  (hooks.reap || runReapAndReport)(MAIN, { apply: !args.dryRun });
+  const logHandoff =
+    hooks.logHandoff ||
+    ((dir, { planId: id, claimSha, value }) =>
+      appendClaimEvent(dir, { planId: id, claimSha, type: 'handoff', set: { handoff: value } }));
+  const timing = hooks.timing || ((line) => process.stderr.write(`${line}\n`));
   const slug =
     args.slug ||
     slugFromBranch(gitOrNull(process.cwd(), ['rev-parse', '--abbrev-ref', 'HEAD'])?.trim() || '');
@@ -236,10 +286,25 @@ export function main(argv, hooks = {}) {
     return 2;
   }
   const branch = `worktree-${slug}`;
-  if (gitOrNull(MAIN, ['fetch', '-q', 'origin', 'master']) === null) {
-    console.error(`${TOOL}: git fetch origin master failed`);
+  // plan 6527: ONE fetch carries master, the plans store, the queue and the claim snapshot
+  // (readPlanSnapshotForWrite with board sources); the move and the dequeue decision reuse it.
+  const boardSources = {};
+  let currentPlans;
+  const t0 = (hooks.now || Date.now)();
+  try {
+    currentPlans = readSnapshot(MAIN, { boardSources });
+  } catch (e) {
+    console.error(`${TOOL}: reading the plan store from origin failed: ${e?.message || e}`);
     return 2;
   }
+  timing(`[cloud-land] step=snapshot ms=${(hooks.now || Date.now)() - t0}`);
+  // A failed combined fetch is not a stale read: the snapshot then fetches master and the plans
+  // ref one by one, and either failure throws (plan-store-ref.mjs policySnapshot / remoteTip), so
+  // the catch above refuses. Only the board sources stay unfetched, and the dequeue below then
+  // takes the ordinary path (review t3r070, rounds 1-4).
+  // Plan 6099: one detached sweep, started after this command's own fetch so the sweep's
+  // `git fetch origin` cannot race it; a dry run starts none.
+  (hooks.reap || runReapAndReport)(MAIN, { apply: !args.dryRun });
   if (
     gitOrNull(MAIN, ['merge-base', '--is-ancestor', 'HEAD', 'origin/master']) !== null &&
     gitOrNull(MAIN, ['log', '--format=%h', 'HEAD..origin/master', '--', 'scripts/coord/'])?.trim()
@@ -247,12 +312,9 @@ export function main(argv, hooks = {}) {
     console.error(
       `${TOOL}: WARNING — MAIN is behind origin/master on scripts/coord/; hand-off uses MAIN's current scripts.`,
     );
-  const batch = /^batch-/i.test(slug)
-    ? parseBatchManifest(
-        resolveManifestAtRef(slug, (rel) => git(MAIN, ['show', `origin/master:${rel}`])).raw,
-      )
-    : null;
-  const planId = batch?.members[0] ?? planIdFromBasename(`${slug}.md`);
+  // plan 5741 task 4: a batch's members are read off their claims (each records batch=<slug>).
+  const batchMembers = /^batch-/i.test(slug) ? batchMembersFromClaims(MAIN, slug) : null;
+  const planId = batchMembers?.[0] ?? planIdFromBasename(`${slug}.md`);
   const wtPath =
     parseWorktreePorcelain(git(MAIN, ['worktree', 'list', '--porcelain'])).find(
       (e) => e.branch === branch,
@@ -262,9 +324,8 @@ export function main(argv, hooks = {}) {
     return 2;
   }
 
-  const currentPlans = readSnapshot(MAIN);
   const plan = planOnOrigin(MAIN, planId, currentPlans);
-  const memberPlans = batch?.members.map((id) => {
+  const memberPlans = batchMembers?.map((id) => {
     const member = planOnOrigin(MAIN, id, currentPlans);
     if (!member) throw new Error(`no live plan for batch member ${id}`);
     return {
@@ -291,15 +352,17 @@ export function main(argv, hooks = {}) {
   // Untracked (non-ignored) files count too: a source file left out of the commit would ship a
   // land without it (review fix, gpt-review r1 202918). `.scratch/` is gitignored, so it never shows.
   const dirtyPaths = dirtyPathsFromPorcelain(git(wtPath, ['status', '--porcelain']));
-  const claim = readClaim(MAIN, planId);
+  // plan 6527 S5: the ONE claim read of the run. The judge refuses unless this session holds it,
+  // the move's guard and the release reuse it, and the release's lease refuses a changed holder.
+  const claim = memberPlans ? memberPlans[0].claim : readClaim(MAIN, planId);
   const cfg = loadCoordConfig(MAIN);
-  const { review, findingsOpen } = (hooks.reviewFacts || reviewFacts)(
-    MAIN,
-    cfg,
+  const { review, findingsOpen } = (hooks.reviewFacts || reviewFacts)(MAIN, {
     slug,
     headSha,
-    plan.listing,
-  );
+    mergeBase,
+    keyDir: wtPath,
+    plansListing: plan.listing,
+  });
 
   const facts = {
     memberPlans,
@@ -319,6 +382,11 @@ export function main(argv, hooks = {}) {
     sessionId: claim.holder?.sessionUuid ?? null,
   };
 
+  const refused = (reasons) => {
+    console.error(`${TOOL}: REFUSED — ${slug} stays local. Nothing was written.`);
+    for (const r of reasons) console.error(`  [${r.rubric ?? r.code}] ${r.reason}`);
+    return 2;
+  };
   const judged = judgeHandoff(facts);
   if (judged.done) {
     console.log(
@@ -326,11 +394,7 @@ export function main(argv, hooks = {}) {
     );
     return 0;
   }
-  if (judged.refusals.length) {
-    console.error(`${TOOL}: REFUSED — ${slug} stays local. Nothing was written.`);
-    for (const r of judged.refusals) console.error(`  [${r.rubric ?? r.code}] ${r.reason}`);
-    return 2;
-  }
+  if (judged.refusals.length) return refused(judged.refusals);
   let handoffAdvisories = [];
   try {
     handoffAdvisories =
@@ -339,58 +403,88 @@ export function main(argv, hooks = {}) {
   } catch {
     // Advisory hooks must not break the hand-off.
   }
+
+  // The commit: the move to ready/ through move-plan's own code, with the hand-off body
+  // transform and our branch required as adoptBranch (S1, S7). `dry` runs the same read pass.
+  const movePlan = hooks.movePlan || movePlanInProcess;
+  const commit = (transform, { dry = false } = {}) =>
+    movePlan({
+      mainDir: MAIN,
+      planId,
+      takeSnapshot: () => currentPlans,
+      boardSources,
+      claimStatus: claim,
+      bodyTransform: transform,
+      requireAdoptBranch: branch,
+      dry,
+    });
+  const willCommit = !memberPlans && plan.folder !== 'ready';
   if (args.dryRun) {
+    // S8 / A7: a lane gate that would refuse the commit refuses the dry run too.
+    if (willCommit) {
+      try {
+        commit((content) => content, { dry: true });
+      } catch (e) {
+        if (e?.fatal) return refused([{ code: 'MOVE_REFUSED', reason: String(e.message ?? e) }]);
+        throw e;
+      }
+    }
+    const steps = memberPlans
+      ? 'note → dequeue → move ready → verify adoptBranch → release'
+      : willCommit
+        ? 'commit (note + move ready + adoptBranch) → dequeue → release'
+        : 'note → dequeue → verify adoptBranch → release';
     console.log(
       `${TOOL}: --dry-run — ${slug} @ ${headSha.slice(0, 10)} may be handed off ` +
-        `(hand-off ${judged.handoffNumber}, ${facts.env} env). Would run: note → dequeue → move ready → verify adoptBranch → release.`,
+        `(hand-off ${judged.handoffNumber}). Would run: ${steps}.`,
     );
     for (const line of handoffAdvisories) console.log(`  ${line}`);
     return 0;
   }
 
   const ops = {
+    commit,
+    // A note written on its own: a plan already in ready/, or a batch's members. Compare-and-set
+    // against the bytes this run read; the claim was judged once, in preflight (S5).
     writePlans: (updates) =>
-      coordWrite(MAIN, {
+      (hooks.writePlans || coordWrite)(MAIN, {
         relPaths: updates.map((row) => row.path),
         message: `${slug}: cloud-land hand-off of ${branch} @ ${headSha.slice(0, 10)}`,
         tool: TOOL,
         mutate: (reader) => {
-          // Compare-and-set, re-run on every attempt against the tip it lands on: validate every
-          // member before writing any, so a retry never overwrites a fresh edit.
           for (const row of updates) {
-            if (!readClaim(MAIN, row.planId).youAreHolder)
-              throw new Error(`claim lost for ${row.planId}`);
             if (reader.read(row.path) !== row.planContent)
               throw new Error(`plan ${row.planId} changed; rerun hand-off`);
           }
           return Object.fromEntries(updates.map((row) => [row.path, row.content]));
         },
       }),
-    writePlan: (content) => {
-      const scratch = join(wtPath, '.scratch');
-      mkdirSync(scratch, { recursive: true });
-      const file = join(scratch, `cloud-land-${planId}.md`);
-      writeFileSync(file, content);
-      const { baseSha } = resolvePlanBase(MAIN, planId, { snapshot: currentPlans, _git: git });
-      runMainScript(wtPath, 'edit-plan.mjs', [
-        planId,
-        '--body',
-        file,
-        '--base-sha',
-        baseSha,
-        '--message',
-        `${planId}: cloud-land hand-off of ${branch} @ ${headSha.slice(0, 10)}`,
-      ]);
+    writePlan: (content) =>
+      ops.writePlans([{ planId, path: plan.path, planContent: plan.content, content }]),
+    // plan 6527 task 4: no queue entry for the slug on the queue document the snapshot fetched
+    // means nothing to free and no call. Only a fresh, fault-free read may skip; anything else
+    // runs the ordinary dequeue (self-heal on). An entry is removed without the self-heal.
+    dequeue: () => {
+      const dequeue = hooks.dequeue || dequeueSlug;
+      if (boardSources.prefetched) {
+        const q = (hooks.readQueueDoc || readQueueDoc)(MAIN, { fetch: false });
+        if (!q.fault && q.parsed) {
+          if (!q.parsed.entries.some((e) => e.slug === slug)) return false;
+          dequeue(MAIN, slug, { selfHeal: false });
+          return true;
+        }
+      }
+      dequeue(MAIN, slug);
+      return true;
     },
-    dequeue: () => runMainScript(wtPath, 'landing-queue.mjs', ['dequeue', slug]),
     moveReady: (members) => {
       for (const member of members)
         runMainScript(wtPath, 'move-plan.mjs', [member.planId, 'ready']);
     },
     readAdoptBranch: () => {
       const readPointers = () => {
-        const snapshot = readSnapshot(MAIN);
-        return (batch?.members ?? [planId]).map((id) => {
+        const snapshot = (hooks.readSnapshot || readPlanSnapshot)(MAIN, {});
+        return (batchMembers ?? [planId]).map((id) => {
           const now = planOnOrigin(MAIN, id, snapshot);
           if (!now)
             throw new Error(
@@ -410,16 +504,55 @@ export function main(argv, hooks = {}) {
       if (pointers.some((row) => row.pointer !== branch)) pointers = readPointers();
       return pointers.every((row) => row.pointer === branch) ? branch : null;
     },
+    // plan 5741 S6 / plan 6527 S6: a self-release of the claim THIS session holds, named by the
+    // sha the preflight judged, in process. `released` passes; a changed holder or a throw fails
+    // the step with the claim reported held.
     release: () => {
-      for (const id of batch?.members ?? [planId]) {
-        runMainScript(wtPath, 'release-claim.mjs', ['release', id]);
-        if (readClaim(MAIN, id).held)
-          throw new Error(`release-claim exited 0 but plan ${id} still reads held`);
+      const claims = memberPlans
+        ? memberPlans.map((m) => ({ id: m.planId, claim: m.claim }))
+        : [{ id: planId, claim }];
+      for (const { id, claim: c } of claims) {
+        if (!c.held) continue; // a re-run after a partial release: nothing left to free
+        if (!c.youAreHolder || !c.sha)
+          throw new Error(`plan ${id}'s claim is not held by this session; not releasing it`);
+        // plan 5741 S28: the hand-off is logged on the claim's own history (a `handoff` event,
+        // `<branch>@<sha>`) right before the release, so the released chain says how it ended and
+        // the adopting drain's new claim (parented on this tombstone) carries it in its ancestry.
+        // History only: the plan file's landCloudExec / adoptBranch / note stay the record the
+        // drain selects on (the plan has no owner between this release and the pickup). A failed
+        // log never blocks the release, which is the step that matters. plan 6527 task 1: the
+        // event's commit (or the tip it left alone) is the tip the tombstone parents on.
+        let tip = null;
+        try {
+          const ev = logHandoff(MAIN, {
+            planId: id,
+            claimSha: c.sha,
+            value: `${branch}@${headSha}`,
+          });
+          tip = ev?.sha ?? ev?.tip ?? null;
+        } catch (e) {
+          console.error(
+            `${TOOL}: warning: could not log the hand-off on plan ${id}'s claim: ${e.message || e}`,
+          );
+        }
+        const r = (hooks.releaseExpected || releaseExpected)(MAIN, {
+          planId: id,
+          expectedSha: c.sha,
+          tip,
+          ref: c.ref || null,
+          reason: 'owner',
+        });
+        if (!r.released)
+          throw new Error(
+            `plan ${id}'s claim was not released (${r.reason}${r.holder?.sessionUuid ? `, now held by ${r.holder.sessionUuid}` : ''})`,
+          );
       }
     },
   };
 
-  const r = runHandoff(facts, ops);
+  const r = runHandoff(facts, ops, { log: timing });
+  timing(`[cloud-land] total ms=${(hooks.now || Date.now)() - started}`);
+  if (!r.ok && r.refused) return refused([{ code: 'MOVE_REFUSED', reason: r.error }]);
   if (!r.ok) {
     console.error(
       `${TOOL}: step "${r.failedStep}" FAILED — ${r.error}\n` +
@@ -430,8 +563,8 @@ export function main(argv, hooks = {}) {
   }
   const poolLane = drainPoolLaneFor(readFrontmatterScalar(plan.content, 'execModel'));
   console.log(
-    `${TOOL}: HANDED OFF — ${slug} @ ${headSha.slice(0, 10)} is in ready/ with landCloudExec: true ` +
-      `(${facts.env}), adoptBranch ${branch}, claim released, queue slot freed.\n` +
+    `${TOOL}: HANDED OFF — ${slug} @ ${headSha.slice(0, 10)} is in ready/ with landCloudExec: true, ` +
+      `adoptBranch ${branch}, claim released, queue slot freed.\n` +
       `  Next (S5/R1): fire ONE run of THIS account's ${poolLane}-full drain ` +
       'routine via the in-session RemoteTrigger action `run` (it fires even when the routine is paused); ' +
       "otherwise the account's next scheduled full-env drain picks it up. Never another account's routine.",

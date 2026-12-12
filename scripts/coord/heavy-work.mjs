@@ -4,12 +4,13 @@
 // WHY. Plan 4249 measured a saturated local box (~99% CPU, 85 node/python/git processes) while
 // bookkeeping (claims/moves/plan edits) stayed cheap. The operator ruled (2026-09-28, R1/R2,
 // paraphrased): a soft cap, never a block — when a local session starts heavy work while 3 OTHER
-// sessions are already doing heavy work, print one warning naming them; nothing waits, nothing is
-// refused, admission is untouched. N = 3 (R2).
+// sessions are already doing heavy work, print one warning naming them. This check never waits
+// or refuses admission. Production builds take a separate machine-wide turn and wait for each
+// other (plan 7714), an exception to plan 4295's original rule that nothing waits. N = 3 (R2).
 //
 // WHAT COUNTS AS "HEAVY WORK" (S1): a run admitted through the test queue
 // (scripts/coord/test-queue.mjs / scripts/queued-run.mjs), a local `done-worktree` land, and a
-// frontend production build. Coord bookkeeping never counts — the census showed it is cheap.
+// production build. Coord bookkeeping never counts — the census showed it is cheap.
 //
 // IDENTITY (S2, revised after review). A SESSION, not a process, is what the acceptance criteria
 // count — a land (its own pid) spawning its own test-queue child (a DIFFERENT pid) is ONE session
@@ -32,10 +33,8 @@
 // admission site (see its own comment there), so an import the other way would make the two
 // modules a require-cycle. Rather than lean on Node's (real, but easy to get subtly wrong) support
 // for circular ES modules, this file stays a completely independent leaf: every caller that has
-// tickets or the real `STALE_MS` (test-queue.mjs's own admission site does; spine.mjs/
-// gates-runner.mjs import it from test-queue.mjs — a plain one-directional edge, not a cycle)
-// passes it in. The two small values this file falls back to when a caller omits them (the queue
-// dir, the ticket staleness window) are resolved the same way test-queue.mjs's own constants are —
+// tickets or the real `STALE_MS` (including test-queue.mjs's own admission site) passes it in.
+// The fallback queue dir and staleness window resolve the same way as test-queue.mjs's constants —
 // see `resolveDefaultQueueDir` below — never imported, for the same require-cycle reason; every
 // production caller passes the real ones explicitly, so the fallback is for a bare/test invocation,
 // never the value actually governing admission.
@@ -59,17 +58,15 @@
 //   1. `computeCrowdedBox` never probes AT ALL when the answer cannot change: tickets alone already
 //      reaching the threshold, or tickets + every remaining candidate marker still falling short of
 //      it, both skip the marker pass entirely. A marker that dedups against an already-counted
-//      ticket (or another marker sharing its session key — the land+build-share-one-pid case) is
-//      merged for free, no probe, regardless of that skip — dedup is a Map lookup, never a probe.
+//      ticket (or another marker sharing its session key) is merged regardless of that skip.
+//      Dedup is a Map lookup and needs no probe.
 //   2. `makeMarkerLivenessProbe` never pays for the (possibly slow) current-token read when a cheap
 //      `pidAlive` (a signal-0 kill, no subprocess) already proves the pid dead.
 //   3. What remains is memoized per pid within one probe's lifetime and read with a SHORT timeout
 //      (`MARKER_TOKEN_READ_TIMEOUT_MS`, ~2 s, not the primitive's own 10 s default).
 //
-// ONE CHECK PER SESSION, NOT PER PROCESS. A land's OWN process runs `warnIfCrowded` at its start,
-// then spawns test-queue children (each running it again on admission) and calls its own build gate
-// in-process (which also runs it) — three-plus calls for what the acceptance criterion means as ONE
-// "session starts heavy work" event. `HEAVY_WORK_CHECKED_ENV` in `process.env` (inherited by every
+// ONE CHECK PER SESSION, NOT PER PROCESS. An ancestor and its test-queue children can call
+// `warnIfCrowded` for the same session. `HEAVY_WORK_CHECKED_ENV` in `process.env` (inherited by every
 // spawned child, same reasoning as the session id above) is the guard: its mere PRESENCE (any
 // non-empty value, review finding round 2, #1/#2) means an ancestor in THIS process tree already
 // ran the real check — env vars only ever flow parent → child, never sideways to an unrelated
@@ -83,13 +80,11 @@
 // `warnIfCrowded` never blocks, waits, or signals anything a caller could branch on — it prints at
 // most one line to stderr, or nothing.
 //
-// MARKERS. A local land or a frontend production build drops a small JSON file for its own
-// duration under `<queueDir>/heavy-markers/<pid>-<kind>.json` — pid, host, sessionId (when
-// resolvable), startToken (when resolvable), slug/plan id, kind (`'land'|'build'`), startedAt —
-// removed on exit, best-effort, including on throw (`writeHeavyMarker`/`removeHeavyMarker`). The
-// filename carries BOTH pid and kind because a land and the production build it runs share ONE
-// process (the build is an in-process gate step, not a spawned child) — keying by pid alone would
-// make the build's own marker collide with, and its cleanup delete, the land's.
+// MARKERS. A local land writes its 'land' marker. The project's production build entry writes
+// its 'build' marker for the duration of the build. Lands stopped building in plan 5282.
+// Each marker is a small JSON file under `<queueDir>/heavy-markers/<pid>-<kind>.json` with pid,
+// host, sessionId and startToken when resolvable, slug, kind and startedAt. Cleanup is best-effort
+// on exit, including on throw (`writeHeavyMarker`/`removeHeavyMarker`).
 
 import { mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';

@@ -67,6 +67,7 @@ export function parseArgs(argv) {
  * pair (the plan lint strips zero-padding so `007` and `7` are one plan).
  */
 export function readGrandfatherFile(root, file, normalizeKey = (k) => k) {
+  if (!file) return new Set();
   const abs = join(root, file);
   if (!existsSync(abs)) return new Set();
   const out = new Set();

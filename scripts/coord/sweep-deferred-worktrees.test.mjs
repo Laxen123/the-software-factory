@@ -5,8 +5,9 @@
 // marker lifecycle. Removal is injected (rmSync) so no test spawns git/pwsh/cmd.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import {
   markerPath,
@@ -15,10 +16,17 @@ import {
   sweepDeferredWorktrees,
   describePrunableHusk,
   describeBranchLeft,
+  defaultRemove,
 } from './sweep-deferred-worktrees.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
 const mkdtempSync = trackedMkdtempSync();
+const GIT_IDENT = {
+  GIT_AUTHOR_NAME: 't',
+  GIT_AUTHOR_EMAIL: 't@t',
+  GIT_COMMITTER_NAME: 't',
+  GIT_COMMITTER_EMAIL: 't@t',
+};
 
 function freshMain() {
   const main = mkdtempSync(join(tmpdir(), 'sweep-deferred-'));
@@ -29,7 +37,28 @@ const rmMain = (main) => rmSync(main, { recursive: true, force: true });
 const injectedRm = (d) => rmSync(d, { recursive: true, force: true });
 const noopRm = () => {};
 // registered-husk seams
-const gitRmReal = (_main, d) => rmSync(d, { recursive: true, force: true });
+// Stands in for `git worktree remove --force --force`: dir + admin folder go together.
+const gitRmReal = (main, d) => {
+  rmSync(d, { recursive: true, force: true });
+  rmSync(join(main, '.git', 'worktrees'), { recursive: true, force: true });
+};
+// A fake admin folder `<main>/.git/worktrees/<name>` whose gitdir file points at `<dir>/.git`
+// (plan 6940). `stamp` undefined = no stamp file yet.
+function fakeAdmin(main, dir, { name = 'wt', stamp } = {}) {
+  const admin = join(main, '.git', 'worktrees', name);
+  mkdirSync(admin, { recursive: true });
+  writeFileSync(join(admin, 'gitdir'), join(dir, '.git').replace(/\\/g, '/') + '\n');
+  if (stamp !== undefined) setAdminStamp(admin, stamp);
+  return admin;
+}
+const setAdminStamp = (admin, stamp) =>
+  writeFileSync(join(admin, 'deferred-removal-stamp.json'), JSON.stringify({ stamp }));
+// A marker line written by hand, to stand in for records of other shapes.
+function writeRawEntry(main, fields) {
+  mkdirSync(join(main, '.scratch'), { recursive: true });
+  const e = { ts: new Date().toISOString(), slug: null, branch: null, reason: 'x', attempts: 0 };
+  writeFileSync(markerPath(main), JSON.stringify({ ...e, ...fields }) + '\n');
+}
 const gitRmNoop = () => {};
 
 test('recordDeferredRemoval appends a marker entry readDeferredEntries roundtrips', () => {
@@ -140,12 +169,16 @@ test('CONTAINMENT: an entry outside .claude/worktrees is refused and never remov
   }
 });
 
-test('RECREATED=LIVE: a registered dir newer than its entry is dropped moot, untouched', () => {
+test('RECREATED=LIVE: a registered dir whose admin folder lost the recorded stamp is dropped moot, untouched', () => {
   const main = freshMain();
   try {
     const dir = join(main, '.claude', 'worktrees', 'wt-recut');
     mkdirSync(dir, { recursive: true });
-    const e = recordDeferredRemoval(main, { dir });
+    const admin = fakeAdmin(main, dir);
+    recordDeferredRemoval(main, { dir });
+    // re-cut at the same path: a fresh admin folder, which never carries the stamp
+    rmSync(admin, { recursive: true, force: true });
+    fakeAdmin(main, dir);
     let attempts = 0;
     const res = sweepDeferredWorktrees(main, {
       registeredDirs: [dir],
@@ -155,35 +188,135 @@ test('RECREATED=LIVE: a registered dir newer than its entry is dropped moot, unt
       gitRemove: () => {
         attempts++;
       },
-      birthtimeOf: () => Date.parse(e.ts) + 60_000, // created a minute AFTER the deferral
     });
-    assert.equal(attempts, 0, 'a live (re-created) tree is never touched');
+    assert.equal(attempts, 0, 'a live (re-cut) tree is never touched');
     assert.ok(existsSync(dir));
     assert.equal(res.dropped.length, 1);
-    assert.match(res.dropped[0].why, /recreated since deferral/);
+    assert.match(res.dropped[0].why, /not the copy this deferral was written for/);
   } finally {
     rmMain(main);
   }
 });
 
-test('registered HUSK (older than its entry) is removed via the git primitive', () => {
-  // The common deferred case: the failed `git worktree remove` left the admin entry, so
-  // the dir is still registered — it must be swept via git, not dropped as "live".
+test('a different stamp in the admin folder is dropped, never removed', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-other-stamp');
+    mkdirSync(dir, { recursive: true });
+    const admin = fakeAdmin(main, dir, { stamp: 'aaa' });
+    recordDeferredRemoval(main, { dir });
+    setAdminStamp(admin, 'bbb');
+    const res = sweepDeferredWorktrees(main, {
+      registeredDirs: [dir],
+      remove: () => assert.fail('never'),
+      gitRemove: () => assert.fail('never'),
+    });
+    assert.equal(res.dropped.length, 1);
+    assert.ok(existsSync(dir));
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('a record with stamp:null (no admin folder when recorded) on a registered dir is dropped, never removed', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-null-stamp');
+    mkdirSync(dir, { recursive: true });
+    const e = recordDeferredRemoval(main, { dir }); // no admin folder yet
+    assert.equal(e.stamp, null);
+    fakeAdmin(main, dir, { stamp: 'zzz' }); // a copy registered since
+    const res = sweepDeferredWorktrees(main, {
+      registeredDirs: [dir],
+      remove: () => assert.fail('never'),
+      gitRemove: () => assert.fail('never'),
+    });
+    assert.equal(res.dropped.length, 1);
+    assert.match(res.dropped[0].why, /not the copy this deferral was written for/);
+    assert.ok(existsSync(dir));
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('a record with no stamp key (written before plan 6940) on a registered dir is kept, no removal attempt', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-old-record');
+    mkdirSync(dir, { recursive: true });
+    fakeAdmin(main, dir, { stamp: 'zzz' });
+    writeRawEntry(main, { dir });
+    const res = sweepDeferredWorktrees(main, {
+      registeredDirs: [dir],
+      remove: () => assert.fail('never'),
+      gitRemove: () => assert.fail('never'),
+    });
+    assert.equal(res.kept.length, 1);
+    assert.equal(res.kept[0].attempts, 0);
+    assert.equal(res.dropped.length, 0);
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('a registered dir whose admin folder cannot be found is kept, no removal attempt', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-no-admin');
+    mkdirSync(dir, { recursive: true });
+    const admin = fakeAdmin(main, dir);
+    recordDeferredRemoval(main, { dir });
+    rmSync(admin, { recursive: true, force: true });
+    const res = sweepDeferredWorktrees(main, {
+      registeredDirs: [dir],
+      remove: () => assert.fail('never'),
+      gitRemove: () => assert.fail('never'),
+    });
+    assert.equal(res.kept.length, 1);
+    assert.equal(res.dropped.length, 0);
+    assert.ok(existsSync(dir));
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('a repeated recordDeferredRemoval for the same copy records the same stamp', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-twice');
+    mkdirSync(dir, { recursive: true });
+    fakeAdmin(main, dir);
+    const a = recordDeferredRemoval(main, { dir });
+    const b = recordDeferredRemoval(main, { dir });
+    assert.equal(typeof a.stamp, 'string');
+    assert.equal(a.stamp, b.stamp);
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('registered HUSK (admin folder carries the recorded stamp) is removed via ONE git primitive call', () => {
+  // The armed-link deferral: teardown skipped git's removal, so the copy is still registered.
   const main = freshMain();
   try {
     const dir = join(main, '.claude', 'worktrees', 'wt-husk');
     mkdirSync(dir, { recursive: true });
-    const e = recordDeferredRemoval(main, { dir });
+    fakeAdmin(main, dir);
+    recordDeferredRemoval(main, { dir });
     let forcedRemoves = 0;
+    let gitCalls = 0;
     const res = sweepDeferredWorktrees(main, {
       registeredDirs: [dir],
       remove: () => {
         forcedRemoves++; // must NOT be used for a registered dir
       },
-      gitRemove: gitRmReal,
-      birthtimeOf: () => Date.parse(e.ts) - 60_000, // predates the deferral → same old tree
+      gitRemove: (m, d) => {
+        gitCalls++;
+        gitRmReal(m, d);
+      },
     });
     assert.equal(forcedRemoves, 0, 'registered husks go through git worktree remove only');
+    assert.equal(gitCalls, 1);
     assert.equal(res.swept.length, 1);
     assert.ok(!existsSync(dir));
     assert.ok(!existsSync(markerPath(main)));
@@ -192,12 +325,89 @@ test('registered HUSK (older than its entry) is removed via the git primitive', 
   }
 });
 
+test('one-entry removal: dir gone but its admin folder stays, git removes that entry once more and no other', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-left-admin');
+    const other = join(main, '.claude', 'worktrees', 'wt-other-gone');
+    mkdirSync(dir, { recursive: true });
+    fakeAdmin(main, dir, { name: 'a' });
+    const otherAdmin = fakeAdmin(main, other, { name: 'b' }); // folder gone, still registered
+    recordDeferredRemoval(main, { dir });
+    const calls = [];
+    sweepDeferredWorktrees(main, {
+      registeredDirs: [dir],
+      gitRemove: (m, d) => {
+        calls.push(d);
+        if (calls.length === 1)
+          rmSync(d, { recursive: true, force: true }); // admin folder survives
+        else rmSync(join(m, '.git', 'worktrees', 'a'), { recursive: true, force: true });
+      },
+    });
+    assert.equal(calls.length, 2, 'the per-path removal runs once more for the same path');
+    assert.equal(calls[0], calls[1]);
+    assert.ok(existsSync(otherAdmin), 'no global prune: another registration is left in place');
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('an unregistered path whose admin folder exists at loop time is judged by the stamp rules, not force-removed', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-late-reg');
+    mkdirSync(dir, { recursive: true });
+    recordDeferredRemoval(main, { dir }); // stamp:null
+    fakeAdmin(main, dir); // a copy registered after the start-of-run list was read
+    const res = sweepDeferredWorktrees(main, {
+      registeredDirs: [], // the snapshot called it unregistered
+      remove: () => assert.fail('a live copy must not reach the forced removal'),
+      gitRemove: () => assert.fail('never'),
+    });
+    assert.equal(res.dropped.length, 1);
+    assert.ok(existsSync(dir));
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('real git: a copy re-cut at the deferred path straight after its removal survives the sweep', () => {
+  const base = mkdtempSync(join(tmpdir(), 'sweep-6940-'));
+  const git = (cwd, ...args) =>
+    execFileSync('git', args, { cwd, stdio: 'pipe', env: { ...process.env, ...GIT_IDENT } });
+  try {
+    const main = join(base, 'main');
+    mkdirSync(main);
+    git(main, 'init', '-q', '-b', 'master');
+    writeFileSync(join(main, 'f.txt'), 'x');
+    git(main, 'add', '.');
+    git(main, 'commit', '-q', '-m', 'init');
+    const dir = join(main, '.claude', 'worktrees', 'wt-real');
+    git(main, 'worktree', 'add', '-q', '-b', 'b-real', dir);
+    recordDeferredRemoval(main, { dir, branch: null });
+    // the removal and the re-cut, well inside two seconds
+    git(main, 'worktree', 'remove', '--force', '--force', dir);
+    git(main, 'worktree', 'add', '-q', '-b', 'b-real2', dir);
+    const res = sweepDeferredWorktrees(main, {
+      remove: () => assert.fail('never'),
+      gitRemove: () => assert.fail('never'),
+    });
+    assert.ok(existsSync(join(dir, 'f.txt')), 'the re-cut copy is still on disk');
+    assert.match(git(main, 'worktree', 'list', '--porcelain').toString(), /wt-real/);
+    assert.equal(res.dropped.length, 1);
+    assert.equal(readDeferredEntries(main).length, 0, 'its record is dropped');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test('registered husk still locked: kept with attempts+1, ONE git attempt', () => {
   const main = freshMain();
   try {
     const dir = join(main, '.claude', 'worktrees', 'wt-husk-locked');
     mkdirSync(dir, { recursive: true });
-    const e = recordDeferredRemoval(main, { dir });
+    fakeAdmin(main, dir);
+    recordDeferredRemoval(main, { dir });
     let gitAttempts = 0;
     const res = sweepDeferredWorktrees(main, {
       registeredDirs: [dir],
@@ -205,7 +415,6 @@ test('registered husk still locked: kept with attempts+1, ONE git attempt', () =
       gitRemove: () => {
         gitAttempts++; // locked: the git remove runs but the dir survives
       },
-      birthtimeOf: () => Date.parse(e.ts) - 60_000,
       now: () => '2026-07-21T12:00:00.000Z',
     });
     assert.equal(gitAttempts, 1, 'exactly one attempt per entry per invocation — no storm');
@@ -215,32 +424,6 @@ test('registered husk still locked: kept with attempts+1, ONE git attempt', () =
     const persisted = readDeferredEntries(main);
     assert.equal(persisted.length, 1);
     assert.equal(persisted[0].attempts, 1);
-  } finally {
-    rmMain(main);
-  }
-});
-
-test('UNKNOWN age on a registered dir: kept untouched, no attempt', () => {
-  const main = freshMain();
-  try {
-    const dir = join(main, '.claude', 'worktrees', 'wt-noage');
-    mkdirSync(dir, { recursive: true });
-    recordDeferredRemoval(main, { dir });
-    let attempts = 0;
-    const res = sweepDeferredWorktrees(main, {
-      registeredDirs: [dir],
-      remove: () => {
-        attempts++;
-      },
-      gitRemove: () => {
-        attempts++;
-      },
-      birthtimeOf: () => null,
-    });
-    assert.equal(attempts, 0);
-    assert.ok(existsSync(dir));
-    assert.equal(res.kept.length, 1);
-    assert.equal(res.kept[0].attempts, 0, 'no attempt was made, so none is counted');
   } finally {
     rmMain(main);
   }
@@ -671,14 +854,14 @@ test('plan 3238: the retry also fires on the registered-husk gitRemove success p
   try {
     const dir = join(main, '.claude', 'worktrees', 'wt-husk-branch');
     mkdirSync(dir, { recursive: true });
-    const e = recordDeferredRemoval(main, { dir, slug: 'plan-h', branch: 'worktree-plan-h' });
+    fakeAdmin(main, dir);
+    recordDeferredRemoval(main, { dir, slug: 'plan-h', branch: 'worktree-plan-h' });
     let stillExists = true;
     let deleteCalls = 0;
     const res = sweepDeferredWorktrees(main, {
       registeredDirs: [dir],
       remove: () => assert.fail('registered husks go through gitRemove only'),
       gitRemove: gitRmReal,
-      birthtimeOf: () => Date.parse(e.ts) - 60_000, // predates the deferral → the same old husk
       branchExists: () => stillExists,
       branchMergedToOriginMaster: () => true,
       deleteBranch: () => {
@@ -710,7 +893,8 @@ test('plan 3238: a registered husk does NOT self-block on its own pre-removal po
   try {
     const dir = join(main, '.claude', 'worktrees', 'wt-self-block');
     mkdirSync(dir, { recursive: true });
-    const e = recordDeferredRemoval(main, { dir, slug: 'plan-s', branch: 'worktree-plan-s' });
+    fakeAdmin(main, dir);
+    recordDeferredRemoval(main, { dir, slug: 'plan-s', branch: 'worktree-plan-s' });
     let stillExists = true;
     let deleteCalls = 0;
     const res = sweepDeferredWorktrees(main, {
@@ -720,7 +904,6 @@ test('plan 3238: a registered husk does NOT self-block on its own pre-removal po
       porcelainEntriesAfter: [], // gitRemove cleared dir + registration together
       remove: () => assert.fail('registered husks go through gitRemove only'),
       gitRemove: gitRmReal,
-      birthtimeOf: () => Date.parse(e.ts) - 60_000, // predates the deferral → the old husk
       branchExists: () => stillExists,
       branchMergedToOriginMaster: () => true,
       deleteBranch: () => {
@@ -787,7 +970,8 @@ test('plan 3238: own-row exclusion is path-scoped — a sibling on the same bran
     const dir = join(main, '.claude', 'worktrees', 'wt-both');
     const sibling = join(main, '.claude', 'worktrees', 'wt-both-sibling');
     mkdirSync(dir, { recursive: true });
-    const e = recordDeferredRemoval(main, { dir, slug: 'plan-b', branch: 'worktree-plan-b' });
+    fakeAdmin(main, dir);
+    recordDeferredRemoval(main, { dir, slug: 'plan-b', branch: 'worktree-plan-b' });
     let deleteCalls = 0;
     const res = sweepDeferredWorktrees(main, {
       porcelainEntries: [
@@ -797,7 +981,6 @@ test('plan 3238: own-row exclusion is path-scoped — a sibling on the same bran
       porcelainEntriesAfter: [{ path: sibling, branch: 'worktree-plan-b', prunable: false }],
       remove: () => assert.fail('registered husks go through gitRemove only'),
       gitRemove: gitRmReal,
-      birthtimeOf: () => Date.parse(e.ts) - 60_000,
       branchExists: () => true,
       branchMergedToOriginMaster: () => {
         assert.fail('a branch live in a sibling worktree must not reach the merged-ness check');
@@ -916,4 +1099,275 @@ test('plan 3238: describeBranchLeft names the branch, the reason, and the audit 
   assert.match(s, /worktree-plan-q/);
   assert.match(s, /not an ancestor of local origin\/master/);
   assert.match(s, /reconcile-worktree-branches\.mjs/);
+});
+
+// ---- plan 5921: a cloud-landed-reap entry is retried through the detached child ----
+test('5921: a cloud-landed-reap entry goes through the detached seam; a teardown entry stays inline', () => {
+  const main = freshMain();
+  try {
+    const reap = join(main, '.claude', 'worktrees', 'wt-reap');
+    const tear = join(main, '.claude', 'worktrees', 'wt-tear');
+    mkdirSync(reap);
+    mkdirSync(tear);
+    recordDeferredRemoval(main, {
+      dir: reap,
+      slug: 'reap',
+      branch: 'worktree-reap',
+      reason: 'cloud-landed-reap',
+    });
+    recordDeferredRemoval(main, { dir: tear, slug: 'tear' });
+    const spawned = [],
+      removed = [];
+    const res = sweepDeferredWorktrees(main, {
+      registeredDirs: [],
+      remove: (d) => {
+        removed.push(d);
+        injectedRm(d);
+      },
+      spawnReapRemoval: (m, t) => {
+        spawned.push([m, t]);
+        return { status: 'spawned', pid: 4242 };
+      },
+    });
+    assert.deepEqual(removed, [resolve(tear)], 'teardown entry keeps the inline one attempt');
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0][0], main);
+    assert.deepEqual(spawned[0][1], { dir: resolve(reap), slug: 'reap', branch: 'worktree-reap' });
+    assert.equal(existsSync(reap), true, 'the sweep itself deletes nothing for a reap entry');
+    assert.equal(res.kept.length, 1);
+    assert.equal(res.kept[0].attempts, 1);
+    assert.equal(res.kept[0].detached.pid, 4242);
+    const persisted = readDeferredEntries(main);
+    assert.equal(persisted.length, 1, 'the reap entry stays in the marker until its dir is gone');
+    assert.equal(persisted[0].reason, 'cloud-landed-reap');
+    assert.equal('detached' in persisted[0], false, 'the report-only field is never persisted');
+    // Once the child has removed the dir, the next sweep drops the entry as already-gone.
+    injectedRm(reap);
+    const next = sweepDeferredWorktrees(main, {
+      registeredDirs: [],
+      spawnReapRemoval: () => assert.fail('no spawn'),
+    });
+    assert.equal(next.dropped[0].why, 'already-gone');
+    assert.equal(readDeferredEntries(main).length, 0);
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('5921: a registered cloud-landed-reap husk is detached too, never gitRemove-d inline', () => {
+  const main = freshMain();
+  try {
+    const reap = join(main, '.claude', 'worktrees', 'wt-reg');
+    mkdirSync(reap);
+    recordDeferredRemoval(main, { dir: reap, slug: 'reg', reason: 'cloud-landed-reap' });
+    const spawned = [];
+    const res = sweepDeferredWorktrees(main, {
+      registeredDirs: [reap],
+      gitRemove: () => assert.fail('registered reap entry must not be removed inline'),
+      spawnReapRemoval: (_m, t) => (spawned.push(t), { status: 'in-flight', pid: 7 }),
+    });
+    assert.equal(spawned.length, 1);
+    assert.equal(res.kept.length, 1);
+    assert.equal(res.kept[0].attempts, 0, 'an in-flight skip is not an attempt');
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('5921: a failed detached spawn keeps the entry with one more attempt', () => {
+  const main = freshMain();
+  try {
+    const reap = join(main, '.claude', 'worktrees', 'wt-fail');
+    mkdirSync(reap);
+    recordDeferredRemoval(main, { dir: reap, reason: 'cloud-landed-reap' });
+    const res = sweepDeferredWorktrees(main, {
+      registeredDirs: [],
+      spawnReapRemoval: () => {
+        throw new Error('EAGAIN');
+      },
+    });
+    assert.equal(res.kept.length, 1);
+    assert.equal(res.kept[0].attempts, 1);
+    assert.equal(res.kept[0].detached, undefined);
+    const dry = sweepDeferredWorktrees(main, {
+      registeredDirs: [],
+      dry: true,
+      spawnReapRemoval: () => assert.fail('dry spawns nothing'),
+    });
+    assert.equal(dry.kept.length, 1);
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('5921 r1: a registered cloud-landed-reap husk with unknown birthtime is still detached', () => {
+  const main = freshMain();
+  try {
+    const reap = join(main, '.claude', 'worktrees', 'wt-nobirth');
+    mkdirSync(reap);
+    recordDeferredRemoval(main, { dir: reap, reason: 'cloud-landed-reap' });
+    const spawned = [];
+    sweepDeferredWorktrees(main, {
+      registeredDirs: [reap],
+      spawnReapRemoval: (_m, t) => (spawned.push(t), { status: 'spawned', pid: 1 }),
+    });
+    assert.equal(spawned.length, 1, 'the child re-runs the full reaper recheck, so no age gate');
+  } finally {
+    rmMain(main);
+  }
+});
+
+// plan 6579: defaultRemove arms the two-level link guard before any deleter, through a real fixture.
+test('defaultRemove (6579): a tree with a link at shared/node_modules is removed and the target survives', () => {
+  const base = mkdtempSync(join(tmpdir(), 'sweep-6579-'));
+  try {
+    const victim = join(base, 'victim');
+    mkdirSync(join(victim, 'sub'), { recursive: true });
+    writeFileSync(join(victim, 'package.json'), '{}');
+    const tree = join(base, 'tree');
+    mkdirSync(join(tree, 'shared'), { recursive: true });
+    writeFileSync(join(tree, 'shared', 'index.ts'), 'x');
+    symlinkSync(victim, join(tree, 'shared', 'node_modules'), 'junction');
+    defaultRemove(tree);
+    assert.equal(existsSync(tree), false, 'the tree is gone');
+    assert.equal(existsSync(join(victim, 'package.json')), true, 'the link target survives');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// ---- plan 6940 review round 1 ----
+
+test('A: the second per-path removal is skipped when the admin folder left behind is a re-cut copy (no stamp)', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-recut-between');
+    mkdirSync(dir, { recursive: true });
+    fakeAdmin(main, dir, { name: 'a' });
+    recordDeferredRemoval(main, { dir });
+    let calls = 0;
+    sweepDeferredWorktrees(main, {
+      registeredDirs: [dir],
+      gitRemove: (m, d) => {
+        calls++;
+        rmSync(d, { recursive: true, force: true });
+        rmSync(join(m, '.git', 'worktrees', 'a'), { recursive: true, force: true });
+        fakeAdmin(m, d, { name: 'a' }); // another session re-cut the path: a fresh, unstamped admin folder
+      },
+    });
+    assert.equal(calls, 1, 'a re-cut copy is never removed by the second call');
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('B: a stamp file that exists but is corrupt, or has no string stamp, is kept untouched, never dropped', () => {
+  for (const body of ['not json {', '{}', '{"stamp":7}']) {
+    const main = freshMain();
+    try {
+      const dir = join(main, '.claude', 'worktrees', 'wt-bad-stamp');
+      mkdirSync(dir, { recursive: true });
+      const admin = fakeAdmin(main, dir);
+      recordDeferredRemoval(main, { dir });
+      writeFileSync(join(admin, 'deferred-removal-stamp.json'), body);
+      const res = sweepDeferredWorktrees(main, {
+        registeredDirs: [dir],
+        remove: () => assert.fail('never'),
+        gitRemove: () => assert.fail('never'),
+      });
+      assert.equal(res.kept.length, 1, body);
+      assert.equal(res.dropped.length, 0, body);
+      assert.equal(readDeferredEntries(main).length, 1, 'the record stays');
+    } finally {
+      rmMain(main);
+    }
+  }
+});
+
+test('B: a stamp file that cannot be read (a folder in its place) is kept untouched', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-unreadable-stamp');
+    mkdirSync(dir, { recursive: true });
+    const admin = fakeAdmin(main, dir);
+    recordDeferredRemoval(main, { dir });
+    rmSync(join(admin, 'deferred-removal-stamp.json'));
+    mkdirSync(join(admin, 'deferred-removal-stamp.json'));
+    const res = sweepDeferredWorktrees(main, {
+      registeredDirs: [dir],
+      remove: () => assert.fail('never'),
+      gitRemove: () => assert.fail('never'),
+    });
+    assert.equal(res.kept.length, 1);
+    assert.equal(res.dropped.length, 0);
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('C: a recording whose admin folders cannot be listed leaves the stamp key out (unknown, not null)', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-unlistable');
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(main, '.git'), { recursive: true });
+    writeFileSync(join(main, '.git', 'worktrees'), 'a file, not a folder');
+    const e = recordDeferredRemoval(main, { dir });
+    assert.ok(!('stamp' in e), 'unsure leaves the key out');
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('C: a recording where an admin folder gitdir cannot be read leaves the stamp key out', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-gitdir-unreadable');
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(main, '.git', 'worktrees', 'x', 'gitdir'), { recursive: true });
+    const e = recordDeferredRemoval(main, { dir });
+    assert.ok(!('stamp' in e));
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('C: an unregistered path is not force-removed while an admin folder gitdir cannot be read', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-unsure-unreg');
+    mkdirSync(dir, { recursive: true });
+    recordDeferredRemoval(main, { dir });
+    mkdirSync(join(main, '.git', 'worktrees', 'x', 'gitdir'), { recursive: true });
+    const res = sweepDeferredWorktrees(main, {
+      registeredDirs: [],
+      remove: () => assert.fail('an unreadable admin folder must not reach the forced removal'),
+      gitRemove: () => assert.fail('never'),
+    });
+    assert.equal(res.kept.length, 1);
+    assert.ok(existsSync(dir));
+    assert.equal(readDeferredEntries(main).length, 1);
+  } finally {
+    rmMain(main);
+  }
+});
+
+test('D: a repeated record for one dir takes the latest line stamp state (value, absent, or null)', () => {
+  const main = freshMain();
+  try {
+    const dir = join(main, '.claude', 'worktrees', 'wt-dedupe-stamp');
+    const line = (f) => JSON.stringify({ ts: 't', dir, attempts: 0, ...f });
+    const put = (...fs) => writeFileSync(markerPath(main), fs.map(line).join('\n') + '\n');
+    mkdirSync(join(main, '.scratch'), { recursive: true });
+    put({ stamp: 'a' }, { stamp: 'b' });
+    assert.equal(readDeferredEntries(main)[0].stamp, 'b');
+    put({ stamp: 'a' }, {});
+    assert.ok(!('stamp' in readDeferredEntries(main)[0]), 'later absent wins');
+    put({}, { stamp: 'b' });
+    assert.equal(readDeferredEntries(main)[0].stamp, 'b');
+    put({ stamp: 'a' }, { stamp: null });
+    assert.equal(readDeferredEntries(main)[0].stamp, null);
+  } finally {
+    rmMain(main);
+  }
 });

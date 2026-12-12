@@ -166,13 +166,14 @@ you took, inline or dispatched, in the journal entry:
 3. **Standard land gates and review**, exactly as any worktree session: the type-check, test and
    build gates the touched surface calls for. For an application- or tooling-source diff, run the
    session's default review lane — **`/gpt-review` on a local session** (the Workflow-driven
-   `/sonnet-review high` is the fallback when the codex transport fails) — fix significant findings,
+   `/claude-review high` is the fallback when the codex transport fails) — fix significant findings,
    and record with `node scripts/record-review.mjs …` carrying findings and dispositions.
    Dispositions follow the fix-now test ([`review.md`](review.md) § Disposition policy): `--fixed`
    is the default; a deferral names the clause that failed and routes per the severity floor. Fix
-   rounds follow [`review.md`](review.md) § Stopping rule — generate the must-fix-only brief with
-   `node scripts/review-fix-brief.mjs <slug> --round <n>` and dispatch it to a fresh worker; never
-   fix inline.
+   rounds follow [`review.md`](review.md) § Stopping rule — dispatch the must-fix-only brief
+   `gpt-review` wrote (`.scratch/gpt-review/<slug>/review-fix-brief.md`, plan 5738; on the Workflow
+   lane generate it with `node scripts/review-fix-brief.mjs <slug> --round <n>`) to a fresh worker;
+   never fix inline.
 
 4. **Land deterministically:** `node scripts/done-worktree.mjs <slug>` — NEVER the deploy flag, and
    never a detached `--wait`. Record the land in the journal (`plans_landed` and `pending_deploy`)
@@ -203,7 +204,8 @@ node scripts/claim-plan.mjs batch <id1> <id2> ... --slug <batch-slug> --dispatch
 
 The batch claim is all-or-release across every member's claim reference (one per member; see
 [`claims.md`](claims.md) § All-or-nothing for a multi-item claim). It stamps the batch folder's
-`batch.md` as `status: claimed` and writes its `manifest.json`. NEVER pass `--force` or `--stub-ok`.
+`batch.md` as `status: claimed`; each member's claim records the batch, which is the membership
+record (plan 5741 retired the `manifest.json` file). NEVER pass `--force` or `--stub-ok`.
 If the batch claim loses a race, fall back to a single-plan pick from `localOnly[]`. Then cut ONE
 worktree with `node scripts/cut-worktree.mjs <batch-slug>` and run the members back to back in it.
 

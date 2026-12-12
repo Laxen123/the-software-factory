@@ -12,6 +12,8 @@ function scanShell(command) {
   const spans = [];
   const pending = [];
   const expandingHeredocs = [];
+  const heredocs = [];
+  const commentRanges = [];
   const contexts = [];
   let quote = null;
   let start = 0;
@@ -60,6 +62,7 @@ function scanShell(command) {
     // Shell comments cannot introduce commands or heredoc openers.
     if (startsComment(c, i !== 0 && !/[\s;|&()]/.test(raw[i - 1]))) {
       const end = raw.indexOf('\n', i);
+      commentRanges.push({ from: i, to: end === -1 ? raw.length : end });
       blank(i, end === -1 ? raw.length : end);
       i = end === -1 ? raw.length : end;
       continue;
@@ -68,6 +71,7 @@ function scanShell(command) {
       const m = HEREDOC_OPENER_AT_RX.exec(raw.slice(i));
       if (m) {
         pending.push({
+          openerAt: i,
           tag: m[2] ?? m[3] ?? m[4] ?? m[5],
           strip: m[1] === '-',
           expands: m[5] !== undefined,
@@ -80,7 +84,7 @@ function scanShell(command) {
     if (c === '\n' || c === '\r') {
       separate(c === '\r' && raw[i + 1] === '\n' ? 2 : 1);
       while (pending.length) {
-        const { tag, strip, expands } = pending.shift();
+        const { openerAt, tag, strip, expands } = pending.shift();
         const bodyStart = i;
         let bodyEnd = i;
         while (i < raw.length) {
@@ -92,6 +96,7 @@ function scanShell(command) {
           bodyEnd = i;
         }
         if (expands) expandingHeredocs.push(raw.slice(bodyStart, bodyEnd));
+        heredocs.push({ openerAt, quotedTag: !expands, bodyStart, bodyEnd });
         blank(bodyStart, i, true);
         start = i;
       }
@@ -137,6 +142,8 @@ function scanShell(command) {
     scan: view,
     heredocView: heredocView.join(''),
     expandingHeredocs,
+    heredocs,
+    commentRanges,
   };
 }
 
@@ -165,13 +172,22 @@ export function stripQuotes(token) {
     : t;
 }
 
-// Quote-aware whitespace tokens; executable and option recognition use unquoted values.
-export function tokenize(segment) {
+// Quote-aware whitespace tokens with their offsets in the segment text (plan 6922): `start` is
+// the first character of the word, `end` the position after its last (a closing quote counts).
+// `tokenize` below is the same walk reduced to the values.
+function tokenizeSpans(segment) {
   const s = String(segment ?? '');
   const out = [];
   let cur = '';
   let started = false;
+  let from = 0;
+  let to = 0;
   let quote = null;
+  const begin = (i) => {
+    if (!started) from = i;
+    started = true;
+    to = i + 1;
+  };
   for (let i = 0; i < s.length; i += 1) {
     const c = s[i];
     if (c === '\\' && quote !== "'" && i + 1 < s.length) {
@@ -182,8 +198,13 @@ export function tokenize(segment) {
       }
     }
     if (quote) {
-      if (c === quote && s[i - 1] !== '\\') quote = null;
-      else cur += c;
+      if (c === quote && s[i - 1] !== '\\') {
+        quote = null;
+        to = i + 1;
+      } else {
+        cur += c;
+        to = i + 1;
+      }
       continue;
     }
     if (startsComment(c, started)) {
@@ -194,22 +215,27 @@ export function tokenize(segment) {
     }
     if (c === '"' || c === "'") {
       quote = c;
-      started = true;
+      begin(i);
       continue;
     }
     if (/\s/.test(c)) {
       if (started) {
-        out.push(cur);
+        out.push({ value: cur, start: from, end: to });
         cur = '';
         started = false;
       }
       continue;
     }
     cur += c;
-    started = true;
+    begin(i);
   }
-  if (started) out.push(cur);
+  if (started) out.push({ value: cur, start: from, end: to });
   return out;
+}
+
+// Quote-aware whitespace tokens; executable and option recognition use unquoted values.
+export function tokenize(segment) {
+  return tokenizeSpans(segment).map((t) => t.value);
 }
 
 const ENV_ASSIGN_RX = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -220,6 +246,10 @@ const LEADING_WRAPPERS = new Set([
   'command',
   'exec',
   'time',
+  'nice',
+  'ionice',
+  'setsid',
+  'stdbuf',
   ...ENV_WRAPPER_BASENAMES,
   'if',
   'while',
@@ -233,7 +263,27 @@ const LEADING_WRAPPERS = new Set([
   '!',
 ]);
 
-const WRAPPERS_WITH_FLAGS = new Set(['time', 'command', 'exec', 'nohup', ...ENV_WRAPPER_BASENAMES]);
+const WRAPPERS_WITH_FLAGS = new Set([
+  'time',
+  'command',
+  'exec',
+  'nohup',
+  'nice',
+  'ionice',
+  'setsid',
+  'stdbuf',
+  ...ENV_WRAPPER_BASENAMES,
+]);
+
+// Options that take the NEXT word as their value, per wrapper. `nice -5`, `ionice -c2` and
+// `stdbuf -oL` carry their value in the same word and need no entry.
+const WRAPPER_OWN_VALUE_FLAGS = {
+  nice: new Set(['-n', '--adjustment']),
+  ionice: new Set(['-c', '-n', '--class', '--classdata']),
+  stdbuf: new Set(['-i', '-o', '-e', '--input', '--output', '--error']),
+};
+const takesWrapperValue = (base, bare) =>
+  WRAPPER_VALUE_FLAGS.has(bare) || (WRAPPER_OWN_VALUE_FLAGS[base]?.has(bare) ?? false);
 
 const WRAPPER_VALUE_FLAGS = new Set([
   '-a',
@@ -252,7 +302,7 @@ const DURATION_MULTIPLIER = { '': 1, s: 1, m: 60, h: 3600, d: 86400 };
 
 const TIMEOUT_VALUE_FLAGS = new Set(['-k', '--kill-after', '-s', '--signal']);
 
-const NODE_BASENAMES = new Set(['node', 'node.exe']);
+export const NODE_BASENAMES = new Set(['node', 'node.exe']);
 export const GIT_BASENAMES = new Set(['git', 'git.exe']);
 
 const LAND_SCRIPT_RX = /(^|\/)done-worktree\.mjs$/;
@@ -272,42 +322,55 @@ export function durationToSeconds(token) {
   return n * DURATION_MULTIPLIER[suffix];
 }
 
-export function parseSegment(segment) {
-  const tokens = tokenize(segment);
-  let i = 0;
-  while (i < tokens.length && ENV_ASSIGN_RX.test(tokens[i])) i += 1;
-  while (i < tokens.length && LEADING_WRAPPERS.has(basenameOf(tokens[i]))) {
-    const wrapperBase = basenameOf(tokens[i]);
-    const takesFlags = WRAPPERS_WITH_FLAGS.has(wrapperBase);
+// Skip `timeout [flags] <duration>` at `i`; returns the index after it and the duration token.
+function skipTimeout(tokens, from) {
+  let i = from + 1;
+  while (i < tokens.length && tokens[i].startsWith('-')) {
+    const flag = tokens[i];
     i += 1;
-    if (takesFlags) {
+    const bare = flag.split('=')[0];
+    if (TIMEOUT_VALUE_FLAGS.has(bare) && !flag.includes('=') && i < tokens.length) i += 1;
+  }
+  if (i < tokens.length) return { next: i + 1, duration: tokens[i] };
+  return { next: i, duration: null };
+}
+
+const isTimeoutBase = (base) => base === 'timeout' || base === 'timeout.exe';
+
+// Leading assignments, then wrappers and `timeout` in ANY order (plan 6922: `timeout 600 env X=1
+// git push` and `env X=1 timeout 5 git push` both reach git). `timeoutRaw`/`timeoutSeconds` come
+// from the first `timeout`. `envChdir` is true when an `env` wrapper carries `-C` / `--chdir`.
+function parseTokens(tokens) {
+  let i = 0;
+  let timeoutRaw = null;
+  let timeoutSeconds = null;
+  let envChdir = false;
+  while (i < tokens.length && ENV_ASSIGN_RX.test(tokens[i])) i += 1;
+  while (i < tokens.length) {
+    const base = basenameOf(tokens[i]);
+    if (isTimeoutBase(base)) {
+      const { next, duration } = skipTimeout(tokens, i);
+      if (duration !== null && timeoutRaw === null) {
+        timeoutRaw = duration;
+        timeoutSeconds = durationToSeconds(duration);
+      }
+      i = next;
+      continue;
+    }
+    if (!LEADING_WRAPPERS.has(base)) break;
+    const isEnv = ENV_WRAPPER_BASENAMES.has(base);
+    i += 1;
+    if (WRAPPERS_WITH_FLAGS.has(base)) {
       while (i < tokens.length && tokens[i].startsWith('-')) {
         const flag = tokens[i];
         i += 1;
         const bare = flag.split('=')[0];
-        if (WRAPPER_VALUE_FLAGS.has(bare) && !flag.includes('=') && i < tokens.length) i += 1;
+        if (isEnv && (bare === '-C' || bare === '--chdir' || /^-C./.test(flag))) envChdir = true;
+        if (takesWrapperValue(base, bare) && !flag.includes('=') && i < tokens.length) i += 1;
       }
     }
-    if (ENV_WRAPPER_BASENAMES.has(wrapperBase)) {
+    if (isEnv) {
       while (i < tokens.length && ENV_ASSIGN_RX.test(tokens[i])) i += 1;
-    }
-  }
-
-  let timeoutRaw = null;
-  let timeoutSeconds = null;
-  const head = i < tokens.length ? basenameOf(tokens[i]) : '';
-  if (head === 'timeout' || head === 'timeout.exe') {
-    i += 1;
-    while (i < tokens.length && tokens[i].startsWith('-')) {
-      const flag = tokens[i];
-      i += 1;
-      const bare = flag.split('=')[0];
-      if (TIMEOUT_VALUE_FLAGS.has(bare) && !flag.includes('=') && i < tokens.length) i += 1;
-    }
-    if (i < tokens.length) {
-      timeoutRaw = tokens[i];
-      timeoutSeconds = durationToSeconds(tokens[i]);
-      i += 1;
     }
   }
 
@@ -318,10 +381,16 @@ export function parseSegment(segment) {
     argv0,
     argv0Base: basenameOf(argv0),
     args: tokens.slice(i + 1),
+    envChdir,
   };
 }
 
-const NODE_VALUE_FLAGS = new Set([
+export function parseSegment(segment) {
+  const { envChdir: _envChdir, ...parsed } = parseTokens(tokenize(segment));
+  return parsed;
+}
+
+export const NODE_VALUE_FLAGS = new Set([
   '-e',
   '--eval',
   '-p',
@@ -360,7 +429,37 @@ export function firstPositional(args, valueFlags) {
   return i === -1 ? '' : String(args[i] ?? '');
 }
 
-const NODE_INLINE_CODE_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+export const NODE_INLINE_CODE_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+
+const PYTHON = /^(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?$/;
+const PYTHON_VALUE_FLAGS = new Set(['-X', '-W', '--check-hash-based-pycs', '-c', '-m']);
+const PYTHON_INLINE_FLAGS = new Set(['-c', '-m']);
+const SHELL_VALUE_FLAGS = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file']);
+
+function interpreterScript(args, valueFlags, isInline) {
+  const index = firstPositionalIndex(args, valueFlags);
+  if (index === -1) return null;
+  for (let i = 0; i < index && args[i] !== '--'; i += 1) {
+    const flag = args[i].split('=')[0];
+    if (isInline(flag)) return null;
+    if (valueFlags.has(flag) && !args[i].includes('=')) i += 1;
+  }
+  return args[index];
+}
+
+export function invokedScript({ argv0, argv0Base, args }) {
+  if (/\.(?:py|sh|mjs)$/.test(argv0)) return argv0;
+  if (NODE_BASENAMES.has(argv0Base)) {
+    return interpreterScript(args, NODE_VALUE_FLAGS, (flag) => NODE_INLINE_CODE_FLAGS.has(flag));
+  }
+  if (PYTHON.test(argv0Base)) {
+    return interpreterScript(args, PYTHON_VALUE_FLAGS, (flag) => PYTHON_INLINE_FLAGS.has(flag));
+  }
+  if (isShellName(argv0Base)) {
+    return interpreterScript(args, SHELL_VALUE_FLAGS, (flag) => /^-[a-z]*c[a-z]*$/i.test(flag));
+  }
+  return null;
+}
 
 export function isLandInvocation(parsed) {
   if (!NODE_BASENAMES.has(parsed.argv0Base)) return false;
@@ -387,11 +486,19 @@ export function isPushSegment(parsed) {
   return firstPositional(parsed.args, GIT_VALUE_FLAGS) === 'push';
 }
 
-// Only the warn-only cloud-land predicates inspect executable nested text.
-// Shared spans deliberately keep quoted substitutions and shell arguments opaque.
-function nestedCommands(text, heredoc = false) {
+// Executable nested text inside a segment: the `$( )` and backtick bodies the shell runs even
+// from inside double quotes, with their offsets (`open` is the `$` or the backtick, `start` to
+// `end` the body, `close` the position after the closing character), and the quoted ranges seen
+// on the way (`from` to `to` is the inside of the quotes; `open: true` when never closed).
+// `balanced` is false when a quote or a substitution never closes. Shared spans deliberately keep
+// quoted substitutions and shell arguments opaque; the warn-only cloud-land predicates and the
+// judged text (plan 6922) read through here.
+function scanNested(text, heredoc = false) {
   const bodies = [];
+  const quotes = [];
+  let balanced = true;
   let quote = null;
+  let quoteFrom = 0;
   let wordStarted = false;
   for (let i = 0; i < text.length; i += 1) {
     const c = text[i];
@@ -408,7 +515,10 @@ function nestedCommands(text, heredoc = false) {
       continue;
     }
     if (quote === "'") {
-      if (c === "'") quote = null;
+      if (c === "'") {
+        quotes.push({ from: quoteFrom, to: i, q: quote });
+        quote = null;
+      }
       continue;
     }
     if (c === '`' || ((heredoc || quote === '"') && c === '$' && text[i + 1] === '(')) {
@@ -439,19 +549,35 @@ function nestedCommands(text, heredoc = false) {
         if (ch === ')' && --depth === 0) break;
       }
       if (end < text.length) {
-        bodies.push(text.slice(start, end));
+        bodies.push({ open: i, start, end, close: end + 1 });
         i = end;
         wordStarted = true;
+      } else {
+        balanced = false;
       }
       continue;
     }
     if (heredoc) continue;
     if (quote) {
-      if (c === quote) quote = null;
-    } else if (c === "'" || c === '"') quote = c;
+      if (c === quote) {
+        quotes.push({ from: quoteFrom, to: i, q: quote });
+        quote = null;
+      }
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      quoteFrom = i + 1;
+    }
     wordStarted = quote !== null || !/[\s;|&()]/.test(c);
   }
-  return bodies;
+  if (quote) {
+    quotes.push({ from: quoteFrom, to: text.length, q: quote, open: true });
+    balanced = false;
+  }
+  return { bodies, quotes, balanced };
+}
+
+function nestedCommands(text, heredoc = false) {
+  return scanNested(text, heredoc).bodies.map((b) => text.slice(b.start, b.end));
 }
 
 function commandMatches(command, predicate, depth = 0) {
@@ -467,7 +593,7 @@ function commandMatches(command, predicate, depth = 0) {
     if (predicate(parsed)) return true;
     if (depth >= 16) continue;
     const nested = nestedCommands(blankHeredocBodies(segment));
-    if (/^(?:bash|sh|zsh|dash)(?:\.exe)?$/.test(parsed.argv0Base)) {
+    if (isShellName(parsed.argv0Base)) {
       for (let i = 0; i + 1 < parsed.args.length; i += 1) {
         if (/^-[A-Za-z]*c[A-Za-z]*$/.test(parsed.args[i])) {
           nested.push(parsed.args[i + 1]);
@@ -497,4 +623,542 @@ export function isLandCommand(command) {
       ['enqueue', 'mark-in-land'].includes(parsed.args[idx + 1])
     );
   });
+}
+
+// ── plan 6581: escape phrase and git reader, shared by the command guards ───────────────────
+
+// Walk a git segment's ARGS (everything after argv0) past its own global options, collecting
+// EVERY `-C <path>` value seen IN ORDER (never just the last). Stops at the first positional
+// token, which is the git VERB. Returns `verbIndex: -1` when the segment carries no verb at all
+// (bare `git -C x` with nothing after it, or bare `git`).
+//
+// `-C` has no attached short form in real git (measured: `git -C"<path>" rev-parse` answers
+// `unknown option: -C<path>`, exit 129) — only the separate-token form below is real, so there
+// is no `-C<path>` case to also handle here.
+//
+// `cIndexes` (plan 6922) are the positions in ARGS of those `-C` values; scanGitPrefix keeps its
+// own two-field answer.
+function scanGitPrefixIndexes(args) {
+  const cIndexes = [];
+  let i = 0;
+  while (i < args.length) {
+    const t = String(args[i] ?? '');
+    if (!t.startsWith('-')) return { cIndexes, verbIndex: i };
+    const bare = t.split('=')[0];
+    if (bare === '-C') {
+      // `-C` is a separate-token option in git's own grammar (never `-C=<path>`); an
+      // attached-looking `-C=x` has no value token to skip and is left as an unresolvable
+      // flag rather than mis-consuming the next real token.
+      if (!t.includes('=') && i + 1 < args.length) {
+        cIndexes.push(i + 1);
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (GIT_VALUE_FLAGS.has(bare) && !t.includes('=') && i + 1 < args.length) {
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return { cIndexes, verbIndex: -1 };
+}
+
+export function scanGitPrefix(args) {
+  const { cIndexes, verbIndex } = scanGitPrefixIndexes(args);
+  return { cPaths: cIndexes.map((k) => args[k]), verbIndex };
+}
+
+const AUTHORIZE_ESCAPE = 'DONE_WORKTREE_AUTHORIZED=1';
+const ESCAPE_CONTROL_WORDS = new Set([
+  'if',
+  'while',
+  'until',
+  'then',
+  'else',
+  'elif',
+  'do',
+  '{',
+  '(',
+  '!',
+]);
+
+// The single-call escape of the worktree and rebase guards. The phrase counts only when the
+// command text contains it AND one top-level command segment carries the exact token as an
+// assignment in front of its command word, or as an assignment after `env` / `export`. A phrase
+// inside a commit message, a comment, an `echo` argument or a longer value (`=10`) does not
+// count. It can only return true where the plain substring test is true, so it never widens.
+export function hasAuthorizeEscape(command) {
+  const text = String(command ?? '');
+  if (!text.includes(AUTHORIZE_ESCAPE)) return false;
+  for (const span of segmentSpans(text)) {
+    // `scan` blanks quoted text and comments, so a quoted or commented phrase is not read.
+    if (!span.scan.includes(AUTHORIZE_ESCAPE)) continue;
+    const tokens = tokenize(span.raw);
+    let i = 0;
+    for (;;) {
+      while (i < tokens.length && ESCAPE_CONTROL_WORDS.has(tokens[i])) i += 1;
+      let moved = false;
+      while (i < tokens.length && ENV_ASSIGN_RX.test(tokens[i])) {
+        if (tokens[i] === AUTHORIZE_ESCAPE) return true;
+        i += 1;
+        moved = true;
+      }
+      if (!moved) break;
+    }
+    // Plan 6922: step over `timeout [flags] <duration>` and the kernel's non-env wrappers
+    // (`nohup`, `command`, `exec`, `time`) in any order. The word after them is the command word,
+    // never an assignment, so the escape still counts only in front of the command word or
+    // after `env` / `export`.
+    while (i < tokens.length) {
+      const wrapperBase = basenameOf(tokens[i]);
+      if (isTimeoutBase(wrapperBase)) {
+        i = skipTimeout(tokens, i).next;
+      } else if (LEADING_WRAPPERS.has(wrapperBase) && !ENV_WRAPPER_BASENAMES.has(wrapperBase)) {
+        i += 1;
+        if (WRAPPERS_WITH_FLAGS.has(wrapperBase)) {
+          while (i < tokens.length && tokens[i].startsWith('-')) {
+            const flag = tokens[i];
+            i += 1;
+            const bare = flag.split('=')[0];
+            if (takesWrapperValue(wrapperBase, bare) && !flag.includes('=') && i < tokens.length)
+              i += 1;
+          }
+        }
+      } else break;
+    }
+    if (i >= tokens.length) continue;
+    const base = basenameOf(tokens[i]);
+    const isEnv = ENV_WRAPPER_BASENAMES.has(base);
+    if (!isEnv && base !== 'export') continue;
+    i += 1;
+    while (i < tokens.length && tokens[i].startsWith('-')) {
+      const flag = tokens[i];
+      i += 1;
+      const bare = flag.split('=')[0];
+      if (isEnv && WRAPPER_VALUE_FLAGS.has(bare) && !flag.includes('=') && i < tokens.length)
+        i += 1;
+    }
+    for (; i < tokens.length; i += 1) {
+      if (!ENV_ASSIGN_RX.test(tokens[i])) {
+        if (isEnv) break;
+        continue;
+      }
+      if (tokens[i] === AUTHORIZE_ESCAPE) return true;
+    }
+  }
+  return false;
+}
+
+const GIT_KIND_RANK = { none: 0, 'push-bare': 1, 'push-master': 2, merge: 3 };
+
+function gitVerbOf(parsed) {
+  const base = parsed.argv0Base;
+  if (GIT_BASENAMES.has(base)) {
+    const { verbIndex } = scanGitPrefix(parsed.args);
+    if (verbIndex === -1) return null;
+    // The shell drops a backslash in front of a letter, so `git me\rge` runs `git merge`.
+    return {
+      verb: String(parsed.args[verbIndex] ?? '').replace(/\\/g, ''),
+      rest: parsed.args.slice(verbIndex + 1),
+    };
+  }
+  const m = /^git-(.+?)(?:\.exe)?$/.exec(base);
+  return m ? { verb: m[1], rest: parsed.args } : null;
+}
+
+const isMergeVerb = (verb) =>
+  verb === 'merge' || (verb.startsWith('merge-') && verb !== 'merge-base' && verb !== 'merge-tree');
+
+function pushDestinationIsMaster(token) {
+  const t = String(token ?? '').replace(/^\+/, '');
+  const dest = t.slice(t.lastIndexOf(':') + 1);
+  return dest === 'master' || dest === 'refs/heads/master';
+}
+
+// `git push` options that take a value as the NEXT word (an attached `--opt=value` takes none).
+const PUSH_VALUE_FLAGS = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
+
+// The words of a push after its options (plan 6922): the first is the remote, the rest are
+// refspecs. A word that is an option's value is neither.
+function pushPositionals(rest) {
+  const out = [];
+  let optionsEnded = false;
+  for (let i = 0; i < rest.length; i += 1) {
+    const t = String(rest[i] ?? '');
+    if (!optionsEnded && t === '--') {
+      optionsEnded = true;
+      continue;
+    }
+    if (!optionsEnded && t.startsWith('-')) {
+      if (PUSH_VALUE_FLAGS.has(t.split('=')[0]) && !t.includes('=')) i += 1;
+      continue;
+    }
+    out.push(t);
+  }
+  return out;
+}
+
+// What the top-level segments of a command do in git terms: the strongest of `merge`,
+// `push-master`, `push-bare` (a refspec-less push, or one naming only HEAD: it pushes master
+// only when the checkout is on master, which the caller reads) and `none`. Quoted text, heredoc
+// bodies and comments are not read. The push target is read by position (plan 6922): only the
+// refspecs after the remote can name master, never the remote itself. The bare rule mirrors
+// worktree-guard.sh's `_bare_push_targets_master` on purpose.
+export function gitCommandKind(command) {
+  let best = 'none';
+  for (const span of segmentSpans(command)) {
+    const found = gitVerbOf(parseSegment(span.raw));
+    if (!found) continue;
+    const { verb, rest } = found;
+    let kind = 'none';
+    if (isMergeVerb(verb)) {
+      kind = 'merge';
+    } else if (verb === 'push') {
+      const positional = pushPositionals(rest);
+      if (positional.slice(1).some((t) => pushDestinationIsMaster(t))) kind = 'push-master';
+      else if (
+        positional.length <= 1 ||
+        (positional.length === 2 && /^\+?HEAD$/.test(positional[1]))
+      ) {
+        kind = 'push-bare';
+      }
+    }
+    if (GIT_KIND_RANK[kind] > GIT_KIND_RANK[best]) best = kind;
+  }
+  return best;
+}
+
+// ── plan 6922: the text the shell will run ──────────────────────────────────────────────────
+// `judgedText` is the command as a guard should judge it: a plain `NAME=<absolute path>` at the
+// start of the same command is written out where a git call reads it (S3), and text no command
+// runs is blanked to spaces, newlines kept (S4). It reads only what the shell would read the same
+// way and leaves everything else as typed, so a guard that judges its output can only be less
+// strict about words that are provably text. A command word hidden in a variable, `eval` or a
+// nested shell stays out of reach; those commands also switch every blanking off.
+const MAX_JUDGE_DEPTH = 8;
+const SHELL_BASENAME_RX =
+  /^(?:bash|sh|zsh|dash|ksh|mksh|fish|csh|tcsh|ash|busybox|pwsh|powershell)(?:\.exe)?$/;
+
+// The one list of shells in the kernel: a command word that starts a shell.
+export const isShellName = (base) => SHELL_BASENAME_RX.test(String(base ?? ''));
+const TEXT_ONLY_COMMANDS = new Set(['echo', 'printf', 'cat', 'tee', 'grep']);
+const QUOTED_ARG_GIT_VERBS = new Set(['commit', 'tag', 'merge']);
+const LITERAL_UNQUOTED_RX = /^[A-Za-z0-9_./:+@,-]+$/;
+const LITERAL_QUOTED_RX = /^[A-Za-z0-9_./:+@, -]+$/;
+const REF_RX = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+const blankedLike = (text) => text.replace(/[^\r\n]/g, ' ');
+
+// The command word of every segment (`argv0`) and, apart, every word of every segment (`all`),
+// nested substitutions included.
+function commandWordsOf(text, depth = 0, out = { argv0: [], all: [], raws: [] }) {
+  if (depth > 16) {
+    out.argv0.push('?/?');
+    return out;
+  }
+  const scanned = scanShell(text);
+  for (const span of scanned.spans) {
+    out.argv0.push(parseSegment(span.raw).argv0);
+    out.all.push(...tokenize(span.raw));
+    out.raws.push(span.raw);
+    for (const body of scanNested(span.raw).bodies)
+      commandWordsOf(span.raw.slice(body.start, body.end), depth + 1, out);
+  }
+  for (const body of scanned.expandingHeredocs)
+    for (const nested of scanNested(body, true).bodies)
+      commandWordsOf(body.slice(nested.start, nested.end), depth + 1, out);
+  return out;
+}
+
+// Fail closed: a shell, `source` or `eval` named as ANY word of any segment (`nice -n 5 bash x`,
+// `sudo sh x`, `xargs bash`, `find . -exec sh {} \;`) may run a file the command wrote, so the
+// blanking switches off. It may over-trigger; that only means less blanking.
+const isShellWord = (word) => {
+  const base = basenameOf(word);
+  return isShellName(base) || base === 'source' || base === 'eval';
+};
+// A word is also read split on redirect and operator characters and on whitespace inside quotes,
+// so `sh<p.sh` and `env -S 'sh p.sh'` name `sh`.
+const hasShellWord = (word) =>
+  String(word)
+    .split(/[\s<>|&;()]+/)
+    .some(isShellWord);
+
+// Files this command writes (`>`, `>>`, `tee`): naming one again anywhere in the same command
+// may run what was just written, so the blanking switches off.
+function writtenFiles(spanRaws) {
+  const files = new Set();
+  const add = (f) => {
+    if (f && !f.startsWith('&') && !f.startsWith('/dev/')) files.add(f);
+  };
+  for (const raw of spanRaws) {
+    const tokens = tokenize(raw);
+    tokens.forEach((t, i) => {
+      // `[0-9&]*` before the `>` so `2&>file` and `2&>>file` count as written too.
+      const m = /^(?:[0-9&]*>>|[0-9&]*>\||[0-9&]*>&|[0-9&]*>)(.*)$/.exec(t);
+      if (!m) return;
+      const target = m[1] || tokens[i + 1];
+      // `>&2` and `>&-` name a descriptor, not a file.
+      if (!/^>&$|^\d*>&/.test(t) || !/^(?:\d+|-)$/.test(target ?? '')) add(target);
+    });
+    const parsed = parseSegment(raw);
+    if (parsed.argv0Base === 'tee') parsed.args.filter((a) => !a.startsWith('-')).forEach(add);
+  }
+  return files;
+}
+const isRiskyCommandWord = (word) =>
+  isShellWord(word) || basenameOf(word) === '.' || String(word).includes('/');
+
+// The value of `name = <value word>` as a literal, or null (rule S3 d). `known` holds the names
+// already written out.
+function literalValue(valueWord, known) {
+  let inner = valueWord;
+  let quote = '';
+  if (/^"[^"\\`]*"$/.test(valueWord)) {
+    quote = '"';
+    inner = valueWord.slice(1, -1);
+  } else if (/^'[^'\\`$]*'$/.test(valueWord)) {
+    quote = "'";
+    inner = valueWord.slice(1, -1);
+  } else if (/["'\\`]/.test(valueWord)) return null;
+  let failed = false;
+  const value = inner.replace(REF_RX, (_all, braced, bare) => {
+    const v = known.get(braced ?? bare);
+    if (v === undefined) failed = true;
+    return v ?? '';
+  });
+  if (failed || value === '') return null;
+  return (quote ? LITERAL_QUOTED_RX : LITERAL_UNQUOTED_RX).test(value) ? value : null;
+}
+
+// Rule S3 b: NAME is assigned exactly once (at `assignAt`), and every other appearance of NAME as
+// a word anywhere in the text is a `$NAME` or `${NAME}` reference.
+function nameUsedOnlyAsReference(raw, name, assignAt) {
+  const rx = new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`, 'g');
+  for (const m of raw.matchAll(rx)) {
+    if (m.index === assignAt) continue;
+    const before = raw[m.index - 1];
+    const after = raw[m.index + name.length];
+    if (before === '$' && raw[m.index - 2] !== '$') continue;
+    if (before === '{' && raw[m.index - 2] === '$' && after === '}') continue;
+    return false;
+  }
+  return true;
+}
+
+const ASSIGN_WORD_RX =
+  /(\s*)([A-Za-z_][A-Za-z0-9_]*)=("[^"\\`]*"|'[^'\\`]*'|[^\s"'\\`;&|<>()*?[~]*)(?=\s|$)/y;
+
+// The words of a segment made only of plain `NAME=value` words, or null.
+function assignmentWords(segmentText) {
+  const words = [];
+  let at = 0;
+  while (at < segmentText.length && segmentText.slice(at).trim() !== '') {
+    ASSIGN_WORD_RX.lastIndex = at;
+    const m = ASSIGN_WORD_RX.exec(segmentText);
+    if (!m) return null;
+    words.push({ name: m[2], value: m[3], nameAt: at + m[1].length });
+    at = ASSIGN_WORD_RX.lastIndex;
+  }
+  return words.length > 0 ? words : null;
+}
+
+// Rule S3 (a to d): the names a plain assignment at the very start of the command fixes to one
+// literal for the whole command. Rule e (an absolute path for a `-C` value) is checked where a
+// reference is written out.
+function leadingLiterals(raw, scanned, words) {
+  const literals = new Map();
+  if (words.some((w) => ['source', 'eval', '.'].includes(basenameOf(w)))) return literals;
+  const clean = raw.split('');
+  for (const { from, to } of scanned.commentRanges) {
+    for (let j = from; j < to; j += 1) clean[j] = ' ';
+  }
+  const text = clean.join('');
+  const spans = scanned.spans;
+  if (spans.length === 0 || text.slice(0, spans[0].start).trim() !== '') return literals;
+  for (let k = 0; k + 1 < spans.length; k += 1) {
+    const span = spans[k];
+    const assigns = assignmentWords(text.slice(span.start, span.end));
+    if (!assigns) break;
+    const gap = text.slice(span.end, spans[k + 1].start);
+    const sep = gap.trim();
+    if (!(sep === ';' || sep === '&&' || (sep === '' && /\n/.test(gap)))) break;
+    for (const word of assigns) {
+      const at = span.start + word.nameAt;
+      if (!nameUsedOnlyAsReference(raw, word.name, at)) continue;
+      const value = literalValue(word.value, literals);
+      if (value !== null) literals.set(word.name, value);
+    }
+  }
+  return literals;
+}
+
+// A word that is exactly `$NAME`, `${NAME}` or either in double quotes, written out; or null.
+function writeOutReference(word, isDirectory, literals) {
+  const m = /^(")?\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(")?$/.exec(word);
+  if (!m || Boolean(m[1]) !== Boolean(m[4])) return null;
+  const value = literals.get(m[2] ?? m[3]);
+  if (value === undefined) return null;
+  if (isDirectory && !/^(?:\/|[A-Za-z]:\/)/.test(value)) return null;
+  if (!m[1] && /\s/.test(value)) return null;
+  return m[1] ? `"${value}"` : value;
+}
+
+function applyEdits(text, edits) {
+  const sorted = edits.map((e, n) => ({ ...e, n })).sort((a, b) => a.start - b.start || a.n - b.n);
+  let out = '';
+  let at = 0;
+  for (const e of sorted) {
+    if (e.start < at) continue;
+    out += text.slice(at, e.start) + e.str;
+    at = e.end;
+  }
+  return out + text.slice(at);
+}
+
+// The text pieces of `ranges` that are not inside a kept substitution.
+function blankPieces(ranges, keeps) {
+  const pieces = [];
+  for (const r of ranges) {
+    let at = r.from;
+    for (const k of keeps.filter((x) => x.open >= r.from && x.close <= r.to)) {
+      if (k.open > at) pieces.push([at, k.open]);
+      at = k.close;
+    }
+    if (r.to > at) pieces.push([at, r.to]);
+  }
+  return pieces;
+}
+
+function judgeRegion(text, env, depth) {
+  if (depth > MAX_JUDGE_DEPTH) return text;
+  const scanned = scanShell(text);
+  const edits = [];
+  for (const { from, to } of scanned.commentRanges)
+    edits.push({ start: from, end: to, str: blankedLike(text.slice(from, to)) });
+  const spans = scanned.spans;
+  const followedByPipe = (k) => {
+    const gap = scanned.scan.slice(spans[k].end, spans[k + 1] ? spans[k + 1].start : text.length);
+    return /^\s*\|(?!\|)/.test(gap);
+  };
+  const parsedOf = spans.map((span) => parseSegment(span.raw));
+  for (const h of scanned.heredocs) {
+    const k = spans.findIndex((s) => s.start <= h.openerAt && h.openerAt < s.end);
+    if (k === -1 || !env.blankOk || !h.quotedTag || followedByPipe(k)) continue;
+    if (!['cat', 'tee'].includes(parsedOf[k].argv0Base)) continue;
+    edits.push({
+      start: h.bodyStart,
+      end: h.bodyEnd,
+      str: blankedLike(text.slice(h.bodyStart, h.bodyEnd)),
+    });
+  }
+  spans.forEach((span, k) => {
+    const parsed = parsedOf[k];
+    const nested = scanNested(span.raw);
+    // The quotes of a here-document tag (`<<'EOF'`) are syntax, not text.
+    nested.quotes = nested.quotes.filter((q) => !/<<-?\s*\\?$/.test(span.raw.slice(0, q.from - 1)));
+    const tokens = tokenizeSpans(span.raw);
+    const argv0At = tokens.length - 1 - parsed.args.length;
+    const isGit = GIT_BASENAMES.has(parsed.argv0Base);
+    const gitScan = isGit ? scanGitPrefixIndexes(parsed.args) : null;
+    const verb = gitScan && gitScan.verbIndex !== -1 ? parsed.args[gitScan.verbIndex] : null;
+    // S4 b and c: quoted text of a segment that only prints or writes text.
+    const blanks = [];
+    let quoteRanges = null;
+    if (env.blankOk && !followedByPipe(k)) {
+      if (TEXT_ONLY_COMMANDS.has(parsed.argv0Base)) quoteRanges = nested.quotes;
+      else if (isGit && verb !== null && QUOTED_ARG_GIT_VERBS.has(verb.replace(/\\/g, ''))) {
+        const verbEnd = tokens[argv0At + 1 + gitScan.verbIndex].end;
+        quoteRanges = nested.quotes.filter((q) => q.from > verbEnd);
+      }
+    }
+    if (quoteRanges && quoteRanges.length > 0 && nested.balanced) {
+      const pieces = blankPieces(quoteRanges, nested.bodies);
+      // Blank only what the shell scanner also reads as quoted text.
+      const agrees = pieces.every(([a, b]) => {
+        for (let j = a; j < b; j += 1) {
+          if (!/\s/.test(span.raw[j]) && !/\s/.test(scanned.scan[span.start + j])) return false;
+        }
+        return true;
+      });
+      if (agrees) {
+        for (const [a, b] of pieces) {
+          blanks.push([a, b]);
+          edits.push({
+            start: span.start + a,
+            end: span.start + b,
+            str: blankedLike(span.raw.slice(a, b)),
+          });
+        }
+      }
+    }
+    // S3: a safe variable standing as a whole word in a git call is written out.
+    if (isGit && env.literals.size > 0) {
+      const targets = [
+        ...gitScan.cIndexes.map((ai) => ({ ai, isDirectory: true })),
+        ...(gitScan.verbIndex === -1
+          ? []
+          : parsed.args
+              .map((_a, ai) => ai)
+              .filter((ai) => ai > gitScan.verbIndex)
+              .map((ai) => ({ ai, isDirectory: false }))),
+      ];
+      for (const { ai, isDirectory } of targets) {
+        const token = tokens[argv0At + 1 + ai];
+        if (blanks.some(([a, b]) => a < token.end && token.start < b)) continue;
+        const replacement = writeOutReference(
+          span.raw.slice(token.start, token.end),
+          isDirectory,
+          env.literals,
+        );
+        if (replacement !== null) {
+          edits.push({
+            start: span.start + token.start,
+            end: span.start + token.end,
+            str: replacement,
+          });
+        }
+      }
+    }
+    // Substitutions the shell runs from inside double quotes or backticks are judged on their own.
+    for (const body of nested.bodies) {
+      const inner = span.raw.slice(body.start, body.end);
+      const judged = judgeRegion(inner, env, depth + 1);
+      if (judged !== inner) {
+        edits.push({ start: span.start + body.start, end: span.start + body.end, str: judged });
+      }
+    }
+  });
+  return applyEdits(text, edits);
+}
+
+export function judgedText(command) {
+  const raw = String(command ?? '');
+  const words = commandWordsOf(raw);
+  const scanned = scanShell(raw);
+  // Compared with quotes and backslashes taken out, so `./p\.sh` and `./"p".sh` name `p.sh`.
+  const unquote = (text) => text.replace(/["'\\]/g, '');
+  const unquoted = unquote(raw);
+  // Fail closed on spellings `unquote` cannot fold: ANSI-C `$'...'`, locale `$"..."` and a
+  // backslash-newline continuation can each spell a written file or a shell word another way.
+  const blankOk =
+    !/\$['"]|\\\r?\n/.test(raw) &&
+    !words.argv0.some(isRiskyCommandWord) &&
+    !words.all.some(hasShellWord) &&
+    ![...writtenFiles(words.raws)].some((f) => unquoted.split(unquote(f)).length > 2);
+  return judgeRegion(raw, { blankOk, literals: leadingLiterals(raw, scanned, words.argv0) }, 0);
+}
+
+// True when a top-level segment runs a git merge or push through `env -C <dir>` or
+// `env --chdir <dir>` (plan 6922, S5): the directory of such a call is not read.
+export function envChdirGitCall(command) {
+  for (const span of segmentSpans(command)) {
+    const parsed = parseTokens(tokenize(span.raw));
+    if (!parsed.envChdir) continue;
+    const found = gitVerbOf(parsed);
+    if (found && (found.verb === 'push' || isMergeVerb(found.verb))) return true;
+  }
+  return false;
 }

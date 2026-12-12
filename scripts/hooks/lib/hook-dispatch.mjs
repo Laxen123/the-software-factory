@@ -1,6 +1,7 @@
 // scripts/hooks/lib/hook-dispatch.mjs — the shared machinery of the two in-process hook
-// dispatchers (plan 4238): scripts/hooks/pretool-dispatch.mjs (PreToolUse guards) and
-// scripts/hooks/prompt-wiki-dispatch.mjs (UserPromptSubmit wiki loaders).
+// dispatchers (plan 4238): scripts/hooks/pretool-dispatch.mjs (PreToolUse guards) and, for
+// mergeOutcomes only, .codex/hooks/codex-context.mjs (plan 6111 moved the wiki prompt entry onto
+// scripts/hooks/lib/subject-index.mjs).
 //
 // A dispatcher holds a REGISTRY of { name, matcher?, if?, evaluate | load } entries. It runs
 // each entry whose own matcher (and optional condition) fits the payload, in registry order,

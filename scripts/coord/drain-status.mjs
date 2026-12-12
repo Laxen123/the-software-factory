@@ -4,9 +4,11 @@
 // THE PROBLEM THIS EXISTS FOR. Successful pushes to origin are the system's only channel for a
 // cloud drain's state — and that channel sits behind the very pre-push gate that can fail. A drain
 // whose push is gate-rejected is byte-identical, on every observability surface, to a drain that
-// never started: the ready-board renders its empty stake marker as "already-on-origin, hands off",
-// `deadSeedVerdict` counts toward declaring the marker a DEAD SEED (freeing the plan for a second
-// drain to redo the same work), and `wake-stalls` cannot see the session at all. Measured incident
+// never started: its branch stops moving, `deadSeedVerdict` stops counting it as live in-flight
+// work once its tip ages past the dead-seed threshold (so the drain's overlap check stops holding
+// back ready plans that touch the same files), and `wake-stalls` cannot see the session at all.
+// (Before plan 5741 R1 it also read as an "already-on-origin, hands off" stake marker on the
+// ready-board and freed the plan for a second drain; every run now claims first.) Measured incident
 // 2026-09-01 (plan 3595): 4 finished commits held ~3.5h behind a failing scripts-battery gate,
 // across two sessions and one human intervention, invisible to everything.
 // Full chain: output/reports/2026-09-01-drain-3595-stall-structural-root-cause.md.
@@ -15,14 +17,14 @@
 // the name of the gate that is rejecting it — onto its OWN branch, `claude/status/<slug>`. Three
 // design constraints shaped that, and each is load-bearing:
 //
-//   1. BRANCH-shaped, not `refs/drain-status/*`. An UNCLAIMED (no-PAT) drain is exactly
-//      the case that most needs this channel, and it can push nothing but ordinary branches — the
-//      sandbox proxy 403s `refs/coord/*` and `refs/claims/*`, and the PAT reroute that fixes that
+//   1. BRANCH-shaped, not `refs/drain-status/*`. An UNCLAIMED (no-PAT) drain (a path plan 5741
+//      R1 removed) was exactly the case that most needed this channel, and it could push nothing
+//      but ordinary branches — the sandbox proxy 403s `refs/coord/*` and `refs/claims/*`, and the PAT reroute that fixes that
 //      exists only when the PAT is provisioned. `refs/heads/*` is the one namespace it always has.
 //
 //   2. Its own namespace, NOT a status commit on the `claude/drain-<slug>` stake marker. On the
-//      unclaimed path the marker IS the work branch: `cut-worktree.mjs <slug> --adopt=claude/drain-
-//      <slug>` cuts from it and `done-worktree.mjs` merges it, so a status file committed there
+//      old unclaimed path (removed by plan 5741 R1) the marker WAS the work branch:
+//      `cut-worktree.mjs <slug> --adopt=claude/drain-<slug>` cuts from it and `done-worktree.mjs` merges it, so a status file committed there
 //      would ride into the landed master diff — on precisely the path the marker exists to serve.
 //      `claude/status/*` also deliberately does NOT match the `refs/heads/claude/drain-*` glob that
 //      `queue-drain.mjs` (ORIGIN_EXECUTED_BRANCH_RXS) and `reconcile-worktree-branches.mjs` already

@@ -1,3 +1,4 @@
+// @ts-check
 // scripts/coord/land/dry-adapters.mjs — plan 5362: the ONE reader of the land's DRY-run fakes.
 //
 // WHY THIS EXISTS. `done-worktree.mjs --dry-run` drives the whole land spine without touching git,
@@ -91,7 +92,6 @@ export function dryGroup(env, { dry }) {
     findings: v('DW_FAKE_FINDINGS'),
     foreignStack: v('DW_FAKE_FOREIGN_STACK'),
     handoffLayout: v('DW_FAKE_HANDOFF_LAYOUT'),
-    headMoved: v('DW_FAKE_HEAD_MOVED'),
     heartbeatDays: v('DW_FAKE_HEARTBEAT_DAYS'),
     landAttempt: v('DW_FAKE_LAND_ATTEMPT'),
     landedReversion: v('DW_FAKE_LANDED_REVERSION'),
@@ -99,7 +99,6 @@ export function dryGroup(env, { dry }) {
     queuePos: v('DW_FAKE_QUEUE_POS'),
     queueStatus: v('DW_FAKE_QUEUE_STATUS'),
     remoteBranchTip: v('DW_FAKE_REMOTE_BRANCH_TIP'),
-    repin: v('DW_FAKE_REPIN'),
     reviewProvenance: v('DW_FAKE_REVIEW_PROVENANCE'),
     reviewVerdict: v('DW_FAKE_REVIEW_VERDICT'),
     seedPath: v('DW_FAKE_SEED_PATH'),
@@ -141,19 +140,20 @@ export function dryGroup(env, { dry }) {
       return tip;
     },
 
-    /** The pre-queue merge test's verdict under --dry-run (fetch-failed, conflict, or clean). */
+    /**
+     * plan 5729: the land snapshot's one fetch fails under --dry-run when DW_FAKE_MERGE_TEST is
+     * `fetch-failed` (the name predates the snapshot: the merge test no longer fetches). Returns
+     * the injected error text, or undefined.
+     */
+    landFetchFailed() {
+      return src.DW_FAKE_MERGE_TEST === 'fetch-failed'
+        ? 'DW_FAKE_MERGE_TEST injected fetch failure'
+        : undefined;
+    },
+
+    /** The pre-queue merge test's verdict under --dry-run (conflict, or clean). */
     mergeTestVerdict() {
       const masterTip = src.DW_FAKE_ORIGIN_TIP || null;
-      if (src.DW_FAKE_MERGE_TEST === 'fetch-failed') {
-        return {
-          clean: false,
-          masterTip: null,
-          files: [],
-          culprits: [],
-          detail: 'DW_FAKE_MERGE_TEST injected fetch failure',
-          fetchFailed: 'DW_FAKE_MERGE_TEST injected fetch failure',
-        };
-      }
       if (src.DW_FAKE_MERGE_TEST === 'conflict') {
         return {
           clean: false,
@@ -173,7 +173,9 @@ export function dryGroup(env, { dry }) {
     mergeFault({ branch, expectedHead }) {
       const kind = src.DW_FAKE_MERGE;
       if (kind === 'tip-moved') {
-        const err = new Error('DW_FAKE_MERGE injected branch-tip-moved');
+        const err = /** @type {Error & Record<string, any>} */ (
+          new Error('DW_FAKE_MERGE injected branch-tip-moved')
+        );
         err.reason = 'branch-tip-moved';
         err.branch = branch;
         err.expectedHead = expectedHead || '<expected>';
@@ -181,7 +183,7 @@ export function dryGroup(env, { dry }) {
         return err;
       }
       if (kind !== 'conflict' && kind !== 'push-exhausted') return null;
-      const err = new Error(`DW_FAKE_MERGE ${kind}`);
+      const err = /** @type {Error & Record<string, any>} */ (new Error(`DW_FAKE_MERGE ${kind}`));
       // review 2432 [1]: populate ONLY the detail field that matches the injected reason.
       if (kind === 'conflict') {
         err.reason = 'ephemeral-merge-conflict';

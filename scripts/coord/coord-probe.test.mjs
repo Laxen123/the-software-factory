@@ -6,8 +6,8 @@ scrubGitRepoSelectors();
 // module — scripts/coord-probe.mjs had no prior test file to fold into.
 //
 // Hermetic: every test drives the injectable `_runGit` seam — no real git subprocess, no
-// network, no real git push. (Contrast scripts/stake-drain-marker.test.mjs, which additionally
-// exercises a real bare-repo scratch remote for its own collision-safety machinery; this
+// network, no real git push. (Contrast scripts/stake-drain-marker.test.mjs, deleted by plan 5741,
+// which additionally exercised a real bare-repo scratch remote for its own collision-safety machinery; this
 // module carries no such machinery by design — see its own header's REJECTED ALTERNATIVE
 // note — so a fake seam covers its entire surface. The CLI test below runs the real script as
 // a subprocess but only exercises the flag-parsing failure path, which never touches git.)

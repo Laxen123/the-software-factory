@@ -9,7 +9,7 @@
 // audit (report Part 3, item 6).
 //
 // WHAT IT CHECKS. Every repo-relative FILE reference in the live docs corpus must exist on
-// disk. That is the whole check. It is deliberately the narrowest useful version:
+// disk. Backticked Markdown paths followed by § also check the named section.
 //
 //   ANCHOR — the token must start with one of REF_ANCHORS (`docs/`, `wiki/`, `scripts/`,
 //     `backend/`, `frontend/`, `shared/`, `coord/`, `.claude/`). Unanchored prose shorthand
@@ -81,7 +81,7 @@
 import { execFileSync } from 'node:child_process';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 // The path-token machinery plan 2631 originally built and tested for PIPELINE.md's check (A),
 // extracted into a coord-owned module by plan 3958 (S2 follow-up) so this lint's own closure
@@ -98,7 +98,7 @@ import {
 } from './doc-token-lib.mjs';
 // Flags, scoping, grandfather reading, reporting, exit codes — everything both doc-freshness
 // lints do identically, so neither can grow a flag the other lacks.
-import { readGrandfatherFile, runLint } from './doc-lint-cli.mjs';
+import { parseArgs, readGrandfatherFile, runLint } from './doc-lint-cli.mjs';
 
 const REPO_ROOT = resolve(join(dirname(fileURLToPath(import.meta.url)), '..', '..'));
 
@@ -120,6 +120,10 @@ export const CORPUS = {
   includePrefixes: ['docs/', 'wiki/', 'coord/skills/', '.claude/commands/'],
   /** …or IS one of these. */
   includeExact: ['WIKI.md', 'CLAUDE.md'],
+  /** Tracked documents inside an otherwise excluded tree. */
+  reincludePrefixes: [
+    'docs/superpowers/plans/1.epics/', // dangling-ok: vetapp-only epic folder; the inclusion is inert when absent
+  ],
   /** …unless it lives under one of these. */
   excludePrefixes: [
     // Point-in-time records of a decision, a review or a batch — never a live instruction.
@@ -131,6 +135,7 @@ export const CORPUS = {
     'docs/handoff/archive/',
     'docs/handoff/sessions/',
     'docs/archive/',
+    'docs/runbooks/history/', // Historical references record where material used to live.
     // Prompt bodies the audit harness interpolates, not documents a reader acts on. Their path
     // references are illustrative by construction ("if the reviewer cited
     // `frontend/src/components/Foo.tsx` but the file is at …"), so every one is a placeholder.
@@ -145,6 +150,7 @@ export const CORPUS = {
     // Explicitly a historical record, and excluded from the 2026-08-15 audit on operator
     // instruction for that reason.
     'docs/PRE-SEED-HISTORY.md', // dangling-ok: vetapp-only historical doc; adopting projects have none, entry is inert there
+    'docs/runbooks/claude-md-history.md', // dangling-ok: project history records retired paths and headings
     // Append-only ledgers of what happened, not instructions.
     'wiki/log.md',
     'wiki/plans-archive.md', // dangling-ok: an adopter's wiki may keep this ledger; the exclusion is inert when it is absent
@@ -250,6 +256,7 @@ const LINK_TARGET_RE = /\]\(\s*([^)\s]+)(?:\s+["'][^)]*)?\)|^\s*\[[^\]]+\]:\s*(\
 /** Is this repo-relative path one of the documents this lint reads? */
 export function isCorpusFile(path, corpus = CORPUS) {
   if (!path.endsWith(corpus.suffix)) return false;
+  if (corpus.reincludePrefixes?.some((p) => path.startsWith(p))) return true;
   if (corpus.excludeExact.includes(path)) return false;
   if (corpus.excludePrefixes.some((p) => path.startsWith(p))) return false;
   if (corpus.includeExact.includes(path)) return true;
@@ -441,7 +448,11 @@ function collectLineRefs(lineNo, tokens, opts, seen, refs) {
     const token = normalizeToken(raw);
     const path = token.split('::')[0];
     if (!isCheckableRef(path, opts)) continue;
-    if (skipPrefixes.some((p) => path.startsWith(p))) continue;
+    if (
+      !CORPUS.reincludePrefixes.some((p) => path.startsWith(p)) &&
+      skipPrefixes.some((p) => path.startsWith(p))
+    )
+      continue;
     const key = `${lineNo}\u0000${path}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -497,6 +508,226 @@ export function extractRefs(text, opts = {}) {
   });
 
   return refs;
+}
+
+const SECTION_DELIMITER = /[,;:[\](){}]|\*\*|\.(?=\s|$)|\s[-–—]\s/;
+const SECTION_WORD = /(?<![\p{L}\p{N}])\d+(?:\.\d+)*[a-z]?(?![\p{L}\p{N}])|[\p{L}\p{N}]+/giu;
+const STEP_NUMBER = /^\d+(?:\.\d+)*[a-z]?$/;
+const NUMBERED_TARGET = /^\d+(?:\.\d+)*[a-z]?[.)]?\s+/i;
+const BOLD_LEAD = /^\s*(?:(?:[-+*]|\d+[.)])\s+)?\*\*(.+?)\*\*/;
+const SETEXT_BODY = /^ {0,3}(?!(?:[-+*]|\d+[.)])\s|[>|]|<!--|(?:[-*_]\s*){3,}$)\S/;
+const SECTION_WORD_LIMIT = 12; // Plan 6973 S7 measured this limit against the live corpus.
+
+/** Fold text to case-insensitive words, keeping dotted step numbers intact. */
+export function foldSectionWords(text) {
+  return text.toLowerCase().match(SECTION_WORD) ?? [];
+}
+
+/** Read the name after §. Code callers may supply additional closing delimiters. */
+export function readSectionName(text, extraDelimiter) {
+  let name = text.replace(/^(?:\s*§)*\s*(?:\*\*\s*)?/, '');
+  if (name.startsWith('`')) {
+    const close = name.indexOf('`', 1);
+    if (close === -1) return '';
+    name = name.slice(1, close);
+  } else {
+    const ends = [name.search(SECTION_DELIMITER), name.indexOf('`')];
+    if (extraDelimiter) ends.push(name.search(extraDelimiter));
+    for (const end of ends) if (end !== -1) name = name.slice(0, end);
+  }
+  const words = [...name.matchAll(SECTION_WORD)];
+  if (words.length > SECTION_WORD_LIMIT) {
+    const last = words[SECTION_WORD_LIMIT - 1];
+    name = name.slice(0, last.index + last[0].length);
+  }
+  return words.length ? name.trim() : '';
+}
+
+/** Read section pointers in Markdown, with sibling paths resolved relative to the source. */
+export function extractSectionPointers(text, doc, { includeColumn = false } = {}) {
+  const lines = text.split('\n');
+  const fences = scanFences(lines);
+  const waived = waivedLines(text);
+  const pointers = [];
+  for (const [index, line] of lines.entries()) {
+    if (fences[index].fence || fences[index].inFence || waived.has(index + 1)) continue;
+    for (const span of line.matchAll(BACKTICK_RE)) {
+      const raw = span[1];
+      if (!/^[^\s]+\.md$/i.test(raw)) continue;
+      const tailStart = span.index + span[0].length;
+      const tail = line.slice(tailStart);
+      if (!/^\s*§/.test(tail)) continue;
+      let path;
+      if (raw === 'CLAUDE.md' || raw === 'WIKI.md') path = raw;
+      else if (isCheckableRef(raw)) path = posix.normalize(raw);
+      else if (!raw.includes('/') && !isNotAPath(raw)) path = posix.join(posix.dirname(doc), raw);
+      if (!path || path.startsWith('../')) continue;
+      const name = readSectionName(tail);
+      if (name) {
+        const pointer = { doc, line: index + 1, path, name };
+        if (includeColumn) pointer.sectionColumn = tailStart + tail.indexOf('§');
+        pointers.push(pointer);
+      }
+    }
+  }
+  return pointers;
+}
+
+/** Read target names and aliases, retaining the source line of each Markdown target. */
+export function extractSectionTargets(text, stepNames = []) {
+  const lines = text.split('\n');
+  const fences = scanFences(lines);
+  const targets = [];
+  const add = (name, kind, line) => {
+    const words = foldSectionWords(name);
+    if (words.length) targets.push({ name, kind, line, words });
+  };
+  for (const [index, line] of lines.entries()) {
+    if (fences[index].fence || fences[index].inFence) continue;
+    const atx = line.match(/^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?\s*$/);
+    const bold = line.match(BOLD_LEAD);
+    const setext = SETEXT_BODY.test(line) && /^ {0,3}(?:=+|-+)\s*$/.test(lines[index + 1] ?? '');
+    const name = atx?.[1] ?? (setext ? line.trim() : bold?.[1]);
+    if (!name) continue;
+    const kind = atx || setext ? 'heading' : 'bold';
+    const short = name.split(SECTION_DELIMITER, 1)[0].trim();
+    for (const form of new Set([name, short])) {
+      add(form, kind, index + 1);
+      const unnumbered = form.replace(NUMBERED_TARGET, '');
+      if (unnumbered !== form) add(unnumbered, kind, index + 1);
+    }
+  }
+  for (const name of stepNames) add(name, 'step', null);
+  return targets;
+}
+
+/** Match a name against one target returned by extractSectionTargets. */
+export function sectionMatches(name, target) {
+  const words = typeof name === 'string' ? foldSectionWords(name) : name;
+  const startsWith = (whole, prefix) => prefix.every((word, i) => whole[i] === word);
+  const allowsRunOn =
+    target.kind === 'heading' || target.words.length >= 2 || STEP_NUMBER.test(target.words[0]);
+  return (
+    words.length > 0 &&
+    (startsWith(target.words, words) || (allowsRunOn && startsWith(words, target.words)))
+  );
+}
+
+export function sectionSnapshotKey({ doc, path, name }) {
+  return `${doc} ${path}#${foldSectionWords(name).join('-')}`;
+}
+
+/** Build a run-local checker from supplied target and snapshot text. */
+export function makeSectionChecker({
+  readTarget,
+  stepNames = () => [],
+  snapshotText = null,
+  snapshotFile,
+}) {
+  const snapshot = new Set();
+  const rowsByDoc = new Map();
+  for (const [index, line] of (snapshotText ?? '').split('\n').entries()) {
+    const [doc, target] = line.trim().split(/\s+/);
+    if (!doc || doc.startsWith('#') || !target) continue;
+    const key = `${doc} ${target}`;
+    snapshot.add(key);
+    if (!rowsByDoc.has(doc)) rowsByDoc.set(doc, []);
+    rowsByDoc.get(doc).push({ key, line: index + 1 });
+  }
+  const hidden = new Set();
+  let hiddenCount = 0;
+  const targetsByPath = new Map();
+  function targets(path) {
+    if (!targetsByPath.has(path)) {
+      const text = readTarget(path);
+      targetsByPath.set(
+        path,
+        text == null ? null : extractSectionTargets(text, stepNames(path, text)),
+      );
+    }
+    return targetsByPath.get(path);
+  }
+
+  return {
+    targets,
+    check(pointer) {
+      const { path, name } = pointer;
+      const candidates = targets(path);
+      if (candidates === null) return { status: 'missing-file' };
+      const words = foldSectionWords(name);
+      if (candidates.some((target) => sectionMatches(words, target))) return { status: 'landing' };
+      const key = sectionSnapshotKey(pointer);
+      if (snapshot.has(key)) {
+        hidden.add(key);
+        hiddenCount++;
+        return { status: 'grandfathered' };
+      }
+      return {
+        status: 'unresolved',
+        finding: {
+          ...pointer,
+          kind: 'section',
+          message: `section does not exist: ${path} § ${name}`,
+        },
+      };
+    },
+    stale(doc) {
+      return (rowsByDoc.get(doc) ?? [])
+        .filter(({ key }) => !hidden.has(key))
+        .map(({ key, line }) => ({
+          doc: snapshotFile,
+          line,
+          kind: 'stale-snapshot',
+          message: `section snapshot row hides no finding: ${key}`,
+        }));
+    },
+    get hiddenCount() {
+      return hiddenCount;
+    },
+  };
+}
+
+function prepareSectionChecks(items, root, { readDoc, sectionProject }, useGrandfather) {
+  const snapshotFile = useGrandfather ? sectionProject?.GRANDFATHER_FILE : null;
+  const snapshotPath = snapshotFile ? join(root, snapshotFile) : null;
+  const checker = makeSectionChecker({
+    readTarget: readDoc ?? ((path) => readSectionTarget(root, path)),
+    stepNames: (path, text) => sectionProject?.sectionTargets?.(path, text) ?? [],
+    snapshotText:
+      snapshotPath && existsSync(snapshotPath) ? readFileSync(snapshotPath, 'utf8') : null,
+    snapshotFile,
+  });
+  const findingsByItem = new Map();
+  const firstItemByDoc = new Map();
+
+  for (const item of items) {
+    if (!firstItemByDoc.has(item.doc)) firstItemByDoc.set(item.doc, item);
+    const findings = [];
+    findingsByItem.set(item, findings);
+    for (const pointer of item.sections) {
+      const { finding } = checker.check(pointer);
+      if (finding) findings.push(finding);
+    }
+  }
+  for (const [doc, item] of firstItemByDoc) {
+    findingsByItem.get(item).push(...checker.stale(doc));
+  }
+
+  return {
+    findingsByItem,
+    notes: checker.hiddenCount
+      ? [`${checker.hiddenCount} section pointers hidden by ${snapshotFile}`]
+      : [],
+  };
+}
+
+function readSectionTarget(root, path) {
+  try {
+    return readFileSync(join(root, path), 'utf8');
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'EISDIR'].includes(error.code)) return null;
+    throw error;
+  }
 }
 
 /**
@@ -605,6 +836,7 @@ export function makeResolver(paths, root = REPO_ROOT) {
  * shared byte-for-byte with the plan-pointer lint so the two can never drift apart.
  */
 export function main(argv = process.argv.slice(2), opts = {}) {
+  const { useGrandfather } = parseArgs(argv);
   return runLint(
     {
       name: 'assert-doc-pointers',
@@ -616,25 +848,32 @@ export function main(argv = process.argv.slice(2), opts = {}) {
       // Pass 1 parses every document; pass 2 resolves the whole reference set at once, so
       // `git check-ignore` is ONE subprocess and each distinct path is stat-ed once however
       // many documents cite it (a heavily-cited page can be cited hundreds of times).
-      parse: (doc, text) => ({ doc, refs: extractRefs(text) }),
+      parse: (doc, text) => ({
+        doc,
+        refs: extractRefs(text),
+        sections: extractSectionPointers(text, doc),
+      }),
       prepare: (items, root, o) => {
         const build = o.makeResolver ?? makeResolver;
         const { resolvePath, gitAvailable } = build(
           items.flatMap((i) => i.refs.map((r) => r.path)),
           root,
         );
-        return {
-          resolvePath,
-          notes: gitAvailable
-            ? []
-            : [
-                '`git check-ignore` unavailable, so gitignored paths were NOT skipped; ' +
-                  'findings under deliberately-untracked trees may be spurious.',
-              ],
-        };
+        const { findingsByItem, notes } = prepareSectionChecks(items, root, o, useGrandfather);
+        if (!gitAvailable) {
+          notes.unshift(
+            '`git check-ignore` unavailable, so gitignored paths were NOT skipped; ' +
+              'findings under deliberately-untracked trees may be spurious.',
+          );
+        }
+        return { resolvePath, findingsByItem, notes };
       },
-      lintItem: ({ doc, refs }, { grandfather, ctx }) =>
-        lintDocument(doc, { resolvePath: ctx.resolvePath, grandfather, refs }),
+      lintItem: (item, { grandfather, ctx }) => {
+        const { doc, refs } = item;
+        const result = lintDocument(doc, { resolvePath: ctx.resolvePath, grandfather, refs });
+        result.findings.push(...ctx.findingsByItem.get(item));
+        return result;
+      },
       advice:
         'Fix the pointer, or — if the doc is RIGHT that the path is absent (a documented gap, ' +
         'a historical passage) — mark it in place with `<!-- doc-pointer-ok: <reason> -->` on ' +

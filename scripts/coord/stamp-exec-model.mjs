@@ -5,7 +5,9 @@
 //
 // Usage:
 //   node scripts/stamp-exec-model.mjs <id|basename> <claude|sol> \
-//        [--spec-review <sha|exempt-mechanical>] [--dry]
+//        [--spec-review <sha|exempt-mechanical> [--cost-agent <agentId>] [--lock-run <run>]] [--dry]
+//   A native Codex spec-pass helper (plan 6822) replaces --cost-agent with
+//        --provenance "gpt-6.2-sol/xhigh" --codex-child <thread id> --codex-agent-path <path>
 //   e.g.  node scripts/stamp-exec-model.mjs 1209 claude
 //         node scripts/stamp-exec-model.mjs 1209-FABLE-Other-foo.md claude
 //         node scripts/stamp-exec-model.mjs 1298 claude --spec-review a1b2c3d
@@ -25,6 +27,7 @@ import {
 import {
   stampFrontmatterAxis,
   resolveSpecPassCost,
+  resolveCodexSpecPassReview,
   specCostFrontmatterValue,
 } from './stamp-lib.mjs';
 // plan 3973 (T2): the combined `--cloud-exec`/`--env` form reuses stamp-cloud-exec.mjs's
@@ -37,9 +40,14 @@ import { buildCloudExecAxis } from './stamp-cloud-exec.mjs';
 // comment is explicit that this is the CALLER's job (a pure argv validation, not a
 // body-dependent gate) — mirroring move-plan.mjs's own mainImpl, which runs it before
 // resolveMain() even.
-import { assertBlockedByOk, GRILL_BLOCKED_BY_DEFAULT } from './move-plan.mjs';
+import { assertBlockedByOk } from './move-plan.mjs';
 import { KNOWN_EXEC_LANES } from './exec-model-default-lib.mjs';
 import { assertStampableStatus } from './exec-model-stamp.mjs';
+import { planIdOf } from './claim-plan-lib.mjs';
+// plan 6927, per plan since plan 7009: the --spec-review backstop reads the stamped plan's own
+// spec-pass lock (read-only) and resolves this run's id the way the lock CLI does.
+import { planLockView, resolveRunId } from './spec-sweep-lock.mjs';
+import { resolveMain } from './coord-git.mjs';
 // plan 2892: the --spec-review stamp validates the whole promotable state BEFORE writing,
 // and completes the one part of it a stamp is the authority for (the Status token). Both
 // live in the shared lib so this tool, board-write-gate and the movers can never disagree
@@ -55,6 +63,45 @@ export function formatStampSuccessLine(result) {
 }
 
 export { assertStampableStatus };
+
+// plan 7009 (Design 5): what a --spec-review stamp does with the stamped plan's spec-pass lock,
+// as one small decision so the message text lives in one place. `view` is planLockView's answer
+// for the plan, or null when the read failed; `run` is this stamp's run id (`--lock-run`, else the
+// coordination session id; null when neither resolves). Returns `{ refuse }`, `{ warn }` or null.
+// It refuses when the plan's lock is live and not provably this run's, or stale and this run's
+// own (its lease lapsed); a free lock, or another run's stale one, stamps with a warning, because
+// unlocked stampers (board-pass Phase 2, grill-lane, a minting session) must keep working.
+export function specSweepLockStance(view, { planId, run } = {}) {
+  if (!view) return { warn: "could not read this plan's spec lock; stamped unguarded" };
+  // Review 7009 db7a4f: THIS run's own lock lapsed, so another pass may take the plan and stamp
+  // it too. Another run's stale lock stays as free (Design 5).
+  if (view.state === 'stale' && run && view.run === run) {
+    return {
+      refuse:
+        `plan ${planId ?? '?'}'s spec lock, held by this run (${run}), lapsed. Nothing stamped; ` +
+        `run node scripts/spec-sweep-lock.mjs acquire --plans ${planId ?? '<id>'} --run ${run} ` +
+        'and stamp again once it answers taken or reacquired.',
+    };
+  }
+  if (view.state !== 'live') {
+    return {
+      warn:
+        "no pass holds this plan's spec lock; a spec pass takes it before it reads " +
+        `(node scripts/spec-sweep-lock.mjs acquire --plans ${planId ?? '<id>'})`,
+    };
+  }
+  if (run && view.run === run) return null;
+  const who = `run ${view.run ?? '?'} (${view.account ?? 'unknown'}, started ${view.started ?? '?'})`;
+  return {
+    refuse:
+      `plan ${planId ?? '?'}'s spec lock is held by ${who}` +
+      (run
+        ? `, not by this run (${run})`
+        : ', and this stamp names no run (pass --lock-run <run>)') +
+      ". Nothing stamped; the plan stays a stub. If the lock is your own pass's, pass its run with " +
+      "--lock-run <run>; otherwise take that pass's verdict from origin/master once it appears.",
+  };
+}
 
 // plan 3341: `sol` is a third executor lane — Opus-orchestrated, codex-transport-backed
 // (claim-plan-lib.mjs's EXEC_LANE_TABLE carries the full shape). Per an explicit operator
@@ -78,14 +125,21 @@ export const VALID_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
  * are the same transform by construction. Two expressions of it would reproduce, one
  * function apart, the exact stamp-vs-checker divergence this plan closes.
  */
-export function specSpeccedBody(content, { status = PENDING_APPROVAL_FOLDER } = {}) {
-  return completeSpeccedStatusProse(upsertFrontmatterKey(content, 'stage', 'specced'), { status });
+// plan 5896 S3: `move` is the stamp ctx's move (`ctx.move`); its `targetStatus` is the folder
+// judged when present (`ctx.move?.targetStatus ?? ctx.status`).
+export function specSpeccedBody(content, { status = PENDING_APPROVAL_FOLDER, move = null } = {}) {
+  return completeSpeccedStatusProse(upsertFrontmatterKey(content, 'stage', 'specced'), {
+    status,
+    move,
+  });
 }
 
 const USAGE =
   'usage: stamp-exec-model.mjs <id|basename> <claude|sol> ' +
-  '[--spec-review <sha|exempt-mechanical> [--provenance "<model>/<effort>"]] ' +
-  '[--cloud-exec true|false [--env trusted|full|webkit|browser] [--reason "..."]] ' +
+  '[--spec-review <sha|exempt-mechanical> [--provenance "<model>/<effort>"] ' +
+  '[--cost-agent <agentId> | --codex-child <threadId> --codex-agent-path <path>]] ' +
+  '[--cloud-exec true|false [--env trusted|full|webkit|browser] [--reason "..."] [--rubric <list>] ' +
+  '[--claude-dir-ok "<why>"] [--husky-ok "<why>"]] ' +
   '[--move ready|<waiting-state> [--blocked-by "<text>"] [--unblock <manual|decision>]] [--dry]';
 
 // The shared grammar also backs the legacy argvUsageError export below.
@@ -94,12 +148,24 @@ const CLI_SPEC = {
   value: [
     'spec-review',
     'provenance',
+    // plan 6486 (S1): the spec-pass helper whose transcript holds this plan's cost.
+    'cost-agent',
+    // plan 6822: a native Codex helper's thread id and the agent path its spawn returned.
+    'codex-child',
+    'codex-agent-path',
     'cloud-exec',
     'env',
     'reason',
+    // plan 6197 S2: forwarded to the folded cloud axis the same way --reason is.
+    'rubric',
     'move',
     'blocked-by',
     'unblock',
+    // plan 5896 S4: stamp-cloud-exec's gated-path waivers, forwarded to the folded cloud axis.
+    'claude-dir-ok',
+    'husky-ok',
+    // plan 7009 S2: the spec-lock run this stamp belongs to, when it is not the session id.
+    'lock-run',
   ],
   boolean: ['dry'],
   strict: {
@@ -108,12 +174,28 @@ const CLI_SPEC = {
     refuseFlagValues: true,
     requires: {
       provenance: 'spec-review',
+      'cost-agent': 'spec-review',
+      'codex-child': ['spec-review', 'provenance', 'codex-agent-path'],
+      'codex-agent-path': 'codex-child',
       env: 'cloud-exec',
       reason: 'cloud-exec',
+      rubric: 'cloud-exec',
       'blocked-by': 'move',
       unblock: 'move',
+      'claude-dir-ok': 'cloud-exec',
+      'husky-ok': 'cloud-exec',
+      'lock-run': 'spec-review',
     },
-    domains: { provenance: { pattern: /^[A-Za-z0-9._-]+\/(low|medium|high|xhigh|max)$/ } },
+    domains: {
+      provenance: { pattern: /^[A-Za-z0-9._-]+\/(low|medium|high|xhigh|max)$/ },
+      'cost-agent': { pattern: /^[A-Za-z0-9_-]+$/ },
+      'codex-child': { pattern: /^[A-Za-z0-9_-]+$/ },
+      'codex-agent-path': { pattern: /^\/[A-Za-z0-9_./-]+$/ },
+      // review round 1: one token, never a value that could carry a line into frontmatter.
+      'spec-review': { pattern: /^\S+$/ },
+    },
+    // plan 6822: the provider is chosen explicitly, one helper kind per stamp.
+    exclusive: [['cost-agent', 'codex-child']],
     usage: USAGE.replace(/^usage: /, ''),
   },
 };
@@ -210,6 +292,8 @@ async function mainCore() {
       ? 'exempt-mechanical'
       : specReviewRaw;
   const provenance = flags.provenance;
+  const costAgent = flags['cost-agent'];
+  const codexChild = flags['codex-child'];
   // plan 3973 (T2): the combined form's own flags — undefined when not given, same
   // "absent means don't touch this axis" contract every other optional flag here uses.
   const cloudExec = flags['cloud-exec'];
@@ -227,16 +311,33 @@ async function mainCore() {
     );
     return 2;
   }
+  // plan 6486: a helper's cost belongs to a real spec-pass judgment, never exempt-mechanical.
+  if (costAgent !== undefined && specReview === 'exempt-mechanical') {
+    console.error(
+      'stamp-exec-model: --cost-agent cannot accompany --spec-review exempt-mechanical',
+    );
+    return 2;
+  }
   // plan 3973 (T2): build the cloud-exec axis (if `--cloud-exec` was given) BEFORE
   // entering stampFrontmatterAxis — same "validate before any coord lock" discipline the
   // rest of this file already follows. Reuses stamp-cloud-exec.mjs's own validation
-  // verbatim (no gated-path override flags in this combined form — that escape hatch
-  // stays on the standalone tool).
+  // verbatim, including the gated-path waivers (--claude-dir-ok / --husky-ok, plan 5896 S4);
+  // --repos stays on the standalone tool.
   let cloudAxis = null;
   let cloudDescribe = null;
   if (cloudExec !== undefined) {
     try {
-      const built = buildCloudExecAxis(cloudExec, { env: cloudEnv, reason: cloudReason });
+      // plan 5896 S4: the gated-path waivers pass straight through; buildCloudExecAxis owns
+      // their semantics (true-only, justification required, recorded as a body banner).
+      const overrideFlags = {};
+      for (const name of ['claude-dir-ok', 'husky-ok'])
+        if (flags[name] !== undefined) overrideFlags[name] = flags[name];
+      const built = buildCloudExecAxis(cloudExec, {
+        env: cloudEnv,
+        reason: cloudReason,
+        rubric: flags.rubric,
+        overrideFlags,
+      });
       cloudAxis = built.axis;
       cloudDescribe = built.describe;
     } catch (e) {
@@ -251,13 +352,7 @@ async function mainCore() {
   // --blocked-by refuses HERE, before any coord lock, rather than deep inside stampImpl.
   let move;
   if (moveTarget !== undefined) {
-    // plan 2034 (R3b), mirrored here (plan 3973 review fix, findings 8b2c92/071ab9):
-    // default the waiting-grill/ reason BEFORE the blocked-by gate — move-plan.mjs
-    // applies this same default before its own assertBlockedByOk call, so the
-    // combined form must too, or the documented `--move waiting-grill` route (no
-    // --blocked-by) refuses here even though the standalone move-plan.mjs accepts it.
-    // An explicit --blocked-by wins (this no-ops when already set).
-    if (moveTarget === 'waiting-grill' && !blockedBy) blockedBy = GRILL_BLOCKED_BY_DEFAULT;
+    // plan 6032 D3: no waiting-grill/ default reason any more — a park states its question.
     try {
       assertBlockedByOk(moveTarget, blockedBy);
     } catch (e) {
@@ -290,10 +385,99 @@ async function mainCore() {
   // stamp (no --spec-review at all — nothing to cost), never `exempt-mechanical` (E4(a): no
   // judgment pass happened, so there is no spec-pass cost to attribute — mirrors why that path
   // gets no specReviewBy either).
-  const specCostLiteral =
-    specReview && specReview !== 'exempt-mechanical'
-      ? specCostFrontmatterValue(resolveSpecPassCost())
-      : null;
+  //
+  // Plan 6822: with --codex-child the helper is a native Codex child. Its identity (thread id,
+  // parent thread, agent path, model/effort from --provenance) is verified against its own
+  // rollout BEFORE anything is written; an unverified review is incomplete, so nothing is
+  // stamped and the plan stays a stub. Its usage never falls back to the Claude resolver.
+  let specCostLiteral = null;
+  if (specReview && specReview !== 'exempt-mechanical') {
+    // Review round 1: a Codex review is never stamped without its child. A GPT provenance needs
+    // --codex-child; a pass whose helper could not start leaves the plan a stub instead.
+    if (codexChild === undefined && /^gpt-/i.test(provenance ?? '')) {
+      console.error(
+        'stamp-exec-model: a Codex spec-pass stamp needs --codex-child <thread id> --codex-agent-path <path> (the helper that reviewed this plan); nothing stamped, the plan stays a stub',
+      );
+      return 2;
+    }
+    if (codexChild !== undefined) {
+      // Review round 1: the child is bound to THIS plan by its agent name, `plan_<id>`.
+      let planIdArg = null;
+      try {
+        planIdArg = planIdOf(String(idOrName ?? ''));
+      } catch {
+        // not a plan id or basename: refused just below
+      }
+      const agentPath = flags['codex-agent-path'];
+      if (!planIdArg || !agentPath.endsWith(`/plan_${planIdArg}`)) {
+        console.error(
+          `stamp-exec-model: Codex helper ${codexChild} has agent path ${agentPath}, which does not name plan_${planIdArg ?? '?'}; nothing stamped, the plan stays a stub`,
+        );
+        return 2;
+      }
+      const slash = provenance.lastIndexOf('/');
+      const review = resolveCodexSpecPassReview({
+        childId: codexChild,
+        agentPath,
+        model: provenance.slice(0, slash),
+        effort: provenance.slice(slash + 1),
+      });
+      if (!review.verified) {
+        console.error(
+          `stamp-exec-model: Codex helper review is incomplete (${review.reason}) — nothing stamped; the plan stays a stub`,
+        );
+        // a read/search failure is retryable (exit 1); an identity refusal is final (exit 2)
+        return review.transient ? 1 : 2;
+      }
+      specCostLiteral = specCostFrontmatterValue(review.usage);
+    } else {
+      specCostLiteral = specCostFrontmatterValue(
+        // plan 6486 (S1): with --cost-agent, the helper's own transcript, never the main
+        // session's running total (a missing helper file stamps null, it does not fall back).
+        resolveSpecPassCost(costAgent !== undefined ? { agentId: costAgent } : {}),
+      );
+    }
+  }
+
+  // plan 7009 (Design 5, S2): the per-plan spec-lock backstop. Once per invocation (the axis
+  // preflight can run again on a moved tip and would print twice), --spec-review only (never
+  // exempt-mechanical), --dry included, before anything is written. The run is --lock-run when
+  // given, else the coordination session id, with no random fallback: a random id could never
+  // match a holder. A malformed --lock-run is a usage refusal; only the lock read itself fails
+  // open (warn and stamp unguarded).
+  let lockWarn = null;
+  if (specReview && specReview !== 'exempt-mechanical') {
+    let lockRun;
+    try {
+      lockRun = resolveRunId({ run: flags['lock-run'], random: false }).run;
+    } catch (e) {
+      console.error(`stamp-exec-model: ${e.message.replace('--run', '--lock-run')}`);
+      return 2;
+    }
+    let lockPlanId = null;
+    try {
+      lockPlanId = planIdOf(String(idOrName ?? ''));
+    } catch {
+      // not a plan id or basename: the stamp's own resolution refuses later
+    }
+    if (lockPlanId) {
+      let view = null;
+      try {
+        view = planLockView(resolveMain({ assertMaster: false }), lockPlanId);
+      } catch {
+        view = null;
+      }
+      const stance = specSweepLockStance(view, {
+        planId: view?.id ?? lockPlanId,
+        run: lockRun,
+      });
+      if (stance?.refuse) {
+        console.error(`stamp-exec-model: ${stance.refuse}`);
+        return 2;
+      }
+      lockWarn = stance?.warn ?? null;
+    }
+  }
 
   // plan 3973 (T2): the execModel axis, unchanged in every field — only its container
   // changed (an object literal handed straight to stampFrontmatterAxis before this plan;
@@ -314,14 +498,19 @@ async function mainCore() {
         // Judge the body AS IT WILL BE WRITTEN: the stage flip plus the Status-token
         // completion below. Judging the raw body would report the very STUB token this
         // stamp is about to fix as a blocker the operator must fix first.
-        const projected = specSpeccedBody(body, { status: ctx.status });
+        let projected = specSpeccedBody(body, { status: ctx.status, move: ctx.move });
+        // plan 6580 T1: the same call's cloud axis is written after this one, so project its
+        // own mutateBody too, in write order, before judging. A call that corrects a typo'd
+        // `cloudExecRubric` list (`--cloud-exec false --rubric 6-yes`) is then judged on the
+        // corrected list, not refused for the one it is about to replace.
+        if (cloudAxis) projected = cloudAxis.mutateBody(projected, ctx);
         // plan 3943: `specReview` (this invocation's own flag value, already in scope) is
         // threaded through so the blocker can skip the verdict-section requirement for
         // `exempt-mechanical` — no judgment pass happened there, so there is no verdict to
         // require. The verdict CHECK ITSELF stays entirely inside findPromotionBlockers;
         // this is passing data the caller already has, not a second check out here.
         const blockers = findPromotionBlockers(ctx.newBasename, projected, {
-          status: ctx.status,
+          status: ctx.move?.targetStatus ?? ctx.status,
           specReview,
         });
         if (blockers.length)
@@ -360,7 +549,7 @@ async function mainCore() {
           // exempt-mechanical (E4(a), same line this block is already scoped by).
           body = upsertFrontmatterKey(body, 'specCost', specCostLiteral);
         }
-        body = specSpeccedBody(body, { status: ctx.status });
+        body = specSpeccedBody(body, { status: ctx.status, move: ctx.move });
       }
       return body;
     },
@@ -406,6 +595,7 @@ async function mainCore() {
     // succeeded before the follow-up nudge. Never on --dry (cloudExecWarn stays null there —
     // see the comment where it's declared).
     if (cloudExecWarn) console.error(`stamp-exec-model: WARN — ${cloudExecWarn}`);
+    if (lockWarn) console.error(`stamp-exec-model: WARN — ${lockWarn}`);
     // Plan 3004: WARN-only, same never-refuse rationale as the plan body records — a hard
     // refusal would wedge every existing --spec-review caller (the cloud sweep included)
     // until its prompt learns the flag. The stamp itself already wrote `undeclared`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { validationPlanIo } from './board-view.mjs';
+import { validationPlanIo, forgetBoardSources } from './board-view.mjs';
 import {
   planStoreWrite as coordWrite,
   readPlanSnapshotForWrite,
@@ -31,9 +31,33 @@ import {
 // checkout, no index, no coord lock — so foreign dirt on MAIN can't refuse it, no retry
 // ever moves MAIN's HEAD, and a refusal leaves nothing on disk to roll back.
 //
-// Two edit modes (exactly one required):
+// Three edit modes (exactly one required):
 //   --body <file>                replace the whole plan body with <file>'s content
-//   --find <s> --replace <s>     single literal find→replace ([--all] for every hit)
+//   --find <s> --replace <s>     unique literal find→replace ([--all] for every hit)
+//   --set <key>=<value>          set one frontmatter key (repeatable: --set epic=x --set epicStep=2)
+//
+//   --unset <key>                remove one frontmatter key (repeatable; plan 6860 8a; combinable
+//                                with --set and --also in the same commit)
+//
+// plan 6860 8a: --unset <key> goes through build-index-lib's removeFrontmatterKey, computed per
+// plan on each tip like --set, with the same guards: the claim guard and --claimed-override, the
+// lifecycle check (a lifecycle stamp key is refused with the usual message), and the Blocked-by
+// mirror keys refused up front. A plan that lacks the key is unchanged, and when no plan changes
+// nothing is published. --skip-claimed (--set/--unset only): a plan claimed by another session is
+// skipped and named in the output instead of refusing the whole group; the primary id too (the
+// next plan then goes first). With --claimed-override nothing is skipped (the override wins).
+//
+// plan 6858: --set is computed on each tip like --find/--replace (a key upsert on the fresh tip
+// is idempotent, so it takes no --base-sha and an unchanged tree publishes nothing). It keeps the
+// claim guard and --claimed-override exactly as the other modes have them, `--also <id…>` applies
+// the same pairs to more plans in the one commit, a lifecycle stamp key refuses through the
+// existing lifecycle check, the generated Blocked-by mirror keys refuse up front, and `epic` /
+// `epicStep` values are checked with plan-record's helpers before anything is published.
+// Two pair rules (plan 6858 S19, computed per plan on each attempt's fresh tip, --also plans
+// included): `--set epic=none` also removes an existing `epicStep:` key (one output line per plan
+// it dropped it from), and giving `epic=none` with `epicStep=<n>` is a usage error (exit 2); a
+// `--set epicStep=<n>` that would land on a plan with no real `epic:` (none, or `epic: none`) is
+// refused for the whole call with nothing published, so give `--set epic=<slug>` in the same call.
 //
 // --find/--replace is idempotent against the publish retry: a lease rejection re-runs the
 // computation on the NEW tip, re-applying against that fresh base, and no-ops once the find
@@ -79,13 +103,20 @@ import {
 // escape hatch when dropping the stamps is intentional.
 //
 // --body also refuses protected stamp/section loss, stage regression and archive targets.
+// --set, --unset and --find/--replace accept an archived plan on purpose (plan 6907: an epic's orchestrator keys a landed plan to the step it delivered); only --body refuses an archive target.
 // --allow-regress "<reason>" waives that check and records the reason in the commit subject.
+//
+// plan 5730: either mode refuses an edit that changes a lifecycle stamp (plan-record's
+// LIFECYCLE_STAMP_OWNERS: stage, specReview, execModel, cloudExec, evidence, lane, …) and names
+// the stamp tool that owns it; --allow-regress "<reason>" waives that too.
 //
 // Usage:
 //   node scripts/edit-plan.mjs <id|basename> --body .scratch/533-body.md --base-sha <sha>
 //     [--allow-frontmatter-drop] [--allow-regress "<reason>"]
 //   node scripts/edit-plan.mjs <id|basename> --find '- [ ] **T1**' --replace '- [x] **T1**'
 //   node scripts/edit-plan.mjs <id|basename> --find OLD --replace NEW --all
+//   node scripts/edit-plan.mjs <id|basename> --set epic=none [--set epicStep=2] [--also <id…>]
+//   node scripts/edit-plan.mjs <id|basename> --unset program [--also <id…>] [--skip-claimed]
 //   [--message "<commit subject>"] [--dry] [--force] [--claimed-override "<reason>"]
 //
 // plan 3244: --base-sha is REQUIRED for --body (except under --dry, which skips the capture
@@ -123,6 +154,7 @@ import {
 // FABLE-/SOL- stamp) is a delete plus a create in the change map. Plan lists render on read.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -136,10 +168,22 @@ import { resolvePlanRel, lsPlans, statusOf, describeClaimHolder } from './move-p
 import { planStatus } from './claim-plan.mjs';
 import { assertBoardInvariants } from './board-write-gate.mjs';
 import {
+  lifecycleFieldChanges,
+  lifecycleFieldRefusal,
+  epicKeyProblem,
+  epicStepProblem,
+  readPlanRecord,
+  EPIC_NONE,
+} from './plan-record.mjs';
+import {
   ARCHIVE_FOLDER,
   stripFencedBlocks,
   SPEC_VERDICT_MARKER_RX,
   frontmatterEnd,
+  readFrontmatterKey,
+  hasFrontmatterKey,
+  upsertFrontmatterKey,
+  removeFrontmatterKey,
   claimedIdOfBasename,
   readFrontmatterScalar,
   WAITING_BLOCKED_FOLDER,
@@ -153,7 +197,7 @@ import {
 import { VALID_EXEC_MODELS } from './stamp-exec-model.mjs';
 import { KNOWN_EXEC_LANES } from './exec-model-default-lib.mjs';
 import { coordinationSessionId } from './coord-session-id.mjs';
-import { parseBatchManifest, resolveManifestAtRef } from './batch-paths.mjs';
+import { readLease } from './ref-lease.mjs';
 // plan 3973 review fix (finding a369c3): the ONE authority for a claim ref's name — never a
 // hand-built `refs/claims/<id>` string (the retired namespace; claims are branch-shaped under
 // refs/heads/coord/claims/ since plan 3756).
@@ -166,6 +210,7 @@ import {
   blockedByNamesPlan,
   liveBlockedByLines,
   makePlanBasenameResolver,
+  blockerSetNotes,
 } from './blocked-by-lib.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 
@@ -176,9 +221,26 @@ import { gitRepoIsolatedEnv } from './child-env.mjs';
 // DELIBERATE strictness change vs the pre-1769 loop: a single-dash token (`-dry`, a typo
 // for `--dry`) now ALSO refuses loudly — the old parser silently discarded it as an extra
 // positional, so a typo'd dry-run flag ran a REAL edit. Pinned by test.
+const FIND_USAGE =
+  '--find must match exactly once by default. Pass --all to replace every occurrence.';
 const EDIT_STRICT = {
-  usage: 'edit-plan <id|basename> (--body <file> | --find <s> --replace <s>) [flags]',
-  exclusive: [['body', 'also']],
+  usage:
+    'edit-plan <id|basename> (--body <file> | --find <s> --replace <s> [--all] | --set <key>=<value> | --unset <key>) [flags]\n' +
+    FIND_USAGE,
+  exclusive: [
+    ['body', 'also'],
+    ['set', 'body'],
+    ['set', 'find'],
+    ['set', 'replace'],
+    ['set', 'base-sha'],
+    ['unset', 'body'],
+    ['unset', 'find'],
+    ['unset', 'replace'],
+    ['unset', 'base-sha'],
+  ],
+  // plan 5896 S2: a repeated value flag refuses (a silent last-wins dropped plans 5820-5823);
+  // --also is the one repeatable flag (multi mode below).
+  refuseRepeats: true,
   domains: {
     'claimed-override': { pattern: /^(?!\s*$)(?!--)/ },
     'allow-regress': { pattern: /^(?!\s*$)(?!\s*--)/ },
@@ -192,16 +254,11 @@ export function parseEditArgs(argv) {
     strict: EDIT_STRICT,
     // `claimed-override` (plan 2729): the claim-holder guard's escape hatch — a REQUIRED
     // reason string, never a bare boolean, so it must be a value flag like --message.
-    value: [
-      'find',
-      'replace',
-      'body',
-      'message',
-      'base-sha',
-      'claimed-override',
-      'allow-regress',
-      'also',
-    ],
+    value: ['find', 'replace', 'body', 'message', 'base-sha', 'claimed-override', 'allow-regress'],
+    // plan 5896 S2: --also collects every value, across repeats (`--also A --also B`) and
+    // space-separated (`--also A B`), up to the next `--` flag.
+    // plan 6858: --set <key>=<value> collects the same way (repeats and space-separated pairs).
+    multi: ['also', 'set', 'unset'],
     // `force` (plan 2378): waives ONLY the axis-A live-Blocked-by write-time refusal.
     // `allow-frontmatter-drop` (plans 3079/5387 Design 3): when --body has no
     // frontmatter fence, waives the frontmatter-drop guard and the body-regression
@@ -210,7 +267,7 @@ export function parseEditArgs(argv) {
     // errors rather than being silently ignored (the same pinning that stopped a typo'd
     // --dry from running a REAL edit).
     // `timings` (plan 5476 T0): per-phase milliseconds on stderr, same as PLAN_STORE_TIMINGS=1.
-    boolean: ['all', 'dry', 'force', 'allow-frontmatter-drop', 'timings'],
+    boolean: ['all', 'dry', 'force', 'allow-frontmatter-drop', 'timings', 'skip-claimed'],
   });
   // extra positionals are ignored (the id is the only one)
   return { idOrName: positionals[0] ?? null, flags };
@@ -236,6 +293,18 @@ export function selectMode(flags) {
   } catch (error) {
     throw new Error(`edit-plan: --body cannot be combined with --also. ${error.message}`);
   }
+  if (flags['skip-claimed'] === true && flags.set == null && flags.unset == null)
+    throw new Error('edit-plan: --skip-claimed applies to --set / --unset only');
+  if (flags.set != null || flags.unset != null) {
+    const which = flags.set != null ? '--set' : '--unset';
+    if (hasBody || hasFind || hasReplace)
+      throw new Error(`edit-plan: ${which} cannot be combined with --body or --find/--replace`);
+    if (flags.all === true)
+      throw new Error('edit-plan: --all applies to --find only, not --set / --unset');
+    const pairs = flags.set != null ? parseSetPairs(flags.set) : [];
+    const unsets = flags.unset != null ? parseUnsetKeys(flags.unset, pairs) : [];
+    return { mode: 'set', pairs, unsets };
+  }
   if (hasBody && (hasFind || hasReplace))
     throw new Error('edit-plan: --body cannot be combined with --find/--replace');
   if (hasBody) return { mode: 'body', file: flags.body };
@@ -244,7 +313,140 @@ export function selectMode(flags) {
       throw new Error('edit-plan: --find and --replace must be given together');
     return { mode: 'replace', find: flags.find, replace: flags.replace, all: flags.all === true };
   }
-  throw new Error('edit-plan: need --body <file> OR --find <s> --replace <s>');
+  throw new Error(
+    'edit-plan: need --body <file> OR --find <s> --replace <s> OR --set <key>=<value> OR --unset <key>',
+  );
+}
+
+// plan 6858 E1: the generated mirror of the Blocked-by line (written by syncBlockedByMirror, never
+// by hand); `--set` refuses these and points at the owner.
+const SET_MIRROR_KEYS = Object.freeze(['blockedBy', 'blockedReason', 'blockedSince']);
+const SET_KEY_RX = /^[A-Za-z][A-Za-z0-9_]*$/;
+
+// `--set` values into `[{ key, value }]`. Throws (the caller maps it to exit 2) on a malformed
+// pair, a repeated key, a mirror key or an `epic` / `epicStep` value outside its legal set, so
+// nothing reaches a publish.
+export function parseSetPairs(raw) {
+  const list = [raw].flat();
+  if (!list.length) throw new Error('edit-plan: --set needs at least one <key>=<value> pair');
+  const pairs = [];
+  for (const entry of list) {
+    const text = String(entry ?? '');
+    const eq = text.indexOf('=');
+    const key = eq === -1 ? '' : text.slice(0, eq);
+    const value = eq === -1 ? '' : text.slice(eq + 1);
+    if (!SET_KEY_RX.test(key))
+      throw new Error(
+        `edit-plan: --set ${JSON.stringify(text)} is not <key>=<value> (a key is letters, digits and underscores)`,
+      );
+    if (!value)
+      throw new Error(`edit-plan: --set ${key}= has an empty value (nothing is written for it)`);
+    if (/[\r\n]/.test(value) || value !== value.trim())
+      throw new Error(
+        `edit-plan: --set ${key} value must be one line with no leading or trailing space`,
+      );
+    if (pairs.some((p) => p.key === key)) throw new Error(`edit-plan: --set ${key} given twice`);
+    if (SET_MIRROR_KEYS.includes(key))
+      throw new Error(
+        `edit-plan: --set ${key} refused: it is the generated mirror of the Blocked-by line. ` +
+          'Move the plan with `node scripts/move-plan.mjs <id> waiting-blocked --blocked-by "<plan>"` ' +
+          'or edit the **Blocked-by:** line.',
+      );
+    const problem =
+      key === 'epic' ? epicKeyProblem(value) : key === 'epicStep' ? epicStepProblem(value) : null;
+    if (problem) throw new Error(`edit-plan: --set ${key}: ${problem}`);
+    pairs.push({ key, value });
+  }
+  // plan 6858 S19: a stand-alone plan has no step, so the two cannot be given together.
+  if (
+    pairs.some((p) => p.key === 'epic' && p.value === EPIC_NONE) &&
+    pairs.some((p) => p.key === 'epicStep')
+  )
+    throw new Error(
+      'edit-plan: --set epic=none and --set epicStep=<n> cannot be given together (a stand-alone plan has no step)',
+    );
+  return pairs;
+}
+
+// `--unset` values into a list of keys (plan 6860 8a). Throws (exit 2) on a malformed or repeated
+// key, a key also given to --set, or a Blocked-by mirror key, so nothing reaches a publish. A
+// lifecycle stamp key is NOT refused here: the per-attempt lifecycle check refuses it with its own
+// message, exactly as it does for --set.
+export function parseUnsetKeys(raw, pairs = []) {
+  const list = [raw].flat();
+  if (!list.length) throw new Error('edit-plan: --unset needs at least one <key>');
+  const keys = [];
+  for (const entry of list) {
+    const key = String(entry ?? '');
+    if (!SET_KEY_RX.test(key))
+      throw new Error(
+        `edit-plan: --unset ${JSON.stringify(key)} is not a key (letters, digits and underscores)`,
+      );
+    if (keys.includes(key)) throw new Error(`edit-plan: --unset ${key} given twice`);
+    if (pairs.some((p) => p.key === key))
+      throw new Error(`edit-plan: --unset ${key} and --set ${key}= given together`);
+    if (SET_MIRROR_KEYS.includes(key))
+      throw new Error(
+        `edit-plan: --unset ${key} refused: it is the generated mirror of the Blocked-by line. ` +
+          'Move the plan with `node scripts/move-plan.mjs <id> <lane>` or edit the **Blocked-by:** line.',
+      );
+    keys.push(key);
+  }
+  return keys;
+}
+
+// Apply the `--set` pairs to one plan's text, in order. plan 6858 S19, computed per plan on this
+// attempt's tip (never replayed): `epic=none` also drops an existing `epicStep:` key, and an
+// `epicStep` is refused when the plan would end with no real `epic:`. Returns the new text and a
+// one-line note per dropped key.
+function applySetPairsToPlan(content, pairs, basename, unsets = []) {
+  let text = pairs.reduce((t, { key, value }) => upsertFrontmatterKey(t, key, value), content);
+  // plan 6860 8a: remove every line of each unset key (removeFrontmatterKey takes the first).
+  for (const key of unsets)
+    for (let next; hasFrontmatterKey(text, key); text = next) {
+      next = removeFrontmatterKey(text, key);
+      if (next === text) break;
+    }
+  const notes = [];
+  if (
+    pairs.some((p) => p.key === 'epic' && p.value === EPIC_NONE) &&
+    hasFrontmatterKey(text, 'epicStep')
+  ) {
+    // review r2: remove every `epicStep:` line, stopping when a pass changes nothing
+    for (let next; hasFrontmatterKey(text, 'epicStep'); text = next) {
+      next = removeFrontmatterKey(text, 'epicStep');
+      if (next === text) break;
+    }
+    notes.push(
+      `edit-plan: ${basename}: epic=none, so its epicStep was dropped (a stand-alone plan has no step).`,
+    );
+  }
+  if (pairs.some((p) => p.key === 'epicStep')) {
+    const epic = readPlanRecord(text).epic;
+    if (!epic || epic === EPIC_NONE || epicKeyProblem(epic))
+      throw new Error(
+        `edit-plan: refusing --set epicStep on ${basename}: it has no real epic (found ${epic ? `\`${epic}\`` : 'no `epic:` key'}). ` +
+          'Nothing was published. Give --set epic=<slug> in the same call.',
+      );
+  }
+  // review 491522: `--unset epic` (or a malformed epic) must not leave an orphan `epicStep:`.
+  // review 3c33b2: only when THIS edit touches an epic key; an unrelated edit leaves an existing orphan be.
+  const touchesEpic =
+    pairs.some((p) => p.key === 'epic' || p.key === 'epicStep') ||
+    unsets.some((k) => k === 'epic' || k === 'epicStep');
+  if (
+    touchesEpic &&
+    !pairs.some((p) => p.key === 'epicStep') &&
+    hasFrontmatterKey(text, 'epicStep')
+  ) {
+    const epic = readPlanRecord(text).epic;
+    if (!epic || epic === EPIC_NONE || epicKeyProblem(epic))
+      throw new Error(
+        `edit-plan: refusing to leave an orphan epicStep on ${basename}: it would have no real epic (found ${epic ? `\`${epic}\`` : 'no `epic:` key'}). ` +
+          'Nothing was published. Give --unset epicStep (or --set epic=<slug>) in the same call.',
+      );
+  }
+  return { text, notes };
 }
 
 // plan 2729: --claimed-override "<reason>" footgun guard — mirrors move-plan's
@@ -286,8 +488,17 @@ export function assertAllowRegressOk(flags) {
 // hasOwnProperty distinction as assertClaimedOverrideOk: a flag genuinely absent is fine
 // (no --also requested); present-but-empty or flag-shaped refuses loudly instead of
 // silently no-op'ing half the requested edit. Exported for the tests.
+// plan 5896 S2: --also is a list now (parse-flags multi mode) — every entry must be a plan
+// id/basename, and a bare `--also` (an empty list) refuses instead of silently editing one plan.
 export function assertAlsoOk(flags) {
-  validateEditValue(flags, 'also');
+  if (!Object.hasOwn(flags, 'also')) return;
+  const list = [flags.also].flat();
+  const bad = !list.length || list.some((v) => !String(v ?? '').trim() || /^-/.test(String(v)));
+  if (bad)
+    throw new Error(
+      `edit-plan: invalid --also ${JSON.stringify(list)} — each --also needs a plan id/basename ` +
+        '(repeat --also once per extra plan).',
+    );
 }
 
 // plan 2729: claimed-plan edit guard — the pure verdict half over claim-plan's
@@ -329,11 +540,43 @@ export function editClaimHolderError(status, { basename, selfIdKnown = true } = 
 export function findScope(content) {
   return stripBlockedByMirror(content);
 }
+function carryBlockedByMirror(from, to) {
+  for (const key of ['blockedBy', 'blockedReason', 'blockedSince']) {
+    if (hasFrontmatterKey(from, key) && !hasFrontmatterKey(to, key)) {
+      const value = readFrontmatterKey(from, key);
+      to = upsertFrontmatterKey(to, key, key === 'blockedReason' ? JSON.stringify(value) : value);
+    }
+  }
+  return to;
+}
+
+function assertUniqueMatch(scoped, find, target = 'the authored text') {
+  if (find === '') return;
+  let count = 0;
+  for (let start = scoped.indexOf(find); start !== -1; start = scoped.indexOf(find, start + 1)) {
+    count++;
+  }
+  if (count > 1) {
+    throw refusal(
+      `edit-plan: --find found ${count} matches in ${target}. ` +
+        'Add surrounding context to make --find unique, or pass --all to replace every occurrence.',
+    );
+  }
+}
+
+function requireFindUnique(basename, body, find, { alsoTag = '' } = {}) {
+  assertUniqueMatch(findScope(body), find, `${basename}${alsoTag}`);
+}
+
 export function applyFindReplace(content, find, replace, all) {
   if (find === '') throw new Error('edit-plan: --find must be a non-empty string');
   const scoped = findScope(content);
-  if (all) return scoped.split(find).join(replace);
-  return scoped.includes(find) ? scoped.replace(find, () => replace) : content;
+  if (!scoped.includes(find)) return content;
+  if (!all) assertUniqueMatch(scoped, find);
+  const edited = all ? scoped.split(find).join(replace) : scoped.replace(find, () => replace);
+  // Preserve the previous mirror for the following sync's blocker-set comparison.
+  // Matching still excludes it so body edits cannot hit a generated copy first.
+  return carryBlockedByMirror(content, edited);
 }
 
 // plan 1642: stale-base guard helpers for --body. Minimal, single-line-scalar frontmatter
@@ -386,6 +629,9 @@ export const PROTECTED_STAMP_KEYS = new Set([
   'evidence',
   'priority',
   'bulkShaped',
+  // plan 6860 S9: the epic key decides admission, so a body rewrite must not drop it silently.
+  'epic',
+  'epicStep',
 ]);
 
 function protectedSections(content) {
@@ -658,6 +904,8 @@ function claimGuardMessage(repoDir, basenameX, { overrideReason, coordinationId 
   });
 }
 
+const refusal = (message) => Object.assign(new Error(message), { editExit: 2 });
+
 export async function main() {
   let idOrName, flags;
   try {
@@ -671,8 +919,13 @@ export async function main() {
   if (!idOrName) {
     console.error(
       'usage: edit-plan.mjs <id|basename> (--body <file> --base-sha <sha> | --find <s> ' +
-        '--replace <s> [--all] [--also <id|basename>]) [--message "<subj>"] [--dry] ' +
-        '[--claimed-override "<reason>"] [--allow-regress "<reason>"]',
+        '--replace <s> [--all] [--also <id|basename>] | --set <key>=<value> [--set <key>=<value>…] ' +
+        '| --unset <key> [--unset <key>…]) [--also <id|basename>…] [--skip-claimed] ' +
+        '[--message "<subj>"] [--dry] ' +
+        '[--claimed-override "<reason>"] [--allow-regress "<reason>"]  ' +
+        '(--skip-claimed: with --set/--unset, a plan claimed by another session is skipped and named ' +
+        'instead of refusing the group; --claimed-override wins if both are given)\n' +
+        FIND_USAGE,
     );
     return 2;
   }
@@ -812,9 +1065,8 @@ export async function main() {
   // usage-class refusals that used to `return 2` from the checkout callback); any other throw —
   // the stale-base, frontmatter-drop, regression, Blocked-by and board refusals — propagates to
   // the top-level catch and exits 1, exactly as a throw out of the old coordWrite mutate() did.
-  const refusal = (message) => Object.assign(new Error(message), { editExit: 2 });
   const overrideReason = flags['claimed-override'];
-  const alsoIdOrName = flags.also;
+  const alsoIds = flags.also == null ? [] : [flags.also].flat();
   const printed = new Set(); // a recompute on a newer tip never repeats a note or a warning
   const warnOnce = (message) => {
     if (printed.has(message)) return;
@@ -833,7 +1085,14 @@ export async function main() {
     } catch (e) {
       throw refusal(e.message);
     }
-    const basename = rel.split('/').pop();
+    let basename = rel.split('/').pop();
+    // plan 6860 task 9 (#4): --skip-claimed turns a claim refusal into a named skip (set/unset only).
+    const skipClaimed = flags['skip-claimed'] === true && !overrideReason;
+    const skipped = [];
+    const skipNote = (name, message) => {
+      const who = /CLAIMED by (.+?) — refusing/.exec(message)?.[1] ?? 'another session';
+      skipped.push(`edit-plan: skipped ${name} — claimed by ${who} (--skip-claimed)`);
+    };
     // plan 2729: claimed-plan edit guard — refuse to mutate a plan whose claim ref is held by
     // ANOTHER session (see editClaimHolderError above for the full rationale: the 2026-08-02
     // plan-2724 incident). Runs ONCE per invocation, here — after plan resolution and before
@@ -844,14 +1103,20 @@ export async function main() {
     const guard = timedPhase('claimGuard', () =>
       claimGuardMessage(mainDir, basename, { overrideReason, coordinationId }),
     );
-    if (guard) throw refusal(guard);
+    let primarySkipped = false;
+    if (guard) {
+      if (!skipClaimed) throw refusal(guard);
+      skipNote(basename, guard);
+      primarySkipped = true;
+    }
 
     // plan 3973 (T2): --also <id|basename> — resolve the SECOND plan this edit applies the
     // same --find/--replace to, guarded exactly like the primary (claim-holder check), BEFORE
     // either plan's body is judged. selectMode already refused --body + --also.
-    let alsoRel = null;
-    let alsoBasename = null;
-    if (alsoIdOrName != null) {
+    // plan 5896 S2: one entry per --also value, each resolved and guarded like the primary.
+    const also = [];
+    for (const alsoIdOrName of alsoIds) {
+      let alsoRel;
       try {
         alsoRel = resolvePlanRel(lsPlans(io), alsoIdOrName);
       } catch (e) {
@@ -859,31 +1124,51 @@ export async function main() {
       }
       if (alsoRel === rel)
         throw refusal(`edit-plan: --also "${alsoIdOrName}" resolves to the SAME plan (${rel})`);
-      alsoBasename = alsoRel.split('/').pop();
+      if (also.some((a) => a.rel === alsoRel))
+        throw refusal(`edit-plan: --also "${alsoIdOrName}" names ${alsoRel} twice`);
+      const alsoBasename = alsoRel.split('/').pop();
       const alsoGuard = timedPhase('claimGuard', () =>
         claimGuardMessage(mainDir, alsoBasename, { overrideReason, coordinationId }),
       );
-      if (alsoGuard) throw refusal(alsoGuard);
+      if (alsoGuard) {
+        if (!skipClaimed) throw refusal(alsoGuard);
+        skipNote(alsoBasename, alsoGuard);
+        continue;
+      }
+      also.push({ rel: alsoRel, basename: alsoBasename });
+    }
+    if (primarySkipped) {
+      // The next unclaimed plan goes first; with none left there is nothing to edit.
+      const next = also.shift();
+      if (!next)
+        throw refusal(
+          `${skipped.join('\n')}\nedit-plan: every named plan is claimed by another session; nothing to edit.`,
+        );
+      rel = next.rel;
+      basename = next.basename;
     }
 
     const beforeBody = io.read(rel);
     let pinnedBody = null;
     if (sel.mode === 'body') {
       pinnedBody = bodyBytes;
-    } else {
+    } else if (sel.mode === 'replace') {
       // Find-absent is ambiguous — it could be a wrong find string OR an already-applied
       // re-run. A coordination tool must NEVER report success without actually applying an
       // edit, so we fail loud (exit 2) rather than guess "already done" from a coincidental
       // --replace substring. The message names both causes so a genuine re-run isn't alarming.
       try {
-        requireFindPresent(basename, beforeBody, sel.find);
-        if (alsoRel)
-          requireFindPresent(alsoBasename, io.read(alsoRel), sel.find, { alsoTag: ' (--also)' });
+        const checkTarget = (name, body, opts) => {
+          requireFindPresent(name, body, sel.find, opts);
+          if (!sel.all) requireFindUnique(name, body, sel.find, opts);
+        };
+        checkTarget(basename, beforeBody);
+        for (const a of also) checkTarget(a.basename, io.read(a.rel), { alsoTag: ' (--also)' });
       } catch (e) {
         throw refusal(e.message);
       }
     }
-    return { rel, basename, alsoRel, alsoBasename, bodyBytes: pinnedBody };
+    return { rel, basename, also, bodyBytes: pinnedBody, skipped };
   };
 
   // plan 3341 / 3973: execModel validation for
@@ -900,7 +1185,8 @@ export async function main() {
   // One attempt on one tip: everything the old coordWrite mutate() re-ran per retry, computed
   // as a change map instead of disk writes. Never touches disk, so a throw leaves nothing to undo.
   const attemptOn = (io, p) => {
-    const { rel, basename, alsoRel, alsoBasename } = p;
+    const { rel, basename } = p;
+    const setNotes = []; // plan 6858 S19: one line per plan an `epic=none` dropped a step from
     const vanished = (name) =>
       new Error(
         `edit-plan: ${name} vanished — moved/renamed by a concurrent session; ` +
@@ -911,8 +1197,10 @@ export async function main() {
     // copy at the old path and never edits the moved copy under a stale subject.
     const fresh = io.read(rel);
     if (fresh === null) throw vanished(basename);
-    const alsoFresh = alsoRel ? io.read(alsoRel) : null;
-    if (alsoRel && alsoFresh === null) throw vanished(`${alsoBasename} (--also)`);
+    const alsoFresh = p.also.map((a) => io.read(a.rel));
+    p.also.forEach((a, i) => {
+      if (alsoFresh[i] === null) throw vanished(`${a.basename} (--also)`);
+    });
 
     let after;
     let primary;
@@ -925,13 +1213,16 @@ export async function main() {
       // idempotent re-run (content already matches master) is never mistaken for a conflict;
       // an unchanged tree then publishes nothing.
       const freshContent = toLf(fresh);
+      // Keep the authored bytes for the raw guards; carry omitted mirror keys from this
+      // attempt's tip only into the candidate that gets synced and written.
+      const bodyWithMirror = carryBlockedByMirror(fresh, after);
       // plan 4324: an idempotent re-run whose earlier run ALSO synced the frontmatter mirror
       // left master at body-plus-mirror, not body — still our own content, never a conflict.
       // Only computed when the cheap compares both miss.
       if (
         freshContent !== baseContent &&
         freshContent !== after &&
-        freshContent !== mirrorSyncedContent(io, primary.finalRel, after).content
+        freshContent !== mirrorSyncedContent(io, primary.finalRel, bodyWithMirror).content
       ) {
         const withoutStatus = (text) => text.replace(/^\*\*Status:\*\*[^\n]*$/gm, '**Status:**');
         if (withoutStatus(baseContent) === withoutStatus(freshContent)) {
@@ -963,52 +1254,88 @@ export async function main() {
             '\nRe-read origin/master and merge the protected keys and sections into your body, ' +
             'or use --find/--replace. Intentional regression requires --allow-regress "<reason>".',
         );
+      after = bodyWithMirror;
+    } else if (sel.mode === 'set') {
+      // plan 6858 E1: computed on THIS attempt's tip, never replayed from pass 1, so a sibling's
+      // edit landing between attempts is kept; the same pairs apply to every --also plan below.
+      const set = applySetPairsToPlan(fresh, sel.pairs, basename, sel.unsets);
+      after = set.text;
+      setNotes.push(...set.notes);
+      primary = finalize(rel, fresh, after);
     } else {
       // plan 3973 review fix (round 4, finding de5c83): --find/--replace re-applies to the fresh
       // tip on every attempt and silently no-ops for a plan whose find text is already gone —
       // safe for an idempotent re-run. But if only ONE of the two --also plans lost it since
       // pass 1 (a concurrent session's edit, not our own re-run), applying anyway would commit
       // half the requested multi-plan edit. Refuse that asymmetric case; both-gone still no-ops.
-      if (alsoRel) {
-        const primaryHasFind = findScope(fresh).includes(sel.find);
-        const alsoHasFind = findScope(alsoFresh).includes(sel.find);
+      if (!sel.all) {
+        requireFindUnique(basename, fresh, sel.find);
+        p.also.forEach((a, i) =>
+          requireFindUnique(a.basename, alsoFresh[i], sel.find, { alsoTag: ' (--also)' }),
+        );
+      }
+      const primaryHasFind = findScope(fresh).includes(sel.find);
+      p.also.forEach((a, i) => {
+        const alsoHasFind = findScope(alsoFresh[i]).includes(sel.find);
         if (primaryHasFind !== alsoHasFind) {
           throw new Error(
-            `edit-plan: refusing --also edit of ${basename} + ${alsoBasename} — --find is ` +
+            `edit-plan: refusing --also edit of ${basename} + ${a.basename} — --find is ` +
               `present in only one of the two plans as of this retry (a concurrent session ` +
               `likely changed the other since coordWrite's last freshen). Re-run edit-plan ` +
               `to re-resolve against current content rather than committing half the ` +
               `requested multi-plan edit.`,
           );
         }
-      }
+      });
       after = applyFindReplace(fresh, sel.find, sel.replace, sel.all);
       primary = finalize(rel, fresh, after);
     }
-    let also = null;
-    let alsoAfter = null;
-    if (alsoRel) {
-      alsoAfter = applyFindReplace(alsoFresh, sel.find, sel.replace, sel.all);
-      also = finalize(alsoRel, alsoFresh, alsoAfter);
+    const alsoAfter = p.also.map((a, i) => {
+      if (sel.mode !== 'set') return applyFindReplace(alsoFresh[i], sel.find, sel.replace, sel.all);
+      const set = applySetPairsToPlan(alsoFresh[i], sel.pairs, a.basename, sel.unsets);
+      setNotes.push(...set.notes);
+      return set.text;
+    });
+    const also = p.also.map((a, i) => finalize(a.rel, alsoFresh[i], alsoAfter[i]));
+
+    // plan 5730: a lifecycle stamp belongs to its stamp tool, not to a prose edit. Judged on the
+    // authored candidate (before the Blocked-by mirror sync below, which is edit-plan's own
+    // derived write) against this attempt's tip, after finalize's execModel validation so an
+    // invalid value keeps its own refusal. --allow-regress lets it through (its reason is already
+    // stamped into the commit subject); --allow-frontmatter-drop on a fence-less body already
+    // waives the dropped stamps, as it does for bodyRegressions.
+    if (!flags['allow-regress']) {
+      const waived =
+        sel.mode === 'body' &&
+        flags['allow-frontmatter-drop'] &&
+        frontmatterEnd(p.bodyBytes.split(/\r?\n/)) === -1;
+      const lifecycle = [
+        ...(waived ? [] : lifecycleFieldChanges(fresh, after)),
+        ...p.also.flatMap((a, i) => lifecycleFieldChanges(alsoFresh[i], alsoAfter[i])),
+      ];
+      if (lifecycle.length) throw new Error(lifecycleFieldRefusal('edit-plan', lifecycle));
     }
 
     const changes = { [rel]: after };
-    if (alsoRel) changes[alsoRel] = alsoAfter;
+    p.also.forEach((a, i) => {
+      changes[a.rel] = alsoAfter[i];
+    });
 
     // plan 4357: refuse a Blocked-by rewrite on a waiting-blocked/ plan that names no plan.
     assertBlockedByEditNamesPlan(primary.finalRel, fresh, after, () =>
       lsPlans(overlayIo(io, changes)),
     );
-    if (alsoRel)
-      assertBlockedByEditNamesPlan(also.finalRel, alsoFresh, alsoAfter, () =>
+    also.forEach((a, i) =>
+      assertBlockedByEditNamesPlan(a.finalRel, alsoFresh[i], alsoAfter[i], () =>
         lsPlans(overlayIo(io, changes)),
-      );
+      ),
+    );
     // plan 4324: an edit can rewrite (or remove, or add) a plan's **Blocked-by:** line, so
     // re-derive the blockedBy/blockedReason frontmatter mirror from the post-edit body of every
     // plan this write touches, through the ONE shared authority — set on a waiting-blocked/ plan
     // with a live line, stripped everywhere else. Blocker basenames resolve against the tree
     // this commit publishes.
-    const syncMirror = (finalRel) => {
+    const syncMirror = (finalRel, before) => {
       const r = mirrorSyncedContent(overlayIo(io, changes), finalRel, changes[finalRel]);
       changes[finalRel] = r.content;
       if (r.mirror?.unresolvedIds.length)
@@ -1016,9 +1343,29 @@ export async function main() {
           `edit-plan: WARNING — ${finalRel.split('/').pop()}'s blockedBy names plan id(s) no tracked ` +
             `plan file resolves: ${r.mirror.unresolvedIds.join(', ')} (unknown ids are left out of blockedBy; plan 4357).`,
         );
+      // plan 6765: print-only. When the edit rewrote the Blocked-by line of a waiting-blocked/
+      // plan, show the waits the land step now reads from it. Never changes the outcome.
+      try {
+        if (
+          r.mirror &&
+          blockedByLines(changes[finalRel]).join('\n') !== blockedByLines(before).join('\n')
+        ) {
+          const view = overlayIo(io, changes);
+          for (const line of blockerSetNotes(changes[finalRel], {
+            tool: 'edit-plan',
+            basename: finalRel.split('/').pop(),
+            planRels: () => lsPlans(view),
+            statusOf,
+            read: (p) => view.read(p),
+          }))
+            warnOnce(line);
+        }
+      } catch {
+        /* print-only */
+      }
     };
-    syncMirror(primary.finalRel);
-    if (alsoRel) syncMirror(also.finalRel);
+    syncMirror(primary.finalRel, fresh);
+    also.forEach((a, i) => syncMirror(a.finalRel, alsoFresh[i]));
 
     // plan 2378 step 2: board invariants against the post-mutation tree (the tip with this change
     // map laid over it), BEFORE anything is published — the publish runs no git hooks. Scoped to
@@ -1034,14 +1381,21 @@ export async function main() {
       changes,
       finalRel: primary.finalRel,
       renaming: primary.renaming,
-      alsoFinalRel: also?.finalRel ?? null,
-      alsoRenaming: Boolean(also?.renaming),
+      also: also.map((a) => ({ finalRel: a.finalRel, renaming: Boolean(a.renaming) })),
+      setNotes,
+      // plan 5896 S5: the tip's text per edited plan, so a no-op can print what it compared.
+      compared: [
+        { rel, finalRel: primary.finalRel, tip: fresh },
+        ...p.also.map((a, i) => ({ rel: a.rel, finalRel: also[i].finalRel, tip: alsoFresh[i] })),
+      ],
       // plan 4395 F6: what the queue promote judges a raise on (primary + --also).
       raised: [
         { basename: primary.finalRel.split('/').pop(), before: fresh, after },
-        ...(alsoRel
-          ? [{ basename: also.finalRel.split('/').pop(), before: alsoFresh, after: alsoAfter }]
-          : []),
+        ...also.map((a, i) => ({
+          basename: a.finalRel.split('/').pop(),
+          before: alsoFresh[i],
+          after: alsoAfter[i],
+        })),
       ],
     };
   };
@@ -1058,16 +1412,29 @@ export async function main() {
     // Pass 1, the read pass: compute on ONE fresh snapshot (plan 5476 T1) — the same reader the
     // write pass hands `mutate`, so every refusal above still fires before anything publishes,
     // but no publish machinery runs and the MAIN view is refreshed once, by the write pass.
+    // plan 6083: the read pass's snapshot and board sources serve the write pass too.
+    const boardSources = {};
+    let readSnapshot;
     timedPhase('readPass', () => {
-      computed = computeOn(readPlanSnapshotForWrite(mainDir).reader);
+      readSnapshot = readPlanSnapshotForWrite(mainDir, { boardSources });
+      computed = computeOn(readSnapshot.reader);
     });
 
     // plan 2729: a supplied --claimed-override reason is stamped into the commit subject
     // regardless of --message, so the override always carries provenance — whether or not the
     // guard would actually have refused.
-    const baseMessage =
-      flags.message ||
-      `docs(plans): edit ${pin.basename}${pin.alsoRel ? ` + ${pin.alsoBasename}` : ''}`;
+    const setWords = [
+      ...(sel.pairs?.length
+        ? [`set ${sel.pairs.map((q) => `${q.key}=${q.value}`).join(', ')}`]
+        : []),
+      ...(sel.unsets?.length ? [`unset ${sel.unsets.join(', ')}`] : []),
+    ].join(' and ');
+    const defaultSubject =
+      sel.mode === 'set'
+        ? `docs(plans): ${setWords} on ${pin.basename}` +
+          (pin.also.length ? ` and ${pin.also.length} more` : '')
+        : `docs(plans): edit ${[pin.basename, ...pin.also.map((a) => a.basename)].join(' + ')}`;
+    const baseMessage = flags.message || defaultSubject;
     const claimedMessage = overrideReason
       ? `${baseMessage} [claimed-override: ${overrideReason}]`
       : baseMessage;
@@ -1080,9 +1447,15 @@ export async function main() {
       coordWrite(mainDir, {
         tool: 'edit-plan',
         message,
-        relPaths: [pin.rel, ...(pin.alsoRel ? [pin.alsoRel] : [])],
+        initialSnapshot: readSnapshot,
+        boardSources,
+        relPaths: [pin.rel, ...pin.also.map((a) => a.rel)],
         mutate: (reader) => {
-          if (reader.sha !== computed.tip) computed = computeOn(reader);
+          if (reader.sha !== computed.tip) {
+            // plan 6083: another session published first; its claims may have moved too.
+            forgetBoardSources(boardSources);
+            computed = computeOn(reader);
+          }
           return computed.changes;
         },
       }),
@@ -1096,13 +1469,18 @@ export async function main() {
   }
 
   const renameNote = computed.renaming ? ` (renamed to ${computed.finalRel.split('/').pop()})` : '';
-  const alsoRenameNote = computed.alsoRenaming
-    ? ` (renamed to ${computed.alsoFinalRel.split('/').pop()})`
-    : '';
-  const alsoNote = pin.alsoRel ? ` + ${pin.alsoBasename}${alsoRenameNote}` : '';
+  const alsoNote = pin.also
+    .map((a, i) => {
+      const r = computed.also[i];
+      return ` + ${a.basename}${r?.renaming ? ` (renamed to ${r.finalRel.split('/').pop()})` : ''}`;
+    })
+    .join('');
+  for (const line of pin.skipped ?? []) console.log(line);
+  for (const line of computed.setNotes ?? []) console.log(line);
   console.log(
     res?.noop
-      ? `edit-plan: ${pin.basename}${alsoNote} — already up to date (no change to push).`
+      ? `edit-plan: ${pin.basename}${alsoNote} — already up to date (no change to push; ` +
+          `${noopHashes(computed)}).`
       : `edit-plan: ${pin.basename}${alsoNote} — committed + pushed${renameNote}.`,
   );
   // plan 4395 F6: the queue promote runs AFTER the durable publish, never inside `mutate`
@@ -1111,6 +1489,24 @@ export async function main() {
     promoteRaisedPlans(computed.raised, { session: coordinationId }),
   );
   return 0;
+}
+
+// plan 5896 S5: what an "already up to date" no-op compared — per edited plan, the hash of the
+// stored text at the tip and of the candidate edit-plan computed. Equal hashes mean the edit
+// really changed nothing; different hashes mean the store's write transform reduced the
+// candidate back to the stored text (the plan 3446 shape), now visible in the output.
+export function noopHashes({ changes, compared }) {
+  const h = (text) =>
+    createHash('sha256')
+      .update(String(text ?? ''))
+      .digest('hex')
+      .slice(0, 12);
+  return compared
+    .map(
+      ({ rel, finalRel, tip }) =>
+        `${finalRel.split('/').pop()}: stored ${h(tip)} vs candidate ${h(changes[finalRel] ?? changes[rel])}`,
+    )
+    .join('; ');
 }
 
 // plan 4395 F6 — the STAMPING side of "a raise reaches the queue". The waiter's own
@@ -1158,19 +1554,11 @@ export function promoteRaisedPlans(plans, opts = {}) {
 
 const REPO_ROOT = repoRootFrom(dirname(fileURLToPath(import.meta.url)));
 
-// Real reader for a batch's manifest text off origin/master (new folder path first, legacy
-// second — the shared resolveManifestAtRef order). Throws / returns null when unreadable.
-function readBatchManifestFromOrigin(slug) {
-  const { raw } = resolveManifestAtRef(slug, (rel) =>
-    execFileSync('git', ['show', `origin/master:${rel}`], {
-      cwd: REPO_ROOT,
-      env: gitRepoIsolatedEnv(),
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: GIT_MAXBUFFER,
-    }),
-  );
-  return raw;
+// plan 5741 task 4: the batch a plan belongs to, read off its own claim (a batch claim records
+// `batch=<slug>` in each member's claim commit). null when the plan holds no live batch claim.
+function readPlanBatchFromClaim(planId) {
+  const lease = readLease(REPO_ROOT, planId);
+  return lease && lease.held ? (lease.fields?.batch ?? null) : null;
 }
 
 // If `basename`'s plan is present in the landing queue, run the atomic `promote` verb once
@@ -1178,17 +1566,17 @@ function readBatchManifestFromOrigin(slug) {
 // may replay on a rebase retry — a queue write there would run once per attempt). Queue slugs are
 // the land slug (the plan's basename without `.md`, sometimes without its FABLE-/SOL- marker), so
 // a slug matches on the exact basename OR the numeric plan id prefix. A plan queued as a batch
-// MEMBER sits under the batch's slug (`batch-…`): when no direct match exists, each queued
-// `batch-…` entry's manifest (`readBatchManifest(slug)` → raw JSON text, default off
-// origin/master) is checked for this plan id and that entry is promoted instead (plan 4395
-// review D). Every failure — an unreadable queue, a refused verb, a missing manifest — is LOGGED
-// and swallowed: the edit already landed, and the waiter-side self-promote (F5) is the second net.
+// MEMBER sits under the batch's slug (`batch-…`): when no direct match exists, the plan's own
+// claim names its batch (`readPlanBatch(id)`, plan 5741 task 4) and that queued entry is promoted
+// instead (plan 4395 review D). Every failure — an unreadable queue, a refused verb, an
+// unreadable claim — is LOGGED and swallowed: the edit already landed, and the waiter-side
+// self-promote (F5) is the second net.
 export function promoteQueuedAfterRaise({
   basename,
   run = runLandingQueue,
   log,
   session,
-  readBatchManifest = readBatchManifestFromOrigin,
+  readPlanBatch = readPlanBatchFromClaim,
 }) {
   const say = log || ((m) => console.error(m));
   const stem = String(basename).replace(/\.md$/, '');
@@ -1197,22 +1585,15 @@ export function promoteQueuedAfterRaise({
     const status = JSON.parse(run(['status', '--json']));
     const entries = status.entries || [];
     let hit = entries.find((e) => e.slug === stem || (id && String(e.slug).startsWith(`${id}-`)));
-    if (!hit && id) {
-      for (const e of entries) {
-        if (!String(e.slug).startsWith('batch-')) continue;
-        try {
-          const manifest = parseBatchManifest(readBatchManifest(e.slug));
-          if (!manifest) throw new Error('no readable manifest');
-          if (manifest.members.includes(id)) {
-            hit = e;
-            break;
-          }
-        } catch (err) {
-          say(
-            `edit-plan: WARN — could not read the manifest of queued batch ${e.slug} to look for ` +
-              `${stem} (no promote from it): ${String(err?.message || err).trim()}`,
-          );
-        }
+    if (!hit && id && entries.some((e) => String(e.slug).startsWith('batch-'))) {
+      try {
+        const batch = readPlanBatch(id);
+        if (batch) hit = entries.find((e) => e.slug === batch);
+      } catch (err) {
+        say(
+          `edit-plan: WARN — could not read the claim of ${stem} to find its queued batch ` +
+            `(no promote from one): ${String(err?.message || err).trim()}`,
+        );
       }
     }
     if (!hit) return { promoted: false, reason: 'not-queued' };

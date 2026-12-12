@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Publish explicit documentation paths through the object primitive; MAIN never commits a stack.
-import { existsSync, readFileSync, statSync } from 'node:fs';
+// A named spec brings the refreshed SPECS region into the same commit.
+import { existsSync, lstatSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMainCheckout } from './check-coordination-branch.mjs';
@@ -13,7 +14,23 @@ import {
   treeReaderAt,
 } from './coord-git.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
-import { splitByClass } from './main-checkout-allowlist.mjs';
+import { runPublishChecks } from './publish-checks.mjs';
+import { movedDocFolder, splitByClass } from './main-checkout-allowlist.mjs';
+import { isSpecPath, refreshedIndexText } from './build-index.mjs';
+import { formatContents } from './format-transform.mjs';
+import { ioFromReader, overlayIo } from './tree-io.mjs';
+
+const INDEX_REL = 'docs/INDEX.md';
+
+function refreshIndexForPublish({ dir, reader, changes, specPaths }) {
+  const contents = Object.fromEntries(
+    specPaths
+      .filter((path) => changes[path] !== null)
+      .map((path) => [path, changes[path].toString('utf8')]),
+  );
+  const formatted = formatContents(dir, { tree: reader.sha, contents });
+  return refreshedIndexText(overlayIo(ioFromReader(reader), { ...changes, ...formatted }));
+}
 
 function out(dir, args) {
   return String(git(dir, args) ?? '').trim();
@@ -43,6 +60,37 @@ function settle(dir, paths, sha, _git) {
   if (!isAncestorRef(dir, head, sha, { _git }))
     return { settled: false, reason: 'HEAD has local-only commits' };
   return settleMainMirror(dir, sha);
+}
+
+// plan 5781: the published blob can differ from the bytes read off disk (the publish formatted
+// them, or merged them three-way onto a newer origin tip). Put the published bytes back on disk,
+// through filters (`* text=auto`, core.autocrlf), for each path still holding exactly the bytes
+// that were read, so the settle sees a blob origin has and MAIN can catch up. A path the session
+// changed meanwhile is left alone. Returns the paths rewritten.
+function writeBackPublished(dir, changes, sha, _git = git) {
+  const written = [];
+  if (!sha) return written;
+  for (const [p, read] of Object.entries(changes)) {
+    if (read === null) continue; // a published delete: nothing to put back
+    const abs = join(dir, p);
+    try {
+      // Never through a symlink: the write would land wherever the link points.
+      if (!lstatSync(abs).isFile()) continue;
+      const now = readFileSync(abs);
+      if (!now.equals(read)) continue;
+      const published = Buffer.from(
+        _git(dir, ['cat-file', '--filters', `--path=${p}`, `${sha}:${p}`], {
+          encoding: 'buffer',
+        }),
+      );
+      if (published.equals(now)) continue;
+      writeFileSync(abs, published);
+      written.push(p);
+    } catch {
+      // unreadable now, or absent from the published tree: leave the file as it is
+    }
+  }
+  return written;
 }
 
 function refuseWorktree(log) {
@@ -79,6 +127,8 @@ export function publishPaths({
   log = (m) => console.error(m),
   _isMainCheckout = isMainCheckout,
   _publish = publishToMaster,
+  _checks = runPublishChecks,
+  _refreshIndex = refreshIndexForPublish,
   run,
   configPaths,
 } = {}) {
@@ -102,6 +152,12 @@ export function publishPaths({
       return { code: 2, outcome: 'refused-usage' };
     }
     if (!rel.includes(r)) rel.push(r);
+  }
+  for (const path of rel) {
+    const movedTo = movedDocFolder(path);
+    if (!movedTo) continue;
+    log(`push-master: REFUSED — ${path} is in a moved folder. Publish the file under ${movedTo}.`);
+    return { code: 2, outcome: 'refused-moved-folder', paths: [path] };
   }
   const base = out(dir, ['rev-parse', 'HEAD']);
   const atHead = treeReaderAt(dir, base);
@@ -139,21 +195,68 @@ export function publishPaths({
     );
     return { code: 2, outcome: 'refused-ahead', paths: rel };
   }
+  // The push table's publish checks run on the bytes about to be published, before anything is pushed.
+  const { refused: checkRefusals } = _checks({ dir, paths: rel, log, captured: changes });
+  if (checkRefusals.length) {
+    log(
+      `push-master: NOT published: the ${checkRefusals.map((r) => r.name).join(', ')} check refused ${rel.join(', ')}. ` +
+        'Its lines above name each file, line and fix; fix them on disk and run the same command again. Nothing was pushed.',
+    );
+    return { code: 2, outcome: 'refused-check', paths: rel, checks: checkRefusals };
+  }
+  const specPaths = rel.filter(isSpecPath);
+  let indexAdded = false;
+  let indexNote = null;
+  const mutate = (reader) => {
+    indexAdded = false;
+    indexNote = null;
+    try {
+      if (rel.includes(INDEX_REL) && reader.read(INDEX_REL) !== atHead.read(INDEX_REL)) {
+        indexNote =
+          'origin changed docs/INDEX.md since your base, so its SPECS region was not refreshed';
+        return {};
+      }
+      const next = _refreshIndex({ dir, reader, changes, specPaths });
+      if (next === null) return {};
+      indexAdded = true;
+      return { [INDEX_REL]: next };
+    } catch (e) {
+      indexNote = `its SPECS region was not refreshed (${errText(e).split('\n')[0]})`;
+      return {};
+    }
+  };
   let res;
   try {
-    res = _publish({ repoDir: dir, changes, base, message, tool: 'push-master' });
+    res = _publish({
+      repoDir: dir,
+      changes,
+      base,
+      message,
+      tool: 'push-master',
+      ...(specPaths.length ? { mutate } : {}),
+    });
   } catch (e) {
     log(`push-master: the publish failed: ${e?.message ?? e}`);
     return { code: 1, outcome: 'publish-failed' };
   }
   const refused = publishOutcome(res, log, 'your edit');
   if (refused) return refused;
+  const wroteBack = writeBackPublished(dir, changes, res.sha);
   const settle = settleMainAfterPublish(dir, rel, res.sha);
+  const publishedPaths = indexAdded
+    ? [...rel.filter((path) => path !== INDEX_REL), INDEX_REL]
+    : rel;
   log(
     res.noop
       ? `push-master: origin/master already carries ${rel.join(', ')} — nothing to publish.`
-      : `push-master: published ${rel.join(', ')} as ${String(res.sha).slice(0, 9)} on origin/master.`,
+      : `push-master: published ${publishedPaths.join(', ')} as ${String(res.sha).slice(0, 9)} on origin/master.`,
   );
+  if (indexNote)
+    log(
+      `push-master: ${INDEX_REL}: ${indexNote}; run node scripts/build-index.mjs and publish docs/INDEX.md.`,
+    );
+  if (wroteBack.length)
+    log(`push-master: wrote the published bytes of ${wroteBack.join(', ')} back to disk.`);
   log(
     settle.settled
       ? 'push-master: MAIN fast-forwarded to it; the tree is clean on those paths.'
@@ -164,6 +267,8 @@ export function publishPaths({
     outcome: res.noop ? 'nothing-to-publish' : 'published',
     sha: res.sha,
     settled: settle.settled,
+    wroteBack,
+    indexRefreshed: indexAdded,
   };
 }
 

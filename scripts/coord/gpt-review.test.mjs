@@ -1,8 +1,6 @@
 // plan 5588: the operator's Codex account switch never reaches this file's Codex spawns.
 import { isolateCodexAccount } from '../test-helpers/codex-account-isolation.mjs';
-isolateCodexAccount();
 import { scrubGitRepoSelectors } from './child-env.mjs';
-scrubGitRepoSelectors();
 import { withEnvVar } from '../test-helpers/with-env-var.mjs';
 // scripts/gpt-review.test.mjs (plan 2663)
 // Justification (CLAUDE.md pre-commit growth-valve rule): gpt-review.mjs is a
@@ -88,14 +86,12 @@ import {
   VERDICT_LADDER,
   VERDICT_LADDER_RECALL,
   CLEANUP_PRECEDENCE,
-  // plan 2936 — severity floor + prior-round dispositions
   SEVERITY_FLOOR_NOTE,
   FINDING_TAG_NOTE,
   extractDispositionedFindings,
   buildDispositionsBlock,
   resolveDispositionsBlock,
   dispositionsBlockForSlug,
-  // plan 2766 — Claude data-grounding hybrid arm
   CLAUDE_MODEL,
   CLAUDE_ARM_LABEL,
   CLAUDE_ARM_TAG,
@@ -113,8 +109,7 @@ import {
   resolveClaudeModelStamp,
   sumModelUsageTokens,
   classifyClaudeArmResult,
-  pickFreshestSidecar,
-  readSidecarForSlug,
+  readPriorReviewForSlug,
   warnBeforeReviewLaunch,
   resolveLaunchTargetBranch,
   gatePrepChildEnv,
@@ -131,19 +126,17 @@ import {
   handleDetachedSpawnResult,
   detachedPollCommand,
   probeFindingsFreshness,
-  // plan 3451 — identity-reset raw/ recreation regression (clearStaleReviewArtifacts itself
-  // is already imported below, plan 3369 fix round 1)
   EMPTY_RANGE_STALE_ARTIFACTS,
   EMPTY_RANGE_STALE_DIRS,
   clearStaleReviewArtifactsForIdentityReset,
-  // plan 3637 — the runCodex exit-code gate and its exit renderer
   runCodex,
   describeExit,
-  // plan 3966 — the liveness probe that replaced the fixed wall-clock kill
   armLivenessProbe,
   LIVENESS_START_AFTER_S,
   LIVENESS_WINDOW_S,
-  // plan 4391 — the advisory test-cost angle
+  LIMIT_SOURCE_ANGLES,
+  LIMIT_SOURCE_PRECEDENCE,
+  LIMIT_SOURCE_VERDICT_NOTE,
   TEST_COST_ANGLES,
   TEST_COST_PRECEDENCE,
   TEST_RUNTIME_FACTS_UNAVAILABLE,
@@ -158,14 +151,134 @@ import {
   parseFactsFileTotals,
   testCostStats,
   buildTestCostSection,
+  noiseMarkPrompt,
+  noiseMarksFrom,
+  markNoiseFindings,
+  markLeftoverNoise,
+  decideAndJoinFindings,
+  extractDecisionSections,
+  readReviewDecisionPlans,
+  readNoiseFamiliesFromMaster,
+  recordFindingsFrom,
+  NOISE_MARK_SCHEMA,
 } from './gpt-review.mjs';
-import { buildFindingsRecord } from './review-markers.mjs';
-import { parseSidecarOrRefuse } from './findings-sidecar-io.mjs';
+import { findingKey, isMustFixFinding } from './review-markers.mjs';
+// plan 5742 B1: the review record the runner writes and the prior-dispositions reader reads.
+import {
+  buildReviewRecord,
+  readReviewRecord,
+  reviewKeyPatchId,
+  writeReviewRecord,
+  updateReviewRecord,
+  upsertReviewRecord,
+  applyDispositions,
+} from './review-record-store.mjs';
+import { makeBareOrigin, cloneOf } from '../test-helpers/coord-git-fixtures.mjs';
+import { gitIn, initRepo } from '../test-helpers/git-fixture.mjs';
+import { git } from './coord-git.mjs';
 // plan 3503, review round 3: the two pure env builders gpt-review.mjs's network-reaching git
 // children now route through — tested directly here (no child-env.test.mjs exists yet; the
 // round-3 brief folds its env-helper coverage into this module's name-paired test file) so the
-// primitives are pinned independent of any one caller's own settings/import shape.
+// primitives are pinned independent of any one caller's own settings/
 import { gitIsolatedEnv, gitRepoIsolatedEnv, GIT_REPO_SELECTOR_VARS } from './child-env.mjs';
+// ─── plan 2665: cloud codex self-bootstrap ──────────────────────────────────
+// Pure-parts testing only, per the header contract: authPath/installFn/env are
+// injected, so no real HOME write, no real npm install, no codex spawn.
+import { rmSync, statSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join as joinPath, dirname } from 'node:path';
+import { createHash } from 'node:crypto';
+// ─── Empty-range guard (plan 3193) ─────────────────────────────────────────
+// A review launched from the MAIN checkout while the diff lives on a worktree
+// branch resolves an empty range. That used to exit 0 with a pass-shaped
+// stats.json — feedable straight to `record-review.mjs PASS --review-stats`,
+// i.e. a PASS marker on a diff no reviewer read. These cover the hard failure,
+// the diagnosis that points at the right worktree, and the ONE legitimate empty
+// case (artifacts-only) that must still pass.
+import { spawnSync } from 'node:child_process';
+import { readdirSync } from 'node:fs';
+import {
+  EXIT_EMPTY_RANGE,
+  collectAheadWorktrees,
+  formatEmptyRangeError,
+  recoveryCommand,
+  shellQuoteArg,
+  EXIT_LANDED_RANGE,
+  EXIT_REVIEW_ROUND_CAP,
+  writeRunnerReviewRecord,
+  recordReportLines,
+  reviewLaunchCapDecision,
+  buildPastCapStatsField,
+  containmentRange,
+  detectLandedRange,
+  fetchOriginForLandedGuard,
+  formatLandedRangeError,
+  landedRangeRecoveryCommand,
+  FINDER_STDERR_DIRNAME,
+  RETRY_BACKOFF_MS,
+  MAX_FINDER_RETRIES,
+  persistFinderStderr,
+  matchesForceFail,
+  callFinderAngle,
+  WIKI_PAGE_SEATS,
+  wikiFor,
+  runFindersWithRetry,
+  verifyGroups,
+  claudeArmSpawnEnv,
+  claudeFinderPrompt,
+  finderCallTag,
+  finderClaudeModelFromEnv,
+  runClaudeFinder,
+  formatFinderClaudeSpend,
+  runClaudeArm,
+  claudeArmArgs,
+  FINDER_CONTEXT_BUDGET_CHARS,
+  defaultDataExcludeGlobsFor,
+  userPathspecs,
+  applyPathScope,
+  buildPathScopeNote,
+  Checkpoint,
+  quarantineTornCheckpoint,
+  reviewIdentityFingerprint,
+  reviewIdentityComponents,
+  buildScopeStatsField,
+  clearStaleReviewArtifacts,
+  resolveDiffTargetShas,
+  callCached,
+  capDiagnosticText,
+  additiveGlobsThatDropped,
+  readCheckpointBasePin,
+  resolveResumeMergeBase,
+  reviewRoundIdentityKey,
+} from './gpt-review.mjs';
+// plan 3369 fix round 1 (1522de/46279f/4fd40f) — the SAME constant gpt-review.mjs's
+// defaultDataExcludeGlobsFor is now derived from (imported, never re-declared). Plan 4071
+// T2: the CORE-only list — the merged (core + project) list is now caller-injected, so a
+// bare
+import { CORE_REVIEW_DIFF_EXCLUDES } from './review-diff-scope.mjs';
+// plan 3618 — reviewLaunchCapDecision's second-consecutive-run: denial shares this exact
+// function with the call site (scripts/gpt-review.mjs main()); imported here so the new cases
+// below can prove the SAME message the call site would actually print.
+import {
+  AT_CAP_ROUND,
+  reviewFixBriefPath,
+  resolveReviewTargetBranch,
+} from './review-round-cap.mjs';
+
+import {
+  mkdtempSync,
+  GPT_REVIEW_PATH,
+  launchCapRepo,
+  emptyRangeRepo,
+  landedRangeRepo,
+  envWithoutCodexAuth,
+  pathScopeRepo,
+} from '../test-helpers/gpt-review-fixtures.mjs';
+
+isolateCodexAccount();
+
+scrubGitRepoSelectors();
 
 test('canonFile: suffix-matches against the scope file list, longest match wins', () => {
   const files = ['backend/src/foo.ts', 'src/foo.ts'];
@@ -180,107 +293,176 @@ test('locKey: file, or file:line when a line is present', () => {
   assert.equal(locKey({ file: 'a.ts', line: 42 }), 'a.ts:42');
 });
 
-test('warnBeforeReviewLaunch: refreshes then warns from the plan session marker', () => {
+// plan 5742 B1: the round floor and the previous reviewed tip come from the plan's review record
+// (record.round, record.tip), injected here through readRecordFn — no session marker is read.
+const recordAt =
+  (round, tip = 'a'.repeat(40)) =>
+  () => ({
+    record: { planId: '3395', round, tip },
+    refTip: 'f'.repeat(40),
+  });
+
+test('warnBeforeReviewLaunch: reads the plan review record and warns at the cap', () => {
   const slug = '3395-SOL-review-round-cap';
   const warnings = [];
-  const order = [];
+  const asked = [];
   assert.equal(
     warnBeforeReviewLaunch('/repo', {
       branchName: `worktree-${slug}`,
-      paths: { sessionsDir: 'docs/handoff/sessions' },
       warn: (message) => warnings.push(message),
       readLaneByIdFn: () => null,
-      refreshFn: () => order.push('refresh'),
-      findSessionFn: () => {
-        order.push('read');
-        return 'docs/handoff/sessions/session.md';
+      readEscapeStateFn: () => ({ consecutiveEscapes: 0, lastExit: null }),
+      readRecordFn: (repo, planId, family) => {
+        asked.push([repo, planId, family]);
+        return recordAt(3)();
       },
-      readCandidatesFn: () => [
-        `Review: PASS @ ${'a'.repeat(40)} patch-id:${'b'.repeat(40)} review-round:3\n`,
-      ],
     }),
     3,
   );
-  assert.deepEqual(order, ['refresh', 'read']);
+  assert.deepEqual(asked, [['/repo', '3395', 'review']]);
   assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /review record carries round 3/);
   assert.match(warnings[0], /launching round 4 is at the 3-delta-round cap/);
 });
 
-test('warnBeforeReviewLaunch: passes the review output directory to the round-brief advisory', () => {
-  const warnings = [];
-  warnBeforeReviewLaunch('/repo', {
-    branchName: 'worktree-3545-SOL-review-fix-brief',
-    paths: { sessionsDir: 'docs/handoff/sessions' },
-    reviewOutDir: '/repo/.scratch/gpt-review/3545-SOL-review-fix-brief/round-2',
-    readLaneByIdFn: () => null,
-    warn: (message) => warnings.push(message),
-    refreshFn: () => {},
-    findSessionFn: () => 'docs/handoff/sessions/session.md',
-    readCandidatesFn: () => [`Review: PASS @ ${'a'.repeat(40)} review-round:1\n`],
-    existsFn: () => false,
-  });
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /round 1's fix ran without a fresh-context brief/);
+// Ported from record-review.findings.test.mjs when the marker-backed warnIfReviewRoundCapReached
+// was deleted (plan 5742 B1): the escape note names the DENIAL only when the last exit was run:.
+test('warnBeforeReviewLaunch: the escape note fires only when the last exit was run: (finding 77e56c)', () => {
+  const warnWith = (consecutiveEscapes, lastExit) => {
+    const warnings = [];
+    warnBeforeReviewLaunch('/repo', {
+      branchName: 'worktree-3527-SOL-review-round-cap',
+      warn: (message) => warnings.push(message),
+      readLaneByIdFn: () => null,
+      readEscapeStateFn: () => ({ consecutiveEscapes, lastExit }),
+      readRecordFn: recordAt(3),
+    });
+    return warnings;
+  };
+  for (const [n, exit] of [
+    [1, 'simplify'],
+    [2, 'park'],
+    [0, null],
+  ]) {
+    const w = warnWith(n, exit);
+    assert.equal(w.length, 1);
+    assert.doesNotMatch(w[0], /is DENIED/);
+  }
+  const runTail = warnWith(1, 'run');
+  assert.equal(runTail.length, 1);
+  assert.match(runTail[0], /1 consecutive past-cap escape\(s\) are already recorded/);
+  assert.match(runTail[0], /the last of which named "run:"/);
+  assert.match(runTail[0], /is DENIED, not warned/);
 });
 
-test('warnBeforeReviewLaunch: main can reuse the exact branch slug already resolved for the advisory', () => {
+test('warnBeforeReviewLaunch: a batch branch reads the batch record by its whole slug (S15)', () => {
+  const asked = [];
+  const ctx = warnBeforeReviewLaunch('/repo', {
+    branchName: 'worktree-batch-coord-3395-3396',
+    warn: () => {},
+    readLaneByIdFn: () => {
+      throw new Error('a batch has no plan lane to read');
+    },
+    readRecordFn: (repo, id, family) => {
+      asked.push(id);
+      return recordAt(2)();
+    },
+    returnContext: true,
+  });
+  assert.deepEqual(asked, ['batch-coord-3395-3396']);
+  assert.equal(ctx.markerRoundFloor, 2);
+});
+
+test('warnBeforeReviewLaunch: the context carries the record round as the floor and its tip as markerSha', () => {
+  const tip = 'c'.repeat(40);
   const context = warnBeforeReviewLaunch('/repo', {
     branchName: 'worktree-3527-SOL-review-round-cap',
-    paths: { sessionsDir: 'docs/handoff/sessions' },
-    refreshFn: () => {},
-    findSessionFn: () => null,
+    warn: () => {},
+    readLaneByIdFn: () => null,
+    readEscapeStateFn: () => ({ consecutiveEscapes: 0, lastExit: null }),
+    readRecordFn: recordAt(2, tip),
     returnContext: true,
   });
   assert.deepEqual(context, {
     branch: 'worktree-3527-SOL-review-round-cap',
     slug: '3527-SOL-review-round-cap',
-    rounds: 1,
-    markerRoundFloor: 0,
-    markerSha: null,
+    rounds: 2,
+    markerRoundFloor: 2,
+    markerSha: tip,
+    previousRecord: recordAt(2, tip)().record,
   });
 });
 
-test('warnBeforeReviewLaunch: drain execution branches resolve the same bare plan slug', () => {
-  const context = warnBeforeReviewLaunch('/repo', {
-    branchName: 'claude/drain-3527-SOL-review-round-cap',
-    paths: { sessionsDir: 'docs/handoff/sessions' },
-    refreshFn: () => {},
-    findSessionFn: () => null,
-    returnContext: true,
-  });
-  assert.deepEqual(context, {
-    branch: 'claude/drain-3527-SOL-review-round-cap',
-    slug: '3527-SOL-review-round-cap',
-    rounds: 1,
-    markerRoundFloor: 0,
-    markerSha: null,
-  });
-});
-
-test('warnBeforeReviewLaunch: a malformed coord.config.json degrades to advisory, not a crash', () => {
-  // e33d8b (CONFIRMED): unlike the refresh() call right above it, the `loadCoordConfig(repoRoot)`
-  // call this function makes when no `paths` override is passed sat OUTSIDE any try/catch — so a
-  // fail-loud coord-config validation error (an invalid handoffLayout, an empty seedShardDir, bad
-  // JSON, …) crashed the entire gpt-review launch before a single finder ran, contradicting this
-  // function's own doc comment: "Advisory only; absent/unreadable means round 1."
-  const dir = mkdtempSync(joinPath(tmpdir(), 'gptrev-badcoordcfg-'));
-  writeFileSync(joinPath(dir, 'coord.config.json'), '{"handoffLayout":"bogus"}\n');
-  try {
-    const warnings = [];
-    let result;
-    assert.doesNotThrow(() => {
-      result = warnBeforeReviewLaunch(dir, {
-        branchName: 'worktree-3395-SOL-review-round-cap',
-        warn: (message) => warnings.push(message),
-        refreshFn: () => {},
-        findSessionFn: () => 'docs/handoff/sessions/session.md',
-        readCandidatesFn: () => [`Review: PASS @ ${'a'.repeat(40)}\n`],
-      });
-    }, 'a malformed coord.config.json must degrade the round warning, not crash the launch');
-    assert.equal(result, 1, 'unresolvable paths degrades to round 1, same as an absent config');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+test('warnBeforeReviewLaunch: no record yet is round 1 with no floor and no tip', () => {
+  for (const branchName of [
+    'worktree-3527-SOL-review-round-cap',
+    'claude/drain-3527-SOL-review-round-cap',
+  ]) {
+    const context = warnBeforeReviewLaunch('/repo', {
+      branchName,
+      readRecordFn: () => ({ record: null, refTip: null }),
+      returnContext: true,
+    });
+    assert.deepEqual(context, {
+      branch: branchName,
+      slug: '3527-SOL-review-round-cap',
+      rounds: 1,
+      markerRoundFloor: 0,
+      markerSha: null,
+      previousRecord: null,
+    });
   }
+});
+
+test('warnBeforeReviewLaunch: an unreadable record warns and carries the fault to the launcher', () => {
+  const warnings = [];
+  let context;
+  assert.doesNotThrow(() => {
+    context = warnBeforeReviewLaunch('/repo', {
+      branchName: 'worktree-3395-SOL-review-round-cap',
+      warn: (message) => warnings.push(message),
+      readRecordFn: () => {
+        const err = new Error('reviews ref fetch failed');
+        err.code = 'FETCH_FAULT';
+        throw err;
+      },
+      returnContext: true,
+    });
+  });
+  assert.equal(context.markerRoundFloor, 0);
+  assert.equal(context.markerSha, null);
+  assert.equal(context.recordReadError.code, 'FETCH_FAULT');
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /FETCH_FAULT: reviews ref fetch failed/);
+  assert.match(warnings[0], /round count is\s+unknown/);
+});
+
+test('launch proceeds after one record-read fault with an explicit brief-skip warning', () => {
+  const warnings = [];
+  let reads = 0;
+  let charges = 0;
+  const context = warnBeforeReviewLaunch('/repo', {
+    branchName: 'worktree-5800-Brief',
+    returnContext: true,
+    warn: (message) => warnings.push(message),
+    readRecordFn: () => {
+      reads++;
+      throw Object.assign(new Error('reviews ref fetch failed'), { code: 'FETCH_FAULT' });
+    },
+  });
+  const decision = reviewLaunchCapDecision('/repo', context, {
+    readLaneByIdFn: () => null,
+    readRecordFn: () => assert.fail('must reuse the first read'),
+    recordLaunchFn: () => {
+      charges++;
+      return 2;
+    },
+  });
+  assert.equal(decision.denied, false);
+  assert.equal(charges, 1);
+  assert.equal(reads, 1);
+  assert.match(warnings[0], /FETCH_FAULT: reviews ref fetch failed/);
+  assert.match(warnings[0], /previous-round fix-brief check was skipped for this launch/);
 });
 
 // plan 3618 round 3 finding 3fe0f1: main()'s launch-target resolution used to call
@@ -358,7 +540,6 @@ test('a null branchName (the 2bf5f2 sentinel) charges no plan and records no lau
     const context = warnBeforeReviewLaunch(r.dir, {
       returnContext: true,
       branchName: null,
-      refreshFn: () => {},
     });
     assert.equal(context.slug, null);
     const decision = reviewLaunchCapDecision(r.dir, context);
@@ -375,29 +556,23 @@ test('a null branchName (the 2bf5f2 sentinel) charges no plan and records no lau
   }
 });
 
-test('prior dispositions: malformed coord.config.json warns, skips injection, and review flow continues', () => {
-  const dir = mkdtempSync(joinPath(tmpdir(), 'gptrev-malformed-dispositions-'));
-  const warnings = [];
-  try {
-    writeFileSync(joinPath(dir, 'coord.config.json'), '{"handoffLayout":"bogus"}\n');
-    assert.equal(
-      dispositionsBlockForSlug(dir, '3527-SOL-review-round-cap', {
-        warn: (message) => warnings.push(message),
-        readSidecarFn: () => assert.fail('malformed config must skip the dispositions read'),
-      }),
-      '',
-    );
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /could not read coord\.config\.json/);
-    assert.match(warnings[0], /continuing the review/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test('prior dispositions: an unreadable review record logs the refusal, injects nothing, and the review continues', () => {
+  const logs = [];
+  const block = dispositionsBlockForSlug('/repo', '3527-SOL-review-round-cap', {
+    logFn: (m) => logs.push(m),
+    readPriorReviewFn: () => ({
+      refuse: 'REFUSED — could not read the review record for plan 3527',
+    }),
+  });
+  assert.equal(block, '');
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /could not read the review record for plan 3527/);
 });
 
-test('sonnet-review workflow remains self-contained for the import-free Workflow sandbox', () => {
+test('claude-review workflow remains self-contained for the import-free Workflow sandbox', () => {
   const source = readFileSync(
-    fileURLToPath(new URL('../../.claude/workflows/sonnet-review.js', import.meta.url)),
+    process.env.SONNET_REVIEW_WORKFLOW_PATH ||
+      fileURLToPath(new URL('../../.claude/workflows/claude-review.js', import.meta.url)),
     'utf8',
   );
   assert.doesNotMatch(source, /^\s*import\s/m);
@@ -406,7 +581,7 @@ test('sonnet-review workflow remains self-contained for the import-free Workflow
   assert.match(source, /await agent\(/);
 });
 
-test('sonnet-review workflow strips both shared --past-cap forms before deriving TARGET', () => {
+test('claude-review workflow strips both shared --past-cap forms before deriving TARGET', () => {
   assert.match(WORKFLOW_SRC, /const REVIEW_ARGS = RAW_ARGS/);
   const pattern = WORKFLOW_SRC.match(/^const PAST_CAP_ARG = \/(.*)\/g$/m);
   assert.ok(pattern, 'the import-free workflow must vendor its --past-cap stripper');
@@ -858,9 +1033,29 @@ test('extractDispositionedFindings: caps at 120, dropped count reflects the exce
   assert.equal(entries[entries.length - 1].line, 129);
 });
 
+test('extractDispositionedFindings: cap counts joined copies and keeps whole groups in order', () => {
+  const findings = Array.from({ length: 61 }, (_, i) => ({
+    file: 'a.ts',
+    line: i,
+    summary: `Lead ${i}`,
+    copies: [{ file: 'b.ts', line: i, summary: `Copy ${i}` }],
+    disposition: { type: 'wontfix', reason: `R${i}` },
+  }));
+  findings.at(-1).copies.push({ file: 'c.ts', line: 60, summary: 'Second copy 60' });
+  const capped = extractDispositionedFindings({ findings });
+  assert.equal(capped.entries.length, 119);
+  assert.equal(capped.dropped, 4);
+  assert.deepEqual(
+    capped.entries.map(({ summary }) => summary),
+    findings
+      .slice(2)
+      .flatMap(({ summary, copies }) => [summary, ...copies.map((copy) => copy.summary)]),
+  );
+});
+
 // ─── plan 4391 — the advisory test-cost angle (pure string/function checks, no spawns) ──────
 test('test-cost (plan 4391): FINDERS carries exactly one test-cost finder, last, in the one wave', () => {
-  assert.equal(FINDERS.length, 12);
+  assert.equal(FINDERS.length, 13);
   const tc = FINDERS.filter((f) => f.kind === 'test-cost');
   assert.deepEqual(
     tc.map((f) => f.label),
@@ -868,6 +1063,113 @@ test('test-cost (plan 4391): FINDERS carries exactly one test-cost finder, last,
   );
   assert.equal(FINDERS.at(-1).kind, 'test-cost');
   assert.equal(DEFAULT_CONCURRENCY, FINDERS.length);
+});
+
+test('unsourced-limit (plan 5839): only its finder carries the precedence note', () => {
+  const limitFinders = FINDERS.filter((f) => f.label === 'unsourced-limit');
+  assert.equal(limitFinders.length, 1);
+  assert.equal(limitFinders[0].kind, 'correctness');
+  assert.equal(FINDERS.at(-2).label, 'unsourced-limit');
+  for (const f of FINDERS) {
+    assert.equal(
+      finderPrompt('SCOPE', f).includes(LIMIT_SOURCE_PRECEDENCE),
+      f.label === 'unsourced-limit',
+      `${f.label} precedence note`,
+    );
+  }
+});
+
+test('unsourced-limit (plan 5839): finder prompt carries the angle and fixture diff', () => {
+  const diff = [
+    'diff --git a/backend/scripts/some-tool/fixture.py b/backend/scripts/some-tool/fixture.py',
+    '--- a/backend/scripts/some-tool/fixture.py',
+    '+++ b/backend/scripts/some-tool/fixture.py',
+    '@@ -0,0 +1,2 @@',
+    '+MAX_FOO_S = 900  # should be enough',
+    '+MAX_FOO_S = 900  # measured 2026-11-08: slowest of 12 runs 610 s, deadlines.json',
+  ].join('\n');
+  const block = buildScopeBlock({
+    diffPatchPath: '/fixture/diff.patch',
+    headSha: 'fixture',
+    files: ['backend/scripts/some-tool/fixture.py'],
+    claudeMdFiles: [],
+    summary: diff,
+    conventions: '',
+    target: '',
+  });
+  const prompt = finderPrompt(
+    block,
+    FINDERS.find((f) => f.label === 'unsourced-limit'),
+  );
+  assert.ok(prompt.includes(LIMIT_SOURCE_ANGLES[0].text));
+  assert.ok(prompt.includes(diff));
+});
+
+test('unsourced-limit (plan 5839): sources belong to this setting within the one-line window', () => {
+  const angle = LIMIT_SOURCE_ANGLES[0].text;
+  assert.match(angle, /three lines above it for context only/);
+  for (const text of [angle, LIMIT_SOURCE_VERDICT_NOTE]) {
+    assert.match(text, /same line or the line directly above/);
+    assert.match(text, /describes this setting/);
+    assert.match(text, /a neighbouring constant's source does not count/);
+  }
+});
+
+test('unsourced-limit (plan 5839): REFUTED requires a source within this setting’s window', () => {
+  const refuted = LIMIT_SOURCE_VERDICT_NOTE.split('\n').find((line) =>
+    line.startsWith('- REFUTED'),
+  );
+  assert.ok(refuted);
+  assert.match(
+    refuted,
+    /accepted source for this setting on the same line or the line directly above/,
+  );
+  const confirmed = LIMIT_SOURCE_VERDICT_NOTE.split('\n').find((line) =>
+    line.startsWith('- CONFIRMED'),
+  );
+  assert.ok(confirmed);
+  assert.match(
+    confirmed,
+    /source further up or one written for a neighbouring constant does not count/,
+  );
+});
+
+test('unsourced-limit (plan 5839): all three source kinds remain accepted', () => {
+  for (const text of [LIMIT_SOURCE_ANGLES[0].text, LIMIT_SOURCE_VERDICT_NOTE]) {
+    assert.match(text, /a measured sample with its date and where it is kept/);
+    assert.match(text, /a provider page by URL/);
+    assert.match(text, /an operator instruction with its plan id/);
+  }
+});
+
+test('unsourced-limit (plan 5839): verifier note only accompanies its angle', () => {
+  const candidate = {
+    file: 'backend/scripts/some-tool/fixture.py',
+    line: 1,
+    kind: 'correctness',
+    angle: 'unsourced-limit',
+    summary: 'Unsourced 900 second wall',
+    failure_scenario: 'Bounds run time without a source',
+  };
+  assert.ok(groupVerifierPrompt('SCOPE', [candidate]).includes(LIMIT_SOURCE_VERDICT_NOTE));
+  assert.ok(
+    groupVerifierPrompt('SCOPE', [candidate, { ...candidate, angle: 'writer-trace' }]).includes(
+      LIMIT_SOURCE_VERDICT_NOTE,
+    ),
+  );
+  for (const [kind, angle] of [
+    ['correctness', 'writer-trace'],
+    ['cleanup', 'reuse'],
+    ['test-cost', 'test-cost'],
+    ['correctness', undefined],
+  ]) {
+    assert.ok(
+      !groupVerifierPrompt('SCOPE', [{ ...candidate, kind, angle }]).includes(
+        LIMIT_SOURCE_VERDICT_NOTE,
+      ),
+      `${kind}/${angle} group got the unsourced-limit note`,
+    );
+  }
 });
 
 test('test-cost (plan 4391): only the test-cost finder prompt carries the precedence note and the facts block', () => {
@@ -1010,17 +1312,23 @@ test('test-cost (plan 4391): extractDispositionedFindings admits fixed for kind 
   );
 });
 
-test('test-cost (plan 4391): kind survives buildFindingsRecord into the sidecar the next round reads', () => {
-  const rec = buildFindingsRecord('NITS', 'a'.repeat(40), [
-    {
-      file: 'scripts/a.test.mjs',
-      line: 4,
-      summary: 'FOLD into the existing case',
-      verdict: 'CONFIRMED',
-      kind: 'test-cost',
-      disposition: { type: 'fixed' },
-    },
-  ]);
+test('test-cost (plan 4391): kind survives buildReviewRecord into the record the next round reads', () => {
+  const rec = buildReviewRecord({
+    planId: '4391',
+    patchId: 'abc1234def',
+    method: { lane: 'gpt-review' },
+    writer: { kind: 'runner' },
+    findings: [
+      {
+        file: 'scripts/a.test.mjs',
+        line: 4,
+        summary: 'FOLD into the existing case',
+        verdict: 'CONFIRMED',
+        kind: 'test-cost',
+        disposition: { type: 'fixed' },
+      },
+    ],
+  });
   assert.equal(rec.findings[0].kind, 'test-cost');
   const { entries } = extractDispositionedFindings(rec);
   assert.equal(entries.length, 1);
@@ -1197,14 +1505,16 @@ test('buildDispositionsBlock: empty entries -> empty string; non-empty -> pinned
 
 test('resolveDispositionsBlock: an absent sidecar injects nothing (the normal first-round case)', () => {
   const logs = [];
-  const out = resolveDispositionsBlock({ absent: true }, 'my-slug', { logFn: (m) => logs.push(m) });
+  const out = resolveDispositionsBlock({ absent: true }, '1234-my-slug', {
+    logFn: (m) => logs.push(m),
+  });
   assert.equal(out, '');
   assert.equal(logs.length, 0);
 });
 
 test('resolveDispositionsBlock: a PARSE/IO failure on an EXISTING sidecar is WARNED and injects nothing — never treated as absent', () => {
   const logs = [];
-  const out = resolveDispositionsBlock({ refuse: 'REFUSED — could not read it' }, 'my-slug', {
+  const out = resolveDispositionsBlock({ refuse: 'REFUSED — could not read it' }, '1234-my-slug', {
     logFn: (m) => logs.push(m),
   });
   assert.equal(out, '');
@@ -1212,28 +1522,28 @@ test('resolveDispositionsBlock: a PARSE/IO failure on an EXISTING sidecar is WAR
   assert.match(logs[0], /REFUSED — could not read it/);
 });
 
-test('resolveDispositionsBlock: a sidecar slug mismatch SKIPS injection with a warning (plan-2838 sibling-sidecar guard)', () => {
+test('resolveDispositionsBlock: a record plan-id mismatch SKIPS injection with a warning (plan-2838 sibling guard)', () => {
   const logs = [];
   const rec = {
-    slug: 'someone-elses-slug',
+    planId: '9999',
     findings: [
       { file: 'a.ts', line: 1, summary: 'S', disposition: { type: 'wontfix', reason: 'R' } },
     ],
   };
-  const out = resolveDispositionsBlock({ rec }, 'my-slug', { logFn: (m) => logs.push(m) });
+  const out = resolveDispositionsBlock({ rec }, '1234-my-slug', { logFn: (m) => logs.push(m) });
   assert.equal(out, '');
-  assert.ok(logs.some((m) => /sibling-sidecar/.test(m)));
+  assert.ok(logs.some((m) => /sibling guard/.test(m)));
 });
 
-test('resolveDispositionsBlock: a matching-slug sidecar with dispositioned findings injects the block and logs the carried count', () => {
+test('resolveDispositionsBlock: a matching-plan record with dispositioned findings injects the block and logs the carried count', () => {
   const logs = [];
   const rec = {
-    slug: 'my-slug',
+    planId: '1234',
     findings: [
       { file: 'a.ts', line: 1, summary: 'S', disposition: { type: 'wontfix', reason: 'R' } },
     ],
   };
-  const out = resolveDispositionsBlock({ rec }, 'my-slug', { logFn: (m) => logs.push(m) });
+  const out = resolveDispositionsBlock({ rec }, '1234-my-slug', { logFn: (m) => logs.push(m) });
   assert.match(out, /## Already dispositioned in earlier review rounds/);
   assert.ok(logs.some((m) => /carrying 1 prior disposition/.test(m)));
 });
@@ -1246,24 +1556,25 @@ test('resolveDispositionsBlock: logs the dropped count when the cap trims (no si
     summary: `S${i}`,
     disposition: { type: 'wontfix', reason: 'R' },
   }));
-  const out = resolveDispositionsBlock({ rec: { slug: 'my-slug', findings } }, 'my-slug', {
+  const out = resolveDispositionsBlock({ rec: { planId: '1234', findings } }, '1234-my-slug', {
     logFn: (m) => logs.push(m),
   });
   assert.ok(out.length > 0);
   assert.ok(logs.some((m) => /capped at 120 — dropped 1/.test(m)));
 });
 
-// ── Prompt-parity drift guard against .claude/workflows/sonnet-review.js ────
+// ── Prompt-parity drift guard against .claude/workflows/claude-review.js ────
 // The 9 shared angle texts, the verdict ladders, and CLEANUP_PRECEDENCE are
 // byte-copied between the two review lanes because the Workflow sandbox has no
-// module imports — a shared module is impossible on the sonnet-review.js side.
+// module imports — a shared module is impossible on the claude-review.js side.
 // This test is the drift guard: the workflow declares each constant as a
 // one-line JSON literal (`const NAME = <json>`), so we extract and JSON.parse
 // the workflow's VALUE and compare it to this module's exported value.
 // A failure means someone tuned one lane's prompt without the other.
-const WORKFLOW_PATH = fileURLToPath(
-  new URL('../../.claude/workflows/sonnet-review.js', import.meta.url),
-);
+const WORKFLOW_PATH =
+  process.env.SONNET_REVIEW_WORKFLOW_PATH ||
+  fileURLToPath(new URL('../../.claude/workflows/claude-review.js', import.meta.url));
+
 // The isolated-plan-repo scaffold copies only scripts/ — the workflow file is
 // absent there; parity is only checkable in the real repo.
 const WORKFLOW_SRC = existsSync(WORKFLOW_PATH) ? readFileSync(WORKFLOW_PATH, 'utf8') : null;
@@ -1284,14 +1595,14 @@ function runnableWorkflowSource() {
   return source;
 }
 
-// ─── plan 2936 T3 — drift check against .claude/workflows/sonnet-review.js ──
+// ─── plan 2936 T3 — drift check against .claude/workflows/claude-review.js ──
 test(
-  'SEVERITY_FLOOR_NOTE: byte-identical copy present in .claude/workflows/sonnet-review.js',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'SEVERITY_FLOOR_NOTE: byte-identical copy present in .claude/workflows/claude-review.js',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   () => {
     assert.ok(
       WORKFLOW_SRC.includes(SEVERITY_FLOOR_NOTE),
-      'SEVERITY_FLOOR_NOTE drifted from .claude/workflows/sonnet-review.js — edit both or neither.',
+      'SEVERITY_FLOOR_NOTE drifted from .claude/workflows/claude-review.js — edit both or neither.',
     );
   },
 );
@@ -1317,23 +1628,23 @@ test("GROUP_VERDICT_SCHEMA: index is declared integer, matching verifyOnce's Num
 });
 
 test(
-  'FINDING_TAG_NOTE: byte-identical copy present in .claude/workflows/sonnet-review.js',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'FINDING_TAG_NOTE: byte-identical copy present in .claude/workflows/claude-review.js',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   () => {
     assert.ok(
       WORKFLOW_SRC.includes(JSON.stringify(FINDING_TAG_NOTE)),
-      'FINDING_TAG_NOTE drifted from .claude/workflows/sonnet-review.js — edit both or neither.',
+      'FINDING_TAG_NOTE drifted from .claude/workflows/claude-review.js — edit both or neither.',
     );
   },
 );
 
 test(
-  'GROUP_VERDICT_SCHEMA: byte-identical JSON string copy present in .claude/workflows/sonnet-review.js',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'GROUP_VERDICT_SCHEMA: byte-identical JSON string copy present in .claude/workflows/claude-review.js',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   () => {
     assert.ok(
       WORKFLOW_SRC.includes(JSON.stringify(GROUP_VERDICT_SCHEMA_JSON)),
-      'GROUP_VERDICT_SCHEMA drifted from .claude/workflows/sonnet-review.js — edit both or neither.',
+      'GROUP_VERDICT_SCHEMA drifted from .claude/workflows/claude-review.js — edit both or neither.',
     );
   },
 );
@@ -1387,7 +1698,7 @@ function gptReviewAdmittedProbeSummaries() {
 // (...) && typeof d.reason` runtime expression — a behaviour-preserving reformat (multiline, or
 // switching to `.includes(...)`) made the regex match null and threw, blocking the scripts
 // battery on correct code. This drives the vendored (import-free) workflow through the SAME
-// AsyncFunction technique the "sonnet-review workflow: ..." tests below already use, and reads
+// AsyncFunction technique the "claude-review workflow: ..." tests below already use, and reads
 // what its runtime filter actually ADMITS: a scope agent hands back one priorDispositions entry
 // per candidate type (including two that must NOT be admitted — `fixed` and a bogus type), and
 // this returns the subset whose distinguishing summary text actually reached a finder prompt's
@@ -1415,6 +1726,7 @@ const PRIOR_DISPOSITION_PROBES = [
     reason: 'done',
   },
 ];
+
 async function workflowRuntimeAdmittedTypes() {
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const runnableSource = runnableWorkflowSource();
@@ -1429,6 +1741,7 @@ async function workflowRuntimeAdmittedTypes() {
   let finderPrompt = null;
   let scopeSchema = null;
   const agent = async (prompt, options) => {
+    if (options.label === 'record') return { ok: true };
     if (options.label === 'scope') {
       scopeSchema = options.schema;
       return {
@@ -1485,8 +1798,8 @@ async function workflowRuntimeAdmittedTypes() {
 }
 
 test(
-  'prior-disposition ADMITTED type set: gpt-review lane, sonnet-review SCOPE_SCHEMA enum, and its RUNTIME filter all agree',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'prior-disposition ADMITTED type set: gpt-review lane, claude-review SCOPE_SCHEMA enum, and its RUNTIME filter all agree',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   async () => {
     const gptTypes = gptReviewAdmittedTypes().slice().sort();
     const workflow = await workflowRuntimeAdmittedTypes();
@@ -1495,12 +1808,12 @@ test(
     assert.deepEqual(
       gptTypes,
       schemaTypes,
-      'extractDispositionedFindings (gpt-review.mjs) and SCOPE_SCHEMA.priorDispositions.type (sonnet-review.js) disagree on the admitted disposition types.',
+      'extractDispositionedFindings (gpt-review.mjs) and SCOPE_SCHEMA.priorDispositions.type (claude-review.js) disagree on the admitted disposition types.',
     );
     assert.deepEqual(
       gptTypes,
       runtimeTypes,
-      'extractDispositionedFindings (gpt-review.mjs) and the RUNTIME priorDispositions filter (sonnet-review.js) disagree on the admitted disposition types.',
+      'extractDispositionedFindings (gpt-review.mjs) and the RUNTIME priorDispositions filter (claude-review.js) disagree on the admitted disposition types.',
     );
     // plan 4391: agreement on WHICH entries, not just which types — `fixed` is admitted for
     // test-cost only, in both lanes, and renders the same reason in both.
@@ -1519,8 +1832,8 @@ test(
 );
 
 test(
-  'sonnet-review workflow: a pre-existing correctness verdict reaches the written finding output with its kind',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'claude-review workflow: a pre-existing correctness verdict reaches the written finding output with its kind',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   async () => {
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     const runnableSource = runnableWorkflowSource();
@@ -1534,6 +1847,7 @@ test(
     );
     let emittedCandidate = false;
     const agent = async (_prompt, options) => {
+      if (options.label === 'record') return { ok: true };
       if (options.label === 'scope') {
         return {
           diffCommand: 'git diff HEAD~1',
@@ -1608,8 +1922,8 @@ test(
 );
 
 test(
-  'sonnet-review workflow: merged findings promote the most-blocking tags and their source reasons',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'claude-review workflow: merged findings promote the most-blocking tags and their source reasons',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   async () => {
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     const runnableSource = runnableWorkflowSource();
@@ -1622,6 +1936,7 @@ test(
       runnableSource,
     );
     const agent = async (_prompt, options) => {
+      if (options.label === 'record') return { ok: true };
       if (options.label === 'scope') {
         return {
           diffCommand: 'git diff HEAD~1',
@@ -1762,6 +2077,7 @@ async function runWorkflowWithFakeAgent(agent) {
     'high',
   );
 }
+
 const TC_SCOPE = {
   diffCommand: 'git diff HEAD~1',
   files: ['scripts/lib.mjs', 'scripts/slow.test.mjs'],
@@ -1770,18 +2086,20 @@ const TC_SCOPE = {
   claudeMdFiles: [],
   priorDispositions: [],
 };
+
 const TC_FACTS =
   '### Test runtime facts (measured, last recorded run, under whatever load the box had)\n' +
   '- scripts/slow.test.mjs: 42 s (2026-09-26)';
 
 test(
-  'sonnet-review workflow: test-cost (plan 4391) runs at high, gets the facts + note, ranks last, never blocks',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'claude-review workflow: test-cost (plan 4391) runs at high, gets the facts + note, ranks last, never blocks',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   async () => {
     const finderPrompts = new Map();
     const verifierPrompts = new Map();
     let synthPrompt = null;
     const agent = async (prompt, options) => {
+      if (options.label === 'record') return { ok: true };
       if (options.label === 'scope') return { ...TC_SCOPE, testRuntimeFacts: TC_FACTS };
       if (options.phase === 'Find') {
         finderPrompts.set(options.label, prompt);
@@ -1868,11 +2186,12 @@ test(
 );
 
 test(
-  'sonnet-review workflow: test-cost (plan 4391) prose facts fall back to the unavailable note; a merged test-cost member never makes a correctness primary block',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'claude-review workflow: test-cost (plan 4391) prose facts fall back to the unavailable note; a merged test-cost member never makes a correctness primary block',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   async () => {
     let tcPrompt = null;
     const agent = async (prompt, options) => {
+      if (options.label === 'record') return { ok: true };
       if (options.label === 'scope')
         return {
           ...TC_SCOPE,
@@ -1942,10 +2261,11 @@ test(
 );
 
 test(
-  'sonnet-review workflow: test-cost (plan 4391) a test-cost finding without a CONFIRMED/PLAUSIBLE verdict is never recorded; correctness is untouched',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'claude-review workflow: test-cost (plan 4391) a test-cost finding without a CONFIRMED/PLAUSIBLE verdict is never recorded; correctness is untouched',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   async () => {
     const agent = async (_prompt, options) => {
+      if (options.label === 'record') return { ok: true };
       if (options.label === 'scope') return { ...TC_SCOPE, testRuntimeFacts: TC_FACTS };
       if (options.phase === 'Find') {
         if (options.label === 'test-cost') {
@@ -2013,6 +2333,7 @@ test(
 // non-test-cost members only.
 async function runMixedFold({ correctnessVerdict, testCostVerdict, correctnessBlocks, decision }) {
   const agent = async (_prompt, options) => {
+    if (options.label === 'record') return { ok: true };
     if (options.label === 'scope') return { ...TC_SCOPE, testRuntimeFacts: TC_FACTS };
     if (options.phase === 'Find') {
       if (options.label === 'test-cost') {
@@ -2076,8 +2397,8 @@ async function runMixedFold({ correctnessVerdict, testCostVerdict, correctnessBl
 }
 
 test(
-  'sonnet-review workflow: test-cost (plan 4391) a test-cost PRIMARY that absorbed a blocking correctness member keeps blocking, as kind correctness',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'claude-review workflow: test-cost (plan 4391) a test-cost PRIMARY that absorbed a blocking correctness member keeps blocking, as kind correctness',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   async () => {
     // ranked: [0] = the correctness candidate (ranks first), [1] = the test-cost candidate;
     // the synthesizer picks the test-cost one as the displayed primary.
@@ -2101,8 +2422,8 @@ test(
 );
 
 test(
-  'sonnet-review workflow: test-cost (plan 4391) a PLAUSIBLE correctness primary is not promoted to CONFIRMED by a CONFIRMED test-cost member',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'claude-review workflow: test-cost (plan 4391) a PLAUSIBLE correctness primary is not promoted to CONFIRMED by a CONFIRMED test-cost member',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   async () => {
     const f = await runMixedFold({
       correctnessVerdict: 'PLAUSIBLE',
@@ -2121,10 +2442,11 @@ test(
 );
 
 test(
-  'sonnet-review workflow: test-cost (plan 4391) a cleanup primary that absorbed a correctness member is anchored on the correctness member',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'claude-review workflow: test-cost (plan 4391) a cleanup primary that absorbed a correctness member is anchored on the correctness member',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   async () => {
     const agent = async (_prompt, options) => {
+      if (options.label === 'record') return { ok: true };
       if (options.label === 'scope') {
         return { ...TC_SCOPE, files: ['scripts/lib.mjs', 'scripts/other.mjs'] };
       }
@@ -2202,7 +2524,7 @@ test('groupVerifierPrompt: includes the shared finding-tag definitions', () => {
 
 function workflowConst(name) {
   const m = WORKFLOW_SRC.match(new RegExp(`^const ${name} = (.*?);?$`, 'm'));
-  assert.ok(m, `const ${name} not found as a one-line JSON literal in sonnet-review.js`);
+  assert.ok(m, `const ${name} not found as a one-line JSON literal in claude-review.js`);
   return JSON.parse(m[1]);
 }
 
@@ -2213,8 +2535,8 @@ const SHARED_ANGLE_LABELS = [...CORRECTNESS_ANGLES, ...CLEANUP_ANGLES, ...TEST_C
 );
 
 test(
-  'prompt parity: every shared sonnet-review angle text is byte-identical in both lanes',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  'prompt parity: every shared claude-review angle text is byte-identical in both lanes',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   () => {
     const wfByLabel = new Map(
       [
@@ -2227,11 +2549,11 @@ test(
       [...CORRECTNESS_ANGLES, ...CLEANUP_ANGLES, ...TEST_COST_ANGLES].map((a) => [a.label, a.text]),
     );
     for (const label of SHARED_ANGLE_LABELS) {
-      assert.ok(wfByLabel.has(label), `angle "${label}" missing from sonnet-review.js`);
+      assert.ok(wfByLabel.has(label), `angle "${label}" missing from claude-review.js`);
       assert.equal(
         mineByLabel.get(label),
         wfByLabel.get(label),
-        `angle "${label}" text drifted from .claude/workflows/sonnet-review.js — ` +
+        `angle "${label}" text drifted from .claude/workflows/claude-review.js — ` +
           'the two lanes must review through identical angle prompts; re-sync the edited side.',
       );
     }
@@ -2240,7 +2562,7 @@ test(
 
 test(
   'prompt parity: VERDICT_LADDER / VERDICT_LADDER_RECALL / CLEANUP_PRECEDENCE / the test-cost strings match the workflow',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   () => {
     const mine = {
       VERDICT_LADDER,
@@ -2257,7 +2579,7 @@ test(
       assert.equal(
         mine[name],
         workflowConst(name),
-        `${name} drifted from .claude/workflows/sonnet-review.js — re-sync the edited side.`,
+        `${name} drifted from .claude/workflows/claude-review.js — re-sync the edited side.`,
       );
     }
   },
@@ -2271,7 +2593,7 @@ test(
 // actually emits — so a reworded orientation sentence on either side fails the push.
 test(
   'prompt parity: the materialized-diff + orientation lines match the workflow (plan 2957 T2)',
-  { skip: WORKFLOW_SRC === null ? 'sonnet-review.js absent (isolated scripts/ copy)' : false },
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
   () => {
     const diffPatchPath = '/abs/out/diff.patch';
     const headSha = 'cafef00d';
@@ -2300,21 +2622,12 @@ test(
     // lanes, so a substring match alone would pass if either side moved them.
     assert.ok(
       block.startsWith('## Review scope\n' + rendered),
-      'the diff-file/orientation lines drifted from .claude/workflows/sonnet-review.js — ' +
+      'the diff-file/orientation lines drifted from .claude/workflows/claude-review.js — ' +
         'both lanes must state the diff artifact and its +/- orientation identically; ' +
         're-sync the edited side.',
     );
   },
 );
-
-// ─── plan 2665: cloud codex self-bootstrap ──────────────────────────────────
-// Pure-parts testing only, per the header contract: authPath/installFn/env are
-// injected, so no real HOME write, no real npm install, no codex spawn.
-import { rmSync, statSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
-import { join as joinPath, dirname } from 'node:path';
-import { createHash } from 'node:crypto';
 
 test('ensureCodexBootstrap: no CODEX_LOGIN_B64 → pure no-op (the local-machine case)', () => {
   const calls = [];
@@ -3734,7 +4047,7 @@ test('buildClaudeArmReport: records the cap and only explains error_max_turns fa
 // with ~1 MB of path names. The `git diff` and `git diff --name-only` calls must BOTH
 // carry the shared GIT_MAXBUFFER ceiling; the name-only one did not, so plan 2840's
 // corpus re-render (~6,100 changed paths) could not be reviewed at all, and the failure
-// surfaced as a transport error, which routes to the /sonnet-review fallback.
+// surfaced as a transport error, which routes to the /claude-review fallback.
 //
 // The first cut of this test used a lazy non-greedy regex to slice each call.
 // Review (findings caeb49/651581/b461d1/0b4d33) proved it VACUOUS: the one-line
@@ -3831,376 +4144,617 @@ test('extractDispositionedFindings: skips malformed dispositions via normalizeDi
   assert.equal(entries[1].reason, '1234');
 });
 
-// The parse half of the sidecar policy, split out so the origin-first reader (which holds
-// content, not a path) shares the SAME refusal wording instead of re-rolling one.
-test('parseSidecarOrRefuse: refuses unparseable content, returns the record otherwise', () => {
-  assert.ok(parseSidecarOrRefuse('not json at all', 'x.findings.json').refuse);
-  const good = JSON.stringify({
-    sha: 'a'.repeat(40),
-    slug: 's',
-    findings: [],
+// ─── plan 5742 B1 — prior dispositions read the plan's review record ────────
+// The record (records/<planId>/review.json on refs/heads/coord/reviews) replaced the session
+// findings sidecar. These drive the real reader against a real bare origin.
+
+const RECORD_TIP = 'a'.repeat(40);
+
+function storedRecord(planId, findings) {
+  return buildReviewRecord({
+    planId,
+    patchId: 'abc1234def',
+    base: '1'.repeat(40),
+    tip: RECORD_TIP,
+    findings,
+    method: { lane: 'gpt-review', counts: {}, angles: [] },
+    coverage: {},
+    round: 2,
+    writer: { kind: 'runner', sessionId: null, host: 'box' },
   });
-  assert.ok(parseSidecarOrRefuse(good, 'x.findings.json').rec);
-});
+}
 
-// ─── plan 2936 review round 2 — freshness selection + git-failure handling ────
-
-// FINDING (six angles): the round-1 fix read origin FIRST and returned it on the spot. But a
-// `record-review --no-push` record/disposition writes ONLY the working tree, so origin can hold
-// an OLDER sidecar — first-wins would then inject a superseded disposition set and suppress a
-// finding that had just been reopened locally. This is pickFreshestMarker's rule (plan 2891 T5
-// item 4), applied to sidecars: current beats stale wherever it sits.
-const HEAD_SHA = 'a'.repeat(40);
-const OLD_SHA = 'b'.repeat(40);
-
-test('pickFreshestSidecar: a HEAD-current record wins over an earlier stale one', () => {
-  const stale = { rec: { sha: OLD_SHA, slug: 's', findings: [] } };
-  const current = { rec: { sha: HEAD_SHA, slug: 's', findings: [] } };
-  // origin (stale) listed FIRST — the freshest must still win, which is the whole point.
-  assert.equal(pickFreshestSidecar([stale, current], HEAD_SHA), current);
-  assert.equal(pickFreshestSidecar([current, stale], HEAD_SHA), current);
-});
-
-test('pickFreshestSidecar: with nothing current, the first parseable wins (prior behaviour)', () => {
-  const a = { rec: { sha: OLD_SHA, slug: 's', findings: [] } };
-  const b = { rec: { sha: 'c'.repeat(40), slug: 's', findings: [] } };
-  assert.equal(pickFreshestSidecar([a, b], HEAD_SHA), a);
-  // A null headSha (no commits) must degrade to first-parseable, never throw.
-  assert.equal(pickFreshestSidecar([a, b], null), a);
-});
-
-test('pickFreshestSidecar: an unreadable candidate never masks a good one, nor vanishes', () => {
-  const refusal = { refuse: 'REFUSED — unreadable' };
-  const good = { rec: { sha: HEAD_SHA, slug: 's', findings: [] } };
-  // A bad origin copy must not shadow a good local one — the winner's record is the good one...
-  const won = pickFreshestSidecar([refusal, good], HEAD_SHA);
-  assert.deepEqual(won.rec, good.rec);
-  // ...but the loser is CARRIED, not dropped (round-4 cleanup): the caller logs it.
-  assert.equal(won.suppressedRefusal, 'REFUSED — unreadable');
-  assert.equal(won.refuse, undefined); // still a successful read, not a refusal
-  // ...and with nothing parseable anywhere, the refusal is surfaced rather than read as absent.
-  assert.equal(pickFreshestSidecar([refusal], HEAD_SHA), refusal);
-  assert.equal(pickFreshestSidecar([refusal], HEAD_SHA).suppressedRefusal, undefined);
-  assert.equal(pickFreshestSidecar([], HEAD_SHA), null);
-  // A clean read carries no annotation at all.
-  assert.equal(pickFreshestSidecar([good], HEAD_SHA), good);
-});
-
-test('pickFreshestSidecar: a refusal ordered AFTER the winner is still carried', () => {
-  const good = { rec: { sha: HEAD_SHA, slug: 's', findings: [] } };
-  const refusal = { refuse: 'REFUSED — local unreadable' };
-  // origin is HEAD-current, the working-tree copy is unreadable: the run must not look clean.
-  const won = pickFreshestSidecar([good, refusal], HEAD_SHA);
-  assert.deepEqual(won.rec, good.rec);
-  assert.equal(won.suppressedRefusal, 'REFUSED — local unreadable');
-});
-
-test('pickFreshestSidecar: the patch-id identity keeps a pre-rebase sidecar current', () => {
-  // The round-3 branch that round 4 found DEAD (main() never passed headPatchId). A record whose
-  // sha no longer pins HEAD but whose patchId matches HEAD's range patch-id is still CURRENT.
-  const rebased = { rec: { sha: OLD_SHA, patchId: 'ab'.repeat(20), slug: 's', findings: [] } };
-  const other = { rec: { sha: 'c'.repeat(40), slug: 's', findings: [] } };
-  // Listed SECOND, so first-parseable would have picked `other` — only the patch-id match wins it.
-  assert.equal(pickFreshestSidecar([other, rebased], HEAD_SHA, 'ab'.repeat(20)), rebased);
-  // A thunk is accepted too (that is the shape main() passes — land-lib.rangePatchIdOnce).
-  assert.equal(
-    pickFreshestSidecar([other, rebased], HEAD_SHA, () => 'ab'.repeat(20)),
-    rebased,
-  );
-  // Without the patch-id (the dead-parameter behaviour), the stale record loses.
-  assert.equal(pickFreshestSidecar([other, rebased], HEAD_SHA), other);
-});
-
-test('resolveDispositionsBlock: a suppressed refusal is LOGGED beside the successful injection', () => {
-  const logs = [];
-  const read = {
-    rec: {
-      sha: HEAD_SHA,
-      slug: 'fix-slug',
-      findings: [
+test('readPriorReviewForSlug: reads the plan record off origin and its dispositions reach the block', () => {
+  const o = makeBareOrigin();
+  try {
+    writeReviewRecord(
+      o.dir,
+      storedRecord('4321', [
         {
-          key: 'k1',
           file: 'a.ts',
           line: 1,
-          summary: 's',
-          disposition: { type: 'wontfix', reason: 'r' },
+          summary: 'from-the-record',
+          verdict: 'CONFIRMED',
+          disposition: { type: 'wontfix', reason: 'by design' },
         },
-      ],
-    },
-    suppressedRefusal: 'REFUSED — could not read origin/master copy',
-  };
-  const block = resolveDispositionsBlock(read, 'fix-slug', { logFn: (m) => logs.push(m) });
-  assert.match(block, /Already dispositioned in earlier review rounds/);
-  assert.ok(
-    logs.some((m) => m.includes('could not read origin/master copy')),
-    `expected the suppressed refusal to be logged, got: ${JSON.stringify(logs)}`,
-  );
-});
-
-// FINDING (five angles): the round-1 fix wrapped the origin read in a bare catch, so a real git
-// failure (I/O error, unreadable ref) read as "no sidecar" and the review silently dropped every
-// prior disposition. Presence must be probed with ls-tree — empty output means absent, a throw
-// means git failed — and a throw must refuse rather than fall through.
-
-// ─── plan 2936 round 3 — BEHAVIOURAL cover for the origin/local sidecar read ──
-// Replaces two source-regex tests round 3 correctly flagged (finding f47da2): they asserted on
-// implementation text, so a behaviour-preserving refactor broke them while a real regression
-// that kept the literals would have passed. These drive the real function against a real repo.
-
-const SESSION_MD = (slug) =>
-  `# fixture session\n\n**Branch:** \`worktree-${slug}\` · worktree \`.claude/worktrees/x\`\n`;
-const sidecarJson = (sha, summary) =>
-  JSON.stringify({
-    sha,
-    slug: 'fix-slug',
-    rounds: 1,
-    verdict: 'NITS',
-    findings: [
-      { key: 'k1', file: 'a.ts', line: 1, summary, disposition: { type: 'wontfix', reason: 'r' } },
-    ],
-  });
-
-function sidecarRepo({ originBody, localBody }) {
-  const dir = mkdtempSync(joinPath(tmpdir(), 'gptrev-sidecar-'));
-  const g = (args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
-  g(['init', '-q', '-b', 'master']);
-  g(['config', 'user.email', 'f@x']);
-  g(['config', 'user.name', 'f']);
-  const rel = 'docs/handoff/sessions/2026-01-01-session-1';
-  mkdirSync(joinPath(dir, 'docs/handoff/sessions'), { recursive: true });
-  writeFileSync(joinPath(dir, `${rel}.md`), SESSION_MD('fix-slug'));
-  if (originBody !== null) writeFileSync(joinPath(dir, `${rel}.findings.json`), originBody);
-  g(['add', '-A']);
-  g(['commit', '-qm', 'fixture']);
-  // Make the committed state reachable as origin/master, then optionally diverge the worktree.
-  g(['update-ref', 'refs/remotes/origin/master', 'HEAD']);
-  if (localBody !== undefined) {
-    if (localBody === null) rmSync(joinPath(dir, `${rel}.findings.json`), { force: true });
-    else writeFileSync(joinPath(dir, `${rel}.findings.json`), localBody);
+      ]),
+    );
+    const read = readPriorReviewForSlug(o.dir, '4321-fix-slug');
+    assert.equal(read.rec.planId, '4321');
+    assert.equal(read.rec.findings[0].summary, 'from-the-record');
+    const logs = [];
+    const block = dispositionsBlockForSlug(o.dir, '4321-fix-slug', { logFn: (m) => logs.push(m) });
+    assert.match(block, /a\.ts:1 — from-the-record \[wontfix: by design\]/);
+  } finally {
+    o.cleanup();
   }
-  return { dir, headSha: g(['rev-parse', 'HEAD']).trim() };
+});
+
+test('readPriorReviewForSlug: no record, or a slug with no plan id, is null', () => {
+  const o = makeBareOrigin();
+  try {
+    assert.equal(readPriorReviewForSlug(o.dir, '4321-fix-slug'), null, 'reviews ref absent');
+    writeReviewRecord(o.dir, storedRecord('4321', []));
+    assert.equal(readPriorReviewForSlug(o.dir, '9876-other-plan'), null, 'ref present, no record');
+    assert.equal(readPriorReviewForSlug(o.dir, 'fix-slug'), null, 'no plan id');
+  } finally {
+    o.cleanup();
+  }
+});
+
+test('readPriorReviewForSlug: an unreachable origin refuses rather than reporting absence', () => {
+  const o = makeBareOrigin();
+  try {
+    execFileSync('git', ['-C', o.dir, 'remote', 'set-url', 'origin', joinPath(o.dir, 'no-such')]);
+    const read = readPriorReviewForSlug(o.dir, '4321-fix-slug');
+    assert.ok(read?.refuse, 'expected a refusal, not a silent absence');
+    assert.match(read.refuse, /FETCH_FAULT/);
+  } finally {
+    o.cleanup();
+  }
+});
+
+// ─── plan 5742 B1 — the runner writes the review record at round end ────────
+
+const MUST_FIX_FINDING = {
+  key: 'legacykey',
+  file: 'scripts/x.mjs',
+  line: 2,
+  summary: 'off-by-one',
+  failure_scenario: 'the last item is skipped',
+  angle: 'A-correctness',
+  verdict: 'CONFIRMED',
+  kind: 'correctness',
+  evidence: 'scripts/x.mjs:2',
+  preExisting: false,
+  preExistingWhy: 'introduced here',
+  blocksLand: true,
+  blocksLandWhy: 'wrong output',
+};
+const ADVISORY_FINDING = {
+  key: 'legacykey2',
+  file: 'scripts/x.mjs',
+  line: 5,
+  summary: 'name could be clearer',
+  angle: 'E-simplify',
+  verdict: 'PLAUSIBLE',
+  kind: 'cleanup',
+  evidence: '',
+};
+
+function reviewableBranch(o, branch = 'worktree-4321-fix-slug') {
+  const g = (...a) => execFileSync('git', ['-C', o.dir, ...a], { encoding: 'utf8' }).trim();
+  const base = g('rev-parse', 'HEAD');
+  g('switch', '-q', '-c', branch);
+  mkdirSync(joinPath(o.dir, 'scripts'), { recursive: true });
+  writeFileSync(joinPath(o.dir, 'scripts', 'x.mjs'), 'export const x = 1;\n');
+  g('add', '-A');
+  g('commit', '-qm', 'reviewable change');
+  return { g, base, tip: g('rev-parse', 'HEAD') };
 }
-const PATHS = { sessionsDir: 'docs/handoff/sessions' };
 
-test('readSidecarForSlug: reads the sidecar from origin/master when it is absent on disk', () => {
-  const { dir } = sidecarRepo({
-    originBody: sidecarJson('a'.repeat(40), 'from-origin'),
-    localBody: null,
-  });
-  const read = readSidecarForSlug(dir, 'fix-slug', PATHS);
-  assert.ok(read?.rec, 'expected a parsed record read off origin/master');
-  assert.equal(read.rec.findings[0].summary, 'from-origin');
-  rmSync(dir, { recursive: true, force: true });
+test('writeRunnerReviewRecord: the record lands with the computed verdict, the reviewable patch-id and a runner writer', () => {
+  const o = makeBareOrigin();
+  try {
+    const { base, tip } = reviewableBranch(o);
+    const stats = { finders: 12, candidates: 5, verifierAgents: 3, escalated: 1, reported: 3 };
+    const finderStatus = [
+      { angle: 'A-correctness', status: 'ok' },
+      { angle: 'E-simplify', status: 'retried-ok' },
+    ];
+    const res = writeRunnerReviewRecord(
+      o.dir,
+      {
+        slug: '4321-fix-slug',
+        tip,
+        base,
+        // the second must-fix copy is the same finding (same file, line, summary): folded
+        findings: [MUST_FIX_FINDING, ADVISORY_FINDING, { ...MUST_FIX_FINDING, angle: 'B' }],
+        stats,
+        finderStatus,
+        models: { finder: 'luna' },
+        fingerprint: 'fp-1',
+        round: 2,
+      },
+      { env: { CLAUDE_SESSION_ID: 'sess-1' } },
+    );
+    assert.equal(res.ok, true, res.reason);
+    assert.equal(res.duplicates, 1);
+    const { record } = readReviewRecord(o.dir, '4321');
+    assert.equal(record.verdict, 'BUGS-FOUND');
+    assert.equal(record.patchId, reviewKeyPatchId(o.dir, tip, { base }));
+    assert.match(record.patchId, /^[0-9a-f]{40}$/);
+    assert.equal(record.tip, tip);
+    assert.equal(record.base, base);
+    assert.equal(record.round, 2);
+    assert.equal(record.contentFingerprint, 'fp-1');
+    assert.equal(record.writer.kind, 'runner');
+    assert.equal(record.writer.sessionId, 'sess-1');
+    assert.deepEqual(record.method, {
+      lane: 'gpt-review',
+      counts: stats,
+      angles: ['A-correctness', 'E-simplify'],
+      models: { finder: 'luna' },
+    });
+    assert.deepEqual(record.coverage, { 'A-correctness': 'ok', 'E-simplify': 'retried-ok' });
+    assert.deepEqual(
+      record.findings.map((f) => f.key),
+      [
+        findingKey('scripts/x.mjs', 2, 'off-by-one'),
+        findingKey('scripts/x.mjs', 5, 'name could be clearer'),
+      ],
+      'record keys are findingKey, never the runner legacy key',
+    );
+    assert.equal(record.findings[0].failure_scenario, 'the last item is skipped');
+    assert.equal(record.findings[0].disposition, null, 'a must-fix finding stays open');
+    assert.equal(record.findings[1].disposition.type, 'deferred-by-tag');
+    const lines = recordReportLines(res).join('\n');
+    assert.match(lines, /Review record: BUGS-FOUND for plan 4321, round 2/);
+    assert.match(lines, new RegExp(findingKey('scripts/x.mjs', 2, 'off-by-one')));
+  } finally {
+    o.cleanup();
+  }
 });
 
-// The regression that motivated round 2: a --no-push record writes ONLY the working tree, so a
-// HEAD-current local record must beat the older origin one regardless of candidate order.
-test('readSidecarForSlug: a HEAD-current working-tree sidecar beats an older origin one', () => {
-  const { dir, headSha } = sidecarRepo({
-    originBody: sidecarJson('b'.repeat(40), 'stale-origin'),
-    localBody: sidecarJson('PLACEHOLDER', 'fresh-local'),
+test('writeRunnerReviewRecord: same-patch replay keeps absent open and dispositioned findings', () => {
+  const o = makeBareOrigin();
+  try {
+    const { base, tip } = reviewableBranch(o);
+    const fields = { slug: '4321-fix-slug', tip, base, stats: {}, finderStatus: [] };
+    const fixed = { ...MUST_FIX_FINDING, line: 19, summary: 'fixed bug' };
+    const first = writeRunnerReviewRecord(o.dir, {
+      ...fields,
+      findings: [MUST_FIX_FINDING, fixed, ADVISORY_FINDING],
+      round: 1,
+    });
+    assert.equal(first.ok, true, first.reason);
+    updateReviewRecord(o.dir, '4321', 'review', (r) =>
+      applyDispositions(r, [
+        {
+          key: findingKey('scripts/x.mjs', 19, 'fixed bug'),
+          disposition: { type: 'fixed' },
+        },
+      ]),
+    );
+    const stored = readReviewRecord(o.dir, '4321').record;
+    const replay = writeRunnerReviewRecord(o.dir, { ...fields, findings: [], round: 2 });
+    assert.equal(replay.ok, true, replay.reason);
+    assert.deepEqual(replay.record.findings, stored.findings);
+    assert.equal(replay.record.verdict, 'BUGS-FOUND');
+    assert.equal(replay.carried, 0);
+  } finally {
+    o.cleanup();
+  }
+});
+
+test('writeRunnerReviewRecord: ancestor replay preserves tip/base with fresh round and writtenAt', () => {
+  const o = makeBareOrigin();
+  try {
+    const { g, base, tip } = reviewableBranch(o);
+    mkdirSync(joinPath(o.dir, 'docs'), { recursive: true });
+    writeFileSync(joinPath(o.dir, 'docs', 'replay.md'), 'Documentation only.\n');
+    g('add', '-A');
+    g('commit', '-qm', 'docs only');
+    const newer = g('rev-parse', 'HEAD');
+    const fields = { slug: '4321-fix-slug', base, stats: {}, finderStatus: [], findings: [] };
+    const first = writeRunnerReviewRecord(o.dir, { ...fields, tip: newer, round: 1 });
+    assert.equal(first.ok, true, first.reason);
+    updateReviewRecord(o.dir, '4321', 'review', (r) => ({
+      ...r,
+      writtenAt: '2020-01-01T00:00:00.000Z',
+    }));
+    const replay = writeRunnerReviewRecord(o.dir, { ...fields, tip, round: 2 });
+    assert.equal(replay.ok, true, replay.reason);
+    assert.equal(replay.patchId, first.patchId);
+    assert.equal(replay.record.tip, newer);
+    assert.equal(replay.record.base, base);
+    assert.equal(replay.record.round, 2);
+    assert.notEqual(replay.record.writtenAt, '2020-01-01T00:00:00.000Z');
+    const forward = writeRunnerReviewRecord(
+      o.dir,
+      { ...fields, tip: newer, round: 3 },
+      {
+        upsertFn: (_repo, _id, _family, build) => ({ record: build({ ...first.record, tip }) }),
+        isAncestorFn: () => 1,
+      },
+    );
+    assert.equal(forward.ok, true, forward.reason);
+    assert.equal(forward.record.tip, newer);
+  } finally {
+    o.cleanup();
+  }
+});
+
+test('writeRunnerReviewRecord: ancestry re-evaluates the stored tip on a lease retry', () => {
+  const fields = {
+    slug: '4321-fix-slug',
+    tip: 'a'.repeat(40),
+    base: 'b'.repeat(40),
+    findings: [],
+    round: 4,
+  };
+  const calls = [];
+  const result = writeRunnerReviewRecord('.', fields, {
+    patchIdFn: () => '1'.repeat(40),
+    isAncestorFn: (_repo, a, b) => {
+      calls.push([a, b]);
+      return calls.length === 1 ? 1 : 0;
+    },
+    upsertFn: (_repo, _id, _family, build) => {
+      const first = build(null);
+      const advanced = { ...first, tip: 'c'.repeat(40), base: 'd'.repeat(40) };
+      assert.equal(build(advanced).tip, fields.tip, 'non-ancestor uses the new tip');
+      const retried = build({ ...advanced, tip: 'e'.repeat(40) });
+      assert.equal(retried.tip, 'e'.repeat(40));
+      assert.equal(retried.base, advanced.base);
+      return { record: retried };
+    },
   });
-  writeFileSync(
-    joinPath(dir, 'docs/handoff/sessions/2026-01-01-session-1.findings.json'),
-    sidecarJson(headSha, 'fresh-local'),
+  assert.equal(result.ok, true, result.reason);
+  assert.deepEqual(calls, [
+    [fields.tip, 'c'.repeat(40)],
+    [fields.tip, 'e'.repeat(40)],
+  ]);
+});
+
+test('writeRunnerReviewRecord: different patch replaces absent findings without an ancestry check', () => {
+  let stored;
+  const fields = {
+    slug: '4321-fix-slug',
+    tip: 'a'.repeat(40),
+    base: 'b'.repeat(40),
+    stats: {},
+    finderStatus: [],
+  };
+  const opts = {
+    patchIdFn: () => '1'.repeat(40),
+    upsertFn: (_repo, _id, _family, build) => ({ record: (stored = build(stored)) }),
+    isAncestorFn: () => {
+      throw new Error('must not check ancestry');
+    },
+  };
+  assert.equal(
+    writeRunnerReviewRecord('.', { ...fields, findings: [MUST_FIX_FINDING] }, opts).ok,
+    true,
   );
-  const read = readSidecarForSlug(dir, 'fix-slug', PATHS, { headSha });
-  assert.equal(read.rec.findings[0].summary, 'fresh-local');
-  rmSync(dir, { recursive: true, force: true });
-});
-
-// A checkout that never fetched origin/master is a SUPPORTED shape (findSessionFile falls back
-// to HEAD) — round 3 flagged round 2 for refusing there instead of using the local sidecar.
-test('readSidecarForSlug: no origin/master ref falls back to the working tree, not a refusal', () => {
-  const { dir } = sidecarRepo({
-    originBody: sidecarJson('c'.repeat(40), 'local-only'),
-    localBody: undefined,
-  });
-  execFileSync('git', ['-C', dir, 'update-ref', '-d', 'refs/remotes/origin/master']);
-  const read = readSidecarForSlug(dir, 'fix-slug', PATHS);
-  assert.ok(read?.rec, 'a missing origin ref must not produce a refusal');
-  assert.equal(read.rec.findings[0].summary, 'local-only');
-  rmSync(dir, { recursive: true, force: true });
-});
-
-// Hard rule #1: an EXISTING but unparseable sidecar is warned, never read as absent.
-test('readSidecarForSlug: an unparseable sidecar refuses rather than reporting absence', () => {
-  const { dir } = sidecarRepo({ originBody: '{ not json', localBody: undefined });
-  const read = readSidecarForSlug(dir, 'fix-slug', PATHS);
-  assert.ok(read?.refuse, 'expected a refusal, not a silent absence');
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test('readSidecarForSlug: null when no session entry names the slug', () => {
-  const { dir } = sidecarRepo({
-    originBody: sidecarJson('d'.repeat(40), 'x'),
-    localBody: undefined,
-  });
-  assert.equal(readSidecarForSlug(dir, 'some-other-slug', PATHS), null);
-  rmSync(dir, { recursive: true, force: true });
-});
-
-// ─── Empty-range guard (plan 3193) ─────────────────────────────────────────
-// A review launched from the MAIN checkout while the diff lives on a worktree
-// branch resolves an empty range. That used to exit 0 with a pass-shaped
-// stats.json — feedable straight to `record-review.mjs PASS --review-stats`,
-// i.e. a PASS marker on a diff no reviewer read. These cover the hard failure,
-// the diagnosis that points at the right worktree, and the ONE legitimate empty
-// case (artifacts-only) that must still pass.
-import { spawnSync } from 'node:child_process';
-import { readdirSync } from 'node:fs';
-import {
-  EXIT_EMPTY_RANGE,
-  collectAheadWorktrees,
-  formatEmptyRangeError,
-  recoveryCommand,
-  shellQuoteArg,
-  // plan 3213 — the landed-range guard
-  EXIT_LANDED_RANGE,
-  EXIT_REVIEW_ROUND_CAP,
-  reviewLaunchCapDecision,
-  buildPastCapStatsField,
-  containmentRange,
-  detectLandedRange,
-  fetchOriginForLandedGuard,
-  formatLandedRangeError,
-  landedRangeRecoveryCommand,
-  // plan 3369 — finder stderr persistence + bounded backoff retry (tasks 1+2)
-  FINDER_STDERR_DIRNAME,
-  STDERR_INLINE_LINES,
-  RETRY_BACKOFF_MS,
-  MAX_FINDER_RETRIES,
-  persistFinderStderr,
-  matchesForceFail,
-  callFinderAngle,
-  runFindersWithRetry,
-  verifyGroups,
-  // plan 4718 — claude -p reopen guard + the Claude finder experiment knob
-  claudeArmSpawnEnv,
-  claudeFinderPrompt,
-  finderCallTag,
-  finderClaudeModelFromEnv,
-  runClaudeFinder,
-  formatFinderClaudeSpend,
-  runClaudeArm,
-  // plan 3369 — path scope (task 3)
-  FINDER_CONTEXT_BUDGET_CHARS,
-  defaultDataExcludeGlobsFor,
-  userPathspecs,
-  applyPathScope,
-  buildPathScopeNote,
-  // plan 3369 — torn-checkpoint quarantine (task 4)
-  Checkpoint,
-  quarantineTornCheckpoint,
-  // plan 3369 fix round 1
-  reviewIdentityFingerprint,
-  reviewIdentityComponents,
-  buildScopeStatsField,
-  clearStaleReviewArtifacts,
-  // plan 3369 fix round 2
-  resolveDiffTargetShas,
-  callCached,
-  capDiagnosticText,
-  // plan 3369 fix round 3
-  additiveGlobsThatDropped,
-  // plan 3757 — resume merge-base pin (Change B) + round-cap identity key (Change A)
-  readCheckpointBasePin,
-  resolveResumeMergeBase,
-  reviewRoundIdentityKey,
-} from './gpt-review.mjs';
-// plan 3369 fix round 1 (1522de/46279f/4fd40f) — the SAME constant gpt-review.mjs's
-// defaultDataExcludeGlobsFor is now derived from (imported, never re-declared). Plan 4071
-// T2: the CORE-only list — the merged (core + project) list is now caller-injected, so a
-// bare import here has no coord.config.json context to merge in.
-import { CORE_REVIEW_DIFF_EXCLUDES } from './review-diff-scope.mjs';
-// plan 3369 fix round 1 (bf342e) — the scope-record persistence pure helper.
-// plan 3369 fix round 2 (7d51a1) — the suffix-placement helper (AFTER `@ <sha>`, not folded
-// into `detail`).
-import { describeReviewScope, appendMarkerScopeSuffix } from './record-review.mjs';
-// plan 3369 fix round 3 (990944) — identicalReRecord's scope-identity comparison, pure and
-// independently testable from here like the two imports directly above.
-import { markerLineScopeSuffix, recordedScopeSuffix } from './record-review.mjs';
-// plan 3369 fix round 1 (bf342e) — proving the marker regex still matches with the scope
-// suffix appended, using the REAL done-worktree-lib.mjs functions (never a re-implementation).
-import {
-  buildReviewProvenance,
-  upsertReviewMarker,
-  parseReviewMarkerAny,
-} from './done-worktree-lib.mjs';
-// plan 3618 — reviewLaunchCapDecision's second-consecutive-run: denial shares this exact
-// function with the call site (scripts/gpt-review.mjs main()); imported here so the new cases
-// below can prove the SAME message the call site would actually print.
-import {
-  AT_CAP_ROUND,
-  capDenialMessage,
-  fixBriefDenialMessage,
-  reviewFixBriefPath,
-  resolveReviewTargetBranch,
-} from './review-round-cap.mjs';
-import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
-
-const mkdtempSync = trackedMkdtempSync();
-
-const GPT_REVIEW_PATH = fileURLToPath(new URL('./gpt-review.mjs', import.meta.url));
-
-function launchCapRepo(
-  branch = 'worktree-3527-SOL-review-round-cap',
-  { artifactOnly = false } = {},
-) {
-  const dir = mkdtempSync(joinPath(tmpdir(), 'gptrev-launch-cap-'));
-  const g = (args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
-  g(['init', '-q', '-b', 'master']);
-  g(['config', 'user.email', 'f@x']);
-  g(['config', 'user.name', 'f']);
-  writeFileSync(joinPath(dir, 'base.txt'), 'base\n');
-  g(['add', 'base.txt']);
-  g(['commit', '-qm', 'base']);
-  g(['update-ref', 'refs/remotes/origin/master', 'HEAD']);
-  g(['remote', 'add', 'origin', dir]);
-  g(['switch', '-q', '-c', branch]);
-  const featurePath = artifactOnly ? 'input/raw/fixture.txt' : 'feature.txt';
-  mkdirSync(joinPath(dir, dirname(featurePath)), { recursive: true });
-  writeFileSync(joinPath(dir, featurePath), 'review me\n');
-  g(['add', featurePath]);
-  g(['commit', '-qm', 'feature']);
-
-  // GPT_REVIEW_CODEX_BIN points at Node itself; its first positional (`exec`) is this local file.
-  // That makes the first token-spending seam observable without launching codex or Claude.
-  const spawnLog = joinPath(dir, 'model-spawns.log');
-  writeFileSync(
-    joinPath(dir, 'exec'),
-    `require('node:fs').appendFileSync(process.env.GPT_REVIEW_SPAWN_LOG, 'spawn\\n');\nprocess.exit(1);\n`,
+  const replay = writeRunnerReviewRecord(
+    '.',
+    { ...fields, findings: [] },
+    { ...opts, patchIdFn: () => '2'.repeat(40) },
   );
-  const run = (
-    extra = [],
-    outDir = joinPath(dir, `out-${Date.now()}-${Math.random()}`),
-    env = {},
-  ) =>
-    spawnSync(
+  assert.equal(replay.ok, true, replay.reason);
+  assert.deepEqual(replay.record.findings, []);
+  assert.equal(replay.record.verdict, 'PASS');
+});
+
+test('writeRunnerReviewRecord: empty patch keeps absent open must-fix findings', () => {
+  let stored;
+  const fields = {
+    slug: '4321-fix-slug',
+    tip: 'a'.repeat(40),
+    base: 'b'.repeat(40),
+    stats: {},
+    finderStatus: [],
+  };
+  const opts = {
+    patchIdFn: () => 'empty',
+    upsertFn: (_repo, _id, _family, build) => ({ record: (stored = build(stored)) }),
+  };
+  const first = writeRunnerReviewRecord(
+    '.',
+    { ...fields, findings: [MUST_FIX_FINDING], round: 1 },
+    opts,
+  );
+  assert.equal(first.ok, true, first.reason);
+  assert.equal(stored.findings.length, 1);
+  assert.equal(stored.verdict, 'BUGS-FOUND');
+  const originalFinding = stored.findings[0];
+  assert.equal(originalFinding.disposition, null);
+  const replay = writeRunnerReviewRecord('.', { ...fields, findings: [], round: 2 }, opts);
+  assert.equal(replay.ok, true, replay.reason);
+  assert.deepEqual(
+    stored.findings,
+    [originalFinding],
+    'empty patch-id must keep the stored open finding',
+  );
+  assert.equal(stored.findings[0].disposition, null);
+  assert.equal(stored.verdict, 'BUGS-FOUND');
+  assert.equal(stored.round, 2);
+});
+
+test('writeRunnerReviewRecord: no plan id, a non-sha tip or an unreachable origin is a failure, never a throw', () => {
+  const o = makeBareOrigin();
+  try {
+    const { base, tip } = reviewableBranch(o);
+    const fields = { tip, base, findings: [], stats: {}, finderStatus: [], round: 1 };
+    assert.match(writeRunnerReviewRecord(o.dir, { ...fields, slug: null }).reason, /no plan id/);
+    assert.match(
+      writeRunnerReviewRecord(o.dir, { ...fields, slug: 'fix-slug' }).reason,
+      /carries no plan id/,
+    );
+    assert.match(
+      writeRunnerReviewRecord(o.dir, { ...fields, slug: '4321-x', tip: 'HEAD' }).reason,
+      /not a commit sha/,
+    );
+    execFileSync('git', ['-C', o.dir, 'remote', 'set-url', 'origin', joinPath(o.dir, 'no-such')]);
+    const res = writeRunnerReviewRecord(o.dir, { ...fields, slug: '4321-x' });
+    assert.equal(res.ok, false);
+    assert.match(res.reason, /refs\/heads\/coord\/reviews failed/);
+  } finally {
+    o.cleanup();
+  }
+});
+
+test('writeRunnerReviewRecord: a re-write at the same patch-id keeps explicit dispositions by key (S16)', () => {
+  const o = makeBareOrigin();
+  try {
+    const { base, tip } = reviewableBranch(o);
+    const OTHER = { ...MUST_FIX_FINDING, line: 9, summary: 'second bug' };
+    const fields = { slug: '4321-fix-slug', tip, base, stats: {}, finderStatus: [] };
+    const first = writeRunnerReviewRecord(o.dir, {
+      ...fields,
+      findings: [MUST_FIX_FINDING, OTHER, ADVISORY_FINDING],
+      round: 1,
+    });
+    assert.equal(first.ok, true, first.reason);
+    const mustKey = findingKey('scripts/x.mjs', 2, 'off-by-one');
+    const advKey = findingKey('scripts/x.mjs', 5, 'name could be clearer');
+    updateReviewRecord(o.dir, '4321', 'review', (r) =>
+      applyDispositions(r, [
+        { key: mustKey, disposition: { type: 'fixed' } },
+        { key: advKey, disposition: { type: 'wontfix', reason: 'by design' } },
+      ]),
+    );
+    // Round 2 at the SAME tip: the dispositioned keys come back with their dispositions; the
+    // undispositioned one stays open; a new finding starts open.
+    const NEW = { ...MUST_FIX_FINDING, line: 20, summary: 'new bug' };
+    const second = writeRunnerReviewRecord(o.dir, {
+      ...fields,
+      findings: [MUST_FIX_FINDING, OTHER, ADVISORY_FINDING, NEW],
+      round: 2,
+    });
+    assert.equal(second.ok, true, second.reason);
+    assert.equal(second.carried, 2);
+    const byKey = new Map(readReviewRecord(o.dir, '4321').record.findings.map((f) => [f.key, f]));
+    assert.equal(byKey.get(mustKey).disposition.type, 'fixed');
+    assert.deepEqual(byKey.get(advKey).disposition, { type: 'wontfix', reason: 'by design' });
+    assert.equal(byKey.get(findingKey('scripts/x.mjs', 9, 'second bug')).disposition, null);
+    assert.equal(byKey.get(findingKey('scripts/x.mjs', 20, 'new bug')).disposition, null);
+    assert.match(recordReportLines(second).join('\n'), /2 disposition\(s\) kept/);
+  } finally {
+    o.cleanup();
+  }
+});
+
+test('writeRunnerReviewRecord: a disposition a sibling writes while the round is pushing survives the lease retry', () => {
+  const o = makeBareOrigin();
+  try {
+    const { base, tip } = reviewableBranch(o);
+    const fields = { slug: '4321-fix-slug', tip, base, stats: {}, finderStatus: [] };
+    const first = writeRunnerReviewRecord(o.dir, {
+      ...fields,
+      findings: [MUST_FIX_FINDING],
+      round: 1,
+    });
+    assert.equal(first.ok, true, first.reason);
+    const mustKey = findingKey('scripts/x.mjs', 2, 'off-by-one');
+    // The sibling dispositions AFTER round 2 read the stored record and BEFORE its push lands.
+    const sib = cloneOf(o.origin);
+    let raced = false;
+    // front-door-ok: the git subprocess is a real seam; it forces one lease rejection.
+    const racingGit = (dir, args, opts) => {
+      if (args[0] === 'push' && !raced) {
+        raced = true;
+        updateReviewRecord(sib, '4321', 'review', (r) =>
+          applyDispositions(r, [{ key: mustKey, disposition: { type: 'fixed' } }]),
+        );
+      }
+      return git(dir, args, opts);
+    };
+    const second = writeRunnerReviewRecord(
+      o.dir,
+      { ...fields, findings: [MUST_FIX_FINDING], round: 2 },
+      {
+        // front-door-ok: the documented upsert seam, given the racing git subprocess.
+        upsertFn: (repo, id, family, fn, opts) =>
+          upsertReviewRecord(repo, id, family, fn, { ...opts, _git: racingGit }),
+      },
+    );
+    assert.ok(raced, 'the sibling disposition landed mid-push');
+    assert.equal(second.ok, true, second.reason);
+    assert.equal(second.carried, 1, 'the retry carried from the record it replaced');
+    const { record } = readReviewRecord(cloneOf(o.origin), '4321');
+    assert.equal(record.round, 2);
+    assert.deepEqual(record.findings[0].disposition, { type: 'fixed' });
+  } finally {
+    o.cleanup();
+  }
+});
+
+test('writeRunnerReviewRecord: a different patch-id carries nothing; a batch slug records under the whole slug', () => {
+  const o = makeBareOrigin();
+  try {
+    const { g, base, tip } = reviewableBranch(o, 'worktree-batch-coord-4321-4322');
+    const slug = 'batch-coord-4321-4322';
+    const fields = { slug, base, stats: {}, finderStatus: [] };
+    const first = writeRunnerReviewRecord(o.dir, { ...fields, tip, findings: [MUST_FIX_FINDING] });
+    assert.equal(first.ok, true, first.reason);
+    assert.equal(first.record.planId, slug);
+    const key = findingKey('scripts/x.mjs', 2, 'off-by-one');
+    updateReviewRecord(o.dir, slug, 'review', (r) =>
+      applyDispositions(r, [{ key, disposition: { type: 'fixed' } }]),
+    );
+    writeFileSync(joinPath(o.dir, 'scripts', 'x.mjs'), 'export const x = 2;\n');
+    g('commit', '-qam', 'more reviewable change');
+    const tip2 = g('rev-parse', 'HEAD');
+    const second = writeRunnerReviewRecord(o.dir, {
+      ...fields,
+      tip: tip2,
+      findings: [MUST_FIX_FINDING],
+      round: 2,
+    });
+    assert.equal(second.ok, true, second.reason);
+    assert.equal(second.carried, 0);
+    const { record } = readReviewRecord(o.dir, slug);
+    assert.equal(record.tip, tip2);
+    assert.equal(record.findings[0].disposition, null, 'a new patch-id re-opens the finding');
+  } finally {
+    o.cleanup();
+  }
+});
+
+test('writeRunnerReviewRecord: a re-round at the same tip writes again and bumps the round', () => {
+  const o = makeBareOrigin();
+  try {
+    const { base, tip } = reviewableBranch(o);
+    const fields = { slug: '4321-fix-slug', base, tip, stats: {}, finderStatus: [], findings: [] };
+    assert.equal(writeRunnerReviewRecord(o.dir, { ...fields, round: 1 }).ok, true);
+    const again = writeRunnerReviewRecord(o.dir, { ...fields, round: 2 });
+    assert.equal(again.ok, true, again.reason);
+    assert.equal(readReviewRecord(o.dir, '4321').record.round, 2);
+  } finally {
+    o.cleanup();
+  }
+});
+
+// End to end through main(): an artifacts-only diff ends on the exit-0 PASS path without a model
+// call, so the round-end record write is observable with no codex. `input/` is a built-in review
+// exclude shared with the land predicate, so even a `.mjs` artifact under it leaves the
+// review record key `empty`.
+function artifactOnlyOrigin() {
+  const o = makeBareOrigin();
+  const g = (...a) => execFileSync('git', ['-C', o.dir, ...a], { encoding: 'utf8' }).trim();
+  const base = g('rev-parse', 'HEAD');
+  g('switch', '-q', '-c', 'worktree-4321-fix-slug');
+  mkdirSync(joinPath(o.dir, 'input', 'raw'), { recursive: true });
+  writeFileSync(joinPath(o.dir, 'input', 'raw', 'fixture.mjs'), 'export const raw = 1;\n');
+  g('add', '-A');
+  g('commit', '-qm', 'data artifact');
+  return { o, g, base, tip: g('rev-parse', 'HEAD') };
+}
+
+const runMain = (dir, outDir) =>
+  spawnSync(process.execPath, [GPT_REVIEW_PATH, '--no-detach', '--out', outDir], {
+    cwd: dir,
+    encoding: 'utf8',
+    env: { ...process.env, CLAUDE_SESSION_ID: 'sess-e2e' },
+  });
+
+test('gpt-review (integration): the round end writes the review record itself', () => {
+  const { o, base, tip } = artifactOnlyOrigin();
+  try {
+    const outDir = joinPath(o.dir, '..', 'out');
+    const res = runMain(o.dir, outDir);
+    assert.equal(res.status, 0, res.stderr);
+    const { record } = readReviewRecord(o.dir, '4321');
+    assert.equal(record.verdict, 'PASS');
+    assert.equal(record.patchId, reviewKeyPatchId(o.dir, tip, { base }));
+    assert.equal(record.patchId, 'empty');
+    assert.equal(record.tip, tip);
+    assert.equal(record.writer.kind, 'runner');
+    assert.equal(record.writer.sessionId, 'sess-e2e');
+    assert.equal(record.method.lane, 'gpt-review');
+    assert.match(readFileSync(joinPath(outDir, 'summary.md'), 'utf8'), /Review record: PASS/);
+    assert.match(res.stdout, /Review record: PASS for plan 4321/);
+  } finally {
+    o.cleanup();
+  }
+});
+
+// The CLI's documented exit code for a review whose record did not land (gpt-review.mjs header,
+// `8 — EXIT_RECORD_FAILED`), asserted through the process exit status.
+const RECORD_FAILED_EXIT = 8;
+
+test('gpt-review (integration): an origin that refuses the record push exits EXIT_RECORD_FAILED with the artifacts on disk', () => {
+  const { o, g } = artifactOnlyOrigin();
+  try {
+    // Reads still reach origin; only the push (the record write) goes nowhere.
+    g('remote', 'set-url', '--push', 'origin', joinPath(o.dir, 'no-such'));
+    const outDir = joinPath(o.dir, '..', 'out');
+    const res = runMain(o.dir, outDir);
+    assert.equal(res.status, RECORD_FAILED_EXIT, res.stderr);
+    for (const name of ['findings.json', 'refuted.json', 'stats.json', 'summary.md'])
+      assert.ok(existsSync(joinPath(outDir, name)), `${name} must survive a failed record write`);
+    assert.match(res.stderr, /review record NOT written: .*coord\/reviews failed/);
+    assert.match(
+      readFileSync(joinPath(outDir, 'summary.md'), 'utf8'),
+      /Review record: NOT WRITTEN/,
+    );
+  } finally {
+    o.cleanup();
+  }
+});
+
+test('gpt-review (integration): --no-record skips the write and exits 0 on a branch with no plan', () => {
+  const { o, g } = artifactOnlyOrigin();
+  try {
+    g('switch', '-q', '-c', 'scratch-no-plan');
+    const outDir = joinPath(o.dir, '..', 'out');
+    const res = spawnSync(
+      process.execPath,
+      [GPT_REVIEW_PATH, '--no-detach', '--no-record', '--out', outDir],
+      { cwd: o.dir, encoding: 'utf8' },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(
+      readFileSync(joinPath(outDir, 'summary.md'), 'utf8'),
+      /NOT WRITTEN \(--no-record\)/,
+    );
+    const unrecorded = runMain(o.dir, joinPath(o.dir, '..', 'out2'));
+    assert.equal(unrecorded.status, RECORD_FAILED_EXIT, 'no plan id and no --no-record exits 8');
+    assert.match(unrecorded.stderr, /names no plan/);
+  } finally {
+    o.cleanup();
+  }
+});
+
+test('gpt-review (integration): an --end-ref that resolves to the branch tip records like any live run', () => {
+  const { o, base, tip } = artifactOnlyOrigin();
+  try {
+    const outDir = joinPath(o.dir, '..', 'out');
+    const res = spawnSync(
       process.execPath,
       [
         GPT_REVIEW_PATH,
         '--no-detach',
+        '--range',
+        `${base}..${tip}`,
+        '--end-ref',
+        'HEAD',
         '--out',
         outDir,
-        '--no-claude-arm',
-        '--no-gate-prep',
-        ...extra,
       ],
-      {
-        cwd: dir,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          CODEX_LOGIN_B64: '',
-          GPT_REVIEW_CODEX_BIN: process.execPath,
-          GPT_REVIEW_SPAWN_LOG: spawnLog,
-          ...env,
-        },
-      },
+      { cwd: o.dir, encoding: 'utf8', env: { ...process.env, CLAUDE_SESSION_ID: 'sess-e2e' } },
     );
-  return { dir, g, run, spawnLog };
-}
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /Review record: PASS for plan 4321/);
+    const { record } = readReviewRecord(o.dir, '4321');
+    assert.equal(record.tip, tip);
+    assert.equal(record.writer.kind, 'runner');
+  } finally {
+    o.cleanup();
+  }
+});
 
 // platform-assert-ok: This shim is a POSIX /bin/sh script that Windows cannot execute via PATH, so its three win32-skipped tests provide POSIX-only coverage.
 function gitFetchLoggingShim(dir) {
@@ -4218,7 +4772,7 @@ function gitFetchLoggingShim(dir) {
       '    break\n' +
       '  fi\n' +
       'done\n' +
-      'if [ "$GPT_REVIEW_FAIL_FIRST_GUARD_FETCH" = 1 ] && [ "$*" = "fetch --no-tags origin master" ] && [ ! -e "$GPT_REVIEW_FETCH_LOG.failed" ]; then\n' +
+      'if [ "$GPT_REVIEW_FAIL_FIRST_GUARD_FETCH" = 1 ] && [ "$*" = "fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master" ] && [ ! -e "$GPT_REVIEW_FETCH_LOG.failed" ]; then\n' +
       '  : > "$GPT_REVIEW_FETCH_LOG.failed"\n' +
       '  exit 1\n' +
       'fi\n' +
@@ -4241,7 +4795,9 @@ function guardFetches(fetchLog) {
   return readFileSync(fetchLog, 'utf8')
     .trim()
     .split('\n')
-    .filter((args) => args === 'fetch --no-tags origin master');
+    .filter(
+      (args) => args === 'fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master',
+    );
 }
 
 test(
@@ -4258,7 +4814,9 @@ test(
         });
       }
       r.run([], undefined, shim.env);
-      assert.deepEqual(guardFetches(shim.fetchLog), ['fetch --no-tags origin master']);
+      assert.deepEqual(guardFetches(shim.fetchLog), [
+        'fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master',
+      ]);
     } finally {
       rmSync(r.dir, { recursive: true, force: true });
     }
@@ -4279,7 +4837,9 @@ test(
         });
       }
       r.run(['--end-ref', 'HEAD'], undefined, shim.env);
-      assert.deepEqual(guardFetches(shim.fetchLog), ['fetch --no-tags origin master']);
+      assert.deepEqual(guardFetches(shim.fetchLog), [
+        'fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master',
+      ]);
     } finally {
       rmSync(r.dir, { recursive: true, force: true });
     }
@@ -4305,75 +4865,14 @@ test(
       });
       assert.equal(result.status, EXIT_REVIEW_ROUND_CAP, result.stderr);
       assert.deepEqual(guardFetches(shim.fetchLog), [
-        'fetch --no-tags origin master',
-        'fetch --no-tags origin master',
+        'fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master',
+        'fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master',
       ]);
     } finally {
       rmSync(r.dir, { recursive: true, force: true });
     }
   },
 );
-
-test('gpt-review launch cap: launches 1-4 proceed; launch 5 exits 5 before any subprocess', () => {
-  const r = launchCapRepo();
-  try {
-    for (let ordinal = 1; ordinal <= 4; ordinal++) {
-      assert.deepEqual(
-        reviewLaunchCapDecision(r.dir, {
-          slug: '3527-SOL-review-round-cap',
-          branch: 'worktree-3527-SOL-review-round-cap',
-        }),
-        { planId: '3527', launchOrdinal: ordinal, denied: false },
-        `launch ${ordinal} must be allowed`,
-      );
-    }
-
-    const denied = r.run();
-    assert.equal(denied.status, EXIT_REVIEW_ROUND_CAP, denied.stderr);
-    assert.match(denied.stderr, /review-round cap: denying launch 5 for plan 3527/);
-    assert.equal(
-      existsSync(r.spawnLog),
-      false,
-      'the denied launch must not start the stubbed codex/finder seam',
-    );
-    assert.equal(
-      r.g(['rev-list', '--count', 'refs/review-rounds/3527']),
-      '5',
-      'the denied launch is still counted in the local ledger',
-    );
-  } finally {
-    rmSync(r.dir, { recursive: true, force: true });
-  }
-});
-
-test('gpt-review launch cap: --repo branch and cap ignore ambient Git selectors', () => {
-  const target = launchCapRepo();
-  const ambient = emptyRangeRepo();
-  try {
-    for (let ordinal = 1; ordinal <= 4; ordinal++) {
-      assert.equal(
-        reviewLaunchCapDecision(target.dir, {
-          slug: '3527-SOL-review-round-cap',
-          branch: 'worktree-3527-SOL-review-round-cap',
-        }).launchOrdinal,
-        ordinal,
-      );
-    }
-    const denied = target.run(
-      ['--repo', target.dir],
-      joinPath(target.dir, 'ambient-selector-out'),
-      {
-        GIT_DIR: joinPath(ambient, '.git'),
-        GIT_WORK_TREE: ambient,
-      },
-    );
-    assert.equal(denied.status, EXIT_REVIEW_ROUND_CAP, denied.stderr);
-    assert.match(denied.stderr, /denying launch 5 for plan 3527/);
-  } finally {
-    rmSync(target.dir, { recursive: true, force: true });
-    rmSync(ambient, { recursive: true, force: true });
-  }
-});
 
 test('gpt-review launch cap: a branch with no plan slug is completely ungated and writes no ledger ref', () => {
   const r = launchCapRepo('feature/ad-hoc-review');
@@ -4477,16 +4976,12 @@ test('gpt-review launch cap: a normal launch increments the ledger exactly once'
   }
 });
 
-test('gpt-review launch cap: a round-4 marker seeds an absent ledger and denies launch 5', () => {
+test('gpt-review launch cap: a round-4 record records the denied launch 5', () => {
   const r = launchCapRepo();
   try {
     const context = warnBeforeReviewLaunch(r.dir, {
       branchName: 'worktree-3527-SOL-review-round-cap',
-      paths: { sessionsDir: 'docs/handoff/sessions' },
-      refreshBeforeRead: false,
-      refreshFn: () => assert.fail('the seed read must not fetch before the cap gate'),
-      findSessionFn: () => 'docs/handoff/sessions/session.md',
-      readCandidatesFn: () => [`Review: PASS:gpt-review @ ${'a'.repeat(40)} review-round:4\n`],
+      readRecordFn: () => ({ record: { planId: '3527', round: 4, tip: 'a'.repeat(40) } }),
       warn: () => {},
       returnContext: true,
     });
@@ -4502,7 +4997,7 @@ test('gpt-review launch cap: a round-4 marker seeds an absent ledger and denies 
   }
 });
 
-test('gpt-review launch cap: a round-4 marker remains the floor after a ledger entry exists', () => {
+test('gpt-review launch cap: a round-4 record remains the floor after a ledger entry exists', () => {
   const r = launchCapRepo();
   try {
     assert.equal(
@@ -4537,144 +5032,6 @@ test('parseArgs: --past-cap requires a sanctioned exit prefix and preserves it v
   assert.equal(parseArgs([]).pastCapReason, null);
 });
 
-test('gpt-review --past-cap: launch 5 proceeds, increments, stamps the ref verbatim, and persists the automatic stats channel', () => {
-  const reason = 'run: queue rebase introduced "new" surfaces; review-round:99';
-  const r = launchCapRepo('worktree-3527-SOL-review-round-cap', { artifactOnly: true });
-  const context = {
-    slug: '3527-SOL-review-round-cap',
-    branch: 'worktree-3527-SOL-review-round-cap',
-  };
-  try {
-    for (let ordinal = 1; ordinal <= 4; ordinal++) {
-      assert.equal(reviewLaunchCapDecision(r.dir, context).launchOrdinal, ordinal);
-    }
-    const outDir = joinPath(r.dir, 'past-cap-out');
-    const allowed = r.run(['--past-cap', reason], outDir);
-    assert.equal(allowed.status, 0, allowed.stderr);
-    assert.equal(existsSync(r.spawnLog), false, 'artifact-only completion starts no model process');
-    assert.equal(r.g(['rev-list', '--count', 'refs/review-rounds/3527']), '5');
-    const refMessage = r.g(['log', '-1', '--format=%B', 'refs/review-rounds/3527']);
-    assert.ok(
-      refMessage.includes(`past-cap-reason:\n${reason}`),
-      'the ref commit body must contain the caller reason verbatim',
-    );
-    assert.deepEqual(JSON.parse(readFileSync(joinPath(outDir, 'stats.json'), 'utf8')).pastCap, {
-      reason,
-    });
-  } finally {
-    rmSync(r.dir, { recursive: true, force: true });
-  }
-});
-
-// plan 3618: a second consecutive `run:` escape is a DENY, not a warning — proven here through
-// the SAME reviewLaunchCapDecision() the CLI's main() calls, in this file's existing
-// throwaway-repo harness (the guard hook's mirror-image cases live in
-// scripts/review-round-cap-guard.test.mjs).
-test('reviewLaunchCapDecision: a second consecutive run: escape past the cap is denied, with the count the call site feeds to capDenialMessage', () => {
-  const r = launchCapRepo();
-  const context = {
-    slug: '3527-SOL-review-round-cap',
-    branch: 'worktree-3527-SOL-review-round-cap',
-  };
-  try {
-    for (let ordinal = 1; ordinal <= 4; ordinal++) {
-      assert.equal(reviewLaunchCapDecision(r.dir, context).launchOrdinal, ordinal);
-    }
-    const first = reviewLaunchCapDecision(r.dir, {
-      ...context,
-      pastCapReason: 'run: first escape',
-    });
-    assert.deepEqual(first, { planId: '3527', launchOrdinal: 5, denied: false });
-
-    const second = reviewLaunchCapDecision(r.dir, {
-      ...context,
-      pastCapReason: 'run: second in a row',
-    });
-    assert.deepEqual(second, {
-      planId: '3527',
-      launchOrdinal: 6,
-      denied: true,
-      consecutiveEscapes: 2,
-    });
-    // Mirrors main()'s own call site exactly: capDenialMessage(...,
-    // consecutiveEscapes: launchDecision.consecutiveEscapes).
-    const message = capDenialMessage({
-      planId: second.planId,
-      launchOrdinal: second.launchOrdinal,
-      pastCapFlagName: '--past-cap',
-      consecutiveEscapes: second.consecutiveEscapes,
-    });
-    assert.match(message, /past-cap escape #2 in the current streak/);
-    assert.match(message, /mode-switch failure/);
-    // plan 3618 finding D2: the denial is decided ATOMICALLY inside recordLaunch's own CAS
-    // loop, on a deny it returns WITHOUT calling update-ref — the ledger must be unchanged.
-    assert.equal(r.g(['rev-list', '--count', 'refs/review-rounds/3527']), '5');
-  } finally {
-    rmSync(r.dir, { recursive: true, force: true });
-  }
-});
-
-test('reviewLaunchCapDecision: simplify: then run: is allowed — different exits do not trip the consecutive-run guard', () => {
-  const r = launchCapRepo();
-  const context = {
-    slug: '3527-SOL-review-round-cap',
-    branch: 'worktree-3527-SOL-review-round-cap',
-  };
-  try {
-    for (let ordinal = 1; ordinal <= 4; ordinal++) {
-      assert.equal(reviewLaunchCapDecision(r.dir, context).launchOrdinal, ordinal);
-    }
-    const first = reviewLaunchCapDecision(r.dir, {
-      ...context,
-      pastCapReason: 'simplify: drop the fragile bit',
-    });
-    assert.deepEqual(first, { planId: '3527', launchOrdinal: 5, denied: false });
-
-    const second = reviewLaunchCapDecision(r.dir, {
-      ...context,
-      pastCapReason: 'run: ship the simplified change',
-    });
-    assert.deepEqual(second, { planId: '3527', launchOrdinal: 6, denied: false });
-  } finally {
-    rmSync(r.dir, { recursive: true, force: true });
-  }
-});
-
-test('reviewLaunchCapDecision: the FIRST run: past the cap is allowed and carries no fabricated escape count', () => {
-  const r = launchCapRepo();
-  const context = {
-    slug: '3527-SOL-review-round-cap',
-    branch: 'worktree-3527-SOL-review-round-cap',
-  };
-  try {
-    for (let ordinal = 1; ordinal <= 4; ordinal++) {
-      assert.equal(reviewLaunchCapDecision(r.dir, context).launchOrdinal, ordinal);
-    }
-    const decision = reviewLaunchCapDecision(r.dir, {
-      ...context,
-      pastCapReason: 'run: ship the tiny unreviewed delta',
-    });
-    assert.deepEqual(decision, { planId: '3527', launchOrdinal: 5, denied: false });
-    assert.equal(
-      decision.consecutiveEscapes,
-      undefined,
-      'the bound is ONE — a first run: carries no escape count for the call site to report',
-    );
-    // The call site only calls capDenialMessage when denied — but proving what it WOULD pass
-    // here (undefined) still produces the base at-cap message, never a fabricated mode-switch
-    // note, ties this decision's shape directly to capDenialMessage's contract.
-    const message = capDenialMessage({
-      planId: decision.planId,
-      launchOrdinal: decision.launchOrdinal,
-      pastCapFlagName: '--past-cap',
-      consecutiveEscapes: decision.consecutiveEscapes,
-    });
-    assert.doesNotMatch(message, /mode-switch/);
-  } finally {
-    rmSync(r.dir, { recursive: true, force: true });
-  }
-});
-
 // plan 3967 fix round 2 (findings 8/9/11): the PreToolUse hook closes the Workflow/Bash-guard
 // path for a `lane: fast` plan, but a dispatched subagent (no Workflow tool, and its plain-CLI
 // launch never passes through that hook) reaches `reviewLaunchCapDecision` directly — so THIS
@@ -4702,102 +5059,6 @@ test('reviewLaunchCapDecision: a lane: fast plan denies its SECOND launch — th
   }
 });
 
-// plan 3967 fix round 3 (defect F, findings ee26d4/49bd4d/ed9cc7/70e2cf): round 2 made this seam
-// APPLY the fastlane cap but never carried the plan's lane out on the denied path, so main()'s
-// capDenialMessage({...}) call built the GENERIC default-cap message for a fastlane plan's second
-// launch — pointing the reader at --past-cap instead of the required one-round/park contract.
-test("reviewLaunchCapDecision + capDenialMessage: a lane: fast plan's cap denial names the lane and scripts/park-review-findings.mjs", () => {
-  const r = launchCapRepo();
-  const context = {
-    slug: '3527-SOL-review-round-cap',
-    branch: 'worktree-3527-SOL-review-round-cap',
-  };
-  const deps = { readLaneByIdFn: () => 'fast' };
-  try {
-    const first = reviewLaunchCapDecision(r.dir, context, deps);
-    assert.equal(first.denied, false);
-    const second = reviewLaunchCapDecision(r.dir, context, deps);
-    assert.equal(second.denied, true);
-    assert.equal(
-      second.lane,
-      'fast',
-      "the denied decision must carry the plan's own lane so the call site can build the fastlane denial message",
-    );
-    // Mirrors main()'s own call site exactly (scripts/gpt-review.mjs's capDenialMessage(...) call).
-    const message = capDenialMessage({
-      planId: second.planId,
-      launchOrdinal: second.launchOrdinal,
-      pastCapFlagName: '--past-cap',
-      consecutiveEscapes: second.consecutiveEscapes,
-      lane: second.lane,
-    });
-    assert.match(message, /plan 3527 is `lane: fast`/);
-    assert.match(message, /park-review-findings\.mjs/);
-
-    // Cross-check the OTHER half of plan 3967's own acceptance criterion directly against
-    // capDenialMessage: a default-lane denial (no `lane` passed, exactly what every pre-3967
-    // caller and the round-4-marker test above still do) must stay byte-identical — no fastlane
-    // note at all.
-    const defaultMessage = capDenialMessage({
-      planId: '3527',
-      launchOrdinal: 5,
-      pastCapFlagName: '--past-cap',
-    });
-    assert.doesNotMatch(defaultMessage, /lane: fast/);
-    assert.doesNotMatch(defaultMessage, /park-review-findings/);
-  } finally {
-    rmSync(r.dir, { recursive: true, force: true });
-  }
-});
-
-// plan 3967 fix round 4 (defect F, second denial path). `reviewLaunchCapDecision` has TWO denial
-// returns, and round 3 only carried `lane` out of one of them. This covers the other: the
-// object-shaped return, which is `recordLaunch`'s own ATOMIC second-consecutive-`run:`-escape
-// denial. It matters more than the path round 3 fixed, not less — a fastlane plan's cap is round
-// 1, so an executor who hits the denial and reaches for the documented `--past-cap "run: …"`
-// escape lands on exactly this branch, and before this fix it was handed the generic default-cap
-// guidance instead of being told to park with scripts/park-review-findings.mjs.
-test("reviewLaunchCapDecision + capDenialMessage: a lane: fast plan's CONSECUTIVE-ESCAPE denial also names the lane", () => {
-  const r = launchCapRepo();
-  const context = {
-    slug: '3527-SOL-review-round-cap',
-    branch: 'worktree-3527-SOL-review-round-cap',
-  };
-  const deps = { readLaneByIdFn: () => 'fast' };
-  try {
-    reviewLaunchCapDecision(r.dir, context, deps); // launch 1 — allowed
-    // Launch 2 and 3 both escape with `run:`; recordLaunch denies the SECOND consecutive one
-    // atomically, returning an object rather than a bare ordinal.
-    reviewLaunchCapDecision(r.dir, { ...context, pastCapReason: 'run: first escape' }, deps);
-    const denied = reviewLaunchCapDecision(
-      r.dir,
-      { ...context, pastCapReason: 'run: second escape' },
-      deps,
-    );
-    assert.equal(denied.denied, true, 'the second consecutive run: escape must be denied');
-    assert.ok(
-      denied.consecutiveEscapes >= 2,
-      `expected the object-shaped consecutive-escape denial, got ${JSON.stringify(denied)}`,
-    );
-    assert.equal(
-      denied.lane,
-      'fast',
-      'the consecutive-escape denial must carry the lane too — it is the denial a fastlane plan actually reaches',
-    );
-    const message = capDenialMessage({
-      planId: denied.planId,
-      launchOrdinal: denied.launchOrdinal,
-      pastCapFlagName: '--past-cap',
-      consecutiveEscapes: denied.consecutiveEscapes,
-      lane: denied.lane,
-    });
-    assert.match(message, /plan 3527 is `lane: fast`/);
-    assert.match(message, /park-review-findings\.mjs/);
-  } finally {
-    rmSync(r.dir, { recursive: true, force: true });
-  }
-});
-
 test('reviewLaunchCapDecision: a default-lane (unstamped) plan is still allowed at the same ordinal', () => {
   const r = launchCapRepo();
   const context = {
@@ -4815,16 +5076,13 @@ test('reviewLaunchCapDecision: a default-lane (unstamped) plan is still allowed 
   }
 });
 
-// plan 4078 T1: the fix-brief gate's own denial shape (`denied: true, deniedReason:
-// 'fix-brief-missing'`) and the exact message main() would print for it — reusing the SAME
-// `fixBriefDenialMessage` the call site imports, never a re-typed expectation.
-test('reviewLaunchCapDecision: a round-2+ launch with a large fix delta and no brief denies with deniedReason "fix-brief-missing"', () => {
+test('reviewLaunchCapDecision: a round-2 launch with a large fix delta and no brief is allowed', () => {
   const r = launchCapRepo();
   const slug = '3527-SOL-review-round-cap';
   const branch = 'worktree-3527-SOL-review-round-cap';
   try {
     const markerSha = r.g(['rev-parse', 'master']);
-    // round 1 — allowed, unaffected by the brief gate (launchOrdinal < 2)
+    // Round 1 and the subsequent fix round both launch without a brief.
     const first = reviewLaunchCapDecision(r.dir, { slug, branch, markerSha });
     assert.deepEqual(first, { planId: '3527', launchOrdinal: 1, denied: false });
 
@@ -4840,21 +5098,19 @@ test('reviewLaunchCapDecision: a round-2+ launch with a large fix delta and no b
     assert.deepEqual(second, {
       planId: '3527',
       launchOrdinal: 2,
-      denied: true,
-      deniedReason: 'fix-brief-missing',
+      denied: false,
     });
   } finally {
     rmSync(r.dir, { recursive: true, force: true });
   }
 });
 
-test('reviewLaunchCapDecision: the SAME 30-line-no-brief shape is allowed once reviewOutDir carries the brief', () => {
+test('reviewLaunchCapDecision: rounds 2 and 5 resume without a brief', () => {
   const r = launchCapRepo();
   const slug = '3527-SOL-review-round-cap';
   const branch = 'worktree-3527-SOL-review-round-cap';
   try {
     const markerSha = r.g(['rev-parse', 'master']);
-    reviewLaunchCapDecision(r.dir, { slug, branch, markerSha }); // round 1
     writeFileSync(
       joinPath(r.dir, 'fix.txt'),
       Array.from({ length: 30 }, (_, i) => `line ${i}\n`).join(''),
@@ -4862,52 +5118,240 @@ test('reviewLaunchCapDecision: the SAME 30-line-no-brief shape is allowed once r
     r.g(['add', 'fix.txt']);
     r.g(['commit', '-qm', 'fix']);
 
-    const reviewOutDir = joinPath(r.dir, '.scratch', 'gpt-review', 'round-1-out');
-    mkdirSync(reviewOutDir, { recursive: true });
-    writeFileSync(joinPath(reviewOutDir, 'review-fix-brief.md'), '# brief\n');
-
-    const decision = reviewLaunchCapDecision(r.dir, { slug, branch, markerSha, reviewOutDir });
-    assert.deepEqual(decision, { planId: '3527', launchOrdinal: 2, denied: false });
+    for (const ordinal of [2, 5]) {
+      const context = {
+        slug,
+        branch,
+        markerSha,
+        identityKey: 'same-review',
+        pastCapReason: ordinal === 5 ? 'run: verify the fix' : null,
+      };
+      let recorded = false;
+      const deps = {
+        readLaneByIdFn: () => null,
+        recordLaunchFn: (_repoRoot, _planId, { identityKey }) => {
+          assert.equal(identityKey, context.identityKey);
+          if (recorded) return { ordinal, resumed: true, denied: false };
+          recorded = true;
+          return ordinal;
+        },
+      };
+      const allowed = {
+        planId: '3527',
+        launchOrdinal: ordinal,
+        denied: false,
+      };
+      assert.deepEqual(reviewLaunchCapDecision(r.dir, context, deps), allowed);
+      assert.deepEqual(reviewLaunchCapDecision(r.dir, context, deps), {
+        ...allowed,
+        resumed: true,
+      });
+    }
   } finally {
     rmSync(r.dir, { recursive: true, force: true });
   }
 });
 
-test('reviewLaunchCapDecision: a 5-line fix under the carve-out is allowed with no brief', () => {
+function installBriefFixture(r) {
+  // The reviewed checkout has no scripts: brief generation must use the runner's copy.
+  writeFileSync(
+    joinPath(r.dir, 'exec'),
+    `
+    const fs = require('node:fs');
+    const args = process.argv.slice(2);
+    const schema = JSON.parse(fs.readFileSync(args[args.indexOf('--output-schema') + 1], 'utf8'));
+    const candidate = { file: 'feature.txt', line: 1, summary: 'Fixture defect', failure_scenario: 'Fixture failure' };
+    const mode = process.env.BRIEF_FIXTURE_MODE;
+    const data = schema.properties.summary ? {summary: 'Fixture scope'}
+      : schema.properties.candidates ? {candidates: mode === 'empty' ? [] : [candidate]}
+      : {verdicts: Array.from({length: 12}, (_, index) => ({index, verdict: 'CONFIRMED', evidence: 'Fixture evidence', preExisting: false, preExistingWhy: 'New defect', blocksLand: mode !== 'advisory', blocksLandWhy: 'Fixture severity'}))};
+    fs.writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify(data));
+  `,
+  );
+}
+
+// Exercise the complete CLI with a local model executable; no model or network calls.
+test('gpt-review CLI writes both fix briefs for kept findings and clears a reused zero-finding output', () => {
   const r = launchCapRepo();
   const slug = '3527-SOL-review-round-cap';
-  const branch = 'worktree-3527-SOL-review-round-cap';
+  const outDir = joinPath(r.dir, 'round-output');
+  const roundBrief = joinPath(outDir, 'review-fix-brief.md');
+  const slugBrief = reviewFixBriefPath(r.dir, slug);
   try {
-    const markerSha = r.g(['rev-parse', 'master']);
-    reviewLaunchCapDecision(r.dir, { slug, branch, markerSha }); // round 1
-    writeFileSync(
-      joinPath(r.dir, 'fix.txt'),
-      Array.from({ length: 5 }, (_, i) => `line ${i}\n`).join(''),
-    );
-    r.g(['add', 'fix.txt']);
-    r.g(['commit', '-qm', 'small fix']);
-
-    const decision = reviewLaunchCapDecision(r.dir, { slug, branch, markerSha });
-    assert.deepEqual(decision, { planId: '3527', launchOrdinal: 2, denied: false });
+    installBriefFixture(r);
+    const run = (mode, extra = []) =>
+      r.run(['--no-angle-route', ...extra], outDir, {
+        BRIEF_FIXTURE_MODE: mode,
+        GPT_REVIEW_FORCE_FINDER_FAIL: '',
+        GPT_REVIEW_FINDER_CLAUDE_MODEL: '',
+      });
+    for (const mode of ['blocking', 'advisory', 'empty']) {
+      // A changed review identity forces a fresh round instead of replaying cached calls.
+      writeFileSync(joinPath(r.dir, 'feature.txt'), `Review ${mode}\n`);
+      r.g(['add', 'feature.txt']);
+      r.g(['commit', '-qm', mode]);
+      const result = run(mode);
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      const findings = JSON.parse(readFileSync(joinPath(outDir, 'findings.json'), 'utf8'));
+      if (mode === 'empty') {
+        assert.equal(findings.length, 0);
+        assert.equal(existsSync(roundBrief), false, 'no earlier round brief remains');
+        assert.equal(existsSync(slugBrief), false, 'no earlier slug brief remains');
+        continue;
+      }
+      assert.ok(findings.length > 0);
+      assert.ok(existsSync(roundBrief), result.stderr + result.stdout);
+      const brief = readFileSync(roundBrief, 'utf8');
+      assert.equal(readFileSync(slugBrief, 'utf8'), brief);
+      if (mode === 'advisory') assert.match(brief, /No fix round is owed/);
+      const done = result.stdout.split('\n').find((line) => line.includes('DONE.'));
+      const summary = readFileSync(joinPath(outDir, 'summary.md'), 'utf8');
+      for (const path of [roundBrief, slugBrief]) {
+        assert.ok(done.includes(path), done);
+        assert.ok(summary.includes(path), summary);
+      }
+    }
   } finally {
     rmSync(r.dir, { recursive: true, force: true });
   }
 });
 
-test('main() would print fixBriefDenialMessage for a fix-brief-missing denial, naming the exact brief command and both checked candidates', () => {
-  const repoRoot = '/repo';
-  const slug = '3527-SOL-review-round-cap';
-  const outDir = '/repo/out';
-  const message = fixBriefDenialMessage({
-    planId: '3527',
-    slug,
-    launchOrdinal: 2,
-    candidates: [joinPath(outDir, 'review-fix-brief.md'), reviewFixBriefPath(repoRoot, slug)],
-  });
-  assert.match(message, /denying launch 2 for plan 3527/);
-  assert.match(message, /round 1's fix landed with no fresh-context brief/);
-  assert.match(message, new RegExp(`node scripts/review-fix-brief\\.mjs ${slug} --round 1`));
-  assert.match(message, /10 changed lines needs no brief/);
+test('gpt-review CLI reports a shared round and slug fix brief path once', () => {
+  const r = launchCapRepo();
+  const slugBrief = reviewFixBriefPath(r.dir, '3527-SOL-review-round-cap');
+  const outDir = joinPath(slugBrief, '..');
+  try {
+    installBriefFixture(r);
+    const result = r.run(['--no-angle-route'], outDir, {
+      GPT_REVIEW_FORCE_FINDER_FAIL: '',
+      GPT_REVIEW_FINDER_CLAUDE_MODEL: '',
+    });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.ok(existsSync(slugBrief));
+    const done = result.stdout.split('\n').find((line) => line.includes('DONE.'));
+    const summary = readFileSync(joinPath(outDir, 'summary.md'), 'utf8');
+    for (const text of [done, summary]) {
+      assert.equal(text.split(slugBrief).length - 1, 1, text);
+    }
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('gpt-review CLI clears both stale fix briefs on an excluded-artifact empty-scope pass', () => {
+  const r = launchCapRepo('worktree-3527-SOL-review-round-cap', { artifactOnly: true });
+  const outDir = joinPath(r.dir, 'round-output');
+  const roundBrief = joinPath(outDir, 'review-fix-brief.md');
+  const slugBrief = reviewFixBriefPath(r.dir, '3527-SOL-review-round-cap');
+  try {
+    for (const path of [roundBrief, slugBrief]) {
+      mkdirSync(joinPath(path, '..'), { recursive: true });
+      writeFileSync(path, 'Stale brief\n');
+    }
+    const result = r.run([], outDir);
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.match(result.stdout, /all 1 changed file\(s\) are excluded data artifacts/);
+    assert.equal(existsSync(roundBrief), false, 'no stale round brief remains');
+    assert.equal(existsSync(slugBrief), false, 'no stale slug brief remains');
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('gpt-review CLI preserves a slug brief directory on an excluded-artifact empty-scope pass', () => {
+  const r = launchCapRepo('worktree-3527-SOL-review-round-cap', { artifactOnly: true });
+  const outDir = joinPath(r.dir, 'round-output');
+  const roundBrief = joinPath(outDir, 'review-fix-brief.md');
+  const slugBrief = reviewFixBriefPath(r.dir, '3527-SOL-review-round-cap');
+  try {
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(roundBrief, 'Stale brief\n');
+    mkdirSync(slugBrief, { recursive: true });
+    const result = r.run([], outDir);
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.match(result.stdout, /all 1 changed file\(s\) are excluded data artifacts/);
+    assert.equal(existsSync(roundBrief), false, 'no stale round brief remains');
+    assert.ok(statSync(slugBrief).isDirectory(), 'the slug brief directory remains');
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('gpt-review CLI clears both stale fix briefs before finder failure, including resume', () => {
+  const r = launchCapRepo();
+  const outDir = joinPath(r.dir, 'round-output');
+  const roundBrief = joinPath(outDir, 'review-fix-brief.md');
+  const slugBrief = reviewFixBriefPath(r.dir, '3527-SOL-review-round-cap');
+  try {
+    installBriefFixture(r);
+    for (const attempt of ['fresh', 'resume']) {
+      for (const path of [roundBrief, slugBrief]) {
+        mkdirSync(joinPath(path, '..'), { recursive: true });
+        writeFileSync(path, 'Stale brief\n');
+      }
+      const result = r.run(['--no-angle-route'], outDir, {
+        GPT_REVIEW_FORCE_FINDER_FAIL: 'all',
+        GPT_REVIEW_TEST_RETRY_BACKOFF_MS: '0,0,0',
+        GPT_REVIEW_FINDER_CLAUDE_MODEL: '',
+      });
+      assert.equal(result.status, 2, result.stderr + result.stdout);
+      assert.equal(existsSync(roundBrief), false, `no stale round brief remains (${attempt})`);
+      assert.equal(existsSync(slugBrief), false, `no stale slug brief remains (${attempt})`);
+    }
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('gpt-review CLI reports a brief CLI failure in DONE and summary without failing review', () => {
+  // A valid Git branch can have a flag-shaped slug, which the brief CLI refuses.
+  const r = launchCapRepo('worktree---fixture');
+  const outDir = joinPath(r.dir, 'round-output');
+  try {
+    installBriefFixture(r);
+    // The flag-shaped slug carries no plan id, so the run is deliberately unrecorded (plan 5742).
+    const result = r.run(['--no-angle-route', '--no-record'], outDir, {
+      GPT_REVIEW_FORCE_FINDER_FAIL: '',
+      GPT_REVIEW_FINDER_CLAUDE_MODEL: '',
+    });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.match(result.stderr, /warning: review-fix-brief failed:/);
+    assert.ok(JSON.parse(readFileSync(joinPath(outDir, 'findings.json'), 'utf8')).length > 0);
+    const done = result.stdout.split('\n').find((line) => line.includes('DONE.'));
+    const summary = readFileSync(joinPath(outDir, 'summary.md'), 'utf8');
+    const failureLine = done.match(/Fix brief: NOT WRITTEN \([^\n]+\)/)?.[0];
+    assert.ok(failureLine, done);
+    assert.ok(summary.includes(failureLine), summary);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('gpt-review CLI preserves the round brief when the slug copy fails', () => {
+  const r = launchCapRepo();
+  const outDir = joinPath(r.dir, 'round-output');
+  const roundBrief = joinPath(outDir, 'review-fix-brief.md');
+  const slugBrief = reviewFixBriefPath(r.dir, '3527-SOL-review-round-cap');
+  try {
+    installBriefFixture(r);
+    mkdirSync(slugBrief, { recursive: true });
+    const result = r.run(['--no-angle-route'], outDir, {
+      GPT_REVIEW_FORCE_FINDER_FAIL: '',
+      GPT_REVIEW_FINDER_CLAUDE_MODEL: '',
+    });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.ok(existsSync(roundBrief), result.stderr + result.stdout);
+    assert.match(result.stderr, /warning: review-fix-brief copy failed:/);
+    const done = result.stdout.split('\n').find((line) => line.includes('DONE.'));
+    const summary = readFileSync(joinPath(outDir, 'summary.md'), 'utf8');
+    const briefLine = done.slice(done.indexOf('Fix brief: '), -1);
+    assert.ok(briefLine.startsWith(`Fix brief: ${roundBrief}`), done);
+    assert.match(briefLine, /slug copy NOT WRITTEN/);
+    assert.ok(briefLine.includes(slugBrief), done);
+    assert.ok(summary.includes(briefLine), summary);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
 });
 
 test('buildPastCapStatsField: an absent escape adds no bytes; a supplied reason is unchanged', () => {
@@ -5270,20 +5714,6 @@ test('formatEmptyRangeError: an explicitly-passed range adds the --range hint (s
   assert.doesNotMatch(implicit, /--range\/--end-ref/);
 });
 
-// A repo whose HEAD IS origin/master — exactly the main-checkout-on-master shape.
-function emptyRangeRepo() {
-  const dir = mkdtempSync(joinPath(tmpdir(), 'gptrev-empty-'));
-  const g = (args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
-  g(['init', '-q', '-b', 'master']);
-  g(['config', 'user.email', 'f@x']);
-  g(['config', 'user.name', 'f']);
-  writeFileSync(joinPath(dir, 'README.md'), 'fixture\n');
-  g(['add', '-A']);
-  g(['commit', '-qm', 'fixture']);
-  g(['update-ref', 'refs/remotes/origin/master', 'HEAD']);
-  return dir;
-}
-
 test('gpt-review (integration): an empty range exits EXIT_EMPTY_RANGE and writes NO stats.json', () => {
   const dir = emptyRangeRepo();
   const outDir = joinPath(dir, 'out');
@@ -5323,7 +5753,14 @@ test('gpt-review (integration): a STALE stats.json from an earlier run in the sa
   // diff.patch is in the set for a THIRD reason (round 3, item A): a reused --out can still hold
   // the PREVIOUS run's materialized patch, which an operator inspecting a failed run could
   // mistake for evidence describing the current (failed) range.
-  const stale = ['stats.json', 'findings.json', 'refuted.json', 'checkpoint.json', 'diff.patch'];
+  const stale = [
+    'stats.json',
+    'findings.json',
+    'refuted.json',
+    'checkpoint.json',
+    'diff.patch',
+    'review-fix-brief.md',
+  ];
   for (const name of stale) writeFileSync(joinPath(outDir, name), '{"stats":{"finders":11}}\n');
   writeFileSync(joinPath(outDir, 'raw', 'angle-A.json'), '{}\n');
   // Round 3, item A: a prior run's per-finder stderr diagnostic must go the same way as raw/ —
@@ -5416,7 +5853,9 @@ test('parseArgs: the documented flags round-trip, defaults intact', () => {
     paths: [],
     excludePaths: [],
     pastCapReason: null,
+    record: true,
   });
+  assert.equal(parseArgs(['--no-record'], {}).record, false);
   const a = parseArgs(['--repo', 'C:/x', '--concurrency', '8', '--no-claude-arm']);
   assert.equal(a.repo, 'C:/x');
   assert.equal(a.concurrency, 8);
@@ -5477,11 +5916,21 @@ test('plan 3872 fix F3: detached child argv pins resolved out/repo for split and
   ]);
 });
 
-test('plan 3872 fix F4: an omitted --out allocates the documented timestamped directory', () => {
-  assert.equal(
-    defaultReviewOutDir('/caller', '2026-09-09T12-34-56-000Z'),
-    joinPath('/caller', '.scratch', 'gpt-review', '2026-09-09T12-34-56-000Z'),
-  );
+// A bare repository on the plan branch, with one empty commit, is all this needs (plan 5816,
+// review row 1qdqmnq): the slug is still derived from the reviewed repository's real branch,
+// without building the launch-cap fixture's origin, feature commit and codex stub.
+test('an omitted --out uses the reviewed repository and its plan slug', () => {
+  const dir = mkdtempSync(joinPath(tmpdir(), 'gptrev-default-out-'));
+  try {
+    initRepo(dir, { branch: 'worktree-3527-SOL-review-round-cap' });
+    gitIn(dir)('commit', '-q', '--allow-empty', '-m', 'x');
+    assert.equal(
+      defaultReviewOutDir(dir),
+      joinPath(dir, '.scratch', 'gpt-review', '3527-SOL-review-round-cap'),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('plan 3872 G3: detached relaunch preserves the previous completed review', () => {
@@ -5972,10 +6421,14 @@ test('gpt-review (integration): an artifacts-only range still PASSES with a full
   writeFileSync(joinPath(dir, 'input/raw/fixture.txt'), 'raw asset\n');
   g(['add', '-A']);
   g(['commit', '-qm', 'data artifact']);
-  const res = spawnSync(process.execPath, [GPT_REVIEW_PATH, '--no-detach', '--out', outDir], {
-    cwd: dir,
-    encoding: 'utf8',
-  });
+  const res = spawnSync(
+    process.execPath,
+    [GPT_REVIEW_PATH, '--no-detach', '--no-record', '--out', outDir],
+    {
+      cwd: dir,
+      encoding: 'utf8',
+    },
+  );
   assert.equal(res.status, 0, `artifacts-only must stay a PASS; stderr: ${res.stderr}`);
   assert.ok(existsSync(joinPath(outDir, 'stats.json')), 'the PASS path still writes stats.json');
   assert.ok(existsSync(joinPath(outDir, 'findings.json')));
@@ -6006,7 +6459,9 @@ test('fetchOriginForLandedGuard: a clean fetch reports ok, fetching ONLY origin 
     return '';
   };
   assert.deepEqual(fetchOriginForLandedGuard('/repo', runGit), { ok: true });
-  assert.deepEqual(calls, [['fetch', '--no-tags', 'origin', 'master']]);
+  assert.deepEqual(calls, [
+    ['fetch', '--no-tags', 'origin', '+refs/heads/master:refs/remotes/origin/master'],
+  ]);
 });
 
 // The whole point: offline / no configured remote / a sandboxed test fixture must degrade the
@@ -6183,74 +6638,6 @@ test('formatLandedRangeError: names the landed/unlanded split, says NOT a PASS, 
   assert.doesNotMatch(msg, /'--range' 'abc\.\.def'/);
 });
 
-// A repo reproducing the plan-3213 misfire end to end: a base commit, a branch off it, a
-// STRANGER session landing a commit on origin/master in the meantime, then a rebase of the
-// branch onto the advanced origin/master — which rewrites the branch's own commit sha and
-// leaves the OLD merge-base sha (staleBase) resolvable as a real ancestor of the now-advanced
-// origin/master. A --range built from staleBase..(post-rebase HEAD) is exactly the range a
-// session would have hand-copied before the rebase, and it silently spans the stranger's
-// landed commit too.
-// The shared prefix of both landed-range fixtures: a base commit that origin/master points at,
-// a feature branch with one commit of its own, and then a STRANGER landing a commit on master
-// and advancing origin/master past the branch point. Where the two fixtures diverge is what
-// happens next — see their own comments.
-function divergedFixtureBase(prefix) {
-  const dir = mkdtempSync(joinPath(tmpdir(), prefix));
-  const g = (args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
-  g(['init', '-q', '-b', 'master']);
-  g(['config', 'user.email', 'f@x']);
-  g(['config', 'user.name', 'f']);
-  writeFileSync(joinPath(dir, 'README.md'), 'fixture\n');
-  g(['add', '-A']);
-  g(['commit', '-qm', 'base']);
-  const staleBase = g(['rev-parse', 'HEAD']).trim();
-  g(['update-ref', 'refs/remotes/origin/master', 'HEAD']);
-
-  g(['checkout', '-qb', 'feature']);
-  writeFileSync(joinPath(dir, 'feature.txt'), 'my own change\n');
-  g(['add', '-A']);
-  g(['commit', '-qm', 'my own change']);
-
-  // Another session lands work on master in the meantime.
-  g(['checkout', '-q', 'master']);
-  writeFileSync(joinPath(dir, 'stranger.txt'), 'landed by someone else\n');
-  g(['add', '-A']);
-  g(['commit', '-qm', 'stranger landed work']);
-  g(['update-ref', 'refs/remotes/origin/master', 'HEAD']);
-  g(['checkout', '-q', 'feature']);
-  return { dir, g, staleBase };
-}
-
-function landedRangeRepo() {
-  const { dir, g, staleBase } = divergedFixtureBase('gptrev-landed-');
-  // Rebase the feature branch onto the advanced master — REWRITES the feature commit's sha,
-  // leaving staleBase resolvable only as an ancestor of the now-advanced origin/master.
-  g(['rebase', '-q', 'master']);
-  const headSha = g(['rev-parse', 'HEAD']).trim();
-  return { dir, staleBase, headSha };
-}
-
-// The ORDINARY shape of this repo, and the guard's own first regression: a branch off master,
-// and origin/master advancing underneath it while the branch is NOT rebased. With 5-7 parallel
-// sessions landing constantly this is the normal case, not an edge — and it is precisely what
-// an un-normalized rev-list containment test mis-reads, because `git rev-list A...B` is the
-// symmetric difference (it counts master's own new commit) while `git diff A...B` — what is
-// actually reviewed — is merge-base-based and does not.
-function divergedRepo() {
-  // No rebase: the branch is left diverged from the advanced origin/master, which is the
-  // ordinary steady state of this repo and the shape the un-normalized guard mis-read.
-  const { dir } = divergedFixtureBase('gptrev-diverged-');
-  return { dir };
-}
-
-// Never a real codex install/network call: this repo carries no CODEX_LOGIN_B64, so
-// ensureCodexBootstrap() no-ops and a missing `codex` binary fails fast as ENOENT (`spawn:`
-// prefixed, exit 2) — the point of these tests is the GUARD, not the finder transport past it.
-function envWithoutCodexAuth() {
-  const { CODEX_LOGIN_B64, ...rest } = process.env;
-  return rest;
-}
-
 test('gpt-review (integration): a --range built from a pre-rebase sha refuses with EXIT_LANDED_RANGE, naming landed/unlanded counts, and writes no stats.json', () => {
   const { dir, staleBase, headSha } = landedRangeRepo();
   const outDir = joinPath(dir, 'out');
@@ -6289,7 +6676,14 @@ test('gpt-review (integration): a STALE stats.json from an earlier run in the sa
   mkdirSync(joinPath(outDir, 'finders'), { recursive: true });
   // Round 3, item A: diff.patch and finders/*.stderr.txt must clear here too — same reused
   // --out, same "mixed-generation directory" hazard as the empty-range guard's own test above.
-  const stale = ['stats.json', 'findings.json', 'refuted.json', 'checkpoint.json', 'diff.patch'];
+  const stale = [
+    'stats.json',
+    'findings.json',
+    'refuted.json',
+    'checkpoint.json',
+    'diff.patch',
+    'review-fix-brief.md',
+  ];
   for (const name of stale) writeFileSync(joinPath(outDir, name), '{"stats":{"finders":11}}\n');
   writeFileSync(joinPath(outDir, 'raw', 'angle-A.json'), '{}\n');
   writeFileSync(joinPath(outDir, 'finders', 'angle-A.stderr.txt'), 'boom\n');
@@ -6304,77 +6698,6 @@ test('gpt-review (integration): a STALE stats.json from an earlier run in the sa
   }
   assert.equal(existsSync(joinPath(outDir, 'raw', 'angle-A.json')), false);
   assert.equal(existsSync(joinPath(outDir, 'finders', 'angle-A.stderr.txt')), false);
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test('gpt-review (integration): the default range (origin/master...HEAD) is a clean no-op tripwire post-rebase — no refusal', () => {
-  const { dir } = landedRangeRepo();
-  const outDir = joinPath(dir, 'out');
-  const res = spawnSync(process.execPath, [GPT_REVIEW_PATH, '--no-detach', '--out', outDir], {
-    cwd: dir,
-    encoding: 'utf8',
-    env: envWithoutCodexAuth(),
-  });
-  assert.notEqual(
-    res.status,
-    EXIT_LANDED_RANGE,
-    `the default range must never itself be a landed range; stderr: ${res.stderr}`,
-  );
-  assert.doesNotMatch(res.stderr, /RANGE COVERS ALREADY-LANDED/);
-  rmSync(dir, { recursive: true, force: true });
-});
-
-// THE regression this guard nearly shipped: `.claude/commands/gpt-review.md` documents
-// `--range "origin/master...HEAD"` as the standard invocation, and origin/master having moved
-// since the branch point is the normal state of this repo. An un-normalized rev-list count
-// refuses here with "1 commit(s) ... already in origin/master" while the reviewed diff
-// (`git diff --name-only origin/master...HEAD`) contains only feature.txt — blocking the
-// mandatory pre-land review on essentially every ordinary call.
-test('gpt-review (integration): the DOCUMENTED triple-dot --range does NOT refuse when origin/master merely moved ahead', () => {
-  const { dir } = divergedRepo();
-  const outDir = joinPath(dir, 'out');
-  // Sanity-pin the fixture: the reviewed diff is the caller's own file and nothing else.
-  const reviewed = execFileSync('git', ['-C', dir, 'diff', '--name-only', 'origin/master...HEAD'], {
-    encoding: 'utf8',
-  }).trim();
-  assert.equal(reviewed, 'feature.txt');
-  const res = spawnSync(
-    process.execPath,
-    [GPT_REVIEW_PATH, '--no-detach', '--range', 'origin/master...HEAD', '--out', outDir],
-    { cwd: dir, encoding: 'utf8', env: envWithoutCodexAuth() },
-  );
-  assert.notEqual(
-    res.status,
-    EXIT_LANDED_RANGE,
-    `the documented standard invocation must never be refused; stderr: ${res.stderr}`,
-  );
-  assert.doesNotMatch(res.stderr, /RANGE COVERS ALREADY-LANDED/);
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test('gpt-review (integration): --end-ref marks a landed range as a deliberate historical replay — no refusal', () => {
-  const { dir, staleBase, headSha } = landedRangeRepo();
-  const outDir = joinPath(dir, 'out');
-  const res = spawnSync(
-    process.execPath,
-    [
-      GPT_REVIEW_PATH,
-      '--no-detach',
-      '--range',
-      `${staleBase}..${headSha}`,
-      '--end-ref',
-      headSha,
-      '--out',
-      outDir,
-    ],
-    { cwd: dir, encoding: 'utf8', env: envWithoutCodexAuth() },
-  );
-  assert.notEqual(
-    res.status,
-    EXIT_LANDED_RANGE,
-    `--end-ref is the recognized opt-out; stderr: ${res.stderr}`,
-  );
-  assert.doesNotMatch(res.stderr, /RANGE COVERS ALREADY-LANDED/);
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -6460,6 +6783,74 @@ test('callFinderAngle: a failing call persists the captured stderr and logs its 
     'the first lines are logged inline',
   );
   rmSync(outDir, { recursive: true, force: true });
+});
+
+// plan 6591: every Codex seat of the review is labelled review:<seat> and is pushed wiki pages
+// exactly when it is on the keep list; a lane can pass its own prefix and an empty list.
+test('review seats: each Codex call carries its label and push follows the keep list (plan 6591)', async () => {
+  const outDir = mkdtempSync(joinPath(tmpdir(), 'gptrev-wiki-label-'));
+  try {
+    mkdirSync(joinPath(outDir, 'raw'), { recursive: true });
+    const seen = {};
+    const reply = {
+      data: { candidates: [], verdicts: [{ index: 0, verdict: 'REFUTED', evidence: 'e' }] },
+      tokens: 1,
+      wallS: 1,
+    };
+    const runCodexFn = async (o) => {
+      seen[o.wiki.run] = o.wiki.push;
+      return reply;
+    };
+    const ckpt = new Checkpoint(joinPath(outDir, 'checkpoint.json'));
+    for (const f of FINDERS) {
+      // A finder that is routed to the Claude arm makes no Codex call; the env route is off here.
+      await callFinderAngle({
+        ckpt,
+        outDir,
+        repoRoot: outDir,
+        codexBin: 'codex',
+        scopeBlock: 'SCOPE',
+        files: [],
+        f,
+        runCodexFn,
+        angleRoute: false,
+      });
+    }
+    const cand = { file: 'a.ts', line: 10, summary: 's', failure_scenario: 'f' };
+    const verify = (opts, c = ckpt) =>
+      verifyGroups(
+        c,
+        outDir,
+        outDir,
+        'codex',
+        'SCOPE',
+        [cand],
+        { verify: { total: 0 }, adjudicate: { total: 0 } },
+        1,
+        { runCodexFn, ...opts },
+      );
+    await verify({});
+    for (const f of FINDERS)
+      assert.equal(seen[`review:${f.label}`], WIKI_PAGE_SEATS.includes(f.label), f.label);
+    assert.equal(seen['review:verify'], false);
+    assert.equal(seen['review:adjudicate'], true);
+    assert.equal(Object.keys(seen).length, FINDERS.length + 2, 'every seat was reached once');
+    // a lane with its own prefix and no seats is never pushed pages
+    for (const k of Object.keys(seen)) delete seen[k];
+    // a fresh checkpoint: the first run's verdicts are cached under the same tags
+    const fresh = new Checkpoint(joinPath(outDir, 'checkpoint-copy.json'));
+    await verify({ wikiLane: { prefix: 'copy-review', keep: [] } }, fresh);
+    assert.deepEqual(seen, { 'copy-review:verify': false, 'copy-review:adjudicate': false });
+    assert.deepEqual(wikiFor('scope-summary'), { run: 'review:scope-summary', push: false });
+    // every seat on the list is a real seat
+    const real = new Set([...FINDERS.map((f) => f.label), 'adjudicate']);
+    assert.deepEqual(
+      WIKI_PAGE_SEATS.filter((s) => !real.has(s)),
+      [],
+    );
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
 });
 
 test('callFinderAngle: a non-array candidates payload is a recorded failure, not an empty clean angle', async () => {
@@ -6984,44 +7375,6 @@ test('runFindersWithRetry: a resumed finder-failure run retries only calls that 
   rmSync(outDir, { recursive: true, force: true });
 });
 
-test('gpt-review: pre-bind codex exit clears foreign artifacts but keeps same-identity artifacts', () => {
-  const dir = pathScopeRepo();
-  const outDir = joinPath(dir, 'out');
-  const run = () =>
-    spawnSync(process.execPath, [GPT_REVIEW_PATH, '--no-detach', '--out', outDir], {
-      cwd: dir,
-      encoding: 'utf8',
-      env: { ...envWithoutCodexAuth(), GPT_REVIEW_CODEX_BIN: '/nonexistent' },
-    });
-  try {
-    assert.equal(run().status, 2);
-    for (const name of ['stats.json', 'findings.json', 'summary.md'])
-      writeFileSync(joinPath(outDir, name), 'same');
-    assert.equal(run().status, 2);
-    for (const name of ['stats.json', 'findings.json', 'summary.md'])
-      assert.equal(readFileSync(joinPath(outDir, name), 'utf8'), 'same');
-    writeFileSync(joinPath(dir, 'scripts', 'keep.mjs'), 'export const keep = 2;\n');
-    execFileSync('git', ['-C', dir, 'add', '-A']);
-    execFileSync('git', [
-      '-C',
-      dir,
-      '-c',
-      'user.email=f@x',
-      '-c',
-      'user.name=f',
-      'commit',
-      '-qm',
-      'next',
-    ]);
-    assert.equal(run().status, 2);
-    for (const name of ['stats.json', 'findings.json', 'summary.md'])
-      assert.equal(existsSync(joinPath(outDir, name)), false);
-    assert.equal(existsSync(joinPath(outDir, 'diff.patch')), true);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 // ─── Task 3 — path scope (--paths / --exclude-paths / auto-budget) ─────────
 
 test('userPathspecs: paths -> :(top,glob), excludePaths -> :(top,glob,exclude); both empty -> []', () => {
@@ -7050,29 +7403,6 @@ test('buildPathScopeNote: empty string when nothing dropped; names --paths/--exc
   assert.match(note, /\*\.jsonl/);
   assert.match(note, /3 changed file\(s\)/);
 });
-
-// A real temp repo with one file to KEEP, one to drop via --exclude-paths, and one .jsonl file
-// (a DEFAULT_DATA_EXCLUDE_GLOBS member) to prove the auto-budget layer actually changes what's
-// in the patch, not just its own metadata.
-function pathScopeRepo() {
-  const dir = mkdtempSync(joinPath(tmpdir(), 'gptrev-scope-'));
-  const g = (args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
-  g(['init', '-q', '-b', 'master']);
-  g(['config', 'user.email', 'f@x']);
-  g(['config', 'user.name', 'f']);
-  mkdirSync(joinPath(dir, 'scripts'), { recursive: true });
-  writeFileSync(joinPath(dir, 'scripts', 'keep.mjs'), 'export const a = 1;\n');
-  g(['add', '-A']);
-  g(['commit', '-qm', 'base']);
-  g(['update-ref', 'refs/remotes/origin/master', 'HEAD']);
-  mkdirSync(joinPath(dir, 'notes'), { recursive: true });
-  writeFileSync(joinPath(dir, 'notes', 'drop-me.txt'), 'excluded by --exclude-paths\n');
-  writeFileSync(joinPath(dir, 'scripts', 'keep.mjs'), 'export const a = 2;\n');
-  writeFileSync(joinPath(dir, 'telemetry.jsonl'), '{"event":"x"}\n');
-  g(['add', '-A']);
-  g(['commit', '-qm', 'change']);
-  return dir;
-}
 
 test('applyPathScope: --exclude-paths drops the matching glob from BOTH the file list and the patch bytes', () => {
   const dir = pathScopeRepo();
@@ -7189,6 +7519,31 @@ test('applyPathScope: over budgetChars auto-applies DEFAULT_DATA_EXCLUDE_GLOBS, 
     !over.files.includes('telemetry.jsonl'),
     'over budget: the auto layer drops the .jsonl file',
   );
+  assert.ok(over.files.includes('scripts/keep.mjs'), 'a real source file survives the auto layer');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// 2026-11-17 (plan 5902 session): since plan 5800 Part 2a the launcher hands the runner its
+// excludes as the SET of excluded file paths (`resolveReviewExcludes`), not the configured
+// array. The over-budget layer called an array method on it, so a review of any diff past the
+// finder budget (every large branch) died with "excludes.includes is not a function" and exit 2.
+test("applyPathScope: over budget with the launcher's SET of excluded paths still scopes the diff", () => {
+  const dir = pathScopeRepo();
+  const over = applyPathScope({
+    diffTargets: ['origin/master', 'HEAD'],
+    outPath: joinPath(dir, 'diff.patch'),
+    repoRoot: dir,
+    paths: [],
+    excludePaths: [],
+    budgetChars: 1, // force "over budget" on any non-empty diff
+    excludes: new Set(['backend/data/some-excluded-store-file.json']),
+  });
+  assert.deepEqual(
+    over.autoExcludedGlobs,
+    ['**/*.jsonl'],
+    'the one additive glob is named, as with the configured array',
+  );
+  assert.ok(!over.files.includes('telemetry.jsonl'), 'the auto layer drops the .jsonl file');
   assert.ok(over.files.includes('scripts/keep.mjs'), 'a real source file survives the auto layer');
   rmSync(dir, { recursive: true, force: true });
 });
@@ -8338,135 +8693,6 @@ test('Checkpoint._persist (plan 4071): exhaustion — always EPERM throws the EP
   );
 });
 
-// ─── (4) bf342e — persist the scope into the recorded review marker ────────
-
-test('describeReviewScope: no scope, or excludedFileCount <= 0, announces and persists nothing (belt-and-suspenders alongside the gpt-review.mjs b65c47/3e458e gate)', () => {
-  assert.deepEqual(describeReviewScope(null), { note: '', suffix: '' });
-  assert.deepEqual(describeReviewScope({}), { note: '', suffix: '' });
-  assert.deepEqual(describeReviewScope({ excludedFileCount: 0, userPaths: ['scripts/**'] }), {
-    note: '',
-    suffix: '',
-  });
-});
-
-test('describeReviewScope: a real narrowed scope produces both the console note (unchanged wording) and a marker-safe suffix', () => {
-  const described = describeReviewScope({
-    userPaths: ['scripts/**'],
-    userExcludePaths: [],
-    autoExcludedGlobs: [],
-    excludedFileCount: 4,
-  });
-  assert.match(described.note, /review scope was narrowed/);
-  assert.match(described.note, /--paths scripts\/\*\*/);
-  assert.match(described.note, /did not.*cover the full changed-file set/s);
-  assert.equal(described.suffix, ' scope-narrowed[excluded=4]');
-  assert.doesNotMatch(described.suffix, /[@\r\n]/, 'marker-safe: no @ or newline');
-});
-
-// plan 3369 fix round 2 (7d51a1): round 1 appended the scope suffix INTO `detail`, so it landed
-// BETWEEN the counts and the ` @ <sha>` — a REGRESSION against
-// mine-sonnet-lane-executor-telemetry.mjs's stricter marker regex (its counts group must be
-// followed immediately by `@`). The fix moves the suffix to AFTER `@ <sha>` via a separate
-// `appendMarkerScopeSuffix` step — `detail` itself carries ONLY the provenance token, never the
-// suffix, so this test (and describeReviewScope's own contract) still hold.
-test('bf342e/7d51a1: the scope suffix survives a FULL marker round-trip through the REAL done-worktree-lib.mjs functions, positioned AFTER `@ <sha>` — the existing marker regex still matches', () => {
-  const described = describeReviewScope({
-    userPaths: ['scripts/**'],
-    userExcludePaths: [],
-    autoExcludedGlobs: ['**/*.jsonl'],
-    excludedFileCount: 4,
-  });
-  const detail = buildReviewProvenance({
-    method: 'gpt-review',
-    finders: 11,
-    verifiers: 3,
-    adjudicated: 1,
-  });
-  const sha = 'a'.repeat(40);
-  const base = upsertReviewMarker('some prior session-file prose\n', 'PASS', sha, detail);
-  const written = appendMarkerScopeSuffix(base, described.suffix);
-  assert.match(
-    written,
-    /^Review: PASS:gpt-review f=11 v=3 adj=1 @ [0-9a-f]{40} scope-narrowed\[excluded=4\]$/m,
-    'the suffix must sit AFTER `@ <sha>`, never between the counts and the `@`',
-  );
-  const parsed = parseReviewMarkerAny(written);
-  assert.ok(parsed, 'the existing marker regex must still match a marker carrying the suffix');
-  assert.equal(parsed.verdict, 'PASS');
-  assert.equal(parsed.sha, sha);
-  assert.equal(
-    parsed.detail,
-    'gpt-review f=11 v=3 adj=1',
-    'detail itself must carry ONLY the provenance token — the suffix lives outside it now',
-  );
-});
-
-// plan 3369 fix round 2 (7d51a1): mine-sonnet-lane-executor-telemetry.mjs's own `parseReviewMarker`
-// is intentionally NOT exported (that file is out of this fix round's allowlist — "do not fix the
-// parser, fix the marker").
-//
-// plan 3369 fix round 3 (b334d3): round 2 exercised it by regex-EXTRACTING its verbatim source
-// out of the file and `new Function`-evaluating the result — a harmless formatting change, or
-// even just a reflow of the function's own body, could break the `[\s\S]*?\n\}\n` extraction
-// regex before this test ever ran a single assertion on marker BEHAVIOR, and that module still
-// stays out of this fix round's allowlist so it cannot be given an exported seam to close the
-// gap properly. This is an INLINE LITERAL COPY of that function instead — copied verbatim from
-// scripts/mine-sonnet-lane-executor-telemetry.mjs lines 146–160 (`parseReviewMarker`) as of plan
-// 3369 fix round 3. IT MUST BE KEPT IN SYNC BY HAND with that function; there is no structural
-// link between the two copies any more — that is the deliberate trade for a harness that no
-// longer breaks on an unrelated formatting change in a file this test cannot touch.
-function realTelemetryParseReviewMarker(text) {
-  // "Review: NITS:sonnet-review f=9 v=1 adj=0 @ sha"  or  "Review: PASS @ sha"  or bare "Review: BUGS-FOUND @ sha"
-  const m = text.match(
-    /^Review:\s*([A-Z-]+)(?::([a-z-]+))?(?:\s+f=(\d+)\s+v=(\d+)\s+adj=(\d+))?\s*@\s*([0-9a-f]+)/m,
-  );
-  if (!m) return null;
-  return {
-    verdict: m[1],
-    method: m[2] || null,
-    finders: m[3] ? Number(m[3]) : null,
-    verifiers: m[4] ? Number(m[4]) : null,
-    adjudicated: m[5] ? Number(m[5]) : null,
-    sha: m[6],
-  };
-}
-
-test('7d51a1: a narrowed marker still parses correctly through the REAL mine-sonnet-lane-executor-telemetry.mjs parser — verdict/method/counts/sha all come back, the round-1 regression is fixed', () => {
-  const detail = buildReviewProvenance({
-    method: 'gpt-review',
-    finders: 11,
-    verifiers: 3,
-    adjudicated: 1,
-  });
-  const sha = 'a'.repeat(40);
-  const base = upsertReviewMarker('', 'PASS', sha, detail);
-  const fixed = appendMarkerScopeSuffix(base, ' scope-narrowed[excluded=4]');
-
-  const parsedFixed = realTelemetryParseReviewMarker(fixed);
-  assert.ok(parsedFixed, 'the telemetry parser must still match a scope-narrowed marker');
-  assert.equal(parsedFixed.verdict, 'PASS');
-  assert.equal(parsedFixed.method, 'gpt-review');
-  assert.equal(parsedFixed.finders, 11);
-  assert.equal(parsedFixed.verifiers, 3);
-  assert.equal(parsedFixed.adjudicated, 1);
-  assert.equal(parsedFixed.sha, sha);
-
-  // Regression canary: round 1's composition (suffix folded INTO detail, before ` @ <sha>`)
-  // must fail this same parser — documenting exactly what 7d51a1 flagged.
-  const brokenOldStyle = upsertReviewMarker(
-    '',
-    'PASS',
-    sha,
-    detail + ' scope-narrowed[excluded=4]',
-  );
-  const parsedBroken = realTelemetryParseReviewMarker(brokenOldStyle);
-  assert.ok(
-    parsedBroken === null || parsedBroken.finders === null,
-    'round-1’s composition (suffix before @) must NOT parse cleanly through the telemetry regex — ' +
-      'this is the exact regression 7d51a1 reported',
-  );
-});
-
 // ─── (5) 58023b/cb7bdb — a path-scoped git-diff failure clears stale artifacts ──
 
 // Builds a `git` wrapper that transparently proxies to the REAL git for every call EXCEPT one
@@ -8872,6 +9098,7 @@ test('Checkpoint.bindFingerprint: an UNKNOWN-identity (legacy, no-fingerprint) c
   );
   rmSync(outDir, { recursive: true, force: true });
 });
+
 // The identity reset's OTHER half, and the one that cost six dead review rounds on 2026-08-25
 // (plans 3450 + 3451; infra-debt `gpt-review-identity-reset-deletes-raw-dir-and-never-recreates-it`).
 // `raw/` is not merely an artifact to discard: it is the DIRECTORY every subsequent codex call
@@ -9029,74 +9256,6 @@ test('reviewIdentityFingerprint + Checkpoint.bindFingerprint: a checkpoint whose
   );
   assert.ok(logs.some((m) => /different range\/path-scope identity/.test(m)));
   rmSync(outDir, { recursive: true, force: true });
-});
-
-// ─── (F) 990944 — scope must be part of the re-record identity ─────────────────────────────
-//
-// record-review.mjs's identicalReRecord compared only the parsed provenance `detail` — never
-// the scope-narrowed[...] suffix appendMarkerScopeSuffix writes AFTER `@ <sha>` (outside the
-// detail group entirely, by round 2's own 7d51a1 design). A same-sha re-record that flips
-// narrowed->full (or the reverse) therefore read as "identical" and short-circuited straight to
-// the re-pin path, leaving a FALSE scope annotation standing on the persisted marker forever.
-// markerLineScopeSuffix/recordedScopeSuffix are the pure seam identicalReRecord now calls —
-// tested here directly, the same way describeReviewScope/appendMarkerScopeSuffix already are.
-const SHA_A = 'a'.repeat(40);
-
-test('markerLineScopeSuffix: extracts the trailing scope-narrowed[...] token from the REAL marker line shape (upsertMarker + appendMarkerScopeSuffix), keyed to the given sha', () => {
-  const detail = buildReviewProvenance({ method: 'gpt-review', finders: 9, verifiers: 1 });
-  const base = upsertReviewMarker('some prior prose\n', 'PASS', SHA_A, detail);
-  const withSuffix = appendMarkerScopeSuffix(base, ' scope-narrowed[excluded=3]');
-  assert.equal(markerLineScopeSuffix(withSuffix, SHA_A), 'scope-narrowed[excluded=3]');
-});
-
-// 103209 / 4b0e38 (round-3 delta re-review): when a session entry carries MORE THAN ONE marker
-// line for the same sha, the shared parser (done-worktree-lib.mjs's parseMarkerAny) keeps the
-// LAST match — it loops `matchAll` into `last`. markerLineScopeSuffix used a non-global `exec`,
-// i.e. the FIRST. So the scope this reads could belong to a different marker line than the one
-// every other consumer resolves, and identicalReRecord would compare a scope the record does not
-// actually carry. Same content, same sha: the two must agree on WHICH line wins.
-test('markerLineScopeSuffix: with two marker lines for the same sha it reads the LAST one, matching parseMarkerAny (103209/4b0e38)', () => {
-  const detail = buildReviewProvenance({ method: 'gpt-review', finders: 9, verifiers: 1 });
-  const first = appendMarkerScopeSuffix(
-    upsertReviewMarker('', 'PASS', SHA_A, detail),
-    ' scope-narrowed[excluded=3]',
-  );
-  // A second, LATER marker for the same sha — the un-narrowed one the shared parser would pick.
-  const both = `${first.trimEnd()}\nReview: PASS:gpt-review f=9 v=1 adj=0 @ ${SHA_A}\n`;
-  assert.equal(
-    markerLineScopeSuffix(both, SHA_A),
-    '',
-    'the LAST marker line for this sha carries no scope suffix — reading the first one would ' +
-      'report a narrowing the record the shared parser resolves does not claim',
-  );
-});
-
-test('markerLineScopeSuffix: an UN-narrowed marker (no suffix appended) reports "" — found, but nothing to report — never null', () => {
-  const detail = buildReviewProvenance({ method: 'gpt-review', finders: 9, verifiers: 1 });
-  const base = upsertReviewMarker('', 'PASS', SHA_A, detail);
-  assert.equal(markerLineScopeSuffix(base, SHA_A), '');
-});
-
-test('markerLineScopeSuffix: no marker line for the given sha in this content -> null (a different sha, or no marker at all)', () => {
-  const detail = buildReviewProvenance({ method: 'gpt-review', finders: 9, verifiers: 1 });
-  const base = upsertReviewMarker('', 'PASS', SHA_A, detail);
-  assert.equal(markerLineScopeSuffix(base, 'b'.repeat(40)), null);
-  assert.equal(markerLineScopeSuffix('no marker here at all\n', SHA_A), null);
-});
-
-test('recordedScopeSuffix: walks candidates in order and returns the first one that actually contains this sha\'s marker line (mirrors pickFreshestMarker\'s own "first candidate wins")', () => {
-  const detail = buildReviewProvenance({ method: 'gpt-review', finders: 9, verifiers: 1 });
-  const narrowed = appendMarkerScopeSuffix(
-    upsertReviewMarker('', 'PASS', SHA_A, detail),
-    ' scope-narrowed[excluded=2]',
-  );
-  const noMarkerHere = 'stale prose with no review marker\n';
-  assert.equal(recordedScopeSuffix([noMarkerHere, narrowed], SHA_A), 'scope-narrowed[excluded=2]');
-  assert.equal(recordedScopeSuffix([narrowed, noMarkerHere], SHA_A), 'scope-narrowed[excluded=2]');
-});
-
-test('recordedScopeSuffix: returns null (never a false "no scope") when NO candidate carries this sha\'s marker line', () => {
-  assert.equal(recordedScopeSuffix(['prose one\n', 'prose two\n'], SHA_A), null);
 });
 
 // ─── plan 3451: identity-reset raw/ recreation ──────────────────────────────
@@ -10290,9 +10449,9 @@ async function angleRouteRun(t, env, { fail = null, angleRoute } = {}) {
   return { result, codex, claude, events, ckpt };
 }
 
-test('4798 route off: all twelve use codex and the arm default is unchanged', async (t) => {
+test('4798 route off: all thirteen use codex and the arm default is unchanged', async (t) => {
   const { result, codex, claude } = await angleRouteRun(t, { GPT_REVIEW_ANGLE_ROUTE: '0' });
-  assert.equal(codex.length, 12);
+  assert.equal(codex.length, 13);
   assert.equal(claude.length, 0);
   assert.equal(result.finderClaude, null);
   assert.equal(parseArgs([], { GPT_REVIEW_ANGLE_ROUTE: '0' }).claudeArm, true);
@@ -10301,7 +10460,7 @@ test('4798 route off: all twelve use codex and the arm default is unchanged', as
 
 test('4798 route on: only writer-trace and guard-fires use Haiku', async (t) => {
   const { result, codex, claude } = await angleRouteRun(t, { GPT_REVIEW_ANGLE_ROUTE: '1' });
-  assert.equal(codex.length, 10);
+  assert.equal(codex.length, 11);
   assert.equal(claude.length, 2);
   assert.ok(claude.every((a) => a.model === 'haiku'));
   assert.deepEqual(Object.keys(result.finderClaude.angles).sort(), ['guard-fires', 'writer-trace']);
@@ -10315,7 +10474,7 @@ test('4798 exhausted Haiku retries fall back to Luna and record the reason', asy
     { fail: '### Writer trace' },
   );
   assert.equal(claude.length, 2 + MAX_FINDER_RETRIES);
-  assert.equal(codex.length, 11);
+  assert.equal(codex.length, 12);
   assert.equal(events.at(-1), 'codex', 'Luna fallback runs after the exhausted Claude attempt');
   assert.equal(codex.at(-1).model, MODEL_LUNA);
   assert.equal(result.finderClaude.fallback['writer-trace'], 'transport unavailable');
@@ -10336,7 +10495,7 @@ test('4798 explicit Claude model overrides every angle with route enabled', asyn
     GPT_REVIEW_FINDER_CLAUDE_MODEL: 'sonnet',
   });
   assert.equal(codex.length, 0);
-  assert.equal(claude.length, 12);
+  assert.equal(claude.length, 13);
   assert.ok(claude.every((a) => a.model === 'sonnet'));
 });
 
@@ -10433,12 +10592,12 @@ test('4798 F3: route with zero Claude attempts reports haiku spend', async (t) =
   assert.match(formatFinderClaudeSpend(result.finderClaude), /Claude finder spend \(haiku\)/);
 });
 
-test('4809 default: ten Luna finders, two Haiku finders and no arm', async (t) => {
+test('4809 default: eleven Luna finders, two Haiku finders and no arm', async (t) => {
   const args = parseArgs([], {});
   assert.equal(args.angleRoute, true);
   assert.equal(args.claudeArm, false);
   const { result, codex, claude, ckpt } = await angleRouteRun(t, {});
-  assert.equal(codex.length, 10);
+  assert.equal(codex.length, 11);
   assert.ok(codex.every((a) => a.model === MODEL_LUNA));
   assert.equal(claude.length, 2);
   assert.ok(claude.every((a) => a.model === 'haiku'));
@@ -10446,7 +10605,7 @@ test('4809 default: ten Luna finders, two Haiku finders and no arm', async (t) =
   assert.ok(!Object.keys(ckpt.data.calls).some((tag) => tag.startsWith(CLAUDE_ARM_TAG)));
 });
 
-test('4809 opt-outs restore twelve Luna finders and the armed lane', async (t) => {
+test('4809 opt-outs restore thirteen Luna finders and the armed lane', async (t) => {
   for (const args of [
     parseArgs([], { GPT_REVIEW_ANGLE_ROUTE: '0' }),
     parseArgs(['--no-angle-route'], { GPT_REVIEW_ANGLE_ROUTE: '1' }),
@@ -10454,7 +10613,7 @@ test('4809 opt-outs restore twelve Luna finders and the armed lane', async (t) =
     assert.equal(args.angleRoute, false);
     assert.equal(args.claudeArm, true);
     const { result, codex, claude } = await angleRouteRun(t, {}, { angleRoute: args.angleRoute });
-    assert.equal(codex.length, 12);
+    assert.equal(codex.length, 13);
     assert.ok(codex.every((a) => a.model === MODEL_LUNA));
     assert.equal(claude.length, 0);
     assert.equal(result.finderClaude, null);
@@ -10572,7 +10731,7 @@ test('4809 F3: route env table governs parsing and both finder defaults', async 
     assert.equal(parseArgs([], env).claudeArm, !expected);
     assert.equal(parseArgs(['--no-angle-route'], env).angleRoute, false);
     const { result, codex, claude } = await angleRouteRun(t, env);
-    assert.equal(codex.length, expected ? 10 : 12);
+    assert.equal(codex.length, expected ? 11 : 13);
     assert.equal(claude.length, expected ? 2 : 0);
     assert.equal(finderClaudeFallbackWarning(result.finderClaude), null);
 
@@ -10652,3 +10811,706 @@ function detachedLaunchObservation5374() {
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+test(
+  'Workflow final step sends structured findings to finish before returning',
+  { skip: WORKFLOW_SRC === null ? 'claude-review.js absent (isolated scripts/ copy)' : false },
+  async () => {
+    const calls = [];
+    const result = await runWorkflowWithFakeAgent(async (prompt, options) => {
+      if (options.label === 'scope')
+        return { ...TC_SCOPE, diffPatchPath: '/repo/.scratch/review.patch' };
+      if (options.label === 'record') {
+        calls.push(prompt);
+        return { ok: true };
+      }
+      if (options.phase === 'Find') return { candidates: [] };
+      assert.fail(`unexpected ${options.label}`);
+    });
+    assert.deepEqual(result.findings, []);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0], /review-diff-scope.mjs finish/);
+    assert.match(calls[0], /review.patch.launch.json/);
+    assert.match(calls[0], /"findings":\[\]/);
+  },
+);
+
+test('runner report distinguishes parked debt from deferred tags and retains parking recovery instructions', () => {
+  const record = {
+    verdict: 'NITS',
+    planId: '5800',
+    round: 1,
+    patchId: 'a'.repeat(40),
+    tip: 'b'.repeat(40),
+    findings: [{ key: 'advisory', disposition: { type: 'plan', planId: '5801' } }],
+  };
+  const parked = recordReportLines({ ok: true, record, parking: { ok: true, newId: '5801' } }).join(
+    '\n',
+  );
+  assert.match(parked, /Review debt: parked into plan 5801/);
+  assert.doesNotMatch(parked, /deferred-by-tag/);
+  const failed = recordReportLines({
+    ok: true,
+    record,
+    parking: {
+      ok: false,
+      reason: 'mint offline',
+      retryCommand: "cd '/review repo' && node scripts/park-review-findings.mjs 5800",
+    },
+  }).join('\n');
+  assert.match(failed, /Review record: NITS/);
+  assert.match(failed, /REVIEW PARKING FAILED: mint offline/);
+  assert.match(failed, /cd '\/review repo' && node scripts\/park-review-findings.mjs 5800/);
+});
+
+// platform-assert-ok: the Git fault shim is a POSIX script, like gitFetchLoggingShim above.
+test(
+  'read faults warn and recorded cap refusals preserve checkpoint, raw progress and stats',
+  { skip: process.platform === 'win32' },
+  () => {
+    const r = launchCapRepo();
+    try {
+      for (let n = 0; n < 4; n++)
+        reviewLaunchCapDecision(r.dir, {
+          slug: '3527-SOL-review-round-cap',
+          branch: 'worktree-3527-SOL-review-round-cap',
+        });
+      const out = joinPath(r.dir, 'resume');
+      mkdirSync(joinPath(out, 'raw'), { recursive: true });
+      const artifacts = ['checkpoint.json', 'raw/finder.json', 'stats.json'];
+      for (const file of artifacts) writeFileSync(joinPath(out, file), '{}');
+      const shim = gitFetchLoggingShim(r.dir);
+      const shimPath = joinPath(r.dir, 'git-shim', 'git');
+      writeFileSync(
+        shimPath,
+        '#!/bin/sh\ncase "$*" in *refs/heads/coord/reviews*) echo "review read fault" >&2; exit 1;; esac\nexec "$GPT_REVIEW_REAL_GIT" "$@"\n',
+      );
+      const result = r.run(['--end-ref', 'HEAD'], out, shim.env);
+      assert.equal(result.status, EXIT_REVIEW_ROUND_CAP, result.stderr);
+      assert.match(
+        result.stderr,
+        /FETCH_FAULT.*previous-round fix-brief check was skipped for this launch/,
+      );
+      for (const file of artifacts) assert.equal(readFileSync(joinPath(out, file), 'utf8'), '{}');
+      assert.equal(r.g(['rev-list', '--count', 'refs/review-rounds/3527']), '5');
+      assert.equal(existsSync(r.spawnLog), false);
+    } finally {
+      rmSync(r.dir, { recursive: true, force: true });
+    }
+  },
+);
+
+// ─── plan 6584 — the noise mark on leftover findings ─────────────────────────
+const NOISE_FAMILIES = [
+  { date: '2026-11-23', slug: 'test-could-be-faster-or-folded', body: 'A test could be faster.' },
+  { date: '2026-11-23', slug: 'number-in-code-names-no-source', body: 'A bound names no source.' },
+];
+const leftover = (summary, extra = {}) => ({
+  file: 'scripts/a.mjs',
+  line: 3,
+  summary,
+  failure_scenario: 'slow',
+  angle: 'test-cost',
+  verdict: 'PLAUSIBLE',
+  kind: 'test-cost',
+  preExisting: false,
+  blocksLand: false,
+  ...extra,
+});
+const mustFix = leftover('the loop drops the last item', {
+  verdict: 'CONFIRMED',
+  blocksLand: true,
+  kind: 'correctness',
+  angle: 'correctness',
+});
+
+test('noise mark: a must-fix finding is never in the prompt and never marked', async () => {
+  const prompts = [];
+  const { findings, stats } = await markNoiseFindings(
+    [mustFix, leftover('test is slow')],
+    NOISE_FAMILIES,
+    {
+      run: async (prompt) => {
+        prompts.push(prompt);
+        // Even an answer naming every index cannot reach the must-fix finding.
+        return {
+          data: {
+            marks: [
+              { index: 0, family: 'test-could-be-faster-or-folded' },
+              { index: 1, family: 'test-could-be-faster-or-folded' },
+            ],
+          },
+        };
+      },
+      logFn: () => {},
+    },
+  );
+  assert.equal(prompts.length, 1);
+  assert.doesNotMatch(prompts[0], /the loop drops the last item/);
+  assert.match(prompts[0], /\[0\] scripts\/a\.mjs:3[^\n]*\n {4}Summary: test is slow/);
+  assert.match(prompts[0], /`test-could-be-faster-or-folded` — A test could be faster\./);
+  assert.equal('noise' in findings[0], false);
+  assert.equal(findings[1].noise, 'test-could-be-faster-or-folded');
+  assert.equal(stats.marked, 1);
+});
+
+test('noise mark: an unknown slug, a bad or repeated index give no mark', () => {
+  const marks = noiseMarksFrom(
+    {
+      marks: [
+        { index: 0, family: 'not-a-family' },
+        { index: 1, family: 'number-in-code-names-no-source' },
+        { index: 1, family: 'test-could-be-faster-or-folded' },
+        { index: 2.5, family: 'number-in-code-names-no-source' },
+        { index: 9, family: 'number-in-code-names-no-source' },
+        null,
+      ],
+    },
+    NOISE_FAMILIES,
+    3,
+  );
+  assert.deepEqual(marks, [null, 'number-in-code-names-no-source', null]);
+  assert.deepEqual(noiseMarksFrom(null, NOISE_FAMILIES, 2), [null, null]);
+});
+
+test('noise mark: a thrown or failed call leaves every finding unmarked and never throws', async () => {
+  const input = [leftover('a'), leftover('b')];
+  for (const run of [
+    async () => {
+      throw new Error('codex down');
+    },
+    async () => ({ error: 'exit 1' }),
+  ]) {
+    const { findings, stats } = await markNoiseFindings(input, NOISE_FAMILIES, {
+      run,
+      logFn: () => {},
+    });
+    assert.deepEqual(findings, input);
+    assert.equal(stats.failedChunks, 1);
+  }
+  // The runner step: a throwing family reader and a failing transport both return the input.
+  const out = await markLeftoverNoise(input, {
+    readFamilies: () => {
+      throw new Error('no git');
+    },
+  });
+  assert.equal(out, input);
+});
+
+test('noise mark: no families means no call', async () => {
+  let calls = 0;
+  const run = async () => {
+    calls++;
+    return { data: { marks: [] } };
+  };
+  const input = [leftover('a')];
+  assert.equal((await markNoiseFindings(input, [], { run })).findings, input);
+  const out = await markLeftoverNoise(input, {
+    readFamilies: () => [],
+    runCodexFn: run,
+  });
+  assert.equal(out, input);
+  assert.equal(calls, 0);
+});
+
+test('noise mark: shapeFindings and recordFindingsFrom carry noise; the legacy key is unchanged', () => {
+  const plain = leftover('test is slow');
+  const marked = { ...plain, noise: 'test-could-be-faster-or-folded' };
+  const [shapedPlain] = shapeFindings([plain]);
+  const [shapedMarked] = shapeFindings([marked]);
+  assert.equal(shapedMarked.key, shapedPlain.key);
+  assert.equal(shapedMarked.noise, 'test-could-be-faster-or-folded');
+  assert.equal('noise' in shapedPlain, false);
+  const { findings } = recordFindingsFrom([shapedMarked]);
+  assert.equal(findings[0].noise, 'test-could-be-faster-or-folded');
+  assert.equal(NOISE_MARK_SCHEMA.properties.marks.items.additionalProperties, false);
+});
+
+test('noise mark: a large leftover set is split into chunks of the configured size', async () => {
+  const input = Array.from({ length: 7 }, (_, i) => leftover(`slow ${i}`));
+  const sizes = [];
+  const { findings } = await markNoiseFindings(input, NOISE_FAMILIES, {
+    chunkSize: 3,
+    run: async (prompt) => {
+      sizes.push((prompt.match(/^\[\d+\] /gm) || []).length);
+      return { data: { marks: [{ index: 0, family: 'test-could-be-faster-or-folded' }] } };
+    },
+  });
+  assert.deepEqual(sizes.sort(), [1, 3, 3]);
+  assert.deepEqual(
+    findings.map((f) => f.noise ?? null),
+    [
+      'test-could-be-faster-or-folded',
+      null,
+      null,
+      'test-could-be-faster-or-folded',
+      null,
+      null,
+      'test-could-be-faster-or-folded',
+    ],
+  );
+});
+
+test('noise mark: the runner fetches origin/master before reading the noise families', () => {
+  const calls = [];
+  const git = (_bin, args) => {
+    calls.push(args[0]);
+    if (args[0] === 'show')
+      return '## Entries\n\n- 2026-11-23 [review findings] `a-family` — body.\n';
+    return '';
+  };
+  const families = readNoiseFamiliesFromMaster('/repo', { git });
+  assert.deepEqual(calls, ['fetch', 'show']);
+  assert.deepEqual(
+    families.map((f) => f.slug),
+    ['a-family'],
+  );
+  // A failed fetch still reads what origin/master holds; a failed show gives no families.
+  const failingFetch = (_bin, args) => {
+    if (args[0] === 'fetch') throw new Error('offline');
+    return '## Entries\n\n- 2026-11-23 [review findings] `b-family` — body.\n';
+  };
+  assert.deepEqual(
+    readNoiseFamiliesFromMaster('/repo', { git: failingFetch }).map((f) => f.slug),
+    ['b-family'],
+  );
+  assert.deepEqual(
+    readNoiseFamiliesFromMaster('/repo', {
+      git: () => {
+        throw new Error('no ref');
+      },
+    }),
+    [],
+  );
+});
+
+test('noise mark: a zero or bad chunk size never hangs; it falls back to the default chunk', async () => {
+  for (const chunkSize of [0, -3, 1.5, NaN]) {
+    let calls = 0;
+    const { findings } = await markNoiseFindings([leftover('a'), leftover('b')], NOISE_FAMILIES, {
+      chunkSize,
+      run: async () => {
+        calls++;
+        return { data: { marks: [{ index: 1, family: 'test-could-be-faster-or-folded' }] } };
+      },
+    });
+    assert.equal(calls, 1, `chunkSize ${chunkSize}`);
+    assert.equal(findings[1].noise, 'test-could-be-faster-or-folded');
+  }
+});
+
+test('noise mark: the runner reads no families (no fetch) when no leftover can be marked', async () => {
+  let reads = 0;
+  const input = [mustFix];
+  const out = await markLeftoverNoise(input, {
+    readFamilies: () => {
+      reads++;
+      return NOISE_FAMILIES;
+    },
+  });
+  assert.equal(out, input);
+  assert.equal(reads, 0);
+  assert.equal(
+    await markLeftoverNoise([], { readFamilies: () => (reads++, NOISE_FAMILIES) }).then(
+      (o) => o.length,
+    ),
+    0,
+  );
+  assert.equal(reads, 0);
+});
+
+test('claudeArmArgs (plan 6585): the whole argv, with the hooks pair and the worker flags before --max-turns and the variadic tool lists', () => {
+  const root = '/r/repo';
+  assert.deepEqual(
+    claudeArmArgs({ model: 'haiku', effort: 'high', prompt: 'P', repoRoot: root, maxTurns: 7 }),
+    [
+      '-p',
+      'P',
+      '--model',
+      'haiku',
+      '--effort',
+      'high',
+      '--output-format',
+      'json',
+      '--settings',
+      '{"disableAllHooks":true}',
+      '--strict-mcp-config',
+      '--disable-slash-commands',
+      '--max-turns',
+      '7',
+      '--add-dir',
+      root,
+      '--allowedTools',
+      'Read',
+      'Grep',
+      'Glob',
+      `Bash(git -C ${root} show:*)`,
+      `Bash(git -C ${root} diff:*)`,
+      `Bash(git -C ${root} log:*)`,
+      `Bash(git -C ${root} grep:*)`,
+      `Bash(git -C ${root} ls-files:*)`,
+      `Bash(git -C ${root} blame:*)`,
+      '--disallowedTools',
+      'Write',
+      'Edit',
+      'MultiEdit',
+      'NotebookEdit',
+    ],
+  );
+});
+
+const decisionQuote = 'The last item is deliberately skipped.';
+const decisionPlan = [
+  '# Fixture',
+  '## Why',
+  'Only in Why.',
+  '## Session decisions',
+  'The last item is',
+  '   deliberately skipped.',
+  '## Operator rulings',
+  'Keep the result stable.',
+  '## Boundaries',
+  'Leave the CLI alone.',
+  '## Acceptance and verification',
+  'The final item is excluded.',
+  '## Execution notes for the drain',
+  '- First run the tests.',
+  '- Do not touch the transport.',
+  '  Keep its caller intact.',
+  '- Then record the result.',
+].join('\n');
+const decisionPlanTexts = [{ planId: '4321', text: decisionPlan }];
+const decisionKey = ({ file, line, summary }) => findingKey(file, line, summary);
+const decisionFor = (finding, quote = decisionQuote) => ({
+  key: decisionKey(finding),
+  planId: '4321',
+  section: 'Session decisions',
+  quote,
+});
+
+function decisionReplay(t, findings, options = {}) {
+  const outDir = mkdtempSync(joinPath(tmpdir(), 'gpt-review-decision-'));
+  t.after(() => rmSync(outDir, { recursive: true, force: true }));
+  return decideAndJoinFindings({
+    outDir,
+    findings,
+    planTexts: decisionPlanTexts,
+    env: {},
+    log: () => {},
+    ...options,
+  });
+}
+
+function recordAfterDecision(findings) {
+  return buildReviewRecord({
+    planId: '4321',
+    patchId: 'abc1234def',
+    tip: 'a'.repeat(40),
+    method: { lane: 'gpt-review' },
+    writer: { kind: 'runner' },
+    findings: recordFindingsFrom(shapeFindings(findings)).findings,
+  });
+}
+
+test('A3: no id, unreadable plan, no decision sections and off switch preserve findings and verdict', async (t) => {
+  const findings = [MUST_FIX_FINDING, ADVISORY_FINDING];
+  const logs = [];
+  const log = (line) => logs.push(line);
+  let reads = 0;
+  let calls = 0;
+  const read = (slug, { env = {}, text } = {}) =>
+    readReviewDecisionPlans(slug, '.', {
+      env,
+      logFn: log,
+      readSnapshot: () => {
+        reads++;
+        return { readPlan: () => (text ? { text } : null) };
+      },
+    });
+  const baseline = recordAfterDecision(findings);
+  for (const [label, slug, env, text, expectedReads, expectedLogs] of [
+    ['no id', 'feature-branch', {}, decisionPlan, 0, 1],
+    ['unreadable', '4321-example', {}, undefined, 1, 1],
+    ['no sections', '4321-example', {}, '## Why\nNothing recognized.', 1, 1],
+    ['off switch', '4321-example', { GPT_REVIEW_PLAN_DECISIONS: '0' }, decisionPlan, 0, 0],
+  ]) {
+    logs.length = 0;
+    reads = 0;
+    const planTexts = read(slug, { env, text });
+    const result = await decisionReplay(t, findings, {
+      env,
+      planTexts,
+      log,
+      runCodexFn: async () => {
+        calls++;
+      },
+    });
+    assert.equal(result.findingsAfter, findings, label);
+    assert.equal(result.callOk, false, label);
+    assert.equal(recordAfterDecision(result.findingsAfter).verdict, baseline.verdict, label);
+    assert.equal(reads, expectedReads, label);
+    assert.equal(logs.length, expectedLogs, label);
+  }
+  assert.equal(calls, 0);
+});
+
+test('extractDecisionSections selects both spellings of the do-not-touch block', () => {
+  for (const wording of ['Do not touch', 'do-not-touch']) {
+    const boundary = `- **${wording}** the transport.\n  Keep its caller intact.`;
+    const section = 'Execution notes for the drain';
+    const plan = `## ${section}\n\n- Place the call inside the retry seam.\n\n${boundary}`;
+    assert.deepEqual(extractDecisionSections(plan, '4321'), [
+      { planId: '4321', section, text: boundary },
+    ]);
+  }
+});
+
+test('batch plan reads use one snapshot and label only the selected sections by member', async (t) => {
+  const ids = ['4321', '4322'];
+  const seen = [];
+  let snapshots = 0;
+  const planTexts = readReviewDecisionPlans('batch-fixture', '.', {
+    env: {},
+    readBatchMembers: (_repo, slug) => {
+      assert.equal(slug, 'batch-fixture');
+      return ids;
+    },
+    readSnapshot: () => {
+      snapshots++;
+      return {
+        readPlan: (id) => {
+          seen.push(id);
+          return { text: id === '4321' ? decisionPlan : '## Boundaries\nSecond member.' };
+        },
+      };
+    },
+  });
+  assert.equal(snapshots, 1);
+  assert.deepEqual(seen, ids);
+  const sections = extractDecisionSections(decisionPlan, '4321');
+  assert.deepEqual(
+    sections.map((s) => s.section),
+    [
+      'Session decisions',
+      'Operator rulings',
+      'Boundaries',
+      'Acceptance and verification',
+      'Execution notes for the drain',
+    ],
+  );
+  assert.equal(sections.at(-1).text, '- Do not touch the transport.\n  Keep its caller intact.');
+  assert.deepEqual(extractDecisionSections('## Execution notes for the drain\nTry both.', '4321'), [
+    { planId: '4321', section: 'Execution notes for the drain (full section)', text: 'Try both.' },
+  ]);
+  const result = await decisionReplay(t, [MUST_FIX_FINDING], {
+    planTexts,
+    runCodexFn: async ({ prompt }) => {
+      assert.match(prompt, /Plan 4322 — Boundaries\nSecond member\./);
+      assert.match(prompt, /Plan 4321 — Acceptance and verification/);
+      assert.doesNotMatch(prompt, /Only in Why|First run the tests|Then record the result/);
+      return { data: { decisions: [], joins: [] } };
+    },
+  });
+  assert.equal(result.callOk, true);
+});
+
+test('plan-decision prompt requires the quoted choice to accept the reported consequence', async (t) => {
+  const result = await decisionReplay(t, [MUST_FIX_FINDING], {
+    runCodexFn: async ({ prompt }) => {
+      assert.match(prompt, /that choice accepts the consequence the finding describes/);
+      return { data: { decisions: [], joins: [] } };
+    },
+  });
+  assert.equal(result.callOk, true);
+});
+
+test('A4: a quote in sent sections clears must-fix and verdict; missing and Why-only quotes do not', async (t) => {
+  const findings = [MUST_FIX_FINDING];
+  for (const [quote, valid] of [
+    [decisionQuote, true],
+    ['Fabricated.', false],
+    ['Only in Why.', false],
+  ]) {
+    const result = await decisionReplay(t, findings, {
+      runCodexFn: async () => ({
+        data: { decisions: [decisionFor(findings[0], quote)], joins: [] },
+        tokens: 27,
+      }),
+    });
+    assert.equal(result.callOk, true);
+    assert.equal(result.usage, 27);
+    assert.equal(result.tagged, Number(valid));
+    const record = recordAfterDecision(result.findingsAfter);
+    assert.equal(isMustFixFinding(record.findings[0]), !valid);
+    assert.equal(record.verdict, valid ? 'NITS' : 'BUGS-FOUND');
+    assert.equal(record.findings[0].planDecision?.quote, valid ? quote : undefined);
+    if (valid) {
+      let familyReads = 0;
+      assert.match(recordReportLines({ ok: true, record }).join('\n'), /Tagged as plan decisions/);
+      assert.match(
+        recordReportLines({ ok: true, record }).join('\n'),
+        /The last item is deliberately skipped/,
+      );
+      const afterNoise = await markLeftoverNoise(result.findingsAfter, {
+        readFamilies: () => {
+          familyReads++;
+          return [];
+        },
+      });
+      assert.equal(afterNoise, result.findingsAfter);
+      assert.equal(familyReads, 0);
+    }
+  }
+});
+
+test('plan decision joins keep the must-fix lead, strictest tags and all copy evidence', async (t) => {
+  const copy = {
+    ...MUST_FIX_FINDING,
+    file: 'scripts/other.mjs',
+    line: 15,
+    summary: 'skips the last item',
+    angle: 'B-regression',
+    preExisting: true,
+    blocksLand: false,
+    evidence: 'other.mjs:15',
+  };
+  const omitted = { ...copy, summary: 'different unlinked defect at the same line' };
+  const refuted = { ...copy, summary: 'refuted defect', verdict: 'REFUTED' };
+  const findings = [copy, omitted, MUST_FIX_FINDING, refuted];
+  const joins = [
+    { key: decisionKey(MUST_FIX_FINDING), earlierKey: decisionKey(copy) },
+    { key: decisionKey(refuted), earlierKey: decisionKey(copy) },
+  ];
+  for (const allTagged of [false, true]) {
+    const result = await decisionReplay(t, findings, {
+      runCodexFn: async () => ({
+        data: {
+          decisions: (allTagged ? [copy, MUST_FIX_FINDING] : [MUST_FIX_FINDING]).map((f) =>
+            decisionFor(f),
+          ),
+          joins,
+        },
+      }),
+    });
+    assert.equal(result.callOk, true);
+    assert.equal(result.findingsBeforeJoin, 4);
+    assert.equal(result.joined, 1);
+    assert.equal(result.tagged, Number(allTagged));
+    const [lead, untouched, stillRefuted] = result.findingsAfter;
+    assert.equal(lead.key, MUST_FIX_FINDING.key);
+    assert.equal(lead.summary, MUST_FIX_FINDING.summary);
+    assert.equal(lead.file, MUST_FIX_FINDING.file);
+    assert.equal(lead.blocksLand, true);
+    assert.equal(lead.preExisting, false);
+    assert.deepEqual(lead.copies, [
+      {
+        key: decisionKey(copy),
+        file: copy.file,
+        line: copy.line,
+        angle: copy.angle,
+        summary: copy.summary,
+        evidence: copy.evidence,
+      },
+    ]);
+    assert.deepEqual(untouched, omitted);
+    assert.deepEqual(stillRefuted, refuted);
+    const record = recordAfterDecision(result.findingsAfter);
+    assert.match(recordReportLines({ ok: true, record }).join('\n'), /A-correctness, B-regression/);
+    assert.equal(record.findings[0].planDecision?.quote, allTagged ? decisionQuote : undefined);
+  }
+  // A joined advisory pair may be stricter than either of its original tags in isolation.
+  const early = { ...copy, preExisting: false };
+  const late = { ...MUST_FIX_FINDING, preExisting: true };
+  const strict = await decisionReplay(t, [early, late], {
+    runCodexFn: async () => ({ data: { decisions: [], joins } }),
+  });
+  assert.equal(strict.findingsAfter[0].summary, early.summary);
+  assert.equal(isMustFixFinding(strict.findingsAfter[0]), true);
+});
+
+test('plan decision call failures and incomplete payloads leave findings unchanged', async (t) => {
+  const findings = [MUST_FIX_FINDING, ADVISORY_FINDING];
+  for (const runCodexFn of [
+    async () => {
+      throw new Error('transport broke\nextra diagnostics');
+    },
+    async () => ({ error: 'exit 1' }),
+    async () => ({ data: { decisions: [decisionFor(MUST_FIX_FINDING)] } }),
+    async () => ({ data: { decisions: [decisionFor(MUST_FIX_FINDING)], joins: [{}] } }),
+  ]) {
+    const logs = [];
+    const result = await decisionReplay(t, findings, {
+      runCodexFn,
+      log: (line) => logs.push(line),
+    });
+    assert.equal(result.callOk, false);
+    assert.equal(result.tagged, 0);
+    assert.equal(result.joined, 0);
+    assert.equal(result.findingsAfter, findings);
+    assert.equal(logs.length, 1);
+    assert.doesNotMatch(logs[0], /\n/);
+  }
+});
+
+test('plan decision checkpoint reuses the same prompt and invalidates after a plan edit', async (t) => {
+  const outDir = mkdtempSync(joinPath(tmpdir(), 'gpt-review-decision-cache-'));
+  t.after(() => rmSync(outDir, { recursive: true, force: true }));
+  let calls = 0;
+  const run = (text) =>
+    decideAndJoinFindings({
+      outDir,
+      env: {},
+      findings: [MUST_FIX_FINDING],
+      planTexts: [{ planId: '4321', text }],
+      runCodexFn: async () => {
+        calls++;
+        return { data: { decisions: [], joins: [] } };
+      },
+    });
+  assert.equal((await run(decisionPlan)).callOk, true);
+  assert.equal((await run(decisionPlan)).callOk, true);
+  assert.equal(calls, 1);
+  assert.equal((await run(decisionPlan + '\n- Do not touch the schema.')).callOk, true);
+  assert.equal(calls, 2);
+});
+
+test('runner receipt counts before joining, carries copy answers, and tells finders every summary', async (t) => {
+  const copy = { ...MUST_FIX_FINDING, summary: 'another description', line: 9, angle: 'other' };
+  const run = await decisionReplay(t, [MUST_FIX_FINDING, copy], {
+    runCodexFn: async () => ({
+      data: {
+        decisions: [],
+        joins: [{ key: decisionKey(copy), earlierKey: decisionKey(MUST_FIX_FINDING) }],
+      },
+    }),
+  });
+  let stored = applyDispositions(recordAfterDecision([copy]), [
+    { key: decisionKey(copy), disposition: { type: 'wontfix', reason: 'established exception' } },
+  ]);
+  const result = writeRunnerReviewRecord(
+    '.',
+    {
+      slug: '4321-example',
+      tip: 'a'.repeat(40),
+      base: 'b'.repeat(40),
+      findings: shapeFindings(run.findingsAfter),
+      stats: { findingsBeforeJoin: run.findingsBeforeJoin },
+    },
+    {
+      patchIdFn: () => stored.patchId,
+      isAncestorFn: () => 1,
+      upsertFn: (_repo, _id, _family, build) => ({ record: (stored = build(stored)) }),
+    },
+  );
+  assert.equal(result.ok, true, result.reason);
+  assert.equal(result.carried, 1);
+  assert.equal(stored.findings.length, 1);
+  assert.equal(stored.method.counts.findingsBeforeJoin, 2);
+  assert.deepEqual(
+    extractDispositionedFindings(stored).entries.map(({ summary, reason }) => [summary, reason]),
+    [
+      [MUST_FIX_FINDING.summary, 'established exception'],
+      [copy.summary, 'established exception'],
+    ],
+  );
+});

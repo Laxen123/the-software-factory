@@ -17,6 +17,8 @@
 // directly (the ref-CAS claim's own helper); the rest live here.
 
 import { resetCloudLandState } from './cloud-land-lib.mjs';
+// board-lib's only import is build-index-lib (already imported below), so this adds no cycle.
+import { IN_PROGRESS_STATE, LANDING_STATE, PAUSED_STATE } from './board-lib.mjs';
 
 // build-index-lib is equally pure (no fs, no git), so this import keeps the
 // side-effect-free contract above intact.
@@ -27,10 +29,15 @@ import {
   splitFrontmatter,
   insertAfterFrontmatterOrPrepend,
   spliceAtMatch,
+  ALL_PLAN_FOLDERS,
+  escapeRegex,
   STATUS_BLOCK_RX,
   COST_BANNER_RX,
   SEED_BANNER_RX,
   H1_RX,
+  FENCE_DELIM_RX,
+  stripFencedBlocks,
+  removeFrontmatterKey,
 } from './build-index-lib.mjs';
 
 // readFrontmatterScalar (imported above) is build-index-lib's ONE frontmatter-scoped
@@ -320,17 +327,86 @@ const HEARTBEAT_DATE_RX = '\\d{4}-\\d{2}-\\d{2}';
 // `g` so EVERY matching label line is re-dated — mirrors dropBlockedBy's global strip, which
 // is global precisely because a body can stack two **Blocked-by:** lines; a non-global replace
 // would leave a stale (expired) date on the second occurrence.
-function bumpLeadingDate(content, label, nextDate) {
-  const rx = new RegExp(`^(\\*\\*${label}:\\*\\*\\s*)${HEARTBEAT_DATE_RX}`, 'gm');
-  return content.replace(rx, (_m, head) => `${head}${nextDate}`);
+// Plan 6923: runs on a BODY (the caller splits the frontmatter off), rewrites line by line, and skips
+// lines inside fenced blocks with the same toggle `stripFencedBlocks` uses, so the writer and the
+// reader (`readLeadingDate`) agree on what is fenced. `[ \t]*` after the label never crosses a line break.
+function bumpLeadingDate(body, label, nextDate) {
+  const rx = new RegExp(`^(\\*\\*${label}:\\*\\*[ \\t]*)${HEARTBEAT_DATE_RX}`);
+  let inFence = false;
+  return body
+    .split('\n')
+    .map((line) => {
+      if (FENCE_DELIM_RX.test(line)) {
+        inFence = !inFence;
+        return line;
+      }
+      return inFence ? line : line.replace(rx, (_m, head) => `${head}${nextDate}`);
+    })
+    .join('\n');
+}
+// Plan 6673: the READER twin of bumpLeadingDate. It reads the date the heartbeat writer
+// would re-date: the ISO date directly after a line-start `**Trip-date:**`, else after a
+// line-start `**Blocked-by:**`, in the frontmatter-stripped body. A `heartbeat:` body reads
+// its Trip-date line only (promotion drops every Blocked-by line, keeps Trip-date). An
+// impossible calendar day reads null. Returns { date, label } or null. The calendar check is
+// inlined (no import) because this file is adopted byte-identical by the sibling repo.
+function readLeadingDate(body, label) {
+  const rx = new RegExp(`^\\*\\*${label}:\\*\\*[ \\t]*(${HEARTBEAT_DATE_RX})`, 'm');
+  const date = stripFencedBlocks(body).match(rx)?.[1];
+  if (!date) return null;
+  const instant = new Date(`${date}T00:00:00.000Z`);
+  return Number.isFinite(instant.getTime()) && instant.toISOString().slice(0, 10) === date
+    ? date
+    : null;
+}
+export function readWaitingDate(content) {
+  const { body } = splitFrontmatter(content);
+  const hb = String(readFrontmatterScalar(content, 'heartbeat') || '').trim();
+  const heartbeat = /^\d+$/.test(hb) && Number.parseInt(hb, 10) > 0;
+  const labels = heartbeat ? ['Trip-date'] : ['Trip-date', 'Blocked-by'];
+  for (const label of labels) {
+    const date = readLeadingDate(body, label);
+    if (date) return { date, label };
+  }
+  return null;
 }
 export function stampHeartbeatRun(content, { runDate, nextDate, sessionN, mergeSha } = {}) {
   // Plan 4828: reset per-cycle land state in the same heartbeat body write.
-  let out = bumpLeadingDate(resetCloudLandState(content), 'Blocked-by', nextDate);
-  out = bumpLeadingDate(out, 'Trip-date', nextDate);
+  // Plan 6923: the re-date runs on the body only (never the frontmatter) and skips fenced blocks.
+  const reset = splitFrontmatter(resetCloudLandState(content));
+  let out =
+    reset.prefix +
+    bumpLeadingDate(bumpLeadingDate(reset.body, 'Blocked-by', nextDate), 'Trip-date', nextDate);
   const ran = [`session ${sessionN ?? '?'}`];
   if (mergeSha) ran.push(`landed \`${mergeSha}\``);
   const line = `**Status:** 📅 WAITING-DATE — parked until ${nextDate}. Last run: ${runDate} (${ran.join(', ')}).`;
+  // Plan 6871: a recurring body with no Trip-date line would come out unreadable; add it
+  // under the Status line (the Status block keeps only annotation keys, so it survives re-runs).
+  if (readLeadingDate(splitFrontmatter(out).body, 'Trip-date') === null) {
+    // A line-start Trip-date line with an unreadable value is re-dated in place (one line only).
+    // Body only and outside fenced blocks (plan 6923): the same rule as bumpLeadingDate.
+    const existing = /^\*\*Trip-date:\*\*[ \t]*(.*?)[ \t]*$/;
+    const { prefix, body } = splitFrontmatter(out);
+    const lines = body.split('\n');
+    let inFence = false;
+    const at = lines.findIndex((l) => {
+      if (FENCE_DELIM_RX.test(l)) {
+        inFence = !inFence;
+        return false;
+      }
+      return !inFence && existing.test(l);
+    });
+    if (at >= 0) {
+      const old = lines[at].match(existing)[1];
+      lines[at] = `**Trip-date:** ${nextDate}${old ? ` (was: ${old})` : ''}`;
+      return setStatusLine(prefix + lines.join('\n'), line);
+    }
+    return setStatusLine(
+      out,
+      `${line}
+**Trip-date:** ${nextDate}`,
+    );
+  }
   return setStatusLine(out, line);
 }
 
@@ -458,6 +534,12 @@ export function setUnblock(content, value) {
   return upsertFrontmatterKey(content, 'unblock', value);
 }
 
+// Plan 6923: remove the `unblock:` key (a plan that leaves waiting-operator no longer carries it).
+// Idempotent: a body with no key comes back unchanged.
+export function clearUnblock(content) {
+  return removeFrontmatterKey(content, 'unblock');
+}
+
 /** Keep the stored historical Status block when an existing record is refiled.
  * Lifecycle is record metadata; only the read view supplies current Status prose.
  * This boundary also protects callers that still use the legacy body transforms.
@@ -480,6 +562,126 @@ export function preserveStoredStatus(previous, next) {
   }
   if (!current.block) return next;
   return current.prefix + spliceAtMatch(current.body, current.block, historical);
+}
+
+/**
+ * plan 5896 S1 — the Status TOKEN the plan store owns for a record at `folder` carrying
+ * `stage`. ready/ follows the stage (`📋 STUB` for `stage: stub`, else `📋 READY`, the same
+ * mapping as statusTokenForStage), in-progress/ is `🔄 IN PROGRESS` (stampPromotedStatus's
+ * token), every other lane is its lifecycle label (`📋 PENDING-APPROVAL`, `⏸ WAITING-…`).
+ * `lanes` defaults to the stock folder names when a caller has no config to hand.
+ */
+export function storeStatusToken(stage, folder, lanes = {}) {
+  const names = { ready: 'ready', inProgress: 'in-progress', archive: 'archive', ...lanes };
+  if (folder === names.ready)
+    return String(stage || '').toLowerCase() === 'stub' ? '📋 STUB' : '📋 READY';
+  if (folder === names.inProgress) return '🔄 IN PROGRESS';
+  return lifecyclePlanStatus(folder, names.archive, lanes);
+}
+
+// plan 5896 review round 1: the fixed labels the read view (board-view.mjs statusForRecord /
+// boardViewIo.read) renders over an in-progress record. ONE list drives both the "bare view
+// line" test in renderStoredStatus and the token span below, so no label is ever split.
+// board-view.mjs imports the two '⚠' labels below (it cannot be imported from here: cycle).
+export const UNCLAIMED_STATE = '⚠ UNCLAIMED';
+export const STATUS_UNAVAILABLE_STATE = '⚠ STATUS UNAVAILABLE';
+const VIEW_STATUS_LABELS = [
+  IN_PROGRESS_STATE,
+  LANDING_STATE,
+  PAUSED_STATE,
+  UNCLAIMED_STATE,
+  STATUS_UNAVAILABLE_STATE,
+];
+// The authored token span: the marker, the emoji/space run, and the first word (any case),
+// widened to every multi-word view label so its later words are never mistaken for the tail.
+const MULTI_WORD_LABELS = VIEW_STATUS_LABELS.map((l) => l.replace(/^[^A-Za-z]*/, ''))
+  .filter((w) => w.includes(' '))
+  .map((w) => w.replace(/ +/g, ' +') + '(?![A-Za-z-])');
+// plan 6874: the space form of every hyphenated folder token ("PENDING APPROVAL" for
+// pending-approval), so a hand-written two-word token is read whole, not as token + tail.
+const HYPHEN_FOLDERS = ALL_PLAN_FOLDERS.filter((f) => f.includes('-'));
+const SPACE_FORM_TOKENS = HYPHEN_FOLDERS.map(
+  (f) =>
+    f
+      .split('-')
+      .map((w) => escapeRegex(w))
+      .join(' +') + '(?![A-Za-z-])',
+);
+// Upper-cased, hyphen-joined names of every token that spans two or more words.
+const MULTI_WORD_TOKEN_NAMES = new Set([
+  ...HYPHEN_FOLDERS.map((f) => f.toUpperCase()),
+  ...VIEW_STATUS_LABELS.map((l) => l.replace(/^[^A-Za-z]*/, ''))
+    .filter((w) => w.includes(' '))
+    .map((w) => w.toUpperCase().replace(/ +/g, '-')),
+]);
+const AUTHORED_TOKEN_RX = new RegExp(
+  `^\\*\\*Status:\\*\\*[^A-Za-z\\n]*(?:(${[...SPACE_FORM_TOKENS, ...MULTI_WORD_LABELS, '[A-Za-z][A-Za-z-]*'].join('|')}))?`,
+  'i',
+);
+
+/**
+ * plan 5896 S1 — render ONE `**Status:**` line: the store's token (storeStatusToken) followed
+ * by the AUTHORED TAIL, i.e. everything after the authored token (the dated note, the hand-back
+ * line) byte-for-byte. A stale token of any case or emoji prefix is replaced; the tail is kept.
+ */
+export function renderStatusLine(stage, folder, authoredLine, { lanes } = {}) {
+  const line = String(authoredLine ?? '');
+  const head = line.match(AUTHORED_TOKEN_RX);
+  let tail = head ? line.slice(head[0].length) : '';
+  // plan 6874: drop a doubled word. A two-word token ("PENDING APPROVAL" / "PENDING-APPROVAL")
+  // followed by a capitals repeat of its own last word loses the repeat; case-sensitive, so a
+  // real lower-case word stays.
+  const token = head?.[1];
+  if (token) {
+    const words = token.split(/[- ]+/);
+    if (words.length >= 2 && MULTI_WORD_TOKEN_NAMES.has(words.join('-').toUpperCase())) {
+      const repeat = new RegExp(
+        `^ +${escapeRegex(words[words.length - 1].toUpperCase())}(?![A-Za-z-])`,
+      );
+      while (repeat.test(tail)) tail = tail.replace(repeat, '');
+    }
+  }
+  return `**Status:** ${storeStatusToken(stage, folder, lanes)}${tail}`;
+}
+
+/**
+ * plan 5896 S1 — the plan store's write transform for an existing, non-archive record (it
+ * replaces preserveStoredStatus at the store's one call site, storedRecordText). The authored
+ * Status block is KEPT, with only the first line's token re-derived from `stage:` and the
+ * folder, so a Status-only edit really changes the record and is pushed. Two carry-overs keep
+ * today's safety:
+ *   - a body with no Status line gets the stored block back (token re-derived), as before; a
+ *     body and a stored record that both have none stay without one;
+ *   - a first line that is exactly a read-view overlay line (`**Status:** <label>`, no tail —
+ *     the folder's lifecycle label or token, or any VIEW_STATUS_LABELS entry — what
+ *     plan-store-ref read / the MAIN view render) keeps the stored line's tail, so a body
+ *     authored from the rendered view never erases a hand-back note.
+ */
+export function renderStoredStatus(previous, next, { folder, lanes = {} } = {}) {
+  const old = previous == null ? { block: null } : matchStatusBlock(previous);
+  const current = matchStatusBlock(next);
+  const stage = readFrontmatterScalar(next, 'stage');
+  const render = (block, fallbackFirst = null) => {
+    const [first, ...rest] = block.split('\n');
+    return [renderStatusLine(stage, folder, fallbackFirst ?? first, { lanes }), ...rest].join('\n');
+  };
+  if (!current.block) return old.block ? setStatusLine(next, render(old.block[0])) : next;
+  const first = current.block[0].split('\n')[0];
+  const overlays = [
+    lifecyclePlanStatus(folder, lanes.archive ?? 'archive', lanes),
+    storeStatusToken(stage, folder, lanes),
+    ...VIEW_STATUS_LABELS,
+  ].map((label) => `**Status:** ${label}`);
+  const storedFirst = old.block?.[0].split('\n')[0] ?? null;
+  const fromView = storedFirst !== null && overlays.includes(first.trimEnd());
+  return (
+    current.prefix +
+    spliceAtMatch(
+      current.body,
+      current.block,
+      render(current.block[0], fromView ? storedFirst : null),
+    )
+  );
 }
 
 /** Read-only Status overlay; annotations and all historical body text stay intact. */

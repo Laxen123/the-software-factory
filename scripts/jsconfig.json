@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": false,
+    "noEmit": true,
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "target": "es2023",
+    "lib": ["es2023"],
+    "types": ["node"],
+    "maxNodeModuleJsDepth": 0,
+    "skipLibCheck": true
+  },
+  "include": ["done-worktree.mjs", "coord/land/*.mjs", "project/land-*.mjs", "project/deploy.mjs"],
+  "exclude": ["**/*.test.mjs", "**/__golden__/**"]
+}

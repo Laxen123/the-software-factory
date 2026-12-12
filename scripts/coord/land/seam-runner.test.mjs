@@ -14,10 +14,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { bindLandDeps, LAND_DEPS_GROUPS } from './deps.mjs';
 import { buildRegistries } from './registry.mjs';
+import { SeamExit, isSeamExit } from './seam-exit.mjs';
 import {
-  requireSpine,
   runLandSeamStep,
   runLandSeamPhase,
+  landSeamCheck,
   CONTAINER_READS,
 } from './seam-runner.mjs';
 
@@ -55,14 +56,16 @@ function bindFakeDeps() {
   };
   deps.spine = {
     emitSeam: (code, message, state) => {
-      // The real emitSeam calls process.exit(); this fake records and returns instead, which is
-      // why every halting scenario below reads its outcome off `seams`.
+      // plan 5736: like the real emitSeam, this halts by throwing a SeamExit; it also records the
+      // halt, which is why every halting scenario below reads its outcome off `seams`.
       seams.push({ code, message, state });
+      throw new SeamExit(code, 1);
     },
     findSessionFile: () => null,
   };
   return bindLandDeps(deps);
 }
+
 bindFakeDeps();
 
 function resetSpies() {
@@ -74,36 +77,10 @@ function makeState(overrides = {}) {
   return { branch: 'worktree-x', slug: 'x', worktreeLock: null, ...overrides };
 }
 
-test('CONTAINER_READS names exactly the two container members the seam driver reads', () => {
+test('CONTAINER_READS names exactly the container members the seam driver reads', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(CONTAINER_READS)), {
-    L: ['MARKER_FAMILIES'],
     spine: ['emitSeam'],
   });
-});
-
-// ── requireSpine (moved from scripts/project/land-gates.mjs, plan 3961 D4) ───────────────────
-
-const WHERE = 'scripts/project/some-factory.mjs';
-
-test('requireSpine refuses a non-object bag', () => {
-  for (const bad of [null, undefined, 42, 'nope', []]) {
-    assert.throws(() => requireSpine(bad, ['DRY'], WHERE), /needs a spine bag/);
-  }
-});
-
-test('requireSpine refuses a bag missing a named member, BY NAME', () => {
-  assert.throws(
-    () => requireSpine({ DRY: true }, ['DRY', 'run'], WHERE),
-    /needs spine member\(s\) run.*only carries DRY/s,
-  );
-});
-
-test('requireSpine reports "(nothing)" for a bag with no members at all', () => {
-  assert.throws(() => requireSpine({}, ['DRY'], WHERE), /\(nothing\)/);
-});
-
-test('requireSpine passes silently when every named member is present', () => {
-  assert.doesNotThrow(() => requireSpine({ DRY: false, run: () => {} }, ['DRY', 'run'], WHERE));
 });
 
 // ── plan 4056: runLandSeamStep, the ONE generic landSeam driver (finding `elukwb`) ──────────────
@@ -114,9 +91,8 @@ test('requireSpine passes silently when every named member is present', () => {
 // seams would leave "it hardcoded them" indistinguishable from "it read their declarations".
 // The adopters' own declarations are pinned by their registration modules' name-paired tests.
 //
-// `emitSeam` is faked to RECORD AND RETURN, where the real one process-exits. Every case that can
-// reach a halt therefore asserts on `seams`, and — because control really does return here where
-// production's would not — a halting case also asserts the driver did not go on to emit twice.
+// `emitSeam` is faked to RECORD AND THROW a SeamExit, exactly as the real one halts (plan 5736).
+// Every case that can reach a halt runs through `halted()` and asserts on `seams`.
 
 /** A landSeams registry holding ONE entry, with whatever fields a scenario declares. */
 function seamRegistryWith(entry) {
@@ -133,36 +109,25 @@ function seamCtx(overrides = {}) {
     wtPath: '/wt',
     handoffLayout: 'sessions',
     resumedPast: () => false,
-    seamTimeRepin: () => ({ repinned: false, rework: false }),
+
     changed: ['scripts/x.mjs'],
     ...overrides,
   };
 }
 
 const HOLD = { ok: false, seam: 'SEAM_UNDER_TEST', message: 'held' };
-const CLEAR = { ok: true, seam: null, message: '' };
 
-/**
- * Run `fn` with `console.error` captured.
- *
- * `emitReworkHaltWithRelease` is reached through a static import, so it cannot be spied on
- * directly — but it is the ONLY caller of `dequeueForRework`, and that function narrates its own
- * outcome on stderr unconditionally. So a line from it is a sound witness that the REWORK arm ran
- * rather than the plain halt: the two are otherwise indistinguishable from outside, since both end
- * in the same single `emitSeam`. (Which release verdict it reaches is `dequeueForRework`'s own
- * business and its own tests'; what this file pins is which arm the driver chose.)
- */
-function captureStderr(fn) {
-  const lines = [];
-  const real = console.error;
-  console.error = (...a) => lines.push(a.join(' '));
+/** Run a scenario that must HALT: returns the SeamExit it threw, and fails if it returned. */
+function halted(fn) {
   try {
     fn();
-  } finally {
-    console.error = real;
+  } catch (e) {
+    if (isSeamExit(e)) return e;
+    throw e;
   }
-  return lines.join('\n');
+  assert.fail('expected the scenario to halt with a SeamExit');
 }
+const CLEAR = { ok: true, seam: null, message: '' };
 
 test('seam driver step 1: an entry whose applies() says no runs nothing and reports no marker', () => {
   resetSpies();
@@ -252,57 +217,6 @@ test('seam driver step 4: the found marker reaches the entry check() on ctx.seam
   assert.deepEqual(out, { applicable: true, resumed: false, marker: 'UPHELD' });
 });
 
-test('seam driver step 5: a hold with NO marker re-pins once, re-looks-up, re-checks — and a cleared re-check halts nothing', () => {
-  resetSpies();
-  queueShas('sha1');
-  const lookups = [null, 'UPHELD'];
-  const repinCalls = [];
-  const registries = seamRegistryWith({
-    markerFamily: {
-      key: 'alpha',
-      lookup: () => (lookups.length ? lookups.shift() : null),
-      recorder: 'record-alpha.mjs',
-    },
-    check: (c) => (c.seamMarker ? CLEAR : HOLD),
-  });
-  const out = runLandSeamStep(
-    registries,
-    'seam-under-test',
-    seamCtx({
-      seamTimeRepin: (recorder) => {
-        repinCalls.push(recorder);
-        return { repinned: true, rework: false };
-      },
-    }),
-  );
-  assert.deepEqual(repinCalls, ['record-alpha.mjs'], 'the entry names its own recorder script');
-  assert.deepEqual(out, { applicable: true, resumed: false, marker: 'UPHELD' });
-  assert.deepEqual(seams, [], 'the re-pin cleared the seam, so nothing halts');
-});
-
-test('seam driver step 5: a hold WITH a marker already in hand never re-pins — a real verdict problem is not a stale pin', () => {
-  resetSpies();
-  queueShas('sha1');
-  let repins = 0;
-  const registries = seamRegistryWith({
-    markerFamily: { key: 'alpha', lookup: () => 'REFUTED', recorder: 'record-alpha.mjs' },
-    check: () => HOLD,
-  });
-  runLandSeamStep(
-    registries,
-    'seam-under-test',
-    seamCtx({
-      seamTimeRepin: () => {
-        repins += 1;
-        return { repinned: true, rework: false };
-      },
-    }),
-  );
-  assert.equal(repins, 0);
-  assert.equal(seams.length, 1, 'it still halts, with the marker-table halt');
-  assert.equal(seams[0].code, 'SEAM_UNDER_TEST');
-});
-
 test('seam driver step 6: a marker-backed hold halts WITH the marker-status table appended (plan 2086)', () => {
   resetSpies();
   queueShas('sha1');
@@ -310,100 +224,23 @@ test('seam driver step 6: a marker-backed hold halts WITH the marker-status tabl
     markerFamily: { key: 'alpha', lookup: () => null, recorder: 'record-alpha.mjs' },
     check: () => HOLD,
   });
-  runLandSeamStep(registries, 'seam-under-test', seamCtx());
+  halted(() => runLandSeamStep(registries, 'seam-under-test', seamCtx()));
   assert.equal(seams.length, 1);
   assert.equal(seams[0].code, 'SEAM_UNDER_TEST');
   assert.match(
     seams[0].message,
-    /^held\n\nmarker status for x:/,
+    /^held\n\nrecord status for x:/,
     'the halt reason is the seam message, then the table',
   );
 });
 
-test('seam driver step 6: a seam declaring NO markerFamily halts BARE — no lookup, no re-pin, no marker table', () => {
+test('seam driver step 6: a seam declaring NO markerFamily halts BARE — no lookup or record table', () => {
   resetSpies();
-  let repins = 0;
   const registries = seamRegistryWith({ seamCode: 'RESUME_CODE', check: () => HOLD });
-  const out = runLandSeamStep(
-    registries,
-    'seam-under-test',
-    seamCtx({
-      seamTimeRepin: () => {
-        repins += 1;
-        return { repinned: true, rework: true };
-      },
-    }),
-  );
-  assert.equal(repins, 0);
+  halted(() => runLandSeamStep(registries, 'seam-under-test', seamCtx({})));
   assert.equal(seams.length, 1);
   assert.equal(seams[0].code, 'SEAM_UNDER_TEST');
   assert.equal(seams[0].message, 'held', 'bare emitSeam: no table appended');
-  assert.equal(out.marker, null);
-});
-
-test('seam driver step 6: a PROVEN-rework hold takes the release arm (plan 2170 Ship 2), a plain hold does not', () => {
-  const registries = seamRegistryWith({
-    markerFamily: { key: 'alpha', lookup: () => null, recorder: 'record-alpha.mjs' },
-    check: () => HOLD,
-  });
-  const RELEASE_NARRATION = /dequeue-for-rework|RELEASED for rework|holding the slot/;
-
-  resetSpies();
-  queueShas('sha1');
-  const withRework = captureStderr(() =>
-    runLandSeamStep(
-      registries,
-      'seam-under-test',
-      seamCtx({ seamTimeRepin: () => ({ repinned: false, rework: true }) }),
-    ),
-  );
-  assert.match(
-    withRework,
-    RELEASE_NARRATION,
-    'a proven rework goes through the release wrapper, which narrates its own outcome',
-  );
-  // TWO emitSeam calls, and that is the fake talking, not a double halt: the release wrapper
-  // emits, and in PRODUCTION that call process-exits, so the driver's trailing marker-table halt
-  // is unreachable. This fake records and returns instead, so both fire — which makes the count a
-  // second, independent witness of which arm ran (the plain hold below reaches exactly one).
-  assert.equal(
-    seams.length,
-    2,
-    'the release halt, then the trailing halt production never reaches',
-  );
-  assert.deepEqual(
-    seams.map((s) => s.code),
-    ['SEAM_UNDER_TEST', 'SEAM_UNDER_TEST'],
-  );
-
-  resetSpies();
-  queueShas('sha1');
-  const withoutRework = captureStderr(() =>
-    runLandSeamStep(
-      registries,
-      'seam-under-test',
-      seamCtx({ seamTimeRepin: () => ({ repinned: false, rework: false }) }),
-    ),
-  );
-  assert.doesNotMatch(
-    withoutRework,
-    RELEASE_NARRATION,
-    'a plain hold never touches the queue slot',
-  );
-  assert.equal(seams.length, 1, 'and reaches the marker-table halt exactly once');
-});
-
-test('seam driver: a markerFamily.key naming no real family is REFUSED, before applicability', () => {
-  resetSpies();
-  const registries = seamRegistryWith({
-    applies: () => false, // …so the refusal cannot be credited to the seam merely running
-    markerFamily: { key: 'not-a-family', lookup: () => null, recorder: 'record-x.mjs' },
-    check: () => CLEAR,
-  });
-  assert.throws(
-    () => runLandSeamStep(registries, 'seam-under-test', seamCtx()),
-    /markerFamily\.key "not-a-family", which is not a known marker family/,
-  );
 });
 
 // ── plan 4066 task 3 (finding `92nebq`): runLandSeamPhase, the generic seam-phase driver ────────
@@ -513,7 +350,35 @@ test('seam-phase driver: a HALTING entry still reaches runLandSeamStep’s own h
     [{ name: 'held', order: 2.67, seamCode: 'HELD', result: HOLD }],
     [],
   );
-  runLandSeamPhase(registries, seamCtx());
+  halted(() => runLandSeamPhase(registries, seamCtx()));
   assert.equal(seams[0].code, 'SEAM_UNDER_TEST');
   assert.equal(seams[0].message, 'held');
+});
+
+// plan 5740 review round 1 (findings a6cc4c, c59d1c, 9cb856, 8ac522): a seam result is produced at
+// run time, by a plugin the typecheck may never see, so its verdict stays strict: a stringified
+// `ok` is a bug in the seam, never a pass.
+test('landSeamCheck refuses a non-boolean ok, and a failure with no seam code', () => {
+  const reg = (result) =>
+    buildRegistries({
+      landSeams: [{ where: 'p.mjs', entries: [{ name: 's', order: 1, check: () => result }] }],
+    });
+  assert.throws(
+    () => landSeamCheck(reg({ ok: 'false', seam: 'BLOCK', message: '' }), 's', {}),
+    /non-boolean "ok"/,
+  );
+  assert.throws(
+    () => landSeamCheck(reg({ ok: false, seam: null, message: '' }), 's', {}),
+    /no "seam" code/,
+  );
+  assert.throws(() => landSeamCheck(reg(undefined), 's', {}), /non-boolean "ok"/);
+  assert.throws(
+    () => landSeamCheck(reg({ ok: false, seam: 42, message: '' }), 's', {}),
+    /no "seam" code/,
+  );
+  assert.equal(landSeamCheck(reg({ ok: true, seam: null, message: '' }), 's', {}), null);
+  assert.deepEqual(landSeamCheck(reg({ ok: false, seam: 'BLOCK', message: 'm' }), 's', {}), {
+    code: 'BLOCK',
+    reason: 'm',
+  });
 });

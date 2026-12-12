@@ -1,657 +1,983 @@
 #!/usr/bin/env node
-import { commitOnEmptyTree } from './coord-refs.mjs';
-// scripts/spec-sweep-lock.mjs — first-one-in mutex for the multi-account cloud spec-sweep
-// (plan 1915).
+// scripts/coord/spec-sweep-lock.mjs — the per-plan spec-pass locks (plan 7009; plan 1915 began
+// the lock, plan 5741 task 5 made it a lease of ref-lease.mjs).
 //
-// Each of the operator's claude.ai accounts carries an identical
-// `vetapp pending-approval spec-sweep` trigger. The sweep is board-wide curation over
-// shared state (docs/superpowers/plans/pending-approval/) — one sweep serves the whole
-// board, so two overlapping sweeps only duplicate heavy-model spend and produce mid-run
-// move-plan/stamp errors for the loser. Cron staggering cannot fix this subset-invariantly
-// (an N-way rotation only sweeps every N cycles when one account is enabled), so the
-// stagger lives HERE, in the sweep itself: at sweep start, atomically claim
-// `refs/coord/spec-sweep-lock`; exactly one firing per cycle wins, the losers exit in
-// seconds having read nothing.
+// WHAT IS LOCKED: each plan's spec-pass lock is its own ref, `specLockRef(<id>)` =
+// `refs/heads/coord/spec-locks/<canonical id>` (coord-refs.mjs), plus one named subject, `upkeep`
+// (`refs/heads/coord/spec-locks/upkeep`), the cloud sweep's board upkeep. Operator instruction
+// 2026-11-29 (plan 7009): the lock sits on each plan, not on the whole spec pass, so passes over
+// different plans never wait for each other. That replaces the board-wide shape of the
+// 2026-09-13 ruling; the half of that ruling every pass still obeys is kept: a pass takes a
+// plan's lock BEFORE it reads the plan.
 //
-// WHY A GIT REF, NOT THE FILE-LOCK FAMILY: excl-lock.mjs (and its consumer
-// battery-lock.mjs) are O_EXCL FILE locks rendezvousing in the shared
-// `.git` common dir — machine-local by design. The sweeps run in four separate cloud
-// sandboxes whose ONLY shared surface is origin itself, so the mutex must be origin's
-// push atomicity. The mechanics mirror claim-plan.mjs's acquireRef (plan 368): the lock
-// is a UNIQUE, parentless commit object (`commit-tree` against the empty tree — no index,
-// no HEAD, no working tree touched) pushed NON-FORCE to the lock ref. The push is
-// create-or-fast-forward only; a second claimant's parentless commit is unrelated history,
-// so its push is rejected non-fast-forward. THAT rejection is the mutex — atomic,
-// server-side, cross-sandbox.
+// THE RUN ID (plan 7009 S1): a run id ties one pass's locks together and is the only proof of
+// ownership. It is `--run <id>` when given, else the session id (the canonical coordination
+// session id of coord-session-id.mjs; one outside the run shape gives a run derived from its
+// hash, see resolveRunId), else a fresh random id. Because the default
+// is the session id, a session that lost its `acquire` output re-runs `acquire` and wins
+// idempotently (`reacquired`). Every JSON answer prints `run`.
 //
-// CRASH RECOVERY (TTL takeover): a sweep killed mid-run leaves the ref behind. A later
-// acquire that finds the holder OLDER than the TTL (default 90 min — comfortably above a
-// long sweep, well below the 2 h cron cycle) takes over via a compare-and-swap push
-// (`--force-with-lease=<ref>:<staleSha>`): the update lands ONLY if the ref still points
-// at the stale sha, so two simultaneous takeover attempts resolve to exactly one winner —
-// the loser re-reads and sees a FRESH holder. Release is the same CAS shape on a DELETE
-// (`--force-with-lease=<ref>:<ourSha>` + `:<ref>`), so an expired holder returning late
-// can never delete its successor's lock.
+// THE LEASE: a lock is a message-only commit whose subject line carries the subject and the run
+// (`spec-lock plan=<id|upkeep> run=<run>`, so a folded-subject read judges it with no per-ref
+// cat-file), then `account=`, `started=`, `host=` and `ttl=` lines. Release appends a
+// `spec-lock RELEASED plan=<…> run=<…>` marker parented on the holder it releases (the cloud
+// proxy 403s deletes, plan 3756), so each subject keeps one ref for life and the next acquire
+// fast-forwards over the marker. A lock is stale once older than ITS OWN declared TTL
+// (DEFAULT_TTL_MINUTES when it declares none), never the taker's; a takeover is a CAS over
+// exactly the stale tip judged.
 //
-// CLOUD SANDBOX (plan 1770/1728): pushing/deleting refs/coord/* 403s on the in-cloud git
-// proxy; coord-git's git() seam auto-installs the configured-PAT pushInsteadOf reroute on
-// every push. When the PAT is absent (proxy-only sandbox) the acquire push fails with a
-// non-contention error → CLI exit 4 ("locking unavailable"): the sweep prompt then
-// proceeds UNLOCKED (today's behavior) and says so in its summary — a missing lock must
-// never wedge the sweep.
+// ONE PUSH: an acquire reads every asked ref in one round (one ls-remote naming them, one fetch
+// into a snapshot namespace, local reads; plan 7009 S7), and takes the free ones with ONE
+// `pushLeasesAtomic` (ref-lease.mjs, the push mechanics shared with `acquireAll`, S8). The spec
+// lock keeps partial wins (a server without atomic push gets them one at a time). A refused
+// transaction re-reads and re-judges, up to ACQUIRE_ROUNDS, so a plan a rival took in the window
+// moves to `heldByOthers` and the rest are taken. This module mints no commit itself.
 //
-// Usage:
-//   node scripts/spec-sweep-lock.mjs acquire [--account <name>] [--ttl-minutes 90]
-//     exit 0 = lock held (stdout JSON carries `sha` — pass it to release)
-//     exit 3 = busy: a FRESH sibling holds it (holder printed; stop the sweep)
-//     exit 4 = locking unavailable (push infra denied — proceed unlocked)
-//     --account defaults to $COORD_ACCOUNT, then hostname(). Trigger bodies are
-//     byte-identical across accounts, so a nameable holder identity comes from setting
-//     COORD_ACCOUNT per cloud environment (optional; diagnostics only, never semantics).
-//   node scripts/spec-sweep-lock.mjs release --sha <sha> [--force]
-//     exit 0 on every clean outcome (released / already absent / not-holder — idempotent;
-//     never deletes a lock it does not hold unless --force); exit 4 only when the delete
-//     push itself fails for a non-contention infra reason.
-//     plan 4083: --sha may be omitted when the caller's own holder-identity TOKEN (see
-//     below) equals the live holder's — the 2026-09-20 incident had no sha to pass
-//     because it never saw its own acquire's output. Omitting --sha with no matching
-//     token behaves exactly as before (throws / not-holder, per whether a token exists).
+// LOCKING UNAVAILABLE: a push refused for a reason that is not contention (a proxy-only cloud
+// sandbox without the configured PAT, a permission denial) is CLI exit 4: the caller proceeds
+// UNLOCKED and says so in its summary. A missing lock must never wedge a pass.
 //
-// HOLDER IDENTITY (plan 4083): the lock message carries an optional per-run `token` —
-// the repo's canonical coordination-identity resolver (coord-session-id.mjs's
-// coordinationSessionId(), which honors $COORD_SESSION_ID and reconciles the Claude /
-// Codex / Grok native identities), falling back to $CLAUDE_SESSION_ID (the one key the
-// canonical resolver does not cover) and then to (off the shared main checkout only) a
-// value cached in a `.scratch/` file — so a second `acquire` from the SAME run that
-// finds its own live lock wins idempotently (`{won:true, reacquired:true}`) instead of
-// reporting a sibling and self-deadlocking for the rest of the TTL. See
-// resolveOwnToken()'s doc for the full resolution order and the shared-checkout hazard
-// it is gated against.
-//   node scripts/spec-sweep-lock.mjs status [--ttl-minutes 90]
-//     exit 0, prints { held, ... } JSON
+// Usage (`node scripts/spec-sweep-lock.mjs …`; `--plans` takes digits, comma-separated, no
+// spaces, canonicalised once at parse, so 7, 007 and 0007 name one lock):
+//   acquire (--plans <id,…> | --pending) [--fold] [--upkeep] [--run <id>] [--ttl-minutes <n>] [--account <a>]
+//   acquire --upkeep [--run <id>] …
+//     --pending requests the pending-approval plans owed a review (see listPendingStubs).
+//     Both plan forms apply the category cap in spec-pass step 5, counting the run's live locks.
+//     --fold requires --plans and bypasses the cap for a fold.
+//     stdout { run, taken, reacquired, heldByOthers: [{ id, run, account, started }], upkeep? }
+//     Plan acquires also report `deferred`, the requested plans left waiting by the cap.
+//     exit 0 = at least one subject taken or reacquired (upkeep counts); 3 = nothing taken;
+//     4 = locking unavailable (proceed unlocked); the call releases what it took itself and
+//         lists it in `rolledBack` (`rollbackFailed` when that release failed too). A plan in
+//         `reacquired` or `rollbackFailed` is still held live: its brief says Lock: run=<run>;
+//         one another run took over before the roll-back is `lost` (held by that run, not this);
+//     2 = usage.
+//   renew --run <id> [--ttl-minutes <n>]
+//     renews every live lock of the run in one atomic push (fresh start, the holder's own TTL
+//     unless the flag is given). stdout { run, renewed, lost }; exit 0 / 3 (none live) / 4.
+//   release --run <id> [--plans <ids>] [--upkeep]      the named subjects of that run, or all
+//   release --plans <ids> [--upkeep] --force            the named locks whatever their run
+//     stdout { run, released, absent, notHolder: [{ id, run, account, started }] }; exit 0 on
+//     every clean outcome (idempotent; another run's lock is `notHolder` and freed only with
+//     --force), 4 only when a release push fails for a non-contention reason.
+//   status [--plans <ids>] [--run <id>]
+//     stdout { run, runs: { <run>: [{ id, account, started, host, ttlMinutes, ageMinutes, stale }] } }
+//   The retired board-wide shapes (bare `acquire`, `--sha`, `--ref`, `renew --plans`) answer
+//   exit 2 with one line naming the per-plan form.
 //
-// Tests: scripts/coord/spec-sweep-lock.test.mjs (temp bare-origin harness, claim-plan.test.mjs
-// pattern). Do-not-touch note (plan 1915): this is a SIBLING of the existing lock/write-
-// spine scripts, not a refactor of them — battery-lock/excl-lock/coord-edit
-// are deliberately untouched.
+// Leaf rule (docs/coord/scripts-layout.md): imports stay inside scripts/coord/ and Node
+// built-ins, so the CLI runs on a fresh clone with no install. The plan store and
+// build-index-lib.mjs load lazily for `--pending` and capped `--plans` when held plus candidates
+// exceed SPEC_PASS_MIXED_CAP. The dispatch guard and the stamp import this module on every call.
+//
+// Tests: scripts/coord/spec-sweep-lock.test.mjs.
 
-import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
-import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { git, lsRemoteTimed, resolveMain, parseFlags } from './coord-git.mjs';
 import {
-  git,
-  resolveMain,
-  parseFlags,
-  errText,
-  isStaleInfo,
-  readRemoteRefCommit,
-} from './coord-git.mjs';
-import { classifyPushResult } from './claim-plan-lib.mjs';
-// coord-refs.mjs imports nothing, so this adds no new cross-tree edge (plan 3756).
-import { coordRef, legacyCoordRef, releaseStrategyFor } from './coord-refs.mjs';
-// plan 4083: check-coordination-branch.mjs's dependency graph (coord-config.mjs,
-// build-index-lib.mjs, coord-git.mjs for GIT_MAXBUFFER, …) never reaches back into this
-// module, so importing its isMainCheckout adds no cycle (verified against the graph at
-// spec-review time). isMainCheckout itself fails OPEN to `true` on any git error — the
-// conservative direction for the file-lane gate below.
-import { isMainCheckout } from './check-coordination-branch.mjs';
-// plan 4083 fix-round: the repo's ONE canonical coordination-identity resolver — see
-// envSessionToken() below for why it must never be allowed to throw out of this module.
+  SPEC_LOCK_PREFIX,
+  SPEC_LOCK_UPKEEP,
+  canonicalPlanId,
+  specLockRef,
+  specLockSubjectFromRef,
+} from './coord-refs.mjs';
+import { pushLeasesAtomic, retryTimedOutReadOnce } from './ref-lease.mjs';
 import { coordinationSessionId } from './coord-session-id.mjs';
-// plan 4083 fix-round: the shared crash-safe JSON writer (fsync+tmp-then-rename), so a
-// process killed mid-write of the token file can never leave it torn.
-import { atomicWriteJsonSync } from './atomic-write.mjs';
+import { fetchRetryingRefClash } from './git-fetch-retry.mjs';
 
-// plan 3756: branch-shaped, because the cloud sandbox's mandatory proxy 403s `refs/coord/*`
-// — which is exactly the "locking unavailable" path the PERM_DENIED_RX note below describes,
-// hit on every cloud spec-sweep rather than only on a no-PAT box.
-export const LOCK_REF = coordRef('spec-sweep-lock');
-// The retired ref, still READ while a pre-flip sweep might hold it. A lock we cannot see is
-// worse than one we can: two sweeps would run the board at once.
-export const LEGACY_LOCK_REF = legacyCoordRef('spec-sweep-lock');
+// plan 5741: the lease TTL a holder declares when it names none — 90 minutes, the measured length
+// of a long spec pass with room to spare (plan 5741 task 5).
 export const DEFAULT_TTL_MINUTES = 90;
 
-// Ref pushes carry no branch diff → no hook.
-const HUSKY0 = { ...process.env, HUSKY: '0' };
+// How many times one call re-reads and re-judges after a refused transaction (plan 7009 Design 4).
+// Each round means a rival took, released or renewed one of the asked refs in our read→push
+// window; three in a row is churn no real cadence produces.
+export const ACQUIRE_ROUNDS = 3;
+
+// plan 7009 S1: the shape of a run id (it rides in a commit subject line and a brief's `Lock:`).
+export const RUN_ID_RX = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+// The one line every retired board-wide shape answers with (plan 7009 S5).
+export const PER_PLAN_FORM =
+  'the spec lock is per plan since plan 7009: acquire --plans <id,id> [--upkeep] [--run <id>] ' +
+  '(or acquire --pending, or acquire --upkeep alone), renew --run <id>, release --run <id> [--plans <ids>]';
+
+const HUSKY0 = { HUSKY: '0' }; // a ref fetch carries no branch diff → no hook
+
+// Local snapshot refs a read fetches into: never under refs/remotes/origin/, so real branch
+// tooling never sees them, and `--prune` on the whole-prefix read stays merely tidy.
+const SNAPSHOT_PREFIX = 'refs/remotes/spec-lock-snapshot/';
+const ROW_FORMAT = '--format=%(refname)%00%(objectname)%00%(contents)%1e';
 
 // --- message format ------------------------------------------------------------
 
-// key=value lines, claim-plan style — greppable in `git cat-file commit` output and
-// parseable without a JSON round-trip surviving commit-message normalization.
-//
-// plan 4083: `token` is ADDITIVE — a per-run holder-identity string. Omitted (falsy) it
-// emits no `token=` line at all, so a legacy reader/writer pair sees byte-identical
-// messages to before this plan, and `parseLockMessage` gives such a message `token:
-// null`, which never matches any caller's token (see the busy-branch guard below).
-export function buildLockMessage({ account, startedAt, host, token }) {
+const LOCK_SUBJECT_RX = /^spec-lock plan=(\S+) run=(\S+)\s*$/m;
+const RELEASED_RX = /^spec-lock RELEASED(?:\s|$)/m;
+
+const oneLine = (v) =>
+  String(v ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim();
+
+/** The lock commit message. `subject` is a canonical plan id or 'upkeep'. */
+export function buildLockMessage({ subject, run, account, startedAt, host, ttlMinutes }) {
   return (
-    `spec-sweep-lock account=${account}\n` +
+    `spec-lock plan=${subject} run=${run}\n` +
+    `account=${oneLine(account)}\n` +
     `started=${startedAt}\n` +
-    `host=${host}\n` +
-    (token ? `token=${token}\n` : '')
+    `host=${oneLine(host)}\n` +
+    `ttl=${ttlMinutes || DEFAULT_TTL_MINUTES}\n`
   );
 }
 
+/** `{ subject, run, account, started, host, ttl }` or null when `body` is not a lock commit. */
 export function parseLockMessage(body) {
   const msg = String(body || '');
-  if (!/^spec-sweep-lock /m.test(msg)) return null;
-  const get = (k) => (msg.match(new RegExp(`^${k}=(.+)$`, 'm')) || [])[1] ?? null;
+  if (RELEASED_RX.test(msg)) return null;
+  const head = msg.match(LOCK_SUBJECT_RX);
+  if (!head || msg.indexOf(head[0]) !== 0) return null;
+  const get = (k) => (msg.match(new RegExp(`^${k}=(.*)$`, 'm')) || [])[1] ?? null;
+  const ttl = Number(get('ttl'));
   return {
-    account: (msg.match(/^spec-sweep-lock account=(.+)$/m) || [])[1] ?? null,
+    subject: head[1],
+    run: head[2],
+    account: get('account'),
     started: get('started'),
     host: get('host'),
-    token: get('token'),
+    ttl: Number.isFinite(ttl) && ttl > 0 ? ttl : null,
   };
 }
 
-// Staleness off the holder's self-declared start time. An unparseable/absent timestamp
-// counts as STALE: a corrupt lock (hand-pushed ref, truncated message) must be
-// recoverable by the next firing, not a permanent wedge — the CAS takeover keeps even a
-// mis-judged staleness race down to exactly one winner.
+/** The release marker for the holder of `subject` held by `run`. */
+export function buildLockReleaseMessage({ subject, run, host, iso }) {
+  return `spec-lock RELEASED plan=${subject} run=${run}\nhost=${oneLine(host)}\niso=${iso}\n`;
+}
+
+export function isLockReleaseMessage(msg) {
+  return RELEASED_RX.test(String(msg ?? ''));
+}
+
+// The TTL a holder is judged by: the one it declared for itself, else the default.
+export function holderTtlMinutes(holder) {
+  return holder?.ttl > 0 ? holder.ttl : DEFAULT_TTL_MINUTES;
+}
+
+// Staleness off the holder's self-declared start time. An unparseable/absent timestamp counts as
+// STALE: a corrupt lock must be recoverable by the next pass, not a permanent wedge; the CAS
+// takeover keeps even a mis-judged staleness race down to one winner.
 export function isStale(startedIso, ttlMinutes, nowMs) {
   const t = Date.parse(startedIso ?? '');
   if (Number.isNaN(t)) return true;
   return nowMs - t >= ttlMinutes * 60_000;
 }
 
-// --- remote read ---------------------------------------------------------------
-
-// Current holder of the lock ref on origin: { sha, account, started, host } | null.
-// The plumbing (incl. tolerance for the ref vanishing mid-read) is the shared
-// readRemoteRefCommit (coord-git) — the same read half claim-plan's readHolder uses.
-// plan 3756: the release marker. Same reason as the claim tombstone — the proxy 403s deletes
-// by verb, so a branch-shaped lock cannot be released by deleting its ref.
-const LOCK_RELEASED_RX = /^spec-sweep-lock RELEASED(?:\s|$)/m;
-export function buildLockReleaseMessage({ host, iso }) {
-  return `spec-sweep-lock RELEASED\nhost=${host}\niso=${iso}\n`;
-}
-export function isLockReleaseMessage(msg) {
-  return LOCK_RELEASED_RX.test(String(msg ?? ''));
-}
-
-// The raw tip, release marker included — what `acquireLock` needs to tell "someone holds this"
-// from "this ref is a spent husk I may fast-forward over".
-export function readLockTip(mainDir, ref = LOCK_REF) {
-  return readRemoteRefCommit(mainDir, ref);
-}
-
-export function readLockHolder(mainDir, ref = LOCK_REF, { fallback = true } = {}) {
-  const r = readRemoteRefCommit(mainDir, ref);
-  // A released tip is NOT a holder — the ref survives the release now. Note this must fall
-  // THROUGH to the legacy probe below rather than returning early: once the new ref carries a
-  // tombstone it exists forever, and an early return would hide a still-live pre-flip lock for
-  // the rest of the migration window (plan 3756 review).
-  if (r && !isLockReleaseMessage(r.body)) {
-    return { sha: r.sha, ref, ...(parseLockMessage(r.body) || {}) };
-  }
-  // plan 3756 migration window: a sweep that took the lock before the namespace flip holds
-  // the retired ref, and it is still a live holder. Only consulted for the DEFAULT ref — an
-  // explicitly-passed ref means the caller is asking about that exact one — and only when the
-  // caller wants the fallback: `acquireLock` must be able to ask about THIS ref alone.
-  if (ref !== LOCK_REF || !fallback) return null;
-  const legacy = readRemoteRefCommit(mainDir, LEGACY_LOCK_REF);
-  if (!legacy) return null;
-  return { sha: legacy.sha, ref: LEGACY_LOCK_REF, ...(parseLockMessage(legacy.body) || {}) };
-}
-
-// --- core ops ------------------------------------------------------------------
-
-// A remote-side PERMISSION denial can surface as a per-ref `! [remote rejected] …
-// (permission denied)` line — a shape classifyPushResult's NONFF_RX would swallow as
-// contention. For THIS lock that mistake is fatal to the whole feature: it turns
-// "locking unavailable" (exit 4 → proceed unlocked) into "busy" (exit 3 → skip the
-// sweep) on every no-PAT proxy sandbox, silently stopping the board work on that
-// account (review 1915 F0). So permission markers classify as INFRA before the shared
-// contention classifier runs. `403` is word-bounded (plan 4359): git echoes the pushed
-// 40-hex sha in every rejected-push line, and a bare `403` matched ~1% of shas
-// (`…cab403ed…`), turning plain contention into a false "locking unavailable".
+// A remote-side PERMISSION denial means this box cannot write the lock at all: "locking
+// unavailable" (exit 4), never "busy" (review 1915 F0). `403` is word-bounded (plan 4359): git
+// echoes the pushed 40-hex sha in every rejected-push line, and a bare `403` matched ~1% of shas.
 const PERM_DENIED_RX = /permission denied|pre-receive hook declined|forbidden|\b403\b|protected/i;
-
 export function isPermissionDeniedStderr(stderr) {
-  return PERM_DENIED_RX.test(stderr);
+  return PERM_DENIED_RX.test(String(stderr ?? ''));
 }
 
-// A push refspec attempt classified three ways: won / lost (contention) / error (infra).
-function tryPush(mainDir, args) {
-  try {
-    git(mainDir, ['push', 'origin', ...args], { env: HUSKY0 });
-    return { won: true };
-  } catch (e) {
-    const stderr = errText(e);
-    if (isPermissionDeniedStderr(stderr)) return { won: false, error: true, stderr };
-    const r = classifyPushResult({ ok: false, stderr });
-    // --force-with-lease CAS rejections ("stale info") are contention, not infra failure.
-    if (r.error && !isStaleInfo(e)) return { won: false, error: true, stderr };
-    return { won: false, lost: true };
+// --- run id and subjects ----------------------------------------------------------
+
+/**
+ * plan 7009 S1: this call's run id. `run` (the --run flag) wins and must match RUN_ID_RX (else
+ * throws); else the session id from `env`: the canonical coordination session id only
+ * (CLAUDE_SESSION_ID is unset in the harness, stamp-lib.mjs, plan 958, so it is never read; review
+ * 7009 69d051, 771421). A session id that fits RUN_ID_RX is the run; one that does not (a `/`,
+ * over 128 characters) gives `s-` + 32 hex of its sha256, so every caller, the stamp's
+ * `random: false` included, derives the same run from it. An ambiguous or malformed identity
+ * falls to random, as no identity does: a fresh random id, or null when `random` is false. → { run, source } with source 'flag' | 'session' | 'random' | 'none'.
+ */
+export function resolveRunId({ run, env = process.env, random = true } = {}) {
+  if (run !== undefined && run !== null) {
+    if (!RUN_ID_RX.test(String(run))) {
+      throw new Error(`invalid --run "${run}" (letters, digits and . _ : -, at most 128)`);
+    }
+    return { run: String(run), source: 'flag' };
   }
-}
-
-// --- holder identity (plan 4083) ------------------------------------------------
-
-// plan 4083 fix-round: use the repo's canonical coordination-identity resolver
-// (coord-session-id.mjs's coordinationSessionId — the same one claim-plan.mjs,
-// edit-plan.mjs, move-plan.mjs, stamp-lib.mjs, done-worktree.mjs, drain-status.mjs,
-// land/spine.mjs and land/teardown.mjs all honor) instead of hand-rolling a second scan
-// over the session-id env vars. The hand-rolled list silently ignored the repo-wide
-// $COORD_SESSION_ID override and the Codex identities ($CODEX_THREAD_ID /
-// $CODEX_SESSION_ID); the canonical resolver covers all of that.
-//
-// coordinationSessionId() THROWS on ambiguity (populated native identity vars that
-// disagree) — a deliberate refusal, documented on that function as "a nested host
-// cannot silently act as the wrong owner". This module's founding principle (see the
-// file header) is that a missing or uncertain lock identity must degrade to "no
-// token" — today's busy behaviour — and NEVER wedge the sweep; but round 1 of this
-// fix caught that throw and then fell back to $CLAUDE_SESSION_ID anyway, which
-// DEFEATS the ambiguity refusal for the exact failure mode this mutex exists to
-// prevent (two runs each believing an ambiguous identity is their own, both
-// proceeding). So a throw here degrades straight to `null` — no fallback consulted —
-// and only a CLEAN `null` return from the resolver (no populated identity var at all)
-// falls through to the $CLAUDE_SESSION_ID lane below.
-// Returns `{ token, refused }`. `refused: true` means the canonical resolver REFUSED to
-// name an owner (ambiguous or malformed native identity) — categorically different from
-// `{ token: null, refused: false }`, which merely means no identity is configured. The
-// caller must not substitute any other lane for a refusal (plan 4083 review round 3):
-// collapsing the two into one `null` let the `.scratch/` file lane mint a token right
-// past the refusal, re-opening the "nested host silently acts as the wrong owner" hole
-// this module just closed on the env side.
-function envSessionToken() {
-  let resolved;
+  let sid = null;
   try {
-    resolved = coordinationSessionId();
+    sid = coordinationSessionId(env);
   } catch {
-    // Ambiguous or malformed native identity: the refusal IS the answer. Do not
-    // consult CLAUDE_SESSION_ID — that would be a side channel around the refusal.
-    return { token: null, refused: true };
+    sid = null; // ambiguous or malformed identity: falls to random, never a guessed owner
   }
-  if (resolved) return { token: resolved, refused: false };
-  // $CLAUDE_SESSION_ID is the one key plan 4083's body names that the canonical
-  // resolver does not cover (it only reconciles CLAUDE_CODE_SESSION_ID, the Codex
-  // identities, and GROK_SESSION_ID) — kept as an explicit fallback, but ONLY reached
-  // when the resolver returned null cleanly, and only after validation matching
-  // coord-session-id.mjs's (unexported) `readId()`: non-empty string, no whitespace, no
-  // control characters. Skipping that validation would let a malformed value (e.g. one
-  // containing a newline) reach buildLockMessage's newline-delimited `token=${token}\n`
-  // line and corrupt the message `parseLockMessage` reads back.
-  //
-  // UNSET is absence; SET-BUT-MALFORMED is a REFUSAL, mirroring readId()'s own split
-  // (it returns null for an unset/empty var but THROWS on a malformed one). Treating a
-  // malformed value as mere absence would let the file lane mint a token for a run whose
-  // configured identity we just rejected — the same hole round 3 closed above.
-  const raw = process.env.CLAUDE_SESSION_ID;
-  if (raw === undefined || raw === null || raw === '') return { token: null, refused: false };
-  if (typeof raw !== 'string') return { token: null, refused: true };
-  if (/\s/u.test(raw)) return { token: null, refused: true }; // readId(): no whitespace/newlines
-  if (/\p{Cc}/u.test(raw)) return { token: null, refused: true }; // readId(): no control chars
-  return { token: raw, refused: false };
-}
-
-function tokenFilePath(mainDir) {
-  return join(mainDir, '.scratch', 'spec-sweep-lock-token.json');
-}
-
-function readTokenFile(mainDir) {
-  try {
-    const data = JSON.parse(readFileSync(tokenFilePath(mainDir), 'utf8'));
-    return typeof data?.token === 'string' && data.token ? data.token : null;
-  } catch {
-    return null; // absent, unreadable, or corrupt — no persisted identity yet
+  if (sid) {
+    // 32 hex = 128 bits of the sha256 (review 7009 020761): a collision-free name inside RUN_ID_RX.
+    const derived = RUN_ID_RX.test(sid)
+      ? sid
+      : `s-${createHash('sha256').update(sid).digest('hex').slice(0, 32)}`;
+    return { run: derived, source: 'session' };
   }
-}
-
-function writeTokenFile(mainDir, token) {
-  try {
-    // atomicWriteJsonSync (scripts/coord/atomic-write.mjs) is the crash-safe fsync+tmp-then-
-    // rename writer, but it does not create parent directories — mkdirSync stays.
-    mkdirSync(join(mainDir, '.scratch'), { recursive: true });
-    atomicWriteJsonSync(tokenFilePath(mainDir), { token });
-  } catch {
-    // Best-effort: a failed write just means the NEXT process falls back to "no token"
-    // and the mutex behaves exactly as it does today — the conservative degradation.
-  }
+  if (!random) return { run: null, source: 'none' };
+  return { run: `run-${randomBytes(8).toString('hex')}`, source: 'random' };
 }
 
 /**
- * Resolve THIS process's holder-identity token. Returns `{ token, persist }`, where
- * `persist` says whether a freshly-minted token (never seen in the `.scratch/` file)
- * still needs writing there once its acquire actually WINS — a losing acquire must not
- * litter a token nobody ends up holding.
- *
- * Order: the canonical coordination-identity resolver (coord-session-id.mjs's
- * `coordinationSessionId()`, which honors `COORD_SESSION_ID` and reconciles
- * `CLAUDE_CODE_SESSION_ID` / the Codex identities / `GROK_SESSION_ID`, degrading a
- * throw — ambiguous or malformed identity — to no token rather than propagating it) →
- * `CLAUDE_SESSION_ID` (the one key the canonical resolver does not cover) → a
- * `.scratch/` token file under `mainDir`, but ONLY when `mainDir` is NOT the shared main
- * checkout (`isMainCheckout`, which fails OPEN to `true` — the conservative direction).
- * ~5–7 parallel local sessions share one `.scratch/` on the shared main checkout, so a
- * file lane there would let session B read session A's token and self-identify as
- * holding A's lock, dissolving the mutex between two local spec-passes (the exact
- * 2026-09-13 duplicated-read shape). Neither lane yielding a token answers `null` —
- * today's busy behaviour, the conservative default when identity cannot be established.
- *
- * PRODUCTION REACHABILITY (plan 4083 fix-round): on the ORDINARY CLI path the file lane
- * above is unreachable — `main()` always passes `mainDir = resolveMain()`, which by
- * construction satisfies `isMainCheckout(mainDir)`, so the `!isMainCheckout(mainDir)`
- * branch never opens there (only this file's own tests open it, by building a real
- * linked worktree). That claim is NOT absolute, though: `resolveMain()` (coord-git.mjs)
- * honors a `COORD_MAIN_DIR` env override and returns it verbatim, skipping the porcelain
- * resolution and the on-master assert entirely — so a caller that sets `COORD_MAIN_DIR`
- * to a non-main checkout (e.g. done-worktree's ephemeral detached finish worktree) before
- * invoking this CLI would hand `main()` a `mainDir` for which `isMainCheckout` returns
- * `false`, opening the file lane there too. That is still safe by the same reasoning —
- * the lane degrades to a per-checkout persisted token, never a wrong-owner match — but
- * it means the CLI path is env-only ONLY in the absence of that override, not
- * unconditionally.
- *
- * Callers that already know their own token (tests; direct API callers) pass it to
- * acquireLock/releaseLock and never reach this function.
+ * `--plans` → canonical ids, deduplicated, in the order given. Each item must be all digits and
+ * name a plan other than 0; throws a usage error otherwise.
  */
-export function resolveOwnToken(mainDir) {
-  const fromEnv = envSessionToken();
-  if (fromEnv.token) return { token: fromEnv.token, persist: false };
-  // A REFUSAL is terminal: the canonical resolver declined to name an owner, so no other
-  // lane may name one either. Falling through here would let the file lane below mint a
-  // token for exactly the ambiguous-identity run the refusal exists to stop (review
-  // round 3). Absence — nothing configured — still falls through to the file lane.
-  if (fromEnv.refused) return { token: null, persist: false };
-  if (isMainCheckout(mainDir)) return { token: null, persist: false };
-  const fromFile = readTokenFile(mainDir);
-  if (fromFile) return { token: fromFile, persist: false };
-  return { token: randomBytes(16).toString('hex'), persist: true };
+export function parsePlanList(value) {
+  const items = String(value ?? '').split(',');
+  const ids = [];
+  for (const item of items) {
+    const id = /^\d+$/.test(item) ? canonicalPlanId(item) : null;
+    if (!id || id === '0') {
+      throw new Error(
+        `invalid --plans "${value}" (plan ids, digits only, comma-separated, no spaces)`,
+      );
+    }
+    if (!ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+const bySubject = (a, b) =>
+  a === SPEC_LOCK_UPKEEP ? 1 : b === SPEC_LOCK_UPKEEP ? -1 : Number(a) - Number(b);
+
+// --- reads ---------------------------------------------------------------------
+
+// A fetch that loses a ref-lock or ref-update race with another fetch writing the same local
+// snapshot ref is retried once, by git-fetch-retry.mjs's shared bound (plan 6545's measurement);
+// a race that persists past it surfaces as a read failure.
+function fetchSnapshot(mainDir, refspecs, gitImpl, { prune = false } = {}) {
+  return fetchRetryingRefClash(() =>
+    retryTimedOutReadOnce(mainDir, 'git fetch origin (spec locks)', (timeout) =>
+      gitImpl(mainDir, ['fetch', '--quiet', ...(prune ? ['--prune'] : []), 'origin', ...refspecs], {
+        env: HUSKY0,
+        timeout,
+      }),
+    ),
+  );
+}
+
+// One local for-each-ref over snapshot refs → Map(subject → { sha, body }).
+function snapshotRows(mainDir, patterns, gitImpl) {
+  const out = gitImpl(mainDir, ['for-each-ref', ROW_FORMAT, ...patterns]);
+  const tips = new Map();
+  for (const row of String(out)
+    .split('\x1e')
+    .map((s) => s.replace(/^\s+/, ''))
+    .filter(Boolean)) {
+    const [snapRef, sha, body = ''] = row.split('\0');
+    if (!snapRef || !sha) continue;
+    const subject = specLockSubjectFromRef(
+      `${SPEC_LOCK_PREFIX}${snapRef.slice(SNAPSHOT_PREFIX.length)}`,
+    );
+    if (subject) tips.set(subject, { sha, body });
+  }
+  return tips;
 }
 
 /**
- * Acquire the sweep lock. Returns one of:
- *   { won: true, sha, tookOverFrom? }              — proceed with the sweep
- *   { won: true, reacquired: true, sha }           — our OWN live lock; idempotent re-acquire
- *   { won: false, busy: true, holder }             — a fresh sibling holds it; stop
- *   { won: false, error: true, stderr }            — push infra unavailable; run unlocked
- *
- * `token` overrides holder-identity resolution (tests; a caller that already knows its
- * own token) — omit it to use resolveOwnToken(mainDir)'s env-then-file default.
+ * The tips of the named subjects' lock refs on origin, in one round (plan 7009 S7): one capped
+ * ls-remote naming them, one fetch of the present ones into the snapshot namespace, one local
+ * for-each-ref. → Map(subject → { sha, body } | null). Throws when origin cannot be read.
  */
-export function acquireLock(
+export function readLockTips(mainDir, subjects, { gitImpl } = {}) {
+  const g = gitImpl ?? git;
+  const refs = subjects.map((s) => specLockRef(s));
+  const out = retryTimedOutReadOnce(
+    mainDir,
+    `git ls-remote origin (${refs.length} spec locks)`,
+    (timeout) => lsRemoteTimed(mainDir, refs, { ...(gitImpl ? { _git: gitImpl } : {}), timeout }),
+  );
+  const present = new Set();
+  for (const line of String(out).split('\n')) {
+    const f = line.trim().split(/\s+/u);
+    if (f.length === 2 && refs.includes(f[1])) present.add(f[1]);
+  }
+  const tips = new Map(subjects.map((s) => [s, null]));
+  if (present.size === 0) return tips;
+  const snaps = [...present].map((ref) => {
+    const subject = specLockSubjectFromRef(ref);
+    return { subject, ref, snap: `${SNAPSHOT_PREFIX}${subject}` };
+  });
+  fetchSnapshot(
+    mainDir,
+    snaps.map((x) => `+${x.ref}:${x.snap}`),
+    g,
+  );
+  const rows = snapshotRows(
+    mainDir,
+    snaps.map((x) => x.snap),
+    g,
+  );
+  for (const x of snaps) {
+    if (!rows.has(x.subject)) throw new Error(`spec lock ${x.ref} listed but not fetched`);
+    tips.set(x.subject, rows.get(x.subject));
+  }
+  return tips;
+}
+
+/**
+ * Every spec-lock ref on origin, the way heldClaimsMap reads claims (plan 7009 S7): one fetch of
+ * the whole prefix into the snapshot namespace, one for-each-ref. → Map(subject → { sha, body }).
+ * Throws when origin cannot be read (an unreadable namespace is never "all free").
+ */
+export function readAllLockTips(mainDir, { gitImpl } = {}) {
+  const g = gitImpl ?? git;
+  fetchSnapshot(mainDir, [`+${SPEC_LOCK_PREFIX}*:${SNAPSHOT_PREFIX}*`], g, { prune: true });
+  return snapshotRows(mainDir, [SNAPSHOT_PREFIX], g);
+}
+
+// One subject's verdict from its tip, for `run` (null judges for nobody).
+// → { state: 'free' | 'stale' | 'mine' | 'other', parent, holder? }; `parent` is the sha a new
+// commit on this ref must be built on (null for an absent ref).
+function judgeTip(tip, { run, nowMs }) {
+  if (!tip) return { state: 'free', parent: null };
+  if (isLockReleaseMessage(tip.body)) return { state: 'free', parent: tip.sha };
+  const h = parseLockMessage(tip.body);
+  if (!h) return { state: 'stale', parent: tip.sha, holder: null }; // corrupt: recoverable
+  const holder = { ...h, sha: tip.sha };
+  if (isStale(h.started, holderTtlMinutes(h), nowMs)) {
+    return { state: 'stale', parent: tip.sha, holder };
+  }
+  return { state: run && h.run === run ? 'mine' : 'other', parent: tip.sha, holder };
+}
+
+const holderBrief = (id, h) => ({
+  id,
+  run: h?.run ?? null,
+  account: h?.account ?? null,
+  started: h?.started ?? null,
+});
+
+// Classify one pushLeasesAtomic result: 'won' | 'retry' (contention: re-read and re-judge) |
+// 'infra' (refused for a reason that is not contention).
+function pushVerdict(r, outcome) {
+  if (r.won) return 'won';
+  if (r.reason === 'moved') return 'retry';
+  if (r.reason === 'refused' && outcome.atomic && outcome.contention) return 'retry';
+  return 'infra';
+}
+
+/**
+ * plan 7009 Design 3: read-only view of ONE subject's lock, for a caller that must not take it
+ * (the spec-pass dispatch guard, the --spec-review stamp). `planId` is a plan id in any form
+ * canonicalPlanId reads ('7', '007', '0007-x') or 'upkeep'. One named read (readLockTips).
+ * Returns
+ *   { state: 'free', id }                                   absent or released
+ *   { state: 'stale', id, run, account, started, sha }     older than the holder's own TTL
+ *                                                           (run/account/started null when the
+ *                                                           tip is unreadable as a lock)
+ *   { state: 'live', id, run, account, started, ttlMinutes, sha }
+ * The caller compares `run` with its own run id. Throws on an id specLockRef refuses and on a read
+ * failure; each caller decides how to degrade.
+ */
+export function planLockView(mainDir, planId, { gitImpl, nowMs = Date.now() } = {}) {
+  const id = specLockSubjectFromRef(specLockRef(planId));
+  const tip = readLockTips(mainDir, [id], { gitImpl }).get(id);
+  const j = judgeTip(tip, { run: null, nowMs });
+  if (j.state === 'free') return { state: 'free', id };
+  const brief = holderBrief(id, j.holder);
+  if (j.state === 'stale') return { state: 'stale', ...brief, sha: tip.sha };
+  return { state: 'live', ...brief, ttlMinutes: holderTtlMinutes(j.holder), sha: tip.sha };
+}
+
+// --- acquire ---------------------------------------------------------------------
+
+/**
+ * Take the free subjects among `subjects` (canonical plan ids and/or 'upkeep') for `run`.
+ * Free = absent, released, or stale by its holder's own TTL; this run's own live lock is
+ * `reacquired` and left as it is (no push: its start time stands; `renew` refreshes it); another
+ * run's live lock is `heldByOthers`. The free ones go in ONE pushLeasesAtomic; contention re-reads
+ * and re-judges the losers, up to ACQUIRE_ROUNDS. `wholePrefix` reads the whole prefix in the
+ * first round (the --pending free-check) instead of the named refs.
+ * Returns { run, taken, reacquired, heldByOthers, tookOver, upkeep?, unavailable?, stderr? }:
+ * plan ids only in the lists; `upkeep` present only when asked ({ taken: true[, reacquired] }
+ * or { taken: false, heldBy? }). `unavailable` marks a non-contention push failure (exit 4); the
+ * wins of the same call are then released again: `taken` is [], `rolledBack` lists them, and
+ * `rollbackFailed` the ones whose release failed too (ids include 'upkeep').
+ */
+export function acquireLocks(
   mainDir,
-  { account, ttlMinutes = DEFAULT_TTL_MINUTES, ref = LOCK_REF, nowMs = Date.now(), token } = {},
+  {
+    subjects,
+    run,
+    account,
+    ttlMinutes = DEFAULT_TTL_MINUTES,
+    nowMs = Date.now(),
+    host = hostname(),
+    wholePrefix = false,
+    gitImpl,
+  },
 ) {
-  const ownTokenInfo = token !== undefined ? { token, persist: false } : resolveOwnToken(mainDir);
-  const ownToken = ownTokenInfo.token;
-  // Persist a freshly-minted file-lane token only once OUR acquire actually wins — see
-  // resolveOwnToken's doc for why a losing acquire must not write one.
-  const win = (result) => {
-    if (ownTokenInfo.persist && ownToken) writeTokenFile(mainDir, ownToken);
-    return result;
-  };
+  if (!run || !RUN_ID_RX.test(run)) throw new Error('acquireLocks needs a valid run id');
+  const wanted = [...new Set(subjects)];
+  const taken = [];
+  const reacquired = [];
+  const tookOver = [];
+  const others = new Map();
+  let unavailable = null;
+  const message = (s) =>
+    buildLockMessage({
+      subject: s,
+      run,
+      account,
+      startedAt: new Date(nowMs).toISOString(),
+      host,
+      ttlMinutes,
+    });
 
-  const message = buildLockMessage({
-    // COORD_ACCOUNT is the optional per-cloud-environment identity (trigger bodies are
-    // byte-identical across accounts, so a nameable holder can only come from the env).
-    account: account || process.env.COORD_ACCOUNT || hostname(),
-    startedAt: new Date(nowMs).toISOString(),
-    host: hostname(),
-    token: ownToken,
-  });
-  const sha = commitOnEmptyTree((args, input) => git(mainDir, args, { input }), {
-    message: message,
-  });
-
-  // plan 3756: a sweep running PRE-flip code holds `refs/coord/spec-sweep-lock` and cannot see
-  // the branch-shaped ref at all, so it can never yield to us. Winning the new ref while it
-  // holds the old one would run two sweeps over the board at once — the exact thing this lock
-  // exists to prevent. Only for the DEFAULT ref: an explicit --ref means the caller is driving
-  // one specific lock.
-  if (ref === LOCK_REF) {
-    const legacyHolder = readLockHolder(mainDir, LEGACY_LOCK_REF);
-    if (legacyHolder && !isStale(legacyHolder.started, ttlMinutes, nowMs)) {
-      return { won: false, busy: true, holder: legacyHolder };
+  let pending = wanted;
+  for (let round = 0; round < ACQUIRE_ROUNDS && pending.length; round++) {
+    const tips =
+      round === 0 && wholePrefix
+        ? readAllLockTips(mainDir, { gitImpl })
+        : readLockTips(mainDir, pending, { gitImpl });
+    const free = [];
+    for (const s of pending) {
+      const j = judgeTip(tips.get(s) ?? null, { run, nowMs });
+      if (j.state === 'mine') reacquired.push(s);
+      else if (j.state === 'other') others.set(s, j.holder);
+      else free.push({ s, j });
+    }
+    pending = [];
+    if (free.length === 0) break;
+    const outcome = pushLeasesAtomic(mainDir, {
+      gitImpl,
+      leases: free.map(({ s, j }) => ({
+        ref: specLockRef(s),
+        parent: j.parent,
+        message: message(s),
+      })),
+    });
+    outcome.results.forEach((r, i) => {
+      const { s, j } = free[i];
+      const v = pushVerdict(r, outcome);
+      if (v === 'won') {
+        taken.push(s);
+        if (j.state === 'stale') tookOver.push(holderBrief(s, j.holder));
+      } else if (v === 'retry') pending.push(s);
+      else unavailable ??= r.stderr || outcome.stderr || `push refused (${r.reason})`;
+    });
+    if (unavailable) {
+      pending = [];
+      break;
+    }
+  }
+  // Still contended after every round: name whatever holds each ref now.
+  if (pending.length) {
+    const tips = readLockTips(mainDir, pending, { gitImpl });
+    for (const s of pending) {
+      const j = judgeTip(tips.get(s) ?? null, { run, nowMs });
+      if (j.state === 'mine') reacquired.push(s);
+      else others.set(s, j.holder ?? null);
     }
   }
 
-  // Two identical rounds so the released-in-the-window retry flows through the SAME
-  // holder/freshness judgment as the first attempt (review 1915 F6) — never a bare
-  // re-push with its own divergent semantics.
-  for (let attempt = 0; attempt < 2; attempt++) {
-    // Unheld fast path: a plain non-force create wins or is rejected non-ff.
-    const create = tryPush(mainDir, [`${sha}:${ref}`]);
-    if (create.won) return win({ won: true, sha });
-    if (create.error) return { won: false, error: true, stderr: create.stderr };
-
-    // plan 3756 review round 4: ask about THIS ref only. The dual-namespace fallback belongs in
-    // the legacy pre-check above, not here — round 3 read the fallback holder and skipped the
-    // round whenever it came from the retired ref, which meant a STALE legacy lock plus a
-    // released husk on the new ref looped until the retry budget ran out and reported "locking
-    // unavailable" forever. The husk must stay reclaimable regardless of what the retired ref says.
-    const holder = readLockHolder(mainDir, ref, { fallback: false });
-    if (!holder) {
-      // plan 3756: distinguish "the ref is gone" from "the ref is a RELEASED husk". A released
-      // lock keeps its ref, so the create above is rejected non-ff forever and the retry loop
-      // would fall through to "locking unavailable" on every single sweep — the lock would
-      // work exactly once in the repo's lifetime. Fast-forward over the husk instead, pinned to
-      // its sha so a rival that re-took the lock in the window still wins.
-      const husk = readLockTip(mainDir, ref);
-      if (husk && isLockReleaseMessage(husk.body)) {
-        const overHusk = commitOnEmptyTree((args, input) => git(mainDir, args, { input }), {
-          parent: husk.sha,
-          message: message,
-        });
-        const took = tryPush(mainDir, [`${overHusk}:${ref}`]);
-        if (took.won) return win({ won: true, sha: overHusk });
-        if (took.error) return { won: false, error: true, stderr: took.stderr };
-        continue; // a rival got there first — re-judge on the next round
-      }
-      // Rejected create but no ref visible at all: the holder released in the window between
-      // our push and this read → loop for one clean retry. If the SECOND round lands here too,
-      // fall out of the loop: a create rejected while the ref is absent is by definition
-      // NOT contention (see the infra classification below).
-      continue;
-    }
-    if (!isStale(holder.started, ttlMinutes, nowMs)) {
-      // plan 4083: a live holder whose token equals OUR OWN is not a sibling — it is a
-      // hidden or lost result from an acquire this same identity already won (the
-      // 2026-09-20 incident shape). Answer with a win, not busy, so a re-run acquire is
-      // idempotent instead of self-deadlocking for the rest of the TTL. The sha handed
-      // back is the HELD lock's sha (not our throwaway `sha` above, which never got
-      // pushed), so a later `release --sha` targets the ref's real tip. `ownToken &&`
-      // guards a legacy (token-less) holder, whose `token` parses to `null` and must
-      // never equal a falsy ownToken either.
-      if (ownToken && holder.token === ownToken) {
-        return win({ won: true, reacquired: true, sha: holder.sha });
-      }
-      return { won: false, busy: true, holder };
-    }
-
-    // Stale (a crashed sweep) → CAS takeover: land ONLY if the ref still points at the
-    // stale sha. Two simultaneous takeovers resolve to one winner; the loser sees the
-    // rejection ("stale info" → lost) and re-reads the now-fresh holder.
-    const takeover = tryPush(mainDir, [`--force-with-lease=${ref}:${holder.sha}`, `${sha}:${ref}`]);
-    if (takeover.won) return win({ won: true, sha, tookOverFrom: holder });
-    if (takeover.error) return { won: false, error: true, stderr: takeover.stderr };
-    return { won: false, busy: true, holder: readLockHolder(mainDir, ref) };
-  }
-
-  // Both create pushes were rejected while ls-remote showed the ref ABSENT both times.
-  // Genuine contention needs the ref to exist at both push instants yet vanish for both
-  // reads — vanishingly unlikely; the real-world cause is a remote that refuses
-  // coord-ref creates without a per-ref permission message (a proxy 403 variant). Treat
-  // as locking-unavailable (exit 4 → the sweep proceeds unlocked, review 1915 F0), which
-  // also degrades gracefully if the unlikely race DID happen.
-  return {
-    won: false,
-    error: true,
-    stderr:
-      `create push to ${ref} rejected twice while ls-remote shows the ref absent — ` +
-      `the remote refuses coord-ref creates (proxy sandbox without the configured PAT?), not lock contention.`,
+  const plansOnly = (xs) => xs.filter((s) => s !== SPEC_LOCK_UPKEEP).sort(bySubject);
+  const result = {
+    run,
+    taken: plansOnly(taken),
+    reacquired: plansOnly(reacquired),
+    heldByOthers: plansOnly([...others.keys()]).map((s) => holderBrief(s, others.get(s))),
+    tookOver: tookOver.filter((x) => x.id !== SPEC_LOCK_UPKEEP),
   };
+  if (wanted.includes(SPEC_LOCK_UPKEEP)) {
+    if (taken.includes(SPEC_LOCK_UPKEEP)) result.upkeep = { taken: true };
+    else if (reacquired.includes(SPEC_LOCK_UPKEEP))
+      result.upkeep = { taken: true, reacquired: true };
+    else if (others.has(SPEC_LOCK_UPKEEP)) {
+      const { id: _id, ...heldBy } = holderBrief(SPEC_LOCK_UPKEEP, others.get(SPEC_LOCK_UPKEEP));
+      result.upkeep = { taken: false, heldBy };
+    } else result.upkeep = { taken: false };
+  }
+  if (unavailable) {
+    // Exit 4: the pass writes `Lock: unlocked` only for plans the run holds no lock on, and the
+    // dispatch guard denies `unlocked` on a live lock of any run (plan 7009). Release, best
+    // effort, exactly what THIS call took; a lock the run already held (`reacquired`) stays, and
+    // so does a win whose release failed (`rollbackFailed`): the pass writes `Lock: run=<run>`
+    // for both. A win another run took over before the roll-back is `lost` (its release answered
+    // notHolder; review 7009 e488c1): this run holds no lock on it. The answer always carries
+    // `run`, `reacquired`, `rollbackFailed` and `lost`.
+    const rolledBack = [];
+    const rollbackFailed = [];
+    const lost = [];
+    if (taken.length) {
+      let rb;
+      try {
+        rb = releaseLocks(mainDir, { run, subjects: taken, host, gitImpl });
+      } catch {
+        rb = { released: [] };
+      }
+      const freed = new Set([...(rb.released ?? []), ...(rb.absent ?? [])]);
+      const others = new Set((rb.notHolder ?? []).map((h) => h.id));
+      for (const s of taken) {
+        (freed.has(s) ? rolledBack : others.has(s) ? lost : rollbackFailed).push(s);
+      }
+    }
+    result.taken = [];
+    result.tookOver = [];
+    if (result.upkeep?.taken && !result.upkeep.reacquired) result.upkeep = { taken: false };
+    result.rolledBack = rolledBack.sort(bySubject);
+    result.rollbackFailed = rollbackFailed.sort(bySubject);
+    result.lost = lost.sort(bySubject);
+    Object.assign(result, { unavailable: true, stderr: unavailable });
+  }
+  return result;
 }
+
+// --- renew -----------------------------------------------------------------------
 
 /**
- * Release the lock — owner-checked unless `force`. Never throws contention; returns:
- *   { released: true }                — our lock deleted
- *   { released: false, absent: true } — already gone (idempotent success)
- *   { released: false, notHolder: true, holder } — someone else holds it; left intact
- *   { released: false, error: true, stderr }     — push infra failure
- *
- * `token` overrides holder-identity resolution (tests; a caller that already knows its
- * own token) — omit it to use resolveOwnToken(mainDir)'s env-then-file default.
+ * Renew every live lock of `run` in one atomic push (plan 7009 Design 3): a new lock commit over
+ * each tip with a fresh start, the holder's own account and TTL (or `ttlMinutes` when given).
+ * A lock of the run that is stale, or that another run took in the window, is `lost`.
+ * Returns { run, renewed, lost, unavailable?, stderr? }; ids include 'upkeep' when it is the run's.
  */
-export function releaseLock(mainDir, { sha, ref = LOCK_REF, force = false, token } = {}) {
-  const holder = readLockHolder(mainDir, ref);
-  if (!holder) return { released: false, absent: true };
-  // plan 3756 review: act on the ref that ANSWERED, not the one we asked about. readLockHolder
-  // falls back to the retired namespace, so asking about the default ref can return a LEGACY
-  // holder — and releasing that with the new ref's name and strategy would append a marker to
-  // the wrong ref while the real lock stayed held.
-  ref = holder.ref ?? ref;
-  if (!force) {
-    if (sha) {
-      // Unchanged CAS path: the acquire sha in hand is the ground truth, token or not.
-      if (holder.sha !== sha) return { released: false, notHolder: true, holder };
-    } else {
-      // plan 4083: the incident session had no sha to pass (it never saw its own acquire
-      // output) — a second identity path lets it release anyway, gated on holder identity
-      // instead of the sha it never had. No token resolvable (env unset AND the file lane
-      // is closed, e.g. on the shared main checkout) degrades to today's throw; a token
-      // that resolves but does not match the holder degrades to today's notHolder refusal.
-      const ownToken = token !== undefined ? token : resolveOwnToken(mainDir).token;
-      if (!ownToken)
-        throw new Error('spec-sweep-lock: release needs --sha <acquire sha> (or --force)');
-      if (holder.token !== ownToken) return { released: false, notHolder: true, holder };
-      // else: our own token matches the live holder — fall through to the release write.
+export function renewLocks(
+  mainDir,
+  { run, ttlMinutes, nowMs = Date.now(), host = hostname(), gitImpl },
+) {
+  if (!run || !RUN_ID_RX.test(run)) throw new Error('renewLocks needs a valid run id');
+  const renewed = [];
+  const lost = [];
+  let unavailable = null;
+  const all = readAllLockTips(mainDir, { gitImpl });
+  let pending = [];
+  for (const [s, tip] of all) {
+    const j = judgeTip(tip, { run, nowMs });
+    if (j.state === 'mine') pending.push(s);
+    else if (j.state === 'stale' && j.holder?.run === run) lost.push(s);
+  }
+  let tips = all;
+  for (let round = 0; round < ACQUIRE_ROUNDS && pending.length; round++) {
+    if (round > 0) tips = readLockTips(mainDir, pending, { gitImpl });
+    const live = [];
+    for (const s of pending) {
+      const j = judgeTip(tips.get(s) ?? null, { run, nowMs });
+      if (j.state === 'mine') live.push({ s, j });
+      else lost.push(s);
     }
+    pending = [];
+    if (live.length === 0) break;
+    const outcome = pushLeasesAtomic(mainDir, {
+      gitImpl,
+      leases: live.map(({ s, j }) => ({
+        ref: specLockRef(s),
+        parent: j.parent,
+        message: buildLockMessage({
+          subject: s,
+          run,
+          account: j.holder.account,
+          startedAt: new Date(nowMs).toISOString(),
+          host,
+          ttlMinutes: ttlMinutes ?? holderTtlMinutes(j.holder),
+        }),
+      })),
+    });
+    outcome.results.forEach((r, i) => {
+      const v = pushVerdict(r, outcome);
+      if (v === 'won') renewed.push(live[i].s);
+      else if (v === 'retry') pending.push(live[i].s);
+      else unavailable ??= r.stderr || outcome.stderr || `push refused (${r.reason})`;
+    });
+    if (unavailable) break;
   }
-  // plan 3756: release the ref the way ITS OWN namespace expects. A branch-shaped lock is
-  // released by appending a marker, because the sandbox proxy refuses deletes outright — which
-  // is the whole reason this lock moved namespaces. A pre-flip `refs/coord/*` lock is still
-  // deleted, since a marker there would read as a live holder to any pre-flip sweep.
-  //
-  // Either way the CAS survives: the delete is lease-pinned, and the marker is PARENTED on the
-  // sha we just read, so it fast-forwards only while the ref still points at our lock. An
-  // expired holder returning late can never clobber its successor.
-  if (releaseStrategyFor(ref) === 'delete') {
-    const del = tryPush(mainDir, [`--force-with-lease=${ref}:${holder.sha}`, `:${ref}`]);
-    if (del.won) return { released: true };
-    if (del.error) return { released: false, error: true, stderr: del.stderr };
-    return { released: false, notHolder: true, holder: readLockHolder(mainDir, ref) };
-  }
-  const marker = buildLockReleaseMessage({ host: hostname(), iso: new Date().toISOString() });
-  const tomb = commitOnEmptyTree((args, input) => git(mainDir, args, { input }), {
-    parent: holder.sha,
-    message: marker,
-  });
-  const rel = tryPush(mainDir, [`${tomb}:${ref}`]);
-  if (rel.won) return { released: true };
-  if (rel.error) return { released: false, error: true, stderr: rel.stderr };
-  return { released: false, notHolder: true, holder: readLockHolder(mainDir, ref) };
+  lost.push(...pending); // churned through every round: not renewed
+  const result = {
+    run,
+    renewed: renewed.sort(bySubject),
+    lost: [...new Set(lost)].sort(bySubject),
+  };
+  if (unavailable) Object.assign(result, { unavailable: true, stderr: unavailable });
+  return result;
 }
 
-/** Read-only status: { held: false } | { held: true, sha, account, started, host, ageMinutes, stale } */
-export function lockStatus(
+// --- release ---------------------------------------------------------------------
+
+/**
+ * Release locks (plan 7009 Design 3). `subjects` given: those subjects; else every lock of `run`
+ * (live or stale). A subject whose ref is absent or released is `absent`; another run's lock is
+ * `notHolder` and left intact unless `force`. Each release marker is parented on the holder it
+ * releases, all in one atomic push; contention re-reads and re-judges up to ACQUIRE_ROUNDS.
+ * Returns { run, released, absent, notHolder, unavailable?, stderr? } (ids include 'upkeep').
+ */
+export function releaseLocks(
   mainDir,
-  { ttlMinutes = DEFAULT_TTL_MINUTES, ref = LOCK_REF, nowMs = Date.now() } = {},
+  { run = null, subjects, force = false, host = hostname(), gitImpl } = {},
 ) {
-  const holder = readLockHolder(mainDir, ref);
-  if (!holder) return { held: false };
-  const t = Date.parse(holder.started ?? '');
-  return {
-    held: true,
-    ...holder,
-    ageMinutes: Number.isNaN(t) ? null : Math.round((nowMs - t) / 60_000),
-    stale: isStale(holder.started, ttlMinutes, nowMs),
+  if (!force && (!run || !RUN_ID_RX.test(run))) {
+    throw new Error('releaseLocks needs a valid run id (or force with named subjects)');
+  }
+  if (force && !subjects?.length) throw new Error('a forced release names its subjects');
+  const released = [];
+  const absent = [];
+  const notHolder = new Map();
+  let unavailable = null;
+  let tips;
+  let pending;
+  if (subjects?.length) {
+    pending = [...new Set(subjects)];
+    tips = readLockTips(mainDir, pending, { gitImpl });
+  } else {
+    tips = readAllLockTips(mainDir, { gitImpl });
+    pending = [...tips.keys()].filter((s) => parseLockMessage(tips.get(s)?.body)?.run === run);
+  }
+  for (let round = 0; round < ACQUIRE_ROUNDS && pending.length; round++) {
+    if (round > 0) tips = readLockTips(mainDir, pending, { gitImpl });
+    const go = [];
+    for (const s of pending) {
+      const tip = tips.get(s) ?? null;
+      notHolder.delete(s);
+      if (!tip || isLockReleaseMessage(tip.body)) {
+        absent.push(s);
+        continue;
+      }
+      const h = parseLockMessage(tip.body);
+      if (force || (h && h.run === run)) go.push({ s, tip, holderRun: h?.run ?? 'unknown' });
+      else notHolder.set(s, h);
+    }
+    pending = [];
+    if (go.length === 0) break;
+    const outcome = pushLeasesAtomic(mainDir, {
+      gitImpl,
+      leases: go.map(({ s, tip, holderRun }) => ({
+        ref: specLockRef(s),
+        parent: tip.sha,
+        message: buildLockReleaseMessage({
+          subject: s,
+          run: holderRun,
+          host,
+          iso: new Date().toISOString(),
+        }),
+      })),
+    });
+    outcome.results.forEach((r, i) => {
+      const v = pushVerdict(r, outcome);
+      if (v === 'won') released.push(go[i].s);
+      else if (v === 'retry') pending.push(go[i].s);
+      else unavailable ??= r.stderr || outcome.stderr || `push refused (${r.reason})`;
+    });
+    if (unavailable) break;
+  }
+  // Churned through every round: report what holds each ref now, never a guess.
+  if (pending.length && !unavailable) {
+    const now = readLockTips(mainDir, pending, { gitImpl });
+    for (const s of pending) {
+      const tip = now.get(s);
+      if (!tip || isLockReleaseMessage(tip.body)) absent.push(s);
+      else notHolder.set(s, parseLockMessage(tip.body));
+    }
+  }
+  const result = {
+    run,
+    released: released.sort(bySubject),
+    absent: [...new Set(absent)].sort(bySubject),
+    notHolder: [...notHolder.keys()].sort(bySubject).map((s) => holderBrief(s, notHolder.get(s))),
   };
+  if (unavailable) Object.assign(result, { unavailable: true, stderr: unavailable });
+  return result;
+}
+
+// --- status ----------------------------------------------------------------------
+
+/**
+ * Read-only: every lock (live and stale; released refs are free and not listed), grouped by run.
+ * `subjects` limits the read to those refs; else the whole prefix. → { runs: { <run>: [{ id,
+ * account, started, host, ttlMinutes, ageMinutes, stale }] } } (a corrupt tip lists under
+ * 'unknown', stale).
+ */
+export function lockStatus(mainDir, { subjects, nowMs = Date.now(), gitImpl } = {}) {
+  const tips = subjects?.length
+    ? readLockTips(mainDir, subjects, { gitImpl })
+    : readAllLockTips(mainDir, { gitImpl });
+  const runs = {};
+  for (const s of [...tips.keys()].sort(bySubject)) {
+    const tip = tips.get(s);
+    if (!tip || isLockReleaseMessage(tip.body)) continue;
+    const h = parseLockMessage(tip.body);
+    const ttlMinutes = holderTtlMinutes(h);
+    const t = Date.parse(h?.started ?? '');
+    (runs[h?.run ?? 'unknown'] ??= []).push({
+      id: s,
+      account: h?.account ?? null,
+      started: h?.started ?? null,
+      host: h?.host ?? null,
+      ttlMinutes,
+      ageMinutes: Number.isNaN(t) ? null : Math.round((nowMs - t) / 60_000),
+      stale: isStale(h?.started, ttlMinutes, nowMs),
+    });
+  }
+  return { runs };
 }
 
 // --- CLI -------------------------------------------------------------------------
 
-export function main() {
+// Operator instruction 2026-12-07 (plan 7587).
+export const SPEC_PASS_ONE_CATEGORY_CAP = 8;
+export const SPEC_PASS_MIXED_CAP = 4;
+
+export function pickSpecPassSet(candidates, held) {
+  // A missing category gives that plan its own group.
+  const groupOf = ({ id, category }) => category ?? id;
+  const groups = new Map();
+  for (const plan of candidates) {
+    const key = groupOf(plan);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(plan.id);
+  }
+  const ranked = [...groups.values()];
+  for (const ids of ranked) ids.sort(bySubject);
+  ranked.sort((a, b) => b.length - a.length || bySubject(a[0], b[0]));
+
+  const heldGroups = new Set(held.map(groupOf));
+  let lead;
+  if (heldGroups.size === 0) lead = ranked[0];
+  if (heldGroups.size === 1) lead = groups.get(groupOf(held[0]));
+  const leadIds = lead ?? [];
+  if (heldGroups.size <= 1 && held.length + leadIds.length >= SPEC_PASS_MIXED_CAP) {
+    return { take: leadIds.slice(0, Math.max(0, SPEC_PASS_ONE_CATEGORY_CAP - held.length)) };
+  }
+  const ordered = [...leadIds, ...ranked.filter((group) => group !== lead).flat()];
+  return { take: ordered.slice(0, Math.max(0, SPEC_PASS_MIXED_CAP - held.length)) };
+}
+
+// plan 7009 S9: the pending-approval plans a spec pass is owed, from the plan store, imported
+// lazily. Owed = the board's spec-review gate answers non-null
+// (build-index-lib specReviewGateCode: 'stub' or 'provenance'; plan 7009 review round 3).
+// `readSnapshot` is the test seam for plan-store-ref's readPlanSnapshot. → plan ids.
+export async function listPendingStubs(mainDir, { readSnapshot } = {}) {
+  const read = readSnapshot ?? (await import('./plan-store-ref.mjs')).readPlanSnapshot;
+  const { specReviewGateCode } = await import('./build-index-lib.mjs');
+  const scalar = (r, key) => String(r.metadata?.[key] ?? '').trim();
+  return read(mainDir)
+    .listPlans({ status: 'pending-approval', includeText: false })
+    .filter(
+      (r) =>
+        specReviewGateCode(
+          scalar(r, 'stage'),
+          scalar(r, 'specReview'),
+          scalar(r, 'specReviewBy'),
+        ) !== null,
+    )
+    .map((r) => r.id);
+}
+
+/**
+ * The CLI. `argv` is the argument list after the script path. Options are test seams: `env`
+ * (session identity, COORD_ACCOUNT), `mainDir` (else resolveMain()), `gitImpl` (ref-lease's
+ * seam), `nowMs`, `readPlanSnapshot` (plan-store-ref's reader), `out` / `err`
+ * (line writers).
+ * Returns the exit code.
+ */
+export async function main(argv = process.argv.slice(2), opts = {}) {
+  const err = opts.err ?? ((s) => console.error(s));
   try {
-    return runCli();
+    return await runCli(argv, { ...opts, err });
   } catch (e) {
-    console.error('spec-sweep-lock:', e.message);
+    err(`spec-sweep-lock: ${e.message}`);
     return 2;
   }
 }
 
-function runCli() {
-  const { cmd, flags } = parseFlags(process.argv.slice(2), {
+async function runCli(argv, opts) {
+  const { env = process.env, gitImpl, nowMs = Date.now(), err } = opts;
+  const out = opts.out ?? ((s) => console.log(s));
+  const { cmd, flags, positionals } = parseFlags(argv, {
     label: 'spec-sweep-lock',
     subcommand: true,
-    value: ['account', 'ttl-minutes', 'sha', 'ref'],
-    boolean: ['force'],
+    value: ['plans', 'run', 'ttl-minutes', 'account', 'sha', 'ref'],
+    boolean: ['pending', 'upkeep', 'force', 'fold'],
   });
-  const mainDir = resolveMain();
-  const ref = flags.ref || LOCK_REF;
-  const ttlMinutes = flags['ttl-minutes'] ? Number(flags['ttl-minutes']) : DEFAULT_TTL_MINUTES;
-  // Floor of 5: a tiny TTL on the REAL ref makes every sibling's fresh lock look stale
-  // and defeats the mutex outright (review 1915 F4). Tests that need sub-minute TTLs
-  // drive acquireLock() directly — the CLI never legitimately does.
-  if (!Number.isFinite(ttlMinutes) || ttlMinutes < 5) {
-    console.error(
-      `spec-sweep-lock: invalid --ttl-minutes "${flags['ttl-minutes']}" (must be a number ≥ 5)`,
-    );
+  const usage = (what) => {
+    err(`spec-sweep-lock: ${what}`);
     return 2;
+  };
+  const oldShape = () => usage(PER_PLAN_FORM);
+  if (flags.sha !== undefined || flags.ref !== undefined) return oldShape();
+  if (positionals?.length)
+    return usage(`unexpected argument "${positionals[0]}"; ${PER_PLAN_FORM}`);
+  if (!['acquire', 'renew', 'release', 'status'].includes(cmd)) {
+    return usage('unknown command (use acquire | renew | release | status)');
   }
+  if (flags.fold && (cmd !== 'acquire' || flags.plans === undefined || flags.pending)) {
+    return usage('--fold requires acquire --plans and cannot be used with --pending');
+  }
+  if (cmd === 'acquire' && flags.plans === undefined && !flags.pending && !flags.upkeep) {
+    return oldShape();
+  }
+  if (cmd === 'renew' && flags.plans !== undefined) return oldShape();
+
+  let ttlMinutes;
+  if (flags['ttl-minutes'] !== undefined) {
+    ttlMinutes = Number(flags['ttl-minutes']);
+    // No floor (plan 5741 task 5): the TTL is the HOLDER's own, so a small one can only make the
+    // caller's own lock expire early, never a sibling's look stale.
+    if (!Number.isFinite(ttlMinutes) || ttlMinutes <= 0) {
+      return usage(`invalid --ttl-minutes "${flags['ttl-minutes']}" (must be a number > 0)`);
+    }
+  }
+  const plans = flags.plans !== undefined ? parsePlanList(flags.plans) : null;
+  if (plans && flags.pending) return usage('--plans and --pending are alternatives; give one');
+  const named = [...(plans ?? []), ...(flags.upkeep ? [SPEC_LOCK_UPKEEP] : [])];
+  const mainDir = opts.mainDir ?? resolveMain();
+  const emit = (obj) => out(JSON.stringify(obj));
 
   if (cmd === 'acquire') {
-    const r = acquireLock(mainDir, { account: flags.account, ttlMinutes, ref });
-    if (r.won) {
-      console.error(
-        `spec-sweep-lock: ACQUIRED ${ref} (sha ${r.sha.slice(0, 8)})` +
-          (r.reacquired
-            ? ' — re-acquired our OWN already-held lock (idempotent; not a sibling)'
-            : r.tookOverFrom
-              ? ` — took over a STALE lock from ${r.tookOverFrom.account ?? 'unknown'} (started ${r.tookOverFrom.started ?? '?'})`
-              : ''),
-      );
-      console.log(JSON.stringify(r));
-      return 0;
+    const { run } = resolveRunId({ run: flags.run, env });
+    const readSnapshot = async () => {
+      const read = opts.readPlanSnapshot ?? (await import('./plan-store-ref.mjs')).readPlanSnapshot;
+      return read(mainDir);
+    };
+    let snapshot;
+    let requested = plans ?? [];
+    if (flags.pending) {
+      snapshot = await readSnapshot();
+      const stubs = await listPendingStubs(mainDir, { readSnapshot: () => snapshot });
+      const ids = stubs.map((x) => canonicalPlanId(x)).filter((x) => x && x !== '0');
+      requested = [...new Set(ids)];
     }
-    if (r.busy) {
-      const h = r.holder || {};
-      console.error(
-        `SPEC-SWEEP: skipped, lock held by ${h.account ?? 'unknown'} since ${h.started ?? '?'} — a sibling sweep is running this cycle.`,
+
+    let subjects = [...requested, ...(flags.upkeep ? [SPEC_LOCK_UPKEEP] : [])];
+    const heldByOthers = new Map();
+    const planAcquire = Boolean(flags.pending || plans);
+    let deferred = [];
+    if (planAcquire && !flags.fold) {
+      const wanted = new Set(requested);
+      const held = new Set();
+      const { runs } = lockStatus(mainDir, { nowMs, gitImpl });
+      for (const [holderRun, locks] of Object.entries(runs)) {
+        for (const lock of locks) {
+          if (lock.stale || lock.id === SPEC_LOCK_UPKEEP) continue;
+          if (holderRun === run) held.add(lock.id);
+          else if (wanted.has(lock.id)) {
+            heldByOthers.set(lock.id, holderBrief(lock.id, { ...lock, run: holderRun }));
+          }
+        }
+      }
+
+      const candidates = requested.filter((id) => !held.has(id) && !heldByOthers.has(id));
+      let take = candidates;
+      if (held.size + candidates.length > SPEC_PASS_MIXED_CAP) {
+        snapshot ??= await readSnapshot();
+        const { planCategoryOf } = await import('./build-index-lib.mjs');
+        const { loadCoordConfig } = await import('./coord-config.mjs');
+        const { allowlist } = loadCoordConfig(mainDir).planCategories;
+        const basenames = new Map(
+          snapshot
+            .listPlans({ includeText: false })
+            .map((record) => [canonicalPlanId(record.id), record.basename]),
+        );
+        const classify = (id) => {
+          const category = planCategoryOf(basenames.get(id));
+          return {
+            id,
+            category: allowlist.length && !allowlist.includes(category) ? null : category,
+          };
+        };
+        ({ take } = pickSpecPassSet(candidates.map(classify), [...held].map(classify)));
+      }
+      const picked = new Set(take);
+      deferred = candidates.filter((id) => !picked.has(id)).sort(bySubject);
+      if (deferred.length && take.length === 0) {
+        err(`spec-sweep-lock: run ${run} holds ${held.size} plans; ${deferred.length} deferred`);
+      }
+      subjects = [...take, ...requested.filter((id) => held.has(id))];
+      if (flags.upkeep) subjects.push(SPEC_LOCK_UPKEEP);
+    }
+    if (requested.length === 0 && !flags.upkeep) {
+      err('spec-sweep-lock: nothing to acquire (no pending-approval stub)');
+    }
+    const r = acquireLocks(mainDir, {
+      subjects,
+      run,
+      account: flags.account || env.COORD_ACCOUNT || hostname(),
+      ttlMinutes: ttlMinutes ?? DEFAULT_TTL_MINUTES,
+      nowMs,
+      wholePrefix: false,
+      gitImpl,
+    });
+    const { stderr, unavailable, tookOver, ...shown } = r;
+    if (tookOver.length) {
+      err(`spec-sweep-lock: took over stale lock(s) ${tookOver.map((x) => x.id).join(',')}`);
+    }
+    for (const h of r.heldByOthers) heldByOthers.set(h.id, h);
+    shown.heldByOthers = [...heldByOthers.values()].sort((a, b) => bySubject(a.id, b.id));
+    if (planAcquire) shown.deferred = deferred;
+    for (const h of shown.heldByOthers) {
+      err(
+        `spec-sweep-lock: plan ${h.id} is held by run ${h.run} (${h.account}, since ${h.started})`,
       );
-      console.log(JSON.stringify(r));
+    }
+    if (unavailable) {
+      const held = [...r.reacquired, ...r.rollbackFailed];
+      err(
+        'spec-sweep-lock: locking UNAVAILABLE (a push failed for a non-contention reason, likely ' +
+          'a proxy-only sandbox without the configured PAT). Proceed UNLOCKED and say so' +
+          (held.length
+            ? `; this run still holds ${held.join(',')}, so those briefs say Lock: run=${run}`
+            : '') +
+          `.\n${stderr}`,
+      );
+      emit({ ...shown, unavailable: true });
+      return 4;
+    }
+    emit(shown);
+    const any = r.taken.length + r.reacquired.length > 0 || r.upkeep?.taken === true;
+    return any ? 0 : 3;
+  }
+
+  if (cmd === 'renew') {
+    if (flags.run === undefined) return usage(`renew needs --run <id>; ${PER_PLAN_FORM}`);
+    const { run } = resolveRunId({ run: flags.run, env });
+    const r = renewLocks(mainDir, { run, ttlMinutes, nowMs, gitImpl });
+    const { stderr, unavailable, ...shown } = r;
+    if (r.lost.length) err(`spec-sweep-lock: run ${run} no longer holds ${r.lost.join(',')}`);
+    if (unavailable) {
+      err(`spec-sweep-lock: renew push failed:\n${stderr}`);
+      emit({ ...shown, unavailable: true });
+      return 4;
+    }
+    emit(shown);
+    if (r.renewed.length === 0) {
+      err(`spec-sweep-lock: run ${run} holds no live lock; run acquire once`);
       return 3;
     }
-    console.error(
-      `spec-sweep-lock: locking UNAVAILABLE (push to ${ref} failed for a non-contention reason — ` +
-        `likely a proxy-only sandbox without the configured PAT). Proceed UNLOCKED and say so in the summary.\n${r.stderr}`,
-    );
-    console.log(JSON.stringify({ won: false, error: true }));
-    return 4;
-  }
-
-  if (cmd === 'release') {
-    const r = releaseLock(mainDir, { sha: flags.sha, ref, force: flags.force === true });
-    if (r.released) console.error(`spec-sweep-lock: released ${ref}`);
-    else if (r.absent) console.error(`spec-sweep-lock: ${ref} already absent — nothing to release`);
-    else if (r.notHolder)
-      console.error(
-        `spec-sweep-lock: NOT released — ${ref} is held by ${r.holder?.account ?? 'unknown'} ` +
-          `(sha ${r.holder?.sha?.slice(0, 8) ?? '?'}), ` +
-          (flags.sha
-            ? `not by --sha ${String(flags.sha).slice(0, 8)}`
-            : 'not by our own holder-identity token') +
-          '; left intact.',
-      );
-    else console.error(`spec-sweep-lock: release push failed:\n${r.stderr}`);
-    console.log(JSON.stringify(r));
-    // Idempotent by design: absent/not-holder are clean outcomes for an ending sweep.
-    // Only a real push-infra failure is worth a nonzero exit (the prompt just logs it).
-    return r.error ? 4 : 0;
-  }
-
-  if (cmd === 'status') {
-    console.log(JSON.stringify(lockStatus(mainDir, { ttlMinutes, ref })));
     return 0;
   }
 
-  console.error('spec-sweep-lock: unknown command (use acquire | release | status)');
-  return 2;
+  if (cmd === 'release') {
+    if (flags.force && named.length === 0) {
+      return usage('release --force names its locks (--plans <ids> and/or --upkeep)');
+    }
+    if (!flags.force && flags.run === undefined) {
+      return usage(`release needs --run <id> (or --plans <ids> --force); ${PER_PLAN_FORM}`);
+    }
+    const run = flags.run !== undefined ? resolveRunId({ run: flags.run, env }).run : null;
+    const r = releaseLocks(mainDir, {
+      run,
+      subjects: named.length ? named : undefined,
+      force: flags.force === true,
+      gitImpl,
+    });
+    const { stderr, unavailable, ...shown } = r;
+    for (const h of r.notHolder) {
+      err(`spec-sweep-lock: NOT released ${h.id}: held by run ${h.run}, not ${run}; left intact`);
+    }
+    if (unavailable) {
+      err(`spec-sweep-lock: release push failed:\n${stderr}`);
+      emit({ ...shown, unavailable: true });
+      return 4;
+    }
+    emit(shown);
+    return 0;
+  }
+
+  // status
+  const { run } = resolveRunId({ run: flags.run, env, random: false });
+  emit({
+    run,
+    ...lockStatus(mainDir, { subjects: named.length ? named : undefined, nowMs, gitImpl }),
+  });
+  return 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  process.exit(main());
+  process.exitCode = await main(process.argv.slice(2));
 }

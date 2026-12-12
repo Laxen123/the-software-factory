@@ -102,7 +102,7 @@ const VALUE_OPTS = new Set([
 //                    --all/--mirror) — its target depends on that process's OWN repo/HEAD,
 //                    which a command line cannot reveal. Reported separately, never silently
 //                    dropped: `git push origin HEAD:master` is a real production shape here
-//                    (the land spine, branch-hygiene.md), and the incident's whole lesson is
+//                    (the land spine, docs/coord/land-spine.md), and the incident's whole lesson is
 //                    that an invisible live push gets duplicated.
 //   'other'          explicit refspec(s) present, none naming the branch
 // Substring matching is NOT enough (first-review finding): `worktree-2731-x` must not match a

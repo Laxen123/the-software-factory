@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,7 @@ import {
   simulateLoop,
   assertJournalConsistent,
 } from './orchestrate-dryrun.mjs';
+import { makeIsolatedRepo, seedPlanStore } from '../test-helpers/isolated-plan-repo.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
 const mkdtempSync = trackedMkdtempSync();
@@ -22,10 +23,7 @@ const mkdtempSync = trackedMkdtempSync();
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ORCHESTRATE_DRYRUN = join(HERE, 'orchestrate-dryrun.mjs');
 
-// Invoke the real CLI against a throwaway fake "main" checkout (COORD_MAIN_DIR overrides
-// resolveMain() unconditionally — coord-git.mjs's plan-971 escape hatch — so this never touches
-// the real shared repo, and a nonexistent `<dir>/docs/superpowers/plans/ready` is fine: `source:
-// 'tree'` degrades an absent readyDir to an empty metas array rather than throwing).
+// Point the CLI at the fixture checkout with the resolveMain override.
 function runOrchestrateDryrun(extraArgs, { coordMainDir }) {
   try {
     const stdout = execFileSync(process.execPath, [ORCHESTRATE_DRYRUN, ...extraArgs], {
@@ -208,32 +206,38 @@ test('assertJournalConsistent catches a plan in two terminal buckets', () => {
   assert.ok(check.errors.some((e) => /two terminal buckets/.test(e)));
 });
 
-// ── plan 3816 fix round (review Fix 4): bare `--ready` (no value) pre-existing crash ──────────
-// `parseDryrunFlags` renders a valueless `--ready` (nothing follows it, or the next token is
-// itself a `--flag`) as boolean `true`. Before this fix, `repoRoot = flags.ready ? null :
-// resolveMain()` set `repoRoot` to `null` for THAT shape too (not just an explicit `--ready
-// <path>`), so joining that null repoRoot into the real ready-dir path threw
-// `ERR_INVALID_ARG_TYPE` before selection ever ran — the documented invocation
-// `node scripts/orchestrate-dryrun.mjs --ready` died immediately. Confirmed pre-existing; fixed
-// because it is one line, in a file this plan already touches, and rides this land.
-
-test('CLI: a bare `--ready` (no value) crashes on current-behavior fixtures with ERR_INVALID_ARG_TYPE — RED before the fix, GREEN after', () => {
-  const tmpRepo = mkdtempSync(join(tmpdir(), 'orch-dryrun-bare-ready-'));
-  const journalPath = join(tmpRepo, 'dryrun-journal.json');
+test('CLI: a bare --ready selects the same store plans as the flagless call', () => {
+  const repo = makeIsolatedRepo({
+    prefix: 'orch-dryrun-bare-ready-',
+    basename: '7000-Coord-x.md',
+    body: '---\nstage: specced\npriority: high\n---\n# Fixture\n',
+  });
   try {
-    const res = runOrchestrateDryrun(
-      ['--ready', '--journal', journalPath, '--cache', join(tmpRepo, 'no-such-cache.json')],
-      { coordMainDir: tmpRepo },
+    seedPlanStore(repo.dir);
+    rmSync(join(repo.dir, repo.srcRel));
+    const cache = join(repo.dir, 'no-such-cache.json');
+    const journals = [join(repo.dir, 'flagless.json'), join(repo.dir, 'bare.json')];
+    const normal = runOrchestrateDryrun(
+      ['--journal', journals[0], '--cache', cache, '--stop-after', '1'],
+      {
+        coordMainDir: repo.dir,
+      },
     );
-    // GREEN: exits 0, prints a parseable report, and never touched a real repo (COORD_MAIN_DIR
-    // pointed it at an empty throwaway dir, so `source: 'tree'` finds no ready/ and reports 0
-    // eligible candidates — the crash-fix acceptance is "it runs at all", not any particular
-    // count).
-    assert.equal(res.code, 0, `expected exit 0; stderr=${res.stderr ?? ''}`);
-    assert.ok(res.json, `expected parseable JSON on stdout; stdout=${res.stdout}`);
-    assert.equal(res.json.eligibleCount, 0);
+    const bare = runOrchestrateDryrun(
+      ['--ready', '--journal', journals[1], '--cache', cache, '--stop-after', '1'],
+      {
+        coordMainDir: repo.dir,
+      },
+    );
+    assert.equal(normal.code, 0, normal.stderr);
+    assert.equal(bare.code, 0, bare.stderr);
+    assert.equal(normal.json.eligibleCount, 1);
+    assert.equal(bare.json.eligibleCount, 1);
+    const landed = (path) => JSON.parse(readFileSync(path, 'utf8')).plans_landed.map((p) => p.slug);
+    assert.deepEqual(landed(journals[0]), ['7000-Coord-x']);
+    assert.deepEqual(landed(journals[1]), landed(journals[0]));
   } finally {
-    rmSync(tmpRepo, { recursive: true, force: true });
+    repo.cleanup();
   }
 });
 

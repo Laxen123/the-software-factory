@@ -34,10 +34,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GIT_MAXBUFFER } from './coord-git.mjs';
-import { gitRepoIsolatedEnv } from './child-env.mjs';
-import { loadCoordConfig, LEGACY_PATHS, DEFAULTS } from './coord-config.mjs';
+import { gitExec, gitRepoIsolatedEnv } from './child-env.mjs';
+import { loadCoordConfig, normalizeConfig, LEGACY_PATHS, DEFAULTS } from './coord-config.mjs';
 import { escapeRegex } from './build-index-lib.mjs';
-import { isPlanStorePath } from './plan-store-paths.mjs';
+import { isPlanProjectionPath, viewFoldersFrom } from './plan-store-paths.mjs';
 
 const REPO_ROOT = repoRootFrom(dirname(fileURLToPath(import.meta.url)));
 
@@ -55,25 +55,37 @@ export function coordinationRx(paths = LEGACY_PATHS) {
 
 export const COORDINATION_RX = coordinationRx(LEGACY_PATHS);
 
+function readWorkingConfig(repoRoot) {
+  const configPath = repoRoot && join(repoRoot, 'coord.config.json');
+  return configPath && existsSync(configPath)
+    ? JSON.parse(readFileSync(configPath, 'utf8'))
+    : undefined;
+}
+
+// normalizeConfig does not retain the planStore extension.
+function normalizeProjectionConfig(raw) {
+  return { ...normalizeConfig(raw), planStore: raw?.planStore };
+}
+
 // Same record boundary as plan-store-ref's planPaths: every .md below a configured
 // lane (including nested paths). Root support docs and other files are not records.
-function projectionPlansRoot(config, repoRoot) {
-  // Like plan-store-ref's policySnapshot, read this extension from raw config:
-  // normalizeConfig does not retain planStore.
-  const configPath = repoRoot && join(repoRoot, 'coord.config.json');
-  const raw =
-    configPath && existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8')) : config;
-  return raw.planStore?.plansRoot || 'docs/superpowers/plans';
+function projectionLayout(config, raw = config) {
+  return {
+    plansRoot: raw.planStore?.plansRoot || 'docs/superpowers/plans',
+    viewFolders: viewFoldersFrom(raw.planStore, config.lanes),
+  };
 }
 
 // Bound ignored-file discovery to projection roots, never ignored dependency stores.
 export function projectionPathspecs(config, repoRoot) {
-  const plansRoot = projectionPlansRoot(config, repoRoot);
+  const { plansRoot, viewFolders } = projectionLayout(config, readWorkingConfig(repoRoot));
   return [
     config.paths.boardFile,
-    ...Object.values(config.lanes)
-      .filter((lane) => typeof lane === 'string')
-      .map((lane) => `${plansRoot}/${lane}`),
+    ...new Set(
+      [...Object.keys(viewFolders), ...Object.values(viewFolders)].map(
+        (lane) => `${plansRoot}/${lane}`,
+      ),
+    ),
   ];
 }
 
@@ -81,11 +93,16 @@ export function projectionFilter(
   config = { paths: LEGACY_PATHS, lanes: DEFAULTS.lanes },
   repoRoot,
 ) {
-  const plansRoot = projectionPlansRoot(config, repoRoot);
-  return (path) => isPlanStorePath(path, { config, plansRoot });
+  const working = readWorkingConfig(repoRoot);
+  const configs = working === undefined ? [config] : [config, normalizeProjectionConfig(working)];
+  return matchProjections(configs);
 }
 
-const IS_PROJECTION = projectionFilter(loadCoordConfig(REPO_ROOT), REPO_ROOT);
+function matchProjections(configs) {
+  const layouts = configs.map((cfg) => ({ config: cfg, ...projectionLayout(cfg) }));
+  return (path) => layouts.some((layout) => isPlanProjectionPath(path, layout));
+}
+
 const changePath = (change) =>
   (typeof change === 'string' ? change : change.path).replace(/\\/g, '/');
 
@@ -123,7 +140,7 @@ export function readStagedChanges(cwd = process.cwd()) {
 // carries ONLY the pathspec's own staged content, distinct from the checkout's own default
 // index. `gitRepoIsolatedEnv()` alone strips GIT_INDEX_FILE along with the other ambient
 // repo-selector vars. That is harmless for the reads that never touch the index, but wrong
-// for the two that read the STAGED SET (`diff --cached`, `rev-parse :0:<path>`): stripped, they fall back to the
+// for reads of the STAGED SET: stripped, they fall back to the
 // checkout's DEFAULT index, which does not carry the pathspec commit's staged content — so a
 // pathspec commit of a guarded coord path, made while the default index holds only an
 // unguarded file, reads as carrying nothing guarded and slips the guard entirely. Re-admitting
@@ -134,6 +151,26 @@ export function readStagedChanges(cwd = process.cwd()) {
 // read actually needs.
 export function hookIndexSetting(env = process.env) {
   return env.GIT_INDEX_FILE ? { GIT_INDEX_FILE: env.GIT_INDEX_FILE } : {};
+}
+
+function readConfigBlob(revision) {
+  let content;
+  try {
+    content = gitExec(null, ['show', `${revision}:coord.config.json`], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...hookIndexSetting(), LC_ALL: 'C' },
+    });
+  } catch (error) {
+    if (
+      /not in the index|neither on disk nor in the index|does not exist in 'HEAD'|but not in 'HEAD'|invalid object name 'HEAD'/.test(
+        error.stderr ?? '',
+      )
+    ) {
+      return undefined;
+    }
+    throw error;
+  }
+  return JSON.parse(content);
 }
 
 // The wiki tree + its root doc, guarded ONLY on the shared main checkout (plan 1279).
@@ -154,7 +191,8 @@ export const WIKI_RX = /^(wiki\/|WIKI\.md$)/;
 // when opts.mainCheckout (defaults true — the conservative direction; main() passes
 // the real git-dir == git-common-dir answer).
 export function classifyBlock(branch, stagedPaths, env, rx = COORDINATION_RX, opts = {}) {
-  const projection = classifyProjectionBlock(stagedPaths, opts.isProjection ?? IS_PROJECTION);
+  const isProjection = opts.isProjection ?? projectionFilter(loadCoordConfig(REPO_ROOT), REPO_ROOT);
+  const projection = classifyProjectionBlock(stagedPaths, isProjection);
   if (projection) return projection;
   if (env.BOARD_GUARD_OVERRIDE === '1') return null;
   const { mainCheckout = true } = opts;
@@ -349,7 +387,7 @@ export function formatBlockMessage(res, branch) {
   lines.push(`   Blocked paths:\n     ${res.hits.join('\n     ')}`);
   if (res.mode === 'worktree') {
     lines.push(
-      '   These belong on master via $MAIN / scripts/board.mjs (see done-worktree step 9 / the $MAIN pattern).',
+      '   Use the owning coordination tools from MAIN. To close a plan on land, run node scripts/done-worktree.mjs <slug>.',
     );
   } else {
     lines.push(
@@ -370,13 +408,15 @@ export function formatBlockMessage(res, branch) {
 }
 
 export function main() {
-  const config = loadCoordConfig(REPO_ROOT);
-  const rx = coordinationRx(config.paths);
-  const isProjection = projectionFilter(config, REPO_ROOT);
-  const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-    encoding: 'utf8',
-    env: gitRepoIsolatedEnv(hookIndexSetting()),
-  }).trim();
+  // A config edit in any one snapshot cannot hide a view recognized by another.
+  const configs = [readConfigBlob('HEAD'), readConfigBlob(''), readWorkingConfig(process.cwd())]
+    .filter((config) => config !== undefined)
+    .map(normalizeProjectionConfig);
+  const isProjection = configs.length
+    ? matchProjections(configs)
+    : projectionFilter(loadCoordConfig(REPO_ROOT), REPO_ROOT);
+  const branch =
+    gitExec(null, ['branch', '--show-current'], { env: hookIndexSetting() }).trim() || 'HEAD';
   const isMain = isMainCheckout();
   const staged = readStagedChanges();
   // Projections never inherit the coord/wiki override or merge-parent exemption.
@@ -400,8 +440,14 @@ export function main() {
   // pass 1307: concluding a conflicted freshen-merge (plan 507) hand-commits the
   // merge, whose staged set inherits master's coord/plan commits verbatim — drop
   // paths identical to a merge parent before classifying (see the helper's doc).
-  const guardablePaths = new Set(filterMergeInheritedPaths(staged.map(changePath)));
-  const guardable = staged.filter((change) => guardablePaths.has(changePath(change)));
+  // Only a path classifyBlock can hit needs the merge-parent probe (2-3 git calls per
+  // path). Probing every staged path wedged a freshen-merge carrying ~53k render-store
+  // files for hours (plan 5579, 2026-11-01); the projection check above already saw them all.
+  const rx = coordinationRx(loadCoordConfig(REPO_ROOT).paths);
+  const mayBlock = (p) => rx.test(p) || (isMain && WIKI_RX.test(p));
+  const candidates = staged.filter((change) => mayBlock(changePath(change)));
+  const guardablePaths = new Set(filterMergeInheritedPaths(candidates.map(changePath)));
+  const guardable = candidates.filter((change) => guardablePaths.has(changePath(change)));
   const res = classifyBlock(branch, guardable, process.env, rx, {
     mainCheckout: isMain,
     isProjection,

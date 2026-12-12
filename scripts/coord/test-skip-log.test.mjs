@@ -3,7 +3,7 @@ scrubGitRepoSelectors();
 // plan 4669: new-file justification — name-paired coverage for the genuinely new skip-log module.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -116,6 +116,14 @@ test('unknown suite / kind / missing test throw', () => {
   assert.throws(() => mergeSkipEntries([], [entry({ test: '' })]), /missing test/);
 });
 
+test('shared suite entries can be merged and found', () => {
+  const vitest = entry({ suite: 'vitest-shared', test: 'shared/src/__tests__/a.test.ts' });
+  const node = entry({ suite: 'node-test-shared', test: 'shared/scripts/b.test.mjs' });
+  const log = mergeSkipEntries([], [vitest, node]);
+  assert.ok(isSkipped(log, vitest.suite, vitest.test));
+  assert.ok(isSkipped(log, node.suite, node.test));
+});
+
 test('isSkipped / skippedTests normalize backslashes', () => {
   const log = mergeSkipEntries([], [entry({ test: 'scripts\\a.test.mjs' })]);
   assert.ok(isSkipped(log, 'battery', 'scripts/a.test.mjs'));
@@ -178,6 +186,25 @@ test('real coordWrite: append then prune land on origin/master from a clone with
   g(clone, 'push', '-q', 'origin', 'master');
   const head = g(clone, 'rev-parse', 'HEAD').trim();
   const onOrigin = () => parseSkipLog(g(clone, 'show', `origin/master:${SKIP_LOG_REL}`), 'p');
+
+  const cli = (entries) => {
+    const json = join(root, 'entries.json');
+    writeFileSync(json, JSON.stringify(entries));
+    return spawnSync(
+      process.execPath,
+      [join(import.meta.dirname, 'test-skip-log.mjs'), 'append', '--repo', clone, '--json', json],
+      { encoding: 'utf8' },
+    );
+  };
+  for (const plan of [undefined, '', 'not-a-plan', 0, -1, 1.5]) {
+    const missing = cli([entry({ kind: 'master-red', plan })]);
+    assert.equal(missing.status, 1, missing.stderr);
+    assert.match(missing.stderr, /master-red.*plan/);
+  }
+  const owned = cli([entry({ kind: 'master-red', plan: '5828' })]);
+  assert.equal(owned.status, 0, owned.stderr);
+  const flaky = cli([entry({ kind: 'flaky', plan: undefined })]);
+  assert.equal(flaky.status, 0, flaky.stderr);
 
   const appended = appendSkipEntries(clone, [entry({ test: 'new.mjs' })]);
   assert.ok(appended.sha && !appended.noop);

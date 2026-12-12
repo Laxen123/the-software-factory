@@ -7,6 +7,7 @@ import {
   foldPointerLine,
   foldHeadInfo,
   headReadLimit,
+  pageSendCut,
   PAGE_SEND_CAP,
 } from './wiki-fold.mjs';
 
@@ -140,4 +141,35 @@ test('headReadLimit: ALWAYS a line limit, never past the fold, never more than 8
   assert.equal(headReadLimit('one\ntwo\n').lines, 2);
   // A fold on line 1 still yields a usable (>= 1) limit.
   assert.equal(headReadLimit('<!-- fold -->\ntail').lines, 1);
+});
+
+// plan 6592: pageSendCut measures with the loaders' own cut (pageHead, then capHead).
+test('pageSendCut: null when the whole top part is sent; frontmatter never counts', () => {
+  const fm = `---\nsources:\n${'  - https://example.test/x\n'.repeat(400)}---\n`;
+  const body = `# T\n\n## Current state\n\n${'y'.repeat(99)}\n`.repeat(1);
+  assert.equal(pageSendCut(`${fm}${body}<!-- fold -->\n${'t'.repeat(20000)}\n`), null);
+});
+
+test('pageSendCut: names the section cut partway and the ones never sent', () => {
+  const line = `${'y'.repeat(99)}\n`;
+  const page = `---\na: 1\n---\n# T\n\n## A\n\n${line.repeat(90)}\n## B\n\n${line}\n## C\n\n${line}`;
+  const cut = pageSendCut(page);
+  assert.equal(cut.cutInside, 'A');
+  assert.deepEqual(cut.neverSent, ['B', 'C']);
+  assert.ok(cut.sentBytes <= PAGE_SEND_CAP && cut.headBytes > PAGE_SEND_CAP);
+});
+
+test('pageSendCut: a cut above the first heading is the empty string; a cut on blanks only is null', () => {
+  const line = `${'y'.repeat(99)}\n`;
+  const lead = pageSendCut(`---\na: 1\n---\n# T\n${line.repeat(90)}\n## A\n\n${line}`);
+  assert.equal(lead.cutInside, '');
+  assert.deepEqual(lead.neverSent, ['A']);
+  // Section A fills the cap exactly to its last line; only blank lines sit before B.
+  const used = Buffer.byteLength(`# T\n\n## A\n\n`, 'utf8');
+  const n = Math.floor((PAGE_SEND_CAP - used) / 100);
+  const filler = PAGE_SEND_CAP - used - n * 100;
+  const page = `# T\n\n## A\n\n${line.repeat(n)}${'w'.repeat(Math.max(0, filler - 1))}\n\n\n## B\n\n${line}`;
+  const clean = pageSendCut(`---\na: 1\n---\n${page}`);
+  assert.equal(clean.cutInside, null);
+  assert.deepEqual(clean.neverSent, ['B']);
 });

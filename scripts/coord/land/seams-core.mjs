@@ -1,3 +1,4 @@
+// @ts-check
 // scripts/coord/land/seams-core.mjs — plan 3961 T1: the CORE landSeam roster.
 //
 // Same shape, and the same injection reasoning, as gates-core.mjs: this module declares WHICH
@@ -33,6 +34,10 @@ import { optionalEntryKeys } from './registry.mjs';
  * continued. `seamResult` must emit ONLY the documented `{ ok, seam, message }` — see this
  * module's own test for the pin.
  */
+/**
+ * @param {{ code: string, reason: string } | null | undefined} s
+ * @returns {import('./registry.mjs').SeamResult}
+ */
 export function seamResult(s) {
   return s ? { ok: false, seam: s.code, message: s.reason } : { ok: true, seam: null, message: '' };
 }
@@ -44,93 +49,57 @@ export function seamResult(s) {
 // describes: `coreSeams` built `{ name, order, check }` and dropped everything else, so the one
 // core-registered seam that now needs `applies`/`seamCode`/`markerFamily` would have had them
 // vanish silently on the way to the registry. `name`/`order` stay owned by the spec below.
-const RELAYABLE_SEAM_FIELDS = optionalEntryKeys('landSeams');
+const RELAYABLE_SEAM_FIELDS = /** @type {('applies' | 'seamCode' | 'markerFamily')[]} */ (
+  optionalEntryKeys('landSeams')
+);
 
 /**
  * The core's own seam roster, as data. Order values are the spine's inline step labels; within
  * the landSeams registry they sort into the documented seam order (registry.mjs's header explains
  * why that is true per-registry even though it is false across the whole spine).
  */
+/** @type {readonly Readonly<{ key: 'review' | 'findings' | 'conclusion' | 'acceptance', name: string, order: number }>[]} */
 export const CORE_LAND_SEAM_SPECS = Object.freeze([
   Object.freeze({ key: 'review', name: 'review-marker', order: 2.5 }),
   Object.freeze({ key: 'findings', name: 'findings-open', order: 2.55 }),
   Object.freeze({ key: 'conclusion', name: 'conclusion-review', order: 2.672 }),
+  Object.freeze({ key: 'acceptance', name: 'acceptance-check', order: 2.7 }),
 ]);
+
+/**
+ * One core seam's implementation: its `check`, plus any of the optional landSeams fields.
+ * @typedef {Omit<import('./registry.mjs').LandSeamEntry, 'name' | 'order'>} CoreSeamImpl
+ */
+/**
+ * The impl bag `coreSeams` takes, keyed by CORE_LAND_SEAM_SPECS' `key`.
+ * @typedef {Partial<Record<(typeof CORE_LAND_SEAM_SPECS)[number]['key'], CoreSeamImpl>>} CoreSeamImpls
+ */
 
 /**
  * Build the core landSeam entries from an `impl` bag.
  *
  * `impl` is keyed by the `key` field above, each value `{ check }` — a function taking the land
  * ctx and returning `{ ok, seam, message }`. A missing key is not registered rather than being an
- * error, matching coreGates: a host that does not do code review has no review seam.
+ * error: a host that does not do code review has no review seam.
+ *
+ * plan 5740: the bag's shape is the `CoreSeamImpls` typedef, checked by the typecheck; the six
+ * run-time refusals that used to restate it (non-object bag, unknown key, non-object impl, missing
+ * check(), a spec-owned name/order, an unknown field) are gone.
+ *
+ * @param {CoreSeamImpls} [impl]
+ * @returns {import('./registry.mjs').LandSeamEntry[]}
  */
 export function coreSeams(impl = {}) {
-  // The BAG itself must be a plain object (review round 3, finding 267615): `Object.keys(false)`
-  // and `Object.keys([])` are both empty, so a non-object bag sailed through the unknown-key check
-  // below and read every spec as absent — here that means the review-marker and findings-open
-  // seams, the two that stop an unreviewed diff from landing, silently disappearing.
-  if (impl === null || typeof impl !== 'object' || Array.isArray(impl)) {
-    throw new Error(
-      `seams-core: impl must be a plain object keyed by seam key (got ` +
-        `${Array.isArray(impl) ? 'an array' : typeof impl})`,
-    );
-  }
-  // An UNKNOWN impl key is refused, same as coreGates (review round 2, finding 224f94's sibling):
-  // a typo'd key would silently register no seam at all.
-  const known = new Set(CORE_LAND_SEAM_SPECS.map((s) => s.key));
-  const unknown = Object.keys(impl).filter((k) => !known.has(k));
-  if (unknown.length) {
-    throw new Error(
-      `seams-core: impl has unknown key(s) ${unknown.join(', ')} — valid keys: ` +
-        `${[...known].join(', ')}`,
-    );
-  }
   const entries = [];
   for (const spec of CORE_LAND_SEAM_SPECS) {
     const provided = impl[spec.key];
-    // ONLY an absent key declines the seam (review round 1, findings 881148/c6acdb). `!provided`
-    // also swallowed `false`/`0`/`''`, which would silently drop the review-marker or
-    // findings-open seam — the two that stop an unreviewed diff from landing.
+    // ONLY an absent key declines the seam (review round 1, findings 881148/c6acdb).
     if (provided === undefined || provided === null) continue;
-    if (typeof provided !== 'object') {
-      throw new Error(
-        `seams-core: impl.${spec.key} must be an object with check() (got ${typeof provided}) — ` +
-          `omit the key entirely to decline "${spec.name}"`,
-      );
-    }
-    if (typeof provided.check !== 'function') {
-      throw new Error(
-        `seams-core: impl.${spec.key} must provide check() — omitting the whole key is how you ` +
-          `decline to register "${spec.name}"`,
-      );
-    }
-    // An impl-bag key that is neither `check` nor a field the registry declares optional for a
-    // landSeams entry is refused, not ignored — the gates-core twin of the same check, and the
-    // reason is the same: a typo would otherwise register a seam simply missing the field it
-    // meant to set (an absent `applies` means ALWAYS applies, an absent `seamCode` means no
-    // resume valve at all). `name`/`order` come from the spec, so an impl bag setting either is
-    // a bug rather than an override.
-    for (const key of Object.keys(provided)) {
-      if (key === 'check') continue;
-      if (key === 'name' || key === 'order') {
-        throw new Error(
-          `seams-core: impl.${spec.key} sets "${key}", but the core seam spec already owns it ` +
-            `for "${spec.name}" (${JSON.stringify(spec[key])}) — change CORE_LAND_SEAM_SPECS ` +
-            `instead if the value is wrong`,
-        );
-      }
-      if (!RELAYABLE_SEAM_FIELDS.includes(key)) {
-        throw new Error(
-          `seams-core: impl.${spec.key} has unknown field "${key}" for seam "${spec.name}" — ` +
-            `valid fields: check, ${RELAYABLE_SEAM_FIELDS.join(', ')}`,
-        );
-      }
-    }
+    /** @type {import('./registry.mjs').LandSeamEntry} */
     const entry = { name: spec.name, order: spec.order, check: provided.check };
-    // PRESENCE, not truthiness — same reasoning as gates-core's relay: forwarding a falsy-but-
-    // present value turns a typo into registry.mjs's own error instead of a silently absent field.
+    // PRESENCE, not truthiness: forward every optional field the registry declares for a landSeam.
     for (const key of RELAYABLE_SEAM_FIELDS) {
-      if (provided[key] !== undefined) entry[key] = provided[key];
+      if (provided[key] !== undefined) /** @type {any} */ (entry)[key] = provided[key];
     }
     entries.push(entry);
   }

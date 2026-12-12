@@ -14,6 +14,13 @@ import { gitRepoIsolatedEnv } from './child-env.mjs';
 // land-lib.mjs) — zero-dependency, safe to import before `pnpm install`.
 import { parseWorktreePorcelain } from './worktree-porcelain.mjs';
 import { PLANS_REF } from './coord-refs.mjs';
+// plan 6578: how this box's setup script went, printed first by the command line only (never by main()).
+import { main as printSetupStatus } from './cloud-setup-status.mjs';
+// plan 6545: one retry of a fetch that lost a ref-lock clash with another fetch in the box.
+import { fetchRetryingRefClash, isFetchClash } from './git-fetch-retry.mjs';
+// The clash classifiers match English git text, so every fetch they judge runs under the C locale.
+const C_LOCALE = { LC_ALL: 'C', LANG: 'C' };
+const CLASH_CAUSE = 'a fetch lost a ref-lock clash with another fetch in this box';
 
 export const OPT_IN_FLAG = '--yes-discard-local-master';
 // Guard 2's positive signal: present in every cloud sandbox env (usage-broadcast.mjs
@@ -24,10 +31,10 @@ export const CLOUD_SIGNAL_ENV = 'CLAUDE_CODE_ACCOUNT_UUID';
 // default-deny. Plan 4071 D4: this used to be a hardcoded LOCAL_HOST_DENYLIST literal
 // here; it now lives in coord.config.json's `localHostDenylist[]` (the same key
 // landing-queue-board.mjs's originLabel reads for the identical local/cloud judgment).
-// Read DIRECTLY here, never via coord-config.mjs's loadCoordConfig — that module imports
-// coord-git.mjs, which this file's own header forbids (it must keep working before `pnpm
-// install`, ahead of any assumption the checkout is trustworthy — exactly the state this
-// script exists to repair). A missing file, unreadable JSON, or a non-array field all
+// Read DIRECTLY here, never via coord-config.mjs's loadCoordConfig (this file may import
+// repo-local scripts/coord/ modules that need no installed package, as heal-main.mjs and
+// coord-git.mjs already load; it must keep working before `pnpm install`, ahead of any
+// assumption the checkout is trustworthy — exactly the state this script exists to repair). A missing file, unreadable JSON, or a non-array field all
 // degrade to `[]`: a config-read failure must narrow toward MORE refusal-safe (guard 2
 // alone still applies), never crash the caller into "no guard at all".
 // Entries are TRIMMED and UPPERCASED here (plan 4071 review round 1, extended round 2 key
@@ -193,6 +200,8 @@ export function main({
   // never a real timer a test would have to wait on (vetapp CLAUDE.md's ambient-load-state
   // rule). Defaults to the real wall clock.
   now = Date.now,
+  // plan 6545: the wait before the one ref-clash retry; injectable so a test never really waits.
+  sleep,
   // plan 4808: seams for the stale shallow.lock clear (fs exists/unlink + liveness reader).
   shallowLockSeams = {},
 } = {}) {
@@ -314,12 +323,12 @@ export function main({
     // literal string 'unshallow' → `git fetch --unshallow`), bounded by the caller's
     // `timeoutMs` and reusing the same `runGit`/ETIMEDOUT contract the rest of this file
     // relies on. A test overrides this by passing its own `deepenFetch` to `main()`.
-    const runDeepenFetch =
+    const rawDeepenFetch =
       deepenFetch ||
       ((depthOrUnshallow, { timeoutMs }) => {
         const arg =
           depthOrUnshallow === 'unshallow' ? '--unshallow' : `--deepen=${depthOrUnshallow}`;
-        runGit(undefined, { timeout: timeoutMs, killSignal: 'SIGTERM' })(
+        runGit(C_LOCALE, { timeout: timeoutMs, killSignal: 'SIGTERM' })(
           'fetch',
           arg,
           `--filter=${REPAIR_FILTER}`,
@@ -328,6 +337,39 @@ export function main({
           ORIGIN_MASTER_REFSPEC,
         );
       });
+
+    // plan 6545: ONE retry when the fetch loses a ref-lock clash with another fetch in this
+    // box. The timeout is computed per attempt from the budget left at that moment, so a retry
+    // can never run past the total budget; with none left the clash error is rethrown. A clash
+    // that reaches the callers ends as PARTIAL when rounds already moved the boundary (a rerun
+    // keeps that progress), else as the ABORT with git's message. ETIMEDOUT is never retried
+    // here (it matches no classifier).
+    const runDeepenFetch = (depthOrUnshallow, capMs, firstTimeoutMs) => {
+      let attempts = 0;
+      let clash;
+      return fetchRetryingRefClash(
+        () => {
+          attempts++;
+          let timeoutMs = firstTimeoutMs;
+          if (attempts > 1) {
+            const left = totalBudgetMs - (now() - startTime);
+            if (left <= 0) throw clash;
+            timeoutMs = Math.min(capMs, left);
+          }
+          try {
+            return rawDeepenFetch(depthOrUnshallow, { timeoutMs });
+          } catch (e) {
+            clash = e;
+            throw e;
+          }
+        },
+        {
+          sleep,
+          onRetry: () =>
+            log('fetch hit a ref-lock clash with another fetch in this box; retrying once'),
+        },
+      );
+    };
 
     // Is origin/master's history whole? A filtered repair leaves a partial (promisor) clone
     // that is simply not shallow, so it counts as whole. True when git no longer reports
@@ -375,10 +417,10 @@ export function main({
     // Exit code stays 1 (the prompts' "on ANY non-zero exit do not proceed" contract is
     // untouched); the distinct `PARTIAL —` line is what tells the drain prompt (see
     // CHECKOUT_PREFLIGHT_BLOCK) to rerun instead of giving up.
-    const partial = () => {
+    const partial = (cause = `ran out of its ${totalBudgetMs}ms budget`) => {
       err(
         `PARTIAL — shallow-clone repair made progress (${progressRounds} rounds, boundary ` +
-          `moved) but ran out of its ${totalBudgetMs}ms budget; rerun the same ` +
+          `moved) but ${cause}; rerun the same ` +
           'command once, progress is kept.',
       );
       return 1;
@@ -392,8 +434,10 @@ export function main({
       const before = readShallowRaw();
       log(`round ${rounds + 1}: git fetch --deepen=${depth} (bounded to ${roundTimeoutMs}ms).`);
       try {
-        runDeepenFetch(depth, { timeoutMs: roundTimeoutMs });
+        runDeepenFetch(depth, DEEPEN_ROUND_TIMEOUT_MS, roundTimeoutMs);
       } catch (e) {
+        // plan 6545: a ref-lock clash the one retry did not clear keeps banked progress.
+        if (isFetchClash(e) && progressRounds > 0) return partial(CLASH_CAUSE);
         // A real execFileSync timeout kill reports `code: 'ETIMEDOUT'` with `signal` set
         // to the killSignal and `status: null` — distinct from an ordinary non-zero exit
         // (status set, code undefined). Verified empirically (plan 3274) on this
@@ -477,11 +521,12 @@ export function main({
             `\`git fetch --unshallow\`, bounded to the remaining ${remainingMs}ms.`,
         );
         try {
-          runDeepenFetch('unshallow', { timeoutMs: remainingMs });
+          runDeepenFetch('unshallow', remainingMs, remainingMs);
         } catch (e) {
           // Same timeout-vs-rejection split as the round catch above. A TIMED-OUT closer
           // after rounds that moved the boundary keeps that progress, so it is a rerun
           // (PARTIAL); a rejected closer is a broken fetch path whatever came before.
+          if (isFetchClash(e) && progressRounds > 0) return partial(CLASH_CAUSE);
           if (e && e.code === 'ETIMEDOUT') {
             if (progressRounds > 0) return partial();
             err(
@@ -552,7 +597,14 @@ export function main({
   // Cloud-only (plan 5454): every firing boots on a claude/* harness branch; a clean one that
   // adds nothing over origin/master is detached (ref kept). Anything else is still refused.
   const report = healMasterSync(dir, {
-    run: (args) => git(...args),
+    run: (args) =>
+      args[0] === 'fetch'
+        ? fetchRetryingRefClash(() => runGit(C_LOCALE)(...args), {
+            sleep,
+            onRetry: () =>
+              log('fetch hit a ref-lock clash with another fetch in this box; retrying once'),
+          })
+        : git(...args),
     detachBranch: (b) => /^claude\//.test(b),
   });
   for (const x of report) (x.status === 'blocked' ? err : log)(x.detail);
@@ -664,5 +716,7 @@ export function main({
 
 // CLI only (not when imported by tests).
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  // The setup report never changes the exit code: its return value is dropped.
+  printSetupStatus();
   process.exit(main({}));
 }

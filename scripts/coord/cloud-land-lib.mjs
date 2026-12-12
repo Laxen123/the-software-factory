@@ -30,6 +30,7 @@ import {
   removeFrontmatterKey,
   upsertFrontmatterKey,
 } from './build-index-lib.mjs';
+import { restoreCloudExecAfterLocalLeg } from './cloud-exec-banner.mjs';
 
 export const LAND_CLOUD_EXEC_KEY = 'landCloudExec';
 
@@ -49,8 +50,11 @@ export const CLOUD_LAND_BOUNCE_HEADING = '## Cloud-land bounce';
 export const CLOUD_LAND_FIT_HEADING = '## Cloud-land fit check';
 
 // Plan 4828: a heartbeat starts a new land cycle while keeping the old notes as history.
+// Plan 6244: a plan handed to its local leg through `move-plan … --local-leg` (one cycle of
+// `cloudExec: false` plus the `cloudExecRestore` marker) starts the new cycle back on the cloud
+// lane. Only the marker triggers that; a plain `cloudExec: false` is kept.
 export function resetCloudLandState(content) {
-  let out = content;
+  let out = restoreCloudExecAfterLocalLeg(content);
   for (const key of [LAND_CLOUD_EXEC_KEY, 'adoptBranch', LAND_BOUNCES_KEY]) {
     let next = removeFrontmatterKey(out, key);
     while (next !== out) {
@@ -88,6 +92,11 @@ export function cloudWontLand(content, _headSha = null) {
 
 // Cloud drain hand-backs count independently of the retired land-bounce state.
 export const CLOUD_HANDBACKS_KEY = 'cloudHandbacks';
+// Source: the operator decision recorded in plan 5529 (2026-10-29, paraphrased and confirmed
+// there): count every kind of cloud hand-back, and at two let cloud drains skip the plan until a
+// local session claims it. Plan 6713 (operator ruling R1, 2026-11-25) narrowed WHICH hand-backs
+// count (a data pass's proven-progress hand-back to ready/ does not, see cloudHandbackProgress);
+// the value itself is unchanged.
 export const MAX_CLOUD_HANDBACKS = 2;
 export const CLOUD_HANDBACKS_HEADING = '## Cloud hand-backs';
 
@@ -102,32 +111,97 @@ export function cloudHandbacksExhausted(content) {
   return readCloudHandbacks(content) >= MAX_CLOUD_HANDBACKS;
 }
 
-export function lastCloudHandbackReason(content) {
+function cloudHandbackLines(content) {
   const text = String(content ?? '');
   const section = sectionBounds(text, /^## Cloud hand-backs[ \t]*\r?$/);
-  const lines =
-    section &&
-    text
-      .slice(section.start, section.end)
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith('- '));
-  const last = lines?.at(-1);
+  if (!section) return [];
+  return text
+    .slice(section.start, section.end)
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('- '));
+}
+
+export function lastCloudHandbackReason(content) {
+  const last = cloudHandbackLines(content).at(-1);
   const separator = last?.indexOf(' — ');
   return separator >= 0 ? last.slice(separator + 3) : null;
 }
 
-export function recordCloudHandback(content, { at, session, destination, reason }) {
-  const out = upsertFrontmatterKey(
-    content,
-    CLOUD_HANDBACKS_KEY,
-    String(readCloudHandbacks(content) + 1),
-  );
+// Plan 6713: the branch tip the latest hand-back line for `branch` recorded (`<branch>@<sha>`,
+// before the line's ` — `), or null. Lines written before plan 6713 carry no tip.
+function lastCloudHandbackTip(content, branch) {
+  if (!branch) return null;
+  const token = ` ${branch}@`;
+  const lines = cloudHandbackLines(content);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const sep = lines[i].indexOf(' — ');
+    const head = sep >= 0 ? lines[i].slice(0, sep) : lines[i];
+    const at = head.indexOf(token);
+    if (at < 0) continue;
+    const m = /^[0-9a-f]{7,64}(?=\s|$)/.exec(head.slice(at + token.length));
+    if (m) return m[0];
+  }
+  return null;
+}
+
+// Plan 6713 (operator ruling R1, 2026-11-25): is this cloud hand-back a data pass's PROGRESS
+// hand-back, which leaves `cloudHandbacks:` unchanged? The proof is git only and fails closed: any
+// missing fact, failed check or throw returns `progress: false`, so the hand-back counts as before.
+//   content   the body being moved (its stamped `spendClass` is read here, never a heuristic)
+//   target    the destination folder name; only 'ready' can be progress
+//   localLeg  the `--local-leg` text; any value means not progress (plan 6244 hand-backs count)
+//   branch    origin's one execution branch for the plan, tip its sha on origin
+//   git       { hasCommit(tip), isAncestor(prior, tip), ownChange(tip, prior|null) } — booleans;
+//             ownChange is "an own, non-merge, file-changing commit not on origin/master (and not
+//             at prior)".
+// `priorTip` is returned whenever it is known, so the caller can record it either way.
+export function cloudHandbackProgress({ content, target, localLeg, branch, tip, git } = {}) {
+  let priorTip = null;
+  try {
+    priorTip = lastCloudHandbackTip(content, branch);
+    if (target !== 'ready') return { progress: false, priorTip };
+    if (localLeg) return { progress: false, priorTip };
+    if (readFrontmatterScalar(content, 'spendClass') !== 'data-pass')
+      return { progress: false, priorTip };
+    if (!branch || !tip || !git) return { progress: false, priorTip };
+    if (git.hasCommit(tip) !== true) return { progress: false, priorTip };
+    if (priorTip) {
+      if (priorTip === tip) return { progress: false, priorTip };
+      if (git.isAncestor(priorTip, tip) !== true) return { progress: false, priorTip };
+    } else if (cloudHandbackLines(content).length > 0) {
+      // Earlier hand-backs exist but none recorded a tip for this branch (written before plan
+      // 6713, to a waiting lane, or for another branch): there is no anchor to measure progress
+      // from, so this one counts and records the tip the next hand-back is measured against. Only
+      // a plan with no hand-back yet is measured from origin/master (review 8a9b72).
+      return { progress: false, priorTip };
+    }
+    return { progress: git.ownChange(tip, priorTip) === true, priorTip };
+  } catch {
+    return { progress: false, priorTip };
+  }
+}
+
+export function recordCloudHandback(
+  content,
+  { at, session, destination, reason, branch, tip, priorTip, progress },
+) {
+  // Progress needs the tip it is recorded against; without one the hand-back counts.
+  const isProgress = Boolean(progress && branch && tip);
+  const out = isProgress
+    ? String(content ?? '')
+    : upsertFrontmatterKey(content, CLOUD_HANDBACKS_KEY, String(readCloudHandbacks(content) + 1));
   const eol = out.includes('\r\n') ? '\r\n' : '\n';
   const singleLine = (value) =>
     String(value ?? '')
       .replace(/\s+/g, ' ')
       .trim();
-  const line = `- ${singleLine(at)} ${singleLine(session)} ${singleLine(destination)} — ${singleLine(reason)}`;
+  // A token never carries ` — `: whitespace is collapsed away and the token is space-free.
+  const token = (value) => singleLine(value).replace(/\s|—/g, '');
+  const tipToken = branch && tip ? ` ${token(branch)}@${token(tip)}` : '';
+  const progressToken = isProgress
+    ? ` progress from ${priorTip ? token(priorTip) : 'origin/master'}`
+    : '';
+  const line = `- ${singleLine(at)} ${singleLine(session)} ${singleLine(destination)}${tipToken}${progressToken} — ${singleLine(reason)}`;
   const section = sectionBounds(out, /^## Cloud hand-backs[ \t]*\r?$/);
   if (!section)
     return `${out.trimEnd()}${eol}${eol}${CLOUD_HANDBACKS_HEADING}${eol}${eol}${line}${eol}`;
@@ -149,25 +223,39 @@ export function resetCloudHandbacks(content) {
 // there), and a plan that is not a complete hand-off is left exactly as it is.
 //
 // Returns the edit-plan.mjs `--find`/`--replace` pair that flips the frontmatter line, or null when
-// there is nothing to flip. A find/replace (not a `--body` rewrite) because edit-plan re-applies it
-// against a fresh master on every retry, so the drain's own concurrent writes to the same plan are
-// never clobbered. The find is the RAW frontmatter line and must be its FIRST occurrence in the
-// file (edit-plan replaces the first hit): the hand-off note quotes `landCloudExec: true` in its
-// body, so a find that could land anywhere else is refused here rather than flipping the wrong text.
+// there is nothing to flip. Edit-plan reapplies the literal against the fresh tip on each retry.
+// Default to a line-delimited find so concurrent frontmatter edits elsewhere do not break
+// edit-plan's re-apply on the fresh tip. Use the prefix only when a body line duplicates the carrier.
 export function cloudWontLandEdit(content) {
   const text = String(content ?? '');
   if (!isLandHandoff(text, readFrontmatterScalar(text, 'adoptBranch') || null)) return null;
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(/(?<=\n)/);
   const end = frontmatterEnd(lines);
-  const rx = new RegExp(`^${LAND_CLOUD_EXEC_KEY}:`);
-  for (let i = 1; i < end; i++) {
-    if (!rx.test(lines[i])) continue;
-    const find = lines[i];
-    const firstHitLine = text.slice(0, text.indexOf(find)).split(/\r?\n/).length - 1;
-    if (firstHitLine !== i) return null;
-    return { find, replace: `${LAND_CLOUD_EXEC_KEY}: false` };
+  if (end === -1) return null;
+  const fieldLine = lines.findIndex(
+    (line, i) => i > 0 && i < end && line.startsWith(`${LAND_CLOUD_EXEC_KEY}:`),
+  );
+  if (fieldLine === -1) return null;
+
+  const before = lines[fieldLine - 1].endsWith('\r\n') ? '\r\n' : '\n';
+  const lineEnding = lines[fieldLine].endsWith('\r\n') ? '\r\n' : '\n';
+  const replacementLine = `${LAND_CLOUD_EXEC_KEY}: false${lineEnding}`;
+  const lineFind = before + lines[fieldLine];
+  let count = 0;
+  for (
+    let start = text.indexOf(lineFind);
+    start !== -1;
+    start = text.indexOf(lineFind, start + 1)
+  ) {
+    count++;
   }
-  return null;
+  if (count === 1) return { find: lineFind, replace: before + replacementLine };
+
+  const fieldStart = lines.slice(0, fieldLine).reduce((length, line) => length + line.length, 0);
+  const find = text.slice(0, fieldStart + lines[fieldLine].length);
+  if (text.indexOf(find, 1) !== -1) return null;
+  const replace = find.slice(0, fieldStart) + replacementLine;
+  return { find, replace };
 }
 
 // The stamp itself, every IO injected so the order and the never-throw contract are testable
@@ -303,11 +391,13 @@ export function renderHandoffNote({
   if (sessionId) lines.push(`- **Handed off by session:** ${sessionId}`);
   lines.push(
     '',
-    'Taker: claim, `node scripts/cut-worktree.mjs <slug> --adopt=<branch>`, re-record the review only if ' +
-      'HEAD moved, then `node scripts/done-worktree.mjs <slug>`. Do NOT re-execute the plan. The land runs no ' +
-      'tests (plan 5282): it merges the branch as pushed. A merge conflict halts LAND_BLOCKED before the queue ' +
-      'or at its head — merge origin/master into the branch, resolve, push, re-record the review, and re-run ' +
-      'the land; never rebase.',
+    'Taker: claim, `node scripts/cut-worktree.mjs <slug> --adopt=<branch>`, then ' +
+      '`node scripts/done-worktree.mjs <slug>`. Re-review only if the land halts REVIEW_NEEDED: the review ' +
+      'record is keyed by the patch-id of the branch’s reviewable changes, which a clean merge of origin/master ' +
+      'leaves unchanged. Do NOT re-execute the plan. The land runs no tests (plan 5282): it merges the branch ' +
+      'as pushed. A merge conflict halts LAND_BLOCKED before the queue or at its head. To recover, never rebase. In the worktree, run ' +
+      '`node scripts/cut-worktree.mjs --update --dir <worktree>` to fetch, merge origin/master and refresh the sparse cone. ' +
+      'Resolve and commit the merge, rerun the same command, then push once and re-run the land.',
   );
   return lines.join('\n');
 }
@@ -345,26 +435,38 @@ export function noteForSha(content, headSha) {
 // ── The hand-off itself (T1) ─────────────────────────────────────────────────────────────────
 //
 // `judgeHandoff(facts)` decides, from facts the CLI gathered, whether the hand-off may run;
-// `runHandoff(facts, ops)` then performs the plan-3248 steps in order through injected `ops`, so the
+// `runHandoff(facts, ops)` then performs the steps in order through injected `ops`, so the
 // order, the idempotence and the "a failed step leaves the plan claimed" contract are all testable
-// without git. The order is the load-bearing part:
+// without git. Plan 6527 (S2) replaced plan 4255 E5's literal order on the common path and kept
+// every one of its reasons:
 //
-//   1. note     — stamp landCloudExec + append the hand-off note (BEFORE anything
-//                 makes the plan claimable: a claimable plan with no note reads as unbuilt)
-//   2. dequeue  — free any landing-queue slot this session holds for the slug
-//   3. move     — `move-plan <id> ready`, which stamps adoptBranch (plan 3111). The claim is still
-//                 ours, so no rival can take the plan while the stamp is written
-//   4. verify   — the adoptBranch stamp on master names exactly our branch
-//   5. release  — only now release the claim
+//   1. commit   — ONE plans-store commit through move-plan's own code: the note and the
+//                 landCloudExec carrier (applyHandoff), the move to ready/ with every lane gate,
+//                 and the adoptBranch stamp, which must name our branch or nothing is published
+//                 (S7). The claim is still ours, so no rival can take the plan before the stamp
+//                 exists. A lane refusal here is thrown before anything is written (S8: exit 2).
+//   2. dequeue  — free any landing-queue slot this session holds for the slug (none: no write)
+//   3. release  — only now release the claim, on the tip the hand-off's own event left
+//
+// A plan already in ready/ when the hand-off starts (a re-run after a failed dequeue or release,
+// or a plan moved by someone else) takes the older path instead: note (only if missing), dequeue,
+// verify (re-stamp adoptBranch from MAIN and read it back, plan 5485), release. A batch keeps
+// plan 4255's order (note, dequeue, move, verify, release): batch hand-offs cannot pass verify
+// today (infra-debt `cloud-land-batch-verify-unreachable-pointer`) and are not this plan's fix.
 //
 // Every step before `release` leaves the claim held on failure; the report names the step.
 
-export const HANDOFF_STEPS = ['note', 'dequeue', 'move', 'verify', 'release'];
+export const HANDOFF_STEPS = ['commit', 'dequeue', 'release'];
+export const READY_HANDOFF_STEPS = ['note', 'dequeue', 'verify', 'release'];
+export const BATCH_HANDOFF_STEPS = ['note', 'dequeue', 'move', 'verify', 'release'];
 
 // facts: {
 //   planId, slug, branch, headSha, originSha, dirtyPaths[], changedPaths[],
 //   planContent, planFolder ('in-progress' | 'ready' | …), adoptBranch (stamp on master),
-//   claim: { held, youAreHolder }, review: { verdict, sha } | null, findingsOpen: string | null
+//   claim: { held, youAreHolder },
+//   review: { verdict, patchId, tipPatchId, current } | null  (plan 5742 B1: the review record; it
+//     counts only when `current` — its reviewable-path patch-id key matches HEAD's),
+//   findingsOpen: string | null
 // }
 // Returns { done: true } when a previous run already finished everything for this HEAD, else
 // { refusals: [{ rubric|code, reason }], handoffNumber }.
@@ -424,12 +526,15 @@ export function judgeHandoff(facts) {
         ? `origin's ${branch} is at ${originSha.slice(0, 10)}, local HEAD is ${String(headSha).slice(0, 10)} — push (and verify with push-queue-status.mjs) first`
         : `${branch} is not on origin — push it first`,
     });
-  if (!review || review.sha !== headSha)
+  if (!review || review.current !== true)
     refusals.push({
       code: 'NO_REVIEW',
       reason: review
-        ? `the recorded review (${review.verdict} @ ${String(review.sha).slice(0, 10)}) is not for HEAD — re-review the delta and re-run record-review.mjs`
-        : 'no review is recorded for this branch — review, then record-review.mjs',
+        ? `the recorded review (${review.verdict} @ patch-id ${String(review.patchId).slice(0, 9)}) is not for HEAD ` +
+          `(HEAD's patch-id is ${review.tipPatchId ? String(review.tipPatchId).slice(0, 9) : 'uncomputable'}) — ` +
+          're-review the delta (/gpt-review records its verdict), then re-run this hand-off'
+        : 'no review is recorded for this plan — run /gpt-review (it records the verdict), or record a ' +
+          'tier with no runner via node scripts/record-review.mjs, then re-run this hand-off',
     });
   if (findingsOpen) refusals.push({ code: 'FINDINGS_OPEN', reason: findingsOpen });
   const prior = countCloudLandHandoffs(planContent) - (noteHere ? 1 : 0);
@@ -444,67 +549,95 @@ export function judgeHandoff(facts) {
   return { refusals, handoffNumber: prior + 1 };
 }
 
-// ops: { writePlan(content), dequeue(), moveReady(members), readAdoptBranch(), release() } — each may
-// throw. Returns { ok: true, ran: [...] } or { ok: false, ran, failedStep, error, claimHeld }.
-export function runHandoff(facts, ops, { iso = new Date().toISOString() } = {}) {
+// ops: { commit(transform), writePlan(content), writePlans(updates), dequeue(), moveReady(members),
+// readAdoptBranch(), release() } — each may throw; a step whose op returns false did nothing and is
+// left out of `ran`. Returns { ok: true, ran: [...] } or
+// { ok: false, ran, failedStep, error, claimHeld, refused }. `refused` is true only for a gate
+// refusal (a `fatal` error) thrown by the commit step, before anything was written (S8).
+// `log` gets one `[cloud-land] step=<name> ms=<n>` line per step that ran (plan 6527 task 4).
+export function runHandoff(
+  facts,
+  ops,
+  { iso = new Date().toISOString(), now = Date.now, log = () => {} } = {},
+) {
   const ran = [];
   const step = (name, fn) => {
+    const t0 = now();
     try {
       const r = fn();
+      log(`[cloud-land] step=${name} ms=${now() - t0}`);
       if (r !== false) ran.push(name);
       return null;
     } catch (e) {
+      log(`[cloud-land] step=${name} ms=${now() - t0} FAILED`);
       return {
         ok: false,
         ran,
         failedStep: name,
         error: String(e?.message ?? e),
-        claimHeld: name !== 'release',
+        // A failed release wrote no tombstone: the claim is still held (by us, or by whoever
+        // the lease refused for). A batch release that freed some members says so in `error`.
+        claimHeld: true,
+        refused: name === 'commit' && e?.fatal === true,
       };
     }
   };
   const judged = judgeHandoff(facts);
   if (judged.refusals?.length) return { ok: false, ran, refusals: judged.refusals };
+  // Rendered once per run: its timestamp is the clock start for a cloud land's duration (5282).
+  const note = renderHandoffNote({
+    iso,
+    branch: facts.branch,
+    headSha: facts.headSha,
+    verdict: facts.review?.verdict ?? 'unknown',
+    handoffNumber: judged.handoffNumber ?? 1,
+    sessionId: facts.sessionId ?? null,
+  });
+  const transform = (content) => applyHandoff(content, { note, headSha: facts.headSha });
+  const noteDone = (content) =>
+    tailNoteForSha(content, facts.headSha) && readLandStamps(content).landCloudExec === 'true';
+  const verify = () => {
+    const stamped = ops.readAdoptBranch();
+    if (stamped !== facts.branch)
+      throw new Error(
+        `adoptBranch on master is ${JSON.stringify(stamped)}, expected ${facts.branch} — run ` +
+          `node scripts/plan-adopt-branch.mjs ${facts.planId} and re-run; the claim is still held`,
+      );
+  };
+  const release = () => ops.release();
+
+  if (!facts.memberPlans && facts.planFolder !== 'ready') {
+    const failed =
+      step('commit', () => ops.commit(transform)) ||
+      step('dequeue', () => ops.dequeue()) ||
+      step('release', release);
+    return failed || { ok: true, ran };
+  }
+  if (!facts.memberPlans) {
+    const failed =
+      step('note', () =>
+        noteDone(facts.planContent) ? false : ops.writePlan(transform(facts.planContent)),
+      ) ||
+      step('dequeue', () => ops.dequeue()) ||
+      step('verify', verify) ||
+      step('release', release);
+    return failed || { ok: true, ran };
+  }
   const failed =
     step('note', () => {
-      const members = facts.memberPlans ?? [facts];
-      const updates = members.flatMap((member) => {
-        const current = { ...facts, ...member };
-        const stamps = readLandStamps(current.planContent);
-        if (tailNoteForSha(current.planContent, facts.headSha) && stamps.landCloudExec === 'true')
-          return [];
-        const note = renderHandoffNote({
-          iso,
-          branch: facts.branch,
-          headSha: facts.headSha,
-          verdict: facts.review?.verdict ?? 'unknown',
-          handoffNumber: judged.handoffNumber ?? 1,
-          sessionId: facts.sessionId ?? null,
-        });
-        return [
-          {
-            ...current,
-            content: applyHandoff(current.planContent, { note, headSha: facts.headSha }),
-          },
-        ];
-      });
+      const updates = facts.memberPlans
+        .map((member) => ({ ...facts, ...member }))
+        .filter((member) => !noteDone(member.planContent))
+        .map((member) => ({ ...member, content: transform(member.planContent) }));
       if (!updates.length) return false;
-      if (facts.memberPlans) ops.writePlans(updates);
-      else ops.writePlan(updates[0].content);
+      ops.writePlans(updates);
     }) ||
     step('dequeue', () => ops.dequeue()) ||
     step('move', () => {
-      const remaining = (facts.memberPlans ?? [facts]).filter((p) => p.planFolder !== 'ready');
+      const remaining = facts.memberPlans.filter((p) => p.planFolder !== 'ready');
       return remaining.length ? ops.moveReady(remaining) : false;
     }) ||
-    step('verify', () => {
-      const stamped = ops.readAdoptBranch();
-      if (stamped !== facts.branch)
-        throw new Error(
-          `adoptBranch on master is ${JSON.stringify(stamped)}, expected ${facts.branch} — run ` +
-            `node scripts/plan-adopt-branch.mjs ${facts.planId} and re-run; the claim is still held`,
-        );
-    }) ||
-    step('release', () => ops.release());
+    step('verify', verify) ||
+    step('release', release);
   return failed || { ok: true, ran };
 }

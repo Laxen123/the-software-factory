@@ -62,25 +62,36 @@ test('template: the committed rebuild source itself parses and names the origin 
 // the next updated-only wiki conflict failed to auto-resolve.
 //
 // This reads BOTH sides out of the real files rather than spelling the path a third time here.
-test('the git-config template registers the SAME merge-driver script ensure-wiki-merge-driver.mjs does (plan 4096)', () => {
+test('the git-config template registers EVERY merge-driver script ensure-merge-drivers.mjs does (plans 4096, 5594)', () => {
+  // front-door-ok: operator-requested parity check for the registrar and repair template.
   const registrar = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), 'ensure-wiki-merge-driver.mjs'),
+    join(dirname(fileURLToPath(import.meta.url)), 'ensure-merge-drivers.mjs'),
     'utf8',
   );
-  const live = /node\s+(\S+wiki-updated-merge-driver\.mjs)/.exec(registrar)?.[1];
-  assert.ok(live, 'ensure-wiki-merge-driver.mjs no longer spells a driver script path');
-  const templated = /driver = node\s+(\S+wiki-updated-merge-driver\.mjs)/.exec(TEMPLATE)?.[1];
-  assert.ok(templated, 'git-config.template no longer carries a wiki-updated driver line');
-  assert.equal(
-    templated,
-    live,
-    'git-config.template and ensure-wiki-merge-driver.mjs must name the same driver path',
-  );
-  // …and that path must actually exist, so a move that updates BOTH to a wrong place still fails.
-  assert.ok(
-    existsSync(join(repoRootFrom(dirname(fileURLToPath(import.meta.url))), live)),
-    `the registered driver ${live} does not exist on disk`,
-  );
+  const rows = [
+    ...registrar.matchAll(
+      /\[\s*'([^']+)',\s*(?:\/\/.*\n\s*)?(?:'(node ([^']+\.mjs) %O %A %B(?: [^'\n]+)?)'|"(node ([^"]+\.mjs) %O %A %B(?: [^"\n]+)?)"),?\s*\]/g,
+    ),
+  ].map(([all, name, single, singleScript, double, doubleScript]) => [
+    all,
+    name,
+    single ?? double,
+    singleScript ?? doubleScript,
+  ]);
+  assert.ok(rows.length >= 2, 'expected both wiki and render metadata driver rows');
+  // Every driver the template repairs must be a row this parity reads (plan 6236 review: a
+  // quoted row the regex could not parse was silently skipped).
+  const templateNames = [...TEMPLATE.matchAll(/\[merge "([^"]+)"\]/g)].map((m) => m[1]).sort();
+  assert.deepEqual(rows.map((row) => row[1]).sort(), templateNames);
+  for (const [, name, command, script] of rows) {
+    const block = TEMPLATE.split(`[merge "${name}"]`)[1]?.split('[')[0];
+    assert.ok(block, `git-config.template is missing merge driver ${name}`);
+    assert.equal(block.match(/driver = (.+)/)?.[1], command, `${name} command must match`);
+    assert.ok(
+      existsSync(join(repoRootFrom(dirname(fileURLToPath(import.meta.url))), script)),
+      `the registered driver ${script} does not exist on disk`,
+    );
+  }
 });
 
 test('resolveGitCommonDir: main-checkout layout (.git directory)', () => {

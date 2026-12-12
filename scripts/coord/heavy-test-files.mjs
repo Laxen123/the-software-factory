@@ -132,7 +132,7 @@ export function writeHeavyTestFilesJson(
 }
 
 // plan 4391 D3 — the "Test runtime facts" block the test-cost review angle cites. ONE producer for
-// both review lanes: /gpt-review calls this in-process, /sonnet-review runs the `facts` CLI below.
+// both review lanes: /gpt-review calls this in-process, /claude-review runs the `facts` CLI below.
 // READ-ONLY: it only reads the ledger dir and the committed heavy list, never writes either.
 //
 // `ttlMin: Infinity` is deliberate. DEFAULT_TTL_MIN decides whether a green result can be TRUSTED,

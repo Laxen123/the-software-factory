@@ -15,7 +15,7 @@ import {
   normalizeEntry,
   buildRegistry,
   buildRegistries,
-  runLandSeams,
+  checkPluginModule,
   runContextExtras,
   runStepRegistry,
   optionalEntryKeys,
@@ -38,39 +38,9 @@ test('EXTENSION_POINTS is the four-point roster and is frozen', () => {
   assert.equal(isExtensionPoint(''), false);
 });
 
-test('an unknown point name is refused, naming the valid set', () => {
-  assert.throws(() => buildRegistry('gates', []), /unknown extension point "gates"/);
-  assert.throws(
-    () => buildRegistry('gates', []),
-    /contextExtras, landSeams, postMerge, closeOutExtras/,
-  );
-  assert.throws(() => buildRegistries({ nope: [] }), /sources names "nope"/);
-});
-
 // ── entry validation ──────────────────────────────────────────────────────────────────────────
 
-test('normalizeEntry requires a name, a finite order, and the point-required functions', () => {
-  const run = () => ({ ok: true });
-  assert.throws(() => normalizeEntry('postMerge', null, 'm.mjs'), /is not an object/);
-  assert.throws(() => normalizeEntry('postMerge', [], 'm.mjs'), /is not an object/);
-  assert.throws(
-    () => normalizeEntry('postMerge', { order: 1, run }, 'm.mjs'),
-    /no non-empty "name"/,
-  );
-  assert.throws(
-    () => normalizeEntry('postMerge', { name: '  ', order: 1, run }, 'm.mjs'),
-    /no non-empty "name"/,
-  );
-  assert.throws(
-    () => normalizeEntry('postMerge', { name: 'build', run }, 'm.mjs'),
-    /needs a finite numeric "order"/,
-  );
-  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, '2.6', null]) {
-    assert.throws(
-      () => normalizeEntry('postMerge', { name: 'build', order: bad, run }, 'm.mjs'),
-      /needs a finite numeric "order"/,
-    );
-  }
+test('normalizeEntry requires the point-required functions', () => {
   assert.throws(
     () => normalizeEntry('postMerge', { name: 'build', order: 2.6 }, 'm.mjs'),
     /must define run\(\) as a function/,
@@ -85,25 +55,6 @@ test('every error names WHERE the entry came from — the plugin module, not jus
   assert.throws(
     () => normalizeEntry('postMerge', { name: 'x', order: 1 }, 'scripts/project/deploy.mjs'),
     /scripts\/project\/deploy\.mjs/,
-  );
-});
-
-test('an unknown key is refused rather than silently ignored', () => {
-  // The motivating typo: `appliesTo` instead of `applies` would leave applies() undefined, i.e.
-  // a gate that always runs — a behaviour change with no error anywhere.
-  assert.throws(
-    () =>
-      normalizeEntry(
-        'postMerge',
-        {
-          name: 'mobile',
-          order: 2.66,
-          run: () => ({ ok: true }),
-          appliesTo: () => true,
-        },
-        'm.mjs',
-      ),
-    /unknown key\(s\) appliesTo/,
   );
 });
 
@@ -214,90 +165,6 @@ test('buildRegistries with NO sources at all yields four empty registries', () =
   for (const p of EXTENSION_POINTS) assert.deepEqual(regs[p], []);
 });
 
-// ── runLandSeams ──────────────────────────────────────────────────────────────────────────────
-
-test('runLandSeams returns ok when every check passes, and runs them all', () => {
-  const ran = [];
-  const seams = buildRegistry('landSeams', [
-    {
-      where: 'core',
-      entries: [
-        { name: 'review', order: 2.5, check: () => (ran.push('review'), { ok: true }) },
-        { name: 'findings', order: 2.55, check: () => (ran.push('findings'), { ok: true }) },
-      ],
-    },
-  ]);
-  assert.deepEqual(runLandSeams(seams, {}), { ok: true, seam: null, message: '', name: null });
-  assert.deepEqual(ran, ['review', 'findings']);
-});
-
-test('runLandSeams stops at the FIRST failing seam and reports it', () => {
-  const ran = [];
-  const seams = buildRegistry('landSeams', [
-    {
-      where: 'core',
-      entries: [
-        { name: 'review', order: 2.5, check: () => (ran.push('review'), { ok: true }) },
-        {
-          name: 'findings',
-          order: 2.55,
-          check: () => (
-            ran.push('findings'),
-            { ok: false, seam: 'FINDINGS_OPEN', message: '3 open' }
-          ),
-        },
-        { name: 'status-flip', order: 2.67, check: () => (ran.push('status-flip'), { ok: true }) },
-      ],
-    },
-  ]);
-  assert.deepEqual(runLandSeams(seams, {}), {
-    ok: false,
-    seam: 'FINDINGS_OPEN',
-    message: '3 open',
-    name: 'findings',
-  });
-  // the seam AFTER the failure never ran — the spine exits at the first seam today
-  assert.deepEqual(ran, ['review', 'findings']);
-});
-
-test('a seam that fails without a seam code, or returns nothing, is a BUG in the entry', () => {
-  const bad = (name, check) =>
-    buildRegistry('landSeams', [{ where: 'p.mjs', entries: [{ name, order: 1, check }] }]);
-  assert.throws(
-    () =>
-      runLandSeams(
-        bad('a', () => ({ ok: false })),
-        {},
-      ),
-    /reported a failure with no "seam" code/,
-  );
-  assert.throws(
-    () =>
-      runLandSeams(
-        bad('b', () => undefined),
-        {},
-      ),
-    /returned no result object/,
-  );
-  assert.throws(
-    () =>
-      runLandSeams(
-        bad('c', () => 'nope'),
-        {},
-      ),
-    /returned no result object/,
-  );
-  // and the error names the offending entry + module
-  assert.throws(
-    () =>
-      runLandSeams(
-        bad('d', () => ({ ok: false })),
-        {},
-      ),
-    /"d" \(p\.mjs\)/,
-  );
-});
-
 // ── runContextExtras ──────────────────────────────────────────────────────────────────────────
 
 test('runContextExtras merges each extra"s object into ctx, in order', () => {
@@ -381,19 +248,6 @@ test('null/undefined contributes nothing; a non-object throws naming the entry',
       ),
     /returned a non-object/,
   );
-});
-
-test('two extras defining the SAME ctx key is refused, not silently order-dependent', () => {
-  const extras = buildRegistry('contextExtras', [
-    {
-      where: 'p',
-      entries: [
-        { name: 'a', order: 1, run: () => ({ seedScope: 1 }) },
-        { name: 'b', order: 2, run: () => ({ seedScope: 2 }) },
-      ],
-    },
-  ]);
-  assert.throws(() => runContextExtras(extras, {}, []), /"a" and "b" both define ctx\.seedScope/);
 });
 
 test('an extra may overwrite a key that came in on the ORIGINAL ctx — only extra-vs-extra collides', () => {
@@ -531,73 +385,16 @@ test('end to end: core + project sources build the four registries the spine con
   );
   const ctx = runContextExtras(regs.contextExtras, { slug: 's' }, []);
   assert.equal(ctx.lane, 'seed');
-  assert.equal(runLandSeams(regs.landSeams, ctx).ok, true);
+  for (const seam of regs.landSeams) assert.equal(seam.check(ctx).ok, true);
   assert.equal((await runStepRegistry(regs.postMerge, ctx)).length, 1);
   assert.equal((await runStepRegistry(regs.closeOutExtras, ctx, { bestEffort: true }))[0].ok, true);
 });
 
 // ── review round 1 fixes ──────────────────────────────────────────────────────────────────────
 
-test('runLandSeams requires ok === true — a truthy non-boolean is a BUG, not a pass', () => {
-  // Finding 9fcc44/b1096e/68f22c: `if (r.ok) continue` accepted `{ok: 'false'}`, so a seam that
-  // stringified its verdict would be read as PASSED and an unsafe land would proceed.
-  const mk = (check) =>
-    buildRegistry('landSeams', [{ where: 'p.mjs', entries: [{ name: 's', order: 1, check }] }]);
-  assert.throws(
-    () =>
-      runLandSeams(
-        mk(() => ({ ok: 'false', seam: 'BLOCK' })),
-        {},
-      ),
-    /non-boolean "ok"/,
-  );
-  assert.throws(
-    () =>
-      runLandSeams(
-        mk(() => ({ ok: 1 })),
-        {},
-      ),
-    /non-boolean "ok"/,
-  );
-  assert.throws(
-    () =>
-      runLandSeams(
-        mk(() => ({ ok: 'true' })),
-        {},
-      ),
-    /non-boolean "ok"/,
-  );
-  // the two real values still work
-  assert.equal(
-    runLandSeams(
-      mk(() => ({ ok: true })),
-      {},
-    ).ok,
-    true,
-  );
-  assert.equal(
-    runLandSeams(
-      mk(() => ({ ok: false, seam: 'X' })),
-      {},
-    ).seam,
-    'X',
-  );
-});
-
-test('a seam or context extra that returns a PROMISE is refused, not silently passed', () => {
-  // These two runners are deliberately synchronous (the spine's seams and context are computed
-  // from state already in hand). An async one would have its result read as a truthy object and
-  // never awaited — a seam that always "passes". Refuse it loudly instead.
-  const seams = buildRegistry('landSeams', [
-    {
-      where: 'p.mjs',
-      entries: [{ name: 's', order: 1, check: async () => ({ ok: false, seam: 'X' }) }],
-    },
-  ]);
-  assert.throws(
-    () => runLandSeams(seams, {}),
-    /returned a Promise, but this runner is[\s\S]*synchronous/,
-  );
+test('a context extra that returns a PROMISE is refused, not silently passed', () => {
+  // This runner is deliberately synchronous (the spine's context is computed from state already
+  // in hand). An async one would have its result read as a truthy object and never awaited.
   const extras = buildRegistry('contextExtras', [
     { where: 'p.mjs', entries: [{ name: 'x', order: 1, run: async () => ({ a: 1 }) }] },
   ]);
@@ -730,13 +527,13 @@ test('refusing a thenable does not leave it as an UNHANDLED rejection', async ()
   const onUnhandled = (err) => unhandled.push(err);
   process.on('unhandledRejection', onUnhandled);
   try {
-    const seams = buildRegistry('landSeams', [
+    const seams = buildRegistry('contextExtras', [
       {
         where: 'p.mjs',
-        entries: [{ name: 's', order: 1, check: () => Promise.reject(new Error('boom')) }],
+        entries: [{ name: 's', order: 1, run: () => Promise.reject(new Error('boom')) }],
       },
     ]);
-    assert.throws(() => runLandSeams(seams, {}), /returned a Promise/);
+    assert.throws(() => runContextExtras(seams, {}, []), /returned a Promise/);
     // DETERMINISTIC drain, not a wall-clock sleep (review round 3, findings c44608/17fc16, and
     // CLAUDE.md's ambient-LOAD-STATE rule: assert event order, never a timer a loaded box can
     // outrun). Node emits unhandledRejection after the microtask queue drains at the end of a
@@ -749,10 +546,10 @@ test('refusing a thenable does not leave it as an UNHANDLED rejection', async ()
     // handlers to the original but discarded what .then() returned, so it could manufacture the
     // very unhandled rejection it was closing (round 3, finding 8faf63).
     const nasty = { then: () => Promise.reject(new Error('secondary')) };
-    const seams2 = buildRegistry('landSeams', [
-      { where: 'p.mjs', entries: [{ name: 's', order: 1, check: () => nasty }] },
+    const seams2 = buildRegistry('contextExtras', [
+      { where: 'p.mjs', entries: [{ name: 's', order: 1, run: () => nasty }] },
     ]);
-    assert.throws(() => runLandSeams(seams2, {}), /returned a Promise/);
+    assert.throws(() => runContextExtras(seams2, {}, []), /returned a Promise/);
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
     assert.deepEqual(unhandled, [], 'the promise .then() returned must be handled too');
@@ -1099,73 +896,109 @@ test('plan 4056: a landSeams entry carrying all three new fields normalizes and 
   assert.deepEqual(built.markerFamily, { key: 'fam', lookup, recorder: 'record-fam.mjs' });
 });
 
-test('plan 4056: a non-function landSeams applies() is refused — the async/typo hole every other point already closes', () => {
-  assert.throws(
-    () =>
-      normalizeEntry('landSeams', { name: 's', order: 1, check: () => ({}), applies: true }, 'w'),
-    /has a non-function "applies"/,
-  );
-});
-
-test('plan 4056: a non-string or empty seamCode is refused — a resume valve that can never match is a seam with none', () => {
-  for (const bad of [42, '', '   ', null, {}]) {
-    assert.throws(
-      () =>
-        normalizeEntry('landSeams', { name: 's', order: 1, check: () => ({}), seamCode: bad }, 'w'),
-      /has a non-string "seamCode"/,
-      `seamCode: ${JSON.stringify(bad)}`,
-    );
-  }
-});
-
-test('plan 4056: markerFamily is validated for SHAPE — object, known keys, two strings and a lookup function', () => {
-  const entry = (markerFamily) => ({ name: 's', order: 1, check: () => ({}), markerFamily });
-  const good = { key: 'fam', lookup: () => null, recorder: 'record-fam.mjs' };
-
-  for (const bad of [42, 'fam', [], null]) {
-    assert.throws(
-      () => normalizeEntry('landSeams', entry(bad), 'w'),
-      /has a non-object "markerFamily"/,
-      `markerFamily: ${JSON.stringify(bad)}`,
-    );
-  }
-  assert.throws(
-    () => normalizeEntry('landSeams', entry({ ...good, familyKey: 'oops' }), 'w'),
-    /unknown markerFamily key\(s\) familyKey/,
-    'a typo’d sub-key is an error, not a field silently missing',
-  );
-  for (const strKey of ['key', 'recorder']) {
-    for (const bad of [undefined, '', 7]) {
-      assert.throws(
-        () => normalizeEntry('landSeams', entry({ ...good, [strKey]: bad }), 'w'),
-        new RegExp(`needs a non-empty string markerFamily\\.${strKey}`),
-        `${strKey}: ${JSON.stringify(bad)}`,
-      );
-    }
-  }
-  assert.throws(
-    () => normalizeEntry('landSeams', entry({ ...good, lookup: 'nope' }), 'w'),
-    /must define markerFamily\.lookup\(\) as a function/,
-  );
-});
-
-test('plan 4056: membership of markerFamily.key is NOT the registry’s check — it stays import-free', () => {
-  // A key naming no real family normalizes fine here, on purpose: this module may not import the
-  // family table (Rule 3). The driver owns that half, and its own test pins the refusal — so this
-  // case exists to stop someone "fixing" the gap in the wrong layer by adding an import.
-  const built = normalizeEntry(
-    'landSeams',
-    {
-      name: 's',
-      order: 1,
-      check: () => ({}),
-      markerFamily: { key: 'no-such-family', lookup: () => null, recorder: 'r.mjs' },
-    },
-    'w',
-  );
-  assert.equal(built.markerFamily.key, 'no-such-family');
-});
-
 test('plan 4056: optionalEntryKeys("landSeams") reports the three fields, so a relay derives its allowlist instead of copying one', () => {
   assert.deepEqual(optionalEntryKeys('landSeams').sort(), ['applies', 'markerFamily', 'seamCode']);
+});
+
+test('checkPluginModule refuses a non-function landPlugin and an unknown result key, and passes a valid result through', () => {
+  assert.throws(
+    () => checkPluginModule({ landPlugin: 'nope' }, 'scripts/project/x.mjs'),
+    /plugin scripts\/project\/x\.mjs must export landPlugin\(\) as a function/,
+  );
+  assert.throws(
+    () => checkPluginModule({}, 'scripts/project/x.mjs'),
+    /must export landPlugin\(\) as a function/,
+  );
+  const bad = checkPluginModule({ landPlugin: () => ({ landSeems: [] }) }, 'p.mjs');
+  assert.throws(() => bad({}), /unknown key\(s\) landSeems/);
+  const result = { postMerge: [] };
+  assert.equal(checkPluginModule({ landPlugin: () => result }, 'p.mjs')({}), result);
+});
+
+// plan 5740 review round 1 (findings fc7eb1, 9f56a6, 50551a, 20a275, f4a458, 4f7a8c, a5622e, fac005):
+// a kit repo's plugin is never typechecked, so the plugin boundary checks every entry it hands
+// over, not only its top-level keys.
+test('checkPluginModule refuses a malformed plugin ENTRY at the boundary, naming the plugin', () => {
+  const call = (result, opts) => checkPluginModule({ landPlugin: () => result }, 'p.mjs', opts)({});
+  const seam = { name: 's', order: 2.6, check: () => ({ ok: true, seam: null, message: '' }) };
+  const step = { name: 'd', order: 4, run: () => {} };
+  const cases = [
+    [{ postMerge: [{ where: 'w', entries: [{ ...step, order: NaN }] }] }, /finite numeric "order"/],
+    [
+      { postMerge: [{ where: 'w', entries: [{ name: 'd', run: () => {} }] }] },
+      /finite numeric "order"/,
+    ],
+    [{ postMerge: [{ where: 'w', entries: [{ ...step, name: '' }] }] }, /non-empty "name"/],
+    [{ postMerge: [{ where: 'w', entries: [{ name: 'd', order: 4 }] }] }, /must define run\(\)/],
+    [
+      { landSeams: [{ where: 'w', entries: [{ ...seam, applies: 'false' }] }] },
+      /non-function "applies"/,
+    ],
+    [
+      { landSeams: [{ where: 'w', entries: [{ ...seam, appliesTo: () => true }] }] },
+      /unknown key\(s\) appliesTo/,
+    ],
+    [
+      { landSeams: [{ where: 'w', entries: [{ ...seam, seamCode: '' }] }] },
+      /non-string "seamCode"/,
+    ],
+    [
+      {
+        landSeams: [
+          {
+            where: 'w',
+            entries: [
+              { ...seam, markerFamily: { key: 'nope', lookup: () => null, recorder: 'r.mjs' } },
+            ],
+          },
+        ],
+      },
+      /markerFamily\.key "nope"/,
+    ],
+    [
+      {
+        landSeams: [
+          {
+            where: 'w',
+            entries: [{ ...seam, markerFamily: { key: 'review', recorder: 'r.mjs' } }],
+          },
+        ],
+      },
+      /markerFamily\.lookup\(\)/,
+    ],
+    [{ postMerge: [{ where: 'w', entries: 'nope' }] }, /entries/],
+    [{ containerGroups: { projectDry: null } }, /container group\(s\) projectDry/],
+    [{ containerGroups: [] }, /containerGroups must be a plain object/],
+  ];
+  for (const [result, re] of cases) {
+    assert.throws(
+      () => call(result, { markerFamilyKeys: ['review', 'conclusion'] }),
+      (err) => {
+        assert.match(
+          err.message,
+          re,
+          JSON.stringify(result, (_k, v) => (Number.isNaN(v) ? 'NaN' : v)),
+        );
+        assert.match(err.message, /p\.mjs/);
+        return true;
+      },
+    );
+  }
+  const ok = {
+    landSeams: [
+      {
+        where: 'w',
+        entries: [
+          {
+            ...seam,
+            seamCode: 'X',
+            markerFamily: { key: 'review', lookup: () => null, recorder: 'r.mjs' },
+          },
+        ],
+      },
+    ],
+    postMerge: [{ where: 'w', entries: [step] }],
+    containerGroups: { projectDry: {} },
+  };
+  assert.equal(call(ok, { markerFamilyKeys: ['review'] }), ok);
 });

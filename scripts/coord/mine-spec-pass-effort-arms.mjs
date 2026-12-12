@@ -176,7 +176,7 @@ export function parseNameStatusLog(text) {
 }
 
 // `docs/superpowers/plans/<status>/[<category>/]<id>-<slug>.md` → {id, folder}. Returns null for
-// anything that is not a plan file (README, batch manifests, a stray note), so those never become
+// anything that is not a plan file (README, a batch.md, a stray note), so those never become
 // phantom lifecycle events.
 export function planRefFromPath(p) {
   if (!p || !p.endsWith('.md')) return null;
@@ -402,6 +402,11 @@ export function sumCostTokens(usage) {
 // successfully-resolved usage object (E2 never writes one alongside a null cost), so there is no
 // partial "known session, unknown value" state to guard against here — a truthy `sessionId`
 // always carries a valid `usage` to diff with or record as a baseline.
+//
+// Plan 6486: a row stamped `"cumulative":false` (a spec-pass helper's own transcript, stamped
+// with its `agentId`) is that plan's WHOLE cost: cost known, never first in session, and it
+// neither reads nor updates the session's running ledger, so it is never subtracted from or by
+// another row. Old-form rows (absent `cumulative`, or `true`) walk exactly as before.
 export function buildCostDeltas(costEvents) {
   const withMeta = [];
   for (const ev of costEvents) {
@@ -418,6 +423,8 @@ export function buildCostDeltas(costEvents) {
     let result;
     if (!sessionId) {
       result = { costKnown: false, costTokens: null, costFirstInSession: false };
+    } else if (ev.usage.cumulative === false) {
+      result = { costKnown: true, costTokens: sumCostTokens(ev.usage), costFirstInSession: false };
     } else {
       const prev = lastBySession.get(sessionId);
       if (prev === undefined) {

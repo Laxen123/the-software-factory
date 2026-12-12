@@ -9,7 +9,9 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, symlinkSync, existsSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { pathToFileURL } from 'node:url';
 import {
   isPathContained,
   findOwnPackageDirs,
@@ -25,8 +27,13 @@ import {
   readHealJournal,
   repeatHealNotice,
   healedSetOf,
+  holdInstallLock,
+  installLockName,
+  hashInstallRoot,
+  stopInstallTree,
+  resolveInstallRoot,
+  main,
 } from './install-main.mjs';
-import { EXIT_TIMEOUT, EXIT_ERROR } from './install-lock.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 import { makeNoRepoRoot } from '../test-helpers/no-repo-root.mjs';
 
@@ -35,16 +42,16 @@ import { makeNoRepoRoot } from '../test-helpers/no-repo-root.mjs';
 // measured on the operator's real TEMP: 267 leaked `install-main-*` dirs.
 //
 // Review finding [3]: the first fix routed dirs through an OPT-IN `tmp()` wrapper while leaving the
-// raw `node:fs` `mkdtempSync` imported, and two call sites (the `--root` CLI cases below) kept
+// raw `node:fs` `mkdtempSync` imported, and two call sites (the old `--root` CLI cases) kept
 // calling the raw one — so the suite still leaked while this comment claimed it did not. The name
 // `mkdtempSync` is now SHADOWED by the shared tracking wrapper and dropped from the `node:fs` import
 // above, so no call site can bypass tracking: the raw symbol is not in scope at all. `tmp()` remains
 // as prefix sugar only. The wrapper + its one `after()` sweep live in
 // `scripts/test-helpers/tracked-tmpdir.mjs` (review finding [5]) rather than being duplicated here
-// and in install-lock.test.mjs.
+// and in the old install-lock.test.mjs (deleted by plan 6109).
 const mkdtempSync = trackedMkdtempSync();
 const tmp = (prefix) => mkdtempSync(join(tmpdir(), prefix));
-const CLI = resolve(import.meta.dirname, 'install-main.mjs');
+const MODULE_URL = pathToFileURL(resolve(import.meta.dirname, 'install-main.mjs')).href;
 
 // Directory symlink helper — 'junction' on win32 (no admin privilege required, unlike a plain
 // directory symlink there; matches how pnpm itself links dependencies on Windows), 'dir' on POSIX.
@@ -289,34 +296,21 @@ test('healPnpmStore: a sibling dir that merely SHARES A STRING PREFIX with .pnpm
 
 // --- shouldHeal (review finding [0]) ------------------------------------------
 //
-// The CRITICAL bug: a non-zero acquire (timeout OR error OR the disable bypass) used to only log a
-// warning and heal STILL RAN — exactly the path where a rival install may be live, so the healer
-// could rmSync the rival's in-flight store entry. shouldHeal is the extracted, unit-testable
-// decision main() now gates on (installed so a real 900s install-lock queue wait / a real pnpm
-// spawn is never needed to exercise this).
+// A non-held lock (a queue-wait timeout, a listen error, an unsupported platform) means a rival
+// install may be live, so healing must not run: the healer could rmSync its in-flight entry.
 
-test('shouldHeal: a genuinely ACQUIRED lock (code 0, not bypassed) allows healing', () => {
+test('shouldHeal: a HELD lock allows healing, silently', () => {
   const messages = [];
-  assert.equal(shouldHeal({ code: 0 }, { log: (m) => messages.push(m) }), true);
-  assert.deepEqual(messages, []); // no bypass — nothing extra to say
+  assert.equal(shouldHeal({ held: true }, { log: (m) => messages.push(m) }), true);
+  assert.deepEqual(messages, []);
 });
 
-test('shouldHeal: INSTALL_LOCK_DISABLE=1 bypass (code 0, bypassed: true) ALSO allows healing, logged', () => {
-  const messages = [];
-  assert.equal(shouldHeal({ code: 0, bypassed: true }, { log: (m) => messages.push(m) }), true);
-  assert.ok(messages.some((m) => /INSTALL_LOCK_DISABLE=1/.test(m) && /healing anyway/.test(m)));
-});
-
-test('shouldHeal: a TIMED-OUT acquire (EXIT_TIMEOUT) SKIPS healing — a rival install may be live', () => {
-  const messages = [];
-  assert.equal(shouldHeal({ code: EXIT_TIMEOUT }, { log: (m) => messages.push(m) }), false);
-  assert.ok(messages.some((m) => /SKIPPING the heal/.test(m) && /TIMEOUT/.test(m)));
-});
-
-test('shouldHeal: an ERRORED acquire (EXIT_ERROR) SKIPS healing too — distinct from disabled/bypassed', () => {
-  const messages = [];
-  assert.equal(shouldHeal({ code: EXIT_ERROR }, { log: (m) => messages.push(m) }), false);
-  assert.ok(messages.some((m) => /SKIPPING the heal/.test(m) && /ERROR/.test(m)));
+test('shouldHeal: a non-held lock (timeout, error, unsupported) SKIPS healing, naming the reason', () => {
+  for (const reason of ['timeout', 'error', 'unsupported']) {
+    const messages = [];
+    assert.equal(shouldHeal({ held: false, reason }, { log: (m) => messages.push(m) }), false);
+    assert.ok(messages.some((m) => /SKIPPING the heal/.test(m) && m.includes(reason)));
+  }
 });
 
 // --- healOrSkip (review finding [1]) ------------------------------------------
@@ -367,60 +361,6 @@ test('scanPnpmStore: an injected _entries list is used instead of re-listing the
   assert.deepEqual(
     corrupt.map((c) => c.entry),
     ['corrupt-scoped'],
-  );
-});
-
-// --- CLI: root validation (review finding [1], delta round) ----------------------------------
-
-// install-main.mjs --root <bad> used to die with a raw unhandled stack trace (`e?.stack`) before
-// `pnpm install` ever ran — violating this file's own FAIL-OPEN / never-wedge contract (a genuine
-// caller/config error must fail cleanly, not crash loudly). This pins the clean, one-line,
-// non-zero-exit replacement, checked before ANY lock/git work (never touches INSTALL_LOCK_DIR).
-test('CLI: a nonexistent --root fails fast with ONE clean line, never a raw stack trace', () => {
-  const parent = mkdtempSync(join(tmpdir(), 'install-main-noroot-'));
-  const badRoot = join(parent, 'does-not-exist');
-  const out = spawnSync(process.execPath, [CLI, '--root', badRoot], { encoding: 'utf8' });
-  assert.notEqual(out.status, 0);
-  assert.match(out.stderr, /install-main: install root does not exist/);
-  assert.equal(out.stderr.trim().split('\n').length, 1); // ONE line, no stack
-});
-
-// Review finding [1] (round 3) — REGRESSION FIXED: `--root` swallowing the next flag as its own
-// value is ALSO an intentional/validation error (same bucket as a nonexistent root above) — it must
-// be caught inline and print ONE clean line too, never reach the outer main().catch() as a raw
-// exception.
-test('CLI: --root immediately followed by another flag is REJECTED with ONE clean line, not a stack trace', () => {
-  const out = spawnSync(process.execPath, [CLI, '--root', '--dry'], { encoding: 'utf8' });
-  assert.notEqual(out.status, 0);
-  assert.match(out.stderr, /install-main: --root is missing its value/);
-  assert.equal(out.stderr.trim().split('\n').length, 1); // ONE line, no stack
-});
-
-// Review finding [1] (round 3) — the other half of the regression fix: a GENUINELY unexpected
-// failure (here, a real root that simply isn't inside any git repository — the install-lock mutex
-// can't resolve a rendezvous dir for it) must surface via the OUTER main().catch() with its FULL
-// stack, not get flattened to one clean line the way the previous round's blanket `e?.message ?? e`
-// handler did. A real stack trace is multiple lines (the message + " at ..." frames); the
-// intentional/validation errors above are pinned at exactly one line, so line-count is the
-// discriminator between the two classes.
-test('CLI: a genuinely unexpected error (root exists but is outside any git repo) prints the FULL stack via the outer catch', () => {
-  // The outside-a-repo condition is BUILT, not hoped for (plan 3622). A bare
-  // `mkdtempSync(join(tmpdir(), …))` is outside a repo only while the machine has no repo above
-  // tmpdir(); with one there, install-main resolves a git common dir, gets all the way to pnpm,
-  // and dies with ERR_PNPM_NO_PKG_MANIFEST on STDOUT — stderr empty, this test red, on a diff
-  // that touched nothing near it. `makeNoRepoRoot` plants the barrier and asserts the condition.
-  // `_mkdtempSync` is this suite's tracked shadow, so the root still rides the after() sweep.
-  const root = makeNoRepoRoot('install-main-notgit-', { _mkdtempSync: mkdtempSync });
-  const out = spawnSync(process.execPath, [CLI, '--root', root], {
-    encoding: 'utf8',
-    timeout: 20000,
-  });
-  assert.notEqual(out.status, 0);
-  assert.match(out.stderr, /install-main: unexpected error/);
-  assert.match(out.stderr, /cannot resolve the shared \.git common dir/);
-  assert.ok(
-    out.stderr.trim().split('\n').length > 1,
-    `expected a multi-line stack trace, got:\n${out.stderr}`,
   );
 });
 
@@ -488,10 +428,10 @@ test('appendHealJournal: appends one JSON line per call, creates .scratch, and N
   assert.ok(messages.some((m) => /could not write heal journal/.test(m)));
 });
 
-// --- installVerifyRetry (plan 2198 review findings [0]/[2]/[9]) ----------------
+// --- installVerifyRetry (plan 2198 review findings [0]/[9]) ----------------
 
 // Seam factory: a scripted verify sequence + counting heal/install fakes.
-function fakeRun({ verifySeq, installCode = 0, elapsed = 0 }) {
+function fakeRun({ verifySeq, installCode = 0 }) {
   const calls = { installs: 0, heals: 0 };
   const p = installVerifyRetry({
     root: '/r',
@@ -502,7 +442,6 @@ function fakeRun({ verifySeq, installCode = 0, elapsed = 0 }) {
       calls.installs++;
       return { code: installCode, error: null };
     },
-    elapsedMs: () => elapsed,
     _verify: () => verifySeq.shift(),
     _heal: () => {
       calls.heals++;
@@ -550,18 +489,6 @@ test('installVerifyRetry: binEmpty alone post-retry never escalates (exit stays 
   });
   assert.equal(r.code, 0);
   assert.equal(r.retried, true);
-});
-
-test('installVerifyRetry: lock held past the retry budget -> retry SKIPPED (no heal, one install), corrupt still exits 3', async () => {
-  const r = await fakeRun({
-    verifySeq: [{ corrupt: [{ entry: 'torn@1.0.0' }], binEmpty: false }],
-    elapsed: 11 * 60_000, // past the 10-min default budget
-  });
-  assert.equal(r.retrySkipped, 'stale-window');
-  assert.equal(r.retried, false);
-  assert.equal(r.calls.heals, 0);
-  assert.equal(r.calls.installs, 1);
-  assert.equal(r.code, 3);
 });
 
 test('installVerifyRetry: verify runs ONLY under held exclusivity (healAllowed=false skips it entirely)', async () => {
@@ -664,4 +591,508 @@ test('plan 2401 review round 1: a tear healed only in the RETRY round still matc
   const notice = repeatHealNotice(records, healedSetOf({ healed: ['b@1'], retryHealed: ['a@1'] }));
   assert.ok(notice, 'the union set matches regardless of which round healed which entry');
   assert.match(notice, /heal #3 of the IDENTICAL 2-entry set/);
+});
+
+// --- the kernel-lifetime install lock (plan 6109) -----------------------------
+//
+// The lock is a net-server NAME the OS frees when its holder dies, so these tests use the REAL
+// lock on this host (a Windows named pipe or a Linux abstract socket), keyed by a fresh temp root
+// per test so no two tests (and no real install) ever share a name. macOS has no such name; there
+// the real-lock tests skip and the unsupported path is covered by an injected platform.
+
+const NO_KERNEL_LOCK = installLockName(tmpdir()) === null;
+const quietLog = () => {};
+
+test('installLockName: a pipe on win32, an abstract socket on linux, none elsewhere', () => {
+  const root = resolve(tmpdir(), 'some-root');
+  const hash = hashInstallRoot(root, 'win32');
+  assert.equal(installLockName(root, 'win32'), `\\\\.\\pipe\\coord-install-main-${hash}`);
+  assert.match(installLockName(root, 'linux'), /^\0coord-install-main-[0-9a-f]{12}$/);
+  assert.equal(installLockName(root, 'darwin'), null);
+});
+
+test('installLockName: two spellings of one win32 root key the same lock; distinct roots do not', () => {
+  const root = resolve(tmpdir(), 'Some-Root');
+  const otherSpelling = root.toUpperCase().replace(/\\/g, '/');
+  assert.equal(installLockName(root, 'win32'), installLockName(otherSpelling, 'win32'));
+  assert.notEqual(
+    installLockName(root, 'win32'),
+    installLockName(resolve(tmpdir(), 'other'), 'win32'),
+  );
+});
+
+test('holdInstallLock: unsupported platform proceeds UNSERIALIZED, never listens', async () => {
+  const messages = [];
+  const lock = await holdInstallLock({
+    root: tmp('install-main-lock-'),
+    platform: 'darwin',
+    log: (m) => messages.push(m),
+    _listen: () => {
+      throw new Error('must not listen');
+    },
+  });
+  assert.deepEqual(lock, { held: false, reason: 'unsupported' });
+  assert.ok(messages.some((m) => /UNSERIALIZED/.test(m)));
+});
+
+test('holdInstallLock: a listen error other than EADDRINUSE fails OPEN at once', async () => {
+  let listens = 0;
+  const lock = await holdInstallLock({
+    root: tmp('install-main-lock-'),
+    name: 'any',
+    log: quietLog,
+    _listen: async () => {
+      listens++;
+      return { ok: false, code: 'EACCES' };
+    },
+  });
+  assert.deepEqual(lock, { held: false, reason: 'error' });
+  assert.equal(listens, 1);
+});
+
+test(
+  'holdInstallLock: a second holder queues, names the first, and times out fail-open; release frees it',
+  { skip: NO_KERNEL_LOCK },
+  async () => {
+    const root = tmp('install-main-lock-');
+    const first = await holdInstallLock({ root, log: quietLog });
+    assert.equal(first.held, true);
+    const messages = [];
+    const second = await holdInstallLock({
+      root,
+      timeoutMs: 300,
+      pollMs: 50,
+      log: (m) => messages.push(m),
+    });
+    assert.deepEqual(second, { held: false, reason: 'timeout' });
+    assert.ok(
+      messages.some((m) => /queued behind install-main pid \d+/.test(m)),
+      messages.join('\n'),
+    );
+    assert.ok(messages.some((m) => /TIMEOUT .* UNSERIALIZED/.test(m)));
+    first.release();
+    const third = await holdInstallLock({ root, timeoutMs: 2000, pollMs: 50, log: quietLog });
+    assert.equal(third.held, true);
+    third.release();
+  },
+);
+
+test(
+  'holdInstallLock: a HARD-KILLED holder process frees the lock within one poll (no reaper, no age)',
+  { skip: NO_KERNEL_LOCK },
+  async () => {
+    const root = tmp('install-main-lock-');
+    const script =
+      `import { holdInstallLock } from ${JSON.stringify(MODULE_URL)};` +
+      'const l = await holdInstallLock({ root: process.argv[1] });' +
+      "process.stdout.write(l.held ? 'READY\\n' : 'FAIL\\n');" +
+      'setInterval(() => {}, 1 << 30);';
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', script, root], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const first = await new Promise((r) => holder.stdout.once('data', (d) => r(String(d).trim())));
+    assert.equal(first, 'READY');
+    const blocked = await holdInstallLock({ root, timeoutMs: 100, pollMs: 50, log: quietLog });
+    assert.equal(blocked.held, false, 'the live child holds the lock');
+
+    holder.kill('SIGKILL'); // TerminateProcess on win32, SIGKILL on POSIX: no cleanup code runs
+    await new Promise((r) => holder.once('exit', r));
+    let sleeps = 0;
+    const after = await holdInstallLock({
+      root,
+      timeoutMs: 5000,
+      pollMs: 100,
+      log: quietLog,
+      sleep: (ms) => {
+        sleeps++;
+        return new Promise((r) => setTimeout(r, ms));
+      },
+    });
+    assert.equal(after.held, true);
+    assert.ok(sleeps <= 1, `the dead holder's lock must be free within one poll (slept ${sleeps})`);
+    after.release();
+  },
+);
+
+// --- stopInstallTree: the signal path's kill + confirmed death (plan 1884's residual) ---------
+
+function fakeChild(pid = 4242) {
+  const c = new EventEmitter();
+  c.pid = pid;
+  c.exitCode = null;
+  c.signalCode = null;
+  return c;
+}
+
+test('stopInstallTree (linux): snapshots, kills, AWAITS confirmTreeDead; SIGKILLs survivors and re-checks', async () => {
+  const order = [];
+  const confirms = [
+    { dead: false, survivors: [{ pid: 7 }] },
+    { dead: true, survivors: [] },
+  ];
+  const r = await stopInstallTree(fakeChild(), {
+    platform: 'linux',
+    log: quietLog,
+    _snapshot: (pid) => {
+      order.push(`snapshot ${pid}`);
+      return [{ pid: 7, startTime: '1' }];
+    },
+    _kill: () => order.push('kill'),
+    _confirm: async (pid, snap, { platform }) => {
+      order.push(`confirm ${pid} ${snap.length} ${platform}`);
+      return confirms.shift();
+    },
+    _signalPid: (pid, sig) => order.push(`${sig} ${pid}`),
+  });
+  assert.equal(r.dead, true);
+  assert.deepEqual(order, [
+    'snapshot 4242',
+    'kill',
+    'confirm 4242 1 linux',
+    'SIGKILL 7',
+    'confirm 4242 1 linux',
+  ]);
+});
+
+test('stopInstallTree (win32): no snapshot (taskkill /T /F is the whole-tree kill); never-dead is logged, never thrown', async () => {
+  const messages = [];
+  let snapshots = 0;
+  const r = await stopInstallTree(fakeChild(), {
+    platform: 'win32',
+    log: (m) => messages.push(m),
+    _snapshot: () => {
+      snapshots++;
+      return [];
+    },
+    _kill: () => {},
+    _confirm: async () => ({ dead: false, survivors: [], enumerationUnavailable: true }),
+  });
+  assert.equal(snapshots, 0);
+  assert.equal(r.dead, false);
+  assert.ok(messages.some((m) => /not confirmed dead .* exiting anyway/.test(m)));
+});
+
+test('stopInstallTree: no child, or a child that already exited, is a no-op', async () => {
+  const exited = fakeChild();
+  exited.exitCode = 0;
+  for (const child of [null, exited]) {
+    const r = await stopInstallTree(child, {
+      _kill: () => assert.fail('must not kill'),
+      _confirm: () => assert.fail('must not confirm'),
+    });
+    assert.equal(r.dead, true);
+  }
+});
+
+// --- main(argv, deps): the whole run through the front door ---------------------------------
+
+// A spawnInstall fake: each call returns a child that "runs" for `ms`, then closes with `code`.
+function fakeInstaller({ ms = 50, code = 0, events = [] } = {}) {
+  let n = 0;
+  return {
+    events,
+    spawnInstall: () => {
+      const id = ++n;
+      const child = fakeChild(9000 + id);
+      events.push(`start ${id}`);
+      setTimeout(() => {
+        events.push(`end ${id}`);
+        child.exitCode = code;
+        child.emit('close', code);
+      }, ms);
+      return child;
+    },
+  };
+}
+
+test('main: the retired --root flag is rejected with ONE clean line, exit 1', async () => {
+  const messages = [];
+  const code = await main(['--root', 'x'], { log: (m) => messages.push(m) });
+  assert.equal(code, 1);
+  assert.deepEqual(messages, ['install-main: unknown flag --root']);
+});
+
+test('resolveInstallRoot: a directory outside any git checkout throws ONE line; main prints it, exit 1', async () => {
+  const noRepo = makeNoRepoRoot('install-main-notgit-', { _mkdtempSync: mkdtempSync });
+  assert.throws(() => resolveInstallRoot({ scriptDir: noRepo }), /cannot find the git checkout/);
+  const messages = [];
+  const code = await main(['--dry'], {
+    log: (m) => messages.push(m),
+    resolveRoot: () => resolveInstallRoot({ scriptDir: noRepo }),
+  });
+  assert.equal(code, 1);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /^install-main: cannot find the git checkout/);
+});
+
+test('resolveInstallRoot: inside a checkout it is the checkout top, whatever the cwd', () => {
+  const top = resolveInstallRoot();
+  assert.ok(existsSync(join(top, 'scripts', 'coord', 'install-main.mjs')));
+});
+
+test('main --dry: prints the derived root, reports the heal, never takes the lock or installs', async () => {
+  const root = tmp('install-main-dry-');
+  const messages = [];
+  const outs = [];
+  const code = await main(['--dry', '--json'], {
+    root,
+    log: (m) => messages.push(m),
+    out: (m) => outs.push(m),
+    lock: {
+      _listen: () => assert.fail('dry must not take the lock'),
+    },
+    spawnInstall: () => assert.fail('dry must not install'),
+  });
+  assert.equal(code, 0);
+  assert.ok(messages.some((m) => m.includes(root)));
+  assert.equal(JSON.parse(outs[0]).root, root);
+});
+
+test(
+  'main: two installs on one root SERIALIZE — the second starts only after the first ends',
+  { skip: NO_KERNEL_LOCK },
+  async () => {
+    const root = tmp('install-main-serial-');
+    const inst = fakeInstaller({ ms: 150 });
+    const messages = [];
+    const deps = {
+      root,
+      log: (m) => messages.push(m),
+      signals: new EventEmitter(),
+      lock: { pollMs: 25 },
+      spawnInstall: inst.spawnInstall,
+    };
+    const [a, b] = await Promise.all([main([], deps), main([], deps)]);
+    assert.deepEqual([a, b], [0, 0]);
+    assert.deepEqual(inst.events, ['start 1', 'end 1', 'start 2', 'end 2']);
+    assert.ok(messages.some((m) => /queued behind install-main pid \d+/.test(m)));
+  },
+);
+
+test(
+  'main: a waiter that times out installs UNSERIALIZED and does NOT heal (fail-open)',
+  { skip: NO_KERNEL_LOCK },
+  async () => {
+    const root = tmp('install-main-failopen-');
+    // A torn entry the healer WOULD delete if it ran.
+    const own = join(root, 'node_modules', '.pnpm', 'torn@1.0.0', 'node_modules', 'torn');
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, 'index.js'), '// no package.json: the torn signature');
+    const holder = await holdInstallLock({ root, log: quietLog });
+    assert.equal(holder.held, true);
+    const inst = fakeInstaller({ ms: 10 });
+    const messages = [];
+    const code = await main([], {
+      root,
+      log: (m) => messages.push(m),
+      signals: new EventEmitter(),
+      lock: { timeoutMs: 100, pollMs: 25 },
+      spawnInstall: inst.spawnInstall,
+    });
+    holder.release();
+    assert.equal(code, 0);
+    assert.deepEqual(inst.events, ['start 1', 'end 1'], 'the install still ran');
+    assert.ok(existsSync(own), 'the torn entry was NOT healed without the lock');
+    assert.ok(messages.some((m) => /SKIPPING the heal .*timeout/.test(m)));
+  },
+);
+
+test(
+  'main: SIGTERM mid-install AWAITS the tree stop before exiting 143, and leaves the release to the exit',
+  { skip: NO_KERNEL_LOCK },
+  async () => {
+    const root = tmp('install-main-signal-');
+    const signals = new EventEmitter();
+    const order = [];
+    let child = null;
+    let exited;
+    const exitedP = new Promise((r) => (exited = r));
+    const runP = main([], {
+      root,
+      log: quietLog,
+      signals,
+      spawnInstall: () => {
+        child = fakeChild();
+        order.push('spawned');
+        queueMicrotask(() => signals.emit('SIGTERM', 'SIGTERM'));
+        return child;
+      },
+      stopTree: async (c) => {
+        order.push(`stop ${c.pid}`);
+        await new Promise((r) => setTimeout(r, 50));
+        c.exitCode = 143;
+        c.emit('close', 143);
+        order.push('tree confirmed dead');
+      },
+      exit: (c) => {
+        order.push(`exit ${c}`);
+        exited();
+      },
+    });
+    await Promise.all([runP, exitedP]);
+    assert.deepEqual(order, ['spawned', 'stop 4242', 'tree confirmed dead', 'exit 143']);
+    // The lock is still held (only the real process exit frees it) — a rival is refused.
+    const rival = await holdInstallLock({ root, timeoutMs: 50, pollMs: 25, log: quietLog });
+    assert.equal(rival.held, false);
+  },
+);
+
+// --- plan 6579: every finished non-dry run is journaled --------------------------------------
+
+const journalOf = (root) => {
+  const path = join(root, '.scratch', 'install-main-heals.jsonl');
+  return existsSync(path)
+    ? readFileSync(path, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+    : [];
+};
+
+// A clean `run` needs the post-install verify, which runs only under the held lock.
+test(
+  'main (plan 6579): a clean run writes exactly one kind:run record',
+  { skip: NO_KERNEL_LOCK },
+  async () => {
+    const root = tmp('install-main-journal-clean-');
+    const inst = fakeInstaller({ ms: 5 });
+    const code = await main([], {
+      root,
+      log: quietLog,
+      signals: new EventEmitter(),
+      spawnInstall: inst.spawnInstall,
+    });
+    assert.equal(code, 0);
+    const records = journalOf(root);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].kind, 'run');
+    assert.equal(records[0].healedCount, 0);
+    assert.equal(records[0].installExitCode, 0);
+    assert.match(records[0].startedAt, /^\d{4}-\d\d-\d\dT/);
+    assert.equal(typeof records[0].lock, 'string');
+  },
+);
+
+test(
+  'main (plan 6579): a run that healed writes exactly one kind:heal record',
+  { skip: NO_KERNEL_LOCK },
+  async () => {
+    const root = tmp('install-main-journal-heal-');
+    const own = join(root, 'node_modules', '.pnpm', 'torn@1.0.0', 'node_modules', 'torn');
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, 'index.js'), '// no package.json: the torn signature');
+    const inst = fakeInstaller({ ms: 5 });
+    const code = await main([], {
+      root,
+      log: quietLog,
+      signals: new EventEmitter(),
+      spawnInstall: inst.spawnInstall,
+    });
+    assert.equal(code, 0);
+    const records = journalOf(root);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].kind, 'heal');
+    assert.equal(records[0].healedCount, 1);
+    assert.equal(records[0].lock, 'held');
+  },
+);
+
+test('main (plan 6579): a failed journal write changes neither the exit code nor the --json output', async () => {
+  const root = tmp('install-main-journal-fail-');
+  writeFileSync(join(root, '.scratch'), 'a FILE where the journal folder should be');
+  const messages = [];
+  const outs = [];
+  const inst = fakeInstaller({ ms: 5 });
+  const code = await main(['--json'], {
+    root,
+    log: (m) => messages.push(m),
+    out: (m) => outs.push(m),
+    signals: new EventEmitter(),
+    spawnInstall: inst.spawnInstall,
+  });
+  assert.equal(code, 0);
+  assert.equal(JSON.parse(outs[0]).installExitCode, 0);
+  assert.ok(messages.some((m) => /could not write heal journal/.test(m)));
+});
+
+test('main (plan 6579): a failed install is journaled as kind:unverified, never as a clean run', async () => {
+  const root = tmp('install-main-journal-failed-');
+  const inst = fakeInstaller({ ms: 5, code: 1 });
+  const code = await main([], {
+    root,
+    log: quietLog,
+    signals: new EventEmitter(),
+    spawnInstall: inst.spawnInstall,
+  });
+  assert.equal(code, 1);
+  const records = journalOf(root);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].kind, 'unverified');
+  assert.equal(records[0].installExitCode, 1);
+});
+
+test(
+  'main (plan 6940): a torn store plus an install that exits 1 is journaled kind:unverified, not heal',
+  { skip: NO_KERNEL_LOCK },
+  async () => {
+    const root = tmp('install-main-journal-heal-failed-');
+    const own = join(root, 'node_modules', '.pnpm', 'torn@1.0.0', 'node_modules', 'torn');
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, 'index.js'), '// no package.json: the torn signature');
+    const inst = fakeInstaller({ ms: 5, code: 1 });
+    const code = await main([], {
+      root,
+      log: quietLog,
+      signals: new EventEmitter(),
+      spawnInstall: inst.spawnInstall,
+    });
+    assert.equal(code, 1);
+    const records = journalOf(root);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].kind, 'unverified');
+    assert.equal(records[0].healedCount, 1);
+    assert.equal(records[0].installExitCode, 1);
+  },
+);
+
+test('main --dry (plan 6579): writes no journal record', async () => {
+  const root = tmp('install-main-journal-dry-');
+  await main(['--dry'], { root, log: quietLog, out: () => {} });
+  assert.deepEqual(journalOf(root), []);
+});
+
+test('stopInstallTree: a REAL child with a grandchild is killed and confirmed dead before it returns', async () => {
+  const { spawnWithTreeKill, processState } = await import('./kill-tree.mjs');
+  const grandchildScript = 'setInterval(() => {}, 1 << 30)';
+  const parentScript =
+    "const { spawn } = require('node:child_process');" +
+    `const g = spawn(process.execPath, ['-e', ${JSON.stringify(grandchildScript)}], { stdio: 'ignore' });` +
+    'console.log(g.pid);' +
+    'setInterval(() => {}, 1 << 30);';
+  const child = spawnWithTreeKill(process.execPath, ['-e', parentScript], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  // Fail fast (never hang the suite) if the parent dies before naming its grandchild.
+  const grandPid = Number(
+    await new Promise((r, reject) => {
+      child.stdout.once('data', (d) => r(String(d).trim()));
+      child.once('exit', (c) => reject(new Error(`parent exited ${c} before printing`)));
+    }),
+  );
+  const closed = new Promise((r) => child.once('close', r));
+  const r = await stopInstallTree(child, { log: quietLog });
+  assert.equal(r.dead, true, JSON.stringify(r));
+  await closed;
+  if (process.platform !== 'win32') {
+    // On POSIX the confirmation is real: the grandchild is gone (or a reaped zombie).
+    const alive = (() => {
+      try {
+        process.kill(grandPid, 0);
+        return processState(grandPid) !== 'Z';
+      } catch {
+        return false;
+      }
+    })();
+    assert.equal(alive, false, `grandchild ${grandPid} survived`);
+  }
 });

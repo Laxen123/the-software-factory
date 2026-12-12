@@ -8,22 +8,32 @@
 // torn entry behind — an entry directory whose own package is present but missing its
 // `package.json` (see the healer below; the exact on-disk layout was verified against this
 // worktree's real `node_modules/.pnpm/` before writing the predicate — see findOwnPackageDirs).
-// This script is the single choke point that (1) serializes installs via install-lock.mjs so that
-// interleaving can no longer happen going forward, and (2) heals any already-torn entries a PAST
-// unserialized collision left behind, before pnpm gets a chance to trip over them.
+// This script is the single choke point that (1) serializes installs under its own install lock
+// so that interleaving can no longer happen going forward, and (2) heals any already-torn entries
+// a PAST unserialized collision left behind, before pnpm gets a chance to trip over them.
 //
-// SEQUENCE: resolve install root → acquire install-lock.mjs's mutex (FAIL-OPEN — see its header;
-// this script proceeds even on a timeout, never wedges) → heal the virtual store → run
-// `pnpm install` → POST-INSTALL VERIFY + one heal-and-retry round if the store is torn again
-// already (plan 2198; exit 3 if entries are STILL corrupt after the retry), journaling every heal
-// event to <root>/.scratch/install-main-heals.jsonl (async spawn, via spawnWithTreeKill so the
-// whole child tree dies with this process,
-// never `spawnSync` — a sync spawn would starve nothing here since there is no heartbeat to keep
-// alive, but async is still required so SIGINT/SIGTERM can kill the child tree before this process
-// exits) → release the lock in a `finally`, and also on SIGINT/SIGTERM (mirrors test-queue.mjs's
-// signal wiring: the child-kill listener spawnWithTreeKill registers via prependOnceListener always
-// runs BEFORE this file's release listener, because prependOnceListener always inserts at the head
-// regardless of registration order — the child tree is dead before the lock can be seen as free).
+// THE LOCK (plan 6109) is a kernel-lifetime NAME, not a file: a `node:net` server listening on
+// `\\.\pipe\coord-install-main-<hash12>` (Windows named pipe) or `\0coord-install-main-<hash12>`
+// (Linux abstract socket), where <hash12> keys the install root. While one process listens, a
+// second `listen` fails EADDRINUSE; the moment the holder dies (exit, crash, `taskkill /F`,
+// `kill -9`) the OS frees the name — no file left behind, so no age-based reaper, no ownership
+// token, no env redirect. Measured 2026-11-13 (plan 6109 task 1): a hard-killed holder's name was
+// free again within ~70 ms on Windows (Node 24) and ~40 ms on Linux (Node 20 and 22, Docker).
+// macOS has no abstract namespace; there the lock is unsupported and the run proceeds unserialized
+// with the heal skipped (the fail-open path).
+//
+// SEQUENCE: derive the install root (the checkout this script belongs to) → take the lock
+// (FAIL-OPEN: a waiter queues up to DEFAULT_TIMEOUT_SEC behind a LIVE holder, then proceeds
+// unserialized; it never wedges) → heal the virtual store → run `pnpm install` → POST-INSTALL
+// VERIFY + one heal-and-retry round if the store is torn again already (plan 2198; exit 3 if
+// entries are STILL corrupt after the retry), journaling EVERY non-dry run (plan 6579: a verified
+// clean run is a `kind: 'run'` record, an eventful one `kind: 'heal'`, a failed or unverified one
+// `kind: 'unverified'`) to
+// <root>/.scratch/install-main-heals.jsonl → close the lock in a `finally`. pnpm is spawned async
+// via spawnWithTreeKill so a signal can be handled while it runs: on SIGINT/SIGTERM this script
+// kills the pnpm tree and waits (bounded) for kill-tree's confirmTreeDead BEFORE it exits, and
+// only the exit frees the lock — a rival cannot start while a killed pnpm is still writing (plan
+// 1884's POSIX residual; on win32 `taskkill /T /F` already killed the tree, so the wait is a no-op).
 //
 // THE HEALER'S PREDICATE (verified against THIS worktree's real `node_modules/.pnpm/`, 637 entries,
 // 2026-07-15 — do not re-derive from memory, re-check a live store if this file is ever revisited):
@@ -43,34 +53,274 @@
 // symlinked, or genuinely empty) is NOT this signature and is left alone.
 //
 // Usage:
-//   node scripts/install-main.mjs [--root <path>] [--dry] [--json] [-- <extra pnpm install args>]
-// `--root` defaults to `process.cwd()`. `--dry` never acquires the lock (nothing to serialize
-// against — it only reports what heal would do) and never runs pnpm. Exit code forwards pnpm's own
-// (or 0 for a clean `--dry` report).
+//   node scripts/install-main.mjs [--dry] [--json] [-- <extra pnpm install args>]
+// The install root is the git checkout this script file lives in (`git rev-parse --show-toplevel`
+// from the script's own directory), never the caller's cwd and never a flag: running MAIN's copy
+// installs MAIN, running a worktree's copy installs that worktree under a lock keyed to it.
+// `--dry` never takes the lock (nothing to serialize against — it only reports what heal would do,
+// and prints the derived root) and never runs pnpm. Exit code forwards pnpm's own (or 0 for a
+// clean `--dry` report).
 
 import { existsSync, readdirSync, lstatSync, statSync, rmSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createServer, connect } from 'node:net';
+import { dirname, join, resolve } from 'node:path';
 import { appendJsonl, parseLandPrepMetrics } from './coord-metrics.mjs';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseFlags } from './parse-flags.mjs';
-import { spawnWithTreeKill, waitForExit } from './kill-tree.mjs';
-import { resolvePnpm } from './sh-exec.mjs';
 import {
-  runAcquireLoop,
-  releaseAt as releaseInstallLock,
-  assertFlagValue,
-  requireRootIfNeeded,
-  normalizeInstallRoot,
-  EXIT_TIMEOUT,
-  EXIT_ERROR,
-  DEFAULT_STALE_MIN,
-} from './install-lock.mjs';
+  spawnWithTreeKill,
+  waitForExit,
+  snapshotDescendants,
+  killProcessTree,
+  confirmTreeDead,
+} from './kill-tree.mjs';
+import { resolvePnpm } from './sh-exec.mjs';
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
 export const ARG_SPEC = Object.freeze({
   label: 'install-main',
-  value: Object.freeze(['root']),
   boolean: Object.freeze(['dry', 'json']),
 });
+
+// --- the install lock (plan 6109): a kernel-lifetime name -----------------------------------
+
+// How long a waiter queues behind a LIVE holder before proceeding unserialized. 900 s is the
+// cold-install tail plan 1869 sized the old install-lock's queue wait from (its DEFAULT_TIMEOUT_SEC);
+// the number is unchanged, only what it waits on changed — a dead holder no longer exists to wait on.
+export const DEFAULT_TIMEOUT_SEC = 900;
+// Poll interval while queued (plan 1869's install-lock DEFAULT_POLL_SEC, unchanged).
+export const DEFAULT_POLL_SEC = 5;
+// How long a waiter waits for the holder's one-line {pid, startedAt} reply before giving up on
+// naming it. Purely cosmetic (it only feeds the "queued behind" message). Source: the holder answers
+// from its own event loop; in plan 6109's proofs (2026-11-13, Windows Node 24 and Linux Node 20/22)
+// the reply arrived together with the EADDRINUSE probe, and the install-main.test.mjs case "a second
+// holder queues, names the first" — connect, reply, 300 ms queue wait — ran in 382 ms. 1 s is a
+// generous margin over that.
+const HOLDER_READ_TIMEOUT_MS = 1000;
+
+// Normalize an install root for KEY purposes only (never for real fs operations — those use the
+// real-cased path). Windows paths are case-insensitive and accept both slash styles, so two
+// spellings of the same directory must key identically; POSIX paths stay case-sensitive.
+export function normalizeInstallRoot(root, platform = process.platform) {
+  const abs = resolve(root);
+  return platform === 'win32' ? abs.replace(/\\/g, '/').toLowerCase() : abs;
+}
+
+// Short (12 hex) sha1 of the normalized root: unique per checkout, short enough for a pipe name.
+export function hashInstallRoot(root, platform = process.platform) {
+  return createHash('sha1').update(normalizeInstallRoot(root, platform)).digest('hex').slice(0, 12);
+}
+
+// The lock's kernel name for `root`, or null where this platform has no name that the OS frees on
+// the holder's death (macOS: a socket FILE survives a crash — see the file header).
+export function installLockName(root, platform = process.platform) {
+  const base = `coord-install-main-${hashInstallRoot(root, platform)}`;
+  if (platform === 'win32') return `\\\\.\\pipe\\${base}`;
+  if (platform === 'linux') return `\0${base}`;
+  return null;
+}
+
+// Try once to listen on `name`. Resolves { ok: true, server } (this process now holds the name) or
+// { ok: false, code, error } (EADDRINUSE = someone else holds it). The server answers every
+// connection with `reply` as one JSON line — how a waiter names the holder — and is unref'd so a
+// held lock can never by itself keep this process alive.
+export function listenOnce(name, reply) {
+  return new Promise((done) => {
+    const server = createServer((sock) => {
+      sock.on('error', () => {});
+      sock.end(`${JSON.stringify(reply)}\n`);
+    });
+    server.once('error', (error) => done({ ok: false, code: error.code, error }));
+    server.listen(name, () => {
+      server.unref();
+      done({ ok: true, server });
+    });
+  });
+}
+
+// Ask the holder of `name` who it is. Resolves the parsed reply, or null on any failure (holder
+// gone between the EADDRINUSE and this connect, a garbled reply, the timeout). Never rejects.
+export function readHolder(name, { timeoutMs = HOLDER_READ_TIMEOUT_MS } = {}) {
+  return new Promise((done) => {
+    let buf = '';
+    let settled = false;
+    let sock = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock?.destroy();
+      done(value);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    sock = connect(name);
+    sock.setEncoding('utf8');
+    sock.on('data', (d) => {
+      buf += d;
+    });
+    sock.on('end', () => {
+      try {
+        finish(JSON.parse(buf.trim()));
+      } catch {
+        finish(null);
+      }
+    });
+    sock.on('error', () => finish(null));
+  });
+}
+
+function describeHolder(holder) {
+  if (!holder || holder.pid == null) return 'another install (holder did not answer)';
+  return `install-main pid ${holder.pid}${holder.startedAt ? ` (holding since ${holder.startedAt})` : ''}`;
+}
+
+// holdInstallLock — take the install lock for `root`, queueing behind a live holder for at most
+// `timeoutMs`. Resolves:
+//   { held: true, name, release }  — this process holds the lock; call release() in a finally
+//                                    (exiting releases it too, however the process ends);
+//   { held: false, reason }        — 'timeout' (a live holder outlasted the wait), 'error' (the
+//                                    listen failed for another reason) or 'unsupported' (no
+//                                    kernel-lifetime name on this platform). The caller proceeds
+//                                    UNSERIALIZED and must not heal (fail-open: never wedge).
+// Never rejects. Platform, clock, sleep and the two socket ops are injectable for tests.
+export async function holdInstallLock({
+  root,
+  platform = process.platform,
+  name = installLockName(root, platform),
+  timeoutMs = DEFAULT_TIMEOUT_SEC * 1000,
+  pollMs = DEFAULT_POLL_SEC * 1000,
+  now = Date.now,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  log = () => {},
+  _listen = listenOnce,
+  _readHolder = readHolder,
+} = {}) {
+  if (!name) {
+    log(
+      `install-main: no kernel-lifetime install lock on ${platform} — proceeding UNSERIALIZED ` +
+        '(the heal is skipped without the lock).',
+    );
+    return { held: false, reason: 'unsupported' };
+  }
+  const reply = { pid: process.pid, startedAt: new Date(now()).toISOString() };
+  const deadline = now() + timeoutMs;
+  let announced = false;
+  for (;;) {
+    const r = await _listen(name, reply);
+    if (r.ok) {
+      let open = true;
+      const release = () => {
+        if (!open) return;
+        open = false;
+        try {
+          r.server.close();
+        } catch {
+          /* already closed — the name is free either way */
+        }
+      };
+      return { held: true, name, release };
+    }
+    if (r.code !== 'EADDRINUSE') {
+      log(
+        `install-main: cannot take the install lock (${r.code ?? r.error?.message}) — proceeding ` +
+          'UNSERIALIZED (fail-open: an install is never blocked by its lock).',
+      );
+      return { held: false, reason: 'error' };
+    }
+    if (now() >= deadline) {
+      log(
+        `install-main: TIMEOUT after ${Math.round(timeoutMs / 1000)}s queued behind ` +
+          `${describeHolder(await _readHolder(name))} — proceeding UNSERIALIZED (fail-open: an ` +
+          'install is never blocked forever by this lock).',
+      );
+      return { held: false, reason: 'timeout' };
+    }
+    if (!announced) {
+      log(
+        `install-main: queued behind ${describeHolder(await _readHolder(name))} — waiting up to ` +
+          `${Math.round(timeoutMs / 1000)}s`,
+      );
+      announced = true;
+    }
+    await sleep(pollMs);
+  }
+}
+
+// The install root: the git checkout this script file belongs to. Throws a one-line Error when the
+// script is not inside a git checkout (the caller prints it and exits 1).
+export function resolveInstallRoot({ scriptDir = SCRIPT_DIR, _exec = execFileSync } = {}) {
+  let out = '';
+  try {
+    out = String(
+      _exec('git', ['rev-parse', '--show-toplevel'], {
+        cwd: scriptDir,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      }),
+    ).trim();
+  } catch (e) {
+    throw new Error(
+      `cannot find the git checkout ${scriptDir} belongs to (${e.message.split('\n')[0]})`,
+    );
+  }
+  if (!out) throw new Error(`git rev-parse --show-toplevel printed nothing in ${scriptDir}`);
+  return resolve(out);
+}
+
+// stopInstallTree — the signal path (plan 1884's residual, closed by plan 6109): kill the pnpm
+// tree and wait, bounded, until kill-tree confirms every process in it is gone, so the lock (freed
+// only when this process exits) can never admit a rival while a killed pnpm still writes. A tree
+// not confirmed dead in the bound is SIGKILLed by pid (identity-checked survivors only) and checked
+// once more; whatever remains is logged and the caller exits anyway (never wedge). On win32
+// `taskkill /T /F` is already a forced whole-tree kill and confirmTreeDead returns at once — the
+// "no placebo" kill rule (shared-git-safety.md § The install lock). Never throws.
+export async function stopInstallTree(
+  child,
+  {
+    platform = process.platform,
+    log = () => {},
+    _snapshot = snapshotDescendants,
+    _kill = killProcessTree,
+    _confirm = confirmTreeDead,
+    _signalPid = (pid, sig) => process.kill(pid, sig),
+  } = {},
+) {
+  if (!child || child.pid == null || child.exitCode != null || child.signalCode != null) {
+    return { dead: true, survivors: [] };
+  }
+  try {
+    const snapshot = platform === 'win32' ? [] : _snapshot(child.pid);
+    _kill(child);
+    let r = await _confirm(child.pid, snapshot, { platform });
+    if (!r.dead && r.survivors.length > 0) {
+      for (const s of r.survivors) {
+        try {
+          _signalPid(s.pid, 'SIGKILL');
+        } catch {
+          /* gone in the meantime — that is the goal */
+        }
+      }
+      r = await _confirm(child.pid, snapshot, { platform });
+    }
+    if (!r.dead) {
+      log(
+        `install-main: the pnpm tree was not confirmed dead (${
+          r.enumerationUnavailable
+            ? 'processes could not be listed'
+            : `still alive: ${r.survivors.map((s) => s.pid).join(', ')}`
+        }) — exiting anyway; the next install-main run heals any torn residue.`,
+      );
+    }
+    return r;
+  } catch (e) {
+    log(`install-main: stopping the pnpm tree failed (${e?.message ?? e}) — exiting anyway.`);
+    return { dead: false, survivors: [] };
+  }
+}
 
 // --- path containment (pure) -------------------------------------------------
 
@@ -81,8 +331,7 @@ export const ARG_SPEC = Object.freeze({
 // if a future caller passes a bad `pnpmDir`.
 //
 // Review finding [10]: the COMPARISON-only normalization (never for real fs ops — those use the
-// caller's real-cased path) is install-lock.mjs's `normalizeInstallRoot`, imported rather than
-// duplicated byte-for-byte a second time in this file.
+// caller's real-cased path) is this file's own `normalizeInstallRoot` (the lock key uses it too).
 export function isPathContained(parentDir, targetPath) {
   const parent = normalizeInstallRoot(parentDir).replace(/\/+$/, '');
   const target = normalizeInstallRoot(targetPath);
@@ -333,31 +582,16 @@ export function healPnpmStore(pnpmDir, { dryRun = false, log = () => {} } = {}) 
   return { scanned: entries.length, corrupt: corrupt.length, healed };
 }
 
-// Review finding [0]: decide whether healing may run AT ALL, given the install-lock acquire result
-// — `acquired.code === 0` covers BOTH a real ACQUIRE and the INSTALL_LOCK_DISABLE=1 bypass
-// (runAcquireLoop returns code 0 for both), which is the correct union: a real holder has
-// exclusivity via the lock, and an explicit operator bypass means the operator OWNS the exclusivity
-// call instead. A queue-wait TIMEOUT (EXIT_TIMEOUT) or an ERROR (EXIT_ERROR) is NOT the same as
-// disabled — either means the lock was NOT taken, and on the TIMEOUT path specifically a rival
-// install may genuinely be live right now, so healing here could `rmSync` its in-flight store entry.
-// Exported (rather than inlined in main()) so this safety-critical decision is unit-testable without
-// spawning a real pnpm or waiting out install-lock's real (900s) queue timeout.
-export function shouldHeal(acquired, { log = () => {} } = {}) {
-  if (acquired.code === 0) {
-    if (acquired.bypassed) {
-      log(
-        'install-main: INSTALL_LOCK_DISABLE=1 — healing anyway (an explicit operator bypass means ' +
-          'the operator owns the exclusivity call, not this script).',
-      );
-    }
-    return true;
-  }
+// Review finding [0]: decide whether healing may run AT ALL, given holdInstallLock's result. Only a
+// HELD lock gives exclusivity; a queue-wait timeout means a rival install is live right now (the
+// lock only stays taken while its holder lives), so healing here could `rmSync` its in-flight store
+// entry. Exported (rather than inlined in main()) so this safety-critical decision is unit-testable.
+export function shouldHeal(lock, { log = () => {} } = {}) {
+  if (lock?.held) return true;
   log(
-    `install-main: SKIPPING the heal — the install lock was NOT held (code ${acquired.code}: ` +
-      `${acquired.code === EXIT_TIMEOUT ? 'queue-wait TIMEOUT' : acquired.code === EXIT_ERROR ? 'ERROR' : 'unexpected'}). A non-acquired lock ` +
-      'is positive evidence a rival install may be live right now; healing without exclusivity ' +
-      "risks deleting a rival's in-flight store entry. Proceeding UNSERIALIZED with pnpm install " +
-      '(fail-open — this must never wedge the install).',
+    `install-main: SKIPPING the heal — the install lock was NOT held (${lock?.reason ?? 'unknown'}). ` +
+      "Healing without exclusivity risks deleting a rival's in-flight store entry. Proceeding " +
+      'UNSERIALIZED with pnpm install (fail-open — this must never wedge the install).',
   );
   return false;
 }
@@ -398,7 +632,7 @@ export function postInstallVerify(root, { log = () => {}, _statSync = statSync }
   const pkgJson = join(root, 'package.json');
   const binDir = join(root, 'node_modules', '.bin');
   try {
-    // A root that survived requireRootIfNeeded and a completed install has a readable
+    // A real checkout root after a completed install has a readable
     // package.json in every real case; any parse/read error just means "cannot judge
     // .bin" — the catch below skips the check.
     const manifest = JSON.parse(readFileSync(pkgJson, 'utf8'));
@@ -498,175 +732,138 @@ export function repeatHealNotice(records, healedNow) {
 // exported precisely so safety-critical decisions are unit-testable without spawning a real pnpm;
 // the state machine that decides a loud exit 3 deserves the same). Contract:
 //   - run the install; when it succeeds under held exclusivity, verify the store;
-//   - a failed verify triggers ONE heal+reinstall round — UNLESS the lock has been held longer
-//     than `retryBudgetMs` (review finding [2]: the retry roughly doubles worst-case hold time,
-//     and install-lock's staleness reaper computes age from the ORIGINAL acquire timestamp; a
-//     retry that would run into the stale window invites a waiter to reap the lock and start a
-//     rival install mid-write — the exact corruption this script exists to stop). A skipped
-//     retry with corrupt entries still exits 3: loud beats a silent false-healthy 0.
+//   - a failed verify triggers ONE heal+reinstall round (the lock is held for as long as this
+//     process lives, so a long retry can no longer be reaped mid-write — plan 6109 deleted the
+//     old stale-window skip with the age reaper it guarded against);
 //   - entries still corrupt after the retry → exit 3. `.bin` emptiness alone never escalates.
-// Returns { code, error, retried, retryHealed, retrySkipped, verify }; `retryHealed` is the
-// retry round's healed list (review finding [0]: it was being discarded, which dropped exactly
-// the diagnostic data the journal exists to capture).
+// Returns { code, error, retried, retryHealed, verify }; `retryHealed` is the retry round's healed
+// list (review finding [0]: it was being discarded, which dropped exactly the diagnostic data the
+// journal exists to capture).
 export async function installVerifyRetry({
   root,
   pnpmDir,
   healAllowed,
   log = () => {},
   runInstall,
-  elapsedMs = () => 0,
-  retryBudgetMs = (DEFAULT_STALE_MIN * 60_000 * 2) / 3, // 10 min of the 15-min stale window
   _verify = postInstallVerify,
   _heal = healOrSkip,
 }) {
   let { code, error } = await runInstall();
   let retried = false;
   let retryHealed = [];
-  let retrySkipped = null;
   let verify = null;
   if (healAllowed && !error && code === 0) {
     verify = _verify(root, { log });
     if (verify.corrupt.length > 0 || verify.binEmpty) {
-      if (elapsedMs() > retryBudgetMs) {
-        retrySkipped = 'stale-window';
-        log(
-          `install-main: POST-INSTALL VERIFY FAILED but the lock has been held ${Math.round(elapsedMs() / 1000)}s — ` +
-            `NOT retrying (a retry running into install-lock's ${DEFAULT_STALE_MIN}-min stale window invites a waiter ` +
-            `to reap the lock mid-write). Re-run install-main to heal.`,
-        );
-        if (verify.corrupt.length > 0) code = 3;
-      } else {
-        log(
-          `install-main: POST-INSTALL VERIFY FAILED (${verify.corrupt.length} corrupt entr` +
-            `${verify.corrupt.length === 1 ? 'y' : 'ies'}${verify.binEmpty ? ', root .bin missing/empty/unreadable' : ''}) ` +
-            `after a successful pnpm install — healing and retrying ONCE.`,
-        );
-        retryHealed = _heal(pnpmDir, { log }).healed;
-        retried = true;
-        ({ code, error } = await runInstall());
-        if (!error && code === 0) {
-          verify = _verify(root, { log });
-          if (verify.corrupt.length > 0) {
-            // Two heal+install rounds could not produce a healthy store: something is actively
-            // re-tearing it (or the store source is bad). A silent exit-0 here is exactly the
-            // false "healed" signal plan 2198 diagnosed — fail LOUDLY instead.
-            log(
-              `install-main: STORE STILL CORRUPT AFTER RETRY (${verify.corrupt
-                .map((c) => c.entry)
-                .join(', ')}) — failing loudly (exit 3). See .scratch/install-main-heals.jsonl.`,
-            );
-            code = 3;
-          } else if (verify.binEmpty) {
-            log(
-              'install-main: root .bin still missing/empty after retry — gates that shell out to ' +
-                'dev bins may fail; not escalating (a manifest with no bin-exposing deps is legitimate).',
-            );
-          }
+      log(
+        `install-main: POST-INSTALL VERIFY FAILED (${verify.corrupt.length} corrupt entr` +
+          `${verify.corrupt.length === 1 ? 'y' : 'ies'}${verify.binEmpty ? ', root .bin missing/empty/unreadable' : ''}) ` +
+          `after a successful pnpm install — healing and retrying ONCE.`,
+      );
+      retryHealed = _heal(pnpmDir, { log }).healed;
+      retried = true;
+      ({ code, error } = await runInstall());
+      if (!error && code === 0) {
+        verify = _verify(root, { log });
+        if (verify.corrupt.length > 0) {
+          // Two heal+install rounds could not produce a healthy store: something is actively
+          // re-tearing it (or the store source is bad). A silent exit-0 here is exactly the
+          // false "healed" signal plan 2198 diagnosed — fail LOUDLY instead.
+          log(
+            `install-main: STORE STILL CORRUPT AFTER RETRY (${verify.corrupt
+              .map((c) => c.entry)
+              .join(', ')}) — failing loudly (exit 3). See .scratch/install-main-heals.jsonl.`,
+          );
+          code = 3;
+        } else if (verify.binEmpty) {
+          log(
+            'install-main: root .bin still missing/empty after retry — gates that shell out to ' +
+              'dev bins may fail; not escalating (a manifest with no bin-exposing deps is legitimate).',
+          );
         }
       }
     }
   }
-  return { code, error, retried, retryHealed, retrySkipped, verify };
+  return { code, error, retried, retryHealed, verify };
 }
 
 // --- CLI ---------------------------------------------------------------------
 
-async function mainCore() {
-  const argv = process.argv.slice(2);
+// The real pnpm spawn: resolvePnpm's file + args only — spawnWithTreeKill wraps the win32 .cmd
+// shim itself and refuses `shell` (plan 5383). Never `--ignore-scripts`: this is a real, full
+// install (husky and the merge drivers are wired by `prepare`).
+function spawnPnpmInstall(extraInstallArgs, { cwd }) {
+  const pnpm = resolvePnpm(['install', ...extraInstallArgs]);
+  return spawnWithTreeKill(pnpm.file, pnpm.args, { cwd, stdio: 'inherit' });
+}
+
+// mainCore(argv, deps) — the whole run, every outside effect injectable (docs/runbooks/
+// writing-tests.md § Environment as a parameter): `root` (default: `resolveRoot()`, i.e.
+// resolveInstallRoot),
+// `platform`, `lock` (extra holdInstallLock options: clock, poll, timeout, name), `spawnInstall`
+// (returns a ChildProcess-like), `stopTree`, `signals` (the emitter SIGINT/SIGTERM arrive on) and
+// `exit`. Returns the exit code; never sets process.exitCode itself.
+async function mainCore(argv, deps) {
+  const {
+    log = (m) => console.error(m),
+    out = (m) => console.log(m),
+    platform = process.platform,
+    lock: lockOpts = {},
+    spawnInstall = spawnPnpmInstall,
+    stopTree = stopInstallTree,
+    signals = process,
+    exit = (c) => process.exit(c),
+    resolveRoot = resolveInstallRoot,
+  } = deps;
   const sepIdx = argv.indexOf('--');
   const ownArgv = sepIdx === -1 ? argv : argv.slice(0, sepIdx);
   const extraInstallArgs = sepIdx === -1 ? [] : argv.slice(sepIdx + 1);
 
-  // Review finding [1] (round 3): every genuinely INTENTIONAL / caller-config error this script can
-  // produce — an unknown flag, `--root` swallowing the next flag as its value, a nonexistent install
-  // root — is decided in this ONE block, before any real work (lock/heal/spawn) starts, and prints
-  // ONE clean line. Funnelling them all through this single inline catch means the outer
-  // `main().catch()` at the bottom of this file is reached ONLY by genuinely UNEXPECTED exceptions,
-  // and can safely go back to printing the FULL stack for those — see that catch's own comment for
-  // why (the previous round's `e?.message`-only outer catch lost the one diagnostic trace an
-  // unanticipated bug has, since it could not tell the two classes apart).
+  // Review finding [1] (round 3): every INTENTIONAL / caller-config error (an unknown flag such as
+  // the retired `--root`, a script that is not inside a git checkout) is decided in this ONE block,
+  // before any real work starts, and prints ONE clean line. The outer catch in main() is then
+  // reached only by genuinely UNEXPECTED exceptions and prints the full stack for those.
   let root, dry, json;
   try {
     const { flags } = parseFlags(ownArgv, ARG_SPEC);
-    // assertFlagValue guard (finding [6], mirrored from install-lock.mjs's CLI): --root was read
-    // raw, so `install-main --root --dry` would silently swallow `--dry` as the root value.
-    root = resolve(assertFlagValue(flags.root, 'root') ?? process.cwd());
-    // Review finding [1] (delta round): a nonexistent --root has nothing to install into — fail
-    // fast with ONE clear line and a non-zero exit, before this ever reaches the git-common-dir
-    // probe (via runAcquireLoop) or the pnpm store walk. This is a genuine caller/config error, not
-    // the fail-open path: fail-open covers lock contention/staleness, never "there is no install to
-    // run". Checked before even the --dry heal report, so both modes get the same clean failure.
-    //
-    // Review finding [4] (round 3): install-main ALWAYS needs a real root (it installs into it and
-    // heals its own store) — routed through requireRootIfNeeded, the ONE shared, exported decision
-    // both this CLI and install-lock.mjs's own CLI call with an explicit intent flag, rather than
-    // each deciding ad hoc (see install-lock.mjs's own `cmd === 'acquire'` call site + finding [2]).
-    requireRootIfNeeded(root, true);
     dry = flags.dry === true;
     json = flags.json === true;
+    root = deps.root ?? resolveRoot();
   } catch (e) {
-    console.error(`install-main: ${e.message}`);
-    process.exitCode = 1;
-    return;
+    log(e.message.startsWith('install-main:') ? e.message : `install-main: ${e.message}`);
+    return 1;
   }
+  const startedAt = new Date().toISOString(); // plan 6579: the journal record's start time
   const pnpmDir = join(root, 'node_modules', '.pnpm');
-  const log = (m) => console.error(m);
 
   if (dry) {
+    log(`install-main: [dry] install root ${root}`);
     const result = healPnpmStore(pnpmDir, { dryRun: true, log });
-    if (json) console.log(JSON.stringify({ root, dry: true, ...result }));
+    if (json) out(JSON.stringify({ root, dry: true, ...result }));
     return 0;
   }
 
-  let released = false;
-  let held = null; // { lockPath, token } once acquired
-  let child = null; // set once spawned, read by waitForExit below
-  const releaseLock = () => {
-    if (released || !held) {
-      released = true;
-      return;
-    }
-    released = true;
-    // Review finding [0] (delta round) — CRITICAL regression, now DELETED rather than patched: this
-    // used to spin a bounded synchronous wait here on a SIGINT/SIGTERM exit, polling `child.pid` for
-    // liveness before releasing, on the theory that a just-killed child's writes into
-    // node_modules/.pnpm might still be landing. On Windows that wait was a placebo, not protection:
-    // spawnWithTreeKill('pnpm', …) spawns pnpm via its `pnpm.cmd` shim, so `child.pid` is the cmd.exe
-    // WRAPPER's pid, never the node.exe that actually writes into the store. The wrapper dies
-    // instantly once killed, so the old `isPidAlive(child.pid)` check returned false on its very
-    // first poll and the wait exited in zero iterations — it guarded nothing on the one platform it
-    // was written for.
-    //
-    // The right fix is to remove the wait, not make it tree-aware: a killed `pnpm install` leaves
-    // behind a TORN store entry — present own-package dir, missing package.json — which is exactly
-    // the signature healPnpmStore (above) detects and repairs. The NEXT install-main.mjs run
-    // acquires this same lock and HEALS BEFORE it installs, so a rival that starts against a store
-    // left settling by a killed install repairs it first. The self-healing design already covers the
-    // kill path end to end; this wait never added anything beyond false assurance. And once a
-    // process is force-terminated (taskkill /T /F on Windows, a SIGTERM cascade on POSIX), it issues
-    // no further writes — the only residue left behind is the torn entry, and that is healed.
-    try {
-      releaseInstallLock(held.lockPath, { token: held.token });
-    } catch (e) {
-      log(`install-main: failed to release the install lock: ${e.message}`);
-    }
+  // The signal path: kill the pnpm tree and wait for its confirmed death BEFORE exiting, because
+  // only this process's exit frees the lock (see stopInstallTree). Registered before the lock wait
+  // so a Ctrl+C while queued still exits promptly (no child yet: nothing to stop).
+  let child = null;
+  let stopping = false;
+  const onSignal = async (sig) => {
+    if (stopping) return;
+    stopping = true;
+    await stopTree(child, { platform, log });
+    exit(sig === 'SIGINT' ? 130 : 143);
   };
-  const onSignal = (sig) => {
-    process.exit(sig === 'SIGINT' ? 130 : 143);
-  };
-  process.on('exit', releaseLock);
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
+  signals.on('SIGINT', onSignal);
+  signals.on('SIGTERM', onSignal);
 
+  let lock = null;
   try {
-    const acquired = runAcquireLoop({ root, label: 'install-main', log });
-    if (acquired.token && acquired.lockPath)
-      held = { lockPath: acquired.lockPath, token: acquired.token };
+    lock = await holdInstallLock({ root, platform, log, ...lockOpts });
 
-    // See shouldHeal / healOrSkip above (findings [0] / [1]) for the full reasoning: heal only when
-    // exclusivity was genuinely established (real acquire or an explicit operator bypass), and a
+    // See shouldHeal / healOrSkip above (findings [0] / [1]): heal only under a held lock, and a
     // heal-internal failure can never prevent the install itself.
-    const healAllowed = shouldHeal(acquired, { log });
+    const healAllowed = shouldHeal(lock, { log });
     const healResult = healAllowed ? healOrSkip(pnpmDir, { log }) : emptyHealResult();
     if (healResult.healed.length > 0) {
       log(
@@ -674,43 +871,39 @@ async function mainCore() {
       );
     }
 
-    // Never `--ignore-scripts` — this is a real, full install. Post-install verify + ONE retry
-    // (plan 2198) run only under held exclusivity (healAllowed): without the lock a rival's
-    // in-flight import legitimately looks torn mid-flight, and deleting its entries here would
-    // BE the corruption this script exists to stop. Orchestration lives in installVerifyRetry
-    // (exported + unit-tested); this block only wires the real seams.
-    const acquiredAtMs = Date.now();
-    const { code, error, retried, retryHealed, retrySkipped, verify } = await installVerifyRetry({
+    // Post-install verify + ONE retry (plan 2198) run only under held exclusivity (healAllowed):
+    // without the lock a rival's in-flight import legitimately looks torn mid-flight, and deleting
+    // its entries here would BE the corruption this script exists to stop.
+    const { code, error, retried, retryHealed, verify } = await installVerifyRetry({
       root,
       pnpmDir,
       healAllowed,
       log,
       runInstall: async () => {
-        // resolvePnpm's file + args only: spawnWithTreeKill wraps the win32 .cmd shim itself
-        // and refuses `shell` (plan 5383).
-        const pnpm = resolvePnpm(['install', ...extraInstallArgs]);
-        child = spawnWithTreeKill(pnpm.file, pnpm.args, {
-          cwd: root,
-          stdio: 'inherit',
-        });
+        child = spawnInstall(extraInstallArgs, { cwd: root });
         return waitForExit(child);
       },
-      elapsedMs: () => Date.now() - acquiredAtMs,
     });
 
+    let exitCode;
     if (error) {
       log(`install-main: pnpm install failed to start: ${error.message}`);
-      process.exitCode = 1;
+      exitCode = 1;
     } else {
-      process.exitCode = code ?? 1;
+      exitCode = code ?? 1;
     }
-    // Journal every eventful run (a heal, a retry, or a verify finding) — see appendHealJournal.
-    if (
-      healResult.healed.length > 0 ||
-      retried ||
-      retrySkipped ||
-      (verify && verify.corrupt.length > 0)
-    ) {
+    // Journal EVERY finished non-dry run (plan 6579), so a quiet stretch on MAIN is evidence: the
+    // record's `kind` is 'heal' when the run was eventful (a heal, a retry, or a verify finding),
+    // 'run' when it was clean (the install exited 0 AND the post-install verify ran and found the
+    // store whole), and 'unverified' otherwise (a failed install, or no held lock so no verify):
+    // a quiet stretch counts only 'run' records (plan 6579 review round 1). A failed install is
+    // 'unverified' even after a heal or a retry (plan 6940; the heal facts stay in the record's
+    // `healed` fields). Old records have no `kind` and all read as heals.
+    const eventful =
+      healResult.healed.length > 0 || retried || (verify && verify.corrupt.length > 0);
+    const journalKind =
+      exitCode !== 0 ? 'unverified' : eventful ? 'heal' : verify ? 'run' : 'unverified';
+    if (eventful) {
       // plan 2401: surface an identical-set re-heal as the recurring condition it is (read the
       // prior records BEFORE appending this run's own, so the count excludes it; this run's set
       // is the pre-install heal UNION the retry-round heal — see healedSetOf).
@@ -719,25 +912,29 @@ async function mainCore() {
         const notice = repeatHealNotice(readHealJournal(root), healedThisRun);
         if (notice) log(notice);
       }
-      appendHealJournal(
-        root,
-        {
-          root,
-          pid: process.pid,
-          ppid: process.ppid,
-          healed: healResult.healed,
-          retried,
-          retryHealed,
-          retrySkipped,
-          verifyCorrupt: verify ? verify.corrupt.map((c) => c.entry) : null,
-          verifyBinEmpty: verify ? verify.binEmpty : null,
-          installExitCode: code ?? null,
-        },
-        { log },
-      );
     }
+    // The return value stays unused: a journal failure never changes the exit code or the output.
+    appendHealJournal(
+      root,
+      {
+        kind: journalKind,
+        startedAt,
+        lock: lock.held ? 'held' : lock.reason,
+        healedCount: healResult.healed.length,
+        root,
+        pid: process.pid,
+        ppid: process.ppid,
+        healed: healResult.healed,
+        retried,
+        retryHealed,
+        verifyCorrupt: verify ? verify.corrupt.map((c) => c.entry) : null,
+        verifyBinEmpty: verify ? verify.binEmpty : null,
+        installExitCode: code ?? null,
+      },
+      { log },
+    );
     if (json) {
-      console.log(
+      out(
         JSON.stringify({
           root,
           dry: false,
@@ -745,37 +942,34 @@ async function mainCore() {
           installExitCode: code,
           retried,
           retryHealed,
-          retrySkipped,
+          lock: lock.held ? 'held' : lock.reason,
         }),
       );
     }
+    return exitCode;
   } finally {
-    releaseLock();
-    process.removeListener('SIGINT', onSignal);
-    process.removeListener('SIGTERM', onSignal);
+    // A signal mid-run leaves the release to the exit itself (stopInstallTree first).
+    if (!stopping) lock?.release?.();
+    signals.removeListener('SIGINT', onSignal);
+    signals.removeListener('SIGTERM', onSignal);
   }
 }
 
-// Review finding [4] (delta round): resolved automatically by deleting the post-signal wait above —
-// this was its ONLY caller. `isPidAlive` was a third hand-copied liveness-probe implementation in
-// this repo; not replaced with a shared one (out of scope — see kill-tree.mjs), just removed.
-
 // The exported entry point carries the unexpected-error contract (full stack, exit 1; see the
-// inline-catch note inside mainCore), so the root path-compat shim reproduces it exactly.
-export async function main() {
+// inline-catch note inside mainCore), so the root path-compat shim reproduces it exactly. Returns
+// the exit code (the shim assigns it to process.exitCode).
+export async function main(argv = process.argv.slice(2), deps = {}) {
   try {
-    return await mainCore();
+    return await mainCore(argv, deps);
   } catch (e) {
-    // Review finding [1] (round 3): this handler is reached ONLY by genuinely UNEXPECTED
-    // exceptions (a bug deep in the heal/lock/spawn path) — every intentional/validation error
-    // (a bad flag, a nonexistent --root) is caught inline inside mainCore() and returns from there
-    // as ONE clean line. Print the FULL stack: an unanticipated TypeError has only this one
+    // Review finding [1] (round 3): reached ONLY by genuinely UNEXPECTED exceptions (a bug deep in
+    // the heal/lock/spawn path). Print the FULL stack: an unanticipated TypeError has only this one
     // diagnostic trace.
-    console.error('install-main: unexpected error —', e?.stack ?? e);
-    process.exitCode = 1;
+    (deps.log ?? ((m) => console.error(m)))(`install-main: unexpected error — ${e?.stack ?? e}`);
+    return 1;
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await main();
+  process.exitCode = await main();
 }

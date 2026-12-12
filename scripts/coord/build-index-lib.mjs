@@ -246,11 +246,10 @@ export const COST_BANNER_RX = /^\s*>?\s*\*{0,2}💰.*Cost forecast.*$/im;
 // plan 3960 review fix (findings 1/2/15/16): this used to be a literal `/^>.*\*\*SEED-WRITE.*$/m`
 // even after mutationBanner.label became configurable — SEED_BANNER_ANCHOR_RX just below already
 // read the configured label, but every consumer of THIS looser export (plan-body-state.mjs's
-// Status-line inserter, claim-plan-lib.mjs's status/claim writers, next-plan-id.mjs,
-// reconcile-drain-markers.mjs's Unclaimed-drain projector) kept searching for the default text —
+// Status-line inserter, claim-plan-lib.mjs's status/claim writers, next-plan-id.mjs, and the
+// drain-marker reconciler that plan 5741 deleted) kept searching for the default text —
 // so a body carrying `> 🟩 **DATA-WRITE: NO**` under a configured `mutationBanner.label: DATA-WRITE`
-// matched none of them, and each fell back to its next anchor (or, for the marker reconciler,
-// projected nothing at all). Derived from the SAME BUILD_INDEX_COORD_CONFIG.mutationBannerLabel
+// matched none of them, and each fell back to its next anchor. Derived from the SAME BUILD_INDEX_COORD_CONFIG.mutationBannerLabel
 // SEED_BANNER_ANCHOR_RX uses — byte-identical to the old literal for vetapp's own default label.
 export const SEED_BANNER_RX = new RegExp(
   `^>.*\\*\\*${escapeRegex(BUILD_INDEX_COORD_CONFIG.mutationBannerLabel)}.*$`,
@@ -403,9 +402,8 @@ export function specVerdictRegion(content) {
 // Fenced blocks blanked out, line count preserved so any index/line arithmetic a caller does
 // against the result still lines up with the original. An UNCLOSED fence strips to the end:
 // a caller judging whether text is REAL content must never be handed the tail of a block the
-// author never closed. Shared by the two plan-3943 checks that judge a section's contents
-// (the verdict-token scan, the inherited-premises non-empty test) — round 2 found both
-// counting fenced illustrations as the real thing.
+// author never closed. Used by the checks that judge a section's contents (the verdict-token
+// scan), which must not count a fenced illustration as the real thing.
 export function stripFencedBlocks(text) {
   let inFence = false;
   return String(text)
@@ -1784,6 +1782,17 @@ export function readSeedWriteValue(content, body = stripFrontmatter(content)) {
     body.match(new RegExp(`(🟥|🟩)[^\\n]*${label}`, 'u'));
   if (banner) return banner[1] === '🟥' ? 'yes' : 'no';
   return null;
+}
+
+// plan 5897: `seedWritePhase: run` — the FRONTMATTER half of the seed-write promise (the opposite of
+// readSeedWriteValue above, which reads the BODY banner only). A SEED-WRITE: YES plan whose seed
+// write happens when the tool it builds RUNS (a rerun, a weekly batch, an operator-gated apply),
+// not in the land diff, carries `seedWritePhase: run`. Returns 'run' or 'land'; absent or any
+// other value reads as 'land' (conservative: today's meaning). Prose qualifiers are never parsed.
+export function readSeedWritePhase(content) {
+  return readFrontmatterScalar(String(content ?? ''), 'seedWritePhase').toLowerCase() === 'run'
+    ? 'run'
+    : 'land';
 }
 
 // 🟥 when the plan writes seed, 🟩 when it merges freely — the INDEX-bullet /

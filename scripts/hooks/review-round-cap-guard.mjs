@@ -17,7 +17,9 @@
 // must never block an unrelated Bash command because its own machinery broke.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { hasCurrentFixBrief } from '../coord/review-fix-brief.mjs';
+import { findingBlocksLand, isMustFixFinding, planIdInTree } from '../coord/done-worktree-lib.mjs';
+import { currentPlanIo } from '../coord/plan-reader-io.mjs';
 import nodePath from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gitRepoIsolatedEnv } from '../coord/child-env.mjs';
@@ -25,7 +27,6 @@ import { GIT_NONINTERACTIVE_ENV } from '../coord/coord-git.mjs';
 import {
   REVIEW_LEVELS,
   capDenialMessage,
-  effectiveLaunchFloor,
   fixBriefCandidates,
   fixBriefDenialMessage,
   fixBriefRequired,
@@ -33,7 +34,6 @@ import {
   isPastCap,
   planSlugFromBranch,
   planIdFromSlug,
-  readLaunchCount,
   recordLaunch,
   resolveReviewTargetBranch,
   validatePastCapReason,
@@ -41,10 +41,11 @@ import {
 // plan 3967: the fastlane stamp reader — a plan's review-round cap is 1 (never the default 4)
 // once its frontmatter carries `lane: fast`. Fails open to `null` (the default lane) on any
 // lookup error by its own contract, so this import can never turn a read failure into a denial.
-import { readLaneById } from '../coord/read-plan-stamps.mjs';
+import { readLaneById, readHeartbeatRunAnchor } from '../coord/read-plan-stamps.mjs';
 // plan 5364: launch detection derives from the review-engine table (CLI basename and Workflow name
 // stay separate lookups); no private lane list lives here.
 import {
+  canonicalReviewLane,
   reviewEngineByCliBasename,
   reviewEngineByName,
   reviewEngineByWorkflowName,
@@ -58,7 +59,7 @@ import { denyEnvelope, parseAgentId, runHookCli } from './lib/loader-common.mjs'
 export { REVIEW_LEVELS };
 
 // A CLI-script engine (gpt-review.mjs) is a plain runner with its own round-cap enforcement; the
-// Workflow engines are guarded only here. Derived from the engine table's `cli` column.
+// built-in code-review keeps its hook gate; claude-review now uses the shared launcher.
 const isRunnerLane = (lane) => reviewEngineByName(lane)?.cli != null;
 const NON_LAUNCH_FLAGS = new Set(['--dry-run', '--help', '-h', '--version']);
 const NODE_BASENAMES = new Set(['node', 'node.exe']);
@@ -150,30 +151,18 @@ export function runGit(repoRoot, args) {
   }).trim();
 }
 
-async function readMarkerRoundFloor(repoRoot, branch) {
+async function readPreviousRecord(repoRoot, options) {
   const { warnBeforeReviewLaunch } = await import('../coord/gpt-review.mjs');
-  return warnBeforeReviewLaunch(repoRoot, {
-    branchName: branch,
-    warn: () => {},
-    returnContext: true,
-  }).markerRoundFloor;
+  return warnBeforeReviewLaunch(repoRoot, options);
 }
 
-// plan 4078 T1: the previous reviewed tip — the `@ <sha>` of the plan's Review marker — for the
-// fix-brief gate below. A SEPARATE call from readMarkerRoundFloor above rather than a shared one:
-// `readMarkerRoundFloorFn` is a pinned, test-stubbed contract (existing tests inject it as a bare
-// number), so its return shape cannot grow a second field without breaking every one of them.
-// Same fail-open contract as readMarkerRoundFloor's own call: an unresolvable marker degrades to
-// null here, which fixDeltaChangedLines below treats as "undeterminable" and never denies on.
-async function readMarkerSha(repoRoot, branch) {
-  const { warnBeforeReviewLaunch } = await import('../coord/gpt-review.mjs');
-  return (
-    warnBeforeReviewLaunch(repoRoot, {
-      branchName: branch,
-      warn: () => {},
-      returnContext: true,
-    }).markerSha ?? null
-  );
+// The injected marker readers keep their scalar contracts; defaults share one launch context.
+async function readMarkerRoundFloor(repoRoot, branch, readContext) {
+  return (await readContext()).markerRoundFloor;
+}
+
+async function readMarkerSha(repoRoot, branch, readContext) {
+  return (await readContext()).markerSha ?? null;
 }
 
 // Returns null (ALLOW) or the shared cap-denial inputs (DENY). All dependencies that can touch
@@ -183,22 +172,22 @@ export async function evaluate(
   payload,
   {
     runGitFn = runGit,
-    readLaunchCountFn = readLaunchCount,
     recordLaunchFn = recordLaunch,
     readMarkerRoundFloorFn = readMarkerRoundFloor,
     resolveReviewTargetBranchFn = resolveReviewTargetBranch,
     // plan 3967: named `readLaneByIdFn`, never `readLaneFn` — this reads the PLAN's `lane: fast`
     // stamp by id, a completely different axis from the `lane` local variable a few lines below
-    // (the review TOOL lane: 'gpt-review' / 'sonnet-review' / 'code-review'). Both are called
+    // (the review TOOL lane: 'gpt-review' / 'claude-review' / 'code-review'). Both are called
     // "lane" in prose because that is what their own frontmatter keys are named; see
     // read-plan-stamps.mjs's LANE_FAST comment for the same collision noted at its source.
     readLaneByIdFn = readLaneById,
+    readHeartbeatRunAnchorFn = readHeartbeatRunAnchor,
     pathApi = nodePath,
-    // plan 4078 T1: the fix-brief gate's own two injectable seams — a marker-sha reader (see
-    // readMarkerSha's header above) and an existence check, mirroring existsFn's role everywhere
-    // else in this repo's advisory readers.
+    // The built-in code-review tier still uses the hook and the shared bound-brief reader.
     readMarkerShaFn = readMarkerSha,
-    existsFn = existsSync,
+    briefMatchesFn = hasCurrentFixBrief,
+    readPreviousRecordFn = readPreviousRecord,
+    currentPlanIoFn = currentPlanIo,
   } = {},
 ) {
   try {
@@ -231,6 +220,11 @@ export async function evaluate(
       if (args.some((arg) => NON_LAUNCH_FLAGS.has(arg))) return null;
     }
 
+    // claude-review now charges its round and checks the bound brief in the shared
+    // launcher CLI. The built-in code-review tier still has no runner, so its existing
+    // hook gate below remains. GPT's runner already owns its cap.
+    if (canonicalReviewLane(lane) === 'claude-review') return null;
+
     // plan 3618 addendum item C: catch a valueless --past-cap BEFORE the extraction below reads
     // it as absent — mirrors gpt-review.mjs's ARG_SPEC `requireValues: true`, which refuses this
     // shape unconditionally in the Bash lane regardless of plan association, so the guard does
@@ -256,7 +250,7 @@ export async function evaluate(
     // plan than the one the runner just reviewed is exactly the "guard and runner disagree" bug
     // class this whole plan exists to close. The Bash lane's own explicit-target resolution
     // (addendum item B — a `--range` value, charged to its END ref) is the ONLY token source it
-    // gets; a bare `sonnet-review`/`code-review`/`gpt-review.mjs` Bash command carries none of
+    // gets; a bare `claude-review`/`code-review`/`gpt-review.mjs` Bash command carries none of
     // those flags and resolves to the current branch, same as before this plan.
     //
     // plan 3618 round 2 finding 153a5b: `--end-ref` is NEVER a target selector, in either lane —
@@ -285,10 +279,28 @@ export async function evaluate(
     // default cap would have allowed.
     const planLane = readLaneByIdFn(repoRoot, planId);
 
-    const markerRoundFloor = await readMarkerRoundFloorFn(repoRoot, branch);
-    const priorLaunches = readLaunchCountFn(repoRoot, planId);
+    let contextPromise;
+    const readContext = () =>
+      (contextPromise ??= Promise.resolve().then(async () => {
+        const warnings = [];
+        const context = await readPreviousRecordFn(repoRoot, {
+          branchName: branch,
+          warn: (message) => warnings.push(message),
+          returnContext: true,
+        });
+        if (context.recordReadError && warnings.length > 0) console.error(warnings[0]);
+        return context;
+      }));
+    const markerRoundFloor = await readMarkerRoundFloorFn(repoRoot, branch, readContext);
+    let anchor;
+    try {
+      anchor = readHeartbeatRunAnchorFn(planId, repoRoot);
+    } catch {
+      anchor = { heartbeat: false, windowStart: null };
+    }
+    const capContext = anchor?.windowStart ? { anchor } : {};
 
-    // plan 4078 T1: shared by both lanes below, and evaluated ONLY when the cap itself has
+    // The built-in code-review brief gate is evaluated ONLY when the cap itself has
     // already ALLOWED this launch (never before it — a brief denial must not mask an at-cap
     // denial, which would show the wrong fix menu). The guard fires before the runner's own
     // --out exists, so it checks only the slug-keyed default location; the runner's own cap
@@ -297,30 +309,41 @@ export async function evaluate(
     // git failure degrades to `changedLines: null`, which fixBriefRequired never denies on.
     const fixBriefDenial = async (launchOrdinal) => {
       if (launchOrdinal < 2) return null;
-      const markerSha = await readMarkerShaFn(repoRoot, branch);
+      const { previousRecord, recordReadError } = await readContext();
+      let listing;
+      const planExists = (id) => {
+        try {
+          listing ??= currentPlanIoFn(repoRoot)
+            .list('docs/superpowers/plans', { recursive: true })
+            .join('\n');
+        } catch {
+          listing = '';
+        }
+        return Boolean(String(id ?? '').trim()) && planIdInTree(listing, id);
+      };
+      if (
+        recordReadError ||
+        !previousRecord?.findings?.some(
+          (finding) => isMustFixFinding(finding) && findingBlocksLand(finding, planExists),
+        )
+      )
+        return null;
+      const markerSha = await readMarkerShaFn(repoRoot, branch, readContext);
       const changedLines = fixDeltaChangedLines(repoRoot, markerSha, branch, { runGitFn });
       const candidates = fixBriefCandidates({ repoRoot, slug });
       if (
-        !fixBriefRequired({ launchOrdinal, changedLines, briefExists: candidates.some(existsFn) })
+        !fixBriefRequired({
+          launchOrdinal,
+          changedLines,
+          briefExists: briefMatchesFn(candidates, { round: markerRoundFloor, tip: markerSha }),
+        })
       )
         return null;
       return { deniedReason: 'fix-brief-missing', slug, candidates };
     };
 
-    if (isRunnerLane(lane)) {
-      const launchOrdinal = effectiveLaunchFloor(priorLaunches, markerRoundFloor) + 1;
-      // `planLane` rides the verdict ONLY when it is the fastlane value — an unstamped plan's
-      // verdict must stay the exact `{ planId, launchOrdinal }` shape byte-identical tests pin
-      // (plan 3967's own acceptance: default-lane behaviour is unchanged, not "unchanged plus a
-      // null key").
-      if (isPastCap(launchOrdinal, planLane)) {
-        return { planId, launchOrdinal, ...(planLane ? { planLane } : {}) };
-      }
-      const briefDenial = await fixBriefDenial(launchOrdinal);
-      return briefDenial
-        ? { planId, launchOrdinal, ...briefDenial, ...(planLane ? { planLane } : {}) }
-        : null;
-    }
+    // Runner lanes never charge here; their launcher owns the only cap ledger write.
+    if (isRunnerLane(lane)) return null;
 
     // Accepted cost: PreToolUse records before the command runs, so a CLI launch that then fails
     // to start still burns its round. This matches the runner's pre-spend asymmetry and errs
@@ -338,6 +361,7 @@ export async function evaluate(
       launchFloor: markerRoundFloor,
       pastCapReason,
       lane: planLane,
+      anchor,
     });
     const consecutiveRunDenial = result && typeof result === 'object' ? result : null;
     const launchOrdinal = consecutiveRunDenial ? consecutiveRunDenial.ordinal : result;
@@ -354,6 +378,7 @@ export async function evaluate(
         planId,
         launchOrdinal,
         ...(workflow ? { workflow: true } : {}),
+        ...capContext,
         ...(planLane ? { planLane } : {}),
         consecutiveEscapes: consecutiveRunDenial.consecutiveEscapes,
       };
@@ -365,6 +390,7 @@ export async function evaluate(
         planId,
         launchOrdinal,
         ...(workflow ? { workflow: true } : {}),
+        ...capContext,
         ...(planLane ? { planLane } : {}),
       };
     }
@@ -375,6 +401,7 @@ export async function evaluate(
           launchOrdinal,
           ...briefDenial,
           ...(workflow ? { workflow: true } : {}),
+          ...capContext,
           ...(planLane ? { planLane } : {}),
         }
       : null;
@@ -416,6 +443,8 @@ export function formatDeny(verdict) {
     // `...(planLane ? { planLane } : {})` guards) — capDenialMessage's own `lane = null` default
     // then renders the exact byte-identical message it always has.
     lane: verdict.planLane,
+    // Keep a fail-closed verdict lifetime-scoped instead of re-reading a different cwd.
+    anchor: verdict.anchor ?? { heartbeat: false, windowStart: null },
   });
   return verdict.workflow ? `${message}\n${workflowUsage}` : message;
 }

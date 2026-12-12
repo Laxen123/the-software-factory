@@ -96,8 +96,8 @@ import { hostname } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveMain, git, gitWithLockRetry, parseFlags } from './coord-git.mjs';
 import { loadCoordConfig, loadCoordConfigAtOrigin } from './coord-config.mjs';
-import { isBatchSlug } from './claim-plan-lib.mjs';
-import { resolveManifestAtRefTri } from './batch-paths.mjs';
+import { isBatchSlug, planIdOf, claimState } from './claim-plan-lib.mjs';
+import { batchMembersFromClaims, heldClaimsMap } from './ref-lease.mjs';
 import {
   initialQueueDoc,
   parseQueue,
@@ -118,11 +118,10 @@ import {
   headOf,
   stealVerdict,
   applySteal,
-  batchMemberLandingRows,
+  landingPlanIds,
   DEFAULT_STEAL_STALE_MIN,
   demoteVerdict,
   applyDemote,
-  slugHoldsLandingRow,
   DEFAULT_DEMOTE_STALE_MIN,
   DEFAULT_CONVERGE_STALE_MIN,
   CONVERGE_AXIS,
@@ -322,10 +321,11 @@ function originSnapshotSource(dir, sha) {
   return {
     sha,
     landed: (slug) => existenceOf(probePathAtSha(dir, sha, archiveRelFor(slug))),
-    // New-path-first / legacy-second, through batch-paths' ONE candidate loop (plan 1523's
-    // rule: never re-roll it in a consumer). Tri-state, so a fault at the new path
-    // short-circuits instead of being mistaken for "try legacy, also absent, batch landed".
-    manifest: (slug) => resolveManifestAtRefTri(slug, (rel) => readAtShaTri(dir, sha, rel)),
+    // plan 5741 task 4: a batch's members are its live claims (tri-state; see
+    // readBatchMembersTri). Claims are origin-only, so this is not pinned to `sha`.
+    batchMembers: (slug) => readBatchMembersTri(dir, slug),
+    // plan 5741 task 4: the plans' claims (LANDING lives there). Origin-only, not pinned to `sha`.
+    claims: () => readClaimsTri(dir),
     // A board file that is simply ABSENT at a resolvable commit is a repo with no board yet,
     // which genuinely holds no 🟢 LANDING rows — data, not a fault (the same distinction
     // originMasterUnresolvable draws for the operator-override path).
@@ -378,9 +378,9 @@ function workingTreeSource(dir) {
   return {
     sha: null,
     landed: (slug) => statFile(join(dir, archiveRelFor(slug))),
-    // The SAME candidate loop as the pinned source (batch-paths owns it) — resolveManifestRel's
-    // own existsSync probe cannot report a fault, so this drives the tri-state resolver directly.
-    manifest: (slug) => resolveManifestAtRefTri(slug, (rel) => readFile(join(dir, rel))),
+    // The SAME claim reads as the pinned source (claims are origin-only).
+    batchMembers: (slug) => readBatchMembersTri(dir, slug),
+    claims: () => readClaimsTri(dir),
     board: () =>
       localRel('boardFile', (rel) => {
         const r = readFile(join(dir, rel));
@@ -451,18 +451,15 @@ function snapshotFaultReason(verb, fault, source) {
 // pruneLandedBatches — a batch-slugged entry (see claim-plan.mjs batch) never has an
 // archive/<slug>.md file (its MEMBERS archive individually), so the archive axis alone can
 // never reap it; that left every landed batch queue entry a permanent phantom head
-// (CONFIRMED review finding). Ground truth mirrors done-worktree.mjs closeOutBatch: the
-// manifest docs/handoff/batches/<slug>.json is deleted in the SAME commit that archives
-// every member, so "manifest gone" ⇔ "batch landed".
+// (CONFIRMED review finding). plan 5741 task 4: the ground truth is the batch's live member
+// claims (each carries batch=<slug>; ref-lease batchMembersFromClaims). The land releases every
+// member's claim after its merge, so "no live claim names the batch" ⇔ "batch landed" (or was
+// dissolved). An unreadable claim namespace is a fault, never "no members".
 //
 // plan 1364 review R2 (R2-1): isBatchSlug now imported from claim-plan-lib.mjs — the
 // single owner of the "batch-" prefix convention (was a locally hand-rolled copy here).
-// plan 1467: the manifest MOVED to docs/superpowers/batches/<slug>/manifest.json (was
-// docs/handoff/batches/<slug>.json). Both source shapes resolve BOTH paths new-first/
-// legacy-second (through batch-paths' one candidate loop), so an in-flight batch
-// grandfathered at the old path still reads as live; "landed" ⇔ manifest gone from BOTH.
 // Compose both ground-truth prunes: single-plan entries via pruneLanded (archive/ file),
-// batch entries via pruneLandedBatches (manifest absence) — each predicate only ever fires
+// batch entries via pruneLandedBatches (no live member claim) — each predicate only ever fires
 // for its own slug shape, so composing them is safe regardless of order.
 //
 // plan 1364 review R2 (R2-4): a batch-slugged entry NEVER has an archive/<slug>.md file
@@ -502,12 +499,12 @@ export function pruneAllLanded(source, entries) {
     return p.state === 'present';
   });
   const live = pruneLandedBatches(singles, isBatchSlug, (s) => {
-    const m = source.manifest(s);
+    const m = source.batchMembers(s);
     if (m.fault) {
-      noteFault(`batch ${s}'s claim manifest (${m.fault.rel})`, m.fault.error);
-      return true; // unproven ⇒ report "manifest still there" ⇒ keep the entry
+      noteFault(m.fault.what, m.fault.error);
+      return true; // unproven ⇒ report "members still claimed" ⇒ keep the entry
     }
-    return m.rel !== null;
+    return m.members.length > 0;
   });
   return fault ? { entries, fault } : { entries: live, fault: null };
 }
@@ -597,7 +594,7 @@ function bestEffort(label, fn) {
 }
 
 // The authoritative cross-PC read (plan 3973): fetch origin/master (the prune's ground truth:
-// archive entries, batch manifests, the board), then the queue doc through the ref accessor
+// archive entries, the board; a batch's members are read off their claims), then the queue doc through the ref accessor
 // (`readQueueDoc`, which fetches the ref by explicit refspec), then the heartbeat refs.
 //
 // THREE independent fetches, in this order, each with its own failure meaning — the plan-2656
@@ -786,108 +783,82 @@ function reportPreVerdictRefusal(refusal) {
   return true;
 }
 
-// plan 1462: the AUTHORITATIVE cross-PC board read, for the batch-aware steal check.
-// The 🟢 LANDING mutex is a cross-session marker (a sibling PC may hold it), so — like
-// board.mjs's own landing-held gate — it must be read from origin/master, not the local
-// working tree. The caller's readFresh has already fetched, so no re-fetch here.
+// plan 1462 / plan 5741 task 4: a batch's member plan IDS — the live claims whose `batch` field
+// names it (a batch claim records it in every member's claim commit; ref-lease
+// batchMembersFromClaims). Claims live on origin only, so the pinned and the local source read
+// them the same way. `[]` means no live claim names the batch: it landed (the land released
+// its members) or was never claimed, which makes the batch-liveness gate a no-op and lets the
+// ordinary steal path reap the landed orphan.
 //
-// plan 3459: it now reads at the verdict's PINNED sha (`source.board()`), not at the ref
-// name, so the 🟢 LANDING check and the queue it guards describe the same commit — a land
-// completing between the two reads can no longer produce a torn view. A board file ABSENT at
-// a resolvable commit is a repo with no board yet, i.e. genuinely no rows; only a read FAULT
-// is a fault, and it is raised (never degraded to '' — an empty board vacuously clears the
-// one refusal protecting an actively-landing head).
-function readBoardFresh(source, verb) {
-  const r = source.board();
-  if (r.state === 'fault') {
-    throw Object.assign(
-      new Error(snapshotFaultReason(verb, { what: 'the board', error: r.error }, source)),
-      { refusal: true, unjudgeable: true },
-    );
-  }
-  return r.raw;
-}
-
-// plan 1462: a batch's member plan IDS, read from its claim manifest at the pinned snapshot
-// (authoritative cross-PC, matching readBoardFresh). Resolution order lives in
-// batch-paths.mjs's resolveManifestAtRefTri (plan 1523 — shared with the Gate-1 pre-push
-// guard, never re-rolled here). Returns [] when no manifest resolves (the batch already
-// landed — manifest deleted at close-out — or was never claimed) OR when the resolved
-// manifest is unparseable/memberless, which makes the batch-liveness gate a no-op and
-// lets the ordinary steal path reap the landed orphan.
-//
-// plan 3459: read at the verdict's PINNED sha, and TRI-STATE. This read is the worst of the
-// two collapsed axes: `[]` members makes the batch-liveness gate a no-op, so an UNREADABLE
-// manifest used to read as "the batch landed" and let a steal past the 🟢 LANDING guard of a
-// batch that was actively mid-land — a FIFO double-land on the lane. Absent at the pinned
-// commit is still data (the batch really did land, or was never claimed) and still returns
-// `[]`; a read FAULT now throws instead, flagged `unjudgeable` so a sweep reports a run that
-// proved nothing rather than a verdict. An unparseable-or-memberless manifest keeps its old
-// degradation: the bytes WERE read, so that is a content judgment, not a read failure.
-function readBatchManifestMembersFresh(source, slug, verb) {
-  const found = source.manifest(slug);
-  if (found.fault) {
-    throw Object.assign(
-      new Error(
-        snapshotFaultReason(
-          verb,
-          { what: `batch ${slug}'s claim manifest (${found.fault.rel})`, error: found.fault.error },
-          source,
-        ),
-      ),
-      { refusal: true, unjudgeable: true },
-    );
-  }
-  if (found.rel === null) return [];
+// plan 3459: TRI-STATE. `[]` members makes the batch-liveness gate a no-op, so an UNREADABLE
+// claim namespace must never read as "the batch landed" — that would let a steal past the
+// 🟢 LANDING guard of a batch actively mid-land (a FIFO double-land on the lane). A read FAULT
+// therefore throws, flagged `unjudgeable`, so a sweep reports a run that proved nothing rather
+// than a verdict.
+function readBatchMembersTri(dir, slug, membersOf = batchMembersFromClaims) {
   try {
-    const obj = JSON.parse(found.raw);
-    if (Array.isArray(obj.members) && obj.members.length) return obj.members.map(String);
+    return { members: membersOf(dir, slug), fault: null };
+  } catch (error) {
+    return { members: null, fault: { what: `batch ${slug}'s member claims`, error } };
+  }
+}
+
+// plan 5741 task 4: every claim on origin, with payloads — the 🟢 LANDING checks below read the
+// claims' `state`, which replaced the board row's LANDING cell. TRI-STATE like the member read: an
+// unreadable namespace is a fault (`unjudgeable` refusal), never "nobody is landing", which would
+// vacuously clear the one refusal protecting a head mid-land.
+function readClaimsTri(dir, heldFn = heldClaimsMap) {
+  try {
+    return { held: heldFn(dir, { includePayload: true }), fault: null };
+  } catch (error) {
+    return { held: null, fault: { what: 'the plan claims', error } };
+  }
+}
+
+function readClaimsFresh(source, verb) {
+  const r = source.claims();
+  if (r.fault) {
+    throw Object.assign(new Error(snapshotFaultReason(verb, r.fault, source)), {
+      refusal: true,
+      unjudgeable: true,
+    });
+  }
+  return r.held;
+}
+
+// The plans a queue slug lands: a batch's live member claims, else the slug's leading plan id.
+function headPlanIds(source, headSlug, verb) {
+  if (isBatchSlug(headSlug)) return readBatchManifestMembersFresh(source, headSlug, verb);
+  try {
+    return [planIdOf(headSlug)];
   } catch {
-    /* unparseable manifest — degrade to no members, same as never-claimed */
+    return [];
   }
-  return [];
 }
 
-// plan 1682: the head's fresh 🟢 LANDING row(s), lane-shape-aware — a batch head
-// resolves its member rows (the plan-1462 pattern), a single-plan head checks its own
-// row (queue slug == board-row slug). Non-empty ⇒ the head is actively mid-land and
-// must not be demoted, regardless of heartbeat age (the master push's pre-push battery
-// can outlive the last spine heartbeat). Reads origin/master via readBoardFresh — call
-// only after a fetch (readFresh / a coordWrite attempt) has freshened the ref.
+function readBatchManifestMembersFresh(source, slug, verb) {
+  const found = source.batchMembers(slug);
+  if (found.fault) {
+    throw Object.assign(new Error(snapshotFaultReason(verb, found.fault, source)), {
+      refusal: true,
+      unjudgeable: true,
+    });
+  }
+  return found.members;
+}
+
+// plan 1682 / plan 5741 task 4: the head's plans whose claim is 🟢 LANDING, lane-shape-aware — a
+// batch head resolves its member claims, a single-plan head its own. Non-empty ⇒ the head is
+// actively mid-land and must not be demoted, regardless of heartbeat age (the master push's
+// pre-push battery can outlive the last spine heartbeat).
 function headLandingRows(source, headSlug, verb) {
-  const board = readBoardFresh(source, verb);
-  if (isBatchSlug(headSlug)) {
-    return batchMemberLandingRows(board, readBatchManifestMembersFresh(source, headSlug, verb));
-  }
-  return slugHoldsLandingRow(board, headSlug) ? [headSlug] : [];
+  const ids = headPlanIds(source, headSlug, verb);
+  return ids.length ? landingPlanIds(readClaimsFresh(source, verb), ids, claimState) : [];
 }
 
-// plan 3450 review round 2 (G3): the IN-MUTATE half of the same read. Demote's and reap's 🟢
-// LANDING re-verifications used to ask MAIN's mutable working tree, which can describe a
-// different world than the one the transform is about to write. Reading through the pinned
-// `source` (plan 3459; since plan 3973 the sha is origin/master's, re-freshened and re-pinned on
-// every CAS attempt) puts the mutex check on the same snapshot as the verdict it guards.
-//
-// Fail-closed on the ONE case readBoardFresh cannot tell apart from "no rows": an origin/master
-// that does not resolve at all, where the degraded '' board would vacuously clear the single
-// refusal protecting an actively-landing head. `unjudgeable` so the sweep reports it as a run
-// that proved nothing rather than as a verdict (the plan-3450 F2 channel).
-//
-// plan 3459: the unresolvable-origin test is now `source.sha === null` — the SAME question,
-// asked of the snapshot that already resolved it, instead of a second independent rev-parse
-// of the ref. (`originMasterUnresolvable` itself stays: cmdDemote's operator-override path
-// still asks it directly, before any source exists.)
+// plan 3450 review round 2 (G3): the IN-MUTATE half of the same read, through the transform's own
+// `source`. The claims are read from origin each call, so it is the same question asked again.
 function headLandingRowsInMutate(verb, source, headSlug) {
-  if (source.sha === null) {
-    throw Object.assign(
-      new Error(
-        `${verb} aborted: origin/master does not resolve from the coord checkout, so the 🟢 ` +
-          `LANDING board read would degrade to "no landing row" and the one refusal protecting ` +
-          `an actively-landing head would pass vacuously. Fix connectivity to origin and retry.`,
-      ),
-      { refusal: true, unjudgeable: true },
-    );
-  }
   return headLandingRows(source, headSlug, verb);
 }
 
@@ -949,7 +920,11 @@ function withPruneAccounting(fn) {
 // No coord-write lock is taken: the CAS IS the mutex (plan 3973 D2). The audit line a transform
 // appends gets ` · attempt=<n>` stamped on the COMMITTED run, and every ref commit carries a
 // `Queue-Attempt: <n>` trailer, so T4 can count collisions from either surface.
-function mutateQueue(mainDir, message, transform, { prune = true } = {}) {
+//
+// plan 6527 task 3: `selfHeal: false` skips the master fetch, the ground-truth source and the
+// prune altogether (the transform then gets a null source): a caller that already holds fresh
+// state and only removes its own entry pays the queue write alone. Every verb keeps the default.
+function mutateQueue(mainDir, message, transform, { prune = true, selfHeal = true } = {}) {
   let result = null;
   // plan 3450 review F3: how many landed orphans the self-heal below actually removed, from
   // the COMMITTED run of the mutate (the same closure-capture rule demote/reap use for their
@@ -968,12 +943,14 @@ function mutateQueue(mainDir, message, transform, { prune = true } = {}) {
       // freshened queue doc against a stale board snapshot is how plan 3450 G3's race comes
       // back. The pin stays per-attempt-immutable, so within one transform run the prune and
       // every re-verdict still read ONE snapshot.
-      try {
-        gitWithLockRetry(mainDir, ['fetch', '--quiet', 'origin', 'master']);
-      } catch {
-        /* offline — the pinned read below uses the last-known origin/master, as readFresh does */
+      if (selfHeal) {
+        try {
+          gitWithLockRetry(mainDir, ['fetch', '--quiet', 'origin', 'master']);
+        } catch {
+          /* offline — the pinned read below uses the last-known origin/master, as readFresh does */
+        }
       }
-      const source = currentGroundTruthSource(mainDir, resolveOriginSha(mainDir));
+      const source = selfHeal ? currentGroundTruthSource(mainDir, resolveOriginSha(mainDir)) : null;
       const { entries, auditLines } = parseQueue(doc);
       // Self-heal: drop any entry whose plan has already landed BEFORE the mutation runs (and
       // the result persists). This reaps a teardown-crash orphan (561) on the next queue op of
@@ -997,7 +974,7 @@ function mutateQueue(mainDir, message, transform, { prune = true } = {}) {
       // displacement. There is no path here that evicts a LIVE head it would otherwise have
       // protected — which is why this stays a degrade instead of growing a second policy knob
       // on the one function every verb writes through.
-      const pruned = prune ? pruneAllLanded(source, entries) : { entries, fault: null };
+      const pruned = prune && selfHeal ? pruneAllLanded(source, entries) : { entries, fault: null };
       if (pruned.fault) {
         console.error(
           `landing-queue: self-heal prune skipped this write — ${pruned.fault.what} could not ` +
@@ -1294,17 +1271,29 @@ function cmdPromote({ MAIN, slug, flags }) {
   return 0;
 }
 
-function cmdDequeue({ MAIN, slug }) {
-  mutateQueue(MAIN, `coord(queue): dequeue ${slug}`, (entries, audit) => ({
-    entries: dequeueEntry(entries, slug),
-    auditLines: audit,
-  }));
+// plan 6527 task 3: the dequeue as an in-process call. `selfHeal: false` (cloud-land, which
+// read the queue off its own fresh snapshot and found the slug in it) writes the queue without
+// the landed-orphan prune and its master fetch; `cmdDequeue` keeps the self-heal on, as before.
+export function dequeueSlug(MAIN, slug, { selfHeal = true } = {}) {
+  mutateQueue(
+    MAIN,
+    `coord(queue): dequeue ${slug}`,
+    (entries, audit) => ({
+      entries: dequeueEntry(entries, slug),
+      auditLines: audit,
+    }),
+    { selfHeal },
+  );
   // plan 2603: retire this slug's heartbeat ref with its entry. Purely hygiene for the
   // shared namespace — correctness does not depend on it, because the read-side fold
   // ignores any stamp at or before a (re-)enqueue — and it is best-effort by design:
   // dequeue is documented as idempotent and always-exit-0, so a failed ref delete must
   // never turn a successful dequeue into an error.
   deleteHeartbeatRef(MAIN, slug);
+}
+
+function cmdDequeue({ MAIN, slug }) {
+  dequeueSlug(MAIN, slug);
   console.log(`dequeued ${slug}`);
   return 0;
 }
@@ -1563,7 +1552,7 @@ function cmdSteal({ MAIN, slug, flags }) {
     let landing;
     try {
       members = readBatchManifestMembersFresh(base.source, pre.head.slug, 'steal');
-      landing = batchMemberLandingRows(readBoardFresh(base.source, 'steal'), members);
+      landing = landingPlanIds(readClaimsFresh(base.source, 'steal'), members, claimState);
     } catch (e) {
       if (!e?.refusal) throw e;
       console.error(`REFUSED — ${e.message}`);
@@ -1572,9 +1561,9 @@ function cmdSteal({ MAIN, slug, flags }) {
     if (landing.length) {
       console.error(
         `REFUSED — batch head ${pre.head.slug} is stale by heartbeat (age ${pre.ageMin ?? '?'}m) but is ` +
-          `ACTIVELY mid-LANDING: its 🟢 LANDING mutex is held on member row(s) ${landing.join(', ')} ` +
-          `(a batch's marker lives on a MEMBER row, not a batch-slug row). The holder is NOT gone — ` +
-          `stealing now would double-land the lane. Wait for the member row's LANDING to clear.`,
+          `ACTIVELY mid-LANDING: the claims of member(s) ${landing.join(', ')} are 🟢 LANDING. ` +
+          `The holder is NOT gone — stealing now would double-land the lane. Wait for the land to ` +
+          `clear its members' LANDING.`,
       );
       return 2;
     }
@@ -1713,12 +1702,12 @@ function cmdSteal({ MAIN, slug, flags }) {
       // made for demote/reap's in-mutate LANDING check; steal's copy had been left behind.
       if (isBatchSlug(v.head.slug)) {
         const members = readBatchManifestMembersFresh(source, v.head.slug, 'steal');
-        const landing = batchMemberLandingRows(readBoardFresh(source, 'steal'), members);
+        const landing = landingPlanIds(readClaimsFresh(source, 'steal'), members, claimState);
         if (landing.length) {
           throw Object.assign(
             new Error(
               `steal aborted: batch head ${v.head.slug} is ACTIVELY mid-LANDING — its 🟢 LANDING ` +
-                `mutex is held on member row(s) ${landing.join(', ')}; stealing now would double-land the lane`,
+                `state is on member claim(s) ${landing.join(', ')}; stealing now would double-land the lane`,
             ),
             { refusal: true },
           );
@@ -1744,9 +1733,8 @@ function cmdSteal({ MAIN, slug, flags }) {
   // must never be reported as the steal having failed (bestEffort below never throws).
   // board.mjs's non-LANDING set-state already tolerates an absent row natively (F-018) —
   // no row-absence special-casing needed here.
-  // A batch slug (isBatchSlug) has no board row of its own (its 🟢 LANDING marker lives on a
-  // MEMBER row — plan 1462), and the pre-steal gate above already proved no member holds
-  // LANDING, so the board flip is single-plan-only.
+  // plan 5741 task 4: the flip is a claim `state` event (IN-PROGRESS is ACTIVE on the claim);
+  // a batch slug resolves to its member claims inside board.mjs, so batches are covered too.
   // plan 2603: the stolen entry is gone from the doc — retire its heartbeat ref too, on
   // the same best-effort/never-fail-the-verb footing as the board-row release below (namespace hygiene only; the read-side fold already ignores a stamp
   // that predates a re-enqueue).
@@ -1759,13 +1747,11 @@ function cmdSteal({ MAIN, slug, flags }) {
     );
   }
   if (committedMech.mechanical) {
-    if (!isBatchSlug(stolenSlug)) {
-      bestEffort('board set-state', () => {
-        execFileSync('node', [BOARD_CLI, 'set-state', stolenSlug, 'IN-PROGRESS'], {
-          encoding: 'utf8',
-        });
+    bestEffort('board set-state', () => {
+      execFileSync('node', [BOARD_CLI, 'set-state', stolenSlug, 'IN-PROGRESS'], {
+        encoding: 'utf8',
       });
-    }
+    });
   }
   // F-008: report the slug that ACTUALLY ends up at head after the write — stealVerdict's
   // membership check makes this equal `slug` by construction, but reading it back off the
@@ -1936,7 +1922,7 @@ function cmdDemote({ MAIN, slug, flags, ghost = false, report = null }) {
           : pre.staleAxis === CONVERGE_AXIS
             ? `convergence-stale (no land progress; heartbeat age ${pre.ageMin ?? '?'}m)`
             : `heartbeat-stale (age ${pre.ageMin ?? '?'}m)`) +
-        ` but holds the 🟢 LANDING mutex on row(s) ${preLanding.join(', ')} — it is actively ` +
+        ` but holds 🟢 LANDING on plan claim(s) ${preLanding.join(', ')} — it is actively ` +
         `mid-land (a long merge-step battery outlives the last spine heartbeat); not demote-eligible.` +
         // plan 3000 (execution note 3): the ONE residual refusal an operator override does
         // not clear. This is data integrity, not queue politics — the head is inside the
@@ -2038,7 +2024,7 @@ function cmdDemote({ MAIN, slug, flags, ghost = false, report = null }) {
       if (landing.length) {
         throw Object.assign(
           new Error(
-            `demote aborted: head ${v.head.slug} went 🟢 LANDING mid-demote (row(s) ${landing.join(', ')}) — ` +
+            `demote aborted: head ${v.head.slug} went 🟢 LANDING mid-demote (plan claim(s) ${landing.join(', ')}) — ` +
               `it is actively mid-land`,
           ),
           { refusal: true },
@@ -2210,7 +2196,7 @@ function cmdReap({ MAIN, slug, flags, ghost = false, report = null }) {
       `REFUSED — head ${pre.head.slug} is heartbeat-stale (age ${pre.ageMin ?? '?'}m) but holds the ` +
         `🟢 LANDING mutex on row(s) ${preLanding.join(', ')} — it is actively mid-land (a long ` +
         `merge-step battery outlives the last spine heartbeat and ` +
-        `keeps its row); not reap-eligible.`,
+        `keeps its claim LANDING); not reap-eligible.`,
     );
     return 2;
   }
@@ -2268,7 +2254,7 @@ function cmdReap({ MAIN, slug, flags, ghost = false, report = null }) {
       const landing = headLandingRowsInMutate('reap', source, v.head.slug);
       if (landing.length) {
         outcome = 'refused';
-        vReason = `head ${v.head.slug} went 🟢 LANDING mid-reap (row(s) ${landing.join(', ')}) — actively mid-land`;
+        vReason = `head ${v.head.slug} went 🟢 LANDING mid-reap (plan claim(s) ${landing.join(', ')}) — actively mid-land`;
         return { entries, auditLines: audit };
       }
       if (v.ok) {

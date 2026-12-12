@@ -3,7 +3,10 @@
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { landDeps } from './deps.mjs';
+import { isSeamExit } from './seam-exit.mjs';
 import { currentPlanIo } from '../plan-store-ref.mjs';
+import { readLease } from '../ref-lease.mjs';
+import { disarmWorktreeLinks } from '../junction-guard.mjs';
 
 // plan 4066 task 0: the member-level container-read manifest for this module — see
 // preflight.mjs's own CONTAINER_READS comment for what asserts it and when, and
@@ -27,6 +30,7 @@ export const CONTAINER_READS = Object.freeze({
   spine: Object.freeze([
     'pruneCloudDiskHeadroom',
     'readCarryForwards',
+    'readResultSidecar',
     'recoverLandedMergeSha',
     'closeOut',
     'tryStep',
@@ -38,7 +42,8 @@ export const CONTAINER_READS = Object.freeze({
 // ── teardown ────────────────────────
 // The cross-PC mutex is already released by the close-out push, so anything
 // failing here cannot block another session — record and move on.
-export function teardown(MAIN, wtPath, branch, state) {
+// `disarm` is the plan 6579 test seam for the link guard (see step 3).
+export function teardown(MAIN, wtPath, branch, state, { disarm = disarmWorktreeLinks } = {}) {
   const D = landDeps();
   const isWin = process.platform === 'win32';
   // `git worktree list --porcelain` emits FORWARD slashes on Windows
@@ -158,12 +163,20 @@ export function teardown(MAIN, wtPath, branch, state) {
   // cause of the 2026-06-04 lingering dir. git itself accepts either, so 3a/3c
   // keep the original wtPath.
   D.spine.tryStep(state, 'worktree-remove', () => {
+    // 3-pre (plan 6579). Unlink every junction/symlink at the top two levels of the worktree
+    // BEFORE any deleter runs: git-for-windows and PowerShell follow a junction and delete the real
+    // files on the other side. Skipped on a dry run (the dry-run trace stays byte-identical). On
+    // 'failed' a link is still armed: skip 3a/3b whole, still prune (3c), and let 3d's "folder
+    // still present" branch record the deferral for the idle sweep.
+    const armed = !D.env.DRY && disarm(wtPath) === 'failed';
     // 3a. git-level removal first. plan 1286: a LOCKED worktree (a long-path node_modules
     // handle pinning the tree — observed twice in the 2026-07-02 window, both hand-fixed
     // with `-f -f`) refuses a single --force; git's documented escape is DOUBLE --force,
     // so escalate to it before falling to the raw dir removal below.
-    soft('git', ['-C', MAIN, 'worktree', 'remove', '--force', wtPath]);
-    if (survives()) soft('git', ['-C', MAIN, 'worktree', 'remove', '--force', '--force', wtPath]);
+    if (!armed) {
+      soft('git', ['-C', MAIN, 'worktree', 'remove', '--force', wtPath]);
+      if (survives()) soft('git', ['-C', MAIN, 'worktree', 'remove', '--force', '--force', wtPath]);
+    }
     // 3b. forced dir removal if anything survived — ONE pass only (plan 2218).
     //     Remove-Item handles >MAX_PATH via `\\?\`; `rmdir /s /q` is the reliable closer
     //     for pnpm's reparse-point junctions that Remove-Item -Recurse chokes on.
@@ -174,7 +187,7 @@ export function teardown(MAIN, wtPath, branch, state) {
     //     Wof.sys filter-driver race under parallel enumeration) with every 2026-07-21
     //     main-checkout `.pnpm`/`.bin` store tear. So: no retries — defer to the idle
     //     sweep in 3d instead.
-    if (survives()) {
+    if (!armed && survives()) {
       if (isWin) {
         soft(D.spawn.pwshExe(), [
           '-NoProfile',
@@ -198,7 +211,9 @@ export function teardown(MAIN, wtPath, branch, state) {
           dir: wtPath,
           slug: state.slug,
           branch,
-          reason: 'locked-tree teardown defer (plan 2218)',
+          reason: armed
+            ? 'armed-link teardown defer (plan 6579)'
+            : 'locked-tree teardown defer (plan 2218)',
         });
         deferNote =
           `deferred to the idle sweep (.scratch/deferred-worktree-removals.jsonl; ` +
@@ -208,8 +223,11 @@ export function teardown(MAIN, wtPath, branch, state) {
         deferNote = `defer-marker write FAILED (${e.message || e}) — remove by hand`;
       }
       (state.teardownErrors ||= []).push(
-        `worktree-remove: dir still present after git-remove + one forced pass ` +
-          `(locked / long-path node_modules) — ${deferNote}: ${wtPath}`,
+        armed
+          ? `worktree-remove: a link inside the worktree could not be unlinked, so no deleter ran ` +
+              `— ${deferNote}: ${wtPath}`
+          : `worktree-remove: dir still present after git-remove + one forced pass ` +
+              `(locked / long-path node_modules) — ${deferNote}: ${wtPath}`,
       );
     }
   });
@@ -223,15 +241,67 @@ export function teardown(MAIN, wtPath, branch, state) {
   // (we are past closeOut, state.mergeSha set), so the local branch ref is redundant — fall
   // back to `-D`. Pre-971 `-d` always succeeded because syncLocalMaster had advanced local
   // master; the `-D` fallback restores that cleanup without depending on the main checkout.
+  //
+  // plan 5729 § Session decisions 1: the land merges the snapshot's pinned `branchSha` and no
+  // longer halts on a worktree HEAD that moved after preflight. So the local ref may carry a
+  // commit made after preflight and never pushed — the `-D` fallback would destroy it. The delete
+  // is therefore PROVEN: the local tip must be an ancestor of what landed (the merge commit, or
+  // origin/master when no merge sha is known), and `update-ref -d <ref> <tip>` is a
+  // compare-and-delete. A tip that is not provably landed is KEPT, with one line naming the
+  // branch and its unlanded commit count.
   D.spine.tryStep(state, 'branch-delete-local', () => {
-    try {
+    if (D.env.DRY) {
       D.spawn.run('git', ['-C', MAIN, 'branch', '-d', branch]);
-    } catch {
-      D.spawn.run('git', ['-C', MAIN, 'branch', '-D', branch]); // merge is on origin/master → safe
+      return;
     }
+    let tip;
+    try {
+      tip = String(
+        D.spawn.gitMain(MAIN, ['rev-parse', '--verify', `refs/heads/${branch}`]) || '',
+      ).trim();
+    } catch {
+      return; // no local ref: nothing to delete
+    }
+    const landed = state.mergeSha || 'origin/master';
+    try {
+      D.spawn.gitMain(MAIN, ['merge-base', '--is-ancestor', tip, landed]);
+    } catch {
+      let count = '?';
+      try {
+        count = String(D.spawn.gitMain(MAIN, ['rev-list', '--count', `${landed}..${tip}`])).trim();
+      } catch {
+        /* the count is decoration */
+      }
+      const line =
+        `branch-delete-local: KEPT local ${branch} — ${count} commit(s) on it are not in what ` +
+        `landed (\`git log ${landed}..${branch} --oneline\`); a commit made after preflight is ` +
+        `not this land's input and is never destroyed. Push it on a new branch, or delete it.`;
+      process.stderr.write(`done-worktree: ${line}\n`);
+      (state.teardownErrors ||= []).push(line);
+      return;
+    }
+    D.spawn.gitMain(MAIN, ['update-ref', '-d', `refs/heads/${branch}`, tip]);
   });
+  // plan 5729 review 1e424d: the remote delete is LEASED to the tip this land merged (the
+  // snapshot's pinned branchSha): a push made to the branch after the merge makes git refuse the
+  // delete (a recorded teardown error), so that commit is never destroyed. With no pinned tip
+  // (a dry run without a fake tip) the plain delete stands.
+  const landedTip = state.snapshot?.branchSha;
   D.spine.tryStep(state, 'branch-delete-remote', () =>
-    D.spawn.run('git', ['-C', MAIN, 'push', 'origin', '--delete', branch]),
+    D.spawn.run(
+      'git',
+      landedTip
+        ? [
+            '-C',
+            MAIN,
+            'push',
+            `--force-with-lease=refs/heads/${branch}:${landedTip}`,
+            'origin',
+            '--delete',
+            branch,
+          ]
+        : ['-C', MAIN, 'push', 'origin', '--delete', branch],
+    ),
   );
 }
 
@@ -492,7 +562,11 @@ function finishRemoveWorktreeDir(MAIN, wtPath, state) {
 }
 
 // Injectable removal primitive, also used by the local cloud-landed reaper.
-export function removeWorktreeDirLadder(MAIN, wtPath, { run, pwshExe, exists, platform }) {
+export function removeWorktreeDirLadder(
+  MAIN,
+  wtPath,
+  { run, pwshExe, exists, platform, disarm = disarmWorktreeLinks },
+) {
   const soft = (cmd, args) => {
     try {
       run(cmd, args);
@@ -500,6 +574,12 @@ export function removeWorktreeDirLadder(MAIN, wtPath, { run, pwshExe, exists, pl
       /* best-effort; the existsSync gate below decides the real outcome */
     }
   };
+  // plan 6579: unlink links at the top two levels first. A link that cannot be unlinked stops every
+  // deleter; only the registration prune runs, then the throw lets both callers record the defer.
+  if (disarm(wtPath) === 'failed') {
+    run('git', ['-C', MAIN, 'worktree', 'prune', '-v']);
+    throw new Error(`a link inside the worktree is still armed, nothing was removed: ${wtPath}`);
+  }
   soft('git', ['-C', MAIN, 'worktree', 'remove', '--force', wtPath]);
   if (exists(wtPath)) soft('git', ['-C', MAIN, 'worktree', 'remove', '--force', '--force', wtPath]);
   if (exists(wtPath)) {
@@ -518,6 +598,144 @@ export function removeWorktreeDirLadder(MAIN, wtPath, { run, pwshExe, exists, pl
   run('git', ['-C', MAIN, 'worktree', 'prune', '-v']);
   if (exists(wtPath)) throw new Error(`dir still present after forced removal: ${wtPath}`);
   return true;
+}
+
+// plan 5741 task 2 (S6, S10): this mode is a fresh process with no land snapshot, so the claim sha
+// the dead land read at its preflight comes back from the result sidecar that land wrote. A recorded
+// null means the land saw no live claim, so the one on origin is not its to release.
+//
+// No recorded sha (a hard-killed land never wrote its sidecar; a fresh clone has none; a pre-5741
+// sidecar has no `claimShas`): judge the live claim against the land's own key commit on origin
+// (the merge of the branch tip, or the tip itself for a cycle that merged nothing; with no key,
+// the newest `Merge <branch>: …` commit). A claim acquired at or before that commit is the claim
+// the land was landing under, and is released by its exact sha. A claim acquired after it (the
+// plan was reaped and re-claimed, or the cycle merged nothing), an unreadable acquire time or no
+// findable key is a named refusal that leaves the claim held. Either way the release names its holder: a sha that moved
+// in between exits release-claim non-zero (holder-changed), which `clear` reports as FAILED.
+export const CLAIM_SHA_UNRECORDED = 'CLAIM_SHA_UNRECORDED';
+function finishReleaseClaim(MAIN, facts, keySha) {
+  const D = landDeps();
+  if (!facts.planId) {
+    return `SKIPPED: no plan id derivable from slug "${facts.slug}" — no claim to release`;
+  }
+  const id = String(facts.planId);
+  const recorded = D.spine.readResultSidecar(MAIN, facts.slug)?.claimShas;
+  let sha;
+  if (recorded && typeof recorded === 'object' && Object.hasOwn(recorded, id)) {
+    sha = recorded[id];
+    if (!sha) {
+      return (
+        `SKIPPED: the land saw no live claim on plan ${id} at its preflight, so the claim on ` +
+        `origin was taken after it and is not this pass's to release`
+      );
+    }
+  } else {
+    const judged = judgeClaimAgainstMerge(MAIN, facts, id, keySha);
+    if (judged.refusal) {
+      return (
+        `REFUSED (${CLAIM_SHA_UNRECORDED}): no claim sha for plan ${id} in the land's result ` +
+        `sidecar, and ${judged.refusal}; the claim is left held. Confirm the holder is the dead ` +
+        `land (node scripts/claim-plan.mjs status ${id}), then: ` +
+        `node scripts/release-claim.mjs release ${id} --force --expect-holder <its claim sha>`
+      );
+    }
+    if (!judged.sha) return 'already released';
+    sha = judged.sha;
+  }
+  D.spawn.node('release-claim.mjs', 'release', id, '--force', '--expect-holder', sha);
+  return 'released';
+}
+
+// plan 6939: the decision, pure (no container reads, no git). `key` is the land's key commit from
+// the branch tip: the merge whose second parent is the tip, or the tip itself for a cycle that
+// merged nothing (`keySha`, its commit time `keyTimeSec`). With no key (the branch is gone from
+// origin) `mergeLine` is the newest "Merge <branch>: " line (`<sha> <unix seconds>`). Returns
+// `{ sha }` (release by that claim sha), `{ sha: null }` (nothing holds the ref) or `{ refusal }`.
+// A claim acquired at or before the key commit's time is provably the dead land's; a newer one is
+// refused with a reason that only says this pass cannot prove it is.
+export function claimReleaseVerdict({ lease, branch, branchTip, keySha, keyTimeSec, mergeLine }) {
+  if (!lease || !lease.held) return { sha: null };
+  const claimedMs = Date.parse(lease.holder?.iso ?? '');
+  const unreadable = () => ({
+    refusal: `the live claim's acquire time is unreadable (${lease.holder?.iso})`,
+  });
+  const held = `the live claim (${String(lease.sha).slice(0, 12)}, acquired ${lease.holder?.iso})`;
+  if (keySha) {
+    if (!Number.isFinite(keyTimeSec)) {
+      return {
+        refusal: `the commit time of the land's key commit ${keySha.slice(0, 12)} is unreadable`,
+      };
+    }
+    if (!Number.isFinite(claimedMs)) return unreadable();
+    if (claimedMs <= keyTimeSec * 1000) return { sha: lease.sha };
+    const emptyCycle = Boolean(branchTip) && keySha === branchTip;
+    return {
+      refusal: emptyCycle
+        ? `${held} is newer than the tip ${keySha.slice(0, 12)} of ${branch}, whose last cycle ` +
+          `merged nothing, so this pass cannot prove it is the dead land's`
+        : `${held} is newer than the land's merge ${keySha.slice(0, 12)}, so this pass cannot ` +
+          `prove it is the dead land's`,
+    };
+  }
+  const mergeSec = Number(String(mergeLine || '').split(' ')[1]);
+  if (!mergeLine || !Number.isFinite(mergeSec)) {
+    return { refusal: `no "Merge ${branch}: …" commit was found on origin/master` };
+  }
+  if (!Number.isFinite(claimedMs)) return unreadable();
+  if (claimedMs > mergeSec * 1000) {
+    return {
+      refusal:
+        `${held} is newer than the newest "Merge ${branch}: …" commit ` +
+        `${mergeLine.slice(0, 12)}, so this pass cannot prove it is the dead land's`,
+    };
+  }
+  return { sha: lease.sha };
+}
+
+// The IO wrapper: reads the claim ref and the one commit time the verdict needs, origin only
+// (gatherCloseOutFacts already fetched master). A key commit from the branch tip decides; with no
+// key the newest-merge lookup stands.
+function judgeClaimAgainstMerge(MAIN, facts, id, keySha) {
+  const D = landDeps();
+  let lease;
+  try {
+    lease = readLease(MAIN, id);
+  } catch (e) {
+    return { refusal: `its claim ref could not be read (${errText(e)})` };
+  }
+  if (!lease || !lease.held) return { sha: null };
+  const base = { lease, branch: facts.branch, branchTip: facts.branchTip };
+  if (keySha) {
+    let keyTimeSec = NaN;
+    try {
+      keyTimeSec = Number(
+        String(D.spawn.gitMain(MAIN, ['log', '-1', '--format=%ct', keySha]) || '').trim(),
+      );
+    } catch (e) {
+      return { refusal: `the land's key commit could not be read (${errText(e)})` };
+    }
+    return claimReleaseVerdict({ ...base, keySha, keyTimeSec });
+  }
+  let mergeLine = '';
+  try {
+    mergeLine = String(
+      D.spawn.gitMain(MAIN, [
+        'log',
+        'refs/remotes/origin/master',
+        '-1',
+        '--format=%H %ct',
+        '--fixed-strings',
+        `--grep=Merge ${facts.branch}: `,
+      ]) || '',
+    ).trim();
+  } catch (e) {
+    return { refusal: `the land's merge commit could not be read (${errText(e)})` };
+  }
+  return claimReleaseVerdict({ ...base, mergeLine });
+}
+
+function errText(e) {
+  return String(e?.stderr || e?.message || e || 'unknown error').trim();
 }
 
 // The mode itself. Returns a process exit code; NEVER merges and never enqueues.
@@ -564,6 +782,9 @@ export function runFinishCloseOut(MAIN, slug) {
         'archived + board row removed + INDEX/session updated (verified on origin)';
       if (need.has('queue')) outcomes.queue = state.dequeued ? 'dequeued' : 'no slot held';
     } catch (e) {
+      // plan 5736: a close-out seam (ARCHIVE_UNRESOLVED and kin) already printed its HANDOFF and
+      // sidecar; it exits with its own code, exactly as the old in-place process.exit did.
+      if (isSeamExit(e)) throw e;
       // A close-out that cannot be VERIFIED on origin must not be followed by a teardown: the
       // branch is the adopter's only durable pointer at the work, so it stays until the
       // bookkeeping provably landed.
@@ -580,14 +801,11 @@ export function runFinishCloseOut(MAIN, slug) {
     });
   }
 
-  // 2. Claim ref. Idempotent + owner-checked + exit-0 on every path; --force because the holder
-  //    is a session that is DEAD by construction (its land already merged), which reads as
-  //    foreign to this one.
+  // 2. Claim ref. --force because the holder is a session that is DEAD by construction (its land
+  //    already merged), which reads as foreign to this one; --expect-holder because only the claim
+  //    the dead land judged at its preflight is this pass's to release (plan 5741 task 2, S6).
   if (need.has('claim')) {
-    outcomes.claim = clear('claim-release', () => {
-      D.spawn.node('release-claim.mjs', 'release', facts.planId, '--force');
-      return 'released';
-    });
+    outcomes.claim = clear('claim-release', () => finishReleaseClaim(MAIN, facts, state.mergeSha));
   }
 
   // 3. Teardown residues. Each is detected and cleared INDEPENDENTLY of the others — teardown()

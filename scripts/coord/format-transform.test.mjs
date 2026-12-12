@@ -4,9 +4,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, rmSync, mkdtempSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
+import { makeIsolatedRepo } from '../test-helpers/isolated-plan-repo.mjs';
 function sandbox() {
   const root = mkdtempSync(join(tmpdir(), 'format-transform-'));
   const g = (dir, args) =>
@@ -343,5 +345,97 @@ test('formatTree honours stdin passed to the injected git runner', () => {
     assert.equal(s.g(s.main, ['show', `${tree}:code.js`]), 'const x = { value: 1 };');
   } finally {
     rmSync(s.root, { recursive: true, force: true });
+  }
+});
+
+test('5594: retry memo skips workers and reads, invalidating only changed blobs and settings', () => {
+  const s = sandbox();
+  try {
+    writeFileSync(join(s.main, '.prettierignore'), 'ignored.js\n');
+    writeFileSync(join(s.main, 'code.js'), 'const x={value:1};\n');
+    writeFileSync(join(s.main, 'ignored.js'), 'const y=1;');
+    s.g(s.main, ['add', '.']);
+    const raw = s.g(s.main, ['write-tree']);
+    const paths = ['code.js', 'ignored.js'];
+    const calls = [];
+    let reads = 0;
+    let hashes = 0;
+    const git = (args, opts = {}) => {
+      if (args[0] === 'cat-file') reads++;
+      if (args[0] === 'hash-object') hashes++;
+      return execFileSync('git', ['-C', s.main, ...args], {
+        env: gitRepoIsolatedEnv(),
+        encoding: 'utf8',
+        ...opts,
+      });
+    };
+    const worker = (mode, payload) => {
+      calls.push([mode, payload.paths || payload.blobs.map((e) => e.path)]);
+      return JSON.parse(
+        execFileSync(
+          process.execPath,
+          [fileURLToPath(new URL('./format-transform.mjs', import.meta.url)), mode],
+          {
+            input: JSON.stringify(payload),
+            env: gitRepoIsolatedEnv(),
+            encoding: 'utf8',
+          },
+        ),
+      );
+    };
+    const memo = new Map();
+    const first = formatTree(s.main, { tree: raw, paths, git, worker, memo });
+    assert.equal(first, formatTree(s.main, { tree: raw, paths }));
+    assert.equal(s.g(s.main, ['show', `${first}:code.js`]), 'const x = { value: 1 };');
+    calls.length = 0;
+    reads = 0;
+    hashes = 0;
+    assert.equal(formatTree(s.main, { tree: raw, paths, git, worker, memo }), first);
+    assert.equal(reads, 0);
+    assert.equal(hashes, 0);
+    assert.deepEqual(calls, []);
+    writeFileSync(join(s.main, 'code.js'), 'const x={value:2};\n');
+    s.g(s.main, ['add', 'code.js']);
+    const changed = s.g(s.main, ['write-tree']);
+    const second = formatTree(s.main, { tree: changed, paths, git, worker, memo });
+    assert.deepEqual(calls, [
+      ['--worker-filter', ['code.js']],
+      ['--worker', ['code.js']],
+    ]);
+    assert.equal(s.g(s.main, ['show', `${second}:code.js`]), 'const x = { value: 2 };');
+    // A settings edit must invalidate even the cached ignored-path outcome.
+    writeFileSync(join(s.main, '.prettierignore'), '');
+    s.g(s.main, ['add', '.']);
+    calls.length = 0;
+    formatTree(s.main, { tree: s.g(s.main, ['write-tree']), paths, git, worker, memo });
+    assert.deepEqual(calls[0], ['--worker-filter', paths]);
+  } finally {
+    rmSync(s.root, { recursive: true, force: true });
+  }
+});
+
+// Pins the isolated-plan-repo scaffold's resolution contract for copied trees (plan 5689).
+test('plan 5689: copied formatter worker resolves prettier through the scaffold', () => {
+  const repo = makeIsolatedRepo({
+    prefix: 'fmt-iso',
+    basename: '9999-fixture.md',
+    body: '# fixture\n',
+  });
+  try {
+    writeFileSync(join(repo.dir, 'note.md'), '# Note\n');
+    const workerPath = repo.toolPath('format-transform.mjs');
+    assert.equal(workerPath, join(repo.dir, 'scripts', 'coord', 'format-transform.mjs'));
+    const r = spawnSync(process.execPath, [workerPath, '--worker-filter'], {
+      cwd: repo.dir,
+      input: JSON.stringify({ repoDir: repo.dir, root: repo.dir, paths: ['note.md'] }),
+      encoding: 'utf8',
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stderr, /Cannot find module 'prettier'/);
+    const paths = JSON.parse(r.stdout);
+    assert.ok(Array.isArray(paths));
+    assert.ok(paths.includes('note.md'));
+  } finally {
+    repo.cleanup();
   }
 });

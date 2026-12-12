@@ -192,6 +192,11 @@ test('normalizeKey canonicalises the key half of each pair', () => {
   });
 });
 
+test('readGrandfatherFile returns an empty set when no snapshot is configured', () => {
+  assert.deepEqual(readGrandfatherFile('/nowhere', null), new Set());
+  assert.deepEqual(readGrandfatherFile('/nowhere', ''), new Set());
+});
+
 test('a grandfathered finding is counted, not reported, and --no-grandfather shows it', () => {
   withFixture(({ root, write }) => {
     write('scripts/fake-grandfather.txt', 'docs/a.md bad\n');

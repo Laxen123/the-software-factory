@@ -26,7 +26,12 @@ import { pathToFileURL } from 'node:url';
 import { existsSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { git, resolveMain, isAncestorRef, deadSeedVerdict, lsRemoteTimed } from './coord-git.mjs';
-import { planIdOf, parseLsRemote } from './claim-plan-lib.mjs';
+import {
+  parseLsRemote,
+  planIdFromBranch,
+  BRANCH_PREFIX,
+  DRAIN_BRANCH_PREFIX,
+} from './claim-plan-lib.mjs';
 // coord-refs.mjs imports nothing, so this adds no new cross-tree edge (plan 3756 step 2).
 // Legacy constructors only — this step does not flip the namespace.
 import { planIdFromClaimRef, claimRef, CLAIM_GLOB } from './coord-refs.mjs';
@@ -34,8 +39,6 @@ import { heldClaimsMap } from './claim-plan.mjs';
 
 const WORKTREES_DIR = '.claude/worktrees';
 const PLANS_PREFIX = 'docs/superpowers/plans';
-const BRANCH_PREFIX = 'worktree-';
-const DRAIN_BRANCH_PREFIX = 'claude/drain-';
 // origin/staging backs live Render infra (docs/coord/worktrees.md) — never a
 // candidate for deletion. It can never actually reach classifyMergedBranches via the real
 // gather path (listWorktreeBranches only enumerates `worktree-*` refs), but the guard stays
@@ -54,21 +57,9 @@ export function classifyHusks(entries) {
   return entries.filter((e) => !e.hasGitPointer && !e.hasAdminEntry).map((e) => e.name);
 }
 
-// The plan id embedded in a `worktree-<slug>` or `claude/drain-<slug>` short name, or null when
-// the name has neither execution prefix or its slug isn't plan-id-prefixed.
-export function planIdFromBranch(branchName) {
-  const name = String(branchName);
-  const prefix = [BRANCH_PREFIX, DRAIN_BRANCH_PREFIX].find((candidate) =>
-    name.startsWith(candidate),
-  );
-  if (!prefix) return null;
-  const slug = name.slice(prefix.length);
-  try {
-    return planIdOf(slug);
-  } catch {
-    return null;
-  }
-}
+// `planIdFromBranch` lives in claim-plan-lib.mjs (plan 6307) so cut-worktree.mjs can use it
+// without an import loop; it is re-exported here so this module's callers do not change.
+export { planIdFromBranch };
 
 function isStagingBranch(name) {
   return STAGING_NAMES.has(String(name));

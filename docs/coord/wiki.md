@@ -88,6 +88,15 @@ Any one of those firing injects the matching page into context, once per context
 compaction-aware reset so a long session that gets summarized doesn't end up holding neither the
 compacted knowledge nor a fresh chance to reload it.
 
+All the entries share one subject index: one module owns the matching, the head and pointer
+rendering and the budgets, and each kind of subject (pages with aliases or paths, chains, special
+cases, record pages) is a small source plugged into it. Every injected head carries a tag line
+naming its source and identity. Where the session's own transcript can be read, presence is read
+from those tags back to the last compact boundary; otherwise a marker store is the presence record.
+Pages the Stop hook demands or offers are recorded in the marker store only, because the Stop
+reason is shown to the human and carries no tags. A runtime with no hook injection channel is
+outside this; it reads the pages on demand.
+
 The practical consequence, worth stating plainly because it looks surprising the first time: **a
 subject page appearing in context without anyone having asked for it is the loaders doing their job,
 not a bug.** A session that is confused by an unprompted page appearing should look for what it just

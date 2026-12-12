@@ -1,13 +1,11 @@
 EXIT 17
 --- stdout ---
-DRY git -C <dry:demo-slug> diff --name-only -z --no-renames origin/master...HEAD
-DRY git -C <dry:demo-slug> rev-parse HEAD
-DRY git -C <main> fetch origin master worktree-demo-slug
+DRY git -C <main> fetch --quiet origin +refs/heads/master:refs/remotes/origin/master +refs/heads/worktree-demo-slug:refs/remotes/origin/worktree-demo-slug
 DRY node scripts/landing-queue.mjs dequeue demo-slug
 HANDOFF:LAND_BLOCKED
 {
   "code": "LAND_BLOCKED",
-  "reason": "merge test: worktree-demo-slug CONFLICTS with origin/master — found BEFORE taking a queue slot, so nothing is held. Recover in the worktree: `git merge origin/master`, resolve the conflicted file(s), commit the merge and push the branch (`git push origin HEAD`). Re-record the review if the resolution changed the patch (`node scripts/record-review.mjs repin` says whether it did), then re-run the land: `node scripts/done-worktree.mjs demo-slug` — it re-enters the queue at the tail. Never rebase: the review markers are pinned to the pushed tip.\nConflicted files:\n  - a.txt\n  - docs/b.md",
+  "reason": "merge test: worktree-demo-slug CONFLICTS with origin/master — found BEFORE taking a queue slot, so nothing is held. Recover in the worktree: run `node scripts/cut-worktree.mjs --update --dir <worktree>` to fetch, merge origin/master and refresh the sparse cone. Resolve the conflicted file(s), commit the merge, rerun the same command, then push once (`git push origin HEAD`). A merge of origin/master keeps the review record, which is keyed by the reviewable patch-id. Re-run the land: `node scripts/done-worktree.mjs demo-slug` — it re-enters the queue at the tail. Re-record the review only if the re-run land says it is out of date. Never rebase.\nConflicted files:\n  - a.txt\n  - docs/b.md",
   "state": {
     "slug": "demo-slug",
     "branch": "worktree-demo-slug",

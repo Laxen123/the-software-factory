@@ -52,7 +52,11 @@ import {
 import {
   tailScopedBody as tailScopedBodyShared,
   tailOnlyBlockedByLines as tailOnlyBlockedByLinesShared,
+  resolveFoldChain,
+  readFoldTarget,
 } from './queue-drain.mjs';
+// Plan 6923: the ONE reader of a Blocked-by line's ids, shared with queue-drain (a leaf both import).
+import { blockerIdsOfLine } from './blocker-ids.mjs';
 // The shared DELETE twin of build-index-lib's upsertFrontmatterKey (its own header: "promote it
 // to the shared module the moment a second one appears" — build-index-lib is outside plan 4324's
 // scope, so it is imported from its current owner instead of copied a third time).
@@ -285,164 +289,9 @@ function struckPlanIdInLines(lines) {
   return false;
 }
 
-// Inline code spans (`...`) and ISO dates are pure evidence/reference syntax, never a
-// plan-blocker declaration — stripped before grounding numerals (design B, plan 2417):
-// a source line ref like `wake-stalls.mjs:327` or a bare `2026-07-25` must not ground
-// as a blocker just because the number inside happens to also be a real plan id.
-const CODE_SPAN_RX = /`[^`\n]*`/g;
-const ISO_DATE_RX = /\b\d{4}-\d{2}-\d{2}\b/g;
-
-// plan 4324 (phantom blockers the new frontmatter mirror made VISIBLE as wrong links): two
-// more evidence-syntax shapes whose digits are never a plan reference, stripped the same way
-// as code spans and ISO dates above, before any numeral is grounded.
-//
-// (1) A hyphen/slash-JOINED token that starts with a LETTER — a branch name
-//     (`worktree-4288-FABLE-DQ-se-rerun-4281-booking-twin-cohort`), a path
-//     (`docs/superpowers/plans/ready/4313-x.md`, `src/util/x.mjs`), a record id
-//     (`record-087`). Every numeral inside it is part of a name, not a plan reference: plan 4288's
-//     line named its own branch and read back as "blocked by 4281". A token starting with a
-//     DIGIT is left alone, so the real forms survive: a plan basename `4313-FABLE-Pipe-x` (the
-//     basename cue below), an id list `1551/1552/1554`, a range `4300-4310`. `plan-4313` /
-//     `plans-4320` (the cue word joined straight to an id) is also left alone. The lookbehind
-//     keeps a match from starting mid-token (e.g. at `FABLE` inside `4313-FABLE-x`).
-const JOINED_NAME_TOKEN_RX = /(?<![\w./-])(?!plans?-\d)[A-Za-z][\w.]*(?:[-/][\w.]+)+/gi;
-// (2) A 19xx/20xx year written as part of a calendar date: next to a month name (English or
-//     Swedish, full or abbreviated — "October 2026", "31 Oct 2026", "Oct. 2026", "2026 oktober"),
-//     or a numeric day/month/year or year/month form ("28/09/2026", "2026/09", "2026-09"). A bare
-//     "2026" on its own is NOT stripped — nothing but the date context distinguishes it from
-//     plan 2026, so it keeps counting exactly as before.
-const MONTH_NAME_SRC =
-  '(?:jan(?:uary|uari)?|feb(?:ruary|ruari)?|mar(?:ch|s)?|apr(?:il)?|ma[yj]|jun[ei]?|jul[iy]?|' +
-  'aug(?:ust|usti)?|sept?(?:ember)?|okt(?:ober)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\.?';
-const YEAR_SRC = '(?:19|20)\\d{2}';
-const DATE_YEAR_RX = new RegExp(
-  [
-    `\\b${MONTH_NAME_SRC}(?:\\s+\\d{1,2}(?:st|nd|rd|th)?,?)?\\s+${YEAR_SRC}\\b`,
-    `\\b${YEAR_SRC}\\s+${MONTH_NAME_SRC}(?![\\w])`,
-    `\\b\\d{1,2}[./]\\d{1,2}[./]${YEAR_SRC}\\b`,
-    `\\b${YEAR_SRC}[-/.]\\d{1,2}\\b(?![-/.]\\d)`,
-  ].join('|'),
-  'gi',
-);
-
-// `\b` on both sides (plan 2417 fix during the corpus audit): without it a plain
-// `\d{3,}` also matches the digits inside "1000px"/"q80"-style tokens, since digits
-// and letters are both \w — a real false positive the OLD `\b(\d{3,})\b` avoided.
-// Shared by both the top-level and parenthetical passes below (sonnet-review
-// simplification finding) so a future widening/narrowing can't drift between them.
-const ID_TOKEN_RX = /\b\d{3,}\b/g;
-
-// `plan`/`plans` or `#` immediately preceding an id, or a `NNNN-Category-slug`
-// basename shape — the only cues that ground a numeral sitting INSIDE a parenthetical
-// aside (design A, plan 2417). A parenthetical is where the corpus's genuine phantoms
-// live — a record-id list ("(SE records 291/427/459/552/787)"), a citation
-// ("(plan-2299 precedent)"), a bare date ("(CMA Dec 2026)") — so a bare uncued numeral
-// there does not ground even though one at the declaration's TOP LEVEL does (below).
-const CUE_BEFORE_RX = /(?:\bplans?\b|#)\s*$/i;
-const BASENAME_AFTER_RX = /^-[A-Za-z]/;
-// A separator continuing a cued list within ONE parenthetical ("plans 2201 and 2202
-// land first", "plans 2201, 2202, 2203") — sonnet-review CONFIRMED finding: the plural
-// `plans?` cue was written to anticipate a list, but nothing chained past the first id.
-const LIST_CONTINUE_RX = /^\s*(?:[-,+]|and)\s*$/i;
-
-function isCuedAt(text, index, len) {
-  return (
-    CUE_BEFORE_RX.test(text.slice(0, index)) || BASENAME_AFTER_RX.test(text.slice(index + len))
-  );
-}
-
-// Repeatedly blank out balanced `(...)` spans, innermost-out, so nesting resolves.
-function stripParens(s) {
-  let prev;
-  let cur = s;
-  do {
-    prev = cur;
-    cur = cur.replace(/\([^()]*\)/g, ' ');
-  } while (cur !== prev);
-  return cur;
-}
-
-// EVERY parenthetical span's own text, at EVERY nesting depth, plus whether the text
-// immediately BEFORE its own `(` (in the enclosing context) is itself a `plan[s]?`/`#`
-// cue — sonnet-review CONFIRMED finding: a naive single-pass `/\(([^()]*)\)/g` only
-// ever matches the innermost, non-nested groups, so an OUTER paren wrapping a nested
-// one (`(plan 5551 (see plan-5552-slug)))`) never surfaces at all, AND a cue that sits
-// just outside a nested paren ("plan (2199)") is invisible to a check scoped to the
-// paren's own interior text alone. Collect the innermost matches (recording each one's
-// enclosing-cue flag from its position in the CURRENT pass's text), blank them out
-// (same-length, so an enclosing paren's own parens survive intact), and repeat until no
-// `(...)` remains; each pass exposes the next level out.
-function allParenSpans(s) {
-  const spans = [];
-  let cur = s;
-  for (;;) {
-    const found = [...cur.matchAll(/\(([^()]*)\)/g)];
-    if (found.length === 0) return spans;
-    for (const m of found) {
-      spans.push({ text: m[1], cuedByEnclosing: CUE_BEFORE_RX.test(cur.slice(0, m.index)) });
-    }
-    cur = cur.replace(/\(([^()]*)\)/g, (m) => ' '.repeat(m.length));
-  }
-}
-
-// Cued ids within ONE parenthetical span: an id cued by `plan[s]?`/`#`/a basename
-// within the span's own text, OR (only for the span's first id) by a `plan[s]?`/`#`
-// cue sitting just outside the paren itself (`cuedByEnclosing`) — plus any id chained
-// to either via `,`/`+`/`-`/`and` (design A's list form, scoped to this one aside).
-function cuedIdsInSpan({ text: spanText, cuedByEnclosing }) {
-  const ids = [];
-  const nums = [...spanText.matchAll(ID_TOKEN_RX)];
-  let chainOpen = false;
-  for (let i = 0; i < nums.length; i++) {
-    const m = nums[i];
-    if (isCuedAt(spanText, m.index, m[0].length) || (i === 0 && cuedByEnclosing)) {
-      ids.push(m[0]);
-      chainOpen = true;
-      continue;
-    }
-    if (
-      chainOpen &&
-      LIST_CONTINUE_RX.test(spanText.slice(nums[i - 1].index + nums[i - 1][0].length, m.index))
-    ) {
-      ids.push(m[0]);
-      continue;
-    }
-    chainOpen = false;
-  }
-  return ids;
-}
-
-/**
- * Design A (plan 2417, ruled at spec-pass): count a numeral on ONE Blocked-by
- * declaration line only when it is INTRODUCED as a plan reference. At the
- * declaration's TOP LEVEL (outside any parenthetical aside) every numeral counts — the
- * whole point of a Blocked-by line is to name its blocker(s), and the corpus routinely
- * does so without repeating "plan" for every id ("the covering refreshes: 1055 ... +
- * 1541 ...", "1551/1552/1554 ready, 1917 waiting-blocked on 1551, ..."). INSIDE a
- * parenthetical aside — at ANY nesting depth — a numeral only counts when explicitly
- * cued by `plan[s]?`/`#`/a `NNNN-Category-slug` basename, or chained to such a cue via
- * a list separator — that is where the corpus's genuine phantoms live (a record-id
- * list, a source-line citation, a bare date), and stripping code spans + ISO dates
- * first (design B) removes the rest (the 2403 false-positive class this plan fixes).
- * Operates on one already-strikethrough-stripped line at a time.
- * @param {string} rawLine one entry from blockedByLines (pre-strikethrough-strip)
- * @returns {string[]} ids in the order found (dupes allowed; caller dedupes)
- */
-function lineBlockerIds(rawLine) {
-  const text = rawLine
-    .replace(STRIKETHROUGH_RX, ' ')
-    .replace(CODE_SPAN_RX, ' ')
-    .replace(ISO_DATE_RX, ' ')
-    .replace(JOINED_NAME_TOKEN_RX, ' ')
-    .replace(DATE_YEAR_RX, ' ');
-  const ids = [...stripParens(text).matchAll(ID_TOKEN_RX)].map((m) => m[0]);
-  for (const span of allParenSpans(text)) ids.push(...cuedIdsInSpan(span));
-  return ids;
-}
-
 /**
  * Plan ids (3+-digit strings) referenced as blockers, bounded to the Blocked-by
- * line(s), grammar-gated (design A above) and GROUNDED: a candidate counts only if
+ * line(s), id-rule-gated (`blockerIdsOfLine`, blocker-ids.mjs) and GROUNDED: a candidate counts only if
  * `isPlanId(id)` is true, so prose noise that still happens to sit in a cued position
  * never resolves to a phantom blocker. The plan's own id (`selfId`) is excluded — a
  * plan that names itself in third person inside its Blocked-by line ("438 is the
@@ -459,7 +308,7 @@ function lineBlockerIds(rawLine) {
 function idsFromLines(lines, isPlanId, selfId) {
   const ids = new Set();
   for (const rawLine of lines) {
-    for (const id of lineBlockerIds(rawLine)) {
+    for (const id of blockerIdsOfLine(rawLine.replace(STRIKETHROUGH_RX, ' '))) {
       if (id !== selfId && isPlanId(id)) ids.add(id);
     }
   }
@@ -472,7 +321,7 @@ export function referencedBlockerIds(content, isPlanId, selfId = null) {
 /**
  * Plan 4357: true iff a Blocked-by TEXT (the `--blocked-by` argument, or a Blocked-by line's
  * body) names at least one real plan — an id the SAME extractor the promoter reads
- * (`idsFromLines` / `lineBlockerIds`) yields, that `isPlanId` grounds, and that is not the
+ * (`idsFromLines` / `blockerIdsOfLine`) yields, that `isPlanId` grounds, and that is not the
  * plan's own id. A `waiting-blocked/` plan whose line fails this can never be promoted by
  * `promoteWaitingBlocked` (it matches on plan ids only), so writers refuse it. Extra condition
  * text beside an id is fine: the rule is "at least one plan id", not "only plan ids".
@@ -574,6 +423,70 @@ export function isShippedArchiveContent(content) {
   return ARCHIVE_COMPLETED_RX.test(String(content || '')) && !isUndeliveredArchiveContent(content);
 }
 
+// plan 6442: a plan FOLDED into another one is archived with its work still to come — the work
+// lands with the plan it was folded into. `move-plan <id> archive --folded-into <N>` records
+// that as the `foldedInto` frontmatter key (S1: a key on the folded plan, never a rewrite of every
+// dependent's Blocked-by list), so a folded blocker is judged by where its fold chain ends. The
+// rule itself (resolveFoldChain, readFoldTarget) lives in queue-drain.mjs, which this file already
+// imports and which cannot import this one. The fold's status line stays prose (S5) and decides
+// nothing; hasFoldStatusLine only lets the stale-blocked lint NAME a folded archive that lacks the key.
+// Two shapes: the uppercase FOLDED token in any phrasing (`🗄️ FOLDED into plan N`, the spec-sweep
+// runbook's `✅ FOLDED, not built`), or `folded in`/`folded into` in any case. The bare lowercase
+// word is not enough (`its folded-in tasks were never run` names no fold).
+const FOLD_TOKEN_RX = /^\*\*Status:\*\*[^\n]*\bFOLDED\b/m;
+const FOLD_PHRASE_RX = /^\*\*Status:\*\*[^\n]*\bfolded\s+in(?:to)?\b/im;
+
+/** True iff the body's Status line says the plan was folded into another one (prose only). */
+export function hasFoldStatusLine(content) {
+  const text = String(content || '');
+  return FOLD_TOKEN_RX.test(text) || FOLD_PHRASE_RX.test(text);
+}
+
+const ARCHIVE_REL_RX = /(?:^|\/)plans\/archive\//;
+
+/**
+ * plan 6442: a lazy, memoized walker over `foldedInto` chains: `walk(id)` is queue-drain's
+ * resolveFoldChain over this corpus — `{ shipped, chain, stop }` (stop: 'shipped', 'no-fold',
+ * 'cycle', 'unreadable', 'malformed' or 'not-archived'). A link's own shipped test is
+ * isShippedArchiveContent (plan 4502's delivery fact included); a link that names a fold is
+ * judged by the fold, never by its own stamp. Each plan's content is read at most once.
+ * @param {Map<string,string>} relById  plan id -> tracked relative path
+ * @param {(rel:string)=>string} readFile
+ */
+export function makeFoldChainWalker(relById, readFile) {
+  const links = new Map();
+  const linkOf = (id) => {
+    if (!links.has(id)) {
+      const rel = relById.get(id);
+      let content = null;
+      if (rel) {
+        try {
+          content = readFile(rel);
+        } catch {
+          content = null; // race with a concurrent move, or unreadable — stay conservative
+        }
+      }
+      let link = null;
+      if (typeof content === 'string') {
+        const { id: fold, malformed } = readFoldTarget(content);
+        link = {
+          archived: ARCHIVE_REL_RX.test(rel),
+          shipped: isShippedArchiveContent(content),
+          fold,
+          malformed,
+        };
+      }
+      links.set(id, link);
+    }
+    return links.get(id);
+  };
+  const memo = new Map();
+  return function walk(id) {
+    if (!memo.has(id)) memo.set(id, resolveFoldChain(id, linkOf));
+    return memo.get(id);
+  };
+}
+
 /**
  * Build a lazy, memoized isShipped(id) predicate for classifyBlocked from a
  * plan-id→relative-path map and a content reader — an archived file's content
@@ -581,12 +494,23 @@ export function isShippedArchiveContent(content) {
  * only calls isShipped for ids whose statusOf(id) === 'archive'). Shared by
  * done-worktree.mjs's promoteWaitingBlocked and lint-stale-blocked.mjs so
  * neither hand-rolls its own read+cache for the same shipped-content check.
+ * plan 6442: an archive carrying `foldedInto: N` is judged by its fold chain, not its own stamp:
+ * shipped exactly when the chain ends at an archive that passes isShippedArchiveContent
+ * (makeFoldChainWalker; a cycle, a malformed key, an unreadable link or a target not yet archived
+ * answers false).
  * @param {Map<string,string>} relById  plan id -> tracked relative path
  * @param {(rel:string)=>string} readFile  reads a rel path to its raw content
+ * @param {{ walkFold?: Function }} [opts] a shared walker, so a caller that also needs the chain
+ *   reads each archive once
  * @returns {(id:string)=>boolean}
  */
-export function makeArchiveIsShipped(relById, readFile) {
-  return makeArchiveContentPredicate(relById, readFile, isShippedArchiveContent);
+export function makeArchiveIsShipped(relById, readFile, { walkFold } = {}) {
+  const walk = walkFold ?? makeFoldChainWalker(relById, readFile);
+  const cache = new Map();
+  return function isShipped(id) {
+    if (!cache.has(id)) cache.set(id, walk(id).shipped);
+    return cache.get(id);
+  };
 }
 
 /**
@@ -636,13 +560,21 @@ function makeArchiveContentPredicate(relById, readFile, test) {
  *   STRICT fail-safe: a caller that omits this predicate never silently
  *   regains the pre-1836 loose "any archive/ = cleared" behaviour; it must
  *   explicitly wire shipped-detection to get any archived blocker to clear.
+ * @param {(id:string)=>boolean} [isReleased] true when a landed heartbeat tick clears this
+ *   blocker for this waiter; defaults to false.
  * @returns {{kind:'none'|'blocked'|'promotable'|'review', ids:string[], openIds:string[], gate:boolean}}
  *   none       — no plan-id blockers (e.g. a pure trip/calendar gate); not our concern
  *   blocked    — ≥1 named blocker still open (not archived, or archived-not-shipped)
- *   promotable — every named blocker archived-and-shipped AND no non-plan gate → safe to auto-mv
- *   review     — every named blocker archived-and-shipped BUT a non-plan gate remains → surface, don't move
+ *   promotable — every named blocker shipped or released AND no non-plan gate → safe to auto-mv
+ *   review     — every named blocker shipped or released BUT a non-plan gate remains → surface, don't move
  */
-export function classifyBlocked(content, statusOf, selfId = null, isShipped = () => false) {
+export function classifyBlocked(
+  content,
+  statusOf,
+  selfId = null,
+  isShipped = () => false,
+  isReleased = () => false,
+) {
   // plan 2543: the tail-scoped Blocked-by lines are computed ONCE here (blockedByLines
   // -> tailScopedBody -> closeoutTailSpans) and threaded through idsFromLines/
   // gateFromText/struckPlanIdInLines below, instead of each of referencedBlockerIds/
@@ -663,7 +595,9 @@ export function classifyBlocked(content, statusOf, selfId = null, isShipped = ()
     if (gate && struckPlanIdInLines(lines)) return { kind: 'review', ids, openIds: [], gate };
     return { kind: 'none', ids, openIds: [], gate: false };
   }
-  const openIds = ids.filter((id) => !(statusOf(id) === 'archive' && isShipped(id)));
+  const openIds = ids.filter(
+    (id) => !((statusOf(id) === 'archive' && isShipped(id)) || isReleased(id)),
+  );
   const gate = gateFromText(textFromLines(lines));
   if (openIds.length > 0) return { kind: 'blocked', ids, openIds, gate };
   return { kind: gate ? 'review' : 'promotable', ids, openIds: [], gate };
@@ -674,7 +608,7 @@ export function classifyBlocked(content, statusOf, selfId = null, isShipped = ()
 // A plan resting in waiting-blocked/ shows what it waits on in its frontmatter (the Obsidian /
 // VS Code "Properties" block), so the operator need not scroll to the body's `**Blocked-by:**`
 // line. The body line stays the ONE source of truth (the ~30 readers above key on it); these
-// two keys are a GENERATED MIRROR of it, the same pattern as stamp-plan-seedwrite.mjs's
+// three keys are a GENERATED MIRROR of it, the same pattern as stamp-plan-seedwrite.mjs's
 // `seedWrite` mirror of the SEED-WRITE banner:
 //
 //   blockedBy:     ["[[<blocker basename>]]", …] — one quoted Obsidian wikilink per plan id the
@@ -690,11 +624,13 @@ export function classifyBlocked(content, statusOf, selfId = null, isShipped = ()
 //   blockedReason: the live Blocked-by text, `~~struck~~` spans and markdown emphasis removed,
 //                  one line, capped at BLOCKED_REASON_MAX characters with an ellipsis.
 //
+//   blockedSince: UTC date when the emitted blocker set last changed; legacy waits are not backfilled.
+//
 // "Live" = a declaration line (blockedByLines: frontmatter and close-out tails already scoped
 // out) with text left after its `~~struck~~` spans are removed that does not self-declare
 // cleared (`none` / `resolved` / `cleared` leading token — CLEARED_DECLARATION_RX below).
 //
-// Both keys are REMOVED from a plan outside waiting-blocked/ (any other status folder) and from
+// All three keys are REMOVED from a plan outside waiting-blocked/ (any other status folder) and from
 // a waiting-blocked/ plan with no live Blocked-by line. Every writer that moves a plan into or
 // out of waiting-blocked/, or rewrites its Blocked-by line, calls `syncBlockedByMirror` below —
 // none re-derives the mirror — and `scripts/stamp-blocked-by.mjs --check` is the corpus-wide
@@ -702,10 +638,11 @@ export function classifyBlocked(content, statusOf, selfId = null, isShipped = ()
 // dependent's wikilink must carry; see that script's header for why a rename is not chased from
 // the rename paths themselves).
 //
-// Plan-id extraction is the SAME design-A grammar every other consumer uses (`idsFromLines`,
-// plan 2417: top-level numerals count, a parenthetical numeral only when cued) — run with an
-// accept-all grounding predicate, so a named id that matches no plan file is surfaced as
-// unresolved instead of silently vanishing from the mirror.
+// Plan-id extraction is the SAME reader the drain uses (`blockerIdsOfLine`, scripts/coord/blocker-ids.mjs,
+// plan 6923): a number counts only after `plan`/`plans`/`#`, as a plan basename, first on the line, or
+// chained to one of those; the `unblock:` tail, quarter dates and quantities are skipped (plan 6765).
+// It runs with an accept-all grounding predicate, so a named id that matches no plan file is
+// surfaced as unresolved instead of silently vanishing from the mirror.
 
 // A declaration line whose live text (struck spans already removed) LEADS with a
 // cleared-declaration token is inert: the runbook's own cleared-line template
@@ -720,6 +657,19 @@ export const CLEARED_DECLARATION_RX = /^(?:none|resolved|cleared)\b/i;
 
 export const BLOCKED_BY_KEY = 'blockedBy';
 export const BLOCKED_REASON_KEY = 'blockedReason';
+export const BLOCKED_SINCE_KEY = 'blockedSince';
+
+/** Read a valid UTC calendar date for the start of this blocker set, or null. */
+export function readBlockedSince(content) {
+  const value = readFrontmatterKey(content, BLOCKED_SINCE_KEY);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
+    ? value
+    : null;
+}
+
+const utcToday = (now = new Date()) => now.toISOString().slice(0, 10);
 export const BLOCKED_REASON_MAX = 160;
 
 /** The mirror's one-line reason text: the live Blocked-by text (already `~~struck~~`-stripped by
@@ -836,11 +786,12 @@ function yamlStringList(items) {
  * @param {string|null} [opts.selfId] explicit own id; overrides `basename`
  * @param {string[]|(()=>string[])} [opts.planRels] tracked plan paths for basename resolution —
  *   a thunk is only invoked when a mirror is actually written (so a strip costs no `ls-files`)
+ * @param {string} [opts.today] YYYY-MM-DD; defaults to the real UTC date only when a new wait starts
  * @returns {{content:string, changed:boolean, mirror:ReturnType<typeof computeBlockedByMirror>}}
  */
 export function syncBlockedByMirror(
   content,
-  { folder, basename = null, selfId = null, planRels = [] } = {},
+  { folder, basename = null, selfId = null, planRels = [], today } = {},
 ) {
   const src = String(content ?? '');
   const ownId =
@@ -868,17 +819,30 @@ export function syncBlockedByMirror(
   // (a key left behind in archive/ is drift). The frontmatter write cannot adopt the spine.
   let out = src;
   if (mirror) {
+    let previous = null;
+    try {
+      previous = JSON.parse(readFrontmatterKey(src, BLOCKED_BY_KEY));
+    } catch {
+      /* absent or malformed mirror is a new blocker set */
+    }
+    const previousSet = Array.isArray(previous) ? new Set(previous) : null;
+    const nextSet = new Set(mirror.blockedBy);
+    const changedSet =
+      !previousSet ||
+      previousSet.size !== nextSet.size ||
+      [...nextSet].some((value) => !previousSet.has(value));
     // gpt-review 2b6208: upsert replaces only the FIRST `key:` line, so a hand-duplicated key
     // would keep a stale second copy (and a drift check comparing only the first would call it
     // clean). Collapse each key to ONE line first — removing the earlier copies, keeping the last
     // one's position — then upsert rewrites that line in place.
-    for (const key of [BLOCKED_BY_KEY, BLOCKED_REASON_KEY]) {
+    for (const key of [BLOCKED_BY_KEY, BLOCKED_REASON_KEY, BLOCKED_SINCE_KEY]) {
       while (frontmatterKeyCount(out, key) > 1) out = removeFrontmatterKey(out, key);
     }
+    if (changedSet) out = upsertFrontmatterKey(out, BLOCKED_SINCE_KEY, today ?? utcToday());
     out = upsertFrontmatterKey(out, BLOCKED_BY_KEY, yamlStringList(mirror.blockedBy));
     out = upsertFrontmatterKey(out, BLOCKED_REASON_KEY, JSON.stringify(mirror.blockedReason));
   } else {
-    for (const key of [BLOCKED_BY_KEY, BLOCKED_REASON_KEY]) {
+    for (const key of [BLOCKED_BY_KEY, BLOCKED_REASON_KEY, BLOCKED_SINCE_KEY]) {
       while (frontmatterKeyCount(out, key) > 0) out = removeFrontmatterKey(out, key);
     }
   }
@@ -897,9 +861,80 @@ function frontmatterKeyCount(content, key) {
   return n;
 }
 
-/** Remove both mirror keys — the move-OUT-of-waiting-blocked/ shorthand for a writer that knows
+/** Remove all three mirror keys — the move-OUT-of-waiting-blocked/ shorthand for a writer that knows
  * its destination is not waiting-blocked/ (done-worktree's close-out promoter). Equivalent to
  * `syncBlockedByMirror(content, { folder: <any other folder> }).content`. */
 export function stripBlockedByMirror(content) {
   return syncBlockedByMirror(content, { folder: '' }).content;
+}
+
+/**
+ * Plan 6765: the PRINT-ONLY writer note for a `waiting-blocked/` plan. Returns the lines a writer
+ * (move-plan, edit-plan, the combined stamp move) prints to stderr: the waits the land step reads
+ * from the plan's Blocked-by line, each with its lane, plus a NOTE for a blocker that rests in
+ * `waiting-date`, `waiting-trip` or `parked` (it reaches a land only when that lane lets it go) and
+ * for a `waiting-blocked` blocker whose own line names THIS plan back. The set is exactly the one
+ * the mirror emits (`idsFromLines` over `liveBlockedByLines`, grounded by the plan files, minus the
+ * plan's own id). Never refuses, never throws: every error is caught and the lines built so far
+ * are returned.
+ * @param {string} content the plan's raw content (the post-write text)
+ * @param {object} opts
+ * @param {string} opts.tool      label printed in front of each line (`move-plan`, …)
+ * @param {string} opts.basename  the plan's file basename (its id is `claimedIdOfBasename`)
+ * @param {string[]|(()=>string[])} opts.planRels tracked plan paths (array or thunk)
+ * @param {(rel:string)=>string|null} opts.statusOf  a plan path's lane folder
+ * @param {(rel:string)=>string} [opts.read] reads a plan's content (for the waits-back check)
+ * @returns {string[]}
+ */
+export function blockerSetNotes(content, { tool, basename, planRels, statusOf, read } = {}) {
+  const lines = [];
+  try {
+    const rels = typeof planRels === 'function' ? planRels() : planRels || [];
+    const resolver = makePlanBasenameResolver(rels);
+    const file = String(basename ?? '')
+      .split('/')
+      .pop();
+    const selfId = claimedIdOfBasename(file);
+    const ids = idsFromLines(liveBlockedByLines(content), resolver.has, selfId);
+    if (ids.length === 0) return lines;
+    const relsOfId = new Map();
+    for (const rel of rels) {
+      const id = claimedIdOfBasename(String(rel).trim().split('/').pop());
+      if (!id) continue;
+      if (!relsOfId.has(id)) relsOfId.set(id, []);
+      relsOfId.get(id).push(rel);
+    }
+    const found = ids.map((id) => {
+      const hits = relsOfId.get(id) || [];
+      return {
+        id,
+        rel: hits.length === 1 ? hits[0] : null,
+        lane: hits.length === 1 ? statusOf(hits[0]) || '?' : '?',
+      };
+    });
+    lines.push(
+      `${tool}: ${file} waits on ${found.map((f) => `${f.id} (${f.lane})`).join(', ')}; these are the ids the land step reads from its Blocked-by line.`,
+    );
+    for (const f of found) {
+      if (f.lane === 'waiting-date' || f.lane === 'waiting-trip' || f.lane === 'parked') {
+        lines.push(
+          `${tool}: NOTE: blocker ${f.id} rests in ${f.lane}/, so it reaches a land only when that lane lets it go. If ${f.id} is named only for context, take it out of the Blocked-by line.`,
+        );
+      }
+    }
+    if (read && selfId) {
+      for (const f of found) {
+        if (f.lane !== 'waiting-blocked' || !f.rel) continue;
+        const back = idsFromLines(liveBlockedByLines(read(f.rel)), resolver.has, f.id);
+        if (back.includes(selfId)) {
+          lines.push(
+            `${tool}: NOTE: blocker ${f.id} waits on this plan too, so no land can release either one. Take the context mention out of one of the two lines.`,
+          );
+        }
+      }
+    }
+  } catch {
+    /* print-only: a failure here never fails the write */
+  }
+  return lines;
 }

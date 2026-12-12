@@ -150,7 +150,11 @@ export function evaluateInPage(wsUrl, expression, { timeoutMs = 15000 } = {}) {
 /** The signed-in claude.ai account email for one page target, or null if unreadable. */
 export function accountEmail(wsUrl) {
   const expr = `(async()=>{try{const j=await (await fetch('/api/bootstrap')).json();return (j.account||{}).email_address||null;}catch(e){return null;}})()`;
-  return evaluateInPage(wsUrl, expr, { timeoutMs: 4000 });
+  // 10000 ms: claude.ai answered /api/bootstrap in 4.7 s on 2026-11-22 ~23:55 and every tab read
+  // null under the old 4000 ms bound (infra-debt key `cdp-account-email-4s-timeout-too-short-for-slow-claude-ai`,
+  // plan 6929); 10 s is about twice that measurement. No retry: callers read every tab at once
+  // (`Promise.all`), so a retry would double the worst wall of the whole read.
+  return evaluateInPage(wsUrl, expr, { timeoutMs: 10000 });
 }
 
 /** Poll `check` until truthy or the deadline passes; returns the last value. Never throws: a throw

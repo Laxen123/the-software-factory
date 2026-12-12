@@ -875,3 +875,32 @@ test('rollupArmCost still reports the ordinary single-stamp plan, whose cost com
   });
   assert.deepEqual(res, { costKnown: true, costTokens: 40000, costFirstInSession: true });
 });
+
+// Plan 6486: a spec-pass helper's stamp ("cumulative":false, carries agentId) is one plan's
+// whole cost — known, never first in session, and never a ledger entry another row diffs against.
+test('buildCostDeltas: a "cumulative":false helper row is that plan\'s whole cost and leaves the session ledger alone', () => {
+  const helper = (n, agentId) => ({ ...u(n), agentId, cumulative: false });
+  const events = [
+    costEvent(100, '900', helper(70, 'a1')), // first record of sess-A, but a helper row
+    costEvent(150, '901', u(50)), // main-session cumulative row: still sess-A's first
+    costEvent(200, '902', helper(30, 'a2')),
+    costEvent(250, '903', u(80)), // must diff against 901's 50, not 902's 30
+  ];
+  const byPlanTs = buildCostDeltas(events);
+  assert.deepEqual(byPlanTs.get('900').get(100), {
+    costKnown: true,
+    costTokens: 70,
+    costFirstInSession: false,
+  });
+  assert.deepEqual(byPlanTs.get('901').get(150), {
+    costKnown: true,
+    costTokens: 50,
+    costFirstInSession: true,
+  });
+  assert.deepEqual(byPlanTs.get('902').get(200), {
+    costKnown: true,
+    costTokens: 30,
+    costFirstInSession: false,
+  });
+  assert.equal(byPlanTs.get('903').get(250).costTokens, 30);
+});

@@ -1,116 +1,99 @@
-import { scrubGitRepoSelectors } from './child-env.mjs';
-scrubGitRepoSelectors();
-// scripts/record-conclusion.test.mjs (plan 2033)
-// record-conclusion.mjs writes the CONCLUSION_REVIEW verdict marker into the
-// worktree's handoff session entry. Mirrors record-wiki.test.mjs for the surface
-// that is NOT shared machinery: commitConclusionMarker's lock-retry commit + no-op
-// short-circuit, and the CLI's verdict/detail validation. The branch-refuse guard
-// (checkRecordBranch), repin gate (repinDecision), and marker parse/upsert are
-// shared helpers already covered by record-wiki.test.mjs + done-worktree-lib.test.mjs.
+import '../done-worktree.mjs';
+// The family writer's public CLI and remote record contract (plan 5787).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { rmSync, writeFileSync, mkdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { commitConclusionMarker } from './record-conclusion.mjs';
-import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+import { makeReviewStoreRepo } from '../test-helpers/record-review-test-helpers.mjs';
+import { readReviewRecord, familyKeyPatchId, reviewRecordCurrent } from './review-record-store.mjs';
+const CLI = fileURLToPath(new URL('./record-conclusion.mjs', import.meta.url));
+const run = (cwd, args) =>
+  spawnSync(process.execPath, [CLI, ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, COORD_MAIN_DIR: '' },
+  });
 
-const mkdtempSync = trackedMkdtempSync();
+test('CLI preserves verdict/detail validation before any git', () => {
+  assert.equal(run(undefined, ['PASS']).status, 2);
+  assert.equal(run(undefined, ['UPHELD']).status, 2);
+});
 
-for (const k of [
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_INDEX_FILE',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_COMMON_DIR',
-  'GIT_NAMESPACE',
-])
-  delete process.env[k];
-
-const CLI = join(dirname(fileURLToPath(import.meta.url)), 'record-conclusion.mjs');
-const SF = 'handoff/sessions/2026-07-18-session-2033.md';
-
-function makeRepoWithSession(content) {
-  const dir = mkdtempSync(join(tmpdir(), 'record-conclusion-test-'));
-  const g = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
-  g('init', '-q');
-  g('config', 'user.email', 't@t.t');
-  g('config', 'user.name', 'T');
-  mkdirSync(dirname(join(dir, SF)), { recursive: true });
-  writeFileSync(join(dir, SF), content);
-  g('add', '-A');
-  g('commit', '-qm', 'init session');
-  return { dir, g, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
-}
-
-test('commitConclusionMarker: routes add+commit through lock-retry and pushes on a real change', () => {
-  const r = makeRepoWithSession('session entry\n');
+test('CLI refuses MAIN even with an explicit slug', () => {
+  const r = makeReviewStoreRepo('5787-conclusion');
   try {
-    writeFileSync(
-      join(r.dir, SF),
-      'session entry\nConclusion: UPHELD:no contradicting source found @ deadbeef0\n',
-    );
-    const calls = [];
-    const _gitRetry = (dir, args) => {
-      calls.push(args[0]);
-      execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
-    };
-    let pushed = false;
-    const res = commitConclusionMarker(r.dir, SF, {
-      slug: '2033-plan',
-      verdict: 'UPHELD',
-      detail: 'no contradicting source found',
-      sha: 'deadbeef00000000',
-      _gitRetry,
-      _push: () => {
-        pushed = true;
-      },
-    });
-    assert.deepEqual(calls, ['add', 'commit']);
-    assert.equal(pushed, true);
-    assert.equal(res.noop, false);
-    assert.match(
-      r.g('log', '-1', '--format=%s'),
-      /chore\(conclusion\): record UPHELD @ deadbeef0 for 2033-plan \(no contradicting source found\)/,
-    );
-    assert.equal(r.g('status', '--porcelain').trim(), '');
+    const result = run(r.mainDir, [
+      'UPHELD',
+      'refuter found no contradicting source',
+      '--slug',
+      '5787-conclusion',
+    ]);
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /worktree-5787-conclusion/);
+    assert.equal(r.reviewsTip(), '');
   } finally {
     r.cleanup();
   }
 });
 
-test('commitConclusionMarker: idempotent re-run short-circuits to a no-op (unchanged entry)', () => {
-  const r = makeRepoWithSession(
-    'session entry\nConclusion: UNDERDETERMINED:premises tenant unchecked @ abcdef012\n',
-  );
+test('CLI writes a decision record without touching master or requiring a session entry', () => {
+  const r = makeReviewStoreRepo('5787-conclusion');
   try {
-    const before = r.g('rev-parse', 'HEAD').trim();
-    const res = commitConclusionMarker(r.dir, SF, {
-      slug: '2033-plan',
-      verdict: 'UNDERDETERMINED',
-      detail: 'premises tenant unchecked',
-      sha: 'abcdef0123456789',
-      noPush: true,
-    });
-    assert.equal(res.noop, true);
-    assert.equal(r.g('rev-parse', 'HEAD').trim(), before);
+    const master = r.g(r.mainDir, 'rev-parse', 'origin/master');
+    const args = ['UPHELD', 'refuter found no contradicting source'];
+    const preview = run(r.wtDir, [...args, '--dry']);
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.equal(JSON.parse(preview.stdout).detail, 'refuter found no contradicting source');
+    assert.equal(r.reviewsTip(), '');
+    const result = run(r.wtDir, args);
+    assert.equal(result.status, 0, result.stderr);
+    const record = readReviewRecord(r.mainDir, '5787', 'conclusion').record;
+    assert.equal(record.verdict, 'UPHELD');
+    assert.equal(record.detail, 'refuter found no contradicting source');
+    assert.equal(record.writer.kind, 'self-attested');
+    assert.equal(r.g(r.mainDir, 'rev-parse', 'origin/master'), master);
+    assert.equal(r.g(r.wtDir, 'status', '--porcelain'), '');
+    assert.equal(
+      reviewRecordCurrent(record, familyKeyPatchId(r.wtDir, 'HEAD', 'conclusion')),
+      true,
+    );
+    r.commitWt({ 'docs/note.md': 'note\n', 'scripts/feature.test.mjs': '// test\n' });
+    assert.equal(
+      reviewRecordCurrent(record, familyKeyPatchId(r.wtDir, 'HEAD', 'conclusion')),
+      true,
+    );
+    r.commitWt({ 'scripts/feature.mjs': 'export const feature = 2;\n' });
+    assert.equal(
+      reviewRecordCurrent(record, familyKeyPatchId(r.wtDir, 'HEAD', 'conclusion')),
+      false,
+    );
   } finally {
     r.cleanup();
   }
 });
 
-test('CLI: a bad verdict exits 2 before any git', () => {
-  const r = spawnSync(process.execPath, [CLI, 'MAYBE'], { encoding: 'utf8' });
-  assert.equal(r.status, 2);
-  assert.match(r.stderr, /UPHELD \| REFUTED \| UNDERDETERMINED/);
-});
+import { currentFamilyRecord } from './land/preflight.mjs';
 
-test('CLI: a verdict without a detail line exits 2 (every verdict carries the audit artifact)', () => {
-  for (const verdict of ['UPHELD', 'REFUTED', 'UNDERDETERMINED']) {
-    const r = spawnSync(process.execPath, [CLI, verdict], { encoding: 'utf8' });
-    assert.equal(r.status, 2, `${verdict} without detail must refuse`);
-    assert.match(r.stderr, /detail line is required/);
+test('conclusion land reader invalidates UPHELD on seed changes but carries docs', () => {
+  const r = makeReviewStoreRepo('5787-conclusion', {
+    mainFiles: {
+      'coord.config.json': JSON.stringify({
+        seedShardDir: 'data/shards',
+        seedLaneFile: 'data/lane.json',
+      }),
+    },
+    worktreeFiles: { 'data/shards/a.json': '{"claim":1}\n' },
+  });
+  try {
+    const result = run(r.wtDir, ['UPHELD', 'checked claim']);
+    assert.equal(result.status, 0, result.stderr);
+    const read = () => currentFamilyRecord(r.mainDir, '5787-conclusion', r.wtDir, 'conclusion');
+    assert.equal(read().current, true);
+    r.commitWt({ 'docs/note.md': 'note\n' });
+    assert.equal(read().current, true, 'docs-only changes carry');
+    r.commitWt({ 'data/shards/a.json': '{"claim":2}\n' });
+    assert.equal(read().current, false, 'seed change must stale UPHELD');
+  } finally {
+    r.cleanup();
   }
 });

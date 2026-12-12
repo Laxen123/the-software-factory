@@ -1,5 +1,4 @@
 import { PLAN_FOLDER_ALT, PLAN_TAG_SOURCE } from './build-index-lib.mjs';
-import { claimedIdOfBasename } from './plan-id-index.mjs';
 // scripts/coord/board-lib.mjs
 // Pure, git-free board (the coordination board file) parsing + row mutation.
 // Rows are a markdown table between BOARD-START / BOARD-END sentinels.
@@ -35,21 +34,6 @@ export function cellsOf(line) {
     .replace(/\|$/, '')
     .split('|')
     .map((c) => c.trim());
-}
-
-// Body rows whose STATE COLUMN (cell 2) is exactly `🟢 LANDING`, excluding the
-// row for `exceptSlug` (cell 0). Column-aware on purpose: a substring scan for
-// "🟢 LANDING" also matches the literal text inside another row's resume prose
-// (e.g. "QUEUED behind X's 🟢 LANDING mutex"), which falsely reports the mutex
-// as held — a coordination DEADLOCK (plan 230). Header/separator rows have a
-// non-matching cell 2 and are naturally excluded.
-export function landingRows(body, exceptSlug) {
-  return body.split('\n').filter((l) => {
-    const cells = cellsOf(l);
-    if (!cells || cells.length < 3) return false;
-    if (cells[2] !== '🟢 LANDING') return false;
-    return !(exceptSlug && cells[0] === exceptSlug);
-  });
 }
 
 // exported since plan 504 — landing-queue-lib.mjs parses the same table shape
@@ -228,12 +212,12 @@ function rowIndexOrAbsent(lines, slug, tolerateAbsent) {
 // sibling's concurrent close-out removing the row FIRST is a benign, idempotent-intent race —
 // not a real error. The default (false) preserves the original hard-throw contract for any other
 // caller that wants strict "this row must exist" semantics.
-export function setRowState(content, slug, state, { tolerateAbsent = false, intentClaims } = {}) {
+export function setRowState(content, slug, state, { tolerateAbsent = false } = {}) {
   return withBody(content, (lines) => {
     const idx = rowIndexOrAbsent(lines, slug, tolerateAbsent);
     if (idx === -1) return; // absent + tolerated — idempotent no-op, mirrors dequeueEntry
     const cells = cellsOf(lines[idx]);
-    applyState(cells, state, intentClaims);
+    cells[2] = state;
     lines[idx] = `| ${cells.join(' | ')} |`;
   });
 }
@@ -244,50 +228,14 @@ export function setRowState(content, slug, state, { tolerateAbsent = false, inte
 // wrong-column write the moment the table gains a column.
 const ROW_CELL_INDEX = { tip: 1, state: 2, planClaim: 3, touched: 4, resume: 5 };
 
-// The writer and projection share the raw row identity, independent of plan resolution.
-export function intentClaimIds(cells) {
-  const planClaim = cells[3].replace(/\s*<!-- intent-claim:[^>]* -->/g, '');
-  const ids = new Set(
-    [...planClaim.matchAll(/\d+-[^\s`)]+?\.md/g)]
-      .map(([basename]) => claimedIdOfBasename(basename))
-      .filter(Boolean),
-  );
-  const slugId = claimedIdOfBasename(cells[0]);
-  if (slugId) ids.add(slugId);
-  return [...ids].sort();
-}
-
-// Claim observations are pinned by callers before any fresh-base retry.
-function applyState(cells, state, intentClaims) {
-  cells[2] = state;
-  cells[3] = cells[3].replace(/\s*<!-- intent-claim:[^>]* -->/g, '');
-  if (state !== PAUSED_STATE || !intentClaims) return;
-  if (intentClaims.fault) {
-    cells[3] += ' <!-- intent-claim:? -->';
-    return;
-  }
-  const pairs = intentClaimIds(cells).flatMap((id) => {
-    const sha = intentClaims instanceof Map ? intentClaims.get(id) : intentClaims[id];
-    return [`${id}=${sha || 'none'}`];
-  });
-  cells[3] += ` <!-- intent-claim:${pairs.join(',') || '?'} -->`;
-}
-
-function applyFields(lines, idx, fields, { intentClaims } = {}) {
+// plan 5741 task 4: the row stores no session state of its own any more (the claim carries it,
+// ref-lease setClaimState), so the PAUSED intent stamp this used to write into the plan cell is
+// gone. A legacy stamp on an old row is an inert HTML comment.
+function applyFields(lines, idx, fields) {
   const cells = cellsOf(lines[idx]);
-  const marker = /<!-- intent-claim:[^>]* -->/.exec(cells[3])?.[0];
   for (const [k, v] of Object.entries(fields)) {
     if (v === undefined || v === null) continue;
     cells[ROW_CELL_INDEX[k]] = v;
-  }
-  if (fields.state !== undefined && fields.state !== null)
-    applyState(cells, fields.state, intentClaims);
-  else if (fields.planClaim !== undefined && fields.planClaim !== null) {
-    const preserved =
-      marker ||
-      (cells[2] === PAUSED_STATE && intentClaims?.fault ? '<!-- intent-claim:? -->' : null);
-    if (preserved)
-      cells[3] = cells[3].replace(/\s*<!-- intent-claim:[^>]* -->/g, '') + ` ${preserved}`;
   }
   lines[idx] = `| ${cells.join(' | ')} |`;
 }
@@ -359,9 +307,8 @@ export function updateRows(content, slugs, fields, opts = {}) {
 // plan 2512: the Lines-level core of upsertRow below — mutates `lines` in place so a caller
 // that already split the board once (projectClaim's applyMutations) can upsert without paying
 // a second splitBoard + withBody re-split. Insert-or-replace by slug, same shape as before.
-export function upsertRowLines(lines, row, { intentClaims } = {}) {
+export function upsertRowLines(lines, row) {
   const cells = [row.slug, row.tip, row.state, row.planClaim, row.touched, row.resume];
-  applyState(cells, row.state, intentClaims);
   const rendered = `| ${cells.join(' | ')} |`;
   const idx = findRowLineIndex(lines, row.slug);
   if (idx !== -1) {
@@ -419,13 +366,40 @@ export function removeRows(content, slugs) {
   return { content: next, removed, absent };
 }
 
+// plan 5741 task 4: the `board.mjs landing-held` line grammar (the LANDING state lives on the plan
+// claims; board.mjs reads them). Pure, so the reaper parses with the writer's own grammar.
+// One `landing-held` line: `<planId> LANDING since <iso|unknown> claim=<sha> plan=<slug|-> batch=<slug|->`.
+// `plan` is the plan file's basename in in-progress/ (its board row and branch slug), `batch` the
+// batch slug the plan lands under. Parsed back by `parseLandingHeldLine` (queue-drain's reaper).
+export function formatLandingHeldLine(c, planSlug) {
+  return (
+    `${c.planId} LANDING since ${c.stateAt ?? 'unknown'} claim=${c.claimSha} ` +
+    `plan=${planSlug || '-'} batch=${c.batch || '-'}`
+  );
+}
+
+export function parseLandingHeldLine(line) {
+  const m = /^(\d+) LANDING since (\S+) claim=(\S+) plan=(\S+) batch=(\S+)$/.exec(
+    String(line).trim(),
+  );
+  if (!m) return null;
+  const opt = (v) => (v === '-' ? null : v);
+  return {
+    planId: m[1],
+    stateAt: m[2] === 'unknown' ? null : m[2],
+    claimSha: m[3],
+    planSlug: opt(m[4]),
+    batch: opt(m[5]),
+  };
+}
+
 export const LANDING_STATE = '🟢 LANDING';
 
 // plan 2394: the demote target `claim-plan acquire --resume` writes into a dead holder's
 // stale row. Exported (and re-used by board.mjs's STATE_ALIASES) so the rendered state
 // string has ONE definition — a hand-copied `'⏸ PAUSED'` in a second writer that drifts by
-// one character produces a row `landingRows`-style column-exact matching no
-// longer recognises.
+// one character produces a row that column-exact state matching no longer
+// recognises.
 export const PAUSED_STATE = '⏸ PAUSED';
 
 // plan 2818: same single-definition rationale as LANDING_STATE/PAUSED_STATE above — the
@@ -454,23 +428,6 @@ export const DONE_ON_BRANCH_STATE = '✅ DONE-ON-BRANCH';
 export const SUPERSEDED_STATE = '🧹 SUPERSEDED';
 export const TERMINAL_STATES = [DONE_ON_BRANCH_STATE, SUPERSEDED_STATE];
 
-// Set the row's state to LANDING and stamp the claim time as a `landing@<iso>`
-// token in the touched cell (cell 4). Idempotent: re-stamping STRIPS any prior
-// token before appending, so the row never accumulates duplicates. The state
-// cell stays EXACTLY `🟢 LANDING` (the stamp rides in cell 4, not cell 2) so
-// landingRows' column-exact match still detects the held mutex (plan 230).
-export function stampLanding(content, slug, iso, { tolerateAbsent = false } = {}) {
-  return withBody(content, (lines) => {
-    const idx = rowIndexOrAbsent(lines, slug, tolerateAbsent);
-    if (idx === -1) return; // absent + tolerated — idempotent no-op (F-018)
-    const cells = cellsOf(lines[idx]);
-    applyState(cells, LANDING_STATE);
-    const base = cells[4].replace(/\s*·?\s*landing@\S+/g, '').trim();
-    cells[4] = base ? `${base} · landing@${iso}` : `landing@${iso}`;
-    lines[idx] = `| ${cells.join(' | ')} |`;
-  });
-}
-
 // plan 3443: default staleness threshold for the reaper below — matches
 // `landing-queue.mjs steal --confirm-holder-gone`'s own `--stale-min` default so the two
 // staleness clocks (queue-side steal, board-side reap) agree on "how long is too long"
@@ -493,8 +450,9 @@ export const DEFAULT_LANDING_REAP_STALE_MIN = 45;
 //       live slow land: with `queueHeartbeatFresh === true` this condition is false no
 //       matter what (b)/(c) say, which the plain AND below already gives for free — no
 //       special-case branch needed, just worth naming.
-//   (b) stamp — the row's `landing@` claim-time stamp parses and is older than `staleMin`
-//       minutes. Absent or unparseable ⇒ NOT stale (cannot prove staleness from nothing).
+//   (b) stamp — the LANDING time (the claim's `stateAt` since plan 5741; it replaced the row's
+//       `landing@` stamp) parses and is older than `staleMin` minutes. Absent or unparseable ⇒
+//       NOT stale (cannot prove staleness from nothing).
 //   (c) branch — the plan's execution branch shows no new commits since the stamp.
 //       `branchProgressed === true` ⇒ not stale; `null` (branch state unreadable) ⇒ not
 //       stale, same fail-open direction as the other two.
@@ -529,62 +487,36 @@ export function landingRowReapVerdict({
   }
 
   let stampStale = false;
-  let stampReason = 'no landing@ stamp (or unparseable) — cannot prove staleness';
+  let stampReason =
+    'no LANDING mark time on the claim (no `stateAt`, or unparseable) — cannot prove staleness';
   if (landingIso != null) {
     const t = Date.parse(landingIso);
     if (!Number.isNaN(t)) {
       const ageMin = (nowMs - t) / 60000;
       stampStale = ageMin > staleMin;
-      stampReason = `landing@ stamp is ${ageMin.toFixed(1)}m old (stale threshold ${staleMin}m)`;
+      stampReason = `the claim's LANDING mark (stateAt) is ${ageMin.toFixed(1)}m old (stale threshold ${staleMin}m)`;
     }
   }
 
   const branchStale = branchProgressed === false;
   const branchReason =
     branchProgressed === true
-      ? 'the execution branch has new commits since the landing@ stamp'
+      ? "the execution branch has new commits since the claim's LANDING mark"
       : branchProgressed === false
-        ? 'no execution branch progress since the landing@ stamp'
+        ? "no execution branch progress since the claim's LANDING mark"
         : 'branch state unreadable — unknown never reaps';
 
   const stale = queueStale && stampStale && branchStale;
   if (stale) {
     return {
       stale: true,
-      reason: `stale 🟢 LANDING row — ${queueReason}; ${stampReason}; ${branchReason}`,
+      reason: `stale 🟢 LANDING claim — ${queueReason}; ${stampReason}; ${branchReason}`,
     };
   }
   // Not stale: name whichever condition kept it alive (checked in the same a/b/c order).
   if (!queueStale) return { stale: false, reason: queueReason };
   if (!stampStale) return { stale: false, reason: stampReason };
   return { stale: false, reason: branchReason };
-}
-
-// Read-only inspection of a row's LANDING claim. Returns
-// { landing, iso, ageMin }:
-//   - landing=false  → row missing OR its state cell isn't exactly LANDING.
-//   - landing=true, iso=null, ageMin=null → LANDING row with no landing@ stamp
-//     (legacy set-state without --landing-at; caller treats unknown-age as stale).
-//   - landing=true, iso=<s>, ageMin=<n> → minutes since the stamp, given nowMs.
-// nowMs is injectable so the verdict logic is deterministically testable.
-export function landingInfo(content, slug, nowMs) {
-  const { body } = splitBoard(content);
-  const lines = body.split('\n');
-  const idx = findRowLineIndex(lines, slug);
-  if (idx === -1) return { landing: false, iso: null, ageMin: null };
-  const cells = cellsOf(lines[idx]);
-  if (!cells || cells[2] !== LANDING_STATE) return { landing: false, iso: null, ageMin: null };
-  // plan 3443: read the stamp from cell 4 ONLY — `stampLanding`'s own write target — never by
-  // scanning the whole row. The reaper's twin of this scrape (queue-drain's landingIsoFromRow)
-  // was fixed the same way in review: a stray `landing@…` token in another cell, notably the
-  // resume cell where the reaper's own REAPED note quotes the stamp it acted on, would
-  // otherwise be picked up ahead of the real one and misreport the row's age.
-  const m = cells[4] ? cells[4].match(/landing@(\S+)/) : null;
-  if (!m) return { landing: true, iso: null, ageMin: null };
-  const iso = m[1];
-  const t = Date.parse(iso);
-  if (Number.isNaN(t)) return { landing: true, iso, ageMin: null };
-  return { landing: true, iso, ageMin: Math.max(0, Math.round((nowMs - t) / 60000)) };
 }
 
 /** Import/replay session metadata by stable row key, preserving untouched siblings. */
@@ -610,9 +542,6 @@ export function boardSessionMetadata(content, previous = {}, { owner = null, bef
           slug,
           host: /host[=\s]+`?([^`\s·,)]+)/i.exec(cells[3])?.[1] ?? previous[slug]?.host ?? null,
           ownerSessionUuid: changed && owner ? owner : (previous[slug]?.ownerSessionUuid ?? null),
-          paused: cells[2] === PAUSED_STATE,
-          landing: cells[2] === LANDING_STATE,
-          landingAt: /landing@(\S+)/.exec(cells[4] || '')?.[1] ?? null,
           touched: cells[4],
           resume: cells[5],
           planClaim: cells[3],

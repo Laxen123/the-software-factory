@@ -47,6 +47,7 @@ import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve, basename, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { HEADING_LEVEL_RX, FENCE_DELIM_RX } from './build-index-lib.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const DEFAULT_LEDGER = join(REPO_ROOT, 'docs', 'handoff', 'infra-debt.md');
@@ -196,8 +197,21 @@ export function parseLedger(text) {
   const { headerEnd, bodyStart } = splitHeader(lines);
   const headerText = lines.slice(0, headerEnd).join('\n');
   const entries = [];
+  // A heading inside the body opens a new section (pipeline-debt.md's priority sections, plan
+  // 5989); newest-first holds within a section, so each entry carries the section it sits in.
+  // Fence-aware, tracked from line 0: a heading-shaped line inside a ``` block is content.
+  let section = 0;
+  let inFence = false;
+  for (let i = 0; i < bodyStart; i++) if (FENCE_DELIM_RX.test(lines[i])) inFence = !inFence;
   for (let i = bodyStart; i < lines.length; i++) {
     const raw = lines[i];
+    if (FENCE_DELIM_RX.test(raw)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue; // example text inside a fence is never an entry or a heading
+    const heading = HEADING_LEVEL_RX.exec(raw);
+    if (heading && heading[1].length >= 2) section++; // `##` and deeper; `#` is the doc title
     if (!ENTRY_RX.test(raw)) continue; // blank lines and indented continuation lines
     const lineNo = i + 1;
     const dated = DATED_RX.exec(raw);
@@ -221,11 +235,27 @@ export function parseLedger(text) {
           /^RESOLVED-BY-\d+/i.test(slug ?? '') ||
           TERMINAL_BODY_RX.test(title) ||
           TERMINAL_BODY_RX.test(body));
-      entries.push({ line: lineNo, date: valid ? date : null, tags: [], slug, terminal, raw });
+      entries.push({
+        line: lineNo,
+        section,
+        date: valid ? date : null,
+        tags: [],
+        slug,
+        terminal,
+        raw,
+      });
       continue;
     }
     if (!isValidIsoDate(dated[1])) {
-      entries.push({ line: lineNo, date: null, tags: [], slug: null, terminal: false, raw });
+      entries.push({
+        line: lineNo,
+        section,
+        date: null,
+        tags: [],
+        slug: null,
+        terminal: false,
+        raw,
+      });
       continue;
     }
     let rest = raw.slice(dated[0].length).replace(/^~~/, '').trimStart();
@@ -239,7 +269,7 @@ export function parseLedger(text) {
       /^- (?:~~|✅)/.test(raw) ||
       /^RESOLVED-BY-\d+/i.test(slug ?? '') ||
       TERMINAL_BODY_RX.test(body);
-    entries.push({ line: lineNo, date: dated[1], tags, slug, terminal, raw });
+    entries.push({ line: lineNo, section, date: dated[1], tags, slug, terminal, raw });
   }
   return {
     headerText,
@@ -248,6 +278,31 @@ export function parseLedger(text) {
     physicalLines: lines.length,
     entries,
   };
+}
+
+/** The area tag of the operator's review-finding noise families in docs/handoff/noise.md. */
+export const NOISE_REVIEW_FINDINGS_TAG = 'review findings';
+
+/**
+ * The review-finding families of docs/handoff/noise.md (plan 6584): every live dated entry whose
+ * area tag is `[review findings]`, as `{ date, slug, body }`. Any other entry (a line of any other
+ * area), a struck-through entry, a fenced example and the header are not families. Text that is
+ * missing or not a string gives no families, so an unreadable file can only mean "no marks".
+ */
+export function parseNoiseFamilies(text) {
+  if (typeof text !== 'string' || !text.trim()) return [];
+  const families = [];
+  for (const entry of parseLedger(text).entries) {
+    if (!entry.date || !entry.slug || entry.terminal) continue;
+    if (!entry.tags.includes(NOISE_REVIEW_FINDINGS_TAG)) continue;
+    const at = entry.raw.indexOf(`\`${entry.slug}\``);
+    const body = entry.raw
+      .slice(at + entry.slug.length + 2)
+      .replace(/^[\s~]*[—:-]+\s*/, '')
+      .trim();
+    families.push({ date: entry.date, slug: entry.slug, body });
+  }
+  return families;
 }
 
 function jaccard(a, b) {
@@ -338,6 +393,7 @@ export function buildReport(
   }
   const inversions = [];
   for (let i = 1; i < dated.length; i++) {
+    if (dated[i].section !== dated[i - 1].section) continue; // a heading restarts the order
     if (dated[i].date > dated[i - 1].date) {
       inversions.push({ line: dated[i].line, date: dated[i].date, after: dated[i - 1].date });
     }

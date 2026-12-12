@@ -18,7 +18,7 @@
 // docs/handoff/infra-debt.md, NOT implemented here). Any future candidate an
 // owning script could handle belongs in that script, not in this file.
 //
-// FIVE pinned patterns (deliberately narrow — see § Tight patterns below):
+// FOUR pinned patterns (deliberately narrow — see § Tight patterns below):
 //   1. heavy-test-unqueued  — a whole-suite / whole-directory test run not
 //                             wrapped in scripts/queued-run.mjs
 //   2. bare-main-install    — a bare `pnpm install` in the MAIN checkout
@@ -27,15 +27,6 @@
 //                             blind form a session reaches for on a crash
 //                             leftover, where clear-stale-worktree-lock.mjs
 //                             already exists AND is already allow-listed
-//   6. review-debt-hand-mint — a `next-plan-id.mjs claim` naming a
-//                             `--slug review-debt-*` (plan 3967): the shape
-//                             a session reaches for when it hand-mints a
-//                             fastlane plan's follow-up review-debt plan
-//                             instead of the review-findings parking tool,
-//                             which also dispositions every parked finding
-//                             into it in the SAME write — a hand mint skips
-//                             that half entirely, leaving the findings
-//                             undispositioned.
 //
 // § Pattern 5 is the one that cost real time rather than risk. 2026-09-05 an
 // unattended cloud drain hand-rolled `GD=…; rm -f "$GD"/index.lock …` and sat
@@ -156,6 +147,10 @@ import {
   stripQuotes,
   GIT_VALUE_FLAGS,
   durationToSeconds,
+  gitCommandKind,
+  hasAuthorizeEscape,
+  judgedText,
+  envChdirGitCall,
 } from './lib/shell-segments.mjs';
 import { loadCoordConfig } from '../coord/coord-config.mjs';
 
@@ -528,7 +523,7 @@ const PNPM_INSTALL_SUBCOMMANDS = new Set(['install', 'i']);
 // What pnpm ITSELF was asked to do: its subcommand, or — for `pnpm run <script>`
 // — the script name. PARSED at its real position, never scanned for anywhere in
 // the tail: a scan read the `install` in `pnpm exec playwright install
-// --with-deps webkit` (.github/workflows/ci.yml) as pnpm's own install and told
+// --with-deps webkit` (docs/runbooks/cloud-routines/full-suite.md § Checkout + install) as pnpm's own install and told
 // the operator to run install-main.mjs on a browser download (review round 8 —
 // a false positive on a committed command, the exact failure this guard's
 // tightness rule exists to prevent).
@@ -707,6 +702,12 @@ function isGitLockToken(tok) {
 }
 
 const PATTERNS = {
+  'pipeline-run-timeout': {
+    what: 'This pipeline driver owns its run deadline; remove the timeout prefix.',
+    tool: 'the driver’s --deadline-s flag (defaults: the driver’s own deadlines.json)',
+    doc: "your project's long-running-dispatch runbook § A pipeline run owns its deadline",
+    exempt: [],
+  },
   'heavy-test-unqueued': {
     what: 'This looks like a heavy test run outside the queue.',
     tool: 'node scripts/queued-run.mjs <cmd...>   (backend suite: pnpm --filter @vetapp/backend test:queued)',
@@ -727,15 +728,9 @@ const PATTERNS = {
   },
   'stale-lock-rm': {
     what: 'This looks like a hand-rolled rm of a stale git lock file.',
-    tool: 'node scripts/clear-stale-worktree-lock.mjs   (removes a lock only when provably idle, never one a live op holds; from MAIN it sweeps every worktree — for a MAIN-checkout wedge the tool is node scripts/heal-main.mjs). Both forms are allow-listed, so they auto-approve where a raw rm cannot.',
+    tool: 'node scripts/heal-main.mjs for any git lock that is not a worktree index.lock (ref locks, HEAD.lock, ORIG_HEAD.lock, AUTO_MERGE.lock, packed-refs.lock, objects/maintenance.lock, the MAIN index.lock; it removes one only once it is provably ownerless, by age and git process start times) — and node scripts/clear-stale-worktree-lock.mjs for a worktree index.lock (removes it only when provably idle, never one a live op holds; from MAIN it sweeps every worktree). Both are allow-listed, so they auto-approve where a raw rm cannot.',
     doc: 'docs/coord/worktrees.md § Stale index.lock self-heal',
     exempt: ['clear-stale-worktree-lock.mjs', 'heal-main.mjs'],
-  },
-  'review-debt-hand-mint': {
-    what: 'This looks like a hand-minted review-debt follow-up plan.',
-    tool: 'the review-findings parking tool (project-side): mints the follow-up plan from the recorded review sidecar AND dispositions every parked finding into it, in one write',
-    doc: 'docs/coord/review.md § The calibration ladder',
-    exempt: ['park-review-findings.mjs'],
   },
 };
 
@@ -820,34 +815,6 @@ function isSeedWalkSegment(seg, { dir, seedRoot }) {
       return false;
     }
   });
-}
-
-// A hand-minted review-debt follow-up plan: `next-plan-id.mjs claim` naming a `--slug
-// review-debt-*` (plan 3967). Read directly off the TOKEN LIST rather than through
-// commandTokenIndex/prefixOk's wrapper-chain machinery — `node` is not itself a recognized
-// WRAPPER here (this repo's every other pattern targets a bare `pnpm`/`git`/`rm` sitting first),
-// so a `node scripts/next-plan-id.mjs claim …` invocation's real command token sits one position
-// AFTER a leader that chain cannot see through. A literal basename match on `next-plan-id.mjs`
-// immediately followed by the literal token `claim`, plus an explicit `--slug review-debt-*`, is
-// tight enough on its own — the false-positive floor a bare substring scan would risk is closed by
-// requiring both anchors in the same segment, in this exact relative order.
-const NEXT_PLAN_ID_RE = /(?:^|[\\/])next-plan-id\.mjs$/i;
-const REVIEW_DEBT_SLUG_RE = /^review-debt-/i;
-
-function isReviewDebtHandMintSegment(seg) {
-  if (exemptIn(seg, 'review-debt-hand-mint')) return false;
-  const toks = normTokensOf(seg.raw);
-  const scriptIdx = toks.findIndex((t) => NEXT_PLAN_ID_RE.test(t));
-  if (scriptIdx < 0 || toks[scriptIdx + 1] !== 'claim') return false;
-  const slugIdx = toks.indexOf('--slug');
-  if (slugIdx >= 0) {
-    return REVIEW_DEBT_SLUG_RE.test(stripQuotes(toks[slugIdx + 1] ?? ''));
-  }
-  // plan 3967 fix round 1: the ATTACHED flag form (`--slug=<value>`) is just as valid argv as the
-  // separated form above and must be caught the same way — `flagValue` already unwraps this exact
-  // shape for isSeedWalkSegment, reused here rather than re-rolled.
-  const attached = toks.find((t) => t.startsWith('--slug='));
-  return attached ? REVIEW_DEBT_SLUG_RE.test(flagValue(attached)) : false;
 }
 
 // An `rm` whose TARGET LIST names a git lock. The command-position test is what
@@ -961,12 +928,42 @@ export function staleLockRmHits(cmd) {
   return hits;
 }
 
+function isPipelineRunTimeoutSegment(seg) {
+  const tokens = tokensOf(seg.raw).map(stripQuotes);
+  let i = 0;
+  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i] || '')) i++;
+  if (!/^(?:.*[/\\])?timeout$/.test(tokens[i++] || '')) return false;
+  while ((tokens[i] || '').startsWith('-')) {
+    const flag = tokens[i++];
+    if (flag === '--') break;
+    if (['-k', '--kill-after', '-s', '--signal'].includes(flag)) i++;
+    else if (
+      !/^(?:--(?:kill-after|signal)=.+|--foreground|--preserve-status|--verbose|-v|-k.+|-s.+)$/.test(
+        flag,
+      )
+    )
+      return false;
+  }
+  if (!/^\d+(?:\.\d+)?[smh]?$/.test(tokens[i++] || '')) return false;
+  if (/^(?:.*[/\\])?(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?$/.test(tokens[i] || '')) {
+    i++;
+    while ((tokens[i] || '').startsWith('-')) {
+      const flag = tokens[i++];
+      if (['-X', '-W'].includes(flag)) i++;
+      else if (flag === '-c' || flag === '-m') return false;
+    }
+  }
+  return /(?:^|[/\\])(?:run-thin|prove-prompt-change|run-pass|listing-reader)\.py$/.test(
+    tokens[i] || '',
+  );
+}
+
 const DETECTORS = {
+  'pipeline-run-timeout': isPipelineRunTimeoutSegment,
   'heavy-test-unqueued': isHeavyTestSegment,
   'bare-main-install': isInstallSegment,
   'seed-corpus-walk': isSeedWalkSegment,
   'stale-lock-rm': isStaleLockRmSegment,
-  'review-debt-hand-mint': isReviewDebtHandMintSegment,
 };
 
 // Returns the pattern keys this command trips, in PATTERNS order. `[]` = silent.
@@ -1502,9 +1499,61 @@ function classifyUnqueuedHeavyTestMain() {
   );
 }
 
+// CLI mode for worktree-guard.sh (plan 6581): ONE call that answers everything the bash hook
+// asks, so an armed call starts one `node` instead of one to three. Same PreToolUse payload on
+// stdin. Prints a short line-based header, then a line holding only `--`, then the command as the
+// guard should judge it (plan 6922: judgedText() of the shared kernel, carriage returns removed):
+//   escape=yes|no          hasAuthorizeEscape() of the shared kernel, on the command as typed
+//   stale-lock=worktree|none   a raw `rm` of a worktree git lock (staleLockRmHits scope)
+//   pytest-sweep=yes|no    unqueuedPytestSweepHits() has a hit
+//   git=merge|push-master|push-bare|none   gitCommandKind() of the shared kernel, on the judged text
+//   chdir=yes|no           a git merge or push runs through `env -C` / `env --chdir` (judged text)
+// The judged text writes out a safe variable path from a plain assignment at the start of the same
+// command and blanks text no command runs (a note written to a file, an `echo` argument, a commit
+// message). Each answer is computed on its own: a throw leaves that answer at its quiet value
+// (escape no, the rest none/no) and the judged text falls back to the plain command, so the
+// shell's regexes then judge alone, as they did before this mode existed.
+function worktreeGuardReadMain() {
+  const raw = readStdin();
+  let cmd = '';
+  let cwd;
+  try {
+    const payload = JSON.parse(raw);
+    cmd = String(payload?.tool_input?.command ?? '').replace(/\r/g, '');
+    cwd = payload?.cwd;
+  } catch {
+    cmd = '';
+  }
+  const answer = (fn, quiet) => {
+    try {
+      return fn();
+    } catch {
+      return quiet;
+    }
+  };
+  const escape = answer(() => hasAuthorizeEscape(cmd), false);
+  const staleLock = /lock/i.test(cmd)
+    ? answer(() => staleLockRmHits(cmd).some((h) => h?.scope === 'worktree'), false)
+    : false;
+  const pytestSweep = /pytest/i.test(cmd)
+    ? answer(() => unqueuedPytestSweepHits(cmd, { cwd: cwd ?? process.cwd() }).length > 0, false)
+    : false;
+  const judged = answer(() => judgedText(cmd), cmd);
+  const gitKind = answer(() => gitCommandKind(judged), 'none');
+  const chdir = answer(() => envChdirGitCall(judged), false);
+  process.stdout.write(
+    `escape=${escape ? 'yes' : 'no'}\n` +
+      `stale-lock=${staleLock ? 'worktree' : 'none'}\n` +
+      `pytest-sweep=${pytestSweep ? 'yes' : 'no'}\n` +
+      `git=${gitKind}\n` +
+      `chdir=${chdir ? 'yes' : 'no'}\n--\n${judged}`,
+  );
+}
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   try {
-    if (process.argv[2] === '--stale-lock-rm-json') classifyMain();
+    if (process.argv[2] === '--worktree-guard-read') worktreeGuardReadMain();
+    else if (process.argv[2] === '--stale-lock-rm-json') classifyMain();
     else if (process.argv[2] === '--unqueued-pytest-sweep-json') classifyUnqueuedPytestSweepMain();
     else if (process.argv[2] === '--unqueued-heavy-test-json') classifyUnqueuedHeavyTestMain();
     else await main();

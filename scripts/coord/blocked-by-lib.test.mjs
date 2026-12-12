@@ -4,7 +4,15 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+import { gitRepoIsolatedEnv, scrubGitRepoSelectors } from './child-env.mjs';
+scrubGitRepoSelectors();
+import '../done-worktree.mjs';
+import { promoteWaitingBlocked } from './land/close-out.mjs';
 import {
   blockedByText,
   blockedByLines,
@@ -15,16 +23,20 @@ import {
   isShippedArchiveContent,
   makeArchiveIsShipped,
   makeArchiveIsUndelivered,
+  makeFoldChainWalker,
+  hasFoldStatusLine,
   readDeliveryFact,
   isUndeliveredArchiveContent,
   ARCHIVE_COMPLETED_RX,
   STRIKETHROUGH_RX,
   BLOCKED_BY_LINE_RE,
   rewriteFirstBlockedByLine,
+  readBlockedSince,
   syncBlockedByMirror,
   stripBlockedByMirror,
   computeBlockedByMirror,
   makePlanBasenameResolver,
+  blockerSetNotes,
   blockedReasonFromText,
   BLOCKED_REASON_MAX,
   blockedByNamesPlan,
@@ -41,7 +53,7 @@ import {
   ARCHIVE_COMPLETED_RX as QUEUE_DRAIN_ARCHIVE_COMPLETED_RX,
   STRIKETHROUGH_RX as QUEUE_DRAIN_STRIKETHROUGH_RX,
   BLOCKED_BY_LINE_RE as QUEUE_DRAIN_BLOCKED_BY_LINE_RE,
-  parsePlanMeta,
+  parseDrainMeta,
 } from './queue-drain.mjs';
 
 // id→folder corpus helper → statusOf
@@ -64,6 +76,11 @@ summary: "NO chain-template fast-path …"
 ## What to build
 …
 `;
+
+// Plan 6923: a twin of PLAN_484 whose second line cues its blocker ("plan 474"). The original
+// line ("the 474 NO-import family") no longer reads 474 (an uncued number that is not first on the
+// line); tests that need TWO blockers use this twin.
+const PLAN_484_TWO = PLAN_484.replace('the 474 NO-import family', 'plan 474 NO-import family');
 
 test('blockedByText captures both plain and `>`-quoted **Blocked-by:** lines, drops body prose', () => {
   const t = blockedByText(PLAN_484);
@@ -93,10 +110,14 @@ test('hasNonPlanGate: "availability" in rationale prose is NOT a gate (review fi
   );
 });
 
-test('referencedBlockerIds: bare ids ("477", "474") are grounded against the corpus', () => {
+test('referencedBlockerIds: the cued id ("477") is grounded; "the 474 NO-import family" is uncued text (plan 6923)', () => {
   const statusOf = corpus({ 474: 'archive', 477: 'archive' });
   assert.deepEqual(
     referencedBlockerIds(PLAN_484, (id) => statusOf(id) != null),
+    ['477'],
+  );
+  assert.deepEqual(
+    referencedBlockerIds(PLAN_484_TWO, (id) => statusOf(id) != null),
     ['474', '477'],
   );
 });
@@ -208,7 +229,7 @@ test('classifyBlocked: a real cued blocker plus a backtick-quoted source-line ci
   assert.deepEqual(c.ids, ['2199']);
 });
 
-test('referencedBlockerIds: a top-level multi-blocker declaration grounds every id, but a parenthetical record-id list and an uncued citation do not (real corpus shape, plan 2369)', () => {
+test('referencedBlockerIds: 2364 opens the line and plan-2299 is a cue; 1055 and 1541 are uncued mid-sentence numbers, and a parenthetical record-id list does not count (real corpus shape, plan 2369, rule of plan 6923)', () => {
   const body =
     '**Blocked-by:** 2364 lands (fix + audit report), then the covering refreshes: 1055 (SE records 291/427/459/552/787) + 1541 (NO records 1191/1203) — national-refresh supersession (plans-workflow §, plan-2299 precedent).';
   const statusOf = corpus({
@@ -220,7 +241,7 @@ test('referencedBlockerIds: a top-level multi-blocker declaration grounds every 
   });
   assert.deepEqual(
     referencedBlockerIds(body, (id) => statusOf(id) != null),
-    ['1055', '1541', '2364'],
+    ['2299', '2364'],
   );
 });
 
@@ -271,7 +292,7 @@ test('referencedBlockerIds: a struck "plan NNNN" reference does not extract ("(i
 });
 
 test('classifyBlocked: an UN-struck reference alongside a struck one still blocks ("(iii)")', () => {
-  const body = '**Blocked-by:** ~~2123~~ now blocked by 2200';
+  const body = '**Blocked-by:** ~~2123~~ now blocked by plan 2200';
   const statusOf = corpus({ 2123: 'archive', 2200: 'in-progress' });
   const c = classifyBlocked(body, statusOf, '2201', shippedAll);
   assert.equal(c.kind, 'blocked');
@@ -316,7 +337,7 @@ test('hasNonPlanGate: bare ISO date is NOT a gate; operator/calendar/trip/cron A
 
 test('classifyBlocked: plan 484 with both blockers archived-and-shipped and no gate → promotable', () => {
   const statusOf = corpus({ 474: 'archive', 477: 'archive' });
-  const c = classifyBlocked(PLAN_484, statusOf, '484', shippedAll);
+  const c = classifyBlocked(PLAN_484_TWO, statusOf, '484', shippedAll);
   assert.equal(c.kind, 'promotable');
   assert.deepEqual(c.ids, ['474', '477']);
   assert.deepEqual(c.openIds, []);
@@ -324,7 +345,7 @@ test('classifyBlocked: plan 484 with both blockers archived-and-shipped and no g
 
 test('classifyBlocked: one blocker still open → blocked', () => {
   const statusOf = corpus({ 474: 'in-progress', 477: 'archive' });
-  const c = classifyBlocked(PLAN_484, statusOf, '484', shippedAll);
+  const c = classifyBlocked(PLAN_484_TWO, statusOf, '484', shippedAll);
   assert.equal(c.kind, 'blocked');
   assert.deepEqual(c.openIds, ['474']);
 });
@@ -389,7 +410,7 @@ test('BLOCKED_BY_LINE_RE stays byte-identical to queue-drain.mjs’s independent
 
 test('classifyBlocked: isShipped defaults to `() => false` — an archived blocker with no isShipped wired stays blocked (fail-safe)', () => {
   const statusOf = corpus({ 474: 'archive', 477: 'archive' });
-  const c = classifyBlocked(PLAN_484, statusOf, '484'); // isShipped omitted
+  const c = classifyBlocked(PLAN_484_TWO, statusOf, '484'); // isShipped omitted
   assert.equal(c.kind, 'blocked');
   assert.deepEqual(c.openIds, ['474', '477']);
 });
@@ -753,7 +774,7 @@ test('2446: a duplicated Blocked-by line text both inside and outside a tail is 
 
 // Cross-module parity: blocked-by-lib.mjs's tail-scoped `blockedByText` and
 // queue-drain.mjs's own (independently-maintained, ported-regex) `extractBlockedByLine`
-// — reached here via the exported `parsePlanMeta` — must agree on the SAME content.
+// — reached here via the exported `parseDrainMeta` — must agree on the SAME content.
 // Both apply the SAME `closeoutTailSpans`/tail-scoping wrapper: this file imports
 // queue-drain.mjs's own `tailScopedBody`/`tailOnlyBlockedByLines` directly (plan
 // 2543 — before this, each file kept an independently-maintained copy of the
@@ -770,7 +791,7 @@ test('2446: blocked-by-lib.mjs and queue-drain.mjs agree on tail-scoped Blocked-
     '**Blocked-by:** plan 2199 must land first',
     '**Blocked-by:** plan 3000 (tail-only, must not count)',
   );
-  const meta = parsePlanMeta('2446-Coord-thing.md', content, {});
+  const meta = parseDrainMeta('2446-Coord-thing.md', content, {});
   assert.equal(meta.blockedBy, 'plan 2199 must land first');
   assert.equal(blockedByText(content), 'plan 2199 must land first');
   assert.match(meta.tailBlockedBySkipped, /3000/);
@@ -1293,4 +1314,584 @@ test('plan 4502: makeArchiveIsShipped / makeArchiveIsUndelivered route through t
     throw new Error('ENOENT');
   });
   assert.equal(throwing('3945'), false, 'an unreadable archive never routes a dependent');
+});
+
+test('5712: release predicate clears a heartbeat blocker; omitted predicate stays strict', () => {
+  const body = '**Blocked-by:** plan 1823';
+  const status = corpus({ 1823: 'waiting-date' });
+  assert.equal(classifyBlocked(body, status).kind, 'blocked');
+  assert.equal(
+    classifyBlocked(
+      body,
+      status,
+      null,
+      () => false,
+      (id) => id === '1823',
+    ).kind,
+    'promotable',
+  );
+});
+
+test('5712: blockedSince validates real calendar dates in frontmatter only', () => {
+  for (const value of ['2026-11-03', '2024-02-29']) {
+    assert.equal(readBlockedSince(`---\nblockedSince: ${value}\n---\n`), value);
+  }
+  for (const value of ['2026-02-29', '2026-11-31', '2026-13-01', '2026-1-03', '', 'tomorrow']) {
+    assert.equal(readBlockedSince(`---\nblockedSince: ${value}\n---\n`), null);
+  }
+  assert.equal(readBlockedSince('blockedSince: 2026-11-03'), null);
+});
+
+test('5712: mirror dates start/reset only for changed emitted sets and strip with the mirror', () => {
+  const initial = syncWb(mirrorPlan('plan 4313'), { today: '2026-11-03' }).content;
+  assert.equal(readBlockedSince(initial), '2026-11-03');
+  assert.equal(syncWb(initial, { today: '2026-11-04' }).content, initial);
+  const legacy = initial.replace('blockedSince: 2026-11-03\n', '');
+  assert.equal(syncWb(legacy, { today: '2026-11-04' }).content, legacy);
+  const changed = syncWb(
+    initial.replace('**Blocked-by:** plan 4313', '**Blocked-by:** plan 4304'),
+    { today: '2026-11-05' },
+  ).content;
+  assert.equal(readBlockedSince(changed), '2026-11-05');
+  const two = syncWb(mirrorPlan('plan 4313 and plan 4304'), { today: '2026-11-03' }).content;
+  const reordered = two.replace(
+    '["[[4304-FABLE-Pipe-campaign-flag]]", "[[4313-FABLE-Pipe-round2-fixes]]"]',
+    '["[[4313-FABLE-Pipe-round2-fixes]]", "[[4304-FABLE-Pipe-campaign-flag]]"]',
+  );
+  assert.equal(readBlockedSince(syncWb(reordered, { today: '2026-11-05' }).content), '2026-11-03');
+  const duplicate = initial.replace(
+    'blockedSince: 2026-11-03',
+    'blockedSince: 2026-11-02\nblockedSince: 2026-11-03',
+  );
+  const collapsed = syncWb(duplicate, { today: '2026-11-05' }).content;
+  assert.equal((collapsed.match(/^blockedSince:/gm) || []).length, 1);
+  assert.equal(readBlockedSince(collapsed), '2026-11-03');
+  assert.equal(readBlockedSince(stripBlockedByMirror(initial)), null);
+  assert.doesNotMatch(stripBlockedByMirror(initial), /^blocked(?:By|Reason|Since):/m);
+  assert.doesNotMatch(
+    syncWb(initial.replace('**Blocked-by:** plan 4313', '**Blocked-by:** none')).content,
+    /^blocked(?:By|Reason|Since):/m,
+  );
+});
+
+const heartbeatTemp = trackedMkdtempSync();
+for (const fact of ['not-delivered', 'unverified']) {
+  test(`5712 F3: promoter heartbeat parks waiter with ${fact} archive in waiting-operator`, () => {
+    const root = heartbeatTemp(join(tmpdir(), 'heartbeat-undelivered-'));
+    const git = (...args) =>
+      execFileSync('git', ['-C', root, ...args], {
+        encoding: 'utf8',
+        env: gitRepoIsolatedEnv(),
+      });
+    const waiting = 'docs/superpowers/plans/waiting-blocked/5661-Coord-waiter.md';
+    const operator = 'docs/superpowers/plans/waiting-operator/5661-Coord-waiter.md';
+    const state = { date: '2026-11-05', mergeSha: 'abc1234', promoted: [] };
+    try {
+      git('init', '-q');
+      for (const [rel, content] of [
+        [
+          waiting,
+          '---\nstage: specced\nblockedBy: ["[[1823-Coord-heartbeat]]", "[[4502-Coord-archive]]"]\nblockedReason: "plans 1823 and 4502"\nblockedSince: 2026-11-03\n---\n\n> 🟩 **SEED-WRITE: NO** — fixture.\n\n> 💰 **Cost forecast:** $0 — fixture.\n\n**Status:** waiting-blocked\n\n**Blocked-by:** plans 1823 and 4502\n',
+        ],
+        ['docs/superpowers/plans/waiting-date/1823-Coord-heartbeat.md', '---\nheartbeat: 7\n---\n'],
+        ['docs/superpowers/plans/archive/4502-Coord-archive.md', DELIVERY_ARCHIVE(fact)],
+      ]) {
+        mkdirSync(join(root, rel, '..'), { recursive: true });
+        writeFileSync(join(root, rel), content);
+      }
+      git('add', '.');
+      const moved = promoteWaitingBlocked(root, '1823-Coord-heartbeat.md', state, {
+        heartbeat: true,
+        executedPlanIds: new Set(),
+      });
+      assert.deepEqual(moved, [operator]);
+      assert.equal(existsSync(join(root, waiting)), false);
+      const parked = readFileSync(join(root, operator), 'utf8');
+      assert.equal(readFrontmatterKey(parked, 'unblock'), 'decision');
+      assert.match(parked, /\[axis: hold\] blocker plan 4502 archived without proof/);
+      // Plan 6923: the park line names its blocker in a shape the one reader reads.
+      assert.deepEqual(
+        referencedBlockerIds(parked, (id) => id === '4502', '5661'),
+        ['4502'],
+      );
+      assert.doesNotMatch(parked, /^blocked(?:By|Reason|Since):/m);
+      assert.deepEqual(state.promotedToOperator, ['5661-Coord-waiter.md']);
+      assert.equal(state.deliveryFactFailed, undefined);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const { label, heartbeat, since, folder, promotes } of [
+  {
+    label: 'older wait',
+    heartbeat: true,
+    since: '2026-11-03',
+    folder: 'waiting-date',
+    promotes: true,
+  },
+  {
+    label: 'same-day wait',
+    heartbeat: true,
+    since: '2026-11-05',
+    folder: 'waiting-date',
+    promotes: false,
+  },
+  {
+    label: 'later wait',
+    heartbeat: true,
+    since: '2026-11-06',
+    folder: 'waiting-date',
+    promotes: false,
+  },
+  { label: 'undated wait', heartbeat: true, since: null, folder: 'waiting-date', promotes: false },
+  { label: 'ordinary archive', heartbeat: false, since: null, folder: 'archive', promotes: true },
+  {
+    label: 'ordinary open blocker',
+    heartbeat: false,
+    since: '2026-11-03',
+    folder: 'waiting-date',
+    promotes: false,
+  },
+]) {
+  test(`5712: promoter ${label}`, () => {
+    const root = heartbeatTemp(join(tmpdir(), 'heartbeat-promote-'));
+    const git = (...args) =>
+      execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', env: gitRepoIsolatedEnv() });
+    const waiting = 'docs/superpowers/plans/waiting-blocked/5661-Coord-waiter.md';
+    const ready = 'docs/superpowers/plans/ready/5661-Coord-waiter.md';
+    const blocker = `docs/superpowers/plans/${folder}/1823-Coord-heartbeat.md`;
+    const body = `---\nstage: specced\n${since ? `blockedSince: ${since}\n` : ''}---\n\n> 🟩 **SEED-WRITE: NO** — fixture.\n\n> 💰 **Cost forecast:** $0 — fixture.\n\n**Status:** waiting-blocked\n\n**Blocked-by:** plan 1823\n`;
+    try {
+      git('init', '-q');
+      for (const [rel, content] of [
+        [waiting, body],
+        [blocker, heartbeat ? '---\nheartbeat: 7\n---\n' : '**Status:** ✅ COMPLETED\n'],
+      ]) {
+        mkdirSync(join(root, rel, '..'), { recursive: true });
+        writeFileSync(join(root, rel), content);
+      }
+      git('add', '.');
+      const moved = promoteWaitingBlocked(
+        root,
+        '1823-Coord-heartbeat.md',
+        { date: '2026-11-05', mergeSha: 'abc1234', promoted: [] },
+        { heartbeat, executedPlanIds: new Set() },
+      );
+      assert.deepEqual(moved, promotes ? [ready] : []);
+      if (promotes) {
+        assert.equal(existsSync(join(root, waiting)), false);
+        assert.equal(readBlockedSince(readFileSync(join(root, ready), 'utf8')), null);
+      } else {
+        assert.equal(readFileSync(join(root, waiting), 'utf8'), body);
+        assert.equal(git('diff', '--name-only'), '');
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+// ── plan 6442: a blocker folded into another plan is judged by its fold target ──────────────
+const SHIPPED_BODY = '**Status:** ✅ COMPLETED 2026-11-19\n';
+const foldedBody = (target, status = `🗄️ FOLDED into plan ${target} on 2026-11-18`) =>
+  `---\nfoldedInto: "${target}"\n---\n\n**Status:** ${status}\n`;
+const NO_KEY_FOLD = '**Status:** 🗄️ SUPERSEDED by plan 6418 — tasks folded into it.\n';
+
+function foldCorpus(files) {
+  const relById = new Map();
+  const contents = {};
+  for (const [short, content] of Object.entries(files)) {
+    const rel = short.replace(/^p\//, 'docs/superpowers/plans/');
+    relById.set(rel.match(/\/(\d{3,})-/)[1], rel);
+    contents[rel] = content;
+  }
+  return { relById, read: (rel) => contents[rel] };
+}
+
+test('6442: the foldedInto key is read quoted or bare, never from prose; hasFoldStatusLine reads the prose', () => {
+  const chainOf = (body) =>
+    makeFoldChainWalker(
+      new Map([
+        ['5997', 'docs/superpowers/plans/archive/5997-x.md'],
+        ['5902', 'docs/superpowers/plans/archive/5902-y.md'],
+      ]),
+      (rel) => (rel.includes('5997') ? body : SHIPPED_BODY),
+    )('5997').chain;
+  assert.deepEqual(chainOf(foldedBody('5902')), ['5902']);
+  assert.deepEqual(chainOf('---\nfoldedInto: 5902\n---\n'), ['5902']);
+  assert.deepEqual(chainOf('---\nfoldedInto: soon\n---\n'), []);
+  assert.deepEqual(chainOf(NO_KEY_FOLD), [], 'prose never counts as the key');
+  assert.equal(hasFoldStatusLine(NO_KEY_FOLD), true);
+  assert.equal(hasFoldStatusLine('**Status:** 🗄️ FOLDED into plan 5902 on 2026-11-18\n'), true);
+  assert.equal(hasFoldStatusLine('**Status:** 🗄️ SUPERSEDED by plan 1900\n'), false);
+  assert.equal(hasFoldStatusLine(SHIPPED_BODY), false);
+  assert.equal(
+    hasFoldStatusLine('**Status:** 🗄️ SUPERSEDED — its folded-in tasks were never run\n'),
+    false,
+    'the word alone is not a fold',
+  );
+  // the uppercase FOLDED token is a fold in any phrasing (the spec-sweep runbook writes one)
+  assert.equal(hasFoldStatusLine('**Status:** ✅ FOLDED, not built (see archiveNote)\n'), true);
+  assert.equal(hasFoldStatusLine('**Status:** 🗄️ FOLDED → 6418\n'), true);
+  assert.equal(hasFoldStatusLine('**Status:** 🗄️ SUPERSEDED — folded in, not run\n'), true);
+});
+
+for (const { label, files, expect, stop, chain } of [
+  {
+    label: 'folded into a shipped archive → shipped',
+    files: {
+      'p/archive/5997-x.md': foldedBody('5902'),
+      'p/archive/5902-y.md': SHIPPED_BODY,
+    },
+    expect: true,
+    stop: 'shipped',
+    chain: ['5902'],
+  },
+  {
+    label: 'folded into an archive closed without the shipped stamp → not shipped (S3)',
+    files: {
+      'p/archive/5997-x.md': foldedBody('5902'),
+      'p/archive/5902-y.md': '**Status:** 🗄️ SUPERSEDED by plan 1\n',
+    },
+    expect: false,
+    stop: 'no-fold',
+    chain: ['5902'],
+  },
+  {
+    label: 'folded into an undelivered archive → not shipped (plan 4502 unchanged)',
+    files: {
+      'p/archive/5997-x.md': foldedBody('5902'),
+      'p/archive/5902-y.md': `---\ndelivery: not-delivered\n---\n\n${SHIPPED_BODY}`,
+    },
+    expect: false,
+    stop: 'no-fold',
+    chain: ['5902'],
+  },
+  {
+    label: 'folded into a plan still in progress → not shipped',
+    files: {
+      'p/archive/6406-x.md': foldedBody('6418'),
+      'p/in-progress/6418-y.md': SHIPPED_BODY,
+    },
+    expect: false,
+    stop: 'not-archived',
+    chain: ['6418'],
+  },
+  {
+    label: 'chain B → C → D, D shipped → shipped',
+    files: {
+      'p/archive/100-b.md': foldedBody('200'),
+      'p/archive/200-c.md': foldedBody('300'),
+      'p/archive/300-d.md': SHIPPED_BODY,
+    },
+    expect: true,
+    stop: 'shipped',
+    chain: ['200', '300'],
+  },
+  {
+    label: 'cycle B → C → B → not shipped',
+    files: {
+      'p/archive/100-b.md': foldedBody('200'),
+      'p/archive/200-c.md': foldedBody('100'),
+    },
+    expect: false,
+    stop: 'cycle',
+    chain: ['200', '100'],
+  },
+  {
+    label: 'fold target is no tracked plan → not shipped',
+    files: { 'p/archive/100-b.md': foldedBody('999') },
+    expect: false,
+    stop: 'unreadable',
+    chain: ['999'],
+  },
+  {
+    label: 'stamped ✅ COMPLETED by move-plan but folded into a plan in progress → not shipped',
+    files: {
+      'p/archive/6406-x.md': `---\nfoldedInto: "6418"\n---\n\n${SHIPPED_BODY}`,
+      'p/in-progress/6418-y.md': '**Status:** 🔄 IN PROGRESS\n',
+    },
+    expect: false,
+    stop: 'not-archived',
+    chain: ['6418'],
+  },
+  {
+    label: 'stamped ✅ COMPLETED and folded into a shipped archive → shipped',
+    files: {
+      'p/archive/6406-x.md': `---\nfoldedInto: "6418"\n---\n\n${SHIPPED_BODY}`,
+      'p/archive/6418-y.md': SHIPPED_BODY,
+    },
+    expect: true,
+    stop: 'shipped',
+    chain: ['6418'],
+  },
+  {
+    label: 'a malformed foldedInto value → not shipped, even when stamped',
+    files: { 'p/archive/6406-x.md': `---\nfoldedInto: soon\n---\n\n${SHIPPED_BODY}` },
+    expect: false,
+    stop: 'malformed',
+    chain: [],
+  },
+  {
+    label: 'fold status line without the key → not shipped',
+    files: { 'p/archive/100-b.md': NO_KEY_FOLD, 'p/archive/6418-c.md': SHIPPED_BODY },
+    expect: false,
+    stop: 'no-fold',
+    chain: [],
+  },
+]) {
+  test(`6442: makeArchiveIsShipped — ${label}`, () => {
+    const { relById, read } = foldCorpus(files);
+    const start = [...relById.keys()][0];
+    assert.equal(makeArchiveIsShipped(relById, read)(start), expect);
+    const w = makeFoldChainWalker(relById, read)(start);
+    assert.equal(w.stop, stop);
+    assert.deepEqual(w.chain, chain);
+  });
+}
+
+test('6442: the fold walker reads each archive once across ids and the shared isShipped', () => {
+  const files = {
+    'p/archive/100-b.md': foldedBody('300'),
+    'p/archive/200-c.md': foldedBody('300'),
+    'p/archive/300-d.md': SHIPPED_BODY,
+  };
+  const { relById, read } = foldCorpus(files);
+  const reads = [];
+  const walkFold = makeFoldChainWalker(relById, (rel) => (reads.push(rel), read(rel)));
+  const isShipped = makeArchiveIsShipped(relById, () => assert.fail('uses the walker'), {
+    walkFold,
+  });
+  assert.equal(isShipped('100'), true);
+  assert.equal(isShipped('200'), true);
+  assert.equal(walkFold('100').shipped, true);
+  assert.deepEqual(reads.sort(), [...relById.values()].sort());
+});
+
+// The land-time mover: A blocked by B, B folded into C, C lands (plan 6442 acceptance).
+const foldTemp = trackedMkdtempSync();
+function runFoldPromotion({ waiterBlockedBy, stage = 'specced', files, archived }) {
+  const root = foldTemp(join(tmpdir(), 'fold-promote-'));
+  const git = (...args) =>
+    execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', env: gitRepoIsolatedEnv() });
+  const waiting = 'docs/superpowers/plans/waiting-blocked/6411-Coord-waiter.md';
+  const body = `---\nstage: ${stage}\n---\n\n> 🟩 **SEED-WRITE: NO** — fixture.\n\n> 💰 **Cost forecast:** $0 — fixture.\n\n**Status:** waiting-blocked\n\n**Blocked-by:** ${waiterBlockedBy}\n`;
+  git('init', '-q');
+  for (const [rel, content] of [[waiting, body], ...Object.entries(files)]) {
+    mkdirSync(join(root, rel, '..'), { recursive: true });
+    writeFileSync(join(root, rel), content);
+  }
+  git('add', '.');
+  const state = { date: '2026-11-20', mergeSha: 'abc1234', promoted: [] };
+  const moved = promoteWaitingBlocked(root, archived, state, { executedPlanIds: new Set() });
+  return { root, moved, waiting, body };
+}
+
+for (const { label, stage, dest } of [
+  { label: 'specced dependent → ready/', stage: 'specced', dest: 'ready' },
+  { label: 'stub dependent → pending-approval/', stage: 'stub', dest: 'pending-approval' },
+]) {
+  test(`6442: the mover wakes a dependent of a folded blocker when the fold target lands (${label})`, () => {
+    const { root, moved } = runFoldPromotion({
+      waiterBlockedBy: 'plan 6406',
+      stage,
+      files: {
+        'docs/superpowers/plans/archive/6406-Coord-folded.md': foldedBody(
+          '6418',
+          'SUPERSEDED by plan 6418: tasks folded into it',
+        ),
+        'docs/superpowers/plans/archive/6418-Coord-target.md': SHIPPED_BODY,
+      },
+      archived: '6418-Coord-target.md',
+    });
+    try {
+      assert.deepEqual(moved, [`docs/superpowers/plans/${dest}/6411-Coord-waiter.md`]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test('6442: the mover follows a chain B → C → D to the plan that just landed', () => {
+  const { root, moved } = runFoldPromotion({
+    waiterBlockedBy: 'plan 100',
+    files: {
+      'docs/superpowers/plans/archive/100-Coord-b.md': foldedBody('200'),
+      'docs/superpowers/plans/archive/200-Coord-c.md': foldedBody('300'),
+      'docs/superpowers/plans/archive/300-Coord-d.md': SHIPPED_BODY,
+    },
+    archived: '300-Coord-d.md',
+  });
+  try {
+    assert.deepEqual(moved, ['docs/superpowers/plans/ready/6411-Coord-waiter.md']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const { label, files, archived } of [
+  {
+    label: 'the fold target archived without the shipped stamp',
+    files: {
+      'docs/superpowers/plans/archive/6406-Coord-folded.md': foldedBody('6418'),
+      'docs/superpowers/plans/archive/6418-Coord-target.md':
+        '**Status:** 🗄️ SUPERSEDED by plan 1\n',
+    },
+    archived: '6418-Coord-target.md',
+  },
+  {
+    label: 'a fold status line with no foldedInto key',
+    files: {
+      'docs/superpowers/plans/archive/6406-Coord-folded.md': NO_KEY_FOLD,
+      'docs/superpowers/plans/archive/6418-Coord-target.md': SHIPPED_BODY,
+    },
+    archived: '6418-Coord-target.md',
+  },
+  {
+    label:
+      'the folded plan itself just archived, stamped ✅ COMPLETED, its target still in progress',
+    files: {
+      'docs/superpowers/plans/archive/6406-Coord-folded.md': `---\nfoldedInto: "6418"\n---\n\n${SHIPPED_BODY}`,
+      'docs/superpowers/plans/in-progress/6418-Coord-target.md': '**Status:** 🔄 IN PROGRESS\n',
+    },
+    archived: '6406-Coord-folded.md',
+  },
+  {
+    label: 'a fold cycle',
+    files: {
+      'docs/superpowers/plans/archive/6406-Coord-folded.md': foldedBody('6418'),
+      'docs/superpowers/plans/archive/6418-Coord-target.md': foldedBody('6406'),
+    },
+    archived: '6418-Coord-target.md',
+  },
+  {
+    label: 'an unrelated land',
+    files: {
+      'docs/superpowers/plans/archive/6406-Coord-folded.md': foldedBody('6418'),
+      'docs/superpowers/plans/in-progress/6418-Coord-target.md': '**Status:** 🔄 IN PROGRESS\n',
+      'docs/superpowers/plans/archive/7000-Coord-other.md': SHIPPED_BODY,
+    },
+    archived: '7000-Coord-other.md',
+  },
+]) {
+  test(`6442: the mover leaves the dependent blocked — ${label}`, () => {
+    const { root, moved, waiting, body } = runFoldPromotion({
+      waiterBlockedBy: 'plan 6406',
+      files,
+      archived,
+    });
+    try {
+      assert.deepEqual(moved, []);
+      assert.equal(readFileSync(join(root, waiting), 'utf8'), body);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+// ── plan 6765: an `unblock:` tail, a quarter date and a quantity are never a wait ──────────────
+test('extractor: the old 6707 line reads 4118 and 4412 (the unblock: tail is not a wait)', () => {
+  assert.deepEqual(
+    idsOf(
+      "plan 4412 (the UK price reopen under plan 4118 R3, then the UK's first national price run on the thin chain, which reads these ten items); unblock: re-run plan 4330's census; the UK at zero closes this plan, else re-read the items still carrying",
+    ),
+    ['4118', '4412'],
+  );
+});
+
+test('extractor: only a TOP-LEVEL unblock: cuts the line', () => {
+  assert.deepEqual(idsOf('plan 4320 (see unblock: later) and plan 4500 lands'), ['4320', '4500']);
+  assert.deepEqual(idsOf('plan 4320 — unblock: plan 4500 lands'), ['4320']);
+  assert.deepEqual(idsOf('plan 4320 — UNBLOCK: plan 4500 lands'), ['4320']);
+  assert.deepEqual(idsOf('~~plan 4501 unblock: x~~ plan 4502'), ['4502']);
+});
+
+test('extractor: a quarter date or a quantity is not a plan id', () => {
+  assert.deepEqual(idsOf('plan 1763 and 2027-Q1'), ['1763']);
+  assert.deepEqual(idsOf('plan 3609 and n>=600'), ['3609']);
+  assert.deepEqual(idsOf('n>=600 runs, then plan 4313'), ['4313']);
+  assert.deepEqual(idsOf('~$300 approved, then plan 4313'), ['4313']);
+  assert.deepEqual(idsOf('plan 4313 by Q1 2027'), ['4313']);
+  // review round 1 (65bee4, 4f4b49): a cued id before a quarter label stays; an inline-code unblock: never cuts.
+  assert.deepEqual(idsOf('plan 2041 Q2 rerun must finish'), ['2041']);
+  assert.deepEqual(idsOf('#2041 Q2 rerun'), ['2041']);
+  assert.deepEqual(idsOf('plan-2041 Q2 rerun'), ['2041']);
+  // review round 2 (1rh2p5d): a hyphenated quarter is a date even after a cue word.
+  assert.deepEqual(idsOf('plan 4313, then the plan 2027-Q1 rerun'), ['4313']);
+  assert.deepEqual(idsOf('plan 4320; `unblock:` note; plan 4321 open'), ['4320', '4321']);
+});
+
+test('extractor: parentheses and possessives still count (the PLAN_484 shape is a real wait)', () => {
+  assert.deepEqual(idsOf("plan 477's WS-4 chain lane (477 promoted to ready/ 2026-06-12)"), [
+    '477',
+  ]);
+});
+
+// blockerSetNotes: the print-only writer note.
+const NOTE_RELS = [
+  'docs/superpowers/plans/waiting-blocked/6726-A-x.md',
+  'docs/superpowers/plans/waiting-date/3446-B-monthly.md',
+  'docs/superpowers/plans/ready/6727-C-y.md',
+  'docs/superpowers/plans/waiting-blocked/6800-D-back.md',
+];
+const laneOf = (rel) => rel.split('/')[3];
+const noteOpts = (extra = {}) => ({
+  tool: 'move-plan',
+  basename: '6726-A-x.md',
+  planRels: NOTE_RELS,
+  statusOf: laneOf,
+  ...extra,
+});
+
+test('blockerSetNotes: lists the waits with lanes and a NOTE for a waiting-date/ blocker', () => {
+  const out = blockerSetNotes(
+    '**Blocked-by:** plans 6727 land; protects a week saved after plan 3446 refresh\n',
+    noteOpts(),
+  );
+  assert.equal(out.length, 2);
+  assert.match(
+    out[0],
+    /^move-plan: 6726-A-x\.md waits on 3446 \(waiting-date\), 6727 \(ready\); these are the ids/,
+  );
+  assert.match(
+    out[1],
+    /^move-plan: NOTE: blocker 3446 rests in waiting-date\/, so it reaches a land only when that lane lets it go\./,
+  );
+});
+
+test('blockerSetNotes: a blocker that waits back on this plan gets a NOTE (read injected)', () => {
+  const read = (rel) =>
+    rel.includes('6800') ? '**Blocked-by:** plan 6726 context\n' : '**Blocked-by:** plan 6727\n';
+  const out = blockerSetNotes('**Blocked-by:** plan 6800\n', noteOpts({ read }));
+  assert.equal(out.length, 2);
+  assert.match(out[0], /waits on 6800 \(waiting-blocked\)/);
+  assert.match(out[1], /NOTE: blocker 6800 waits on this plan too/);
+});
+
+test('blockerSetNotes: no grounded id returns []; a throwing read still returns the waits-on line', () => {
+  assert.deepEqual(blockerSetNotes('**Blocked-by:** master is red\n', noteOpts()), []);
+  assert.deepEqual(blockerSetNotes('**Blocked-by:** plan 9999 lands\n', noteOpts()), []);
+  const read = () => {
+    throw new Error('boom');
+  };
+  const out = blockerSetNotes('**Blocked-by:** plan 6800\n', noteOpts({ read }));
+  assert.equal(out.length, 1);
+  assert.match(out[0], /waits on 6800 \(waiting-blocked\)/);
+});
+
+// Plan 6923: plan 6037's Blocked-by line. "35 of the 115 roster records" is a count, not a plan;
+// with plans 115 and 6782 both real, only 6782 is a blocker. Two forms: the line as the plan store
+// holds it today (the count in a code span) and the form the phantom was seen in (bare count).
+test('referencedBlockerIds: plan 6037 line — a roster count is not plan 115 (plan 6923)', () => {
+  const line =
+    '**Blocked-by:** plan 6782 (UK cloud save batches of the shared-reader read) lands — 35 of the `115` roster records have no Stage 4.4 judgment yet, and ruling R1 forbids writing them';
+  const statusOf = corpus({ 115: 'archive', 6782: 'waiting-blocked' });
+  for (const body of [line, line.replace('`115`', '115')]) {
+    assert.deepEqual(
+      referencedBlockerIds(body, (id) => statusOf(id) != null),
+      ['6782'],
+    );
+  }
 });

@@ -21,11 +21,14 @@ User invocation: `$ARGUMENTS`
 Run from the repo root (`<home>\Desktop\Claude\Hobby\the project`):
 
 ```bash
-git fetch origin -q
-# The board reads the LOCAL ready/ folder, so a stale checkout shows a stale board — and with
-# ~7 parallel sessions the local ref drifts within minutes. Fast-forward only, and only on
-# master: from a worktree branch this merge would pull master INTO the branch.
-git symbolic-ref -q --short HEAD | grep -qx master && DONE_WORKTREE_AUTHORIZED=1 git merge --ff-only origin/master -q || true
+# No `git fetch origin` first (plan 6155): the board's drain checker already runs its own
+# `git fetch origin` (capped at 15 s; a capped-out fetch prints "origin fetch failed, board may
+# be stale" on the board) plus fetches of `master` and the plans ref, and branch tips come from a
+# live ls-remote, so a leading fetch only did that work twice. It took ~22 s on 2026-11-14 with
+# ~5,300 coordination branches on origin and 2 s once the daily ref sweep cleared them. The
+# fast-forward below only runs on a checkout sitting ON the master branch (MAIN is detached, so it
+# skips), and fetches just master.
+git symbolic-ref -q --short HEAD | grep -qx master && git fetch -q origin master && DONE_WORKTREE_AUTHORIZED=1 git merge --ff-only origin/master -q || true
 node scripts/ready-board.mjs
 ```
 
@@ -34,20 +37,20 @@ node scripts/ready-board.mjs
 Output shape:
 
 ```
-Ready plans: 21 (claude 19 · sol 2) — 15 takeable by a cloud drain now.
-┌──────┬────────────────────────────────────────┬───────────┬──────┬────────────────┬──────────┬──────────────────────┐
-│ Plan │                 Title                  │   Lane    │ Prio │     Cloud      │ Evidence │ Cost                 │
-├──────┼────────────────────────────────────────┼───────────┼──────┼────────────────┼──────────┼──────────────────────┤
-│ 2486 │ Infra-offline-pytest-gate-must-not-ne… │ 🟣 claude │  ⚡  │ ⛔ cloud-false │          │ >$2                  │
-│ 2383 │ Pipe-notes-carry-raw-table-cell-pipes… │ 🟣 claude │      │ ✅ ELIGIBLE    │          │ Cash $0 · Claude $5  │
-│ 3341 │ Infra-sol-executor-lane-execmodel-so… │ 🔶 sol    │      │ ✅ ELIGIBLE    │          │                      │
-└──────┴────────────────────────────────────────┴───────────┴──────┴────────────────┴──────────┴──────────────────────┘
-⛔ cloud-false — cloudExec: false — not cloud-safe (…); route to a local drain
+Ready plans: 3 (claude 2 · sol 1) — 2 takeable by a cloud drain now.
+┌──────┬───────────────────────────────────┬───────────┬──────┬──────────────────┬────────────────┬─────────────────────┐
+│ Plan │               Title               │   Lane    │ Prio │       Epic       │     Cloud      │        Cost         │
+├──────┼───────────────────────────────────┼───────────┼──────┼──────────────────┼────────────────┼─────────────────────┤
+│ 2383 │ Infra-review-source-page-coverage │ 🟣 claude │      │ source-pages · 2 │ ✅ ELIGIBLE    │ Cash $0 · Claude $5 │
+│ 2486 │ Infra-offline-pytest-gate         │ 🟣 claude │  ⚡  │                  │ ⛔ cloud-false │ >$2                 │
+│ 3341 │ Infra-update-executor-lane-docs   │ 🔶 sol    │      │                  │ ✅ ELIGIBLE    │                     │
+└──────┴───────────────────────────────────┴───────────┴──────┴──────────────────┴────────────────┴─────────────────────┘
+⛔ cloud-false (2486) — cloudExec: false — route to a local drain
 ```
 
 `Cost` is the plan's own 💰 Cost forecast banner: a split banner (plan 3748) renders both axes on one line (`Cash $0 · Claude $5`), a legacy single-figure banner renders as one figure (`>$2` — the `>` means "at least"), and a missing/unparseable banner renders blank rather than a fabricated `$0`.
 
-Rows sort priority → lane (claude, then sol) → id. `Lane` is the plan's own `execModel:` stamp, not an inference (a legacy `sonnet`/`fable` stamp or none renders as `claude`, plan 4551; 🟣 claude, 🔶 sol). `(full)` on a Cloud cell means the plan needs a Full-egress runner and `(browser)` means it needs verified live headless-Chromium egress — every live drain slot is both since plan 3823, so each is provenance, not a block. **A `sol`-lane plan's `Cloud` cell behaves exactly like a claude row's now (plan 3461, reversing plan 3341's lane refusal)** — `✅ ELIGIBLE` unless the SAME generic reasons that would block any lane apply (`cloudExec: false`, unspecced, blocked-by, operator-gated, claimed). `sol` is lane-agnostic (admitted under the Claude oracle run, since there is no `--lane sol`) and this board reports it once, per `ready-board.mjs`'s own tie-break, so it never double-renders. `queue-drain.mjs` still carries the lane's own environment refusal, `sol-env-trusted` (a permanent block on a trusted/limited-egress cloud env — codex exec cannot reach `api.openai.com` there at all), but **this command can never show it**: Step 1 runs only full-egress views (`--env full` and, since plan 3823, `--env browser` as well — this board’s own note 2), and a full-egress env clears that axis. `sol-env-full-unproven` is presently unreachable code everywhere, kept only for a deliberate future re-pin of `SOL_FULL_EGRESS_CLOUD_SUPPORTED`.
+Rows with an epic come first, A to Z by epic slug, then by step within each epic. Plans with no step follow numbered steps in their epic. Ties and plans with no epic sort by priority → lane (claude, then sol) → id. The Epic cell shows `<epic> · <step>`, the epic slug alone when there is no step, or a blank when there is no epic. `Lane` is the plan's own `execModel:` stamp, not an inference (a legacy `sonnet`/`fable` stamp or none renders as `claude`, plan 4551; 🟣 claude, 🔶 sol). `(full)` on a Cloud cell means the plan needs a Full-egress runner and `(browser)` means it needs verified live headless-Chromium egress — every live drain slot is both since plan 3823, so each is provenance, not a block. **A `sol`-lane plan's `Cloud` cell behaves exactly like a claude row's now (plan 3461, reversing plan 3341's lane refusal)** — `✅ ELIGIBLE` unless the SAME generic reasons that would block any lane apply (`cloudExec: false`, unspecced, blocked-by, operator-gated, claimed). `sol` is lane-agnostic (admitted under the Claude oracle run, since there is no `--lane sol`) and this board reports it once, per `ready-board.mjs`'s own tie-break, so it never double-renders. `queue-drain.mjs` still carries the lane's own environment refusal, `sol-env-trusted` (a permanent block on a trusted/limited-egress cloud env — codex exec cannot reach `api.openai.com` there at all), but **this command can never show it**: Step 1 runs only full-egress views (`--env full` and, since plan 3823, `--env browser` as well — this board’s own note 2), and a full-egress env clears that axis. `sol-env-full-unproven` is presently unreachable code everywhere, kept only for a deliberate future re-pin of `SOL_FULL_EGRESS_CLOUD_SUPPORTED`.
 
 Then lead with one line: "N takeable now (claude X, sol Z); the rest are CLAIMED or blocked for the stated reason." When the operator asks about ONE plan, quote just its row and expand its footnote in plain English.
 

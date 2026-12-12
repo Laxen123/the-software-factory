@@ -35,11 +35,12 @@ import {
   readRemoteRefCommit,
   lsRemoteTimed,
   derivedReadTimeoutMs,
+  gitWithLockRetry,
   COORD_PUSH_TIMEOUT_MS,
 } from './coord-git.mjs';
 import { asIo, isIo, ioFromReader } from './tree-io.mjs';
 import { currentPlanIo, readPlanSnapshot, planStoreWrite } from './plan-store-ref.mjs';
-import { boardViewIo, readIntentClaims } from './board-view.mjs';
+import { boardViewIo } from './board-view.mjs';
 import { formatContents } from './format-transform.mjs';
 import { loadCoordConfig, loadCoordConfigAtOrigin, configDirCandidates } from './coord-config.mjs';
 import {
@@ -62,15 +63,12 @@ import {
   isBatchMemberCell,
   splitBoard,
   withBody,
-  LANDING_STATE,
-  PAUSED_STATE,
 } from './board-lib.mjs';
 
 import { extractPlanRefs } from './board-lib.mjs';
 import {
   refForPlan,
   planIdOf,
-  classifyPushResult,
   nextSessionNumber,
   buildClaimMessage,
   parseClaimMessage,
@@ -107,33 +105,23 @@ import { worktreePathFor } from './cut-worktree.mjs';
 // deliberately avoids pulling in.
 import { buildPlanIdIndex, rowSlugFromIndex } from './plan-id-index.mjs';
 import {
-  newManifestRel,
   batchMdRel,
   stampBatchStatus,
   renderBatchMd,
-  legacyManifestRel,
   BATCHES_DIR_REL,
-  LEGACY_BATCH_MANIFEST_DIR_REL,
-  RESERVED_BATCH_DIRS,
   findRunnableBatchForPlan,
   readArchivedPlanIds,
 } from './batch-paths.mjs';
-// plan 1478: derail releases the member's claim ref through the SAME hardened, F-014-CAS,
-// owner-checked release the batch-train + done-worktree already use — not a re-rolled bare
-// `push :ref`. release-claim.mjs imports readHolder FROM this module, so this is a module
-// cycle; it is safe because neither side CALLS the other at load time (releaseClaim +
-// readHolder are only invoked inside functions, by which point both modules have finished
-// evaluating — ESM live bindings, no top-level use).
+// plan 1478: derail releases the member's claim ref through the SAME hardened, owner-checked
+// release the batch-train + done-worktree already use — not a re-rolled bare `push :ref`.
+// plan 5741 task 1: release-claim.mjs no longer imports from this module (both read the claim
+// through ref-lease.mjs), so this import no longer closes a module cycle.
 import { releaseClaim } from './release-claim.mjs';
 // coord-refs.mjs imports nothing, so importing it here adds no new cross-tree edge.
 import {
   claimIsHeld,
-  claimRefCandidates,
-  legacyClaimRef,
   legacyCoordRef,
   coordRef,
-  buildTombstoneMessage,
-  releaseStrategyFor,
   planIdFromClaimRef,
   CLAIM_PREFIX,
   CLAIM_GLOB,
@@ -175,272 +163,38 @@ function commitBody(mainDir, sha, { gitImpl = git } = {}) {
   return i === -1 ? '' : raw.slice(i + 2);
 }
 
-// plan 3554: the 2026-08-31 drain proved a ref push can land while its transport reports
-// failure. The freshly minted commit is unique, so one read of the exact ref is a total
-// answer; do not fetch, retry, or infer ownership from the push exit code on that path.
-//
-// plan 4087 T2 (S3): this is the ONE read whose failure makes `acquireRef` throw a hard error
-// (the "push failed AND verification failed" branch below) rather than degrade to a plain
-// `lost` — so a single slow round-trip here is what the ledger's `claim-plan-acquire-reports-
-// projected-true-after-rejected-master-push`-adjacent incidents mean by "acquire gives up".
-// ONE retry with a DOUBLED cap before that happens: the ledger's measured GitHub baseline is
-// ~2s, well under even the floor, so a genuine timeout here is very likely transient load, not
-// an unreachable origin (an unreachable origin fails the SAME way on the retry, at 2x the
-// cost — acceptable, since the alternative is failing a claim that would have succeeded).
-function verifyRemoteRef(mainDir, ref, expectedSha, { gitImpl = git } = {}) {
-  let out;
-  try {
-    out = lsRemoteTimed(mainDir, ref, { _git: gitImpl }).trim();
-  } catch (e) {
-    if (e?.code !== 'ETIMEDOUT') throw e;
-    out = lsRemoteTimed(mainDir, ref, {
-      _git: gitImpl,
-      timeout: derivedReadTimeoutMs(mainDir) * 2,
-    }).trim();
-  }
-  for (const line of out.split('\n')) {
-    const fields = line.trim().split(/\s+/u);
-    if (fields.length === 2 && fields[1] === ref) {
-      return { verdict: fields[0] === expectedSha ? 'ours' : 'other', sha: fields[0] };
-    }
-  }
-  return { verdict: 'absent', sha: null };
+// plan 5741 task 1: the claim-ref read, acquire and release verbs live in ref-lease.mjs, the one
+// module that pushes to a claim ref. Re-exported under their historical names so every existing
+// importer (and the move-plan / edit-plan / cut-worktree gates) keeps working unchanged.
+import {
+  acquire,
+  acquireAll,
+  releaseOwn,
+  readHolder,
+  readClaimRefTip,
+  verifyRemoteRef,
+  retryTimedOutReadOnce,
+  heldClaimsMap,
+  batchMembersFromClaims,
+  readLease,
+  CLAIM_SNAPSHOT_REFSPEC,
+} from './ref-lease.mjs';
+export { readHolder, readClaimRefTip, verifyRemoteRef, heldClaimsMap, batchMembersFromClaims };
+export function acquireRef(mainDir, opts) {
+  return acquire(mainDir, opts);
 }
 
-// Acquire the claim ref for `planId` by pushing a unique parentless commit object.
-// Returns { won:true, ref, sha } on success, { won:false, lost:true, ref } when a
-// sibling already holds it. Throws (with the stderr) on a real push failure.
-export function acquireRef(mainDir, { planId, message, gitImpl = git, _reclaim = true }) {
-  const ref = refForPlan(planId);
-  const legacyRef = legacyClaimRef(planId);
-  const commit = commitOnEmptyTree((args, input) => gitImpl(mainDir, args, { input }), {
-    message: message,
-  });
-  try {
-    gitImpl(mainDir, ['push', 'origin', `${commit}:${ref}`], { env: HUSKY0 });
-    // plan 3756 — the one legacy race worth closing. A session running PRE-flip code claims
-    // `refs/claims/<id>` and cannot see our branch-shaped ref at all, so it can never yield
-    // to us; if one took the old ref while we were pushing the new one, both of us would
-    // believe we hold the plan. Re-read, and hand ours straight back if so. One extra
-    // ls-remote on the winning path, and it disappears with the legacy namespace.
-    if (legacyRef !== ref && legacyHolds(mainDir, legacyRef, { gitImpl })) {
-      releaseOwnClaimRef(mainDir, planId, commit, { reason: 'yielded to a legacy claim' });
-      return { won: false, lost: true, ref: legacyRef };
-    }
-    return { won: true, ref, sha: commit };
-  } catch (e) {
-    const stderr = errText(e);
-    const r = classifyPushResult({ ok: false, stderr });
-    // plan 3756 — a non-ff rejection no longer means "someone holds this".
-    //
-    // Release stopped being a delete (the proxy 403s deletes by VERB — probe B6/B7), so a
-    // RELEASED claim is a ref pointing at a tombstone, not an absent ref. The parentless
-    // push above is rejected non-ff against it exactly as it is against a live claim, which
-    // would make every re-claim of a previously-released plan read as lost — the spine would
-    // deadlock on its second use of any plan.
-    //
-    // So on a non-ff we look at what is actually there. A live claim is still a loss. A
-    // tombstone is ours to take, by re-pushing a commit PARENTED on that tip: a fast-forward,
-    // therefore accepted, unless a rival appended first — in which case the tip moved, the
-    // retry is rejected non-ff, and exactly one of us still wins. `_reclaim` stops that
-    // retry recursing more than one level.
-    if (!r.error && _reclaim) {
-      const retry = reclaimOverTombstone(mainDir, { planId, message, gitImpl, ref, legacyRef });
-      if (retry) return retry;
-    }
-    if (!r.error) return { won: false, lost: true, ref };
-    let verification;
-    try {
-      verification = verifyRemoteRef(mainDir, ref, commit, { gitImpl });
-    } catch (verifyError) {
-      throw new Error(
-        `claim-plan: push to ${ref} failed (not a lock contention):\n${stderr}\n` +
-          `claim-plan: verification of ${ref} also failed:\n${errText(verifyError)}`,
-      );
-    }
-    if (verification.verdict === 'ours') {
-      console.error(`WARNING claim-plan: push to ${ref} reported failure but landed: ${stderr}`);
-      return { won: true, ref, sha: commit };
-    }
-    if (verification.verdict === 'other') {
-      console.error(
-        `WARNING claim-plan: push to ${ref} failed and verification found another holder: ${stderr}`,
-      );
-      return { won: false, lost: true, ref };
-    }
-    // 'absent' — the write genuinely did not land. Unconditional so the catch can never
-    // fall through to an implicit `undefined`: a lock acquisition returns a verdict or
-    // throws, never a silent third state (plan 3554).
-    throw new Error(`claim-plan: push to ${ref} failed (not a lock contention):\n${stderr}`);
-  }
-}
-
-// plan 2891 review rounds 2+3: release a claim ref THIS process won, as a compare-and-swap.
-//
-// A bare `push origin :<ref>` deletes whatever origin currently holds. Every rollback path below
-// runs after we won the ref, so "it must still be ours" feels safe — but a ref released by some
-// other cleanup and RE-ACQUIRED by a rival in our window is then silently clobbered, handing two
-// sessions the same plan, which is the one thing the claim ref exists to prevent. Pinning the
-// delete to `claimSha` — the exact claim commit OUR acquire pushed — makes a re-acquired ref
-// refuse the delete instead.
-//
-// ONE helper for all four rollback sites (doAcquire's mint-failure and projection-failure paths,
-// and doAcquireBatch's releaseAll / releaseIfOurs): review round 3 found the lease implemented in
-// the batch closures only, which is exactly the half-fixed state that reads as deliberate.
-// Deliberately NOT release-claim.mjs's `releaseClaim`, which draws the same lease: that module
-// imports `readHolder` from THIS one, so calling into it would close an import cycle.
-//
-// Best-effort by contract: every caller is already unwinding a failure, and a refused lease means
-// someone else owns the ref now — which is the safe outcome, not one to escalate. reconcile-board
-// surfaces a genuine leak.
+// plan 2891 review rounds 2+3: release a claim ref THIS process won, as a compare-and-swap pinned
+// to `claimSha` (the exact claim commit OUR acquire pushed), for the four rollback sites
+// (doAcquire's mint-failure and projection-failure paths, doAcquireBatch's releaseAll /
+// releaseIfOurs). Best-effort by contract: a refused lease means someone else owns the ref now.
 export function releaseOwnClaimRef(mainDir, planId, claimSha, { reason = null } = {}) {
-  const ref = refForPlan(planId);
-  try {
-    if (releaseStrategyFor(ref) === 'delete') {
-      git(mainDir, ['push', `--force-with-lease=${ref}:${claimSha}`, 'origin', `:${ref}`], {
-        env: HUSKY0,
-      });
-      return true;
-    }
-    // plan 3756: the branch-shaped namespace releases by appending a tombstone, because the
-    // proxy 403s deletes outright. The lease is preserved in a different shape — the
-    // tombstone's PARENT is the exact claim commit we pushed, so the push is a fast-forward
-    // only while origin still points at ours. A rival who re-acquired in our window moved
-    // the tip, our push is rejected non-ff, and we correctly report failure instead of
-    // clobbering their claim — the same property `--force-with-lease` gave the delete.
-    const msg = buildTombstoneMessage({
-      planId: planIdOf(planId),
-      sessionUuid: coordinationSessionId() || 'unknown', // plan 5364: host-neutral owner id
-      host: hostname(),
-      iso: new Date().toISOString(),
-      reason,
-    });
-    const tomb = commitOnEmptyTree((args, input) => git(mainDir, args, { input }), {
-      parent: claimSha,
-      message: msg,
-    });
-    git(mainDir, ['push', 'origin', `${tomb}:${ref}`], { env: HUSKY0 });
-    return true;
-  } catch {
-    return false;
-  }
+  return releaseOwn(mainDir, { planId, expectedSha: claimSha, reason });
 }
 
-// plan 3756: the non-ff retry described in `acquireRef`. Returns a verdict when it could
-// establish one, or null to let the caller fall back to the ordinary "lost".
-//
-// Every failure mode here resolves to null, i.e. to LOST. That is the safe direction for a
-// mutex — refusing a claim we might have been able to take costs one drain cycle, while
-// handing out a second claim on a held plan is the one outcome the ref exists to prevent —
-// and it keeps an injected test git that cannot serve the extra reads from turning a
-// deliberate loss into an exception.
-function reclaimOverTombstone(mainDir, { planId, message, gitImpl, ref, legacyRef }) {
-  let tip;
-  try {
-    tip = readClaimRefTip(mainDir, planId, { gitImpl });
-  } catch {
-    return null;
-  }
-  // Not a tombstone on OUR ref → a live holder, or a legacy ref we must not chain onto.
-  if (!tip || tip.ref !== ref || claimIsHeld(tip.body)) return null;
-  try {
-    const commit = commitOnEmptyTree((args, input) => gitImpl(mainDir, args, { input }), {
-      parent: tip.sha,
-      message: message,
-    });
-    gitImpl(mainDir, ['push', 'origin', `${commit}:${ref}`], { env: HUSKY0 });
-    if (legacyRef !== ref && legacyHolds(mainDir, legacyRef, { gitImpl })) {
-      releaseOwnClaimRef(mainDir, planId, commit, { reason: 'yielded to a legacy claim' });
-      return { won: false, lost: true, ref: legacyRef };
-    }
-    return { won: true, ref, sha: commit };
-  } catch {
-    return null; // a rival appended first (or the retry failed) — lost, per above
-  }
-}
-
-// plan 3756: every plan currently HELD on origin, as { '<id>': { sha, ref, body } }.
-//
-// The sweep readers (reconcile-board, the boards, wake-stalls) used to answer "who is holding
-// what?" from `ls-remote` alone, because a claim ref EXISTING was the same statement as a plan
-// being held. Under tombstone release that stopped being true, and `ls-remote` reports only
-// names and shas — it cannot tell a live claim from a released one. Every one of those readers
-// would report released plans as claimed, which in the boards' case means an operator staring
-// at plans nobody is working.
-//
-// So this resolves the tips, in ONE extra network call for the whole namespace rather than a
-// fetch per ref: mirror the claim namespace into a private remote-tracking snapshot, then read
-// every subject locally with a single `for-each-ref`. (The legacy `refs/claims/*` read that used
-// to follow was retired in plan 5364: origin holds none.)
-//
-// `subject` is git's FOLDED one-line rendering of the claim commit, not its body — enough to
-// tell held from released, but not to parse the holder's session/host/iso off. A caller that
-// needs those reads the one ref it cares about through `readHolder`/`readClaimRefTip`; making
-// this sweep return full bodies would cost a cat-file per ref and undo the point of it.
-//
-// The snapshot refs are `refs/remotes/claim-snapshot/*`, deliberately not under
-// `refs/remotes/origin/` — a sweep must never disturb the tracking refs real branch tooling
-// reads, and `--prune` here would then be dangerous rather than merely tidy.
-const CLAIM_SNAPSHOT_PREFIX = 'refs/remotes/claim-snapshot/';
-export function heldClaimsMap(
-  mainDir,
-  { _git = git, includeReleased = false, includePayload = false } = {},
-) {
-  const held = {};
-  try {
-    _git(
-      mainDir,
-      ['fetch', '--quiet', '--prune', 'origin', `+${CLAIM_PREFIX}*:${CLAIM_SNAPSHOT_PREFIX}*`],
-      // plan 4087 T2: capped like every other claim read, at the ONE derived cap (see
-      // derivedReadTimeoutMs's own header) — these callers are reporters and guards, and an
-      // unreachable origin must fail fast rather than hang a board render.
-      { timeout: derivedReadTimeoutMs(mainDir) },
-    );
-    if (includePayload) {
-      // Board consumers need host/session identity and tombstones from the SAME tip.
-      // One Git read supplies immutable messages and ids, with no per-plan ref re-probe.
-      const out = _git(mainDir, [
-        'for-each-ref',
-        '--format=%(refname)%00%(objectname)%00%(contents)%1e',
-        CLAIM_SNAPSHOT_PREFIX,
-      ]);
-      for (const row of String(out)
-        .split('\x1e')
-        .map((s) => s.trim())
-        .filter(Boolean)) {
-        const [snapRef, sha, body] = row.split('\0');
-        const holder = parseClaimMessage(body);
-        if (!holder || snapRef !== CLAIM_SNAPSHOT_PREFIX + holder.planId)
-          throw new Error(`unreadable claim record at ${sha}`);
-        if (!includeReleased && holder.released) continue;
-        held[holder.planId] = { ...holder, sha, ref: refForPlan(holder.planId) };
-      }
-      return held;
-    }
-    const out = _git(mainDir, [
-      'for-each-ref',
-      '--format=%(refname)%09%(objectname)%09%(contents:subject)',
-      `${CLAIM_SNAPSHOT_PREFIX}*`,
-    ]);
-    for (const line of String(out).split('\n')) {
-      const [snapRef, sha, subject = ''] = line.trim().split('\t');
-      if (!snapRef || !sha) continue;
-      const id = planIdFromClaimRef(
-        `${CLAIM_PREFIX}${snapRef.slice(CLAIM_SNAPSHOT_PREFIX.length)}`,
-      );
-      if (!id) continue;
-      if (!claimIsHeld(subject)) continue; // a tombstone: the ref is there, the lock is not
-      held[id] = { sha, ref: `${CLAIM_PREFIX}${id}`, subject };
-    }
-  } catch (e) {
-    // plan 3756 review: do NOT swallow this. Falling through would return an empty map,
-    // and every caller reads a missing id as "this plan is FREE" — the unsafe
-    // direction, which is how you get two sessions on one plan or a claimed branch deleted. An
-    // unreadable origin is an ERROR, and each caller decides how to degrade safely.
-    throw new Error(`claim-plan: could not read the claim namespace from origin: ${e.message}`);
-  }
-  return held;
-}
+// plan 5741 task 4: heldClaimsMap (the bulk claim read) moved to ref-lease.mjs, the one claim
+// reader, so the land spine can read batch membership off the claims without importing this
+// module. Re-exported above under its historical name.
 
 // plan 3756: the garbage chore the tombstone design requires.
 //
@@ -454,39 +208,206 @@ export function heldClaimsMap(
 //
 // Only refs whose tip is a tombstone are eligible. A live claim is never touched, so running
 // this while sessions are working is safe; the worst case is that it deletes nothing.
+//
+// plan 6155: reading ~1,700 claim tips one at a time (an ls-remote, a fetch and a cat-file each)
+// ran past 28 minutes on 2026-11-14, and deleting one ref per push was hours more. The tips are now
+// read in one fetch plus one `for-each-ref` (`readClaimTipBodies`), falling back to the old
+// per-ref read only if that batch fails; the deletes go out in leased chunks (`pushLeasedDeletes`).
+// Same rule both ways: a tip that cannot be read is left alone, and a held claim is never a candidate.
 export function gcReleasedClaimRefs(mainDir, { apply = false, _git = git } = {}) {
   const ls = _git(mainDir, ['ls-remote', 'origin', CLAIM_GLOB]);
-  const candidates = [];
+  const entries = [];
   for (const line of String(ls).split('\n')) {
     const [sha, ref] = line.trim().split(/\s+/u);
     if (!sha || !ref) continue;
     const id = planIdFromClaimRef(ref);
     if (!id) continue;
-    let tip;
+    entries.push({ planId: id, ref, sha });
+  }
+  let bodies = null;
+  if (entries.length > 0) {
     try {
-      tip = readRemoteRefCommit(mainDir, ref);
+      bodies = readClaimTipBodies(
+        mainDir,
+        entries.map((e) => e.sha),
+        { _git },
+      );
     } catch {
-      continue; // unreadable: leave it alone rather than delete something we cannot classify
+      bodies = null; // the batch could not run: read each tip the old way below
+    }
+  }
+  const candidates = [];
+  for (const e of entries) {
+    let tip;
+    if (bodies) {
+      const body = bodies.get(e.sha.toLowerCase());
+      // Not in the batch output (moved since the ls-remote, or not fetched): unreadable, left alone.
+      tip = body === undefined ? null : { sha: e.sha, body };
+    } else {
+      try {
+        tip = readRemoteRefCommit(mainDir, e.ref);
+      } catch {
+        continue; // unreadable: leave it alone rather than delete something we cannot classify
+      }
     }
     if (!tip || claimIsHeld(tip.body)) continue;
-    candidates.push({ planId: id, ref, sha: tip.sha });
+    candidates.push({ planId: e.planId, ref: e.ref, sha: tip.sha });
   }
   if (!apply) return { reaped: [], candidates, applied: false };
+  // Leased to the tombstone sha we just read: a plan RE-claimed between the read and this
+  // delete has moved the tip, and must not lose its live claim to a stale GC pass.
+  const { reaped, failed } = pushLeasedDeletes(mainDir, 'origin', candidates, { _git });
+  return { reaped, failed, candidates, applied: true };
+}
+
+// plan 6155: the claim-sweep's batched tip read. It reuses the claim snapshot `heldClaimsMap`
+// already keeps (ref-lease.mjs, `CLAIM_SNAPSHOT_REFSPEC`): one fetch of the whole claims namespace
+// into that private namespace, never into `refs/remotes/origin/`, then one `for-each-ref` for every
+// tip's message. Returns Map<lower-case sha, commit message> for the ids in `shas` that the
+// snapshot holds at that same sha; a ref that moved since the caller's ls-remote is absent, so it
+// counts as unreadable and is left alone. Throws if either git call fails, so the caller can fall
+// back to the per-ref read.
+export function readClaimTipBodies(mainDir, shas, { _git = git } = {}) {
+  const wanted = new Set(shas.map((s) => String(s).toLowerCase()));
+  const bodies = new Map();
+  if (wanted.size === 0) return bodies;
+  const snapshotPrefix = CLAIM_SNAPSHOT_REFSPEC.split(':')[1].replace(/\*$/u, '');
+  gitWithLockRetry(mainDir, ['fetch', '--quiet', '--prune', 'origin', CLAIM_SNAPSHOT_REFSPEC], {
+    _git,
+    timeout: derivedReadTimeoutMs(mainDir),
+  });
+  const out = _git(mainDir, [
+    'for-each-ref',
+    '--format=%(objectname)%00%(contents)%1e',
+    snapshotPrefix,
+  ]);
+  for (const row of String(out).split('\x1e')) {
+    const [rawSha, body = ''] = row.replace(/^\s+/u, '').split('\0');
+    const sha = String(rawSha ?? '').toLowerCase();
+    if (sha && wanted.has(sha)) bodies.set(sha, body);
+  }
+  return bodies;
+}
+
+// plan 6155: one size for every leased delete chunk. Per ref a chunk carries a lease argument
+// (`--force-with-lease=` + ref + `:` + 40-hex sha, 100 characters for a 40-character probe ref
+// `refs/heads/coord/probes/zzz-<12 hex>`) and a delete argument (41 characters), so 100 refs make a
+// command line of about 14,100 characters, under the 32,767-character limit Windows puts on a
+// process command line (lpCommandLine,
+// https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw).
+// It turned the 5,272-ref backlog measured on 2026-11-14 into 53 pushes instead of 5,272.
+export const GC_DELETE_CHUNK = 100;
+
+// plan 6155: delete `candidates` ({ ref, sha, … }) on `remote` in chunks, each ref leased to its own
+// observed sha. A chunk push is NOT atomic on purpose: one stale lease must not fail its neighbours.
+// `--porcelain` names each ref's outcome. A ref whose line is missing (or a chunk whose output cannot
+// be read at all) is settled by ONE `ls-remote` of those refs first (review finding 5f03ce/0cf511):
+// a ref already gone counts as reaped (the push may have landed before its reply was lost), a ref
+// still at the sha we read is retried alone, as the pre-6155 one-push-per-ref path did, and a ref
+// that moved is a failure, never retried. If that ls-remote fails too (the remote is unreachable),
+// the refs are failures for this run rather than thousands of one-ref pushes into an outage; the
+// next daily sweep tries again. Returns { reaped, failed }.
+export function pushLeasedDeletes(
+  mainDir,
+  remote,
+  candidates,
+  { _git = git, chunkSize = GC_DELETE_CHUNK } = {},
+) {
   const reaped = [];
   const failed = [];
-  for (const c of candidates) {
+  const deleteOne = (c) => {
     try {
-      // Leased to the tombstone sha we just read: a plan RE-claimed between the read and this
-      // delete has moved the tip, and must not lose its live claim to a stale GC pass.
-      _git(mainDir, ['push', `--force-with-lease=${c.ref}:${c.sha}`, 'origin', `:${c.ref}`], {
+      _git(mainDir, ['push', `--force-with-lease=${c.ref}:${c.sha}`, remote, `:${c.ref}`], {
         env: HUSKY0,
       });
       reaped.push(c);
     } catch (e) {
       failed.push({ ...c, error: `${e.message}`.split('\n')[0] });
     }
+  };
+  for (let i = 0; i < candidates.length; i += chunkSize) {
+    const chunk = candidates.slice(i, i + chunkSize);
+    let out;
+    let pushError = null;
+    try {
+      out = _git(
+        mainDir,
+        [
+          'push',
+          '--porcelain',
+          ...chunk.map((c) => `--force-with-lease=${c.ref}:${c.sha}`),
+          remote,
+          ...chunk.map((c) => `:${c.ref}`),
+        ],
+        { env: HUSKY0 },
+      );
+    } catch (e) {
+      // A rejected ref makes the whole push exit non-zero; its stdout still carries every line.
+      out = e?.stdout;
+      pushError = `${e?.message ?? e}`.split('\n')[0];
+    }
+    const outcome = parsePorcelainDeletes(out);
+    const unknown = [];
+    const rejected = [];
+    for (const c of chunk) {
+      const o = outcome.get(c.ref);
+      if (!o) unknown.push(c);
+      else if (o.flag === '-') reaped.push(c);
+      else rejected.push({ ...c, error: o.summary || 'rejected' });
+    }
+    if (unknown.length === 0 && rejected.length === 0) continue;
+    let live;
+    try {
+      live = new Map();
+      const ls = _git(mainDir, [
+        'ls-remote',
+        remote,
+        ...[...unknown, ...rejected].map((c) => c.ref),
+      ]);
+      for (const line of String(ls).split('\n')) {
+        const [sha, ref] = line.trim().split(/\s+/u);
+        if (sha && ref) live.set(ref, sha.toLowerCase());
+      }
+    } catch (e) {
+      const why = `${e?.message ?? e}`.split('\n')[0];
+      for (const c of unknown)
+        failed.push({ ...c, error: `push reply unreadable (${pushError ?? 'no output'}); ${why}` });
+      failed.push(...rejected);
+      continue;
+    }
+    // review finding b97c2d: a rejected delete (e.g. `[rejected] (stale info)`) whose ref is gone
+    // anyway was removed by someone else, so it counts as reaped. One still on the remote stays a
+    // failure with its own reason and is NOT retried alone: on a box whose pushes may not delete,
+    // every ref is rejected, and a per-ref retry would be a hundred more refused pushes per chunk.
+    for (const c of rejected) {
+      const { error: _error, ...candidate } = c;
+      if (live.has(c.ref)) failed.push(c);
+      else reaped.push(candidate);
+    }
+    for (const c of unknown) {
+      const now = live.get(c.ref);
+      if (now === undefined)
+        reaped.push(c); // already gone: the chunk push landed it
+      else if (now === String(c.sha).toLowerCase()) deleteOne(c);
+      else failed.push({ ...c, error: 'moved since the sweep read it; left alone' });
+    }
   }
-  return { reaped, failed, candidates, applied: true };
+  return { reaped, failed };
+}
+
+// `git push --porcelain` prints one `<flag>\t<from>:<to>\t<summary>` line per ref; `-` is a
+// successful delete, `!` a rejection. Returns Map<to-ref, { flag, summary }>.
+function parsePorcelainDeletes(out) {
+  const map = new Map();
+  const text = Buffer.isBuffer(out) ? out.toString('utf8') : String(out ?? '');
+  for (const line of text.split('\n')) {
+    const parts = line.replace(/\r$/u, '').split('\t');
+    if (parts.length < 3 || parts[0].length !== 1) continue;
+    const to = parts[1].slice(parts[1].lastIndexOf(':') + 1);
+    if (!to.startsWith('refs/')) continue;
+    map.set(to, { flag: parts[0], summary: parts.slice(2).join('\t').trim() });
+  }
+  return map;
 }
 
 // plan 3812: the sibling garbage chore for the project-side coordination probe's throwaway namespace
@@ -513,85 +434,8 @@ export function gcProbeRefs(mainDir, { apply = false, remote = 'origin', _git = 
     candidates.push({ ref, sha });
   }
   if (!apply) return { reaped: [], candidates, applied: false };
-  const reaped = [];
-  const failed = [];
-  for (const c of candidates) {
-    try {
-      _git(mainDir, ['push', `--force-with-lease=${c.ref}:${c.sha}`, remote, `:${c.ref}`], {
-        env: HUSKY0,
-      });
-      reaped.push(c);
-    } catch (e) {
-      failed.push({ ...c, error: `${e.message}`.split('\n')[0] });
-    }
-  }
+  const { reaped, failed } = pushLeasedDeletes(mainDir, remote, candidates, { _git });
   return { reaped, failed, candidates, applied: true };
-}
-
-// plan 3756: the tip of a plan's claim ref, tombstone or not, plus the
-// ref it was found on. The unfiltered twin of `readHolder` below — for the readers that
-// deliberately want to see a RELEASED claim (the reap chore; reconcile-board's orphan
-// report, which would otherwise invite an operator to force-release a ref nobody holds).
-export function readClaimRefTip(mainDir, planId, { gitImpl } = {}) {
-  const read = gitImpl
-    ? (ref) => readRemoteRefCommitWith(mainDir, ref, gitImpl)
-    : (ref) => readRemoteRefCommit(mainDir, ref);
-  for (const ref of claimRefCandidates(planId)) {
-    const h = read(ref);
-    if (h) return { ...h, ref };
-  }
-  return null;
-}
-
-// Is a pre-flip `refs/claims/<id>` currently HELD? Legacy refs are released by DELETE, so
-// existence is holding — no tombstone can appear there.
-function legacyHolds(mainDir, legacyRef, { gitImpl = git } = {}) {
-  try {
-    return gitImpl(mainDir, ['ls-remote', 'origin', legacyRef]).trim().length > 0;
-  } catch {
-    // Unreachable origin: assume held. The safe direction is refusing a claim, never
-    // handing out a second one.
-    return true;
-  }
-}
-
-// The `readRemoteRefCommit` shape against an injected git (the test seam acquireRef uses).
-function readRemoteRefCommitWith(mainDir, ref, gitImpl) {
-  const ls = gitImpl(mainDir, ['ls-remote', 'origin', ref]).trim();
-  if (!ls) return null;
-  const sha = ls.split('\t')[0];
-  try {
-    gitImpl(mainDir, ['fetch', '--quiet', 'origin', ref], { env: HUSKY0 });
-    const raw = gitImpl(mainDir, ['cat-file', 'commit', sha]);
-    const i = raw.indexOf('\n\n');
-    return { sha, body: i === -1 ? '' : raw.slice(i + 2) };
-  } catch (e) {
-    if (!gitImpl(mainDir, ['ls-remote', 'origin', ref]).trim()) return null; // released mid-read
-    throw e;
-  }
-}
-
-// Read the current holder of a plan's claim ref (for "taken by…" reporting). null
-// if unheld. Delegates to the shared ref-CAS read plumbing (coord-git, plan 1915) —
-// which also tolerates the ref vanishing between the ls-remote and the fetch.
-// plan 3756: this is the seam that keeps the tombstone from leaking into every reader.
-//
-// Across the spine, "readHolder returned non-null" IS "the plan is held" — claimStatus,
-// releaseClaim, the edit-plan/move-plan claimed-by-another gates, cut-worktree --adopt,
-// post-checkout-claim-guard. Under tombstone release the ref still EXISTS after a release,
-// so answering from existence alone would report every released plan as claimed and nothing
-// would ever be claimable twice. Filtering HERE makes all of those sites correct unchanged,
-// and makes it impossible to half-apply the rule across the spine.
-//
-// (Plan 5364: it no longer walks the pre-flip `refs/claims/<id>` namespace; origin holds none.)
-export function readHolder(mainDir, planId) {
-  for (const ref of claimRefCandidates(planId)) {
-    const h = readRemoteRefCommit(mainDir, ref);
-    if (!h) continue;
-    if (!claimIsHeld(h.body)) continue; // a tombstone means released, i.e. NOT held
-    return { ...h, ref };
-  }
-  return null;
 }
 
 // plan 958: read-only `status` reporter for refs/claims/<id>. Does NOT contend for
@@ -615,7 +459,7 @@ export function planStatus(
   if (!holder) {
     // The ref EXISTS (so the plan is held), but the claim commit body is malformed or a
     // pre-format object: report held with an unknown holder rather than throw.
-    return { planId: id, held: true, holder: null, youAreHolder: false, ref: h.ref };
+    return { planId: id, held: true, holder: null, youAreHolder: false, ref: h.ref, sha: h.sha };
   }
   const t = holder.iso ? Date.parse(holder.iso) : NaN;
   const ageSec = Number.isNaN(t) ? null : Math.max(0, Math.round((now.getTime() - t) / 1000));
@@ -623,8 +467,11 @@ export function planStatus(
   return {
     planId: id,
     held: true,
+    sha: h.sha,
     holder: { sessionUuid: holder.sessionUuid, host: holder.host, iso: holder.iso, ageSec },
     youAreHolder,
+    // plan 5741 task 4: the claim's typed state (state / batch / handoff), off the same tip read.
+    fields: holder.fields ?? {},
     // plan 3973 review round 4: the namespace the claim was actually found in, carried on
     // the SAME read that decided held/youAreHolder so no caller needs a second readHolder.
     ref: h.ref,
@@ -692,13 +539,15 @@ export function mintSessionNumber(mainDir, { maxAttempts = 8, gitImpl = git } = 
     // plan 4087 review follow-up (finding 1ifpgdv): this was a hand-rolled
     // `gitImpl(..., ['ls-remote', ...])` with no timeout, the same gap T2 already closed a few
     // lines below for the legacy-counter read — routed through the ONE bounded seam instead.
-    const ls = lsRemoteTimed(mainDir, COUNTER_REF, { _git: gitImpl }).trim();
+    const ls = retryTimedOutReadOnce(mainDir, `git ls-remote origin ${COUNTER_REF}`, (timeout) =>
+      lsRemoteTimed(mainDir, COUNTER_REF, { _git: gitImpl, timeout }),
+    ).trim();
     const oldSha = ls ? ls.split('\t')[0] : null;
     let oldMsg = null;
     if (oldSha) {
-      gitImpl(mainDir, ['fetch', '--quiet', 'origin', COUNTER_REF], {
-        timeout: derivedReadTimeoutMs(mainDir),
-      });
+      retryTimedOutReadOnce(mainDir, `git fetch origin ${COUNTER_REF}`, (timeout) =>
+        gitImpl(mainDir, ['fetch', '--quiet', 'origin', COUNTER_REF], { timeout }),
+      );
       oldMsg = commitBody(mainDir, oldSha, { gitImpl });
     }
     // plan 3756 SEED + review round 3: take the MAX of the two counters on EVERY mint, not only
@@ -711,14 +560,18 @@ export function mintSessionNumber(mainDir, { maxAttempts = 8, gitImpl = git } = 
     // below covers the other. Best-effort: an unreadable legacy ref just means no seed.
     let legacyMsg = null;
     // plan 4087 T2: routed through lsRemoteTimed, same fix as mirrorLegacyCounter above.
-    const legacyLs = lsRemoteTimed(mainDir, LEGACY_COUNTER_REF, { _git: gitImpl }).trim();
+    const legacyLs = retryTimedOutReadOnce(
+      mainDir,
+      `git ls-remote origin ${LEGACY_COUNTER_REF}`,
+      (timeout) => lsRemoteTimed(mainDir, LEGACY_COUNTER_REF, { _git: gitImpl, timeout }),
+    ).trim();
     if (legacyLs) {
       // Present but unreadable is NOT the same as absent, and must not be swallowed: reading it
       // as absent would mint from the lower floor and reissue a number the retired counter has
       // already handed out. Same fail-closed posture as heldClaimsMap.
-      gitImpl(mainDir, ['fetch', '--quiet', 'origin', LEGACY_COUNTER_REF], {
-        timeout: derivedReadTimeoutMs(mainDir),
-      });
+      retryTimedOutReadOnce(mainDir, `git fetch origin ${LEGACY_COUNTER_REF}`, (timeout) =>
+        gitImpl(mainDir, ['fetch', '--quiet', 'origin', LEGACY_COUNTER_REF], { timeout }),
+      );
       legacyMsg = commitBody(mainDir, legacyLs.split('\t')[0], { gitImpl });
     }
     const n = Math.max(nextSessionNumber(oldMsg), nextSessionNumber(legacyMsg));
@@ -1314,13 +1167,13 @@ function readRequired(io, rel) {
 //     spec-pass ruled on, and the ruling is option 1: key the exemption on the `batch=` marker
 //     `boardBatchPlanClaimCell` already stamps into the claim cell, NOT on a claim-ref read
 //     (which would drag ref I/O into projectClaim, deliberately a pure content transform).
-//   - MID-LAND (🟢 LANDING): that row is the cross-session land mutex `landingRows` probes.
-//     Overwriting its state cell would drop the marker a sibling's overlapping-shard preflight
-//     checks and let a conflicting 🟥 land start unseen — the same failure board.mjs's
-//     set-state guard refuses to risk. A row in the merge window is by definition not a dead
-//     holder's leftover.
-// Both exemptions keep the pre-2394 behaviour for their rows (reported, demoted by hand), so
-// every judgement call here fails toward doing LESS.
+// The exemption keeps the pre-2394 behaviour for its rows (reported, demoted by hand), so the
+// judgement call here fails toward doing LESS.
+//
+// plan 5741 task 4: a row no longer carries a session state (the claim does, ref-lease
+// setClaimState), so the old MID-LAND exemption is gone: a dead holder's LANDING was a `state`
+// on ITS claim and ended with that claim at the takeover. "Demote" now means the superseded
+// row's resume cell says so; its State cell is not written.
 //
 // plan 2512: the Lines-level core of classifyTakeoverRows below, taking an ALREADY-SPLIT
 // board body line array — added so `applyMutations` (below) can classify against the SAME
@@ -1336,8 +1189,6 @@ export function classifyTakeoverRowsLines(lines, { planId, slug }) {
     if (row.slug === slug) continue; // our own row — upserted, not demoted
     if (isBatchMemberCell(row.planClaim)) {
       kept.push({ slug: row.slug, reason: 'batch-member' });
-    } else if (row.state === LANDING_STATE) {
-      kept.push({ slug: row.slug, reason: 'landing' });
     } else {
       demote.push(row.slug);
     }
@@ -1430,8 +1281,6 @@ export function projectClaim(
   // plan 2394: reassigned WHOLESALE (never appended to) on every mutate attempt — a lease
   // rejection re-runs the projection against a newer board, so an accumulating value would
   // report rows the published commit never touched.
-  // Pin lazily on the first demotion; fresh-base replays reuse this observation.
-  let intentClaims;
   let result;
   // plan 989: project the ENTIRE claim — body Status flip + folder move (ready|waiting →
   // in-progress) + INDEX regen + board ACTIVE row + session-entry stub — as ONE atomic commit. This
@@ -1595,21 +1444,14 @@ export function projectClaim(
           resume: '—',
         });
         if (classified.demote.length) {
-          intentClaims ??= readIntentClaims(mainDir);
           // Tolerant multi-row update (board-lib.updateRowsLines): the slugs come from the very
           // content being written, so absence is unreachable here — but a tolerant call keeps a
           // newer-tip replay from ever aborting a whole claim over one row a sibling removed
           // between attempts. The claim cell is left ALONE: it still points at the plan, which
           // has not moved, and rewriting it would risk poisoning the row for lint-board.
-          updateRowsLines(
-            lines,
-            classified.demote,
-            {
-              state: PAUSED_STATE,
-              resume: takeoverSupersededResume(slug, date),
-            },
-            { intentClaims },
-          );
+          updateRowsLines(lines, classified.demote, {
+            resume: takeoverSupersededResume(slug, date),
+          });
         }
       });
       changes[boardRel] = boardNext;
@@ -1630,7 +1472,7 @@ export function projectClaim(
 // plan 1364 Ship 1: project a WON BATCH claim as ONE atomic commit — the batch analogue
 // of projectClaim above. Same shape (one coordWrite, build + PRE-VALIDATE every member
 // before anything is returned, one commit) but fans the body-flip/move/board-row step out over
-// every member, while the INDEX regen + session-entry stub + batch manifest happen ONCE for the
+// every member, while the INDEX regen + session-entry stub + batch.md happen ONCE for the
 // whole batch. Returns [{ planId, dstRel }] in the same order as `planIds`.
 export function projectBatchClaim(
   mainDir,
@@ -1655,24 +1497,11 @@ export function projectBatchClaim(
   const provenance = normalizeExecutorProvenance({ modelId, dispatchMode });
   const touched = `${date} ${new Date().toISOString().slice(11, 16)}`;
   const boardRel = cfg.paths.boardFile;
-  // plan 1467: the manifest lands in the batch FOLDER (was docs/handoff/batches/<slug>.json),
-  // alongside batch.md. The folder's batch.md is STAMPED status: claimed (a pre-existing roster
-  // entry) or CREATED at claim (an ad-hoc batch with no roster row) — replacing the old
-  // "claiming session hand-deletes its proposed.md row" maintenance contract.
-  const manifestRel = newManifestRel(slug);
+  // plan 1467: the folder's batch.md is STAMPED status: claimed (a pre-existing roster entry) or
+  // CREATED at claim (an ad-hoc batch with no roster row). plan 5741 task 4: no manifest file is
+  // written any more — each member's claim commit records `batch=<slug>`, and the members are
+  // read off the claims (ref-lease batchMembersFromClaims).
   const batchMdRelPath = batchMdRel(slug);
-  const manifestContent =
-    JSON.stringify(
-      {
-        slug,
-        sessionNum,
-        host,
-        created: new Date().toISOString(),
-        members: planIds.map(String),
-      },
-      null,
-      2,
-    ) + '\n';
   const message =
     `chore(claim): project batch ${slug} (session ${sessionNum}) — ${planIds.length} members: ` +
     `${planIds.join(', ')} [ref-CAS batch]`;
@@ -1810,19 +1639,6 @@ export function projectBatchClaim(
       changes[boardRel] = boardContent;
       // 3. ONE session-entry stub for the whole batch.
       changes[entryRel] = stub;
-      // 4. the batch manifest (write-once — the manifest basename IS the batch slug).
-      const priorManifest = resumeEntryRel ? io.read(manifestRel) : null;
-      if (priorManifest !== null) {
-        const parsed = JSON.parse(priorManifest);
-        if (
-          parsed.slug !== slug ||
-          parsed.sessionNum !== sessionNum ||
-          JSON.stringify(parsed.members) !== JSON.stringify(planIds.map(String))
-        ) {
-          throw new Error(`claim-plan: partial batch manifest changed: ${manifestRel}`);
-        }
-      }
-      changes[manifestRel] = priorManifest ?? manifestContent;
       // 5. batch.md status: claimed (plan 1467). A pre-existing roster entry is STAMPED in place
       // (lane/members/theme preserved); an ad-hoc batch with no folder gets one synthesized. Read
       // from the tip each attempt.
@@ -2228,18 +2044,20 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
   // claim now covers. Best-effort (the claim is already won and projected): a failure only
   // leaves the old binding, which the guard's deny text now names `--resume` for.
   let ownerRebind = null;
-  if (resumed) {
+  {
     try {
-      ownerRebind = (deps.rebindWorktreeOwner || rebindWorktreeOwnerOnTakeover)(mainDir, slug);
+      ownerRebind = (deps.rebindWorktreeOwner || rebindWorktreeOwnerOnTakeover)(mainDir, slug, {
+        holder: sessionUuid,
+      });
       if (ownerRebind?.action === 'rebound') {
         process.stderr.write(
-          `claim-plan: takeover — unbound ${worktreePathFor(slug)}/.owner from the prior ` +
+          `claim-plan: unbound ${worktreePathFor(slug)}/.owner from the prior ` +
             `holder (${String(ownerRebind.previous).slice(0, 8)}); your first write re-binds it.\n`,
         );
       }
     } catch (e) {
       process.stderr.write(
-        `claim-plan: WARNING — takeover could not rebind ${worktreePathFor(slug)}/.owner ` +
+        `claim-plan: WARNING — could not rebind ${worktreePathFor(slug)}/.owner ` +
           `(the prior holder's binding stays; worktree-owner-guard may deny writes): ${e.message || e}\n`,
       );
     }
@@ -2262,9 +2080,15 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
  * name for every runtime (Claude / Codex / Grok identities differ — coord-session-id.mjs), while
  * a null binding is exactly the state cut-worktree leaves for the first writer. The prior holder
  * is kept as `takenOverFrom` (cut-worktree's `--adopt` provenance key).
- * @returns {{action:'absent'|'unbound'|'rebound', previous?:string}}
+ * plan 6924: called on EVERY won projected acquire (not only `--resume`); `holder` is the claim's
+ * session and a binding already equal to it returns `self` without a write.
+ * @returns {{action:'absent'|'unbound'|'rebound'|'self', previous?:string}}
  */
-export function rebindWorktreeOwnerOnTakeover(mainDir, slug, { now = () => new Date() } = {}) {
+export function rebindWorktreeOwnerOnTakeover(
+  mainDir,
+  slug,
+  { now = () => new Date(), holder = null } = {},
+) {
   const ownerAbs = join(mainDir, worktreePathFor(slug), '.owner');
   if (!existsSync(ownerAbs)) return { action: 'absent' };
   let owner = {};
@@ -2275,6 +2099,8 @@ export function rebindWorktreeOwnerOnTakeover(mainDir, slug, { now = () => new D
   }
   const previous = owner && owner.sessionUuid != null ? String(owner.sessionUuid) : null;
   if (previous === null) return { action: 'unbound' };
+  // plan 6924: the bound session IS the new holder — nothing to hand over, write nothing.
+  if (holder != null && previous === String(holder)) return { action: 'self' };
   const next = {
     ...owner,
     sessionUuid: null,
@@ -2295,7 +2121,8 @@ export function rebindWorktreeOwnerOnTakeover(mainDir, slug, { now = () => new D
 // batch analogue of doAcquire's per-step rollback symmetry.
 export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
   const mint = deps.mintSessionNumber || mintSessionNumber;
-  const acquire = deps.acquireRef || acquireRef;
+  // plan 5741 task 3 (S3): every member is claimed in ONE ref-lease push (`git push --atomic`).
+  const acquireMembers = deps.acquireAll || acquireAll;
   const readH = deps.readHolder || readHolder;
   const project = deps.projectBatchClaim || projectBatchClaim;
 
@@ -2406,9 +2233,8 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
   // other cleanup and RE-ACQUIRED by a rival in our window was silently clobbered — handing two
   // sessions the same plan, which is the one thing the claim ref exists to prevent.
   //
-  // Deliberately NOT release-claim.mjs's `releaseClaim` (which draws the same lease): that module
-  // imports `readHolder` from THIS one, so calling into it would close an import cycle. The lease
-  // is one argument; the cycle would be structural.
+  // plan 5741 task 1: the lease is ref-lease.mjs's `releaseExpected` (via `releaseOwnClaimRef`),
+  // the same primitive release-claim.mjs uses.
   const releaseAll = (won) => {
     for (const w of won) {
       // `w.sha` is the claim commit our own acquire pushed — the only sha we may delete.
@@ -2418,10 +2244,9 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
 
   const sessionUuid = coordinationSessionId() || randomUUID();
 
-  // plan 2891 T5 item (3), review round 1: the member we are MID-ACQUIRE on is not in `won` —
-  // acquireRef reports a win only after its push call RETURNS, so a throw can still leave behind
-  // a ref the remote already applied (a connection dropped after the server accepted the update
-  // but before git could read the status). releaseAll above cannot know about that one.
+  // plan 2891 T5 item (3), review round 1: a THROWN acquire can still leave behind refs the
+  // remote already applied (a connection dropped after the server accepted the update but
+  // before git could read the status, and the verification read failed too).
   //
   // The ownership guard is what makes this safe: release it ONLY once the claim message on
   // origin proves it is OURS. Deleting a ref we cannot prove we own would silently steal a
@@ -2441,39 +2266,30 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
   };
 
   const iso = new Date().toISOString();
-  const won = [];
-  for (const planId of planIds) {
-    let a;
-    // plan 2891 T5 item (3): a THROWN acquire (a transient network/ref-lock failure, not a
-    // clean CAS loss) used to escape this loop with every EARLIER member's ref still held.
-    // The batch claim is documented all-or-release, and every other failure arm below already
-    // honours that — the mint and the projection both releaseAll before rethrowing. Only the
-    // acquire loop itself, the one place refs are actually WON, was missing the guard, so the
-    // failure that most plausibly interrupts a train mid-acquire (the network) was the one that
-    // leaked. A leaked ref reads as 🔒 CLAIMED to every drain and needs a manual force-release.
-    try {
-      a = acquire(mainDir, {
+  // plan 5741 task 3 (S3, plan 2556 "never claimed partly"): ONE atomic push moves every member
+  // ref or none, so a loss or a throw leaves nothing of ours to roll back. Before it, this was a
+  // one-at-a-time loop whose roll-back had to chase every earlier win (plan 2891 T5 item (3));
+  // acquireAll keeps that loop only as the fallback for a server without atomic-push support.
+  let acquired;
+  try {
+    acquired = acquireMembers(mainDir, {
+      // plan 5741 task 4: each member's claim records the batch it belongs to, so membership is
+      // read off the claims (ref-lease batchMembersFromClaims), atomically with the claim itself.
+      claims: planIds.map((planId) => ({
         planId,
-        message: buildClaimMessage({ planId, sessionUuid, host, iso }),
-      });
-    } catch (e) {
-      releaseAll(won);
-      releaseIfOurs(planId); // the in-flight member's own ref, if the remote already applied it
-      throw e;
-    }
-    if (!a.won) {
-      releaseAll(won);
-      let holder = null;
-      try {
-        const h = readH(mainDir, planId);
-        holder = h ? parseClaimMessage(h.body) : null;
-      } catch {
-        /* holder unknown — still a clean loss */
-      }
-      return { won: false, batch: true, lostOn: planId, holder };
-    }
-    won.push({ planId, sha: a.sha });
+        message: buildClaimMessage({ planId, sessionUuid, host, iso, fields: { batch: slug } }),
+      })),
+    });
+  } catch (e) {
+    // The verification inside acquireAll could not settle whether the push landed: release
+    // every member whose claim on origin provably carries OUR session, and nothing else.
+    for (const planId of planIds) releaseIfOurs(planId);
+    throw e;
   }
+  if (!acquired.won) {
+    return { won: false, batch: true, lostOn: acquired.lostOn, holder: acquired.holder ?? null };
+  }
+  const won = acquired.claims.map((c) => ({ planId: c.planId, sha: c.sha }));
 
   let sessionNum;
   try {
@@ -2548,83 +2364,25 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
 // A batch member that DERAILS mid-train (its gates stay red past the one allowed fix — the
 // batch-train step-6 judgment call) is abandoned: its commits are dropped, its plan file is
 // re-parked (move-plan → waiting-*), and it must be REMOVED from the batch's coord state so the
-// later `done-worktree <slug>` — which iterates the write-once manifest.members — never tries to
+// later `done-worktree <slug>` — which iterates the batch's members — never tries to
 // land it. Before this op that removal was three-plus-a-gap manual steps (release-claim +
-// board-row-remove, with NO manifest step) and the manifest kept LYING: done-worktree resolved
+// board-row-remove, with NO membership step) and the old manifest file kept LYING: done-worktree resolved
 // the derailed member's LANDING board row from where its FILE sits, hit `board.mjs set-state
 // <slug> LANDING` on a row that was already removed, crashed "row not found", and LOST its
 // landing-queue slot (the live 2026-07-05 incident that motivated plan 1478).
 //
-// `derail <id>` is the single source-of-truth reconcile: it drops the id from its batch manifest's
-// members AND removes its board row in ONE atomic projection commit (the manifest is the ground
-// truth done-worktree reads — a member absent from it is simply never iterated), then releases the
-// claim ref. It deliberately does NOT move the plan file: WHERE a derailed plan is parked
+// `derail <id>` is the single source-of-truth reconcile: it removes the member's board row in ONE
+// atomic projection commit, then releases its claim ref — and since plan 5741 task 4 the batch's
+// members ARE the live claims naming it, so the release is what drops it from the batch (the land
+// simply never iterates a member whose claim is gone). It deliberately does NOT move the plan file: WHERE a derailed plan is parked
 // (waiting-operator/ vs a re-spec) is the conductor's decision, made with `move-plan` as its own
 // step — folding a hardcoded destination in here would presume it (and duplicate move-plan's
 // git-mv/INDEX machinery this op has no need to touch).
 
-// Every batch slug that currently has a manifest in the tree (new folder layout OR the
-// grandfathered legacy path). Enumerated from the two batch dirs; resolveManifestRelIn then picks
-// the live path per slug (new-first/legacy-second) so this stays correct across plan 1467's
-// migration. `dirOrIo`: a checkout directory or an io (tree-io.mjs).
-function candidateBatchSlugs(dirOrIo) {
-  const io = asIo(dirOrIo);
-  const slugs = new Set();
-  // A tree has no empty directories: a batch folder exists iff it holds a file. Reserved subdirs
-  // (archive/) are excluded — same exclusion batches-view's loadBatchFolders uses, so a landed
-  // batch archived under batches/archive/<slug>/ is never re-enumerated as live.
-  for (const rel of io.list(BATCHES_DIR_REL, { recursive: true })) {
-    const rest = rel.slice(BATCHES_DIR_REL.length + 1);
-    const slash = rest.indexOf('/');
-    if (slash < 0) continue; // a loose file directly under batches/ is not a batch folder
-    const name = rest.slice(0, slash);
-    if (!RESERVED_BATCH_DIRS.has(name)) slugs.add(name);
-  }
-  for (const rel of io.list(LEGACY_BATCH_MANIFEST_DIR_REL)) {
-    const f = rel.slice(LEGACY_BATCH_MANIFEST_DIR_REL.length + 1);
-    if (f.endsWith('.json')) slugs.add(f.replace(/\.json$/, ''));
-  }
-  return [...slugs];
-}
-
-// batch-paths' resolveManifestRel read through an io: the new-folder manifest first, then the
-// grandfathered legacy path.
-function resolveManifestRelIn(io, slug) {
-  const primary = newManifestRel(slug);
-  if (io.exists(primary)) return { rel: primary, legacy: false };
-  const legacy = legacyManifestRel(slug);
-  if (io.exists(legacy)) return { rel: legacy, legacy: true };
-  return { rel: null, legacy: false };
-}
-
-// Every batch manifest currently LISTING `planId` as a member. Normally 0 (already derailed /
-// never batched) or exactly 1; >1 is manifest corruption (a plan belongs to at most one batch)
-// and the caller refuses rather than guess. Returns [{ slug, rel, manifest }].
-// plan 5400 Phase 2 step B: `dirOrIo` is a checkout directory or an io (tree-io.mjs).
-function findBatchManifestsForMember(dirOrIo, planId) {
-  const io = asIo(dirOrIo);
-  const id = String(planId);
-  const out = [];
-  for (const slug of candidateBatchSlugs(io)) {
-    const { rel } = resolveManifestRelIn(io, slug);
-    if (!rel) continue;
-    let manifest;
-    try {
-      manifest = JSON.parse(io.read(rel));
-    } catch {
-      continue; // a corrupt manifest is not this member's problem to fix — skip it
-    }
-    if (manifest && Array.isArray(manifest.members) && manifest.members.map(String).includes(id)) {
-      out.push({ slug, rel, manifest });
-    }
-  }
-  return out;
-}
-
 // The board ACTIVE row slug for a batch member = its plan BASENAME (claim-plan.mjs batch's
 // `rowSlug`), stable across the move a mid-train re-park does. Resolve it from the plan file's
 // CURRENT location (live status folder preferred, archive/ as a last resort), NOT from the id.
-// null when no plan file resolves (the caller then skips the board step — a manifest-only drop).
+// null when no plan file resolves (the caller then skips the board step).
 function resolveRowSlugForMember(io, planId) {
   // Reuse the shared id→path index + basename resolver (done-worktree-lib) instead of a hand-rolled
   // scan — same live-preferred/archive-fallback + `.md`-stripped-basename semantics done-worktree's
@@ -2635,40 +2393,49 @@ function resolveRowSlugForMember(io, planId) {
   );
 }
 
-// Project a derail into the coord docs as ONE atomic commit: drop the id from its batch manifest's
-// members + remove its board row (plan 5400 Phase 2 step B: one coordWrite, recomputed on a
-// newer tip after a lease rejection, never a half-write). Idempotent: a re-run after a prior
-// successful derail finds the id in NO manifest and publishes nothing. Returns { slug,
-// manifestRel, rowSlug, removedRowSlugs, changed, dissolved } — rowSlug is the first row actually
-// removed (else the basename-derived slug, for reporting); removedRowSlugs lists every row dropped
-// (>1 only under a planId-keyed rename desync, plan 1801).
-//
-// The commit subject names what the tip says (which batch; drop vs DISSOLVE), and a publish takes
-// its message before `mutate` runs. So the subject is settled first: a pass whose `mutate` finds a
-// different subject than the one it was given throws DERAIL_SUBJECT_MOVED (nothing published) and
-// the publish re-runs with the subject that tip calls for. The first pass is that probe (it has no
-// subject yet); a second mismatch only happens when a sibling changed the batch between the two.
-const DERAIL_SUBJECT_MOVED = 'DERAIL_SUBJECT_MOVED';
-const DERAIL_SUBJECT_TRIES = 4;
-export function projectDerail(mainDir, { planId }) {
-  let subject = null;
-  for (let pass = 1; ; pass++) {
-    try {
-      return projectDerailOnce(mainDir, { planId, subject });
-    } catch (e) {
-      if (e?.code !== DERAIL_SUBJECT_MOVED || pass >= DERAIL_SUBJECT_TRIES) throw e;
-      subject = e.subject;
-    }
-  }
+// plan 5741 task 4: which batch a member belongs to, and whether it is the LAST live member, read
+// off the claims (the member's claim carries `batch=<slug>`). Returns null when the plan holds no
+// live batch claim: already derailed (its claim was released), or never batched.
+function derailTarget(mainDir, planId, deps = {}) {
+  const lease = (deps.readLease || readLease)(mainDir, planId);
+  const slug = lease && lease.held ? lease.fields?.batch : null;
+  if (!slug) return null;
+  const members = (deps.batchMembersFromClaims || batchMembersFromClaims)(mainDir, slug);
+  const others = members.filter((m) => m !== String(planId));
+  return { slug, dissolves: others.length === 0 };
 }
 
-function projectDerailOnce(mainDir, { planId, subject }) {
-  let result;
+// Project a derail into the coord docs as ONE atomic commit: remove the member's board row, and
+// when it was the batch's last live member, remove the batch's batch.md (plan 5400 Phase 2 step B:
+// one coordWrite, recomputed on a newer tip after a lease rejection, never a half-write).
+//
+// plan 5741 task 4: membership is the claims. There is no manifest to rewrite: releasing the
+// member's claim (doDerail does it right after this projection) is what drops it from the batch,
+// because the land reads the members off the live claims. Idempotent: a re-run after a prior
+// successful derail finds no live batch claim and publishes nothing. Returns { slug, rowSlug,
+// removedRowSlugs, changed, dissolved } — rowSlug is the first row actually removed (else the
+// basename-derived slug, for reporting); removedRowSlugs lists every row dropped (>1 only under a
+// planId-keyed rename desync, plan 1801).
+export function projectDerail(mainDir, { planId }, deps = {}) {
+  const result = {
+    slug: null,
+    rowSlug: null,
+    removedRowSlugs: [],
+    changed: false,
+    dissolved: false,
+  };
+  const target = derailTarget(mainDir, planId, deps);
+  if (!target) return result; // nothing to project; doDerail still (idempotently) releases
+  const { slug, dissolves } = target;
+  result.slug = slug;
+  const message = dissolves
+    ? `chore(derail): drop ${planId} — DISSOLVES batch ${slug} (last surviving member) — ` +
+      `batch folder removed [ref-CAS derail]`
+    : `chore(derail): drop ${planId} from batch ${slug} — board reconcile [ref-CAS derail]`;
   publishClaimProjection(mainDir, {
     supportFirst: false,
     resumeInstruction: `re-run claim-plan derail ${planId}`,
-    // Unused unless `mutate` computes exactly this subject (see projectDerail above).
-    message: subject || `chore(derail): drop ${planId} [ref-CAS derail]`,
+    message,
     buildBlockedError: (lastErr) => {
       const err = new Error(
         `claim-plan: derail projection for ${planId} blocked after ${CLAIM_PROJECTION_ATTEMPTS} ` +
@@ -2678,61 +2445,19 @@ function projectDerailOnce(mainDir, { planId, subject }) {
       return err;
     },
     mutate: (reader) => {
-      // Re-resolved FRESH each attempt against the tip it publishes onto, so a sibling that
-      // advanced master (or even derailed this same member first) is reflected here.
+      // Re-resolved FRESH each attempt against the tip it publishes onto.
       const io = ioFromReader(reader);
-      result = {
-        slug: null,
-        manifestRel: null,
-        rowSlug: null,
-        removedRowSlugs: [],
-        changed: false,
-        dissolved: false,
-      };
-      const matches = findBatchManifestsForMember(io, planId);
-      if (matches.length > 1) {
-        throw new Error(
-          `claim-plan derail: plan ${planId} is listed in ${matches.length} batch manifests ` +
-            `(${matches.map((m) => m.slug).join(', ')}) — ambiguous. A plan belongs to at most one ` +
-            `batch; reconcile the manifests by hand before derailing.`,
-        );
-      }
-      if (matches.length === 0) {
-        // Idempotent no-op: the member is absent from every manifest (a re-run after a prior
-        // successful derail, or the plan was never batched). Nothing is published. doDerail
-        // still (idempotently) releases the claim ref afterwards.
-        return {};
-      }
-      const { slug, rel, manifest } = matches[0];
-      result.slug = slug;
-      result.manifestRel = rel;
-      const nextMembers = manifest.members.map(String).filter((m) => m !== String(planId));
+      result.removedRowSlugs = [];
+      result.dissolved = false;
       const changes = {};
-      let message;
-      if (nextMembers.length === 0) {
-        // Derailing the LAST surviving member DISSOLVES the batch. Writing a `members: []` manifest
-        // would leave a permanently-stuck coord artifact with no land/close path anywhere in the
-        // tooling. Instead DELETE the manifest (so landing-queue's manifestExists / pruneLandedBatches
-        // reaps any queue slot, and no future `done-worktree <slug>` can hard-error on an empty
-        // manifest) and, for a new-format batch, its batch.md so the folder drops out of the roster.
-        // Unlike Fix 2's archive-on-LAND, a dissolved batch produced no land — nothing is preserved;
-        // each derailed member's plan file is re-parked individually by the conductor's move-plan step.
-        changes[rel] = null;
+      if (dissolves) {
+        // Derailing the LAST surviving member DISSOLVES the batch: for a new-format batch its
+        // batch.md goes, so the folder drops out of the roster. A dissolved batch produced no
+        // land — nothing is preserved; each derailed member's plan file is re-parked
+        // individually by the conductor's move-plan step.
         const mdRel = batchMdRel(slug);
         if (io.exists(mdRel)) changes[mdRel] = null;
         result.dissolved = true;
-        message =
-          `chore(derail): drop ${planId} — DISSOLVES batch ${slug} (last surviving member) — ` +
-          `manifest+folder removed [ref-CAS derail]`;
-      } else {
-        changes[rel] = JSON.stringify({ ...manifest, members: nextMembers }, null, 2) + '\n';
-        message = `chore(derail): drop ${planId} from batch ${slug} — manifest+board reconcile [ref-CAS derail]`;
-      }
-      if (message !== subject) {
-        throw Object.assign(new Error(`claim-plan derail: commit subject is now "${message}"`), {
-          code: DERAIL_SUBJECT_MOVED,
-          subject: message,
-        });
       }
       // Remove the member's board ACTIVE row — keyed by the STABLE planId, not only the
       // slug freshly derived from the plan's CURRENT basename (plan 1801): a plan renamed
@@ -2770,25 +2495,25 @@ function projectDerailOnce(mainDir, { planId, subject }) {
   return result;
 }
 
-// Orchestrate a full derail: project the manifest+board reconcile (atomic), THEN release the
-// claim ref — the manifest+board projection first (the durable doc-state change), then the
+// Orchestrate a full derail: project the board reconcile (atomic), THEN release the
+// claim ref — the board projection first (the durable doc-state change), then the
 // cross-PC lock, mirroring done-worktree's releaseClaimAfterMerge ordering. The release is
 // idempotent + best-effort (a leaked ref is healed by reconcile-board and must never fail the
 // derail); non-force by default so a session that is NOT the claim owner can't clobber a re-
 // acquired lock (the conductor that claimed the batch IS the owner, so its non-force release
 // succeeds) — `--force` is the operator override. Deps are injectable for the unit tests.
 export function doDerail(mainDir, idOrName, flags = {}, deps = {}) {
-  // Resolve before projecting durable board/manifest changes, even for --force.
+  // Resolve before projecting durable board changes, even for --force.
   const sessionUuid = coordinationSessionId();
   const planId = planIdOf(idOrName);
   const project = deps.projectDerail || projectDerail;
   const release = deps.releaseClaim || releaseClaim;
-  const projection = project(mainDir, { planId });
+  const projection = project(mainDir, { planId }, deps);
   let released;
   try {
     released = release(mainDir, planId, { force: Boolean(flags.force), sessionUuid });
   } catch (e) {
-    // A release failure must never fail the derail — the manifest+board reconcile already
+    // A release failure must never fail the derail — the board reconcile already
     // landed (the crash-preventing part); a leaked ref is a reconcile-board concern.
     released = { released: false, reason: 'error', error: e.message };
   }
@@ -2897,13 +2622,13 @@ export function claimDoctrineNotice(result) {
       // into the plan body) is unchanged and not repeated here.
       return [
         '',
-        'claim-plan: execModel SOL - Sol (gpt-6.1-sol, via `codex exec`) writes the code; the',
+        'claim-plan: execModel SOL - Sol (gpt-6.2-sol, via `codex exec`) writes the code; the',
         'Claude-side orchestrator is OPUS - this is an operator ruling, not a preference.',
         '  The Claude-lane orchestrator doctrine DOES apply, with ONE substitution: the cheap',
         '  workers that touch files are `codex exec` dispatches, not Sonnet subagents - the',
         '  orchestrator still never bulk-reads or bulk-edits itself, and still verifies through',
         '  gates rather than by reading diffs.',
-        '  Proven dispatch shape: `codex exec -m gpt-6.1-sol -s workspace-write`, cwd = the',
+        '  Proven dispatch shape: `codex exec -m gpt-6.2-sol -s workspace-write`, cwd = the',
         '  worktree, prompt = the plan body + the standard SCOPE - DO NOT EXCEED block. Scope-',
         '  check the returned diff yourself and revert anything out-of-bounds.',
         '  Review lane: /gpt-review (an explicit operator ruling - cross-vendor review diversity',
@@ -3035,8 +2760,8 @@ export async function main() {
     }
     return 0;
   }
-  // plan 1478: reconcile a mid-train derailed batch member — drop it from its batch manifest +
-  // remove its board row (one atomic projection), then release its claim ref.
+  // plan 1478: reconcile a mid-train derailed batch member — remove its board row (one atomic
+  // projection), then release its claim ref, which drops it from the batch (plan 5741 task 4).
   if (cmd === 'derail') {
     const id = positionals[0];
     if (!id) {
@@ -3049,12 +2774,12 @@ export async function main() {
     if (r.changed) {
       console.error(
         `claim-plan: derailed ${r.planId} from batch ${r.slug} — ` +
-          `${r.dissolved ? `DISSOLVED the batch (last member; manifest + folder removed)` : `dropped from manifest ${r.manifestRel}`}` +
+          `${r.dissolved ? `DISSOLVED the batch (last member; batch folder removed)` : `dropped from the batch`}` +
           `${r.removedRowSlugs?.length ? ` + removed board row(s) ${r.removedRowSlugs.join(', ')}` : ''}; claim ref ${r.released?.released ? 'released' : `NOT released (${r.released?.reason})`}.`,
       );
     } else {
       console.error(
-        `claim-plan: derail ${r.planId} — no batch manifest listed this member (already derailed, or never batched); ` +
+        `claim-plan: derail ${r.planId} — this plan holds no live batch claim (already derailed, or never batched); ` +
           `claim ref ${r.released?.released ? 'released' : `left as-is (${r.released?.reason})`}.`,
       );
     }
@@ -3093,15 +2818,13 @@ export async function main() {
         ].join('\n'),
       );
     }
-    // Rows a takeover must NOT retire blind: a live batch member (plan 1364 — demoting it
-    // detaches it from a running train) and a row inside the merge window (🟢 LANDING is the
-    // cross-session land mutex). These keep the pre-2394 behaviour: named, with the exact
+    // Rows a takeover must NOT retire blind: a live batch member (plan 1364 — retiring it
+    // detaches it from a running train). These keep the pre-2394 behaviour: named, with the exact
     // command, for a human who can judge whether they are genuinely stale.
     if (result.resumed && result.keptRows?.length) {
       const why = {
         'batch-member':
           'live batch member (plan 1364) — demoting it would detach it from a running batch train',
-        landing: '🟢 LANDING — that row IS the land mutex a sibling shard preflight reads',
       };
       console.error(
         [
@@ -3109,8 +2832,8 @@ export async function main() {
           `claim-plan: NOTE - ${result.keptRows.length} other board row(s) for plan ${result.planId} ` +
             `were LEFT AS-IS (not safe to demote automatically):`,
           ...result.keptRows.map((r) => `    ${r.slug} — ${why[r.reason] || r.reason}`),
-          '  If one is genuinely stale, confirm it is dead and demote it by hand:',
-          ...result.keptRows.map((r) => `    node scripts/board.mjs set-state ${r.slug} PAUSED`),
+          '  If one is genuinely stale, confirm it is dead and remove its row by hand:',
+          ...result.keptRows.map((r) => `    node scripts/board.mjs remove ${r.slug}`),
         ].join('\n'),
       );
     }

@@ -162,7 +162,12 @@ test('fetchClaimsMap: bounds the ls-remote with a timeout (plan 1398, item 7)', 
     // the namespace fetch; the for-each-ref after it is local and carries no timeout.
     if (args[0] === 'fetch') seenOpts = opts;
     // plan 5364: the legacy ls-remote read is gone; one snapshot for-each-ref carries both claims.
-    return 'refs/remotes/claim-snapshot/365\taaa\tclaim plan=365\nrefs/remotes/claim-snapshot/368\tbbb\tclaim plan=368\n';
+    // plan 5741 task 4: it reads the whole message, so a record is `ref NUL sha NUL contents`,
+    // ended by \x1e (the `%(refname)%00%(objectname)%00%(contents)%1e` format).
+    return (
+      'refs/remotes/claim-snapshot/365\0aaa\0claim plan=365\nsession=s\n\x1e\n' +
+      'refs/remotes/claim-snapshot/368\0bbb\0claim plan=368\nsession=s\n\x1e\n'
+    );
   };
   const map = fetchClaimsMap('/some/main', { _git: fakeGit });
   // plan 3756: the map now comes from heldClaimsMap, which resolves each ref's TIP (a released

@@ -19,7 +19,8 @@
 //
 // The exit code is ALWAYS 0: a red is information for the session that pushed, never a stop.
 // This file carries no time budget of its own; the wall is the config number above.
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { killProcessTreeByPid } from './kill-tree.mjs';
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -263,10 +264,7 @@ export function killTree(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null || !child.pid) return;
   try {
     if (process.platform === 'win32') {
-      spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
+      killProcessTreeByPid(child.pid, { signal: 'SIGKILL' });
     } else {
       process.kill(-child.pid, 'SIGKILL');
     }
@@ -474,10 +472,16 @@ export async function runPushTests({
   env = process.env,
   telemetry = true,
 } = {}) {
-  const selection = pairedTestsFor(files, { suites: config.suites, repoRoot });
   // A deploy run (design § 4.4) prints the same results under its own label; what a red means
   // there is the deploy command's call, not the two choices a push author gets.
   const deploy = trigger === 'deploy';
+  // A tested deploy keeps the name-pair selection alone: the folder-scanning tests run at push
+  // only, so a deploy gains no new stop on a test result (plan 6217 S2).
+  const selection = pairedTestsFor(files, {
+    suites: config.suites,
+    repoRoot,
+    folderTests: !deploy,
+  });
   const P = deploy ? 'deploy tests' : 'push tests';
   const report = { wallSeconds, wallHit: false, dryRun, suites: [], reds: [] };
   for (const suite of config.suites) {

@@ -56,7 +56,7 @@ export const CLOUD_ENV_RUNGS = [
       'every Claude drain slot (each account claude-full) ' +
       '`browser`, and the reconciler renders claude-browser.md for them. WHICH slots have that ' +
       'body pushed onto the live trigger, and which are enabled, are both LIVE state ' +
-      'this literal must never assert: read the dated fleet log for the current binding, ' +
+      'this literal must never assert: read the live routine for the current binding, ' +
       'and ask ' +
       'the trigger-body sync tool (in dry-run mode) which bodies are actually in ' +
       'sync. ' +
@@ -67,9 +67,9 @@ export const CLOUD_ENV_RUNGS = [
 ];
 
 // CLOUD_ENV_TIERS (plan 5364): the ONE drain-side table of env tiers — `(value, rank,
-// isFullEgress)` — that queue-drain's `CLOUD_ENV_LANES` (the CLI `--env` values), the routine
-// generator's `ENVS` + `isFullEgress` (cloud-routine-specs.mjs) and the cloud-session-drain
-// env-box mapping all derive from, so a tier is one row here, not three literals.
+// isFullEgress)` — that queue-drain's `CLOUD_ENV_LANES` (the CLI `--env` values) and the routine
+// generator's `ENVS` + `isFullEgress` (cloud-routine-specs.mjs) both
+// derive from, so a tier is one row here, not two literals.
 //   - `value`: the drain's env name; `trusted` is the flagless floor (not a CLI `--env` value).
 //   - `rank`: the lane's ADMISSION rank against CLOUD_ENV_RUNGS rows. `browser` is `Infinity`,
 //     not today's max rung rank: it is the top of the superset ladder and must admit any rung a

@@ -36,7 +36,6 @@ import {
   loadBatchFolders,
   hasBatchFolders,
   loadFolderRoster,
-  legacyManifestSlugs,
   resolveRoster,
 } from './batches-view.mjs';
 // plan 3341 delta-review follow-up (key 2740d4): the single source for the (lane, marker,
@@ -1134,16 +1133,6 @@ test('annotateBatch carries the gate through so renderFlagCell can show it', (t)
   const row = annotateBatch(root, gated, []);
   assert.equal(row.gate, 'plan 999 lands');
   assert.match(renderFlagCell(row), /⛔ gate\(plan 999 lands\)/);
-});
-
-test('legacyManifestSlugs lists grandfathered old-path manifests, [] when the dir is absent', (t) => {
-  const root = makeFolderFixture();
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  assert.deepEqual(legacyManifestSlugs(root), []);
-  const legacyDir = join(root, 'docs', 'handoff', 'batches');
-  mkdirSync(legacyDir, { recursive: true });
-  writeFileSync(join(legacyDir, 'batch-old.json'), '{}');
-  assert.deepEqual(legacyManifestSlugs(root), ['batch-old']);
 });
 
 test('CLI: renders proposed + gated batches from the folder tree, not proposed.md', (t) => {

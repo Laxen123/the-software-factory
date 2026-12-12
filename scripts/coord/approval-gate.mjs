@@ -5,12 +5,16 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { blockedByText } from './blocked-by-lib.mjs';
+import { movePlanInProcess } from './move-plan.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 import { readFrontmatterScalar } from './build-index-lib.mjs';
+import { approvalGateParkLine, approvalGateSections } from './plan-record.mjs';
 import { parseFlags } from './parse-flags.mjs';
 import { isCloudSession } from './session-env.mjs';
-import { readPlanSnapshot, resolvePlanBase } from './plan-store-ref.mjs';
+import { readPlanSnapshot, readPlanSnapshotForWrite, resolvePlanBase } from './plan-store-ref.mjs';
 
 export const RECORD_SCHEMA = 'approval-record-v1';
 const DEFAULT_EXPIRY_DAYS = 14;
@@ -192,26 +196,90 @@ async function context(
   const current = rt.git(['branch', '--show-current']).trim();
   const initialRef = current && !['master', 'main'].includes(current) ? 'HEAD' : 'origin/master';
   let plan = planAt(rt, initialRef, arg);
+  const ownId = basename(plan.path).match(/^(\d+)(?:-|$)/)?.[1];
   const adopt = plan.body.match(/^adoptBranch:\s*['"]?([^\s'"\r\n]+)['"]?\s*$/m)?.[1];
   // A first park precedes the ready/ move that stamps adoptBranch. Its handoff
   // is therefore the branch locator for the very first attended sitting.
   const parkedBranches = new Set(
-    [...plan.body.matchAll(/^## Approval gate [^\r\n]+\r?\n([\s\S]*?)(?=^## |$(?![\s\S]))/gm)]
-      .map((match) => match[1].match(/^Branch:\s*([^\s\r\n]+)\s*$/m)?.[1])
+    approvalGateSections(plan.body)
+      .map((s) => s.branch)
       .filter(Boolean),
   );
-  if (!adopt && parkedBranches.size > 1)
-    fail('AMBIGUOUS_BRANCH', 'approval handoffs name different branches');
-  const branch = adopt ?? [...parkedBranches][0] ?? current;
-  if (!branch) fail('NO_ADOPT_BRANCH', 'use a plan branch or an adoptBranch plan');
-  rt.git(['check-ref-format', '--branch', branch]);
-  if (refreshBranch) {
+  // A recurring (heartbeat) plan keeps last cycle's adoptBranch and handoff after its land, and
+  // either one can name last cycle's branch (plan 6171 D5). Candidates are this plan's own
+  // checkout, the adoptBranch and the parked branches; the checkout of another branch counts
+  // only when the plan names none.
+  const parked = [...parkedBranches];
+  const ownBranch =
+    ownId &&
+    current &&
+    [`worktree-${ownId}`, `claude/drain-${ownId}`].some(
+      (own) => current === own || current.startsWith(`${own}-`),
+    );
+  let candidates = [...new Set([ownBranch ? current : null, adopt, ...parked].filter(Boolean))];
+  if (!candidates.length && current) candidates = [current];
+  if (!candidates.length) fail('NO_ADOPT_BRANCH', 'use a plan branch or an adoptBranch plan');
+  for (const name of candidates) rt.git(['check-ref-format', '--branch', name]);
+  const readsHead = (name) => name === current && readCurrentBranch;
+  // Liveness comes from origin itself, so a deleted branch is skipped even while a local
+  // tracking ref survives. Offline, status falls back to the local refs; record and apply refuse.
+  let remote = null;
+  const asked = candidates.filter((name) => !readsHead(name));
+  if (asked.length)
     try {
-      rt.git(['fetch', '--quiet', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`]);
+      remote = new Set(
+        rt
+          .git(['ls-remote', 'origin', ...asked.map((name) => `refs/heads/${name}`)])
+          .split('\n')
+          .map((line) => line.split('\t')[1]?.replace(/^refs\/heads\//, ''))
+          .filter(Boolean),
+      );
     } catch (e) {
-      fail('BRANCH_FETCH_FAILED', `${branch}; ${e.message}`);
+      if (refreshBranch) fail('BRANCH_FETCH_FAILED', `${asked.join(', ')}; ${e.message}`);
+    }
+  const tips = new Map();
+  for (const name of candidates) {
+    if (!readsHead(name) && remote && !remote.has(name)) continue;
+    // record and apply always refresh the tracking ref, the checkout's own branch included
+    // (apply checks HEAD against it); status fetches only a live branch it has never seen.
+    const unseen = () => {
+      try {
+        rt.git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${name}^{commit}`]);
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    if (refreshBranch || (!readsHead(name) && remote?.has(name) && unseen()))
+      try {
+        rt.git(['fetch', '--quiet', 'origin', `+refs/heads/${name}:refs/remotes/origin/${name}`]);
+      } catch (e) {
+        fail('BRANCH_FETCH_FAILED', `${name}; ${e.message}`);
+      }
+    const ref = readsHead(name) ? 'HEAD' : `refs/remotes/origin/${name}`;
+    try {
+      tips.set(name, rt.git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).trim());
+    } catch {
+      // Not readable here (never fetched): not a candidate for this read.
     }
   }
+  const live = candidates.filter((name) => tips.has(name));
+  if (!live.length) fail('STALE_GATE_BRANCH', `${candidates.join(', ')} not on origin`);
+  const descends = (from, to) => {
+    try {
+      rt.git(['merge-base', '--is-ancestor', tips.get(from), tips.get(to)]);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // This cycle's branch was cut after last cycle's merged, so it descends from every other.
+  const newest = live.find((name) => live.every((o) => o === name || descends(o, name)));
+  // With no lineage order the plan's own checkout decides; anywhere else two live branches are
+  // a question for whoever runs the gate, never a silent pick.
+  if (!newest && !ownBranch && live.length > 1)
+    fail('AMBIGUOUS_BRANCH', `${live.join(', ')} are all live and none descends from the others`);
+  const branch = newest ?? live[0];
   const ref = branch === current && readCurrentBranch ? 'HEAD' : `refs/remotes/origin/${branch}`;
   const tip = rt.git(['rev-parse', `${ref}^{commit}`]).trim();
   plan = planAt(rt, tip, arg);
@@ -249,6 +317,14 @@ async function context(
 }
 
 async function loadGate(ctx, gate, now) {
+  const loaded = await loadGateState(ctx, gate, now);
+  if (loaded.state === 'needs-proposal' || !loaded.kind.releaseRefusal) return loaded;
+  // A kind may refuse a release whatever the record says (plan 6171: a week over the spend
+  // ceiling); status names it and apply stops on it before any command.
+  return { ...loaded, refusal: (await loaded.kind.releaseRefusal(loaded)) ?? null };
+}
+
+async function loadGateState(ctx, gate, now) {
   const kind = Object.hasOwn(ctx.kinds, gate.kind) ? ctx.kinds[gate.kind] : null;
   if (!kind) fail('UNKNOWN_KIND', gate.kind);
   const recordsDir = kind.recordsDir ?? ctx.config.recordsDir;
@@ -272,13 +348,28 @@ async function loadGate(ctx, gate, now) {
   )
     fail('INVALID_ITEMS', gate.id);
   const loaded = { ...base, ...kctx, items, proposalText, dossierText, state: 'awaiting-approval' };
+  const receiptText = ctx.maybeBlob(ctx.tip, receiptPath);
+  let receipt = null;
+  try {
+    receipt = receiptText === null ? null : JSON.parse(receiptText);
+  } catch {
+    receipt = null;
+  }
+  // A kind may let a small proposal pass without a sitting (plan 6171 D6). Its receipt binds
+  // the proposal bytes, since there is no record to bind.
+  const exempt = kind.approvalExempt ? await kind.approvalExempt({ ...kctx, items }) : null;
+  if (exempt && validExemptReceipt(receipt, proposalText, items)) {
+    // Held items reopen the gate unless the kind carries them over and something was released.
+    if (receipt.held.length && (!receipt.applied.length || !kind.heldItemsCarryOver))
+      return { ...loaded, state: 'stale', reason: 'ITEMS_HELD', exempt, held: receipt.held };
+    return { ...loaded, state: 'applied', exempt, held: receipt.held, carried: true, receipt };
+  }
+  const fresh = exempt ? { ...loaded, state: 'exempt', reason: exempt, exempt } : loaded;
   const recordText = ctx.maybeBlob(ctx.tip, recordPath);
-  if (recordText === null) return loaded;
+  if (recordText === null) return fresh;
   try {
     // A receipt belongs to its record, whose scope may differ from a new proposal.
     const record = validateRecord(JSON.parse(recordText), { plan: ctx.plan, gate });
-    const receiptText = ctx.maybeBlob(ctx.tip, receiptPath);
-    const receipt = receiptText === null ? null : JSON.parse(receiptText);
     const expectedIds = record.items
       .filter((i) => i.decision !== 'hold')
       .map((i) => i.id)
@@ -296,8 +387,9 @@ async function loadGate(ctx, gate, now) {
       JSON.stringify(receiptIds) === JSON.stringify(expectedIds);
     if (record.proposal.sha256 !== sha256(proposalText)) {
       // A consumed record cannot approve the replacement proposal. Drop it from
-      // the loaded gate so apply also requires a fresh attended record.
-      if (validReceipt) return loaded;
+      // the loaded gate so apply also requires a fresh attended record. An exempt receipt
+      // also means the old record was consumed before it.
+      if (validReceipt || receipt?.exempt) return fresh;
       return {
         ...loaded,
         record,
@@ -308,13 +400,18 @@ async function loadGate(ctx, gate, now) {
       };
     }
     validateRecord(record, { plan: ctx.plan, gate, items });
+    // A record whose receipt released everything (or, for a carry-over kind, released at
+    // least one item) is consumed: nothing is left to apply, so it never expires (plan 6171 D4).
+    const carried = Boolean(validReceipt && kind.heldItemsCarryOver && receipt.applied.length);
+    const consumed = validReceipt && (!receipt.held.length || carried);
     const expiry = kind.expiryDays ?? DEFAULT_EXPIRY_DAYS;
     if (!Number.isFinite(expiry) || expiry <= 0) fail('INVALID_EXPIRY', gate.kind);
     let reason =
       record.dossier.sha256 !== sha256(dossierText)
         ? 'DOSSIER_SHA_MISMATCH'
-        : now - Date.parse(record.recordedAt) > expiry * 86400000 ||
-            Date.parse(record.recordedAt) > now
+        : !consumed &&
+            (now - Date.parse(record.recordedAt) > expiry * 86400000 ||
+              Date.parse(record.recordedAt) > now)
           ? 'RECORD_EXPIRED'
           : null;
     // The record binds approved payloads as well as the top-level proposal bytes.
@@ -327,18 +424,33 @@ async function loadGate(ctx, gate, now) {
       if (expected === undefined || payloadSha256(expected) !== item.payloadSha256)
         reason ??= 'PAYLOAD_SHA_MISMATCH';
     }
-    if (validReceipt && receipt.held?.length) reason ??= 'ITEMS_HELD';
+    if (validReceipt && receipt.held?.length && !carried) reason ??= 'ITEMS_HELD';
     return {
       ...loaded,
       record,
       recordText,
       state: reason ? 'stale' : validReceipt ? 'applied' : 'approved',
       reason,
-      held: reason === 'ITEMS_HELD' ? receipt.held : [],
+      held: reason === 'ITEMS_HELD' || (!reason && carried) ? receipt.held : [],
+      carried: !reason && carried,
     };
   } catch (e) {
     return { ...loaded, state: 'stale', reason: `INVALID_RECORD: ${e.message}` };
   }
+}
+
+function validExemptReceipt(receipt, proposalText, items) {
+  if (
+    receipt?.schema !== 'approval-apply-v1' ||
+    typeof receipt.exempt !== 'string' ||
+    receipt.proposalSha256 !== sha256(proposalText) ||
+    !Number.isFinite(Date.parse(receipt.appliedAt)) ||
+    !Array.isArray(receipt.applied) ||
+    !Array.isArray(receipt.held)
+  )
+    return false;
+  const ids = [...receipt.applied, ...receipt.held].sort();
+  return JSON.stringify(ids) === JSON.stringify(items.map((i) => i.id).sort());
 }
 
 function printItems(items, log) {
@@ -349,7 +461,9 @@ function printItems(items, log) {
 function ensureOrder(gates, id) {
   const index = gates.findIndex((g) => g.gate.id === id);
   if (index < 0) fail('UNKNOWN_GATE', id);
-  const blocked = gates.slice(0, index).find((g) => !['approved', 'applied'].includes(g.state));
+  const blocked = gates
+    .slice(0, index)
+    .find((g) => !['approved', 'applied', 'exempt'].includes(g.state));
   if (blocked) fail('GATE_ORDER', `${blocked.gate.id} is ${blocked.state}; finish it before ${id}`);
   return gates[index];
 }
@@ -367,14 +481,25 @@ function assertApplyCheckout(ctx) {
 }
 
 async function applyGate(ctx, loaded, log) {
-  if (!loaded.record) fail('NO_RECORD', loaded.reason ?? loaded.gate.id);
-  if (loaded.state === 'stale') fail(loaded.reason, loaded.gate.id);
   if (loaded.state === 'applied') {
     log(`ALREADY_APPLIED: ${loaded.gate.id}`);
     return 0;
   }
+  const exempt = loaded.state === 'exempt';
+  if (!exempt && !loaded.record) fail('NO_RECORD', loaded.reason ?? loaded.gate.id);
+  if (loaded.state === 'stale') fail(loaded.reason, loaded.gate.id);
+  if (loaded.refusal) fail('RELEASE_REFUSED', `${loaded.gate.id}: ${loaded.refusal}`);
   const { kind, record } = loaded;
-  const approved = record.items.filter((i) => i.decision !== 'hold');
+  // An exempt gate releases the whole proposal as proposed; there is no record to select from.
+  const approved = exempt
+    ? loaded.items.map((i) => ({
+        id: i.id,
+        name: i.name,
+        decision: 'approve',
+        payloadSha256: i.payloadSha256,
+        seedSha256: i.seedSha256,
+      }))
+    : record.items.filter((i) => i.decision !== 'hold');
   const selected = [],
     held = [];
   const fingerprints = approved.length
@@ -415,15 +540,18 @@ async function applyGate(ctx, loaded, log) {
     }
     const path = repoPath(ctx.root, loaded.receiptPath);
     mkdirSync(dirname(path), { recursive: true });
+    const binding = exempt
+      ? { exempt: loaded.exempt, proposalSha256: sha256(loaded.proposalText) }
+      : { recordSha256: sha256(loaded.recordText) };
     writeFileSync(
       path,
-      `${JSON.stringify({ schema: 'approval-apply-v1', recordSha256: sha256(loaded.recordText), appliedAt: new Date().toISOString(), applied: selected.map((i) => i.id), held }, null, 2)}\n`,
+      `${JSON.stringify({ schema: 'approval-apply-v1', ...binding, appliedAt: new Date().toISOString(), applied: selected.map((i) => i.id), held }, null, 2)}\n`,
     );
     log(
       `APPLIED: ${selected.length}; held: ${held.length}. Commit ${loaded.receiptPath} with the result.`,
     );
     if (approved.length && !selected.length) fail('ALL_ITEMS_HELD', held.join(', '));
-    return held.length ? 1 : 0;
+    return held.length && !kind.heldItemsCarryOver ? 1 : 0;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -436,9 +564,93 @@ function unclaimed(ctx) {
   const status = JSON.parse(leaf(ctx, 'claim-plan', ['status', ctx.plan]));
   if (typeof status.held !== 'boolean') fail('CLAIM_STATUS_UNKNOWN', ctx.plan);
   if (status.held) fail('PLAN_CLAIMED', ctx.plan);
+  return status;
 }
 
-async function recordGate(ctx, loaded, options, log, now) {
+function recordIdentity({ plan, gate, kind, proposal, dossier, items }) {
+  return {
+    plan,
+    gate,
+    kind,
+    proposal: { path: proposal.path, sha256: proposal.sha256 },
+    dossier: { path: dossier.path, sha256: dossier.sha256 },
+    items: items
+      .map(({ id, decision, payloadSha256, seedSha256, correction }) => ({
+        id,
+        decision,
+        payloadSha256,
+        seedSha256,
+        correction,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  };
+}
+
+function moveAfterRecord(ctx, gate, sha, log, afterMoveSnapshot) {
+  const ready = (plan) => plan?.statusFolder === 'ready';
+  const reportReady = () => {
+    log(`READY: ${ctx.plan} is already in ready/`);
+    return 0;
+  };
+  const card = approvalGateParkLine(gate, ctx.branch);
+  const matchesSource = (plan) =>
+    plan?.statusFolder === 'waiting-operator' && blockedByText(plan.text) === card;
+  const requireSource = (plan) => {
+    if (ready(plan))
+      throw Object.assign(new Error('plan is already ready'), {
+        code: 'APPROVAL_ALREADY_READY',
+        fatal: true,
+      });
+    if (!matchesSource(plan))
+      throw Object.assign(
+        new Error(
+          `expected the matching approval card in waiting-operator/, found ${plan.statusFolder}/`,
+        ),
+        {
+          fatal: true,
+        },
+      );
+  };
+  const readPlan = () => readPlanSnapshot(ctx.root).readPlan(ctx.plan);
+  try {
+    if (ready(readPlan())) return reportReady();
+    const mainDir = dirname(resolve(ctx.root, ctx.git(['rev-parse', '--git-common-dir']).trim()));
+    const boardSources = {};
+    movePlanInProcess({
+      mainDir,
+      planId: ctx.plan,
+      boardSources,
+      takeSnapshot: () => {
+        const snapshot = readPlanSnapshotForWrite(mainDir, { boardSources });
+        if (snapshot.source !== 'plans')
+          fail('PLAN_STORE_REQUIRED', 'board move requires the plans store');
+        afterMoveSnapshot?.();
+        return snapshot;
+      },
+      claimStatus: unclaimed(ctx),
+      requireSource,
+    });
+    return 0;
+  } catch (error) {
+    if (error.code === 'APPROVAL_ALREADY_READY') return reportReady();
+    let recovery = `rerun record, or run node scripts/move-plan.mjs ${ctx.plan} ready once the lane allows`;
+    let reason = error.message;
+    try {
+      const current = readPlan();
+      if (ready(current)) return reportReady();
+      if (current && !matchesSource(current))
+        recovery = 'the operator must resolve the current lane or card before rerunning record';
+    } catch (refreshError) {
+      reason += `; could not refresh plan authority: ${refreshError.message}`;
+    }
+    fail(
+      'MOVE_AFTER_RECORD_FAILED',
+      `RECORD_PUBLISHED: ${sha} on ${ctx.branch}; board move to ready did not complete (${reason}); recover with: ${recovery}`,
+    );
+  }
+}
+
+async function recordGate(ctx, loaded, options, log, now, afterMoveSnapshot) {
   if (loaded.state === 'needs-proposal') fail('NEEDS_PROPOSAL', loaded.gate.id);
   unclaimed(ctx);
   const decisions = options.decisions
@@ -493,7 +705,17 @@ async function recordGate(ctx, loaded, options, log, now) {
     { plan: ctx.plan, gate: loaded.gate, items: loaded.items },
   );
   printItems(record.items, log);
+  if (
+    loaded.state === 'approved' &&
+    isDeepStrictEqual(recordIdentity(record), recordIdentity(loaded.record))
+  ) {
+    unclaimed(ctx);
+    const sha = ctx.git(['log', '-1', '--format=%H', ctx.tip, '--', loaded.recordPath]).trim();
+    log(`REUSED: ${sha} on ${ctx.branch}`);
+    return moveAfterRecord(ctx, loaded.gate.id, sha, log, afterMoveSnapshot);
+  }
   const temp = mkdtempSync(join(tmpdir(), 'approval-gate-index-'));
+  let sha;
   try {
     const env = { ...process.env, GIT_INDEX_FILE: join(temp, 'index') };
     const content = `${JSON.stringify(record, null, 2)}\n`;
@@ -501,7 +723,7 @@ async function recordGate(ctx, loaded, options, log, now) {
     const blob = ctx.git(['hash-object', '-w', '--stdin'], { input: content }).trim();
     ctx.git(['update-index', '--add', '--cacheinfo', '100644', blob, loaded.recordPath], { env });
     const tree = ctx.git(['write-tree'], { env }).trim();
-    const sha = ctx
+    sha = ctx
       .git(['commit-tree', tree, '-p', ctx.tip], {
         input: `chore(approval): record ${ctx.plan}/${loaded.gate.id}\n`,
       })
@@ -512,8 +734,7 @@ async function recordGate(ctx, loaded, options, log, now) {
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
-  leaf(ctx, 'move-plan', [ctx.plan, 'ready']);
-  return 0;
+  return moveAfterRecord(ctx, loaded.gate.id, sha, log, afterMoveSnapshot);
 }
 
 async function parkGate(ctx, loaded, log) {
@@ -560,7 +781,7 @@ async function parkGate(ctx, loaded, log) {
       ctx.plan,
       'waiting-operator',
       '--blocked-by',
-      `[axis: data-ruling] Review approval gate ${loaded.gate.id} on ${ctx.branch}; record the decisions.`,
+      approvalGateParkLine(loaded.gate.id, ctx.branch),
       '--unblock',
       'decision',
     ]);
@@ -580,6 +801,7 @@ export async function main(
     run = defaultRun,
     log = console.log,
     now = Date.now(),
+    afterMoveSnapshot,
   } = {},
 ) {
   const flagSpec = {
@@ -640,7 +862,7 @@ export async function main(
     for (const gate of gates)
       if (!options.gate || options.gate === gate.gate.id)
         log(
-          `${gate.gate.id}: ${gate.state}${gate.reason ? ` (${gate.reason})` : ''}${gate.held?.length ? `; held: ${gate.held.join(', ')}` : ''}; branch: ${ctx.branch}`,
+          `${gate.gate.id}: ${gate.state}${gate.reason ? ` (${gate.reason})` : ''}${gate.state === 'applied' && gate.exempt ? ` (exempt: ${gate.exempt})` : ''}${gate.held?.length ? `; held: ${gate.held.join(', ')}${gate.carried ? ' (carried to the next proposal)' : ''}` : ''}${gate.refusal && gate.state !== 'applied' ? `; refused: ${gate.refusal}` : ''}; branch: ${ctx.branch}`,
         );
     if (options.gate && !gates.some((g) => g.gate.id === options.gate))
       fail('UNKNOWN_GATE', options.gate);
@@ -656,7 +878,7 @@ export async function main(
   }
   const loaded = ensureOrder(gates, options.gate);
   if (verb === 'apply') return applyGate(ctx, loaded, log);
-  if (verb === 'record') return recordGate(ctx, loaded, options, log, now);
+  if (verb === 'record') return recordGate(ctx, loaded, options, log, now, afterMoveSnapshot);
   return parkGate(ctx, loaded, log);
 }
 

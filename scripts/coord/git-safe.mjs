@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // scripts/coord/git-safe.mjs — thin git passthrough that inherits the index.lock
 // retry behaviour of coord-git's gitWithLockRetry, for NON-Node callers that
-// shell out to git on the shared main `.git` (specifically the data-pipeline
-// `the retired batch driver` phase-12 commit+push — the unprotected path behind the
-// `batch_commit_races_main_git_ops` incident, plan 230 Task 2).
+// shell out to git on the shared main `.git`: today `backend/scripts/_git.py`
+// (plan 5371) routes every non-read Python git command through here, and
+// `run-pass.py` and `blank-roster-prices.py` import `lib_git_safe` directly. It was
+// first written for the pipeline's commit+push step, the unprotected path behind the
+// `batch_commit_races_main_git_ops` incident (plan 230 Task 2).
 //
 // Usage (drop-in for `git`):
 //   node scripts/coord/git-safe.mjs add -- backend/src/data/seed/records/SE/record-001.json

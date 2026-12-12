@@ -183,6 +183,87 @@ a given failure has misunderstood what it does; a fail-open guard earns its plac
 with something downstream that actually closes the gap, whether that is another gate, a periodic
 full sweep, or a human review that would eventually notice the pattern.
 
+## A pre-command guard that is cut off lets the call run
+
+A harness hook that runs past its time limit is cut off, and the command it was guarding then runs
+without the guard's answer. A pre-command guard therefore protects only as often as it finishes, and
+a slow common path is a hole in the guard, not just a delay. Three rules follow:
+
+- **Keep the common path free of process starts.** Most calls mention nothing the guard reacts to.
+  Read the payload with the shell's own builtins, test it against a cheap filter, and leave before
+  any interpreter, `grep` or `git` starts. Where a rule does need parsing, make one reader call that
+  answers everything the guard asks, not one start per question.
+- **A word a guard reacts to must be in its cheap filter, and a test pins that.** A filter narrower
+  than the rules turns a rule off silently for the spelling it misses (letter case, an escaped
+  character). Keep one test command per rule, written in upper and in mixed case, and add a rule's
+  word to the filter in the same change that adds the rule.
+- **An escape phrase counts only where the shell reads it as an assignment.** A phrase that switches
+  a guard off when it appears anywhere in the command also switches it off inside a commit message, a
+  comment or an `echo` argument. Count it only as an assignment in front of the command word, or
+  after `env` / `export`, and share that one reading between every guard that honours the phrase.
+
+Count the cut-offs from the session transcripts before and after a change like this; the harness
+records each one next to the call it left unchecked.
+
+## What a command guard reads
+
+A guard that judges shell commands judges the command the shell will run, not the text that happens
+to sit inside it. Both mistakes cost real work: a guard that reads a word in a note being written to
+a file, in an `echo` argument or in a commit message refuses a command that does nothing, and a
+guard that cannot read a variable refuses a command whose target is plain to see. The rules are:
+
+- **Text no command runs is not judged.** A comment, the quoted argument of a command that only
+  prints or writes text (`echo`, `printf`, `cat`, `tee`, `grep`), the message of a commit, tag or
+  merge, and the body of a here-document with a quoted tag fed to `cat` or `tee` are blanked before
+  the guard's rules read the command. A substitution inside double quotes is code and is judged on
+  its own. Nothing but comments is blanked when any part of the command starts a shell, runs
+  `source`, `.` or `eval`, or runs a program by its path, and nothing is blanked in a command whose
+  output is piped on: a file the command just wrote, or its piped output, may be run.
+- **A directory held in a variable is read only from a plain assignment of an absolute path at the
+  start of the same command, made once.** The guard then writes the literal path out where a git
+  call reads it. A variable set in an earlier call is never read (the guard sees one command at a
+  time, and cannot know what a later `cd` or reassignment did), and neither is one that is
+  reassigned, exported, read in, built from a substitution, a tilde or a glob, or relative to a
+  directory the command may change.
+- **A wrapper in front of the command is skipped in any order**: `timeout 600 env X=1 git push`
+  reaches git exactly as `env X=1 timeout 600 git push` does. A directory option on the wrapper
+  itself (`env -C <dir>`) is not read, so a guard that needs the directory refuses it and names the
+  form it does read (`git -C <dir>`).
+- **A push target is read by position.** The word after `push` and its options is the remote; only
+  the words after it name what is pushed.
+- **A command word hidden in a variable, a nested shell, an alias or `eval` is out of a guard's
+  reach.** That is what the single-call escape phrase is for; the guard stops habits, not a
+  deliberate bypass.
+
 See [`worktrees.md`](worktrees.md) for the ownership and clean-checkout rules several of the guards
 above enforce, and [`land-spine.md`](land-spine.md) for the merge-to-trunk step the merge and
 timeout guards protect.
+
+## A refusal sessions hit again and again is told at the start
+
+A guard that refuses a command shape is right, and still costs one turn each time a session sends
+the shape, reads the refusal and sends it again. When the same few refusals are hit hundreds of times
+a week, the rule is also handed to every session and every helper at start, in a few plain lines, so
+the first try is right. The refusal stays as the backstop: the start text prevents most first tries,
+it never replaces the guard.
+
+- **One source for the wording.** A start hook (`SessionStart` for top-level sessions,
+  `SubagentStart` for every helper type) prints one constant and nothing else. It reads no file,
+  starts no process, prints nothing for any other event or a bad payload, and always exits 0,
+  because a blocking error from a start hook is shown to the helper it should have helped.
+  A rule written only in a helper definition reaches only the types that definition covers.
+- **A refusal that can be replaced by a record goes.** A guard that refuses a pipe into `tail`
+  because the full output would otherwise be lost can stand down for a tool that already keeps its
+  full output on disk, provided the tool prints the path of that file last, so `tail` keeps it.
+- **A refusal text is true on every machine.** Name no tool version and no operating system the
+  reader may not be on; keep the first sentence stable, because the count below groups refusals by
+  the start of their reason.
+
+**Counting refusals and cut-offs.** `node scripts/coord/measure-hook-cutoffs.mjs --dir <session log
+folder> --since <date> --until <date>` reads the session logs and prints, for the window, the hooks
+cut off at their time limit and the refusals grouped by the start of their reason: top-level and
+helper counts, helpers by type, logs hit, logs hit more than once, and the commonest refused command
+openings. `--folder-contains <text>` limits it to project folders whose name holds the text, and
+`--since` also skips files not changed since the date; `--json` gives the same data. It writes
+nothing. Run it for one window before a guard or start-text change and for an equal window after
+it, and compare the two tables.

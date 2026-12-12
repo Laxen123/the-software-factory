@@ -5,199 +5,8 @@ import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { findStageFolderViolations, findInheritedPremisesViolations } from './lint-plan-index.mjs';
+import { findStageFolderViolations, findSeedFieldsWarnings } from './lint-plan-index.mjs';
 import { makeIsolatedRepo } from '../test-helpers/isolated-plan-repo.mjs';
-
-// ── findInheritedPremisesViolations (plan 3943) ────────────────────────────
-// Pure core, same in/out shape as findStageFolderViolations above: a `program:` child in
-// ready/ must carry a `## Inherited premises` section. Folded into this file rather than a
-// new one — it is a second pure check on the SAME module, which is the repo's default.
-
-const PROGRAM_CHILD = [
-  '---',
-  'stage: specced',
-  'program: 3796-meaning-census',
-  '---',
-  '',
-  '# X',
-  '',
-];
-
-test('findInheritedPremisesViolations: flags a program child in ready/ with no section', () => {
-  const v = findInheritedPremisesViolations([
-    {
-      path: 'docs/superpowers/plans/ready/500-Pipe-bite.md',
-      content: PROGRAM_CHILD.join('\n'),
-    },
-  ]);
-  assert.equal(v.length, 1);
-  assert.match(v[0], /500-Pipe-bite\.md/);
-  assert.match(v[0], /Inherited premises/);
-});
-
-test('findInheritedPremisesViolations: the section satisfies it (heading anywhere in the body)', () => {
-  const content = [
-    ...PROGRAM_CHILD,
-    '## Inherited premises',
-    '',
-    '- phase_judges runs before phase_apply (thin/lib_thin_run.py:17917 / :17961).',
-    '',
-  ].join('\n');
-  assert.deepEqual(
-    findInheritedPremisesViolations([
-      { path: 'docs/superpowers/plans/ready/500-Pipe-bite.md', content },
-    ]),
-    [],
-  );
-});
-
-test('findInheritedPremisesViolations: a heading whose case/spacing differs still counts', () => {
-  for (const heading of ['##   Inherited premises', '## INHERITED PREMISES (from 3796)']) {
-    assert.deepEqual(
-      findInheritedPremisesViolations([
-        {
-          path: 'docs/superpowers/plans/ready/500-Pipe-bite.md',
-          content: [...PROGRAM_CHILD, heading, '', '- a premise.', ''].join('\n'),
-        },
-      ]),
-      [],
-      `expected "${heading}" to satisfy the check`,
-    );
-  }
-});
-
-test('findInheritedPremisesViolations: a plan with NO program: key is out of scope', () => {
-  assert.deepEqual(
-    findInheritedPremisesViolations([
-      {
-        path: 'docs/superpowers/plans/ready/500-Other-standalone.md',
-        content: '---\nstage: specced\n---\n\n# X\n',
-      },
-    ]),
-    [],
-  );
-});
-
-test('findInheritedPremisesViolations: a program child OUTSIDE ready/ is out of scope', () => {
-  // pending-approval/ is still pre-spec-pass (the pass is what writes the section);
-  // in-progress/ is already claimed and grandfathered; archive/ is history.
-  for (const folder of ['pending-approval', 'in-progress', 'waiting-blocked', 'archive']) {
-    assert.deepEqual(
-      findInheritedPremisesViolations([
-        {
-          path: `docs/superpowers/plans/${folder}/500-Pipe-bite.md`,
-          content: PROGRAM_CHILD.join('\n'),
-        },
-      ]),
-      [],
-      `expected ${folder}/ to be out of scope`,
-    );
-  }
-});
-
-test('findInheritedPremisesViolations: a category subfolder under ready/ is still in scope', () => {
-  // classifyPlanPaths allows one optional lowercase category level (plan 2678); the
-  // status segment is still rel.split('/')[0], so such a child must not slip the check.
-  const v = findInheritedPremisesViolations([
-    {
-      path: 'docs/superpowers/plans/ready/denmark/500-Pipe-bite.md',
-      content: PROGRAM_CHILD.join('\n'),
-    },
-  ]);
-  assert.equal(v.length, 1);
-  assert.match(v[0], /500-Pipe-bite\.md/);
-});
-
-// --- plan 3943 review round 1 ---------------------------------------------------------
-
-test('findInheritedPremisesViolations [review]: an EMPTY section does not satisfy the check', () => {
-  // A heading with nothing under it is the section's shape without its content — and the
-  // whole point is the premises themselves, one line each.
-  for (const tail of ['', '\n', '\n\n', '\n\n## Tasks\n\n- T1 do the thing.\n']) {
-    const content = [...PROGRAM_CHILD, '## Inherited premises'].join('\n') + tail;
-    assert.equal(
-      findInheritedPremisesViolations([
-        { path: 'docs/superpowers/plans/ready/500-Pipe-bite.md', content },
-      ]).length,
-      1,
-      `expected an empty section (tail ${JSON.stringify(tail)}) to still be a violation`,
-    );
-  }
-});
-
-test('findInheritedPremisesViolations [review-2]: a section whose ONLY content is a fenced example is empty', () => {
-  // The round-1 non-empty check trimmed the whole section, so a real heading followed by a
-  // ```md illustration of what premises look like read as "has content".
-  const content = [
-    ...PROGRAM_CHILD,
-    '## Inherited premises',
-    '',
-    '```md',
-    '- phase_judges runs before phase_apply (thin/lib_thin_run.py:17917 / :17961).',
-    '```',
-    '',
-  ].join('\n');
-  assert.equal(
-    findInheritedPremisesViolations([
-      { path: 'docs/superpowers/plans/ready/500-Pipe-bite.md', content },
-    ]).length,
-    1,
-  );
-});
-
-test('findInheritedPremisesViolations [review-2]: a real premise line PLUS a fenced example is fine', () => {
-  const content = [
-    ...PROGRAM_CHILD,
-    '## Inherited premises',
-    '',
-    '- phase_judges runs before phase_apply (thin/lib_thin_run.py:17917 / :17961).',
-    '',
-    '```md',
-    '(an illustration of the shape)',
-    '```',
-    '',
-  ].join('\n');
-  assert.deepEqual(
-    findInheritedPremisesViolations([
-      { path: 'docs/superpowers/plans/ready/500-Pipe-bite.md', content },
-    ]),
-    [],
-  );
-});
-
-test('findInheritedPremisesViolations [review]: a heading inside a FENCED example does not satisfy it', () => {
-  const content = [
-    ...PROGRAM_CHILD,
-    'A program child is expected to carry:',
-    '',
-    '```md',
-    '## Inherited premises',
-    '',
-    '- phase_judges runs before phase_apply.',
-    '```',
-    '',
-  ].join('\n');
-  assert.equal(
-    findInheritedPremisesViolations([
-      { path: 'docs/superpowers/plans/ready/500-Pipe-bite.md', content },
-    ]).length,
-    1,
-  );
-});
-
-test('findInheritedPremisesViolations: a PROSE mention of "Inherited premises" is not a heading', () => {
-  const content = [
-    ...PROGRAM_CHILD,
-    'The parent lists its Inherited premises elsewhere; see 3796.',
-    '',
-  ].join('\n');
-  assert.equal(
-    findInheritedPremisesViolations([
-      { path: 'docs/superpowers/plans/ready/500-Pipe-bite.md', content },
-    ]).length,
-    1,
-  );
-});
 
 test('findStageFolderViolations: flags a specced plan resting in pending-approval/', () => {
   const entries = [
@@ -436,12 +245,6 @@ test('CLI retains plan record, file list, nesting and duplicate-id validation', 
       /stage\/folder/,
     ],
     [
-      'program premises',
-      'ready/901-Coord-child.md',
-      '---\nprogram: example\n---\n# Child\n',
-      /inherited-premises/,
-    ],
-    [
       'shallow file',
       'ready/901-Coord-files.md',
       '# Files\n\n## Files this plan changes\n\n- `backend/`\n',
@@ -530,4 +333,56 @@ test('CLI tolerates inherited record drift until Phase 4 but rejects local recor
   } finally {
     repo.cleanup();
   }
+});
+
+// ── findSeedFieldsWarnings (plan 6902): a warning, never a violation ───────────────────────────────
+const SF_TABLE = {
+  bookkeeping: { verifications: { merge: 'entries', why: 'x' } },
+  groups: [{ name: 'prices', fields: ['prices', 'fees'], why: 'x' }],
+};
+const SF_SCHEMA =
+  'export const C = z.object({\n  websiteUrl: z.string(),\n  animalHospital: z.boolean().optional(),\n  phone?: x,\n});';
+const sfPlan = (folder, list) => ({
+  path: `docs/superpowers/plans/${folder}/500-Pipe-bite.md`,
+  content: `---\nstage: specced\nseedFields: ${list}\n---\n\n# X\n`,
+});
+
+test('findSeedFieldsWarnings: warns on a name the table and the schema source both lack, never on a known one', () => {
+  const w = findSeedFieldsWarnings(
+    [sfPlan('ready', '[prices, websiteUrl, animalHospital, phone, verifications, websiet]')],
+    { table: SF_TABLE, schemaText: SF_SCHEMA },
+  );
+  assert.equal(w.length, 1);
+  assert.match(w[0], /500-Pipe-bite\.md/);
+  assert.match(w[0], /"websiet"/);
+});
+
+test('findSeedFieldsWarnings: a malformed name warns; archive and undeclared plans and an unreadable schema source stay quiet', () => {
+  assert.equal(
+    findSeedFieldsWarnings([sfPlan('ready', '[9lives]')], { table: SF_TABLE }).length,
+    1,
+  );
+  assert.deepEqual(
+    findSeedFieldsWarnings([sfPlan('archive', '[nonsense]')], {
+      table: SF_TABLE,
+      schemaText: SF_SCHEMA,
+    }),
+    [],
+  );
+  assert.deepEqual(
+    findSeedFieldsWarnings(
+      [
+        {
+          path: 'docs/superpowers/plans/ready/501-Pipe-x.md',
+          content: '---\nstage: specced\n---\n',
+        },
+      ],
+      { table: SF_TABLE, schemaText: SF_SCHEMA },
+    ),
+    [],
+  );
+  assert.deepEqual(
+    findSeedFieldsWarnings([sfPlan('ready', '[anything]')], { table: SF_TABLE, schemaText: null }),
+    [],
+  );
 });

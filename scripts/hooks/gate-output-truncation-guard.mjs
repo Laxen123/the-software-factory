@@ -36,6 +36,10 @@ function nodeEntryScript(args) {
   return null;
 }
 
+// The land (done-worktree) may be piped into `tail`: it logs itself and prints its log path last
+// (plan 6925). It stays refused into `head`, which closes the pipe while the land still writes.
+export const TAIL_OK_GATES = new Set(['node scripts/done-worktree.mjs']);
+
 // Match the executable stage, never prose or another command's arguments.
 export const GATE_COMMANDS = [
   { name: 'git push', matches: isPushSegment },
@@ -226,7 +230,10 @@ export function evaluateHook(payload, { env = process.env, depth = 0 } = {}) {
           );
           if (nested) return nested;
         }
-        if (gate && /^(tail|head)$/.test(p.argv0Base)) {
+        if (
+          gate &&
+          (p.argv0Base === 'head' || (p.argv0Base === 'tail' && !TAIL_OK_GATES.has(gate)))
+        ) {
           return denyEnvelope(
             `gate-output-truncation-guard: ${gate} is piped into ${p.argv0Base} without saving the full output. ` +
               'Write the full output to a file, then search that file: <gate> > .scratch/gate-output.log 2>&1; ' +

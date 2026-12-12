@@ -12,8 +12,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 import {
   readFrontmatterScalar,
-  sectionBounds,
-  stripFencedBlocks,
   classifyPlanPaths,
   PENDING_APPROVAL_FOLDER,
   READY_FOLDER,
@@ -81,8 +79,7 @@ export function findStageFolderViolations(entries) {
 // Every tracked plan file as { path, content }, tolerating a half-staged `git mv` (a path
 // listed by `git ls-files` whose working-tree file is momentarily missing is skipped, not a
 // crash — not this lint's concern).
-// ONE copy, shared by the two pure-check IO wrappers below (plan 3943 review round 1: the
-// inherited-premises wrapper had duplicated it verbatim).
+// ONE copy, shared by the IO wrappers below.
 function trackedPlanEntries(io = currentPlanIo(REPO_ROOT)) {
   return planEntries(io);
 }
@@ -103,79 +100,8 @@ export function checkStageFolderInvariant(io) {
   return 0;
 }
 
-// ── Inherited-premises invariant (plan 3943) ───────────────────────────────
-// A plan that belongs to a PROGRAM inherits mechanisms it never states — it assumes them
-// because the parent program assumed them — and the spec-pass C1 premise check therefore
-// never sees them. That is exactly how plan 3858 passed a real spec-pass (53 cited steps
-// verified, three premises corrected) and still missed the fatal one: an apply-side hold
-// never reaches a judge in any pass, an assumption of the archived parent program 3796.
-// So a program child writes its inherited premises DOWN, one line each, and C1 verifies
-// them like any other claim.
-//
-// Scoped to `ready/` ONLY, and deliberately so: `ready/` is the drain's intake, the last
-// moment before a child executes unsupervised. A pending-approval/ child is still pre-
-// spec-pass (the pass is what WRITES the section), an in-progress/ one is already claimed
-// and grandfathered by construction, and archive/ is history. Forward-only in practice:
-// at pass time no plan carried `program:` AND rested in `ready/`, so the first run reports
-// zero — this lint catches the NEXT program child, not a backlog.
-//
-// Membership is the frontmatter `program:` key alone, not the prose "child N of M" Status
-// line the plan body also describes: a lint must key on a machine-stamped field, and a
-// free-prose sentence is neither reliably present nor reliably absent. The Status-line
-// form stays a spec-pass (human/session) obligation, per coord/skills/spec-pass/SKILL.md.
-//
-// Pure core over entries = [{ path, content }], same split as findStageFolderViolations
-// above, so the cases are unit-testable without a real git repo.
-// Two review-round-1 findings shape how presence is decided, both CONFIRMED:
-//   - the heading must be REAL, not one inside a ```md illustration — so the anchor is
-//     `sectionBounds` (build-index-lib.mjs), the repo's fence-aware heading scanner, never
-//     a bare `^##` regex. A plan showing the expected shape must not thereby satisfy it.
-//   - an EMPTY section does not satisfy the check. The point is the premises themselves,
-//     one line each; a heading with nothing under it is the shape without the content.
-// Presence of at least one non-blank line is all that is judged — nothing semantic, same
-// posture as the verdict blocker in plan-promotable-lib.mjs.
-export const INHERITED_PREMISES_FOLDER_SCOPE = READY_FOLDER;
-export const INHERITED_PREMISES_HEADING_RX = /^##\s+Inherited premises\b/im;
-
-export function findInheritedPremisesViolations(entries) {
-  const violations = [];
-  for (const { path, content } of entries) {
-    const rel = path.slice(PLANS_PREFIX.length);
-    const status = rel.split('/')[0];
-    if (status !== INHERITED_PREMISES_FOLDER_SCOPE) continue;
-    // An empty/absent `program:` is the overwhelming majority — a standalone plan, which
-    // this invariant says nothing about.
-    if (!readFrontmatterScalar(content, 'program')) continue;
-    const bounds = sectionBounds(content, INHERITED_PREMISES_HEADING_RX);
-    // Fenced text inside the section is an ILLUSTRATION of the shape, not a premise
-    // (review round 2) — stripped before the non-empty test.
-    if (bounds && stripFencedBlocks(content.slice(bounds.start, bounds.end)).trim()) continue;
-    violations.push(
-      `  ${rel.split('/').pop()}: has a \`program:\` tag but no \`## Inherited premises\` ` +
-        `section — a program child carries every mechanism it assumes BECAUSE THE PROGRAM ` +
-        `assumed it, one line each, naming where in the code each can be verified (the ` +
-        `parent keeps the same list under \`## Proven mechanisms\`). Add the section ` +
-        `(node scripts/edit-plan.mjs <id> …) before this plan reaches the drain.`,
-    );
-  }
-  return violations;
-}
-
-// IO wrapper — the same shared enumeration as checkStageFolderInvariant above.
-export function checkInheritedPremisesInvariant(io) {
-  const violations = findInheritedPremisesViolations(trackedPlanEntries(io));
-  if (violations.length) {
-    console.error('');
-    console.error(
-      'lint-plan-index: inherited-premises invariant FAILED — a program child in ready/ ' +
-        'must carry its `## Inherited premises` section (plan 3943):',
-    );
-    violations.forEach((v) => console.error(v));
-    console.error('');
-    return 1;
-  }
-  return 0;
-}
+// plan 6902: the seedFields lint reads the plan record.
+import { readPlanRecord, SEED_FIELD_NAME_RX } from './plan-record.mjs';
 
 // ── Files-this-plan-changes invariant (plan 4376) ──────────────────────────
 // The drain's overlap-in-flight check reads ONLY a ready/ plan's `## Files this plan changes`
@@ -186,7 +112,7 @@ export function checkInheritedPremisesInvariant(io) {
 // on every newly specced code-change plan (findFileListBlocker, plan-promotable-lib.mjs), and a
 // plan that slips through simply fails open (never deferred), the harmless direction. Validity
 // is plan-file-list.mjs's, the one definition the drain and the stamp share.
-// Pure core over entries = [{ path, content }], same shape as findInheritedPremisesViolations.
+// Pure core over entries = [{ path, content }], same shape as findStageFolderViolations.
 export const FILE_LIST_FOLDER_SCOPE = READY_FOLDER;
 
 export function findFileListViolations(entries) {
@@ -223,6 +149,68 @@ export function checkFileListInvariant(io) {
     violations.forEach((v) => console.error(v));
     console.error('');
     return 1;
+  }
+  return 0;
+}
+
+// ── seedFields warning (plan 6902) ──────────────────────────────────────────
+// A plan's `seedFields:` names the top-level record fields it writes; the drain's overlap check
+// trusts it to free the plan from a shared record file. A name that is not a field name at all, or
+// is neither in the config's seedShardFields table nor a key the record schema source mentions, is
+// almost certainly a typo, and a typo silently frees a plan it should not. WARN only, never block:
+// a wrong list costs what a conflict costs today (the land halts), it cannot put wrong data on
+// master. The record-schema key source is a text probe of shared/src/schemas.ts (`<name>:` or
+// `<name>?:` anywhere), the one cheap source that needs no TypeScript build; a probe that cannot
+// read the file skips that half. Archived plans are history and are not checked.
+export function findSeedFieldsWarnings(entries, { table = null, schemaText = null } = {}) {
+  const inTable = (f) =>
+    Boolean(table) &&
+    (Object.hasOwn(table.bookkeeping ?? {}, f) ||
+      (table.groups ?? []).some((g) => g.fields.includes(f)));
+  const warnings = [];
+  for (const { path, content } of entries) {
+    const rel = path.slice(PLANS_PREFIX.length);
+    if (rel.split('/')[0] === 'archive') continue;
+    const fields = readPlanRecord(content, { basename: rel.split('/').pop() }).seedFields;
+    for (const f of fields ?? []) {
+      let why = null;
+      if (!SEED_FIELD_NAME_RX.test(f)) why = 'is not a field name';
+      else if (
+        !inTable(f) &&
+        schemaText !== null &&
+        !new RegExp(String.raw`\b${f}\??\s*:`).test(schemaText)
+      )
+        why = 'is in neither the seedShardFields table nor the record schema';
+      if (why) warnings.push(`  ${rel.split('/').pop()}: seedFields name "${f}" ${why}.`);
+    }
+  }
+  return warnings;
+}
+
+export function checkSeedFieldsWarnings(io, { schemaText } = {}) {
+  let text = schemaText;
+  if (text === undefined) {
+    try {
+      text = readFileSync(join(REPO_ROOT, 'shared/src/schemas.ts'), 'utf8');
+    } catch {
+      text = null;
+    }
+  }
+  let table = null;
+  try {
+    table = io.config()?.seedShardFields ?? null;
+  } catch {
+    table = null;
+  }
+  const warnings = findSeedFieldsWarnings(trackedPlanEntries(io), { table, schemaText: text });
+  if (warnings.length) {
+    console.error('');
+    console.error(
+      'lint-plan-index: WARN — seedFields names the record schema and the table do not know ' +
+        '(plan 6902; a typo frees a plan from a wait it needs, never blocks):',
+    );
+    warnings.forEach((w) => console.error(w));
+    console.error('');
   }
   return 0;
 }
@@ -365,10 +353,10 @@ export function main({ io = currentPlanIo(REPO_ROOT) } = {}) {
   const inheritedDrift = makeInheritedDriftChecker();
   const checks = [
     [checkStageFolderInvariant, 'a specced plan rests in pending-approval/'],
-    [checkInheritedPremisesInvariant, 'a program child in ready/ carries no inherited premises'],
     [checkFileListInvariant, 'a ready/ plan carries a malformed file list'],
     [checkNestingInvariant, 'a plan is filed in an illegal category subfolder'],
     [checkDuplicateIdInvariant, 'two plan files share one id'],
+    [checkSeedFieldsWarnings, 'a plan names a seedFields field nothing knows'], // warns, returns 0
   ];
   for (const [run, what] of checks) {
     const code = run(io);

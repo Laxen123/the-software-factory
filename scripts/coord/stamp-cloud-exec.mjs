@@ -56,8 +56,19 @@
 // and a separate banner slot, never a `cloudEnv` rung. Like `--env` it is TRUE-only, and
 // absent it never clears an existing `cloudRepos` key.
 //
+// `--rubric <list>` (plan 6197 S2): optional on a `false` stamp, refused on a `true` one. The
+// rubric numbers the reason cites, from the closed list in plan-record.mjs
+// (VALID_CLOUD_EXEC_RUBRIC: 1-5, 7, 8, and #6 split into `6-yes` for a decision that needs the
+// operator's yes and `6-account` for the operator's own accounts or sign-ins), written as
+// frontmatter `cloudExecRubric: [6-yes]`. A `true` stamp removes the key; a `false` restamp
+// without `--rubric` leaves it as it is. The land's
+// close-out promoter parks a plan whose rubric is exactly `[6-yes]` in waiting-operator/.
+//
+// A `true` stamp warns on gate-reader hits and, for `loop: hitl`, browser-reader hits
+// (plans 6197 S4 and 7011, drainWordCheckMatches below). The warning is advisory.
+//
 // Usage:
-//   node scripts/stamp-cloud-exec.mjs <id|basename> <true|false> [--env trusted|full|webkit|browser] [--repos <keys>] [--reason "..."] [--claude-dir-ok "..."] [--husky-ok "..."] [--dry]
+//   node scripts/stamp-cloud-exec.mjs <id|basename> <true|false> [--env trusted|full|webkit|browser] [--repos <keys>] [--reason "..."] [--rubric 6-yes,5] [--claude-dir-ok "..."] [--husky-ok "..."] [--dry]
 //   e.g.  node scripts/stamp-cloud-exec.mjs 1784 true
 //         node scripts/stamp-cloud-exec.mjs 1909 true --env full
 //         node scripts/stamp-cloud-exec.mjs 2313 true --env webkit
@@ -126,15 +137,37 @@
 
 import { fileURLToPath } from 'node:url';
 import { parseFlags, assertOneOf } from './parse-flags.mjs';
-import { upsertFrontmatterKey, frontmatterEnd, readFrontmatterScalar } from './build-index-lib.mjs';
+import {
+  upsertFrontmatterKey,
+  removeFrontmatterKey,
+  frontmatterEnd,
+  readFrontmatterScalar,
+  stripFrontmatter,
+} from './build-index-lib.mjs';
 import { stampFrontmatterAxis } from './stamp-lib.mjs';
 import { readPlanStamps } from './read-plan-stamps.mjs';
 import { VALID_CLOUD_REPOS, parseCloudRepos, formatCloudRepos } from './cloud-repos-lib.mjs';
+import {
+  VALID_CLOUD_EXEC_RUBRIC,
+  parseCloudExecRubric,
+  formatCloudExecRubric,
+} from './plan-record.mjs';
+import {
+  OPERATOR_GATE_RX,
+  OPERATOR_INTERACTIVE_RX,
+  closeoutTailSpans,
+  cloudStampSilencesBrowserWords,
+  operatorGatedByText,
+  operatorInteractiveReasonInBody,
+} from './queue-drain.mjs';
+export { VALID_CLOUD_EXEC_RUBRIC };
 
 export const VALID_CLOUD_EXEC = ['true', 'false'];
 
 import { CLOUD_ENV_RUNGS } from './cloud-env-rungs.mjs';
 export { CLOUD_ENV_RUNGS };
+import { parseFilesThisPlanChanges } from './plan-file-list.mjs';
+import { hasLiveCheckPaths, isLiveCheckPath } from './reviewable-paths.mjs';
 
 // Order-preserving values column of CLOUD_ENV_RUNGS — kept as a separate export
 // since `VALID_CLOUD_ENV` is the existing public name several call sites import.
@@ -181,30 +214,83 @@ export function assertNoBrowserDowngrade(body, newEnv) {
   );
 }
 
+// plan 6580 T2: a plan whose `## Files this plan changes` list selects a live check (a feature
+// recipe) needs a browser to prove its acceptance, so a `true` stamp must carry an environment
+// at or above `webkit`'s admission rank (`full` and `webkit` share rank 1, one full-egress lane
+// runs both; `trusted` and an absent env rank below). The recipe mapping is the project's: this
+// core module asks the predicate the project registered (reviewable-paths.mjs
+// `registerLiveCheckPaths`) and is silent when none is registered (Rule 3: core never imports
+// scripts/project/). `env` is the `--env` value of this call, else the plan's stored `cloudEnv`.
+// Throws `{fatal: true}` like the other `true` gates; a `false` stamp never reaches it.
+export function assertBrowserEnvForLiveCheck(body, env, mainDir) {
+  if (!hasLiveCheckPaths()) return;
+  const { paths, invalid } = parseFilesThisPlanChanges(body);
+  const selecting = paths.find((p) => isLiveCheckPath(p, mainDir));
+  // A line the parser could not read as an entry is invisible through `paths` (review round 1),
+  // so ask the predicate about every path-like token on it: a backticked span or a bare token
+  // with a slash. A line holding none (a note, a sub-heading) hides no recipe (review round 2).
+  const unreadable = selecting
+    ? null
+    : invalid.find(({ line }) =>
+        [...line.matchAll(/`([^`]+)`|(\S*\/\S*)/g)]
+          // Strip wrapping punctuation, then the `./` or leading `/` the validator rejects
+          // (review round 3), so the predicate sees the repo-relative spelling.
+          .map((m) =>
+            (m[1] ?? m[2]).replace(/^[(<[`'"]+|[)>\]`'",.;:]+$/g, '').replace(/^(\.\/|\/)+/, ''),
+          )
+          .some((p) => p && isLiveCheckPath(p, mainDir)),
+      );
+  if (!selecting && !unreadable) return;
+  const effective = env ?? readFrontmatterScalar(body, 'cloudEnv').toLowerCase();
+  const need = CLOUD_ENV_RUNGS.find((r) => r.value === 'webkit').rank;
+  const have = CLOUD_ENV_RUNGS.find((r) => r.value === effective)?.rank ?? -1;
+  if (have >= need) return;
+  const what = selecting
+    ? `\`${selecting}\` in this plan's \`## Files this plan changes\` list selects a live check ` +
+      '(a feature recipe), which needs a browser'
+    : `this plan's \`## Files this plan changes\` list has an entry that cannot be read ` +
+      `(\`${unreadable.line}\`: ${unreadable.reason}), so it cannot be shown to select no live ` +
+      'check (a feature recipe), which would need a browser';
+  throw Object.assign(
+    new Error(
+      `stamp-cloud-exec: refusing to stamp cloudExec: true — ${what}, and the environment it ` +
+        `would carry is ${effective ? `\`${effective}\`` : 'unset'} (trusted and unset have none). ` +
+        (selecting ? 'Re-run' : 'Fix the entry and re-run, or re-run') +
+        ' with --env webkit (or --env browser when the acceptance reads pixels). See ' +
+        'coord/skills/spec-pass/SKILL.md step 4. NOTHING HAS BEEN WRITTEN.',
+    ),
+    { fatal: true },
+  );
+}
+
 // Merge `cloudExec: <value>` into the leading `---` frontmatter block (shared
 // upsert — never clobbers sibling keys, creates a block if the body has none).
 export function setFrontmatterKey(content, key, value) {
   return upsertFrontmatterKey(content, key, value);
 }
 
-// The one body-banner regex — a blockquote line naming cloudExec. Matched
-// case/emoji-tolerantly so an operator-hand-typed variant is still recognised and
-// replaced (never duplicated). Anchored to the blockquote form the banners use.
-const CLOUD_REASON_RX = /^>.*\*\*cloudExec:.*$/im;
-
-// Upsert ONE cloudExec body banner (the `false` reason banner, or the plan-2151
-// `.claude/` override banner — both match CLOUD_REASON_RX, so a plan never carries
-// two). Placement mechanics live in upsertBannerBy below.
-export function upsertCloudExecBanner(content, banner) {
-  return upsertBannerBy(content, CLOUD_REASON_RX, banner);
-}
-
-// The plan-2577 `cloudRepos` banner slot. A SEPARATE slot from CLOUD_REASON_RX on
-// purpose: the extra-repo axis is orthogonal to cloud-safety, so a plan can legitimately
-// carry both a gate-override banner and a cloudRepos banner at once. The two regexes
-// cannot cross-match — one requires the literal `**cloudExec:`, the other `**cloudRepos:`
-// — so `stripCloudExecReason` also leaves this banner alone.
-const CLOUD_REPOS_RX = /^>.*\*\*cloudRepos:.*$/im;
+import {
+  CLOUD_REASON_RX,
+  CLOUD_REPOS_RX,
+  upsertBannerBy,
+  upsertCloudExecBanner,
+  upsertCloudExecReason,
+  upsertClaudeDirOverride,
+  upsertHuskyOverride,
+  upsertCombinedGateOverride,
+  stripCloudExecReason,
+  clearCloudExecRestore,
+} from './cloud-exec-banner.mjs';
+// The banner helpers moved to the leaf cloud-exec-banner.mjs (plan 6244); re-exported here under
+// their old names so every existing caller keeps importing them from this module.
+export {
+  upsertCloudExecBanner,
+  upsertCloudExecReason,
+  upsertClaudeDirOverride,
+  upsertHuskyOverride,
+  upsertCombinedGateOverride,
+  stripCloudExecReason,
+};
 
 export function upsertCloudReposBanner(content, keys) {
   const list = keys.map((k) => `\`${k}\``).join(' + ');
@@ -214,89 +300,6 @@ export function upsertCloudReposBanner(content, keys) {
     `> 📦 **cloudRepos: ${formatCloudRepos(keys)}** — the drain must clone ${list} beside the ` +
       'vetapp checkout before working this plan (scripts/coord/cloud-repos-lib.mjs).',
   );
-}
-
-// Shared upsert used by both banner slots: replace an existing banner of THIS kind in
-// place, else insert right after the LAST top-of-body banner line (SEED-WRITE / Cost
-// forecast — the natural neighbours), else immediately after the frontmatter block.
-function upsertBannerBy(content, rx, banner) {
-  const eol = content.includes('\r\n') ? '\r\n' : '\n';
-  if (rx.test(content)) return content.replace(rx, banner);
-  const lines = content.split(/\r?\n/);
-  // Prefer to sit just below the LAST existing banner. That includes banners in the other
-  // slot (and one this same mutateBody call just inserted), not only SEED-WRITE / Cost
-  // forecast: anchoring on those two alone would splice a newly-added banner AHEAD of a
-  // banner written moments earlier, so body order stopped reflecting stamp chronology for a
-  // reader reconstructing which override or repo requirement was recorded most recently
-  // (sonnet-review finding, plan 2577). No data was lost either way — this is ordering only.
-  let anchor = -1;
-  for (let i = 0; i < lines.length; i++) {
-    if (/^>.*(SEED-WRITE|Cost forecast|\*\*cloudExec:|\*\*cloudRepos:)/i.test(lines[i])) anchor = i;
-  }
-  if (anchor === -1) {
-    // No banners — fall in right after the frontmatter block, if any.
-    const end = frontmatterEnd(lines);
-    anchor = end === -1 ? -1 : end;
-  }
-  // Insert after `anchor` (or at the very top when anchor === -1).
-  lines.splice(anchor + 1, 0, banner);
-  return lines.join(eol);
-}
-
-const normReason = (s) => String(s).replace(/\s+/g, ' ').trim();
-
-// The `false`-stamp reason banner.
-export function upsertCloudExecReason(content, reason) {
-  return upsertCloudExecBanner(content, `> ☁️ **cloudExec: false** — ${normReason(reason)}`);
-}
-
-// The shared override-banner shape for any gated-path class (plan 2216): a `true` stamp that
-// deliberately cleared a class's gate records WHY, so a later reader (or a re-spec asking why
-// this plan is cloud-eligible despite naming a gated path) is never left guessing.
-function upsertGateOverride(content, label, justification) {
-  return upsertCloudExecBanner(
-    content,
-    `> ☁️ **cloudExec: true — \`${label}\` gate overridden** — ${normReason(justification)}`,
-  );
-}
-
-// The plan-2151 `--claude-dir-ok` override banner. Thin wrapper kept as a named export —
-// existing call sites and tests import it directly.
-export function upsertClaudeDirOverride(content, justification) {
-  return upsertGateOverride(content, '.claude/', justification);
-}
-
-// The plan-2213 `--husky-ok` override banner — same shape, `.husky/` gate.
-export function upsertHuskyOverride(content, justification) {
-  return upsertGateOverride(content, '.husky/', justification);
-}
-
-// A plan naming BOTH gated dirs with both override flags supplied: one combined banner
-// (CLOUD_REASON_RX only ever keeps one) naming every overridden gate.
-export function upsertCombinedGateOverride(content, overrides) {
-  const labels = overrides.map((o) => `\`${o.label}\``).join(' + ');
-  const text = overrides.map((o) => `${o.label}: ${normReason(o.justification)}`).join('; ');
-  return upsertCloudExecBanner(
-    content,
-    `> ☁️ **cloudExec: true — ${labels} gates overridden** — ${text}`,
-  );
-}
-
-// Strip a stale cloudExec reason banner (used when stamping `true`). Also collapses
-// the blank-line run the removal would double down to a single blank. Line-based
-// (split on /\r?\n/, collapse consecutive empties, re-join with the file's own eol)
-// so it is EOL-agnostic — a bare `/\n{3,}/` collapse silently no-ops on CRLF content
-// because the interleaved `\r` breaks the run of `\n`s. Pure string→string.
-export function stripCloudExecReason(content) {
-  if (!CLOUD_REASON_RX.test(content)) return content;
-  const eol = content.includes('\r\n') ? '\r\n' : '\n';
-  const kept = content.split(/\r?\n/).filter((l) => !CLOUD_REASON_RX.test(l));
-  const out = [];
-  for (const l of kept) {
-    if (l === '' && out.length > 0 && out[out.length - 1] === '') continue; // collapse doubled blanks
-    out.push(l);
-  }
-  return out.join(eol);
 }
 
 // A `.claude/` path token: the literal segment followed by a slash, not preceded by a
@@ -503,6 +506,58 @@ function scanGatedPaths(content, classes) {
   return hits;
 }
 
+// Plans 6197 S4 and 7011: report the drain's word matches for the `true` stamp being
+// written. Both readers skip frontmatter and close-out tails. `operatorGated: false`
+// disables both, and `loop: hitl` keeps the browser reader active under the new stamp.
+// Return one `{ reader, match, line }` per reader that fires for the caller's warning.
+export function drainWordCheckMatches(content) {
+  const stamp = readFrontmatterScalar(content, 'operatorGated');
+  if (stamp && stamp.toLowerCase() === 'false') return [];
+  const body = stripFrontmatter(content);
+  const readers = [['operator-gated', operatorGatedByText(body), OPERATOR_GATE_RX]];
+  if (
+    !cloudStampSilencesBrowserWords({
+      cloudExec: 'true',
+      loop: readFrontmatterScalar(content, 'loop'),
+    })
+  ) {
+    readers.push([
+      'operator-interactive',
+      operatorInteractiveReasonInBody(body) !== null,
+      OPERATOR_INTERACTIVE_RX,
+    ]);
+  }
+  const hits = [];
+  for (const [reader, fired, rx] of readers) {
+    if (!fired) continue;
+    for (const span of closeoutTailSpans(body)) {
+      const m = rx.exec(span);
+      if (!m) continue;
+      const start = span.lastIndexOf('\n', m.index) + 1;
+      const endAt = span.indexOf('\n', m.index + m[0].length);
+      hits.push({
+        reader,
+        match: m[0].replace(/\s+/g, ' ').trim(),
+        line: span.slice(start, endAt === -1 ? span.length : endAt).trim(),
+      });
+      break;
+    }
+  }
+  return hits;
+}
+
+// The warning text for drainWordCheckMatches hits (empty string when there are none).
+export function drainWordCheckWarning(hits) {
+  if (!hits.length) return '';
+  return (
+    "stamp-cloud-exec: WARNING — stamped cloudExec: true, but the drain's word check will " +
+    'still exclude this plan as needing the operator:\n' +
+    hits.map((h) => `  ${h.reader} matched "${h.match}" in: ${h.line}`).join('\n') +
+    '\n  Reword that line (node scripts/edit-plan.mjs), or stamp operatorGated: false if the ' +
+    'plan truly needs no operator.'
+  );
+}
+
 // Scan a plan BODY for a `.claude/` path token (plan 2151 — see scanGatedPaths for the shared
 // exemptions). Returns { lineNo, line } for the first hit, or null.
 export function findClaudeDirReference(content) {
@@ -530,8 +585,27 @@ export function findHuskyDirReference(content) {
 // stampFrontmatterAxis-shaped object (tool/preflight/mutateBody/commitSubject/dryPreview —
 // no idOrName/dry, which stay top-level and caller-owned), `describe` is the human
 // stamp-description string both CLIs print on success.
-export function buildCloudExecAxis(target, { env, repos, reason, overrideFlags = {} } = {}) {
+export function buildCloudExecAxis(
+  target,
+  { env, repos, reason, rubric, overrideFlags = {} } = {},
+) {
   assertOneOf(target, VALID_CLOUD_EXEC, { label: 'cloudExec value', prefix: 'stamp-cloud-exec' });
+  // plan 6197 S2: `--rubric` is FALSE-only and optional (the hourly spec sweep stamps without
+  // it). Raw text is parsed strictly here, so both CLIs refuse a typo the same way.
+  let rubricTokens;
+  if (rubric !== undefined) {
+    if (target !== 'false')
+      throw new Error(
+        'stamp-cloud-exec: --rubric is only legal alongside a `false` stamp — it names which ' +
+          'rubric reasons keep the plan out of the cloud, and a `true` stamp has none. Drop the flag.',
+      );
+    rubricTokens = parseCloudExecRubric(rubric, { strict: true });
+    if (rubricTokens.length === 0)
+      throw new Error(
+        `stamp-cloud-exec: --rubric REQUIRES at least one value — known values: ${VALID_CLOUD_EXEC_RUBRIC.join(', ')}. ` +
+          'Drop the flag if the reason cites no rubric number.',
+      );
+  }
   if (env !== undefined) {
     assertOneOf(env, VALID_CLOUD_ENV, { label: '--env value', prefix: 'stamp-cloud-exec' });
   }
@@ -639,35 +713,60 @@ export function buildCloudExecAxis(target, { env, repos, reason, overrideFlags =
     // one shared parse instead of one full document scan per class.
     preflight:
       target === 'true'
-        ? (body) => {
+        ? (body, ctx) => {
             // plan 2250: the 2241 lesson as a check, not prose — refuse BEFORE the
             // gated-path scan (a cheaper, more specific failure than mixing it into
             // that loop). Runs on the ff-synced body, same as the gated-path scan.
             assertNoBrowserDowngrade(body, env);
+            // plan 6580 T2: a live-check plan needs a browser environment.
+            assertBrowserEnvForLiveCheck(body, env, ctx?.mainDir);
             const pending = GATED_PATH_CLASSES.filter(
               (cls) => overrideFlags[cls.flag] === undefined,
             );
-            if (pending.length === 0) return; // every gated class already overridden
-            const hits = scanGatedPaths(body, pending);
-            for (const cls of pending) {
-              const hit = hits.get(cls.label);
-              if (hit)
-                throw Object.assign(new Error(gateRefusalMessage(cls, hit)), { fatal: true });
-            }
-          }
-        : /#6\b/.test(reason)
-          ? (body) => {
-              // S6: reason prose may prompt a re-read, never decide cloud safety.
-              if (readPlanStamps(body).approvalGates) {
-                console.warn(
-                  'stamp-cloud-exec: ADVISORY — this plan declares approval gates ' +
-                    '(approvalGates), so rubric #6 may not apply; see docs/coord/cloud-drains.md #6.',
-                );
+            if (pending.length > 0) {
+              const hits = scanGatedPaths(body, pending);
+              for (const cls of pending) {
+                const hit = hits.get(cls.label);
+                if (hit)
+                  throw Object.assign(new Error(gateRefusalMessage(cls, hit)), { fatal: true });
               }
             }
-          : undefined,
+            // plan 6197 S4: warn (never refuse) when the drain's word check would still
+            // exclude the plan — on the same ff-synced body, after every refusal above.
+            const warning = drainWordCheckWarning(drainWordCheckMatches(body));
+            if (warning) console.warn(warning);
+          }
+        : (body) => {
+            // S6: reason prose may prompt a re-read, never decide cloud safety.
+            if (/#6\b/.test(reason) && readPlanStamps(body).approvalGates) {
+              console.warn(
+                'stamp-cloud-exec: ADVISORY — this plan declares approval gates ' +
+                  '(approvalGates), so rubric #6 may not apply; see docs/coord/cloud-drains.md #6.',
+              );
+            }
+            // plan 6197 (review round 2): a false restamp without --rubric keeps the plan's
+            // list; say so, so a list that no longer fits the new reason is seen and restamped.
+            const kept =
+              rubricTokens === undefined && readFrontmatterScalar(body, 'cloudExecRubric');
+            if (kept)
+              console.warn(
+                `stamp-cloud-exec: NOTE — kept the existing cloudExecRubric: ${kept}. Pass ` +
+                  '--rubric <list> to change it if the new reason cites other rubric numbers.',
+              );
+          },
     mutateBody: (body) => {
       body = setFrontmatterKey(body, 'cloudExec', target);
+      // plan 6244: an explicit stamp is a new decision; a pending one-cycle restore must not
+      // overturn it at the weekly re-file.
+      body = clearCloudExecRestore(body);
+      // plan 6197 S2: `false --rubric` writes the list; a `true` stamp removes it (no reason
+      // left). A `false` restamp WITHOUT `--rubric` leaves an existing list alone, like an
+      // absent `--env` leaves `cloudEnv` (review 1r9vajj): the hourly spec sweep restamps
+      // without the flag, and dropping a `[6-yes]` there would send a plan that still needs
+      // the operator's yes to ready/. A stale list errs toward the operator lane instead.
+      if (rubricTokens !== undefined)
+        body = setFrontmatterKey(body, 'cloudExecRubric', formatCloudExecRubric(rubricTokens));
+      else if (target === 'true') body = removeFrontmatterKey(body, 'cloudExecRubric');
       // Both cloud axes land in ONE atomic commit — never a stamp where cloudExec
       // flipped but the env routing didn't. Absent --env leaves any existing
       // cloudEnv key untouched (the axes are independent; a bare cloudExec
@@ -689,6 +788,11 @@ export function buildCloudExecAxis(target, { env, repos, reason, overrideFlags =
       `${repos !== undefined ? ` cloudRepos: ${formatCloudRepos(repos)}` : ''}`,
     dryPreview: () => [
       `[dry] set cloudExec: ${target}`,
+      rubricTokens !== undefined
+        ? `[dry] set cloudExecRubric: ${formatCloudExecRubric(rubricTokens)}`
+        : target === 'true'
+          ? '[dry] remove any cloudExecRubric key'
+          : '[dry] leave any cloudExecRubric key as it is',
       ...(env !== undefined ? [`[dry] set cloudEnv: ${env}`] : []),
       `[dry] ${bannerOp.dry}`,
       ...(repos !== undefined
@@ -699,6 +803,9 @@ export function buildCloudExecAxis(target, { env, repos, reason, overrideFlags =
 
   const describe =
     `cloudExec: ${target}${env !== undefined ? ` + cloudEnv: ${env}` : ''}` +
+    (rubricTokens !== undefined
+      ? ` + cloudExecRubric: ${formatCloudExecRubric(rubricTokens)}`
+      : '') +
     (repos !== undefined ? ` + cloudRepos: ${formatCloudRepos(repos)}` : '') +
     GATED_PATH_CLASSES.map((cls) =>
       overrideFlags[cls.flag] !== undefined ? ` (\`${cls.label}\` gate overridden)` : '',
@@ -712,13 +819,13 @@ async function mainCore() {
   try {
     parsed = parseFlags(process.argv.slice(2), {
       label: 'stamp-cloud-exec',
-      value: ['reason', 'env', 'repos', ...GATED_PATH_CLASSES.map((cls) => cls.flag)],
+      value: ['reason', 'env', 'repos', 'rubric', ...GATED_PATH_CLASSES.map((cls) => cls.flag)],
       boolean: ['dry'],
       strict: {
         positionals: { min: 2, max: 2 },
         requireValues: true,
         usage:
-          'stamp-cloud-exec.mjs <id|basename> <true|false> [--env <env>] [--reason <text>] [--repos <keys>] [--dry]',
+          'stamp-cloud-exec.mjs <id|basename> <true|false> [--env <env>] [--reason <text>] [--rubric <list>] [--repos <keys>] [--dry]',
       },
     });
   } catch (e) {
@@ -758,7 +865,7 @@ async function mainCore() {
 
   let built;
   try {
-    built = buildCloudExecAxis(target, { env, repos, reason, overrideFlags });
+    built = buildCloudExecAxis(target, { env, repos, reason, rubric: flags.rubric, overrideFlags });
   } catch (e) {
     console.error(e.message);
     return 2;

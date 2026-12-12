@@ -3,7 +3,8 @@ import { upsertFrontmatterKey, removeFrontmatterKey } from './build-index-lib.mj
 
 export function stampArchiveMetadata(content, fields = {}) {
   let next = content;
-  for (const key of ['archivedAt', 'mergedSha', 'archiveNote']) {
+  // plan 6442: `foldedInto` names the plan this one was folded into (move-plan --folded-into).
+  for (const key of ['archivedAt', 'mergedSha', 'archiveNote', 'foldedInto']) {
     if (fields[key] === undefined) continue;
     next =
       fields[key] === null

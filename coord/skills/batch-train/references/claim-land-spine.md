@@ -14,9 +14,12 @@ them.
 ## The claim half — the claim ref is the source of truth
 
 `git ref refs/heads/coord/claims/<id>` (moved off the flat `refs/claims/<id>` by plan 3756, because a
-cloud sandbox's mandatory proxy hard-403s that legacy namespace outright; legacy refs are still read
-during the migration window — `scripts/coord/coord-refs.mjs` is the ONE authority for both names) — or, for a
+cloud sandbox's mandatory proxy hard-403s that legacy namespace outright; the legacy read was retired
+by plan 5364 — `scripts/coord/coord-refs.mjs` is the ONE authority for both names, and
+`scripts/coord/ref-lease.mjs` is the one module that pushes to the ref, plan 5741) — or, for a
 batch, one ref per member acquired together — is the single source of truth for "who holds this plan."
+Since plan 5741 the claim also carries the session state (ACTIVE / PAUSED / LANDING) and batch
+membership as events on top of the claim commit, and the board's State column is rendered from it.
 Everything else — a board row, an `in-progress/` folder location, a session-entry stub — is a
 **projection** of that ref, not the lock itself. **A ref existing no longer proves the plan is held**:
 since plan 3756 a release appends a `claim RELEASED plan=<id>` tombstone commit instead of deleting the
@@ -24,13 +27,13 @@ ref, so check liveness with `claim-plan.mjs status <id>`, never a raw `git ls-re
 
 - **Acquire is an atomic compare-and-swap.** `claim-plan.mjs acquire <id> --slug <slug> --seed-write
 yes|no` (single plan) or `claim-plan.mjs batch <id1> <id2> […≤5] --slug <batch-slug>` (2–5 plans,
-  **all-or-release**: every ref acquires or none do) — two sessions racing for the same plan(s) cannot
+  **all-or-release**: every ref acquires or none do, in one `git push --atomic` since plan 5741) — two sessions racing for the same plan(s) cannot
   both win, unlike an optimistic board-row append which has no such gate.
 - **On win (`{"won":true,…}`)** the tool projects deterministically, in ONE commit, pushed atomically:
   a board `🔄 ACTIVE` row, the plan body's `Status:` flip (plus an `**Override:**` note if the claim
   bypassed a `waiting-*/` gate), `git mv` into `in-progress/`, an INDEX repath, and a session-entry stub
-  (one shared entry listing every member, for a batch) plus — for a batch — the write-once manifest
-  `docs/superpowers/batches/<batch-slug>/manifest.json`.
+  (one shared entry listing every member, for a batch). A batch's membership is the `batch=<slug>`
+  each member claim records (plan 5741; the write-once manifest file is gone).
 - **On loss (`{"won":false,…}`)** the JSON names the holder (session/host/time). STOP unconditionally —
   never reinterpret a plan that already looks claimed as your own resume. Positive ownership requires
   EITHER a `{won:true}` you personally received this session, OR `claim-plan.mjs status <id>` reporting
@@ -41,7 +44,9 @@ yes|no` (single plan) or `claim-plan.mjs batch <id1> <id2> […≤5] --slug <bat
   `waiting-{blocked,operator,date,trip}/` — so claiming a parked plan projects and promotes it directly;
   no separate unblock step exists. The tool does not judge whether a `waiting-*/` gate MAY be bypassed —
   it claims unconditionally; that human judgment belongs to whoever calls `acquire` on a gated plan.
-- **`release-claim.mjs release <id>`** releases the claim — since plan 3756 by appending a tombstone
+- **`release-claim.mjs release <id> --expect-holder <claimSha>`** releases the claim, naming the claim
+  it judged (the `sha` from `claim-plan.mjs status <id>`; a claim taken since then is never released,
+  exit 3; plan 5741) — since plan 3756 by appending a tombstone
   commit, not by deleting the ref (the proxy 403s deletes by verb); actual ref deletion is the separate,
   off-critical-path dead-claim reaper chore, run from an environment whose pushes may delete. Wired
   into `done-worktree` on land, or called
@@ -61,7 +66,7 @@ reliable instead of ad hoc:
    stays a separate, operator-gated step where the project requires manual deploys).
 4. **Archive** the plan(s) (`move-plan … archive`) and extract any remaining carry-forwards into NEW
    plans (never left as an unfiled TODO).
-5. **Board + claim cleanup** — remove the ACTIVE row(s), release the claim ref(s) via `release-claim.mjs`.
+5. **Board + claim cleanup** — remove the ACTIVE row(s), release the claim ref(s) via `release-claim.mjs` (`--force --expect-holder <claimSha>` with the sha the preflight read, plan 5741).
 6. **Teardown** — the worktree directory and branch, local and remote.
 
 For a **batch**, step 4 onward runs ONCE for every surviving member together: one `done-worktree` call

@@ -1,8 +1,11 @@
 #!/usr/bin/env node
-// scripts/stamp-cloud-exec.mjs — path-compat shim: the real module moved to
-// scripts/coord/stamp-cloud-exec.mjs (move-to-coord.mjs, vetapp plan 3962). Re-exports its entry
-// point so any hook, skill, runbook or allow-list still invoking this path by name keeps
-// working unchanged.
+// scripts/stamp-cloud-exec.mjs — path-compat shim for scripts/coord/stamp-cloud-exec.mjs (vetapp plan 3962); keeps
+// hooks, skills, runbooks and allow-lists that invoke this path by name working.
+import { importOptional } from './coord/optional-import.mjs';
+await importOptional(
+  new URL('./project/land-seams.mjs', import.meta.url),
+  () => import('./project/land-seams.mjs'),
+);
 import { main as main } from './coord/stamp-cloud-exec.mjs';
 
 try {

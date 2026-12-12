@@ -186,7 +186,8 @@ export function armLandDeadline({
   } catch {
     watchdog = null;
   }
-  // A normal exit (success, a seam's process.exit, a crash) must not leave the watchdog behind.
+  // A normal exit (success, a seam's exit at the entry boundary, a crash) must not leave the watchdog
+  // behind.
   onProcessExit(() => stopWatchdog());
 
   timer = setTimer(

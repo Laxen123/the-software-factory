@@ -5,7 +5,7 @@
 // (docs/coord/review.md § Stopping rule): a `lane: fast` plan's review-round cap
 // is 1 (round 1 only; the second launch is denied by scripts/hooks/review-round-cap-guard.mjs),
 // with every non-must-fix finding left open at that cap parked into ONE follow-up plan by
-// scripts/project/park-review-findings.mjs rather than fixed in a second round.
+// scripts/coord/park-review-findings.mjs rather than fixed in a second round.
 //
 // This is the ONE way the stamp is set: there is no `edit-plan.mjs --set` and none is added
 // (plan 3967's spec-pass corrected an earlier draft that assumed one existed). Only the operator

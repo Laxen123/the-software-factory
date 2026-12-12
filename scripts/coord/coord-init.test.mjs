@@ -55,7 +55,7 @@ function buildFixtureKit(baseDir) {
   write(kitRoot, '.husky/pre-push', '#!/bin/sh\nexit 0\n');
   write(kitRoot, 'coord/skills/pickup-plan/SKILL.md', '# pickup-plan\n');
   write(kitRoot, '.claude/commands/landing-queue.md', '# /landing-queue\n');
-  write(kitRoot, '.claude/workflows/sonnet-review.js', '// fixture workflow\n');
+  write(kitRoot, '.claude/workflows/claude-review.js', '// fixture workflow\n');
   write(kitRoot, 'docs/coord/concepts.md', '# Coordination concepts\n');
   write(kitRoot, 'docs/superpowers/AUDIT-RUNBOOK.md', '# Audit runbook\n');
   write(kitRoot, 'docs/superpowers/audit-harness/schemas/finding.schema.json', '{}\n');
@@ -206,7 +206,7 @@ test('coord-init: (a) fresh target — everything created, hooks + allow merged'
   assert.ok(created.has('.husky/pre-push'));
   assert.ok(created.has('coord/skills/pickup-plan/SKILL.md'));
   assert.ok(created.has('.claude/commands/landing-queue.md'));
-  assert.ok(created.has('.claude/workflows/sonnet-review.js'));
+  assert.ok(created.has('.claude/workflows/claude-review.js'));
   assert.ok(created.has('docs/coord/concepts.md'));
   assert.ok(created.has('docs/superpowers/AUDIT-RUNBOOK.md'));
   assert.ok(created.has('docs/superpowers/audit-harness/schemas/finding.schema.json'));

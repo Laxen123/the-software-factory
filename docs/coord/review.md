@@ -40,11 +40,16 @@ reviewer's default settings:
 Re-running every finder against the entire change on every fix round is the single most common way
 calibration gets wasted in practice: one measured audit of a real review pipeline found roughly a
 third of all fan-out runs were repeat runs re-confirming a tiny follow-up rather than a genuine
-first pass. Scope the re-review to exactly what changed since the last one. A recorded review carries across the existing non-reviewable set: docs, plans, tests,
-fixtures, config, CSS and the committed dataset. Deleted tests and reviewable branch deltas block carry.
-Rebases carry unless reviewable master drift overlaps the branch's own files. The no-logic delta-carry generalises
-the live-check delta-carry arm. A carry is a re-pin, not a new round; recording again is optional.
-The wiki marker carries too (plan 4695): a wiki decision recorded at A stays current at B when A..B is a no-logic delta that touches nothing the wiki checkpoint fires on, and `record-wiki.mjs repin` re-pins it instead of refusing. That is the one difference from the review rule: a change to the committed dataset, or any file under a wiki-subject path (a README or a test included), can fire the checkpoint alone, so it keeps the wiki marker stale.
+first pass. Scope the re-review to exactly what changed since the last one. A code-review record stays current across any commit that changes no reviewable path
+(docs, plans, tests, fixtures, config, CSS and the committed dataset), across a pure rebase and across a
+merge of `origin/master`. The record is keyed by the patch-id of `merge-base..tip` over the reviewable
+paths, so nothing is re-pinned and nothing is carried (plan 5742; see § The review record flow). A
+change to a reviewable path makes the record stale and the delta needs a new round.
+Wiki, conclusion and live-check decisions also live on `coord/reviews` (plan 5787). Each
+family stays current while its own patch-id key matches: conclusion covers reviewable paths plus the data-shard and lane paths the shard-directory and lane-file config keys name in the branch-tip and
+base/origin-master policy configs; wiki adds both configs’ subject patterns. Writers, nudges
+and land readers use the same config union (land pins master policy in its snapshot); live
+check covers recipe-watched files and recipe definitions. No family needs a repin while its family key is unchanged. A change to a family’s key definition (as plan 5787 did for conclusion) stales records written under the old definition; record that family again.
 
 A few rules keep the ladder honest in practice:
 
@@ -123,7 +128,7 @@ under-scrutinized pass from being indistinguishable from a real one later. A kno
 full multi-agent fan-out) is honestly recorded as exactly that: weaker, and labeled so.
 
 **The merge gate itself should be command-agnostic.** It should key only on the presence of a
-recorded, valid verdict-plus-commit marker — never on which specific tool or lane produced it. This
+current, valid review record for the change being merged — never on which specific tool or lane produced it. This
 matters because it lets a system swap or add review lanes freely (a different provider, a cheaper
 fallback when the primary transport is unavailable) without ever having to touch the gate that
 enforces review happened. The gate's only job is confirming a review was recorded against the exact
@@ -308,29 +313,30 @@ rounds), with the decline rate doubling — noisier, but not noise. Past that, f
 by regressions the previous round's own fix introduced; a review is a prediction about the code, and
 dueling predictions do not settle anything.
 
-**The cap is enforced at launch, on every lane.** A tool-call hook
-(`scripts/hooks/review-round-cap-guard.mjs`) and the review runner itself consult one ledger: a
+**The cap is enforced once in the shared launcher for both review lanes.** The
+`gpt-review` runner and Workflow `claude-review` launcher consult one ledger: a
 LOCAL git ref, `refs/review-rounds/<item-id>`, with one commit per launch (the logic lives in
 `scripts/coord/review-round-cap.mjs`). Launches one through four are permitted — the first review
-plus three delta rounds — and the fifth is denied. The only escape is a recorded `--past-cap` reason
+plus three delta rounds — and the fifth is denied. A heartbeat plan counts per run, starting at UTC midnight after the last run’s land date, read from the Status line’s `Last run:` or derived from `Trip-date` minus the heartbeat interval while the plan is in progress. A future window start falls back to lifetime counting. The only escape is a recorded `--past-cap` reason
 that starts with the ground-truth exit it takes: `run:`, `simplify:` or `park:`. A round is charged
 by its IDENTITY (the resolved range, the reviewed end commit, and the path scope), not by
 invocation: a review that must be resumed across several capped foreground calls reuses its round
 and is never cap-denied, while a real new commit mints a fresh round the cap governs as usual.
+The launcher checks resume identity first, then the cap, then the previous-round fix brief;
+refusals charge no round and preserve resumable artifacts. A review-record read fault warns
+explicitly that the previous-round fix-brief check was skipped for this launch and proceeds.
 
-**Record after EVERY round, immediately — never once at the end of the loop.** The round counter
-lives in the recorded review marker, so a session that plans to record one final verdict "once the
-reviews converge" has disarmed the only warning that would stop it. Observed: a loop ran to nine
-rounds with both the cap and its warning on the books, because nothing was ever recorded. Clean
-passing rounds count exactly like rounds with findings. Reuse one output directory per review across
-its rounds rather than minting one per round.
+**Record after EVERY round, immediately.** Both runner lanes write at round end; self-attested
+tiers record with `record-review.mjs`. The launcher charges its ledger before finder work and
+uses the stored record's round as a floor. Historical failures to record each round also hid
+warnings: one observed loop ran to nine rounds before recording. Do not wait for convergence.
 
 **At the cap, stop reviewing and pick one, in this order:**
 
 1. **Run it.** Verify on the real surface and count the result — re-run the affected cohort, run the
    staged-failure test, exercise the feature end to end. A run is a measurement; prefer it over any
-   third opinion. Record the run's scope and result, then record a pass at the verified commit with
-   the run named in the marker notes.
+   third opinion. Record the run's scope and result, then record a pass for the verified change
+   (a self-attested record) with the run named in the plan.
 2. **Simplify or delete the fragile construct** instead of patching it again. If every round breaks
    what the previous round fixed, the design is the finding.
 3. **Park it** — hand the item to a human with the live disagreement stated: what the reviewers
@@ -363,10 +369,11 @@ new commit for docs, config or a verbatim nit fix does not.
 **Fix rounds are dispatched, not done inline.** A must-fix finding is one the adjudicator tags as
 blocking the land and not pre-existing (with an absent or confirmed verdict).
 `node scripts/review-fix-brief.mjs <slug> --round <n>` reads that subset from the review's output
-directory (or an explicit `--round-dir` / `--sidecar`) and emits ONLY that subset, the file
+directory (or an explicit `--round-dir` / `--record <file>`) and emits ONLY that subset, the file
 allowlist derived from it, and the prior rounds' decline reasons — so a worker fixing from the brief
-never sees an optional finding as work. Write it to the review directory as `review-fix-brief.md`,
-dispatch it to a fresh worker with its model pinned and worktree isolation (or use it as the fresh
+never sees an optional finding as work. `gpt-review` runs that command itself at the end of every
+round that keeps findings and writes `review-fix-brief.md` to its output directory and to
+`.scratch/gpt-review/<slug>/` (plan 5738; its `DONE` line names both). Dispatch it to a fresh worker with its model pinned and worktree isolation (or use it as the fresh
 prompt on the alternate-vendor lane), then check the returned scope diff and run the delta re-review
 yourself — the orchestrator never fixes the findings inline. The brief also carries two numbered
 rules for the two commonest regression shapes past round one: a **sibling-site sweep** (fix every
@@ -374,10 +381,10 @@ other call site of the changed function and every other place the same pattern a
 as deliberately untouched) and a **keep-the-old-case test** (one test for the input the pre-fix code
 handled correctly, so an over-correction turns red). If the fix would add a lock, a cache, a parser,
 a comparison algebra, a retry loop, or more than about forty lines, the worker stops with
-`SIMPLIFY: <what to delete instead>` rather than building another mechanism. **Launching round 2 or
-later without the previous round's brief is denied** unless the fix delta (previous reviewed commit
-to current commit, never the whole reviewed range) is ten changed lines or fewer; the denial names
-the brief command, and producing the brief is the escape.
+`SIMPLIFY: <what to delete instead>` rather than building another mechanism. Both lanes require the previous reviewed round's brief for round 2 or later only when that
+round's record has must-fix findings, unless the fix delta (previous reviewed commit to current commit, never the whole reviewed range) is ten
+changed lines or fewer. The brief records that round and reviewed tip; an unstamped brief or
+one from another round or tip counts as absent. The denial names the brief command. Both lanes use the launcher's round-bound check; the hook retains only the built-in `code-review` tier's existing gate.
 
 **Concurrency primitives invert part of this.** For a lock, mutex or queue, every fix round gets its
 own delta re-review on the widest lane — measured, the majority of purpose-defeating bugs in such a
@@ -442,6 +449,272 @@ review budget arguing with itself). And none of this replaces the judgment call 
 deciding whether a given finding is worth fixing now, deferring, or declining is not something a
 lint rule or a cap can make for you — the mechanisms here bound the process around that judgment;
 they do not substitute for it.
+
+## The review record flow (plan 5742)
+
+This section owns how a code review is recorded. The two review command files
+(`.claude/commands/gpt-review.md`, `.claude/commands/claude-review.md`) are thin stubs that point at
+the lane sections below. Edit this file when the review lane changes. Do not edit the stubs.
+
+**One record per plan.** A code review is stored as one JSON record at `records/<planId>/review.json`
+on the coordination ref `refs/heads/coord/reviews` (`scripts/coord/review-record-store.mjs`). It is
+not a `Review:` line in a session entry and it has no findings sidecar file. The record holds the
+verdict, the findings with their dispositions, the review method, the fan-out counts and who wrote it.
+
+**The verdict is computed, never chosen.** `BUGS-FOUND` if any finding is must-fix, else `NITS` if
+there is any finding, else `PASS`. A session cannot pick a different verdict than its findings
+compute. A `NITS` or `BUGS-FOUND` record without findings is refused.
+
+**The record is keyed by the change, not by the commit.** The key is the patch-id of
+`merge-base..tip` taken over the reviewable paths only (`reviewKeyPatchId`). A record is current for a
+tip while that key still matches. So these keep a record current: a commit that touches only docs,
+tests, fixtures, config, CSS or data shards, a pure rebase, and a merge of `origin/master`. A change to a
+reviewable path makes the record stale, and the review must run again for the delta. There is no
+repin step and no rule that carries a record from one commit to another for code review any more.
+Do not look for one.
+
+**A re-run at the same key merges, it never drops (plan 5779 Group B).** When any runner or self-attested tier
+writes at the key the stored record already has (including `empty`, a change with no reviewable
+path, because FINDINGS_OPEN reads that record too), every stored finding the new round did not
+re-find is kept with its disposition, and the verdict is recomputed over the merged list. So a
+replay of an older commit (`--end-ref`) can never turn an open must-fix into a PASS. The record's
+`tip` only moves forward: a replay whose tip is an ancestor of the stored tip keeps the stored
+`tip` and `base`. A round at a different key replaces the record, and the land's currency check
+decides whether that record reviews the land's tip.
+
+**Who writes the record.**
+
+| Lane                                                                 | Who writes                                                      | Stamp           |
+| -------------------------------------------------------------------- | --------------------------------------------------------------- | --------------- |
+| `/gpt-review`                                                        | The runner, `scripts/gpt-review.mjs`, at the end of the round.  | `runner`        |
+| `/claude-review`                                                     | The workflow calls `review-diff-scope.mjs finish` at round end. | `runner`        |
+| Any tier without a runner (`self-read`, `substitute`, `code-review`) | The session, with `record-review.mjs <VERDICT>`.                | `self-attested` |
+
+`--review-method gpt-review` and `--review-method claude-review` verdicts are refused from
+`record-review.mjs`. Their runners write the records; `disposition` remains available for both.
+
+**Recording a tier without a runner:**
+
+```bash
+node scripts/record-review.mjs <PASS|NITS|BUGS-FOUND> --review-method <self-read|substitute|code-review> [--findings <file.json>] [--review-stats <file.json>]
+```
+
+- `--findings` is a JSON array of `{file, line, summary, verdict, kind?}`. `NITS` and `BUGS-FOUND`
+  need it. The verdict you pass must match what the findings compute, or the command refuses.
+- `--review-stats` is a JSON file with fan-out counts for `code-review`. Both runner lanes
+  record their own finder, verifier and adjudicator counts.
+- `self-read` is for a change with no new logic. `substitute` is a hand-written review by a context
+  that cannot run a fan-out. Both stay visibly weaker in the record.
+
+**Dispositioning findings (every lane).** The land stops at `FINDINGS_OPEN` until each finding has a
+disposition. The runner prints the finding keys. Do it in one call per round:
+
+```bash
+node scripts/record-review.mjs disposition <key1> <key2> --fixed
+node scripts/record-review.mjs disposition <key…> --plan <id> [--observed "<pointer>"]
+node scripts/record-review.mjs disposition <key…> --wontfix "<reason>"
+node scripts/record-review.mjs disposition <key…> --reopen
+node scripts/record-review.mjs disposition --batch <file.json>     # mixed round, still one write
+```
+
+Deferring means file a plan first (`node scripts/next-plan-id.mjs claim …`). The fix-now test in
+"Fix-now-first" below comes before any deferral. A `--wontfix` reason is mandatory. Dispositions are
+all or nothing: one bad key applies none of them, so a retry is always safe.
+
+**A batch-train branch keeps ONE record, keyed by its batch slug** (S15). `reviewSubjectId(slug)` in the store is the one record-id rule every reader and writer uses: a plan slug gives its plan id (3+ leading digits), a `batch-…` slug gives the whole slug, and any other slug has no record and is refused.
+
+**`REVIEW_NEEDED` has no `--resume` skip** (S16). A resumed land checks for a current record like a fresh one does. `FINDINGS_OPEN` never had one either. A runner re-write at the same patch-id keeps the dispositions of the findings whose keys are unchanged.
+
+**All five families use the record store.** `records/<subject>/<family>.json` holds `review`,
+`wiki`, `conclusion`, `liveCheck` or `acceptance`. Wiki, conclusion and live check store the writer's decision as `verdict` and
+preserve the pages, reason, refuter detail or judge/recipes/evidence text in `detail`. Their
+writers are `record-wiki.mjs`, `record-conclusion.mjs` and `record-live-check.mjs`, with
+`writer.kind: self-attested`. Review alone computes its verdict from findings. Wiki and
+conclusion keep the WIKI_CHECKPOINT and CONCLUSION_REVIEW gates; live check stays advisory.
+Legacy session lines are read only by the one-time, idempotent importer:
+`node scripts/import-legacy-review-records.mjs --family wiki|conclusion|liveCheck` (default
+`review`). There is no session-entry fallback and no repin step.
+
+**Acceptance (plan 7531).** `node scripts/coord/acceptance-check.mjs <slug>` compares the whole
+branch with the plan. A batch slug reads every member plan. The runner uses one fresh Opus at
+high effort through `claude -p` with read-only tools. It answers each acceptance line
+`met`, `not met` or `cannot tell from the branch` with evidence, and lists changed files
+outside `## Files this plan changes`. For older plans it can read numbered or bulleted lines
+under an `Acceptance…` or `Done when` heading.
+
+Only the runner writes `acceptance` records on `refs/heads/coord/reviews`. The verdict is
+`ALL-MET`, `GAPS` or `NOTHING-TO-COMPARE`, and `findings` stays empty. The all-paths patch-id
+and the acceptance-section hash in `contentFingerprint` both have to match for the record to
+be current at land. Replay with
+`node scripts/coord/acceptance-check.mjs --plan <id> --tip <sha> --base <sha> [--plan-text-file <path>] --no-record --out <dir>`
+to write the result locally.
+
+**Plan decisions and joined findings (plan 7531).** After adjudication and before the noise mark,
+`gpt-review` makes one extra call on the adjudicator's seat. It sees the plan's
+`## Session decisions`, `## Operator rulings`, `## Boundaries`, `## Acceptance`, and the
+do-not-touch part of `## Execution notes for the drain`. A finding that disputes a decision
+can carry a `planDecision` tag with `planId`, `section` and `quote`. The runner checks the
+quote against the sections it sent.
+
+The same call identifies findings that describe one defect. The runner stores one finding,
+choosing a must-fix copy first, and keeps the other copies in `copies`. A joined finding
+carries a plan-decision tag only when every copy has a checked quote. An answer to any copy
+applies to the joined finding. Use `node scripts/record-review.mjs disposition <copy-key> …`
+to answer it by copy key. Only runner-written records can carry these fields.
+Set `GPT_REVIEW_PLAN_DECISIONS=0` to skip the extra call. The `/claude-review` fallback
+omits both features.
+
+**Round-end parking.** Both runners write the review record first. After parking, the round end
+re-checks the subject's own earlier lines. A changed line goes to a one-shot reader. Deletion
+requires a fixed verdict with a quote found word for word in the code shown. The step can never
+fail the round. See the project's disposition policy for plan-decision tags.
+Other tagged advisory or fastlane non-must-fix findings get a ledger pointer in
+`docs/handoff/infra-debt.md` unless the runner marked them as one of the operator's noise kinds (the `[review findings]` lines of
+`docs/handoff/noise.md`, read from `origin/master`): a marked finding gets no ledger line and its
+`wontfix` points at its noise line, `noise.md <date> <slug>` (plan 6584). Only the `gpt-review`
+runner marks; a must-fix finding is never marked. Must-fix findings
+stay open. The runner reads the ledger from fetched `origin/master` and publishes the lines to
+master before recording each `wontfix` ledger pointer. It mints no plan. Retries dedupe by source
+plan id and finding key and preserve concurrent dispositions. A later finding can share an earlier
+standing line only when exactly one line for the same subject has the same original summary after
+ledger normalization. Git must map its valid anchor precisely to the same current file within
+30 lines. The runner checks the earlier line against the publication blob and writes a new dated
+line and pointer if the match is uncertain or the earlier line changed. New lines name the
+reviewed commit. A parking failure keeps the record
+and prints `node scripts/park-review-findings.mjs <subject> --repo <path>` (`--dry` previews the
+lines and dispositions). If dispositions fail after publication, the error names the slugs already
+written so the retry can reuse them.
+`review-diff-scope.mjs finish` then exits 6 instead of 0, still printing its JSON result with
+`parking: {ok: false, reason, retryCommand}`, and the `/claude-review` Workflow reports the review
+as recorded with parking failed and the retry, never as a completed review or a reason to re-run it
+(plan 5816).
+
+Copy-review stats carry `coverage: {range, patchId, files}` into the record. For a copy bundle,
+the patch-id identifies the rendered rows, appendix and chunk layout; the file set includes both
+rows and appendix. Checkpoints and stale-artifact cleanup use that coverage, with no separate
+bundle fingerprint field.
+
+**The round counter** lives in the record. Record after every round, right away, on every lane (see
+"Stopping rule").
+
+## The /gpt-review lane
+
+Review routing, fallback and provenance are owned by [review calibration](../runbooks/review-calibration.md). Current models, angle routing and concurrency are defined by the [review runner](../../scripts/coord/gpt-review.mjs) (`MODEL_LUNA`, `MODEL_SOL`, `FINDERS`, `FINDER_ANGLE_MODELS`, `DEFAULT_CONCURRENCY`). The runner bootstraps codex from the configured auth secret when needed.
+
+Evidence basis: `output/reports/gpt56terra-finder-bakeoff-2026-07-30/verdict.md` + wiki `concepts/bake-offs.md` entry `codereview-finder-gpt56terra-2026-07-30` — Luna finders (effort high) hit 17/21 across 7 frozen bake-off cases, strictly dominate Terra, and beat the Sonnet-5 baseline 8/12 vs 6/12; the two data-grounding angles (`guard-fires` + `writer-trace`) close Luna's one blind spot to Sonnet parity; Sol tied Opus-5 10/10 on the frozen adjudication replay.
+
+**Angle roster.** Read `FINDERS` and `FINDER_ANGLE_MODELS` in the [review runner](../../scripts/coord/gpt-review.mjs) (`MODEL_LUNA`, `MODEL_SOL`, `FINDERS`, `FINDER_ANGLE_MODELS`, `DEFAULT_CONCURRENCY`). Shared correctness, cleanup and data-grounding prompts retain their independent review mandates.
+
+Test-cost findings are advisory and never block a land. The angle flags expensive tests and recommends DROP, FOLD, SPEED UP or NO NEW TEST. It cites measured runtime facts when available. Verifiers judge whether the cheaper form tests the same behavior. The runner forces `blocksLand: false` after adjudication. CONFIRMED and PLAUSIBLE findings initially clear as `deferred-by-tag`; round end publishes them as lines in `docs/handoff/infra-debt.md` and records their `wontfix` ledger pointers. UNVERIFIED test-cost findings appear only in the summary, outside `findings.json`. The summary has a separate test-cost section. Stats carry `testCost: { findings, secondsFlagged, unverified }`. Disposition an acted-on finding as `--fixed` so later rounds do not re-flag the deletion.
+
+**Grounding angle route (plans 4798 and 4809).** Current routing comes from `FINDER_ANGLE_MODELS` in the [review runner](../../scripts/coord/gpt-review.mjs) (`MODEL_LUNA`, `MODEL_SOL`, `FINDERS`, `FINDER_ANGLE_MODELS`, `DEFAULT_CONCURRENCY`). `GPT_REVIEW_ANGLE_ROUTE=0` or `--no-angle-route` restores the legacy route and arm. The route never stacks with the arm. `--no-claude-arm` still disables the arm in the opt-out lane. It changes nothing while routing is on.
+
+The [4798 verdict](../../output/reports/4798-haiku-two-angles/verdict.md#results) records the adoption evidence. The candidate held the armed lane's catches on c3 and c4. The operator accepted the extra c4 verification load in plan 4809.
+
+The restored Sonnet arm covers both data-grounding mandates in one call. Its candidates join the same verification stage under `finder:claude-data-grounding`. Its Claude spend is tracked separately from Codex tokens. A transport failure soft-fails and names the degraded coverage in stats and the summary. Routed runs report `claudeArm.status: retired` and print the opt-out in the summary. Explicit arm disabling reports `disabled`.
+
+The arm retains its existing transport protections. Hooks are disabled. It runs in a disposable scratch directory with read access to the reviewed repo. The prompt uses delimited JSON. Its turn cap and model-resolution reporting stay unchanged.
+
+User invocation: the arguments the command stub received (`$ARGUMENTS`).
+
+Argument shape: `[--range <git range>] [--end-ref <ref>] [--concurrency N] [--out <dir>] [--repo <path>] [--no-angle-route] [--no-claude-arm] [--no-gate-prep]`. All flags are optional.
+
+The shared launcher in `scripts/coord/review-diff-scope.mjs` resolves range and Git filenames;
+its cap phase charges a round only after path narrowing leaves a review to run. The runner
+and Workflow CLI both use the same cap (exit 5); the hook writes no launch ledger for either runner lane. Path policy
+lives in `reviewable-paths.mjs`: finder diffs exclude only data artifacts (the shared core
+list plus configured data roots). Tests, fixtures, docs and config remain visible to finders.
+The land predicate separately exempts tests and fixtures from requiring a verdict, and the
+shared core data exclusions also apply to it.
+
+`--repo <path>` names the checkout to review. Without it, the runner uses the current directory's repo. Use it when the branch lives in another worktree. `--range` defaults to `origin/master...HEAD`. `--end-ref <ref>` pins reads to a historical commit for a frozen replay. Omit it for a live branch review. A replay of an older commit may replace a newer record; that is fail-safe, because the land decides currency by the record's reviewable patch-id against the land's tip (an older record can only halt the land with REVIEW_NEEDED, never pass an unreviewed tip). `--concurrency` defaults to `DEFAULT_CONCURRENCY` in the [review runner](../../scripts/coord/gpt-review.mjs) (`MODEL_LUNA`, `MODEL_SOL`, `FINDERS`, `FINDER_ANGLE_MODELS`, `DEFAULT_CONCURRENCY`). `--out` defaults to `.scratch/gpt-review/<slug>` in the reviewed repository (an ad-hoc branch uses its branch name). Explicit output directories remain supported; stats identify the slug, reviewed tip and round.
+
+`GPT_REVIEW_ANGLE_ROUTE=0` or `--no-angle-route` restores the legacy route and Sonnet arm. `--no-claude-arm` disables that restored arm and changes nothing while routing is on.
+
+### What to do
+
+1. Run the runner directly — it is a plain Node CLI (no Workflow tool needed, so a dispatched subagent can run this itself, unlike `/claude-review`):
+   ```bash
+   node scripts/gpt-review.mjs --range "origin/master...HEAD" --out .scratch/gpt-review/<slug>
+   ```
+   Pass through whatever the invocation arguments specified (a narrower `--range`, an `--end-ref` for a historical replay, etc.). Every codex call pins `-c model_reasoning_effort="high"` — codex silently defaults to MEDIUM when that flag is omitted, so never drop it.
+2. **Exit code 0** — the run completed (with or without findings; findings are the point, not a failure). Read `<out>/findings.json` and `<out>/summary.md`.
+   **Exit code 2** — the review cannot be trusted. Two causes, told apart by the error text: (a) codex itself unusable (binary unresolved, or the very first call spawn-failed) → fall back to `/claude-review`; (b) one or more FINDER calls failed (timeout / transient transport blip) — an angle with zero coverage must not read as a clean angle, so the runner refuses to report. For (b), re-run ONCE with the same `--out` (errored calls are never checkpointed as final, so only the failed calls re-run); if it exits 2 again, fall back to `/claude-review`.
+   **Exit code 8** (`EXIT_RECORD_FAILED`) — the review finished and its artifacts (`findings.json`, `summary.md`, `stats.json`) are kept in `<out>`, but the review record was NOT written (no plan id for the branch, or the reviews ref could not be read or pushed). A review whose record did not land must not look like a recorded review. Fix the cause and re-run with the same `--out` (the checkpoint makes that cheap); pass `--no-record` only for a deliberately unrecorded run (tests, dry runs), which skips the write and prints `Review record: NOT WRITTEN (--no-record).`
+   **Exit code 3** — the range resolved to ZERO changed files, so nothing was reviewed. This is a HARD FAILURE, never a PASS: it leaves no `stats.json` in `<out>` — none is written, and a stale one an earlier run left in the same (slug-keyed) `--out` directory is deleted, along with that run's `checkpoint.json` + `raw/` so a corrected re-run cannot resume another range's cached answers — so the run cannot be recorded. Almost always the wrong checkout — the review was launched from the main tree (which sits on `master`) while the diff lives on a worktree branch. The error names the worktrees that DO carry commits ahead of `origin/master` and prints a ready-to-run `--repo` command for the first-ranked one (ranking is by commits-ahead only, so substitute your own path if that is not your branch). (The one legitimate empty case — every changed file is an excluded data artifact — stays exit 0 and says so.)
+3. Present the result like a `/code-review` report: lead with the one-line summary from `summary.md` (files changed, candidates surfaced, findings kept), then list findings most-severe first with `file:line`, the verdict (`CONFIRMED` / `PLAUSIBLE` / `UNVERIFIED` — `UNVERIFIED` means both verification AND escalation failed on that group; it was kept rather than silently dropped, so treat it as worth a manual look), and the failure scenario. If `findings.json` is `[]`, say so plainly.
+4. **The runner records the review and parks its advisory debt itself.** At the end of the round the runner computes the verdict from the findings (`BUGS-FOUND` if any must-fix finding, else `NITS` if any finding, else `PASS`) and writes the plan's review record to `refs/heads/coord/reviews`, stamped `runner`, with the fan-out counts (`f=` finders, `v=` verifiers, `adj=` escalations). The session does NOT run `record-review.mjs PASS`, `NITS` or `BUGS-FOUND` after a `/gpt-review`, and `--review-method gpt-review` is refused from `record-review.mjs`. The land gate is command-agnostic: it keys on a current record for the tip (see [the record flow](#the-review-record-flow-plan-5742)), not on which command wrote it.
+5. **Disposition the remaining findings.** `findings.json` empty means the record is a clean `PASS` and there is nothing more to do. Otherwise the runner prints a key for each finding. Disposition every finding still open after round-end parking before landing, because the `FINDINGS_OPEN` gate blocks otherwise. Use one call per round:
+   ```bash
+   node scripts/record-review.mjs disposition <key…> --fixed   # or --plan <id> [--observed "<ptr>"] / --wontfix "<reason>" / --reopen
+   node scripts/record-review.mjs disposition --batch <file.json>   # mixed round, still one write
+   ```
+   Plain-language rules for each kind are in [the record flow](#the-review-record-flow-plan-5742). After a fix commit, a docs-only, test-only or data-shard-only commit keeps the record current. A change to a reviewable path makes it stale: run the delta round again.
+
+### Fallback rule
+
+If the runner exits 2 for a codex-transport failure (not found, not authenticated, or the first call couldn't even spawn), do not loop retrying it. Say so plainly and run `/claude-review high` instead for this review round. (A finder-failure exit 2 gets ONE same-`--out` resume first — see step 2.) The record carries whichever lane actually ran: the runner stamps `gpt-review` itself, and the Workflow records its result as `claude-review` through its runner CLI. Never claim one lane for the other's review.
+
+### Subagent note
+
+A dispatched subagent (thin-orchestrator lanes, `execModel` drains, `/orchestrate` / `/local-drain` workers) has NO Workflow tool, so it cannot run `/claude-review` or the built-in `/code-review` — but `/gpt-review` is a plain CLI, so a subagent CAN run the real fan-out itself (finders + verify + escalate), not just a single-agent substitute. The runner records that review itself (`runner` stamp), so it is a legitimate, non-downgraded record from a subagent, unlike `substitute`. See your project's `CLAUDE.md` § Review calibration and `docs/coord/review.md` § The calibration ladder.
+
+## The /claude-review lane
+
+Run a code review whose **scope, every finder angle, the sweep, round-1 verifiers and synthesis run Haiku 5.5 at effort xhigh**, escalating to an **Opus adjudicator at effort high only on a REFUTE**, regardless of what model this session is on. The seats are the same at every review level. This is a pinned fork of the built-in `/code-review` workflow — the differences are the two model PINs (`PIN` = Haiku 5.5 xhigh for scope/finders/round-1 verifiers/sweep/synthesis, `ADJUDICATE_PIN` = Opus high for the refute-adjudicators) AND the two-round `verifyGroups`/`verifyOnce` escalate-on-refute flow, in `.claude/workflows/claude-review.js`. Escalate-on-refute (plan 1161, supersedes the plan-1143 full-Opus pin) spends Opus only on the risky decision — dropping a finding a verifier refuted: a round-1 REFUTE triggers one independent Opus adjudicator, and the finding is dropped only if Opus also refutes. History (the lane was `/sonnet-review` with Sonnet-high seats until plan 6059): bake-off `codereview-verifier-model-2026-06-29` found Sonnet verifiers uphold a real bug 33/33, and the old lane cost ~1.1-1.4x pure-Sonnet. Your session model is untouched.
+
+Measured basis (plan 6059, 2026-11-13, stopped early): on frozen case c3 the Haiku-seat review caught the bug 1 of 4 runs exact (2 partial) against 0 of 5 for the Sonnet-seat review, with no rise in Opus escalations. c4 and the verifier seat were not measured; cost per review was not measured. Report: output/reports/6059-claude-review-haiku-seats/verdict.md.
+
+User invocation: the arguments the command stub received (`$ARGUMENTS`).
+
+Argument shape: `<level> [target]`
+
+- `level` — `high` (default), `xhigh`, or `max`. Controls fan-out breadth (number of correctness angles, per-angle candidate cap, whether the gap-sweep runs). Finders and round-1 verifiers stay Haiku 5.5 xhigh and only the refute-adjudicators are Opus high at every level. **`max` is identical to `xhigh` in this fork** — same `LEVEL_PARAMS`, and because effort is pinned to `high` the upstream extended-thinking difference is gone too; it survives only as an accepted alias. Use `high` for routine diffs, `xhigh` for broader coverage.
+- `target` — optional: a PR number, branch, ref range, path, or a free-form instruction (e.g. `only review backend/src/foo.ts`, `focus on error handling`). Omit to review the current branch diff.
+
+### What to do
+
+1. Invoke the **Workflow** tool to run `.claude/workflows/claude-review.js` with `args` set to the invocation arguments string, unchanged (e.g. `"high"`, `"xhigh 1042"`, `"high only review .claude/**"`). Prefer `name: "claude-review"`; if the runtime cannot resolve the workflow by name (the backing file is `.js`, while the other workflows in this repo are `.mjs`, so name-discovery may not index it), fall back to `scriptPath` with the absolute path to `.claude/workflows/claude-review.js` in the current checkout. This command's instruction to call Workflow IS the opt-in — you do not need to ask first.
+2. The workflow runs in the background and returns a structured result: `{ level, target, summary, findings[], refuted[], stats }`. Each finding has `file`, `line`, `summary`, `failure_scenario`, `verdict` (CONFIRMED / PLAUSIBLE).
+3. Present the result like a `/code-review` report: lead with the one-line summary, then list findings most-severe first with `file:line`, the verdict, and the failure scenario. Note the `stats` line (finders / candidates / verifier agents / `escalated` = how many Opus adjudicator agents ran, i.e. distinct refuted locations / reported) so the cost/coverage is visible. If `findings` is empty, say so plainly.
+4. **The workflow writes its own review record.** Its scope agent runs:
+
+   ```bash
+   node scripts/review-diff-scope.mjs launch --out .scratch/claude-review.patch --include-worktree [--range <range>] [--past-cap "<reason>"] [-- <paths…>]
+   ```
+
+   The launcher resolves the range, pathspecs and excluded note, enforces the shared round cap and
+   previous-round brief, and writes a patch plus an adjacent `.launch.json` receipt. The final
+   workflow step writes its structured findings and stats, with `round` and `coverage: {range, files}`
+   from that receipt, then calls:
+
+   ```bash
+   node scripts/review-diff-scope.mjs finish --launch <patch.launch.json> --result <result.json>
+   ```
+
+   `finish` checks round and coverage, verifies the reviewed bytes still match, derives the verdict
+   from findings, writes the record, and parks advisory debt through the same round-end call as `gpt-review`: method receipt,
+   coverage, content fingerprint and runner stamp. A caller-stated verdict is ignored. Delta coverage
+   describes the range actually reviewed; the record key still covers the plan's reviewable patch.
+   `record-review.mjs <VERDICT> --review-method claude-review` refuses and names this runner path.
+   After a clean `/claude-review` there is no second recording command or `/code-review` pass.
+
+5. **Disposition every remaining open finding** using the keys in the runner's record. Use one call per round:
+
+   ```bash
+   node scripts/record-review.mjs disposition --batch .scratch/dispositions.json
+   node scripts/record-review.mjs disposition <key…> --fixed
+   node scripts/record-review.mjs disposition <key…> --plan <id> [--observed "<pointer>"]
+   node scripts/record-review.mjs disposition <key…> --wontfix "<reason>"
+   ```
+
+   `FINDINGS_OPEN` keeps its existing meaning. All writers, including self-attested tiers, merge
+   equal patch-id records inside the lease retry: stored findings and explicit dispositions survive.
+   A self-attested PASS input cannot erase an existing open finding or downgrade its stored verdict.
+
+   **Built-in `/code-review` note.** The built-in `/code-review` reports findings to the host UI, not to a file. Build the same findings file by hand from its findings (one `{file,line,summary,verdict}` per finding) and record it with `--review-method code-review`, then disposition as above.
+
+   **Subagent-executed plans (plan 2162).** A dispatched subagent has no Workflow tool, so it cannot run this workflow or the built-in `/code-review`. Where available it CAN run the plain-CLI `/gpt-review` lane (see [The /gpt-review lane](#the-gpt-review-lane)); the runner records that review itself. Otherwise record a hand-written review honestly with `--review-method substitute [--findings …]`. It is a weaker tier, shown in the record and the land log, never a claim that a Claude Workflow ran. Routing, fallback and provenance belong to [review calibration](../runbooks/review-calibration.md).
 
 ## See also
 

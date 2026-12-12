@@ -657,6 +657,8 @@ export function releaseAt(lockPath, { token, force = false }) {
   });
   if (result === 'NOOP') return { action: 'NOOP' };
   if (result === 'FOREIGN') return { action: 'FOREIGN', entry };
+  // plan 6577 E9: the lock is ours but the delete failed; never reported as a release.
+  if (result === 'FAILED') return { action: 'FAILED' };
   return { action: 'RELEASED' };
 }
 
@@ -753,6 +755,7 @@ export function main() {
     // rather than stopping at the first: a wedged machine wants both gone.
     let released = 0;
     let foreign = null;
+    let failed = null;
     for (const [tier, lockPath] of Object.entries(resolveTierPaths())) {
       const r = releaseAt(lockPath, { token, force });
       if (r.action === 'RELEASED') {
@@ -761,9 +764,14 @@ export function main() {
         if (!force) break;
       } else if (r.action === 'FOREIGN' && foreign == null) {
         foreign = tier;
+      } else if (r.action === 'FAILED') {
+        failed = failed ?? tier;
+        console.error(
+          `battery-lock: could not remove the ${tier} lock (the delete failed): ${lockPath}`,
+        );
       }
     }
-    if (released === 0)
+    if (released === 0 && failed == null)
       console.error(
         foreign
           ? `battery-lock: NOT releasing — the ${foreign} lock is held by another battery (token mismatch)`

@@ -28,11 +28,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 import {
   classifyBlocked,
+  readBlockedSince,
   makeArchiveIsShipped,
+  makeFoldChainWalker,
+  hasFoldStatusLine,
   blockedByLines,
   tailOnlyBlockedByLines,
   CLEARED_DECLARATION_RX,
 } from './blocked-by-lib.mjs';
+import { readHeartbeatDays } from './done-worktree-lib.mjs';
 import { getUnblock } from './plan-body-state.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 import {
@@ -56,13 +60,107 @@ import { PLAN_PATH_RX } from './build-index-lib.mjs';
 // `() => false` when omitted), return findings whose every named blocker has cleared
 // ('promotable' = safe to move, 'review' = a non-plan gate also remains). 'blocked' /
 // 'none' are not surfaced.
-export function findStaleBlocked(entries, statusOf, isShipped) {
+// A landed tick is the newest matching merge on origin/master, not a body edit or re-file.
+// A failed git read never releases a waiter. Callers may inject landedTick or repoRoot.
+function gitLandedTick(id, repoRoot = REPO_ROOT) {
+  if (!/^\d+$/.test(id)) return null;
+  try {
+    const epoch = execFileSync(
+      'git',
+      [
+        '-C',
+        repoRoot,
+        'log',
+        '-1',
+        '--format=%ct',
+        '--extended-regexp',
+        `--grep=^Merge worktree-${id}-.+: done ${id}-.+`,
+        'origin/master',
+      ],
+      { encoding: 'utf8', env: gitRepoIsolatedEnv() },
+    ).trim();
+    if (!epoch || !Number.isFinite(Number(epoch))) return null;
+    return new Date(Number(epoch) * 1000).toISOString().slice(0, 10);
+  } catch {
+    return null;
+  }
+}
+
+export function heartbeatReleaseFor({
+  readBlockerContent = () => null,
+  repoRoot = REPO_ROOT,
+  landedTick = (id) => gitLandedTick(id, repoRoot),
+  tickCache: ticks = new Map(),
+} = {}) {
+  return (content) => {
+    const since = readBlockedSince(content);
+    return (id) => {
+      if (since === null) return false;
+      if (!ticks.has(id)) {
+        let tick = null;
+        try {
+          const blocker = readBlockerContent(id);
+          if (blocker && readHeartbeatDays(blocker) !== null) tick = landedTick(id);
+        } catch {
+          /* unreadable blocker or tick stays blocked */
+        }
+        ticks.set(id, tick);
+      }
+      const tick = ticks.get(id);
+      return tick !== null && since < tick;
+    };
+  };
+}
+
+export function findStaleBlocked(entries, statusOf, isShipped, options = {}) {
+  const releaseFor = heartbeatReleaseFor(options);
   const out = [];
   for (const e of entries) {
     const selfId = (e.basename.match(/^(\d{3,})/) || [])[1] || null;
-    const c = classifyBlocked(e.content, statusOf, selfId, isShipped);
+    const c = classifyBlocked(e.content, statusOf, selfId, isShipped, releaseFor(e.content));
     if (c.kind === 'promotable' || c.kind === 'review') {
       out.push({ basename: e.basename, id: selfId, kind: c.kind, ids: c.ids, gate: c.gate });
+    }
+  }
+  return out;
+}
+
+// plan 6442: a waiting-blocked plan's still-open blocker that was FOLDED into another plan, but
+// whose fold this lint cannot follow — so nothing will ever wake the dependent when the work
+// lands. Three shapes, each named with the dependent it holds:
+//   - 'no-key': the archive's Status line says it was folded (prose), but it carries no
+//     `foldedInto` key;
+//   - 'malformed': a `foldedInto` value is not a plan id;
+//   - 'cycle': the `foldedInto` chain loops back on itself;
+//   - 'unknown-target': a `foldedInto` names no tracked plan.
+// `walkFold` is blocked-by-lib's makeFoldChainWalker over the same corpus; `readContent(id)`
+// reads a plan's raw body (null when absent). Printed only — never part of --check's exit code.
+export function findUnfollowableFolds(entries, statusOf, walkFold, readContent, options = {}) {
+  const releaseFor = heartbeatReleaseFor(options);
+  const isShipped = (id) => walkFold(id).shipped;
+  const out = [];
+  for (const e of entries) {
+    const selfId = (e.basename.match(/^(\d{3,})/) || [])[1] || null;
+    const c = classifyBlocked(e.content, statusOf, selfId, isShipped, releaseFor(e.content));
+    for (const id of c.openIds || []) {
+      if (statusOf(id) !== 'archive') continue;
+      const w = walkFold(id);
+      let reason = null;
+      if (w.stop === 'cycle') reason = 'cycle';
+      else if (w.stop === 'malformed') reason = 'malformed';
+      else if (w.stop === 'unreadable' && w.chain.length) reason = 'unknown-target';
+      else if (w.stop === 'no-fold') {
+        const last = w.chain.length ? w.chain[w.chain.length - 1] : id;
+        let content = null;
+        try {
+          content = readContent(last);
+        } catch {
+          content = null;
+        }
+        if (hasFoldStatusLine(content)) reason = 'no-key';
+      }
+      if (reason)
+        out.push({ basename: e.basename, id: selfId, blocker: id, chain: w.chain, reason });
     }
   }
   return out;
@@ -206,7 +304,8 @@ export const STALE_BLOCKED_FOLDERS = new Set([
  *   'none'       → not reported (no plan ids and no non-cost gate: a pure
  *                  trip/calendar/cost line is not this bucket's concern)
  */
-export function findBlockedByInActiveFolder(entries, statusOf, isShipped) {
+export function findBlockedByInActiveFolder(entries, statusOf, isShipped, options = {}) {
+  const releaseFor = heartbeatReleaseFor(options);
   const live = [];
   const stale = [];
   for (const e of entries) {
@@ -221,7 +320,7 @@ export function findBlockedByInActiveFolder(entries, statusOf, isShipped) {
     const inert = (l) => STRIKETHROUGH_OR_CLEARED_RX.test(l) || CLEARED_DECLARATION_RX.test(l);
     if (lines.every(inert)) continue;
     const id = (e.basename.match(/^(\d{3,})/) || [])[1] || null;
-    const c = classifyBlocked(e.content, statusOf, id, isShipped);
+    const c = classifyBlocked(e.content, statusOf, id, isShipped, releaseFor(e.content));
     const finding = { basename: e.basename, id, folder, kind: c.kind, ids: c.ids, gate: c.gate };
     if (c.kind === 'blocked' || c.kind === 'review') {
       if (LIVE_BLOCKED_FOLDERS.has(folder)) live.push(finding);
@@ -248,8 +347,10 @@ export function findCostMisfiledOperator(entries) {
   return out;
 }
 
-function loadCorpus() {
-  const io = currentPlanIo(REPO_ROOT);
+export function loadCorpus({
+  io = currentPlanIo(REPO_ROOT),
+  landedTick = (id) => gitLandedTick(id, REPO_ROOT),
+} = {}) {
   const all = io
     .list(PLANS_PREFIX.replace(/\/$/, ''), { recursive: true })
     .filter((p) => p.endsWith('.md'));
@@ -278,12 +379,26 @@ function loadCorpus() {
     content: readPlanText(io, rel),
     folder,
   }));
+  // plan 6442: one fold-chain walker shared by isShipped and the unfollowable-fold report.
+  const walkFold = makeFoldChainWalker(relById, (rel) => readPlanText(io, rel));
   return {
     statusOf: (id) => statusMap.get(id) ?? null,
     // plan 1836: an archived blocker only counts as CLEARED when its body carries the
     // ✅ COMPLETED stamp (archive/ holds "shipped OR closed" plans). Lazy + memoized —
-    // reads at most one file per referenced-and-archived blocker id.
-    isShipped: makeArchiveIsShipped(relById, (rel) => readPlanText(io, rel)),
+    // reads at most one file per referenced-and-archived blocker id. plan 6442: a folded
+    // blocker is judged by its fold target.
+    isShipped: makeArchiveIsShipped(relById, (rel) => readPlanText(io, rel), { walkFold }),
+    walkFold,
+    basenameOf: (id) => {
+      const rel = relById.get(id);
+      return rel ? basename(rel) : null;
+    },
+    readBlockerContent: (id) => {
+      const rel = relById.get(id);
+      return rel ? readPlanText(io, rel) : null;
+    },
+    landedTick,
+    tickCache: new Map(),
     entries: activeEntries.filter((e) => e.folder === WAITING_BLOCKED_FOLDER),
     operatorEntries: activeEntries.filter((e) => e.folder === WAITING_OPERATOR_FOLDER),
     activeEntries,
@@ -299,17 +414,26 @@ export function main() {
     console.error('lint-stale-blocked: could not list plans:', e.message);
     return 2;
   }
-  const findings = findStaleBlocked(corpus.entries, corpus.statusOf, corpus.isShipped);
+  const findings = findStaleBlocked(corpus.entries, corpus.statusOf, corpus.isShipped, corpus);
   const costMisfiled = findCostMisfiledOperator(corpus.operatorEntries);
   const strikethroughFindings = findStrikethroughBlocked(corpus.activeEntries);
   const misfiled = findBlockedByInActiveFolder(
     corpus.activeEntries,
     corpus.statusOf,
     corpus.isShipped,
+    corpus,
   );
   const tailBlockedByFindings = findTailBlockedBy(corpus.activeEntries);
+  const foldFindings = findUnfollowableFolds(
+    corpus.entries,
+    corpus.statusOf,
+    corpus.walkFold,
+    corpus.readBlockerContent,
+    corpus,
+  );
   if (
     findings.length === 0 &&
+    foldFindings.length === 0 &&
     costMisfiled.length === 0 &&
     strikethroughFindings.length === 0 &&
     misfiled.live.length === 0 &&
@@ -320,7 +444,8 @@ export function main() {
       `lint-stale-blocked: no stale waiting-blocked/ plans (${corpus.entries.length} checked); ` +
         `no waiting-operator/ unblock:cost misfiles (${corpus.operatorEntries.length} checked); ` +
         `no strikethrough Blocked-by lines, no misfiled/stale Blocked-by in an active ` +
-        `non-waiting folder, no close-out-tail Blocked-by lines ` +
+        `non-waiting folder, no close-out-tail Blocked-by lines, no unfollowable folded ` +
+        `blockers ` +
         `(${corpus.activeEntries.length} active plans checked).`,
     );
     return 0;
@@ -328,7 +453,7 @@ export function main() {
   if (findings.length) {
     console.error('');
     console.error(
-      'lint-stale-blocked: waiting-blocked/ plan(s) whose every named blocker has ARCHIVED (unblocked):',
+      'lint-stale-blocked: waiting-blocked/ plan(s) whose every named blocker has shipped or released a landed heartbeat tick (unblocked):',
     );
     for (const f of findings) {
       const tag =
@@ -411,6 +536,26 @@ export function main() {
     console.error('');
     console.error(
       '  If this IS the plan’s real blocker, move it into the drainable body (above the tail); if it genuinely belongs to the deferred tail work only, this note is informational.',
+    );
+  }
+  if (foldFindings.length) {
+    const WHY = {
+      'no-key': 'its Status line says it was folded, but it carries no `foldedInto` key',
+      malformed: 'a `foldedInto` value on its chain is not a plan id',
+      cycle: 'its `foldedInto` chain loops',
+      'unknown-target': 'its `foldedInto` names no tracked plan',
+    };
+    console.error('');
+    console.error(
+      'lint-stale-blocked: waiting-blocked/ plan(s) held by a FOLDED blocker whose fold cannot be followed (plan 6442) — nothing will wake them when the folded work lands:',
+    );
+    for (const f of foldFindings) {
+      const via = f.chain.length ? ` (fold chain: ${[f.blocker, ...f.chain].join(' → ')})` : '';
+      console.error(`  - ${f.basename}  blocker ${f.blocker}: ${WHY[f.reason]}${via}`);
+    }
+    console.error('');
+    console.error(
+      '  Record or correct the fold as the archived blocker\'s frontmatter line  foldedInto: "<target id>"  through scripts/edit-plan.mjs (--find an existing frontmatter line, --replace it with that line plus the new one). A fold made from now on: move-plan <id> archive --folded-into <N>.',
     );
   }
   // Only the stale-blocked findings gate under --check; the cost-misfile,

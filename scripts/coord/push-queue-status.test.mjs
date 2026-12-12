@@ -377,7 +377,7 @@ test('classifyPushCmd: whole refspec tokens only — no substring/prefix matches
 
 test('classifyPushCmd: implicit targets (bare/HEAD/--all) are INDETERMINATE, never silently other', () => {
   const b = 'worktree-2731-x';
-  // The land spine's own committed shape (branch-hygiene.md): target depends on that
+  // The land spine's own committed shape (docs/coord/land-spine.md): target depends on that
   // process's repo/HEAD, which a command line cannot reveal.
   assert.equal(classifyPushCmd('git push origin HEAD:master', b), 'indeterminate');
   assert.equal(classifyPushCmd('git push origin HEAD', b), 'indeterminate');

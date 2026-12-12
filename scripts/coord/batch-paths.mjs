@@ -5,22 +5,14 @@
 // Batches became first-class FOLDERS under docs/superpowers/batches/<slug>/
 // (plan 1467): a browsable folder per batch across its whole lifecycle, holding
 //   • batch.md      — the roster entry (slug, lane, members, gate, status, theme)
-//   • manifest.json — the claim manifest (written by claim-plan.mjs batch AT
-//                     CLAIM; was docs/handoff/batches/<slug>.json before 1467)
 //
-// The claim manifest MOVED from the legacy docs/handoff/batches/<slug>.json into
-// the folder. Every consumer (claim-plan, done-worktree, landing-queue,
-// batches-view) resolves through THESE helpers so the new-path-first /
-// legacy-fallback policy — and the batch.md frontmatter grammar — live in
-// exactly ONE place, never four drifting copies (plan 1467 review contract).
-//
-// Grandfather rule (plan 1467): the two in-flight batches that were claimed
-// BEFORE this migration keep their manifest at the legacy path until they land;
-// resolveManifestRel reads new-first, legacy-second so both resolve cleanly, and
-// a later sweep deletes the empty legacy dir once every old-path manifest lands.
+// plan 5741 task 4: a claimed batch's MEMBERS are not a file. Each member's claim commit
+// carries `batch=<slug>`, and ref-lease batchMembersFromClaims reads them back. The old
+// claim manifest (manifest.json here, docs/handoff/batches/<slug>.json before plan 1467) is
+// no longer written or read, so its path resolvers are gone.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 // plan 4246 review fix: the ONE filename -> plan-id parser coord already shares (leading digits,
 // minus the dateless `<YYYY>-MM-DD-` legacy shape), instead of a local regex that dropped
@@ -31,7 +23,6 @@ import { GIT_MAXBUFFER } from './coord-git.mjs';
 import { currentPlanIo } from './plan-reader-io.mjs';
 
 export const BATCHES_DIR_REL = 'docs/superpowers/batches';
-export const LEGACY_BATCH_MANIFEST_DIR_REL = 'docs/handoff/batches';
 
 // Subdirectories of BATCHES_DIR_REL that are NOT batch-slug folders and must be excluded when
 // enumerating batches (the roster view AND claim-plan's candidateBatchSlugs). `archive/` holds
@@ -40,42 +31,17 @@ export const LEGACY_BATCH_MANIFEST_DIR_REL = 'docs/handoff/batches';
 export const RESERVED_BATCH_DIRS = new Set(['archive']);
 
 export const batchMdRel = (slug) => `${BATCHES_DIR_REL}/${slug}/batch.md`;
-export const newManifestRel = (slug) => `${BATCHES_DIR_REL}/${slug}/manifest.json`;
-export const legacyManifestRel = (slug) => `${LEGACY_BATCH_MANIFEST_DIR_REL}/${slug}.json`;
 
 // Where a batch FOLDER lands on close-out (plan 1467 archive-on-land contract): the whole
 // docs/superpowers/batches/<slug>/ folder git-moves into docs/superpowers/batches/archive/<slug>/.
 export const BATCHES_ARCHIVE_DIR_REL = `${BATCHES_DIR_REL}/archive`;
 export const batchArchiveDirRel = (slug) => `${BATCHES_ARCHIVE_DIR_REL}/${slug}`;
 
-// New-path-first, legacy-second. Returns { rel, legacy } for whichever manifest
-// EXISTS on disk under `mainDir`, or { rel: null, legacy: false } when neither
-// does (never claimed, or already landed — the caller's ground-truth check
-// decides which). Repo-relative `rel` so callers can `git rm` / read it directly.
-export function resolveManifestRel(mainDir, slug) {
-  const primary = newManifestRel(slug);
-  if (existsSync(join(mainDir, primary))) return { rel: primary, legacy: false };
-  const legacy = legacyManifestRel(slug);
-  if (existsSync(join(mainDir, legacy))) return { rel: legacy, legacy: true };
-  return { rel: null, legacy: false };
-}
-
-// Existence-only convenience (landing-queue's pruneLandedBatches ground truth):
-// true iff a manifest exists at EITHER path — a batch is "still live" while
-// either survives, "landed" only once BOTH are gone.
-export const manifestExists = (mainDir, slug) => resolveManifestRel(mainDir, slug).rel !== null;
-
-// plan 1364 Ship 3 / plan 1467, relocated here from done-worktree-lib.mjs by plan 3962
-// Decision 5: parse a batch manifest (docs/superpowers/batches/<slug>/manifest.json since
-// 1467; legacy docs/handoff/batches/<slug>.json for grandfathered in-flight batches — the
-// reader resolves the path, this stays fs-free), written by claim-plan.mjs batch's
-// projectBatchClaim — see the plan-1364 Ship 1 diff. Mirrors parseLandPrepMarker's
-// shape-validating contract: returns the object ONLY when it carries a non-empty `members`
-// array (stringified — a numeric-looking id round-trips identically to what
-// resolvePlanRelById expects); anything else (garbage / absent / empty members) is null.
-// The caller (done-worktree.mjs readBatchManifest) treats null as "no manifest" and falls
-// through to its own ground-truth check (is the branch already landed?) rather than
-// trusting a corrupt manifest as real. Pure — no fs; the file read lives in the IO shell.
+// plan 1364 Ship 3, relocated here from done-worktree-lib.mjs by plan 3962 Decision 5: parse a
+// batch member list in the old manifest's JSON shape. plan 5741 task 4: the only caller left is
+// the land's DRY fixture (DW_FAKE_BATCH_MANIFEST); a real land reads the members off the claims.
+// Returns the object ONLY when it carries a non-empty `members` array (stringified); anything
+// else (garbage / absent / empty members) is null. Pure — no fs.
 export function parseBatchManifest(text) {
   if (typeof text !== 'string' || text.trim() === '') return null;
   let obj;
@@ -87,70 +53,6 @@ export function parseBatchManifest(text) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
   if (!Array.isArray(obj.members) || obj.members.length === 0) return null;
   return { ...obj, members: obj.members.map(String) };
-}
-
-// Ref-scoped twin of resolveManifestRel (plan 1523): the SAME new-path-first /
-// legacy-second order, reading through a caller-supplied `readAtRef(rel)` (typically
-// `(rel) => git(root, ['show', `${ref}:${rel}`])`, which throws when the path is absent
-// at that ref) instead of existsSync — the reader is injected so this module stays free
-// of the git helper and each caller picks its own ref (HEAD, origin/master, an arbitrary
-// sha). This is THE shared resolution algorithm for every ref-based manifest read
-// (assert-pipeline-field-specreview's Gate 1, landing-queue's batch-liveness check) —
-// never re-roll the candidate loop in a consumer, or the precedence policy forks from
-// the disk resolver's. Precedence matches resolveManifestRel exactly: the first
-// READABLE path wins regardless of content validity (content errors are the caller's
-// to judge). Returns { rel, raw, legacy } on the first successful read, or
-// { rel: null, raw: null, legacy: false } when neither candidate reads; `misses`
-// carries each failed candidate as { rel, error } for the caller's diagnostics.
-export function resolveManifestAtRef(slug, readAtRef) {
-  // Expressed over the TRI-STATE resolver below rather than re-rolling the candidate loop
-  // (this module's own "never re-roll the candidate loop" rule applies to itself first).
-  // The adapter collapses every throw to `absent`, which is exactly this function's legacy
-  // — and defective, see resolveManifestAtRefTri's header — contract.
-  const tri = resolveManifestAtRefTri(slug, (rel) => {
-    try {
-      return { state: 'present', raw: readAtRef(rel) };
-    } catch (error) {
-      return { state: 'absent', error };
-    }
-  });
-  return { rel: tri.rel, raw: tri.raw, legacy: tri.legacy, misses: tri.misses };
-}
-
-// TRI-STATE twin of resolveManifestAtRef (plan 3459). Same candidate order, same
-// first-hit-wins precedence — but it can say "could not read" instead of folding that into
-// "not there", which is the whole point.
-//
-// The defect it closes: `git show <ref>:<path>` exits non-zero BOTH when the path is absent
-// at that commit AND when the read itself faulted (no such ref, an unreadable tree object,
-// a torn object store). resolveManifestAtRef catches every throw as a miss, returns
-// `{rel: null}`, and landing-queue's caller degrades that to `[]` members — which downstream
-// reads as "the batch landed". That is the one direction that PRUNES A LIVE ENTRY, or lets a
-// steal past the 🟢 LANDING gate of a batch that is actively mid-land.
-//
-// `probe(rel)` returns one of:
-//   { state: 'present', raw }        — the path is there at this snapshot; `raw` is its content
-//   { state: 'absent'[, error] }     — the path is genuinely NOT there at this snapshot (DATA)
-//   { state: 'fault', error }        — the read could not be performed (a REFUSAL for the caller)
-// The caller owns the primitive that can tell those apart — `git ls-tree` separates absent
-// (exit 0, empty stdout) from fault (non-zero exit), where `git show` cannot.
-//
-// A FAULT SHORT-CIRCUITS: if the NEW path could not be read we must not go on to conclude
-// "absent" from the legacy path either, because a fault at the first candidate leaves the
-// batch's liveness genuinely unknown. Returns `{ fault: { rel, error } }` and stops.
-export function resolveManifestAtRefTri(slug, probe) {
-  const misses = [];
-  for (const rel of [newManifestRel(slug), legacyManifestRel(slug)]) {
-    const r = probe(rel);
-    if (r.state === 'present') {
-      return { rel, raw: r.raw, legacy: rel !== newManifestRel(slug), misses, fault: null };
-    }
-    if (r.state === 'fault') {
-      return { rel: null, raw: null, legacy: false, misses, fault: { rel, error: r.error } };
-    }
-    misses.push({ rel, error: r.error });
-  }
-  return { rel: null, raw: null, legacy: false, misses, fault: null };
 }
 
 // ── batch.md frontmatter contract (plan 1467) ──────────────────────────────

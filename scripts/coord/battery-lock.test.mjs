@@ -1252,3 +1252,52 @@ test('plan 4249 S8: CLI — the same passed deadline anchored ELSEWHERE is ignor
   assert.doesNotMatch(out.stderr, /push-wide wait deadline/);
   assert.match(out.stderr, /total-wait ceiling 1s reached/, 'its own ceiling ended the wait');
 });
+
+// plan 6577 E9: a lock that is ours but whose delete fails is FAILED, never RELEASED, and the
+// release command says so and still exits 0 (close-out never blocks a push).
+const FAILING_UNLINK =
+  'data:text/javascript,' +
+  encodeURIComponent(
+    "import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';" +
+      "fs.unlinkSync = () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); };" +
+      'syncBuiltinESMExports();',
+  );
+
+test('releaseAt: a failed delete is FAILED and the release command reports it and exits 0', async (t) => {
+  const fs = (await import('node:fs')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const original = fs.unlinkSync;
+  t.after(() => {
+    fs.unlinkSync = original;
+    syncBuiltinESMExports();
+  });
+  const p = tmpLock();
+  tryCreate(p, { token: 'mine', label: 'l', nowIso: ISO, pid: 1, host: 'h' });
+  fs.unlinkSync = () => {
+    throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+  };
+  syncBuiltinESMExports();
+  assert.equal(releaseAt(p, { token: 'mine' }).action, 'FAILED');
+  fs.unlinkSync = original;
+  syncBuiltinESMExports();
+  assert.equal(existsSync(p), true);
+
+  const repo = tmpRepo();
+  const out = runCli(repo, ['acquire', '--label', 'fail-6577']);
+  assert.equal(out.status, 0, out.stderr);
+  const token = out.stdout.trim();
+  const rel = spawnSync(
+    process.execPath,
+    ['--import', FAILING_UNLINK, CLI, 'release', '--token', token],
+    {
+      cwd: repo,
+      env: cleanGitEnv(),
+      encoding: 'utf8',
+      timeout: 300_000,
+    },
+  );
+  assert.equal(rel.status, 0, rel.stderr);
+  assert.match(rel.stderr, /could not remove the serialized lock/);
+  assert.doesNotMatch(rel.stderr, /released \(/);
+  assert.equal(existsSync(join(repo, '.git', 'battery-lock.json')), true);
+});

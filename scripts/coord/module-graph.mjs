@@ -954,7 +954,7 @@ export function commandCensus(surfaces, { excludeDirs = [], repoRoot = REPO_ROOT
   //
   // 1. LITERAL — `node|npx|pnpm|bash|sh … scripts/<name>.mjs`, the shape a hook, skill, runbook or
   //    allow-list uses. The `(?<![\w.-])(?<!\/)` guard anchors `scripts/` to a path ROOT: without
-  //    it `frontend/scripts/verify-mobile-gate.mjs` and `backend/scripts/*.mjs` match as top-level
+  //    it `frontend/scripts/verify-mobile.mjs` and `backend/scripts/*.mjs` match as top-level
   //    commands and land in the census as names resolving to nothing (measured: 4 such here).
   //
   // 2. CONSTRUCTED — a sibling module spawned through a path BUILT at runtime, e.g.

@@ -41,7 +41,7 @@ The orchestrator records its inline-vs-dispatch choice in the plan's run notes.
 
 The heavy model makes the calls; cheap subagents touch the files. The economics only work if **bulk
 content never enters the orchestrator's context** — every rule below exists to protect that invariant.
-Review fix rounds follow `docs/coord/review.md` § Stopping rule: generate `scripts/review-fix-brief.mjs` and dispatch that must-fix-only brief in a fresh worker context, never fix inline.
+Review fix rounds follow `docs/coord/review.md` § Stopping rule: `gpt-review` writes the must-fix-only brief itself (`review-fix-brief.md` in its `--out` dir and at `.scratch/gpt-review/<slug>/`, plan 5738; on the Workflow lane generate it with `scripts/review-fix-brief.mjs`); the orchestrator dispatches that brief in a fresh worker context, never fixes inline.
 
 Vendor measurement of exactly this shape (Anthropic, BrowseComp benchmark on Claude Managed
 Agents, 2026-07): a **Fable 5 orchestrator + Sonnet 5 workers scored 96% of pure-Fable-5

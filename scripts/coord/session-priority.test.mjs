@@ -1101,3 +1101,21 @@ test('4395 review round 5: a fetch that ignores SIGTERM is escalated to a whole-
   child.emit('exit', null, 'SIGTERM');
   assert.ok(cleared.includes(timers[3]), 'grace timer cleared on exit');
 });
+
+test('plan 7000: a missing store plan uses the default tier without reading the view', () => {
+  let directoryReads = 0;
+  const result = explainSessionTier({
+    env: NO_ENV,
+    branch: 'worktree-2912-UI-x',
+    mainDir: tmpdir(),
+    readPlanText: () => null,
+    readQueueDoc: () => null,
+    readdir: () => {
+      directoryReads += 1;
+      return [];
+    },
+  });
+  assert.equal(result.tier, 'medium');
+  assert.match(result.reason, /no active plan file for id 2912/);
+  assert.equal(directoryReads, 0);
+});

@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs, withRetry, STATE_ALIASES } from './board.mjs';
 import { PAUSED_STATE, LANDING_STATE } from './board-lib.mjs';
 import { readCoordOpJournal } from './coord-git.mjs';
+import { acquire, releaseExpected, readLease, claimState } from './ref-lease.mjs';
+import { buildClaimMessage } from './claim-plan-lib.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
 const mkdtempSync = trackedMkdtempSync();
@@ -129,6 +131,27 @@ function runBoard(clone, args) {
   });
 }
 
+// plan 5741 task 4: ACTIVE / PAUSED / LANDING are the plan's CLAIM state, so the set-state tests
+// need a real claim on the fixture's origin (ref-lease acquire, the claim's own front door).
+function claimPlan(clone, id, fields = {}) {
+  const message = buildClaimMessage({
+    planId: id,
+    sessionUuid: 'owner',
+    host: 'fixture',
+    iso: '2026-11-07T00:00:00Z',
+    fields,
+  });
+  const r = acquire(clone, { planId: id, message });
+  assert.ok(r.won, `claim ${id} acquired`);
+  return r.sha;
+}
+const originMaster = (clone) =>
+  execFileSync('git', ['-C', clone, 'rev-parse', 'origin/master'], { encoding: 'utf8' }).trim();
+const originBoard = (clone) =>
+  execFileSync('git', ['-C', clone, 'show', 'origin/master:handoff-board.md'], {
+    encoding: 'utf8',
+  });
+
 test('board.mjs remove: F-018 — an already-absent row is a no-op success (exit 0), not a hard throw', () => {
   const f = makeBoardFixture();
   try {
@@ -169,56 +192,73 @@ test('board.mjs remove: still ACTUALLY removes a present row (tolerance is not a
 test('board.mjs set-state: F-018 — an already-absent row is a no-op success, not exit 2', () => {
   const f = makeBoardFixture();
   try {
-    const before = execFileSync('git', ['-C', f.clone, 'rev-parse', 'origin/master'], {
-      encoding: 'utf8',
-    });
-    const out = runBoard(f.clone, ['set-state', 'never-had-a-row', 'PAUSED']);
+    const before = originMaster(f.clone);
+    // A row marker (DONE-ON-BRANCH / SUPERSEDED) still writes the row, tolerantly.
+    const out = runBoard(f.clone, ['set-state', 'never-had-a-row', 'DONE-ON-BRANCH']);
     assert.match(out, /no-op/i);
-    assert.equal(
-      execFileSync('git', ['-C', f.clone, 'rev-parse', 'origin/master'], { encoding: 'utf8' }),
-      before,
-      'absent-row demotion publishes no commit',
+    // plan 5741 task 4: a session-state demote goes onto the claims the slug names; a slug that
+    // names no plan, or a plan whose claim is already gone, is the same benign race.
+    assert.match(runBoard(f.clone, ['set-state', 'never-had-a-row', 'PAUSED']), /\(none\)/);
+    const sha = claimPlan(f.clone, '5449');
+    releaseExpected(f.clone, { planId: '5449', expectedSha: sha });
+    assert.match(
+      runBoard(f.clone, ['set-state', '5449-Test-One', 'PAUSED']),
+      /already released: 5449/,
     );
+    assert.equal(originMaster(f.clone), before, 'an absent-row demotion publishes no commit');
   } finally {
     f.cleanup();
   }
 });
 
-test('board.mjs set-state ... LANDING: an absent row HARD-FAILS exit 2 (review 2026-07-04) — unlike the demote path, the LANDING mutex claim must NOT silently no-op', () => {
+test('board.mjs set-state ... LANDING: no held claim HARD-FAILS exit 2 (review 2026-07-04) — unlike the demote path, the LANDING signal must NOT silently no-op', () => {
   const f = makeBoardFixture();
   try {
-    // The LANDING stamp CLAIMS the scoped cross-session land signal. done-worktree stamps it via
-    // coordStep right before merging and (default mode) relies on THIS throw propagating to abort
-    // the land — a silent no-op would drop the 🟢 LANDING marker a sibling's overlapping-shard
-    // preflight checks, letting a conflicting 🟥 land start unseen. Contrast the demote/teardown
-    // set-state above, which stays F-018-tolerant.
-    let err;
-    try {
-      runBoard(f.clone, ['set-state', 'never-had-a-row', 'LANDING']);
-    } catch (e) {
-      err = e;
-    }
-    assert.ok(err, 'LANDING on an absent row must throw, not no-op');
-    assert.equal(
-      err.status,
-      2,
-      'exits 2 (row not found), so done-worktree coordStep aborts the land',
-    );
-    assert.match(`${err.stderr}`, /row not found/i);
+    // LANDING CLAIMS the scoped cross-session land signal (plan 5741 task 4: on the plan's
+    // claim). The land relies on THIS throw propagating to abort: a silent no-op would drop the
+    // 🟢 LANDING a sibling's overlapping-shard preflight checks, letting a conflicting 🟥 land
+    // start unseen. Contrast the demote set-state above, which stays tolerant.
+    const fail = (slug, extra = []) => {
+      let err;
+      try {
+        runBoard(f.clone, ['set-state', slug, 'LANDING', ...extra]);
+      } catch (e) {
+        err = e;
+      }
+      assert.ok(err, `LANDING on ${slug} must throw, not no-op`);
+      assert.equal(err.status, 2, 'exits 2, so the land aborts');
+      return `${err.stderr}`;
+    };
+    assert.match(fail('never-had-a-row'), /no plan claim/i);
+    const sha = claimPlan(f.clone, '5449');
+    releaseExpected(f.clone, { planId: '5449', expectedSha: sha });
+    assert.match(fail('5449-Test-One'), /claim released/i);
+    // A claim that changed since the caller judged it is refused too (--expect-holder).
+    claimPlan(f.clone, '5449');
+    assert.match(fail('5449-Test-One', ['--expect-holder', sha]), /holder-changed/);
+    assert.equal(claimState(readLease(f.clone, '5449')), 'ACTIVE', 'the new claim is untouched');
   } finally {
     f.cleanup();
   }
 });
 
-test('board.mjs set-state: still ACTUALLY updates a present row (tolerance is not a blanket no-op)', () => {
+test('board.mjs set-state: still ACTUALLY writes the state (tolerance is not a blanket no-op)', () => {
   const f = makeBoardFixture();
   try {
-    const out = runBoard(f.clone, ['set-state', 'present-slug', 'PAUSED']);
-    assert.match(out, /committed \+ pushed/);
-    const after = execFileSync('git', ['-C', f.clone, 'show', 'origin/master:handoff-board.md'], {
-      encoding: 'utf8',
-    });
-    assert.match(after, /⏸ PAUSED/);
+    const sha = claimPlan(f.clone, '5449');
+    const before = originMaster(f.clone);
+    const out = runBoard(f.clone, ['set-state', '5449-Test-One', 'PAUSED']);
+    assert.match(out, /PAUSED on claim 5449/);
+    const lease = readLease(f.clone, '5449');
+    assert.equal(lease.sha, sha, 'the same claim, an event on top');
+    assert.equal(claimState(lease), 'PAUSED');
+    assert.equal(originMaster(f.clone), before, 'a session state writes no board commit');
+    // A row marker still writes the row's State cell.
+    assert.match(
+      runBoard(f.clone, ['set-state', 'present-slug', 'DONE-ON-BRANCH']),
+      /committed \+ pushed/,
+    );
+    assert.match(originBoard(f.clone), /present-slug \| `abc1234` \| ✅ DONE-ON-BRANCH/);
   } finally {
     f.cleanup();
   }
@@ -237,7 +277,9 @@ test('board.mjs write publishes one Coord-Write: board commit to origin without 
     const before = execFileSync('git', ['-C', f.clone, 'rev-parse', 'HEAD'], {
       encoding: 'utf8',
     }).trim();
-    execFileSync('node', [BOARD_MJS, 'set-state', 'present-slug', 'PAUSED'], {
+    // plan 5741 task 4: a session state writes the claim, not the board, so the row write here
+    // is a row marker.
+    execFileSync('node', [BOARD_MJS, 'set-state', 'present-slug', 'DONE-ON-BRANCH'], {
       encoding: 'utf8',
       cwd: f.clone,
       env,
@@ -257,7 +299,7 @@ test('board.mjs write publishes one Coord-Write: board commit to origin without 
     const board = execFileSync('git', ['-C', f.clone, 'show', 'origin/master:handoff-board.md'], {
       encoding: 'utf8',
     });
-    assert.match(board, /present-slug.*PAUSED/);
+    assert.match(board, /present-slug.*DONE-ON-BRANCH/);
     // the clone's own checkout and HEAD never moved
     assert.equal(
       execFileSync('git', ['-C', f.clone, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
@@ -298,23 +340,39 @@ function runBoardStatus(clone, args) {
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
-test('board.mjs landing-held --strict: exit 0 on a held LANDING row, 1 when only the excepted row holds', () => {
+test('board.mjs landing-held --strict: exit 0 on a held LANDING claim, 1 when only the excepted plan holds', () => {
   const f = makeBoardFixture();
   try {
-    runBoard(f.clone, ['set-state', 'present-slug', 'LANDING']);
-    assert.equal(runBoardStatus(f.clone, ['landing-held', '--strict']).status, 0);
+    const sha = claimPlan(f.clone, '5449');
+    runBoard(f.clone, ['set-state', '5449-Test-One', 'LANDING']);
+    const held = runBoardStatus(f.clone, ['landing-held', '--strict']);
+    assert.equal(held.status, 0, held.stderr);
+    assert.match(
+      held.stdout,
+      new RegExp(`^5449 LANDING since \\S+ claim=${sha} plan=\\S+ batch=-$`, 'm'),
+    );
     assert.equal(
-      runBoardStatus(f.clone, ['landing-held', '--strict', '--except', 'present-slug']).status,
+      runBoardStatus(f.clone, ['landing-held', '--strict', '--except', '5449-Test-One']).status,
       1,
       '--strict before --except must not swallow the slug',
     );
-    const clear = runBoardStatus(f.clone, ['landing-held', '--except', 'present-slug', '--strict']);
+    const clear = runBoardStatus(f.clone, [
+      'landing-held',
+      '--except',
+      '5449-Test-One',
+      '--strict',
+    ]);
     assert.equal(clear.status, 1);
     assert.equal(clear.stdout.trim(), 'LANDING_HELD=no', 'a real not-held prints the sentinel');
     assert.ok(
       !runBoardStatus(f.clone, ['landing-held', '--strict']).stdout.includes('LANDING_HELD=no'),
       'a held probe never prints the sentinel',
     );
+    // landing-age reads the claim's stateAt; a demote clears it.
+    assert.match(runBoard(f.clone, ['landing-age', '5449-Test-One']), /^\d+\s*$/);
+    runBoard(f.clone, ['set-state', '5449-Test-One', 'ACTIVE']);
+    assert.equal(runBoardStatus(f.clone, ['landing-age', '5449-Test-One']).status, 1);
+    assert.equal(runBoardStatus(f.clone, ['landing-held', '--strict']).status, 1);
   } finally {
     f.cleanup();
   }
@@ -367,63 +425,78 @@ test('board: strict grammar refuses malformed argv before writes', () => {
   }
 });
 
-test('claim intent: CLI claim, update and set-state share state stamping', async () => {
-  const { buildClaimMessage } = await import('./claim-plan-lib.mjs');
-  const { claimRef } = await import('./coord-refs.mjs');
+test('claim state: CLI claim, update and set-state route session states to the claim, never the row', () => {
   const f = makeBoardFixture();
-  const read = () =>
-    execFileSync('git', ['-C', f.clone, 'show', 'origin/master:handoff-board.md'], {
-      encoding: 'utf8',
-    });
   try {
-    mkdirSync(join(f.clone, 'docs/superpowers/plans/in-progress'), { recursive: true });
-    writeFileSync(join(f.clone, 'docs/superpowers/plans/in-progress/5449-Test-One.md'), '# Test\n');
-    for (const args of [
-      ['add', 'docs'],
-      ['commit', '-qm', 'fixture plan'],
-      ['push', '-q', 'origin', 'master'],
-    ])
-      execFileSync('git', ['-C', f.clone, ...args]);
-    runBoard(f.clone, ['set-state', 'present-slug', 'PAUSED']);
-    assert.match(read(), /<!-- intent-claim:\? -->/);
-    const marker = '⏸ PAUSED';
-    runBoard(f.clone, ['update', 'present-slug', '--resume', 'note']);
-    assert.ok(read().includes(marker));
-    runBoard(f.clone, ['update', 'present-slug', '--state', 'LANDING']);
-    assert.match(read(), /🟢 LANDING/);
-    assert.doesNotMatch(read(), /intent-claim:/);
-    runBoard(f.clone, ['set-state', 'present-slug', 'ACTIVE']);
-    assert.doesNotMatch(read(), /intent-claim:/);
-    const g = (...args) =>
-      execFileSync('git', ['-C', f.clone, ...args], { encoding: 'utf8' }).trim();
-    const sha = g(
-      'commit-tree',
-      g('rev-parse', 'HEAD^{tree}'),
-      '-m',
-      buildClaimMessage({
-        planId: '5449',
-        sessionUuid: 'owner',
-        host: 'fixture',
-        iso: '2020-01-01T00:00:00Z',
-      }),
-    );
-    g('update-ref', claimRef('5449'), sha);
-    g('push', '-q', 'origin', claimRef('5449'));
+    const sha = claimPlan(f.clone, '5449');
+    const tip = () => readLease(f.clone, '5449').tip;
+    const stateOf = () => claimState(readLease(f.clone, '5449'));
     runBoard(f.clone, [
       'claim',
-      'present-slug',
+      '5449-Test-One',
+      '--state',
+      'ACTIVE',
+      '--plan-claim',
+      '`in-progress/5449-Test-One.md`',
+    ]);
+    assert.equal(tip(), sha, 'claim --state ACTIVE has nothing to write on an untouched claim');
+    assert.match(originBoard(f.clone), /\| 5449-Test-One \| `PENDING` \| 🔄 ACTIVE \|/);
+    const rowBefore = () =>
+      originBoard(f.clone)
+        .split('\n')
+        .find((l) => l.startsWith('| 5449-Test-One |'));
+    const row = rowBefore();
+
+    runBoard(f.clone, ['set-state', '5449-Test-One', 'PAUSED']);
+    assert.equal(stateOf(), 'PAUSED');
+    runBoard(f.clone, ['update', '5449-Test-One', '--state', 'LANDING', '--resume', 'note']);
+    assert.equal(stateOf(), 'LANDING');
+    assert.match(
+      rowBefore(),
+      /🔄 ACTIVE .* note \|$/,
+      'update writes its other cells, not the state',
+    );
+    runBoard(f.clone, ['set-state', '5449-Test-One', 'IN-PROGRESS']);
+    assert.equal(stateOf(), 'ACTIVE', 'IN-PROGRESS is ACTIVE on the claim');
+    runBoard(f.clone, [
+      'claim',
+      '5449-Test-One',
       '--state',
       'PAUSED',
       '--plan-claim',
       '`in-progress/5449-Test-One.md`',
     ]);
-    assert.ok(read().includes(`<!-- intent-claim:5449=${sha} -->`));
-    runBoard(f.clone, ['update', 'present-slug', '--plan-claim', '`in-progress/5449-Test-One.md`']);
-    assert.ok(read().includes(`<!-- intent-claim:5449=${sha} -->`));
-    runBoard(f.clone, ['update', 'present-slug', '--state', 'PAUSED']);
-    assert.ok(read().includes(`<!-- intent-claim:5449=${sha} -->`));
-    runBoard(f.clone, ['set-state', 'present-slug', 'PAUSED']);
-    assert.ok(read().includes(`<!-- intent-claim:5449=${sha} -->`));
+    assert.equal(stateOf(), 'PAUSED', 'claim --state PAUSED pauses the claim');
+    assert.equal(readLease(f.clone, '5449').sha, sha, 'every event names the same claim');
+    assert.doesNotMatch(originBoard(f.clone), /intent-claim:/, 'no PAUSED intent stamp, ever');
+    assert.equal(rowBefore().split('|')[3].trim(), '🔄 ACTIVE', 'the State cell is a placeholder');
+    assert.ok(row.includes('🔄 ACTIVE'));
+
+    // A batch slug names every live member claim (their `batch` field).
+    const a = claimPlan(f.clone, '6001', { batch: 'batch-2026-11-07-x' });
+    const b = claimPlan(f.clone, '6002', { batch: 'batch-2026-11-07-x' });
+    assert.match(
+      runBoard(f.clone, ['set-state', 'batch-2026-11-07-x', 'LANDING']),
+      /LANDING on claims 6001, 6002/,
+    );
+    for (const [id, claim] of [
+      ['6001', a],
+      ['6002', b],
+    ]) {
+      assert.equal(claimState(readLease(f.clone, id)), 'LANDING');
+      assert.equal(readLease(f.clone, id).sha, claim);
+    }
+    // --expect-holder names ONE claim, so it refuses a batch slug.
+    const multi = runBoardStatus(f.clone, [
+      'set-state',
+      'batch-2026-11-07-x',
+      'ACTIVE',
+      '--expect-holder',
+      a,
+    ]);
+    assert.equal(multi.status, 2);
+    assert.match(multi.stderr, /names one claim/);
+    assert.equal(claimState(readLease(f.clone, '6001')), 'LANDING', 'nothing was written');
   } finally {
     f.cleanup();
   }

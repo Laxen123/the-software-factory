@@ -91,9 +91,12 @@
 //     command's own argv0 (progress — the segment no longer silently degrades to nonsense), but
 //     nothing then PARSES what is inside that one token, which is itself a full command line
 //     `env` will later split and exec.
-//   - The `DONE_WORKTREE_AUTHORIZED=1` escape matches ANYWHERE in the command text, not only as
-//     a prefix — deliberately identical to `worktree-guard.sh`'s own `grep -q` check, so the two
-//     guards can never disagree about what counts as an escape.
+//   - The `DONE_WORKTREE_AUTHORIZED=1` escape is read by the shared kernel's
+//     `hasAuthorizeEscape()`, the same function `worktree-guard.sh` asks (through
+//     hand-rolled-step-guard.mjs), so the two guards cannot disagree about what counts as an
+//     escape (plan 6581). It counts only as an assignment in front of a command word, or after
+//     `env` / `export`, in any top-level segment; the phrase inside a commit message, a comment
+//     or an `echo` argument does not count. It was a bare substring test before plan 6581.
 //   The next two are UNFIXABLE without this hook running a shell itself, which it must never do
 //     (it only ever classifies a proposed command's TEXT — see § FAIL-OPEN):
 //   - Shell EXPANSION. This guard sees the literal token, not what the shell would substitute:
@@ -140,8 +143,9 @@
 // (`scripts/clear-stale-worktree-lock.mjs:91`, `scripts/done-worktree.mjs:3002`), so an
 // environment old enough to lack it already fails those before it ever reaches this guard.
 //
-// § ESCAPE HATCH. `DONE_WORKTREE_AUTHORIZED=1` anywhere in the command passes — the same
-// single-call bypass `worktree-guard.sh` already uses for the stale-lock-rm deny it carries.
+// § ESCAPE HATCH. `DONE_WORKTREE_AUTHORIZED=1` written as an assignment (prefixing a command, or
+// after `env` / `export`) passes the whole command — the same single-call bypass
+// `worktree-guard.sh` uses, decided by the same kernel helper `hasAuthorizeEscape()`.
 //
 // § COST DISCIPLINE. The forbidden-verb match is decided FIRST from pure string/argv parsing —
 // no subprocess of any kind spawns until a segment's verb already matches one of the four
@@ -180,14 +184,17 @@ import { fileURLToPath } from 'node:url';
 import { denyEnvelope, runHookCli } from './lib/loader-common.mjs';
 import {
   GIT_BASENAMES,
-  GIT_VALUE_FLAGS,
+  hasAuthorizeEscape,
   parseSegment,
+  scanGitPrefix,
   splitSegments,
 } from './lib/shell-segments.mjs';
 import { classifyEnvironment } from './lib/classify-environment.mjs';
 import { gitIsolatedEnv } from '../coord/child-env.mjs';
 import { resolveCommonDirPath } from '../coord/lock-path.mjs';
 
+// Named here only for the deny message; whether the escape counts is decided by
+// hasAuthorizeEscape() in the shared kernel (plan 6581).
 const ESCAPE_TOKEN = 'DONE_WORKTREE_AUTHORIZED=1';
 
 // This hook module's OWN directory — used only to anchor the repo-family check below to
@@ -334,43 +341,6 @@ function pullIsRebase(verbArgs) {
   return !REBASE_FALSY_VALUES.has(value);
 }
 
-// Walk a git segment's ARGS (everything after argv0) past its own global options, collecting
-// EVERY `-C <path>` value seen IN ORDER (never just the last — see the fold in evaluate()
-// below for why). Stops at the first positional token, which is the git VERB. Returns
-// `verbIndex: -1` when the segment carries no verb at all (bare `git -C x` with nothing after
-// it, or bare `git`).
-//
-// `-C` has no attached short form in real git (measured: `git -C"<path>" rev-parse` answers
-// `unknown option: -C<path>`, exit 129) — only the separate-token form below is real, so there
-// is no `-C<path>` case to also handle here.
-function scanGitPrefix(args) {
-  const cPaths = [];
-  let i = 0;
-  while (i < args.length) {
-    const t = String(args[i] ?? '');
-    if (!t.startsWith('-')) return { cPaths, verbIndex: i };
-    const bare = t.split('=')[0];
-    if (bare === '-C') {
-      // `-C` is a separate-token option in git's own grammar (never `-C=<path>`); an
-      // attached-looking `-C=x` has no value token to skip and is left as an unresolvable
-      // flag rather than mis-consuming the next real token.
-      if (!t.includes('=') && i + 1 < args.length) {
-        cPaths.push(args[i + 1]);
-        i += 2;
-        continue;
-      }
-      i += 1;
-      continue;
-    }
-    if (GIT_VALUE_FLAGS.has(bare) && !t.includes('=') && i + 1 < args.length) {
-      i += 2;
-      continue;
-    }
-    i += 1;
-  }
-  return { cPaths, verbIndex: -1 };
-}
-
 // Pure string/argv classification of ONE parsed segment: which forbidden verdict key (if any)
 // this segment's git invocation matches, and the ORDERED list of `-C` paths it carries (empty
 // if none), UNRESOLVED — the caller folds them against the Bash command's own cwd (see
@@ -420,7 +390,7 @@ export function evaluate(
   // main checkout directly; it operates inside its own worktree).
   if (classifyEnvironment(payload, env) === 'subagent') return null;
 
-  if (command.includes(ESCAPE_TOKEN)) return null;
+  if (hasAuthorizeEscape(command)) return null;
 
   const cwd = typeof payload?.cwd === 'string' && payload.cwd.trim() ? payload.cwd : process.cwd();
 

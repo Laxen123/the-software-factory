@@ -266,31 +266,15 @@ function run(argv) {
     return 2;
   }
 
-  // 1. real ready/ metas → real eligible[] via the oracle's own selector.
-  //
-  // plan 3816 fix round (review Fix 4): a BARE `--ready` (no value following it, or the next
-  // token is itself a flag) parses as boolean `true` (parseDryrunFlags above), not a string —
-  // the pre-fix `flags.ready ? null : resolveMain()` then set `repoRoot` to `null` for that
-  // shape too, so `join(repoRoot, …)` below threw `ERR_INVALID_ARG_TYPE` before selection ever
-  // ran. That is a genuine, pre-existing crash on the documented invocation
-  // `node scripts/orchestrate-dryrun.mjs --ready` — confirmed pre-existing and fixed here
-  // because it is one line, in a file this plan already touches, and rides this land.
-  //
-  // Bare `--ready` (`flags.ready === true`) is "fixture mode with no explicit dir": there is no
-  // explicit fixture PATH to honour, so the ready dir resolves off `resolveMain()` exactly like
-  // the flagless default does — but `source` stays `'tree'` (never `'origin'`), because `--ready`
-  // in ANY form (bare or with an explicit path) is this CLI's documented fixture/test escape
-  // hatch, not a request for the live origin-mode read. Only the truly flagless invocation
-  // (`flags.ready === undefined`) gets the default `'origin'` source.
+  // 1. Read the ready plans from the store. Only an explicit directory selects fixtures.
   const readyIsExplicitPath = typeof flags.ready === 'string';
-  const readyIsBareFlag = flags.ready === true;
   const repoRoot = readyIsExplicitPath ? null : resolveMain();
   const readyDir = readyIsExplicitPath
     ? flags.ready
     : join(repoRoot, 'docs', 'superpowers', 'plans', 'ready');
   const metas = readReadyMetas(readyDir, {
     repoRoot,
-    source: readyIsExplicitPath || readyIsBareFlag ? 'tree' : undefined,
+    source: readyIsExplicitPath ? 'tree' : undefined,
   });
   const sel = selectEligible(metas, { landingHeld: false, seedLane: true });
   let eligible = sel.eligible || [];

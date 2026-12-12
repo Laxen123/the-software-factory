@@ -3,41 +3,34 @@
 // READER axis).
 //
 // WHY: every `pnpm install` — even a no-op — rewrites ALL of `node_modules/.bin`'s shims in
-// place, so a gate that shells out to a shim (`pnpm exec lint-staged` in .husky/pre-commit,
-// `pnpm exec prettier` in .husky/pre-push) mid-rewrite dies "not recognized" even when exactly
-// one, perfectly legitimate install is running. Plan 1869 serialized install-vs-install
-// (writer/writer) via the root-keyed install lock; this helper closes the reader axis WITHOUT a
-// lock: a reader that finds a shim missing (1) checks whether an install currently HOLDS the
-// install lock for this root and, if so, waits it out bounded and re-probes; (2) absorbs the
-// lock-release micro-race with short-backoff re-probes; (3) only when the shim is missing with
-// NO install running does it fail — deterministically, with the one-line heal (the fold of plan
-// 1881 step 3: three sessions re-derived "run install-main.mjs" from the raw "not recognized"
-// on 2026-07-15). The RW-lock alternative was priced and rejected at the plan-1874 pickup
-// re-spec: it adds a writer-starvation axis on the hottest gate surface and its only extra
-// coverage is rule-breaking bare installs that would not take a read side either (and the 2198
-// verdict traced the DESTRUCTIVE tears to teardown retry storms, not concurrent installs).
+// place, so a gate that shells out to a shim mid-rewrite dies "not recognized" even when exactly
+// one, perfectly legitimate install is running. This helper turns that raw death into a clear
+// verdict: a reader that finds a shim missing (1) absorbs a short rewrite window with backoff
+// re-probes; (2) only when the shim is STILL missing does it fail — deterministically, with the
+// one-line heal (the fold of plan 1881 step 3: three sessions re-derived "run install-main.mjs"
+// from the raw "not recognized" on 2026-07-15).
+//
+// No install-lock wait (plan 6109). It used to wait on the install lock keyed by the root it was
+// given, but its one remaining caller (the print-only `eslint-frontend` push step) passes a
+// worktree's `frontend/`, a root no install ever locks (worktree installs are lock-free by design),
+// so the wait could never fire. The install lock now lives inside install-main.mjs.
 //
 // FAIL-OPEN CONTRACT (the test-queue.mjs FAIL-OPEN INVARIANT, restated for this seat): this
 // machinery may never wedge a commit or push.
-//   - exit 0  — shims present (possibly after waiting), OR the bounded lock-wait timed out
-//               (warn + proceed: the gate then speaks for itself).
-//   - exit 2  — DELIBERATE block: shim(s) persistently missing, no live install, backoff
-//               exhausted. The heal line has been printed. Strictly better than the raw
-//               "not recognized" death the gate would die seconds later anyway.
-//   - anything else (crash, bad flag) — callers in the hooks treat as fail-open and proceed.
-// Hook call sites therefore branch ONLY on exit 2 (`cmd || S=$?; [ "$S" = 2 ] && exit 1`).
+//   - exit 0  — shims present (possibly after a backoff re-probe).
+//   - exit 2  — DELIBERATE block: shim(s) persistently missing, backoff exhausted. The heal line
+//               has been printed. Strictly better than the raw "not recognized" death the gate
+//               would die seconds later anyway.
+//   - anything else (crash, bad flag) — callers treat as fail-open and proceed.
+// Call sites therefore branch ONLY on exit 2.
 //
-// Fast path is pure stats: the lock path (one `git rev-parse` spawn inside install-lock's
-// resolveLockPath) is only ever resolved AFTER a shim probe has failed.
-//
-// Usage: node scripts/ensure-bin-shims.mjs <shim...> [--root <path>] [--wait-sec 900]
-// Test seams: ENSURE_BIN_BACKOFFS_MS ("250 750" default) and install-lock's INSTALL_LOCK_DIR.
+// Usage: node scripts/ensure-bin-shims.mjs <shim...> [--root <path>]
+// Test seam: ENSURE_BIN_BACKOFFS_MS ("250 750" default).
 
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { sleepSync } from './coord-git.mjs';
-import { resolveLockPath, readEntry, isStale, safeCwd } from './install-lock.mjs';
 // The ONE main-vs-worktree discriminator (git-based, absolute-git-dir vs git-common-dir) — review
 // finding: this file briefly carried its own weaker `.git`-is-a-directory heuristic under the same
 // name, which would silently drift from the canonical check. Canonical never throws (errs → true,
@@ -45,8 +38,6 @@ import { resolveLockPath, readEntry, isStale, safeCwd } from './install-lock.mjs
 import { isMainCheckout } from './check-coordination-branch.mjs';
 
 export const EXIT_TEAR = 2;
-export const DEFAULT_WAIT_SEC = 900; // matches install-lock's own queue-wait ceiling
-const POLL_MS = 2000;
 const DEFAULT_BACKOFFS_MS = [250, 750];
 
 // pnpm on Windows writes `<name>`, `<name>.CMD`, `<name>.ps1` side by side; POSIX just `<name>`.
@@ -75,60 +66,14 @@ export function healLine(root, missing, _isMainCheckout = isMainCheckout) {
 export function ensureShims({
   root,
   names,
-  waitSec = DEFAULT_WAIT_SEC,
   backoffsMs = DEFAULT_BACKOFFS_MS,
   log = (m) => console.error(m),
-  _now = Date.now,
   _sleep = sleepSync,
-  _resolveLockPath = resolveLockPath,
-  _readEntry = readEntry,
 }) {
   let missing = missingShims(root, names);
   if (missing.length === 0) return 0;
 
-  // Resolve the lock path lazily (one git spawn) — only reached when something is missing. A
-  // resolution failure is fail-open: we can't tell whether an install is running, so degrade to
-  // the backoff probes below rather than blocking or crashing.
-  let lockPath = null;
-  try {
-    lockPath = _resolveLockPath({ root });
-  } catch (e) {
-    log(
-      `ensure-bin-shims: cannot resolve the install lock (${e.message}) — skipping the wait, probing with backoff only`,
-    );
-  }
-
-  if (lockPath) {
-    const deadline = _now() + waitSec * 1000;
-    let announced = false;
-    for (;;) {
-      const entry = _readEntry(lockPath); // undefined = free, null = corrupt (treated stale/free)
-      const held = entry !== undefined && !isStale(entry, _now());
-      if (!held) break;
-      if (_now() >= deadline) {
-        // FAIL-OPEN: an install outliving the full wait is install-lock's own staleness problem,
-        // not a reason to wedge this commit/push — proceed and let the gate speak for itself.
-        log(
-          `ensure-bin-shims: still missing [${missing.join(', ')}] after waiting ${waitSec}s on a live install — proceeding (fail-open)`,
-        );
-        return 0;
-      }
-      if (!announced) {
-        log(
-          `ensure-bin-shims: [${missing.join(', ')}] missing while an install holds the lock — waiting for it to finish (the plan-1874 reader retry)`,
-        );
-        announced = true;
-      }
-      _sleep(POLL_MS);
-      missing = missingShims(root, names);
-      if (missing.length === 0) {
-        log('ensure-bin-shims: shims reappeared — the install rewrote .bin; continuing');
-        return 0;
-      }
-    }
-  }
-
-  // Lock free (or unresolvable): absorb the release micro-race, then decide. Defensive finite
+  // Absorb a short rewrite window with backoff re-probes, then decide. Defensive finite
   // clamp (review finding): sleepSync rides Atomics.wait, where a NaN timeout coerces to
   // +Infinity — a single malformed backoff must degrade to a 0ms probe, never an eternal hang
   // (the FAIL-OPEN contract outranks surfacing a caller bug here; parseBackoffs already rejects
@@ -155,22 +100,23 @@ export function parseBackoffs(env) {
   return parsed;
 }
 
-export function main() {
-  const args = process.argv.slice(2);
+export function main(args = process.argv.slice(2)) {
   const names = [];
   let root = null;
-  let waitSec = DEFAULT_WAIT_SEC;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--root') root = args[++i];
-    else if (a === '--wait-sec') waitSec = Number(args[++i]);
-    else if (a.startsWith('--')) throw new Error(`unknown flag ${a}`);
+    if (a === '--root') {
+      // A flag value is never empty and never starts with '--': `--root --x eslint` or an empty
+      // `--root "$DIR"` must fail loudly (exit 1, the fail-open path for callers), never probe the
+      // wrong tree and exit 2.
+      root = args[++i];
+      if (!root?.trim() || root.startsWith('--')) throw new Error('--root needs a path');
+    } else if (a.startsWith('--')) throw new Error(`unknown flag ${a}`);
     else names.push(a);
   }
   if (names.length === 0) throw new Error('no shim names given');
-  if (!Number.isFinite(waitSec) || waitSec < 0) throw new Error(`bad --wait-sec`);
   const backoffsMs = parseBackoffs(process.env.ENSURE_BIN_BACKOFFS_MS);
-  return ensureShims({ root: resolve(root ?? safeCwd()), names, waitSec, backoffsMs });
+  return ensureShims({ root: resolve(root ?? '.'), names, backoffsMs });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

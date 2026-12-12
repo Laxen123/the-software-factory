@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { previousGrillPark } from './move-plan.mjs';
 import { seedPlanStore } from '../test-helpers/isolated-plan-repo.mjs';
 import { readPlanSnapshot } from './plan-store-ref.mjs';
 // New test file justification: per-file cloud chunk budget (plan 4567)
@@ -12,7 +16,6 @@ import {
   GRILL_ANSWERED_MARKERS,
   GRILL_AXIS_TAGS,
   GRILL_AXIS_TAGS_LEAF,
-  GRILL_BLOCKED_BY_DEFAULT,
   GRILL_PARKED_BODY,
   GRILL_PLAN_BODY,
   QUESTIONS,
@@ -109,39 +112,21 @@ test('assertGrillExitOk: an intermediate hop cannot launder unanswered questions
 // the standard reason (never refused), and the entry guard admits the questions-bearing
 // body. Runs the COPIED tool tree end-to-end like the waiting-trip happy path above.
 
-test('move-plan: waiting-grill without --blocked-by auto-defaults the reason (plan 2034 R3b)', () => {
+// plan 6032 D3 retired plan 2034 R3b's default reason: a waiting-grill/ park states its reason.
+test('move-plan: waiting-grill without --blocked-by is refused (plan 6032 D3)', () => {
   const repo = makeIsolatedRepo({ body: GRILL_PLAN_BODY });
   try {
     seedPlanStore(repo.dir);
     const res = runMovePlan(repo.dir, ['050', 'waiting-grill'], repo.movePlan);
-    assert.equal(res.code, 0, `expected exit 0\nstdout:${res.stdout}\nstderr:${res.stderr}`);
-    repo.g('fetch', '-q', 'origin', 'master');
-    const movedRel = `docs/superpowers/plans/waiting-grill/${repo.basename}`;
-    const tree = readPlanSnapshot(repo.dir)
-      .listPlans()
-      .map((plan) => plan.path)
-      .join('\n');
-    assert.match(
-      tree,
-      /waiting-grill\/050-Infra-foo\.md/,
-      'plan should be in waiting-grill/ on origin',
-    );
-    const committed = readPlanSnapshot(repo.dir).io.read(movedRel);
-    assert.ok(
-      committed.includes(`**Blocked-by:** ${GRILL_BLOCKED_BY_DEFAULT}`),
-      `default Blocked-by missing:\n${committed}`,
-    );
-    // INDEX regenerated with the bullet repathed into the new lane
-    assert.match(
-      runTool(repo.dir, ['--print'], repo.toolPath('build-index.mjs')).stdout,
-      /→ `waiting-grill\/050-Infra-foo\.md`/,
-    );
+    assert.notEqual(res.code, 0, `expected a refusal\nstdout:${res.stdout}\nstderr:${res.stderr}`);
+    assert.match(res.stderr, /requires --blocked-by/);
+    assert.equal(readPlanSnapshot(repo.dir).readPlan('050').statusFolder, 'ready');
   } finally {
     repo.cleanup();
   }
 });
 
-test('move-plan: an explicit --blocked-by into waiting-grill wins over the default (plan 2034 R3b)', () => {
+test('move-plan: an explicit --blocked-by into waiting-grill is written as the reason', () => {
   const repo = makeIsolatedRepo({ body: GRILL_PLAN_BODY });
   try {
     const res = runMovePlan(
@@ -433,7 +418,11 @@ test('move-plan: waiting-grill with an untagged question is refused (plan 4069 t
   );
   const repo = makeIsolatedRepo({ body: untaggedBody });
   try {
-    const res = runMovePlan(repo.dir, ['050', 'waiting-grill'], repo.movePlan);
+    const res = runMovePlan(
+      repo.dir,
+      ['050', 'waiting-grill', '--blocked-by', 'see ## Grill questions'],
+      repo.movePlan,
+    );
     assert.notEqual(res.code, 0, `expected non-zero\nstdout:${res.stdout}\nstderr:${res.stderr}`);
     assert.match(`${res.stderr}${res.stdout}`, /\[axis: <tag>\]/);
     assert.equal(repo.g('status', '--porcelain', '--untracked-files=no').trim(), '');
@@ -452,7 +441,11 @@ test('move-plan: waiting-grill with a structurally malformed (bulleted, not numb
   );
   const repo = makeIsolatedRepo({ body: malformedBody });
   try {
-    const res = runMovePlan(repo.dir, ['050', 'waiting-grill'], repo.movePlan);
+    const res = runMovePlan(
+      repo.dir,
+      ['050', 'waiting-grill', '--blocked-by', 'see ## Grill questions'],
+      repo.movePlan,
+    );
     assert.notEqual(res.code, 0, `expected non-zero\nstdout:${res.stdout}\nstderr:${res.stderr}`);
     assert.match(`${res.stderr}${res.stdout}`, /NUMBERED LIST ONLY/);
     assert.equal(repo.g('status', '--porcelain', '--untracked-files=no').trim(), '');
@@ -484,7 +477,11 @@ test('move-plan: waiting-operator with an untagged --blocked-by is refused (plan
 test('move-plan: an identical re-park into waiting-grill is refused, naming the previous park commit (plan 4069 task 2)', () => {
   const repo = makeIsolatedRepo({ body: GRILL_PLAN_BODY });
   try {
-    const first = runMovePlan(repo.dir, ['050', 'waiting-grill'], repo.movePlan);
+    const first = runMovePlan(
+      repo.dir,
+      ['050', 'waiting-grill', '--blocked-by', 'see ## Grill questions'],
+      repo.movePlan,
+    );
     assert.equal(
       first.code,
       0,
@@ -502,7 +499,11 @@ test('move-plan: an identical re-park into waiting-grill is refused, naming the 
       `hop-out failed\nstdout:${hopOut.stdout}\nstderr:${hopOut.stderr}`,
     );
 
-    const repark = runMovePlan(repo.dir, ['050', 'waiting-grill'], repo.movePlan);
+    const repark = runMovePlan(
+      repo.dir,
+      ['050', 'waiting-grill', '--blocked-by', 'see ## Grill questions'],
+      repo.movePlan,
+    );
     assert.notEqual(
       repark.code,
       0,
@@ -521,11 +522,119 @@ test('move-plan: an identical re-park into waiting-grill is refused, naming the 
   }
 });
 
+// plan 5728 review (finding ebb0e9): on a plans-store repo the plan's history lives in
+// records/<id>.json on the plans ref, never at a lane path, so the duplicate-park walk must read
+// the record history too — or the gate silently admits an identical re-park.
+test('move-plan: an identical re-park into waiting-grill is refused on a plans-store repo (plan 5728)', () => {
+  const repo = makeIsolatedRepo({ body: GRILL_PLAN_BODY });
+  try {
+    seedPlanStore(repo.dir);
+    const first = runMovePlan(
+      repo.dir,
+      ['050', 'waiting-grill', '--blocked-by', 'see ## Grill questions'],
+      repo.movePlan,
+    );
+    assert.equal(
+      first.code,
+      0,
+      `first park failed\nstdout:${first.stdout}\nstderr:${first.stderr}`,
+    );
+    const hopOut = runMovePlan(repo.dir, ['050', 'pending-approval'], repo.movePlan);
+    assert.equal(
+      hopOut.code,
+      0,
+      `hop-out failed\nstdout:${hopOut.stdout}\nstderr:${hopOut.stderr}`,
+    );
+    const repark = runMovePlan(
+      repo.dir,
+      ['050', 'waiting-grill', '--blocked-by', 'see ## Grill questions'],
+      repo.movePlan,
+    );
+    assert.notEqual(
+      repark.code,
+      0,
+      `expected non-zero\nstdout:${repark.stdout}\nstderr:${repark.stderr}`,
+    );
+    assert.match(`${repark.stderr}${repark.stdout}`, /byte-identical/);
+    const paths = readPlanSnapshot(repo.dir)
+      .listPlans()
+      .map((plan) => plan.path)
+      .join('\n');
+    assert.match(
+      paths,
+      /pending-approval\/050-Infra-foo\.md/,
+      'the refused re-park leaves the plan where it sat',
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// plan 5728 review (findings ec07df/aaff05/b717da): a store record is keyed by its bare id only
+// when that id is unique; a shared id or an id-less legacy basename is keyed `legacy-<hash>`, and
+// a key sticks across later moves. The record walk finds the key by the record's own basename,
+// so those plans' previous parks are seen too. A hand-built two-commit history, no tool run.
+test('previousGrillPark finds the previous park of a legacy-keyed store record (plan 5728)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'grillpark-'));
+  try {
+    const g = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
+    g('init', '-q');
+    g('config', 'user.email', 't@t');
+    g('config', 'user.name', 't');
+    mkdirSync(join(dir, 'records'));
+    const P = 'docs/superpowers/plans/';
+    // `compact` writes one record without the store's indentation, so the lookup cannot lean on
+    // one serialisation (review ad78ad).
+    const write = (key, path, statusFolder, text, compact = false) =>
+      writeFileSync(
+        join(dir, 'records', `${key}.json`),
+        JSON.stringify(
+          { key, path, basename: path.split('/').pop(), statusFolder, text },
+          null,
+          compact ? 0 : 2,
+        ),
+      );
+    // Plan A owns the bare id file; plan B shares id 0123 and is legacy-keyed (review 6adc51).
+    // Plan D carries the same basename as B in another folder (review 1b7050).
+    write('0123', `${P}ready/0123-Infra-other.md`, 'waiting-grill', 'OTHER PLAN');
+    write('legacy-aaa', `${P}waiting-grill/0123-Infra-shared.md`, 'waiting-grill', 'PARKED A');
+    write('legacy-ddd', `${P}archive/0123-Infra-shared.md`, 'waiting-grill', 'ARCHIVED TWIN');
+    write('legacy-bbb', `${P}waiting-grill/Legacy-no-id.md`, 'waiting-grill', 'PARKED B', true);
+    g('add', '-A');
+    g('commit', '-qm', 'park');
+    write('legacy-aaa', `${P}pending-approval/0123-Infra-shared.md`, 'pending-approval', 'LATER A');
+    write(
+      'legacy-bbb',
+      `${P}pending-approval/Legacy-no-id.md`,
+      'pending-approval',
+      'LATER B',
+      true,
+    );
+    g('add', '-A');
+    g('commit', '-qm', 'hop out');
+    const park = g('rev-parse', 'HEAD~1').trim();
+    const rev = g('rev-parse', 'HEAD').trim();
+    for (const [basename, text] of [
+      ['0123-Infra-shared.md', 'PARKED A'],
+      ['Legacy-no-id.md', 'PARKED B'],
+    ]) {
+      const prev = previousGrillPark(dir, `${P}pending-approval/${basename}`, { rev });
+      assert.deepEqual(prev, { sha: park, content: text }, basename);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // A CHANGED questions section, by contrast, parks normally even on a repeat visit.
 test('move-plan: a re-park with a CHANGED questions section is not treated as a duplicate (plan 4069 task 2)', () => {
   const repo = makeIsolatedRepo({ body: GRILL_PLAN_BODY });
   try {
-    const first = runMovePlan(repo.dir, ['050', 'waiting-grill'], repo.movePlan);
+    const first = runMovePlan(
+      repo.dir,
+      ['050', 'waiting-grill', '--blocked-by', 'see ## Grill questions'],
+      repo.movePlan,
+    );
     assert.equal(
       first.code,
       0,
@@ -558,7 +667,11 @@ test('move-plan: a re-park with a CHANGED questions section is not treated as a 
     repo.g('commit', '-qm', 'edit-plan: sharpen the fork');
     repo.g('push', '-q', 'origin', 'master');
 
-    const repark = runMovePlan(repo.dir, ['050', 'waiting-grill'], repo.movePlan);
+    const repark = runMovePlan(
+      repo.dir,
+      ['050', 'waiting-grill', '--blocked-by', 'see ## Grill questions'],
+      repo.movePlan,
+    );
     assert.equal(
       repark.code,
       0,
@@ -574,7 +687,11 @@ test('move-plan: a re-park with a CHANGED questions section is not treated as a 
 test('move-plan: waiting-grill without a Grill questions section exits non-zero AND leaves a clean tree', () => {
   const repo = makeIsolatedRepo(); // DEFAULT_PLAN_BODY has no Grill questions section
   try {
-    const res = runMovePlan(repo.dir, ['050', 'waiting-grill'], repo.movePlan);
+    const res = runMovePlan(
+      repo.dir,
+      ['050', 'waiting-grill', '--blocked-by', 'see ## Grill questions'],
+      repo.movePlan,
+    );
     assert.notEqual(
       res.code,
       0,

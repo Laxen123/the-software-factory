@@ -38,7 +38,7 @@ ls-remote origin refs/claims/<id>` is doubly wrong now — the live namespace is
 | Field                 | Rule across the group                                                                                                                                                                                                                                                                                                       |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **SEED-WRITE**        | `🟥` if **ANY** member is `🟥` (the merged plan inherits the LANDING-mutex / seed-serialize). `🟩` only if **all** members are `🟩`.                                                                                                                                                                                        |
-| **Cost forecast**     | **Sum** the members' forecasts **per axis** (plan 3748) — Cash summed with Cash, Claude summed with Claude; a legacy member's one figure counts toward Cash. If any carries `$`/SDK-credit spend, carry it forward explicitly on the one-line banner — don't round to `$0` because most members are free.                   |
+| **Cost forecast**     | **Sum** the members' forecasts **per axis** (plan 3748) — Cash summed with Cash, Claude summed with Claude; a legacy member's one figure counts toward Cash. If any carries `$` spend, carry it forward explicitly on the one-line banner — don't round to `$0` because most members are free.                              |
 | **Category**          | The shared category. If mixed, pick the dominant one; if genuinely split, surface to the operator rather than guess.                                                                                                                                                                                                        |
 | **Tasks**             | Preserve **every** task verbatim, grouped under a per-source header (`### Group A — <concern> (from plan NNN)`). Drop nothing; keep "optional"/"if cheap" qualifiers from the originals.                                                                                                                                    |
 | **Status & blocking** | The merged plan inherits the **most-restrictive** member state: any member in `waiting-blocked` → merged is `waiting-blocked` (carry the `Blocked-by`); `waiting-operator` → carry `unblock:` + the ask; `waiting-trip` → carry the trip-condition; else `ready`. File it to **that** folder (step 3), not always `ready/`. |
@@ -60,6 +60,8 @@ compares them; keep it concise) + the two reconciled banners + `## Provenance`
 - the grouped tasks + `## Verification gates`. `consolidate` drafts this to
   `.scratch/consolidate-<slug>.md` at its own step 3; `board-pass` Phase 1 drafts the equivalent inline in
   its report so Phase 2 can lift it verbatim.
+
+**Epic keys carry (plan 6860).** The folded plan's frontmatter carries the `epic:` and `epicStep:` its members share. When the members differ (different epics, different steps, or one with a key and one without), the folded plan gets no key, and the fold report names the difference for the epic's orchestrator (the members, their keys, and what the fold now covers). Never pick one member's key on your own call.
 
 ## Step 3 — Mint the consolidated plan
 
@@ -90,8 +92,9 @@ For each original `<id>`:
 
 ```bash
 # (a) archive: git mv → archive/, stamps body Status → "✅ COMPLETED — archived <date> (move-plan).",
-#     stamps archive metadata and commits+pushes.
-node scripts/move-plan.mjs <id> archive --archive-note "Superseded by plan NNN; tasks folded into Group X, not executed standalone."
+#     stamps archive metadata and commits+pushes. --folded-into NNN records the fold as the
+#     `foldedInto` key, so a plan blocked on <id> wakes when plan NNN lands (plan 6442).
+node scripts/move-plan.mjs <id> archive --folded-into NNN --archive-note "Superseded by plan NNN; tasks folded into Group X, not executed standalone."
 
 # (b) make the body HONEST: a folded-in plan was NOT completed — flip the stamped status to SUPERSEDED.
 #     Read the archived file's now-stamped "**Status:** ✅ COMPLETED — archived <date> (move-plan)." line
@@ -116,7 +119,8 @@ Step 4 stores the fold explanation in the archived plan’s `archiveNote` frontm
 node scripts/build-index.mjs --check          # specs current; active filenames valid
 node scripts/build-index.mjs --print          # verify active and archive views
 git -C "$(git rev-parse --show-toplevel)" status -s   # clean — everything self-committed
-ls docs/superpowers/plans/ready/ docs/superpowers/plans/archive/   # NNN in ready/, originals in archive/
+node scripts/plan-store-ref.mjs read <NNN>     # statusFolder is ready
+node scripts/plan-store-ref.mjs read <id>      # statusFolder is archive for each original
 ```
 
 Report to the operator: minted `NNN`, superseded `<ids>`, and that `NNN` is now a normal `ready/` plan

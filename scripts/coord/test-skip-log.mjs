@@ -13,6 +13,8 @@ export const SKIP_SUITES = Object.freeze([
   'battery',
   'vitest-backend',
   'vitest-frontend',
+  'vitest-shared',
+  'node-test-shared',
 ]);
 export const SKIP_KINDS = Object.freeze(['flaky', 'master-red']);
 
@@ -30,6 +32,14 @@ function validateEntry(e, where) {
   if (!SKIP_SUITES.includes(e.suite)) throw new Error(`${where}: unknown suite "${e.suite}"`);
   if (e.kind !== undefined && !SKIP_KINDS.includes(e.kind))
     throw new Error(`${where}: unknown kind "${e.kind}"`);
+  if (
+    e.kind === 'master-red' &&
+    !(
+      (typeof e.plan === 'string' && /^[1-9]\d*$/.test(e.plan)) ||
+      (typeof e.plan === 'number' && Number.isSafeInteger(e.plan) && e.plan > 0)
+    )
+  )
+    throw new Error(`${where}: master-red entry requires plan (a plan id)`);
 }
 
 export function parseSkipLog(text, path) {

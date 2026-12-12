@@ -107,11 +107,15 @@ const RECURSIVE_DIR_CATEGORIES = [
 // `drain.env` is in the kit's .gitignore template. `scripts/project/root-entry-allowlist.json`
 // (plan 5124) is the root-module allowlist Rule 5 of assert-scripts-self-contained.mjs reads on
 // every push; without it an adopted repo cannot push at all.
+// `scripts/jsconfig.json` (plan 5746) is the `tsc -p scripts/jsconfig.json` typecheck config that
+// scripts/coord/land/registry.mjs and docs/coord/land-spine.md point at; it lives at the top of
+// `scripts/`, so the `.mjs`-only adoption loop never picks it up.
 export const SINGLE_FILES = [
   'docs/superpowers/AUDIT-RUNBOOK.md',
   'scripts/prepush-job-wrapper.ps1',
   'drain.env.example',
   'scripts/project/root-entry-allowlist.json',
+  'scripts/jsconfig.json',
 ];
 
 const SMOKE_COMMAND = 'node scripts/coord/smoke.mjs';

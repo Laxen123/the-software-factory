@@ -13,6 +13,7 @@ import {
   rmSync,
   rmdirSync,
   lstatSync,
+  statSync,
 } from 'node:fs';
 import { dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import {
@@ -27,17 +28,25 @@ import {
 } from './coord-git.mjs';
 import { PLANS_REF } from './coord-refs.mjs';
 import { ioFromReader } from './tree-io.mjs';
-import { fault, parse, isPlanStorePath } from './plan-store-paths.mjs';
+import {
+  fault,
+  parse,
+  isPlanStorePath,
+  isPlanProjectionPath,
+  viewFoldersFrom,
+} from './plan-store-paths.mjs';
+import { readPlanRecord, EPIC_NONE, EPIC_SLUG_RX } from './plan-record.mjs';
 export { frozenProjectionFilter, isPlanStorePath } from './plan-store-paths.mjs';
 import { claimedIdOfBasename } from './plan-id-index.mjs';
 import { readFrontmatterScalar } from './build-index-lib.mjs';
 import { parseArchiveNote } from './index-archive-row.mjs';
 import { atomicWriteTextSync } from './atomic-write.mjs';
 import { parseFlags } from './parse-flags.mjs';
-import { boardViewIo } from './board-view.mjs';
+import { boardViewIo, boardSourceRefspecs } from './board-view.mjs';
 import { boardSessionMetadata } from './board-lib.mjs';
 import { coordinationSessionId } from './coord-session-id.mjs';
-import { preserveStoredStatus } from './plan-body-state.mjs';
+import { renderStoredStatus } from './plan-body-state.mjs';
+import { isPidAlive } from './kill-tree.mjs';
 
 export { PLANS_REF } from './coord-refs.mjs';
 const MANIFEST = 'manifest.json';
@@ -164,15 +173,21 @@ function policySnapshot(repoDir, opts) {
   }
   const sha = pin(repoDir, opts.historicalRef || policyRef, _git);
   const reader = treeReaderAt(repoDir, sha, { _git });
+  // Plan 6315: the config and the battery map it merges, in one git call rather than four.
+  reader.prefetch(['coord.config.json', 'scripts/coord/battery-test-map.json']);
   const io = ioFromReader(reader);
   const cfg = io.config();
-  // planStore.plansRoot is a public config extension; unknown normalizeConfig keys survive.
+  // Read the raw planStore extension beside the normalized coordination policy.
   const raw = reader.read('coord.config.json');
   const sourceConfig = raw === null ? {} : parse(raw, 'coord.config.json');
   const plansRoot = norm(
     opts.plansRoot || sourceConfig.planStore?.plansRoot || 'docs/superpowers/plans',
   );
   const boardPath = norm(opts.boardPath || cfg.paths.boardFile);
+  const configuredViewFolders = sourceConfig.planStore?.viewFolders;
+  const viewFolders = viewFoldersFrom(sourceConfig.planStore, cfg.lanes);
+  if (opts.forView)
+    validateTrackedViewFolders(repoDir, _git, sha, plansRoot, configuredViewFolders);
   return {
     sha,
     reader,
@@ -183,6 +198,8 @@ function policySnapshot(repoDir, opts) {
     repoDir,
     _git,
     authority: sourceConfig.planStore?.authority ?? null,
+    configuredViewFolders,
+    viewFolders,
   };
 }
 function remoteTip(repoDir, ref, opts) {
@@ -228,15 +245,11 @@ function remoteTip(repoDir, ref, opts) {
     throw fault('fetch-fault', 'plans ref fetch failed', { cause });
   }
 }
-function planPaths(policy) {
-  const lanes = new Set(Object.values(policy.cfg.lanes).filter((v) => typeof v === 'string'));
-  const prefix = `${policy.plansRoot}/`;
+function planPaths(policy, classify = isPlanProjectionPath) {
+  const { cfg: config, plansRoot, boardPath, viewFolders } = policy;
   return policy.reader
-    .list(policy.plansRoot, { recursive: true })
-    .filter((p) => {
-      const parts = p.slice(prefix.length).split('/');
-      return parts.length >= 2 && lanes.has(parts[0]) && parts.at(-1).endsWith('.md');
-    })
+    .list(plansRoot, { recursive: true })
+    .filter((p) => p !== boardPath && classify(p, { config, plansRoot, boardPath, viewFolders }))
     .sort(order);
 }
 // Plan 5476 T2: the frozen legacy tree is hashed once per process, not once per snapshot. The
@@ -272,7 +285,7 @@ function legacyTreeKey(policy) {
     );
   }
   const lanes = [
-    ...new Set(Object.values(policy.cfg.lanes).filter((v) => typeof v === 'string')),
+    ...new Set([...Object.keys(policy.viewFolders), ...Object.values(policy.viewFolders)]),
   ].sort(order);
   return `${legacyOidsByCommit.get(at)}\0${policy.plansRoot}\0${policy.boardPath}\0${lanes.join('\0')}`;
 }
@@ -391,6 +404,10 @@ function metadata(text) {
   return result;
 }
 // Shared by the writer and publication verification; previousText is the raw read base.
+// plan 5896 S1: an existing non-archive record keeps its AUTHORED Status block with the token
+// re-derived from `stage:` + folder (renderStoredStatus), so a Status-only edit is a real change.
+// `lanes` (the configured lane folders) is REQUIRED: the writer and stamp-lib's publication
+// verifier must render the same token, so a caller that forgets it fails loudly.
 export function storedRecordText({
   previousText,
   content,
@@ -398,11 +415,16 @@ export function storedRecordText({
   phase2Complete,
   plansRoot,
   archiveLane,
+  lanes,
 }) {
-  return previousText != null &&
-    phase2Complete &&
-    path.slice(plansRoot.length + 1).split('/')[0] !== archiveLane
-    ? preserveStoredStatus(previousText, String(content))
+  if (!lanes)
+    throw new TypeError('storedRecordText: lanes (the configured lane folders) is required');
+  const folder = path.slice(plansRoot.length + 1).split('/')[0];
+  return previousText != null && phase2Complete && folder !== archiveLane
+    ? renderStoredStatus(previousText, String(content), {
+        folder,
+        lanes: { ...lanes, archive: archiveLane },
+      })
     : String(content);
 }
 
@@ -478,7 +500,7 @@ function enrichArchiveFacts(records, policy) {
   return records;
 }
 function recordsFromLegacy(policy) {
-  const paths = planPaths(policy);
+  const paths = planPaths(policy, isPlanStorePath);
   const originalBlobs = new Map(
     String(policy._git(policy.repoDir, ['ls-tree', '-r', '-z', policy.sha, '--', policy.plansRoot]))
       .split('\0')
@@ -503,10 +525,178 @@ function recordsFromLegacy(policy) {
     };
   });
 }
+// Plan 6315: the record index. One derived file on the plans ref, OUTSIDE `records/` (an older
+// loader lists `records/` strictly and never lists `metadata/`), holding per record its blob id,
+// path, original path and id. With it a load knows every record's path, folder and id without
+// opening the record, so a one-plan read or write opens only the records it touches and its cost
+// no longer grows with the archive. It is never trusted blind: every load checks each entry's
+// blob id against ONE listing of `records/`, and an entry that is missing or whose blob differs
+// (an older writer changed that record and left the index alone) is rebuilt by opening that one
+// record. Every write by this code saves the repaired index. Deleting the file loses nothing:
+// the next load rebuilds every entry (one full open, as before this plan) and the next write
+// saves it again.
+export const RECORD_INDEX = 'metadata/record-index.json';
+const RECORD_INDEX_VERSION = 1;
+const INDEX_FIELDS = new Set(['key', 'id', 'originalPath', 'path', 'basename', 'statusFolder']);
+// How many archived records a store opens one at a time before it opens the rest of the archive
+// in one batch. A one-plan read or write touches a handful (the archived blockers a Blocked-by
+// line names); a caller that walks the archive (build-index, an archive search) would otherwise
+// pay one git call per record, so after this many it gets the whole archive in one call, as
+// every load did before plan 6315. The live lanes always open together on first touch: they are
+// a few hundred records at most and a board check reads most of them.
+// Source (plan 6315 timed proof, 2026-11-17, real store): one archived record alone took 32-42 ms
+// and the whole archive (5,969 records) 1,613 ms in one call, so the break-even is about 40
+// single opens; a one-plan stamp opened no archived record at all. Eight stays far below the
+// break-even while covering the few blockers a Blocked-by line names.
+export const ARCHIVE_SINGLE_OPENS = 8;
+const folderOf = (path, plansRoot) => path.slice(plansRoot.length + 1).split('/')[0];
+// The git object id of a blob with exactly these bytes (what `git hash-object` gives when no
+// filter changes them). Plan records are JSON.stringify output: no raw CR, so the repository's
+// `text=auto eol=lf` attribute leaves them unchanged. `oidLength` 64 is a SHA-256 repository.
+export function gitBlobId(content, oidLength = 40) {
+  const body = Buffer.from(String(content), 'utf8');
+  return createHash(oidLength === 64 ? 'sha256' : 'sha1')
+    .update(`blob ${body.length}\0`)
+    .update(body)
+    .digest('hex');
+}
+function indexEntryOf(rec, blob) {
+  return {
+    blob,
+    key: rec.key,
+    id: rec.id ?? null,
+    originalPath: rec.originalPath,
+    path: rec.path,
+    basename: rec.basename,
+    statusFolder: rec.statusFolder,
+  };
+}
+// One entry per line, keys sorted: small diffs, and two writers of the same store write the
+// same bytes. Fields that follow from the path are left out unless the record says otherwise.
+function serializeRecordIndex(index, plansRoot) {
+  const lines = [...index.keys()].sort(order).map((key) => {
+    const e = index.get(key);
+    const c = { b: e.blob, p: e.path, i: e.id };
+    if (e.originalPath !== e.path) c.o = e.originalPath;
+    if (e.basename !== e.path.split('/').pop()) c.n = e.basename;
+    if (e.statusFolder !== folderOf(e.path, plansRoot)) c.s = e.statusFolder;
+    return `  ${JSON.stringify(key)}: ${JSON.stringify(c)}`;
+  });
+  return `{\n "version": ${RECORD_INDEX_VERSION},\n "records": {\n${lines.join(',\n')}\n }\n}\n`;
+}
+// A missing, unparsable or foreign index is an empty one: every entry is then rebuilt.
+function parseRecordIndex(text, plansRoot) {
+  const index = new Map();
+  if (text == null) return index;
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return index;
+  }
+  if (value?.version !== RECORD_INDEX_VERSION || typeof value.records !== 'object') return index;
+  for (const [key, c] of Object.entries(value.records || {})) {
+    if (typeof c?.b !== 'string' || typeof c.p !== 'string') continue;
+    index.set(key, {
+      blob: c.b,
+      key,
+      id: c.i ?? null,
+      originalPath: typeof c.o === 'string' ? c.o : c.p,
+      path: c.p,
+      basename: typeof c.n === 'string' ? c.n : c.p.split('/').pop(),
+      statusFolder: typeof c.s === 'string' ? c.s : folderOf(c.p, plansRoot),
+    });
+  }
+  return index;
+}
+function checkRecordPath(path, plansRoot, where) {
+  if (
+    typeof path !== 'string' ||
+    !path.startsWith(`${plansRoot}/`) ||
+    path.includes('/../') ||
+    path.includes('\\')
+  )
+    throw fault('malformed-store', `record path invalid: ${where}`);
+}
+// The per-record rules, run whenever a record is opened (and so for every record a write
+// touches, since the write opens what it changes).
+function parseStoredRecord(text, physical, key, plansRoot) {
+  if (text === null) throw fault('malformed-store', `manifest record missing: ${physical}`);
+  const rec = parse(text, physical);
+  if (
+    rec.key !== key ||
+    typeof rec.text !== 'string' ||
+    typeof rec.path !== 'string' ||
+    typeof rec.originalPath !== 'string'
+  ) {
+    throw fault('malformed-store', `record invalid: ${physical}`);
+  }
+  checkRecordPath(rec.path, plansRoot, physical);
+  return rec;
+}
+// A store record whose body is opened on first read. The index fields answer without opening;
+// any other read (text, metadata, a spread, JSON) opens it. Writes go to a private copy, so a
+// caller that edits a listed record never changes the store's own. `omitText` hides `text`, as
+// listPlans({ includeText: false }) always has.
+const LAZY = new WeakMap();
+function lazyRecord(entry, open, { omitText = false } = {}) {
+  let own = null;
+  const full = () => own || open();
+  const materialize = () => {
+    if (own) return own;
+    own = { ...open() };
+    if (omitText) delete own.text;
+    return own;
+  };
+  const hidden = (k) => omitText && !own && k === 'text';
+  const has = (k) =>
+    !hidden(k) && (own ? Object.hasOwn(own, k) : INDEX_FIELDS.has(k) || Object.hasOwn(open(), k));
+  const target = {};
+  for (const k of INDEX_FIELDS) target[k] = entry[k];
+  const proxy = new Proxy(target, {
+    get(t, k) {
+      if (typeof k === 'symbol') return Reflect.get(own || t, k);
+      if (hidden(k)) return undefined;
+      if (!own && INDEX_FIELDS.has(k)) return entry[k];
+      // Object.prototype names (toString, constructor, ...) are never record fields.
+      if (!own && k in Object.prototype) return Reflect.get(t, k);
+      return full()[k];
+    },
+    has: (_t, k) => (typeof k === 'symbol' ? false : has(k)),
+    ownKeys: () => Object.keys(full()).filter((k) => !hidden(k)),
+    getOwnPropertyDescriptor(_t, k) {
+      if (typeof k === 'symbol' || !has(k)) return undefined;
+      return { value: full()[k], writable: true, enumerable: true, configurable: true };
+    },
+    set(_t, k, v) {
+      materialize()[k] = v;
+      return true;
+    },
+    deleteProperty(_t, k) {
+      delete materialize()[k];
+      return true;
+    },
+    defineProperty(_t, k, d) {
+      Object.defineProperty(materialize(), k, d);
+      return true;
+    },
+  });
+  LAZY.set(proxy, { entry, full, materialized: () => own !== null });
+  return proxy;
+}
+// A listed copy of a record: lazy over the same opened body, or a plain copy of a plain record.
+function copyRecord(rec, { omitText = false } = {}) {
+  const lazy = LAZY.get(rec);
+  if (lazy && !lazy.materialized()) return lazyRecord(lazy.entry, lazy.full, { omitText });
+  return omitText
+    ? Object.fromEntries(Object.entries(rec).filter(([k]) => k !== 'text'))
+    : { ...rec };
+}
 function loadStore(reader, opts = {}) {
   return timedPhase('loadStore', () => loadStoreRecords(reader, opts));
 }
-function loadStoreRecords(reader, { allowIncomplete = false } = {}) {
+function loadStoreRecords(reader, { allowIncomplete = false, archiveLane = 'archive' } = {}) {
+  reader.prefetch([MANIFEST, RECORD_INDEX, BOARD, SESSIONS]);
   const raw = reader.read(MANIFEST);
   if (raw === null) throw fault('malformed-store', 'manifest.json missing from existing ref');
   const manifest = parse(raw, MANIFEST);
@@ -527,32 +717,89 @@ function loadStoreRecords(reader, { allowIncomplete = false } = {}) {
     if (!/^[A-Za-z0-9_-]+$/.test(key)) throw fault('malformed-store', `unsafe record key ${key}`);
     return `records/${key}.json`;
   });
-  reader.prefetch(physical);
-  const records = physical.map((path, i) => {
-    const text = reader.read(path);
-    if (text === null) throw fault('malformed-store', `manifest record missing: ${path}`);
-    const rec = parse(text, path);
-    if (
-      rec.key !== manifest.recordKeys[i] ||
-      typeof rec.text !== 'string' ||
-      typeof rec.path !== 'string' ||
-      typeof rec.originalPath !== 'string'
-    ) {
-      throw fault('malformed-store', `record invalid: ${path}`);
-    }
-    if (
-      !rec.path.startsWith(`${manifest.plansRoot}/`) ||
-      rec.path.includes('/../') ||
-      rec.path.includes('\\')
-    )
-      throw fault('malformed-store', `record path invalid: ${path}`);
-    return rec;
-  });
-  if (new Set(records.map((r) => r.path)).size !== records.length)
-    throw fault('malformed-store', 'duplicate virtual plan paths');
-  const actual = reader.list('records', { recursive: true }).sort(order);
+  const plansRoot = manifest.plansRoot;
+  // ONE listing of records/ gives every record's blob id (the index check) and the inventory.
+  const actual = timedPhase('listRecords', () =>
+    reader.list('records', { recursive: true }).sort(order),
+  );
+  const listed = new Set(actual);
+  for (const path of physical)
+    if (!listed.has(path)) throw fault('malformed-store', `manifest record missing: ${path}`);
   if (json(actual) !== json([...physical].sort(order)))
     throw fault('malformed-store', 'record inventory differs from manifest');
+  const stored = parseRecordIndex(reader.read(RECORD_INDEX), plansRoot);
+  const opened = new Map(); // key -> parsed record
+  const index = new Map(); // key -> entry, in manifest order
+  const stale = [];
+  manifest.recordKeys.forEach((key, i) => {
+    const blob = reader.blobId(physical[i]);
+    const e = stored.get(key);
+    // An entry is trusted only on its blob id, and only while the fields that follow from its
+    // path agree with it (a hand-edited or buggy index that moved a folder is rebuilt).
+    if (
+      e &&
+      e.blob === blob &&
+      e.statusFolder === folderOf(e.path, plansRoot) &&
+      e.basename === e.path.split('/').pop()
+    )
+      index.set(key, e);
+    else {
+      index.set(key, null);
+      stale.push(i);
+    }
+  });
+  if (stale.length) {
+    timedPhase(
+      'indexRebuild',
+      () => {
+        reader.prefetch(stale.map((i) => physical[i]));
+        for (const i of stale) {
+          const key = manifest.recordKeys[i];
+          const rec = parseStoredRecord(reader.read(physical[i]), physical[i], key, plansRoot);
+          opened.set(key, rec);
+          index.set(key, indexEntryOf(rec, reader.blobId(physical[i])));
+        }
+      },
+      `entries=${stale.length}`,
+    );
+  }
+  // The whole-store rules, over the index: every record's path is safe and no two share one.
+  for (const [key, e] of index) checkRecordPath(e.path, plansRoot, `records/${key}.json`);
+  if (new Set([...index.values()].map((e) => e.path)).size !== index.size)
+    throw fault('malformed-store', 'duplicate virtual plan paths');
+  const isArchived = (key) => index.get(key).statusFolder === archiveLane;
+  let archiveSingles = 0;
+  // Open these keys in one git call, check each against the per-record rules and its entry.
+  const openKeys = (keys) => {
+    const want = keys.filter((k) => !opened.has(k));
+    if (!want.length) return;
+    timedPhase(
+      'openRecords',
+      () => {
+        reader.prefetch(want.map((k) => `records/${k}.json`));
+        for (const key of want) {
+          const path = `records/${key}.json`;
+          const rec = parseStoredRecord(reader.read(path), path, key, plansRoot);
+          const e = index.get(key);
+          for (const field of INDEX_FIELDS)
+            if ((rec[field] ?? null) !== (e[field] ?? null))
+              throw fault('malformed-store', `record index differs from record: ${path}`);
+          opened.set(key, rec);
+        }
+      },
+      `records=${want.length}`,
+    );
+  };
+  const open = (key) => {
+    if (opened.has(key)) return opened.get(key);
+    if (!isArchived(key)) openKeys([...index.keys()].filter((k) => !isArchived(k)));
+    else if (archiveSingles < ARCHIVE_SINGLE_OPENS) {
+      archiveSingles += 1;
+      openKeys([key]);
+    } else openKeys([...index.keys()].filter(isArchived));
+    return opened.get(key);
+  };
+  const records = manifest.recordKeys.map((key) => lazyRecord(index.get(key), () => open(key)));
   const board = reader.read(BOARD);
   if (manifest.boardPresent && board === null)
     throw fault('malformed-store', 'board metadata missing');
@@ -560,7 +807,35 @@ function loadStoreRecords(reader, { allowIncomplete = false } = {}) {
   const boardSessions = sessionsText === null ? null : parse(sessionsText, SESSIONS);
   if (boardSessions !== null && (typeof boardSessions !== 'object' || Array.isArray(boardSessions)))
     throw fault('malformed-store', SESSIONS);
-  return { manifest, records, board, boardSessions };
+  return {
+    manifest,
+    records,
+    board,
+    boardSessions,
+    index,
+    oidLength: (reader.blobId(physical[0]) || reader.sha || '').length || 40,
+  };
+}
+// Plan 6315: the index a write leaves behind: the store's own entries, minus the records it
+// removed, with a fresh entry (and blob id) for each record it wrote.
+function indexAfterWrite(store, records, out) {
+  const next = new Map();
+  for (const key of [...records.keys()].sort(order)) {
+    const path = `records/${key}.json`;
+    next.set(
+      key,
+      out[path]
+        ? indexEntryOf(records.get(key), gitBlobId(out[path], store.oidLength))
+        : store.index.get(key),
+    );
+  }
+  return next;
+}
+// The index of a complete record set (import and reconcile write every record at once).
+function indexOfRecords(records, plansRoot, oidLength) {
+  const index = new Map();
+  for (const rec of records) index.set(rec.key, indexEntryOf(rec, gitBlobId(json(rec), oidLength)));
+  return serializeRecordIndex(index, plansRoot);
 }
 const storeOf = (snapshot) => STORES.get(snapshot) || null;
 const STORES = new WeakMap();
@@ -592,7 +867,24 @@ function publishedStore(attempt, publishedSha) {
         : out[SESSIONS] === null
           ? null
           : parse(out[SESSIONS], SESSIONS),
+    index: attempt.index || store.index,
+    oidLength: store.oidLength,
   };
+}
+// Plan 6083: what one publication changed, for an incremental MAIN view refresh: the tip it
+// built on and every plan path whose record it wrote or removed (the old and the new path of a
+// moved record both count).
+function publishedChange(attempt) {
+  if (!attempt?.tip || !attempt.store) return {};
+  const before = new Map(attempt.store.records.map((r) => [r.key, r.path]));
+  const changedPaths = new Set();
+  for (const [path, content] of Object.entries(attempt.out || {})) {
+    const m = /^records\/(.+)\.json$/.exec(path);
+    if (!m) continue;
+    if (before.has(m[1])) changedPaths.add(before.get(m[1]));
+    if (content) changedPaths.add(parse(content, path).path);
+  }
+  return { baseSha: attempt.tip, changedPaths: [...changedPaths] };
 }
 function snapshotOf(policy, sha, store = null) {
   const source = store ? 'plans' : 'legacy';
@@ -659,15 +951,14 @@ function snapshotOf(policy, sha, store = null) {
     io,
     readPlan,
     ownsPath: owned,
+    configuredViewFolders: policy.configuredViewFolders,
+    viewFolders: policy.viewFolders,
     boardSessions: store?.boardSessions ?? null,
+    // Plan 6315: a listed store record is a lazy copy; its body opens only when read.
     listPlans: ({ status, includeText = true } = {}) =>
       records
         .filter((r) => !status || r.statusFolder === status)
-        .map((r) =>
-          includeText
-            ? { ...r }
-            : Object.fromEntries(Object.entries(r).filter(([k]) => k !== 'text')),
-        ),
+        .map((r) => copyRecord(r, { omitText: !includeText })),
   };
   if (store) STORES.set(snapshot, store);
   return snapshot;
@@ -680,11 +971,59 @@ function missingAuthority() {
   );
 }
 
+// Plan 6083: a current read fetches master (policy) and the plans ref in ONE git fetch. On this
+// machine a fetch costs about 2 s whatever it carries (2026-11-13: master alone 2.0-2.2 s, master
+// and plans together 1.8-2.4 s), so two fetches per snapshot paid that twice. Plan 6315 measured
+// where that time goes (2026-11-17, GIT_TRACE2_PERF, 2.7 s fetch of the plans ref): about 1.4 s
+// is Git Credential Manager, started once to read the login and once to save it back, and the
+// rest the network round trip. On a loaded machine (2026-11-16 evening) the same fetch took 7 to
+// 19 s, so the helper's start-up is the part that grows; the helper is machine set-up, not this
+// code (docs/handoff/infra-debt.md). Both refs are still
+// pinned independently afterwards. If the combined fetch fails for any reason, the read falls
+// back to the two separate fetches, which classify each ref's failure as before.
+function fetchBothOnce(repoDir, opts) {
+  if (
+    opts.fetch === false ||
+    opts.historicalRef ||
+    opts.plansSha ||
+    (opts.policyRef || 'origin/master') !== 'origin/master'
+  )
+    return opts;
+  const ref = opts.ref || PLANS_REF;
+  // A writer's board sources (claims and queue) ride the same fetch when it asks for them.
+  const board = opts.boardSources && !opts.boardSources.prefetched ? boardSourceRefspecs() : [];
+  try {
+    timedPhase(
+      'fetch',
+      () =>
+        fetchWithRaceRetry(
+          repoDir,
+          [
+            'fetch',
+            '--quiet',
+            ...(board.length ? ['--prune'] : []),
+            'origin',
+            '+refs/heads/master:refs/remotes/origin/master',
+            `+${fullRef(ref)}:${tracking(ref)}`,
+            ...board,
+          ],
+          opts._git || git,
+          board.length ? 'master+plans+board' : 'master+plans',
+        ),
+      board.length ? 'target=master+plans+board' : 'target=master+plans',
+    );
+  } catch {
+    return opts;
+  }
+  if (board.length) opts.boardSources.prefetched = true;
+  return { ...opts, fetch: false };
+}
 /** Current reads pin authority and repository policy independently. Explicit history stays historical. */
 export function readPlanSnapshot(repoDir, opts = {}) {
   return timedPhase('readPlanSnapshot', () => readPlanSnapshotOnce(repoDir, opts));
 }
-function readPlanSnapshotOnce(repoDir, opts) {
+function readPlanSnapshotOnce(repoDir, optsIn) {
+  const opts = fetchBothOnce(repoDir, optsIn);
   const policy = policySnapshot(repoDir, opts);
   if (opts.historicalRef) return snapshotOf(policy, policy.sha);
   const sha = opts.plansSha
@@ -694,7 +1033,9 @@ function readPlanSnapshotOnce(repoDir, opts) {
     if (policy.authority) throw missingAuthority();
     return snapshotOf(policy, policy.sha);
   }
-  const store = loadStore(treeReaderAt(repoDir, sha, { _git: opts._git || git }));
+  const store = loadStore(treeReaderAt(repoDir, sha, { _git: opts._git || git }), {
+    archiveLane: policy.cfg.lanes.archive,
+  });
   checkDrift(store.manifest, policy);
   return snapshotOf(policy, sha, store);
 }
@@ -715,7 +1056,10 @@ export function resolvePlanBase(repoDir, idOrPath, opts = {}) {
   return { text, baseSha };
 }
 export function currentPlanIo(repoDir, opts = {}) {
-  const snapshot = readPlanSnapshot(repoDir, opts);
+  return planIoOf(repoDir, readPlanSnapshot(repoDir, opts), opts);
+}
+/** Plan 6083: the io currentPlanIo returns, over a snapshot the caller already holds. */
+export function planIoOf(repoDir, snapshot, opts = {}) {
   return opts.raw ||
     opts.historicalRef ||
     snapshot.source !== 'plans' ||
@@ -777,9 +1121,19 @@ export function readPlanSnapshotForWrite(repoDir, opts = {}) {
 export function planStoreWrite(repoDir, options = {}) {
   return timedPhase('planStoreWrite', () => planStoreWriteOnce(repoDir, options));
 }
+// Plan 6083: how long one store write keeps rebuilding on a moving tip before it gives up. A
+// rejected push means another session published first, so the write re-reads the tip and tries
+// again; a fixed count of 8 ended moves on a busy day (2026-11-13, "origin kept advancing"). The
+// coord-op journal's move-plan publishes (n=503, 2026-09-24 to 2026-11-12) took p50 9.6 s and
+// p90 72.5 s; five minutes sits well past that, while a push that cannot land in five minutes
+// is an origin fault, not contention.
+export const PLAN_STORE_PUBLISH_DEADLINE_MS = 5 * 60 * 1000;
 function planStoreWriteOnce(repoDir, options) {
-  const { mutate, writePlans = {}, refresh = true, receipt, ...opts } = options;
-  const initial = readPlanSnapshot(repoDir, opts);
+  const { mutate, writePlans = {}, refresh = true, receipt, initialSnapshot, ...opts } = options;
+  // Plan 6083: a two-pass writer hands in its read pass's snapshot rather than paying a third
+  // full read of the store. A tip that moved since is found by the publish below (its push lease
+  // refuses, the next attempt fetches the new tip and the mutate rebuilds on it).
+  const initial = initialSnapshot ?? readPlanSnapshot(repoDir, opts);
   const sessionOwner = initial.manifest?.phase2Complete ? coordinationSessionId() : null;
   const policy = policySnapshot(repoDir, { ...opts, fetch: false, policyRef: initial.policySha });
   const validatePaths = (changes) => {
@@ -823,6 +1177,13 @@ function planStoreWriteOnce(repoDir, options) {
       repoDir,
       ref: branch(opts.ref || PLANS_REF),
       preserveFormatting: true,
+      // Plan 6083: the initial snapshot fetched this tip moments ago, so attempt 1 builds on it
+      // without another fetch; a stale tip is refused by the lease and the retry fetches.
+      knownTip: initial.sha,
+      deadlineMs: opts.deadlineMs ?? PLAN_STORE_PUBLISH_DEADLINE_MS,
+      _phase: timedPhase,
+      // Plan 6315: writers on this machine take turns rather than race (coord-git acquirePublishTurn).
+      turn: true,
       mutate(reader) {
         // Plan 5476 T2: the tip this attempt reads is usually the very commit the initial snapshot
         // loaded and validated a moment ago; the same commit is the same tree, so its store is
@@ -830,7 +1191,7 @@ function planStoreWriteOnce(repoDir, options) {
         const store =
           reader.tip && reader.tip === initial.sha && storeOf(initial)
             ? storeOf(initial)
-            : loadStore(reader);
+            : loadStore(reader, { archiveLane: policy.cfg.lanes.archive });
         checkDrift(store.manifest, policy);
         // What this attempt publishes; the published tree is exactly its tip plus `out`.
         attempt = { tip: reader.tip, store, out: {} };
@@ -852,6 +1213,7 @@ function planStoreWriteOnce(repoDir, options) {
         });
         if (!Object.keys(changes).length && !receipt) return {};
         const records = new Map(store.records.map((r) => [r.key, r]));
+        const setKeys = new Set();
         const deleted = new Map();
         for (const [path, content] of Object.entries(changes)) {
           if (content != null || norm(path) === policy.boardPath) continue;
@@ -898,6 +1260,7 @@ function planStoreWriteOnce(repoDir, options) {
           const collision = records.get(key);
           if (collision && collision.path !== p && collision.path !== previous?.path)
             throw fault('plan-key-collision', `${key} already names ${collision.path}`);
+          setKeys.add(key);
           records.set(
             key,
             recordFor(
@@ -909,6 +1272,7 @@ function planStoreWriteOnce(repoDir, options) {
                 phase2Complete: store.manifest.phase2Complete,
                 plansRoot: policy.plansRoot,
                 archiveLane: policy.cfg.lanes.archive,
+                lanes: policy.cfg.lanes,
               }),
               key,
               policy,
@@ -918,11 +1282,19 @@ function planStoreWriteOnce(repoDir, options) {
         }
         for (const rec of store.records)
           if (!records.has(rec.key)) out[`records/${rec.key}.json`] = null;
-        for (const [key, rec] of records) {
-          const old = store.records.find((r) => r.key === key);
-          if (json(old) !== json(rec)) out[`records/${key}.json`] = json(rec);
+        // Plan 6083: only a record this change map set can differ from the store; every other
+        // entry is the store's own object. Comparing all of them (a find per record, two
+        // serialisations each) cost seconds per publish attempt on ~5,900 records.
+        const stored = new Map(store.records.map((r) => [r.key, r]));
+        for (const key of setKeys) {
+          const rec = records.get(key);
+          if (rec && json(stored.get(key)) !== json(rec)) out[`records/${key}.json`] = json(rec);
         }
-        if (Object.keys(out).length || receipt)
+        if (Object.keys(out).length || receipt) {
+          // Plan 6315: every write saves the index of the store it leaves (repairing any entry an
+          // older writer left stale); an unchanged index is the same blob and publishes nothing.
+          attempt.index = indexAfterWrite(store, records, out);
+          out[RECORD_INDEX] = serializeRecordIndex(attempt.index, store.manifest.plansRoot);
           out[MANIFEST] = json({
             ...store.manifest,
             recordKeys: [...records.keys()].sort(order),
@@ -933,6 +1305,7 @@ function planStoreWriteOnce(repoDir, options) {
             boardPresent:
               out[BOARD] === undefined ? store.manifest.boardPresent : out[BOARD] !== null,
           });
+        }
         attempt.out = out;
         return out;
       },
@@ -965,6 +1338,7 @@ function planStoreWriteOnce(repoDir, options) {
       answer.refresh = timedPhase('refresh', () =>
         refreshPlanView(repoDir, {
           ...opts,
+          ...(published ? publishedChange(attempt) : {}),
           allowNewerView: true,
           snapshot: published
             ? snapshotOf(afterPolicy, publishedSha, published)
@@ -1180,6 +1554,7 @@ export function importPlanStore(repoDir, opts = {}) {
       return {
         [MANIFEST]: json(manifest),
         [BOARD]: inventory.board,
+        [RECORD_INDEX]: indexOfRecords(records, source.plansRoot, sourceMasterSha.length),
         ...Object.fromEntries(records.map((r) => [`records/${r.key}.json`, json(r)])),
       };
     },
@@ -1218,6 +1593,7 @@ export function reconcilePlanStore(repoDir, opts = {}) {
           );
         const out = Object.fromEntries(store.records.map((r) => [`records/${r.key}.json`, null]));
         for (const rec of records) out[`records/${rec.key}.json`] = json(rec);
+        out[RECORD_INDEX] = indexOfRecords(records, policy.plansRoot, policy.sha.length);
         out[BOARD] = policy.reader.read(policy.boardPath);
         out[MANIFEST] = json({
           ...store.manifest,
@@ -1297,6 +1673,79 @@ function viewPath(repoDir, path) {
   return absolute;
 }
 
+function validateTrackedViewFolders(repoDir, _git, policySha, plansRoot, configuredViewFolders) {
+  if (!configuredViewFolders || Object.keys(configuredViewFolders).length === 0) return;
+  const tracked = new Set(
+    String(_git(repoDir, ['ls-tree', '-z', '--name-only', policySha, '--', `${plansRoot}/`])).split(
+      '\0',
+    ),
+  );
+  for (const [key, name] of Object.entries(configuredViewFolders)) {
+    if (tracked.has(`${plansRoot}/${name}`))
+      throw fault('view-config', `viewFolders.${key} names a tracked entry: ${name}`);
+  }
+}
+
+function laneViewPath(storePath, { plansRoot, viewFolders }) {
+  if (!storePath.startsWith(`${plansRoot}/`)) return storePath;
+  const parts = storePath.slice(plansRoot.length + 1).split('/');
+  if (parts.length < 2 || !Object.hasOwn(viewFolders, parts[0])) return storePath;
+  parts[0] = viewFolders[parts[0]];
+  return `${plansRoot}/${parts.join('/')}`;
+}
+
+// Plan 6903: epic grouping applies only to records directly in ready or in-progress.
+function planViewPath(storePath, text, layout) {
+  const { plansRoot, groupedLanes } = layout;
+  const lanePath = laneViewPath(storePath, layout);
+  if (typeof text !== 'string' || !storePath.startsWith(`${plansRoot}/`)) return lanePath;
+  const parts = storePath.slice(plansRoot.length + 1).split('/');
+  if (parts.length !== 2 || !groupedLanes.has(parts[0])) return lanePath;
+  const epic = readPlanRecord(text).epic;
+  if (!epic || epic === EPIC_NONE || !EPIC_SLUG_RX.test(epic)) return lanePath;
+  return `${dirname(lanePath)}/${epic}/${parts[1]}`;
+}
+
+// plan 6577 E5: a plan view lock (or its recovery marker) idle this long is ownerless. Source:
+// `MARKER_MAX_AGE_MS` in scripts/hooks/refresh-plan-view-in-background.mjs (a 15-minute worker
+// cap plus 5 minutes, plan 5944); the view lock uses the same figure. File age is the identity
+// check (S7): a refresh never runs this long.
+const VIEW_LOCK_STALE_MS = 20 * 60_000;
+const ageOf = (path) => {
+  try {
+    return Date.now() - statSync(path).mtimeMs;
+  } catch {
+    return null;
+  }
+};
+
+// plan 6577 E8: set an old recovery marker aside the way coord-git's setAsideTurn does — rename
+// it to a name only this process uses, re-check that what moved is still old, put it back if
+// not, then remove it. A plain stat-then-rmdir could delete a marker another refresh made in
+// between. Returns true when no recovery marker stands any longer.
+function clearOldRecoveryMarker(recovery) {
+  const age = ageOf(recovery);
+  if (age === null) return true;
+  if (age < VIEW_LOCK_STALE_MS) return false;
+  const parked = `${recovery}.reap-${process.pid}-${Date.now()}`;
+  try {
+    renameSync(recovery, parked);
+  } catch (error) {
+    return error?.code === 'ENOENT';
+  }
+  const movedAge = ageOf(parked);
+  if (movedAge === null || movedAge < VIEW_LOCK_STALE_MS) {
+    try {
+      renameSync(parked, recovery);
+    } catch {
+      /* a newer marker took the name: leave ours set aside, inert and uniquely named */
+    }
+    return !existsSync(recovery);
+  }
+  rmSync(parked, { recursive: true, force: true });
+  return true;
+}
+
 function isAncestor(repoDir, ancestor, descendant, _git) {
   try {
     _git(repoDir, ['merge-base', '--is-ancestor', ancestor, descendant]);
@@ -1312,12 +1761,13 @@ export function refreshPlanView(repoDir, opts = {}) {
   const mainDir = dirname(common);
   if (resolve(repoDir).toLowerCase() !== resolve(mainDir).toLowerCase())
     return { ok: true, skipped: 'code-worktree' };
-  const snapshot = opts.snapshot || readPlanSnapshot(repoDir, opts);
+  const snapshot = opts.snapshot || readPlanSnapshot(repoDir, { ...opts, forView: true });
   if (snapshot.source !== 'plans') return { ok: true, skipped: 'legacy-authority' };
   const provenancePath = join(common, 'plan-view.json');
   const lock = join(common, 'plan-view.lock');
   const recovery = `${lock}.recovery`;
-  if (existsSync(recovery)) throw fault('view-busy', 'a stale view lock is being recovered');
+  if (existsSync(recovery) && !clearOldRecoveryMarker(recovery))
+    throw fault('view-busy', 'a stale view lock is being recovered');
   try {
     mkdirSync(lock);
     if (existsSync(recovery)) {
@@ -1339,12 +1789,13 @@ export function refreshPlanView(repoDir, opts = {}) {
         /* incomplete owner evidence: preserve */
       }
       let dead = false;
-      if (owner?.hostname === hostname() && Number.isInteger(owner.pid)) {
-        try {
-          process.kill(owner.pid, 0);
-        } catch (error) {
-          dead = error.code === 'ESRCH';
-        }
+      if (owner?.hostname === hostname() && Number.isInteger(owner.pid))
+        dead = isPidAlive({ pid: owner.pid, otherErrorMeans: true }) === false;
+      // plan 6577: an ownerless lock, another host's, or one whose live-looking pid may be a
+      // recycled one is judged by its evidence file's age (owner.json, else the directory).
+      if (!dead) {
+        const evidenceAge = ageOf(join(lock, 'owner.json')) ?? ageOf(lock);
+        dead = evidenceAge !== null && evidenceAge >= VIEW_LOCK_STALE_MS;
       }
       if (!dead)
         throw fault(
@@ -1353,7 +1804,7 @@ export function refreshPlanView(repoDir, opts = {}) {
           { cause },
         );
       // Recovery itself is exclusive. Remove only this known owner's file and empty directory.
-      rmSync(join(lock, 'owner.json'));
+      rmSync(join(lock, 'owner.json'), { force: true });
       rmdirSync(lock);
       mkdirSync(lock);
     } finally {
@@ -1379,10 +1830,75 @@ export function refreshPlanView(repoDir, opts = {}) {
     const view = snapshot.manifest.phase2Complete
       ? timedPhase('boardView', () => boardViewIo(repoDir, snapshot, opts))
       : snapshot.io;
-    const desired = timedPhase('viewRender', () =>
-      Object.fromEntries(snapshot.listPlans().map((r) => [r.path, view.read(r.path)])),
-    );
     const boardPath = snapshot.manifest.boardPath;
+    // Plan 6083: a writer that just published on top of the very tip this view was last rendered
+    // from (under the same lane settings, with no interrupted refresh pending) changed only the
+    // records it names. The lane settings are the only policy input to a rendered file (the
+    // lifecycle Status a lane renders); keying on the master sha instead would force a full scan
+    // after every land, wiki or docs push. Every other file already shows its record, except the board and the
+    // in-progress plans, whose rendered state comes from the claims. So only those are rendered
+    // and compared; the full scan (6,027 files for 5 changes on 2026-11-13, 7.6 s) stays the
+    // path for every other case.
+    const config = snapshot.io.config();
+    const { lanes } = config;
+    const { configuredViewFolders, viewFolders } = snapshot;
+    const lanesKey = hash(json(configuredViewFolders === undefined ? lanes : [lanes, viewFolders]));
+    const incremental =
+      Array.isArray(opts.changedPaths) &&
+      Boolean(opts.baseSha) &&
+      old.sha === opts.baseSha &&
+      old.lanesKey === lanesKey &&
+      !old.pending &&
+      Boolean(old.paths);
+    // Plan 6903: ready/ and in-progress/ files sit under their epic's folder, so an incremental
+    // refresh renders every record of those two lanes and re-derives the whole grouped region.
+    const plansRoot = snapshot.manifest.plansRoot;
+    const groupedLanes = new Set([lanes.ready, lanes.inProgress]);
+    const groupedFolders = new Set([...groupedLanes].map((lane) => viewFolders[lane]));
+    const layout = { plansRoot, groupedLanes, viewFolders };
+    if (opts.snapshot)
+      validateTrackedViewFolders(
+        repoDir,
+        _git,
+        snapshot.policySha,
+        plansRoot,
+        configuredViewFolders,
+      );
+    const scope = incremental
+      ? new Set([
+          ...opts.changedPaths.map(norm),
+          boardPath,
+          ...[...groupedLanes].flatMap((status) =>
+            snapshot.listPlans({ status, includeText: false }).map((r) => r.path),
+          ),
+        ])
+      : null;
+    const desired = timedPhase(
+      'viewRender',
+      () => {
+        const rendered = snapshot
+          .listPlans({ includeText: false })
+          .filter((r) => !scope || scope.has(r.path))
+          .map((r) => [r.path, view.read(r.path)]);
+        const mapped = rendered.map(([p, text]) => [
+          laneViewPath(p, layout),
+          text,
+          planViewPath(p, text, layout),
+        ]);
+        // Plan 6903 S8: ungrouped records and the board claim their view paths first; an epic
+        // task that would land on a claimed path keeps its ungrouped view path.
+        const claimed = new Set(mapped.filter(([p, , to]) => to === p).map(([p]) => p));
+        claimed.add(boardPath);
+        const out = {};
+        for (const [p, text, to] of mapped.sort((a, b) => order(a[0], b[0]))) {
+          const at = to !== p && claimed.has(to) ? p : to;
+          claimed.add(at);
+          out[at] = text;
+        }
+        return out;
+      },
+      incremental ? 'mode=incremental' : 'mode=full',
+    );
     const board = view.read(boardPath);
     if (board !== null) desired[boardPath] = board;
     // Keep the import baseline after retirement: git rm --cached leaves those
@@ -1403,18 +1919,39 @@ export function refreshPlanView(repoDir, opts = {}) {
         .split('\0')
         .filter(Boolean),
     );
+    const stagedProjections = [...staged].filter(
+      (p) =>
+        snapshot.ownsPath(p) ||
+        isPlanProjectionPath(p, { config, plansRoot, boardPath, viewFolders }),
+    );
     const paths = [
-      ...new Set([
-        ...Object.keys(baseline),
-        ...Object.keys(old.paths || {}),
-        ...Object.keys(desired),
-        ...[...staged].filter((p) => snapshot.ownsPath(p)),
-      ]),
+      ...new Set(
+        incremental
+          ? [
+              ...Object.keys(desired),
+              ...[...scope].map((p) => (p === boardPath ? p : laneViewPath(p, layout))),
+              ...Object.keys(old.paths || {}).filter(
+                (p) =>
+                  p.startsWith(`${plansRoot}/`) &&
+                  groupedFolders.has(p.slice(plansRoot.length + 1).split('/')[0]),
+              ),
+              ...stagedProjections,
+            ]
+          : [
+              ...Object.keys(baseline),
+              ...Object.keys(old.paths || {}),
+              ...Object.keys(old.pending || {}),
+              ...Object.keys(desired),
+              ...stagedProjections,
+            ],
+      ),
     ].sort(order);
     const conflicts = [];
     // Plan 5476 T4: a view file whose bytes already equal the desired bytes is never rewritten.
     // Equality is judged on the bytes themselves (never an mtime), so only real changes are written.
-    const pending = {};
+    // Plan 6083: an incremental refresh starts from the files the last view recorded; every path
+    // it looks at below is then recorded afresh (kept with its new hash, or dropped).
+    const pending = incremental ? { ...old.paths } : {};
     const unchanged = new Set();
     timedPhase(
       'viewScan',
@@ -1429,6 +1966,7 @@ export function refreshPlanView(repoDir, opts = {}) {
           }
           const wanted = desired[p] === undefined ? null : hash(desired[p]);
           if (wanted !== null) pending[p] = wanted;
+          else delete pending[p];
           if (current === (desired[p] ?? null)) {
             unchanged.add(p);
             continue;
@@ -1459,6 +1997,7 @@ export function refreshPlanView(repoDir, opts = {}) {
       return { ok: true, dryRun: true, sha: snapshot.sha, count: Object.keys(desired).length };
     saveCheckpoint(provenancePath, { ...old, pending });
     let written = 0;
+    const emptied = new Set();
     timedPhase(
       'viewWrite',
       () => {
@@ -1468,6 +2007,7 @@ export function refreshPlanView(repoDir, opts = {}) {
           const absolute = viewPath(repoDir, p);
           if (desired[p] === undefined) {
             if (existsSync(absolute)) rmSync(absolute);
+            emptied.add(dirname(p));
           } else {
             mkdirSync(dirname(absolute), { recursive: true });
             (opts.writeText || atomicWriteTextSync)(absolute, desired[p]);
@@ -1476,12 +2016,30 @@ export function refreshPlanView(repoDir, opts = {}) {
       },
       `files=${paths.length - unchanged.size}`,
     );
+    const laneRoots = new Set(Object.values(viewFolders).map((name) => `${plansRoot}/${name}`));
+    for (let folder of emptied) {
+      while (folder.startsWith(`${plansRoot}/`) && !laneRoots.has(folder)) {
+        try {
+          rmdirSync(viewPath(repoDir, folder));
+        } catch {
+          // A nonempty or unavailable directory is left in place.
+        }
+        folder = dirname(folder);
+      }
+    }
     saveCheckpoint(provenancePath, {
       sha: snapshot.sha,
       policySha: snapshot.policySha,
+      lanesKey,
       paths: pending,
     });
-    return { ok: true, sha: snapshot.sha, count: Object.keys(desired).length, written };
+    return {
+      ok: true,
+      sha: snapshot.sha,
+      count: Object.keys(pending).length,
+      written,
+      ...(incremental ? { incremental: true } : {}),
+    };
   } finally {
     rmSync(join(lock, 'owner.json'));
     rmdirSync(lock);

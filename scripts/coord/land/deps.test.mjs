@@ -33,19 +33,13 @@ test('landDeps() before any bind throws', () => {
   assert.throws(() => landDeps(), /before bindLandDeps\(\)/);
 });
 
-test('bindLandDeps() refuses a non-object argument', () => {
-  for (const bad of [null, 'nope', 42, ['array'], undefined]) {
-    assert.throws(() => bindLandDeps(bad), /needs a plain object/, String(bad));
-  }
-});
-
 test('bindLandDeps() names every missing group, not just the first', () => {
   const deps = fullDeps();
   delete deps.coordGit;
   delete deps.landLib;
   // plan 3961 T3.1: 'spine' — the third synthetic group (alongside spawn/env) — is checked the
   // same generic by-name way as every plain-module group; nothing about its content is special
-  // to bindLandDeps, which only ever checks presence-and-shape.
+  // to bindLandDeps, which only checks presence (plan 5740: the shape is the LandDeps typedef).
   delete deps.spine;
   assert.throws(
     () => bindLandDeps(deps),
@@ -56,26 +50,6 @@ test('bindLandDeps() names every missing group, not just the first', () => {
       return true;
     },
   );
-});
-
-test('bindLandDeps() refuses a non-object group, by name', () => {
-  const deps = fullDeps();
-  deps.env = 'not an object';
-  deps.spawn = ['also', 'not'];
-  assert.throws(
-    () => bindLandDeps(deps),
-    (err) => {
-      assert.match(err.message, /env \(string, not an object\)/);
-      assert.match(err.message, /spawn \(an array, not an object\)/);
-      return true;
-    },
-  );
-});
-
-test('bindLandDeps() refuses a non-object project-private group too, by name (plan 4096 b1f480)', () => {
-  const deps = fullDeps();
-  deps.projectPrivate = 'not an object';
-  assert.throws(() => bindLandDeps(deps), /projectPrivate \(string, not an object\)/);
 });
 
 test('a clean bind returns a frozen container carrying every group', () => {
@@ -131,12 +105,6 @@ test('requireDeps throws naming every missing member, not just the first', () =>
       return true;
     },
   );
-});
-
-test('requireDeps refuses a non-object group', () => {
-  assert.throws(() => requireDeps(null, ['a'], 'some step'), /needs a dependency group/);
-  assert.throws(() => requireDeps('nope', ['a'], 'some step'), /needs a dependency group/);
-  assert.throws(() => requireDeps(['a'], ['a'], 'some step'), /needs a dependency group/);
 });
 
 // ── plan 4096 T1: withProjectGroups — the core defaults for what only a project supplies ────────
@@ -229,14 +197,6 @@ test('plan 4096 b1f480: a plugin adds a project-private group without any core d
   const merged = withProjectGroups(coreOnlyGroups(), { projectPrivate: privateGroup });
   assert.equal(merged.projectPrivate, privateGroup, 'the private group passes through as-is');
   assert.ok(!('projectPrivate' in PROJECT_GROUP_DEFAULTS), 'no core default was needed');
-  assert.throws(
-    () => withProjectGroups(coreOnlyGroups(), { projectPrivate: 'nope' }),
-    /projectPrivate must each be a plain object/,
-  );
-  assert.throws(
-    () => withProjectGroups(coreOnlyGroups(), { projectPrivate: null }),
-    /projectPrivate must each be a plain object/,
-  );
 });
 
 test('plan 4096: withProjectGroups refuses a plugin that would replace a core group or add an undeclared member', () => {
@@ -253,7 +213,6 @@ test('plan 4096: withProjectGroups refuses a plugin that would replace a core gr
     () => withProjectGroups(coreOnlyGroups(), { spine: { emitSeam: () => {} } }),
     /no core default in PROJECT_SPINE_DEFAULTS/,
   );
-  assert.throws(() => withProjectGroups(coreOnlyGroups(), []), /plain object/);
 });
 
 test('plan 4096: withProjectGroups refuses a core group set that also owns a project-supplied name', () => {

@@ -1,8 +1,6 @@
 EXIT 18
 --- stdout ---
-DRY git -C <dry:demo-slug> diff --name-only -z --no-renames origin/master...HEAD
-DRY git -C <dry:demo-slug> rev-parse HEAD
-DRY git -C <main> fetch origin master worktree-demo-slug
+DRY git -C <main> fetch --quiet origin +refs/heads/master:refs/remotes/origin/master +refs/heads/worktree-demo-slug:refs/remotes/origin/worktree-demo-slug
 done-worktree: merge test clean — worktree-demo-slug merges onto origin/master with no conflict.
 DRY node scripts/landing-queue.mjs enqueue demo-slug --lane free --host <host> --session <session>
 HANDOFF:QUEUE_WAIT

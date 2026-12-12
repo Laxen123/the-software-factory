@@ -1,6 +1,6 @@
 ---
 name: unblock-lane
-description: 'Use when the operator asks to walk the operator lane, triage waiting-operator, "/unblock-lane", or wants their waiting-operator plans interviewed and cleared instead of spontaneously remembering them. Operator-invoked, heavy-model only (Fable/Opus) — reading plan bodies and judging blocker-type is judgment work, same tier as board-pass. Scope defaults to `waiting-operator/` plus `loop: hitl`-stamped plans in active lanes; an argument may narrow to a plan id or theme. NEVER touches `waiting-blocked/`, `waiting-trip/`, or `waiting-date/` (board-pass''s objective-promotion lanes).'
+description: 'Use when the operator asks to walk the operator lane, triage waiting-operator, "/unblock-lane", or wants their waiting-operator plans interviewed and cleared instead of spontaneously remembering them. Operator-invoked, heavy-model only (Fable/Opus) — reading plan bodies and judging blocker-type is judgment work, same tier as board-pass. Scope is `waiting-operator/` only (operator 2026-12-07); an argument may narrow it to a plan id or theme in that lane. NEVER touches `waiting-blocked/`, `waiting-trip/`, or `waiting-date/` (board-pass''s objective-promotion lanes).'
 ---
 
 # /unblock-lane — interactive waiting-operator triage + promote
@@ -24,6 +24,15 @@ of them is actually an interview. Getting this wrong in either direction is the 
 the operator for a decision they can't make (an ACTION-blocked plan needs them to go DO something, not
 choose), or auto-promoting a plan that still needs an out-of-band act. **Triage every plan into exactly
 one bucket before asking anything.**
+
+## D0 — Read the lane-door stamp first (plan 6032)
+
+Before triage, read each plan's `## Operator-lane judge` stamp (written by `move-plan` at the park;
+`readVerdictStamp` in `scripts/coord/operator-lane-judge.mjs`). A plan whose every question the judge read
+as `session` is not an interview: propose sending it back to its working lane with the judge's pick written
+under `## Session decisions`, and ask the operator only to confirm the batch of those. An `--operator-park`
+override is shown with its reason. A missing or `unjudged` stamp gets the usual triage below. Detail:
+`docs/coord/plan-lanes.md` § The lane door.
 
 ## D1 — Who runs this, and on what model
 
@@ -73,6 +82,11 @@ One `AskUserQuestion` per plan:
 - **Body** = the `unblock:` decision restated in plain language, plus the smallest set of concrete
   options pulled straight from the plan body (the operator can always pick "Other" — never force a
   false choice when the plan itself left it open-ended).
+- **Every option ends in a D4 route** (move to `ready/`, wait for X, keep waiting, park long-term,
+  drop). Never offer "start the work now in this session": this skill routes plans, it never claims
+  or builds one (operator 2026-12-07, confirmed in an /unblock-lane sitting). A plan whose last
+  question is the operator's live look at a mockup or a pick goes to `ready/` on a yes; the attended
+  session that later picks it up holds that sitting.
 
 **Ranking** — walk the plans in the same order `board-pass` Phase 1's decision digest already uses:
 **(age × relevance to currently-active work)**. Don't re-derive a different ordering; if a fresh
@@ -132,23 +146,22 @@ drift-prevention goal this skill was asked to honor is exactly "one definition, 
 
 ## D7 — Scope
 
-Default scope is `waiting-operator/` **plus any plan stamped `loop: hitl`** (plan 1668) sitting in the
-claimable active lanes (`ready/`, `pending-approval/`) — a hitl plan's execution needs the operator live
-regardless of which folder it rests in, and this walk is the natural place to schedule that exchange
-(triage a hitl plan with the same D2 buckets; often it is DECISION-shaped even without an `unblock:`
-marker). An argument may widen the target to a specific plan id
-(`/unblock-lane 1356`) or narrow it to a theme (`/unblock-lane the DK-expansion plans`) — same
+Scope is `waiting-operator/` **only** (operator 2026-12-07, confirmed in an /unblock-lane sitting; it replaces the plan 1668
+widening to `loop: hitl` plans in `ready/` and `pending-approval/`). A `loop: hitl` plan in another lane is not
+waiting on the operator and is not walked, counted or named here; spec-pass and the executing session own it.
+An argument may narrow the walk to a specific plan id
+(`/unblock-lane 1356`) or a theme (`/unblock-lane the DK-expansion plans`) — same
 targeted-vs-sweep pattern other coord skills use. **Never touch:**
 
 - `waiting-blocked/` — upstream-plan gated, promoted by `board-pass` when the blocker objectively lands.
 - `waiting-trip/` — condition-gated, evaluated by `board-pass` against the repo.
-- `waiting-date/` — calendar-gated, promoted by `board-pass` when the date passes.
+- `waiting-date/` — calendar-gated, promoted by `node scripts/coord/date-status.mjs --promote` (plan 6673; the spec sweep and `board-pass` run it) when the date passes.
 - `waiting-grill/` — **`/grill-lane` owns it** (plan 2034). Those plans need an hour-long design
   interview producing `## Operator rulings` content; this skill stays 5-minute approval triage and
   must never become a design session. The R1 litmus when a plan could look like either: a go/no-go
   or timing call on an already-specified action is THIS lane; a reply that is _content_ which must
   be written into the body before execution can be specified is the grill lane. If a row genuinely
-  belongs there instead, re-route it with `move-plan <id> waiting-grill`, writing the fork into
+  belongs there instead, re-route it with `move-plan <id> waiting-grill --blocked-by "<the question in one line>"`, writing the fork into
   `## Grill questions` as a NUMBERED LIST ONLY (plan 4069 session decision S1) — the item opens with
   `N. ` immediately followed by its own `[axis: <tag>]` marker, context indented underneath — never a
   bullet or a bare `--blocked-by` sentence copied over as-is.
@@ -168,11 +181,12 @@ when invoked broadly.
 
 ## Common mistakes
 
-| Mistake                                                                | Why it bites                                                                                                                                        |
-| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Asking a question for an ACTION-blocked plan                           | The plan doesn't need a decision, it needs the operator to go do the named thing — a question just adds a turn with no useful answer.               |
-| Interviewing a SPEC-blocked stub                                       | No operator answer turns a stub into a specced plan; that needs the spec-pass exit test.                                                            |
-| Promoting a resolved-decision stub straight to `ready/`                | Skips the ready-gate (D5) — hand it to spec-pass with the decision recorded first.                                                                  |
-| Re-deriving a new triage heuristic or ranking order                    | Duplicates board-pass Phase 1's classifier/digest logic (D6) — the exact drift plan 1373 D7 was meant to close.                                     |
-| Closing a plan on "drop it" without a confirm round                    | Closing is archival and irreversible-ish; always show the one-liner and get the nod first.                                                          |
-| Widening scope into `waiting-blocked/`/`waiting-trip/`/`waiting-date/` | Those lanes are objectively-gated, not operator-interview material — D7 scope is a hard boundary, not a default the operator can loosely wave past. |
+| Mistake                                                                | Why it bites                                                                                                                                             |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Asking a question for an ACTION-blocked plan                           | The plan doesn't need a decision, it needs the operator to go do the named thing — a question just adds a turn with no useful answer.                    |
+| Interviewing a SPEC-blocked stub                                       | No operator answer turns a stub into a specced plan; that needs the spec-pass exit test.                                                                 |
+| Promoting a resolved-decision stub straight to `ready/`                | Skips the ready-gate (D5) — hand it to spec-pass with the decision recorded first.                                                                       |
+| Re-deriving a new triage heuristic or ranking order                    | Duplicates board-pass Phase 1's classifier/digest logic (D6) — the exact drift plan 1373 D7 was meant to close.                                          |
+| Offering "build it now" and then claiming the plan                     | The operator expects a yes to mean `ready/`; claiming moves it to `in-progress/` and cuts a worktree nobody asked for (2026-12-07, plans 7577 and 7578). |
+| Closing a plan on "drop it" without a confirm round                    | Closing is archival and irreversible-ish; always show the one-liner and get the nod first.                                                               |
+| Widening scope into `waiting-blocked/`/`waiting-trip/`/`waiting-date/` | Those lanes are objectively-gated, not operator-interview material — D7 scope is a hard boundary, not a default the operator can loosely wave past.      |

@@ -22,11 +22,35 @@ import {
 } from './compute-push-diff.mjs';
 import { runPushTests, resolveWall } from './push-tests-runner.mjs';
 import { loadPushTestsConfig } from './name-paired-tests.mjs';
+import { spawnWithTreeKill } from './kill-tree.mjs';
+import { resolvePnpm } from './sh-exec.mjs';
+import { joinHeavyCpuCap } from './win-cpu-cap.mjs';
+
+// A push that sends a commit to a worktree-* branch: the one push that runs the name-paired tests
+// (below), and so the one that joins the shared CPU cap first (plan 6991).
+export function pushesWorktreeBranch(refs) {
+  return refs.some(
+    (r) => !/^0+$/.test(r.localSha) && /^refs\/heads\/worktree-.+/.test(r.remoteRef),
+  );
+}
 
 export async function main(
   argv = process.argv.slice(2),
-  { stdin = readStdin(), env = process.env } = {},
+  {
+    stdin = readStdin(),
+    env = process.env,
+    // Test seams (plan 5899): the platform pnpm is resolved for, and the spawn.
+    platform = process.platform,
+    _spawn = spawnWithTreeKill,
+    // plan 6991: joins this run to the shared Windows CPU cap; the CLI line below wires the real one.
+    _joinCap = () => false,
+  } = {},
 ) {
+  // plan 6991: a push naming a worktree-* ref runs the name-paired tests, so it joins the shared
+  // CPU cap FIRST, before the git helper's first call: only a process that has made no
+  // non-detached spawn is in no job, and only such a process may join. The result is never read:
+  // the join only prints, and the push goes on exactly as before whatever it says.
+  if (pushesWorktreeBranch(parseRefLines(stdin))) _joinCap();
   const root = process.cwd();
   // The caller's env minus the repo selectors, so an ambient GIT_DIR cannot redirect these reads.
   const git = (...args) =>
@@ -42,7 +66,9 @@ export async function main(
   const branch = value('rev-parse', '--abbrev-ref', 'HEAD');
   const branchToken = (branch || 'unknown').replace(/[^A-Za-z0-9._/\-]/g, '_');
   const trigger = (env.PREPUSH_TRIGGER || 'session').replace(/[^A-Za-z0-9.,_\-]/g, '_');
-  const childEnv = { ...env, COORD_DRIFT_BRANCH: branch };
+  // A linked-worktree hook gets GIT_DIR without GIT_WORK_TREE, so Git treats a step's subfolder as the repo top.
+  // Drop repo selectors for steps too, as for the runner's own reads and paired tests (plan 7150).
+  const childEnv = scrubGitRepoSelectors({ ...env, COORD_DRIFT_BRANCH: branch });
   const ts = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const clock = () => Math.floor(Date.now() / 1000);
   const outcome = (name, result, duration = 0) => {
@@ -60,22 +86,49 @@ export async function main(
   };
   const blocked = (name) => {
     console.error(
-      `pre-push: BLOCKED by ${name} — an invariant guard (data or routing, not a test); its own message above says what to fix.`,
+      `pre-push: BLOCKED by ${name}, a blocking guard row of the push table (never a test); its own message above says what to fix.`,
     );
     return 1;
   };
+  // plan 5899 S1: every step spawns through spawnWithTreeKill (no shell, .cmd shims wrapped,
+  // whole tree reaped on a cap). Resolves { status, stdout, error }; never rejects.
   const exec = (args, input, capture = false) =>
-    spawnSync(args[0], args.slice(1), {
-      env: childEnv,
-      encoding: 'utf8',
-      input,
-      stdio: ['pipe', capture ? 'pipe' : 'inherit', capture ? 'ignore' : 'inherit'],
+    new Promise((resolveExec) => {
+      let [file, ...rest] = args;
+      if (file === 'pnpm') ({ file, args: rest } = resolvePnpm(rest, { platform }));
+      let child;
+      try {
+        child = _spawn(file, rest, {
+          env: childEnv,
+          stdio: ['pipe', capture ? 'pipe' : 'inherit', capture ? 'ignore' : 'inherit'],
+        });
+      } catch (error) {
+        resolveExec({ status: null, stdout: '', error });
+        return;
+      }
+      let stdout = '';
+      if (capture && child.stdout) {
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (d) => (stdout += d));
+      }
+      child.stdin?.on('error', () => {}); // EPIPE: the step exited before reading its input
+      child.stdin?.end(input ?? '');
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        resolveExec({ stdout, error: null, ...result });
+      };
+      child.once('error', (error) => finish({ status: null, error }));
+      child.once('close', (code, signal) => {
+        finish({ status: code ?? (signal ? 1 : null), signal });
+      });
     });
 
   const refs = parseRefLines(stdin);
   const active = refs.filter((r) => !/^0+$/.test(r.localSha));
   const master = active.some((r) => r.remoteRef === 'refs/heads/master');
-  const worktree = active.some((r) => /^refs\/heads\/worktree-.+/.test(r.remoteRef));
+  const worktree = pushesWorktreeBranch(refs);
   if (refs.length && refs.every((r) => isCoordRef(r.remoteRef))) {
     console.log('pre-push: coordination-only push — nothing to check');
     return 0;
@@ -152,12 +205,12 @@ export async function main(
       if (row.name === 'push-preflight') {
         let rc = 0;
         if (master || (!refs.length && argv.length >= 2)) {
-          const result = exec(
+          const result = await exec(
             [...row.argv, ...(argv.length >= 2 ? ['--invoked-by-git'] : [])],
             stdin,
             true,
           );
-          rc = result.status;
+          rc = result.error ? 0 : (result.status ?? 0);
           if (rc === 10 || rc === 11) console.error((result.stdout || '').replace(/\n+$/, ''));
         }
         if (rc === 10) return 0;
@@ -195,7 +248,19 @@ export async function main(
           : row.args === 'changed-stdin'
             ? changed.join('\n') + '\n'
             : '';
-      const rc = exec(args, input).status ?? 1;
+      const result = await exec(args, input);
+      if (result.error) {
+        // A step that never ran to completion is not a finding: name it, count it as not run.
+        const why = `could not start: ${[result.error.code, result.error.message].filter(Boolean).join(' ')}`;
+        if (row.mode === 'print') {
+          console.log(`pre-push: ${row.name} ${why} (not run; the push goes on)`);
+          outcome(row.name, 'skipped', clock() - start);
+          continue;
+        }
+        // A block row stays fail-closed exactly as before: no verdict reads as status 1.
+        console.error(`pre-push: ${row.name} ${why}`);
+      }
+      const rc = result.status ?? 1;
       const refuses = row.refuseOn ? row.refuseOn.includes(rc) : rc !== 0;
       const failed = row.mode === 'block' ? refuses : rc !== 0;
       outcome(row.name, failed ? 'fail' : 'pass', clock() - start);
@@ -236,4 +301,4 @@ export async function main(
   }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)
-  process.exitCode = await main();
+  process.exitCode = await main(process.argv.slice(2), { _joinCap: () => joinHeavyCpuCap() });

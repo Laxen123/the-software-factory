@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeIsolatedRepo, runTool } from '../test-helpers/isolated-plan-repo.mjs';
 import { main, parseGates, payloadSha256, sha256, validateRecord } from './approval-gate.mjs';
+import { approvalGateParkLine } from './plan-record.mjs';
 import { readPlanStamps } from './read-plan-stamps.mjs';
 // front-door-ok: the plan prescribes the plan-store import fixture route used by plan-store-ref.test.mjs.
 import {
@@ -29,7 +30,7 @@ const source = join(
 const gateSection = (id) =>
   `### ${id}\nkind: approval-gate-fixture\nproposal: ${FIXTURE}/proposal.json\ndossier: ${FIXTURE}/dossier.html\n`;
 function body(ids = ['probe']) {
-  return `---\nsummary: Approval gate test\nstage: specced\nexecModel: sol\ncloudExec: true\nloop: afk\nspecReview: abc123\nadoptBranch: ${BRANCH}\napprovalGates: [${ids.join(', ')}]\n---\n\n# Approval test\n\n## Approval gates\n\n${ids.map(gateSection).join('\n')}`;
+  return `---\nsummary: Approval gate test\nstage: specced\nexecModel: sol\ncloudExec: true\nloop: afk\nspecReview: abc123\nadoptBranch: ${BRANCH}\napprovalGates: [${ids.join(', ')}]\n---\n\n# Approval test\n\n> 🟩 **SEED-WRITE: NO**\n> 💰 **Cost forecast:** Cash $0 · Claude $0\n\n## Approval gates\n\n${ids.map(gateSection).join('\n')}\n**Blocked-by:** ${approvalGateParkLine(ids.at(-1), BRANCH)}\n`;
 }
 function json(repo, path) {
   return JSON.parse(readFileSync(join(repo.dir, path), 'utf8'));
@@ -41,12 +42,12 @@ function commit(repo, ...paths) {
   repo.g('add', '--', ...paths);
   repo.g('commit', '-qm', 'fixture change');
 }
-function makeRepo({ ids = ['probe'], record = true } = {}) {
+function makeRepo({ ids = ['probe'], record = true, branch = BRANCH, planBody = body(ids) } = {}) {
   const repo = makeIsolatedRepo({
     prefix: 'approval-gate',
     startFolder: 'waiting-operator',
     basename: '1000-Other-approval.md',
-    body: body(ids),
+    body: planBody,
     coordConfig: {
       approvalGates: { kindsModule: `${FIXTURE}/kinds.mjs`, recordsDir: `${FIXTURE}/records` },
     },
@@ -54,7 +55,7 @@ function makeRepo({ ids = ['probe'], record = true } = {}) {
   cpSync(source, join(repo.dir, FIXTURE), { recursive: true });
   commit(repo, FIXTURE);
   repo.g('push', '-q', 'origin', 'master');
-  repo.g('checkout', '-qb', BRANCH);
+  repo.g('checkout', '-qb', branch);
   if (record) {
     for (const gate of ids) {
       const value = json(repo, `${FIXTURE}/records/0000-probe.json`);
@@ -65,13 +66,26 @@ function makeRepo({ ids = ['probe'], record = true } = {}) {
     }
     commit(repo, `${FIXTURE}/records`);
   }
-  repo.g('push', '-qu', 'origin', BRANCH);
+  repo.g('push', '-qu', 'origin', branch);
   return repo;
+}
+// Appends kind options to the copied fixture registry (as the default-expiry test does).
+function patchKind(repo, lines) {
+  writeFileSync(
+    join(repo.dir, FIXTURE, 'kinds.mjs'),
+    `${readFileSync(join(source, 'kinds.mjs'), 'utf8')}\n${lines}\n`,
+  );
 }
 async function invoke(
   repo,
   args,
-  { held = false, rejectPush = false, rejectEdit = false, rejectFetch = false } = {},
+  {
+    held = false,
+    rejectPush = false,
+    rejectEdit = false,
+    rejectFetch = false,
+    afterMoveSnapshot,
+  } = {},
 ) {
   const calls = [],
     logs = [];
@@ -108,6 +122,7 @@ async function invoke(
       run,
       log: (value) => logs.push(value),
       now: NOW,
+      afterMoveSnapshot,
     });
     return { code, calls, output: logs.join('\n') };
   } catch (error) {
@@ -328,8 +343,7 @@ test('apply refuses a proposal sha mismatch before any applier', async (t) => {
 });
 
 test('partial apply recovers through held-only proposal, fresh approval, and completed apply', async (t) => {
-  const repo = makeRepo();
-  t.after(repo.cleanup);
+  const repo = cutoverRepo(t, { record: true });
   const state = json(repo, `${FIXTURE}/state.json`);
   state.beta.version = 2;
   writeJson(repo, `${FIXTURE}/state.json`, state);
@@ -544,18 +558,14 @@ test('status reports all five states from branch blobs, ignoring working-file re
 });
 
 test('status and record work from master with no plan worktree; record is one branch-only plumbing commit', async (t) => {
-  const repo = makeRepo({ record: false });
-  t.after(repo.cleanup);
+  const repo = cutoverRepo(t, { cutAfter: true });
   const tip = repo.g('rev-parse', BRANCH).trim();
+  setBoardPlan(
+    repo,
+    'waiting-operator',
+    (text) => text + `\n## Approval gate probe\n\nBranch: ${BRANCH}\n`,
+  );
   repo.g('checkout', '-q', 'master');
-  // First parks have no adoptBranch yet: move-plan stamps it only on the later
-  // ready/ promotion. The committed park handoff locates the execution branch.
-  const parkedBody =
-    readFileSync(join(repo.dir, repo.srcRel), 'utf8').replace(/^adoptBranch:.*\n/m, '') +
-    `\n## Approval gate probe\n\nBranch: ${BRANCH}\n`;
-  writeFileSync(join(repo.dir, repo.srcRel), parkedBody);
-  commit(repo, repo.srcRel);
-  repo.g('push', '-q', 'origin', 'master');
   const master = repo.g('rev-parse', 'HEAD').trim();
   const index = repo.g('write-tree').trim();
   // Master has no approval record; status follows the adopt branch instead.
@@ -575,6 +585,7 @@ test('status and record work from master with no plan worktree; record is one br
     [RECORD],
   );
   assert.equal(repo.g('rev-parse', 'HEAD').trim(), master);
+  assert.equal(repo.g('rev-parse', 'origin/master').trim(), master);
   assert.equal(repo.g('write-tree').trim(), index);
   assert.equal(existsSync(join(repo.dir, RECORD)), false);
   assert.equal((repo.g('worktree', 'list', '--porcelain').match(/^worktree /gm) ?? []).length, 1);
@@ -589,8 +600,159 @@ test('status and record work from master with no plan worktree; record is one br
       (c) => c.file === 'git' && ['commit', 'worktree', 'checkout'].includes(c.argv[0]),
     ),
   );
-  assert.ok(res.calls.at(-1).argv[0].endsWith('move-plan.mjs'));
-  assert.deepEqual(res.calls.at(-1).argv.slice(1), ['1000', 'ready']);
+  assert.equal(readPlanSnapshot(repo.dir).readPlan('1000').statusFolder, 'ready');
+});
+
+const recordArgs = ['record', '1000', '--gate', 'probe', '--approve-recommended'];
+
+function setBoardPlan(repo, folder, transform = (text) => text) {
+  return planStoreWrite(repo.dir, {
+    message: 'fixture board change',
+    tool: 'fixture',
+    refresh: false,
+    mutate: (reader) => {
+      const oldPath = reader.io
+        .list('docs/superpowers/plans', { recursive: true })
+        .find((path) => path.endsWith('/1000-Other-approval.md'));
+      const newPath = `docs/superpowers/plans/${folder}/1000-Other-approval.md`;
+      return { [oldPath]: null, [newPath]: transform(reader.read(oldPath)) };
+    },
+  }).publishedSha;
+}
+
+function branchRecord(repo) {
+  const tip = repo.g('rev-parse', `origin/${BRANCH}`).trim();
+  return { tip, blob: repo.g('rev-parse', `${tip}:${RECORD}`).trim() };
+}
+
+function assertPublished(repo, result, parent) {
+  const { tip, blob } = branchRecord(repo);
+  assert.match(result.output, new RegExp(`RECORDED: ${tip} on ${BRANCH}`));
+  assert.match(blob, /^[0-9a-f]{40}$/);
+  assert.equal(repo.g('rev-parse', `${tip}^`).trim(), parent);
+  return { tip, blob };
+}
+
+test('record succeeds when authority is already ready in a subfolder', async (t) => {
+  const repo = cutoverRepo(t);
+  const boardTip = setBoardPlan(repo, 'ready/infra');
+  const parent = repo.g('rev-parse', `origin/${BRANCH}`).trim();
+  const result = await invoke(repo, recordArgs);
+  assert.equal(result.code, 0, result.output);
+  assertPublished(repo, result, parent);
+  const snapshot = readPlanSnapshot(repo.dir);
+  assert.match(snapshot.readPlan('1000').path, /ready\/infra\//);
+  assert.equal(snapshot.sha, boardTip);
+
+  const { tip: recordCommit } = branchRecord(repo);
+  repo.g('merge', '--ff-only', recordCommit);
+  repo.g('commit', '--allow-empty', '-qm', 'advance the execution branch');
+  repo.g('push', '-q', 'origin', BRANCH);
+  const beforeRetry = branchRecord(repo);
+  const retry = await invoke(repo, recordArgs);
+  assert.equal(retry.code, 0, retry.output);
+  assert.match(retry.output, new RegExp(`REUSED: ${recordCommit} on ${BRANCH}`));
+  assert.deepEqual(branchRecord(repo), beforeRetry);
+  assert.equal(readPlanSnapshot(repo.dir).sha, boardTip);
+});
+
+for (const [folder, card] of [
+  ['ready/infra', 'already promoted'],
+  ['parked', 'parked for later'],
+  ['waiting-operator', 'different operator decision'],
+]) {
+  test(`record rechecks its source when authority races to ${folder}`, async (t) => {
+    const repo = cutoverRepo(t);
+    const parent = repo.g('rev-parse', `origin/${BRANCH}`).trim();
+    let racedTip;
+    const result = await invoke(repo, recordArgs, {
+      // The move's read pass holds the old tip. Its write must recompute after the lease fails.
+      afterMoveSnapshot: () => {
+        racedTip = setBoardPlan(repo, folder, (text) =>
+          text.replace(/^\*\*Blocked-by:\*\* .*$/m, `**Blocked-by:** ${card}`),
+        );
+      },
+    });
+    const { tip } = assertPublished(repo, result, parent);
+    const snapshot = readPlanSnapshot(repo.dir);
+    assert.equal(snapshot.sha, racedTip);
+    assert.ok(snapshot.readPlan('1000').path.includes(`/${folder}/`));
+    assert.ok(snapshot.readPlan('1000').text.includes(card));
+    if (folder.startsWith('ready/')) {
+      assert.equal(result.code, 0, result.output);
+      assert.match(result.output, /READY:/);
+    } else {
+      assert.equal(result.code, 1, result.output);
+      assert.match(result.output, new RegExp(`RECORD_PUBLISHED: ${tip}`));
+      assert.match(
+        result.output,
+        /recover with: the operator must resolve the current lane or card/,
+      );
+    }
+  });
+}
+
+test('a lane refusal keeps the record published and an equal retry reuses its blob and commit', async (t) => {
+  const repo = cutoverRepo(t);
+  const boardTip = setBoardPlan(repo, 'waiting-operator', (text) =>
+    text.replace('stage: specced', 'stage: stub').replace(/^specReview: .*\n/m, ''),
+  );
+  const parent = repo.g('rev-parse', `origin/${BRANCH}`).trim();
+  const failed = await invoke(repo, recordArgs);
+  const record = assertPublished(repo, failed, parent);
+  assert.equal(failed.code, 1, failed.output);
+  assert.match(failed.output, /specReview/i);
+  assert.match(failed.output, new RegExp(`RECORD_PUBLISHED: ${record.tip}`));
+  assert.match(
+    failed.output,
+    /recover with: rerun record, or run node scripts\/move-plan.mjs 1000 ready/,
+  );
+  assert.equal(readPlanSnapshot(repo.dir).readPlan('1000').statusFolder, 'waiting-operator');
+  assert.equal(readPlanSnapshot(repo.dir).sha, boardTip);
+
+  setBoardPlan(repo, 'waiting-operator', (text) =>
+    text.replace('stage: stub', 'stage: specced\nspecReview: abc123'),
+  );
+  const retry = await invoke(repo, recordArgs);
+  assert.equal(retry.code, 0, retry.output);
+  assert.match(retry.output, new RegExp(`REUSED: ${record.tip} on ${BRANCH}`));
+  assert.deepEqual(branchRecord(repo), record);
+  assert.equal(readPlanSnapshot(repo.dir).readPlan('1000').statusFolder, 'ready');
+});
+
+test('record publishes a fresh commit for changed decisions and for a changed proposal', async (t) => {
+  const repo = cutoverRepo(t);
+  const firstParent = repo.g('rev-parse', `origin/${BRANCH}`).trim();
+  const first = await invoke(repo, recordArgs);
+  assert.equal(first.code, 0, first.output);
+  const original = assertPublished(repo, first, firstParent);
+  const boardTip = readPlanSnapshot(repo.dir).sha;
+  const file = `${FIXTURE}/attended-decisions.json`;
+  writeJson(repo, file, { items: [{ id: 'alpha', decision: 'hold' }] });
+  const args = [...recordArgs.slice(0, -1), '--decisions', file];
+  const changed = await invoke(repo, args);
+  assert.equal(changed.code, 0, changed.output);
+  const held = assertPublished(repo, changed, original.tip);
+  assert.notEqual(held.blob, original.blob);
+  const heldRecord = JSON.parse(repo.g('show', `${held.tip}:${RECORD}`));
+  assert.equal(heldRecord.items.find((item) => item.id === 'alpha').decision, 'hold');
+  assert.equal(readPlanSnapshot(repo.dir).readPlan('1000').statusFolder, 'ready');
+  assert.equal(readPlanSnapshot(repo.dir).sha, boardTip);
+
+  repo.g('merge', '--ff-only', held.tip);
+  const proposalPath = `${FIXTURE}/proposal.json`;
+  const proposal = json(repo, proposalPath);
+  proposal.items[0].payload.value++;
+  writeJson(repo, proposalPath, proposal);
+  commit(repo, proposalPath);
+  repo.g('push', '-q', 'origin', BRANCH);
+  const parent = repo.g('rev-parse', 'HEAD').trim();
+  const revised = await invoke(repo, args);
+  assert.equal(revised.code, 0, revised.output);
+  const replacement = assertPublished(repo, revised, parent);
+  assert.notEqual(replacement.blob, held.blob);
+  assert.equal(readPlanSnapshot(repo.dir).readPlan('1000').statusFolder, 'ready');
+  assert.equal(readPlanSnapshot(repo.dir).sha, boardTip);
 });
 
 test('record refuses a held claim, even when held by the caller, without publishing', async (t) => {
@@ -605,17 +767,19 @@ test('record refuses a held claim, even when held by the caller, without publish
 });
 
 test('a failed record push never re-files the plan ready and leaves master untouched', async (t) => {
-  const repo = makeRepo({ record: false });
-  t.after(repo.cleanup);
-  repo.g('checkout', '-q', 'master');
-  const before = repo.g('rev-parse', 'HEAD');
-  const res = await invoke(repo, ['record', '1000', '--gate', 'probe', '--approve-recommended'], {
-    rejectPush: true,
-  });
+  const repo = cutoverRepo(t);
+  const masterTip = repo.g('rev-parse', 'origin/master');
+  const branchTip = repo.g('rev-parse', `origin/${BRANCH}`);
+  const boardTip = readPlanSnapshot(repo.dir).sha;
+  const res = await invoke(repo, recordArgs, { rejectPush: true });
   assert.equal(res.code, 1);
   assert.match(res.output, /push refused/);
-  assert.equal(repo.g('rev-parse', 'HEAD'), before);
-  assert.ok(!res.calls.some((c) => c.argv[0]?.endsWith('move-plan.mjs')));
+  assert.equal(repo.g('rev-parse', 'origin/master'), masterTip);
+  assert.equal(repo.g('rev-parse', `origin/${BRANCH}`), branchTip);
+  assert.equal(repo.g('ls-tree', `origin/${BRANCH}`, '--', RECORD).trim(), '');
+  const board = readPlanSnapshot(repo.dir);
+  assert.equal(board.sha, boardTip);
+  assert.equal(board.readPlan('1000').statusFolder, 'waiting-operator');
 });
 
 test('default approval expiry is 14 days; expired approvals cannot apply', async (t) => {
@@ -640,8 +804,7 @@ test('default approval expiry is 14 days; expired approvals cannot apply', async
 });
 
 test('explicit decisions hold unspecified items and bind a structured correction payload', async (t) => {
-  const repo = makeRepo({ record: false });
-  t.after(repo.cleanup);
+  const repo = cutoverRepo(t);
   const decisions = `${FIXTURE}/attended-decisions.json`;
   writeJson(repo, decisions, {
     items: [{ id: 'alpha', decision: 'correct', correction: { value: 99 } }],
@@ -679,8 +842,7 @@ test('remote record is refused before any git or leaf calls (including an empty 
 });
 
 test('multi-gate order blocks later work until earlier approval exists', async (t) => {
-  const repo = makeRepo({ ids: ['first', 'second'], record: false });
-  t.after(repo.cleanup);
+  const repo = cutoverRepo(t, { ids: ['first', 'second'] });
   const blocked = await invoke(repo, [
     'record',
     '1000',
@@ -735,8 +897,8 @@ test('park publishes before edit, then moves, then releases; captures the read m
   assert.deepEqual(events[3].argv.slice(1), ['release', '1000']);
 });
 
-function cutoverRepo(t, { cutAfter = false } = {}) {
-  const repo = makeRepo({ record: false });
+function cutoverRepo(t, { cutAfter = false, ...options } = {}) {
+  const repo = makeRepo({ record: false, ...options });
   t.after(repo.cleanup);
   repo.g('checkout', '-q', 'master');
   const config = json(repo, 'coord.config.json');
@@ -918,4 +1080,289 @@ test('CLI requires a record decision source and refuses conflicting sources befo
     assert.equal(result.calls.length, 0);
     assert.match(result.output, flags.length ? /exclusive/ : /exactly one decision source/);
   }
+});
+
+// Plan 6171 D4: a consumed record does not expire; an unconsumed one still does.
+test('an applied receipt reads applied past the kind expiry; an unapplied old record stays expired', async (t) => {
+  for (const applied of [true, false]) {
+    const repo = makeRepo();
+    t.after(repo.cleanup);
+    // A home-visit-class-shaped kind: seven days, applied on day 6, read on day 8.
+    patchKind(repo, 'fixtureKind.expiryDays = 7;');
+    const r = json(repo, RECORD);
+    r.recordedAt = new Date(NOW - 8 * 86400000).toISOString();
+    writeJson(repo, RECORD, r);
+    commit(repo, RECORD);
+    if (applied) {
+      writeJson(repo, RECEIPT, {
+        schema: 'approval-apply-v1',
+        recordSha256: sha256(readFileSync(join(repo.dir, RECORD))),
+        appliedAt: new Date(NOW - 2 * 86400000).toISOString(),
+        applied: ['alpha', 'beta'],
+        held: [],
+      });
+      commit(repo, RECEIPT);
+    }
+    const status = await invoke(repo, ['status', '1000']);
+    assert.equal(status.code, 0, status.output);
+    assert.equal(
+      status.output,
+      applied
+        ? `probe: applied; branch: ${BRANCH}`
+        : `probe: stale (RECORD_EXPIRED); branch: ${BRANCH}`,
+    );
+  }
+});
+
+// Plan 6171 D3: a kind that carries held items over still counts as applied.
+test('heldItemsCarryOver: a partial release reads applied and names the carried ids; none released stays stale', async (t) => {
+  const repo = makeRepo();
+  t.after(repo.cleanup);
+  patchKind(repo, 'fixtureKind.heldItemsCarryOver = true;');
+  const state = json(repo, `${FIXTURE}/state.json`);
+  state.beta.version = 2;
+  writeJson(repo, `${FIXTURE}/state.json`, state);
+  const res = await invoke(repo, ['apply', '1000', '--gate', 'probe']);
+  assert.equal(res.code, 0, res.output);
+  assert.match(res.output, /HELD_FINGERPRINT_CHANGED: Example Beta/);
+  assert.deepEqual(json(repo, RECEIPT).held, ['beta']);
+  commit(repo, RECEIPT, `${FIXTURE}/state.json`);
+  const status = await invoke(repo, ['status', '1000']);
+  assert.equal(
+    status.output,
+    `probe: applied; held: beta (carried to the next proposal); branch: ${BRANCH}`,
+  );
+
+  const none = makeRepo();
+  t.after(none.cleanup);
+  patchKind(none, 'fixtureKind.heldItemsCarryOver = true;');
+  const all = json(none, `${FIXTURE}/state.json`);
+  all.alpha.version = 2;
+  all.beta.version = 2;
+  writeJson(none, `${FIXTURE}/state.json`, all);
+  const held = await invoke(none, ['apply', '1000', '--gate', 'probe']);
+  assert.equal(held.code, 1);
+  assert.match(held.output, /ALL_ITEMS_HELD/);
+  commit(none, RECEIPT, `${FIXTURE}/state.json`);
+  assert.match((await invoke(none, ['status', '1000'])).output, /probe: stale \(ITEMS_HELD\)/);
+});
+
+// Plan 6171 D6: a kind may exempt a small proposal from the sitting.
+test('approvalExempt: status reads exempt, apply releases every item without a record, then applied', async (t) => {
+  const repo = makeRepo({ record: false });
+  t.after(repo.cleanup);
+  patchKind(
+    repo,
+    "fixtureKind.approvalExempt = (ctx) => (ctx.items.length <= 3 ? 'AT_OR_BELOW_3' : null);",
+  );
+  commit(repo, `${FIXTURE}/kinds.mjs`);
+  const status = await invoke(repo, ['status', '1000']);
+  assert.equal(status.output, `probe: exempt (AT_OR_BELOW_3); branch: ${BRANCH}`);
+  const applied = await invoke(repo, ['apply', '1000', '--gate', 'probe']);
+  assert.equal(applied.code, 0, applied.output);
+  assert.match(applied.output, /APPLIED: 3; held: 0/);
+  assert.deepEqual(
+    json(repo, '.scratch/approval-gate-fixture-result.json').map((i) => i.id),
+    ['alpha', 'beta', 'gamma'],
+  );
+  const receipt = json(repo, RECEIPT);
+  assert.equal(receipt.exempt, 'AT_OR_BELOW_3');
+  assert.equal(
+    receipt.proposalSha256,
+    sha256(readFileSync(join(repo.dir, `${FIXTURE}/proposal.json`))),
+  );
+  assert.equal(existsSync(join(repo.dir, RECORD)), false);
+  commit(repo, RECEIPT);
+  assert.equal(
+    (await invoke(repo, ['status', '1000'])).output,
+    `probe: applied (exempt: AT_OR_BELOW_3); branch: ${BRANCH}`,
+  );
+  // A changed proposal is no longer covered by the exempt receipt.
+  const proposal = json(repo, `${FIXTURE}/proposal.json`);
+  proposal.items[0].payload.value++;
+  writeJson(repo, `${FIXTURE}/proposal.json`, proposal);
+  commit(repo, `${FIXTURE}/proposal.json`);
+  assert.equal(
+    (await invoke(repo, ['status', '1000'])).output,
+    `probe: exempt (AT_OR_BELOW_3); branch: ${BRANCH}`,
+  );
+
+  const big = makeRepo({ record: false });
+  t.after(big.cleanup);
+  patchKind(big, "fixtureKind.approvalExempt = (ctx) => (ctx.items.length <= 2 ? 'SMALL' : null);");
+  commit(big, `${FIXTURE}/kinds.mjs`);
+  assert.equal(
+    (await invoke(big, ['status', '1000'])).output,
+    `probe: awaiting-approval; branch: ${BRANCH}`,
+  );
+  const refused = await invoke(big, ['apply', '1000', '--gate', 'probe']);
+  assert.match(refused.output, /NO_RECORD/);
+  assertNoApply(big);
+});
+
+// Plan 6171 D5: a heartbeat plan keeps last cycle's adoptBranch and handoff after its land.
+test('a recurring plan resolves this cycle branch over a stale adoptBranch and handoff', async (t) => {
+  const NEW = 'worktree-1000-approval-cycle-2';
+  const OLD = 'worktree-1000-approval-cycle-1';
+  const planBody = `${body().replace(`adoptBranch: ${BRANCH}`, `adoptBranch: ${OLD}`)}\n## Approval gate probe\n\nBranch: ${OLD}\n`;
+  const repo = makeRepo({ branch: NEW, planBody });
+  t.after(repo.cleanup);
+  const status = await invoke(repo, ['status', '1000']);
+  assert.equal(status.code, 0, status.output);
+  assert.equal(status.output, `probe: approved; branch: ${NEW}`);
+  // From MAIN, a named branch missing on origin is named, never a bare rev-parse failure.
+  repo.g('checkout', '-q', 'master');
+  const fromMain = await invoke(repo, ['status', '1000']);
+  assert.equal(fromMain.code, 1);
+  assert.match(fromMain.output, new RegExp(`STALE_GATE_BRANCH: ${OLD}`));
+  // Once this cycle parks, MAIN skips the stale adoptBranch and reads the parked branch.
+  const parkedBody = `${planBody.replace(`Branch: ${OLD}`, `Branch: ${NEW}`)}`;
+  const parked = makeRepo({ branch: NEW, planBody: parkedBody });
+  t.after(parked.cleanup);
+  parked.g('checkout', '-q', 'master');
+  const resolved = await invoke(parked, ['status', '1000']);
+  assert.equal(resolved.code, 0, resolved.output);
+  assert.equal(resolved.output, `probe: approved; branch: ${NEW}`);
+});
+
+// Plan 6171 D1: a kind may refuse a release whatever the record says, and status names it.
+test('releaseRefusal: status names the refusal and apply refuses before any applier', async (t) => {
+  const repo = makeRepo();
+  t.after(repo.cleanup);
+  patchKind(
+    repo,
+    "fixtureKind.releaseRefusal = () => 'OVER_SPEND_CEILING: about $150 is over $100';",
+  );
+  commit(repo, `${FIXTURE}/kinds.mjs`);
+  const status = await invoke(repo, ['status', '1000']);
+  assert.equal(
+    status.output,
+    `probe: approved; refused: OVER_SPEND_CEILING: about $150 is over $100; branch: ${BRANCH}`,
+  );
+  const applied = await invoke(repo, ['apply', '1000', '--gate', 'probe']);
+  assert.equal(applied.code, 1);
+  assert.match(applied.output, /OVER_SPEND_CEILING: about \$150 is over \$100/);
+  assert.ok(!applied.calls.some((call) => call.argv[0]?.endsWith('applier.mjs')));
+  assertNoApply(repo);
+  assert.equal(existsSync(join(repo.dir, RECEIPT)), false);
+});
+
+// Review round 1 (plan 6171): an exempt release with nothing applied must still settle.
+test('approvalExempt: an empty proposal reads applied after apply; an all-held release reads stale with the held ids', async (t) => {
+  const empty = makeRepo({ record: false });
+  t.after(empty.cleanup);
+  patchKind(empty, "fixtureKind.approvalExempt = () => 'SMALL';");
+  const proposal = json(empty, `${FIXTURE}/proposal.json`);
+  proposal.items = [];
+  writeJson(empty, `${FIXTURE}/proposal.json`, proposal);
+  commit(empty, `${FIXTURE}/kinds.mjs`, `${FIXTURE}/proposal.json`);
+  const applied = await invoke(empty, ['apply', '1000', '--gate', 'probe']);
+  assert.equal(applied.code, 0, applied.output);
+  commit(empty, RECEIPT);
+  assert.equal(
+    (await invoke(empty, ['status', '1000'])).output,
+    `probe: applied (exempt: SMALL); branch: ${BRANCH}`,
+  );
+
+  const held = makeRepo({ record: false });
+  t.after(held.cleanup);
+  patchKind(held, "fixtureKind.approvalExempt = () => 'SMALL';");
+  commit(held, `${FIXTURE}/kinds.mjs`);
+  const state = json(held, `${FIXTURE}/state.json`);
+  for (const id of ['alpha', 'beta', 'gamma']) state[id].version = 2;
+  writeJson(held, `${FIXTURE}/state.json`, state);
+  const none = await invoke(held, ['apply', '1000', '--gate', 'probe']);
+  assert.equal(none.code, 1);
+  assert.match(none.output, /ALL_ITEMS_HELD/);
+  commit(held, RECEIPT, `${FIXTURE}/state.json`);
+  assert.equal(
+    (await invoke(held, ['status', '1000'])).output,
+    `probe: stale (ITEMS_HELD); held: alpha, beta, gamma; branch: ${BRANCH}`,
+  );
+});
+
+// Review rounds 1-2 (plan 6171): either the adoptBranch or the parked handoff may be last
+// cycle's live branch. This cycle's branch descends from last cycle's merged tip, so it wins.
+test('from MAIN, the live branch that descends from the other named ones wins, in either order', async (t) => {
+  const NEW = 'worktree-1000-approval-cycle-2';
+  const OLD = 'worktree-1000-approval-cycle-1';
+  for (const [adopt, parked] of [
+    [OLD, NEW],
+    [NEW, OLD],
+  ]) {
+    const planBody = `${body().replace(`adoptBranch: ${BRANCH}`, `adoptBranch: ${adopt}`)}\n## Approval gate probe\n\nBranch: ${parked}\n`;
+    const repo = makeRepo({ branch: NEW, planBody });
+    t.after(repo.cleanup);
+    repo.g('push', '-q', 'origin', `master:refs/heads/${OLD}`);
+    repo.g('fetch', '-q', 'origin');
+    repo.g('checkout', '-q', 'master');
+    const status = await invoke(repo, ['status', '1000']);
+    assert.equal(status.code, 0, status.output);
+    assert.equal(status.output, `probe: approved; branch: ${NEW}`, `adopt ${adopt}`);
+  }
+});
+
+test('a branch deleted on origin is skipped even while its local tracking ref remains', async (t) => {
+  const NEW = 'worktree-1000-approval-cycle-2';
+  const GONE = 'worktree-1000-approval-gone';
+  // The stale branch is the parked one, which the old order read first.
+  const planBody = `${body().replace(`adoptBranch: ${BRANCH}`, `adoptBranch: ${NEW}`)}\n## Approval gate probe\n\nBranch: ${GONE}\n`;
+  const repo = makeRepo({ branch: NEW, planBody });
+  t.after(repo.cleanup);
+  // An unrelated line of history, so lineage cannot decide; only liveness can.
+  repo.g('checkout', '-q', '--orphan', GONE);
+  repo.g('commit', '-q', '--allow-empty', '-m', 'unrelated');
+  repo.g('push', '-q', 'origin', GONE);
+  const goneTip = repo.g('rev-parse', 'HEAD').trim();
+  repo.g('push', '-q', 'origin', `:refs/heads/${GONE}`);
+  // A delete push drops the local tracking ref too; another checkout would still hold it.
+  repo.g('update-ref', `refs/remotes/origin/${GONE}`, goneTip);
+  assert.ok(repo.g('rev-parse', `refs/remotes/origin/${GONE}`).trim());
+  repo.g('checkout', '-q', '-f', 'master');
+  const status = await invoke(repo, ['status', '1000']);
+  assert.equal(status.code, 0, status.output);
+  assert.equal(status.output, `probe: approved; branch: ${NEW}`);
+});
+
+// Review round 3 (plan 6171): branch choice edge cases.
+test('two live named branches with no lineage order stop as AMBIGUOUS_BRANCH, whatever adoptBranch says', async (t) => {
+  const NEW = 'worktree-1000-approval-cycle-2';
+  const OTHER = 'worktree-1000-approval-other';
+  const planBody = `${body().replace(`adoptBranch: ${BRANCH}`, `adoptBranch: ${OTHER}`)}\n## Approval gate probe\n\nBranch: ${NEW}\n`;
+  const repo = makeRepo({ branch: NEW, planBody });
+  t.after(repo.cleanup);
+  repo.g('checkout', '-q', '--orphan', OTHER);
+  repo.g('commit', '-q', '--allow-empty', '-m', 'unrelated');
+  repo.g('push', '-q', 'origin', OTHER);
+  repo.g('checkout', '-q', '-f', 'master');
+  const status = await invoke(repo, ['status', '1000']);
+  assert.equal(status.code, 1);
+  assert.match(
+    status.output,
+    /AMBIGUOUS_BRANCH: .*worktree-1000-approval-other.*worktree-1000-approval-cycle-2/,
+  );
+});
+
+test('status fetches a named branch that is live on origin but was never fetched here', async (t) => {
+  const NEW = 'worktree-1000-approval-cycle-2';
+  const planBody = `${body().replace(`adoptBranch: ${BRANCH}`, `adoptBranch: ${NEW}`)}`;
+  const repo = makeRepo({ branch: NEW, planBody });
+  t.after(repo.cleanup);
+  repo.g('checkout', '-q', 'master');
+  repo.g('update-ref', '-d', `refs/remotes/origin/${NEW}`);
+  const status = await invoke(repo, ['status', '1000']);
+  assert.equal(status.code, 0, status.output);
+  assert.equal(status.output, `probe: approved; branch: ${NEW}`);
+});
+
+test("a cloud drain's claude/drain-<id> checkout is the plan's own branch", async (t) => {
+  const DRAIN = 'claude/drain-1000-approval-cycle-2';
+  const OLD = 'worktree-1000-approval-cycle-1';
+  const planBody = `${body().replace(`adoptBranch: ${BRANCH}`, `adoptBranch: ${OLD}`)}`;
+  const repo = makeRepo({ branch: DRAIN, planBody });
+  t.after(repo.cleanup);
+  repo.g('push', '-q', 'origin', `master:refs/heads/${OLD}`);
+  const status = await invoke(repo, ['status', '1000']);
+  assert.equal(status.code, 0, status.output);
+  assert.equal(status.output, `probe: approved; branch: ${DRAIN}`);
 });

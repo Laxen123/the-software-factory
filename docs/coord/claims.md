@@ -9,7 +9,13 @@ authority every agent already talks to, so that exactly one of two racing agents
 including when the two agents are on entirely different machines with no shared memory, no shared
 filesystem, and no way to phone each other directly.
 
-Namespace details belong to [coord-refs.mjs](../../scripts/coord/coord-refs.mjs) (`CLAIM_PREFIX`, `LEGACY_CLAIM_PREFIX`, `claimRefCandidates`, `coordRefCandidates`). Read holder status with `node scripts/claim-plan.mjs status <id>`; raw ref existence cannot establish a held claim. The sections below explain why.
+The current lock lives at `refs/heads/coord/claims/<id>`. Namespace details belong to
+[coord-refs.mjs](../../scripts/coord/coord-refs.mjs) (`CLAIM_PREFIX`, `LEGACY_CLAIM_PREFIX`,
+`claimRefCandidates`, `coordRefCandidates`). Every push to a claim ref goes through one module,
+[ref-lease.mjs](../../scripts/coord/ref-lease.mjs) (plan 5741): acquire, release, the event chain
+and the batch claim live there, and nothing else writes a claim ref. Read holder status with
+`node scripts/claim-plan.mjs status <id>` (its `sha` field is the claim commit, `youAreHolder`
+says whether it is this session's). Raw ref existence cannot establish a held claim.
 
 ## The lock is a git ref, and the push is the mutex
 
@@ -79,18 +85,35 @@ as an initial race; live (non-tombstone) tip → refuse immediately, without eve
 since the outcome is already known. The mutex behaves identically whether an item has never been
 claimed or has been claimed-and-released a hundred times before.
 
+**A release names the claim it ends (plan 5741).** The release takes the claim commit the caller
+judged (`release-claim.mjs release <id> --expect-holder <claimSha>`) and writes the tombstone only
+while the ref still belongs to that claim. If someone re-claimed in between, the release reports the
+live holder and leaves it alone; it never reads a fresh holder and releases that one instead. The
+command's exit code says which: 0 released (or already unheld), 1 the release push failed, 2 a usage
+error, 3 the holder changed, 4 the claim belongs to another session and `--force` was not given.
+
+## Events ride on top of the claim
+
+A claim can carry more than "held by whom" (plan 5741). Later commits on the same ref, each a child
+of the one before, record typed events: `state` (ACTIVE, PAUSED or LANDING, with the time it last
+changed), `batch` (which batch the item belongs to) and `handoff` (a cloud hand-off). Each event
+commit names its claim and copies the holder lines, so a reader that only looks at the tip still sees
+who holds the item. The claim's identity is always the first claim commit, never the newest event:
+a release or an event write names that claim sha, and a release appends its tombstone on top of the
+newest event. Session state therefore lives on the claim, not beside it: a board's State column is
+rendered from the owners' claims, and a PAUSED or LANDING left by a dead holder ends with that
+holder's claim.
+
 ## All-or-nothing for a multi-item claim
 
 A worker that needs to claim several related items as one unit — because they are only meaningful
-worked together — does not claim them one at a time and hope. It attempts every ref in the bundle,
-and if any single one loses its race, every ref already won in that same attempt is released
-immediately before reporting failure. That guarantee holds **on the success path**: the bundle is
-acquire-then-compensate, not a true atomic multi-ref operation, because no single push can
-atomically claim several refs at once. A compensating release is itself an ordinary push and can
-fail — network trouble, a rejected write — leaving the bundle partially held: a leaked claim,
-resolved the same way any other leaked claim is, through the force-release escape hatch described
-further below. This is a known limit of building a lock out of per-ref pushes, not a gap specific to
-bundles.
+worked together — does not claim them one at a time and hope. Since plan 5741 it claims the whole
+bundle in **one atomic push** (`git push --atomic` over every member ref): either every ref moves or
+none does. Each member's claim records the bundle it belongs to, so the membership is read off the
+member claims; no separate membership file exists. If a push's status is lost, each ref is checked
+on the remote. Only a server that refuses atomic pushes falls back to the older shape, one ref at a
+time with every ref already won released before reporting failure; on that fallback a compensating
+release can itself fail and leave a leaked claim, resolved like any other leaked claim (below).
 
 ## Dead sessions: no liveness ping, so judge by staleness — carefully
 
@@ -108,14 +131,33 @@ A companion signal — a lightweight marker specifically for "is anything live o
 lets a reader distinguish "genuinely idle" from "a claim I just haven't refreshed my view of"
 without needing to interpret claim internals at all.
 
+## Interpreting an acquire result
+
+A session number is independent of the chat title. A matching title, board row, index entry or
+plan folder cannot prove that you own the claim. If the result names another host, fetch origin
+and surface the existing holder. A host mismatch alone never authorizes a takeover.
+
+Use full acquire for a real pickup. The `--lock-only` flag is for tests and dogfood. It skips the
+plan move, board projection and session entry, leaving no visible ACTIVE pickup in the plan lane.
+A full pickup makes the worked plan visible in `in-progress/` with ACTIVE claim state.
+
+For abandonment or landing, release the claim through the release tool. Use
+`node scripts/reconcile-board.mjs` for a read-only report of claim and board drift.
+
 ## The escape hatch for a leaked claim
 
 A claim left behind by a crashed or abandoned session is freed by an explicit, separate
-**force-release** operation — never automatically. The force path exists precisely because age and
-machine-identity heuristics cannot reliably distinguish "dead" from "just slow," so the actual
-judgment — "I have confirmed the holder is gone" — is deliberately left outside the tool's reach, as
-an operator decision rather than a mechanical sweep. A scheduled sweep may _surface_ a long-held
-claim as worth a human look; it must never decide on its own that the human's answer would be yes.
+**force-release** operation. The force path exists precisely because age and machine-identity
+heuristics cannot reliably distinguish "dead" from "just slow," so for a human taking over a holder
+that may still be alive, the judgment — "I have confirmed the holder is gone" — stays an operator
+decision rather than a mechanical sweep.
+
+One exception (plan 5741 ruling R2, narrowing plan 1957 for this tool only): the dead-claim reaper
+may release a claim on its own dead-holder verdict. It keeps every liveness check it already had,
+still refuses a claim that is LANDING, at the merge-queue head or PAUSED, and releases only the exact
+claim sha it judged (`--force --expect-holder <claimSha>`). If anyone re-claimed after the verdict,
+the release fails and the live claim stays. Any other scheduled sweep may only _surface_ a long-held
+claim as worth a human look.
 
 ## Releasing a claim never strands the work
 

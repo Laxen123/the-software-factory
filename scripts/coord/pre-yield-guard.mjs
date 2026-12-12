@@ -16,6 +16,32 @@ export function isDirty(porcelain) {
     .split('\n')
     .some((line) => line.trim());
 }
+/**
+ * The dirt records of `git status --porcelain=v1 -z --no-renames --untracked-files=all`.
+ * -z avoids quoted paths, embedded newlines and rename-arrow ambiguity. No rename detection
+ * means both paths are reported.
+ *
+ * Plan 6928: `--untracked-files=all` cannot use the index's untracked cache (it is kept for
+ * the default `normal` mode), so on MAIN it walked the whole tree: 18.4 s median, 23.5 s max,
+ * n=7, against 1.0 s for `normal` (2026-11-29, core.fsmonitor + feature.manyfiles). The two
+ * modes differ in one way only: `normal` folds a directory holding untracked files into one
+ * `dir/` record. So `normal` runs first, and the `all` listing runs only when a record ends
+ * in `/`; otherwise the two listings are the same records in the same order.
+ */
+export function statusRecords(mainDir) {
+  const read = (mode) =>
+    String(
+      git(
+        mainDir,
+        ['status', '--porcelain=v1', '-z', '--no-renames', `--untracked-files=${mode}`],
+        { env: { GIT_OPTIONAL_LOCKS: '0' } },
+      ) ?? '',
+    )
+      .split('\0')
+      .filter(Boolean);
+  const records = read('normal');
+  return records.some((r) => r.endsWith('/')) ? read('all') : records;
+}
 export function guard(
   mainDir,
   {
@@ -27,11 +53,7 @@ export function guard(
   } = {},
 ) {
   if (!isMainCheckout(mainDir)) return { protected: false, dirty: false, skipped: 'worktree' };
-  const read = (args) => String(git(mainDir, args, { env: { GIT_OPTIONAL_LOCKS: '0' } }) ?? '');
-  // -z avoids quoted paths, embedded newlines and rename-arrow ambiguity. No rename detection means both paths are reported.
-  const records = read(['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all'])
-    .split('\0')
-    .filter(Boolean);
+  const records = statusRecords(mainDir);
   const isProjection = frozenProjectionFilter(ioFromDir(mainDir));
   const paths = records
     .map((line) => line.slice(3))

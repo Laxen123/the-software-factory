@@ -1,3 +1,4 @@
+// @ts-check
 // scripts/coord/land/deps.mjs — plan 3961 T3.0: the land spine's dependency container.
 //
 // WHY THIS EXISTS. A core module under scripts/coord/land/ may import only scripts/coord/** and
@@ -22,8 +23,9 @@
 //
 // TWO LEVELS OF CHECKING, DELIBERATELY SPLIT.
 //   - `bindLandDeps` checks GROUPS by name only — every group named in LAND_DEPS_GROUPS must be
-//     present and be an object. It does NOT check members: at T3.0 nothing read a group's members
-//     yet, so the member list was not knowable here.
+//     present. It does NOT check members: at T3.0 nothing read a group's members yet, so the
+//     member list was not knowable here. plan 5740: the group SHAPE (an object) is the
+//     `LandDepsGroups` typedef below, checked by the typecheck, no longer re-checked at bind.
 //   - `requireDeps` checks MEMBERS — the same silent-skip discipline as `requireSpine` in
 //     scripts/project/land-gates.mjs (a dependency that is absent must fail loudly at the point a
 //     module first needs it, never as a quiet `undefined`). Plan 4066 task 0 gave it its
@@ -84,20 +86,38 @@ export const LAND_DEPS_GROUPS = Object.freeze([
   'spine',
 ]);
 
+/**
+ * The bound container: every LAND_DEPS_GROUPS name to its group, plus any project-private group
+ * a plugin adds (this repo's `projectDry`, scripts/project/land-plugin.mjs `projectDryGroup`).
+ * Groups are open records, except `dry`, typed from dry-adapters.mjs: each reading module's
+ * CONTAINER_READS manifest names the members it reads, and container-manifest.mjs asserts them
+ * once at boot (plan 4066).
+ * @typedef {Record<(typeof LAND_DEPS_GROUPS)[number], Record<string, any>> & Record<string, Record<string, any>> & { dry: ReturnType<typeof import('./dry-adapters.mjs').dryGroup> }} LandDeps
+ */
+/**
+ * The core's own groups as the command file passes them to `withProjectGroups`.
+ * @typedef {Record<string, Record<string, any>>} LandDepsGroups
+ */
+
+/** @type {Readonly<LandDeps> | null} */
 let container = null;
 
 /**
  * Bind the land dependency container. Boot-time state: called exactly once, from
  * done-worktree.mjs, after its own consts are defined and before its entrypoint guard runs.
  *
- * Refuses: a second bind (the container is boot-time state, not something later code re-wires); a
- * non-object argument; a MISSING or non-object group, by name — every missing/invalid group is
- * named in ONE message, not just the first, so a bind fixed one group at a time never has to be
- * re-run to discover the next.
+ * Refuses: a second bind (the container is boot-time state, not something later code re-wires);
+ * and a MISSING group, by name — every missing group is named in ONE message, not just the
+ * first, so a bind fixed one group at a time never has to be re-run to discover the next. plan
+ * 5740: the argument's and each group's object shape is the typedef, no longer re-checked here.
  *
  * Freezes the container and each group before returning it, so nothing downstream can mutate the
  * wiring after boot. Groups beyond LAND_DEPS_GROUPS — a project plugin's private groups (see
  * withProjectGroups below) — are optional, but get the same shape check and the same freeze.
+ */
+/**
+ * @param {LandDepsGroups} deps
+ * @returns {Readonly<LandDeps>}
  */
 export function bindLandDeps(deps) {
   if (container) {
@@ -105,23 +125,12 @@ export function bindLandDeps(deps) {
       'deps.mjs: bindLandDeps() already bound — the land deps container is boot-time state, not re-bindable',
     );
   }
-  if (deps === null || typeof deps !== 'object' || Array.isArray(deps)) {
-    throw new Error(
-      `deps.mjs: bindLandDeps() needs a plain object of dependency groups — got ${Array.isArray(deps) ? 'an array' : typeof deps}`,
-    );
-  }
   const groupNames = [...new Set([...LAND_DEPS_GROUPS, ...Object.keys(deps)])];
-  const bad = [];
-  for (const name of groupNames) {
-    const group = deps[name];
-    if (group === undefined) {
-      bad.push(`${name} (missing)`);
-    } else if (group === null || typeof group !== 'object' || Array.isArray(group)) {
-      bad.push(`${name} (${Array.isArray(group) ? 'an array' : typeof group}, not an object)`);
-    }
-  }
-  if (bad.length) {
-    throw new Error(`deps.mjs: bindLandDeps() refused — bad group(s): ${bad.join(', ')}`);
+  const missing = groupNames.filter((name) => deps[name] === undefined);
+  if (missing.length) {
+    throw new Error(
+      `deps.mjs: bindLandDeps() refused — bad group(s): ${missing.map((n) => `${n} (missing)`).join(', ')}`,
+    );
   }
   for (const name of groupNames) {
     try {
@@ -136,11 +145,15 @@ export function bindLandDeps(deps) {
       // left for this freeze to enforce, so a refusal here is not a bind failure.
     }
   }
-  container = Object.freeze({ ...deps });
+  container = /** @type {Readonly<LandDeps>} */ (Object.freeze({ ...deps }));
   return container;
 }
 
-/** The frozen container. Throws if nothing has bound one yet (see bindLandDeps's call site in done-worktree.mjs). */
+/**
+ * The frozen container. Throws if nothing has bound one yet (see bindLandDeps's call site in
+ * done-worktree.mjs).
+ * @returns {Readonly<LandDeps>}
+ */
 export function landDeps() {
   if (!container) {
     throw new Error(
@@ -167,12 +180,15 @@ export function landDeps() {
  * the reads its source actually makes, so this function's guarantee stays real as those modules
  * change.
  */
+/**
+ * plan 5740: thinned to the member check; the group's object shape is the `LandDeps` typedef.
+ * @template {Record<string, any>} G
+ * @param {G} group
+ * @param {readonly string[]} names
+ * @param {string} where
+ * @returns {G}
+ */
 export function requireDeps(group, names, where) {
-  if (group === null || typeof group !== 'object' || Array.isArray(group)) {
-    throw new Error(
-      `deps.mjs: requireDeps() for ${where} needs a dependency group (a plain object) — got ${Array.isArray(group) ? 'an array' : typeof group}`,
-    );
-  }
   const missing = names.filter((name) => group[name] === undefined);
   if (missing.length) {
     const has = Object.keys(group);
@@ -229,9 +245,9 @@ export const PROJECT_SPINE_DEFAULTS = Object.freeze({
   // plan 4502 S1: the land delivery fact close-out records on an archived plan. No project layer
   // → no fact (null), which is the legacy meaning (the archive counts as shipped), never a guess.
   landDeliveryFact: () => null,
+  // plan 5897: advisory preflight warning text for a plan whose delivery fact is likely wrong; no project layer -> none.
+  seedPhaseAdvisory: () => null,
 });
-
-const isPlainGroup = (g) => g !== null && typeof g === 'object' && !Array.isArray(g);
 
 /**
  * Merge a project plugin's `containerGroups` (or `null` — no project layer) over the core
@@ -242,22 +258,22 @@ const isPlainGroup = (g) => g !== null && typeof g === 'object' && !Array.isArra
  * neither declares nor binds), which passes through as-is.
  *
  * Refuses, by name: a plugin group that would REPLACE a group the core binds (a LAND_DEPS_GROUPS
- * name without a project default, or any name the command file's own groups carry); a plugin
- * group that is not a plain object; a project `spine` member without a core default here (every
+ * name without a project default, or any name the command file's own groups carry); a project
+ * `spine` member without a core default here (every
  * project-suppliable member must have one, or the plugin-absent boot would miss it); and a core
  * group set that itself owns a project-suppliable group or `spine` member (one owner per name —
  * otherwise which side wins would depend on spread order).
+ *
+ * plan 5740: the object-shape refusals (core groups, the plugin's containerGroups, each plugin
+ * group) are the `LandDepsGroups` typedef now; a plugin's result keys are checked once at the
+ * plugin boundary (registry.mjs `checkPluginModule`).
+ *
+ * @param {LandDepsGroups} coreGroups
+ * @param {LandDepsGroups | null} [projectGroups]
+ * @returns {LandDepsGroups}
  */
 export function withProjectGroups(coreGroups, projectGroups = null) {
-  if (!isPlainGroup(coreGroups)) {
-    throw new Error('deps.mjs: withProjectGroups() needs the core groups object');
-  }
   const raw = projectGroups ?? {};
-  if (!isPlainGroup(raw)) {
-    throw new Error(
-      `deps.mjs: a project plugin's containerGroups must be a plain object — got ${Array.isArray(raw) ? 'an array' : typeof raw}`,
-    );
-  }
   // Only the plugin's OWN groups count. Copying them onto a null-prototype object once, here,
   // makes every read below own-only by construction, so nothing inherited — a `spine` or a
   // project-supplied group on the plugin object's prototype, or an Object.prototype name — can
@@ -274,13 +290,6 @@ export function withProjectGroups(coreGroups, projectGroups = null) {
       `deps.mjs: a project plugin never replaces a core group — refused ${replacing.join(', ')} ` +
         `(a plugin supplies ${Object.keys(PROJECT_GROUP_DEFAULTS).join(', ')}, spine members with a ` +
         `PROJECT_SPINE_DEFAULTS entry, or a project-private group under a name the core does not bind)`,
-    );
-  }
-  const notObjects = Object.keys(project).filter((k) => !isPlainGroup(project[k]));
-  if (notObjects.length) {
-    throw new Error(
-      `deps.mjs: a project plugin's container group(s) ${notObjects.join(', ')} must each be a ` +
-        `plain object`,
     );
   }
   // A group name becomes a property of the merged container, and an object spread or assignment

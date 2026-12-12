@@ -1,17 +1,14 @@
 EXIT 0
 --- stdout ---
-DRY git -C <dry:demo-slug> diff --name-only -z --no-renames origin/master...HEAD
-DRY git -C <dry:demo-slug> rev-parse HEAD
-DRY git -C <main> fetch origin master worktree-demo-slug
+DRY git -C <main> fetch --quiet origin +refs/heads/master:refs/remotes/origin/master +refs/heads/worktree-demo-slug:refs/remotes/origin/worktree-demo-slug
 done-worktree: merge test clean — worktree-demo-slug merges onto origin/master with no conflict.
 DRY node scripts/landing-queue.mjs enqueue demo-slug --lane free --host <host> --session <session>
 DRY node scripts/landing-queue.mjs status demo-slug --json
 DRY node scripts/landing-queue.mjs heartbeat demo-slug --progress
-DRY git -C <dry:demo-slug> rev-parse HEAD
 DRY git -C <ephemeral:worktree-demo-slug> merge --no-ff origin/worktree-demo-slug -m Merge worktree-demo-slug: done demo-slug
 DRY close-out overlay: archive/repark + board + session + INDEX sealed into merge tree
 DRY git -C <ephemeral:worktree-demo-slug> push origin HEAD:master
-DRY node scripts/release-claim.mjs release <id> --force
+DRY node scripts/release-claim.mjs release <id> --force --expect-holder <claimSha>
 DRY node scripts/landing-queue.mjs dequeue demo-slug
 DRY pwsh -NoProfile -Command <<kill procs under <dry:demo-slug>>>
 DRY pwsh -NoProfile -File <home>/.claude/scripts/reclaim-worktree-memory.ps1 -WorktreePath <dry:demo-slug> -Apply

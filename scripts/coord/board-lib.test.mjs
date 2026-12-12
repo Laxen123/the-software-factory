@@ -19,7 +19,6 @@ test('plan references retain category paths, dated names and multiple members', 
 import {
   extractPlanRefs,
   splitBoard,
-  intentClaimIds,
   boardSessionMetadata,
   formatBoardRows,
   findRowLineIndex,
@@ -29,9 +28,8 @@ import {
   upsertRow,
   removeRow,
   removeRows,
-  landingRows,
-  stampLanding,
-  landingInfo,
+  formatLandingHeldLine,
+  parseLandingHeldLine,
   rowSlugsForPlanIdLines,
   rowKeysForPlan,
   rowsForPlanId,
@@ -69,38 +67,6 @@ test('splitBoard returns head/body/tail around sentinels', () => {
 
 test('splitBoard throws when sentinels missing', () => {
   assert.throws(() => splitBoard('no sentinels here'), /sentinels/);
-});
-
-test('landingRows matches only the State column, not "🟢 LANDING" in resume prose', () => {
-  const { body } = splitBoard(SAMPLE);
-  // No real LANDING row in SAMPLE → empty.
-  assert.deepEqual(landingRows(body), []);
-
-  // A row whose RESUME prose mentions the mutex must NOT count as held (the
-  // exact false-positive that deadlocked plan 230's auto-recheck).
-  const proseOnly = SAMPLE.replace(
-    '| beta | `bbb2222` | ⏸ PAUSED | `waiting-trip/101-Other-y.md` · session 6 · host=`H` | 2026-05-27 | resume when Z |',
-    '| beta | `bbb2222` | 🔄 ACTIVE | `in-progress/101-Other-y.md` · session 6 · host=`H` | 2026-05-27 | QUEUED behind alpha 🟢 LANDING mutex |',
-  );
-  assert.deepEqual(
-    landingRows(splitBoard(proseOnly).body),
-    [],
-    'prose mention is not a held mutex',
-  );
-
-  // A genuine LANDING state IS detected, and `except` filters the own row out.
-  const realLanding = SAMPLE.replace(
-    '| alpha | `aaa1111` | 🔄 ACTIVE |',
-    '| alpha | `aaa1111` | 🟢 LANDING |',
-  );
-  const held = landingRows(splitBoard(realLanding).body);
-  assert.equal(held.length, 1);
-  assert.match(held[0], /\| alpha \|/);
-  assert.deepEqual(
-    landingRows(splitBoard(realLanding).body, 'alpha'),
-    [],
-    'except excludes own row',
-  );
 });
 
 test('findRowLineIndex locates a row by slug (cell 0), ignoring header/separator', () => {
@@ -225,83 +191,59 @@ test('removeRows: a duplicate slug in the request is removed once, then reported
   assert.equal(content.includes('| alpha |'), false);
 });
 
-// ── LANDING claim-time stamp (plan 236 Task 1) ──────────────────────────────
+// ── plan 5741 task 4: the `board.mjs landing-held` line grammar ─────────────────────────────
+// The LANDING state lives on the plan claims; `landing-held` prints one line per LANDING plan and
+// queue-drain's reaper parses it back with the same module, so the two must round-trip.
 
-test('stampLanding sets state EXACTLY to LANDING and stamps the touched cell', () => {
-  const out = stampLanding(SAMPLE, 'alpha', '2026-05-30T10:00:00.000Z');
-  const row = out.split('\n').find((l) => l.startsWith('| alpha |'));
-  const cells = row
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split('|')
-    .map((c) => c.trim());
-  assert.equal(cells[2], '🟢 LANDING'); // state stays column-exact for landingRows
-  assert.match(cells[4], /landing@2026-05-30T10:00:00\.000Z/);
-  // landingRows still detects it (exact column match, no breakage)
-  assert.equal(landingRows(splitBoard(out).body).length, 1);
+test('formatLandingHeldLine renders the claim fields, with - for a missing plan or batch', () => {
+  assert.equal(
+    formatLandingHeldLine(
+      {
+        planId: '5741',
+        stateAt: '2026-11-07T10:00:00.000Z',
+        claimSha: 'abc123',
+        batch: 'batch-2026-11-07-coord',
+      },
+      '5741-Coord-ref-lease',
+    ),
+    '5741 LANDING since 2026-11-07T10:00:00.000Z claim=abc123 plan=5741-Coord-ref-lease batch=batch-2026-11-07-coord',
+  );
+  assert.equal(
+    formatLandingHeldLine({ planId: '42', stateAt: null, claimSha: 'def456', batch: null }, null),
+    '42 LANDING since unknown claim=def456 plan=- batch=-',
+  );
 });
 
-test('stampLanding is idempotent — re-stamping replaces, never duplicates', () => {
-  const once = stampLanding(SAMPLE, 'alpha', '2026-05-30T10:00:00.000Z');
-  const twice = stampLanding(once, 'alpha', '2026-05-30T11:30:00.000Z');
-  const row = twice.split('\n').find((l) => l.startsWith('| alpha |'));
-  assert.equal((row.match(/landing@/g) || []).length, 1);
-  assert.match(row, /landing@2026-05-30T11:30:00\.000Z/);
-});
-
-test('stampLanding throws on unknown slug', () => {
-  assert.throws(() => stampLanding(SAMPLE, 'ghost', '2026-05-30T10:00:00.000Z'), /not found/);
-});
-
-test('stampLanding: F-018 — { tolerateAbsent: true } is an idempotent no-op on an unknown slug', () => {
-  const out = stampLanding(SAMPLE, 'ghost', '2026-05-30T10:00:00.000Z', { tolerateAbsent: true });
-  assert.equal(out, SAMPLE, 'content is byte-identical when the row does not exist');
-});
-
-test('landingInfo: non-LANDING (or absent) row → landing:false', () => {
-  assert.deepEqual(landingInfo(SAMPLE, 'alpha', 0), { landing: false, iso: null, ageMin: null });
-  assert.deepEqual(landingInfo(SAMPLE, 'ghost', 0), { landing: false, iso: null, ageMin: null });
-});
-
-test('landingInfo: stamped LANDING row → ageMin computed from injected now', () => {
-  const stamped = stampLanding(SAMPLE, 'alpha', '2026-05-30T10:00:00.000Z');
-  const now = Date.parse('2026-05-30T10:42:00.000Z'); // 42 min later
-  const info = landingInfo(stamped, 'alpha', now);
-  assert.equal(info.landing, true);
-  assert.equal(info.iso, '2026-05-30T10:00:00.000Z');
-  assert.equal(info.ageMin, 42);
-});
-
-test('landingInfo: LANDING with no stamp → ageMin null (caller treats as stale)', () => {
-  const landing = setRowState(SAMPLE, 'alpha', '🟢 LANDING'); // no landing@ token
-  const info = landingInfo(landing, 'alpha', Date.parse('2026-05-30T10:00:00.000Z'));
-  assert.deepEqual(info, { landing: true, iso: null, ageMin: null });
-});
-
-test('landingInfo: ageMin never negative (clock skew clamps to 0)', () => {
-  const stamped = stampLanding(SAMPLE, 'alpha', '2026-05-30T10:00:00.000Z');
-  const before = Date.parse('2026-05-30T09:55:00.000Z'); // now < stamp
-  assert.equal(landingInfo(stamped, 'alpha', before).ageMin, 0);
-});
-
-// plan 3443: landingInfo reads the stamp from cell 4 ONLY (`stampLanding`'s own write target),
-// never by scanning the whole row — the same correction review Fix 5 made to this scrape's twin
-// in the reaper (queue-drain's landingIsoFromRow).
-//
-// The shadowing is ORDER-dependent, which is why this test seeds cell 3 and not the resume
-// cell: a whole-line `/landing@(\S+)/` takes the FIRST match in the row, and cells 0-4 are laid
-// out `slug | tip | state | plan/claim | last-touched`, so the real cell-4 stamp already wins
-// against anything in the RESUME cell (cell 5) — a resume-seeded case passes both before and
-// after the fix and proves nothing. Only a token in a cell BEFORE cell 4 actually shadows it.
-test('landingInfo: a landing@ token in an EARLIER cell never shadows the real cell-4 stamp', () => {
-  const stamped = stampLanding(SAMPLE, 'alpha', '2026-05-30T10:00:00.000Z');
-  const shadowed = updateRow(stamped, 'alpha', {
-    planClaim: 'in-progress/alpha.md · resumed after landing@2026-05-30T08:00:00.000Z',
+test('parseLandingHeldLine round-trips formatLandingHeldLine (unknown / - read back as null)', () => {
+  const full = {
+    planId: '5741',
+    stateAt: '2026-11-07T10:00:00.000Z',
+    claimSha: 'abc123',
+    batch: 'batch-2026-11-07-coord',
+  };
+  assert.deepEqual(parseLandingHeldLine(formatLandingHeldLine(full, '5741-Coord-ref-lease')), {
+    ...full,
+    planSlug: '5741-Coord-ref-lease',
   });
-  const now = Date.parse('2026-05-30T10:42:00.000Z'); // 42 min after the REAL stamp
-  const info = landingInfo(shadowed, 'alpha', now);
-  assert.equal(info.iso, '2026-05-30T10:00:00.000Z', 'reads cell 4, not the earlier claim cell');
-  assert.equal(info.ageMin, 42, 'a shadowed read would report 162m from the cell-3 token');
+  assert.deepEqual(
+    parseLandingHeldLine(
+      `  ${formatLandingHeldLine({ planId: '42', stateAt: undefined, claimSha: 'def456' }, '')}  `,
+    ),
+    { planId: '42', stateAt: null, claimSha: 'def456', planSlug: null, batch: null },
+  );
+});
+
+test('parseLandingHeldLine rejects anything that is not one landing-held line', () => {
+  for (const line of [
+    '',
+    'no LANDING plan',
+    '| 5741-Coord-x | `a` | 🟢 LANDING | p | t | r |',
+    '5741 LANDING since 2026-11-07T10:00:00.000Z claim=abc plan=x',
+    'abc LANDING since unknown claim=abc plan=- batch=-',
+    '5741 LANDING since unknown claim=abc plan=- batch=- extra',
+  ]) {
+    assert.equal(parseLandingHeldLine(line), null, `rejects ${JSON.stringify(line)}`);
+  }
 });
 
 // ── plan 1801: rowSlugsForPlanIdLines — locate a plan's board row by its STABLE plan id, so a
@@ -650,7 +592,7 @@ test('landingRowReapVerdict: stale=true when all three conditions hold', () => {
     branchProgressed: false,
   });
   assert.equal(v.stale, true);
-  assert.match(v.reason, /stale 🟢 LANDING row/);
+  assert.match(v.reason, /stale 🟢 LANDING claim/);
 });
 
 test('landingRowReapVerdict: stale=true when the queue entry is present but its heartbeat is stale', () => {
@@ -676,7 +618,7 @@ test('landingRowReapVerdict: NEVER stale when queueHeartbeatFresh === true — t
   assert.match(v.reason, /FRESH/);
 });
 
-test('landingRowReapVerdict: NEVER stale when the landing@ stamp is absent', () => {
+test("landingRowReapVerdict: NEVER stale when the claim's LANDING time (stateAt) is absent", () => {
   const v = landingRowReapVerdict({
     landingIso: null,
     nowMs: REAP_NOW_ANCIENT,
@@ -688,7 +630,7 @@ test('landingRowReapVerdict: NEVER stale when the landing@ stamp is absent', () 
   assert.match(v.reason, /cannot prove staleness/);
 });
 
-test('landingRowReapVerdict: NEVER stale when the landing@ stamp is unparseable', () => {
+test("landingRowReapVerdict: NEVER stale when the claim's LANDING time (stateAt) is unparseable", () => {
   const v = landingRowReapVerdict({
     landingIso: 'not-a-real-timestamp',
     nowMs: REAP_NOW_ANCIENT,
@@ -791,13 +733,17 @@ test('landingRowReapVerdict: staleMin is overridable and the boundary moves with
   assert.equal(custom.stale, true, '10m old with staleMin:5 is past threshold');
 });
 
-test('session metadata replay preserves untouched sibling identity and explicit pause/landing intent', () => {
+test('session metadata replay preserves untouched sibling identity (the row stores no session state, plan 5741)', () => {
   const original =
     '<!-- BOARD-START -->\n| Worktree | Branch tip | State | Plan / claim | Last touched | Resume |\n|---|---|---|---|---|---|\n| one | tip | ⏸ PAUSED | host=`alpha` | day | resume |\n| two | tip | 🟢 LANDING | batch=`batch-a` | day landing@2026-10-28T01:00:00Z | keep |\n<!-- BOARD-END -->';
   const imported = boardSessionMetadata(original);
-  assert.equal(imported.one.paused, true);
   assert.equal(imported.one.host, 'alpha');
-  assert.equal(imported.two.landingAt, '2026-10-28T01:00:00Z');
+  // plan 5741 task 4: PAUSED / LANDING live on the claim now, so the metadata carries no
+  // paused / landing / landingAt keys read off the State cell or a landing@ token.
+  for (const key of ['paused', 'landing', 'landingAt']) {
+    assert.equal(key in imported.one, false, `no ${key} key on row one`);
+    assert.equal(key in imported.two, false, `no ${key} key on row two`);
+  }
   const updated = updateRow(original, 'one', { resume: 'new' });
   const replayed = boardSessionMetadata(updated, imported, { before: original, owner: 'owner-a' });
   assert.deepEqual(replayed.two, imported.two);
@@ -811,80 +757,21 @@ test('session metadata replay preserves untouched sibling identity and explicit 
   );
 });
 
-test('PAUSED binds live claim commits; retries use pinned input and other states strip it', () => {
-  const intentClaims = new Map([
-    ['123', 'abc'],
-    ['456', 'def'],
-  ]);
+// plan 5741 task 4: the PAUSED intent stamp is gone with the row's session state. A row write
+// never adds one, and a legacy stamp on an old row is inert prose the writers leave alone.
+test('row writes stamp no PAUSED intent; a legacy intent-claim comment is left untouched', () => {
   const base = updateRow(SAMPLE, 'alpha', {
     planClaim: '`in-progress/123-Test-One.md` `in-progress/456-Test-Two.md`',
   });
-  const write = (text) => setRowState(text, 'alpha', '⏸ PAUSED', { intentClaims });
-  const paused = write(base);
-  assert.match(paused, /<!-- intent-claim:123=abc,456=def -->/);
+  assert.doesNotMatch(setRowState(base, 'alpha', '⏸ PAUSED'), /intent-claim/);
+  assert.doesNotMatch(updateRow(base, 'alpha', { state: '⏸ PAUSED' }), /intent-claim/);
+  assert.doesNotMatch(updateRows(base, ['alpha'], { state: '⏸ PAUSED' }).content, /intent-claim/);
+  const legacy = updateRow(SAMPLE, 'beta', {
+    planClaim: '`waiting-trip/101-Other-y.md` <!-- intent-claim:101=abc -->',
+  });
   assert.match(
-    write(updateRow(base, 'beta', { resume: 'fresh base' })),
-    /intent-claim:123=abc,456=def/,
+    updateRow(legacy, 'beta', { resume: 'new resume' }),
+    /`waiting-trip\/101-Other-y.md` <!-- intent-claim:101=abc --> \| 2026-05-27 \| new resume \|/,
   );
-  assert.match(
-    updateRow(paused, 'alpha', { planClaim: 'new plan reference' }),
-    /new plan reference <!-- intent-claim:123=abc,456=def -->/,
-  );
-  assert.doesNotMatch(setRowState(paused, 'alpha', '🔄 ACTIVE'), /intent-claim:/);
-  assert.doesNotMatch(
-    setRowState(paused, 'alpha', '🟢 LANDING', { intentClaims }),
-    /intent-claim:/,
-  );
-  assert.match(
-    setRowState(base, 'alpha', '⏸ PAUSED', { intentClaims: new Map() }),
-    /intent-claim:123=none,456=none/,
-  );
-});
-
-test('faulted planClaim-only update stamps unknown on markerless PAUSED and retains prior markers', () => {
-  for (const update of [
-    (text, fields, opts) => updateRow(text, 'beta', fields, opts),
-    (text, fields, opts) => updateRows(text, ['beta'], fields, opts).content,
-  ]) {
-    const opts = { intentClaims: { fault: true } };
-    const fields = { planClaim: '`in-progress/101-Other-y.md`' };
-    assert.match(
-      update(SAMPLE, fields, opts),
-      /`in-progress\/101-Other-y.md` <!-- intent-claim:\? -->/,
-    );
-    const prior = setRowState(SAMPLE, 'beta', '⏸ PAUSED', {
-      intentClaims: new Map([['101', 'abc']]),
-    });
-    assert.match(update(prior, fields, opts), /<!-- intent-claim:101=abc -->/);
-    assert.doesNotMatch(update(prior, fields, opts), /intent-claim:\?/);
-  }
-});
-
-test('F2: planClaim-only update keeps claim A with healthy claim B', () => {
-  for (const update of [
-    (text, fields, opts) => updateRow(text, 'beta', fields, opts),
-    (text, fields, opts) => updateRows(text, ['beta'], fields, opts).content,
-  ]) {
-    const fields = { planClaim: '`in-progress/101-Other-y.md`' };
-    const prior = setRowState(SAMPLE, 'beta', '⏸ PAUSED', {
-      intentClaims: new Map([['101', 'claimA']]),
-    });
-    const opts = { intentClaims: new Map([['101', 'claimB']]) };
-    assert.match(update(prior, fields, opts), /intent-claim:101=claimA/);
-    assert.doesNotMatch(update(SAMPLE, fields, opts), /intent-claim:/);
-  }
-});
-
-test('intentClaimIds shares sorted unique writer ids and ignores old intent markers', () => {
-  const cells = [
-    '003-Coord-row',
-    'tip',
-    '⏸ PAUSED',
-    '`archive/024-Missing.md` `archive/001-2026-05-21-something.md` ' +
-      '`in-progress/024-Duplicate.md` `2026-05-21-legacy.md` ' +
-      '<!-- intent-claim:999-Fake.md=old -->',
-  ];
-  const before = [...cells];
-  assert.deepEqual(intentClaimIds(cells), ['001', '003', '024']);
-  assert.deepEqual(cells, before);
+  assert.match(setRowState(legacy, 'beta', '🔄 ACTIVE'), /<!-- intent-claim:101=abc -->/);
 });

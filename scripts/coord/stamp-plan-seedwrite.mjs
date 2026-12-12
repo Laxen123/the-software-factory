@@ -25,10 +25,14 @@
 //   node scripts/coord/stamp-plan-seedwrite.mjs           # apply: write the changed plans
 //   node scripts/coord/stamp-plan-seedwrite.mjs --check    # report GENUINE drift (banner≠mirror);
 //                                                     # merely-unstamped plans are info, not a failure
+//   node scripts/coord/stamp-plan-seedwrite.mjs --help     # usage, exit 0 (writes nothing)
+// Any other flag or argument prints the error and usage and exits 2 before anything is read
+// or written (plan 6874).
 //
 // Exit codes:  0 clean / stamped / only-unstamped · 1 genuine drift in --check · 2 error.
 
 import { currentPlanIo, planStoreWrite } from './plan-store-ref.mjs';
+import { parseFlags } from './parse-flags.mjs';
 import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { repoRootFrom } from './scripts-anchor.mjs';
@@ -112,11 +116,28 @@ function activeEntries(io) {
     .map((path) => ({ path, content: io.read(path) }));
 }
 
+const USAGE = 'stamp-plan-seedwrite.mjs [--check]';
+
 export function main(
   argv = process.argv.slice(2),
   { repoDir = REPO_ROOT, readIo = currentPlanIo, publish = planStoreWrite } = {},
 ) {
-  const check = argv.includes('--check');
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(`usage: ${USAGE}`);
+    return 0;
+  }
+  let parsed;
+  try {
+    parsed = parseFlags(argv, {
+      label: 'stamp-plan-seedwrite',
+      boolean: ['check'],
+      strict: { positionals: { min: 0, max: 0 }, usage: USAGE },
+    });
+  } catch (e) {
+    console.error(e.message);
+    return 2;
+  }
+  const check = parsed.flags.check === true;
   let entries;
   try {
     entries = check ? activeEntries(readIo(repoDir)) : [];

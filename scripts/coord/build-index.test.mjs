@@ -278,6 +278,8 @@ import { join, dirname } from 'node:path';
 import {
   regenerateIndex as storedRegenerateIndex,
   regenerateIndexContent,
+  refreshedIndexText,
+  isSpecPath,
   renderIndexContent,
   main as storedMain,
 } from './build-index.mjs';
@@ -389,6 +391,52 @@ test('5400: the tree reader ignores working-tree edits; overlayIo equals committ
   } finally {
     r.cleanup();
   }
+});
+
+test('refreshedIndexText returns null for a tree without an index', () => {
+  const r = indexRepo();
+  try {
+    r.g('rm', 'docs/INDEX.md');
+    r.g('commit', '-qm', 'remove index');
+    assert.equal(refreshedIndexText(ioFromReader(treeReaderAt(r.dir, 'HEAD'))), null);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('refreshedIndexText returns null for a current index', () => {
+  const r = indexRepo();
+  try {
+    r.put('docs/INDEX.md', regenerateIndex(r.dir));
+    r.g('commit', '-qam', 'refresh index');
+    assert.equal(refreshedIndexText(ioFromReader(treeReaderAt(r.dir, 'HEAD'))), null);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('refreshedIndexText adds only the pending spec bullet', () => {
+  const r = indexRepo();
+  try {
+    r.put('docs/INDEX.md', regenerateIndex(r.dir));
+    r.g('commit', '-qam', 'refresh index');
+    const tree = ioFromReader(treeReaderAt(r.dir, 'HEAD'));
+    const pending = overlayIo(tree, { 'docs/superpowers/specs/widget.md': '# Widget design\n' });
+    const next = refreshedIndexText(pending);
+    const bullet = '- `widget.md` — Widget design\n';
+    assert.ok(next.includes(bullet));
+    assert.equal(next.replace(bullet, ''), tree.read('docs/INDEX.md'));
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('isSpecPath selects Markdown throughout the spec directory', () => {
+  assert.equal(isSpecPath('docs/superpowers/specs/a.md'), true);
+  assert.equal(isSpecPath('docs/superpowers/specs/archive/b.md'), true);
+  assert.equal(isSpecPath('docs/superpowers/specs/x/shot.png'), false);
+  assert.equal(isSpecPath('docs/superpowers/specs-old/a.md'), false);
+  assert.equal(isSpecPath('docs/runbooks/a.md'), false);
 });
 
 test('5401: rendered archives preserve historical notes, orphan rows, and exact duplicate-id filenames', () => {

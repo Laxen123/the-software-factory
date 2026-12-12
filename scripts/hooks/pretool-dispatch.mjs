@@ -29,10 +29,18 @@
 // Merge rule when several guards speak: scripts/hooks/lib/hook-dispatch.mjs (shared with
 // prompt-wiki-dispatch.mjs).
 //
+// A PROJECT'S OWN GUARDS (plan 5574) are not in PRETOOL_GUARDS: this file ships in the public
+// coord-kit and they do not. They come from scripts/project/pretool-guards.mjs through
+// `importOptional`, exactly as prompt-wiki-dispatch.mjs loads its project loaders (see that
+// file's header), and run AFTER the shipped guards through the same runner. In a checkout
+// without that module the list is empty; a module that exists but fails to load costs a
+// one-line stderr note, and the shipped guards still run.
+//
 // Fails OPEN: an empty/malformed payload, or any dispatcher-level error, prints nothing.
 
 import { runIfMain } from './lib/loader-common.mjs';
 import { runGuards } from './lib/hook-dispatch.mjs';
+import { importOptional } from '../coord/optional-import.mjs';
 
 // Claude Code's `"if": "Bash(git *)"` condition, as this repo measured it (commit
 // a7d2d01ef03, plan 3944 review): a PREFIX match on the command text, so it holds only when
@@ -87,6 +95,34 @@ export const PRETOOL_GUARDS = [
   },
 ];
 
+const defaultStderr = (t) => process.stderr.write(t);
+
+// The project's own guards where this checkout ships them, [] where it does not, and [] plus a
+// stderr note where the module exists but fails to load. Same seam, same reasons, as
+// prompt-wiki-dispatch.mjs's loadProjectLoaders: the `() => import(…)` must stay written INLINE
+// in the importOptional(…) call, which is what makes module-graph.mjs read the edge as OPTIONAL,
+// so the coord-kit closure gate does not require the target to ship for THIS file to be clean.
+// This file names no project guard on purpose, since it is the one that does ship.
+export async function loadProjectGuards({ stderr = defaultStderr } = {}) {
+  try {
+    const mod = await importOptional(
+      new URL('../project/pretool-guards.mjs', import.meta.url),
+      () => import('../project/pretool-guards.mjs'),
+    );
+    return mod?.PROJECT_PRETOOL_GUARDS ?? [];
+  } catch (err) {
+    stderr(`project pretool guards: failed open (${err?.message ?? err})\n`);
+    return [];
+  }
+}
+
+// The effective registry: the shipped guards in their order, then the project's own guards (if
+// this checkout ships them and they load) in theirs. Pass it as the `guards` argument of
+// effectiveGuardRegistration to check a project guard's wiring.
+export async function loadPretoolGuards(opts = {}) {
+  return [...PRETOOL_GUARDS, ...(await loadProjectGuards(opts))];
+}
+
 // The .claude/settings.json PreToolUse block that registers THIS dispatcher, or undefined.
 // The guards' own tests use it with PRETOOL_GUARDS to assert a guard is still wired: the
 // dispatcher is registered, and its matcher covers the guard's own matcher.
@@ -107,9 +143,11 @@ export function effectiveGuardRegistration(settings, name, guards = PRETOOL_GUAR
   return guard;
 }
 
-// `guards` is a seam for tests (a registry whose `load` fails, a spy); it defaults to the real one.
-export function evaluateHook(payload, { guards = PRETOOL_GUARDS, ...opts } = {}) {
-  return runGuards(payload, guards, opts);
+// `guards` is a seam for tests (a registry whose `load` fails, a spy); it defaults to the
+// effective registry, shipped guards plus the project's own.
+export async function evaluateHook(payload, { guards, ...opts } = {}) {
+  const registry = guards ?? (await loadPretoolGuards({ stderr: opts.stderr }));
+  return runGuards(payload, registry, opts);
 }
 
 await runIfMain(import.meta.url, evaluateHook);

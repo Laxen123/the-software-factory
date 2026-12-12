@@ -154,3 +154,32 @@ test('parseLockArgs: an unknown flag throws loudly under the caller spec label',
 test('parseLockArgs: there is no default spec', () => {
   assert.throws(() => parseLockArgs(['acquire', 's']), /a flag spec is required/);
 });
+
+// plan 6577 E9: a failed unlink is FAILED (the file stays); only ENOENT is NOOP.
+test('releaseOwned: FAILED when the unlink fails with EPERM, NOOP when it fails with ENOENT', async (t) => {
+  const fs = (await import('node:fs')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const original = fs.unlinkSync;
+  t.after(() => {
+    fs.unlinkSync = original;
+    syncBuiltinESMExports();
+  });
+  for (const [code, expected] of [
+    ['EPERM', 'FAILED'],
+    ['ENOENT', 'NOOP'],
+  ]) {
+    const p = tmpPath();
+    tryCreateExclusive(p, JSON.stringify({ token: 'mine' }));
+    fs.unlinkSync = () => {
+      throw Object.assign(new Error(code), { code });
+    };
+    syncBuiltinESMExports();
+    assert.equal(
+      releaseOwned(p, () => true),
+      expected,
+    );
+    fs.unlinkSync = original;
+    syncBuiltinESMExports();
+    assert.equal(existsSync(p), true, code);
+  }
+});

@@ -723,6 +723,41 @@ test('coordEdit publishes only the working-tree delta, not $MAIN unpushed commit
 });
 
 // --- CLI front door: argv → stdout / exit code ----------------------------------
+// plan 5730: a hand edit of a plan file may not change a lifecycle stamp; prose still lands.
+test('coordEdit refuses a plan edit that changes a lifecycle stamp, naming its owning tool', () => {
+  const s = makeBareOrigin();
+  try {
+    const rel = 'docs/superpowers/plans/ready/0601-Coord-x.md';
+    const plan = (stage, body) => `---\nsummary: x\nstage: ${stage}\n---\n\n# 0601\n\n${body}\n`;
+    mkdirSync(join(s.dir, dirname(rel)), { recursive: true });
+    writeFileSync(join(s.dir, rel), plan('stub', 'old'));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'plan');
+    s.g('push', '-q', 'origin', 'master');
+    const tip = s.g('rev-parse', 'origin/master').trim();
+    writeFileSync(join(s.dir, rel), plan('specced', 'new'));
+    assert.throws(
+      () => coordEdit(s.dir, { relPaths: [rel], message: 'docs: stamp by hand' }),
+      (e) => {
+        assert.equal(e.code, 'LIFECYCLE_FIELD');
+        assert.match(
+          e.message,
+          /^coord-edit: refusing to change lifecycle field stage \(stub → specced\) — it is owned by node scripts\/stamp-exec-model\.mjs; use that tool\.$/,
+        );
+        return true;
+      },
+    );
+    s.g('fetch', '-q', 'origin', 'master');
+    assert.equal(s.g('rev-parse', 'origin/master').trim(), tip, 'nothing pushed');
+    writeFileSync(join(s.dir, rel), plan('stub', 'new'));
+    coordEdit(s.dir, { relPaths: [rel], message: 'docs: prose only' });
+    s.g('fetch', '-q', 'origin', 'master');
+    assert.equal(showOrigin(s.dir, rel), plan('stub', 'new'), 'a prose-only edit still lands');
+  } finally {
+    s.cleanup();
+  }
+});
+
 const cliPath = fileURLToPath(new URL('./coord-edit.mjs', import.meta.url));
 function runCli(dir, args) {
   try {
@@ -783,6 +818,100 @@ test('coord-edit CLI exits 2 when there is no edit, 3 on a same-line conflict', 
     assert.equal(clash.code, 3);
     assert.match(clash.stderr, /the captured edit no longer applies to \[doc\.md\]/);
     assert.equal(readFileSync(join(s.dir, 'doc.md'), 'utf8'), 'L1\nOURS\nL3\n', 'edit kept');
+  } finally {
+    s.cleanup();
+  }
+});
+
+// --- plan 7369: the push table's publish checks run before the land -----------------------
+const CHECK_SEED = {
+  'check-stub.mjs': [
+    "import { readFileSync } from 'node:fs';",
+    "const files = readFileSync(0, 'utf8').split('\\n').filter(Boolean);",
+    "const bad = files.filter((f) => readFileSync(f, 'utf8').includes('FORBIDDEN-WORD'));",
+    "for (const f of bad) console.log('stub: FINDING ' + f);",
+    'process.exit(bad.length ? 3 : 0);',
+    '',
+  ].join('\n'),
+  'coord.config.json': JSON.stringify({
+    prePush: {
+      steps: [
+        {
+          name: 'word-check',
+          mode: 'block',
+          argv: ['node', 'check-stub.mjs'],
+          publishArgv: ['node', 'check-stub.mjs'],
+          refs: 'any',
+          args: 'changed-stdin',
+          changed: '\\.md$',
+          refuseOn: [3],
+          owner: 'core',
+        },
+      ],
+    },
+  }),
+  'doc.md': 'clean\n',
+};
+
+test('7369: coordEdit throws PUBLISH_CHECK on a doc holding the word and pushes nothing', () => {
+  const s = makeBareOrigin(CHECK_SEED);
+  try {
+    const tip = s.g('rev-parse', 'origin/master').trim();
+    writeFileSync(join(s.dir, 'doc.md'), 'a FORBIDDEN-WORD here\n');
+    const lines = [];
+    assert.throws(
+      () =>
+        coordEdit(s.dir, {
+          relPaths: ['doc.md'],
+          message: 'docs: edit doc',
+          log: (l) => lines.push(l),
+        }),
+      (e) =>
+        e.code === 'PUBLISH_CHECK' &&
+        /^coord-edit: NOT landed: the word-check check refused \[doc\.md\]\./.test(e.message),
+    );
+    assert.ok(lines.includes('stub: FINDING doc.md'), lines.join('|'));
+    assert.equal(
+      execFileSync('git', ['-C', s.origin, 'rev-parse', 'master'], { encoding: 'utf8' }).trim(),
+      tip,
+    );
+    assert.equal(
+      readFileSync(join(s.dir, 'doc.md'), 'utf8'),
+      'a FORBIDDEN-WORD here\n',
+      'edit kept',
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('7369: coordEdit lands the same doc without the word', () => {
+  const s = makeBareOrigin(CHECK_SEED);
+  try {
+    writeFileSync(join(s.dir, 'doc.md'), 'edited clean\n');
+    const res = coordEdit(s.dir, {
+      relPaths: ['doc.md'],
+      message: 'docs: edit doc',
+      log: () => {},
+    });
+    assert.ok(!res.noop);
+    s.g('fetch', '-q', 'origin', 'master');
+    assert.equal(showOrigin(s.dir, 'doc.md'), 'edited clean\n');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('7369: the CLI exits 1 on a refusal and --dry exits 1 with the would-be-refused line', () => {
+  const s = makeBareOrigin(CHECK_SEED);
+  try {
+    writeFileSync(join(s.dir, 'doc.md'), 'a FORBIDDEN-WORD here\n');
+    const real = runCli(s.dir, ['--paths', 'doc.md', '--message', 'm']);
+    assert.equal(real.code, 1, real.stderr);
+    assert.match(real.stderr, /coord-edit: NOT landed: the word-check check refused \[doc\.md\]/);
+    const dry = runCli(s.dir, ['--paths', 'doc.md', '--message', 'm', '--dry']);
+    assert.equal(dry.code, 1, dry.stderr);
+    assert.match(dry.stderr, /\[dry\] would be refused by word-check/);
   } finally {
     s.cleanup();
   }

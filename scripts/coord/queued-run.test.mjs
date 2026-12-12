@@ -31,7 +31,8 @@ function runCli(args, env = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [SCRIPT, ...args], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, TEST_QUEUE_DISABLE: '1', ...env },
+      // plan 6991 S9: a test spawn of the CLI never pays a PowerShell start for the CPU cap join.
+      env: { ...process.env, TEST_QUEUE_DISABLE: '1', VETAPP_CPU_CAP: '0', ...env },
     });
     let stdout = '';
     let stderr = '';
@@ -387,7 +388,7 @@ test(
         "console.log(process.pid + ' ' + w.pid);",
         'setInterval(() => {}, 1000);',
       ].join('\n');
-      const env = { ...process.env, TEST_QUEUE_DIR: dir };
+      const env = { ...process.env, TEST_QUEUE_DIR: dir, VETAPP_CPU_CAP: '0' };
       delete env.TEST_QUEUE_DISABLE; // must exercise the real acquire path
       wrapper = spawn(process.execPath, [SCRIPT, 'node', '-e', wrappedSrc], {
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -1360,4 +1361,38 @@ test('plan 4681 r1: a remote head says widening was skipped without claiming an 
   assert.equal(logs.length, 1);
   assert.match(logs[0], /running 8 worker.*widening is skipped on a remote sandbox/);
   assert.doesNotMatch(logs[0], /ceiling/);
+});
+
+test('plan 6991: runQueued joins the shared CPU cap first, before the slot and the spawn; without joinCap nothing joins', async () => {
+  const runOnce = async (withJoin) => {
+    const order = [];
+    const code = await runQueued(
+      { label: 'cap-order', cmd: 'node', args: ['-e', '0'] },
+      {
+        tier: 'normal',
+        ...(withJoin && {
+          joinCap: () => {
+            order.push('join');
+            return true;
+          },
+        }),
+        announceAdmitted: () => {},
+        announceWidth: () => {},
+        withTestSlot: async (_label, run) => {
+          order.push('slot');
+          return run({ admitted: true });
+        },
+        spawn: () => {
+          order.push('spawn');
+          const child = new EventEmitter();
+          queueMicrotask(() => child.emit('close', 0));
+          return child;
+        },
+      },
+    );
+    assert.equal(code, 0);
+    return order;
+  };
+  assert.deepEqual(await runOnce(true), ['join', 'slot', 'spawn']);
+  assert.deepEqual(await runOnce(false), ['slot', 'spawn']);
 });

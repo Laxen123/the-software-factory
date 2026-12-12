@@ -1,6 +1,9 @@
 // Archive/repark, board, session and dependent routing share the close-out tree IO seam.
 // Normal lands seal this overlay into the merge; legacy recovery publishes it via coordWrite.
 import { PLAN_PATH_RX } from '../build-index-lib.mjs';
+// plan 5730: the ready/ gates come from the one lane-admission predicate (a pure leaf).
+import { readPlanRecord, legalParentEpicLines } from '../plan-record.mjs';
+import { routeReleasedPlan } from '../promotion-route.mjs';
 import { mkdirSync, rmSync } from 'node:fs';
 import {
   existsSync,
@@ -13,7 +16,6 @@ import {
   closeOutGit,
   closeOutRun,
   closeOutSession,
-  closeOutManifest,
   syncCloseOutAdopt,
   withCloseOutTree,
   closeOutChanges,
@@ -51,11 +53,13 @@ export const CONTAINER_READS = Object.freeze({
     'statusAlreadyCompleted',
   ]),
   atomicWrite: Object.freeze(['atomicWriteTextSync']),
-  batchPaths: Object.freeze(['batchMdRel', 'newManifestRel', 'stampBatchStatus']),
+  batchPaths: Object.freeze(['batchMdRel', 'stampBatchStatus']),
   blockedByLib: Object.freeze([
     'DELIVERY_KEY',
     'makeArchiveIsShipped',
     'makeArchiveIsUndelivered',
+    'makeFoldChainWalker',
+    'readBlockedSince',
     'readDeliveryFact',
     'rewriteFirstBlockedByLine',
     'stripBlockedByMirror',
@@ -73,16 +77,13 @@ export const CONTAINER_READS = Object.freeze({
     'MUTATION_BANNER_FLAG',
     'READY_FOLDER',
     'WAITING_BLOCKED_FOLDER',
-    'assertEvidenceFloorOk',
     'cloudExecUnstampedWarning',
     'isWaitingFolder',
-    'specReviewGateError',
   ]),
   drainRun: Object.freeze(['carryForwardSlug', 'readOperatorSpendCeilingUsd']),
   dry: Object.freeze(['heartbeatDays']),
   env: Object.freeze(['DRY']),
   execModelStamp: Object.freeze(['ensureExecModelForExemptMechanical']),
-  lintPlanIndex: Object.freeze(['findInheritedPremisesViolations']),
   planBodyState: Object.freeze([
     'setStatusLine',
     'setUnblock',
@@ -91,7 +92,7 @@ export const CONTAINER_READS = Object.freeze({
     'stampPromotedStatus',
     'stampWaitingOperatorStatus',
   ]),
-  planCostBanner: Object.freeze(['promotionSpendHold', 'readyCostBannerError']),
+  planCostBanner: Object.freeze(['promotionSpendHold']),
   queueDrain: Object.freeze(['originExecutedPlanIds', 'readCloudExecStamp']),
   spawn: Object.freeze(['node', 'run']),
   spine: Object.freeze(['emitSeam', 'landDeliveryFact', 'resolvePlanRelForSlug', 'tryStep']),
@@ -538,16 +539,23 @@ function closeOutSingle(MAIN, state) {
     if (!heartbeat) recordDeliveryFact(MAIN, planAbs, state);
   }
 
-  // 6b: promote any waiting-blocked/ dependents whose only blocker was this plan. A
-  // heartbeat never archives, so nothing is unblocked BY it — skip (no promotions).
-  const promotedMoves = heartbeat ? [] : promoteWaitingBlocked(MAIN, base, state);
+  // 6b: a heartbeat tick releases waiters whose blockedSince is strictly before its date
+  // (plan 5712); an archive land promotes dependents as before.
+  const promotedMoves = promoteWaitingBlocked(MAIN, base, state, { heartbeat });
 
   // plan 427: populate the summary the archive note + commit subject interpolate (from
   // the moved plan's frontmatter, now at `dest`). DRY leaves it null → dry-run note
   // unchanged.
   if (!D.env.DRY) {
     const planAbs = `${MAIN}/${dest}`;
-    if (existsSync(planAbs)) state.summary = D.L.planSummary(readFileSync(planAbs, 'utf8'));
+    if (existsSync(planAbs)) {
+      const archivedBody = readFileSync(planAbs, 'utf8');
+      state.summary = D.L.planSummary(archivedBody);
+      // plan 6860 S7: the closing plan's epic key, read once here so the carry-forward mints
+      // (spineCarryForwardBody) copy it; a closing plan with no `epic:` key leaves it unset.
+      const rec = readPlanRecord(archivedBody, { basename: planAbs.split('/').pop() });
+      if (rec.epic) state.parentEpic = { epic: rec.epic, epicStep: rec.epicStep };
+    }
   }
 }
 
@@ -656,7 +664,7 @@ export function boardRemoveIdempotentBatch(state, rowSlugs) {
 // other-script subprocess. Extracted out of closeOutBatch so it is directly unit-testable
 // against a plain local temp repo (mirrors the promoteWaitingBlocked idiom exactly — no bare
 // origin needed). A genuinely-missing member fires the SAME ARCHIVE_UNRESOLVED seam the
-// single-plan path uses (emitSeam → process.exit), named per-member — NOT covered by a direct
+// single-plan path uses (emitSeam → SeamExit), named per-member — NOT covered by a direct
 // unit test for that reason (see done-worktree.test.mjs). Exported.
 // plan 1364 review R1 (F6): `planIndex` is the OPTIONAL pre-built `L.buildPlanIdIndex(lsPlans,
 // members)` map — closeOutBatch builds it ONCE and passes it here (and reuses it for
@@ -791,10 +799,10 @@ function pathAtHead(MAIN, rel) {
 // plan 1467 archive-on-land (plan 1455 review-fix): stamp a landed batch's batch.md status→landed
 // and git-mv it into docs/superpowers/batches/archive/<slug>/batch.md so the batch drops off the
 // live roster (batches-view's loadBatchFolders AND claim-plan's candidateBatchSlugs both exclude
-// archive/). closeOutBatch deletes the folder's manifest.json separately (git rm), so batch.md is
-// all that remains to move. Returns { movedNew, movedOld } (repo-relative paths) for the caller to
-// fold into its commit pathspec, or { movedNew: null, movedOld: null } for a grandfathered LEGACY
-// batch (manifest at docs/handoff/batches/<slug>.json, no folder) — a graceful no-op. Exported for a
+// archive/). No manifest is written since plan 5741 task 4, so batch.md is all there is to move.
+// Returns { movedNew, movedOld } (repo-relative paths) for the caller to fold into its commit
+// pathspec, or { movedNew: null, movedOld: null } for a batch with no folder — a graceful no-op.
+// Exported for a
 // direct real-git-fixture test (mirrors archiveBatchMembers); real-git only (the DRY close-out
 // returns before reaching it).
 export function archiveBatchFolder(MAIN, slug) {
@@ -880,10 +888,6 @@ function closeOutBatch(MAIN, state) {
     }));
     const sf = closeOutSession(MAIN, state.slug, closeOutConfig(MAIN).handoffLayout);
     state.sessionN = D.L.sessionNumFromSessionFile(sf);
-    // plan 1467: manifest now lives in the batch folder; the DRY fixture has no files on
-    // disk (resolveManifestRel would find none), so name the new canonical path for the trace.
-    closeOutGit(MAIN, ['rm', D.batchPaths.newManifestRel(state.slug)]);
-
     return;
   }
 
@@ -899,15 +903,8 @@ function closeOutBatch(MAIN, state) {
   const sf = closeOutSession(MAIN, state.slug, closeCfg.handoffLayout);
   state.sessionN = D.L.sessionNumFromSessionFile(sf);
 
-  // Delete the manifest in the SAME close-out commit (idempotent: absent → nothing to stage).
-  // plan 1467: resolve the live path (new folder manifest, or a grandfathered legacy one) so
-  // the delete targets wherever the manifest actually is; rel === null ⇒ already gone.
-  const { rel: manifestRel } = closeOutManifest(MAIN, state.slug);
-  let manifestStaged = false;
-  if (manifestRel) {
-    closeOutGit(MAIN, ['rm', '--', manifestRel]);
-    manifestStaged = true;
-  }
+  // plan 5741 task 4: no manifest file to delete — a batch's members are its claims, which the
+  // land's post-merge release already ended.
 
   // plan 1467 archive-on-land (plan 1455 review-fix): stamp a NEW-format batch's batch.md
   // status → landed and git-mv the folder into the archive subtree, IN THIS SAME close-out commit,
@@ -1070,12 +1067,17 @@ export function spineCarryForwardBody(blurb, item, state) {
   // ever passed here) always leaves the stub resting in pending-approval/, a
   // legitimate resting spot per plan 1371 D4, not a stranding.
   const dest = 'pending-approval/';
+  // plan 6860 S7: a follow-up takes its parent's epic and step; a parent with no `epic:` key
+  // gives neither. `epicStep` only rides with a real epic (a stand-alone `none` has no step).
+  const parentEpic = state.parentEpic;
+  const epicLines = legalParentEpicLines(parentEpic);
   const trip =
     'Confirm scope, run a spec-pass (or board-pass) to promote it, then ' +
     '`node scripts/move-plan.mjs <id> ready` to release it to the drain.';
   return [
     '---',
     `summary: ${blurb}`,
+    ...epicLines,
     '---',
     '',
     banner,
@@ -1195,7 +1197,7 @@ export function promoteWaitingBlocked(
   MAIN,
   archivedBase,
   state,
-  { writeText, readCeiling, executedPlanIds = _preResolvedExecutedPlanIds } = {},
+  { writeText, readCeiling, executedPlanIds = _preResolvedExecutedPlanIds, heartbeat = false } = {},
 ) {
   const D = landDeps();
   // plan 3961 T3.1: the default can no longer sit in the parameter list itself — default
@@ -1224,8 +1226,14 @@ export function promoteWaitingBlocked(
     tracked = closeOutRun('git', ['-C', MAIN, 'ls-files', 'docs/superpowers/plans'])
       .split('\n')
       .filter(Boolean);
-  } catch {
-    return []; // no plans tree
+  } catch (e) {
+    // plan 5897 D5: never `return []` here. A routing skipped at THIS land is never retried by a
+    // later one (a dependent is only re-examined when ITS blocker archives), so fail loudly on the
+    // resumable path the runbook documents instead of silently dropping every promotion.
+    throw new Error(
+      `promoteWaitingBlocked: git ls-files failed (${e.message || e}); fix and re-run ` +
+        `done-worktree ${state.slug ?? '<slug>'} --finish-close-out`,
+    );
   }
   const statusMap = new Map();
   // plan 1836: id -> tracked rel path, so an id that resolves to 'archive' can have its
@@ -1243,9 +1251,22 @@ export function promoteWaitingBlocked(
   // ✅ COMPLETED stamp (archive/ alone holds "shipped OR closed" plans — see
   // blocked-by-lib.mjs's classifyBlocked doc). Lazy + memoized: reads at most one file
   // per referenced-and-archived blocker id, not the whole archive/ tree.
-  const isShipped = D.blockedByLib.makeArchiveIsShipped(relById, (rel) =>
+  // plan 6442: one fold-chain walker shared by the shipped test (a folded blocker is judged by
+  // its fold target) and the selection test below (a dependent of a folded plan is examined when
+  // the fold target lands), so each archive is read once per pass.
+  const walkFold = D.blockedByLib.makeFoldChainWalker(relById, (rel) =>
     readFileSync(`${MAIN}/${rel}`, 'utf8'),
   );
+  const isShipped = D.blockedByLib.makeArchiveIsShipped(
+    relById,
+    (rel) => readFileSync(`${MAIN}/${rel}`, 'utf8'),
+    { walkFold },
+  );
+  // plan 6442: true when `id` is the plan just archived, or an archived plan whose fold chain
+  // reaches it (the folded work landed with it). Lazy and memoized through walkFold, so only
+  // the archived blockers waiting-blocked/ plans actually name are walked.
+  const landsWithArchived = (id) =>
+    id === archivedId || (statusOf(id) === 'archive' && walkFold(id).chain.includes(archivedId));
   // plan 4502 S1: an archive recorded `delivery: not-delivered|unverified` is NOT shipped (isShipped above
   // already says so — it stays the one gate). This twin only ROUTES: a dependent whose every
   // remaining blocker is such an archive has nothing left that could ever clear it, so it is
@@ -1284,8 +1305,19 @@ export function promoteWaitingBlocked(
   for (const rel of candidates) {
     let baseName = rel.split('/').pop();
     const selfId = (baseName.match(/^(\d{3,})/) || [])[1] || null;
-    const body =
-      D.spine.tryStep(state, `read ${rel}`, () => readFileSync(`${MAIN}/${rel}`, 'utf8')) || '';
+    const read = D.spine.tryStep(state, `read ${rel}`, () =>
+      readFileSync(`${MAIN}/${rel}`, 'utf8'),
+    );
+    // plan 5897 (c): tryStep answers null for a failed read; name the candidate on stderr and in
+    // state.unreadableBlocked (printed in the land summary) instead of passing it over silently.
+    if (read === null) {
+      (state.unreadableBlocked ||= []).push(baseName);
+      process.stderr.write(
+        `done-worktree: WARNING — could not read waiting-blocked/ candidate ${baseName}; it was ` +
+          `NOT routed this land (re-check it by hand).\n`,
+      );
+    }
+    const body = read || '';
     // plan 2446: a **Blocked-by:** line parked inside a close-out tail is never
     // counted toward classifyBlocked's blocker set below (the tail rule is skip,
     // not gate) — but the unsafe direction (an author mistakenly parking the plan's
@@ -1301,10 +1333,15 @@ export function promoteWaitingBlocked(
           `${tailSkipped.join('; ')}\n`,
       );
     }
-    const c = D.L.classifyBlocked(body, statusOf, selfId, isShippedOrHeld);
+    const since = heartbeat ? D.blockedByLib.readBlockedSince(body) : null;
+    const isReleased = (id) =>
+      heartbeat && id === archivedId && since !== null && since < state.date;
+    const c = D.L.classifyBlocked(body, statusOf, selfId, isShippedOrHeld, isReleased);
     // only act on a plan whose dependency set actually INCLUDES the plan we just
     // archived — otherwise an unrelated land would re-promote it on every pass.
-    if (!c.ids.includes(archivedId)) continue;
+    // plan 6442: or names a plan that was folded into it (directly or along a fold chain).
+    if (!c.ids.some(landsWithArchived)) continue;
+    if (heartbeat && !isReleased(archivedId)) continue;
     // plan 4502 S1: every still-open blocker is an archive whose land did NOT deliver its
     // promised work. Never ready/ (nor pending-approval/ — a spec-pass cannot supply the missing
     // work either): waiting-operator/, naming each such blocker and the missing fact, under the
@@ -1319,7 +1356,7 @@ export function promoteWaitingBlocked(
       const named = undeliveredIds.join(', ');
       const deliveryKey = D.blockedByLib.DELIVERY_KEY;
       const reason =
-        `[axis: hold] blocker ${named} archived without proof of its promised work ` +
+        `[axis: hold] blocker plan ${named} archived without proof of its promised work ` +
         `(\`${deliveryKey}: not-delivered|unverified\`, recorded from its land diff)`;
       const opDest = `docs/superpowers/plans/waiting-operator/${baseName}`;
       D.spine.tryStep(state, `park ${baseName} in waiting-operator (undelivered blocker)`, () => {
@@ -1349,10 +1386,12 @@ export function promoteWaitingBlocked(
           try {
             writeText(`${MAIN}/${opDest}`, newBody);
           } catch (e) {
-            process.stderr.write(
-              `done-worktree: WARNING — moved ${baseName} to waiting-operator/ but could not ` +
-                `rewrite its Blocked-by line (the stale line and its blockedBy/blockedReason ` +
-                `mirror may survive; stamp-blocked-by.mjs --check reports it): ${e.message || e}\n`,
+            // plan 5897 (a): move the file back and rethrow so tryStep records the failed step
+            // and the on-disk state (still in waiting-blocked/) agrees with it.
+            closeOutGit(MAIN, ['mv', opDest, rel]);
+            throw new Error(
+              `could not rewrite ${baseName} after moving it to waiting-operator/ (moved back, ` +
+                `left in waiting-blocked/): ${e.message || e}`,
             );
           }
         }
@@ -1378,7 +1417,50 @@ export function promoteWaitingBlocked(
     // passes, a missing `stage:` key at all passes (the grandfather clause for a
     // legacy pre-plan-1292 plan), and only an explicit `stage: stub` with no
     // specReview stamp fails. A non-null return here means NOT specced.
-    if (D.buildIndexLib.specReviewGateError(baseName, body, 'done-worktree')) {
+    const planRecord = readPlanRecord(body, { basename: baseName });
+    // plan 6673: the routing decision (specced? ready/ gates? spend hold?) lives in the shared
+    // promotion-route leaf, the same router date-status --promote calls. This function keeps
+    // every read through the land container (the lazy ceiling read below, the config read),
+    // every write and every message.
+    const route = routeReleasedPlan(planRecord, {
+      baseName,
+      label: 'done-worktree',
+      releasedNote: () => `last plan-blocker ${archivedId} landed ${state.date}`,
+      warn: (line) => process.stderr.write(`${line}\n`),
+      // plan 4071 (T2/D1): evidenceGated comes from coord.config.json's planCategories.evidenceGated.
+      // Any throw (a bad config value included) downgrades to the warning, never aborts the land.
+      getEvidenceGated: () => closeOutConfig(MAIN).planCategories.evidenceGated,
+      getSpendHold: () => {
+        let spendHold = null;
+        try {
+          if (D.queueDrain.readCloudExecStamp(body) === 'true') {
+            if (!ceilingRead) {
+              ceilingRead = true;
+              try {
+                ceiling = readCeiling(MAIN);
+              } catch (e) {
+                ceilingFailed = true;
+                ceilingError = e;
+              }
+            }
+            if (ceilingFailed) {
+              process.stderr.write(
+                `done-worktree: WARNING — spend check failed for ${baseName}; no spend hold applied: ${ceilingError?.message || String(ceilingError)}\n`,
+              );
+            } else {
+              spendHold = D.planCostBanner.promotionSpendHold(baseName, body, ceiling);
+            }
+          }
+        } catch (e) {
+          // plan 4534 S3: never abort a land; the drain still guards runtime spend.
+          process.stderr.write(
+            `done-worktree: WARNING — spend check failed for ${baseName}; no spend hold applied: ${e?.message || String(e)}\n`,
+          );
+        }
+        return spendHold ? { spendHold, ceiling } : null;
+      },
+    });
+    if (route.to === 'pending-approval') {
       // plan 1371 D7: pending-approval/ is the folder an un-reviewed stub rests in —
       // not another sleep in waiting-blocked/. A spec-pass or the operator's approval
       // is this plan's exit from here, same as a fresh mint. Strike the stale
@@ -1450,122 +1532,14 @@ export function promoteWaitingBlocked(
       });
       continue;
     }
-    // Specced (or exempt-mechanical): run the SAME two ready/ gates move-plan <id>
-    // ready enforces — unchanged from before this plan (plan 1276 / 2943+2944 F6) —
-    // just gated on being SPECCED now, rather than on `c.kind` alone (the looseness
-    // the defect this plan fixes calls out: this close-out path used to promote a
-    // `stage: stub` plan straight to ready/ with no spec-review check at all).
-    //
-    // plan 1276: a plan lacking a parseable 💰 Cost forecast banner is STILL not
-    // ready/. Promoting a bannerless plan here re-arms the exact incident plan 1260
-    // was filed to kill: the autonomous drain then PAUSES on it (cost.unknown) and
-    // lint-plan-cost-forecast hard-blocks the NEXT session's push — a session that
-    // neither authored nor promoted it (bit 3× on 2026-07-01/02: plans 1222 / 286 /
-    // 1228). Route it through the SAME shared readyCostBannerError composer (intro +
-    // help) so this warning can never drift from the movers' rejection. WARN, never
-    // THROW: a throw here would abort the done-worktree close-out spine MID-LAND (the
-    // failure mode this must avoid).
-    const bannerErr = D.planCostBanner.readyCostBannerError(
-      baseName,
-      body,
-      `done-worktree: WARNING — NOT auto-promoting ${baseName} from waiting-blocked/ to ready/: ` +
-        `its last plan-blocker archived, but it carries no parseable 💰 Cost forecast banner.`,
-    );
-    // Review fix round (2943+2944, F6): mirrors the bannerErr check immediately above —
-    // a Pipe/DQ/App/UI plan stamped `evidence: latent` must not be auto-promoted to
-    // ready/ here either (2943's acceptance names this gate for EVERY route into
-    // ready/, and this close-out promoter is one). WARN, never THROW:
-    // assertEvidenceFloorOk throws a `fatal`-tagged Error on a violation; caught and
-    // downgraded to a warning so a held promotion can never abort the close-out spine
-    // mid-land.
-    //
-    // Review fix F5: evaluated UNCONDITIONALLY — never short-circuited behind `!bannerErr`
-    // — so a plan failing BOTH gates has both named below, instead of the evidence-floor
-    // failure being silently swallowed whenever the banner also happened to be missing.
-    let evidenceErr = null;
-    try {
-      // plan 4071 (T2/D1): evidenceGated now comes from coord.config.json's
-      // planCategories.evidenceGated (the removed EVIDENCE_GATED_CATEGORIES literal) —
-      // resolved here so this close-out promoter stays byte-identical to before the move.
-      D.buildIndexLib.assertEvidenceFloorOk(
-        D.buildIndexLib.READY_FOLDER,
-        body,
-        baseName,
-        closeOutConfig(MAIN).planCategories.evidenceGated,
-        'done-worktree',
-      );
-    } catch (e) {
-      evidenceErr = e.message || String(e);
-    }
-    // Reach the finder through the container to keep heavy coord imports out of the land core.
-    const [premisesViolation] = D.lintPlanIndex.findInheritedPremisesViolations([
-      { path: `docs/superpowers/plans/${D.buildIndexLib.READY_FOLDER}/${baseName}`, content: body },
-    ]);
-    const premisesErr = premisesViolation ? premisesViolation.trim() : null;
-    let spendHold = null;
-    if (!bannerErr) {
-      try {
-        if (D.queueDrain.readCloudExecStamp(body) === 'true') {
-          if (!ceilingRead) {
-            ceilingRead = true;
-            try {
-              ceiling = readCeiling(MAIN);
-            } catch (e) {
-              ceilingFailed = true;
-              ceilingError = e;
-            }
-          }
-          if (ceilingFailed) {
-            process.stderr.write(
-              `done-worktree: WARNING — spend check failed for ${baseName}; no spend hold applied: ${ceilingError?.message || String(ceilingError)}\n`,
-            );
-          } else {
-            spendHold = D.planCostBanner.promotionSpendHold(baseName, body, ceiling);
-          }
-        }
-      } catch (e) {
-        // plan 4534 S3: never abort a land; the drain still guards runtime spend.
-        process.stderr.write(
-          `done-worktree: WARNING — spend check failed for ${baseName}; no spend hold applied: ${e?.message || String(e)}\n`,
-        );
-      }
-    }
-    if (bannerErr || evidenceErr || premisesErr || spendHold) {
+    if (route.to === 'waiting-operator') {
       // plan 3975 ruling: either ready/-gate failing on a SPECCED plan is an operator
       // matter, not a reason to leave it asleep in waiting-blocked/ — park it in
       // waiting-operator/ instead, naming the failed gate right in the Blocked-by line
-      // so the next look explains itself without re-deriving it from stderr history.
-      if (bannerErr) process.stderr.write(`${bannerErr}\n`);
-      if (evidenceErr)
-        process.stderr.write(
-          `done-worktree: WARNING — NOT auto-promoting ${baseName} from waiting-blocked/ to ` +
-            `ready/: ${evidenceErr}\n`,
-        );
-      // Review fix F5: name EVERY failed gate, not just whichever was checked first.
-      if (premisesErr)
-        process.stderr.write(
-          `done-worktree: WARNING — NOT auto-promoting ${baseName}: ${premisesErr}\n`,
-        );
-      const gateParts = [];
-      if (premisesErr) gateParts.push(premisesErr);
-      if (bannerErr) gateParts.push('missing a parseable 💰 Cost forecast banner');
-      if (evidenceErr) gateParts.push('evidence: latent (evidence-floor gate)');
-      if (spendHold)
-        gateParts.unshift(
-          `[axis: money] cloud-executable plan forecast over the $${ceiling} spend ceiling (${spendHold.text}); last plan-blocker ${archivedId} landed ${state.date} — operator go for the spend`,
-        );
-      const gateText = gateParts.join(' AND ');
-      // Review fix F1 (the strongest signal, 7 of 22 findings): move-plan.mjs
-      // HARD-REFUSES a waiting-operator/ target with no `unblock: manual|decision`
-      // frontmatter field (its OPERATOR_UNBLOCK gate), and waiting-operator-status.mjs
-      // buckets an unmarked plan as ❓ — this park must stamp the marker in the SAME
-      // write, using the shared setUnblock (plan-body-state.mjs), rather than produce
-      // the exact misfile move-plan.mjs's own gate exists to refuse. `manual` for a
-      // purely mechanical cost-banner gap (someone just has to add a banner); `decision`
-      // for the evidence-floor gate, a genuine judgment call (fold to a line vs. upgrade
-      // the class) — and `decision` DOMINATES when both gates fail, since the judgment
-      // call is the harder of the two holds.
-      const unblockValue = evidenceErr || spendHold ? 'decision' : 'manual';
+      // (the text is composed by the shared router).
+      // Review fix F1: the park stamps `unblock: manual|decision` in the SAME write (the router
+      // picks the value; move-plan's OPERATOR_UNBLOCK gate refuses a park without one).
+      const { gateText, unblock: unblockValue, spendHeld: spendHold } = route;
       const opDest = `docs/superpowers/plans/waiting-operator/${baseName}`;
       D.spine.tryStep(state, `park ${baseName} in waiting-operator`, () => {
         // Review round 2: this arm deliberately matches the sibling ready/ arm's move
@@ -1613,10 +1587,12 @@ export function promoteWaitingBlocked(
           try {
             writeText(`${MAIN}/${opDest}`, newBody);
           } catch (e) {
-            process.stderr.write(
-              `done-worktree: WARNING — moved ${baseName} to waiting-operator/ but could not ` +
-                `rewrite its Blocked-by line (the stale line and its blockedBy/blockedReason ` +
-                `mirror may survive; stamp-blocked-by.mjs --check reports it): ${e.message || e}\n`,
+            // plan 5897 (a): move the file back and rethrow so tryStep records the failed step
+            // and the on-disk state (still in waiting-blocked/) agrees with it.
+            closeOutGit(MAIN, ['mv', opDest, rel]);
+            throw new Error(
+              `could not rewrite ${baseName} after moving it to waiting-operator/ (moved back, ` +
+                `left in waiting-blocked/): ${e.message || e}`,
             );
           }
         }

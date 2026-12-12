@@ -2,7 +2,8 @@
 import { isCloudSession } from './session-env.mjs';
 import { recordCloudHandback } from './cloud-land-lib.mjs';
 import { coordinationSessionId } from './coord-session-id.mjs';
-import { readIntentClaims } from './board-view.mjs';
+import { pauseClaimIfActive } from './ref-lease.mjs';
+import { planIdOf } from './claim-plan-lib.mjs';
 import { planStoreWrite as coordWrite, currentPlanIo } from './plan-store-ref.mjs';
 import { ioFromReader } from './tree-io.mjs';
 // scripts/coord/drain-run.mjs — the autonomous `ready/`-queue drain driver (plan 231).
@@ -39,6 +40,7 @@ import { ioFromReader } from './tree-io.mjs';
 
 // plan 4534: share only the non-data-pass ceiling comparison.
 import { figureOverCeiling } from './plan-cost-banner.mjs';
+import { VALID_SPEND_CLASSES, readPlanRecord, legalParentEpicLines } from './plan-record.mjs';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -55,14 +57,7 @@ import { errText, resolveMain, gitWithLockRetry, git, backoffMs } from './coord-
 // (review round 2, R2-3): boardFileRelOf's own narrow-field fallback below mirrors that same
 // pattern for the board path.
 import { loadCoordConfig, normalizeConfig, derivePaths } from './coord-config.mjs';
-import {
-  splitBoard,
-  findRowLineIndex,
-  cellsOf,
-  updateRow,
-  setRowState,
-  PAUSED_STATE,
-} from './board-lib.mjs';
+import { splitBoard, findRowLineIndex, cellsOf, updateRow } from './board-lib.mjs';
 import {
   EXIT as SPINE_EXIT,
   landSeamDisposition,
@@ -80,6 +75,7 @@ import {
 // move-plan.mjs directly — importing that module pulled in its whole heavyweight CLI surface
 // (node:fs, child_process, ~15 coordination modules) for three constants + one regex.
 import { AXIS_TAGS_BY_UNBLOCK, AXIS_TAG_RX } from './axis-tags.mjs';
+import { buildClaudeArgs } from './headless-claude.mjs';
 // blocked-by-lib.mjs (review round 2, R2-1): the ONE canonical Blocked-by matcher/rewriter,
 // already shared by close-out.mjs, done-worktree-lib.mjs, lint-stale-blocked.mjs and
 // plan-body-state.mjs — parkToWaitingOperator below is now a CONSUMER, never a second
@@ -261,8 +257,7 @@ export function classifyPlanSpend(mainDir, planPath, { io } = {}) {
     return 'data-pass';
   }
   const spendClass = readFrontmatterScalar(content, 'spendClass').toLowerCase();
-  if (spendClass === 'code-change') return 'code-change';
-  if (spendClass === 'data-pass') return 'data-pass';
+  if (VALID_SPEND_CLASSES.includes(spendClass)) return spendClass;
   const bounds = sectionBounds(content, TASKS_HEADING_RX);
   if (!bounds) return 'data-pass';
   const tasksText = content.slice(bounds.start, bounds.end);
@@ -285,13 +280,14 @@ export function buildPlanPrompt(plan) {
   const landRule =
     'DO NOT run done-worktree. DO NOT merge to master. Leave the worktree on its branch, ' +
     'pushed — the DRIVER lands it (or the operator does). If your diff touches application ' +
-    'source (frontend/src/**, backend/src/**, shared/src/**, scripts/**), run /sonnet-review, ' +
-    'fix the significant findings, then run `node scripts/record-review.mjs <PASS|NITS|BUGS-FOUND>` ' +
+    'source (frontend/src/**, backend/src/**, shared/src/**, scripts/**), run /gpt-review ' +
+    'and fall back to /claude-review only on Codex transport failure. Fix the significant findings, ' +
+    'then use the current runner record or run `node scripts/record-review.mjs <PASS|NITS|BUGS-FOUND> --review-method <method>` ' +
     'from the worktree AFTER your final commit — the sha-pinned marker is what lets the driver-side ' +
     "landing pass the spine's review seam without halting. CRITICAL (plan 1205): a NITS or " +
     'BUGS-FOUND verdict MUST also carry its findings, or the driver land HALTS at FINDINGS_OPEN ' +
-    "with no worker left to clear it. So for a non-PASS verdict: write /sonnet-review's findings[] " +
-    'array to a JSON file and pass `--findings <file>`, then disposition EVERY finding before you ' +
+    "with no worker left to clear it. If recording a non-PASS verdict yourself, write the review's findings[] " +
+    'array to a JSON file and pass `--findings <file>`. Disposition EVERY finding before you ' +
     'stop — `record-review.mjs disposition <key> --fixed` for ones you fixed in-diff, or file a ' +
     'plan (`next-plan-id.mjs claim …`) and `disposition <key> --plan <id>` for any you are deferring ' +
     '("pre-existing" is NOT an exemption). Record PASS (no findings) only if the review was clean.';
@@ -372,7 +368,7 @@ export function buildPlanPrompt(plan) {
     'Protocol:',
     '1. CLAIM IS ALREADY DONE BY THE DRIVER. The drain driver has already claimed this plan: it ' +
       '`git mv`-ed it to `docs/superpowers/plans/in-progress/' +
-      `${plan.slug}.md\` on master AND wrote your ACTIVE board row on the coordination board (with a ` +
+      `${plan.slug}.md\` on master AND wrote your board row on the coordination board (with a ` +
       'lint-clean "Plan / claim" cell) — that is YOUR claim, not a foreign one. Do NOT invoke ' +
       "pickup-plan's identify/claim gate, do NOT treat the in-progress location or the existing " +
       "board row as someone else's lock, and do NOT move the plan file again. NEVER compose or " +
@@ -382,8 +378,10 @@ export function buildPlanPrompt(plan) {
       `\`node scripts/board.mjs update ${plan.slug}\` with --tip/--touched/--resume (never --plan-claim). ` +
       'Instead: create your worktree off the FRESH origin tip with ' +
       `\`node scripts/cut-worktree.mjs ${plan.slug}${adoptSuffix}\` (${adoptFetchClause} ` +
-      `from ${adoptCutSource} and publishes the empty branch — never a stale local baseline), ` +
-      '`pnpm install`, write your handoff session entry, then proceed.',
+      `from ${adoptCutSource} and publishes the ${adopt ? 'worktree' : 'empty'} branch). ` +
+      'The cutter installs dependencies. If installation fails, run `node scripts/worktree-install.mjs <worktree>`. ' +
+      'Once the worktree is ready, use `coord/skills/pickup-plan/SKILL.md` § "7. Work in the worktree by absolute path" ' +
+      'as your entry point. Write your handoff session entry, then proceed.',
     ...adoptLines,
     landOnly
       ? '2. LAND-ONLY: do NOT execute the plan — see LAND-ONLY MODE above (adopt, verify the tip, report it).'
@@ -428,13 +426,18 @@ export function buildContinuationPrompt(plan, shippedSha) {
     'Protocol:',
     `1. Do NOT re-claim and do NOT recreate the worktree if ${worktreePathFor(plan.slug)} exists — ` +
       '`git fetch origin` and continue on the existing branch. Only if the directory is missing, ' +
-      `recreate it from the pushed branch: \`git worktree add ${worktreePathFor(plan.slug)} worktree-${plan.slug}\`.`,
-    `2. Flip your board row back to ACTIVE: \`node scripts/board.mjs set-state ${plan.slug} ACTIVE\`.`,
+      `recreate it from the pushed branch: \`node scripts/cut-worktree.mjs ${plan.slug} --adopt=worktree-${plan.slug}\`. ` +
+      'The cutter installs dependencies. If installation fails, run `node scripts/worktree-install.mjs <worktree>`. ' +
+      'Once the worktree is ready, use `coord/skills/pickup-plan/SKILL.md` § "7. Work in the worktree by absolute path" ' +
+      'as your entry point.',
+    `2. Set your claim state back to ACTIVE: \`node scripts/board.mjs set-state ${plan.slug} ACTIVE\`.`,
     '3. The checkpoint is GRANTED — proceed THROUGH it (e.g. run the gated `--apply` step) and complete ' +
       "the plan's remaining steps + gates per verification-before-completion.",
     '4. DO NOT run done-worktree. DO NOT merge to master. Push your commits; if the diff touches ' +
-      'application source (frontend/src/**, backend/src/**, shared/src/**, scripts/**), run /sonnet-review ' +
-      'and `node scripts/record-review.mjs <PASS|NITS|BUGS-FOUND>` AFTER your final commit. A non-PASS ' +
+      'application source (frontend/src/**, backend/src/**, shared/src/**, scripts/**), run /gpt-review ' +
+      'and fall back to /claude-review only on Codex transport failure. Fix significant findings, then use the current ' +
+      'runner record or run `node scripts/record-review.mjs <PASS|NITS|BUGS-FOUND> --review-method <method>` ' +
+      'AFTER your final commit. A non-PASS ' +
       'verdict MUST carry findings (`--findings <file>`) AND have every finding dispositioned ' +
       '(`disposition <key> --fixed|--plan <id>`) or the driver land halts at FINDINGS_OPEN (plan 1205).',
     '5. Your FINAL message must be ONLY one JSON object (no prose, no code fence), matching exactly:',
@@ -597,7 +600,7 @@ export function carryForwardSlug(title) {
 // it — defense-in-depth: if the ready/→waiting-operator/ move ever half-fails and
 // strands the stub in ready/, the oracle still refuses to auto-execute it (a $0
 // stub with no gate would otherwise be picked up as a real plan).
-export function renderCarryForwardPlanBody(item, { parentSlug, date } = {}) {
+export function renderCarryForwardPlanBody(item, { parentSlug, date, parentEpic = null } = {}) {
   const seedYes = String(item.seed_write || '').toLowerCase() === 'yes';
   // plan 3960 cluster-2 review fix: drive off the configured label (coord.config.json's
   // mutationBanner.label) instead of a hardcoded "SEED-WRITE" literal — matches
@@ -615,6 +618,8 @@ export function renderCarryForwardPlanBody(item, { parentSlug, date } = {}) {
     '---',
     `summary: ${summary}`,
     'unblock: decision',
+    // plan 6860 S7: the closing plan's epic and step ride along; a parent with no `epic:` gives neither.
+    ...legalParentEpicLines(parentEpic),
     '---',
     '',
     banner,
@@ -884,7 +889,7 @@ export function makeTtyPrompter() {
 
 // Ask queue-drain.mjs for the next eligible plan. Returns { next, eligible } or
 // { reason }.
-function runOracle(scriptsDir = SCRIPTS_DIR) {
+export function runOracle(scriptsDir = SCRIPTS_DIR) {
   try {
     const out = execFileSync('node', [join(scriptsDir, 'queue-drain.mjs')], {
       encoding: 'utf8',
@@ -916,23 +921,32 @@ function runOracle(scriptsDir = SCRIPTS_DIR) {
 // choice, never a silent default. Use --dry-run for a no-spend smoke. Swap this
 // runner for an Agent-dispatch fallback (plan 231 driver decision) if claude -p
 // re-auth proves fragile.
-// plan 1427 Gate 3 — point-escalation: append the native advisor flag so a drain
-// worker's Sonnet session auto-consults a heavy-model advisor at decision forks
-// (provenance contradiction, demote-vs-backfill, evidence-reality verdict, gate-
-// override temptation — see the drain skill's standing fork-list). The model comes
-// from DRAIN_ADVISOR (default 'fable'); an EXPLICITLY EMPTY DRAIN_ADVISOR='' disables
-// the flag entirely (opt-out, not just unset). Subagents a worker spawns inherit the
-// advisor — documented Claude Code behavior, not this script's doing. Pulled into its
-// own pure function so the arg-building logic is unit-testable without spawning.
-export function buildClaudeArgs(prompt, { extraArgs = [] } = {}) {
-  const args = ['-p', prompt, '--output-format', 'json', '--dangerously-skip-permissions'];
-  const advisor = process.env.DRAIN_ADVISOR ?? 'fable';
-  if (advisor !== '') args.push('--advisor', advisor);
-  args.push(...extraArgs);
-  return args;
+// plan 1427 Gate 3 (the advisor flag) — buildClaudeArgs moved to the leaf module
+// headless-claude.mjs (plan 6032), so move-plan's lane-door judge builds its call there too
+// without importing this module. Re-exported here so existing callers and tests are unchanged.
+export { buildClaudeArgs };
+
+// The worker's environment: the account-override vars stripped (plan 5364 Finding 8), so the worker
+// bills the CLAUDE_CONFIG_DIR account, never a foreign token an imported dotenv load dragged in.
+// `account` points claude at a per-account config dir (round-robin, off unless --accounts).
+// `apiKey` is the ONE sanctioned way to bill a worker to an Anthropic API account instead
+// (plan 6984, `scripts/project/pickup-plan-api.mjs`): it is set after the strip, on purpose, by a
+// caller the operator ran naming the account. The drain itself never passes it.
+export function workerEnv({ account, apiKey } = {}, sourceEnv = process.env) {
+  const env = cleanClaudeEnv(sourceEnv);
+  if (account) env.CLAUDE_CONFIG_DIR = account;
+  if (apiKey) env.ANTHROPIC_API_KEY = apiKey;
+  return env;
 }
 
-export function makeClaudeRunner({ extraArgs = [], allowDangerous = false } = {}) {
+// `cwd` (plan 6984) starts the worker in a named checkout; unset, it inherits this process's.
+export function makeClaudeRunner({
+  extraArgs = [],
+  allowDangerous = false,
+  apiKey = null,
+  cwd = undefined,
+  advisor = undefined,
+} = {}) {
   return (plan, { account, promptOverride } = {}) => {
     if (!allowDangerous) {
       throw new Error(
@@ -945,19 +959,16 @@ export function makeClaudeRunner({ extraArgs = [], allowDangerous = false } = {}
     // promptOverride carries the continuation-worker protocol (blocked-plan
     // triage, plan 518); the default is the standard per-plan protocol.
     const prompt = promptOverride ?? buildPlanPrompt(plan);
-    const args = buildClaudeArgs(prompt, { extraArgs });
-    // plan 5364 Finding 8: account-override vars stripped (cleanClaudeEnv), so the worker bills the
-    // CLAUDE_CONFIG_DIR account below, never a foreign token an imported dotenv load dragged in.
-    const env = cleanClaudeEnv();
-    // Round-robin auth: point claude at a per-account config dir. The mapping is
-    // environment-specific; documented in the `drain` skill. Off unless --accounts.
-    if (account) env.CLAUDE_CONFIG_DIR = account;
+    const args = buildClaudeArgs(prompt, { extraArgs, advisor });
+    // Round-robin auth mapping is environment-specific; documented in the `drain` skill.
+    const env = workerEnv({ account, apiKey });
     // Async spawn (promisified execFile) so the dispatcher pool can run up to
     // --workers of these concurrently; the no-opt-in throw above stays
     // synchronous (fires at call time, before any child process exists).
     return execFileP('claude', args, {
       encoding: 'utf8',
       env,
+      cwd,
       maxBuffer: 64 * 1024 * 1024,
     }).then(
       ({ stdout }) => {
@@ -976,9 +987,24 @@ export function makeClaudeRunner({ extraArgs = [], allowDangerous = false } = {}
         }
         return { result, spendUsd };
       },
-      (e) => ({ result: { error: true, status: 'error', notes: e.message }, spendUsd: 0 }),
+      // A non-zero exit can still print the JSON envelope: Claude Code's own --max-budget-usd
+      // cap exits 1 with subtype error_max_budget_usd and total_cost_usd set (measured
+      // 2026-11-29, Claude Code 2.1.332, plan 6984); read its spend so the cost is not lost.
+      (e) => ({
+        result: { error: true, status: 'error', notes: e.message },
+        spendUsd: envelopeSpendUsd(e.stdout),
+      }),
     );
   };
+}
+
+// total_cost_usd from a claude -p JSON envelope, or 0 when there is none.
+export function envelopeSpendUsd(stdout) {
+  try {
+    return Number(JSON.parse(String(stdout ?? '')).total_cost_usd) || 0;
+  } catch {
+    return 0;
+  }
 }
 
 // Dry-run runner: no spend, no spawn. Reports each plan as completed so the
@@ -1055,7 +1081,7 @@ function unblockValueForAxisTag(tag) {
   return tag === 'manual' ? 'manual' : 'decision';
 }
 
-// Review round 2 (R2-3, key 1036): flipBoardPaused/repathBoardRow's ONE need from
+// Review round 2 (R2-3, key 1036): pausePlanClaim/repathBoardRow's ONE need from
 // coord.config.json is the board file's repo-relative path — pure data derived from
 // `handoffDir` (coord-config.mjs's derivePaths). Round 1's loadCoordConfigOrDefault (now
 // deleted) guarded the WHOLE config object: on ANY malformed field — even one with nothing to
@@ -1120,7 +1146,11 @@ function parkToWaitingOperator(
   scriptsDir,
   plan,
   { fromSubfolder, blockedBy, commitMsg, missingLabel, date, statusReason },
-  { readIo = currentPlanIo, movePlan = movePlanOnMaster, pauseBoard = flipBoardPaused } = {},
+  {
+    readIo = currentPlanIo,
+    movePlan = movePlanOnMaster,
+    pauseBoard = (dir, _scriptsDir, slug) => pausePlanClaim(dir, slug),
+  } = {},
 ) {
   const from = `docs/superpowers/plans/${fromSubfolder}/${plan.slug}.md`;
   // plan 3960 review fix: WAITING_OPERATOR_FOLDER (configured), not a literal 'waiting-operator' —
@@ -1206,7 +1236,7 @@ function parkToWaitingOperator(
   // itself writes) — and the next drain simply re-parks. A parked plan's row is never legitimately
   // ACTIVE, so the pause is safe to publish before the move is certain, which is not true in reverse.
   //
-  // `fetch: true` restores what the ordering took away: `flipBoardPaused`'s F-003 read is authoritative
+  // `fetch: true` restores what the ordering took away: `pausePlanClaim`'s F-003 read is authoritative
   // only against a current tracking ref, and it used to get one for free from the move's own push
   // landing immediately before it. With no push ahead of it here, it must fetch — a stale read could
   // otherwise pause a row that is 🟢 LANDING on origin and desync the landing-queue steal protocol.
@@ -1272,7 +1302,7 @@ function parkToWaitingOperator(
       recovery = `Inspect \`git status\` on the main checkout before doing anything else.`;
     }
     // "PAUSED" is what the pause step ATTEMPTED, not a proven fact (round 3, 20e3b3):
-    // `flipBoardPaused` returns nothing and silently no-ops when the authoritative read fails, when
+    // `pausePlanClaim` returns nothing and silently no-ops when the authoritative read fails, when
     // the row is absent, or when the row is not ACTIVE (a held 🟢 LANDING marker it must never
     // clobber). So describe the intent and tell the operator to look, rather than asserting a state
     // this function never received confirmation of.
@@ -1286,54 +1316,17 @@ function parkToWaitingOperator(
   }
 }
 
-// plan 629 Task 4: flip a dead worker's stale 🔄 ACTIVE board row to ⏸ PAUSED.
-// ONLY an ACTIVE row is flipped — a 🟢 LANDING row is a HELD head-tenure marker (a
-// seed-lane LAND_BLOCKED_HOLDING seam keeps the LANDING row + FIFO head
-// slot both held on purpose so a --resume re-enters the merge with the slot intact);
-// clobbering it to PAUSED would desync the landing-queue steal protocol, which keys on
-// the LANDING row to tell a live land from an abandoned one (review finding). Tolerant of
-// the row-vanish race (a benign no-op).
-//
-// `fetch` (plan 3371 task 5): whether the authoritative board read fetches first. Defaults false —
-// the F-003 comment below explains why that was safe for every ORIGINAL caller, each of which runs
-// straight after its own successful push. `parkToWaitingOperator` no longer does (it pauses BEFORE
-// its move now), so it passes `fetch: true` to buy back the currency the ordering gave up.
-function flipBoardPaused(mainDir, scriptsDir, slug, { fetch = false } = {}) {
-  // Review round 2 (R2-3): boardFileRelOf (above) — an unrelated malformed config field
-  // elsewhere in coord.config.json must not abort the park, but the fix is a narrow, targeted
-  // re-derivation of the one field this needs, never a fabricated whole-config substitute.
-  const boardRel = boardFileRelOf(mainDir);
-  const boardPath = join(mainDir, boardRel);
-  // F-003 (plan 1312 review follow-up): read the AUTHORITATIVE board, not MAIN's stale
-  // working-tree copy. A stale read here fails BOTH ways: a row missing locally but 🔄 ACTIVE
-  // on origin → the flip is silently skipped and a dead worker's plan keeps reading as a live
-  // session; a row 🔄 ACTIVE locally but 🟢 LANDING on origin → we would pause a HELD landing
-  // mutex row and desync the steal protocol. fetch defaults false — `resumeInProgressLandSeam` runs
-  // right after its own successful push updated the tracking ref; `parkToWaitingOperator` no longer
-  // does (plan 3371 reordered it to pause FIRST) and passes fetch:true instead.
-  const content = readBoardAuthoritative(mainDir, boardRel, boardPath, { fetch });
-  if (content == null) return;
-  let boardBody;
+// plan 629 Task 4 / plan 5741 task 4: mark a dead worker's plan ⏸ PAUSED — on its CLAIM (ref-lease
+// pauseClaimIfActive: only an ACTIVE claim; a LANDING one is a held head-tenure marker). A slug
+// that names no plan is a no-op. Exported for the tests.
+export function pausePlanClaim(mainDir, slug, deps = {}) {
+  let planId;
   try {
-    ({ body: boardBody } = splitBoard(content));
+    planId = planIdOf(slug);
   } catch {
-    return; // no sentinels → nothing to flip
+    return { paused: false, reason: 'no-plan' };
   }
-  const lines = boardBody.split('\n');
-  const idx = findRowLineIndex(lines, slug);
-  if (idx === -1) return; // row already gone — benign
-  const stateCell = (cellsOf(lines[idx])[2] || '').trim();
-  if (!/ACTIVE/i.test(stateCell)) return; // only a live ACTIVE row; never a held LANDING / already-PAUSED
-  try {
-    execFileSync('node', [join(scriptsDir, 'board.mjs'), 'set-state', slug, 'PAUSED'], {
-      cwd: mainDir,
-      encoding: 'utf8',
-      stdio: ['ignore', 'inherit', 'pipe'],
-    });
-  } catch (e) {
-    if (/row not found/i.test(`${e.stderr || ''} ${e.message || ''}`)) return; // row gone — benign
-    throw e;
-  }
+  return pauseClaimIfActive(mainDir, planId, deps);
 }
 
 // plan 629 Task 1: is the worker's branch ALREADY merged to master (code shipped)?
@@ -1372,7 +1365,6 @@ function isBranchMergedToMaster(mainDir, slug) {
 // lost race re-stamps cleanly). No working tree is touched, so dirt on MAIN can never refuse it.
 // The plan's presence is judged on that tip, not on MAIN's possibly-stale disk.
 function resumeInProgressLandSeam(mainDir, scriptsDir, plan, dateStr, seam) {
-  const intentClaims = readIntentClaims(mainDir);
   const rel = `docs/superpowers/plans/${IN_PROGRESS_FOLDER}/${plan.slug}.md`;
   const resumeCmd = landResumeCommand(plan.slug, seam);
   let found = false;
@@ -1382,22 +1374,7 @@ function resumeInProgressLandSeam(mainDir, scriptsDir, plan, dateStr, seam) {
       const body = reader.read(rel);
       found = body !== null;
       if (!found) return {};
-      const changes = { [rel]: stampLandBlockedResume(body, { seam, date: dateStr, resumeCmd }) };
-      if (reader.io?.source === 'plans') {
-        const boardRel = boardFileRelOf(mainDir);
-        const board = reader.read(boardRel);
-        if (board !== null) {
-          const lines = splitBoard(reader.io.boardView?.().content ?? board).body.split('\n');
-          const row = findRowLineIndex(lines, plan.slug);
-          if (
-            row !== -1 &&
-            findRowLineIndex(splitBoard(board).body.split('\n'), plan.slug) !== -1 &&
-            /ACTIVE/i.test(cellsOf(lines[row])[2] ?? '')
-          )
-            changes[boardRel] = setRowState(board, plan.slug, PAUSED_STATE, { intentClaims });
-        }
-      }
-      return changes;
+      return { [rel]: stampLandBlockedResume(body, { seam, date: dateStr, resumeCmd }) };
     },
     message: `drain: ${plan.slug} land-blocked (${seam}) — RESUME-NEEDED marker, held in in-progress/ (${dateStr})`,
     tool: 'drain-run',
@@ -1409,7 +1386,7 @@ function resumeInProgressLandSeam(mainDir, scriptsDir, plan, dateStr, seam) {
     return;
   }
   followPublishOnMain(mainDir, res);
-  flipBoardPaused(mainDir, scriptsDir, plan.slug);
+  pausePlanClaim(mainDir, plan.slug);
 }
 
 // plan 5400 Phase 2: after a drain publish, fast-forward the shared MAIN checkout onto it, best
@@ -1444,18 +1421,6 @@ function quarantinePlan(mainDir, scriptsDir, plan, dateStr) {
     date: dateStr,
     statusReason: 'gate failure in drain — operator triage required',
   });
-}
-
-// F-003 (plan 1312): the one authoritative board read for the drain's row verify/repath —
-// coord-git's readTrackedFileFresh (fetch + `git show origin/master:<boardFile>`, local-file
-// fallback when offline), with BOTH-reads-failed mapped to the null "no board" sentinel the
-// callers already understand (legacy board-less repos).
-// `fetch: false` skips the network fetch and reads the local remote-tracking ref — used by
-// the call sites that run immediately after THIS process's own successful push (which already
-// moved refs/remotes/origin/master in the shared .git), so the view is current without a
-// round-trip on the drain's hottest path.
-function readBoardAuthoritative(mainDir, boardRel, boardPath, { fetch = true } = {}) {
-  return currentPlanIo(mainDir, { fetch }).read(boardRel);
 }
 
 // The status subfolders a plan file can live in (mirrors lint-board.mjs's
@@ -1702,11 +1667,17 @@ export function orderedPlanMove({ moveFile, unmoveFile, repath, toSubfolder }) {
 // (finding c01265, R2-3) the drain's tests pin.
 export function publishPlanMove(
   mainDir,
-  { from, to, message, transform = (body) => body, gate = null, _publish = coordWrite },
+  {
+    from,
+    to,
+    message,
+    transform = (body) => body,
+    gate = null,
+    _publish = coordWrite,
+    _pause = pausePlanClaim,
+  },
 ) {
-  const intentClaims = to.split('/').at(-2).startsWith('waiting-')
-    ? readIntentClaims(mainDir)
-    : undefined;
+  const target = to.split('/').at(-2);
   const res = _publish(mainDir, {
     message,
     tool: 'drain-run',
@@ -1730,18 +1701,9 @@ export function publishPlanMove(
           const row = findRowLineIndex(lines, slug);
           if (row !== -1 && findRowLineIndex(splitBoard(board).body.split('\n'), slug) !== -1) {
             const cells = cellsOf(lines[row]);
-            const target = to.split('/').at(-2);
-            changes[boardRel] = updateRow(
-              board,
-              slug,
-              {
-                planClaim: repathPlanClaimCell(cells[3] ?? '', slug, target),
-                ...(target.startsWith('waiting-') && /ACTIVE/i.test(cells[2] ?? '')
-                  ? { state: PAUSED_STATE }
-                  : {}),
-              },
-              { intentClaims },
-            );
+            changes[boardRel] = updateRow(board, slug, {
+              planClaim: repathPlanClaimCell(cells[3] ?? '', slug, target),
+            });
           }
         }
       }
@@ -1749,6 +1711,16 @@ export function publishPlanMove(
     },
   });
   followPublishOnMain(mainDir, res);
+  // plan 5741 task 4: a plan parked into waiting-* while its claim is ACTIVE is now PAUSED on the
+  // claim (it used to be the row's State cell, written in the same commit). Best effort: the move
+  // already published, and a claim that is gone or changed has nothing of ours to pause.
+  if (target.startsWith('waiting-')) {
+    try {
+      _pause(mainDir, from.split('/').pop().replace(/\.md$/, ''));
+    } catch (e) {
+      console.error(`drain-run: could not mark the parked plan's claim PAUSED: ${e.message}`);
+    }
+  }
   return res;
 }
 
@@ -1905,7 +1877,7 @@ export function claimPlan(mainDir, scriptsDir, plan, dateStr, { _gate = null } =
   const to = `docs/superpowers/plans/${IN_PROGRESS_FOLDER}/${plan.slug}.md`;
   if (!currentPlanIo(mainDir).exists(from)) {
     console.error(`drain-run: cannot claim ${plan.slug} — ${from} not found (not in ready/?)`);
-    return;
+    return false;
   }
   // Flip the body to 🔄 IN PROGRESS in the same publish as the move (plan 619). Without
   // this the body read 📋 READY all the way through execution AND into archive/ — the
@@ -1933,6 +1905,8 @@ export function claimPlan(mainDir, scriptsDir, plan, dateStr, { _gate = null } =
     _gate,
   );
   writeClaimBoardRow(mainDir, scriptsDir, plan, dateStr);
+  // true = this call claimed the plan (plan 6984: pickup-plan-api starts a worker only then).
+  return true;
 }
 
 // File a `blocked` plan: in-progress/ → waiting-operator/ on master, with an
@@ -2114,6 +2088,19 @@ export function claimCarryForwardId(claimExec, claimArgs) {
 // Returns the minted plan basenames (no .md). A failure to mint ONE item is
 // recorded + skipped — it NEVER aborts the drain (the manifest is still in
 // drain-state.json for manual recovery, so a flaky mint degrades, not destroys).
+// plan 6860 S7: the closing plan's `epic:` / `epicStep:`, read from its own file (null when the
+// file is unreadable or carries no `epic:` key). The caller already holds the plan's path.
+function readParentEpic(planPath) {
+  try {
+    const rec = readPlanRecord(readFileSync(planPath, 'utf8'), {
+      basename: String(planPath).split(/[\\/]/).pop(),
+    });
+    return rec.epic ? { epic: rec.epic, epicStep: rec.epicStep } : null;
+  } catch {
+    return null;
+  }
+}
+
 function mintCarryForwardPlans(mainDir, scriptsDir, plan, carryForward, dateStr) {
   const mintable = mintableCarryForwards(carryForward);
   if (mintable.length === 0) return [];
@@ -2136,7 +2123,11 @@ function mintCarryForwardPlans(mainDir, scriptsDir, plan, carryForward, dateStr)
     try {
       writeFileSync(
         tmpFile,
-        renderCarryForwardPlanBody(item, { parentSlug: plan.slug, date: dateStr }),
+        renderCarryForwardPlanBody(item, {
+          parentSlug: plan.slug,
+          date: dateStr,
+          parentEpic: readParentEpic(plan.path),
+        }),
       );
       // No --blurb: renderCarryForwardPlanBody always writes a `summary:` frontmatter, and
       // the rendered plan entry is derived from that body summary, not from --blurb.
@@ -2813,11 +2804,6 @@ export async function runDrain({
     // one claude lane (plan 4551) and is kept as written: routine bodies key on it.
     'all_fable_or_stub',
     'all_batch_held', // plan 2459: ditto — every remaining plan is held by a runnable batch
-    // plan 2863: ditto again — every remaining plan already has an execution branch on origin, so
-    // the queue is exhausted of work that is not already done. Omitting it would make a phase-2 pool
-    // run that DID complete a plan close on 'all_already_on_origin' instead of
-    // 'phase2_paused_before_land', hiding the land its completed worktree is still waiting for.
-    'all_already_on_origin',
     // plan 4532 review fix (f17856): the last two members of the family. 'all_not_cloud_eligible'
     // is every remaining plan excluded only for the cloud (its mixed-pool twin already lands in
     // 'all_fable_or_stub' above), and 'all_batch_held_none_runnable' is every remaining plan held
@@ -2826,13 +2812,6 @@ export async function runDrain({
     'all_not_cloud_eligible',
     'all_cloud_handbacks', // plan 5529: twice handed-back plans also exhaust the cloud pool.
     'all_batch_held_none_runnable',
-    // Review fix (plan 3111, findings 7/15 — CONFIRMED): the new sibling of the reason directly
-    // above joins the same family for the same reason. Every remaining plan carries an
-    // `adoptBranch` stamp that origin cannot disambiguate, so the queue is exhausted of runnable
-    // work; without this row, a phase-2 pool that DID complete a plan would close on
-    // 'all_adopt_ambiguous' instead of 'phase2_paused_before_land' and strand the pushed
-    // worktree it never handed to landing.
-    'all_adopt_ambiguous',
     // plan 4340 review fix round 2: same family — every remaining plan is deferred behind an
     // in-flight plan with overlapping files, so the queue is exhausted of RUNNABLE work; without
     // this row a phase-2 pool that DID complete a plan would close on 'all_overlap_in_flight'

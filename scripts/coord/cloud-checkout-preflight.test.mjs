@@ -6,11 +6,11 @@ scrubGitRepoSelectors();
 // claude/* harness branch while every other named branch is still refused untouched.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import net from 'node:net';
 import {
   main as preflightMain,
@@ -709,24 +709,26 @@ test('plan 5528: total hydration budget is bounded and fails open', () => {
   const s = makeShallowRepo();
   try {
     addPartialPlans(s);
+    // The fake clock leaves 20 s of budget for the real git reads between the two fakes
+    // (for-each-ref, rev-list). A 40 ms remainder made them time out on a loaded box.
     let clock = 0;
     const [code, lines] = captureErr(() =>
       run(s, {
-        env: { ...CLOUD_ENV, CLOUD_CHECKOUT_HYDRATE_TIMEOUT_MS: '50' },
+        env: { ...CLOUD_ENV, CLOUD_CHECKOUT_HYDRATE_TIMEOUT_MS: '25000' },
         now: () => clock,
         hydrateRefFetch: (refspec, { timeoutMs }) => {
           assert.equal(refspec, `+${PLANS_REF}:${plansTrackingRef}`);
-          assert.equal(timeoutMs, 50, 'ref fetch shares the hydration budget');
-          clock = 10;
+          assert.equal(timeoutMs, 25000, 'ref fetch shares the hydration budget');
+          clock = 5000;
         },
         hydrateFetch: (_ids, { timeoutMs }) => {
-          assert.equal(timeoutMs, 40, 'chunk timeout is capped by the remaining total budget');
-          clock = 50;
+          assert.equal(timeoutMs, 20000, 'chunk timeout is capped by the remaining total budget');
+          clock = 25000;
         },
       }),
     );
     assert.equal(code, 0);
-    assert.match(lines.join('\n'), /hydrate: WARNING.*budget exhausted \(50ms\)/);
+    assert.match(lines.join('\n'), /hydrate: WARNING.*budget exhausted \(25000ms\)/);
   } finally {
     s.cleanup();
   }
@@ -1346,4 +1348,172 @@ test('sufficient Node reports PASS and proceeds to the opt-in guard', () => {
   assert.equal(result[0], 2);
   assert.match(lines[0], /NODE-ENGINES: PASS/);
   assert.match(result[1].join(' '), /REFUSED.*missing/);
+});
+
+// ── plan 6545: one retry of a deepen fetch that loses a ref-lock clash ─────────────────
+const refClash = () =>
+  Object.assign(new Error('Command failed: git fetch'), {
+    status: 1,
+    stderr: "error: cannot lock ref 'refs/remotes/origin/master': is at aaa but expected bbb\n",
+  });
+
+test('injected fake (plan 6545): a ref-lock clash on the first call is retried once and the repair completes', () => {
+  const s = makeShallowRepo();
+  try {
+    let calls = 0;
+    const fake = () => {
+      calls++;
+      if (calls === 1) throw refClash();
+      s.work.g('fetch', '--unshallow', 'origin');
+    };
+    const [code, logLines] = captureLog(() => run(s, { deepenFetch: fake, sleep: () => {} }));
+    assert.equal(code, 0);
+    assert.equal(calls, 2);
+    assert.equal(isShallow(s), false);
+    assert.equal(
+      logLines.filter((l) => l.includes('ref-lock clash')).length,
+      1,
+      logLines.join('\n'),
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("injected fake (plan 6545): a ref-lock clash on every call aborts after exactly two calls with git's message", () => {
+  const s = makeShallowRepo();
+  try {
+    let calls = 0;
+    const fake = () => {
+      calls++;
+      throw refClash();
+    };
+    const [code, errLines] = captureErr(() => run(s, { deepenFetch: fake, sleep: () => {} }));
+    assert.equal(code, 1);
+    assert.equal(calls, 2);
+    const joined = errLines.join('\n');
+    assert.match(joined, /ABORT — shallow-clone repair failed/);
+    assert.match(joined, /Command failed: git fetch/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+// Review round 1: a clash that lands when the total budget is already spent is an
+// out-of-budget round, so banked progress still ends as the rerun-safe PARTIAL line.
+test('injected fake (plan 6545): a clash at the budget edge after progress → PARTIAL, retry skipped', () => {
+  const s = makeShallowRepo();
+  const shallowPath = join(s.work.dir, '.git', 'shallow');
+  try {
+    let calls = 0;
+    let clock = 0;
+    const fake = () => {
+      calls++;
+      if (calls === 1) {
+        writeFileSync(shallowPath, `deadbeef${'1'.padStart(32, '0')}\n`);
+        return;
+      }
+      clock = DEEPEN_TOTAL_BUDGET_MS + 1;
+      throw refClash();
+    };
+    const [code, errLines] = captureErr(() =>
+      run(s, { deepenFetch: fake, now: () => clock, sleep: () => {} }),
+    );
+    assert.equal(code, 1);
+    const joined = errLines.join('\n');
+    assert.match(joined, /^cloud-checkout-preflight: PARTIAL —/m, joined);
+    assert.doesNotMatch(joined, /ABORT/, joined);
+    assert.equal(calls, 2, 'no retry once the budget is spent');
+    assert.match(joined, /ref-lock clash/, joined);
+  } finally {
+    s.cleanup();
+  }
+});
+
+// Review round 2: a clash the one retry does not clear, after a round moved the boundary,
+// is still a rerun (PARTIAL), well inside the budget.
+test('injected fake (plan 6545): progress, then a clash on the call and its retry → PARTIAL', () => {
+  const s = makeShallowRepo();
+  const shallowPath = join(s.work.dir, '.git', 'shallow');
+  try {
+    let calls = 0;
+    const fake = () => {
+      calls++;
+      if (calls === 1) {
+        writeFileSync(shallowPath, `deadbeef${'1'.padStart(32, '0')}\n`);
+        return;
+      }
+      throw refClash();
+    };
+    const [code, errLines] = captureErr(() =>
+      run(s, { deepenFetch: fake, now: () => 0, sleep: () => {} }),
+    );
+    assert.equal(code, 1);
+    const joined = errLines.join('\n');
+    assert.match(joined, /^cloud-checkout-preflight: PARTIAL —.*ref-lock clash/m, joined);
+    assert.doesNotMatch(joined, /ABORT/, joined);
+    assert.equal(calls, 3, 'round 2 and its one retry');
+  } finally {
+    s.cleanup();
+  }
+});
+
+// No progress and no budget left: the clash is reported as itself (git's message), never as
+// a slow network.
+test('injected fake (plan 6545): a clash at the budget edge with no progress → ABORT with git text, not TIMED OUT', () => {
+  const s = makeShallowRepo();
+  try {
+    let calls = 0;
+    let clock = 0;
+    const fake = () => {
+      calls++;
+      clock = DEEPEN_TOTAL_BUDGET_MS + 1;
+      throw refClash();
+    };
+    const [code, errLines] = captureErr(() =>
+      run(s, { deepenFetch: fake, now: () => clock, sleep: () => {} }),
+    );
+    assert.equal(code, 1);
+    const joined = errLines.join('\n');
+    assert.match(joined, /ABORT — shallow-clone repair failed/, joined);
+    assert.match(joined, /Command failed: git fetch/, joined);
+    assert.doesNotMatch(joined, /TIMED OUT|PARTIAL/, joined);
+    assert.equal(calls, 1);
+  } finally {
+    s.cleanup();
+  }
+});
+
+// plan 6578: the command line prints the setup status lines first and its exit code stays the same.
+test('command line prints SETUP- lines before NODE-ENGINES and keeps the exit code', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'preflight-setup-'));
+  const withFile = join(dir, 'status');
+  writeFileSync(withFile, 'START x\nFAILED webkit rc=100\nDONE\n');
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'cloud-checkout-preflight.mjs');
+  const spawnPreflight = (statusFile) =>
+    spawnSync(process.execPath, [script], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: { ...process.env, CLOUD_SETUP_STATUS_FILE: statusFile },
+    });
+  const a = spawnPreflight(withFile);
+  const b = spawnPreflight(join(dir, 'no-such-file'));
+  const lines = a.stdout.split('\n');
+  assert.equal(lines[0], 'SETUP-FAILED: webkit rc=100');
+  assert.ok(lines.findIndex((l) => l.startsWith('NODE-ENGINES:')) > 0);
+  assert.equal(a.status, b.status);
+});
+
+// plan 6578 review: the drains call the path-compat shim scripts/cloud-checkout-preflight.mjs, so it prints too.
+test('the path-compat shim prints the SETUP- lines first as well', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'preflight-shim-setup-'));
+  const statusFile = join(dir, 'status');
+  writeFileSync(statusFile, 'START x\nFAILED webkit rc=100\nDONE\n');
+  const shim = join(dirname(fileURLToPath(import.meta.url)), '..', 'cloud-checkout-preflight.mjs');
+  const r = spawnSync(process.execPath, [shim], {
+    cwd: dir,
+    encoding: 'utf8',
+    env: { ...process.env, CLOUD_SETUP_STATUS_FILE: statusFile },
+  });
+  assert.equal(r.stdout.split('\n')[0], 'SETUP-FAILED: webkit rc=100');
 });

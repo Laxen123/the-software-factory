@@ -41,10 +41,9 @@ import {
   headOf,
   stealVerdict,
   applySteal,
-  batchMemberLandingRows,
+  landingPlanIds,
   demoteVerdict,
   applyDemote,
-  slugHoldsLandingRow,
   demoteAuditCount,
   DEMOTE_CAP,
   mechanicalHolderGoneVerdict,
@@ -75,6 +74,7 @@ import {
   // plan 2603: the ref-transport read fold
   decorateWithHeartbeatRefs,
 } from './landing-queue-lib.mjs';
+import { claimState } from './claim-plan-lib.mjs';
 
 const T0 = '2026-06-10T08:00:00.000Z';
 const T1 = '2026-06-10T08:05:00.000Z';
@@ -383,61 +383,55 @@ test('pruneLandedBatches: mixed queue — only the manifest-less batch entries a
   );
 });
 
-// ── plan 1462: batchMemberLandingRows — the batch-aware steal-verifier's core ──
-// A batch's 🟢 LANDING marker lives on a MEMBER row (its slug is the member's plan
-// basename `<id>-desc`), so we match a LANDING row to the batch by its leading id.
-const boardWith = (rows) =>
-  [
-    '# board',
-    '<!-- BOARD-START -->',
-    '| Worktree | Branch tip | State | Plan/claim | Last touched | Resume |',
-    '| --- | --- | --- | --- | --- | --- |',
-    ...rows,
-    '<!-- BOARD-END -->',
-  ].join('\n');
-const row = (slug, state) => `| ${slug} | abc123 | ${state} | plan | 2026-07-06 | — |`;
+// ── plan 5741 task 4: landingPlanIds — the LANDING marker is the plans' CLAIM state ──
+// (it replaced plan 1462's batchMemberLandingRows and plan 1682's slugHoldsLandingRow, which
+// read a 🟢 LANDING board row). `held` is a heldClaimsMap read, `stateOf` claim-plan-lib's
+// claimState; the land marks every member, so any member's LANDING claim counts.
+const heldWith = (states) =>
+  Object.fromEntries(
+    Object.entries(states).map(([id, state]) => [
+      id,
+      { planId: id, sha: 'a'.repeat(40), released: false, ...(state ? { fields: { state } } : {}) },
+    ]),
+  );
 
-test('plan 1462: a member row holding 🟢 LANDING is detected by its leading plan id', () => {
-  const board = boardWith([row('1395-DQ-synth', '🟢 LANDING'), row('1396-DQ-other', '🔵 ACTIVE')]);
-  assert.deepEqual(batchMemberLandingRows(board, ['1395', '1396']), ['1395-DQ-synth']);
+test('plan 5741: a member whose claim is LANDING is detected by its plan id', () => {
+  const held = heldWith({ 1395: 'LANDING', 1396: null });
+  assert.deepEqual(landingPlanIds(held, ['1395', '1396'], claimState), ['1395']);
 });
 
-test('plan 1462: no member row is LANDING → empty (batch not mid-land; the >stale-min gate decides)', () => {
-  const board = boardWith([row('1395-DQ-synth', '🔵 ACTIVE'), row('1396-DQ-other', '🔵 ACTIVE')]);
-  assert.deepEqual(batchMemberLandingRows(board, ['1395', '1396']), []);
+test('plan 5741: no member claim LANDING → empty (an untouched claim reads ACTIVE; PAUSED is not landing)', () => {
+  const held = heldWith({ 1395: null, 1396: 'PAUSED', 1397: 'ACTIVE' });
+  assert.deepEqual(landingPlanIds(held, ['1395', '1396', '1397'], claimState), []);
 });
 
-test('plan 1462: a LANDING row for a NON-member id is ignored (only THIS batch counts)', () => {
-  // 1500 is a foreign single-plan land mid-flight; it must not make us refuse a steal
-  // of an unrelated stale batch whose own members are idle.
-  const board = boardWith([
-    row('1500-Foreign-land', '🟢 LANDING'),
-    row('1395-DQ-synth', '🔵 ACTIVE'),
-  ]);
-  assert.deepEqual(batchMemberLandingRows(board, ['1395', '1396']), []);
+test('plan 5741: a LANDING claim of a plan NOT asked about is ignored (only these plans count)', () => {
+  // 1500 is a foreign single-plan land mid-flight; it must not make us refuse a steal of an
+  // unrelated stale batch whose own members are idle.
+  const held = heldWith({ 1500: 'LANDING', 1395: null });
+  assert.deepEqual(landingPlanIds(held, ['1395', '1396'], claimState), []);
 });
 
-test('plan 1462: column-exact — "🟢 LANDING" only in another row\'s RESUME prose never false-matches', () => {
-  // board-lib.landingRows matches the State cell exactly; a member row whose RESUME cell
-  // merely mentions the marker text is NOT a held mutex (the plan-230 deadlock guard).
-  const board = boardWith([
-    `| 1395-DQ-synth | abc123 | 🔵 ACTIVE | plan | 2026-07-06 | QUEUED behind X's 🟢 LANDING mutex |`,
-  ]);
-  assert.deepEqual(batchMemberLandingRows(board, ['1395']), []);
+test('plan 5741: a released or absent claim is never LANDING, whatever state it last carried', () => {
+  const held = heldWith({ 1395: 'LANDING' });
+  held['1395'].released = true;
+  assert.deepEqual(landingPlanIds(held, ['1395', '1396'], claimState), []);
 });
 
-test('plan 1462: multiple member rows LANDING → all returned (defensive; a batch normally holds one)', () => {
-  const board = boardWith([row('1395-DQ-synth', '🟢 LANDING'), row('1396-DQ-other', '🟢 LANDING')]);
-  assert.deepEqual(batchMemberLandingRows(board, ['1395', '1396']), [
-    '1395-DQ-synth',
-    '1396-DQ-other',
+test('plan 5741: several LANDING members → all returned, numerically sorted and de-duplicated', () => {
+  const held = heldWith({ 1395: 'LANDING', 1396: 'LANDING', 999: 'LANDING' });
+  assert.deepEqual(landingPlanIds(held, ['1396', '1395', 1396, '999'], claimState), [
+    '999',
+    '1395',
+    '1396',
   ]);
 });
 
-test('plan 1462: unparseable board or no members → [] (fail-open; the heartbeat gate still applies)', () => {
-  assert.deepEqual(batchMemberLandingRows('not a board at all', ['1395']), []);
-  assert.deepEqual(batchMemberLandingRows(boardWith([row('1395-x', '🟢 LANDING')]), []), []);
-  assert.deepEqual(batchMemberLandingRows(boardWith([row('1395-x', '🟢 LANDING')]), null), []);
+test('plan 5741: no plans, or no claim map → []', () => {
+  const held = heldWith({ 1395: 'LANDING' });
+  assert.deepEqual(landingPlanIds(held, [], claimState), []);
+  assert.deepEqual(landingPlanIds(held, null, claimState), []);
+  assert.deepEqual(landingPlanIds(null, ['1395'], claimState), []);
 });
 
 // ── plan 1528: requeueEntry — atomic move-to-tail for the requeue-on-heavy-rework op ──
@@ -1180,26 +1174,6 @@ test('plan 1682: applyDemote moves the head to the TAIL (never removes) with a c
   const r2 = applyDemote(q, 'w', nowIso, null, 15);
   assert.match(r2.auditLine, /unparseable heartbeat/);
   assert.equal(demoteAuditCount([r2.auditLine], 'hog', Date.parse(nowIso)), 1);
-});
-
-test('plan 1682: slugHoldsLandingRow — own-row, column-exact; unparseable board is false', () => {
-  assert.equal(slugHoldsLandingRow(boardWith([row('1682-x', '🟢 LANDING')]), '1682-x'), true);
-  assert.equal(slugHoldsLandingRow(boardWith([row('1682-x', '🔵 ACTIVE')]), '1682-x'), false);
-  assert.equal(slugHoldsLandingRow(boardWith([row('1500-other', '🟢 LANDING')]), '1682-x'), false);
-  // "🟢 LANDING" in another row's RESUME prose never false-matches (plan-230 guard)
-  const prose = boardWith([
-    `| 1682-x | abc123 | 🔵 ACTIVE | plan | 2026-07-06 | QUEUED behind Y's 🟢 LANDING mutex |`,
-  ]);
-  assert.equal(slugHoldsLandingRow(prose, '1682-x'), false);
-  assert.equal(slugHoldsLandingRow('not a board at all', '1682-x'), false);
-});
-
-test('plan 1682 delta: duplicate-slug board rows — LANDING on ANY row counts (fail-safe), not only the first', () => {
-  // crash/hand-edit debris can leave two rows for one slug; if the live 🟢 LANDING row
-  // sorts second, a first-row-only lookup (board-lib landingInfo) would read
-  // "not landing" and let a demote move a mid-land head. The gate scans every row.
-  const dup = boardWith([row('1682-x', '🔵 ACTIVE'), row('1682-x', '🟢 LANDING')]);
-  assert.equal(slugHoldsLandingRow(dup, '1682-x'), true);
 });
 
 // ── plan 2266: mechanicalHolderGoneVerdict — the mechanical steal's decision core ──

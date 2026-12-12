@@ -109,7 +109,7 @@ and a **Full** one for everything else.
 
 ## Step 3: Tokens, and how we work with them
 
-This project's own credential locations, fleet refresh procedure and account membership are owned by [cloud-drain-landing — The account fleet](../runbooks/cloud-drain-landing.md#the-account-fleet--generated-from-the-registry), which links the secret-handling policy and reads membership from the account registry rather than a copied box/key count. The generic recipe below explains configurable adoption, not a second credential-location inventory.
+This project's own credential locations, fleet refresh procedure and account membership are owned by [cloud-drain-landing — The account fleet](../runbooks/cloud-drain-landing.md#the-account-fleet), which links the secret-handling policy and reads membership from the account registry rather than a copied box/key count. The generic recipe below explains configurable adoption, not a second credential-location inventory.
 
 A cloud session needs one token, sometimes two. They live in the environment's variables. These
 rules keep them safe and keep every environment in step.
@@ -178,7 +178,7 @@ How to make it:
 
 **`CODEX_LOGIN_B64` (optional).** The kit reads the variable whose name is set by
 `codexAuthEnvVar`. The default name is `CODEX_LOGIN_B64`. You only need it if you want
-`/gpt-review` to run in the cloud. Without it, a cloud review falls back to `/sonnet-review`. It
+`/gpt-review` to run in the cloud. Without it, a cloud review falls back to `/claude-review`. It
 only works in a **Full** environment.
 
 The value is your Codex login file, encoded as base64 so it fits on one line. Sign in to the Codex
@@ -356,6 +356,6 @@ into the account that owns the environment id, and run it again.
 Run the probe for that rung in the environment. If it fails, route the plan to an environment
 where the probe passes, or lower the plan's rung.
 
-**`/gpt-review` falls back to `/sonnet-review` in the cloud.** The Codex login variable is missing,
+**`/gpt-review` falls back to `/claude-review` in the cloud.** The Codex login variable is missing,
 expired, or the environment is not **Full**. Sign in to Codex again on your machine, rebuild the
 `CODEX_LOGIN_B64` line, and sync.

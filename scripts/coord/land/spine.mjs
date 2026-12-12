@@ -27,7 +27,7 @@
 // (deps.mjs), AT CALL TIME (`const D = landDeps();` as the first line of every function that needs
 // it). Sibling core modules under scripts/coord/land/ are imported directly.
 
-import { readFileSync, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import {
   applyHandoff,
@@ -35,24 +35,24 @@ import {
   stampCloudWontLandOnConflict,
 } from '../cloud-land-lib.mjs';
 import { landDeps } from './deps.mjs';
-import { currentPlanIo } from '../plan-store-ref.mjs';
+import { currentPlanIo, readPlanSnapshot } from '../plan-store-ref.mjs';
+import { batchMembersFromClaims } from '../ref-lease.mjs';
 import { landSeamCheck, runLandSeamPhase } from './seam-runner.mjs';
 import {
   preflight,
-  recordedReviewMarker,
-  makeSeamTimeMarkerRepin,
-  recordedFindings,
-  planExistsAtLand,
-  makeSeedOnlyDelta,
+  recordedReviewRecord,
+  currentReviewVerdict,
+  planExistsChecker,
   emitSeamWithMarkerTable,
-  emitReworkHaltWithRelease,
 } from './preflight.mjs';
 import { teardown, runFinishCloseOut } from './teardown.mjs';
+import { mirrorSettleNotes } from '../heal-main.mjs';
 import { releaseHeldSlotBestEffort } from './head-lock.mjs';
-import { changedFiles, worktreeHeadSha } from './rebase-sync.mjs';
-import { phaseLaneMerge } from './lane-merge.mjs';
+import { takeLandSnapshot, publishLandSnapshot } from './land-snapshot.mjs';
+import { phaseLaneMerge, landPlanIdForSlug } from './lane-merge.mjs';
 import { runContextExtras, runStepRegistry } from './registry.mjs';
 import { armLandDeadline, isLandTimeout } from './deadline.mjs';
+import { isSeamExit } from './seam-exit.mjs';
 import { resolveBatchLandingRow, recoverBatchStateFromPriorSidecar } from './close-out.mjs';
 
 // plan 4066 task 2a: the member-level container-read manifest for this module — every
@@ -64,8 +64,8 @@ export const CONTAINER_READS = Object.freeze({
   L: Object.freeze([
     'EXCLUSIVE_LANE',
     'FREE_LANE',
-    'MARKER_FAMILIES',
     'SEAM',
+    'SPINE_REEXEC_ENV',
     'ambiguousDetachedWorktreeMessage',
     'buildPlanIdIndex',
     'crashResultMergeSha',
@@ -85,10 +85,10 @@ export const CONTAINER_READS = Object.freeze({
     'seedScopeOf',
     'staleHaltResumeNag',
   ]),
-  batchPaths: Object.freeze(['parseBatchManifest', 'resolveManifestRel']),
+  batchPaths: Object.freeze(['parseBatchManifest']),
   claimPlanLib: Object.freeze(['isBatchSlug']),
   coordConfig: Object.freeze(['loadCoordConfig']),
-  coordGit: Object.freeze(['resolveMain']),
+  coordGit: Object.freeze(['resolveMain', 'settleMainMirror']),
   coordSessionId: Object.freeze(['coordinationSessionId']),
   dry: Object.freeze([
     'alreadyLanded',
@@ -106,13 +106,14 @@ export const CONTAINER_READS = Object.freeze({
   ]),
   ensureCoordReroute: Object.freeze(['installCoordRerouteOnce']),
   env: Object.freeze(['DRY', 'landDeadlineAtMs', 'landInvocationId']),
-  landLib: Object.freeze(['branchAlreadyLanded', 'mergeTestOntoMaster', 'rangePatchIdOnce']),
+  landLib: Object.freeze(['mergeTestOntoMaster']),
   redgreenLib: Object.freeze(['slugFromBranch']),
   spawn: Object.freeze(['gitMain', 'node', 'run']),
   spine: Object.freeze([
     'clearLandAttempt',
     'closeOut',
     'emitSeam',
+    'exitLandProcess',
     'hhmmNow',
     'landRegistries',
     'maybeReexecSpineFromMain',
@@ -120,6 +121,7 @@ export const CONTAINER_READS = Object.freeze({
     'readResultSidecar',
     'recoverLandedMergeSha',
     'recoverMergeTree',
+    'seedPhaseAdvisory',
     'stampStepLogClock',
     'stepLog',
     'tryStep',
@@ -148,16 +150,15 @@ export const CONTAINER_READS = Object.freeze({
 // TypeError (or silent wrong-slug corruption) several call sites downstream (/sonnet-review xhigh
 // on this same batch, 2026-07-08).
 //
-// `extract` is injected with a lazy container-read default (the same shape as
-// fetchOriginMasterForRepin's `run`/`dry` params in preflight.mjs), so a production caller keeps
+// `extract` is injected with a lazy container-read default (a default parameter that reads the
+// container only when omitted), so a production caller keeps
 // reading the bound container while a standalone unit test (this module's own resolve-worktree
 // test suite) can inject redgreen-lib's slugFromBranch directly and never touch landDeps() — a default
 // parameter initializer only evaluates when the caller omits the argument. gpt-review round 2
 // (e75b9f): taken as a PLAIN second parameter rather than an options bag, so the obvious call
 // `canonicalSlugFromBranch(branch, slugFromBranch)` works; wrapped in `{ extract }` it would have
 // been ignored and silently fallen back to the container, which is the footgun the injection
-// exists to remove. The one-dependency case needs no bag — preflight.mjs's two-dependency
-// `fetchOriginMasterForRepin` is where a bag earns itself.
+// exists to remove. The one-dependency case needs no bag.
 export function canonicalSlugFromBranch(branch, extract = landDeps().redgreenLib.slugFromBranch) {
   const slug = extract(branch);
   if (slug == null) {
@@ -216,46 +217,80 @@ function resolveWorktree(slug) {
   throw new Error(`worktree for slug "${slug}" not found in git worktree list`);
 }
 
-// gpt-review 3972 r2 findings 0c0a29 / ee86ea / e204d3: the probe asks whether THIS worktree's HEAD —
-// the content this land means — is on origin/master, not whether `origin/<branch>` is. A branch
-// rewound on origin to an already-landed commit would otherwise read as "landed" and skip the
-// merge (and its expectedHead refusal) for content that never reached master. It runs before
-// preflight, so HEAD is the honest "this branch's content"; an unreadable HEAD falls back to the
-// ref (the pre-3972 question). gpt-review 3972 r3 finding bd650b: a HEAD on master while
-// `origin/<branch>` points elsewhere is NOT "landed" either — branchAlreadyLanded requires the
-// remote branch to equal the tip it is asked about, so the merge (and its branch-tip-moved
-// refusal) is reached instead of a close-out that discards the moved branch.
-function isBranchAlreadyLanded(MAIN, branch, wtPath = null) {
+// plan 5729: "already landed" is one ancestry test between the two shas the land snapshot pinned
+// — `merge-base --is-ancestor branchSha masterTip` — with no fetch of its own. `branchSha` IS
+// origin/<branch> as fetched (the reviewed, pushed tip; preflight refuses a worktree HEAD that
+// differs from it), so the gpt-review 3972 r2/r3 cases (a branch rewound or force-pushed on origin
+// reading as landed) cannot arise: a moved remote is a different branchSha, and the land judges
+// THAT. Exit 1 is "not an ancestor"; any other git failure is a typed PREFLIGHT_FAIL, never a
+// silent "not landed".
+function isBranchAlreadyLanded(state) {
   const D = landDeps();
   if (D.env.DRY) return D.dry.alreadyLanded() === '1';
+  const { branchSha, masterTip } = state.snapshot;
   try {
-    let tip = null;
-    if (wtPath) {
-      try {
-        tip = worktreeHeadSha(wtPath) || null;
-      } catch {
-        tip = null;
-      }
-    }
-    return D.landLib.branchAlreadyLanded(MAIN, branch, {
-      run: (cwd, args) => D.spawn.gitMain(cwd, args),
-      tip,
-    });
-  } catch {
-    return false; // any probe failure → take the normal land path (it fails loudly on a real problem)
+    D.spawn.gitMain(state.main, ['merge-base', '--is-ancestor', branchSha, masterTip]);
+    return true;
+  } catch (e) {
+    if (e?.status === 1) return false;
+    D.spine.emitSeam(
+      D.L.SEAM.PREFLIGHT_FAIL,
+      `cannot tell whether origin/${state.branch} (${String(branchSha).slice(0, 9)}) is already on ` +
+        `origin/master (${String(masterTip).slice(0, 9)}): ${String(e?.stderr || e?.message || e).trim()}. ` +
+        'Investigate the git error, then re-invoke.',
+      state,
+    );
   }
 }
 
-// plan 1364 Ship 3 / plan 1467: read a batch manifest. Since 1467 the manifest lives at
-// docs/superpowers/batches/<slug>/manifest.json (written by claim-plan.mjs batch, deleted by
-// THIS spine's batch close-out in the same commit that archives every member); an in-flight
-// batch grandfathered before the migration is still at the legacy docs/handoff/batches/
-// <slug>.json. resolveManifestRel (batch-paths.mjs) reads new-first/legacy-second. The IO
-// shell for batchPaths.parseBatchManifest (which stays fs-free per batch-paths.mjs's contract) —
-// mirrors the landPrepMarker.read / L.parseLandPrepMarker split. Returns the parsed
-// manifest or null (absent / unreadable / corrupt — the caller decides what null means: a
-// genuine integrity problem, or proof the batch already landed).
-function readBatchManifest(main, slug) {
+// plan 5729 § Session decisions 3: before the MAIN re-exec decision, bring MAIN (the detached
+// fast-forward mirror the land's code is read from) up to origin/master — one checked fetch, then
+// the same settleMainMirror primitive heal-main runs. A settle that leaves staged or kept paths
+// behind prints one line naming them and the land continues. A refusal (an attached HEAD, local
+// residue the mirror refuses, a failed fetch) prints ONE line naming heal-main.mjs and the land
+// continues on MAIN's current copy — exactly the pre-5729 behaviour, never a halt. Skipped in the
+// re-exec'd child (its parent already settled) and under --dry-run.
+export function settleMainBeforeReexec(MAIN) {
+  const D = landDeps();
+  if (D.env.DRY || process.env[D.L.SPINE_REEXEC_ENV] === '1') return;
+  try {
+    D.spawn.gitMain(MAIN, ['fetch', '--quiet', 'origin', 'master']);
+    let attached = true;
+    try {
+      D.spawn.gitMain(MAIN, ['symbolic-ref', '-q', 'HEAD']);
+    } catch {
+      attached = false;
+    }
+    if (attached) throw new Error('MAIN HEAD is attached to a branch, not the detached mirror');
+    const res = D.coordGit.settleMainMirror(MAIN, 'origin/master');
+    if (res?.leftStaged?.length || res?.kept?.length) {
+      process.stderr.write(
+        `done-worktree: the settle of MAIN left work in place${mirrorSettleNotes(res, MAIN)}; the ` +
+          'land continues. Run `node scripts/heal-main.mjs` to inspect.\n',
+      );
+    }
+  } catch (e) {
+    const why = String(e?.stderr || e?.message || e)
+      .trim()
+      .split(/\r?\n/)[0];
+    process.stderr.write(
+      `done-worktree: MAIN was not settled to origin/master before the land (${why}); the land ` +
+        `runs MAIN's current copy${mirrorSettleNotes(e, MAIN)}. ` +
+        'Run `node scripts/heal-main.mjs` when convenient.\n',
+    );
+  }
+}
+
+// plan 1364 Ship 3: read a batch's members (the "manifest" the rest of the land consumes, shape
+// `{ slug, members }`).
+//
+// plan 5741 task 4: the members are no longer a file. A batch claim records `batch=<slug>` in
+// every member's claim commit, so the batch IS the set of claims naming it
+// (ref-lease batchMembersFromClaims). `released: true` reads the members whose claim this batch
+// already released (a re-invoke after the post-merge release). Returns `{ slug, members }`, or
+// null when no claim names the batch. An unreadable claim namespace THROWS: it is never an
+// empty batch.
+function readBatchManifest(main, slug, { released = false } = {}) {
   const D = landDeps();
   // DRY test hook: DW_FAKE_BATCH_MANIFEST injects a manifest JSON (mirrors DW_FAKE_LAND_ATTEMPT).
   if (D.env.DRY) {
@@ -263,13 +298,29 @@ function readBatchManifest(main, slug) {
       ? D.batchPaths.parseBatchManifest(D.dry.batchManifest())
       : null;
   }
-  const { rel } = D.batchPaths.resolveManifestRel(main, slug);
-  if (!rel) return null; // absent at both paths → caller's ground-truth check decides what that means
+  let members;
   try {
-    return D.batchPaths.parseBatchManifest(readFileSync(`${main}/${rel}`, 'utf8'));
-  } catch {
-    return null; // unreadable / corrupt → same degrade
+    members = batchMembersFromClaims(main, slug, { released });
+  } catch (e) {
+    throw new Error(
+      `done-worktree: batch "${slug}": its members are read off their claims on origin, and ` +
+        `that read failed (${e.message}). Nothing was changed; re-invoke once origin answers.`,
+    );
   }
+  return members.length ? { slug, members } : null;
+}
+
+// plan 5741 task 4: is every one of `members` already archived (no live copy, an archive copy)?
+// The finished-close-out test for a re-invoke, now that no manifest file is deleted to say so.
+function batchMembersAllArchived(main, members) {
+  const D = landDeps();
+  const planIo = currentPlanIo(main);
+  const lsPlans = planIo.list('docs/superpowers/plans', { recursive: true }).join('\n');
+  const idx = D.L.buildPlanIdIndex(lsPlans, members);
+  return members.every((id) => {
+    const rec = idx.get(String(id));
+    return Boolean(rec && !rec.live && rec.archived);
+  });
 }
 
 // plan 4057 defects 1+2: the seed LANE inputs. These two DW_FAKE_* hooks were the only pair in (core-noun-ok: names the real DW_FAKE_* test hooks below)
@@ -349,7 +400,14 @@ function armDeadline(D, landState) {
       const state = landState.current;
       const fullyCompleted = D.L.landFullyCompleted(state);
       if (!landTimeoutVerdict(null, { deadline: h, fullyCompleted, timer: true })) return;
-      D.spine.emitSeam(D.L.SEAM.LAND_TIMEOUT, landTimeoutReason(h, { landTimeout: true }), state);
+      // plan 5736: a throw from a timer callback never reaches main()'s catch, so the timer's
+      // halt runs the same release and print and then exits through the entry's one boundary.
+      try {
+        D.spine.emitSeam(D.L.SEAM.LAND_TIMEOUT, landTimeoutReason(h, { landTimeout: true }), state);
+      } catch (e) {
+        if (isSeamExit(e)) D.spine.exitLandProcess(e.exitCode);
+        throw e;
+      }
     },
   });
 }
@@ -368,28 +426,62 @@ export async function main() {
         }),
   };
   const deadline = armDeadline(D, landState);
-  let ctx;
+  const ctx = await runGuardedPreflight(D, { deadline, landState, preflight: phasePreflight });
+  // plan 5736: a pre-work exit (usage refusal, MAIN re-exec status, --finish-close-out) comes back
+  // as a code for the entry's exit boundary instead of a process.exit inside phasePreflight.
+  if (ctx.exitCode !== undefined) {
+    deadline?.disarm();
+    return ctx.exitCode;
+  }
+  const { MAIN, slug, state } = ctx;
+  landState.current = state;
+  await runGuardedPhases(D, ctx, {
+    deadline,
+    phases: [phaseLaneMerge, phaseDeployCheck, phaseCloseOut, phaseTeardown],
+  });
+
+  deadline?.disarm(); // plan 5397: the land is over — stop the timer and the watchdog
+  D.spine.clearLandAttempt(MAIN, slug); // plan 1528: the land attempt is over — drop its requeue/conflict counters
+  D.spine.writeResultSidecar(state, { code: 'SUCCESS', exitCode: 0 }); // plan 665 G4.1: terminal record on the clean land
+  state.bannerTime = D.spine.hhmmNow(); // plan 692: local HH:MM for the 🟢 close-safety banner formatReport appends
+  process.stdout.write('\n' + D.L.formatReport(state) + '\n');
+}
+
+// plan 5736: main()'s preflight guard, exported as the front door its tests drive with a bound
+// fake container. Returns preflight's ctx (or its `{ exitCode }` pre-work return).
+export async function runGuardedPreflight(D, { deadline, landState, preflight }) {
   try {
-    ctx = await phasePreflight();
+    return await preflight();
   } catch (e) {
+    // plan 5736: a seam halt already did its release/print/sidecar; it passes through FIRST, before
+    // isLandTimeout (which reads ANY error past the deadline as a timeout) can re-emit over it.
+    if (isSeamExit(e)) throw e;
     // No COORD_CONTENTION branch exists here, so any throw past the deadline (contention included)
     // is the clean LAND_TIMEOUT seam rather than a crash.
     if (deadline && isLandTimeout(e, { deadline }))
       D.spine.emitSeam(D.L.SEAM.LAND_TIMEOUT, landTimeoutReason(deadline, e), landState.current);
     throw e;
   }
-  const { MAIN, branch, finishTeardown, slug, state } = ctx;
-  landState.current = state;
+}
+
+// plan 5736: main()'s phase guard — the phases in order, the timeout/contention/crash catch and the
+// slot-releasing finally — exported as the front door its tests drive with a bound fake container.
+export async function runGuardedPhases(D, ctx, { deadline, phases }) {
+  const { MAIN, branch, finishTeardown, state } = ctx;
+  let haltInFlight = null; // plan 5736: the SeamExit unwinding through the finally, if any
   try {
     // plan 5397: the one phase-boundary check sits before the queue: an `await` on a phase that
     // never truly yields does not let the deadline's timer run. Past the merge the land finishes
     // its close-out rather than halting between phases; the sync-call caps still bound it.
     deadline?.throwIfExpired('preflight');
-    await phaseLaneMerge(ctx);
-    await phaseDeployCheck(ctx);
-    await phaseCloseOut(ctx);
-    await phaseTeardown(ctx);
+    for (const phase of phases) await phase(ctx);
   } catch (e) {
+    // plan 5736: a seam halt passes through FIRST — never re-emitted as LAND_TIMEOUT or
+    // COORD_CONTENTION, never recorded as a CRASH sidecar. The finally reads it for the slot rule.
+    if (isSeamExit(e)) {
+      haltInFlight = e;
+      throw e;
+    }
     // plan 5397: any throw once the land's deadline has passed (a sync child the deadline killed,
     // or a phase-boundary check) is a clean LAND_TIMEOUT seam, slot and mutex released, unless the
     // land already fully completed, which falls through to the success report below.
@@ -449,14 +541,10 @@ export async function main() {
     // skip dequeueQueueIfHeld (violating its own "a raw throw must never leave a dead FIFO entry"
     // invariant) and MASK the original error, so record the demote failure and continue — the
     // dequeue must still run and the original throw must still surface.
-    releaseHeldSlotBestEffort(state, 'finally backstop'); // covers a throw between the LANDING write and its release; a raw throw must never leave a dead FIFO entry (plan 504)
+    // plan 5736: a keepQueue halt (QUEUE_WAIT, QUEUE_AT_HEAD, a lost merge-push race) keeps its
+    // slot — emitSeam already demoted the row; every other exit path releases here.
+    if (!haltInFlight?.keepQueue) releaseHeldSlotBestEffort(state, 'finally backstop'); // covers a throw between the LANDING write and its release; a raw throw must never leave a dead FIFO entry (plan 504)
   }
-
-  deadline?.disarm(); // plan 5397: the land is over — stop the timer and the watchdog
-  D.spine.clearLandAttempt(MAIN, slug); // plan 1528: the land attempt is over — drop its requeue/conflict counters
-  D.spine.writeResultSidecar(state, { code: 'SUCCESS', exitCode: 0 }); // plan 665 G4.1: terminal record on the clean land
-  state.bannerTime = D.spine.hhmmNow(); // plan 692: local HH:MM for the 🟢 close-safety banner formatReport appends
-  process.stdout.write('\n' + D.L.formatReport(state) + '\n');
 }
 
 /** Deploy-check phase in the file header's five-phase landing sequence. */
@@ -464,7 +552,7 @@ export async function main() {
 // registry entry, `deploy`, in scripts/project/deploy.mjs. Without `--deploy` it only reads the
 // deploy status; plan 5282: tests before a deploy run only when the operator passes `--test` with
 // `--deploy` (`ctx.a.deployTest`), never by default. NOT bestEffort, so a failing deploy still
-// aborts the land via the entry's own emitSeam call (emitSeam process.exits).
+// aborts the land via the entry's own emitSeam call (emitSeam throws a SeamExit, plan 5736).
 async function phaseDeployCheck(ctx) {
   await runStepRegistry(ctx.landRegistry.postMerge, ctx);
 }
@@ -579,8 +667,8 @@ export function stampCloudConflictLandOnly(state, MAIN, slug, branch) {
   );
 }
 
-// review 77671d: the COORD_CONTENTION halt text for a merge test whose fetch failed (`err` is
-// mergeTestOntoMaster's `fetchFailed` text, or an error). Pure.
+// review 77671d / plan 5729: the COORD_CONTENTION halt text for a land whose one snapshot fetch
+// failed (`err` is the git error, or its text). Pure.
 export function mergeTestFetchFailedReason(branch, slug, err) {
   const why =
     String(err?.stderr || err?.message || err || '')
@@ -590,55 +678,35 @@ export function mergeTestFetchFailedReason(branch, slug, err) {
       .slice(-2)
       .join(' ') || 'unknown error';
   return (
-    `merge test: \`git fetch origin master ${branch}\` FAILED (${why}), so the merge test would ` +
-    'have run against a stale origin/master and proven nothing. Nothing is held (no queue slot). ' +
+    `land snapshot: \`git fetch origin master ${branch}\` FAILED (${why}), so the land would ` +
+    'have judged and merge-tested a stale origin/master and proven nothing. Nothing is held (no queue slot). ' +
     'This is git/remote contention, not a conflict: re-run the land once the remote answers: ' +
     `\`node scripts/done-worktree.mjs ${slug}\`.`
   );
 }
 
 // plan 5282 (design § 4.2): the PRE-QUEUE MERGE TEST. Before the land takes a queue slot, prove
-// the pushed tip merges cleanly onto a freshly fetched origin/master — `git merge-tree
-// --write-tree` in the object database (land-lib's mergeTestOntoMaster), tree-equivalent to the
-// merge the head will make. Optional project recovery uses an isolated checkout. An unresolved
-// conflict halts LAND_BLOCKED here, naming the
-// conflicting files and the plans that landed them, so nobody waits in the queue for a merge that
-// cannot happen. Returns the origin/master tip the test ran against, or null when unreadable.
+// the pushed tip merges cleanly onto origin/master — `git merge-tree --write-tree` in the object
+// database (land-lib's mergeTestOntoMaster), tree-equivalent to the merge the head will make.
+// plan 5729 § Session decisions 2: it merges the two shas the land snapshot pinned
+// (`snapshot.masterTip`, `snapshot.branchSha`) and fetches nothing — the snapshot's one checked
+// fetch is the freshness, and its failure already halted COORD_CONTENTION. Master moving between
+// the snapshot and the queue head is what plan 5398's fast-forward-only merge push and the head's
+// LAND_BLOCKED cover. Optional project recovery uses an isolated checkout. An unresolved conflict
+// halts LAND_BLOCKED here, naming the conflicting files and the plans that landed them, so nobody
+// waits in the queue for a merge that cannot happen. Returns the master tip the test ran against.
 // DRY: DW_FAKE_MERGE_TEST=conflict (+ DW_FAKE_MERGE_TEST_FILES, comma-separated) fakes a conflict;
 // anything else prints the clean verdict. Honoured ONLY under --dry-run.
 export function preQueueMergeTest(state, MAIN, branch, slug) {
   const D = landDeps();
-  const tip = state.preflightTip;
+  const { masterTip, branchSha } = state.snapshot;
   D.spine.stepLog(state, 'merge test: merging the pushed tip onto origin/master');
-  let verdict;
-  // review 77671d: a FAILED fetch is never a pass. mergeTestOntoMaster returns `fetchFailed` (and
-  // runs no merge-tree on the stale ref) when its fetch throws; the spine halts COORD_CONTENTION on
-  // it (git/remote contention: nothing is held, a bare re-invoke re-tests), so neither a stale-ref
-  // "clean" nor a stale-ref conflict is ever read as proven.
-  if (D.env.DRY) {
-    D.spawn.run('git', ['-C', MAIN, 'fetch', 'origin', 'master', branch]);
-    // DW_FAKE_MERGE_TEST=fetch-failed fakes the failed fetch (honoured ONLY under --dry-run).
-    verdict = D.dry.mergeTestVerdict();
-  } else {
-    verdict = D.landLib.mergeTestOntoMaster(MAIN, branch, tip || `origin/${branch}`, {
-      recoverMergeTree: D.spine.recoverMergeTree,
-      run: (cwd, args) => D.spawn.gitMain(cwd, args),
-    });
-  }
-  if (verdict.fetchFailed) {
-    // Same slot rule as the conflict halt below: a slot retained from an earlier residency is
-    // released (COORD_CONTENTION is a slot-released seam; the re-run re-enters at the tail).
-    try {
-      D.spawn.node('landing-queue.mjs', 'dequeue', slug);
-    } catch {
-      /* best-effort — no slot to release is the normal case */
-    }
-    D.spine.emitSeam(
-      D.L.SEAM.COORD_CONTENTION,
-      mergeTestFetchFailedReason(branch, slug, verdict.fetchFailed),
-      state,
-    );
-  }
+  const verdict = D.env.DRY
+    ? D.dry.mergeTestVerdict()
+    : D.landLib.mergeTestOntoMaster(MAIN, branchSha, masterTip, {
+        recoverMergeTree: D.spine.recoverMergeTree,
+        run: (cwd, args) => D.spawn.gitMain(cwd, args),
+      });
   if (!verdict.clean) {
     // Never enqueued this invocation — but a slot retained from an earlier residency (a
     // --wait-chunk re-invoke) must not survive a halt that needs the author's work.
@@ -665,6 +733,50 @@ export function preQueueMergeTest(state, MAIN, branch, slug) {
   return verdict.masterTip || null;
 }
 
+// plan 5741 task 2 (S6): the plans whose claim this land releases after the merge — the batch
+// manifest's members, or the one plan the slug names. The snapshot reads each claim sha once;
+// an id that cannot be derived (or an already-closed batch with no manifest) contributes none.
+function landClaimPlanIds(MAIN, slug) {
+  const D = landDeps();
+  if (D.claimPlanLib.isBatchSlug(slug)) {
+    const manifest = readBatchManifest(MAIN, slug);
+    return manifest ? (manifest.members || []).map(String) : [];
+  }
+  const pid = landPlanIdForSlug(MAIN, slug);
+  return pid ? [String(pid)] : [];
+}
+
+// plan 5729: take the land snapshot (land-snapshot.mjs) — ONE checked fetch, both tips pinned,
+// the typed base, the diff and the policy at masterTip — store it on `state` NON-ENUMERABLE (the
+// seam-halt dump walks state's own enumerable keys, and the snapshot is not land progress), and
+// publish it for the land-only readers below the spine. A failed fetch halts COORD_CONTENTION
+// with any retained queue slot released (nothing held; a bare re-invoke re-fetches); every other
+// failure is one typed PREFLIGHT_FAIL.
+function takeSnapshotOrHalt(state, MAIN, branch, slug) {
+  const D = landDeps();
+  D.spine.stepLog(state, 'snapshot: fetching origin master + the branch and pinning both tips');
+  const r = takeLandSnapshot({ MAIN, branch, planIds: landClaimPlanIds(MAIN, slug) });
+  if (!r.ok) {
+    if (r.code === D.L.SEAM.COORD_CONTENTION) {
+      try {
+        D.spawn.node('landing-queue.mjs', 'dequeue', slug);
+      } catch {
+        /* best-effort — no slot to release is the normal case */
+      }
+      D.spine.emitSeam(r.code, mergeTestFetchFailedReason(branch, slug, r.fetchError), state);
+    }
+    D.spine.emitSeam(r.code, r.reason, state);
+  }
+  Object.defineProperty(state, 'snapshot', {
+    value: r.snapshot,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  publishLandSnapshot(r.snapshot);
+  return r.snapshot;
+}
+
 export async function phasePreflight() {
   const D = landDeps();
   let a;
@@ -672,7 +784,7 @@ export async function phasePreflight() {
     a = D.L.parseDoneArgs(process.argv.slice(2));
   } catch (error) {
     process.stderr.write(`${error.message}\n`);
-    process.exit(2);
+    return { exitCode: 2 };
   }
   // plan 665 G4.3: refuse a DETACHED --wait (non-TTY) before any work — it can complete the
   // land yet report a false exit-255 failure that drives a dangerous hand-merge (plan 662).
@@ -685,7 +797,7 @@ export async function phasePreflight() {
   });
   if (waitRefusal) {
     process.stderr.write(`done-worktree: ${waitRefusal}\n`);
-    process.exit(2);
+    return { exitCode: 2 };
   }
   const MAIN = D.env.DRY ? '<main>' : D.coordGit.resolveMain();
   // plan 2697: BEFORE any land work, make sure the spine running this land is MAIN's copy and
@@ -694,8 +806,11 @@ export async function phasePreflight() {
   // child process and reads import.meta.url/fileURLToPath), so it stays resident in
   // done-worktree.mjs and is reached through the container instead, at this same original call
   // site.
+  // plan 5729 § Session decisions 3: settle MAIN to origin/master first, so "MAIN's copy" means
+  // origin/master as fetched at the top of this land (never a halt; see settleMainBeforeReexec).
+  settleMainBeforeReexec(MAIN);
   const reexecStatus = D.spine.maybeReexecSpineFromMain(MAIN);
-  if (reexecStatus !== null) process.exit(reexecStatus);
+  if (reexecStatus !== null) return { exitCode: reexecStatus };
   // plan 3225 (Fix B): a FRESH invocation whose slug's terminal sidecar shows a RECENT resumable
   // halt gets one loud, early line naming the exact `--resume <CODE>` it probably should have been.
   // Placed AFTER the plan-2697 re-exec deliberately: when a worktree's own spine copy re-execs
@@ -756,9 +871,9 @@ export async function phasePreflight() {
   if (a.finishCloseOut) {
     if (D.env.DRY) {
       process.stderr.write('done-worktree: --finish-close-out is not available under --dry-run\n');
-      process.exit(2);
+      return { exitCode: 2 };
     }
-    process.exit(runFinishCloseOut(MAIN, a.slug));
+    return { exitCode: runFinishCloseOut(MAIN, a.slug) };
   }
   // Deliberately AFTER the --finish-close-out return: the deferred-worktree sweep removes
   // worktree dirs and prunes registrations, i.e. it MUTATES exactly the local state
@@ -835,16 +950,18 @@ export async function phasePreflight() {
     state.toreDown = true;
   };
 
-  // plan 1364 Ship 3 / plan 1467: batch detection — by MANIFEST PRESENCE (new path
-  // docs/superpowers/batches/<slug>/manifest.json, legacy docs/handoff/batches/<slug>.json;
-  // readBatchManifest resolves new-first/legacy-second), never slug-parsing alone. A
-  // `batch-`-prefixed slug with a readable manifest is a batch land;
-  // one with NO manifest is either (a) a genuine integrity problem (a batch claim always writes
-  // the manifest — hard error naming the path) or (b) a bare re-invoke of an ALREADY-LANDED batch
-  // whose close-out already deleted the manifest in the same atomic commit that archived every
-  // member (see closeOutBatch) — proven via isBranchAlreadyLanded, the SAME ground-truth probe
-  // the rest of main() uses for the single-plan "only bookkeeping remains" fast path. (b) must
-  // NOT hard-error: a re-invoke that crashed only during teardown has to reach it cleanly.
+  // plan 5729: the land snapshot, taken once, after the worktree/branch resolve (the re-exec'd
+  // child is the process that takes it) and before the first consumer below.
+  takeSnapshotOrHalt(state, MAIN, branch, slug);
+
+  // plan 1364 Ship 3 / plan 5741 task 4: batch detection — by the member CLAIMS (every live claim
+  // whose `batch` field names this slug; readBatchManifest), never slug-parsing alone. A
+  // `batch-`-prefixed slug with live member claims is a batch land; one with NONE is either
+  // (a) nothing to land (its members were released or never claimed — hard error) or (b) a bare
+  // re-invoke of an ALREADY-LANDED batch whose post-merge release ended the member claims —
+  // proven via isBranchAlreadyLanded, the SAME ground-truth probe the rest of main() uses for the
+  // single-plan "only bookkeeping remains" fast path. (b) must NOT hard-error: a re-invoke that
+  // crashed after the merge has to reach the close-out (or its bookkeeping) cleanly.
   if (D.claimPlanLib.isBatchSlug(slug)) {
     const manifest = readBatchManifest(MAIN, slug);
     if (manifest) {
@@ -859,8 +976,9 @@ export async function phasePreflight() {
         const planIo = currentPlanIo(MAIN);
         const lsPlans = planIo.list('docs/superpowers/plans', { recursive: true }).join('\n');
         const idx = D.L.buildPlanIdIndex(lsPlans, manifest.members);
-        // plan 1454: the batch's LANDING board marker must live on a representative
-        // MEMBER row — claim-plan.mjs batch creates member-keyed rows (never a batch-slug
+        // plan 1454 (LANDING moved onto the member claims in plan 5741 task 4; the representative
+        // row now only names the row the close-out removes): the batch's LANDING board marker lived
+        // on a representative MEMBER row — claim-plan.mjs batch creates member-keyed rows (never a batch-slug
         // row) and board.mjs's LANDING set-state is deliberately strict (throws "row not
         // found" rather than silently drop the cross-session mutex marker). Resolve the first
         // member whose board row slug is recoverable; the LANDING acquire + its demote twin
@@ -889,36 +1007,23 @@ export async function phasePreflight() {
         if (staleMembers.length) {
           const detail = staleMembers.map((m) => `${m.id} (row ${m.rowSlug})`).join(', ');
           process.stderr.write(
-            `done-worktree: WARNING — batch "${slug}": ${staleMembers.length} manifest member(s) ` +
-              `[${detail}] are LISTED in the manifest but have NO board row under their current ` +
+            `done-worktree: WARNING — batch "${slug}": ${staleMembers.length} member(s) ` +
+              `[${detail}] hold this batch's claim but have NO board row under their current ` +
               `basename slug OR their plan id (a rename-desynced row would have matched by id, ` +
-              `plan 1801). This is a mid-train derail that did NOT reconcile the manifest — run ` +
-              `\`node scripts/claim-plan.mjs derail <id>\` for each (plan 1478; derail removes ` +
-              `board rows by plan id, so it works even on a plan renamed while claimed). Skipping ` +
-              `them for the LANDING representative and letting the close-out disposition them; ` +
-              `the land proceeds for the surviving members.\n`,
+              `plan 1801). A derail releases the member's claim, so this is a board row lost ` +
+              `some other way — run \`node scripts/claim-plan.mjs derail <id>\` for each if the ` +
+              `member should leave the batch. Skipping them for the LANDING representative and ` +
+              `letting the close-out disposition them; the land proceeds for the surviving members.\n`,
           );
           (state.teardownErrors ||= []).push(
-            `batch ${slug}: manifest member(s) [${detail}] had no board row under basename slug ` +
-              `or plan id (unreconciled derail — \`claim-plan.mjs derail <id>\`, plan 1478/1801); ` +
+            `batch ${slug}: member(s) [${detail}] hold the batch claim but had no board row under ` +
+              `basename slug or plan id (\`claim-plan.mjs derail <id>\` to drop one, plan 1478/1801); ` +
               `skipped for LANDING + left to the close-out.`,
           );
         }
-        // plan 1454 review F4 / plan 1478: fail LOUD + NAMED if NO member has a present board
-        // row — otherwise landingBoardSlug's batch-slug fallback would feed the strict LANDING
-        // set-state a slug with no row and reproduce the exact crash this plan fixes. A real
-        // claimed batch always has ≥1 member with a live ACTIVE row; an all-rowless manifest
-        // means every member derailed (the batch should be CLOSED, not landed) or manifest drift.
-        if (!state.batch.landingRowSlug) {
-          throw new Error(
-            `done-worktree: batch "${slug}" — none of its manifest members ` +
-              `(${manifest.members.join(', ')}) resolve to a PRESENT board row in ` +
-              `${boardFileRel}. The LANDING mutex marker is stamped on a ` +
-              `representative member row, so an all-unresolvable manifest cannot land — every member ` +
-              `looks derailed; close the batch rather than land it, or investigate the manifest / ` +
-              `member ids in ${D.batchPaths.newManifestRel(slug)}.`,
-          );
-        }
+        // plan 5741 task 4: the batch's LANDING is each member's CLAIM state (queue.mjs
+        // setLandClaimStates), so a batch whose members lost their board rows no longer cannot land;
+        // the representative row above only names the row the close-out removes.
         const hb = manifest.members.filter((id) => {
           const rec = idx.get(String(id));
           const rel = rec && rec.live;
@@ -928,20 +1033,30 @@ export async function phasePreflight() {
           throw new Error(
             `done-worktree: batch "${slug}" contains heartbeat plan(s) ${hb.join(', ')} — a heartbeat ` +
               `(frontmatter \`heartbeat: <days>\`) re-files to waiting-date/ on land and must NOT be batched ` +
-              `(the batch close-out would archive it, killing its recurring cadence — plan 1329). Remove it ` +
-              `from ${D.batchPaths.newManifestRel(slug)} and land it singly.`,
+              `(the batch close-out would archive it, killing its recurring cadence — plan 1329). Derail it ` +
+              `from the batch (\`claim-plan.mjs derail <id>\`) and land it singly.`,
           );
         }
       }
-    } else if (isBranchAlreadyLanded(MAIN, branch, wtPath)) {
-      state.batch = recoverBatchStateFromPriorSidecar(D.spine.readResultSidecar(MAIN, slug));
+    } else if (isBranchAlreadyLanded(state)) {
+      // plan 5741 task 4: a re-invoke after the merge. This land's post-merge release already
+      // ended the member claims, so the members are read off those RELEASED claims. While any of
+      // them is still un-archived, the close-out did not finish: run it again over them (it is
+      // idempotent per member — an archived one dispositions as already-archived). When every
+      // one is archived (or none is found), only the old bookkeeping recovery remains.
+      const released = D.env.DRY ? null : readBatchManifest(MAIN, slug, { released: true });
+      if (released && !batchMembersAllArchived(MAIN, released.members)) {
+        state.batch = { manifest: released, membersReleased: true };
+      } else {
+        state.batch = recoverBatchStateFromPriorSidecar(D.spine.readResultSidecar(MAIN, slug));
+      }
     } else {
       throw new Error(
-        `done-worktree: batch slug "${slug}" has no manifest at ` +
-          `${D.batchPaths.newManifestRel(slug)} (nor the legacy docs/handoff/batches/${slug}.json) — a batch ` +
-          `claim (\`claim-plan.mjs batch\`) always writes this file. This branch is also NOT yet merged ` +
-          `to origin/master, so the manifest's absence is not explained by an already-completed ` +
-          `close-out; investigate before proceeding.`,
+        `done-worktree: batch slug "${slug}" — no live claim names this batch. A batch claim ` +
+          `(\`claim-plan.mjs batch\`) records the batch in every member's claim, and this branch ` +
+          `is NOT yet merged to origin/master, so there is nothing of this batch's to land: its ` +
+          `members were released or never claimed. Check \`claim-plan.mjs status <id>\` for each ` +
+          `member before proceeding.`,
       );
     }
   }
@@ -956,7 +1071,8 @@ export async function phasePreflight() {
   // the scope now only decides the lane and the LANDING row (plan 5398 dropped the lock that serialized on it); (core-noun-ok: names the real mutationBanner label this mutex gates on)
   // plan 1867: record-sharded derived data (render-fingerprints / render-store) (core-noun-ok: names the real derivedShardDirs store basenames this scope covers)
   // joins the same scope, and the append-only observations logs are global-on-touch)
-  const changed = changedFiles(wtPath);
+  // plan 5729: the snapshot's diff (base..branchSha), never a re-derived `origin/master...HEAD`.
+  const changed = [...state.snapshot.changedFiles];
   // plan 3961 T2 review round 2 (90ea7b reversed / 12tht80 / 1obyck3 / 1ndzjh3 / e8d5pn): land
   // policy is read from the MAIN checkout, never from the branch under land — a branch that ships
   // its own `land.*` policy (e.g. handoffLayout, which decides whether the mandatory
@@ -966,7 +1082,10 @@ export async function phasePreflight() {
   // before the queue-head rebase and reused unchanged. Accepted consequence: a branch that ADDS
   // new land policy does not see that policy on its own land — it applies from the next land
   // onward. That is the safe direction.
-  const cfg = D.coordConfig.loadCoordConfig(MAIN);
+  // plan 5729: and since 5729 not from MAIN's working tree either (MAIN can lag origin): the
+  // snapshot's policy, read at the fetched masterTip. A shallow copy, so the DRY overrides below
+  // never write into the frozen snapshot.
+  const cfg = { ...state.snapshot.policy };
   // DRY's synthetic `<main>` has no coord.config.json, so its layout falls back to 'single' and
   // cannot reach layout-gated seams (2.672 CONCLUSION_REVIEW / 2.68 WIKI_CHECKPOINT). The `DRY &&` (core-noun-ok: names the real registered seam codes)
   // guard is load-bearing: this variable disables both land gates, so it must be unreachable on a
@@ -1057,90 +1176,64 @@ export async function phasePreflight() {
     shardIdPattern: cfg.shardIdPattern,
   });
   state.lane = state.seedScope === null ? D.L.FREE_LANE : D.L.EXCLUSIVE_LANE;
+  // plan 5897: ADVISORY only (print, never halt; no new gate). A YES plan whose diff touches no
+  // project-data write and carries no run-phase stamp will have its dependents parked by the close-out.
+  if (!D.env.DRY && !state.batch) {
+    try {
+      const planId = D.L.planIdForSlug(slug, '');
+      const plan = planId ? readPlanSnapshot(MAIN).readPlan(planId) : null;
+      const warning = D.spine.seedPhaseAdvisory({
+        planText: plan?.text ?? null,
+        changed,
+        seedShardDir,
+      });
+      if (warning) process.stderr.write(`${warning}\n`);
+    } catch {
+      // advisory read: a store hiccup must never touch the land
+    }
+  }
 
   // A seam is skipped when the agent re-invokes `--resume <CODE>` for it — i.e.
   // it already did the human/LLM thing (ran review, resolved a conflict, took an
   // operator decision) and is continuing past that exact fork.
   const resumedPast = (code) => a.resume === code;
 
-  const alreadyLanded = isBranchAlreadyLanded(MAIN, branch, wtPath);
+  const alreadyLanded = isBranchAlreadyLanded(state);
 
-  // 2.5 REVIEW SEAM (pre-mutex — halting here costs nothing). The full marker (verdict + the
-  // plan-2162 provenance detail) is read ONCE here: recordedVerdict feeds this seam, the
-  // findings gate (2.55) AND the plan-2170 enqueue-readiness refusal (2.7); reviewMarker.detail
-  // feeds the provenance log line below.
-  let reviewMarker = !alreadyLanded
-    ? recordedReviewMarker(MAIN, slug, wtPath, cfg.handoffLayout)
-    : null;
-  let recordedVerdict = reviewMarker ? reviewMarker.verdict : null;
-  // plan 1528 A1: a marker stale only because a pure rebase re-sha'd the branch
-  // (patch-id-identical) re-records itself mechanically; the session sees no halt (the
-  // plan-1450 incident halted for this TWICE). A refusal on non-identical patch-ids is
-  // the REWORK signal for the dequeue-on-rework below. plan 2170: the repin attempt is
-  // hoisted OUT of the !resumedPast branch — the enqueue-readiness refusal at 2.7 fires
-  // on --resume runs too, so a purely-rebased marker (an author's own hand rebase — the spine
-  // never rebases) must self-heal on those runs as well.
-  let reviewRework = false;
-  // plan 3972 F3: the three seam-time repins below (2.5 / 2.67 / 2.68) share ONE lazy
-  // origin/master fetch (the plan-3447 one-fetch-then-`--no-fetch` shape) instead of each child
-  // fetching the same ref on the preflight path.
-  const seamTimeRepin = makeSeamTimeMarkerRepin(wtPath);
-  if (
-    !alreadyLanded &&
-    landSeamCheck(landRegistry, 'review-marker', { changed, recordedVerdict })
-  ) {
-    const rp = seamTimeRepin('record-review.mjs');
-    if (rp.repinned) {
-      reviewMarker = recordedReviewMarker(MAIN, slug, wtPath, cfg.handoffLayout);
-      recordedVerdict = reviewMarker ? reviewMarker.verdict : null;
-      if (!landSeamCheck(landRegistry, 'review-marker', { changed, recordedVerdict }))
-        console.log(
-          'done-worktree: stale review marker auto re-pinned to HEAD (patch-id-identical rebase, plan 1528) — review seam cleared.',
-        );
-    }
-    reviewRework = rp.rework === true;
-  }
-  // plan 3972 (round 2): THE tip preflight validates — captured unconditionally, right after the
-  // hoisted repin (which is the last thing above that can move a marker, never HEAD). plan 5282:
-  // nothing on the spine moves HEAD after this (no rebase, no sync push), so it is also the tip
-  // the merge test proves and the merge pins; the merge site refuses any other HEAD
-  // (REVIEW_NEEDED), so a commit made after this point can never pin itself.
-  state.preflightTip = worktreeHeadSha(wtPath) || null;
-  // plan 2170 Ship 2 (supersedes plan 1528's requeue-to-tail for the REWORK arm): a
-  // proven-rework halt (re-pin refused on non-identical patch-ids) releases the queue slot
-  // entirely and reworks OUT of the lane (the plan-1219/2150 head-hold pattern); the
-  // post-rework re-invoke re-enters at the ORIGINAL position (the preserved-iso ticket
-  // dequeueForRework stamps). Deliberately OUTSIDE the resumedPast guard (review 2170 [3]):
-  // a queued, reworked land re-invoking with `--resume REVIEW_NEEDED` would otherwise skip
-  // this release and fall through to the enqueue refusal's plain dequeue — losing exactly
-  // the position Ship 2 preserves. emitReworkHaltWithRelease always emits (and exits).
-  if (!alreadyLanded && reviewRework) {
-    const rs = landSeamCheck(landRegistry, 'review-marker', { changed, recordedVerdict });
-    if (rs) {
-      emitReworkHaltWithRelease(
-        state,
-        D.L.MARKER_FAMILIES.review.label,
-        rs,
-        MAIN,
-        slug,
-        wtPath,
-        cfg.handoffLayout,
-      );
-    }
-  }
-  if (!alreadyLanded && !resumedPast(D.L.SEAM.REVIEW_NEEDED)) {
+  // 2.5 REVIEW SEAM (pre-mutex — halting here costs nothing). plan 5742 B1: the review RECORD on
+  // refs/heads/coord/reviews is read ONCE here (recordedReviewRecord, memoised on `state`): its
+  // currency against the snapshot's merge-base..tip key feeds this seam, the findings gate (2.55)
+  // and the marker-status table; its method receipt feeds the provenance log line below. A store
+  // read that FAILED (origin unreachable, a malformed record) is never "no review": it halts here.
+  // There is no repin and no rework arm for this family: a pure rebase or a merge of origin/master
+  // leaves the key unchanged, and a commit that changes reviewable content changes it.
+  // plan 5742 S16: there is NO --resume skip either (like the findings gate below): a resumed land
+  // with no current record halts REVIEW_NEEDED again; the way through is to record the review.
+  // plan 5729: the pinned snapshot sha (preflight proved the worktree HEAD equals it). plan 5282:
+  // nothing on the spine moves HEAD after this (no rebase, no sync push), so it is also the tip the
+  // merge test proves and the merge pins; the merge site refuses any other HEAD.
+  state.preflightTip = state.snapshot.branchSha || null;
+  const reviewRecord = !alreadyLanded ? recordedReviewRecord(MAIN, slug, state) : null;
+  if (reviewRecord?.seamFault)
+    D.spine.emitSeam(reviewRecord.seamFault.code, reviewRecord.seamFault.reason, state);
+  const reviewMarker = reviewRecord ? currentReviewVerdict(MAIN, slug, state) : null;
+  const recordedVerdict = reviewMarker ? reviewMarker.verdict : null;
+  if (!alreadyLanded) {
     D.spine.stepLog(state, 'review seam: checking the recorded review verdict');
-    const rs = landSeamCheck(landRegistry, 'review-marker', { changed, recordedVerdict });
+    const rs = landSeamCheck(landRegistry, 'review-marker', {
+      changed,
+      recordedVerdict,
+      reviewRecord,
+    });
     if (rs) {
-      // plan 2086: a repin was attempted (above) and still didn't clear the seam — name every
-      // marker's own state, not just this family's, so a session sees the whole picture at once.
+      // plan 2086: name every marker's own state (the Review row now reports from the record).
       emitSeamWithMarkerTable(rs.code, rs.reason, MAIN, slug, wtPath, cfg.handoffLayout, state);
     }
     // plan 2162: seam CLEARED with a recorded verdict — surface HOW the review ran so a
     // substitute pass (or an undeclared-provenance record) is visible in the land log, not
-    // silently accepted as if it were a full /sonnet-review fan-out. Never gates — visibility
-    // only. console.log (like the re-pin notice above), NOT stepLog, so it lands on the durable
-    // land output and shows in --dry-run (stepLog is stderr + dry-noop).
+    // silently accepted as if it were a full fan-out. Never gates — visibility only.
+    // console.log, NOT stepLog, so it lands on the durable land output and shows in --dry-run
+    // (stepLog is stderr + dry-noop).
     if (!rs && recordedVerdict) {
       const prov = reviewMarker && reviewMarker.detail;
       console.log(
@@ -1149,41 +1242,19 @@ export async function phasePreflight() {
     }
   }
 
-  // 2.55 FINDINGS GATE (plan 1205) — pre-merge, pre-mutex. A review recorded as NITS/BUGS-FOUND
-  // for HEAD must carry an attached findings record with EVERY finding dispositioned — filed as
-  // a plan (machine-verified against a fresh origin/master), fixed in-diff, or consciously waved
-  // (--wontfix, reason required). Closes the "pre-existing, I'll skip it" escape (operator
-  // directive 2026-06-30): a known bug CAN land, but only once a plan is filed for it. There is
-  // NO --resume skip — the way through is to disposition each finding (record-review disposition
-  // …) then re-invoke (bare); the gate re-reads the sidecar. The per-finding --wontfix is the
-  // conscious, reason-stamped override valve. Only fires when a verdict is recorded for THIS sha,
-  // so an in-flight session is not retroactively broken until it next records a non-PASS verdict.
-  // No handoffLayout guard: in a single-file-layout repo recordedReviewMarker is null (the
-  // marker convention is sessions-only), so recordedVerdict is null and findingsGate no-ops —
-  // the layout filter is already implicit. DRY uses a fixed pseudo-sha; a DW_FAKE_FINDINGS
-  // fixture sets its record `sha` to match so the sha-pin treats it as current.
+  // 2.55 FINDINGS GATE (plan 1205) — pre-merge, pre-mutex. Every finding on the review record
+  // that is current for the tip must be dispositioned — filed as a plan (machine-verified against
+  // the current plans authority), fixed in-diff, or consciously waved (--wontfix, reason required).
+  // Closes the "pre-existing, I'll skip it" escape (operator directive 2026-06-30): a known bug CAN
+  // land, but only once a plan is filed for it. There is NO --resume skip — the way through is to
+  // disposition each finding (record-review disposition …) then re-invoke (bare); the gate re-reads
+  // the record. plan 5742 B1: the record's findings, from the same one read the review seam used
+  // (currency decided once); a stale or absent record gates nothing here (REVIEW_NEEDED owns it).
   if (!alreadyLanded) {
     D.spine.stepLog(state, 'findings gate: checking findings dispositions');
-    const headSha = D.env.DRY
-      ? 'dryhead'
-      : D.spawn.run('git', ['-C', wtPath, 'rev-parse', 'HEAD']).trim();
-    const fr = recordedFindings(MAIN, slug, wtPath, cfg.handoffLayout);
-    // plan 2743: the sidecar gets the same rebase-stable second chance as the review marker —
-    // otherwise a NITS/BUGS-FOUND branch whose marker survived a pure rebase still halts here.
-    // Lazy: only consulted if the sidecar's sha does not already pin HEAD. DRY's pseudo-sha has
-    // no real tip to diff, so no thunk is passed there (the fixture pins `sha` directly).
     const fg = landSeamCheck(landRegistry, 'findings-open', {
-      recordedVerdict,
-      record: fr,
-      headSha,
-      planExists: (id) => planExistsAtLand(wtPath, id),
-      headPatchId: D.env.DRY ? null : D.landLib.rangePatchIdOnce(wtPath, headSha),
-      // plan 3295: the findings sidecar gets the SAME seed-only carry as the review marker (core-noun-ok: names the real function this carries feed)
-      // ("dispositions ride along, no re-disposition") — a fresh IO shell here (rather than
-      // reaching for the review call site's instance, which isn't in scope at this line) since
-      // makeSeedOnlyDelta is cheap to construct and lazy/memoized internally; it spawns no git (core-noun-ok: names the real function being described)
-      // at all unless this gate actually needs the seed-only fallback. (core-noun-ok: names the real function being described)
-      seedOnlyDelta: D.env.DRY ? null : makeSeedOnlyDelta(wtPath),
+      reviewRecord,
+      planExists: planExistsChecker(wtPath),
     });
     if (fg) D.spine.emitSeam(fg.code, fg.reason, state);
   }
@@ -1192,6 +1263,11 @@ export async function phasePreflight() {
   // The shard-surface detector, the merge-base resolve, and the two shard views, run by the
   // project's `contextExtras` entry and merged into ctx for the seams below. Its unresolved
   // merge-base seam is a data guard, not a test (plan 5282).
+  if (!alreadyLanded)
+    D.spine.stepLog(
+      state,
+      `context extras: ${landRegistry.contextExtras.map((x) => x.name).join(', ') || 'none registered'}`,
+    );
   const { shardsInDiff, seedGateBase, seedGateHead } = runContextExtras(
     landRegistry.contextExtras,
     {
@@ -1221,9 +1297,6 @@ export async function phasePreflight() {
   // ONE ctx, built once and shared by all three, so no seam can be handed a narrower view of the
   // land than its siblings; each entry's own `check` projects what it needs out of it, and the
   // driver publishes the marker it found on `ctx.seamMarker` for that check to read.
-  // `seamTimeRepin` is the SAME plan-3972-F3 shared-fetch instance built above, threaded through
-  // rather than reconstructed (a fresh instance per seam would double the origin/master fetch on
-  // a land where more than one marker needs repinning).
   //
   // plan 4066 task 3 (finding `92nebq`): the THREE calls below into `runLandSeamStep`, one per
   // seam, are now ONE call into `runLandSeamPhase`, which iterates the registry instead of naming
@@ -1245,7 +1318,6 @@ export async function phasePreflight() {
     seedLaneFile,
     handoffLayout: cfg.handoffLayout,
     worldClaimFields: cfg.land.worldClaimFields,
-    seamTimeRepin,
   };
 
   // plan 4066 task 3 (finding `92nebq`): the SEAM FOLD — the paperwork seams below used to be
@@ -1258,9 +1330,9 @@ export async function phasePreflight() {
   //   active/closed line must carry the rationale the provenance rule demands. The degenerate
   //   member of the fold: no marker satisfies it, so it halts bare.
   // 2.672 CONCLUSION-REVIEW GATE (plan 2033) — a seed diff that OVERWRITES an established (core-noun-ok: is the real registered seam name and step number)
-  //   world-claim field must carry a fresh `Conclusion: UPHELD @ <sha>` adversarial-review verdict.
+  //   world-claim field must carry a current UPHELD conclusion record on coord/reviews.
   // 2.68 WIKI GROWTH CHECKPOINT (plan 1074) — a diff touching a subject the wiki owns must carry a (core-noun-ok: is the real registered seam name and step number)
-  //   recorded `Wiki: WROTE|SKIP @ <sha>` decision. (core-noun-ok: names the real marker value this seam records)
+  //   current WROTE or SKIP family record on coord/reviews.
   // 2.69 LIVE-CHECK (plan 4219) — ADVISORY: its `check` always clears, it only prints whether a
   //   live-check verdict is recorded (plan 5282 rule 3: a live check is a test, and no test stops
   //   a land). spine.test.mjs pins that it stays advisory.
@@ -1268,6 +1340,7 @@ export async function phasePreflight() {
   // Same order, same conditions, same seam codes/message text, same --resume vocabulary as the
   // three hand-written calls this replaces — every seam's own `applies`/`check` is unchanged, only
   // the call is now generic.
+  if (!alreadyLanded) D.spine.stepLog(state, 'readiness seams: checking the registered seams');
   runLandSeamPhase(landRegistry, seamStepCtx);
 
   // plan 5282: the PRE-QUEUE MERGE TEST against freshly fetched origin/master.
@@ -1289,7 +1362,6 @@ export async function phasePreflight() {
     cfg,
     resumedPast,
     alreadyLanded,
-    recordedVerdict,
     landRegistry,
   };
 }

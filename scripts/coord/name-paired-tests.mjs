@@ -23,8 +23,12 @@
 //   mirrorRoots    (vitest families) a changed source under a shared root the suite's own runner
 //                  never collects pairs, by its file stem, to the suite's test files of the same
 //                  stem (`X.test.ts(x)` / `X.tz.test.ts(x)`); an `index` stem pairs nothing.
-// Only test files that exist in the working tree and match the suite's `testPattern` are
-// returned.
+//   folderTests    (every family, plan 6217) a changed file under one of a row's `roots` (and
+//                  matching `match`, when given) selects its test.
+//   testMatch      a folderTests row can select tests by name pattern within its suite (plan 7149).
+//   snapshots      (vitest families) `__snapshots__/X.snap` pairs with `X` beside that folder.
+// A tested deploy (`folderTests: false`) leaves out the push-only folder rows and snapshot pair.
+// All selected tests match the suite's `testPattern`. Name pairs also require an existing file.
 //
 //   node scripts/coord/name-paired-tests.mjs --files-from <path> [--json] [--config <path>]
 //
@@ -45,8 +49,19 @@ function posix(p) {
   return String(p).replace(/\\/g, '/').replace(/^\.\//, '').trim();
 }
 
+// A root names a folder (or one file): `backend/scripts` and `backend/scripts/` both mean that
+// folder, never a sibling sharing its prefix such as `backend/scripts-old/`. `.`, `./` and `/`
+// (bare: empty or `.`) mean the whole repo.
+function bareRoot(r) {
+  const bare = String(r).replace(/\/+$/, '');
+  return bare === '.' ? '' : bare;
+}
+
 function under(file, roots) {
-  return (roots ?? []).some((r) => file === r.replace(/\/$/, '') || file.startsWith(r));
+  return (roots ?? []).some((r) => {
+    const bare = bareRoot(r);
+    return bare === '' || file === bare || file.startsWith(`${bare}/`);
+  });
 }
 
 function splitPath(rel) {
@@ -97,12 +112,24 @@ export function normalizeSuite(raw, index = 0) {
   ) {
     fail(`suite ${name}: a vitest-tests-dir suite needs srcDir and testsDir`);
   }
+  const suiteRoots = roots.map(posix);
+  const exclude = (raw.exclude ?? []).map(posix);
+  if (exclude.some((e) => !bareRoot(e))) {
+    fail(`suite ${name}: exclude entries must be paths below the repo root`);
+  }
+  const folderTests = normalizeFolderTests(raw.folderTests, {
+    name,
+    testRx,
+    roots: suiteRoots,
+    exclude,
+  });
   return {
     name,
     gate: typeof raw.gate === 'string' && raw.gate ? raw.gate : name,
     family,
-    roots: roots.map(posix),
-    exclude: (raw.exclude ?? []).map(posix),
+    roots: suiteRoots,
+    folderTests,
+    exclude,
     mirrorRoots: (raw.mirrorRoots ?? []).map(posix),
     testRx,
     testsDir: raw.testsDir ? posix(raw.testsDir).replace(/\/$/, '') : null,
@@ -110,6 +137,54 @@ export function normalizeSuite(raw, index = 0) {
     run: [...raw.run],
     cwd: posix(raw.cwd ?? '.') || '.',
   };
+}
+
+/** Validate `folderTests` rows; absent reads as []. */
+function normalizeFolderTests(rows, { name, testRx, roots, exclude }) {
+  if (rows === undefined || rows === null) return [];
+  if (!Array.isArray(rows)) fail(`suite ${name}: folderTests must be a list`);
+  return rows.map((row, i) => {
+    const where = `suite ${name}: folderTests[${i}]`;
+    if (!row || typeof row !== 'object' || Array.isArray(row)) fail(`${where} must be an object`);
+    const hasTest = Object.hasOwn(row, 'test');
+    const hasTestMatch = Object.hasOwn(row, 'testMatch');
+    if (hasTest === hasTestMatch) fail(`${where} must have exactly one of test or testMatch`);
+    let test = null;
+    let testMatch = null;
+    if (hasTest) {
+      if (typeof row.test !== 'string' || !row.test.trim()) fail(`${where}.test is required`);
+      test = posix(row.test);
+      if (!testRx.test(test)) fail(`${where}.test does not match the suite's testPattern`);
+      if (!under(test, roots)) fail(`${where}.test is not under the suite's roots`);
+      if (under(test, exclude)) fail(`${where}.test is under the suite's exclude`);
+    } else {
+      if (typeof row.testMatch !== 'string' || !row.testMatch)
+        fail(`${where}.testMatch must be a regex string`);
+      try {
+        testMatch = new RegExp(row.testMatch);
+      } catch (e) {
+        fail(`${where}.testMatch does not compile (${e.message})`);
+      }
+    }
+    if (
+      !Array.isArray(row.roots) ||
+      !row.roots.length ||
+      row.roots.some((r) => typeof r !== 'string' || !r.trim())
+    ) {
+      fail(`${where}.roots must be a non-empty list of paths`);
+    }
+    let matchRx = null;
+    if (row.match !== undefined && row.match !== null) {
+      if (typeof row.match !== 'string' || !row.match)
+        fail(`${where}.match must be a regex string`);
+      try {
+        matchRx = new RegExp(row.match);
+      } catch (e) {
+        fail(`${where}.match does not compile (${e.message})`);
+      }
+    }
+    return { test, testMatch, roots: row.roots.map(posix), matchRx };
+  });
 }
 
 /**
@@ -237,7 +312,8 @@ function testStem(testRel) {
 function defaultListFiles(repoRoot) {
   return (roots) => {
     if (!roots.length) return [];
-    const args = ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...roots];
+    const paths = roots.map((r) => bareRoot(r) || '.');
+    const args = ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...paths];
     const out = execFileSync('git', args, {
       cwd: repoRoot,
       encoding: 'utf8',
@@ -248,19 +324,74 @@ function defaultListFiles(repoRoot) {
   };
 }
 
+function normalizeChanged(changedFiles) {
+  return [...new Set((changedFiles ?? []).map(posix).filter(Boolean))];
+}
+
+function lazySuiteTests(suite, list) {
+  let tests;
+  return () => {
+    tests ??= list(suite.roots).filter(
+      (t) => under(t, suite.roots) && suite.testRx.test(t) && !under(t, suite.exclude),
+    );
+    return tests;
+  };
+}
+
+function folderHits(suite, changed, suiteTests) {
+  const hits = new Set();
+  for (const [i, ft] of (suite.folderTests ?? []).entries()) {
+    const hit = changed.some(
+      (f) => under(f, ft.roots) && !under(f, suite.exclude) && (!ft.matchRx || ft.matchRx.test(f)),
+    );
+    if (!hit) continue;
+    if (ft.testMatch) {
+      if (!suiteTests) {
+        throw new Error(
+          `suite ${suite.name}: folderTests[${i}].testMatch requires repoRoot or listFiles`,
+        );
+      }
+      for (const t of suiteTests()) if (ft.testMatch.test(t)) hits.add(t);
+    } else {
+      hits.add(ft.test);
+    }
+  }
+  return [...hits].sort();
+}
+
+/**
+ * The tests paired by folder or file: `{ [suiteName]: string[] }` of the suite's `folderTests`
+ * whose roots (and match) a changed file hits. Name patterns use the suite's file listing.
+ */
+export function folderTestsFor(changedFiles, { suites, repoRoot, listFiles } = {}) {
+  const changed = normalizeChanged(changedFiles);
+  const list = listFiles ?? (repoRoot ? defaultListFiles(repoRoot) : null);
+  const out = {};
+  for (const raw of suites ?? []) {
+    const suite = raw.testRx ? raw : normalizeSuite(raw);
+    out[suite.name] = folderHits(suite, changed, list && lazySuiteTests(suite, list));
+  }
+  return out;
+}
+
 /**
  * The selection: `{ [suiteName]: string[] }` of repo-relative test paths, sorted, deduped.
+ * `folderTests: false` (a tested deploy) leaves out the push-only folder rows and snapshot pair.
  * @param {string[]} changedFiles   repo-relative paths (deleted paths are fine)
- * @param {{suites: object[], repoRoot: string, exists?: (rel:string)=>boolean, listFiles?: (roots:string[])=>string[]}} opts
+ * @param {{suites: object[], repoRoot: string, exists?: (rel:string)=>boolean, listFiles?: (roots:string[])=>string[], folderTests?: boolean}} opts
  */
-export function pairedTestsFor(changedFiles, { suites, repoRoot, exists, listFiles } = {}) {
+export function pairedTestsFor(
+  changedFiles,
+  { suites, repoRoot, exists, listFiles, folderTests = true } = {},
+) {
   const isFile = exists ?? ((rel) => existsSync(join(repoRoot, rel)));
   const list = listFiles ?? defaultListFiles(repoRoot);
-  const changed = [...new Set((changedFiles ?? []).map(posix).filter(Boolean))];
+  const changed = normalizeChanged(changedFiles);
   const out = {};
   for (const raw of suites ?? []) {
     const suite = raw.testRx ? raw : normalizeSuite(raw);
     const picked = new Set();
+    const suiteTests = lazySuiteTests(suite, list);
     const keep = (t) => {
       if (suite.testRx.test(t) && !under(t, suite.exclude) && isFile(t)) picked.add(t);
     };
@@ -273,7 +404,11 @@ export function pairedTestsFor(changedFiles, { suites, repoRoot, exists, listFil
         }
         if (suite.family === 'node-test') nodeTestPairCandidates(f, isFile).forEach(keep);
         else if (suite.family === 'pytest') pytestPairCandidates(suite, f, isFile).forEach(keep);
-        else if (SOURCE_RX.test(f)) vitestPairCandidates(suite, f).forEach(keep);
+        else {
+          const snapshot = folderTests && /^(.*\/)?__snapshots__\/([^/]+)\.snap$/.exec(f);
+          if (snapshot) keep(`${snapshot[1] ?? ''}${snapshot[2]}`);
+          else if (SOURCE_RX.test(f)) vitestPairCandidates(suite, f).forEach(keep);
+        }
       } else if (
         suite.family.startsWith('vitest') &&
         under(f, suite.mirrorRoots) &&
@@ -283,8 +418,7 @@ export function pairedTestsFor(changedFiles, { suites, repoRoot, exists, listFil
         if (!stem || /\.(?:test|spec)\./.test(f)) continue;
         if (!mirrorIndex) {
           mirrorIndex = new Map();
-          for (const t of list(suite.roots)) {
-            if (!suite.testRx.test(t) || under(t, suite.exclude)) continue;
+          for (const t of suiteTests()) {
             const s = testStem(t);
             if (s) mirrorIndex.set(s, [...(mirrorIndex.get(s) ?? []), t]);
           }
@@ -292,6 +426,8 @@ export function pairedTestsFor(changedFiles, { suites, repoRoot, exists, listFil
         (mirrorIndex.get(stem) ?? []).forEach(keep);
       }
     }
+    // Folder rows select paths directly so a renamed or deleted test still prints red.
+    if (folderTests) folderHits(suite, changed, suiteTests).forEach((t) => picked.add(t));
     out[suite.name] = [...picked].sort();
   }
   return out;

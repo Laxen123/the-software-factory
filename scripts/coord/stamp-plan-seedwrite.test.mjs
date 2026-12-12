@@ -1,5 +1,5 @@
-// scripts/stamp-plan-seedwrite.test.mjs — pure-logic coverage for the seed-write
-// frontmatter mirror (plan 1005). Run: node --test scripts/stamp-plan-seedwrite.test.mjs
+// scripts/coord/stamp-plan-seedwrite.test.mjs — pure-logic coverage for the seed-write
+// frontmatter mirror (plan 1005). Run: node --test scripts/coord/stamp-plan-seedwrite.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -198,4 +198,47 @@ test('apply recomputes the whole mirror mutation on each publication attempt and
   assert.equal(result, 0);
   assert.match(writes[0][rel], /^seedWrite: true$/m);
   assert.match(writes[1][rel], /^seedWrite: false$/m);
+});
+
+// plan 6874 A5: the argument code runs before any read or write; never spawn the real command.
+function argRun(t, argv) {
+  const calls = [];
+  const out = [];
+  const err = [];
+  t.mock.method(console, 'log', (...a) => out.push(a.join(' ')));
+  t.mock.method(console, 'error', (...a) => err.push(a.join(' ')));
+  const code = main(argv, {
+    repoDir: 'fixture',
+    readIo: () => {
+      calls.push('readIo');
+      return { list: () => [], read: () => '' };
+    },
+    publish: () => calls.push('publish'),
+  });
+  return { code, calls, out: out.join('\n'), err: err.join('\n') };
+}
+
+test('--help and -h print usage on stdout, exit 0, and touch neither the reader nor the writer', (t) => {
+  for (const flag of ['--help', '-h']) {
+    const r = argRun(t, [flag]);
+    assert.equal(r.code, 0, flag);
+    assert.deepEqual(r.calls, [], flag);
+    assert.match(r.out, /^usage: stamp-plan-seedwrite\.mjs/, flag);
+  }
+});
+
+test('an unknown flag or stray argument exits 2 with usage and touches neither the reader nor the writer', (t) => {
+  for (const argv of [['--bogus'], ['extra'], ['--check', '--bogus']]) {
+    const r = argRun(t, argv);
+    assert.equal(r.code, 2, argv.join(' '));
+    assert.deepEqual(r.calls, [], argv.join(' '));
+    assert.match(r.err, /usage:/, argv.join(' '));
+  }
+  assert.match(argRun(t, ['--bogus']).err, /--bogus/);
+});
+
+test('--check reads and never publishes', (t) => {
+  const r = argRun(t, ['--check']);
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.calls, ['readIo']);
 });

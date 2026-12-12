@@ -296,10 +296,11 @@ export const hasNestedScriptChange = (paths) => paths.some(isUnkeyableScriptPath
 // cannot be scoped by the import graph — `pre-push-hook.test.mjs` runs the REAL `.husky/pre-push`
 // under `sh -e`, yet nothing in scripts/ imports it — so we bail to the full battery.
 //
-// This list is not maintained by hand-vigilance: `select-battery-tests.test.mjs` scans every
-// `scripts/*.test.mjs` for `join(REPO…, '<segment>', …)` and FAILS when a test starts reading a
-// real-tree path no prefix here covers. Add the prefix (or make the test use a fixture) — never
-// silence the guard.
+// Since plan 7065 no check demands a prefix here for every real-tree read a test makes: no push or
+// land runs this selector (plan 5282). The daily pass's attribution script
+// (scripts/project/attribute-red.mjs, plan 7217) does not read these prefixes; a read they would
+// cover is caught by its widen step. Add a prefix when a test comes to read a new tree; nothing
+// fails when one is missing.
 // plan 3962 P1: the coord-kit-generic bail-out roots. `backend/` (vetapp's own data-pipeline
 // stores + backend test fixtures no scripts/*.mjs file imports) moved to coord.config.json's
 // `externalTreePrefixes` key — see EXTERNAL_TREE_PREFIXES below, which is this default PLUS the
@@ -324,11 +325,6 @@ export const DEFAULT_EXTERNAL_TREE_PREFIXES = [
   // assert-wiki-prettier-ignored.test.mjs reads the REAL .prettierignore to decide whether the
   // wiki vault is outside prettier's reach (plan 2389) — nothing in scripts/ imports it.
   '.prettierignore',
-  // pre-push-battery-cap.test.mjs reads the REAL .github/workflows/ci.yml: the CI battery step is
-  // the one `node --test scripts/*.test.mjs` caller that cannot inherit the hang backstop from the
-  // shared BATTERIES entry (YAML, not JS), so its flags are pinned literally there. Editing that
-  // workflow must therefore re-select that test, and nothing in scripts/ imports a .yml.
-  '.github/',
 ];
 export const EXTERNAL_TREE_PREFIXES = [
   ...DEFAULT_EXTERNAL_TREE_PREFIXES,
@@ -1083,7 +1079,7 @@ export function extractScriptRefs(
 //
 // EVERY rule below is tuned against the real 354-file tree, and the tuning axis is always the same:
 // this codebase's error strings, usage banners and module headers are dense PROSE about sibling
-// scripts ("Run: node scripts/<a-project-side-tool>.mjs", "…, scripts/**), run /sonnet-review
+// scripts ("Run: node scripts/<a-project-side-tool>.mjs", "…, scripts/**), run /claude-review
 // …"). A rule that fires on prose fires on ~a fifth of the tree and no-ops the narrowing — the exact
 // shape of plan 2560's finding 1. So each rule matches the CONSTRUCTION of a path whose BASENAME is
 // computed, never the mere co-occurrence of `scripts/` or `.mjs` with a dynamic token.
@@ -1364,7 +1360,7 @@ export function selectTests({ changed, allTests, readSource, basenameIndex, tree
 // The closure above models CODE imports only. Some battery tests' TRUE inputs are DATA the
 // import graph cannot see at all — no scripts/*.mjs file imports wiki/entities/**, and a diff
 // touching only that data never even reaches this selector (the hook only invokes it on a
-// scripts/*.mjs diff). That gap sat wiki-loader-coverage.test.mjs red on master for ~2 days
+// scripts/*.mjs diff). That gap sat wiki-loader-coverage.test.mjs (plan 6378: its page checks now live in wiki-page-checks.test.mjs) red on master for ~2 days
 // (2026-07-17→19): the plan-1554 GB land added unmapped seed chainIds and illegal wiki
 // triggerPaths:, and nothing re-ran the test until an unrelated scripts/-touching push
 // happened to eat the failure. This map is a literal, human-declared "this test reads that
@@ -1374,8 +1370,8 @@ export function selectTests({ changed, allTests, readSource, basenameIndex, tree
 // coord-checkout mutate() (wiki pages reach master through a path that never runs the pre-push
 // battery at all).
 //
-// Glob vocabulary: an exact repo-relative path, or a `<dir>/**` recursive-directory prefix —
-// the whole vocabulary this repo's data-dependent tests need today (see matchesDataGlob).
+// Glob vocabulary: an exact repo-relative path, `*` within a segment, and a final `/**`
+// for a directory and its descendants (see matchesDataGlob).
 //
 // Considered-and-excluded (audited at plan-2070 spec time): the backend/frontend seed-sanity
 // suites and the seed schema boot-validation gate are ALSO data-driven (keyed on
@@ -1387,19 +1383,20 @@ export function selectTests({ changed, allTests, readSource, basenameIndex, tree
 export const DEFAULT_DATA_DEPENDENCY_MAP = {};
 export const DATA_DEPENDENCY_MAP = CFG.dataDependencyMap;
 
-// A changed path against one glob entry: an exact match, or (for a `<dir>/**` entry) the path
-// equals the bare directory or sits under it.
+// A `*` matches zero or more characters within one segment. A final `/**` also matches
+// the directory itself. Literal characters match exactly.
 export function matchesDataGlob(path, glob) {
-  if (glob.endsWith('/**')) {
-    const dir = glob.slice(0, -3); // 'wiki/entities/**' -> 'wiki/entities'
-    return path === dir || path.startsWith(`${dir}/`);
+  const recursive = glob.endsWith('/**');
+  const base = recursive ? glob.slice(0, -3) : glob;
+  if (!base.includes('*')) {
+    return path === base || (recursive && path.startsWith(`${base}/`));
   }
-  return path === glob;
+  const pattern = base.split('*').map(escapeForRegExp).join('[^/]*');
+  return new RegExp(`^${pattern}${recursive ? '(?:/[\\s\\S]*)?' : ''}$`).test(path);
 }
 
 // A DATA_DEPENDENCY_MAP glob ending in a bare `/` (the EXTERNAL_TREE_PREFIXES prefix-string
-// style above, e.g. 'wiki/entities/') is silently DEAD here: matchesDataGlob only recognizes an
-// exact path or a `<dir>/**` recursive suffix, and no path a real diff produces ever equals a
+// style above, e.g. 'wiki/entities/') is silently DEAD here: no path a real diff produces equals a
 // directory string with a trailing slash. A future map entry authored in the OTHER list's style
 // would therefore match nothing, ever — reproducing the exact "test never re-runs on this data
 // class" failure mode plan 2070 exists to close (finding 3, plan 2176). Reject it LOUDLY rather
@@ -1410,9 +1407,9 @@ export function matchesDataGlob(path, glob) {
 // 2176's own first cut, which called it at MODULE TOP-LEVEL). A module-evaluation throw kills the
 // selector before any fail-safe boundary runs, so a validator meant to stop a silently-dead map
 // entry would itself have broken the selection. So the call lives inside the config loader's
-// fail-safe boundary, and the LOUD blocking half is owned by select-battery-tests.test.mjs
-// asserting the real map is valid — a red battery test, which is a push blocker that cannot be
-// mistaken for "no match".
+// fail-safe boundary. The LOUD half is select-battery-tests.test.mjs asserting the real map is
+// valid and non-empty. A red battery test blocks no push (plan 5282) and appears as a red row in
+// the daily full-suite pass, where it cannot be mistaken for "no match".
 // Sorted, `scripts/`-prefixed paths for a set of bare test basenames — the one place this
 // mapping convention lives (selectTests and selectDataTriggeredTests shared a hand-copy of this
 // before /sonnet-review high flagged it).
@@ -1610,8 +1607,8 @@ export function readChangedListOrThrow(readResult = readStdinResult) {
 // FAIL-SAFE, at run time as well as in the rot guard. A map that is missing, unparseable, or
 // malformed, an entry naming a test file that no longer exists, or a viaModule that is not on disk
 // all route to EXIT_RUN_FULL — never to a narrower selection. The rot guard in
-// select-battery-tests.test.mjs fails the battery on the same conditions, and on a tracked hook
-// shell file, `scripts/coord/*.json`, or `__golden__` fixture with no entry at all.
+// select-battery-tests.test.mjs fails on those same conditions. A path with no entry fails no
+// check (plan 7065): closure mode routes it to EXIT_RUN_FULL; direct mode drops it.
 //
 // THE MAP'S OWN GUARD ALWAYS RIDES ALONG. Every map-derived selection also runs
 // MAP_GUARD_TEST (this module's own test file): it is the rot guard, and a delta that adds or
@@ -2152,10 +2149,11 @@ export const EXIT_USAGE = 2;
 export const TAGGED_FLAG = '--tagged';
 
 // plan 4392: the delta CLI's flags. `--mode direct|closure` (or `--mode=…`, default direct),
-// `--tagged` (direct only). Returns { mode, tagged } or { error }.
+// `--tagged` (direct only), `--ignore-skip-log` (closure attribution only).
 export function parseSelectorArgs(argv = []) {
   let mode = DEFAULT_SELECTION_MODE;
   let tagged = false;
+  let ignoreSkipLog = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--mode') {
@@ -2163,11 +2161,12 @@ export function parseSelectorArgs(argv = []) {
       i += 1;
     } else if (a.startsWith('--mode=')) mode = a.slice('--mode='.length);
     else if (a === TAGGED_FLAG) tagged = true;
+    else if (a === '--ignore-skip-log') ignoreSkipLog = true;
   }
   if (!SELECTION_MODES.includes(mode))
     return { error: `unknown --mode ${JSON.stringify(mode)} (expected direct or closure)` };
   if (tagged && mode !== 'direct') return { error: '--tagged is a direct-mode flag' };
-  return { mode, tagged };
+  return { mode, tagged, ignoreSkipLog };
 }
 
 export function main(argv = process.argv.slice(2)) {
@@ -2177,7 +2176,7 @@ export function main(argv = process.argv.slice(2)) {
     return EXIT_USAGE;
   }
   if (opts.mode === 'direct') return mainDirect(opts);
-  return mainClosure(argv);
+  return mainClosure(opts);
 }
 
 // The selection a crashing or input-starved direct run still owes (D3): the selector's own test
@@ -2289,7 +2288,7 @@ export function directCliOutcome(r, { tagged = false } = {}) {
 }
 
 // Today's delta CLI, byte-for-byte: `--mode closure`.
-function mainClosure(argv) {
+function mainClosure({ ignoreSkipLog = false }) {
   let paths;
   try {
     paths = parseChangedList(readChangedListOrThrow());
@@ -2317,7 +2316,7 @@ function mainClosure(argv) {
   const r = selectForDelta(paths, {
     map,
     treeContext: makeTreeContext({ scriptsDir: SCRIPTS_DIR }),
-    skipLog,
+    skipLog: ignoreSkipLog ? [] : skipLog,
     mode: 'closure',
   });
   const o = deltaCliOutcome(r);

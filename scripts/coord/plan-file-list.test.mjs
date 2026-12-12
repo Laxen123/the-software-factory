@@ -65,7 +65,7 @@ test('parseFilesThisPlanChanges: reads valid bullets, ignores prose, trailing te
     '## Files this plan changes',
     '',
     '- `scripts/a.mjs`',
-    '- `scripts/b.mjs` (new, trailing prose ignored)',
+    '- `scripts/b.mjs` (the `fooBar` helper)',
     '* `docs/deep/dir/x/`',
     '- `scripts/a.mjs`',
     '',
@@ -88,7 +88,7 @@ test('parseFilesThisPlanChanges: invalid entries are reported with the bullet an
     '',
     '- `backend/`',
     '- scripts/no-backticks.mjs',
-    '- `scripts/*.mjs`',
+    '- `scripts/*.mjs` and `scripts/hidden.mjs`',
     '- `scripts/ok.mjs`',
     '',
   ].join('\n');
@@ -104,6 +104,87 @@ test('parseFilesThisPlanChanges: invalid entries are reported with the bullet an
 test('parseFilesThisPlanChanges: present but empty section', () => {
   const r = parseFilesThisPlanChanges('## Files this plan changes\n\n(none yet)\n\n## Next\n');
   assert.deepEqual(r, { present: true, paths: [], invalid: [] });
+});
+
+test('7263: recovers every path from the legacy 6972 bullet and diagnoses it once', () => {
+  const line =
+    '- `backend/scripts/market-status-ends.mjs`, `scripts/project/market-status.test.mjs`, ' +
+    '`scripts/coord/battery-test-map.json`, `backend/data/record-ends.json` (files of plan 6969)';
+  const { paths, invalid } = parseFilesThisPlanChanges('## Files this plan changes\n' + line);
+  assert.deepEqual(paths, [
+    'backend/scripts/market-status-ends.mjs',
+    'scripts/project/market-status.test.mjs',
+    'scripts/coord/battery-test-map.json',
+    'backend/data/record-ends.json',
+  ]);
+  assert.equal(invalid.length, 1);
+  assert.equal(invalid[0].line, line);
+  assert.match(invalid[0].reason, /several-paths-on-one-bullet.*one backticked path per bullet/);
+  for (const path of paths.slice(1)) assert.ok(invalid[0].reason.includes(path), path);
+});
+
+test('7263: ignores duplicates, bare tokens, templates and invalid additional spans', () => {
+  const body = [
+    '## Files this plan changes',
+    '- `scripts/x.mjs` repeats `scripts/x.mjs` and mentions `checkedAt`',
+    '- `package.json` mentions `README.md` and `backend/data/<CC>/<plan-id>.json`',
+    '- `scripts/x.mjs` mentions `scripts/*.mjs` and `C:/tmp/x.mjs`',
+  ].join('\n');
+  assert.deepEqual(parseFilesThisPlanChanges(body), {
+    present: true,
+    paths: ['scripts/x.mjs', 'package.json'],
+    invalid: [],
+  });
+});
+
+test('7263: scans a repeated first entry and recovers a distinct bracketed route only once', () => {
+  const route = 'frontend/src/app/veterinar/[city]/page.tsx';
+  const body = [
+    '## Files this plan changes',
+    '- `scripts/x.mjs`',
+    '- `scripts/x.mjs` and its route `' + route + '` (see `' + route + '`)',
+  ].join('\n');
+  const { paths, invalid } = parseFilesThisPlanChanges(body);
+  assert.deepEqual(paths, ['scripts/x.mjs', route]);
+  assert.equal(invalid.length, 1);
+  assert.equal(invalid[0].reason.split(route).length, 2);
+});
+
+test('7263: declared folders cover full paths and folder-relative nested examples', () => {
+  const folder = 'backend/data/record-identity/7273-gb/';
+  const body = [
+    '## Files this plan changes',
+    '- `' + folder + '` (for example `' + folder + 'a.json` and `7273-gb/b.json`)',
+    '- `scripts/x.mjs` with `7273-gb/c.json` and `' + folder + 'd.json`',
+    '- `scripts/y.mjs` and `docs/coord/examples/`, including `examples/a.md`',
+  ].join('\n');
+  const { paths, invalid } = parseFilesThisPlanChanges(body);
+  // A folder-relative path on a later bullet could be a separate write, so register it.
+  assert.deepEqual(paths, [
+    folder,
+    'scripts/x.mjs',
+    '7273-gb/c.json',
+    'scripts/y.mjs',
+    'docs/coord/examples/',
+  ]);
+  assert.equal(invalid.length, 3);
+  for (const example of [folder + 'a.json', '7273-gb/b.json']) {
+    assert.ok(invalid[0].reason.includes(example), example);
+  }
+});
+
+test('7263: an earlier folder basename cannot hide an extra write on a later bullet', () => {
+  const bullet = '- `scripts/y.mjs` and `scripts/coord/battery-test-map.json`';
+  const body = ['## Files this plan changes', '- `docs/coord/scripts/`', bullet].join('\n');
+  const { paths, invalid } = parseFilesThisPlanChanges(body);
+  assert.deepEqual(paths, [
+    'docs/coord/scripts/',
+    'scripts/y.mjs',
+    'scripts/coord/battery-test-map.json',
+  ]);
+  assert.equal(invalid.length, 1);
+  assert.equal(invalid[0].line, bullet);
+  assert.match(invalid[0].reason, /^several-paths-on-one-bullet/);
 });
 
 test('parseFilesThisPlanChanges: a fenced illustration of the section does not count', () => {

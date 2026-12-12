@@ -36,7 +36,6 @@ const ALL_FAKES = Object.freeze({
   DW_FAKE_FINDINGS: '{}',
   DW_FAKE_FOREIGN_STACK: 'origin/worktree-x',
   DW_FAKE_HANDOFF_LAYOUT: 'sessions',
-  DW_FAKE_HEAD_MOVED: '1',
   DW_FAKE_HEARTBEAT_DAYS: '7',
   DW_FAKE_INDEX_WRITE: 'commit:1',
   DW_FAKE_LANDED_DELTA: 'a,b',
@@ -53,7 +52,6 @@ const ALL_FAKES = Object.freeze({
   DW_FAKE_QUEUE_STATUS: '{}',
   DW_FAKE_REF_LOCK: 'commit:1',
   DW_FAKE_REMOTE_BRANCH_TIP: '__ERROR__',
-  DW_FAKE_REPIN: 'ok',
   DW_FAKE_REVIEW_PROVENANCE: 'p',
   DW_FAKE_REVIEW_VERDICT: 'PASS',
   DW_FAKE_SEED_PATH: 's.json',
@@ -173,9 +171,10 @@ test('scripted faults keep the exact shapes the inline branches built', () => {
     },
   );
   assert.equal(
-    dryGroup({ DW_FAKE_MERGE_TEST: 'fetch-failed' }, { dry: true }).mergeTestVerdict().fetchFailed,
+    dryGroup({ DW_FAKE_MERGE_TEST: 'fetch-failed' }, { dry: true }).landFetchFailed(),
     'DW_FAKE_MERGE_TEST injected fetch failure',
   );
+  assert.equal(dryGroup({}, { dry: true }).landFetchFailed(), undefined);
 });
 
 test('the per-process counters: priority list, coord fail, index-write halfland', () => {

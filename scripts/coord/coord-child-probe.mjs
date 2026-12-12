@@ -69,7 +69,16 @@ export function listWindowsProcessRows({ exec = execFileSync } = {}) {
     encoding: 'utf8',
     timeout: PROCESS_ENUMERATION_TIMEOUT_MS,
   });
-  const parsed = JSON.parse(out && out.trim() ? out : '[]');
+  // Plan 6099: Windows PowerShell 5.1's ConvertTo-Json leaves some control characters raw
+  // inside strings (seen 2026-11-13: a 0x1A in one process's command line), and JSON.parse
+  // refuses them, so ONE odd command line made the whole list unreadable and every caller
+  // (the cloud-landed reaper above all) treated every worktree as unsafe. -Compress output has
+  // no whitespace between tokens, so after the trim every raw control character sits inside a
+  // string and is escaped here exactly as JSON spells it.
+  const text = out && out.trim() ? out.trim() : '[]';
+  const parsed = JSON.parse(
+    text.replace(/[\u0000-\u001f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`),
+  );
   const rows = Array.isArray(parsed) ? parsed : [parsed];
   return rows.filter(Boolean).map((row) => ({
     pid: row.ProcessId,

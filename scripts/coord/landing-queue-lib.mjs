@@ -13,7 +13,7 @@
 
 import { ageMinutes } from './excl-lock.mjs';
 // same pipe-table parsing the board uses — one copy (review fix, plan 504)
-import { cellsOf, isSeparator, splitBoard, landingRows } from './board-lib.mjs';
+import { cellsOf, isSeparator, splitBoard } from './board-lib.mjs';
 // plan 3450 review round 2 (G4): the repository-wide slug grammar, REUSED rather than
 // re-rolled. claim-plan-lib.mjs is the entry-point validator (mint/claim call sites) but the
 // grammar itself lives in the LEAF module slug-charset.mjs (plan 3450 round 3), which
@@ -348,17 +348,15 @@ export function pruneLanded(entries, isLanded) {
 // plan 1364 Ship 3: the BATCH analogue of pruneLanded's ground-truth check. A single-plan
 // entry's ground truth is "its plan file is in plans/archive/"; a batch-slugged entry (see
 // claim-plan.mjs batch — the slug always starts with "batch-") has no such plan file at all,
-// so that ground truth can never fire for it. Its OWN ground truth is the OPPOSITE polarity:
-// done-worktree's batch close-out deletes the manifest docs/handoff/batches/<slug>.json in the
-// SAME atomic commit that archives every member (see done-worktree.mjs closeOutBatch) — so a
-// batch entry whose manifest is GONE has landed; one whose manifest still EXISTS is still live
-// (in flight, or not even claimed yet) and must never be pruned. Mirrors pruneLanded's
-// signature (entries + predicate(s)) so the CLI can compose them side by side: pruneLanded for
-// single-plan entries, this for batch entries. `isBatchSlug` / `manifestExists` are pure
-// predicates the caller supplies (the IO — reading plans/archive/ or the manifest path — lives
-// in landing-queue.mjs, not here).
-export function pruneLandedBatches(entries, isBatchSlug, manifestExists) {
-  return entries.filter((e) => !(isBatchSlug(e.slug) && !manifestExists(e.slug)));
+// so that ground truth can never fire for it. Its OWN ground truth is the OPPOSITE polarity
+// (plan 5741 task 4): a batch is live while any live claim names it (batch=<slug> on the member
+// claim); the land releases every member claim after its merge, so a batch entry no live claim
+// names has landed (or was dissolved). Mirrors pruneLanded's signature (entries + predicate(s))
+// so the CLI can compose them side by side: pruneLanded for single-plan entries, this for batch
+// entries. `isBatchSlug` / `batchLive` are pure predicates the caller supplies (the IO —
+// reading plans/archive/ or the member claims — lives in landing-queue.mjs, not here).
+export function pruneLandedBatches(entries, isBatchSlug, batchLive) {
+  return entries.filter((e) => !(isBatchSlug(e.slug) && !batchLive(e.slug)));
 }
 
 // Refresh heartbeatIso for `slug` only; absent slug → unchanged. `pid` (plan 2266) is
@@ -696,41 +694,24 @@ export function stealLocallyEligible({ headHost, headPid, probingHost }) {
   }).mechanical;
 }
 
-// plan 1462: batch-aware holder-liveness for the steal-verifier. A BATCH land's
-// 🟢 LANDING mutex marker lives on a representative MEMBER board row (claim-plan.mjs
-// batch never creates a batch-slug row; done-worktree resolves the marker onto the
-// first present member row via resolveBatchLandingRow → landingBoardSlug, plan 1454).
-// So the steal recovery convention — "verify the holder is gone by looking up the
-// queue slug's board row" — is BLIND for a batch: the batch slug has no row, so a
-// verifier reads "no LANDING" and could steal the head of a batch that is actively
-// mid-LANDING (a FIFO double-land). Given the board content and the batch's member
-// PLAN IDS (from its claim manifest), this returns the member row slugs currently
-// holding 🟢 LANDING. A non-empty result ⇒ the holder is NOT gone; the caller refuses
-// the steal even under --confirm-holder-gone.
+// plan 1462: batch-aware holder-liveness for the steal-verifier. Before plan 5741 a BATCH
+// land's 🟢 LANDING marker sat on one MEMBER board row (the batch slug had no row), so
+// "look up the queue slug's board row" was blind for a batch and a verifier could steal
+// the head of a batch mid-land (a FIFO double-land). This returns the member plan ids
+// currently LANDING; a non-empty result means the holder is NOT gone, and the caller
+// refuses the steal even under --confirm-holder-gone. The steal path keeps its own
+// >stale-min heartbeat gate on top.
 //
-// A member row's slug is its plan basename `<id>-<desc>` (claim-plan.mjs batch's
-// rowSlug == the plan file basename; every plan file is `<id>-…​.md`), so a LANDING
-// row is matched to this batch by its leading plan id. board-lib.landingRows is
-// column-exact (State cell === '🟢 LANDING'), so a resume-prose mention of the marker
-// in some other row never false-matches. Pure (git-/fs-free): the CLI reads the fresh
-// origin/master board + manifest and passes them in. An unparseable board yields [] —
-// consistent with board-lib.landingRows / boardHasRow treating a broken board as "no
-// marker"; the steal path still has its own >stale-min heartbeat gate on top.
-export function batchMemberLandingRows(boardContent, memberIds) {
-  let body;
-  try {
-    body = splitBoard(boardContent).body;
-  } catch {
-    return [];
-  }
-  const ids = new Set((memberIds || []).map(String));
-  const out = [];
-  for (const line of landingRows(body)) {
-    const slug = cellsOf(line)?.[0];
-    const id = slug && (slug.match(/^(\d{3,})-/) || [])[1];
-    if (id && ids.has(id)) out.push(slug);
-  }
-  return out;
+// plan 5741 task 4: the LANDING marker is no longer a board row. It is the `state` of each
+// member's CLAIM (the land marks every member), so the batch-vs-row blind spot above is gone:
+// `landingPlanIds` asks the claims of the plans in question directly. `held` is a
+// heldClaimsMap read (with payloads) and `stateOf` claim-plan-lib's claimState, both supplied by
+// the caller (this module stays git-free and import-cycle-free); the caller owns the read and its
+// fault handling, since an unreadable claim namespace must never read as "nobody is landing".
+export function landingPlanIds(held, planIds, stateOf) {
+  return [...new Set((planIds || []).map(String))]
+    .filter((id) => stateOf(held?.[id]) === 'LANDING')
+    .sort((x, y) => Number(x) - Number(y));
 }
 
 // ── plan 1682: waiter-side auto-demote of a not-ready head ─────────────────────────
@@ -742,7 +723,7 @@ export function batchMemberLandingRows(boardContent, memberIds) {
 // so the 1528 trip never re-evaluated. A demote lets a blocked WAITER move such a head
 // to the TAIL: liveness-keyed (heartbeat age + 🟢 LANDING board row), never marker-keyed
 // — which is exactly why the plan-1240 Group C objections to auto-release-at-head
-// (keep-hot rebase staling the review sha; the legit --resume REVIEW_NEEDED path) do
+// (keep-hot rebase staling the review sha; the legit review-the-tip-then-land-again path) do
 // not apply here. It MOVES the entry (requeueEntry), never removes it.
 
 // A head silent this long, holding no 🟢 LANDING row, is presumed off-spine (reworking/
@@ -863,26 +844,6 @@ export function convergenceInfo(head, nowMs, convergeMin = DEFAULT_CONVERGE_STAL
 // predicate and the numbers can never disagree.
 export function convergenceStaleReason(head, nowMs, convergeMin = DEFAULT_CONVERGE_STALE_MIN) {
   return convergenceInfo(head, nowMs, convergeMin).reason;
-}
-
-// Column-exact single-row twin of batchMemberLandingRows: does ANY board row for
-// `slug` hold 🟢 LANDING? (A single-plan queue slug IS its board-row slug; only batch
-// slugs need the member resolution.) The state-cell match is board-lib's landingRows —
-// the single owner of the column-exact check; only the cell-0 composition is local.
-// Deliberately NOT board-lib's landingInfo (review 1682 delta): landingInfo resolves
-// the FIRST row matching the slug (findRowLineIndex), so a duplicate-row board (crash/
-// hand-edit debris) whose live 🟢 LANDING row sorts second would read as not-landing
-// and let a demote move a genuinely mid-land head — this gate must fail SAFE across
-// every row. Unparseable board → false (fail-open like batchMemberLandingRows; the
-// demote path still has its heartbeat gate on top).
-export function slugHoldsLandingRow(boardContent, slug) {
-  let body;
-  try {
-    body = splitBoard(boardContent).body;
-  } catch {
-    return false;
-  }
-  return landingRows(body).some((line) => cellsOf(line)?.[0] === slug);
 }
 
 // The ONE audit-trail window-counter both starvation caps share (review 2275 F5 — the

@@ -3,11 +3,12 @@
 // transport extracted from the project's own cdp client); this is its name-paired test file. It
 // pins the never-throws contract and the endpoint handling with stubbed `fetch` / `WebSocket`
 // globals, never a real browser.
-import { test } from 'node:test';
+import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   cdpEndpoint,
   cdpJson,
+  accountEmail,
   DEFAULT_CDP_PORT,
   evaluateInPage,
   pageTargets,
@@ -132,6 +133,35 @@ test('evaluateInPage: returns the evaluated value over one connection; an except
     assert.equal(await evaluateInPage('ws://fake', '40+2'), 'ran:40+2');
     assert.equal(await evaluateInPage('ws://fake', 'boom'), null);
   });
+});
+
+test('accountEmail: a claude.ai that answers after 4000 ms (its slowest measured read was 4.7 s) still yields the email', async () => {
+  // The clock is mocked, so the 4000 ms answer costs no real wait. Under the old 4000 ms bound the
+  // read timer (set first) fires before the answer and the email reads null.
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    class SlowSocket {
+      constructor() {
+        queueMicrotask(() => this.onopen?.());
+      }
+      send(raw) {
+        const { id, method } = JSON.parse(raw);
+        const reply = (result) => this.onmessage?.({ data: JSON.stringify({ id, result }) });
+        if (method === 'Runtime.evaluate') {
+          setTimeout(() => reply({ result: { value: 'owner@example.test' } }), 4000);
+        } else queueMicrotask(() => reply({}));
+      }
+      close() {}
+    }
+    await withGlobal('WebSocket', SlowSocket, async () => {
+      const read = accountEmail('ws://slow');
+      await new Promise((r) => setImmediate(r)); // let the socket open and send Runtime.evaluate
+      mock.timers.tick(4000);
+      assert.equal(await read, 'owner@example.test');
+    });
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test('pollFor: returns the first truthy value, treats a throw as falsy, stops at the deadline', async () => {

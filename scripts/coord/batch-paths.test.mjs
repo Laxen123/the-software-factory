@@ -8,12 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  newManifestRel,
-  legacyManifestRel,
   batchMdRel,
-  resolveManifestRel,
-  resolveManifestAtRef,
-  manifestExists,
   parseMembersValue,
   parseBatchMd,
   renderBatchMd,
@@ -48,79 +43,8 @@ function writeRel(root, rel, content) {
   writeFileSync(abs, content);
 }
 
-test('rel-path helpers name the new folder + legacy paths', () => {
-  assert.equal(newManifestRel('batch-x'), 'docs/superpowers/batches/batch-x/manifest.json');
-  assert.equal(legacyManifestRel('batch-x'), 'docs/handoff/batches/batch-x.json');
+test('rel-path helpers name the batch folder files', () => {
   assert.equal(batchMdRel('batch-x'), 'docs/superpowers/batches/batch-x/batch.md');
-});
-
-test('resolveManifestRel: new path wins when both exist', (t) => {
-  const { root, cleanup } = tmpRepo();
-  t.after(cleanup);
-  writeRel(root, newManifestRel('batch-x'), '{}');
-  writeRel(root, legacyManifestRel('batch-x'), '{}');
-  assert.deepEqual(resolveManifestRel(root, 'batch-x'), {
-    rel: 'docs/superpowers/batches/batch-x/manifest.json',
-    legacy: false,
-  });
-});
-
-test('resolveManifestRel: falls back to the legacy path (grandfathered in-flight batch)', (t) => {
-  const { root, cleanup } = tmpRepo();
-  t.after(cleanup);
-  writeRel(root, legacyManifestRel('batch-old'), '{}');
-  assert.deepEqual(resolveManifestRel(root, 'batch-old'), {
-    rel: 'docs/handoff/batches/batch-old.json',
-    legacy: true,
-  });
-  assert.equal(manifestExists(root, 'batch-old'), true);
-});
-
-test('resolveManifestRel / manifestExists: neither path (never claimed or already landed)', (t) => {
-  const { root, cleanup } = tmpRepo();
-  t.after(cleanup);
-  assert.deepEqual(resolveManifestRel(root, 'batch-gone'), { rel: null, legacy: false });
-  assert.equal(manifestExists(root, 'batch-gone'), false);
-});
-
-// --- resolveManifestAtRef (plan 1523) — pure, reader injected -----------------
-
-test('resolveManifestAtRef: new path wins; legacy never read when the new path resolves', () => {
-  const reads = [];
-  const res = resolveManifestAtRef('batch-x', (rel) => {
-    reads.push(rel);
-    if (rel === newManifestRel('batch-x')) return '{"members":["1"]}';
-    throw new Error('unexpected');
-  });
-  assert.deepEqual(reads, [newManifestRel('batch-x')]);
-  assert.equal(res.rel, newManifestRel('batch-x'));
-  assert.equal(res.raw, '{"members":["1"]}');
-  assert.equal(res.legacy, false);
-});
-
-test('resolveManifestAtRef: falls back to the legacy path when the new path throws', () => {
-  const res = resolveManifestAtRef('batch-old', (rel) => {
-    if (rel === legacyManifestRel('batch-old')) return '{}';
-    throw new Error('not at this ref');
-  });
-  assert.equal(res.rel, legacyManifestRel('batch-old'));
-  assert.equal(res.legacy, true);
-  assert.equal(res.misses.length, 1);
-  assert.equal(res.misses[0].rel, newManifestRel('batch-old'));
-});
-
-test('resolveManifestAtRef: neither path readable → rel null + both misses reported', () => {
-  const res = resolveManifestAtRef('batch-gone', () => {
-    throw new Error('nope');
-  });
-  assert.deepEqual(
-    { rel: res.rel, raw: res.raw, legacy: res.legacy },
-    { rel: null, raw: null, legacy: false },
-  );
-  assert.deepEqual(
-    res.misses.map((m) => m.rel),
-    [newManifestRel('batch-gone'), legacyManifestRel('batch-gone')],
-  );
 });
 
 test('parseMembersValue: inline array, tolerates glyphs + backticks', () => {

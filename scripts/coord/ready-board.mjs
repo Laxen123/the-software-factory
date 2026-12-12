@@ -5,22 +5,22 @@ import {
   lastCloudHandbackReason,
 } from './cloud-land-lib.mjs';
 import { readBoardClaims } from './board-view.mjs';
-import { readPlanSnapshot } from './plan-store-ref.mjs';
+import { readPlanSnapshot, planIoOf } from './plan-store-ref.mjs';
 // scripts/ready-board.mjs (plan 2524) — the /ready-plans board.
 //
-// Read-only. Renders EVERY plan in `docs/superpowers/plans/ready/` as one boxed table:
-// its execution lane (claude / sol), its operator priority class, and whether a cloud drain
-// can take it right now — with the oracle's own blocked reasons as footnotes.
+// Read-only. Renders EVERY plan in `docs/superpowers/plans/ready/` in one boxed table with its
+// epic, execution lane (claude / sol), operator priority class, and whether a cloud drain can
+// take it right now — with the oracle's own blocked reasons as footnotes.
 //
-//   Ready plans: 19 (claude 17 · sol 2) — 5 takeable by a cloud drain now.
-//   ┌──────┬───────────────────────┬───────────┬──────┬──────────────┬──────────┬──────────────────────┐
-//   │ Plan │ Title                 │ Lane      │ Prio │ Cloud        │ Evidence │ Cost                 │
-//   ├──────┼───────────────────────┼───────────┼──────┼──────────────┼──────────┼──────────────────────┤
-//   │ 2383 │ Pipe-notes-carry-raw… │ 🟣 claude │      │ ✅ ELIGIBLE  │          │ Cash $0 · Claude $5  │
-//   │ 2370 │ Pipe-grammar-kloklip… │ 🟣 claude │  ⚡  │ ⛔ unstamped │          │ >$2                  │
-//   │ 2401 │ Infra-low-prio-thing… │ 🔶 sol    │  ↓  │ ✅ ELIGIBLE  │          │                      │
-//   └──────┴───────────────────────┴───────────┴──────┴──────────────┴──────────┴──────────────────────┘
-//   ⛔ unstamped — cloudExec unset — not yet stamped cloud-eligible …
+//   Ready plans: 3 (claude 2 · sol 1) — 2 takeable by a cloud drain now.
+//   ┌──────┬───────────────────────────────────┬───────────┬──────┬──────────────────┬────────────────┬─────────────────────┐
+//   │ Plan │               Title               │   Lane    │ Prio │       Epic       │     Cloud      │        Cost         │
+//   ├──────┼───────────────────────────────────┼───────────┼──────┼──────────────────┼────────────────┼─────────────────────┤
+//   │ 2383 │ Infra-review-source-page-coverage │ 🟣 claude │      │ source-pages · 2 │ ✅ ELIGIBLE    │ Cash $0 · Claude $5 │
+//   │ 2486 │ Infra-offline-pytest-gate         │ 🟣 claude │  ⚡  │                  │ ⛔ cloud-false │ >$2                 │
+//   │ 3341 │ Infra-update-executor-lane-docs   │ 🔶 sol    │      │                  │ ✅ ELIGIBLE    │                     │
+//   └──────┴───────────────────────────────────┴───────────┴──────┴──────────────────┴────────────────┴─────────────────────┘
+//   ⛔ cloud-false (2486) — cloudExec: false — route to a local drain
 //
 // Prio column (plan 2582): the full three-tier `priority` stamp (`high`/`medium`/`low`, plan
 // 2520's ruled vocabulary), not a high/blank boolean — `high` → ⚡, `medium` → blank (medium is
@@ -65,8 +65,9 @@ import { readPlanSnapshot } from './plan-store-ref.mjs';
 //    no longer the whole fleet's ADMISSION CAP either: every live account's drain slot now
 //    carries a generated `--env browser` body (the project's browser-lane routine prompts) — the
 //    browser lane is the fleet DEFAULT, not a single-account exception, so a SCHEDULED firing of
-//    ANY drain slot runs `--env browser`. This board answers that by running a SECOND,
-//    `--env browser` tier (`fuseBrowserTier`) alongside the `--env full` run above — which
+//    ANY drain slot runs `--env browser`. This board answers that by reading a SECOND,
+//    `--env browser` view (`fuseBrowserTier`; since plan 6316 both views come from one
+//    `--board` run) alongside the `--env full` view above — which
 //    stays `--env full` and is NEVER re-pointed at `--env browser`. The fusion only ADDS rows the
 //    full-env run excluded purely on the env axis (`browser-env` — the one exclude code `--env
 //    full` can produce on this ladder, since `full`/`webkit`/`trusted` are already admitted
@@ -76,7 +77,7 @@ import { readPlanSnapshot } from './plan-store-ref.mjs';
 //    from which run happened to report the row.
 //
 //    Whether a given drain routine is currently ENABLED to run its browser body is separate,
-//    LIVE state — read the project's dated enable/pause log,
+//    LIVE state — read the routine live,
 //    never asserted from this file.
 //
 // 3. CLAIMS AREN'T IN THE ORACLE. Its pure functions don't see remote claim refs — the drain
@@ -125,13 +126,26 @@ import { readPlanSnapshot } from './plan-store-ref.mjs';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import { renderBox } from './box-table.mjs';
 import { repoRootFrom, scriptsFileFrom } from './scripts-anchor.mjs';
-import { LANE_FAST, collectPlanStamps, collectPlanStampsAtRef } from './read-plan-stamps.mjs';
+import {
+  LANE_FAST,
+  collectPlanStamps,
+  collectPlanStampsAtRef,
+  collectPlanStampsFromIo,
+} from './read-plan-stamps.mjs';
 import { originExecutedPlanIds } from './queue-drain.mjs';
-import { lsRemoteTimed, resolveMain } from './coord-git.mjs';
+import { resolveMain } from './coord-git.mjs';
+import { EPIC_NONE, epicKeyProblem, readPlanRecord } from './plan-record.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
+import { resolveGitCommonDir } from './git-metadata-heal.mjs';
+import {
+  countStoreObjects,
+  DEFAULT_AUTO_LIMIT,
+  DEFAULT_PACK_LIMIT,
+  selfTidyDue,
+} from './git-store-count.mjs';
 // coord-refs.mjs imports nothing, so this adds no new cross-tree edge (plan 3756 step 2).
 // Legacy constructor only — this step does not flip the namespace.
 import { heldClaimsMap } from './claim-plan.mjs';
@@ -505,7 +519,13 @@ export function fuseBrowserTier(fullRes, browserRes) {
 //                     fuseBrowserTier above
 //   stamps          : id → { execModel, cloudEnv, priority, … } from read-plan-stamps
 //   claimed         : Set of plan ids holding a live refs/claims/<id>
-export function buildBoard({ claude, claudeBrowser, stamps = {}, claimed = new Set() }) {
+export function buildBoard({
+  claude,
+  claudeBrowser,
+  stamps = {},
+  claimed = new Set(),
+  epics = {},
+}) {
   const seen = new Set();
   const rows = [];
   // Keyed by (code, reason) — NOT by code alone. Several oracle reasons are PER-PLAN, not
@@ -580,12 +600,11 @@ export function buildBoard({ claude, claudeBrowser, stamps = {}, claimed = new S
           // (full) tag already does the same), so it is set unconditionally here, not only on
           // a promoted row.
           browserEnv: stamps[id]?.cloudEnv === 'browser',
-          // Review fix round (2943+2944, F9): 2943's acceptance names `/ready-plans` showing the
-          // evidence-floor stamp as a column — `evidence` already reaches STAMP_KEYS
-          // (read-plan-stamps.mjs), it just never reached this board's row shape. Derived exactly
-          // like `fullEnv` above (a plain stamps[id] lookup, null when unstamped).
+          // Plan 6988 hides the F9 evidence and plan 5250 approvalGates columns in the render.
           evidence: stamps[id]?.evidence ?? null,
           approvalGates: stamps[id]?.approvalGates ?? null,
+          epic: epics[id]?.epic ?? null,
+          epicStep: epics[id]?.epicStep ?? null,
           // plan 3967: the review-round fastlane stamp — sourced from the SAME contracted
           // STAMP_KEYS field every other axis on this row reads (never a frontmatter regex);
           // `stamps[id].lane` is already the readLane-equivalent lower-cased scalar (STAMP_KEYS'
@@ -690,6 +709,24 @@ export function buildBoard({ claude, claudeBrowser, stamps = {}, claimed = new S
   };
 }
 
+function orderRowsByEpic(rows) {
+  const epicRows = [];
+  const standaloneRows = [];
+  for (const row of rows) {
+    if (row.epic == null) standaloneRows.push(row);
+    else epicRows.push(row);
+  }
+  // Stable sort keeps the board's priority, lane and id order for equal or missing steps.
+  epicRows.sort((a, b) => {
+    const bySlug = a.epic.localeCompare(b.epic);
+    if (bySlug !== 0) return bySlug;
+    if (a.epicStep == null) return b.epicStep == null ? 0 : 1;
+    if (b.epicStep == null) return -1;
+    return a.epicStep - b.epicStep;
+  });
+  return [...epicRows, ...standaloneRows];
+}
+
 // CLAIMED takes precedence over an exclude code: once a session holds the plan, its cloud
 // verdict is moot — the answer to "can this be taken" is no, someone has it. The exclude code is
 // still reachable from the oracle for anyone asking why it was not drainable in the first place.
@@ -756,7 +793,6 @@ export function costCell(cost) {
 
 export function renderReadyBoard(board) {
   const { rows, footnotes, counts } = board;
-  const showApprovalGates = rows.some((r) => r.approvalGates);
   const out = [];
   out.push(
     `Ready plans: ${counts.total} (` +
@@ -775,40 +811,21 @@ export function renderReadyBoard(board) {
     return out.join('\n');
   }
 
-  out.push(
-    renderBox(
-      // F9: one small added column, everything else byte-identical — the evidence stamp reads
-      // blank for an unstamped plan (the grandfathered-pool default), exactly like the Prio
-      // column's blank-for-medium convention already does.
-      // plan 3955: Cost stays LAST — same blank-for-unset convention, never a
-      // fabricated figure for an unparseable/absent banner.
-      [
-        'Plan',
-        'Title',
-        'Lane',
-        'Prio',
-        'Cloud',
-        'Evidence',
-        ...(showApprovalGates ? ['approvalGates'] : []),
-        'Cost',
-      ],
-      rows.map((r) => [
-        r.id,
-        titleOf(r.slug),
-        // plan 3967: a `lane: fast` row carries a ⚡ suffix on the Lane cell — a DIFFERENT axis
-        // from the execModel lane laneLabelFor itself renders (claude/sol), appended rather
-        // than folded into laneLabelFor's own table so an unrecognized/future execModel lane
-        // still degrades exactly as laneLabelFor already documents.
-        laneLabelFor(r.lane) + (r.fastLane ? ' ⚡' : ''),
-        priorityGlyphFor(r.priority),
-        cloudCell(r),
-        r.evidence ?? '',
-        ...(showApprovalGates ? [r.approvalGates ?? ''] : []),
-        costCell(r.cost),
-      ]),
-      { centerCols: [0, 3] },
-    ),
-  );
+  const headers = ['Plan', 'Title', 'Lane', 'Prio', 'Epic', 'Cloud', 'Cost'];
+  const rowCells = (r) => [
+    r.id,
+    titleOf(r.slug),
+    // plan 3967: a `lane: fast` row carries a ⚡ suffix on the Lane cell — a DIFFERENT axis
+    // from the execModel lane laneLabelFor itself renders (claude/sol), appended rather
+    // than folded into laneLabelFor's own table so an unrecognized/future execModel lane
+    // still degrades exactly as laneLabelFor already documents.
+    laneLabelFor(r.lane) + (r.fastLane ? ' ⚡' : ''),
+    priorityGlyphFor(r.priority),
+    r.epic == null ? '' : r.epicStep == null ? r.epic : `${r.epic} · ${r.epicStep}`,
+    cloudCell(r),
+    costCell(r.cost),
+  ];
+  out.push(renderBox(headers, orderRowsByEpic(rows).map(rowCells), { centerCols: [0, 3] }));
 
   // One block per DISTINCT CAUSE — the oracle's verbatim reason, with the plan ids that carry it.
   // Two plans blocked on two different upstreams get two blocks, each naming its own rows; plans
@@ -827,17 +844,16 @@ export function renderReadyBoard(board) {
       // plan 3823 review (claude-data-grounding, keys eeb8bf/967848 on the twin rung literals):
       // this line must NOT claim every live slot already RUNS a browser body. The registry marks
       // them; the reconciler pushes them per account; which pushes have actually landed is live
-      // state a dated log cannot answer reliably (round 3 finding D) — it can lag reality in
-      // EITHER direction (a slot synced after the log's last entry, or a slot the log still
+      // state a written note cannot answer reliably (round 3 finding D) — it can lag reality in
+      // EITHER direction (a slot synced after the note was written, or a slot the note still
       // claims is synced but was since re-provisioned). The LIVE check is
       // `sync-trigger-bodies.mjs --dry-run`, which reads each account's actual trigger body
-      // rather than a point-in-time note about it; the dated log stays useful as background
-      // history, never as the answer to "is this slot running browser right now".
+      // rather than a point-in-time note about it; read the routine live to answer
+      // "is this slot running browser right now".
       '(browser) = needs verified live headless-Chromium egress. Every drain slot is marked ' +
         '`browser` in the account registry since plan 3823 — that MARKS the slot, it does not ' +
         'mean its live trigger already runs that body. Not a block on this board either way — ' +
-        'the live check is the trigger-body sync tool in dry-run mode; ' +
-        "the project's fleet log has the dated history, which can lag reality.",
+        'the live checks are the trigger-body sync tool in dry-run mode and a live read of the routine.',
     );
   }
   if (rows.some((r) => r.repos)) {
@@ -878,11 +894,6 @@ export async function runOracle(args, { exec = execFileAsync } = {}) {
   }
 }
 
-// Claims via the canonical `lsRemoteTimed` (coord-git.mjs), NOT a hand-rolled ls-remote: plan
-// 1475 created that primitive precisely to give every refs/claims reader a 5s cap, so an
-// unreachable origin fails fast instead of blocking on the OS-level DNS/TCP timeout. An untimed
-// call here would hang the whole board rather than degrading to "claims unknown" the way the
-// catch below advertises (sonnet-review finding, 2026-07-26).
 export function readClaims({ heldClaims = heldClaimsMap, snapshot } = {}) {
   if (snapshot?.manifest?.phase2Complete) {
     const claims = readBoardClaims(REPO_ROOT, { heldClaims });
@@ -920,7 +931,11 @@ export function collectOriginFirst({
   sha = null,
   planSha = null,
   needsSha = false,
+  // plan 6316: a plan reader over a snapshot the caller already loaded (the board's one load);
+  // the stamps are then read from it instead of loading the store again at `planSha`/`sha`.
+  io = null,
 } = {}) {
+  if (io) return collectPlanStampsFromIo(io, readHook ? { onRead: readHook } : {});
   if (
     collect === collectPlanStamps &&
     collectAtRef === collectPlanStampsAtRef &&
@@ -991,6 +1006,8 @@ export function resolveOriginMaster(repoRoot) {
 export function loadStamps({
   sha = null,
   planSha = null,
+  io = null,
+  readHook = null,
   collect = collectPlanStamps,
   collectAtRef = collectPlanStampsAtRef,
   resolveRef = resolveOriginMaster,
@@ -1000,6 +1017,8 @@ export function loadStamps({
     return collectOriginFirst({
       sha,
       planSha,
+      io,
+      readHook,
       needsSha: true,
       collect,
       collectAtRef,
@@ -1007,14 +1026,57 @@ export function loadStamps({
       warn,
     });
   } catch (e) {
-    throw new Error(
-      'ready-board: could not read the plan stamps — NOT printing a board, because without them\n' +
-        'every plan would be filed under the default claude lane. Two likely causes:\n' +
-        '  1. wrong cwd — run this from the vetapp repo ROOT, not a subdirectory;\n' +
-        '  2. the wrong REPO — /ready-plans is vetapp-only (plan 2488).\n' +
-        (e?.message ?? e),
-    );
+    throw stampsUnreadable(e);
   }
+}
+
+function stampsUnreadable(e) {
+  return new Error(
+    'ready-board: could not read the plan stamps — NOT printing a board, because without them\n' +
+      'every plan would be filed under the default claude lane. Two likely causes:\n' +
+      '  1. wrong cwd — run this from the vetapp repo ROOT, not a subdirectory;\n' +
+      '  2. the wrong REPO — /ready-plans is vetapp-only (plan 2488).\n' +
+      (e?.message ?? e),
+  );
+}
+
+// plan 6316: the board's ONE plan-store load. Before, the stamps (loadStamps, through
+// collectPlanStampsAtRef) and the claims' `manifest.phase2Complete` (a second readPlanSnapshot)
+// each loaded the whole store at the same pinned shas. Both now come from one snapshot, read at the
+// plans sha and master sha the checker printed. A failed load fails as loudly as loadStamps does.
+export function loadBoardInputs({
+  sha = null,
+  planSha = null,
+  repoRoot = null,
+  readSnapshot = readPlanSnapshot,
+  ioOf = planIoOf,
+} = {}) {
+  const root = repoRoot ?? resolveMain({ assertMaster: false });
+  let snapshot;
+  try {
+    snapshot = readSnapshot(root, {
+      ...(planSha && { plansSha: planSha }),
+      ...(sha && { policyRef: sha }),
+    });
+  } catch (e) {
+    throw stampsUnreadable(e);
+  }
+  const bodies = new Map();
+  const stamps = loadStamps({
+    sha,
+    planSha,
+    io: ioOf(root, snapshot),
+    readHook: (path, body) => bodies.set(path, body),
+  });
+  const epics = {};
+  for (const [id, { path }] of Object.entries(stamps)) {
+    const { epic, epicStep } = readPlanRecord(bodies.get(path));
+    epics[id] = {
+      epic: epic !== EPIC_NONE && epicKeyProblem(epic) === null ? epic : null,
+      epicStep,
+    };
+  }
+  return { stamps, snapshot, epics };
 }
 
 // plan 3816 fix round (review Fix 3): honest per-run snapshot provenance. Each oracle call
@@ -1045,7 +1107,12 @@ export function loadStamps({
 //
 // Until 2026-10-06 (plan 4551) the board read four runs (sonnet / fable × full / browser); one
 // claude pool needs two.
-export function originHeaderLine({ claude, claudeBrowser, browserTierStatus } = {}) {
+export function originHeaderLine({
+  claude,
+  claudeBrowser,
+  browserTierStatus,
+  browserError = null,
+} = {}) {
   const claudeSha = claude?.originSha;
   const fetchWarning =
     claude?.originFetchFailed || claudeBrowser?.originFetchFailed
@@ -1061,11 +1128,15 @@ export function originHeaderLine({ claude, claudeBrowser, browserTierStatus } = 
       : '';
   // `browserTierStatus` is `'ok'` / `'failed'` (`gatherOracleRuns` always spawns the call since
   // plan 5291); an absent status is a silent outcome — only a call that actually failed is named.
+  // plan 6316: with one `--board` run a failed browser view carries its own message; name it.
   const browserWarning =
-    browserTierStatus === 'failed'
-      ? ' — WARNING: the browser-env tier could not be reached this run; no browser-only ' +
-        'promotions/revisions applied'
-      : '';
+    browserTierStatus !== 'failed'
+      ? ''
+      : browserError
+        ? ` — WARNING: the browser-env view failed this run (${String(browserError).split('\n')[0]}); ` +
+          'no browser-only promotions/revisions applied'
+        : ' — WARNING: the browser-env tier could not be reached this run; no browser-only ' +
+          'promotions/revisions applied';
   const planRuns = [claude, claudeBrowser].filter(Boolean);
   const plans = planRuns.map((run) => ({ sha: run.planSha, source: run.planSource }));
   const hasPlanProvenance = plans.some((plan) => plan.sha || plan.source);
@@ -1104,19 +1175,119 @@ export function originHeaderLine({ claude, claudeBrowser, browserTierStatus } = 
 //
 // `runOracle` is an injected dependency (default the module's own export) so this stays testable
 // against fake failures without spawning a real child process.
+//
+// plan 6316: ONE `queue-drain.mjs --cloud --board --no-heal` run replaces the two concurrent runs.
+// It evaluates both views over one fetch, one plan-store load, one origin listing, one dead-seed
+// pass and one overlap branch pass, so the two halves always describe the same snapshot. The
+// full half stays STRICT (no `full` object is a real oracle failure and throws); a browser half
+// that failed (`browser: null`) degrades exactly as the old failed second run did. `--no-heal`:
+// a read-only view never runs the landing-row reaper (its result feeds no selection).
 export async function gatherOracleRuns({ runOracle: run = runOracle } = {}) {
-  const [claude, browserOutcome] = await Promise.all([
-    run(['--cloud', '--env', 'full']),
-    run(['--cloud', '--env', 'browser']).then(
-      (res) => ({ status: 'ok', res }),
-      () => ({ status: 'failed' }),
-    ),
-  ]);
+  const out = await run(['--cloud', '--board', '--no-heal']);
+  if (!out || typeof out.full !== 'object' || out.full === null) {
+    throw new Error(
+      'ready-board: the drain oracle printed no `full` view — NOT printing a board, because an\n' +
+        'empty lane here is indistinguishable from "nothing to do".\n' +
+        '  queue-drain.mjs --cloud --board --no-heal',
+    );
+  }
+  const browserOk = typeof out.browser === 'object' && out.browser !== null;
   return {
-    claude,
-    claudeBrowser: browserOutcome.status === 'ok' ? browserOutcome.res : undefined,
-    browserTierStatus: browserOutcome.status,
+    claude: out.full,
+    claudeBrowser: browserOk ? out.browser : undefined,
+    browserTierStatus: browserOk ? 'ok' : 'failed',
+    ...(!browserOk && typeof out.browserError === 'string' && { browserError: out.browserError }),
   };
+}
+
+// Plan 6958: use Git's gc thresholds and report the maintenance lock independently.
+export function storeWarningLine({
+  packs,
+  kept,
+  loose,
+  loose17,
+  maintenanceLockTime,
+  packLimit = DEFAULT_PACK_LIMIT,
+  autoLimit = DEFAULT_AUTO_LIMIT,
+  maintenanceAuto = true,
+} = {}) {
+  const lines = [];
+  const gcAutoOff = autoLimit !== null && autoLimit <= 0;
+  const comparedPackLimit = gcAutoOff && packLimit !== null ? DEFAULT_PACK_LIMIT : packLimit;
+  const comparedAutoLimit = gcAutoOff ? DEFAULT_AUTO_LIMIT : autoLimit;
+  const { packsDue, looseDue, loose17Limit } = selfTidyDue({
+    packs,
+    loose17,
+    packLimit: comparedPackLimit,
+    autoLimit: comparedAutoLimit,
+  });
+  if (packsDue || looseDue) {
+    const exceeded = [];
+    if (packsDue) exceeded.push(`pack limit ${comparedPackLimit}`);
+    if (looseDue) {
+      exceeded.push(
+        `loose limit ${loose17Limit} in objects/17/ (${loose17} entries at gc.auto=${comparedAutoLimit})`,
+      );
+    }
+    const offSettings = [];
+    if (gcAutoOff) offSettings.push(`gc.auto=${autoLimit}`);
+    if (maintenanceAuto === false) offSettings.push('maintenance.auto=false');
+    const unknownSettings = [];
+    if (maintenanceAuto === null) unknownSettings.push('maintenance.auto');
+    if (autoLimit === null) unknownSettings.push('gc.auto');
+    const afterLock = maintenanceLockTime ? ' after the lock clears' : '';
+    const unlessOff = unknownSettings.length ? ' unless automatic maintenance is off' : '';
+    let advice = `Git starts its own self-tidy at the next git command that writes${afterLock}${unlessOff}.`;
+    if (offSettings.length) {
+      advice = `Git's self-tidy is switched off (${offSettings.join(', ')}).`;
+      if (gcAutoOff) {
+        advice += ` register-scheduled-tasks.ps1 sets gc.auto=${DEFAULT_AUTO_LIMIT} on this box.`;
+      }
+    }
+    if (unknownSettings.length) {
+      advice += ` ${unknownSettings.join(' and ')} could not be read.`;
+    }
+    const packSummary =
+      packs == null ? 'pack count unavailable' : `${packs} packs, ${kept} more kept by .keep files`;
+    const looseSummary =
+      loose == null ? 'loose estimate unavailable' : `about ${loose} loose objects`;
+    lines.push(
+      `WARNING: the local git store has regrown (${packSummary}, ${looseSummary}). ` +
+        `Past Git's ${gcAutoOff ? 'default ' : ''}${exceeded.join(' and ')}. ${advice} ` +
+        'To tidy by hand, run node scripts/git-maintenance-guard.mjs run -- git gc.',
+    );
+  }
+  if (maintenanceLockTime) {
+    lines.push(
+      `WARNING: a self-tidy has held objects/maintenance.lock since ${maintenanceLockTime.toISOString()}. ` +
+        'Git starts no other self-tidy while that file stays.',
+    );
+  }
+  return lines.length ? lines.join('\n') : null;
+}
+
+export function keptPacksLine({ kept }) {
+  if (typeof kept !== 'number' || !(kept > 0)) return null;
+  const count = kept === 1 ? '1 pack carries' : `${kept} packs carry`;
+  return (
+    `${count} a .keep file. Git's self-tidy never folds a kept pack. ` +
+    'A fetch killed half way leaves its .keep file for good. ' +
+    'Run node scripts/heal-main.mjs --dry to list fetch locks from this computer that no git process owns. ' +
+    'Run node scripts/heal-main.mjs to remove those locks and leave other .keep files alone.'
+  );
+}
+
+function readGitConfig(mainRoot, type, key, fallback, env) {
+  try {
+    const value = execFileSync('git', ['-C', mainRoot, 'config', `--type=${type}`, '--get', key], {
+      encoding: 'utf8',
+      env: env ?? gitRepoIsolatedEnv(),
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return type === 'bool' ? value === 'true' : Number(value);
+  } catch (error) {
+    return error.status === 1 ? fallback : null;
+  }
 }
 
 // ── plan 4398 C2: the land-only section (`--land-only`) ────────────────────────────────────────
@@ -1203,7 +1374,14 @@ export function loadLandOnlyPlans({
   }));
 }
 
-export async function main() {
+export async function main({
+  gather = gatherOracleRuns,
+  findMain = resolveMain,
+  loadInputs = loadBoardInputs,
+  getClaims = readClaims,
+  print = console.log,
+  gitEnv = gitRepoIsolatedEnv(),
+} = {}) {
   if (process.argv.includes('--land-only')) {
     try {
       console.log(
@@ -1220,31 +1398,46 @@ export async function main() {
     }
   }
   try {
-    // The two oracle runs are independent — neither reads the other's output — and each re-walks
-    // and re-evaluates the whole ready/ corpus, so they run concurrently. `--env full` is the
-    // superset view and stays STRICT (a real failure propagates, per the file header's own rule);
-    // `--env browser` is the superset every live drain slot's generated body runs today, fused
-    // into the `--env full` payload by fuseBrowserTier, and TOLERANT (finding #1) —
-    // `gatherOracleRuns` never lets a browser-oracle failure take the whole board down.
-    const { claude, claudeBrowser, browserTierStatus } = await gatherOracleRuns();
+    // ONE oracle run (`--board`, plan 6316) prints both views over the same inputs. The
+    // `--env full` view is the superset and stays STRICT (a real failure propagates, per the file
+    // header's own rule); the `--env browser` view is the superset every live drain slot's
+    // generated body runs today, fused into the full payload by fuseBrowserTier, and TOLERANT
+    // (finding #1) — `gatherOracleRuns` never lets a failed browser view take the board down.
+    const { claude, claudeBrowser, browserTierStatus, browserError } = await gather();
     // plan 5291 review round 1: stamps are read AFTER the oracle, at the FULL run's `originSha`
     // (the one the `source:` line names; a differing browser sha is flagged there), so stamps and
     // rows describe one commit even though queue-drain fetched between a pre-read and its own.
-    const stamps = loadStamps({ sha: claude?.originSha ?? null, planSha: claude?.planSha ?? null });
-    const snapshot = readPlanSnapshot(resolveMain({ assertMaster: false }), {
-      ...(claude?.planSha && { plansSha: claude.planSha }),
-      ...(claude?.originSha && { policyRef: claude.originSha }),
+    const mainRoot = findMain({ assertMaster: false });
+    const { stamps, snapshot, epics } = loadInputs({
+      sha: claude?.originSha ?? null,
+      planSha: claude?.planSha ?? null,
+      repoRoot: mainRoot,
     });
-    const claimed = readClaims({ snapshot });
+    const claimed = getClaims({ snapshot });
     // plan 3816 fix round (review Fix 3): names WHICH origin/master snapshot each oracle call's
     // rows actually came from. Never let this fail the board: originHeaderLine is pure and
     // degrades to '(unknown)' on its own, but the wrap is defense-in-depth.
     try {
-      console.log(originHeaderLine({ claude, claudeBrowser, browserTierStatus }));
+      print(originHeaderLine({ claude, claudeBrowser, browserTierStatus, browserError }));
     } catch {
-      console.log('source: origin/master @ (unknown)');
+      print('source: origin/master @ (unknown)');
     }
-    console.log(renderReadyBoard(buildBoard({ claude, claudeBrowser, stamps, claimed })));
+    // Plan 6958: read config and the shared object store without firing Git's hook.
+    try {
+      const counts = countStoreObjects(resolveGitCommonDir(mainRoot));
+      const warning = storeWarningLine({
+        ...counts,
+        packLimit: readGitConfig(mainRoot, 'int', 'gc.autoPackLimit', DEFAULT_PACK_LIMIT, gitEnv),
+        autoLimit: readGitConfig(mainRoot, 'int', 'gc.auto', DEFAULT_AUTO_LIMIT, gitEnv),
+        maintenanceAuto: readGitConfig(mainRoot, 'bool', 'maintenance.auto', true, gitEnv),
+      });
+      if (warning) print(warning);
+      const keptLine = keptPacksLine(counts);
+      if (keptLine) print(keptLine);
+    } catch {
+      // a store that cannot be counted prints no warning
+    }
+    print(renderReadyBoard(buildBoard({ claude, claudeBrowser, stamps, claimed, epics })));
     return 0;
   } catch (e) {
     // loadStamps and runOracle both fail LOUD by design; this is where that reaches the operator

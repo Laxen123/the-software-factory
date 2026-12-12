@@ -12,6 +12,7 @@ import {
   rmSync,
   readdirSync,
   utimesSync,
+  symlinkSync,
 } from 'node:fs';
 import { join, isAbsolute } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -49,6 +50,7 @@ import {
   isRetryablePushFailure,
   assertExpectedBranchTip,
   branchAlreadyLanded,
+  landedMergeSha,
   mergeTestOntoMaster,
   mergeTreeWriteTree,
 } from './land-lib.mjs';
@@ -878,6 +880,8 @@ test('retries the whole merge on a non-ff race (origin moved mid-land)', () => {
   const s = sandbox();
   s.g(s.main, ['checkout', '-b', 'worktree-y', 'origin/master']);
   writeFileSync(join(s.main, 'c.txt'), 'y\n');
+  writeFileSync(join(s.main, 'code.js'), 'const x={value:1};\n');
+  s.g(s.main, ['add', 'code.js']);
   s.g(s.main, ['add', 'c.txt']);
   s.g(s.main, ['commit', '-m', 'feat c']);
   s.g(s.main, ['push', 'origin', 'worktree-y']);
@@ -903,6 +907,9 @@ test('retries the whole merge on a non-ff race (origin moved mid-land)', () => {
   assert.match(log, /sibling push/);
   assert.match(log, /Merge worktree-y/);
   assert.equal(s.g(s.main, ['rev-parse', 'origin/master']), sha);
+  assert.equal(s.g(s.main, ['show', 'origin/master:code.js']), 'const x = { value: 1 };');
+  assert.equal(s.g(s.main, ['show', 'origin/master:c.txt']), 'y');
+  assert.equal(s.g(s.main, ['show', 'origin/master:sibling.txt']), 'sib');
 });
 
 test('classifyPushFailure retries ff-abort wording and preserves failed-to-push breadth', () => {
@@ -1349,6 +1356,18 @@ test('attributeConflict: a conflicted file landed by one plan names that plan', 
     ['993'],
   );
   assert.equal(out[0].plans[0].sha, '0ad73bf4c0011');
+});
+
+test('plan 5729 review b6da70: attributeConflict reads <base>..<pinned master tip>, never the mutable origin/master', () => {
+  const seen = [];
+  attributeConflict('/wt', ['x.txt'], 'BASE', {
+    run: (_cwd, args) => {
+      seen.push(args[1]);
+      return '';
+    },
+    tip: 'c'.repeat(40),
+  });
+  assert.deepEqual(seen, [`BASE..${'c'.repeat(40)}`]);
 });
 
 test('attributeConflict: multiple landing plans (incl 4-digit id) are all named, de-duped', () => {
@@ -2164,6 +2183,55 @@ test('plan 3972 round 3: branchAlreadyLanded with `tip` is false when origin/<br
   assert.equal(s.g(s.main, ['rev-parse', 'origin/master']), landed, 'master untouched');
 });
 
+// ── plan 6871: the already-landed shortcut names a merge of THIS tip, never an earlier cycle's ─────
+//
+// A recurring plan reuses one branch name every cycle. A cycle whose branch adds nothing to master
+// has a tip that is already on master; the newest `Merge <branch>:` merge belongs to the PREVIOUS
+// cycle, and its sha would collide with that cycle's close-out receipt.
+test('plan 6871: landedMergeSha / mergeBranchToMaster return the tip for an empty cycle, and the merge for a resume', () => {
+  const s = sandbox();
+  const branch = 'worktree-recurring-6871';
+  const tipA = pushFeatureBranch(s, branch, 'cycle-one.txt');
+  const m1 = landBranchViaEphemeral(s.main, branch, 'done cycle one', { expectedHead: tipA });
+  s.g(s.main, ['fetch', '-q', 'origin']);
+  // resume shape: origin/<branch> still at the tip M1 merged
+  assert.equal(landedMergeSha(s.main, branch, { run: s.g }), m1, 'resume: no tip, own merge');
+  assert.equal(landedMergeSha(s.main, branch, { run: s.g, tip: tipA }), m1, 'resume: with tip');
+  assert.equal(
+    mergeBranchToMaster(s.main, branch, 'done cycle one', {
+      run: s.g,
+      syncMain: false,
+      expectedHead: tipA,
+    }),
+    m1,
+    'resume through the shortcut keeps its own merge',
+  );
+  // empty cycle: the branch is re-cut at the current master tip and carries no commit of its own
+  s.g(s.main, ['merge', '-q', '--ff-only', 'origin/master']);
+  writeFileSync(join(s.main, 'later-master.txt'), 'later\n');
+  s.g(s.main, ['add', 'later-master.txt']);
+  s.g(s.main, ['commit', '-q', '-m', 'later master commit']);
+  s.g(s.main, ['push', '-q', 'origin', 'master']);
+  const masterTip = s.g(s.main, ['rev-parse', 'origin/master']);
+  s.g(s.main, ['push', '-q', '--force', 'origin', `${masterTip}:refs/heads/${branch}`]);
+  s.g(s.main, ['fetch', '-q', 'origin']);
+  assert.equal(
+    mergeBranchToMaster(s.main, branch, 'done cycle two', {
+      run: s.g,
+      syncMain: false,
+      expectedHead: masterTip,
+    }),
+    masterTip,
+    'empty cycle: the tip, not the previous cycle merge',
+  );
+  assert.equal(
+    landedMergeSha(s.main, branch, { run: s.g }),
+    masterTip,
+    'no tip given: resolved from origin',
+  );
+  assert.equal(s.g(s.main, ['rev-parse', 'origin/master']), masterTip, 'master does not move');
+});
+
 // ── plan 4338 R3: cleanCatchUp — the re-pin's proof that a new tip is only a catch-up ──────────
 function catchUpFixture() {
   const root = mkdtempSync(join(tmpdir(), 'catchup-4338-'));
@@ -2286,41 +2354,9 @@ test('plan 4628: catchUpDrift compares clean and hand-resolved rebases, and reje
   }
 });
 
-test('plan 4628: bare git io finds a rebased marker and classifies only the later commit', async () => {
-  const { makeDeltaCarry, plainGitDeltaCarryIo } = await import('./land/preflight.mjs');
-  const { root, g, reviewed } = catchUpFixture();
-  try {
-    g('checkout', '-q', 'master');
-    writeFileSync(join(root, 'master.txt'), 'master change\n');
-    g('add', '.');
-    g('commit', '-qm', 'master change');
-    g('update-ref', 'refs/remotes/origin/master', g('rev-parse', 'HEAD'));
-    g('checkout', '-q', 'feature');
-    g('rebase', 'master');
-    const copy = g('rev-parse', 'HEAD');
-    writeFileSync(join(root, 'test.txt'), 'test-only\n');
-    g('add', '.');
-    g('commit', '-qm', 'later test');
-    const head = g('rev-parse', 'HEAD');
-    const io = plainGitDeltaCarryIo(root);
-    assert.equal(io.rebasedCopy(reviewed, head), copy);
-    const carry = makeDeltaCarry(
-      root,
-      (paths) => {
-        assert.deepEqual(paths, ['test.txt']);
-        return { ids: [], recipeFileEdited: false };
-      },
-      io,
-    );
-    assert.equal(carry(reviewed, head), true);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 // ── plan 5282: the pre-queue merge test ─────────────────────────────────────────────────────────
-// The land never rebases. Before it takes a queue slot it fetches origin and dry-runs the merge of
-// the PUSHED tip onto origin/master with `git merge-tree --write-tree` (no checkout, no index): a
+// The land never rebases. Before it takes a queue slot it dry-runs the merge of the PUSHED tip
+// onto the master tip its snapshot pinned (plan 5729: the merge test itself fetches nothing) with `git merge-tree --write-tree` (no checkout, no index): a
 // clean tree proceeds; a conflict names the files and who landed them, so the spine halts
 // LAND_BLOCKED before holding anything.
 
@@ -2333,15 +2369,19 @@ test('plan 5282: mergeTestOntoMaster — a branch that merges cleanly onto a mov
   s.g(s.main, ['push', 'origin', 'worktree-5282-clean']);
   const tip = s.g(s.main, ['rev-parse', 'HEAD']);
   advanceMaster(s, 'theirs.txt', 'master\n', 'worktree-5282-clean');
-  const v = mergeTestOntoMaster(s.main, 'worktree-5282-clean', tip);
+  s.g(s.main, ['fetch', 'origin', 'master']);
+  const masterTip = s.g(s.main, ['rev-parse', 'origin/master']);
+  const v = mergeTestOntoMaster(s.main, tip, masterTip);
   assert.equal(v.clean, true);
-  assert.equal(v.masterTip, s.g(s.main, ['rev-parse', 'origin/master']));
+  assert.equal(v.masterTip, masterTip);
 });
 
 test('plan 5282: mergeTestOntoMaster — a merge-bearing branch whose author already resolved stays clean (merge-equivalence)', () => {
   const s = mergeBearingSetup();
   const tip = s.g(s.main, ['rev-parse', 'HEAD']);
-  assert.equal(mergeTestOntoMaster(s.main, 'worktree-m', tip).clean, true);
+  s.g(s.main, ['fetch', 'origin', 'master']);
+  const masterTip = s.g(s.main, ['rev-parse', 'origin/master']);
+  assert.equal(mergeTestOntoMaster(s.main, tip, masterTip).clean, true);
 });
 
 test('plan 5282: mergeTestOntoMaster — a real conflict names the file and the plan that landed it', () => {
@@ -2357,7 +2397,8 @@ test('plan 5282: mergeTestOntoMaster — a real conflict names the file and the 
   s.g(s.main, ['add', 'a.txt']);
   s.g(s.main, ['commit', '-m', 'Merge worktree-1219-sibling: done 1219-sibling']);
   s.g(s.main, ['push', 'origin', 'master']);
-  const v = mergeTestOntoMaster(s.main, 'worktree-5282-x', tip);
+  s.g(s.main, ['fetch', 'origin', 'master']);
+  const v = mergeTestOntoMaster(s.main, tip, s.g(s.main, ['rev-parse', 'origin/master']));
   assert.equal(v.clean, false);
   assert.deepEqual(v.files, ['a.txt']);
   assert.ok(v.masterTip, 'names the master tip it tested against');
@@ -2370,37 +2411,28 @@ test('plan 5282: mergeTestOntoMaster — a real conflict names the file and the 
   assert.equal(s.g(s.main, ['status', '--porcelain']), '');
 });
 
-test('review 77671d: mergeTestOntoMaster — a FAILED fetch is never a pass, even with a stale ref that merges clean', () => {
-  const s = sandbox();
-  s.g(s.main, ['checkout', '-b', 'worktree-5282-off', 'origin/master']);
-  writeFileSync(join(s.main, 'mine.txt'), 'branch\n');
-  s.g(s.main, ['add', 'mine.txt']);
-  s.g(s.main, ['commit', '-m', 'branch work']);
-  s.g(s.main, ['push', 'origin', 'worktree-5282-off']);
-  const tip = s.g(s.main, ['rev-parse', 'HEAD']);
-  // The stale origin/master on disk merges clean; online, the same test passes.
-  assert.equal(mergeTestOntoMaster(s.main, 'worktree-5282-off', tip).fetchFailed, null);
-  s.g(s.main, ['remote', 'set-url', 'origin', join(s.root, 'no-such-remote.git')]);
-  const v = mergeTestOntoMaster(s.main, 'worktree-5282-off', tip);
-  assert.equal(v.clean, false, 'a stale ref is not proof of a clean merge');
-  assert.ok(v.fetchFailed, 'the fetch failure is named');
-  assert.match(v.detail, /fetch of origin master worktree-5282-off failed/);
-  assert.deepEqual(v.files, [], 'no conflict is claimed off a stale ref');
-});
-
-test('review 77671d: mergeTestOntoMaster — a failed fetch returns before any merge-tree runs', () => {
+test('plan 5729: mergeTestOntoMaster fetches nothing — it merges the two pinned shas', () => {
   const calls = [];
-  const v = mergeTestOntoMaster('/m', 'worktree-x', 'tip', {
+  const sha = 'c'.repeat(40);
+  mergeTestOntoMaster('/m', sha, 'd'.repeat(40), {
     run: (_cwd, args) => {
       calls.push(args[0]);
-      if (args[0] === 'fetch')
-        throw Object.assign(new Error('Command failed'), { stderr: 'fatal: unable to access' });
-      return 'c'.repeat(40) + '\n';
+      return `${sha}\n`;
     },
   });
-  assert.deepEqual(calls, ['fetch']);
+  assert.ok(!calls.includes('fetch'), `no fetch: ${calls.join(',')}`);
+  assert.ok(!calls.includes('rev-parse'), 'full shas are used as given, never re-resolved');
+});
+
+test('plan 5729: mergeTestOntoMaster — an unpinnable input is not-clean with the detail, never a pass', () => {
+  const v = mergeTestOntoMaster('/m', 'not-a-sha', 'd'.repeat(40), {
+    run: () => {
+      throw Object.assign(new Error('Command failed'), { stderr: 'fatal: bad revision' });
+    },
+  });
   assert.equal(v.clean, false);
-  assert.match(v.fetchFailed, /unable to access/);
+  assert.deepEqual(v.files, []);
+  assert.match(v.detail, /could not pin its commit inputs: fatal: bad revision/);
 });
 
 test('5285: Git errors, malformed diagnostics and non-content conflicts never reach recovery', () => {
@@ -2462,7 +2494,6 @@ test('5285: an unreadable master tip refuses before merge or recovery', () => {
   const verdict = mergeTestOntoMaster('/repo', 'branch', 'a'.repeat(40), {
     run: (_repo, args) => {
       calls.push(args[0]);
-      if (args[0] === 'fetch') return '';
       throw Error('unreadable origin/master');
     },
     recoverMergeTree: () => {
@@ -2472,6 +2503,73 @@ test('5285: an unreadable master tip refuses before merge or recovery', () => {
   assert.equal(verdict.clean, false);
   assert.deepEqual(verdict.files, []);
   assert.match(verdict.detail, /could not pin.*unreadable origin\/master/);
-  assert.deepEqual(calls, ['fetch', 'rev-parse']);
+  assert.deepEqual(calls, ['rev-parse']);
   assert.equal(recovered, false);
+});
+
+// ── plan 6579: the link guard in front of every removal in land-lib ─────────────────────────────
+// On Linux git does not follow a symlink when it removes a worktree, so these cases prove the
+// placement and the 'failed' branches, not the Windows hazard itself.
+function linkFixtureIn(dir) {
+  const victim = join(dir, '..', `victim-${Math.random().toString(36).slice(2)}`);
+  mkdirSync(join(victim, 'sub'), { recursive: true });
+  writeFileSync(join(victim, 'package.json'), '{}');
+  mkdirSync(join(dir, 'shared'), { recursive: true });
+  symlinkSync(victim, join(dir, 'shared', 'node_modules'), 'junction');
+  return victim;
+}
+
+test('reclaimLandDirIfSafe (6579): a path registered for a different branch that holds a link is untouched', () => {
+  const s = sandbox();
+  const dir = join(s.root, 'wt-6579-sibling');
+  s.g(s.main, ['worktree', 'add', '-b', 'sibling-6579', dir, 'origin/master']);
+  const victim = linkFixtureIn(dir);
+  assert.equal(reclaimLandDirIfSafe(s.main, dir, 'worktree-mine'), false);
+  assert.equal(existsSync(join(dir, 'shared', 'node_modules')), true, 'the link is still there');
+  assert.equal(existsSync(join(victim, 'package.json')), true);
+  s.g(s.main, ['worktree', 'remove', '--force', dir]); // test cleanup
+});
+
+test('reclaimLandDirIfSafe (6579): a same-branch stale worktree holding a link is reclaimed and the target survives', () => {
+  const s = sandbox();
+  const dir = join(s.root, 'wt-6579-self');
+  s.g(s.main, ['worktree', 'add', '-b', 'worktree-6579-self', dir, 'origin/master']);
+  const victim = linkFixtureIn(dir);
+  assert.equal(reclaimLandDirIfSafe(s.main, dir, 'worktree-6579-self'), true);
+  assert.equal(existsSync(dir), false);
+  assert.equal(existsSync(join(victim, 'package.json')), true, 'the link target survives');
+});
+
+test('reclaimLandDirIfSafe (6579): a guard that answers failed returns false and never calls _rmSync', () => {
+  const s = sandbox();
+  const dir = join(s.root, 'wt-6579-failed');
+  s.g(s.main, ['worktree', 'add', '-b', 'worktree-6579-failed', dir, 'origin/master']);
+  let rmCalls = 0;
+  const ok = reclaimLandDirIfSafe(s.main, dir, 'worktree-6579-failed', {
+    _disarm: () => 'failed',
+    _rmSync: () => {
+      rmCalls++;
+    },
+  });
+  assert.equal(ok, false);
+  assert.equal(rmCalls, 0);
+  assert.equal(existsSync(dir), true, 'nothing was removed');
+  s.g(s.main, ['worktree', 'remove', '--force', dir]); // test cleanup
+});
+
+test('landBranchViaCheckout (6579): a guard that throws still returns the merge sha', () => {
+  const s = sandbox();
+  s.g(s.main, ['checkout', '-b', 'worktree-6579-throw', 'origin/master']);
+  writeFileSync(join(s.main, 'g1.txt'), 'feature\n');
+  s.g(s.main, ['add', 'g1.txt']);
+  s.g(s.main, ['commit', '-m', 'feat g1']);
+  s.g(s.main, ['push', 'origin', 'worktree-6579-throw']);
+  s.g(s.main, ['checkout', 'master']);
+  const sha = landBranchViaCheckout(s.main, 'worktree-6579-throw', 'done 6579 throw', {
+    _disarm: () => {
+      throw new Error('guard blew up');
+    },
+  });
+  s.g(s.main, ['fetch', 'origin']);
+  assert.equal(s.g(s.main, ['rev-parse', 'origin/master']), sha, 'the pushed merge sha returns');
 });

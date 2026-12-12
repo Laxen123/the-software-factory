@@ -292,6 +292,7 @@ function validateStrict(argv, spec, grammar, result) {
     }
     if (start < argv.length) start++;
   }
+  const seenValue = new Set();
   for (let i = start; i < argv.length; i++) {
     const token = argv[i];
     if (!token.startsWith('-') || token === '-') continue;
@@ -301,6 +302,14 @@ function validateStrict(argv, spec, grammar, result) {
       : spec.alias?.[token.slice(1)];
     const values = [];
     if ((grammar.value ?? []).includes(name)) {
+      // plan 5896 S2: `refuseRepeats` — a value flag given twice would silently keep only the
+      // last value (the `--also` defect: plans 5820-5823 skipped). Refuse it; a flag meant to
+      // repeat is declared `multi`.
+      if (rules.refuseRepeats ?? spec.strict?.refuseRepeats) {
+        if (seenValue.has(name))
+          fail(`flag --${name} given more than once — only the last value would be used`);
+        seenValue.add(name);
+      }
       values.push(eq < 0 ? argv[++i] : token.slice(eq + 1));
     } else if ((grammar.multi ?? []).includes(name)) {
       if (eq >= 0) values.push(token.slice(eq + 1));

@@ -161,15 +161,22 @@ test('plan 4534: separate-go NOTE is advisory on waiting-blocked only', () => {
 test('review round 3: go NOTE states the ruling without asserting what the detected number means', () => {
   for (const reason of [
     'plan 500 lands; then separate go',
-    'operator approval for the 150 USD spend',
-    'separate execution go for 500 items',
-    'operator go for 150 kr',
+    'plan 150 lands; operator approval for the 150 USD spend',
+    'plan 500 lands; separate execution go for 500 items',
+    'plan 150 lands; operator go for 150 kr',
     'plan 4511 lands; unrelated work needs separate go',
   ]) {
     const note = spentGoClauseNote('waiting-blocked', reason);
     assert.match(note, /waiting-operator\//, reason);
     assert.doesNotMatch(note, /will not hold the plan once the named plans land/, reason);
     assert.match(note, /a separate-go clause does not hold a waiting-blocked plan/, reason);
+  }
+  for (const reason of [
+    'operator approval for the 150 USD spend',
+    'separate execution go for 500 items',
+    'operator go for 150 kr',
+  ]) {
+    assert.equal(spentGoClauseNote('waiting-blocked', reason), null, reason);
   }
 });
 

@@ -4,16 +4,15 @@
 // commit → push) is exercised by the live tooling, not re-mocked here — same split as
 // move-plan.test / coord-config.test.
 
+// git-init-env-ok: the git clone runs in an embedded child script that deletes the GIT_* repo selectors itself
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { syncBlockedByMirror } from './blocked-by-lib.mjs';
+import { readFrontmatterKey } from './build-index-lib.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { updatePlanStoreManifest } from './plan-store-ref.mjs'; // front-door-ok: plan 5518 prescribes flipping the retired-view manifest in fixtures.
-import { isolatedRepoFactory, seedPlanStore } from '../test-helpers/isolated-plan-repo.mjs';
-
 import {
   bodyRegressions,
   PROTECTED_STAMP_KEYS,
@@ -28,25 +27,16 @@ import {
   missingBaseShaRefusalMessage,
   invalidExecModelMessage,
 } from './edit-plan.mjs';
-import { MUTATION_BANNER_LABEL } from './build-index-lib.mjs';
-import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
-import { formatContents } from './format-transform.mjs';
-
-const mkdtempSync = trackedMkdtempSync();
-// plan 3958: this module ships as-is into the public coord-kit, so MUTATION_BANNER_LABEL
-// resolves to the kit's neutral 'DATA-WRITE' default there, not vetapp's real 'SEED-WRITE' row —
-// every fixture below that hardcodes the literal banner text runs through this helper instead.
-// Identity function on vetapp itself (where the label really is 'SEED-WRITE').
-const sw = (s) => s.replaceAll('SEED-WRITE', MUTATION_BANNER_LABEL);
-
-for (const name of [
-  'COORD_SESSION_ID',
-  'CLAUDE_CODE_SESSION_ID',
-  'CODEX_SESSION_ID',
-  'CODEX_THREAD_ID',
-  'GROK_SESSION_ID',
-])
-  delete process.env[name];
+import {
+  DEFAULT_EDIT_BODY,
+  sw,
+  makeIsolatedRepo,
+  installOneShotSiblingStampHook,
+} from '../test-helpers/edit-plan-fixtures.mjs';
+import { updatePlanStoreManifest } from './plan-store-ref.mjs'; // front-door-ok: plan 5518 prescribes flipping the phase2 manifest in fixtures.
+import { seedPlanStore } from '../test-helpers/isolated-plan-repo.mjs';
+import { claimRef } from './coord-refs.mjs';
+import { LIFECYCLE_STAMP_OWNERS } from './plan-record.mjs';
 
 // plan 338's inherited-git-env clear (GIT_DIR/GIT_WORK_TREE/…) runs at import of
 // test-helpers/isolated-plan-repo.mjs above, so the temp-repo helpers below honour
@@ -133,17 +123,120 @@ test('selectMode: no mode given rejected', () => {
   assert.throws(() => selectMode({}), /need --body/);
 });
 
-test('applyFindReplace: first occurrence only by default', () => {
-  assert.equal(applyFindReplace('a X a X a', 'X', 'Y', false), 'a Y a X a');
+// plan 6858: the --set <key>=<value> mode.
+test('parseEditArgs: --set repeats and takes space-separated pairs, --also stays legal with it', () => {
+  const a = parseEditArgs(['6859', '--set', 'epic=x', '--set', 'epicStep=2']).flags;
+  assert.deepEqual(a.set, ['epic=x', 'epicStep=2']);
+  const b = parseEditArgs(['6859', '--set', 'epic=x', 'epicStep=2', '--also', '1', '2']).flags;
+  assert.deepEqual(b.set, ['epic=x', 'epicStep=2']);
+  assert.deepEqual(b.also, ['1', '2']);
+});
+
+test('parseEditArgs: --set with --body, --find, --replace or --base-sha is a usage error', () => {
+  for (const extra of [
+    ['--body', 'x.md'],
+    ['--find', 'a'],
+    ['--replace', 'b'],
+    ['--base-sha', 'deadbeef'],
+  ])
+    assert.throws(
+      () => parseEditArgs(['6859', '--set', 'epic=none', ...extra]),
+      /mutually exclusive/,
+      extra[0],
+    );
+});
+
+test('selectMode: --set pairs → set mode, values kept in order', () => {
+  assert.deepEqual(selectMode({ set: ['epic=uk-pages', 'epicStep=2', 'priority=high'] }), {
+    mode: 'set',
+    pairs: [
+      { key: 'epic', value: 'uk-pages' },
+      { key: 'epicStep', value: '2' },
+      { key: 'priority', value: 'high' },
+    ],
+    unsets: [],
+  });
+  // the first = splits; the rest belongs to the value
+  assert.deepEqual(selectMode({ set: ['summary=a=b'] }).pairs, [{ key: 'summary', value: 'a=b' }]);
+});
+
+test('selectMode: --set combined with --body, --find/--replace or --all is a usage error', () => {
+  assert.throws(() => selectMode({ set: ['epic=none'], body: 'x.md' }), /cannot be combined/);
+  assert.throws(
+    () => selectMode({ set: ['epic=none'], find: 'a', replace: 'b' }),
+    /cannot be combined/,
+  );
+  assert.throws(() => selectMode({ set: ['epic=none'], all: true }), /--all/);
+});
+
+test('selectMode: a malformed --set pair is refused before any publish', () => {
+  for (const bad of [
+    'epic',
+    '=x',
+    '1key=x',
+    'bad-key=x',
+    'epic=',
+    'epic= x',
+    'epic=x ',
+    'epic=a\nb',
+  ])
+    assert.throws(() => selectMode({ set: [bad] }), /--set/, JSON.stringify(bad));
+  assert.throws(() => selectMode({ set: ['epic=a', 'epic=b'] }), /given twice/);
+  assert.throws(() => selectMode({ set: [] }), /at least one/);
+});
+
+test('selectMode: plan 6858 epic=none together with epicStep is a usage error', () => {
+  assert.throws(() => selectMode({ set: ['epic=none', 'epicStep=2'] }), /cannot be given together/);
+  assert.throws(() => selectMode({ set: ['epicStep=2', 'epic=none'] }), /cannot be given together/);
+  assert.equal(selectMode({ set: ['epic=x', 'epicStep=2'] }).pairs.length, 2);
+});
+
+test('selectMode: the generated Blocked-by mirror keys are refused and point at move-plan', () => {
+  for (const key of ['blockedBy', 'blockedReason', 'blockedSince'])
+    assert.throws(() => selectMode({ set: [`${key}=x`] }), /generated mirror[\s\S]*move-plan/);
+});
+
+test('selectMode: epic and epicStep values are checked with the record helpers', () => {
+  for (const value of ['Bad_Value', 'Bad Value', 'a--b'])
+    assert.throws(() => selectMode({ set: [`epic=${value}`] }), /--set epic/);
+  for (const value of ['0', '-1', '1.5', 'two'])
+    assert.throws(() => selectMode({ set: [`epicStep=${value}`] }), /--set epicStep/);
+  assert.equal(selectMode({ set: ['epic=none'] }).pairs[0].value, 'none');
+  assert.equal(selectMode({ set: ['epicStep=12'] }).pairs[0].value, '12');
+});
+
+test('applyFindReplace: default replaces a unique match', () => {
+  assert.equal(applyFindReplace('a X a', 'X', 'Y', false), 'a Y a');
+});
+
+for (const [content, find] of [
+  ['a X a X a', 'X'],
+  ['aaa', 'aa'],
+]) {
+  test(`applyFindReplace: default refuses two starts for ${JSON.stringify(find)}`, () => {
+    assert.throws(() => applyFindReplace(content, find, 'Y', false), /2 matches.*context.*--all/);
+  });
+}
+
+test('applyFindReplace: default reports three overlapping matches', () => {
+  assert.throws(() => applyFindReplace('aaaa', 'aa', 'Y', false), {
+    editExit: 2,
+    message: /3 matches.*context.*--all/,
+  });
+});
+
+test('applyFindReplace: empty replacement deletes the unique match', () => {
+  assert.equal(applyFindReplace('a X a', 'X ', '', false), 'a a');
 });
 
 test('applyFindReplace: --all replaces every occurrence', () => {
   assert.equal(applyFindReplace('a X a X a', 'X', 'Y', true), 'a Y a Y a');
+  assert.equal(applyFindReplace('aaa', 'aa', 'Y', true), 'Ya');
 });
 
 test('applyFindReplace: replacement is literal — $& / $1 not interpreted', () => {
   // String#replace with a string pattern would expand `$&`; the function replacer must not.
-  assert.equal(applyFindReplace('hello', 'hello', '$& world', false), '$& world');
+  assert.equal(applyFindReplace('hello', 'hello', '$& $1 $$', false), '$& $1 $$');
   assert.equal(applyFindReplace('a a', 'a', '$&!', true), '$&! $&!');
 });
 
@@ -160,6 +253,40 @@ test('applyFindReplace: checkbox check-off (the canonical use)', () => {
 test('applyFindReplace: empty --find rejected', () => {
   assert.throws(() => applyFindReplace('abc', '', 'Y', false), /non-empty/);
 });
+
+for (const all of [false, true]) {
+  for (const [label, find, replace, expectedSince, expectedReason] of [
+    ['unrelated body edit', 'Old body', 'New body', '2026-11-03', 'plan 1823'],
+    ['changed blocker', 'plan 1823', 'plan 1824', '2026-11-05', 'plan 1824'],
+    [
+      'same blocker new prose',
+      'plan 1823',
+      'plan 1823 lands first',
+      '2026-11-03',
+      'plan 1823 lands first',
+    ],
+  ]) {
+    test(`5712 F1: ${label} preserves mirror history (all=${all})`, () => {
+      const before =
+        '---\nblockedBy: ["[[1823-x]]"]\nblockedReason: "plan 1823"\nblockedSince: 2026-11-03\n---\n\n**Blocked-by:** plan 1823\n\nOld body\n';
+      const edited = applyFindReplace(before, find, replace, all);
+      for (const key of ['blockedBy', 'blockedReason', 'blockedSince']) {
+        assert.equal(readFrontmatterKey(edited, key), readFrontmatterKey(before, key));
+      }
+      const synced = syncBlockedByMirror(edited, {
+        folder: 'waiting-blocked',
+        planRels: [
+          'docs/superpowers/plans/ready/1823-x.md',
+          'docs/superpowers/plans/ready/1824-x.md',
+        ],
+        today: '2026-11-05',
+      }).content;
+      assert.equal(readFrontmatterKey(synced, 'blockedSince'), expectedSince);
+      assert.equal(readFrontmatterKey(synced, 'blockedReason'), expectedReason);
+      assert.ok(synced.includes(replace));
+    });
+  }
+}
 
 // ---------------------------------------------------------------------------------------
 // plan 1642 — the pure stale-base-guard helpers: diffFrontmatterKeys (diagnostic diff) and
@@ -294,37 +421,54 @@ test('invalidExecModelMessage: names the bad value, the basename, and the valid 
   assert.match(msg, /absent reads as claude/);
 });
 
-// ---------------------------------------------------------------------------------------
-// plan 1362 (D2) — edit-plan auto-stamps the FABLE- filename segment as part of the SAME
-// coordWrite commit when an edit ADDS execModel: sol to a plan's frontmatter. Full
-// subprocess/coordWrite integration test — the isolated-repo harness is the shared
-// test-helpers/isolated-plan-repo.mjs scaffold (bare origin + clone + the whole scripts/
-// tool tree copied in, since resyncIndex spawns the COPY's own build-index.mjs).
+for (const blocker of ['1823', '1824']) {
+  test(`5712 F085284: --body without mirror keys ${blocker === '1823' ? 'preserves blockedSince for the same blocker' : 're-stamps blockedSince for a changed blocker'}`, () => {
+    const authored = `${DEFAULT_EDIT_BODY.replace('📋 READY', '⏳ WAITING-BLOCKED')}\n**Blocked-by:** plan 1823\n`;
+    const before = authored.replace(
+      '---\n',
+      '---\nblockedBy: ["[[1823-x]]"]\nblockedReason: "plan 1823"\nblockedSince: 2026-11-03\n',
+    );
+    const repo = makeIsolatedRepo({ startFolder: 'waiting-blocked', body: before });
+    try {
+      for (const id of ['1823', '1824']) {
+        writeFileSync(join(repo.dir, `docs/superpowers/plans/ready/${id}-x.md`), DEFAULT_EDIT_BODY);
+      }
+      repo.g('add', 'docs/superpowers/plans/ready');
+      repo.g('commit', '-qm', 'seed blocker plans');
+      repo.g('push', '-q', 'origin', 'master');
+      const baseSha = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
+      const bodyFile = join(repo.dir, '.scratch-body.md');
+      writeFileSync(
+        bodyFile,
+        authored.replace('plan 1823', `plan ${blocker}`).replace('Body.', 'Body v2.'),
+      );
+      const args = [repo.editPlan, '060', '--body', bodyFile, '--base-sha', baseSha];
+      execFileSync('node', args, { cwd: repo.dir, encoding: 'utf8' });
+      repo.g('fetch', '-q', 'origin', 'master');
+      const written = repo.g('show', `origin/master:${repo.srcRel}`);
+      const since = readFrontmatterKey(written, 'blockedSince');
+      if (blocker === '1823') assert.equal(since, '2026-11-03');
+      else {
+        assert.notEqual(since, '2026-11-03');
+        assert.match(since, /^\d{4}-\d{2}-\d{2}$/);
+      }
+      assert.equal(readFrontmatterKey(written, 'blockedBy'), `["[[${blocker}-x]]"]`);
+      assert.equal(readFrontmatterKey(written, 'blockedReason'), `plan ${blocker}`);
+      assert.match(written, /Body v2\./);
+      const tip = repo.g('rev-parse', 'origin/master').trim();
+      // Retry with the original base: the authored body plus its carried mirror is already stored.
+      execFileSync('node', args, { cwd: repo.dir, encoding: 'utf8' });
+      repo.g('fetch', '-q', 'origin', 'master');
+      assert.equal(repo.g('rev-parse', 'origin/master').trim(), tip);
+    } finally {
+      repo.cleanup();
+    }
+  });
+}
 
-const DEFAULT_EDIT_BODY = [
-  '---',
-  'summary: Test plan for edit-plan FABLE- auto-stamp',
-  '---',
-  '',
-  sw('> 🟩 **SEED-WRITE: no**'),
-  '',
-  '**Status:** 📋 READY — opened 2026-07-04.',
-  '',
-  '# 060-Infra-foo',
-  '',
-  'Body.',
-  '',
-].join('\n');
-
-// The shared isolated-plan-repo scaffold with this suite's defaults baked in; the
-// `editPlan` key is the COPIED tool inside the temp repo (run that copy, never the
-// real tool).
-const makeIsolatedRepo = isolatedRepoFactory({
-  prefix: 'editplan-iso',
-  basename: '060-Infra-foo.md',
-  body: DEFAULT_EDIT_BODY,
-  tools: { editPlan: 'edit-plan.mjs' },
-});
+// plan 5730: execModel is a lifecycle stamp owned by stamp-exec-model, so edit-plan writes it
+// only under --allow-regress; these tests pin the basename/INDEX/retry behaviour of such a write.
+const LANE_OVERRIDE = ['--allow-regress', 'test: lane stamp written through edit-plan'];
 
 test('edit-plan CLI: an edit that ADDS execModel: sol keeps its basename and INDEX path (plan 1362 D2)', () => {
   const repo = makeIsolatedRepo();
@@ -339,7 +483,7 @@ test('edit-plan CLI: an edit that ADDS execModel: sol keeps its basename and IND
     writeFileSync(bodyFile, newBody);
     const out = execFileSync(
       'node',
-      [repo.editPlan, '060', '--body', bodyFile, '--base-sha', baseSha],
+      [repo.editPlan, '060', '--body', bodyFile, '--base-sha', baseSha, ...LANE_OVERRIDE],
       { cwd: repo.dir, encoding: 'utf8' },
     );
     assert.doesNotMatch(out, /renamed to/);
@@ -380,6 +524,7 @@ test('edit-plan CLI: a --find/--replace edit that ADDS execModel: sol keeps its 
         '---\nsummary: Test plan for edit-plan FABLE- auto-stamp\n---',
         '--replace',
         '---\nsummary: Test plan for edit-plan FABLE- auto-stamp\nexecModel: sol\n---',
+        ...LANE_OVERRIDE,
       ],
       { cwd: repo.dir, encoding: 'utf8' },
     );
@@ -399,78 +544,6 @@ test('edit-plan CLI: a --find/--replace edit that ADDS execModel: sol keeps its 
       beforeIndex,
       'lane edit keeps INDEX unchanged',
     );
-  } finally {
-    repo.cleanup();
-  }
-});
-
-// plan 3341: an execModel write the shared enum doesn't recognize is refused BEFORE any
-// git mutation — the whole point of importing VALID_EXEC_MODELS rather than accepting any
-// string --find/--replace could write.
-test('edit-plan CLI: a --find/--replace edit that writes an unrecognized execModel is refused, nothing pushed (plan 3341)', () => {
-  const body = DEFAULT_EDIT_BODY.replace('summary:', 'execModel: claude\nsummary:');
-  const invalidBody = body.replace('execModel: claude', 'execModel: sonet');
-  const repo = makeIsolatedRepo({ body: invalidBody });
-  try {
-    const initialHead = repo.g('rev-parse', 'origin/master').trim();
-    assert.throws(
-      () =>
-        execFileSync(
-          'node',
-          [repo.editPlan, '060', '--find', 'Body.', '--replace', 'Updated body.'],
-          { cwd: repo.dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
-        ),
-      (e) => {
-        assert.equal(e.status, 2);
-        assert.match(`${e.stdout || ''}${e.stderr || ''}`, /refusing to write execModel: "sonet"/);
-        return true;
-      },
-    );
-    repo.g('fetch', '-q', 'origin', 'master');
-    assert.equal(
-      repo.g('rev-parse', 'origin/master').trim(),
-      initialHead,
-      'body-only invalid-stamp edit pushed nothing',
-    );
-    assert.equal(repo.g('show', `origin/master:${repo.srcRel}`), invalidBody);
-    // Repair through the CLI before reusing this repo for invalid stamp changes.
-    execFileSync(
-      'node',
-      [repo.editPlan, '060', '--find', 'execModel: sonet', '--replace', 'execModel: claude'],
-      { cwd: repo.dir, encoding: 'utf8' },
-    );
-    repo.g('fetch', '-q', 'origin', 'master');
-    const validHead = repo.g('rev-parse', 'origin/master').trim();
-    for (const invalid of ['opus', 'sonnet']) {
-      assert.throws(
-        () =>
-          execFileSync(
-            'node',
-            [
-              repo.editPlan,
-              '060',
-              '--find',
-              'execModel: claude',
-              '--replace',
-              `execModel: ${invalid}`,
-            ],
-            { cwd: repo.dir, encoding: 'utf8' },
-          ),
-        (e) => {
-          assert.equal(e.status, 2);
-          const out = `${e.stdout || ''}${e.stderr || ''}`;
-          assert.ok(out.includes(`refusing to write execModel: "${invalid}"`));
-          assert.match(out, /060-Infra-foo\.md/);
-          return true;
-        },
-      );
-    }
-    repo.g('fetch', '-q', 'origin', 'master');
-    const tree = repo.g('ls-tree', '-r', '--name-only', 'origin/master');
-    assert.match(tree, /ready\/060-Infra-foo\.md$/m, 'basename untouched');
-    const landed = repo.g('show', 'origin/master:docs/superpowers/plans/ready/060-Infra-foo.md');
-    assert.equal(landed, body, 'nothing was pushed — original content untouched');
-    assert.equal(repo.g('rev-parse', 'origin/master').trim(), validHead);
   } finally {
     repo.cleanup();
   }
@@ -540,7 +613,7 @@ test('edit-plan CLI: a sol frontmatter edit survives a forced non-ff retry (plan
     writeFileSync(bodyFile, newBody);
     const out = execFileSync(
       'node',
-      [repo.editPlan, '060', '--body', bodyFile, '--base-sha', baseSha],
+      [repo.editPlan, '060', '--body', bodyFile, '--base-sha', baseSha, ...LANE_OVERRIDE],
       { cwd: repo.dir, encoding: 'utf8' },
     );
     assert.doesNotMatch(out, /renamed to/);
@@ -563,64 +636,6 @@ test('edit-plan CLI: a sol frontmatter edit survives a forced non-ff retry (plan
     repo.cleanup();
   }
 });
-
-// plan 1642: install a pre-push hook that fires ONCE — before our own push, a "sibling"
-// session clones origin, stamps the SAME plan file's frontmatter (adds `<stampLine>` right
-// after the opening `---` fence), commits, and pushes — forcing our push to fail non-ff and
-// triggering coordWrite's retry. Mirrors installOneShotNonFfHook above, but the sibling's
-// edit lands on OUR EXACT pathspec (not a neutral file), simulating the 2026-07-09 plan-1635
-// incident (a parallel session's spec-pass stamp landing between our base-read and our push).
-function installOneShotSiblingStampHook(dir, origin, planRelPath, stampLine) {
-  const posix = (p) => p.replace(/\\/g, '/');
-  const hooksDir = join(dir, '.git', 'hooks');
-  mkdirSync(hooksDir, { recursive: true });
-  const sentinel = join(dir, '.git', 'nonff-stamp-fired');
-  const fixture = join(dir, '.git', 'sibling-stamp.mjs');
-  writeFileSync(
-    fixture,
-    [
-      "import { execFileSync } from 'node:child_process';",
-      "import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';",
-      "import { tmpdir } from 'node:os';",
-      "import { join } from 'node:path';",
-      "for (const k of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_COMMON_DIR','GIT_NAMESPACE','GIT_PREFIX']) delete process.env[k];",
-      'const origin = process.argv[2];',
-      'const rel = process.argv[3];',
-      'const stampLine = process.argv[4];',
-      "const sib = mkdtempSync(join(tmpdir(), 'editplan-stamp-sib-'));",
-      // --config core.autocrlf=false at CLONE time (not after — the checkout already
-      // happened by then): a plain `git clone` on this Windows host can pick up an
-      // ambient global core.autocrlf=true and check the plan file out with CRLF line
-      // endings, silently breaking a literal '\\n' match below.
-      "execFileSync('git', ['clone', '-q', '--config', 'core.autocrlf=false', origin, sib]);",
-      "execFileSync('git', ['-C', sib, 'config', 'user.email', 'sib@t.t']);",
-      "execFileSync('git', ['-C', sib, 'config', 'user.name', 'sib']);",
-      'const abs = join(sib, rel);',
-      "const before = readFileSync(abs, 'utf8');",
-      // \\r?\\n so this is robust even if autocrlf still slipped through.
-      "const after = before.replace(/---\\r?\\n/, '---\\n' + stampLine + '\\n');",
-      'writeFileSync(abs, after);',
-      "execFileSync('git', ['-C', sib, 'add', rel]);",
-      "execFileSync('git', ['-C', sib, 'commit', '-qm', 'sibling spec-pass stamp']);",
-      "execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);",
-      'rmSync(sib, { recursive: true, force: true });',
-      '',
-    ].join('\n'),
-  );
-  writeFileSync(
-    join(hooksDir, 'pre-push'),
-    [
-      '#!/bin/sh',
-      `if [ ! -f '${posix(sentinel)}' ]; then`,
-      `  : > '${posix(sentinel)}'`,
-      `  '${posix(process.execPath)}' '${posix(fixture)}' '${posix(origin)}' '${posix(planRelPath)}' '${stampLine}' || exit 1`,
-      'fi',
-      'exit 0',
-      '',
-    ].join('\n'),
-    { mode: 0o755 },
-  );
-}
 
 test('edit-plan CLI: --body REFUSES when a sibling stamps the plan between base-read and push (plan 1642 stale-base guard, the plan-1635 incident)', () => {
   const repo = makeIsolatedRepo();
@@ -723,42 +738,6 @@ test('edit-plan CLI: --allow-frontmatter-drop lets the same frontmatter-less bod
   }
 });
 
-test('edit-plan CLI: --body SUCCEEDS (guard is a no-op) when the caller re-supplies content that already matches the sibling-stamped master', () => {
-  // Idempotent-retry / already-applied case: bodyBytes happens to equal what's now on
-  // master (post-stamp) — must NOT be treated as a conflict.
-  const repo = makeIsolatedRepo();
-  try {
-    // Captured BEFORE the sibling's stamp lands — the base is genuinely stale by push time,
-    // but the fast-path (freshContent === bodyBytes) below is what actually lets this through.
-    const baseSha = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
-    installOneShotSiblingStampHook(repo.dir, repo.origin, repo.srcRel, 'stage: specced');
-    // Must byte-match what the sibling fixture actually produces — it inserts the stamp
-    // line immediately after the OPENING fence (mirrors installOneShotSiblingStampHook's
-    // own `before.replace(/---\r?\n/, ...)`), i.e. BEFORE `summary:`, not after — the
-    // guard's fast-path is a byte-exact compare, so key ORDER matters here.
-    const alreadyLanded = DEFAULT_EDIT_BODY.replace('---\n', '---\nstage: specced\n');
-    const bodyFile = join(repo.dir, '.scratch-body.md');
-    writeFileSync(bodyFile, alreadyLanded);
-
-    const out = execFileSync(
-      'node',
-      [repo.editPlan, '060', '--body', bodyFile, '--base-sha', baseSha],
-      { cwd: repo.dir, encoding: 'utf8' },
-    );
-    // The guard's fast-path (freshContent === bodyBytes) lets mutate() proceed to WRITE, but
-    // since the write reproduces content byte-identical to the freshened base, coordWrite's
-    // OWN diff-cached short-circuit then finds nothing staged — a clean no-op, not a wasted
-    // push. Either outcome proves the guard didn't refuse; this is the one coordWrite itself
-    // actually produces here.
-    assert.match(out, /already up to date/);
-    repo.g('fetch', '-q', 'origin', 'master');
-    const landed = repo.g('show', `origin/master:${repo.srcRel}`);
-    assert.match(landed, /^stage: specced$/m, "sibling's stamp still present (never reverted)");
-  } finally {
-    repo.cleanup();
-  }
-});
-
 test('edit-plan CLI: --find/--replace is UNCHANGED by the plan-1642 guard — still applies against the fresh retry base under the same forced sibling stamp', () => {
   const repo = makeIsolatedRepo();
   try {
@@ -812,209 +791,6 @@ test('edit-plan CLI: an unresolvable --base-sha fails fast with exit 2 (no coord
   }
 });
 
-test('edit-plan CLI: (d) happy path — --base-sha captured at read time with no intervening write proceeds cleanly (plan 3244)', () => {
-  const repo = makeIsolatedRepo();
-  try {
-    const goodSha = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
-    const bodyFile = join(repo.dir, '.scratch-body.md');
-    writeFileSync(bodyFile, DEFAULT_EDIT_BODY.replace('Body.', 'Body v2.'));
-    const out = execFileSync(
-      'node',
-      [repo.editPlan, '060', '--body', bodyFile, '--base-sha', goodSha],
-      { cwd: repo.dir, encoding: 'utf8' },
-    );
-    assert.match(out, /committed \+ pushed/);
-    repo.g('fetch', '-q', 'origin', 'master');
-    assert.match(repo.g('show', `origin/master:${repo.srcRel}`), /Body v2\./);
-  } finally {
-    repo.cleanup();
-  }
-});
-
-// ---------------------------------------------------------------------------------------
-// plan 1642 review fix [A]/[B]/[D]/[E] — xhigh review of the plan-1642 stale-base guard.
-
-// A "sibling session" pushes straight to `origin` — never touching `dir`'s own local
-// master branch/working tree, mirroring mainDir's deliberate "never auto-synced" invariant
-// the module header describes.
-// Insert one frontmatter line into a plan file ON DISK, whatever line endings that checkout used.
-// Git for Windows ships `core.autocrlf = true` in its SYSTEM gitconfig
-// (C:/Program Files/Git/etc/gitconfig), so EVERY repo on a Windows box — including the throwaway
-// clones these fixtures make — has CRLF in the working tree while the committed blob stays LF. A
-// fixture that pattern-matches a literal '---\n' therefore matches nothing there and silently
-// writes the file back unchanged: the mutation the test's premise depends on never happens, the
-// sibling commit carries only the OTHER change beside it, and the assertion that was supposed to
-// fire has nothing to fire on. That is a Linux-green / Windows-red shape (measured 2026-08-17: the
-// plan-3244 case (b) test landed green on a cloud drain and then failed every local land's battery
-// on `Missing expected exception`), so the no-op is asserted away rather than left to line endings.
-function stampFrontmatterLine(file, line) {
-  const before = readFileSync(file, 'utf8');
-  const eol = before.includes('\r\n') ? '\r\n' : '\n';
-  const after = before.replace(`---${eol}`, `---${eol}${line}${eol}`);
-  assert.notEqual(
-    after,
-    before,
-    `fixture: stamping "${line}" into ${file} changed nothing — no frontmatter fence found ` +
-      `for ${JSON.stringify(eol)} line endings`,
-  );
-  writeFileSync(file, after);
-}
-
-function pushSiblingCommit(origin, mutateFn, message) {
-  const sib = mkdtempSync(join(tmpdir(), 'editplan-sib2-'));
-  execFileSync('git', ['clone', '-q', origin, sib]);
-  execFileSync('git', ['-C', sib, 'config', 'user.email', 'sib@t.t']);
-  execFileSync('git', ['-C', sib, 'config', 'user.name', 'sib']);
-  mutateFn(sib);
-  execFileSync('git', ['-C', sib, 'add', '-A']);
-  execFileSync('git', ['-C', sib, 'commit', '-qm', message]);
-  execFileSync('git', ['-C', sib, 'push', '-q', 'origin', 'master']);
-  rmSync(sib, { recursive: true, force: true });
-}
-
-test(
-  'edit-plan CLI: an explicit --base-sha resolves a plan freshly minted+pushed by a SIBLING — ' +
-    "present on origin/master, absent from mainDir's own checkout (plan 3244 — the auto-capture " +
-    'this pinned pre-retirement, plan 1642 review fix [A], is gone; the object-store read it ' +
-    'relied on is exercised the same way through an explicit --base-sha now)',
-  () => {
-    const repo = makeIsolatedRepo();
-    try {
-      const newPlanRel = 'docs/superpowers/plans/ready/062-Infra-baz.md';
-      const newPlanBody = [
-        '---',
-        'summary: freshly minted by a sibling',
-        '---',
-        '',
-        sw('> 🟩 **SEED-WRITE: no**'),
-        '',
-        '# 062-Infra-baz',
-        '',
-        'Original body.',
-        '',
-      ].join('\n');
-      pushSiblingCommit(
-        repo.origin,
-        (sib) => writeFileSync(join(sib, newPlanRel), newPlanBody),
-        'sibling: mint 062-Infra-baz',
-      );
-
-      // repo.dir's OWN checkout genuinely does not have it — never fetched/merged.
-      assert.throws(() => repo.g('cat-file', '-e', `HEAD:${newPlanRel}`));
-
-      // The base sha is resolved straight from origin/master's OBJECT STORE — `git cat-file -p`
-      // (edit-plan's own resolve, below) needs only the shared object database, not a synced
-      // working tree, so mainDir's own checkout being stale/never-having-seen-062 never blocks
-      // this: `git fetch` then `git rev-parse origin/master:<path>`, exactly the flow
-      // missingBaseShaRefusalMessage teaches.
-      repo.g('fetch', '-q', 'origin', 'master');
-      const baseSha = repo.g('rev-parse', `origin/master:${newPlanRel}`).trim();
-
-      const editedBody = newPlanBody.replace('Original body.', 'Edited via explicit base-sha.');
-      const bodyFile = join(repo.dir, '.scratch-062-body.md');
-      writeFileSync(bodyFile, editedBody);
-
-      // The plan resolves+lands even though mainDir's own on-disk checkout never saw 062 at
-      // all — resolution happens inside the coord-checkout (cdir), freshly reset to
-      // origin/master, not against mainDir's stale filesystem state.
-      const out = execFileSync(
-        'node',
-        [repo.editPlan, '062', '--body', bodyFile, '--base-sha', baseSha],
-        { cwd: repo.dir, encoding: 'utf8' },
-      );
-      assert.match(out, /committed \+ pushed/);
-
-      repo.g('fetch', '-q', 'origin', 'master');
-      assert.match(repo.g('show', `origin/master:${newPlanRel}`), /Edited via explicit base-sha\./);
-    } finally {
-      repo.cleanup();
-    }
-  },
-);
-
-test(
-  'edit-plan CLI: a stale-base refusal on a RENAME-triggering edit publishes nothing and ' +
-    'leaves no disk state behind (plan 1642 review fix [B]; plan 5400 — no checkout at all)',
-  () => {
-    const repo = makeIsolatedRepo();
-    try {
-      const baseSha = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
-      installOneShotSiblingStampHook(repo.dir, repo.origin, repo.srcRel, 'stage: specced');
-      const newBody = DEFAULT_EDIT_BODY.replace(
-        '---\nsummary: Test plan for edit-plan FABLE- auto-stamp\n---',
-        '---\nsummary: Test plan for edit-plan FABLE- auto-stamp\nexecModel: sol\n---',
-      ).replace('Body.', 'Body v2 (unaware of the stamp).');
-      const bodyFile = join(repo.dir, '.scratch-body.md');
-      writeFileSync(bodyFile, newBody);
-
-      assert.throws(
-        () =>
-          execFileSync('node', [repo.editPlan, '060', '--body', bodyFile, '--base-sha', baseSha], {
-            cwd: repo.dir,
-            encoding: 'utf8',
-          }),
-        (e) => {
-          const out = `${e.stdout || ''}${e.stderr || ''}`;
-          assert.match(out, /stale-base/);
-          return true;
-        },
-      );
-
-      // plan 5400: the edit is computed from a tree reader and published as one commit, so a
-      // refusal can never strand a half-done rename anywhere: the caller's checkout stays clean
-      // and no disposable coord checkout is ever created.
-      assert.equal(
-        // tracked paths only: the test's own --body scratch file is untracked by design
-        repo.g('status', '--porcelain', '--untracked-files=no').trim(),
-        '',
-        'the checkout must be clean after the aborted rename+refusal',
-      );
-      assert.equal(
-        existsSync(join(repo.dir, '.claude', 'coord-worktree')),
-        false,
-        'edit-plan no longer materialises a coord checkout',
-      );
-
-      repo.g('fetch', '-q', 'origin', 'master');
-      const tree = repo.g('ls-tree', '-r', '--name-only', 'origin/master');
-      assert.match(
-        tree,
-        /ready\/060-Infra-foo\.md/,
-        'plan NOT renamed on origin — the refusal aborted it',
-      );
-      assert.doesNotMatch(tree, /SOL-/, 'no SOL- rename landed');
-    } finally {
-      repo.cleanup();
-    }
-  },
-);
-
-test("edit-plan CLI: a --base-sha resolving to a LARGE (>1MB) blob does not blow node execFileSync's default maxBuffer (plan 1642 review fix [D])", () => {
-  const bigBody = DEFAULT_EDIT_BODY + 'x'.repeat(2 * 1024 * 1024); // > node's default 1MB maxBuffer
-  const repo = makeIsolatedRepo({ body: bigBody });
-  try {
-    const goodSha = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
-    const bodyFile = join(repo.dir, '.scratch-body.md');
-    writeFileSync(bodyFile, bigBody.replace('Body.', 'Body v2.'));
-    const out = execFileSync(
-      'node',
-      [repo.editPlan, '060', '--body', bodyFile, '--base-sha', goodSha],
-      { cwd: repo.dir, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 },
-    );
-    assert.match(out, /committed \+ pushed/);
-    repo.g('fetch', '-q', 'origin', 'master');
-    // repo.g's own execFileSync wrapper has no maxBuffer override (out of scope to change it
-    // for this one large-blob assertion) — call git directly with a bumped maxBuffer instead.
-    const landed = execFileSync('git', ['-C', repo.dir, 'show', `origin/master:${repo.srcRel}`], {
-      encoding: 'utf8',
-      maxBuffer: 10 * 1024 * 1024,
-    });
-    assert.match(landed, /Body v2\./);
-  } finally {
-    repo.cleanup();
-  }
-});
-
 test(
   'edit-plan CLI: --dry --body skips the stale-base capture entirely — an otherwise-' +
     'unresolvable --base-sha does not block a dry preview (plan 1642 review fix [E])',
@@ -1047,38 +823,6 @@ test(
     }
   },
 );
-
-test('edit-plan CLI: in-progress/ plans are never auto-renamed even when execModel: sol is added (plan 1362)', () => {
-  const body = DEFAULT_EDIT_BODY.replace('060-Infra-foo', '061-Infra-bar');
-  const repo = makeIsolatedRepo({ startFolder: 'in-progress', basename: '061-Infra-bar.md', body });
-  try {
-    const baseSha = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
-    const newBody = body.replace(
-      '---\nsummary: Test plan for edit-plan FABLE- auto-stamp\n---',
-      '---\nsummary: Test plan for edit-plan FABLE- auto-stamp\nexecModel: sol\n---',
-    );
-    const bodyFile = join(repo.dir, '.scratch-body.md');
-    writeFileSync(bodyFile, newBody);
-    const out = execFileSync(
-      'node',
-      [repo.editPlan, '061', '--body', bodyFile, '--base-sha', baseSha],
-      { cwd: repo.dir, encoding: 'utf8' },
-    );
-    assert.doesNotMatch(out, /renamed to/);
-
-    repo.g('fetch', '-q', 'origin', 'master');
-    const tree = repo.g('ls-tree', '-r', '--name-only', 'origin/master');
-    assert.match(tree, /in-progress\/061-Infra-bar\.md/, 'unstamped basename preserved');
-    assert.doesNotMatch(tree, /SOL-/, 'no auto-stamp in in-progress/');
-    const newPlanBody = repo.g(
-      'show',
-      'origin/master:docs/superpowers/plans/in-progress/061-Infra-bar.md',
-    );
-    assert.match(newPlanBody, /^execModel: sol$/m, 'the frontmatter edit still lands');
-  } finally {
-    repo.cleanup();
-  }
-});
 
 // ---------------------------------------------------------------------------------------
 // plan 3244 — retiring the auto-capture stale-base blind spot: --base-sha is now REQUIRED
@@ -1142,95 +886,6 @@ test(
       const landed = repo.g('show', `origin/master:${repo.srcRel}`);
       assert.match(landed, /Body v1 \(first edit, adds a section\)\./, "edit1's content survives");
       assert.doesNotMatch(landed, /Body v2/, 'edit2 never landed — no silent drop of edit1');
-    } finally {
-      repo.cleanup();
-    }
-  },
-);
-
-test(
-  'edit-plan CLI: (b) a --base-sha predating a lane move + frontmatter stamp of the SAME plan ' +
-    'still refuses — edit-plan resolves the plan by id at its NEW path, and the stale-base ' +
-    'compare still fires there (the 2026-08-08 plan-2977 incident, shape 2)',
-  () => {
-    const repo = makeIsolatedRepo();
-    try {
-      const staleSha = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
-
-      // A parallel session moves the plan to a new lane AND stamps its frontmatter (e.g. a
-      // spec-pass) — landed on origin BEFORE our stale --body call runs.
-      const newRel = repo.srcRel.replace('/ready/', '/in-progress/');
-      pushSiblingCommit(
-        repo.origin,
-        (sib) => {
-          execFileSync('git', ['-C', sib, 'mv', repo.srcRel, newRel]);
-          stampFrontmatterLine(join(sib, newRel), 'stage: specced');
-        },
-        'sibling: lane move + spec-pass stamp',
-      );
-
-      const bodyFile = join(repo.dir, '.scratch-body.md');
-      writeFileSync(bodyFile, DEFAULT_EDIT_BODY.replace('Body.', 'Body v2 (pre-move snapshot).'));
-
-      assert.throws(
-        () =>
-          execFileSync('node', [repo.editPlan, '060', '--body', bodyFile, '--base-sha', staleSha], {
-            cwd: repo.dir,
-            encoding: 'utf8',
-          }),
-        (e) => {
-          const out = `${e.stdout || ''}${e.stderr || ''}`;
-          assert.match(out, /stale-base/);
-          assert.match(out, /CLOBBER RISK/);
-          assert.match(out, /stage: \(absent\) → specced/);
-          return true;
-        },
-      );
-
-      repo.g('fetch', '-q', 'origin', 'master');
-      const tree = repo.g('ls-tree', '-r', '--name-only', 'origin/master');
-      assert.match(tree, /in-progress\/060-Infra-foo\.md/, 'plan resolved+found at its NEW path');
-      const landed = repo.g('show', `origin/master:${newRel}`);
-      assert.match(landed, /^stage: specced$/m, "the sibling's move+stamp survives untouched");
-      assert.doesNotMatch(landed, /Body v2/, 'the stale --body content never landed');
-    } finally {
-      repo.cleanup();
-    }
-  },
-);
-
-test(
-  'edit-plan CLI: (c) --body with no --base-sha refuses immediately — exit 2, no coordWrite/lock ' +
-    'entered, teaching message names --base-sha/rev-parse/"authored from" (plan 3244 mandatory flag). ' +
-    'RED against pre-change edit-plan.mjs: it silently auto-captured a base instead of refusing.',
-  () => {
-    const repo = makeIsolatedRepo();
-    try {
-      const bodyFile = join(repo.dir, '.scratch-body.md');
-      writeFileSync(bodyFile, DEFAULT_EDIT_BODY.replace('Body.', 'Body v2.'));
-      assert.throws(
-        () =>
-          execFileSync('node', [repo.editPlan, '060', '--body', bodyFile], {
-            cwd: repo.dir,
-            encoding: 'utf8',
-          }),
-        (e) => {
-          assert.equal(e.status, 2, `expected exit 2\nstdout:${e.stdout}\nstderr:${e.stderr}`);
-          const out = `${e.stdout || ''}${e.stderr || ''}`;
-          assert.match(out, /--base-sha/);
-          assert.match(out, /rev-parse/);
-          assert.match(out, /authored from/);
-          return true;
-        },
-      );
-      // Nothing pushed — origin still holds only the original seed content, and no coord lock
-      // was ever taken (the refusal fires before coordWrite runs).
-      repo.g('fetch', '-q', 'origin', 'master');
-      assert.match(
-        repo.g('show', `origin/master:${repo.srcRel}`),
-        /Body\./,
-        'origin untouched — no coordWrite/lock entered',
-      );
     } finally {
       repo.cleanup();
     }
@@ -1459,97 +1114,6 @@ test('allow-regress: parsing and required reason validation', () => {
     assert.throws(() => assertAllowRegressOk({ 'allow-regress': value }), /--allow-regress/);
 });
 
-for (const scenario of [
-  'stale specced body',
-  'archive target',
-  'fenced missing stage',
-  'no-fence waiver',
-  'override',
-  'adds text',
-]) {
-  test(`edit-plan CLI: plan 5387 ${scenario}`, () => {
-    const live =
-      DEFAULT_EDIT_BODY.replace(
-        'summary:',
-        `${scenario === 'archive target' ? 'execModel: fable\n' : ''}stage: specced\nsummary:`,
-      ) +
-      '\n## Spec-pass verdict (2026-10-27)\n\nApproved.\n\n## Session decisions\n\nKeep this.\n';
-    const repo = makeIsolatedRepo({
-      body: live,
-      startFolder: scenario === 'archive target' ? 'archive' : 'ready',
-    });
-    try {
-      const baseSha = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
-      const file = join(repo.dir, '.scratch-body.md');
-      let incoming = live;
-      if (scenario === 'stale specced body')
-        incoming = DEFAULT_EDIT_BODY.replace('summary:', 'stage: stub\nsummary:');
-      if (scenario === 'override') incoming = live.split('\n## Spec-pass verdict')[0];
-      if (scenario === 'fenced missing stage') incoming = live.replace('stage: specced\n', '');
-      if (scenario === 'no-fence waiver') incoming = live.replace(/^---[\s\S]*?---\n/, '');
-      if (scenario === 'adds text' || scenario === 'archive target')
-        incoming += '\nAdditional text.\n';
-      writeFileSync(file, incoming);
-      const args = [repo.editPlan, '060', '--body', file, '--base-sha', baseSha];
-      if (scenario === 'override') args.push('--allow-regress', 'operator approved rollback');
-      if (scenario === 'no-fence waiver' || scenario === 'fenced missing stage')
-        args.push('--allow-frontmatter-drop');
-      const invoke = () =>
-        execFileSync('node', args, {
-          cwd: repo.dir,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-      if (['stale specced body', 'archive target', 'fenced missing stage'].includes(scenario)) {
-        assert.throws(invoke, (e) => {
-          const output = `${e.stdout || ''}${e.stderr || ''}`;
-          assert.match(output, /edit-plan: refusing body regression/);
-          assert.doesNotMatch(output, /edit-plan: edit-plan:/);
-          if (scenario === 'stale specced body') {
-            assert.match(output, /stage lowered/);
-            assert.match(output, /Spec-pass verdict/);
-            assert.match(output, /Session decisions/);
-            assert.match(output, /--find\/--replace/);
-          } else
-            assert.match(
-              output,
-              scenario === 'archive target' ? /archive target/ : /protected key: stage/,
-            );
-          return true;
-        });
-        repo.g('fetch', '-q', 'origin', 'master');
-        assert.equal(repo.g('rev-parse', `origin/master:${repo.srcRel}`).trim(), baseSha);
-        if (scenario === 'archive target') {
-          const out = execFileSync(
-            'node',
-            [repo.editPlan, '060', '--find', 'Body.', '--replace', 'Updated body.'],
-            { cwd: repo.dir, encoding: 'utf8' },
-          );
-          assert.match(out, /committed \+ pushed/);
-          repo.g('fetch', '-q', 'origin', 'master');
-          const pushed = repo.g('show', `origin/master:${repo.srcRel}`);
-          const expected = formatContents(repo.dir, {
-            tree: 'origin/master',
-            contents: { [repo.srcRel]: live.replace('Body.', 'Updated body.') },
-          });
-          assert.equal(pushed, expected[repo.srcRel]);
-          assert.match(pushed, /^execModel: fable$/m);
-        }
-      } else {
-        assert.match(invoke(), /committed \+ pushed/);
-        repo.g('fetch', '-q', 'origin', 'master');
-        if (scenario === 'override')
-          assert.match(
-            repo.g('log', '-1', '--format=%s', 'origin/master'),
-            /\[allow-regress: operator approved rollback\]/,
-          );
-      }
-    } finally {
-      repo.cleanup();
-    }
-  });
-}
-
 // Plan 5394: argv is the public seam, and bad grammar must stop before checkout writes.
 test('strict argv: edit-plan refuses body with also and malformed override values', () => {
   const cli = fileURLToPath(new URL('./edit-plan.mjs', import.meta.url));
@@ -1565,186 +1129,547 @@ test('strict argv: edit-plan refuses body with also and malformed override value
   }
 });
 
-test('plan 5485: --dry resolves a plan absent from MAIN view through the store', () => {
-  const repo = makeIsolatedRepo();
+// --- plan 5730: writers lose lifecycle keys ------------------------------------------------
+// A ready/ plan that satisfies its residency (a parseable 💰 banner and a spec-review stamp),
+// so the only refusal each case below can hit is the one it is about.
+const COST_BANNER = '> 💰 **Cost forecast:** Cash $0 · Claude $0 — fixture.';
+const READY_BODY = DEFAULT_EDIT_BODY.replace(
+  '---\nsummary: Test plan for edit-plan FABLE- auto-stamp\n---',
+  '---\nsummary: Test plan for edit-plan FABLE- auto-stamp\nstage: specced\nspecReview: abc1234\nspecReviewBy: test/high\n---',
+)
+  .replace(/^\*\*Status:\*\*.*\n\n/m, '')
+  .replace('# 060-Infra-foo', `${COST_BANNER}\n\n# 060-Infra-foo`);
+const runEdit = (repo, args) =>
+  spawnSync(process.execPath, [repo.editPlan, '060', ...args], { cwd: repo.dir, encoding: 'utf8' });
+
+test('edit-plan CLI: a --body that strips a ready/ plan of its 💰 banner is refused by board-write-gate residency (plan 5730)', () => {
+  const repo = makeIsolatedRepo({ body: READY_BODY });
   try {
-    seedPlanStore(repo.dir);
-    rmSync(join(repo.dir, repo.srcRel));
-    repo.g('add', repo.srcRel);
-    repo.g('commit', '-qm', 'remove generated view');
-    const r = spawnSync(
-      process.execPath,
-      [repo.editPlan, '060', '--find', 'Body', '--replace', 'New', '--dry'],
-      {
-        cwd: repo.dir,
-        encoding: 'utf8',
-      },
+    const baseSha = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
+    const bodyFile = join(repo.dir, '.scratch-body.md');
+    writeFileSync(
+      bodyFile,
+      READY_BODY.replace(`${COST_BANNER}\n\n`, '').replace('Body.', 'Body v2.'),
     );
-    assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /\[dry\] edit docs\/superpowers\/plans\//);
+    const r = runEdit(repo, ['--body', bodyFile, '--base-sha', baseSha]);
+    assert.notEqual(r.status, 0, r.stdout);
+    assert.match(r.stderr, /board-write-gate residency/);
+    assert.match(r.stderr, /Cost forecast/);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.equal(repo.g('show', `origin/master:${repo.srcRel}`), READY_BODY, 'nothing written');
   } finally {
     repo.cleanup();
   }
 });
 
-// Plan 5518: all public base shapes must preserve the raw authored snapshot.
-for (const shape of ['commit', 'rendered']) {
-  test(`plan 5518: --body with ${shape} base`, () => {
-    const repo = makeIsolatedRepo();
-    try {
-      const imported = seedPlanStore(repo.dir);
-      const record = JSON.parse(repo.g('show', `${imported.sha}:records/060.json`));
-      let base = imported.sha;
-      if (shape === 'rendered') {
-        updatePlanStoreManifest(repo.dir, { phase2Complete: true, evidence: { fixture: true } });
-        const read = spawnSync(
-          process.execPath,
-          [join(repo.dir, 'scripts', 'plan-store-ref.mjs'), 'read', '060'],
-          {
-            cwd: repo.dir,
-            encoding: 'utf8',
-          },
-        );
-        assert.equal(read.status, 0, read.stderr);
-        const rendered = JSON.parse(read.stdout).plan.text;
-        assert.notEqual(rendered, record.text);
-        base = execFileSync('git', ['-C', repo.dir, 'hash-object', '-w', '--stdin'], {
-          encoding: 'utf8',
-          input: rendered,
-        }).trim();
-      }
-      const file = join(repo.dir, '.scratch-body.md');
-      writeFileSync(file, record.text.replace('Body.', 'Body v2.'));
-      const r = spawnSync(
-        process.execPath,
-        [repo.editPlan, '060', '--body', file, '--base-sha', base],
-        {
-          cwd: repo.dir,
-          encoding: 'utf8',
-        },
-      );
-      if (shape === 'commit') {
-        assert.equal(r.status, 0, r.stderr);
-        assert.match(r.stdout, /committed \+ pushed/);
-      } else {
-        assert.equal(r.status, 2, r.stderr);
-        assert.match(r.stderr, /your base differs from the stored copy only/);
-        assert.match(r.stderr, /plan-store-ref.mjs read 060/);
-        assert.match(r.stderr, /sibling changed the Status line/);
-      }
-    } finally {
-      repo.cleanup();
-    }
-  });
-}
+test('edit-plan CLI: --find/--replace changing stage: or execModel: is refused naming the stamp tool; --allow-regress lets it through (plan 5730)', () => {
+  const repo = makeIsolatedRepo({ body: READY_BODY });
+  try {
+    const stage = runEdit(repo, ['--find', 'stage: specced', '--replace', 'stage: stub']);
+    assert.notEqual(stage.status, 0, stage.stdout);
+    assert.match(
+      stage.stderr,
+      /edit-plan: refusing to change lifecycle field stage \(specced → stub\) — it is owned by node scripts\/stamp-exec-model\.mjs; use that tool\. Override with --allow-regress "<reason>"\./,
+    );
+    const lane = runEdit(repo, [
+      '--find',
+      'stage: specced',
+      '--replace',
+      'stage: specced\nexecModel: sol',
+    ]);
+    assert.notEqual(lane.status, 0, lane.stdout);
+    assert.match(
+      lane.stderr,
+      /refusing to change lifecycle field execModel \(\(absent\) → sol\) — it is owned by node scripts\/stamp-exec-model\.mjs/,
+    );
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.equal(repo.g('show', `origin/master:${repo.srcRel}`), READY_BODY, 'nothing written');
 
-for (const shape of ['record', 'raw', 'stale-commit']) {
-  test(`plan 5518: ${shape} base preserves sibling changes`, () => {
-    const repo = makeIsolatedRepo();
-    try {
-      const initial = DEFAULT_EDIT_BODY.replace('summary:', 'priority: low\nsummary:');
-      writeFileSync(join(repo.dir, repo.srcRel), initial);
-      repo.g('add', repo.srcRel);
-      repo.g('commit', '-qm', 'base with existing priority');
-      repo.g('push', '-q', 'origin', 'master');
-      const store = seedPlanStore(repo.dir);
-      const read = spawnSync(
-        process.execPath,
-        [join(repo.dir, 'scripts', 'plan-store-ref.mjs'), 'read', '060'],
-        {
-          cwd: repo.dir,
-          encoding: 'utf8',
-        },
-      );
-      assert.equal(read.status, 0, read.stderr);
-      const base =
-        shape === 'record'
-          ? repo.g('rev-parse', `${store.sha}:records/060.json`).trim()
-          : shape === 'raw'
-            ? JSON.parse(read.stdout).baseSha
-            : store.sha;
-      if (shape === 'stale-commit') {
-        const sibling = spawnSync(
-          process.execPath,
-          [repo.editPlan, '060', '--find', 'priority: low', '--replace', 'priority: medium'],
-          {
-            cwd: repo.dir,
-            encoding: 'utf8',
-          },
-        );
-        assert.equal(sibling.status, 0, sibling.stderr);
-      }
-      const file = join(repo.dir, '.scratch-body.md');
-      writeFileSync(file, initial.replace('Body.', 'Body v2.'));
-      const r = spawnSync(
-        process.execPath,
-        [repo.editPlan, '060', '--body', file, '--base-sha', base],
-        {
-          cwd: repo.dir,
-          encoding: 'utf8',
-        },
-      );
-      if (shape === 'stale-commit') {
-        assert.notEqual(r.status, 0);
-        assert.match(r.stderr, /plan 1642 stale-base guard/);
-        assert.match(r.stderr, /priority: low → medium/);
-        assert.doesNotMatch(r.stderr, /\(absent\)/);
-      } else {
-        assert.equal(r.status, 0, r.stderr);
-        assert.match(r.stdout, /committed \+ pushed/);
-      }
-    } finally {
-      repo.cleanup();
-    }
-  });
-}
+    const ok = runEdit(repo, [
+      '--find',
+      'stage: specced',
+      '--replace',
+      'stage: stub',
+      '--allow-regress',
+      'operator asked for the stage reset',
+    ]);
+    assert.equal(ok.status, 0, ok.stderr);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.match(repo.g('show', `origin/master:${repo.srcRel}`), /^stage: stub$/m);
+    assert.match(
+      repo.g('log', '-1', '--format=%s', 'origin/master'),
+      /\[allow-regress: operator asked for the stage reset\]/,
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
 
-test('plan 5518: retired view missing base teaches only the store recipe', () => {
+// --- plan 5896: the plan tools tell the truth -----------------------------------------------
+
+// S2: --also is repeatable (parse-flags multi mode); any other repeated value flag refuses.
+test('parseEditArgs: --also repeats into a list; a repeated scalar flag refuses loudly (plan 5896 S2)', () => {
+  const { flags } = parseEditArgs([
+    '5819',
+    '--find',
+    'a',
+    '--replace',
+    'b',
+    '--also',
+    '5820',
+    '--also',
+    '5821',
+    '--also',
+    '5822',
+  ]);
+  assert.deepEqual(flags.also, ['5820', '5821', '5822']);
+  assert.throws(
+    () => parseEditArgs(['5819', '--find', 'a', '--find', 'b', '--replace', 'c']),
+    /--find given more than once/,
+  );
+  assert.throws(
+    () => parseEditArgs(['5819', '--body', 'x.md', '--message', 'a', '--message', 'b']),
+    /--message given more than once/,
+  );
+});
+
+const addPlans = (repo, plans) => {
+  for (const [name, body] of Object.entries(plans))
+    writeFileSync(join(repo.dir, 'docs/superpowers/plans/ready', name), body);
+  repo.g('add', '-A');
+  repo.g('commit', '-qm', 'more plans');
+  repo.g('push', '-q', 'origin', 'master');
+};
+
+test('edit-plan CLI: three --also plans are all edited in one commit (plan 5896 S2)', () => {
+  const repo = makeIsolatedRepo();
+  try {
+    const others = ['061-Infra-a.md', '062-Infra-b.md', '063-Infra-c.md'];
+    addPlans(
+      repo,
+      Object.fromEntries(
+        others.map((n) => [n, DEFAULT_EDIT_BODY.replace('060-Infra-foo', n.slice(0, -3))]),
+      ),
+    );
+    const r = runEdit(repo, [
+      '--find',
+      'Body.',
+      '--replace',
+      'Body v2.',
+      '--also',
+      '061',
+      '--also',
+      '062',
+      '--also',
+      '063',
+    ]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /061-Infra-a\.md \+ 062-Infra-b\.md \+ 063-Infra-c\.md/);
+    repo.g('fetch', '-q', 'origin', 'master');
+    for (const n of ['060-Infra-foo.md', ...others])
+      assert.match(
+        repo.g('show', `origin/master:docs/superpowers/plans/ready/${n}`),
+        /^Body v2\.$/m,
+        n,
+      );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// S1 + S5 on a phase2 store: a Status-only edit is pushed (the store keeps the authored tail),
+// and an edit the store reduces to the stored text says so with both hashes.
+test('edit-plan CLI on a phase2 store: a Status-only edit is pushed; a store-reduced no-op prints stored vs candidate hashes (plan 5896 S1/S5)', () => {
   const repo = makeIsolatedRepo();
   try {
     seedPlanStore(repo.dir);
     updatePlanStoreManifest(repo.dir, { phase2Complete: true, evidence: { fixture: true } });
-    repo.g('rm', '-r', '--', 'docs/superpowers/plans');
-    repo.g('commit', '-qm', 'retire all projections');
-    repo.g('push', '-q', 'origin', 'master');
-    const file = join(repo.dir, '.scratch-body.md');
-    writeFileSync(file, DEFAULT_EDIT_BODY);
-    for (const fetchFails of [false, true]) {
-      if (fetchFails) {
-        repo.g('remote', 'set-url', 'origin', join(repo.dir, 'missing-remote.git'));
-      }
-      const r = spawnSync(process.execPath, [repo.editPlan, '060', '--body', file], {
-        cwd: repo.dir,
-        encoding: 'utf8',
-      });
-      assert.equal(r.status, 2, r.stderr);
-      assert.match(r.stderr, /--body requires --base-sha/);
-      assert.match(r.stderr, /plan-store-ref.mjs read 060 --raw/);
-      assert.match(r.stderr, /baseSha/);
-      assert.doesNotMatch(r.stderr, /origin\/master:/);
-    }
+    const stored = () => {
+      repo.g('fetch', '-q', 'origin', 'refs/heads/coord/plans');
+      return JSON.parse(repo.g('show', 'FETCH_HEAD:records/060.json')).text;
+    };
+    const tail = runEdit(repo, [
+      '--find',
+      'opened 2026-07-04.',
+      '--replace',
+      'rerun landed cd2824ef87d.',
+    ]);
+    assert.equal(tail.status, 0, tail.stderr);
+    assert.match(tail.stdout, /committed \+ pushed/);
+    assert.match(stored(), /^\*\*Status:\*\* 📋 READY — rerun landed cd2824ef87d\.$/m);
+    // The token is the store's: a hand edit of it alone is reduced back, and the no-op names both hashes.
+    const token = runEdit(repo, ['--find', '📋 READY', '--replace', '📋 SPECCED']);
+    assert.equal(token.status, 0, token.stderr);
+    assert.match(
+      token.stdout,
+      /already up to date \(no change to push; 060-Infra-foo\.md: stored [0-9a-f]{12} vs candidate [0-9a-f]{12}\)/,
+    );
+    const [, a, b] = token.stdout.match(/stored ([0-9a-f]{12}) vs candidate ([0-9a-f]{12})/);
+    assert.notEqual(a, b, 'the candidate differed; the store reduced it');
   } finally {
     repo.cleanup();
   }
 });
 
-test('plan 5518: JSON markdown with text but no record identity stays markdown', () => {
+// plan 6765: an edit that rewrites the Blocked-by line of a waiting-blocked/ plan prints the waits
+// the land step now reads (print only: the edit still lands, exit 0).
+test('edit-plan CLI: a Blocked-by rewrite on a waiting-blocked/ plan prints the waits with lanes and a NOTE for a waiting-date/ blocker (plan 6765)', () => {
+  const authored = `${DEFAULT_EDIT_BODY.replace('📋 READY', '⏳ WAITING-BLOCKED')}\n**Blocked-by:** plan 1823\n`;
+  const repo = makeIsolatedRepo({ startFolder: 'waiting-blocked', body: authored });
+  try {
+    writeFileSync(join(repo.dir, 'docs/superpowers/plans/ready/1823-x.md'), DEFAULT_EDIT_BODY);
+    writeFileSync(
+      join(repo.dir, 'docs/superpowers/plans/waiting-date/3446-monthly.md'),
+      DEFAULT_EDIT_BODY,
+    );
+    repo.g('add', 'docs/superpowers/plans');
+    repo.g('commit', '-qm', 'seed blocker plans');
+    repo.g('push', '-q', 'origin', 'master');
+    const r = runEdit(repo, [
+      '--find',
+      '**Blocked-by:** plan 1823',
+      '--replace',
+      '**Blocked-by:** plan 1823 and plan 3446',
+    ]);
+    assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+    assert.match(
+      r.stderr,
+      /edit-plan: 060-Infra-foo\.md waits on 1823 \(ready\), 3446 \(waiting-date\); these are the ids/,
+    );
+    assert.match(
+      r.stderr,
+      /edit-plan: NOTE: blocker 3446 rests in waiting-date\/, so it reaches a land/,
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// --- plan 6860: --unset, --skip-claimed, epic/epicStep as protected stamp keys --------------------
+
+test('parseEditArgs/selectMode: --unset repeats, combines with --set and --also, and refuses body/find/mirror keys', () => {
+  const a = parseEditArgs(['6860', '--unset', 'program', '--unset', 'x', '--also', '1', '2']).flags;
+  assert.deepEqual(a.unset, ['program', 'x']);
+  assert.deepEqual(a.also, ['1', '2']);
+  assert.deepEqual(selectMode({ set: ['epic=none'], unset: ['program'] }), {
+    mode: 'set',
+    pairs: [{ key: 'epic', value: 'none' }],
+    unsets: ['program'],
+  });
+  assert.deepEqual(selectMode({ unset: ['program'] }).pairs, []);
+  for (const extra of [
+    ['--body', 'x.md'],
+    ['--find', 'a'],
+    ['--base-sha', 'deadbeef'],
+  ])
+    assert.throws(
+      () => parseEditArgs(['6860', '--unset', 'program', ...extra]),
+      /mutually exclusive/,
+      extra[0],
+    );
+  assert.throws(() => selectMode({ unset: ['program'], body: 'x.md' }), /cannot be combined/);
+  assert.throws(() => selectMode({ unset: ['program', 'program'] }), /given twice/);
+  assert.throws(() => selectMode({ unset: ['a b'] }), /--unset/);
+  assert.throws(() => selectMode({ set: ['epic=x'], unset: ['epic'] }), /given together/);
+  for (const key of ['blockedBy', 'blockedReason', 'blockedSince'])
+    assert.throws(() => selectMode({ unset: [key] }), /generated mirror/, key);
+  assert.throws(() => selectMode({ 'skip-claimed': true, body: 'x.md' }), /--skip-claimed/);
+  assert.throws(
+    () => selectMode({ 'skip-claimed': true, find: 'a', replace: 'b' }),
+    /--skip-claimed/,
+  );
+  assert.equal(selectMode({ 'skip-claimed': true, unset: ['program'] }).mode, 'set');
+});
+
+test('PROTECTED_STAMP_KEYS: epic and epicStep are protected, so a body that drops them is a finding (plan 6860 S9)', () => {
+  assert.ok(PROTECTED_STAMP_KEYS.has('epic') && PROTECTED_STAMP_KEYS.has('epicStep'));
+  const rel = 'docs/superpowers/plans/ready/1-a.md';
+  const live = '---\nsummary: x\nepic: uk-pages\nepicStep: 2\n---\n\nBody.\n';
+  const body = '---\nsummary: x\n---\n\nBody.\n';
+  assert.deepEqual(
+    bodyRegressions(live, body, { liveRel: rel })
+      .filter((x) => x.kind === 'key')
+      .map((x) => x.key),
+    ['epic', 'epicStep'],
+  );
+  assert.deepEqual(bodyRegressions(live, live, { liveRel: rel }), []);
+});
+
+const planWith = (n, extra = []) =>
+  [
+    '---',
+    `summary: Test plan ${n}`,
+    ...extra,
+    '---',
+    '',
+    sw('> 🟩 **SEED-WRITE: no**'),
+    '',
+    '**Status:** 📋 READY — opened 2026-07-04.',
+    '',
+    `# ${n}-Infra-p${n}`,
+    '',
+    'Body.',
+    '',
+  ].join('\n');
+const ME6860 = 'aaaaaaaa-1111-2222-3333-444444444444';
+const OTHER6860 = 'ffffffff-0000-0000-0000-000000000000';
+const runIn = (repo, args) => {
+  const env = { ...process.env };
+  for (const n of [
+    'COORD_SESSION_ID',
+    'CLAUDE_CODE_SESSION_ID',
+    'CODEX_SESSION_ID',
+    'CODEX_THREAD_ID',
+    'GROK_SESSION_ID',
+  ])
+    delete env[n];
+  const r = spawnSync(process.execPath, [repo.editPlan, ...args], {
+    cwd: repo.dir,
+    encoding: 'utf8',
+    env: { ...env, CLAUDE_CODE_SESSION_ID: ME6860 },
+  });
+  return { code: r.status ?? 1, stdout: r.stdout || '', stderr: r.stderr || '' };
+};
+const tipOf = (repo) => {
+  repo.g('fetch', '-q', 'origin', 'master');
+  return repo.g('rev-parse', 'origin/master').trim();
+};
+const fileAt = (repo, name) => repo.g('show', `origin/master:docs/superpowers/plans/ready/${name}`);
+const linesOf = (text, key) => text.split(/\r?\n/).filter((l) => l.startsWith(`${key}:`));
+const pushClaim = (repo, planId, session) => {
+  const msg = [
+    `claim plan=${planId}`,
+    `session=${session}`,
+    'host=h',
+    'iso=2026-07-19T00:00:00.000Z',
+  ].join('\n');
+  const sha = repo.g('commit-tree', '4b825dc642cb6eb9a060e54bf8d69288fbee4904', '-m', msg).trim();
+  repo.g('push', '-q', 'origin', `${sha}:${claimRef(planId)}`);
+};
+// 061 and 062 carry `program:`; 062 also an epic; 063 has neither.
+const seed6860 = (repo) =>
+  addPlans(repo, {
+    '061-Infra-p061.md': planWith('061', ['program: ie-market-entry']),
+    '062-Infra-p062.md': planWith('062', ['program: ie-market-entry', 'epic: ie-market-entry']),
+    '063-Infra-p063.md': planWith('063', []),
+  });
+
+test('edit-plan CLI --unset: removes the key from each plan that has it in one commit; a plan without it is unchanged (plan 6860 A19)', () => {
   const repo = makeIsolatedRepo();
   try {
-    const raw = JSON.stringify({ text: 'ordinary markdown content' });
-    writeFileSync(join(repo.dir, repo.srcRel), raw);
-    repo.g('add', repo.srcRel);
-    repo.g('commit', '-qm', 'JSON markdown body');
-    repo.g('push', '-q', 'origin', 'master');
-    const base = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
-    const file = join(repo.dir, '.scratch-body.md');
-    writeFileSync(file, raw.replace('ordinary', 'updated'));
-    const r = spawnSync(
-      process.execPath,
-      [repo.editPlan, '060', '--body', file, '--base-sha', base],
-      { cwd: repo.dir, encoding: 'utf8' },
+    seed6860(repo);
+    const before = Number(repo.g('rev-list', '--count', 'HEAD').trim());
+    const r = runIn(repo, ['061', '--unset', 'program', '--also', '062', '063']);
+    assert.equal(r.code, 0, r.stderr);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.equal(Number(repo.g('rev-list', '--count', 'origin/master').trim()), before + 1);
+    assert.deepEqual(linesOf(fileAt(repo, '061-Infra-p061.md'), 'program'), []);
+    assert.deepEqual(linesOf(fileAt(repo, '062-Infra-p062.md'), 'program'), []);
+    assert.deepEqual(linesOf(fileAt(repo, '062-Infra-p062.md'), 'epic'), ['epic: ie-market-entry']);
+    assert.equal(fileAt(repo, '063-Infra-p063.md'), planWith('063', []));
+    assert.equal(
+      repo.g('log', '-1', '--format=%s', 'origin/master').trim(),
+      'docs(plans): unset program on 061-Infra-p061.md and 2 more',
     );
-    assert.equal(r.status, 0, r.stderr);
+    const tip = tipOf(repo);
+    const again = runIn(repo, ['061', '--unset', 'program', '--also', '062']);
+    assert.equal(again.code, 0, again.stderr);
+    assert.match(again.stdout, /already up to date/);
+    assert.equal(tipOf(repo), tip, 'no plan changed, nothing published');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('edit-plan CLI --unset combines with --set in one commit', () => {
+  const repo = makeIsolatedRepo();
+  try {
+    seed6860(repo);
+    const r = runIn(repo, [
+      '061',
+      '--set',
+      'epic=ie-market-entry',
+      '--unset',
+      'program',
+      '--also',
+      '062',
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const a = fileAt(repo, '061-Infra-p061.md');
+    assert.deepEqual(linesOf(a, 'epic'), ['epic: ie-market-entry']);
+    assert.deepEqual(linesOf(a, 'program'), []);
+    assert.equal(
+      repo.g('log', '-1', '--format=%s', 'origin/master').trim(),
+      'docs(plans): set epic=ie-market-entry and unset program on 061-Infra-p061.md and 1 more',
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('edit-plan CLI --unset: a lifecycle key is refused with the lifecycle message and a mirror key before any publish', () => {
+  const repo = makeIsolatedRepo();
+  try {
+    addPlans(repo, {
+      '061-Infra-p061.md': planWith('061', [
+        'stage: specced',
+        'specReview: abc1234',
+        'specReviewBy: t/high',
+      ]),
+      '062-Infra-p062.md': planWith('062', ['epic: uk-pages', 'epicStep: 2']),
+      '063-Infra-p063.md': planWith('063', ['program: old-prog', 'epicStep: 2']),
+    });
+    // review 3c33b2: a plan that ALREADY has an orphan epicStep takes an unrelated edit
+    const unrelated = runIn(repo, ['063', '--unset', 'program']);
+    assert.equal(unrelated.code, 0, unrelated.stderr);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.deepEqual(linesOf(fileAt(repo, '063-Infra-p063.md'), 'program'), []);
+    assert.deepEqual(linesOf(fileAt(repo, '063-Infra-p063.md'), 'epicStep'), ['epicStep: 2']);
+    const tip = tipOf(repo);
+    // review 491522: unsetting only `epic` would leave an orphan `epicStep:`; refused, nothing published
+    const orphan = runIn(repo, ['062', '--unset', 'epic']);
+    assert.notEqual(orphan.code, 0, orphan.stdout);
+    assert.match(orphan.stderr, /epicStep/);
+    assert.match(orphan.stderr, /--unset epicStep/);
+    assert.equal(tipOf(repo), tip, 'orphan epicStep: nothing published');
+    for (const key of ['stage', 'specReview']) {
+      assert.ok(Object.hasOwn(LIFECYCLE_STAMP_OWNERS, key) || LIFECYCLE_STAMP_OWNERS.has?.(key));
+      const r = runIn(repo, ['061', '--unset', key]);
+      assert.notEqual(r.code, 0, key);
+      assert.match(r.stderr, /lifecycle|stamp/i, `${key}: ${r.stderr}`);
+      assert.equal(tipOf(repo), tip, `${key}: nothing published`);
+    }
+    const mirror = runIn(repo, ['061', '--unset', 'blockedBy']);
+    assert.equal(mirror.code, 2, mirror.stderr);
+    assert.match(mirror.stderr, /generated mirror/);
+    assert.equal(tipOf(repo), tip);
+    const both = runIn(repo, ['062', '--unset', 'epic', '--unset', 'epicStep']);
+    assert.equal(both.code, 0, both.stderr);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const after = fileAt(repo, '062-Infra-p062.md');
+    assert.deepEqual(linesOf(after, 'epic'), []);
+    assert.deepEqual(linesOf(after, 'epicStep'), []);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('edit-plan CLI --unset: a plan claimed by another session refuses (also via --also) unless --claimed-override; --skip-claimed skips it by name', () => {
+  const repo = makeIsolatedRepo();
+  try {
+    seed6860(repo);
+    pushClaim(repo, '062', OTHER6860);
+    const tip = tipOf(repo);
+    const refused = runIn(repo, ['061', '--unset', 'program', '--also', '062']);
+    assert.equal(refused.code, 2, refused.stderr);
+    assert.match(refused.stderr, /CLAIMED by session ffffffff-0000/);
+    assert.equal(tipOf(repo), tip, 'the unclaimed primary was not written either');
+
+    const skip = runIn(repo, ['061', '--unset', 'program', '--also', '062', '--skip-claimed']);
+    assert.equal(skip.code, 0, skip.stderr);
+    assert.match(skip.stdout, /skipped 062-Infra-p062\.md — claimed by session ffffffff-0000/);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.deepEqual(linesOf(fileAt(repo, '061-Infra-p061.md'), 'program'), []);
+    assert.deepEqual(linesOf(fileAt(repo, '062-Infra-p062.md'), 'program'), [
+      'program: ie-market-entry',
+    ]);
+
+    const ok = runIn(repo, [
+      '062',
+      '--unset',
+      'program',
+      '--claimed-override',
+      'program tag retired',
+    ]);
+    assert.equal(ok.code, 0, ok.stderr);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.deepEqual(linesOf(fileAt(repo, '062-Infra-p062.md'), 'program'), []);
+    assert.match(
+      repo.g('log', '-1', '--format=%s', 'origin/master'),
+      /\[claimed-override: program tag retired\]/,
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('edit-plan CLI --skip-claimed: a claimed PRIMARY is skipped and the remaining plans still go; all claimed refuses', () => {
+  const repo = makeIsolatedRepo();
+  try {
+    addPlans(repo, {
+      '061-Infra-p061.md': planWith('061', ['program: a']),
+      '062-Infra-p062.md': planWith('062', ['program: a']),
+      '063-Infra-p063.md': planWith('063', ['program: a']),
+    });
+    pushClaim(repo, '061', OTHER6860);
+    const r = runIn(repo, ['061', '--unset', 'program', '--also', '062', '063', '--skip-claimed']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /skipped 061-Infra-p061\.md/);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.deepEqual(linesOf(fileAt(repo, '061-Infra-p061.md'), 'program'), ['program: a']);
+    assert.deepEqual(linesOf(fileAt(repo, '062-Infra-p062.md'), 'program'), []);
+    assert.deepEqual(linesOf(fileAt(repo, '063-Infra-p063.md'), 'program'), []);
+    const tip = tipOf(repo);
+    const none = runIn(repo, ['061', '--unset', 'program', '--skip-claimed']);
+    assert.equal(none.code, 2, none.stderr);
+    assert.match(none.stderr, /every named plan is claimed/);
+    assert.equal(tipOf(repo), tip);
+    const both = runIn(repo, [
+      '061',
+      '--unset',
+      'program',
+      '--skip-claimed',
+      '--claimed-override',
+      'r',
+    ]);
+    assert.equal(both.code, 0, both.stderr);
+    assert.doesNotMatch(both.stdout, /skipped/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+for (const [key, before, after] of [
+  ['spendYesCash', '150', '200'],
+  ['spendYesClaude', '150', '200'],
+  ['spendYesOn', '2026-11-29', '2026-11-30'],
+]) {
+  test(`edit-plan refuses --body adding, changing or dropping ${key}`, () => {
+    const stamped = (value) =>
+      READY_BODY.replace('stage: specced', `stage: specced\n${key}: ${value}`);
+    for (const [original, replacement] of [
+      [READY_BODY, stamped(before)],
+      [stamped(before), stamped(after)],
+      [stamped(before), READY_BODY],
+    ]) {
+      const repo = makeIsolatedRepo({ body: original });
+      try {
+        const baseSha = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
+        const bodyFile = join(repo.dir, '.scratch-body.md');
+        writeFileSync(bodyFile, replacement);
+        const res = runEdit(repo, [
+          '--body',
+          bodyFile,
+          '--base-sha',
+          baseSha,
+          '--allow-frontmatter-drop',
+        ]);
+        assert.notEqual(res.status, 0, res.stdout);
+        assert.match(res.stderr, /node scripts\/stamp-spend-yes\.mjs/);
+      } finally {
+        repo.cleanup();
+      }
+    }
+  });
+}
+
+test('edit-plan refuses --set spendYesClaude', () => {
+  const repo = makeIsolatedRepo({ body: READY_BODY });
+  try {
+    const res = runEdit(repo, ['--set', 'spendYesClaude=150']);
+    assert.notEqual(res.status, 0, res.stdout);
+    assert.match(res.stderr, /node scripts\/stamp-spend-yes\.mjs/);
   } finally {
     repo.cleanup();
   }

@@ -89,6 +89,18 @@ disk changes. A unit of work whose SCOPE is known in advance to need one of the 
 cut dense instead, by the same tool, so the sparse default never forces an awkward workaround on the
 work that genuinely needs the full tree.
 
+**Update in place.** From the worktree root, run `node scripts/cut-worktree.mjs --update --dir <worktree>`, passing the exact root of
+a linked checkout on a `worktree-*` branch. The tool refuses an in-progress merge, rebase,
+cherry-pick or revert before fetching. It fetches origin, merges `origin/master` without rebasing
+and refreshes the managed sparse cone from the resulting HEAD, even when the branch was already
+up to date. Dense and widened worktrees still merge, and unmanaged sparse cones keep their paths.
+
+Git leaves a conflicted merge in progress. Resolve it, commit the merge and rerun the same command
+to refresh the cone. If the merge succeeds and the refresh fails, the tool reports that HEAD
+advanced. Fix the refresh error and rerun the command. With master already merged, the retry
+refreshes the cone without creating a duplicate merge commit. Raw Git remains available as an
+escape hatch.
+
 **Widen in place, never re-cut.** When a sparse tree turns out to need one of the excluded areas
 after all — a rebase brings in a change under it, or a check the tree is running turns out to read
 it — the fix is a single, idempotent widen command that materializes everything, never a fresh cut
@@ -142,6 +154,45 @@ once per tree, and is paid only by work whose change can reach that check.
 
 With the large-repository mode described below turned on, each tree runs its own file-system-watcher
 daemon; one daemon per live tree is normal, not a leaked process, and a forced tree removal stops it.
+
+## Heartbeat re-cut
+
+A recurring plan whose tree is never torn down leaves a spent tree on its branch, and the next cut
+of that branch finds it. The cut replaces a same-branch tree itself only when every one of these
+holds: the cut holds the plan claim; the tree has a readable root `.owner` whose claims do not
+match any claim this cut holds (a tree made under the claim the cut already holds is that claim's
+own tree, to be used rather than re-cut); its tip is already in freshly fetched origin master (or,
+under `--adopt`, in the freshly fetched adopt source); the live origin branch is absent or its tip
+is an ancestor of one of those; and there are no uncommitted or untracked files except the root
+`.owner`. A missing or unreadable `.owner` refuses, including the window before another cut writes
+it.
+
+Ignored files refuse replacement too, unless they are regenerable. The generic regenerable set is:
+the root `.owner`; the hook-installer shims under `.husky/_/`; the review resume cache under
+`.scratch/gpt-review/` and the plan-store fingerprint cache under `.scratch/plan-store/`; a
+`.scratch/cloud-land-<id>.md` hand-off copy already pushed to the plans ref; `test-results/`,
+`node_modules/`, `__pycache__/`, `.pytest_cache/`, `.next/` and `.turbo/` directories at any depth;
+and `next-env.d.ts` and `*.tsbuildinfo` files at any depth. Directory patterns allow directories and
+their contents, never a same-named plain file; file patterns allow only files. Everything else
+ignored, every other `.scratch/` path included, stays protected, and the refusal names the first
+three offending paths.
+
+A project adds its own regenerable paths, and a check that decides when one of its ignored files is
+a disposable cache (for example, a local copy whose exact bytes a committed pointer records as
+uploaded), through the module `coord.config.json` `worktreeReplaceRulesModule` names. It exports
+`regenerableIgnoredDirectories` and `regenerableIgnoredFiles` (arrays of regular expressions over
+repo-relative paths, without the `g` or `y` flag) and `isDisposableCache(root, path)`. With the key null, only the generic set
+applies and no ignored file counts as cache. A configured module that fails to load, or lacks one of
+the three exports, stops the cut naming the key rather than falling back.
+
+An unregistered leftover directory at the target is inspected the same way before it is reclaimed:
+only regenerable paths, disposable cache, a stale root `.git` file and empty directories are
+allowed. The walk treats links as leaves and stops after three offending paths. Any failure before a
+successful tree add hands back only the claims this cut acquired.
+
+When the cut refuses, it names `--adopt` for unlanded work on the origin branch, or manual removal.
+For manual removal, confirm the tree holds nothing unlanded, then from the main checkout run
+`git worktree remove --force <path>`, then `git worktree prune`, and re-run the cut.
 
 ## The finishing sequence
 
@@ -290,6 +341,15 @@ loudly, never touches a lock that is being rewritten, sweeps every linked tree's
 the shared checkout, and never clears the shared checkout's own index lock — a wedge there is the
 job of the one recovery path, `node scripts/heal-main.mjs`.
 
+Liveness is proven, not assumed. The helper asks a process probe for every git process in scope,
+with its start time. A probe that fails or times out spares the lock. A lock that carries bytes, or
+any git lock that is not an index lock (a ref lock, `HEAD.lock`, `AUTO_MERGE.lock`, the
+maintenance lock), is spared until it has been idle 20 minutes; past that, it is removed only when
+no git process started at or before its last write, because a process that started later cannot own
+it. An empty index lock whose probe failed is the one lock removed on age alone, at 20 minutes. Git
+locks other than a tree's own index lock are swept by `node scripts/heal-main.mjs`, through the same
+check.
+
 A hand-rolled `rm` of a lock under a tree's admin directory is **denied at the tool layer** (see
 [`hooks.md`](hooks.md)), for two reasons. A blind delete also removes a live lock. And a hand-rolled
 command can never match a permission allow-list entry the way the sanctioned helper does, so an
@@ -318,34 +378,39 @@ short tool-call timeout leaves the same half-written state.
 
 **The rules:**
 
-- **Installs on the shared checkout go through one wrapper:** resolve the root, acquire the install
-  mutex, heal torn entries, install, verify, release. Never a bare install there. Installs inside a
-  tree stay lock-free on purpose — each tree has its own dependency directory, so there is nothing to
-  contend over. Give installs a long tool-call timeout (ten minutes or more); a short default is
-  itself a source of tears.
+- **Installs on the shared checkout go through one wrapper:** derive the root, take the install
+  lock, heal torn entries, install, verify, close the lock. Never a bare install there. Installs
+  inside a tree stay lock-free on purpose — each tree has its own dependency directory, so there is
+  nothing to contend over. Give installs a long tool-call timeout (ten minutes or more); a short
+  default is itself a source of tears.
 - **A single-holder write mutex, not the test queue.** The test queue is a multi-holder FIFO
   semaphore: it caps a CPU herd but does not exclude, so wrapping an install in it would still admit
-  two concurrent installs into one tree. The install lock is its own lock family over the shared
-  exclusive-create primitive, `node scripts/coord/install-lock.mjs`, with the verbs `acquire`,
-  `release --token <t>`, and the read-only `status` and `path`.
-- **Keyed by install root, anchored to the script's own directory.** The lock file name embeds a
-  hash of the resolved root, so a tree's install never contends with the shared checkout's. Which
-  repository's lock directory is the rendezvous is decided from the script's own location, never
-  the current working directory: for a root that no longer exists (a teardown releasing a tree it
-  just deleted), the working directory may be a different clone — where release silently no-ops and
-  status reports "free" while a lock is held — or may be the deleted root itself. The regression test
-  resolves the same missing root from inside and outside the repository and asserts one path; tests
-  run only from inside are exactly where the right and wrong answers coincide.
-- **Token ownership, age staleness, fail-open.** `acquire` prints an opaque token and `release`
-  unlinks only on a match, so a waiter that timed out — and never held the lock — cannot release the
-  install that is running. The staleness ceiling must exceed the worst-case runtime of the thing it
-  guards, or a waiter reaps a live holder. A queue-wait timeout is not a failure: the install runs
-  anyway, unserialized, with a loud warning. Queue machinery must never wedge the work it guards.
+  two concurrent installs into one tree.
+- **The lock is a name the operating system owns, not a file.** The wrapper listens on a named pipe
+  (Windows) or an abstract socket (Linux) whose name embeds a hash of the install root. A second
+  holder is refused the name, so it queues, asking the holder who it is and polling until the name
+  is free. The OS frees the name the instant the holder dies, even on a hard kill (measured: about
+  70 ms on Windows, 40 ms on Linux). So there is no lock file, no age reaper, no ownership token and
+  no environment override, and nothing can strand the lock or reap a live holder. A platform with no
+  such name (macOS) proceeds unserialized with the heal skipped. The earlier file-based lock and its
+  command line were deleted.
+- **Keyed by install root, and the root comes from the script, not the working directory.** The root
+  is the git checkout the wrapper's own file lives in, so a tree's install never contends with the
+  shared checkout's, and a caller in the wrong directory cannot lock the wrong tree. There is no
+  root flag.
+- **Fail-open.** A wait that outlasts its bound (now only ever behind a live, slow holder) is not a
+  failure: the install runs anyway, unserialized, with a loud warning and no heal. Queue machinery
+  must never wedge the work it guards.
 - **Heal only while holding the lock.** A wait timeout is positive evidence that a rival install is
   live; healing without exclusivity would delete the rival's in-flight entry and cause the very
   corruption it is fixing. A timeout skips the heal (loudly) and still installs; a heal that throws
-  never blocks the install. A killed install needs no special handling: the next wrapped install
-  heals before it installs.
+  never blocks the install.
+- **A signal kills the tree, then waits, then exits.** On an interrupt the wrapper kills the package
+  manager's whole process tree and waits, bounded, for it to be confirmed dead before it exits; only
+  the exit frees the lock, so a rival cannot start writing while a killed install is still flushing.
+  On Windows the tree kill already ends everything, so the wait returns at once (a wait that watched
+  only the command-shim wrapper would be a placebo). Whatever a hard kill still leaves torn, the next
+  wrapped install heals before it installs.
 - **The healer's predicate is structural, not name-based.** A store entry's directory name is not a
   reliable package name (long names are truncated to a hash). What holds: each entry links every
   _other_ dependency and keeps exactly its _own_ package as a real directory. Corrupt means that real
@@ -353,19 +418,17 @@ short tool-call timeout leaves the same half-written state.
   alone, because under-healing is recoverable and deleting a good tree is not.
 - **Verify after install, retry once, and never exit 0 torn.** A successful install exit is not
   proof of a healthy store. The wrapper re-scans the store and the shim directory, heals and
-  reinstalls once on a failure, and exits non-zero if the store is still torn. The retry is skipped
-  once the lock has been held close to its staleness ceiling, since a retry running into that window
-  invites a waiter to reap the lock mid-write. Every heal and verification appends a line to a heal
-  journal — read that journal first when a tear recurs.
-- **A blank flag value is rejected, not coerced.** `Number('')` is `0`, which a "finite and
-  non-negative" check accepts, so an empty staleness flag used to mean a zero-minute ceiling that
-  reaps every live lock instantly.
+  reinstalls once on a failure, and exits non-zero if the store is still torn. Every heal and
+  verification appends a line to a heal journal — read that journal first when a tear recurs. Since
+  plan 6579 every finished non-dry run writes one record (`kind` `heal`, `run` for a verified clean
+  run, or `unverified` for a failed or unlocked run), so a clean run is evidence too.
 
 **The reader side takes no lock.** A gate about to call a shim first checks that it exists
-(`node scripts/ensure-bin-shims.mjs`, behind a zero-cost shell fast path). On a miss it consults the
-install lock read-only: a held lock means a live install, so it waits that out and re-probes, and
-only a shim missing with no install running is reported, with the one-line heal. A reader-writer
-lock would add machinery to the hottest gate path for no case the read-only probe misses.
+(`node scripts/coord/ensure-bin-shims.mjs`, behind a zero-cost shell fast path; today only the
+print-only frontend lint push step calls it). On a miss it does not consult the install lock: it
+re-probes a few times with short backoff to absorb an install already rewriting the shims, and only
+a shim still missing is reported, with the one-line heal. A reader-writer lock would add machinery to
+the hottest gate path for no case the probe misses.
 
 **Two root-cause lessons worth keeping.** First, a teardown that force-removes a tree containing a
 **directory junction** into the shared dependency directory can delete the shared files _through_
@@ -422,7 +485,9 @@ scheduled plain `gc` through the guard fixes that, and an ad-hoc guarded `gc` is
 Tool-call timeouts kill git mid-flight. The rules below make those kills harmless rather than trying
 to make them rare.
 
-- **One fixed invocation contract, never a per-job choice.** Read the environment table in the [invocation contract](../../coord/skills/done-worktree/SKILL.md#the-invocation-shape-is-fixed--never-choose-a-timeout-per-session) for local backgrounding, cloud foreground execution and dispatched-helper minimums. A land takes no `timeout` prefix: it arms its own deadline from `land.localTimeoutSeconds` and halts with a typed `LAND_TIMEOUT` seam, with a backstop watchdog that ends its process tree (plan 5397). Keep helpers foreground-only. A killed push is dead; verify it before retrying. A killed land is re-invoked bare after checking its result JSON.
+- **One fixed invocation contract, never a per-job choice.** Read the environment table in the [invocation contract](../../coord/skills/done-worktree/SKILL.md#the-invocation-shape-is-fixed--never-choose-a-timeout-per-session) for local and cloud foreground execution and dispatched-helper minimums.
+  A land takes no `timeout` prefix. It arms its own deadline from `land.localTimeoutSeconds` and halts with a typed `LAND_TIMEOUT` seam, with a backstop watchdog that ends its process tree (plan 5397).
+  Keep helpers foreground-only. A killed push is dead; verify it before retrying. A killed land is re-invoked bare after checking its result JSON.
 - **Keep the whole land log.** The canonical local land invocation writes the full run to `.scratch/land-<slug>.log`, because the machine-readable seam state a halt prints sits above any short live tail
   view.
 - **Locks renew while the land runs.** A tree lock has a hold ceiling after which it is reaped as
@@ -500,7 +565,7 @@ rule exists for is sessions watching a silent push through a short tool timeout,
   unstage a peer's work. A retry loop that treats this as "commit failed" spins its whole budget.
 - **A push never fails on a test.** A red prints the test, the file and two choices (fix it now, or
   file a work item for the periodic full run to own), and the push completes; files the wall cut off
-  print as "not run, assumed green". Only a merge conflict or a data or routing guard refuses a push.
+  print as "not run, assumed green". Only a merge conflict or a blocking row of the push table refuses a push.
 
 ## What this costs
 

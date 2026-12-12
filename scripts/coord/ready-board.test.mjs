@@ -1,11 +1,17 @@
 // scripts/ready-board.test.mjs (plan 2524)
 //
-// Every case runs against INJECTED oracle/stamp/claim inputs — no live git, no oracle spawn, no
-// clock. That is the whole point of extracting this out of the `/cloud-eligibility` heredoc: the
+// Cases use injected oracle/stamp/claim inputs. The store warning also reads Git config from
+// a throwaway repo. That is the whole point of extracting this out of the `/cloud-eligibility` heredoc: the
 // classification rules that were hand-patched three times in production are now pinned here.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { cleanGitEnv } from '../test-helpers/clean-git-env.mjs';
 import { dispWidth } from './box-table.mjs';
+import { scrubGitRepoSelectors } from './child-env.mjs';
 import { readPlanStamps } from './read-plan-stamps.mjs';
 import {
   idOf,
@@ -28,11 +34,17 @@ import {
   originHeaderLine,
   fuseBrowserTier,
   gatherOracleRuns,
+  loadBoardInputs,
+  storeWarningLine,
+  keptPacksLine,
+  main,
   batchSlugByMember,
   landOnlyRows,
   renderLandOnly,
   loadLandOnlyPlans,
 } from './ready-board.mjs';
+
+scrubGitRepoSelectors();
 
 const stamp = (o = {}) => ({
   stage: 'specced',
@@ -1027,8 +1039,8 @@ test('renderReadyBoard (finding D): the (browser) legend names the live check an
   );
   assert.match(
     out,
-    /the project's fleet log has the dated history/,
-    'the dated log stays as background',
+    /the live checks are the trigger-body sync tool in dry-run mode and a live read of the routine/,
+    'the legend names only the live checks',
   );
 });
 
@@ -1091,9 +1103,9 @@ test('priority: Prio column renders ⚡ / blank / ↓ for high / medium / low, a
 
   const out = renderReadyBoard(board);
   // Data rows are every '│'-led line between the header separator and the bottom border.
-  const rowLines = out.split('\n').filter((l, i, all) => l.startsWith('│') && i >= 4);
+  const rowLines = out.split('\n').filter((l) => /^│\s+\d+\s+│/.test(l));
   assert.equal(rowLines.length, 4);
-  // split('│') on '│ Plan │ Title │ Lane │ Prio │ Cloud │' → ['', Plan, Title, Lane, Prio, Cloud, ''].
+  // The leading border gives an empty first cell, so Prio is at index 4.
   const prioCell = (line) => line.split('│')[4].trim();
   assert.equal(prioCell(rowLines[0]), '⚡', 'high (10)');
   assert.equal(prioCell(rowLines[1]), '', 'medium (20)');
@@ -1115,91 +1127,204 @@ test('priority: box alignment holds with a low-priority (↓) row present', () =
   assert.equal(widths.size, 1, `box not aligned with a ↓ row present: widths ${[...widths]}`);
 });
 
-// ── review fix round (2943+2944, F9): 2943's acceptance says `/ready-plans` shows the evidence
-// ── column — `evidence` already reaches STAMP_KEYS (read-plan-stamps.mjs) but never reached this
-// ── board's row shape or its rendered table. Derived exactly like `fullEnv` (a plain stamps[id]
-// ── lookup, null when unstamped) and rendered as its own column, mirroring the Prio column's
-// ── blank-for-unset convention.
-
-test('5250: ready plans display approvalGates when declared, including ordered multi-gate lists', () => {
+// Plan 6988 reverses the plan 2943 F9 and plan 5250 columns while retaining both row fields.
+test('6988: approvalGates stays on rows and is hidden from the board', () => {
   const board = buildBoard({
     claude: {
-      eligible: [{ slug: '4610-SOL-DQ-dk-shared-duty-rota-pooled-akut-cover' }],
-      excluded: [
-        { slug: '5230-SOL-DQ-no-home-visit', exclude: 'cloud', reason: 'local step remains' },
-        { slug: '30-DQ-no-gates', exclude: 'cloud', reason: 'local only' },
+      eligible: [
+        { slug: '4610-DQ-cards' },
+        { slug: '5230-DQ-multi-gate' },
+        { slug: '30-DQ-unstamped' },
       ],
     },
     stamps: {
       4610: readPlanStamps('---\nexecModel: sol\napprovalGates: [cards]\n---\n'),
       5230: readPlanStamps('---\nexecModel: sol\napprovalGates: [holdout, apply]\n---\n'),
-      30: stamp(),
     },
   });
   assert.equal(board.rows.find((r) => r.id === '4610').approvalGates, '[cards]');
+  assert.equal(board.rows.find((r) => r.id === '5230').approvalGates, '[holdout, apply]');
   assert.equal(board.rows.find((r) => r.id === '30').approvalGates, null);
-  const out = renderReadyBoard(board);
-  assert.match(out, /approvalGates/);
-  const cells = (id) =>
-    out
-      .split('\n')
-      .find((l) => l.startsWith('│') && l.split('│')[1].trim() === id)
-      .split('│');
-  assert.equal(cells('4610')[7].trim(), '[cards]');
-  assert.equal(cells('5230')[7].trim(), '[holdout, apply]');
-  assert.equal(cells('30')[7].trim(), '');
-  const box = out.split('\n').filter((l) => /^[┌│├└]/.test(l));
-  assert.equal(new Set(box.map((l) => dispWidth(l))).size, 1);
-  assert.doesNotMatch(
-    renderReadyBoard(buildBoard({ claude: { eligible: [{ slug: '30-DQ-no-gates' }] } })),
-    /approvalGates/,
+  assert.doesNotMatch(renderReadyBoard(board), /approvalGates|\[cards\]|\[holdout, apply\]/);
+});
+
+test('6988: evidence stays on rows and both columns are hidden when stamped together', () => {
+  const board = buildBoard({
+    claude: { eligible: [{ slug: '10-DQ-a' }, { slug: '20-DQ-b' }] },
+    stamps: { 10: stamp({ evidence: 'latent', approvalGates: '[cards]' }) },
+  });
+  assert.equal(board.rows[0].evidence, 'latent');
+  assert.equal(board.rows[0].approvalGates, '[cards]');
+  assert.equal(board.rows[1].evidence, null);
+  assert.equal(board.rows[1].approvalGates, null);
+  assert.doesNotMatch(renderReadyBoard(board), /Evidence|approvalGates|latent|\[cards\]/);
+});
+
+test('6988: an evidence-only stamp is kept on the row and hidden from the board', () => {
+  const board = buildBoard({
+    claude: { eligible: [{ slug: '10-DQ-a' }] },
+    stamps: { 10: stamp({ evidence: 'observed-wave' }) },
+  });
+  assert.equal(board.rows[0].evidence, 'observed-wave');
+  assert.doesNotMatch(renderReadyBoard(board), /Evidence|observed-wave/);
+});
+
+test('7062: an unstamped row has all seven columns and a blank Epic cell', () => {
+  const board = buildBoard({ claude: { eligible: [{ slug: '30-DQ-c' }] } });
+  const lines = renderReadyBoard(board).split('\n');
+  assert.match(lines[1], /^┌/);
+  assert.deepEqual(
+    lines[2]
+      .split('│')
+      .slice(1, -1)
+      .map((cell) => cell.trim()),
+    ['Plan', 'Title', 'Lane', 'Prio', 'Epic', 'Cloud', 'Cost'],
   );
+  assert.equal(lines[4].split('│')[5].trim(), '');
+  assert.doesNotMatch(lines[4], /null/);
 });
 
-test('F9: evidence is derived onto the row exactly like fullEnv — a plain stamps[id] lookup, null when unstamped', () => {
-  const board = buildBoard({
-    claude: { eligible: [{ slug: '10-DQ-a' }, { slug: '20-DQ-b' }], excluded: [] },
-    stamps: { 10: stamp({ evidence: 'observed-wave' }), 20: stamp() },
-  });
-  assert.equal(board.rows.find((r) => r.id === '10').evidence, 'observed-wave');
-  assert.equal(board.rows.find((r) => r.id === '20').evidence, null, 'unstamped reads null');
-});
-
-test('F9: renderReadyBoard shows an Evidence column, box alignment holds with a stamped row present', () => {
-  const board = buildBoard({
-    claude: { eligible: [{ slug: '10-DQ-a' }, { slug: '20-DQ-b' }], excluded: [] },
-    stamps: { 10: stamp({ evidence: 'latent' }), 20: stamp() },
-  });
-  const out = renderReadyBoard(board);
-  assert.match(out, /Evidence/, 'the column header is present');
-  assert.match(out, /latent/, 'a stamped row renders its evidence class');
-  const box = out.split('\n').filter((l) => /^[┌│├└]/.test(l));
-  const widths = new Set(box.map((l) => dispWidth(l)));
+test('7062: an empty board keeps its count and empty message', () => {
   assert.equal(
-    widths.size,
-    1,
-    `box not aligned with an Evidence column present: widths ${[...widths]}`,
+    renderReadyBoard(buildBoard({})),
+    'Ready plans: 0 (claude 0 · sol 0) — 0 takeable by a cloud drain now.\n(ready/ is empty.)',
   );
 });
 
-test('F9: an unstamped row renders a BLANK Evidence cell, not the literal string "null"', () => {
+test('7062: one box shows epic order, board counts, and footnotes', () => {
   const board = buildBoard({
-    claude: { eligible: [{ slug: '30-DQ-c' }], excluded: [] },
-    stamps: { 30: stamp() },
+    claude: {
+      eligible: [
+        { slug: '11-DQ-b-step-one' },
+        { slug: '12-DQ-b-no-step' },
+        { slug: '21-DQ-a' },
+        { slug: '32-DQ-no-epic-key' },
+        { slug: '33-DQ-invalid-epic-key' },
+        { slug: '31-DQ-epic-none' },
+      ],
+      excluded: [
+        {
+          slug: '10-DQ-b-step-two-with-a-much-wider-title',
+          exclude: 'operator',
+          reason: 'one hold',
+        },
+      ],
+    },
+    stamps: {
+      10: stamp({ priority: 'high', cloudRepos: 'hobby-main' }),
+      31: stamp({ execModel: 'sol' }),
+      33: stamp({ priority: 'high' }),
+    },
+    // loadBoardInputs normalizes the three stand-alone cases before buildBoard sees them.
+    epics: {
+      10: { epic: 'b-epic', epicStep: 2 },
+      11: { epic: 'b-epic', epicStep: 1 },
+      12: { epic: 'b-epic', epicStep: null },
+      21: { epic: 'a-epic', epicStep: 1 },
+      31: { epic: null, epicStep: null },
+      33: { epic: null, epicStep: null },
+    },
   });
-  const out = renderReadyBoard(board);
-  assert.doesNotMatch(out, /null/);
-  // Evidence is the LAST cell (['Plan','Title','Lane','Prio','Cloud','Evidence']) — split('│')
-  // yields ['', Plan, Title, Lane, Prio, Cloud, Evidence, ''], so index 6 is the Evidence cell.
-  const rowLine = out.split('\n').find((l) => l.startsWith('│') && /30/.test(l));
-  assert.ok(rowLine, 'the data row is present');
-  assert.equal(rowLine.split('│')[6].trim(), '', 'blank, not "null"');
+  const lines = renderReadyBoard(board).split('\n');
+  assert.deepEqual(
+    board.rows.map((r) => r.id),
+    ['10', '33', '11', '12', '21', '32', '31'],
+  );
+  assert.equal(Object.hasOwn(board, 'groups'), false);
+  assert.equal(Object.hasOwn(board, 'epicFiles'), false);
+
+  const rows = lines.filter((line) => /^│\s+\d+\s+│/.test(line)).map((line) => line.split('│'));
+  assert.deepEqual(
+    rows.map((cells) => cells[1].trim()),
+    ['21', '11', '10', '12', '33', '32', '31'],
+  );
+  assert.deepEqual(
+    rows.map((cells) => cells[5].trim()),
+    ['a-epic · 1', 'b-epic · 1', 'b-epic · 2', 'b-epic', '', '', ''],
+  );
+  assert.deepEqual(
+    lines.filter((line) => !/^[┌│├└]/.test(line)),
+    [
+      'Ready plans: 7 (claude 6 · sol 1) — 6 takeable by a cloud drain now.',
+      '⛔ operator-gated (10) — one hold',
+      '(+repo) = the drain must clone that extra repo beside vetapp before working the plan. ' +
+        'Not a block while its credential is provisioned — a drain that lacks one skips the plan.',
+    ],
+  );
+  assert.match(lines[1], /^┌/);
+  assert.match(lines.at(-3), /^└/);
+  const box = lines.filter((line) => /^[┌│├└]/.test(line));
+  assert.equal(new Set(box.map(dispWidth)).size, 1);
+  assert.equal(lines.filter((line) => line.startsWith('┌')).length, 1);
+});
+
+test('7062: a long Epic cell aligns and a step without an epic sorts as stand-alone', () => {
+  const board = buildBoard({
+    claude: { eligible: ['10', '20', '30', '40', '50'].map((id) => ({ slug: id + '-DQ-a' })) },
+    stamps: { 50: stamp({ priority: 'high' }) },
+    epics: {
+      10: { epic: null, epicStep: 2 },
+      20: { epic: 'new-country-readiness' },
+      30: { epic: 'new-country-readiness', epicStep: 12 },
+      50: { epic: 'new-country-readiness' },
+    },
+  });
+  const box = renderReadyBoard(board)
+    .split('\n')
+    .filter((line) => /^[┌│├└]/.test(line));
+  const rows = box.slice(3, -1).map((line) => line.split('│'));
+  assert.deepEqual(
+    rows.map((cells) => [cells[1].trim(), cells[5].trim()]),
+    [
+      ['30', 'new-country-readiness · 12'],
+      ['50', 'new-country-readiness'],
+      ['20', 'new-country-readiness'],
+      ['10', ''],
+      ['40', ''],
+    ],
+  );
+  assert.equal(new Set(box.map(dispWidth)).size, 1);
+});
+
+// Plan 7062 removed the two title-read tests because the board no longer reads epic files.
+test('7062: loadBoardInputs reads epic keys in the stamp walk', () => {
+  const dir = 'docs/superpowers/plans/ready';
+  const bodies = new Map([
+    [`${dir}/7001-Infra-a.md`, 'epic: a-epic\nepicStep: 2'],
+    [`${dir}/7002-Infra-none.md`, 'epic: none'],
+    [`${dir}/7003-Infra-absent.md`, 'execModel: sol'],
+    [`${dir}/7004-Infra-invalid.md`, 'epic: Not A Slug\nepicStep: zero'],
+  ]);
+  const reads = [];
+  const policySha = 'a'.repeat(40);
+  const repoRoot = 'C:/fake';
+  const inputs = loadBoardInputs({
+    repoRoot,
+    readSnapshot: () => ({ policySha }),
+    ioOf: () => ({
+      exists: () => true,
+      list: (folder) => [...bodies.keys()].filter((path) => path.startsWith(folder + '/')),
+      read: (path) => {
+        reads.push(path);
+        return `---\n${bodies.get(path)}\n---\n# Fixture\n`;
+      },
+      prefetch: () => {},
+    }),
+  });
+  assert.deepEqual(Object.keys(inputs), ['stamps', 'snapshot', 'epics']);
+  assert.deepEqual(reads.sort(), [...bodies.keys()].sort());
+  assert.deepEqual(inputs.epics, {
+    7001: { epic: 'a-epic', epicStep: 2 },
+    7002: { epic: null, epicStep: null },
+    7003: { epic: null, epicStep: null },
+    7004: { epic: null, epicStep: null },
+  });
 });
 
 // plan 3955: /ready-plans grows a Cost column — the plan's own 💰 Cost forecast banner
 // (queue-drain.mjs's `parseCost`), split into the Cash/Claude axes plan 3748 already defined.
 // Cost is a property of the PLAN, not of its takeable-ness, so it rides eligible, excluded,
-// and browser-promoted rows alike (mirroring the F9 Evidence tests above).
+// and browser-promoted rows alike.
 
 test('3955: a split-banner cost renders "Cash $X · Claude $Y" on one line', () => {
   const board = buildBoard({
@@ -1550,40 +1675,59 @@ test('runOracle THROWS when the oracle fails without parseable JSON — no false
 // revisions, per note 2) — pinned against a FAKE `runOracle`, never a real spawn.
 //
 
-test('gatherOracleRuns (plan 4551): both calls succeeding returns the one claude pool at full and browser, browserTierStatus ok', async () => {
+// plan 6316: ONE oracle run (`--board`) carries both views; the board never spawns a second one.
+test('gatherOracleRuns (plan 6316): one --board --no-heal run, its full and browser halves become the two views, browserTierStatus ok', async () => {
   const seen = [];
   const fakeRunOracle = (args) => {
     seen.push(args);
-    return Promise.resolve({ eligible: [], excluded: [], marker: args.join(' ') });
+    return Promise.resolve({
+      full: { eligible: [], excluded: [], marker: 'full' },
+      browser: { eligible: [], excluded: [], marker: 'browser' },
+    });
   };
   const result = await gatherOracleRuns({ runOracle: fakeRunOracle });
-  assert.equal(result.claude.marker, '--cloud --env full');
-  assert.equal(result.claudeBrowser.marker, '--cloud --env browser');
+  assert.equal(result.claude.marker, 'full');
+  assert.equal(result.claudeBrowser.marker, 'browser');
   assert.equal(result.browserTierStatus, 'ok');
-  assert.equal(seen.length, 2, 'exactly the two documented oracle invocations, nothing extra');
+  assert.deepEqual(seen, [['--cloud', '--board', '--no-heal']], 'exactly one oracle spawn');
   assert.ok(
     seen.every((args) => !args.includes('--lane')),
     'no --lane: the default pool IS the claude pool',
   );
 });
 
-test('gatherOracleRuns: a FULL-env oracle failure still propagates (STRICT) — an empty pool must never be indistinguishable from a crash', async () => {
-  const fakeRunOracle = (args) =>
-    args.includes('browser')
-      ? Promise.resolve({ eligible: [], excluded: [] })
-      : Promise.reject(new Error('oracle boom'));
-  await assert.rejects(() => gatherOracleRuns({ runOracle: fakeRunOracle }), /oracle boom/);
+test('gatherOracleRuns: an oracle failure still propagates (STRICT) — an empty pool must never be indistinguishable from a crash', async () => {
+  await assert.rejects(
+    () => gatherOracleRuns({ runOracle: () => Promise.reject(new Error('oracle boom')) }),
+    /oracle boom/,
+  );
 });
 
-test('gatherOracleRuns: a BROWSER-env oracle failure degrades to claudeBrowser undefined and browserTierStatus failed — never propagates, never takes the full-env run down with it', async () => {
-  const fakeRunOracle = (args) =>
-    args.includes('browser')
-      ? Promise.reject(new Error('browser oracle boom'))
-      : Promise.resolve({ eligible: [], excluded: [] });
+test('gatherOracleRuns (plan 6316): output with no full half is a real oracle failure and throws', async () => {
+  for (const out of [{}, { browser: { eligible: [] } }, { full: null }, null]) {
+    await assert.rejects(
+      () => gatherOracleRuns({ runOracle: () => Promise.resolve(out) }),
+      /printed no `full` view/,
+    );
+  }
+});
+
+test('gatherOracleRuns: a failed BROWSER half degrades to claudeBrowser undefined and browserTierStatus failed — never takes the full view down with it', async () => {
+  const fakeRunOracle = () =>
+    Promise.resolve({
+      full: { eligible: [], excluded: [] },
+      browser: null,
+      browserError: 'browser view boom',
+    });
   const result = await gatherOracleRuns({ runOracle: fakeRunOracle });
   assert.deepEqual(result.claude, { eligible: [], excluded: [] });
   assert.equal(result.claudeBrowser, undefined);
   assert.equal(result.browserTierStatus, 'failed');
+  assert.equal(result.browserError, 'browser view boom', 'the real message is kept');
+  assert.match(
+    originHeaderLine({ claude: { originSha: 'a'.repeat(40) }, ...result }),
+    /WARNING: the browser-env view failed this run \(browser view boom\); no browser-only/,
+  );
 });
 
 // review round 3 (findings a55380 / 21f627): the ONE member→batch map builder, shared by
@@ -1609,20 +1753,6 @@ test('batchSlugByMember: first listing of a double-listed member wins, ids are c
   assert.equal(batchSlugByMember({ runnableBatches: [{ slug: 'x' }] }).size, 0);
 });
 
-// plan 5291: the browser call is no longer gated on local stamps — both calls always run.
-test('gatherOracleRuns (plan 5291): both oracle calls always run, no stamps involved', async () => {
-  const seen = [];
-  const result = await gatherOracleRuns({
-    runOracle: (args) => {
-      seen.push(args);
-      return Promise.resolve({ eligible: [], excluded: [] });
-    },
-  });
-  assert.equal(seen.length, 2);
-  assert.ok(seen.some((args) => args.includes('browser')));
-  assert.equal(result.browserTierStatus, 'ok');
-});
-
 // A `fuseBrowserTier(fullRes, undefined)` round-trip: gatherOracleRuns's degrade output is
 // exactly the shape fuseBrowserTier's own documented "missing browser result" branch expects —
 // pinned end to end so the two pieces are proven to fit together, not just individually correct.
@@ -1631,10 +1761,240 @@ test('gatherOracleRuns + fuseBrowserTier: a browser-tier failure degrades all th
     eligible: [],
     excluded: [{ slug: '200-Infra-b', exclude: 'browser-env', reason: 'r' }],
   };
-  const fakeRunOracle = (args) =>
-    args.includes('browser') ? Promise.reject(new Error('boom')) : Promise.resolve(fullPayload);
+  const fakeRunOracle = () =>
+    Promise.resolve({ full: fullPayload, browser: null, browserError: 'boom' });
   const { claude, claudeBrowser } = await gatherOracleRuns({ runOracle: fakeRunOracle });
   assert.deepEqual(fuseBrowserTier(claude, claudeBrowser), fullPayload);
+});
+
+// plan 6316: the board loads the plan store ONCE — the stamps and the claims' phase2Complete come
+// from the one snapshot, read at the shas the checker printed.
+test('loadBoardInputs (plan 6316): one snapshot read at the printed shas feeds both the stamps and the snapshot', () => {
+  const calls = [];
+  const snapshot = { manifest: { phase2Complete: true } };
+  const io = {
+    exists: () => true,
+    list: (dir) =>
+      ['docs/superpowers/plans/ready/7001-Infra-x.md'].filter((p) => p.startsWith(dir + '/')),
+    read: () => '---\nexecModel: sol\n---\n# x\n',
+    prefetch: () => {},
+  };
+  const out = loadBoardInputs({
+    sha: 'a'.repeat(40),
+    planSha: 'b'.repeat(40),
+    repoRoot: 'C:/fake',
+    readSnapshot: (root, opts) => {
+      calls.push([root, opts]);
+      return snapshot;
+    },
+    ioOf: (root, snap) => {
+      assert.equal(snap, snapshot);
+      return io;
+    },
+  });
+  assert.deepEqual(calls, [['C:/fake', { plansSha: 'b'.repeat(40), policyRef: 'a'.repeat(40) }]]);
+  assert.equal(out.snapshot, snapshot);
+  assert.equal(out.stamps['7001']?.folder, 'ready');
+  assert.equal(out.stamps['7001']?.execModel, 'sol');
+});
+
+test('loadBoardInputs (plan 6316): a failed store load fails as loudly as unreadable stamps', () => {
+  assert.throws(
+    () =>
+      loadBoardInputs({
+        repoRoot: 'C:/fake',
+        readSnapshot: () => {
+          throw new Error('store gone');
+        },
+      }),
+    /could not read the plan stamps[\s\S]*store gone/,
+  );
+});
+
+test('the board warns at 51 counted packs or 28 sampled loose objects with default limits', () => {
+  const counts = { packs: 50, kept: 14, loose: 321, loose17: 27 };
+  assert.equal(storeWarningLine(counts), null);
+  const packs = storeWarningLine({ ...counts, packs: 51 });
+  assert.match(packs, /51 packs, 14 more kept by \.keep files, about 321 loose objects/);
+  assert.match(packs, /pack limit 50.*next git command that writes/);
+  assert.match(packs, /node scripts\/git-maintenance-guard\.mjs run -- git gc/);
+  const loose = storeWarningLine({ ...counts, loose17: 28 });
+  assert.match(loose, /loose limit 27 in objects\/17\/ \(28 entries at gc.auto=6700\)/);
+  assert.doesNotMatch(loose, /pack limit/);
+});
+
+test('the board reports the maintenance lock at any size, independently of the threshold warning', () => {
+  const maintenanceLockTime = new Date('2026-11-29T10:08:00Z');
+  const lock = /objects\/maintenance\.lock since 2026-11-29T10:08:00\.000Z.*no other self-tidy/;
+  const healthy = storeWarningLine({ packs: 1, loose17: 0, maintenanceLockTime });
+  assert.match(healthy, lock);
+  assert.doesNotMatch(healthy, /has regrown/);
+  const overdue = storeWarningLine({ packs: 51, loose17: 0, maintenanceLockTime });
+  const lines = overdue.split('\n');
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /has regrown.*after the lock clears/);
+  assert.match(lines[1], lock);
+});
+
+test('6964: the kept-packs line names the count and limits cleanup to local fetch locks', () => {
+  assert.equal(keptPacksLine({ kept: 0 }), null);
+  assert.equal(keptPacksLine({ kept: '14' }), null);
+  assert.equal(keptPacksLine({ kept: NaN }), null);
+  const line = keptPacksLine({ kept: 14 });
+  assert.match(line, /14 packs carry a \.keep file/);
+  assert.match(line, /node scripts\/heal-main\.mjs --dry to list fetch locks from this computer/);
+});
+
+function storeFixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'ready-board-gc-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const globalConfig = join(root, 'global.config');
+  writeFileSync(globalConfig, '');
+  const env = {
+    ...cleanGitEnv(),
+    GIT_CONFIG_GLOBAL: globalConfig,
+    GIT_CONFIG_NOSYSTEM: '1',
+  };
+  // Git init/config are local temp-repo commands. Allow headroom for plan 6958's 10.7 s Windows hook measurement.
+  const git = (...args) =>
+    execFileSync('git', ['-C', root, '-c', 'maintenance.auto=false', ...args], {
+      env,
+      timeout: 30000,
+    });
+  git('init', '--quiet');
+  const objects = join(root, '.git', 'objects');
+  const packDir = join(objects, 'pack');
+  for (let i = 0; i < 64; i++) {
+    writeFileSync(join(packDir, `pack-${i}.pack`), '');
+    if (i < 14) writeFileSync(join(packDir, `pack-${i}.keep`), '');
+  }
+  const looseDir = join(objects, '17');
+  mkdirSync(looseDir);
+  for (let i = 0; i < 27; i++) {
+    writeFileSync(join(looseDir, i.toString(16).padStart(38, '0')), '');
+  }
+  git('config', 'core.hooksPath', '.git/hooks');
+  writeFileSync(
+    join(root, '.git', 'hooks', 'pre-auto-gc'),
+    '#!/usr/bin/env sh\nprintf fired > hook-fired\n',
+    { mode: 0o755 },
+  );
+  const snapshot = () =>
+    readdirSync(root, { recursive: true })
+      .sort()
+      .map((path) => [path, statSync(join(root, path)).mtimeMs]);
+  const boardLines = async () => {
+    const before = snapshot();
+    const lines = [];
+    assert.equal(
+      await main({
+        gather: async () => ({}),
+        findMain: () => root,
+        loadInputs: () => ({ stamps: {} }),
+        getClaims: () => new Set(),
+        print: (line) => lines.push(line),
+        gitEnv: env,
+      }),
+      0,
+    );
+    assert.deepEqual(snapshot(), before);
+    return lines;
+  };
+  const warnings = async () => (await boardLines()).filter((line) => line.startsWith('WARNING:'));
+
+  return { git, warnings, boardLines, objects, packDir, looseDir };
+}
+
+test('6964: the board prints the kept-packs line even below the self-tidy limits', async (t) => {
+  const { boardLines, packDir } = storeFixture(t);
+  const keptLine = keptPacksLine({ kept: 14 });
+  assert.equal((await boardLines()).filter((line) => line === keptLine).length, 1);
+  for (let i = 0; i < 14; i++) rmSync(join(packDir, `pack-${i}.keep`));
+  assert.ok(!(await boardLines()).some((line) => line.includes('heal-main.mjs --dry')));
+});
+
+test('the board store check reads effective Git limits without writing or invoking its hook', async (t) => {
+  const { git, warnings, objects, packDir, looseDir } = storeFixture(t);
+  assert.deepEqual(await warnings(), []);
+  const extraPack = join(packDir, 'extra.pack');
+  writeFileSync(extraPack, '');
+  assert.match((await warnings())[0], /51 packs.*14 more kept.*pack limit 50/);
+  rmSync(extraPack);
+
+  writeFileSync(join(looseDir, 'f'.repeat(38)), '');
+  assert.match((await warnings())[0], /loose limit 27 in objects\/17\/.*28 entries/);
+  git('config', '--global', 'gc.auto', '0');
+  assert.match(
+    (await warnings())[0],
+    /default.*self-tidy is switched off \(gc.auto=0\).*register-scheduled-tasks\.ps1/,
+  );
+  git('config', 'gc.auto', '8k');
+  assert.deepEqual(await warnings(), []);
+  git('config', 'gc.autoPackLimit', '49');
+  assert.match((await warnings())[0], /pack limit 49.*next git command that writes/);
+  git('config', 'gc.autoPackLimit', '0');
+  assert.deepEqual(await warnings(), []);
+  writeFileSync(join(objects, 'maintenance.lock'), '');
+  assert.match((await warnings())[0], /objects\/maintenance\.lock since/);
+});
+
+for (const { key, expected, absent } of [
+  {
+    key: 'maintenance.auto',
+    expected: [
+      /pack limit 50/,
+      /loose limit 27/,
+      /unless automatic maintenance is off/,
+      /maintenance\.auto could not be read/,
+    ],
+    absent: /self-tidy is switched off/,
+  },
+  {
+    key: 'gc.auto',
+    expected: [/pack limit 50/],
+    absent: /loose limit|self-tidy is switched off/,
+  },
+  {
+    key: 'gc.autoPackLimit',
+    expected: [/loose limit 27/],
+    absent: /pack limit|self-tidy is switched off/,
+  },
+]) {
+  test(`an invalid ${key} preserves independent store warnings and the maintenance lock`, async (t) => {
+    const { git, warnings, objects, packDir, looseDir } = storeFixture(t);
+    writeFileSync(join(packDir, 'extra.pack'), '');
+    writeFileSync(join(looseDir, 'f'.repeat(38)), '');
+    writeFileSync(join(objects, 'maintenance.lock'), '');
+    git('config', key, 'invalid');
+    const lines = (await warnings()).join('\n');
+    assert.match(lines, /objects\/maintenance\.lock since/);
+    assert.match(lines, /has regrown/);
+    for (const pattern of expected) assert.match(lines, pattern);
+    assert.doesNotMatch(lines, absent);
+  });
+}
+
+test('the board names maintenance.auto=false when automatic maintenance is switched off', async (t) => {
+  const { git, warnings } = storeFixture(t);
+  git('config', 'gc.autoPackLimit', '49');
+  git('config', '--global', 'maintenance.auto', 'false');
+  assert.match(
+    (await warnings())[0],
+    /pack limit 49.*self-tidy is switched off \(maintenance\.auto=false\)/,
+  );
+  git('config', 'maintenance.auto', 'true');
+  assert.match((await warnings())[0], /pack limit 49.*next git command that writes/);
+});
+
+test('the board still reports a loose threshold and lock when packs are unreadable', async (t) => {
+  const { warnings, objects, packDir, looseDir } = storeFixture(t);
+  rmSync(packDir, { recursive: true });
+  writeFileSync(packDir, '');
+  writeFileSync(join(looseDir, 'f'.repeat(38)), '');
+  writeFileSync(join(objects, 'maintenance.lock'), '');
+  const lines = (await warnings()).join('\n');
+  assert.match(lines, /loose limit 27 in objects\/17\/.*28 entries/);
+  assert.match(lines, /objects\/maintenance\.lock since/);
 });
 
 test('readClaims degrades to "none known" when the claim read fails — never a misattribution', () => {
@@ -1664,36 +2024,6 @@ test('readClaims reports only HELD plans, against the repo root (plan 3756)', ()
     },
   });
   assert.match(seenDir, /vetapp/);
-});
-
-// ── plan 3619: a gate-blocked drain must not look like one that never started ──
-//
-// The acceptance criterion the whole plan turns on. On 2026-09-01 a live drain held 4 finished
-// commits behind a failing gate, and this board rendered its marker as `⛔ already-on-origin` —
-// the same cell a plan whose session died before its first commit gets. The operator read "hands
-// off, re-check after the threshold" and the stall sat 3.5h. The oracle now emits its own exclude
-// code for the state; because `shortCode` passes unmapped codes through and `cloudCell` renders the
-// code verbatim, the distinct render needs no new branch here — but it does need pinning, because
-// a future `shortCode` mapping that folded `gate-blocked` into `already-on-origin` would silently
-// restore the exact confusion this plan exists to remove.
-
-test('shortCode: gate-blocked passes through as its own code (plan 3619)', () => {
-  assert.equal(shortCode({ exclude: 'gate-blocked' }), 'gate-blocked');
-});
-
-test('cloudCell: a gate-blocked row renders DISTINCTLY from an already-on-origin row (plan 3619)', () => {
-  const gateBlocked = cloudCell({ code: 'gate-blocked' });
-  const neverStarted = cloudCell({ code: 'already-on-origin' });
-  assert.equal(gateBlocked, '⛔ gate-blocked');
-  assert.equal(neverStarted, '⛔ already-on-origin');
-  assert.notEqual(gateBlocked, neverStarted);
-});
-
-test('cloudCell: gate-blocked still yields to CLAIMED and to the env tags (plan 3619)', () => {
-  // The new code is additive — it must not disturb the existing precedence. A claimed plan reads
-  // CLAIMED whatever the oracle said, because once a session holds it the cloud verdict is moot.
-  assert.equal(cloudCell({ code: 'gate-blocked', claimed: true }), '🔒 CLAIMED');
-  assert.equal(cloudCell({ code: 'gate-blocked', fullEnv: true }), '⛔ gate-blocked (full)');
 });
 
 // ── plan 3816 fix round (review Fix 3): honest per-run snapshot provenance ────────────────────

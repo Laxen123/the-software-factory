@@ -81,7 +81,7 @@ You already run Claude Code, so this only lists what the kit needs on top of it.
 
 - Codex CLI with a ChatGPT subscription — powers `/gpt-review`, the `sol` executor lane, and
   the `codex exec` steps in batch-train, spec-pass, and pickup-plan. Without it, use
-  `/sonnet-review` instead.
+  `/claude-review` instead.
 - Playwright — used by spec-pass checks and `/audit-with-verification`.
 - Obsidian — for browsing the `wiki/` vault; the wiki works without it.
 
@@ -188,7 +188,7 @@ on the git repository of the folder you run it in, and several of them push to i
 node scripts/next-plan-id.mjs claim --category Other --slug my-first-plan --body <file>
 /pickup-plan <id>
 # ... do the work in the worktree it creates ...
-/gpt-review              # or /sonnet-review — then node scripts/record-review.mjs PASS
+/gpt-review              # or /claude-review — then node scripts/record-review.mjs PASS
 node scripts/done-worktree.mjs <slug>
 ```
 
@@ -211,7 +211,7 @@ someone who has never used claude.ai/code. In short:
      `scripts/coord/ensure-coord-reroute.mjs` uses this token to push them straight to GitHub.
      Without it, a cloud session can push an ordinary branch but can never claim or land a plan.
    - optionally the variable named by `codexAuthEnvVar` (`CODEX_LOGIN_B64` by default), only
-     for `/gpt-review`'s codex lane in the cloud. Without it, a cloud review uses `/sonnet-review`.
+     for `/gpt-review`'s codex lane in the cloud. Without it, a cloud review uses `/claude-review`.
 4. Copy the file into the environment with `node scripts/coord/sync-cloud-env.mjs --env <envId>`
    (a dry run), then the same command with `--apply`. It prints key names only, never a value.
    Never paste a token into a Claude session, and never commit it.
@@ -228,4 +228,4 @@ MIT — see `LICENSE`.
 
 ---
 
-extracted from the project at 0bae4dd2b86a3305a0e19d6b763b34cf835d689e on 2026-11-01
+extracted from the project at 05836cadbbc6ce647b1a8e64609d63862477b4af on 2026-12-12

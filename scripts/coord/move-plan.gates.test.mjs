@@ -543,45 +543,66 @@ test('move-plan: promoting a cloudExec-less plan to a NON-ready target (waiting-
   }
 });
 
-// Plan 4663: use the lint's exact, fence-aware violation at promotion.
-import { assertInheritedPremisesOk } from './move-plan.mjs';
-import { findInheritedPremisesViolations } from './lint-plan-index.mjs';
-test('4663: inherited premises are required only for ready program children', () => {
-  const body = '---\nprogram: test-program\n---\n# Child\n';
-  const basename = '050-Coord-child.md';
-  const [message] = findInheritedPremisesViolations([
-    { path: `docs/superpowers/plans/ready/${basename}`, content: body },
-  ]);
-  for (const suffix of [
-    '',
-    '\n## Inherited premises\n',
-    '\n```md\n## Inherited premises\nExample\n```\n',
-  ])
-    assert.throws(() => assertInheritedPremisesOk('ready', body + suffix, basename), { message });
-  assert.doesNotThrow(() =>
-    assertInheritedPremisesOk(
-      'ready',
-      body + '\n## Inherited premises\nVerified mechanism in scripts/tool.mjs.\n',
-      basename,
-    ),
-  );
-  assert.doesNotThrow(() => assertInheritedPremisesOk('ready', '# Standalone\n', basename));
-  for (const target of ['pending-approval', 'waiting-blocked', 'in-progress', 'archive'])
-    assert.doesNotThrow(() => assertInheritedPremisesOk(target, body, basename));
-});
-test('4663: move-plan refuses a ready child before writing', () => {
+// Plan 6860: the epic-key gate through the real CLI. The switch lives in coord.config.json, which
+// the CLI reads from the origin tip, so the fixture commits and pushes it like the seed plan.
+const withEpicKeySwitch = (repo, on) => {
+  writeFileSync(join(repo.dir, 'coord.config.json'), JSON.stringify({ requireEpicKey: on }));
+  repo.g('add', 'coord.config.json');
+  repo.g('commit', '-qm', 'plan 6860 test fixture: requireEpicKey switch');
+  repo.g('push', '-q', 'origin', 'master');
+};
+const epicKeyRun = ({ startFolder, epicLine = null, on = true }) => {
   const repo = makeIsolatedRepo({
-    startFolder: 'pending-approval',
-    body: DEFAULT_PLAN_BODY.replace('---\n', '---\nprogram: test-program\n'),
+    startFolder,
+    body:
+      epicLine === null
+        ? DEFAULT_PLAN_BODY
+        : DEFAULT_PLAN_BODY.replace('---\n', `---\n${epicLine}\n`),
   });
   try {
+    withEpicKeySwitch(repo, on);
     const before = repo.g('rev-parse', 'origin/master').trim();
     const res = runMovePlan(repo.dir, ['050', 'ready'], repo.movePlan);
-    assert.notEqual(res.code, 0);
-    assert.match(res.stderr + res.stdout, /has a `program:` tag but no `## Inherited premises`/);
-    assert.equal(repo.g('rev-parse', 'origin/master').trim(), before);
+    const after = repo.g('rev-parse', 'origin/master').trim();
+    return { res, out: res.stderr + res.stdout, wrote: after !== before };
   } finally {
     repo.cleanup();
+  }
+};
+
+test('6860 A1: epic-key refuses a keyless or malformed key from pending-approval/ and parked/, naming the fix', () => {
+  for (const startFolder of ['pending-approval', 'parked']) {
+    for (const epicLine of [null, 'epic: two words']) {
+      const { res, out, wrote } = epicKeyRun({ startFolder, epicLine });
+      assert.notEqual(res.code, 0, `${startFolder} / ${epicLine}: expected a refusal`);
+      assert.equal(wrote, false, 'a refusal writes nothing');
+      assert.match(out, /`epic:`/);
+      assert.match(out, /epic: none/);
+      assert.match(out, /a slug such as `uk-pages`/);
+      assert.match(out, /node scripts\/edit-plan\.mjs 050 --set epic=<slug>/);
+    }
+  }
+});
+
+test('6860 A1: epic: none and epic: uk-pages are admitted from pending-approval/ with no epic file present', () => {
+  for (const epicLine of ['epic: none', 'epic: uk-pages']) {
+    const { res, out } = epicKeyRun({ startFolder: 'pending-approval', epicLine });
+    assert.equal(res.code, 0, `${epicLine}: ${out}`);
+  }
+});
+
+test('6860 A1: with the switch off, a keyless plan is admitted from pending-approval/ and parked/', () => {
+  for (const startFolder of ['pending-approval', 'parked']) {
+    const { res, out } = epicKeyRun({ startFolder, on: false });
+    assert.equal(res.code, 0, `${startFolder}: ${out}`);
+  }
+});
+
+test('6860 A2: a keyless plan moves back to ready/ from in-progress/ and from the waiting lanes, switch on', () => {
+  for (const startFolder of ['in-progress', 'waiting-blocked', 'waiting-date']) {
+    const { res, out } = epicKeyRun({ startFolder });
+    assert.doesNotMatch(out, /epic-key|`epic:`/, `${startFolder}: the key was judged`);
+    assert.equal(res.code, 0, `${startFolder}: ${out}`);
   }
 });
 

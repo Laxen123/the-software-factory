@@ -12,14 +12,18 @@ import {
   applySessionCpuClass,
   getWindowsProcess,
   main as applySessionMain,
+  readHookSource,
   resolveSessionProcess,
 } from '../hooks/apply-session-cpu-class.mjs';
 import {
-  CPU_CAP_JOB_NAME,
   DEFAULT_CPU_CAP_PERCENT,
-  applyWindowsCpuCap,
+  HEAVY_CAP_JOB_NAME,
+  applyWindowsSessionPriority,
   cpuCapPercent,
+  describeHeavyCpuCap,
   findScriptsFile,
+  joinHeavyCpuCap,
+  parseJoinLine,
 } from './win-cpu-cap.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
@@ -43,37 +47,23 @@ const processLookup = (rows) => (pid) => {
   };
 };
 
-test('the named cap defaults to 90 percent and can be retuned', () => {
-  assert.equal(CPU_CAP_JOB_NAME, String.raw`Local\vetapp-heavy`);
+test('plan 6991: the heavy-run cap has its own job name and defaults to 90 percent', () => {
+  assert.equal(HEAVY_CAP_JOB_NAME, String.raw`Local\vetapp-heavy-runs`);
   assert.equal(cpuCapPercent({}), DEFAULT_CPU_CAP_PERCENT);
   assert.equal(cpuCapPercent({ VETAPP_CPU_CAP_PERCENT: '90' }), 90);
   assert.equal(cpuCapPercent({ VETAPP_CPU_CAP_PERCENT: '79.5' }), 79.5);
 });
 
-test('a tiny positive percentage clamps to the minimum valid CpuRate', () => {
-  const calls = [];
-  assert.equal(
-    applyWindowsCpuCap(TARGET, {
-      platform: 'win32',
-      env: { VETAPP_CPU_CAP_PERCENT: '0.001' },
-      runPowerShell: (args, options) => {
-        calls.push({ args, options });
-        return { status: 0, stderr: '', stdout: '3\n' };
-      },
-    }),
-    true,
-  );
-  assert.equal(calls[0].options.env.VETAPP_CPU_CAP_RATE, '1');
-});
+// ── applyWindowsSessionPriority: the hook's BelowNormal step, no job (plan 6991 Task 2.2) ──
 
-test('Windows assignment passes the target pid, shared job name, and hundredths-of-percent rate', () => {
+test('session priority passes the identity-checked target and calls no job function', () => {
   const calls = [];
-  const ok = applyWindowsCpuCap(TARGET, {
+  const ok = applyWindowsSessionPriority(TARGET, {
     platform: 'win32',
-    env: { VETAPP_CPU_CAP_PERCENT: '90' },
+    env: { VETAPP_CPU_CAP_PERCENT: '50' },
     runPowerShell: (args, options) => {
       calls.push({ args, options });
-      return { status: 0, stderr: '', stdout: '3\n' };
+      return { status: 0, stderr: '', stdout: '1\n' };
     },
   });
   assert.equal(ok, true);
@@ -84,19 +74,25 @@ test('Windows assignment passes the target pid, shared job name, and hundredths-
     '-ExecutionPolicy',
     'Bypass',
   ]);
+  const command = calls[0].args.at(-1);
+  assert.match(command, /ApplySessionPriority/);
+  assert.doesNotMatch(command, /JoinJob|SharedCap|CpuCap|CpuPolicy/);
   assert.equal(calls[0].options.env.VETAPP_CPU_CAP_TARGET_PID, '4242');
   assert.equal(calls[0].options.env.VETAPP_CPU_CAP_TARGET_IMAGE, 'claude.exe');
   assert.equal(calls[0].options.env.VETAPP_CPU_CAP_TARGET_START_TICKS, TARGET.startTimeUtcTicks);
-  assert.equal(calls[0].options.env.VETAPP_CPU_CAP_JOB_NAME, CPU_CAP_JOB_NAME);
-  assert.equal(calls[0].options.env.VETAPP_CPU_CAP_RATE, '9000');
+  assert.equal(calls[0].options.env.VETAPP_HEAVY_CAP_JOB, undefined);
+  assert.equal(calls[0].options.env.VETAPP_CPU_CAP_RATE, undefined);
   assert.match(calls[0].options.env.VETAPP_CPU_CAP_INTEROP_PATH, /windows-job-interop\.cs$/);
 });
 
-test('non-Windows and remote paths do not touch Windows symbols', () => {
+test('session priority: non-Windows and remote paths do not touch Windows symbols', () => {
   const runPowerShell = () => assert.fail('Windows process symbol must not be called');
-  assert.equal(applyWindowsCpuCap(TARGET, { platform: 'linux', env: {}, runPowerShell }), false);
   assert.equal(
-    applyWindowsCpuCap(TARGET, {
+    applyWindowsSessionPriority(TARGET, { platform: 'linux', env: {}, runPowerShell }),
+    false,
+  );
+  assert.equal(
+    applyWindowsSessionPriority(TARGET, {
       platform: 'win32',
       env: { CLAUDE_CODE_REMOTE: 'true' },
       runPowerShell,
@@ -105,60 +101,303 @@ test('non-Windows and remote paths do not touch Windows symbols', () => {
   );
 });
 
-test('VETAPP_CPU_CAP=0 skips only job assignment and still requests BelowNormal demotion', () => {
-  const calls = [];
-  assert.equal(
-    applyWindowsCpuCap(TARGET, {
-      platform: 'win32',
-      env: { VETAPP_CPU_CAP: '0' },
-      runPowerShell: (args, options) => {
-        calls.push({ args, options });
-        return { status: 0, stderr: '', stdout: '1\n' };
-      },
-    }),
-    true,
-  );
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].options.env.VETAPP_CPU_CAP_RATE, '0');
-});
-
-test('invalid configuration and refused assignment warn once and fail open', () => {
-  for (const setup of [
-    { env: { VETAPP_CPU_CAP_PERCENT: '0' }, runPowerShell: () => assert.fail('must not run') },
-    { env: {}, runPowerShell: () => ({ status: 1, stderr: 'refused' }) },
+test('session priority: results 0, -1, -2 and a PowerShell failure each give their own one warning', () => {
+  const seen = [];
+  for (const result of [
+    { status: 0, stderr: '', stdout: '0\n' },
+    { status: 0, stderr: '', stdout: '-1\n' },
+    { status: 0, stderr: '', stdout: '-2\n' },
+    { status: 1, stderr: 'Add-Type failed', stdout: '' },
   ]) {
     const warnings = [];
     assert.equal(
-      applyWindowsCpuCap(TARGET, {
+      applyWindowsSessionPriority(TARGET, {
         platform: 'win32',
-        ...setup,
+        env: {},
+        runPowerShell: () => result,
         warn: (message) => warnings.push(message),
       }),
       false,
     );
     assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /could not demote pid 4242 to BelowNormal/);
+    seen.push(warnings[0]);
+  }
+  assert.equal(new Set(seen).size, 4);
+  assert.match(seen[1], /no longer the session/);
+  assert.match(seen[3], /Add-Type failed/);
+});
+
+test('session priority: an incomplete identity warns once and starts no PowerShell', () => {
+  const warnings = [];
+  assert.equal(
+    applyWindowsSessionPriority(
+      { pid: 4242, imageName: 'claude.exe', startTimeUtcTicks: '' },
+      {
+        platform: 'win32',
+        env: {},
+        runPowerShell: () => assert.fail('must not run'),
+        warn: (message) => warnings.push(message),
+      },
+    ),
+    false,
+  );
+  assert.equal(warnings.length, 1);
+});
+
+// ── joinHeavyCpuCap: a heavy runner joins the shared cap (plan 6991 Task 2.3) ──
+
+const helperLine = (code, { win32 = 0, created = code === 0 ? 1 : 0, rate = 9000, msg } = {}) =>
+  `code=${code} win32=${win32} created=${created} cpuFlags=0x5 rate=${rate} limitFlags=0x0` +
+  (msg ? ` msg=${msg}` : '');
+
+function joinWith(result, { env = {}, platform = 'win32' } = {}) {
+  const calls = [];
+  const warnings = [];
+  const ok = joinHeavyCpuCap({
+    platform,
+    env,
+    pid: 777,
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    spawnSyncImpl: (file, args, options) => {
+      calls.push({ file, args, options });
+      return typeof result === 'function' ? result() : result;
+    },
+    warn: (message) => warnings.push(message),
+  });
+  return { ok, calls, warnings };
+}
+
+test('join: linux, a cloud session and VETAPP_CPU_CAP=0 spawn nothing and return false', () => {
+  for (const setup of [
+    { platform: 'linux', env: {} },
+    { platform: 'win32', env: { CLAUDE_CODE_REMOTE: 'true' } },
+    { platform: 'win32', env: { VETAPP_CPU_CAP: '0' } },
+  ]) {
+    const { ok, calls, warnings } = joinWith({ status: 0, stdout: helperLine(0) }, setup);
+    assert.equal(ok, false);
+    assert.equal(calls.length, 0);
+    assert.equal(warnings.length, 0);
   }
 });
 
-test('priority demotion and cap assignment still fail open independently', () => {
-  for (const [resultCode, warningPattern] of [
-    ['1', /could not assign pid 4242/],
-    ['2', /could not demote pid 4242/],
-  ]) {
-    const warnings = [];
-    assert.equal(
-      applyWindowsCpuCap(TARGET, {
-        platform: 'win32',
-        env: {},
-        runPowerShell: () => ({ status: 0, stderr: '', stdout: resultCode }),
-        warn: (message) => warnings.push(message),
-      }),
-      true,
-    );
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0], warningPattern);
+test('join: an invalid percent warns once and spawns nothing', () => {
+  const { ok, calls, warnings } = joinWith(
+    { status: 0, stdout: helperLine(0) },
+    { env: { VETAPP_CPU_CAP_PERCENT: '0' } },
+  );
+  assert.equal(ok, false);
+  assert.equal(calls.length, 0);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /invalid VETAPP_CPU_CAP_PERCENT=0/);
+});
+
+test('join: on win32 exactly one detached, hidden spawn of node hands the shim the job name and rate', () => {
+  const { ok, calls } = joinWith({ status: 0, stdout: helperLine(0) });
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  const [{ file, args, options }] = calls;
+  assert.equal(file, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.equal(args[0], '-e');
+  assert.equal(args[2], '--');
+  assert.match(args.at(-1), /JoinJobFreeProcessToSharedCap/);
+  assert.equal(options.detached, true);
+  assert.equal(options.windowsHide, true);
+  assert.equal(options.timeout, 30000);
+  assert.equal(options.env.VETAPP_HEAVY_CAP_JOB, HEAVY_CAP_JOB_NAME);
+  assert.equal(options.env.VETAPP_CPU_CAP_RATE, '9000');
+  assert.equal(options.env.VETAPP_CPU_CAP_TARGET_PID, '777');
+  assert.equal(options.env.VETAPP_CPU_CAP_TARGET_IMAGE, 'node.exe');
+  assert.match(options.env.VETAPP_CPU_CAP_INTEROP_PATH, /windows-job-interop\.cs$/);
+  // A tiny positive percent clamps to the minimum valid CpuRate.
+  const tiny = joinWith(
+    { status: 0, stdout: helperLine(0, { rate: 1 }) },
+    {
+      env: { VETAPP_CPU_CAP_PERCENT: '0.001' },
+    },
+  );
+  assert.equal(tiny.calls[0].options.env.VETAPP_CPU_CAP_RATE, '1');
+});
+
+test('join: every helper outcome prints exactly one line, failures carry their Win32 code', () => {
+  const timeout = Object.assign(new Error('spawnSync node.exe ETIMEDOUT'), { code: 'ETIMEDOUT' });
+  const cases = [
+    {
+      result: { status: 0, stdout: helperLine(0) },
+      ok: true,
+      line: /joined the shared 90% CPU cap \(Local\\vetapp-heavy-runs, set up by this run\)$/,
+    },
+    {
+      result: { status: 0, stdout: helperLine(1) },
+      ok: true,
+      line: /joined the shared 90% CPU cap \(Local\\vetapp-heavy-runs, already set up by another run\)$/,
+    },
+    {
+      result: { status: 0, stdout: helperLine(1, { rate: 5000 }) },
+      ok: true,
+      line: /joined the shared 50% CPU cap .*asked for 90%, which was not applied/,
+    },
+    {
+      result: { status: 0, stdout: helperLine(2) },
+      ok: false,
+      line: /already in a Windows job, so it runs without the shared cap/,
+    },
+    {
+      result: { status: 0, stdout: helperLine(3) },
+      ok: false,
+      line: /pid 777 is not the program .*Win32 error 0/,
+    },
+    {
+      result: { status: 0, stdout: helperLine(4, { win32: 5 }) },
+      ok: false,
+      line: /could not create or open .*Win32 error 5/,
+    },
+    {
+      result: { status: 0, stdout: helperLine(5, { win32: 87 }) },
+      ok: false,
+      line: /could not set the CPU rate .*Win32 error 87/,
+    },
+    {
+      result: { status: 0, stdout: helperLine(6, { win32: 5 }) },
+      ok: false,
+      line: /could not add this run .*Win32 error 5/,
+    },
+    {
+      result: { status: 0, stdout: helperLine(7, { win32: 6 }) },
+      ok: true,
+      line: /joined .*could not be parked .*Win32 error 6/,
+    },
+    {
+      result: {
+        status: 0,
+        stdout: helperLine(9, { win32: 0, msg: 'InvalidOperationException: gone' }),
+      },
+      ok: false,
+      line: /helper failed \(InvalidOperationException: gone\) \(Win32 error 0\)/,
+    },
+    { result: { error: timeout }, ok: false, line: /did not answer within 30 s/ },
+    {
+      result: { status: 9, stdout: 'spawn-error spawn pwsh ENOENT\n' },
+      ok: false,
+      line: /could not start PowerShell .*ENOENT/,
+    },
+    {
+      result: { status: 1, stdout: '', stderr: 'Add-Type : boom\r\nmore' },
+      ok: false,
+      line: /no readable line \(exit 1: Add-Type : boom\)/,
+    },
+  ];
+  for (const { result, ok, line } of cases) {
+    const outcome = joinWith(result);
+    assert.equal(outcome.ok, ok, JSON.stringify(result));
+    assert.equal(outcome.warnings.length, 1, JSON.stringify(result));
+    assert.match(outcome.warnings[0], /^win-cpu-cap: /);
+    assert.match(outcome.warnings[0], line);
   }
 });
+
+test('join: a throwing spawn or a throwing warn never escapes', () => {
+  const { ok, warnings } = joinWith(() => {
+    throw new Error('EPERM');
+  });
+  assert.equal(ok, false);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /EPERM/);
+  assert.doesNotThrow(() =>
+    joinHeavyCpuCap({
+      platform: 'win32',
+      env: {},
+      spawnSyncImpl: () => ({ status: 0, stdout: helperLine(0) }),
+      warn: () => {
+        throw new Error('broken sink');
+      },
+    }),
+  );
+});
+
+test('status: off Windows it prints one line and starts nothing', () => {
+  assert.equal(
+    describeHeavyCpuCap({ platform: 'linux', spawnSyncImpl: () => assert.fail('no spawn') }),
+    'win-cpu-cap: not Windows',
+  );
+  assert.equal(
+    describeHeavyCpuCap({
+      platform: 'win32',
+      env: {},
+      spawnSyncImpl: () => ({ status: 0, stdout: 'exists=0\r\n' }),
+    }),
+    String.raw`win-cpu-cap: Local\vetapp-heavy-runs exists=0`,
+  );
+});
+
+// Plan 6991 acceptance 6 + S14 (plan 3544's never-written done-when 6): the real helper on real
+// throwaway processes, read back from a real throwaway job. Never the shared names.
+test(
+  'Windows: two job-free sleepers join a throwaway cap; the second keeps the first rate; no kill flag',
+  { skip: process.platform !== 'win32' && 'Windows only' },
+  async (t) => {
+    const { spawn, spawnSync } = await import('node:child_process');
+    const jobName = `Local\\vetapp-cap-test-${process.pid}-${Date.now()}`;
+    assert.notEqual(jobName, HEAVY_CAP_JOB_NAME);
+    const sleepers = [];
+    try {
+      for (let i = 0; i < 2; i += 1) {
+        sleepers.push(
+          spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true,
+          }),
+        );
+      }
+      const join = (child, percent) => {
+        const results = [];
+        const warnings = [];
+        const ok = joinHeavyCpuCap({
+          platform: 'win32',
+          env: { ...process.env, VETAPP_CPU_CAP_PERCENT: String(percent), VETAPP_CPU_CAP: '' },
+          pid: child.pid,
+          jobName,
+          spawnSyncImpl: (...args) => {
+            const r = spawnSync(...args);
+            results.push(r);
+            return r;
+          },
+          warn: (message) => warnings.push(message),
+        });
+        return { ok, line: parseJoinLine(results[0]?.stdout), warnings, raw: results[0] };
+      };
+      const first = join(sleepers[0], 90);
+      if (first.line?.code === 2) {
+        t.skip('the throwaway sleeper turned out to be in a Windows job on this box');
+        return;
+      }
+      assert.ok(
+        first.line,
+        `no helper line: ${JSON.stringify(first.raw?.stdout)} ${first.raw?.stderr}`,
+      );
+      assert.equal(first.line.code, 0, first.warnings.join('\n'));
+      assert.equal(first.ok, true);
+      assert.equal(first.line.cpuFlags, 0x5);
+      assert.equal(first.line.rate, 9000);
+      assert.equal(first.line.limitFlags, 0x0);
+      const second = join(sleepers[1], 50);
+      assert.equal(second.line.code, 1, second.warnings.join('\n'));
+      assert.equal(second.line.rate, 9000);
+      assert.equal(second.line.cpuFlags, 0x5);
+      assert.equal(second.line.limitFlags, 0x0);
+      assert.match(second.warnings[0], /asked for 50%, which was not applied/);
+    } finally {
+      for (const child of sleepers) {
+        try {
+          process.kill(child.pid);
+        } catch {
+          // already gone
+        }
+      }
+    }
+  },
+);
 
 test('SessionStart applies the identity-checked Windows policy and fails open', () => {
   const capCalls = [];
@@ -166,7 +405,7 @@ test('SessionStart applies the identity-checked Windows policy and fails open', 
     applySessionCpuClass(TARGET, {
       platform: 'win32',
       env: {},
-      applyCpuCap: (target, options) => {
+      applyPriority: (target, options) => {
         capCalls.push([target, options.platform]);
         return true;
       },
@@ -179,14 +418,14 @@ test('SessionStart applies the identity-checked Windows policy and fails open', 
     applySessionCpuClass(TARGET, {
       platform: 'win32',
       env: {},
-      applyCpuCap: () => false,
+      applyPriority: () => false,
     }),
   );
 });
 
 test('SessionStart is a clean non-Windows no-op with all platform symbols injected', () => {
-  const applyCpuCap = () => assert.fail('applyCpuCap must not be called');
-  assert.equal(applySessionCpuClass(TARGET, { platform: 'linux', env: {}, applyCpuCap }), false);
+  const applyPriority = () => assert.fail('applyPriority must not be called');
+  assert.equal(applySessionCpuClass(TARGET, { platform: 'linux', env: {}, applyPriority }), false);
 });
 
 test('SessionStart resolves the claude ancestor instead of guessing that the shell parent is claude', () => {
@@ -325,7 +564,7 @@ test('production ancestor transport reads exactly one requested process and its 
   assert.match(command, /GetProcessById/);
   assert.match(command, /StartTime/);
   assert.doesNotMatch(command, /GetProcesses/);
-  assert.doesNotMatch(command, /AssignProcessToCpuCap|claude|while/);
+  assert.doesNotMatch(command, /JoinJobFreeProcessToSharedCap|claude|while/);
 });
 
 test('SessionStart production path resolves through the tested JavaScript walk before applying', () => {
@@ -339,7 +578,7 @@ test('SessionStart production path resolves through the tested JavaScript walk b
       platform: 'win32',
       env: {},
       getProcess: processLookup(rows),
-      applyCpuCap: (target) => {
+      applyPriority: (target) => {
         capCalls.push(target);
         return true;
       },
@@ -351,25 +590,6 @@ test('SessionStart production path resolves through the tested JavaScript walk b
   assert.equal(capCalls[0].startTimeUtcTicks, '638921088000000200');
 });
 
-test('identity mismatch at assignment warns and fails open without touching the recycled pid', () => {
-  const warnings = [];
-  assert.equal(
-    applyWindowsCpuCap(TARGET, {
-      platform: 'win32',
-      env: {},
-      runPowerShell: () => ({
-        status: 2,
-        stdout: '',
-        stderr: 'target process identity changed before policy assignment',
-      }),
-      warn: (message) => warnings.push(message),
-    }),
-    false,
-  );
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /identity changed/);
-});
-
 test('an unresolved session target changes neither priority nor job membership', () => {
   const mustNotRun = () => assert.fail('an unresolved process must remain untouched');
   assert.equal(
@@ -379,7 +599,7 @@ test('an unresolved session target changes neither priority nor job membership',
       getProcess: processLookup([
         { ProcessId: process.ppid, ParentProcessId: 0, Name: 'bash.exe' },
       ]),
-      applyCpuCap: mustNotRun,
+      applyPriority: mustNotRun,
       warn: () => {},
     }),
     false,
@@ -397,7 +617,7 @@ test('remote SessionStart opts out before process discovery', () => {
   );
 });
 
-test('--resolve-only uses the production resolver and never changes priority or cap membership', () => {
+test('--resolve-only uses the production resolver and never changes priority', () => {
   const logs = [];
   const rows = [
     { ProcessId: process.ppid, ParentProcessId: 200, Name: 'bash.exe' },
@@ -408,7 +628,7 @@ test('--resolve-only uses the production resolver and never changes priority or 
       platform: 'win32',
       env: {},
       getProcess: processLookup(rows),
-      applyCpuCap: () => assert.fail('resolve-only must not assign a cap'),
+      applyPriority: () => assert.fail('resolve-only must not change priority'),
       log: (message) => logs.push(message),
     }),
     true,
@@ -423,7 +643,7 @@ test('an explicit pid overrides ancestor resolution for deterministic tests and 
       platform: 'win32',
       env: {},
       getProcess: (pid) => ({ ...TARGET, pid }),
-      applyCpuCap: (target) => {
+      applyPriority: (target) => {
         capCalls.push(target);
         return true;
       },
@@ -532,4 +752,84 @@ test('findScriptsFile: resolves against the REAL isolated-plan-repo.mjs fixture,
   } finally {
     repo.cleanup();
   }
+});
+
+// Plan 6928: the SessionStart hook starts no PowerShell on clear/compact and at most two otherwise.
+const chainLine = (pid, parent, name) =>
+  JSON.stringify({
+    ProcessId: pid,
+    ParentProcessId: parent,
+    Name: name,
+    StartTimeUtcTicks: String(638921088000000000n + BigInt(pid)),
+  });
+const countingRunner = (calls) => (args, options) => {
+  calls.push({ args, options });
+  const command = args.at(-1);
+  if (/GetParentPidOf/.test(command)) {
+    return {
+      status: 0,
+      stderr: '',
+      stdout: [
+        chainLine(process.ppid, 301, 'bash.exe'),
+        chainLine(301, 302, 'conhost.exe'),
+        chainLine(302, 200, 'node.exe'),
+        chainLine(200, 100, 'claude.exe'),
+        chainLine(100, 0, 'pwsh.exe'),
+      ].join('\r\n'),
+    };
+  }
+  return { status: 0, stderr: '', stdout: '1\n' };
+};
+
+test('SessionStart clear and compact start no PowerShell at all', () => {
+  for (const source of ['clear', 'compact']) {
+    assert.equal(
+      applySessionMain([], {
+        platform: 'win32',
+        env: {},
+        source,
+        runPowerShell: () => assert.fail(`${source} must not start PowerShell`),
+      }),
+      false,
+    );
+  }
+});
+
+test('SessionStart startup and resume start at most two PowerShell processes for a three-hop chain', () => {
+  for (const source of ['startup', 'resume', null]) {
+    const calls = [];
+    assert.equal(
+      applySessionMain([], {
+        platform: 'win32',
+        env: {},
+        source,
+        runPowerShell: countingRunner(calls),
+      }),
+      true,
+    );
+    assert.equal(calls.length, 2, `source ${source}`);
+    assert.equal(calls[1].options.env.VETAPP_CPU_CAP_TARGET_PID, '200');
+    assert.equal(calls[1].options.env.VETAPP_CPU_CAP_TARGET_IMAGE, 'claude.exe');
+  }
+});
+
+test('readHookSource reads the SessionStart source field and fails open on bad stdin', () => {
+  assert.equal(
+    readHookSource(() => '{"source":"compact"}'),
+    'compact',
+  );
+  assert.equal(
+    readHookSource(() => 'not json'),
+    null,
+  );
+  assert.equal(
+    readHookSource(() => ''),
+    null,
+  );
+  assert.equal(
+    readHookSource(() => {
+      throw new Error('no stdin');
+    }),
+    null,
+  );
 });

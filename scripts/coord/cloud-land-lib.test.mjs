@@ -1,4 +1,5 @@
 // Tests for scripts/coord/cloud-land-lib.mjs (plan 4255) — name-paired test file of a new module.
+import { stampLocalLeg } from './cloud-exec-banner.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -15,6 +16,7 @@ import {
   judgeHandoff,
   runHandoff,
   HANDOFF_STEPS,
+  READY_HANDOFF_STEPS,
   CLOUD_LAND_BOUNCE_HEADING,
   cloudWontLand,
   cloudWontLandEdit,
@@ -69,7 +71,7 @@ test('applyHandoff stamps the land-phase carrier and appends the note', () => {
 test('renderHandoffNote (plan 5282): the land merges as pushed; a conflict is merged, never rebased', () => {
   const n = note();
   assert.ok(n.includes('The land runs no tests'));
-  assert.ok(n.includes('merge origin/master into the branch'));
+  assert.ok(n.includes('node scripts/cut-worktree.mjs --update --dir <worktree>'));
   assert.ok(n.includes('never rebase'));
   assert.ok(!n.includes('test-skip-log.json'), 'no skip-log route');
   assert.ok(!n.includes('cloud-land.mjs bounce'), 'no bounce verb');
@@ -203,7 +205,8 @@ function facts(over = {}) {
     planFolder: 'in-progress',
     adoptBranch: null,
     claim: { held: true, youAreHolder: true },
-    review: { verdict: 'PASS', sha: SHA },
+    // plan 5742 B1: the review record, current for HEAD's reviewable-path patch-id.
+    review: { verdict: 'PASS', patchId: 'p1', tipPatchId: 'p1', current: true },
     findingsOpen: null,
     ...over,
   };
@@ -217,6 +220,14 @@ function fakeOps({ failAt = null, adopt = 'worktree-9999-X' } = {}) {
     return ret;
   };
   const ops = {
+    // plan 6527: the one commit gets the body transform and applies it the way move-plan does.
+    commit: (transform) => {
+      calls.push('commit');
+      if (failAt === 'commit') throw new Error('commit boom');
+      if (failAt === 'commit-refused')
+        throw Object.assign(new Error('move-plan: refused'), { fatal: true });
+      ops.written = transform(planText());
+    },
     writePlan: (c) => {
       calls.push('writePlan');
       ops.written = c;
@@ -246,7 +257,7 @@ test('judgeHandoff: each preflight failure is its own named refusal', () => {
       claim: { held: false },
       dirtyPaths: ['a.mjs'],
       originSha: 'c'.repeat(40),
-      review: { verdict: 'PASS', sha: 'd'.repeat(40) },
+      review: { verdict: 'PASS', patchId: 'p0', tipPatchId: 'p1', current: false },
       findingsOpen: '1 finding open',
     }),
   );
@@ -304,29 +315,65 @@ test('judgeHandoff: a finished hand-off (ready, stamped, released) reports done,
   assert.deepEqual(j, { done: true });
 });
 
-test('runHandoff runs the steps in the load-bearing order: note → dequeue → move → verify → release', () => {
+test('runHandoff runs the steps in the load-bearing order: commit → dequeue → release (plan 6527 S2)', () => {
   const { ops, calls } = fakeOps();
-  const r = runHandoff(facts(), ops, { iso: '2026-09-26T22:00:00Z' });
+  const lines = [];
+  const r = runHandoff(facts(), ops, { iso: '2026-09-26T22:00:00Z', log: (l) => lines.push(l) });
   assert.equal(r.ok, true);
   assert.deepEqual(r.ran, HANDOFF_STEPS);
-  assert.deepEqual(calls, ['writePlan', 'dequeue', 'moveReady', 'readAdoptBranch', 'release']);
+  assert.deepEqual(calls, ['commit', 'dequeue', 'release']);
   assert.equal(readFrontmatterScalar(ops.written, 'landCloudExec'), 'true');
   assert.ok(ops.written.includes('## Cloud-land hand-off 2026-09-26T22:00:00Z'));
+  assert.deepEqual(
+    lines.map((l) => l.replace(/ms=\d+/, 'ms=N')),
+    HANDOFF_STEPS.map((name) => `[cloud-land] step=${name} ms=N`),
+  );
+});
+
+test('runHandoff: a dequeue with no slot did nothing and is left out of ran', () => {
+  const { ops } = fakeOps();
+  ops.dequeue = () => false;
+  const r = runHandoff(facts(), ops);
+  assert.deepEqual(r.ran, ['commit', 'release']);
 });
 
 test('runHandoff: a failure before release leaves the claim held and names the step', () => {
-  for (const failAt of ['writePlan', 'dequeue', 'moveReady']) {
+  for (const failAt of ['commit', 'dequeue']) {
     const { ops, calls } = fakeOps({ failAt });
     const r = runHandoff(facts(), ops);
     assert.equal(r.ok, false);
+    assert.equal(r.failedStep, failAt);
     assert.equal(r.claimHeld, true);
+    assert.equal(r.refused, false);
     assert.ok(!calls.includes('release'), `${failAt}: release never ran`);
   }
 });
 
+test('runHandoff (S8): a gate refusal at the commit is refused — nothing dequeued or released', () => {
+  const { ops, calls } = fakeOps({ failAt: 'commit-refused' });
+  const r = runHandoff(facts(), ops);
+  assert.equal(r.refused, true);
+  assert.deepEqual(calls, ['commit']);
+});
+
+test('runHandoff: a failed release reports the claim held', () => {
+  const { ops } = fakeOps({ failAt: 'release' });
+  const r = runHandoff(facts(), ops);
+  assert.equal(r.failedStep, 'release');
+  assert.equal(r.claimHeld, true);
+});
+
+test('runHandoff: a plan already in ready/ writes its missing note, verifies, then releases', () => {
+  const { ops, calls } = fakeOps();
+  const r = runHandoff(facts({ planFolder: 'ready' }), ops);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.ran, READY_HANDOFF_STEPS);
+  assert.deepEqual(calls, ['writePlan', 'dequeue', 'readAdoptBranch', 'release']);
+});
+
 test('runHandoff: a wrong adoptBranch stamp stops before release', () => {
   const { ops, calls } = fakeOps({ adopt: 'worktree-9999-OTHER' });
-  const r = runHandoff(facts(), ops);
+  const r = runHandoff(facts({ planFolder: 'ready' }), ops);
   assert.equal(r.failedStep, 'verify');
   assert.equal(r.claimHeld, true);
   assert.ok(!calls.includes('release'));
@@ -482,12 +529,40 @@ test('R4 partial batch move retries only remaining members', () => {
 // carrier, so cloudWontLand turns true and the cloud drains stop re-admitting it.
 const completeHandoff = () => handedOff().replace('---\n', '---\nadoptBranch: worktree-9999-X\n');
 
+test('cloudWontLandEdit reapplies after an earlier frontmatter line changes', () => {
+  const edit = cloudWontLandEdit(completeHandoff());
+  const fresh = completeHandoff().replace('summary: t\n', 'summary: t changed\n');
+  const summaryLine = fresh.indexOf('\nsummary: t changed\n');
+  const carrierLine = fresh.indexOf('\nlandCloudExec: true\n');
+  assert.ok(summaryLine >= 0 && summaryLine < carrierLine);
+  const after = applyFindReplace(fresh, edit.find, edit.replace, false);
+  assert.equal(after, fresh.replace('\nlandCloudExec: true\n', '\nlandCloudExec: false\n'));
+  assert.equal(readFrontmatterScalar(after, 'landCloudExec'), 'false');
+  assert.ok(after.includes('(`landCloudExec: true`)'));
+});
+
+test('cloudWontLandEdit preserves a fenced frontmatter quote in the body', () => {
+  const quote = '\n```yaml\n---\nlandCloudExec: true\n---\n```\n';
+  const plan = completeHandoff() + quote;
+  const edit = cloudWontLandEdit(plan);
+  assert.notEqual(edit, null);
+  assert.ok(edit.find.startsWith('---'), 'a body duplicate falls back to the frontmatter prefix');
+  const after = applyFindReplace(plan, edit.find, edit.replace, false);
+  assert.equal(readFrontmatterScalar(after, 'landCloudExec'), 'false');
+  assert.equal(cloudWontLand(after), true);
+  assert.ok(after.endsWith(quote));
+  assert.equal(cloudWontLandEdit(after), null);
+});
+
 test('review e4618e: cloudWontLandEdit flips a complete hand-off to cloudWontLand, via edit-plan', () => {
   const plan = completeHandoff();
   assert.equal(cloudWontLand(plan), false, 'a live hand-off is not land-only yet');
   const edit = cloudWontLandEdit(plan);
-  assert.deepEqual(edit, { find: 'landCloudExec: true', replace: 'landCloudExec: false' });
-  // Applied exactly as edit-plan.mjs applies a --find/--replace (first hit only).
+  assert.deepEqual(edit, {
+    find: '\nlandCloudExec: true\n',
+    replace: '\nlandCloudExec: false\n',
+  });
+  // Applied exactly as edit-plan.mjs applies a --find/--replace.
   const after = applyFindReplace(plan, edit.find, edit.replace, false);
   assert.equal(readFrontmatterScalar(after, 'landCloudExec'), 'false');
   assert.equal(cloudWontLand(after), true, 'the board and the oracle now read it land-only');
@@ -503,16 +578,46 @@ test('review e4618e: cloudWontLandEdit leaves anything that is not a complete ha
   assert.equal(cloudWontLandEdit(handedOff()), null, 'no adoptBranch: not a complete hand-off');
   assert.equal(cloudWontLandEdit(''), null);
   assert.equal(cloudWontLandEdit(null), null);
-  // A find that would first hit an EARLIER line would flip the wrong text: refuse instead.
-  const shadowed = completeHandoff().replace('summary: t', 'summary: was landCloudExec: true once');
-  assert.equal(cloudWontLandEdit(shadowed), null);
+});
+
+test('cloudWontLandEdit preserves a duplicate body line and ignores inline quotes', () => {
+  const handoff = completeHandoff();
+  const bodyLine = '\nlandCloudExec: true\n';
+  const plan = handoff + bodyLine;
+  const edit = cloudWontLandEdit(plan);
+  assert.notEqual(edit, null);
+  assert.ok(edit.find.startsWith('---'), 'a body duplicate falls back to the frontmatter prefix');
+  const after = applyFindReplace(plan, edit.find, edit.replace, false);
+  assert.equal(after, handoff.replace(bodyLine, '\nlandCloudExec: false\n') + bodyLine);
+  assert.ok(
+    cloudWontLandEdit(handoff.replace('summary: t', 'summary: was landCloudExec: true once')),
+  );
+
+  const trailingSpace = completeHandoff().replace(
+    'landCloudExec: true\n',
+    'landCloudExec: true \n',
+  );
+  const trailingSpaceEdit = cloudWontLandEdit(trailingSpace);
+  const trailingSpaceAfter = applyFindReplace(
+    trailingSpace,
+    trailingSpaceEdit.find,
+    trailingSpaceEdit.replace,
+    false,
+  );
+  assert.equal(readFrontmatterScalar(trailingSpaceAfter, 'landCloudExec'), 'false');
 });
 
 test('review e4618e: cloudWontLandEdit keeps a CRLF plan working', () => {
   const crlf = completeHandoff().replace(/\n/g, '\r\n');
   const edit = cloudWontLandEdit(crlf);
-  assert.equal(edit.find, 'landCloudExec: true', 'the find carries no \r');
-  assert.equal(cloudWontLand(applyFindReplace(crlf, edit.find, edit.replace, false)), true);
+  assert.deepEqual(edit, {
+    find: '\r\nlandCloudExec: true\r\n',
+    replace: '\r\nlandCloudExec: false\r\n',
+  });
+  const after = applyFindReplace(crlf, edit.find, edit.replace, false);
+  assert.equal(after, crlf.replace(edit.find, edit.replace));
+  assert.equal(cloudWontLand(after), true);
+  assert.equal(cloudWontLandEdit(after), null);
 });
 
 test('review e4618e: stampCloudWontLandOnConflict stamps a cloud hand-off; a LOCAL land reads and writes nothing', () => {
@@ -531,7 +636,14 @@ test('review e4618e: stampCloudWontLandOnConflict stamps a cloud hand-off; a LOC
 
   const cloud = stampCloudWontLandOnConflict({ cloud: true, planIds: ['9999', '9998'], ...io });
   assert.deepEqual(cloud, { stamped: ['9999'], skipped: ['9998'], failed: [] });
-  assert.deepEqual(edits, [['9999', 'landCloudExec: true', 'landCloudExec: false']]);
+  assert.equal(edits.length, 1);
+  const [[id, find, replace]] = edits;
+  assert.equal(id, '9999');
+  const plan = completeHandoff();
+  assert.equal(
+    applyFindReplace(plan, find, replace, false),
+    plan.replace('\nlandCloudExec: true\n', '\nlandCloudExec: false\n'),
+  );
 });
 
 test('review e4618e: stampCloudWontLandOnConflict never throws: a failed read or write is reported', () => {
@@ -626,4 +738,192 @@ test('5529: fenced hand-back example is ignored for reading and appending', () =
   assert.ok(updated.includes(example));
   assert.match(updated, /real reason\n- now cloud ready\/ — new real reason\n\n## Later/);
   assert.equal(lastCloudHandbackReason(updated), 'new real reason');
+});
+
+// plan 6244 T2: the local-leg door's stamp and the per-cycle reset are inverses.
+test('6244: resetCloudLandState undoes the local-leg stamp and only that', () => {
+  const base = planText({ cloudExec: 'true', extraFm: ['cloudEnv: trusted'], body: 'work' });
+  const stamped = stampLocalLeg(base, 'finish on the operator machine');
+  assert.match(stamped, /^cloudExec: false$/m);
+  assert.match(stamped, /^cloudExecRestore: true$/m);
+  assert.equal(resetCloudLandState(stamped), base);
+  const plainFalse = planText({ extraFm: ['cloudEnv: trusted'] });
+  assert.equal(resetCloudLandState(plainFalse), plainFalse);
+});
+
+// plan 6713: a data pass's proven-progress hand-back to ready/ leaves the count unchanged; the
+// proof is an injected git reader and fails closed on every missing fact or error.
+import { cloudHandbackProgress } from './cloud-land-lib.mjs';
+
+// The prior tip a hand-back would compare against, read through the progress front door.
+const lastCloudHandbackTip = (content, branch) =>
+  cloudHandbackProgress({ content, branch }).priorTip;
+
+const TIP_A = 'a'.repeat(40);
+const TIP_B = 'b'.repeat(40);
+const BR = 'worktree-9999-x';
+const fakeGit = ({ hasCommit = true, isAncestor = true, ownChange = true } = {}) => {
+  const calls = [];
+  const answer = (v, name, args) => {
+    calls.push([name, ...args]);
+    if (v instanceof Error) throw v;
+    return typeof v === 'function' ? v(...args) : v;
+  };
+  return {
+    calls,
+    hasCommit: (...a) => answer(hasCommit, 'hasCommit', a),
+    isAncestor: (...a) => answer(isAncestor, 'isAncestor', a),
+    ownChange: (...a) => answer(ownChange, 'ownChange', a),
+  };
+};
+const dataPass = (extra = '') => planText({ extraFm: ['spendClass: data-pass'] }) + extra;
+
+test('6713: the old four-key recordCloudHandback call is byte-identical', () => {
+  const body = planText({}) + '\n## Cloud hand-backs\n\n- a b ready/ — x\n\n## Later\ny\n';
+  const args = { at: 't', session: 's', destination: 'ready/', reason: 'r' };
+  const out = recordCloudHandback(body, args);
+  // the pre-6713 shape: count +1, one `- <at> <session> <destination> — <reason>` line appended
+  assert.equal(readCloudHandbacks(out), 1);
+  assert.equal(
+    out.replace(/^cloudHandbacks: 1\n/m, ''),
+    body.replace('- a b ready/ — x\n', '- a b ready/ — x\n- t s ready/ — r\n'),
+  );
+  assert.equal(
+    recordCloudHandback(body, {
+      ...args,
+      branch: undefined,
+      tip: undefined,
+      priorTip: undefined,
+      progress: undefined,
+    }),
+    out,
+  );
+  // without both a branch and a tip no token is written, whatever else is passed
+  assert.equal(recordCloudHandback(body, { ...args, branch: 'worktree-1-x' }), out);
+  assert.equal(recordCloudHandback(body, { ...args, tip: TIP_A, priorTip: TIP_B }), out);
+});
+
+test('6713: tip and progress line shapes, and the prior tip reads them back', () => {
+  const counted = recordCloudHandback(dataPass(), {
+    at: 't1',
+    session: 's1',
+    destination: 'ready/',
+    reason: 'handed back',
+    branch: BR,
+    tip: TIP_A,
+  });
+  assert.equal(readCloudHandbacks(counted), 1);
+  assert.match(counted, new RegExp(`- t1 s1 ready/ ${BR}@${TIP_A} — handed back`));
+  assert.equal(lastCloudHandbackTip(counted, BR), TIP_A);
+  assert.equal(lastCloudHandbackTip(counted, 'worktree-9999'), null);
+  assert.equal(lastCloudHandbackReason(counted), 'handed back');
+  const progress = recordCloudHandback(counted, {
+    at: 't2',
+    session: 's2',
+    destination: 'ready/',
+    reason: 'more cloud work — remains',
+    branch: BR,
+    tip: TIP_B,
+    priorTip: TIP_A,
+    progress: true,
+  });
+  assert.equal(readCloudHandbacks(progress), 1);
+  assert.match(progress, new RegExp(`- t2 s2 ready/ ${BR}@${TIP_B} progress from ${TIP_A} — more`));
+  assert.equal(lastCloudHandbackTip(progress, BR), TIP_B);
+  assert.equal(lastCloudHandbackReason(progress), 'more cloud work — remains');
+  const first = recordCloudHandback(dataPass(), {
+    at: 't',
+    session: 's',
+    destination: 'ready/',
+    reason: 'r',
+    branch: BR,
+    tip: TIP_A,
+    progress: true,
+  });
+  assert.equal(readCloudHandbacks(first), 0);
+  assert.match(first, new RegExp(`${BR}@${TIP_A} progress from origin/master — r`));
+  // progress without a tip cannot be recorded against anything, so it counts
+  const noTip = recordCloudHandback(dataPass(), {
+    at: 't',
+    session: 's',
+    destination: 'ready/',
+    reason: 'r',
+    progress: true,
+  });
+  assert.equal(readCloudHandbacks(noTip), 1);
+  assert.match(noTip, /- t s ready\/ — r\n$/);
+  // a reason-looking sha after ` — ` is never read as a tip
+  const tricky = dataPass(`\n## Cloud hand-backs\n\n- t s ready/ — see ${BR}@${TIP_B}\n`);
+  assert.equal(lastCloudHandbackTip(tricky, BR), null);
+});
+
+test('6713: cloudHandbackProgress — the passing arms', () => {
+  const g1 = fakeGit();
+  assert.deepEqual(
+    cloudHandbackProgress({
+      content: dataPass(),
+      target: 'ready',
+      branch: BR,
+      tip: TIP_A,
+      git: g1,
+    }),
+    { progress: true, priorTip: null },
+  );
+  assert.deepEqual(g1.calls.at(-1), ['ownChange', TIP_A, null]);
+  const withPrior = dataPass(`\n## Cloud hand-backs\n\n- t s ready/ ${BR}@${TIP_A} — r\n`);
+  const g2 = fakeGit();
+  assert.deepEqual(
+    cloudHandbackProgress({ content: withPrior, target: 'ready', branch: BR, tip: TIP_B, git: g2 }),
+    { progress: true, priorTip: TIP_A },
+  );
+  assert.deepEqual(g2.calls.slice(1), [
+    ['isAncestor', TIP_A, TIP_B],
+    ['ownChange', TIP_B, TIP_A],
+  ]);
+});
+
+test('6713: cloudHandbackProgress fails closed on every arm', () => {
+  const withPrior = dataPass(`\n## Cloud hand-backs\n\n- t s ready/ ${BR}@${TIP_A} — r\n`);
+  const base = { content: dataPass(), target: 'ready', branch: BR, tip: TIP_B };
+  const cases = [
+    ['waiting target', { target: 'waiting-blocked' }, fakeGit()],
+    ['local leg', { localLeg: 'finish locally' }, fakeGit()],
+    [
+      'code-change plan',
+      { content: planText({ extraFm: ['spendClass: code-change'] }) },
+      fakeGit(),
+    ],
+    ['unstamped plan', { content: planText({}) }, fakeGit()],
+    ['no branch', { branch: null }, fakeGit()],
+    ['no tip', { tip: null }, fakeGit()],
+    ['no git reader', {}, null],
+    ['tip object missing', {}, fakeGit({ hasCommit: false })],
+    ['unchanged tip', { content: withPrior, tip: TIP_A }, fakeGit()],
+    ['not a descendant', { content: withPrior }, fakeGit({ isAncestor: false })],
+    ['no own change', {}, fakeGit({ ownChange: false })],
+    ['git throws', {}, fakeGit({ ownChange: new Error('boom') })],
+    ['ancestry throws', { content: withPrior }, fakeGit({ isAncestor: new Error('boom') })],
+    ['truthy non-boolean', {}, fakeGit({ ownChange: 'yes' })],
+    // review 8a9b72: earlier hand-backs exist but none recorded a tip for this branch (pre-6713
+    // lines, waiting-lane lines, another branch): no anchor, so no proof
+    [
+      'untipped earlier hand-back',
+      { content: dataPass('\n## Cloud hand-backs\n\n- t s ready/ — r\n') },
+      fakeGit(),
+    ],
+    [
+      'tip of another branch only',
+      { content: dataPass(`\n## Cloud hand-backs\n\n- t s ready/ worktree-1-y@${TIP_A} — r\n`) },
+      fakeGit(),
+    ],
+  ];
+  for (const [name, over, git] of cases) {
+    const r = cloudHandbackProgress({ ...base, git, ...over });
+    assert.equal(r.progress, false, name);
+  }
+  assert.equal(
+    cloudHandbackProgress({ ...base, content: withPrior, git: fakeGit({ isAncestor: false }) })
+      .priorTip,
+    TIP_A,
+  );
 });

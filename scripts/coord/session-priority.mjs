@@ -204,10 +204,8 @@ export function locatePlanFile(planId, { plansRoot, readdir } = {}) {
 //   plansRoot  — skip the main-checkout lookup entirely
 //   readFile   — read the located plan file
 //   readPlanText — plan 4395 F8: (planId) => the plan's text as FETCHED origin/master holds it, or
-//                null/throw to fall back to the main-checkout file. Tried FIRST: the main checkout
-//                is only as fresh as its last fast-forward, so a `priority: high` the operator
-//                raised on master reads here before any local sync.
-function deriveStampTier({ mainDir, branch, plansRoot, readdir, readFile, readPlanText }) {
+//                null/throw to use the default tier or the explicitly injected fixture root.
+function deriveStampTier({ branch, plansRoot, readdir, readFile, readPlanText }) {
   if (!branch)
     return { tier: PRIORITY_DEFAULT, reason: 'no git branch (not a repo / git unavailable)' };
   const slug = slugFromBranch(branch);
@@ -227,7 +225,7 @@ function deriveStampTier({ mainDir, branch, plansRoot, readdir, readFile, readPl
     try {
       originText = readPlanText(planId);
     } catch {
-      originText = null; // any failure → the main-checkout fallback below
+      originText = null; // any failure → the default or explicit fixture below
     }
     if (typeof originText === 'string') {
       const { priority } = readPlanStamps(originText);
@@ -235,7 +233,7 @@ function deriveStampTier({ mainDir, branch, plansRoot, readdir, readFile, readPl
     }
   }
 
-  const root = plansRoot ?? (mainDir ? path.join(mainDir, 'docs', 'superpowers', 'plans') : null);
+  const root = plansRoot ?? null;
   const file = root ? locatePlanFile(planId, { plansRoot: root, readdir }) : null;
   if (!file) return { tier: PRIORITY_DEFAULT, reason: `no active plan file for id ${planId}` };
 
@@ -680,9 +678,6 @@ export function resolveSchedulingClass({
       reason = `landing-queue head (${head.slug})`;
     } else {
       ({ tier, reason } = deriveStampTier({
-        // Non-null whenever it is actually needed: resolvedMainDir only goes null on the
-        // plansRoot-injected path, and deriveStampTier prefers plansRoot over mainDir there.
-        mainDir: resolvedMainDir,
         branch: gitBranch,
         plansRoot,
         readdir,

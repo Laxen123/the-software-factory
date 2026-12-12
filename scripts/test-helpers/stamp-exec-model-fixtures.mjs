@@ -48,6 +48,9 @@ const DEFAULT_BODY = [
   '---',
   'summary: Test plan for stamp-exec-model',
   'seedWrite: false',
+  // plan 6580 T1: a `--spec-review` stamp refuses a plan with no `spendClass`. `data-pass`,
+  // not `code-change`, because a code-change plan must also carry a files list.
+  'spendClass: data-pass',
   '---',
   '',
   sw('> 🟩 **SEED-WRITE: no**'),
@@ -71,6 +74,7 @@ const stubProseBody = (extra = {}) =>
     '---',
     'summary: Test plan for stamp-exec-model',
     'stage: stub',
+    'spendClass: data-pass',
     '---',
     '',
     ...(extra.noSeedBanner ? [] : [sw('> 🟩 **SEED-WRITE: no**'), '']),

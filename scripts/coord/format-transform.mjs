@@ -1,5 +1,6 @@
 // Object-space formatting shared by publishing, landing and review identity (plan 5440).
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,7 +8,7 @@ import { dirname, join, basename, resolve, posix } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
-import { readBlobBuffers } from './git-blob-batch.mjs';
+import { listTreeEntries, readBlobBuffers } from './git-blob-batch.mjs';
 
 const MAX_BUFFER = 128 * 1024 * 1024;
 const SETTINGS =
@@ -23,45 +24,24 @@ function repoGit(repoDir) {
     });
 }
 
-// Windows refuses a command line over 32,767 characters (spawnSync ENAMETOOLONG), and a large
-// land can change hundreds of long paths (plan 5464). Each git call gets a bounded slice.
-const ARGV_PATH_BUDGET = 16000;
-
-function chunkPaths(paths, budget = ARGV_PATH_BUDGET) {
-  const chunks = [];
-  let chunk = [];
-  let size = 0;
-  for (const path of paths) {
-    const cost = path.length + 3;
-    if (chunk.length && size + cost > budget) {
-      chunks.push(chunk);
-      chunk = [];
-      size = 0;
-    }
-    chunk.push(path);
-    size += cost;
-  }
-  if (chunk.length) chunks.push(chunk);
-  return chunks;
-}
-
-function listEntries(git, tree, paths = []) {
-  const slices = paths.length ? chunkPaths(paths) : [[]];
-  return slices.flatMap((slice) =>
-    String(git(['ls-tree', '-z', tree, '--', ...slice]))
-      .split('\0')
-      .filter(Boolean)
-      .map((record) => {
-        const at = record.indexOf('\t');
-        const [mode, type, sha] = record.slice(0, at).split(' ');
-        return { path: record.slice(at + 1), mode, type, sha };
-      }),
+function runWorker(mode, payload) {
+  return JSON.parse(
+    execFileSync(process.execPath, [fileURLToPath(import.meta.url), mode], {
+      input: JSON.stringify(payload),
+      encoding: 'utf8',
+      maxBuffer: MAX_BUFFER,
+      env: gitRepoIsolatedEnv(),
+    }),
   );
 }
 
 // Both entrypoints use the same committed settings and worker. The callback keeps
 // a tree rewrite's private index inside the temporary directory's lifetime.
-function withFormattedBlobs(repoDir, { tree, paths, blobs, loadBlobs, git }, apply) {
+function withFormattedBlobs(
+  repoDir,
+  { tree, paths, blobs, loadBlobs, git, worker = runWorker },
+  apply,
+) {
   const env = gitRepoIsolatedEnv();
   const tmp = mkdtempSync(join(tmpdir(), 'coord-format-'));
   try {
@@ -72,29 +52,33 @@ function withFormattedBlobs(repoDir, { tree, paths, blobs, loadBlobs, git }, app
       }
     }
     const settings = [
-      ...listEntries(git, tree),
-      ...(ancestors.size ? listEntries(git, tree, [...ancestors]) : []),
+      ...listTreeEntries(git, tree),
+      ...(ancestors.size ? listTreeEntries(git, tree, [...ancestors]) : []),
     ].filter((e) => e.type === 'blob' && SETTINGS.test(basename(e.path)));
-    const settingsBytes = readBlobBuffers(
-      git,
-      settings.map((entry) => entry.sha),
-    );
-    for (const [i, entry] of settings.entries()) {
-      const dest = join(tmp, entry.path);
-      mkdirSync(dirname(dest), { recursive: true });
-      writeFileSync(dest, settingsBytes[i]);
-    }
-    if (loadBlobs) blobs = loadBlobs(tmp, env);
-    if (!blobs.length) return apply([], tmp, env);
-    const formatted = JSON.parse(
-      execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--worker'], {
-        input: JSON.stringify({ repoDir, root: tmp, blobs }),
-        encoding: 'utf8',
-        maxBuffer: MAX_BUFFER,
-        env,
-      }),
-    );
-    return apply(formatted, tmp, env);
+    const settingsKey = createHash('sha256')
+      .update(
+        settings
+          .map((e) => `${e.path} ${e.mode} ${e.sha}`)
+          .sort()
+          .join('\n'),
+      )
+      .digest('hex');
+    const materialize = () => {
+      const settingsBytes = readBlobBuffers(
+        git,
+        settings.map((entry) => entry.sha),
+      );
+      for (const [i, entry] of settings.entries()) {
+        const dest = join(tmp, entry.path);
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, settingsBytes[i]);
+      }
+    };
+    if (loadBlobs) blobs = loadBlobs(tmp, env, settingsKey, materialize);
+    else materialize();
+    if (!blobs.length) return apply([], tmp, env, settingsKey);
+    const formatted = worker('--worker', { repoDir, root: tmp, blobs });
+    return apply(formatted, tmp, env, settingsKey);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -102,7 +86,10 @@ function withFormattedBlobs(repoDir, { tree, paths, blobs, loadBlobs, git }, app
 
 // Only changed regular blobs are rewritten; executable bits, symlinks and binary data survive.
 // Settings come from the exact candidate tree, never a checkout's uncommitted configuration.
-export function formatTree(repoDir, { tree, base, paths = null, git: runGit = null } = {}) {
+export function formatTree(
+  repoDir,
+  { tree, base, paths = null, git: runGit = null, memo = new Map(), worker = runWorker } = {},
+) {
   repoDir = resolve(repoDir);
   const git = runGit || repoGit(repoDir);
   const selected =
@@ -112,22 +99,30 @@ export function formatTree(repoDir, { tree, base, paths = null, git: runGit = nu
       .filter(Boolean);
   if (!selected.length) return tree;
   const wanted = new Set(selected);
-  const entries = listEntries(git, tree, selected).filter(
+  const entries = listTreeEntries(git, tree, selected).filter(
     (e) => wanted.has(e.path) && /^100(?:644|755)$/.test(e.mode),
   );
-  const loadBlobs = (root, env) => {
-    if (!entries.length) return [];
+  const cached = [];
+  let misses = [];
+  const keyOf = (entry, settingsKey) => `${entry.path}\0${entry.sha}\0${settingsKey}`;
+  const loadBlobs = (root, env, settingsKey, materialize) => {
+    misses = entries.filter((entry) => {
+      const key = keyOf(entry, settingsKey);
+      if (!memo.has(key)) return true;
+      const sha = memo.get(key);
+      if (sha !== null) cached.push({ ...entry, sha });
+      return false;
+    });
+    if (!misses.length) return [];
+    materialize();
     const kept = new Set(
-      JSON.parse(
-        execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--worker-filter'], {
-          input: JSON.stringify({ repoDir, root, paths: entries.map((entry) => entry.path) }),
-          encoding: 'utf8',
-          maxBuffer: MAX_BUFFER,
-          env,
-        }),
-      ),
+      worker('--worker-filter', {
+        repoDir,
+        root,
+        paths: misses.map((entry) => entry.path),
+      }),
     );
-    const candidates = entries.filter((entry) => kept.has(entry.path));
+    const candidates = misses.filter((entry) => kept.has(entry.path));
     const buffers = readBlobBuffers(
       git,
       candidates.map((entry) => entry.sha),
@@ -141,15 +136,23 @@ export function formatTree(repoDir, { tree, base, paths = null, git: runGit = nu
   };
   return withFormattedBlobs(
     repoDir,
-    { tree, paths: selected, loadBlobs, git },
-    (formatted, tmp, env) => {
-      if (!formatted.length) return tree;
-      const idxEnv = { ...env, GIT_INDEX_FILE: join(tmp, 'index') };
-      git(['read-tree', tree], { env: idxEnv });
+    { tree, paths: selected, loadBlobs, git, worker },
+    (formatted, tmp, env, settingsKey) => {
+      // Only commit memo outcomes after filtering and formatting have both succeeded.
+      for (const entry of misses) memo.set(keyOf(entry, settingsKey), null);
+      const updates = [...cached];
       for (const entry of formatted) {
         const sha = String(
           git(['hash-object', '-w', '--stdin', '--no-filters'], { input: entry.content }),
         ).trim();
+        memo.set(keyOf(entry, settingsKey), sha);
+        updates.push({ ...entry, sha });
+      }
+      if (!updates.length) return tree;
+      const idxEnv = { ...env, GIT_INDEX_FILE: join(tmp, 'index') };
+      git(['read-tree', tree], { env: idxEnv });
+      for (const entry of updates) {
+        const sha = entry.sha;
         git(['update-index', '--add', '--cacheinfo', `${entry.mode},${sha},${entry.path}`], {
           env: idxEnv,
         });

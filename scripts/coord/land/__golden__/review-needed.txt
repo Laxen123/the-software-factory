@@ -1,10 +1,10 @@
 EXIT 11
 --- stdout ---
-DRY git -C <dry:demo-slug> rev-parse HEAD
+DRY git -C <main> fetch --quiet origin +refs/heads/master:refs/remotes/origin/master +refs/heads/worktree-demo-slug:refs/remotes/origin/worktree-demo-slug
 HANDOFF:REVIEW_NEEDED
 {
   "code": "REVIEW_NEEDED",
-  "reason": "source-code paths in diff need a code-review verdict — run /code-review, then re-invoke with --resume REVIEW_NEEDED. To skip this halt next time, record the verdict after reviewing (before landing): node scripts/record-review.mjs <PASS|NITS|BUGS-FOUND>.\n\n",
+  "reason": "source-code paths in diff need a code-review verdict and no review is recorded for this plan. Run /gpt-review (its runner records the verdict itself) or /claude-review (its Workflow finish step writes the runner record; nothing to record by hand), or, for a review tier with no runner, record it after reviewing: node scripts/record-review.mjs <PASS|NITS|BUGS-FOUND> --review-method <self-read|substitute|code-review> [--findings <file>]. Then re-invoke done-worktree.\n\nrecord status for demo-slug:\n  Review: no plan id in the slug, so no review record\n  wiki: not recorded\n  conclusion: not recorded\n  liveCheck: not recorded\n  acceptance: missing",
   "state": {
     "slug": "demo-slug",
     "branch": "worktree-demo-slug",

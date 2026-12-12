@@ -143,14 +143,18 @@ export function reapStaleExclusive(path, reaperTag) {
 //   'NOOP'     — already gone (idempotent close-out — never treat as an error).
 //   'FOREIGN'  — the predicate rejected the current holder; the caller must
 //                NOT act on it (surface to the operator, never auto-override).
+//   'FAILED'   — the file is ours but the unlink itself failed for a reason other
+//                than "already gone" (a live handle on Windows, EPERM): the lock is
+//                still there and the caller must not report it released (plan 6577).
 export function releaseOwned(path, predicate) {
   const text = readExclusive(path);
   if (text === undefined) return 'NOOP';
   if (!predicate(text)) return 'FOREIGN';
   try {
     unlinkSync(path);
-  } catch {
-    return 'NOOP'; // raced a reaper/release underneath us — gone either way
+  } catch (error) {
+    // ENOENT: raced a reaper/release underneath us — gone either way
+    return error?.code === 'ENOENT' ? 'NOOP' : 'FAILED';
   }
   return 'RELEASED';
 }

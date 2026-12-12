@@ -24,6 +24,8 @@ import { readQueueDoc } from './landing-queue-ref.mjs';
 import { collectPlanStamps } from './read-plan-stamps.mjs';
 import { DISPATCH_MODES } from './claim-plan-lib.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
+import { readReviewRecord, reviewSubjectId } from './review-record-store.mjs';
+import { classifyFinding } from './review-markers.mjs';
 
 // `fileURLToPath`, NOT `new URL(...).pathname`: on Windows the raw URL pathname is
 // `/C:/Users/...`, and path.resolve then prepends the cwd drive, yielding `C:\C:\Users\...`
@@ -32,7 +34,6 @@ import { repoRootFrom } from './scripts-anchor.mjs';
 // `plansRoot` resolves through this very constant, so shipping it broken would export an
 // unusable API — and the correct idiom is already imported two lines below for the CLI guard.
 const REPO_ROOT = repoRootFrom(path.dirname(fileURLToPath(import.meta.url)));
-const SESSIONS_DIR = path.join(REPO_ROOT, 'docs/handoff/sessions');
 const PLANS_ROOT = path.join(REPO_ROOT, 'docs/superpowers/plans');
 // plan 3973: the queue doc lives on the coord ref refs/heads/coord/landing-queue (the master-side
 // file is a tombstone); read through the ONE accessor, no fetch — this is an offline miner over
@@ -102,8 +103,8 @@ export function buildPlanIndex(plansRoot = PLANS_ROOT, { readFile } = {}) {
 }
 
 // ---- Parse session docs ----
-function listSessionFiles() {
-  const entries = readdirSync(SESSIONS_DIR, { withFileTypes: true });
+function listSessionFiles(sessionsDir) {
+  const entries = readdirSync(sessionsDir, { withFileTypes: true });
   return entries
     .filter((e) => e.isFile() && e.name.endsWith('.md') && e.name !== 'README.md')
     .map((e) => e.name)
@@ -169,29 +170,31 @@ function parseReviewMarker(text) {
   };
 }
 
-function findingsSidecarPath(sessionFileName) {
+function findingsSidecarPath(sessionFileName, sessionsDir) {
   const base = sessionFileName.replace(/\.md$/, '');
-  return path.join(SESSIONS_DIR, `${base}.findings.json`);
+  return path.join(sessionsDir, `${base}.findings.json`);
 }
 
-function parseFindingsSidecar(sessionFileName) {
-  const p = findingsSidecarPath(sessionFileName);
+function parseFindingsSidecar(sessionFileName, sessionsDir) {
+  const p = findingsSidecarPath(sessionFileName, sessionsDir);
   if (!existsSync(p)) return null;
   try {
     const data = JSON.parse(readFileSync(p, 'utf8'));
-    const findings = Array.isArray(data.findings) ? data.findings : [];
-    const byDisposition = { fixed: 0, wontfix: 0, plan: 0, open: 0 };
-    for (const f of findings) {
-      const t = f.disposition?.type;
-      if (t === 'fixed') byDisposition.fixed++;
-      else if (t === 'wontfix') byDisposition.wontfix++;
-      else if (t === 'plan') byDisposition.plan++;
-      else byDisposition.open++;
-    }
-    return { total: findings.length, byDisposition };
+    return summarizeFindings(data.findings);
   } catch {
     return null;
   }
+}
+
+function summarizeFindings(findings) {
+  const list = Array.isArray(findings) ? findings : [];
+  const byDisposition = { fixed: 0, wontfix: 0, plan: 0, open: 0 };
+  for (const f of list) {
+    const type = f.disposition?.type;
+    if (type === 'fixed' || type === 'wontfix' || type === 'plan') byDisposition[type]++;
+    else if (classifyFinding(f, () => true) === 'open') byDisposition.open++;
+  }
+  return { total: list.length, byDisposition };
 }
 
 // ---- Classify host as cloud-shaped vs local-shaped (empirical, not a config lookup) ----
@@ -494,11 +497,11 @@ function classifyArmByHostShape({ execModel, cloudExec, host }) {
 // entry the theft happened TO): this miner had drifted to have no `stole the head
 // slot` case at all, so every steal event was silently omitted from contention counts
 // before this change. Expect the contention numbers to move upward as a result.
-function mineQueueContention() {
+function mineQueueContention(repoDir) {
   const counts = new Map(); // slug -> count of demote/requeue/steal events naming it as the AFFECTED entry
   let q;
   try {
-    q = readQueueDoc(REPO_ROOT, { fetch: false, fetchIfAbsent: true });
+    q = readQueueDoc(repoDir, { fetch: false, fetchIfAbsent: true });
   } catch (err) {
     console.error(
       `mine-sonnet-lane-executor-telemetry: landing-queue doc unreadable — contention counts unavailable this run: ${err.message}`,
@@ -551,11 +554,13 @@ function slugForPlanId(planIndex, id) {
 }
 
 // ---- Main ----
-export function main() {
-  const planIndex = buildPlanIndex();
-  const sessionFiles = listSessionFiles();
-  const queueContention = mineQueueContention();
+export function main({ repoDir = REPO_ROOT, json = jsonOut, log = console.log } = {}) {
+  const sessionsDir = path.join(repoDir, 'docs/handoff/sessions');
+  const planIndex = buildPlanIndex(path.join(repoDir, 'docs/superpowers/plans'));
+  const sessionFiles = listSessionFiles(sessionsDir);
+  const queueContention = mineQueueContention(repoDir);
 
+  const reviewRecords = new Map();
   const perPlanSessions = new Map(); // planId -> [{sessionFile, date}]
   const records = [];
   let droppedNoPlanId = 0;
@@ -564,7 +569,7 @@ export function main() {
   let cloudExecTrueFromLocalHost = 0;
 
   for (const fname of sessionFiles) {
-    const fullPath = path.join(SESSIONS_DIR, fname);
+    const fullPath = path.join(sessionsDir, fname);
     const text = readFileSync(fullPath, 'utf8');
     const dateMatch = fname.match(/^(\d{4}-\d{2}-\d{2})/);
     const date = dateMatch ? dateMatch[1] : null;
@@ -581,10 +586,32 @@ export function main() {
 
     const host = parseHost(text);
     const { dispatchMode, modelId } = parseExecutor(text);
-    const review = parseReviewMarker(text);
-    const findings = parseFindingsSidecar(fname);
+    const branch = text.match(/^\*\*Branch:\*\*\s*`(?:worktree-)?([^`]+)`/m)?.[1];
+    const batchSubject = branch?.startsWith('batch-') ? reviewSubjectId(branch) : null;
+    const legacyReview = parseReviewMarker(text);
+    const legacyFindings = parseFindingsSidecar(fname, sessionsDir);
 
     for (const id of planIds) {
+      // Offline mining reads the fetched store through its API. A store fault remains a fault,
+      // rather than silently reporting an obsolete marker as the current verdict.
+      const subject = batchSubject ?? id;
+      if (!reviewRecords.has(subject))
+        reviewRecords.set(
+          subject,
+          readReviewRecord(repoDir, subject, 'review', { fetch: false }).record,
+        );
+      const record = reviewRecords.get(subject);
+      const counts = record?.method?.counts;
+      const review = record
+        ? {
+            verdict: record.verdict,
+            method: record.method?.lane ?? null,
+            finders: counts?.f ?? null,
+            verifiers: counts?.v ?? null,
+            adjudicated: counts?.adj ?? null,
+          }
+        : legacyReview;
+      const findings = record ? summarizeFindings(record.findings) : legacyFindings;
       if (!perPlanSessions.has(id)) perPlanSessions.set(id, []);
       perPlanSessions.get(id).push({ sessionFile: fname, date });
 
@@ -708,10 +735,10 @@ export function main() {
     arms,
   };
 
-  if (jsonOut) {
-    console.log(JSON.stringify({ summary, records }, null, 2));
+  if (json) {
+    log(JSON.stringify({ summary, records }, null, 2));
   } else {
-    console.log(JSON.stringify(summary, null, 2));
+    log(JSON.stringify(summary, null, 2));
   }
 }
 

@@ -15,12 +15,18 @@ import { fileURLToPath } from 'node:url';
 // plan 3459: the pinned-snapshot seam. `groundTruthSource`/`pruneAllLanded` are exported for
 // exactly one reason — the pinning property (an answer that is a function of the SHA alone)
 // can only be asserted by building two sources at two known commits over one unchanged tree.
-import { parseQueueArgs, groundTruthSource, pruneAllLanded } from './landing-queue.mjs';
+import {
+  parseQueueArgs,
+  groundTruthSource,
+  pruneAllLanded,
+  dequeueSlug,
+} from './landing-queue.mjs';
 // plan 2603: HEARTBEAT_REF_PREFIX is the only extra thing these integration tests need
 // from the new module — everything else is exercised through the CLI (`lq`) exactly like
 // every other verb in this file.
 import { HEARTBEAT_REF_PREFIX } from './queue-heartbeat-ref.mjs';
 import { PLANS_REF } from './coord-refs.mjs';
+import { readLease } from './ref-lease.mjs';
 // plan 3973: the queue doc lives on the coord ref; these tests read it back the way the accessor
 // does (fetch by explicit refspec, show the doc at the tracking ref's tip) and write a RAW doc
 // the way an older CLI or a hand edit would (a child commit pushed onto the ref).
@@ -54,18 +60,17 @@ import { loadCoordConfig } from './coord-config.mjs';
 import {
   HERE,
   CLI,
-  BOARD_CLI,
   makeOriginAndClones,
   queueDocOnOrigin,
   writeRawQueueDocOnOrigin,
   lq,
   lqJson,
   archivePlan,
-  manifestRelFor,
-  writeBatchManifest,
-  removeBatchManifest,
+  claimBatch,
+  releaseBatch,
+  claimPlanWithState,
+  planClaimState,
   movingMaster,
-  writeBoard,
   NEVER_ALLOCATED_PID,
   pidProvablyAbsent,
   deadPid,
@@ -357,6 +362,28 @@ test('a landed plan is reaped from the queue on the next op — teardown-crash A
   }
 });
 
+// plan 6527 A4: the in-process dequeue cloud-land calls. With the self-heal off it removes only
+// the slug's own entry (a landed orphan stays for the next ordinary op to reap); with it on it
+// behaves exactly as the `dequeue` verb.
+test('dequeueSlug: selfHeal off removes the slug and leaves a landed orphan; on, it prunes as dequeue does', () => {
+  const s = makeOriginAndClones();
+  const docOf = () => queueDocOnOrigin(s.A);
+  try {
+    lq(s.A, ['enqueue', 'landed-x', '--lane', 'free']);
+    lq(s.A, ['enqueue', 'mine', '--lane', 'free']);
+    lq(s.A, ['enqueue', 'live-y', '--lane', 'free']);
+    archivePlan(s.A, 'landed-x');
+    dequeueSlug(s.A, 'mine', { selfHeal: false });
+    assert.ok(!/\bmine\b/.test(docOf()), 'the slug is gone');
+    assert.match(docOf(), /\blanded-x\b/, 'the landed orphan stays: no prune ran');
+    dequeueSlug(s.A, 'live-y');
+    assert.ok(!/\blanded-x\b/.test(docOf()), 'with the self-heal on, the orphan is pruned');
+    assert.ok(!/\blive-y\b/.test(docOf()));
+  } finally {
+    s.cleanup();
+  }
+});
+
 test('steal still works against a stale ORPHAN head — steal opts out of the prune (plan 574)', () => {
   // Regression guard for the review finding: mutateQueue prunes landed orphans, but
   // steal passes {prune:false}. Run steal from the checkout that HAS the archive file
@@ -388,26 +415,26 @@ test('steal still works against a stale ORPHAN head — steal opts out of the pr
 // real prune call sites, so a landed batch's queue entry was a PERMANENT phantom head
 // (no status/enqueue/dequeue/heartbeat call could ever reap it). This drives the real CLI
 // end to end — not just the pure lib function — to prove the wiring actually fires.
-test('a landed BATCH entry is reaped from the queue via the real CLI — manifest absence is the ground truth (plan 1364 review R1 F1)', () => {
+test('a landed BATCH entry is reaped from the queue via the real CLI — released member claims are the ground truth (plan 1364 review R1 F1, plan 5741)', () => {
   const s = makeOriginAndClones();
   const docOf = () => queueDocOnOrigin(s.A);
   try {
-    // the batch is claimed (manifest written) BEFORE it enqueues — a live batch entry.
-    writeBatchManifest(s.A, 'batch-2026-07-03-x');
+    // the batch is claimed (member claims name it) BEFORE it enqueues — a live batch entry.
+    claimBatch(s.A, 'batch-2026-07-03-x');
     lq(s.A, ['enqueue', 'batch-2026-07-03-x', '--lane', 'free']);
     lq(s.A, ['enqueue', 'live-y', '--lane', 'free']);
 
-    // still live (manifest present) — status must NOT prune it yet.
+    // still live (members claimed) — status must NOT prune it yet.
     assert.deepEqual(
       lqJson(s.A, ['status']).entries.map((e) => e.slug),
       ['batch-2026-07-03-x', 'live-y'],
-      'a batch entry with a live manifest is never pruned',
+      'a batch entry with live member claims is never pruned',
     );
 
-    // the batch LANDS: done-worktree's closeOutBatch deletes the manifest in the same
-    // commit that archives every member — no plans/archive/<slug>.md ever exists for a
-    // batch slug, so ONLY the manifest-absence ground truth can reap this entry.
-    removeBatchManifest(s.A, 'batch-2026-07-03-x');
+    // the batch LANDS: the land's post-merge release ends every member claim — no
+    // plans/archive/<slug>.md ever exists for a batch slug, so ONLY the released-claims
+    // ground truth can reap this entry.
+    releaseBatch(s.A, 'batch-2026-07-03-x');
 
     // `status` alone (no mutate) reaps it from the DISPLAY, mirroring the single-plan orphan
     // behavior (plan 574) — proves the SAME real code path pruneLandedBatches feeds is live.
@@ -435,32 +462,6 @@ test('a landed BATCH entry is reaped from the queue via the real CLI — manifes
       ['live-y', 'another-z'],
     );
     assert.equal(st.head, 'live-y', 'the landed batch orphan never reaches the head');
-  } finally {
-    s.cleanup();
-  }
-});
-
-// plan 1467: the same ground truth, but the manifest is grandfathered at the LEGACY path
-// (docs/handoff/batches/<slug>.json) — an in-flight batch claimed before the folder
-// migration. manifestExists reads both paths, so a legacy-path live manifest must still
-// read as live, and its legacy-path deletion must still reap the entry.
-test('a landed BATCH grandfathered at the LEGACY manifest path is still reaped (plan 1467 dual-read)', () => {
-  const s = makeOriginAndClones();
-  try {
-    writeBatchManifest(s.A, 'batch-2026-07-03-old', 'legacy');
-    lq(s.A, ['enqueue', 'batch-2026-07-03-old', '--lane', 'free']);
-    lq(s.A, ['enqueue', 'live-y', '--lane', 'free']);
-    assert.deepEqual(
-      lqJson(s.A, ['status']).entries.map((e) => e.slug),
-      ['batch-2026-07-03-old', 'live-y'],
-      'a legacy-path manifest still reads as a live batch entry',
-    );
-    removeBatchManifest(s.A, 'batch-2026-07-03-old', 'legacy');
-    assert.deepEqual(
-      lqJson(s.A, ['status']).entries.map((e) => e.slug),
-      ['live-y'],
-      'deleting the legacy-path manifest reaps the landed batch orphan',
-    );
   } finally {
     s.cleanup();
   }
@@ -543,19 +544,25 @@ test('demote: fresh head refused; ghost demoter refused; stale not-landing head 
   }
 });
 
+// plan 5741 task 4 (S23): the head's LANDING is its plan CLAIM's state (the slug's leading id names
+// the plan), no longer a board row.
 test('demote: a 🟢 LANDING head is refused even when heartbeat-stale (mid-land battery gap)', () => {
   const s = makeOriginAndClones();
   try {
     const T_OLD = '2026-06-10T00:00:00.000Z';
     const T_STALE = '2026-06-10T00:20:00.000Z';
-    writeBoard(s.A, ['| busy-head | abc123 | 🟢 LANDING | plan | 2026-06-10 | — |']);
-    lq(s.A, ['enqueue', 'busy-head', '--lane', 'free'], { LQ_FAKE_NOW: T_OLD });
+    claimPlanWithState(s.A, '9100', 'LANDING');
+    lq(s.A, ['enqueue', '9100-busy-head', '--lane', 'free'], { LQ_FAKE_NOW: T_OLD });
     lq(s.B, ['enqueue', 'waiter', '--lane', 'free'], { LQ_FAKE_NOW: T_OLD });
     assert.throws(
       () => lq(s.B, ['demote', 'waiter'], { LQ_FAKE_NOW: T_STALE }),
       (e) => e.status === 2 && /LANDING/.test(`${e.stderr}`),
     );
-    assert.equal(lqJson(s.A, ['status']).head, 'busy-head', 'the mid-land head keeps its slot');
+    assert.equal(
+      lqJson(s.A, ['status']).head,
+      '9100-busy-head',
+      'the mid-land head keeps its slot',
+    );
   } finally {
     s.cleanup();
   }
@@ -569,36 +576,30 @@ test('demote: a 🟢 LANDING head is refused even when heartbeat-stale (mid-land
 // Forced deterministically with a one-shot `pre-push` hook in the demoting clone: the moment its
 // first CAS push is about to go out, the other clone publishes the LANDING row AND advances the
 // queue ref, so that push is rejected non-fast-forward and the retry must see both changes.
+// plan 5741 task 4 (S23): the head's LANDING is now its plan claim's `state`, so the racer marks
+// the head's claim LANDING (a real `state` event) instead of publishing a board row.
 test('plan 3973: a head that goes 🟢 LANDING between CAS attempts is NOT demoted (ground truth is re-read per attempt)', () => {
   const s = makeOriginAndClones();
   try {
     const T_OLD = '2026-06-10T00:00:00.000Z';
     const T_STALE = '2026-06-10T00:20:00.000Z';
-    lq(s.A, ['enqueue', 'busy-head', '--lane', 'free'], { LQ_FAKE_NOW: T_OLD });
+    // The head's plan is claimed and ACTIVE before the demote judges it: not landing yet.
+    claimPlanWithState(s.A, '9100', 'ACTIVE');
+    lq(s.A, ['enqueue', '9100-busy-head', '--lane', 'free'], { LQ_FAKE_NOW: T_OLD });
     lq(s.B, ['enqueue', 'waiter', '--lane', 'free'], { LQ_FAKE_NOW: T_OLD });
 
     // What the racing clone does, once, while B's first push is in flight. Deliberately NOT a
     // heartbeat of the head: that would refuse the demote on freshness and prove nothing.
     const racer = join(s.root, 'racer.mjs');
+    const refLeaseUrl = new URL('./ref-lease.mjs', import.meta.url).href;
     writeFileSync(
       racer,
       [
         `import { execFileSync } from 'node:child_process';`,
-        `import { writeFileSync } from 'node:fs';`,
-        `import { join } from 'node:path';`,
+        `import { setClaimState } from ${JSON.stringify(refLeaseUrl)};`,
         `const A = ${JSON.stringify(s.A)};`,
-        `const g = (args) => execFileSync('git', ['-C', A, ...args], { encoding: 'utf8' });`,
-        `g(['pull', '-q', '--rebase', 'origin', 'master']);`,
-        `writeFileSync(join(A, 'handoff-board.md'), [`,
-        `  '# board', '<!-- BOARD-START -->',`,
-        `  '| Worktree | Branch tip | State | Plan/claim | Last touched | Resume |',`,
-        `  '| --- | --- | --- | --- | --- | --- |',`,
-        `  '| busy-head | abc123 | 🟢 LANDING | plan | 2026-06-10 | — |',`,
-        `  '<!-- BOARD-END -->', '',`,
-        `].join('\\n'));`,
-        `g(['add', '-A']);`,
-        `g(['commit', '-qm', 'board: busy-head went LANDING']);`,
-        `g(['push', '-q', 'origin', 'master']);`,
+        `const ev = setClaimState(A, { planId: '9100', state: 'LANDING' });`,
+        `if (!ev.appended || ev.unchanged) throw new Error('racer: LANDING not written: ' + JSON.stringify(ev));`,
         `execFileSync(process.execPath, [${JSON.stringify(CLI)}, 'enqueue', 'third', '--lane', 'free'], {`,
         `  cwd: A, encoding: 'utf8', env: { ...process.env, LQ_FAKE_NOW: ${JSON.stringify(T_OLD)} },`,
         `});`,
@@ -627,11 +628,16 @@ test('plan 3973: a head that goes 🟢 LANDING between CAS attempts is NOT demot
     assert.throws(
       () => lq(s.B, ['demote', 'waiter'], { LQ_FAKE_NOW: T_STALE }),
       (e) => e.status === 2 && /LANDING/.test(`${e.stderr}`),
-      'the retry judged the head against the board as it is NOW, not as it was before attempt 1',
+      'the retry judged the head against its claim as it is NOW, not as it was before attempt 1',
     );
+    assert.ok(
+      existsSync(join(s.B, '.git', 'racer-fired')),
+      'fixture precondition: the racer actually ran during the first CAS push',
+    );
+    assert.equal(planClaimState(s.A, '9100'), 'LANDING', 'the racer marked the head LANDING');
     assert.equal(
       lqJson(s.A, ['status']).head,
-      'busy-head',
+      '9100-busy-head',
       'the actively-landing head keeps its slot',
     );
   } finally {
@@ -1031,34 +1037,19 @@ test('plan 2414 review fix: a same-host LIVE pid does NOT grant unconditional IN
 // weakening the assertion. The spawn-and-exit trick stays as a fallback for such a platform,
 // retried until it yields a provably-absent pid.
 
-test('steal: MECHANICAL — same-host dead pid reaps without --confirm-holder-gone, releasing the board row', () => {
+// plan 5741 task 4 (S19/S23): the tenure the reap cleans up is the head plan's LANDING CLAIM state;
+// the steal's `board.mjs set-state <slug> IN-PROGRESS` writes ACTIVE onto that claim.
+test('steal: MECHANICAL — same-host dead pid reaps without --confirm-holder-gone, putting the head claim back to ACTIVE', () => {
   const s = makeOriginAndClones();
   try {
     const T_OLD = '2026-06-10T00:00:00.000Z';
     const T_STALE = '2026-06-10T01:00:00.000Z'; // over the 45-min default
-    lq(s.A, ['enqueue', 'dead-head', '--lane', 'seed'], { LQ_FAKE_NOW: T_OLD });
+    // seed the tenure this reap must clean up: the head plan's claim marked LANDING.
+    const claimSha = claimPlanWithState(s.A, '9101', 'LANDING');
+    lq(s.A, ['enqueue', '9101-dead-head', '--lane', 'seed'], { LQ_FAKE_NOW: T_OLD });
     // stamp the head's pid — mirrors markHeadAcquired's own heartbeat(..., --pid) call
-    lq(s.A, ['heartbeat', 'dead-head', '--pid', String(deadPid())], { LQ_FAKE_NOW: T_OLD });
+    lq(s.A, ['heartbeat', '9101-dead-head', '--pid', String(deadPid())], { LQ_FAKE_NOW: T_OLD });
     lq(s.B, ['enqueue', 'waiter', '--lane', 'free'], { LQ_FAKE_NOW: T_OLD });
-
-    // seed the tenure this reap must clean up: a board LANDING row.
-    // plan 989: the `lq` calls above pushed via a disposable coord-checkout, so s.A's own
-    // local master fell behind origin — re-sync before this DIRECT push (mirrors archivePlan).
-    execFileSync('git', ['-C', s.A, 'pull', '-q', '--rebase', 'origin', 'master']);
-    writeFileSync(
-      join(s.A, 'handoff-board.md'),
-      [
-        '# board',
-        '<!-- BOARD-START -->',
-        '| Worktree | Branch tip | State | Plan/claim | Last touched | Resume |',
-        '| --- | --- | --- | --- | --- | --- |',
-        '| dead-head | abc1234 | 🟢 LANDING | plan | 2026-06-10 | — |',
-        '<!-- BOARD-END -->',
-      ].join('\n'),
-    );
-    execFileSync('git', ['-C', s.A, 'add', '-A']);
-    execFileSync('git', ['-C', s.A, 'commit', '-qm', 'seed board LANDING row']);
-    execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
 
     // The mechanical reap's {host, pid} proof is same-host, so the steal runs from s.A.
     // no --confirm-holder-gone at all — the mechanical path takes it on {host, pid} alone
@@ -1068,17 +1059,16 @@ test('steal: MECHANICAL — same-host dead pid reaps without --confirm-holder-go
     const st = lqJson(s.A, ['status']);
     assert.equal(st.head, 'waiter');
 
-    execFileSync('git', ['-C', s.A, 'pull', '-q', '--rebase', 'origin', 'master']);
-    const boardRow = execFileSync('node', [BOARD_CLI, 'get', 'dead-head'], {
-      cwd: s.A,
-      encoding: 'utf8',
-    });
-    assert.match(
-      boardRow,
-      /IN.PROGRESS/,
-      'board row flipped LANDING → IN-PROGRESS on a mechanical reap',
+    assert.equal(
+      planClaimState(s.A, '9101'),
+      'ACTIVE',
+      'the head claim went LANDING → ACTIVE on a mechanical reap — no dangling LANDING survives',
     );
-    assert.doesNotMatch(boardRow, /LANDING/, 'no dangling LANDING row survives the reap');
+    assert.equal(
+      readLease(s.A, '9101').sha,
+      claimSha,
+      'on the same claim (an event, not a re-claim)',
+    );
   } finally {
     s.cleanup();
   }
@@ -1287,15 +1277,16 @@ test('reap: a 🟢 LANDING head is refused even when heartbeat-stale — never e
   try {
     const T_OLD = '2026-07-24T00:00:00.000Z';
     const T_STALE = '2026-07-24T00:50:00.000Z';
-    writeBoard(s.A, ['| busy-head | abc123 | 🟢 LANDING | plan | 2026-07-24 | — |']);
-    lq(s.A, ['enqueue', 'busy-head', '--lane', 'free'], { LQ_FAKE_NOW: T_OLD });
+    // plan 5741 task 4 (S23): the head's LANDING is its plan claim's state, not a board row.
+    claimPlanWithState(s.A, '9100', 'LANDING');
+    lq(s.A, ['enqueue', '9100-busy-head', '--lane', 'free'], { LQ_FAKE_NOW: T_OLD });
     lq(s.B, ['enqueue', 'waiter', '--lane', 'free'], { LQ_FAKE_NOW: T_OLD });
     assert.throws(
       () => lq(s.B, ['reap', 'waiter'], { LQ_FAKE_NOW: T_STALE }),
       (e) => e.status === 2 && /LANDING/.test(`${e.stderr}`),
     );
     const st = lqJson(s.A, ['status']);
-    assert.equal(st.head, 'busy-head', 'the mid-land head keeps its slot');
+    assert.equal(st.head, '9100-busy-head', 'the mid-land head keeps its slot');
     assert.equal(st.entries[0].reapArmedIso, null, 'a LANDING head never even arms');
   } finally {
     s.cleanup();

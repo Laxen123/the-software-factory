@@ -14,6 +14,45 @@ export function parse(text, where) {
     throw fault('malformed-store', where, { cause });
   }
 }
+/** Translate configured lane keys into a complete store-folder to view-folder map. */
+export function viewFoldersFrom(rawPlanStore, lanes) {
+  const configured = rawPlanStore?.viewFolders;
+  const laneEntries = Object.entries(lanes).filter(([, name]) => typeof name === 'string');
+  if (configured !== undefined) {
+    if (!configured || typeof configured !== 'object' || Array.isArray(configured))
+      throw fault('view-config', 'viewFolders must be an object');
+    const seen = new Map();
+    const laneKeys = new Map(laneEntries);
+    const storeFolders = new Set(laneKeys.values());
+    for (const [key, name] of Object.entries(configured)) {
+      if (!laneKeys.has(key)) throw fault('view-config', `viewFolders.${key} is not a lane key`);
+      if (
+        typeof name !== 'string' ||
+        !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) ||
+        name.endsWith('.')
+      )
+        throw fault('view-config', `viewFolders.${key} must be one valid folder name`);
+      if (seen.has(name))
+        throw fault(
+          'view-config',
+          `viewFolders.${key} duplicates viewFolders.${seen.get(name)}: ${name}`,
+        );
+      if (name !== laneKeys.get(key) && storeFolders.has(name))
+        throw fault(
+          'view-config',
+          `viewFolders.${key} reuses another lane's store folder: ${name}`,
+        );
+      seen.set(name, key);
+    }
+  }
+  return Object.fromEntries(
+    laneEntries.map(([key, lane]) => [
+      lane,
+      Object.hasOwn(configured ?? {}, key) ? configured[key] : lane,
+    ]),
+  );
+}
+
 /** Authority classifier used to split mixed publications before either destination is written. */
 export function isPlanStorePath(path, { config, snapshot, plansRoot, boardPath } = {}) {
   if (snapshot?.ownsPath) return snapshot.ownsPath(path);
@@ -37,6 +76,16 @@ export function isPlanStorePath(path, { config, snapshot, plansRoot, boardPath }
       (!lanes || lanes.has(parts[0])))
   );
 }
+/** Generated Markdown in either the store or the browsed layout, plus the board. */
+export function isPlanProjectionPath(path, { config, plansRoot, boardPath, viewFolders } = {}) {
+  if (isPlanStorePath(path, { config, plansRoot, boardPath })) return true;
+  const p = norm(path);
+  const root = norm(plansRoot || config?.planStore?.plansRoot || 'docs/superpowers/plans');
+  if (!p.startsWith(`${root}/`) || !p.endsWith('.md')) return false;
+  const parts = p.slice(root.length + 1).split('/');
+  const folders = viewFolders ?? viewFoldersFrom(config?.planStore, config?.lanes ?? {});
+  return parts.length >= 2 && Object.values(folders).includes(parts[0]);
+}
 /** Frozen master projection policy, normalized from the publication tip at call time. */
 export function frozenProjectionFilter(reader) {
   const text = reader.read('coord.config.json');
@@ -46,7 +95,8 @@ export function frozenProjectionFilter(reader) {
     const cfg = ioFromReader(reader).config();
     const plansRoot = norm(raw.planStore?.plansRoot || 'docs/superpowers/plans');
     const boardPath = norm(cfg.paths.boardFile);
-    return (path) => isPlanStorePath(path, { config: cfg, plansRoot, boardPath });
+    const viewFolders = viewFoldersFrom(raw.planStore, cfg.lanes);
+    return (path) => isPlanProjectionPath(path, { config: cfg, plansRoot, boardPath, viewFolders });
   } catch {
     // An unrelated invalid config field must never disable the projection fence.
     const plansRoot = norm(raw.planStore?.plansRoot || 'docs/superpowers/plans');

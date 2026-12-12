@@ -65,8 +65,9 @@
 // (checked 2026-10-27), so the claim READERS (`claimRefCandidates`, the claim glob,
 // `planIdFromClaimRef`, the ls-remote parser) read the branch-shaped namespace only. What
 // stays is the NAME side: `legacyClaimRef` / `LEGACY_CLAIM_PREFIX` (acquire's yield-to-legacy
-// race check, test fixtures), `isCoordRef` / `isLegacyCoordRef`, and `releaseStrategyFor()`'s
-// delete branch, which `spec-sweep-lock` still releases its legacy `refs/coord/*` lock through.
+// race check, test fixtures), `legacyCoordRef` (the retired counters' mirror reads) and
+// `isCoordRef`. The legacy DELETE release (`releaseStrategyFor`, `isLegacyCoordRef`) went with
+// plan 5741 task 5: its last user was the spec-sweep lock's retired `refs/coord/*` ref.
 
 // ---------------------------------------------------------------------------
 // Namespaces
@@ -76,13 +77,23 @@
 export const COORD_PREFIX = 'refs/heads/coord/';
 /** Authoritative plan records and their complete board metadata (plan 5448). */
 export const PLANS_REF = `${COORD_PREFIX}plans`;
-/** Pre-plan-3756 coordination namespace. Read-only after the flip; still released-from. */
+/** Pre-plan-3756 coordination namespace. Read-only after the flip (the counters' mirror reads). */
 export const LEGACY_COORD_PREFIX = 'refs/coord/';
 
 export const CLAIM_PREFIX = `${COORD_PREFIX}claims/`;
 export const LEGACY_CLAIM_PREFIX = 'refs/claims/';
 
 export const CLAIM_GLOB = `${CLAIM_PREFIX}*`;
+
+/**
+ * Per-plan spec-pass locks (plan 7009 Design 1). One ref per plan, `<prefix><canonical id>`, plus
+ * one named subject, `upkeep` (the cloud sweep's board upkeep). A separate prefix from
+ * CLAIM_PREFIX on purpose (plan 7009 D1): a claim means "being built", and every claim reader
+ * would otherwise have to tell the two apart.
+ */
+export const SPEC_LOCK_PREFIX = `${COORD_PREFIX}spec-locks/`;
+/** The one named, non-plan spec-lock subject (plan 7009 S3). */
+export const SPEC_LOCK_UPKEEP = 'upkeep';
 
 /**
  * Throwaway per-run coordination-probe namespace (plan 3812; the probe CLI is project-side).
@@ -133,7 +144,7 @@ export function claimRefCandidates(idOrName) {
   return [claimRef(idOrName)];
 }
 
-/** A named non-claim coordination ref (`session-counter`, `spec-sweep-lock`, …). */
+/** A named non-claim coordination ref (`session-counter`, `queue-heartbeat`, …). */
 export function coordRef(name) {
   return `${COORD_PREFIX}${stripSlashes(name)}`;
 }
@@ -153,20 +164,68 @@ function stripSlashes(name) {
 }
 
 // ---------------------------------------------------------------------------
+// Canonical plan ids (plan 7009 S10)
+// ---------------------------------------------------------------------------
+
+/**
+ * The ONE rule for "which plan is this": the leading digits of `x` with leading zeros stripped,
+ * so `7`, `'007'` and the basename `'0007-foo'` all give `'7'`. A number must be a non-negative
+ * integer. An all-zero run gives `'0'` (this normalises, it does not judge whether a plan 0 can
+ * exist; a caller that needs a real plan rejects it). No leading digit (or null, a negative or a
+ * fractional number) gives null. Unlike `claimRef`, no minimum width: the width rule is a claim
+ * ref's own (`planIdFromClaimRef`).
+ */
+export function canonicalPlanId(x) {
+  if (typeof x === 'number' && !(Number.isInteger(x) && x >= 0)) return null;
+  const m = /^(\d+)/.exec(String(x ?? ''));
+  return m ? m[1].replace(/^0+(?=\d)/, '') : null;
+}
+
+/**
+ * The spec-pass lock ref for `subject`: a plan id in any form `canonicalPlanId` reads (plan 0
+ * refused), or the literal `'upkeep'`. Throws on anything else, so a malformed subject never
+ * names a ref.
+ */
+export function specLockRef(subject) {
+  if (subject === SPEC_LOCK_UPKEEP) return `${SPEC_LOCK_PREFIX}${SPEC_LOCK_UPKEEP}`;
+  const id = canonicalPlanId(subject);
+  if (id === null || id === '0') {
+    throw new Error(`coord-refs: "${subject}" is neither a plan id nor "${SPEC_LOCK_UPKEEP}"`);
+  }
+  return `${SPEC_LOCK_PREFIX}${id}`;
+}
+
+/**
+ * The inverse of `specLockRef` for a prefix scan: the canonical id (or `'upkeep'`) a spec-lock
+ * ref names, or null for any ref outside SPEC_LOCK_PREFIX or with a leaf that is not all digits
+ * (plan 0 included) or `upkeep`. A padded leaf (`.../0007`) reads as `'7'`, the ref a canonical
+ * writer would have used.
+ */
+export function specLockSubjectFromRef(ref) {
+  const s = String(ref ?? '');
+  if (!s.startsWith(SPEC_LOCK_PREFIX)) return null;
+  const rest = s.slice(SPEC_LOCK_PREFIX.length);
+  if (rest === SPEC_LOCK_UPKEEP) return SPEC_LOCK_UPKEEP;
+  if (!/^\d+$/.test(rest)) return null;
+  const id = canonicalPlanId(rest);
+  return id === '0' ? null : id;
+}
+
+// ---------------------------------------------------------------------------
 // Classification
 // ---------------------------------------------------------------------------
 
 /**
  * The plan id carried by a claim ref, or null if `ref` is not a claim ref at all. Leading
  * zeros are normalised away so `coord/claims/0365` and `coord/claims/365` name one plan
- * (reconcile-drain-markers.mjs relied on doing this itself; the canonicalisation belongs here).
+ * (the deleted reconcile-drain-markers.mjs once did this itself; the canonicalisation belongs here).
  */
 export function planIdFromClaimRef(ref) {
   const s = String(ref ?? '');
   if (!s.startsWith(CLAIM_PREFIX)) return null;
   const rest = s.slice(CLAIM_PREFIX.length);
   if (!/^\d{3,}$/.test(rest)) return null;
-  return rest.replace(/^0+(?=\d)/, '');
+  return canonicalPlanId(rest);
 }
 
 /**
@@ -183,12 +242,6 @@ export function isCoordRef(ref) {
     s.startsWith(LEGACY_COORD_PREFIX) ||
     s.startsWith(LEGACY_CLAIM_PREFIX)
   );
-}
-
-/** True for a ref still living in a pre-3756 namespace (drives the release strategy). */
-export function isLegacyCoordRef(ref) {
-  const s = String(ref ?? '');
-  return s.startsWith(LEGACY_COORD_PREFIX) || s.startsWith(LEGACY_CLAIM_PREFIX);
 }
 
 /**
@@ -222,7 +275,7 @@ const TOMBSTONE_RX = /^claim RELEASED plan=(\d{3,})(?:\s|$)/m;
  * released claim — which is what makes a tombstone a RECORD of who released it and
  * when, not just an erasure.
  */
-export function buildTombstoneMessage({ planId, sessionUuid, host, iso, reason }) {
+export function buildTombstoneMessage({ planId, sessionUuid, host, iso, reason, claimSha = null }) {
   const lines = [
     `claim RELEASED plan=${planId}`,
     `session=${sessionUuid}`,
@@ -230,6 +283,9 @@ export function buildTombstoneMessage({ planId, sessionUuid, host, iso, reason }
     `iso=${iso}`,
   ];
   if (reason) lines.push(`reason=${String(reason).replace(/\n/g, ' ')}`);
+  // plan 5741 task 4: the claim this tombstone ends. Its parent may be an EVENT commit of that
+  // claim rather than the claim commit itself, so the parent alone no longer names it.
+  if (claimSha) lines.push(`claim=${claimSha}`);
   return `${lines.join('\n')}\n`;
 }
 
@@ -254,20 +310,6 @@ export function isTombstoneMessage(msg) {
  */
 export function claimIsHeld(msg) {
   return !isTombstoneMessage(msg);
-}
-
-/**
- * How a given claim ref must be RELEASED.
- *
- * 'tombstone' — append a released-commit (branch-shaped namespace; works everywhere,
- *               including behind the proxy that 403s deletes).
- * 'delete'    — push a delete (legacy namespace only). Still correct for the claims
- *               that live sessions took before the flip, and still what a local or
- *               bypassed environment can do. A tombstone appended to a LEGACY ref would
- *               leave it non-empty forever and re-read as held by any pre-3756 reader.
- */
-export function releaseStrategyFor(ref) {
-  return isLegacyCoordRef(ref) ? 'delete' : 'tombstone';
 }
 
 // `git ls-remote origin 'refs/heads/coord/claims/*'` -> [{ sha, ref, raw, id }] — the ONE parser

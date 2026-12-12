@@ -19,6 +19,16 @@ import { fileURLToPath } from 'node:url';
 // exactly one reason — the pinning property (an answer that is a function of the SHA alone)
 // can only be asserted by building two sources at two known commits over one unchanged tree.
 import { parseQueueArgs, groundTruthSource, pruneAllLanded } from '../coord/landing-queue.mjs';
+import {
+  acquire,
+  acquireAll,
+  readLease,
+  releaseExpected,
+  appendClaimEvent,
+  setClaimState,
+  claimState,
+} from '../coord/ref-lease.mjs';
+import { buildClaimMessage } from '../coord/claim-plan-lib.mjs';
 // plan 2603: HEARTBEAT_REF_PREFIX is the only extra thing these integration tests need
 // from the new module — everything else is exercised through the CLI (`lq`) exactly like
 // every other verb in this file.
@@ -56,8 +66,6 @@ import { loadCoordConfig } from '../coord/coord-config.mjs';
 const HERE = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 const CLI = join(HERE, 'landing-queue.mjs');
-
-const BOARD_CLI = join(HERE, 'board.mjs');
 
 for (const k of [
   'GIT_DIR',
@@ -134,28 +142,80 @@ function archivePlan(cloneDir, slug) {
   execFileSync('git', ['-C', cloneDir, 'push', '-q', 'origin', 'master']);
 }
 
-function manifestRelFor(slug, where) {
-  return where === 'legacy'
-    ? `docs/handoff/batches/${slug}.json`
-    : `docs/superpowers/batches/${slug}/manifest.json`;
+// plan 5741 task 4: a batch's ground truth is its member CLAIMS — each records batch=<slug> in
+// its claim commit (claim-plan.mjs batch). claimBatch pushes those claims to origin; releaseBatch
+// releases them, the way a land's post-merge release does.
+const BATCH_MEMBERS = ['9001', '9002'];
+function claimBatch(cloneDir, slug, members = BATCH_MEMBERS) {
+  const r = acquireAll(cloneDir, {
+    claims: members.map((planId) => ({
+      planId,
+      message: buildClaimMessage({
+        planId,
+        sessionUuid: 'S-batch',
+        host: 'PC-A',
+        iso: '2026-11-07T00:00:00Z',
+        fields: { batch: slug },
+      }),
+    })),
+  });
+  if (!r.won) throw new Error(`claimBatch: could not claim ${slug}`);
 }
 
-function writeBatchManifest(cloneDir, slug, where = 'new') {
-  execFileSync('git', ['-C', cloneDir, 'pull', '-q', '--rebase', 'origin', 'master']);
-  const rel = manifestRelFor(slug, where);
-  const abs = join(cloneDir, rel);
-  mkdirSync(join(abs, '..'), { recursive: true });
-  writeFileSync(abs, JSON.stringify({ slug, members: ['1', '2'] }));
-  execFileSync('git', ['-C', cloneDir, 'add', '-A']);
-  execFileSync('git', ['-C', cloneDir, 'commit', '-qm', `batch claim ${slug}`]);
-  execFileSync('git', ['-C', cloneDir, 'push', '-q', 'origin', 'master']);
+function releaseBatch(cloneDir, slug, members = BATCH_MEMBERS) {
+  for (const planId of members) {
+    const lease = readLease(cloneDir, planId);
+    if (lease?.held)
+      releaseExpected(cloneDir, { planId, expectedSha: lease.sha, reason: `${slug} landed` });
+  }
 }
 
-function removeBatchManifest(cloneDir, slug, where = 'new') {
-  execFileSync('git', ['-C', cloneDir, 'pull', '-q', '--rebase', 'origin', 'master']);
-  execFileSync('git', ['-C', cloneDir, 'rm', '-q', manifestRelFor(slug, where)]);
-  execFileSync('git', ['-C', cloneDir, 'commit', '-qm', `batch close-out ${slug}`]);
-  execFileSync('git', ['-C', cloneDir, 'push', '-q', 'origin', 'master']);
+// plan 5741 task 4: a single plan's claim, through the real claim path (ref-lease acquire), put in
+// `state` with a real `state` event (ref-lease setClaimState) — the way a land marks its head
+// LANDING. The queue reads a single-plan head's LANDING from the claim its slug's leading id names,
+// so a test that needs a mid-land head claims that id here. Returns the claim sha.
+function claimPlanWithState(cloneDir, planId, state = 'ACTIVE') {
+  const r = acquire(cloneDir, {
+    planId,
+    message: buildClaimMessage({
+      planId,
+      sessionUuid: 'S-head',
+      host: 'PC-A',
+      iso: '2026-11-07T00:00:00Z',
+    }),
+  });
+  if (!r.won) throw new Error(`claimPlanWithState: could not claim plan ${planId}`);
+  if (state !== 'ACTIVE') setPlanClaimState(cloneDir, planId, state, r.sha);
+  return r.sha;
+}
+
+// Move an already-held claim to `state` (a real `state` event on the claim `expectSha` names).
+function setPlanClaimState(cloneDir, planId, state, expectSha = null) {
+  const ev = setClaimState(cloneDir, { planId, state, expectSha });
+  if (!ev.appended) throw new Error(`setPlanClaimState: plan ${planId} → ${state}: ${ev.reason}`);
+  return ev;
+}
+
+// The claim's session state as the queue reads it: null when not held, else ACTIVE/PAUSED/LANDING.
+const planClaimState = (cloneDir, planId) => claimState(readLease(cloneDir, planId));
+
+// Make the claim-namespace read fail for any clone that has not fetched the member claims
+// since: `writer` appends a fresh event to a member claim, and that event's object is then deleted
+// from ORIGIN, so a later claim fetch reports missing objects. Only the claim refs point at the
+// lost object, so the master and queue fetches still succeed and the claim axis is isolated.
+function breakClaimNamespaceRead(s, { writer = s.A, planId = BATCH_MEMBERS[0] } = {}) {
+  const lease = readLease(writer, planId);
+  if (!lease?.held) throw new Error(`breakClaimNamespaceRead: plan ${planId} holds no claim`);
+  const ev = appendClaimEvent(writer, {
+    planId,
+    claimSha: lease.sha,
+    type: 'state',
+    set: { state: lease.fields.state === 'PAUSED' ? 'ACTIVE' : 'PAUSED' },
+  });
+  if (!ev.sha) throw new Error('breakClaimNamespaceRead: no event was written');
+  rmSync(join(s.origin, 'objects', ev.sha.slice(0, 2), ev.sha.slice(2)), { force: true });
+  const probe = spawnSync('git', ['-C', s.origin, 'cat-file', '-e', ev.sha], { encoding: 'utf8' });
+  assert.notEqual(probe.status, 0, 'fixture precondition: the event object is gone from origin');
 }
 
 function movingMaster(s, n) {
@@ -165,23 +225,6 @@ function movingMaster(s, n) {
   execFileSync('git', ['-C', s.A, 'add', '-A']);
   execFileSync('git', ['-C', s.A, 'commit', '-qm', `noise-${n}`]);
   execFileSync('git', ['-C', s.A, 'push', '-q', 'origin', 'master']);
-}
-
-function writeBoard(cloneDir, rows) {
-  execFileSync('git', ['-C', cloneDir, 'pull', '-q', '--rebase', 'origin', 'master']);
-  const content = [
-    '# board',
-    '<!-- BOARD-START -->',
-    '| Worktree | Branch tip | State | Plan/claim | Last touched | Resume |',
-    '| --- | --- | --- | --- | --- | --- |',
-    ...rows,
-    '<!-- BOARD-END -->',
-    '',
-  ].join('\n');
-  writeFileSync(join(cloneDir, 'handoff-board.md'), content);
-  execFileSync('git', ['-C', cloneDir, 'add', '-A']);
-  execFileSync('git', ['-C', cloneDir, 'commit', '-qm', 'board update']);
-  execFileSync('git', ['-C', cloneDir, 'push', '-q', 'origin', 'master']);
 }
 
 const NEVER_ALLOCATED_PID = 0x7ffffffe; // 2147483646
@@ -276,18 +319,19 @@ const lqRaw = (cwd, args, env = {}) =>
 export {
   HERE,
   CLI,
-  BOARD_CLI,
   makeOriginAndClones,
   queueDocOnOrigin,
   writeRawQueueDocOnOrigin,
   lq,
   lqJson,
   archivePlan,
-  manifestRelFor,
-  writeBatchManifest,
-  removeBatchManifest,
+  claimBatch,
+  releaseBatch,
+  claimPlanWithState,
+  setPlanClaimState,
+  planClaimState,
+  breakClaimNamespaceRead,
   movingMaster,
-  writeBoard,
   NEVER_ALLOCATED_PID,
   pidProvablyAbsent,
   deadPid,

@@ -2,11 +2,21 @@ import { scrubGitRepoSelectors } from './child-env.mjs';
 scrubGitRepoSelectors();
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdtempSync,
+  rmSync,
+  mkdirSync,
+  writeFileSync,
+  unlinkSync,
+  readFileSync,
+  utimesSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { guard } from './pre-yield-guard.mjs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { guard, statusRecords } from './pre-yield-guard.mjs';
 import { withEnvVar } from '../test-helpers/with-env-var.mjs';
 const git = (dir, ...args) =>
   execFileSync('git', ['-C', dir, ...args], {
@@ -132,4 +142,94 @@ test('snapshot retains executable mode and deleted paths while leaving original 
   assert.equal(git(dir, 'ls-tree', r.ref, 'a.md'), '');
   assert.equal(git(dir, 'ls-files', '--stage'), index);
   assert.equal(git(dir, 'status', '--porcelain'), status);
+});
+
+// Plan 6928 cut 1: `--untracked-files=all` skips the index's untracked cache and took 18 s on
+// MAIN; `normal` takes 1 s. The slow listing now runs only when `normal` folds a directory, and
+// the guard reports exactly the records the slow listing gives, in the same order.
+test('the all-files listing runs only for a folded directory, and the records match it exactly', (t) => {
+  const dir = fixture(t);
+  mkdirSync(join(dir, 'docs'));
+  writeFileSync(join(dir, 'docs', 'kept.md'), 'base');
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-m', 'docs');
+  const traceDir = mkdtempSync(join(tmpdir(), 'park-trace-'));
+  t.after(() => rmSync(traceDir, { recursive: true, force: true }));
+  const trace = join(traceDir, 'trace.txt');
+  const allListing = () =>
+    execFileSync(
+      'git',
+      ['-C', dir, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all'],
+      { encoding: 'utf8' },
+    )
+      .split('\0')
+      .filter(Boolean);
+  const run = () => {
+    writeFileSync(trace, '');
+    const out = withEnvVar({ GIT_TRACE: trace }, () => ({
+      records: statusRecords(dir),
+      paths: guard(dir, { log: () => {} }).paths,
+    }));
+    return { ...out, slow: /--untracked-files=all/.test(readFileSync(trace, 'utf8')) };
+  };
+  // Loose dirt only: an edit, a delete, a new file in a tracked folder and one at the root.
+  writeFileSync(join(dir, 'a.md'), 'edit');
+  unlinkSync(join(dir, 'docs', 'kept.md'));
+  writeFileSync(join(dir, 'docs', 'new.md'), 'new');
+  writeFileSync(join(dir, 'root new.md'), 'new');
+  let r = run();
+  assert.equal(r.slow, false, 'no folded directory: the all-files listing must not run');
+  assert.deepEqual(r.records, allListing());
+  assert.deepEqual(r.paths, ['a.md', 'docs/kept.md', 'docs/new.md', 'root new.md']);
+  // A wholly untracked folder (nested files too) and a nested repository: `normal` folds both.
+  mkdirSync(join(dir, 'newdir', 'sub'), { recursive: true });
+  writeFileSync(join(dir, 'newdir', 'd.md'), 'new');
+  writeFileSync(join(dir, 'newdir', 'sub', 'c.md'), 'new');
+  mkdirSync(join(dir, 'nested'));
+  git(join(dir, 'nested'), 'init', '-b', 'master');
+  writeFileSync(join(dir, 'nested', 'n.md'), 'inner');
+  r = run();
+  assert.equal(r.slow, true, 'a folded directory needs the all-files listing');
+  assert.deepEqual(r.records, allListing());
+  assert.ok(r.paths.includes('newdir/d.md') && r.paths.includes('newdir/sub/c.md'));
+  assert.ok(!r.paths.includes('newdir/'), 'the folded record never reaches the report');
+});
+
+// Plan 6928 cut 2: the hook finds its own checkout by parameter expansion instead of
+// `dirname` + `pwd` in a subshell. It must still run from its own checkout whatever the
+// session's folder, for a path written with either separator, and report the same message.
+const HOOK = join(
+  dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'hooks',
+  'park-master-dirt-on-stop.sh',
+);
+test('the Stop hook runs from its own checkout and reports aged dirt as one systemMessage', (t) => {
+  const dir = fixture(t);
+  const elsewhere = mkdtempSync(join(tmpdir(), 'park-cwd-'));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  const runHook = (hookPath) =>
+    spawnSync('bash', [hookPath], {
+      cwd: elsewhere,
+      encoding: 'utf8',
+      env: { ...process.env, COORD_MAIN_DIR: dir },
+    });
+  const paths = [...new Set([HOOK, HOOK.replace(/\\/g, '/')])];
+  for (const p of paths) {
+    const clean = runHook(p);
+    assert.equal(clean.status, 0, clean.stderr);
+    assert.equal(clean.stdout, '', 'a clean MAIN says nothing');
+  }
+  writeFileSync(join(dir, 'aged.md'), 'left behind');
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  utimesSync(join(dir, 'aged.md'), old, old);
+  for (const p of paths) {
+    const r = runHook(p);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(Object.keys(JSON.parse(r.stdout)), ['systemMessage']);
+    assert.equal(
+      JSON.parse(r.stdout).systemMessage,
+      'pre-yield-guard: aged MAIN dirt left in place (publish named doc paths with scripts/push-master.mjs):\n  "aged.md"',
+    );
+  }
 });

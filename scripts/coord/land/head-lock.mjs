@@ -12,34 +12,26 @@
 // scripts/coord/** and node: builtins; everything else is read off `landDeps()` at call time.
 
 import { landDeps } from './deps.mjs';
-import { dequeueQueueIfHeld } from './queue.mjs';
+import { dequeueQueueIfHeld, setLandClaimStates } from './queue.mjs';
 
 // plan 4066 task 0: the member-level container-read manifest for this module — see
 // container-manifest.mjs's header for the aggregator that asserts it at boot. Generated, not
 // hand-typed; regenerate with the same scanner on a real change to this file's container reads.
 export const CONTAINER_READS = Object.freeze({
-  L: Object.freeze(['isRowAbsentError', 'mutexHeld']),
-  spawn: Object.freeze(['node']),
-  spine: Object.freeze(['landingBoardSlug']),
+  L: Object.freeze(['mutexHeld']),
 });
 
+// plan 5741 task 4: the demote puts each landing plan's CLAIM back to ACTIVE (queue.mjs
+// setLandClaimStates); a claim the land already released after its merge is a no-op there.
 export function releaseMutexIfHeld(state) {
   const D = landDeps();
   if (!D.L.mutexHeld(state)) return;
   try {
-    (() =>
-      D.spawn.node('board.mjs', 'set-state', D.spine.landingBoardSlug(state), 'IN-PROGRESS'))();
+    setLandClaimStates(state, 'ACTIVE');
   } catch (e) {
-    const msg = `${e.stderr || ''}${e.stdout || ''}${e.message || ''}`;
-    if (D.L.isRowAbsentError(msg)) {
-      state.landingRowReleased = true;
-      return;
-    }
     if (state.mergeSha) {
-      (state.teardownErrors ||= []).push(
-        `board demote ${D.spine.landingBoardSlug(state)}: ${e.message || e}`,
-      );
-      // The row is still set on origin: leave landingRowReleased false so the finally retries
+      (state.teardownErrors ||= []).push(`claim demote: ${e.message || e}`);
+      // A claim is still LANDING on origin: leave landingRowReleased false so the finally retries
       // the demote and the sidecar does not claim a release that never happened (plan 5398).
       return;
     }

@@ -20,6 +20,7 @@ import {
   parsePipelineStageNumbers,
   isStageTagOnContract,
   isStageNumberedContract,
+  parseNoiseFamilies,
 } from './infra-debt-report.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
@@ -575,4 +576,126 @@ test('main: a stage-numbered ledger whose PIPELINE.md cannot be read exits 2 wit
     errs.join(''),
     /^infra-debt-report: no docs\/PIPELINE\.md at .*\(needed for the stage-numbered tag contract of pipeline-debt\.md\)/,
   );
+});
+
+// Plan 5989: pipeline-debt.md files its lines under priority sections (`### 1. …` under
+// `## Entries`, then `## Tier 3, low priority`), each newest first on its own, so the dates restart
+// at every heading. Newest-first is a per-section rule; an inversion inside a section still counts.
+test('newest-first is checked per section: a heading restarts the date order', () => {
+  const text = ledger({
+    entries: [
+      '### 1. First section',
+      '',
+      '- 2026-09-24 [pipeline] `one-newest` — body',
+      '- 2026-09-20 [pipeline] `one-oldest` — body',
+      '',
+      '### 2. Second section',
+      '',
+      '- 2026-09-23 [land] `two-newest` — body',
+      '- 2026-09-24 [land] `two-inverted` — body',
+      '',
+      '## Tier 3, low priority',
+      '',
+      '- 2026-09-24 [coord] `tier3-newest` — body',
+    ],
+  });
+  const r = buildReport(text, { now: NOW });
+  assert.deepEqual(
+    r.inversions.map((x) => [x.date, x.after]),
+    [['2026-09-24', '2026-09-23']],
+  );
+});
+
+// Plan 5989 review (keys 805dfd, eb6f34): a heading-shaped line inside a fenced block is content, not
+// a section break, so an inversion across it is still reported.
+test('a fenced heading-shaped line does not restart the date order', () => {
+  const text = ledger({
+    entries: [
+      '- 2026-09-20 [pipeline] `older-first` — body with an example:',
+      '```',
+      '## not a heading',
+      '```',
+      '- 2026-09-24 [land] `newer-below-older` — body',
+    ],
+  });
+  const r = buildReport(text, { now: NOW });
+  assert.deepEqual(
+    r.inversions.map((x) => [x.date, x.after]),
+    [['2026-09-24', '2026-09-20']],
+  );
+});
+
+// Plan 5989 review round 2 (keys 8cdb15, db2014, bf66f2): only `##` and deeper open a section; a `# `
+// line between entries is not a section heading, so an inversion across it is still reported.
+test('a top-level `# ` line does not restart the date order', () => {
+  const text = ledger({
+    entries: [
+      '- 2026-09-20 [pipeline] `older-first` — body',
+      '# stray top-level line',
+      '- 2026-09-24 [land] `newer-below-older` — body',
+    ],
+  });
+  const r = buildReport(text, { now: NOW });
+  assert.deepEqual(
+    r.inversions.map((x) => [x.date, x.after]),
+    [['2026-09-24', '2026-09-20']],
+  );
+});
+
+// Plan 5989 review round 2 (keys 8a1eb4, 7fad8b): a dated line inside a ``` fence is example text,
+// not an entry.
+test('a dated line inside a fence is not an entry', () => {
+  const text = ledger({
+    entries: [
+      '- 2026-09-24 [pipeline] `real-entry` — body, shape example:',
+      '```',
+      '- 2026-09-25 [pipeline] `real-entry` — example',
+      '```',
+    ],
+  });
+  const r = buildReport(text, { now: NOW });
+  assert.equal(r.inversions.length, 0);
+  assert.equal(r.duplicateClusters.length, 0);
+});
+
+// plan 6584: the review runner reads the `[review findings]` lines of docs/handoff/noise.md.
+const NOISE_TEXT = [
+  '# Noise: known findings we do not fix',
+  '',
+  'Header prose with an example: `- 2026-01-01 [review findings] `header-example` — not an entry`.',
+  '',
+  '## Entries',
+  '',
+  '- 2026-11-23 [review findings] `guard-with-no-real-case-in-committed-data` — A guard with no real case. It names no wrong output.',
+  '- 2026-11-23 [review findings] `test-could-be-faster-or-folded` — A test could be faster or folded.',
+  '- 2026-11-23 [review findings] `test-reaches-inside-a-module` — A test reaches inside a module.',
+  '- 2026-11-23 [review findings] `number-in-code-names-no-source` — A bound names no source.',
+  '- 2026-10-31 [6 price pipeline] `judge-split-drops-rabbit` — Some other area (item-1572): one line of another area.',
+  '',
+  '```',
+  '- 2026-11-24 [review findings] `fenced-example` — inside a fence, never a family.',
+  '```',
+  '',
+].join('\n');
+
+test('parseNoiseFamilies: the four review-finding families, never a price line or a fenced example', () => {
+  const families = parseNoiseFamilies(NOISE_TEXT);
+  assert.deepEqual(
+    families.map((f) => f.slug),
+    [
+      'guard-with-no-real-case-in-committed-data',
+      'test-could-be-faster-or-folded',
+      'test-reaches-inside-a-module',
+      'number-in-code-names-no-source',
+    ],
+  );
+  assert.equal(families[0].date, '2026-11-23');
+  assert.equal(families[0].body, 'A guard with no real case. It names no wrong output.');
+});
+
+test('parseNoiseFamilies: empty, missing or non-string text gives no families', () => {
+  assert.deepEqual(parseNoiseFamilies(''), []);
+  assert.deepEqual(parseNoiseFamilies(null), []);
+  assert.deepEqual(parseNoiseFamilies(undefined), []);
+  assert.deepEqual(parseNoiseFamilies('# Noise\n\n## Entries\n'), []);
 });

@@ -4,12 +4,20 @@ scrubGitRepoSelectors();
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { rmSync, writeFileSync, existsSync, readFileSync, mkdirSync } from 'node:fs';
+import {
+  rmSync,
+  writeFileSync,
+  existsSync,
+  readFileSync,
+  mkdirSync,
+  symlinkSync,
+  unlinkSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  cutWorktree,
+  cutWorktree as realCutWorktree,
   branchFor,
   worktreePathFor,
   planWorktreeMode,
@@ -18,13 +26,22 @@ import {
   narrowWorktree,
   DENSE_CATEGORIES,
   denseBodyTermsFor,
+  loadReplaceRules,
 } from './cut-worktree.mjs';
 import { PLAN_SPARSE_MARKER, ensurePlanSparseCheckout } from './coord-git.mjs';
 import { claimRef } from './coord-refs.mjs';
+import { COORD_IDENTITY_ENV_NAMES } from './coord-session-id.mjs';
 import { MUTATION_BANNER_LABEL } from './build-index-lib.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
 const mkdtempSync = trackedMkdtempSync();
+// Plan 6099: a real cut ends by starting a DETACHED reap sweep whose cwd is the main checkout,
+// which on Windows holds the temp repo open past the test's cleanup. These fixtures never
+// test the reaper, so every cut here stubs it unless the test passes its own `reap`.
+const cutWorktree = (mainDir, slug, opts = {}) =>
+  realCutWorktree(mainDir, slug, { reap: () => {}, ...opts });
+// These fixtures own their claims; never inherit a real host's conflicting session identities.
+for (const name of COORD_IDENTITY_ENV_NAMES) delete process.env[name];
 // plan 4071 T2: PLAN_WORKTREE_EXCLUDED_PATHS / DENSE_BODY_TERMS are no longer coord-git.mjs /
 // cut-worktree.mjs module constants -- they are coord.config.json's `planWorktreeExcludedPaths`
 // key (empty core default) and a function of that list. plan 3958: this module ships as-is into
@@ -35,7 +52,7 @@ const mkdtempSync = trackedMkdtempSync();
 // constant into its own coord.config.json so `cutWorktree`'s self-resolution (from the mainDir it
 // already receives) sees the identical list.
 const PLAN_WORKTREE_EXCLUDED_PATHS = [
-  'backend/data/data-pipeline/render-store',
+  'backend/data/data-pipeline/fetch-store',
   'backend/data/data-pipeline/render-archive',
   'backend/data/data-pipeline/render-fingerprints',
   'backend/data/data-pipeline/batches',
@@ -158,6 +175,8 @@ test('cutWorktree FETCHES before adding, cuts from origin/master, then pushes (o
     // plan 3956: a mocked run with no resolvePlan resolves no plan file → DENSE by rule.
     sparse: false,
     modeRule: 'plan file not resolved (batch slug or non-plan worktree)',
+    // plan 5741 task 3: a mocked fresh cut with no claim seam holds no claim.
+    claims: [],
   });
 });
 
@@ -201,6 +220,60 @@ test('F-004 (plan 1313): cutWorktree REJECTS a slug outside the ASCII charset BE
 
 test('F-004 (plan 1313): cutWorktree REJECTS a non-ASCII/space slug too', () => {
   assert.throws(() => cutWorktree('/main', '869-UI-öäå plan', { run: () => {} }), /--slug/);
+});
+
+// plan 5958: a project's own regenerable paths reach the cut only as injected `replaceRules`
+// (coord.config.json `worktreeReplaceRulesModule`). These neutral fixture rules stand in for
+// one; with none injected the same paths refuse like any other ignored file.
+const FIXTURE_REPLACE_RULES = Object.freeze({
+  directories: Object.freeze([/^generated\/ranks\//]),
+  files: Object.freeze([/^generated\/index\.json$/]),
+  isDisposableCache: () => false,
+});
+
+test('plan 5958: loadReplaceRules loads a module inside scripts/ and refuses one a link takes outside', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'replace-rules-'));
+  try {
+    const rules =
+      'export const regenerableIgnoredDirectories = [/^generated\\/ranks\\//];\n' +
+      'export const regenerableIgnoredFiles = [];\n' +
+      'export const isDisposableCache = () => false;\n';
+    mkdirSync(join(root, 'repo', 'scripts', 'project'), { recursive: true });
+    mkdirSync(join(root, 'outside'));
+    writeFileSync(join(root, 'repo', 'scripts', 'project', 'rules.mjs'), rules);
+    writeFileSync(join(root, 'outside', 'rules.mjs'), rules);
+    const repo = join(root, 'repo');
+    const loaded = await loadReplaceRules(repo, 'scripts/project/rules.mjs');
+    assert.ok(loaded.directories[0].test('generated/ranks/a.json'));
+    // A name that merely starts with two dots is still inside scripts/ (review round 3).
+    writeFileSync(join(repo, 'scripts', '..rules.mjs'), rules);
+    assert.ok(await loadReplaceRules(repo, 'scripts/..rules.mjs'));
+    // A global or sticky pattern carries lastIndex between test() calls: refused.
+    for (const flag of ['g', 'y']) {
+      writeFileSync(
+        join(repo, 'scripts', `stateful-${flag}.mjs`),
+        rules.replace('[/^generated\\/ranks\\//]', `[/^generated\\/ranks\\//${flag}]`),
+      );
+      await assert.rejects(
+        loadReplaceRules(repo, `scripts/stateful-${flag}.mjs`),
+        /must export regenerableIgnoredDirectories/,
+        flag,
+      );
+    }
+    symlinkSync(join(root, 'outside'), join(repo, 'scripts', 'linked'), 'junction');
+    symlinkSync(
+      join(root, 'outside', 'rules.mjs'),
+      join(repo, 'scripts', 'project', 'file-link.mjs'),
+    );
+    for (const path of ['scripts/linked/rules.mjs', 'scripts/project/file-link.mjs'])
+      await assert.rejects(
+        loadReplaceRules(repo, path),
+        new RegExp(`worktreeReplaceRulesModule "${path}" resolves outside scripts/`),
+        path,
+      );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // --- real-git: the cut sees a commit pushed to origin AFTER our last fetch (the staleness fix) ---
@@ -372,6 +445,972 @@ test('cutWorktree: never reclaims a registered worktree belonging to a DIFFERENT
       encoding: 'utf8',
     });
     assert.equal(porcelain.trim(), '', 'the sibling worktree is still clean and usable');
+  } finally {
+    s.cleanup();
+  }
+});
+
+// plan 5870: exercise the real cut and reclaim through their public entry point.
+test('plan 5870: an unregistered directory with personal files refuses and preserves them', () => {
+  const s = makeOriginAndClones();
+  try {
+    const slug = 'orphan-personal';
+    const wt = resolve(s.A, worktreePathFor(slug));
+    const options = { push: false, installDeps: false, reap: () => {} };
+    mkdirSync(join(wt, 'nested'), { recursive: true });
+    writeFileSync(join(wt, 'notes.txt'), 'personal notes\n');
+    assert.throws(
+      () => cutWorktree(s.A, slug, options),
+      /cannot replace worktree .*unregistered directory holds non-regenerable paths: notes\.txt/,
+    );
+    assert.equal(readFileSync(join(wt, 'notes.txt'), 'utf8'), 'personal notes\n');
+
+    const files = ['notes.txt', 'nested/a.txt', 'nested/b.txt', 'nested/c.txt'];
+    for (const file of files.slice(1)) writeFileSync(join(wt, file), 'keep me\n');
+    assert.throws(
+      () => cutWorktree(s.A, slug, options),
+      (e) => {
+        const listed = e.message.match(/non-regenerable paths: (.*?)\. Use --adopt/)[1].split(', ');
+        assert.equal(listed.length, 3, 'the scan stops after three offenders');
+        for (const path of listed) assert.ok(files.includes(path), path);
+        assert.match(e.message, /Heartbeat re-cut/);
+        return true;
+      },
+    );
+    for (const file of files) assert.ok(existsSync(join(wt, file)), `${file} survives`);
+    assert.equal(existsSync(join(wt, '.git')), false, 'no replacement was cut');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5870: reclaims an unregistered directory with a stale git file and dependency tree', () => {
+  const s = makeOriginAndClones();
+  try {
+    const slug = 'orphan-regenerable';
+    const wt = resolve(s.A, worktreePathFor(slug));
+    mkdirSync(join(wt, 'node_modules/package'), { recursive: true });
+    mkdirSync(join(wt, 'empty/nested'), { recursive: true });
+    writeFileSync(join(wt, '.git'), 'gitdir: /removed/worktree/admin\n');
+    writeFileSync(join(wt, 'node_modules/package/index.js'), 'regenerable dependency\n');
+
+    cutWorktree(s.A, slug, { push: false, installDeps: false, reap: () => {} });
+
+    assert.equal(readFileSync(join(wt, 'base.txt'), 'utf8').trim(), 'base');
+    assert.notEqual(readFileSync(join(wt, '.git'), 'utf8'), 'gitdir: /removed/worktree/admin\n');
+    assert.equal(existsSync(join(wt, 'node_modules')), false);
+    assert.equal(existsSync(join(wt, 'empty')), false);
+    assert.equal(
+      execFileSync('git', ['-C', wt, 'branch', '--show-current'], { encoding: 'utf8' }).trim(),
+      branchFor(slug),
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+// plan 6099: the cut never waits on the reaper. It starts the reaper once, last, after its own
+// worktree exists on its branch; a cut that refuses earlier starts none.
+test('plan 6099: the cut starts the reaper once, after its own worktree is made', () => {
+  const s = makeOriginAndClones();
+  try {
+    const slug = 'reap-last';
+    const wt = resolve(s.A, worktreePathFor(slug));
+    const seen = [];
+    cutWorktree(s.A, slug, {
+      push: false,
+      installDeps: false,
+      reap: (dir) => {
+        assert.equal(dir, s.A);
+        seen.push(
+          execFileSync('git', ['-C', wt, 'branch', '--show-current'], { encoding: 'utf8' }).trim(),
+        );
+      },
+    });
+    assert.deepEqual(
+      seen,
+      [branchFor(slug)],
+      'one reap, with the new worktree already on its branch',
+    );
+
+    const refused = [];
+    const blocked = resolve(s.A, worktreePathFor('reap-refused'));
+    mkdirSync(blocked, { recursive: true });
+    writeFileSync(join(blocked, 'notes.txt'), 'personal notes\n');
+    assert.throws(
+      () =>
+        cutWorktree(s.A, 'reap-refused', {
+          push: false,
+          installDeps: false,
+          reap: () => refused.push('reap'),
+        }),
+      /cannot replace worktree/,
+    );
+    assert.deepEqual(refused, [], 'a refused cut starts no reaper');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5870: unregistered artifact names must have the regenerable entry type', () => {
+  const s = makeOriginAndClones();
+  try {
+    const slug = 'orphan-artifact-types';
+    const wt = resolve(s.A, worktreePathFor(slug));
+    const options = {
+      push: false,
+      installDeps: false,
+      reap: () => {},
+      replaceRules: FIXTURE_REPLACE_RULES,
+    };
+    mkdirSync(join(wt, 'generated'), { recursive: true });
+    const directoryNames = [
+      'node_modules',
+      'test-results',
+      '.next',
+      '.turbo',
+      '__pycache__',
+      '.pytest_cache',
+      'generated/ranks',
+      '.husky/_',
+      '.scratch/gpt-review',
+    ];
+    for (const file of directoryNames) {
+      mkdirSync(dirname(join(wt, file)), { recursive: true });
+      writeFileSync(join(wt, file), 'personal file\n');
+      assert.throws(
+        () => cutWorktree(s.A, slug, options),
+        (e) => {
+          assert.ok(e.message.includes(`non-regenerable paths: ${file}. Use --adopt`));
+          return true;
+        },
+      );
+      assert.equal(readFileSync(join(wt, file), 'utf8'), 'personal file\n');
+      assert.equal(existsSync(join(wt, '.git')), false, 'no replacement was cut');
+      unlinkSync(join(wt, file));
+    }
+    for (const file of [
+      '.owner',
+      'build.tsbuildinfo',
+      'next-env.d.ts',
+      'generated/index.json',
+      '.git',
+    ]) {
+      mkdirSync(join(wt, file), { recursive: true });
+      writeFileSync(join(wt, file, 'notes.txt'), 'personal directory contents\n');
+      assert.throws(
+        () => cutWorktree(s.A, slug, options),
+        (e) => {
+          assert.ok(e.message.includes(`non-regenerable paths: ${file}/notes.txt. Use --adopt`));
+          return true;
+        },
+      );
+      assert.equal(
+        readFileSync(join(wt, file, 'notes.txt'), 'utf8'),
+        'personal directory contents\n',
+      );
+      rmSync(join(wt, file), { recursive: true });
+    }
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5870: unregistered directory links are leaves and reclaim never follows them', () => {
+  const s = makeOriginAndClones();
+  try {
+    const slug = 'orphan-links';
+    const wt = resolve(s.A, worktreePathFor(slug));
+    const external = join(s.root, 'personal');
+    const options = { push: false, installDeps: false, reap: () => {} };
+    mkdirSync(wt, { recursive: true });
+    mkdirSync(external);
+    writeFileSync(join(external, 'notes.txt'), 'external notes\n');
+    // Junctions need no Windows symlink privilege; on POSIX this creates a directory symlink.
+    for (const name of ['personal-link', '.git']) {
+      const link = join(wt, name);
+      symlinkSync(external, link, 'junction');
+      assert.throws(
+        () => cutWorktree(s.A, slug, options),
+        (e) => {
+          assert.ok(e.message.includes(`non-regenerable paths: ${name}. Use --adopt`));
+          assert.doesNotMatch(e.message, /notes\.txt/, 'the link target was not walked');
+          return true;
+        },
+      );
+      unlinkSync(link);
+    }
+    symlinkSync(external, join(wt, 'node_modules'), 'junction');
+    assert.throws(() => cutWorktree(s.A, slug, options), /non-regenerable paths: node_modules/);
+    assert.equal(readFileSync(join(wt, 'node_modules/notes.txt'), 'utf8'), 'external notes\n');
+    unlinkSync(join(wt, 'node_modules'));
+    cutWorktree(s.A, slug, options);
+    assert.equal(readFileSync(join(external, 'notes.txt'), 'utf8'), 'external notes\n');
+    assert.equal(readFileSync(join(wt, 'base.txt'), 'utf8').trim(), 'base');
+    assert.equal(existsSync(join(wt, 'node_modules')), false);
+  } finally {
+    s.cleanup();
+  }
+});
+
+function makeHeartbeatCheckout(elsewhere, slug = 'spent-heartbeat') {
+  const s = makeOriginAndClones();
+  const g = (dir, ...args) =>
+    execFileSync('git', ['-C', dir, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  const branch = branchFor(slug);
+  const target = resolve(s.A, worktreePathFor(slug));
+  const wt = elsewhere ? join(s.root, 'old-checkout') : target;
+  g(s.A, 'worktree', 'add', '-b', branch, wt, 'origin/master');
+  writeFileSync(
+    join(wt, '.owner'),
+    JSON.stringify({
+      sessionUuid: 'foreign-holder-uuid',
+      claims: [{ planId: '5870', sha: 'b'.repeat(40), sessionUuid: 'foreign-holder-uuid' }],
+    }),
+  );
+  const options = { push: false, installDeps: false, reap: () => {} };
+  return { ...s, g, slug, branch, wt, target, options };
+}
+
+for (const elsewhere of [false, true]) {
+  for (const remoteExists of [false, true]) {
+    test(`plan 5870: replaces a spent checkout with a foreign owner (elsewhere=${elsewhere}, remote=${remoteExists})`, () => {
+      const s = makeHeartbeatCheckout(elsewhere, '5870-Coord-foreign-heartbeat');
+      try {
+        writeFileSync(join(s.wt, 'landed.txt'), 'landed heartbeat work\n');
+        s.g(s.wt, 'add', 'landed.txt');
+        s.g(s.wt, 'commit', '-qm', 'heartbeat work');
+        s.g(s.wt, 'push', 'origin', 'HEAD:master');
+        if (remoteExists) s.g(s.wt, 'push', 'origin', s.branch);
+        // Advance master without updating A's tracking ref. The replacement must fetch it.
+        s.g(s.B, 'pull', '--ff-only', 'origin', 'master');
+        s.commitPush(s.B, 'next.txt', 'next heartbeat base');
+        assert.notEqual(s.g(s.A, 'rev-parse', 'origin/master'), s.g(s.B, 'rev-parse', 'HEAD'));
+        // The fixture deliberately leaves the root .owner unignored.
+        assert.equal(s.g(s.wt, 'status', '--porcelain'), '?? .owner');
+
+        cutWorktree(s.A, s.slug, {
+          ...s.options,
+          selfId: 'S-cut-test',
+          planTextFn: () => SPECCED_TEXT,
+          planStatusFn: (_dir, planId) => ({
+            planId,
+            held: true,
+            youAreHolder: true,
+            sha: WIN_SHA,
+            holder: { sessionUuid: 'S-cut-test' },
+          }),
+          acquireAllFn: () => assert.fail('already-held claim needs no acquire'),
+          releaseOwnFn: () => assert.fail('already-held claim must stay held'),
+        });
+
+        assert.equal(s.g(s.target, 'rev-parse', 'HEAD'), s.g(s.B, 'rev-parse', 'HEAD'));
+        assert.equal(s.g(s.target, 'rev-parse', 'HEAD'), s.g(s.A, 'rev-parse', 'origin/master'));
+        assert.equal(
+          readFileSync(join(s.target, 'next.txt'), 'utf8').trim(),
+          'next heartbeat base',
+        );
+        const owner = JSON.parse(readFileSync(join(s.target, '.owner'), 'utf8'));
+        assert.equal(owner.sessionUuid, null, 'fresh creator-only owner is unbound');
+        if (elsewhere)
+          assert.equal(existsSync(s.wt), false, 'old registration elsewhere was reclaimed');
+      } finally {
+        s.cleanup();
+      }
+    });
+  }
+
+  for (const scenario of [
+    'dirty',
+    'untracked',
+    'unmerged',
+    'remote ahead',
+    'nested owner',
+    'no owner',
+    'invalid owner',
+    'invalid owner shape',
+  ]) {
+    test(`plan 5870: refuses ${scenario} without changing the checkout (elsewhere=${elsewhere})`, () => {
+      const s = makeHeartbeatCheckout(elsewhere);
+      try {
+        let reason;
+        if (scenario === 'dirty') {
+          writeFileSync(join(s.wt, 'base.txt'), 'unfinished tracked edit\n');
+          reason = /1 uncommitted\/untracked file\(s\)/;
+        } else if (scenario === 'untracked' || scenario === 'nested owner') {
+          if (scenario === 'nested owner') mkdirSync(join(s.wt, 'nested'));
+          writeFileSync(
+            join(s.wt, scenario === 'untracked' ? 'work.txt' : 'nested/.owner'),
+            'keep me\n',
+          );
+          reason = /1 uncommitted\/untracked file\(s\)/;
+        } else if (scenario === 'unmerged') {
+          writeFileSync(join(s.wt, 'work.txt'), 'unlanded commit\n');
+          s.g(s.wt, 'add', 'work.txt');
+          s.g(s.wt, 'commit', '-qm', 'unmerged work');
+          reason = /HEAD [a-f0-9]+ not in origin\/master/;
+        } else if (scenario === 'no owner') {
+          unlinkSync(join(s.wt, '.owner'));
+          reason = /no readable \.owner/;
+        } else if (scenario === 'invalid owner' || scenario === 'invalid owner shape') {
+          writeFileSync(join(s.wt, '.owner'), scenario === 'invalid owner' ? '{' : 'null');
+          reason = /no readable \.owner/;
+        } else {
+          s.g(s.wt, 'push', 'origin', s.branch);
+          s.g(s.B, 'checkout', '-b', s.branch);
+          writeFileSync(join(s.B, 'work.txt'), 'remote work\n');
+          s.g(s.B, 'add', 'work.txt');
+          s.g(s.B, 'commit', '-qm', 'remote ahead');
+          s.g(s.B, 'push', 'origin', s.branch);
+          reason = /origin\/worktree-spent-heartbeat at [a-f0-9]+ not in origin\/master/;
+        }
+        const beforeHead = s.g(s.wt, 'rev-parse', 'HEAD');
+        const beforeStatus = s.g(s.wt, 'status', '--porcelain', '--untracked-files=all');
+        const beforeRegistration = s.g(s.A, 'worktree', 'list', '--porcelain');
+        const files = ['base.txt', '.owner', 'work.txt', 'nested/.owner']
+          .filter((file) => existsSync(join(s.wt, file)))
+          .map((file) => [file, readFileSync(join(s.wt, file), 'utf8')]);
+
+        assert.throws(
+          () => cutWorktree(s.A, s.slug, s.options),
+          (e) => {
+            assert.ok(e.message.includes(s.wt.replaceAll('\\', '/')) || e.message.includes(s.wt));
+            assert.match(e.message, reason);
+            assert.match(e.message, /--adopt/);
+            assert.match(e.message, /docs\/coord\/worktrees\.md § Heartbeat re-cut/);
+            assert.doesNotMatch(e.message, /\n/, 'one clear refusal line');
+            return true;
+          },
+        );
+
+        assert.equal(s.g(s.wt, 'rev-parse', 'HEAD'), beforeHead);
+        assert.equal(s.g(s.wt, 'status', '--porcelain', '--untracked-files=all'), beforeStatus);
+        assert.equal(s.g(s.A, 'worktree', 'list', '--porcelain'), beforeRegistration);
+        for (const [file, contents] of files)
+          assert.equal(readFileSync(join(s.wt, file), 'utf8'), contents, `${file} is untouched`);
+        if (elsewhere) assert.equal(existsSync(s.target), false, 'no replacement was cut');
+      } finally {
+        s.cleanup();
+      }
+    });
+  }
+}
+
+test('plan 5870: a second cut sharing the first cut claim preserves its checkout', () => {
+  const s = makeOriginAndClones();
+  try {
+    const slug = '5870-Coord-same-claim';
+    const wt = resolve(s.A, worktreePathFor(slug));
+    const options = {
+      push: false,
+      installDeps: false,
+      reap: () => {},
+      selfId: 'S-cut-test',
+      ownerEnv: { CLAUDE_CODE_SESSION_ID: 'S-cut-test' },
+      acquireAllFn: WIN,
+      releaseOwnFn: () => assert.fail('a successful or self-held cut must keep its claim'),
+    };
+    cutWorktree(s.A, slug, { ...options, planStatusFn: FREE, planTextFn: () => SPECCED_TEXT });
+    const beforeOwner = readFileSync(join(wt, '.owner'), 'utf8');
+    const beforeRegistration = execFileSync('git', ['-C', s.A, 'worktree', 'list', '--porcelain'], {
+      encoding: 'utf8',
+    });
+    assert.equal(JSON.parse(beforeOwner).claims[0].sha, WIN_SHA);
+
+    assert.throws(
+      () =>
+        cutWorktree(s.A, slug, {
+          ...options,
+          planTextFn: () => SPECCED_TEXT,
+          planStatusFn: (_dir, planId) => ({
+            planId,
+            held: true,
+            youAreHolder: true,
+            sha: WIN_SHA,
+            holder: { sessionUuid: 'S-cut-test' },
+          }),
+          acquireAllFn: () => assert.fail('same-session claim is already held'),
+        }),
+      /it was cut under the claim this cut holds \(cccccccccc\); use it, do not re-cut/,
+    );
+    assert.equal(readFileSync(join(wt, '.owner'), 'utf8'), beforeOwner);
+    assert.equal(readFileSync(join(wt, 'base.txt'), 'utf8').trim(), 'base');
+    assert.equal(
+      execFileSync('git', ['-C', s.A, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' }),
+      beforeRegistration,
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+// plan 6924 (Design 5): the stub check of `claim-plan acquire` at the cut's own claim door.
+const STUB_TEXT = '---\nstage: stub\n---\n# a stub\n';
+const SPECCED_TEXT = `---\nstage: specced\nspecReview: ${'b'.repeat(40)}\n---\n# specced\n`;
+for (const adopt of [false, true]) {
+  test(`plan 6924: cutWorktree (adopt=${adopt}) refuses an unheld stub, claims nothing and creates nothing`, () => {
+    const s = makeOriginAndClones();
+    try {
+      const slug = '6924-Coord-stub-cut';
+      assert.throws(
+        () =>
+          cutWorktree(s.A, slug, {
+            push: false,
+            installDeps: false,
+            adopt,
+            selfId: 'S-cut-test',
+            planStatusFn: FREE,
+            planTextFn: () => STUB_TEXT,
+            acquireAllFn: () => assert.fail('a refused stub must not be claimed'),
+          }),
+        (e) => {
+          assert.match(
+            e.message,
+            /node scripts\/claim-plan\.mjs acquire 6924 --slug 6924-Coord-stub-cut --stub-ok/,
+          );
+          assert.match(e.message, /stage "stub"/);
+          return true;
+        },
+      );
+      assert.equal(existsSync(resolve(s.A, worktreePathFor(slug))), false);
+    } finally {
+      s.cleanup();
+    }
+  });
+}
+// review fix (6924): the stub gate decides from the config pinned to the plan's snapshot, and an
+// unreadable unheld plan is refused before any claim is taken.
+const MECH_TEXT =
+  '---\nstage: stub\nspecReview: exempt-mechanical\n---\n# m\n\n**SEED-WRITE:** yes\n\ntouches pinnedField\n';
+for (const [name, planTextFn, expected] of [
+  [
+    'a field only the pinned config gates is refused',
+    () => ({ rel: 'ready/x.md', text: MECH_TEXT, seedLane: true, pipelineFields: ['pinnedField'] }),
+    /exempt-mechanical/,
+  ],
+  [
+    'an unreadable plan (throws) is refused',
+    () => {
+      throw new Error('cannot resolve');
+    },
+    /claim-plan\.mjs acquire 6924 --slug 6924-Coord-pinned-cut(?! --stub-ok)/,
+  ],
+]) {
+  test(`plan 6924 review fix: ${name}; nothing is claimed or created`, () => {
+    const s = makeOriginAndClones();
+    try {
+      const slug = '6924-Coord-pinned-cut';
+      assert.throws(
+        () =>
+          cutWorktree(s.A, slug, {
+            push: false,
+            installDeps: false,
+            selfId: 'S-cut-test',
+            planStatusFn: FREE,
+            planTextFn,
+            acquireAllFn: () => assert.fail('a refused plan must not be claimed'),
+          }),
+        expected,
+      );
+      assert.equal(existsSync(resolve(s.A, worktreePathFor(slug))), false);
+    } finally {
+      s.cleanup();
+    }
+  });
+}
+test('plan 6924 review fix: a plan the store cannot find (null) is skipped by the stub check', () => {
+  const s = makeOriginAndClones();
+  try {
+    let acquired = 0;
+    cutWorktree(s.A, '6924-Coord-notfound-cut', {
+      push: false,
+      installDeps: false,
+      selfId: 'S-cut-test',
+      ownerEnv: { CLAUDE_CODE_SESSION_ID: 'S-cut-test' },
+      releaseOwnFn: () => assert.fail('the cut keeps its claim'),
+      planStatusFn: FREE,
+      planTextFn: () => null,
+      acquireAllFn: (...args) => {
+        acquired++;
+        return WIN(...args);
+      },
+    });
+    assert.equal(acquired, 1);
+  } finally {
+    s.cleanup();
+  }
+});
+test('plan 6924: a specced plan is cut and claimed; a held claim is cut with no stub check', () => {
+  const s = makeOriginAndClones();
+  try {
+    const base = {
+      push: false,
+      installDeps: false,
+      selfId: 'S-cut-test',
+      ownerEnv: { CLAUDE_CODE_SESSION_ID: 'S-cut-test' },
+      releaseOwnFn: () => assert.fail('the cut keeps its claim'),
+    };
+    let acquired = 0;
+    cutWorktree(s.A, '6924-Coord-specced-cut', {
+      ...base,
+      planStatusFn: FREE,
+      planTextFn: () => SPECCED_TEXT,
+      acquireAllFn: (...args) => {
+        acquired++;
+        return WIN(...args);
+      },
+    });
+    assert.equal(acquired, 1);
+    cutWorktree(s.A, '6925-Coord-held-stub-cut', {
+      ...base,
+      planStatusFn: (_dir, planId) => ({
+        planId,
+        held: true,
+        youAreHolder: true,
+        sha: WIN_SHA,
+        holder: { sessionUuid: 'S-cut-test' },
+      }),
+      planTextFn: () => assert.fail('a held claim is never stub-checked'),
+      acquireAllFn: () => assert.fail('a held claim is not acquired again'),
+    });
+    assert.ok(existsSync(resolve(s.A, worktreePathFor('6925-Coord-held-stub-cut'))));
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5870: spent and reclaim refusals release only claims acquired by this cut', () => {
+  const s = makeHeartbeatCheckout(false, '5870-Coord-claim-release');
+  try {
+    writeFileSync(join(s.wt, 'base.txt'), 'keep unfinished work\n');
+    for (const refusal of ['spent', 'reclaim']) {
+      if (refusal === 'reclaim') s.g(s.wt, 'checkout', '-b', 'unrelated-sibling');
+      for (const alreadyHeld of [false, true]) {
+        const released = [];
+        let acquired = false;
+        const options = {
+          ...s.options,
+          selfId: 'S-cut-test',
+          planTextFn: () => SPECCED_TEXT,
+          planStatusFn: (_dir, planId) =>
+            alreadyHeld
+              ? {
+                  planId,
+                  held: true,
+                  youAreHolder: true,
+                  sha: WIN_SHA,
+                  holder: { sessionUuid: 'S-cut-test' },
+                }
+              : { planId, held: false },
+          acquireAllFn: (...args) => {
+            assert.equal(alreadyHeld, false, 'self-held claims are never acquired again');
+            acquired = true;
+            assert.ok(existsSync(join(s.wt, '.owner')), 'claim precedes reclaim');
+            return WIN(...args);
+          },
+          releaseOwnFn: (_dir, opts) => released.push(opts),
+        };
+        assert.throws(
+          () => cutWorktree(s.A, s.slug, options),
+          refusal === 'spent' ? /uncommitted\/untracked/ : /reclaim could not remove/,
+        );
+        assert.equal(acquired, !alreadyHeld);
+        assert.deepEqual(
+          released,
+          alreadyHeld
+            ? []
+            : [
+                {
+                  planId: '5870',
+                  expectedSha: WIN_SHA,
+                  reason: 'cut-worktree: worktree add failed',
+                },
+              ],
+        );
+        assert.equal(readFileSync(join(s.wt, 'base.txt'), 'utf8'), 'keep unfinished work\n');
+      }
+      assert.throws(
+        () =>
+          cutWorktree(s.A, s.slug, {
+            ...s.options,
+            selfId: 'S-cut-test',
+            planTextFn: () => SPECCED_TEXT,
+            planStatusFn: FREE,
+            acquireAllFn: () => ({
+              won: false,
+              lostOn: '5870',
+              holder: { sessionUuid: 'S-rival' },
+            }),
+            releaseOwnFn: () => assert.fail('a lost acquire took no claim'),
+          }),
+        /claim acquire lost/,
+      );
+      assert.equal(readFileSync(join(s.wt, 'base.txt'), 'utf8'), 'keep unfinished work\n');
+    }
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5870: adopt preserves pushed work, refuses local-only work and accepts an override source', () => {
+  const s = makeHeartbeatCheckout(false, '5870-Coord-adopt-heartbeat');
+  try {
+    const options = {
+      ...s.options,
+      adopt: true,
+      selfId: 'S-cut-test',
+      planTextFn: () => SPECCED_TEXT,
+      planStatusFn: FREE,
+      acquireAllFn: WIN,
+      releaseOwnFn: () => {},
+    };
+    writeFileSync(join(s.wt, 'pushed.txt'), 'remote work\n');
+    s.g(s.wt, 'add', 'pushed.txt');
+    s.g(s.wt, 'commit', '-qm', 'pushed work');
+    s.g(s.wt, 'push', 'origin', s.branch);
+    writeFileSync(join(s.wt, 'local.txt'), 'local work\n');
+    s.g(s.wt, 'add', 'local.txt');
+    s.g(s.wt, 'commit', '-qm', 'local-only work');
+    const localHead = s.g(s.wt, 'rev-parse', 'HEAD');
+    assert.throws(
+      () => cutWorktree(s.A, s.slug, options),
+      /HEAD [a-f0-9]+ not in origin\/master or origin\/worktree-/,
+    );
+    assert.equal(s.g(s.wt, 'rev-parse', 'HEAD'), localHead);
+    assert.equal(readFileSync(join(s.wt, 'local.txt'), 'utf8'), 'local work\n');
+
+    // Once every local commit is pushed, adopt replaces the checkout at that pushed tip.
+    s.g(s.wt, 'push', 'origin', s.branch);
+    const adopted = cutWorktree(s.A, s.slug, options);
+    assert.equal(adopted.adopted, true);
+    assert.equal(s.g(s.target, 'rev-parse', 'HEAD'), localHead);
+    assert.equal(readFileSync(join(s.target, 'pushed.txt'), 'utf8').trim(), 'remote work');
+    assert.equal(readFileSync(join(s.target, 'local.txt'), 'utf8').trim(), 'local work');
+    assert.equal(
+      spawnSync('git', ['-C', s.A, 'merge-base', '--is-ancestor', localHead, 'origin/master'])
+        .status,
+      1,
+      'adopted work is not landed',
+    );
+
+    // The spine remote is unlanded too, but its tip is covered by the override source.
+    const source = 'claude/drain-5870';
+    writeFileSync(join(s.target, 'override.txt'), 'override work\n');
+    s.g(s.target, 'add', 'override.txt');
+    s.g(s.target, 'commit', '-qm', 'override work');
+    s.g(s.target, 'push', 'origin', `HEAD:refs/heads/${source}`);
+    const overrideHead = s.g(s.target, 'rev-parse', 'HEAD');
+    // A later session adopts under a new claim; the prior cut's claim owns its tree.
+    cutWorktree(s.A, s.slug, {
+      ...options,
+      adoptBranch: source,
+      selfId: 'S-next-cut',
+      acquireAllFn: (...args) => {
+        const won = WIN(...args);
+        return { ...won, claims: won.claims.map((claim) => ({ ...claim, sha: 'd'.repeat(40) })) };
+      },
+    });
+    assert.equal(s.g(s.target, 'rev-parse', 'HEAD'), overrideHead);
+    assert.equal(readFileSync(join(s.target, 'override.txt'), 'utf8').trim(), 'override work');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5870: ignored personal output refuses; only regenerable ignored entries allow replacement', () => {
+  const s = makeHeartbeatCheckout(false);
+  try {
+    writeFileSync(
+      join(s.wt, '.gitignore'),
+      '.scratch/\nnode_modules/\n.husky/_/\n__pycache__/\n.pytest_cache/\n.next/\n.turbo/\nnext-env.d.ts\n*.tsbuildinfo\n/.owner\ngenerated/index.json\ngenerated/ranks/\ntest-results/\n',
+    );
+    s.g(s.wt, 'add', '.gitignore');
+    s.g(s.wt, 'commit', '-qm', 'ignore fixture artifacts');
+    s.g(s.wt, 'push', 'origin', 'HEAD:master');
+    const outputs = [
+      '.scratch/notes.txt',
+      '.scratch/gpt-review/x/findings.json',
+      'generated/index.json',
+      'generated/ranks/ids.json',
+      'test-results/a.txt',
+      'frontend/test-results/a.txt',
+      'node_modules/package/index.js',
+      '.husky/_/hook',
+      'nested/__pycache__/x.pyc',
+      'nested/.pytest_cache/result',
+      '.next/cache/build',
+      '.turbo/build',
+      'frontend/.turbo/build',
+      'nested/next-env.d.ts',
+      'nested/build.tsbuildinfo',
+    ];
+    for (const file of outputs) {
+      mkdirSync(dirname(join(s.wt, file)), { recursive: true });
+      writeFileSync(join(s.wt, file), 'local output\n');
+    }
+    const before = s.g(s.A, 'worktree', 'list', '--porcelain');
+    const options = { ...s.options, replaceRules: FIXTURE_REPLACE_RULES };
+    assert.throws(
+      () => cutWorktree(s.A, s.slug, options),
+      /1 ignored file\(s\) that are not regenerable: \.scratch\/notes\.txt/,
+    );
+    assert.equal(readFileSync(join(s.wt, '.scratch/notes.txt'), 'utf8'), 'local output\n');
+    assert.equal(s.g(s.A, 'worktree', 'list', '--porcelain'), before);
+
+    unlinkSync(join(s.wt, '.scratch/notes.txt'));
+    cutWorktree(s.A, s.slug, options);
+    assert.equal(s.g(s.target, 'rev-parse', 'HEAD'), s.g(s.A, 'rev-parse', 'origin/master'));
+    for (const file of outputs) assert.equal(existsSync(join(s.target, file)), false, file);
+    assert.ok(existsSync(join(s.target, '.owner')), 'the cut recreates its owner file');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5870: registered ignored artifact names must have the regenerable entry type', () => {
+  const s = makeHeartbeatCheckout(false);
+  try {
+    const directoryNames = [
+      'node_modules',
+      'test-results',
+      '.next',
+      '.turbo',
+      '__pycache__',
+      '.pytest_cache',
+      'generated/ranks',
+      '.husky/_',
+      '.scratch/gpt-review',
+    ];
+    const fileNames = ['next-env.d.ts', 'build.tsbuildinfo', 'generated/index.json'];
+    const options = { ...s.options, replaceRules: FIXTURE_REPLACE_RULES };
+    writeFileSync(
+      join(s.wt, '.gitignore'),
+      [...directoryNames, ...fileNames, '/.owner'].join('\n') + '\n',
+    );
+    s.g(s.wt, 'add', '.gitignore');
+    s.g(s.wt, 'commit', '-qm', 'ignore artifact names regardless of entry type');
+    s.g(s.wt, 'push', 'origin', 'HEAD:master');
+    const beforeRegistration = s.g(s.A, 'worktree', 'list', '--porcelain');
+    for (const file of directoryNames) {
+      mkdirSync(dirname(join(s.wt, file)), { recursive: true });
+      writeFileSync(join(s.wt, file), 'personal file\n');
+      assert.throws(
+        () => cutWorktree(s.A, s.slug, options),
+        (e) => {
+          assert.match(e.message, /ignored file\(s\) that are not regenerable/);
+          assert.ok(e.message.includes(file));
+          return true;
+        },
+      );
+      assert.equal(readFileSync(join(s.wt, file), 'utf8'), 'personal file\n');
+      assert.equal(s.g(s.A, 'worktree', 'list', '--porcelain'), beforeRegistration);
+      unlinkSync(join(s.wt, file));
+    }
+    for (const file of fileNames) {
+      mkdirSync(join(s.wt, file), { recursive: true });
+      writeFileSync(join(s.wt, file, 'notes.txt'), 'personal directory contents\n');
+      assert.throws(
+        () => cutWorktree(s.A, s.slug, options),
+        /ignored file\(s\) that are not regenerable/,
+      );
+      assert.equal(
+        readFileSync(join(s.wt, file, 'notes.txt'), 'utf8'),
+        'personal directory contents\n',
+      );
+      assert.equal(s.g(s.A, 'worktree', 'list', '--porcelain'), beforeRegistration);
+      rmSync(join(s.wt, file), { recursive: true });
+    }
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5870: replaces spent checkouts with ignored build, review and test artifacts', () => {
+  const s = makeHeartbeatCheckout(false);
+  const options = { ...s.options, replaceRules: FIXTURE_REPLACE_RULES };
+  try {
+    writeFileSync(
+      join(s.wt, '.gitignore'),
+      '.next/\nfrontend/next-env.d.ts\n.scratch/\ngenerated/index.json\ngenerated/ranks/\ntest-results/\n',
+    );
+    s.g(s.wt, 'add', '.gitignore');
+    s.g(s.wt, 'commit', '-qm', 'ignore Next.js build artifacts');
+    s.g(s.wt, 'push', 'origin', 'HEAD:master');
+    mkdirSync(join(s.wt, 'frontend/.next/cache'), { recursive: true });
+    writeFileSync(join(s.wt, 'frontend/.next/cache/build'), 'build cache\n');
+    writeFileSync(join(s.wt, 'frontend/next-env.d.ts'), 'generated declarations\n');
+    assert.match(s.g(s.wt, 'status', '--porcelain', '--ignored=matching'), /!! frontend\/\.next\//);
+    assert.match(
+      s.g(s.wt, 'status', '--porcelain', '--ignored=matching'),
+      /!! frontend\/next-env\.d\.ts/,
+    );
+
+    cutWorktree(s.A, s.slug, options);
+
+    assert.equal(s.g(s.target, 'rev-parse', 'HEAD'), s.g(s.A, 'rev-parse', 'origin/master'));
+    assert.equal(existsSync(join(s.target, 'frontend/.next')), false);
+    assert.equal(existsSync(join(s.target, 'frontend/next-env.d.ts')), false);
+    assert.equal(readFileSync(join(s.target, 'base.txt'), 'utf8').trim(), 'base');
+
+    // Reuse the spent checkout with exactly the newly allowed ignored artifacts.
+    const outputs = [
+      '.scratch/gpt-review/x/findings.json',
+      'generated/index.json',
+      'generated/ranks/ids.json',
+      'test-results/a.txt',
+    ];
+    for (const file of outputs) {
+      mkdirSync(dirname(join(s.target, file)), { recursive: true });
+      writeFileSync(join(s.target, file), 'generated output\n');
+    }
+    cutWorktree(s.A, s.slug, options);
+    assert.equal(s.g(s.target, 'rev-parse', 'HEAD'), s.g(s.A, 'rev-parse', 'origin/master'));
+    for (const file of outputs) assert.equal(existsSync(join(s.target, file)), false, file);
+    assert.equal(readFileSync(join(s.target, 'base.txt'), 'utf8').trim(), 'base');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5958: project paths refuse with no injected rules; generic entries still allow it', () => {
+  const s = makeHeartbeatCheckout(false);
+  try {
+    writeFileSync(join(s.wt, '.gitignore'), 'generated/\nnode_modules/\n/.owner\n');
+    s.g(s.wt, 'add', '.gitignore');
+    s.g(s.wt, 'commit', '-qm', 'ignore generated output');
+    s.g(s.wt, 'push', 'origin', 'HEAD:master');
+    const project = ['generated/index.json', 'generated/ranks/ids.json'];
+    writeFiles(s.wt, project);
+    writeFiles(s.wt, ['node_modules/package/index.js']);
+    const before = s.g(s.A, 'worktree', 'list', '--porcelain');
+    assert.throws(
+      () => cutWorktree(s.A, s.slug, s.options),
+      (e) => {
+        assert.match(e.message, /2 ignored file\(s\) that are not regenerable/);
+        for (const file of project) assert.ok(e.message.includes(file), file);
+        assert.doesNotMatch(e.message, /node_modules/);
+        return true;
+      },
+    );
+    assert.equal(s.g(s.A, 'worktree', 'list', '--porcelain'), before);
+    for (const file of project) assert.ok(existsSync(join(s.wt, file)), file);
+    cutWorktree(s.A, s.slug, { ...s.options, replaceRules: FIXTURE_REPLACE_RULES });
+    for (const file of [...project, 'node_modules'])
+      assert.equal(existsSync(join(s.target, file)), false, file);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5958: an injected isDisposableCache decides which other ignored files are cache', () => {
+  for (const unregistered of [false, true]) {
+    const s = makeHeartbeatCheckout(false);
+    try {
+      writeFileSync(join(s.wt, '.gitignore'), 'cache/\n/.owner\n');
+      s.g(s.wt, 'add', '.gitignore');
+      s.g(s.wt, 'commit', '-qm', 'ignore cache');
+      s.g(s.wt, 'push', 'origin', 'HEAD:master');
+      if (unregistered) s.g(s.A, 'worktree', 'remove', '--force', s.wt);
+      writeFiles(s.wt, ['cache/kept.bin', 'cache/uploaded.bin']);
+      const seen = [];
+      const replaceRules = {
+        ...FIXTURE_REPLACE_RULES,
+        isDisposableCache: (root, path) => {
+          seen.push([resolve(root), path]);
+          return path === 'cache/uploaded.bin';
+        },
+      };
+      const where = unregistered
+        ? 'non-regenerable paths'
+        : 'ignored file\\(s\\) that are not regenerable';
+      assert.throws(
+        () => cutWorktree(s.A, s.slug, { ...s.options, replaceRules }),
+        (e) => {
+          assert.match(e.message, new RegExp(where));
+          assert.ok(e.message.includes('cache/kept.bin'), e.message);
+          assert.ok(!e.message.includes('cache/uploaded.bin'), e.message);
+          return true;
+        },
+      );
+      assert.ok(
+        seen.some(([root, path]) => root === resolve(s.wt) && path === 'cache/uploaded.bin'),
+        'the check receives the checkout root and the repo-relative path',
+      );
+      unlinkSync(join(s.wt, 'cache/kept.bin'));
+      cutWorktree(s.A, s.slug, { ...s.options, replaceRules });
+      assert.equal(existsSync(join(s.target, 'cache')), false);
+    } finally {
+      s.cleanup();
+    }
+  }
+});
+
+function writeFiles(root, files, content = 'leftover\n') {
+  for (const file of files) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), content);
+  }
+}
+
+test('plan 5870: remote branch at an older landed commit permits replacement', () => {
+  const s = makeHeartbeatCheckout(false);
+  try {
+    s.g(s.wt, 'push', 'origin', s.branch);
+    const oldTip = s.g(s.wt, 'rev-parse', 'HEAD');
+    writeFileSync(join(s.wt, 'landed.txt'), 'landed without repushing branch\n');
+    s.g(s.wt, 'add', 'landed.txt');
+    s.g(s.wt, 'commit', '-qm', 'landed heartbeat');
+    s.g(s.wt, 'push', 'origin', 'HEAD:master');
+    const landedTip = s.g(s.wt, 'rev-parse', 'HEAD');
+    assert.notEqual(landedTip, oldTip);
+    cutWorktree(s.A, s.slug, s.options);
+    assert.equal(s.g(s.target, 'rev-parse', 'HEAD'), landedTip);
+    assert.equal(s.g(s.A, 'ls-remote', 'origin', `refs/heads/${s.branch}`).split(/\s+/)[0], oldTip);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5870: refuses a failed reclaim at the target with a clear path and keeps the sibling', () => {
+  const s = makeOriginAndClones();
+  try {
+    const slug = 'reclaim-refused';
+    const wt = resolve(s.A, worktreePathFor(slug));
+    execFileSync('git', ['-C', s.A, 'worktree', 'add', '-b', 'unrelated-sibling', wt]);
+    const before = readFileSync(join(wt, 'base.txt'), 'utf8');
+    assert.throws(
+      () => cutWorktree(s.A, slug, { push: false, installDeps: false, reap: () => {} }),
+      (e) => {
+        assert.ok(e.message.includes(wt));
+        assert.match(e.message, /reclaim could not remove/);
+        assert.match(e.message, /Heartbeat re-cut/);
+        return true;
+      },
+    );
+    assert.equal(readFileSync(join(wt, 'base.txt'), 'utf8'), before);
+    assert.equal(
+      execFileSync('git', ['-C', wt, 'branch', '--show-current'], { encoding: 'utf8' }).trim(),
+      'unrelated-sibling',
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 5870: finding the same branch elsewhere never reclaims the main checkout', () => {
+  const s = makeOriginAndClones();
+  try {
+    const slug = 'main-checkout';
+    execFileSync('git', ['-C', s.A, 'checkout', '-q', '-b', branchFor(slug)]);
+    assert.throws(
+      () => cutWorktree(s.A, slug, { push: false, installDeps: false, reap: () => {} }),
+      /the branch is checked out in the main checkout/,
+    );
+    assert.equal(readFileSync(join(s.A, 'base.txt'), 'utf8').trim(), 'base');
+    assert.ok(existsSync(join(s.A, '.git')));
   } finally {
     s.cleanup();
   }
@@ -565,6 +1604,16 @@ test('plan 1723: the install happens AFTER the branch publish (deps never block 
 // refuse pointing at the plain fresh-cut path.
 
 const FREE = () => ({ planId: 'x', held: false });
+// plan 5741 task 3: an unheld plan is acquired by the cut itself; the mocked tests win it.
+const WIN_SHA = 'c'.repeat(40);
+const WIN = (_dir, { claims }) => ({
+  won: true,
+  claims: claims.map(({ planId }) => ({
+    planId,
+    ref: `refs/heads/coord/claims/${planId}`,
+    sha: WIN_SHA,
+  })),
+});
 
 // ── plan 4533: publish failures still install, with one retry and an adopt-time refusal ────────
 test('plan 4533: a thrown push still installs once before rethrowing the original error', () => {
@@ -612,7 +1661,9 @@ for (const installFails of [false, true]) {
         cutWorktree(mainDir, '4533-Coord-adopt-push', {
           adopt: true,
           adoptBranch: 'claude/drain-4533',
+          planTextFn: () => SPECCED_TEXT,
           planStatusFn: FREE,
+          acquireAllFn: WIN,
           run: (args) => {
             calls.push(args);
             if (args[0] === 'ls-remote') {
@@ -710,7 +1761,9 @@ test('plan 4533: an adopted scripts diff with two failed installs throws ADOPT_D
       cutWorktree(resolve('/main'), '4533-Coord-adopt-deps', {
         adopt: true,
         push: false,
+        planTextFn: () => SPECCED_TEXT,
         planStatusFn: FREE,
+        acquireAllFn: WIN,
         run: (args) => (args[0] === 'ls-remote' ? `abc\t${args[2]}\n` : ''),
         runInstall: (...args) => {
           installCalls.push(args);
@@ -741,7 +1794,9 @@ test('plan 4533: an adopted docs-only diff with two failed installs returns deps
   const r = cutWorktree(resolve('/main'), '4533-Coord-adopt-docs', {
     adopt: true,
     push: false,
+    planTextFn: () => SPECCED_TEXT,
     planStatusFn: FREE,
+    acquireAllFn: WIN,
     run: (args) => (args[0] === 'ls-remote' ? `abc\t${args[2]}\n` : ''),
     runInstall: () => {
       installs++;
@@ -773,7 +1828,9 @@ for (const fetchFails of [false, true]) {
     const r = cutWorktree(resolve('/main'), '4533-Coord-adopt-refresh', {
       adopt: true,
       push: false,
+      planTextFn: () => SPECCED_TEXT,
       planStatusFn: FREE,
+      acquireAllFn: WIN,
       run: (args) => {
         calls.push(args);
         if (args[0] === 'ls-remote') return `abc\t${args[2]}\n`;
@@ -814,7 +1871,9 @@ test('plan 4533 review round 2: a failed master refresh skips ADOPT_DEPS_MISSING
   const r = cutWorktree(resolve('/main'), '4533-Coord-adopt-stale', {
     adopt: true,
     push: false,
+    planTextFn: () => SPECCED_TEXT,
     planStatusFn: FREE,
+    acquireAllFn: WIN,
     run: (args) => {
       if (args[0] === 'ls-remote') return `abc\t${args[2]}\n`;
       if (args[0] === 'fetch' && args[2] === 'master') throw new Error('offline');
@@ -846,7 +1905,9 @@ for (const injectedWorktreeRun of [false, true]) {
       r = cutWorktree(resolve('/main'), '4533-Coord-adopt-unreadable', {
         adopt: true,
         push: false,
+        planTextFn: () => SPECCED_TEXT,
         planStatusFn: FREE,
+        acquireAllFn: WIN,
         run: (args) => {
           if (args[0] === 'ls-remote') return `abc\t${args[2]}\n`;
           if (args[0] === '-C' && args[2] === 'diff') return runDiff(args.slice(2));
@@ -881,7 +1942,9 @@ test('plan 4533: the adopt diff falls back to the injected git runner with the w
       cutWorktree(resolve('/main'), '4533-Coord-adopt-run', {
         adopt: true,
         push: false,
+        planTextFn: () => SPECCED_TEXT,
         planStatusFn: FREE,
+        acquireAllFn: WIN,
         run: (args) => {
           calls.push(args);
           if (args[0] === 'ls-remote') return `abc\t${args[2]}\n`;
@@ -915,7 +1978,9 @@ test('plan 4533: an adopt with installed deps never probes the dependency-requir
   const r = cutWorktree(resolve('/main'), '4533-Coord-adopt-ok', {
     adopt: true,
     push: false,
+    planTextFn: () => SPECCED_TEXT,
     planStatusFn: FREE,
+    acquireAllFn: WIN,
     run: (args) => (args[0] === 'ls-remote' ? `abc\t${args[2]}\n` : ''),
     runInstall: () => {},
     runInWorktree: () => assert.fail('installed deps need no adopt refusal'),
@@ -935,7 +2000,9 @@ test('adopt (mocked): gates then fetch/add/push run against origin/worktree-<slu
     run,
     installDeps: false,
     adopt: true,
+    planTextFn: () => SPECCED_TEXT,
     planStatusFn: FREE,
+    acquireAllFn: WIN,
   });
   assert.deepEqual(calls[0], ['ls-remote', 'origin', 'refs/heads/worktree-901-Infra-dead-cloud']);
   assert.deepEqual(calls[1], ['fetch', 'origin', 'worktree-901-Infra-dead-cloud']);
@@ -964,7 +2031,9 @@ test('adopt (mocked): --adopt=<branch> override cuts from the override, local br
     installDeps: false,
     adopt: true,
     adoptBranch: 'claude/drain-901',
+    planTextFn: () => SPECCED_TEXT,
     planStatusFn: FREE,
+    acquireAllFn: WIN,
   });
   assert.deepEqual(calls[0], ['ls-remote', 'origin', 'refs/heads/claude/drain-901']);
   // an override adopt ALSO probes the spine branch for the divergence gate; the mock
@@ -1001,7 +2070,9 @@ test('adopt (mocked): override retires the source branch after the spine push, g
     installDeps: false,
     adopt: true,
     adoptBranch: 'claude/drain-901',
+    planTextFn: () => SPECCED_TEXT,
     planStatusFn: FREE,
+    acquireAllFn: WIN,
   });
   assert.equal(r.sourceRetired, true, 'the retirement succeeded');
   // the normalization push happens FIRST, the retire delete only after.
@@ -1073,7 +2144,9 @@ test('adopt (mocked): a refused delete (cloud proxy 403-by-verb, plan 3756) is n
       installDeps: false,
       adopt: true,
       adoptBranch: 'claude/drain-901',
+      planTextFn: () => SPECCED_TEXT,
       planStatusFn: FREE,
+      acquireAllFn: WIN,
     });
   } finally {
     process.stderr.write = orig;
@@ -1100,6 +2173,117 @@ test('adopt (mocked): a refused delete (cloud proxy 403-by-verb, plan 3756) is n
   );
 });
 
+// ── plan 6307: only a SAME-PLAN source is retired; another plan's branch is kept ──────
+function tipEchoRun(calls, tip = 'aaaa1111') {
+  return (args) => {
+    calls.push(args);
+    if (args[0] === 'ls-remote')
+      return args
+        .slice(2)
+        .map((ref) => `${tip}\t${ref}`)
+        .join('\n');
+    return '';
+  };
+}
+
+function captureStderr(t) {
+  const out = { text: '' };
+  t.mock.method(process.stderr, 'write', (s) => {
+    out.text += String(s);
+    return true;
+  });
+  return out;
+}
+
+test('adopt (mocked): a source branch of ANOTHER plan is kept — no delete refspec, no sourceRetired, kept line names its plan', (t) => {
+  const calls = [];
+  const err = captureStderr(t);
+  const r = cutWorktree('/main', '6281-x', {
+    run: tipEchoRun(calls),
+    installDeps: false,
+    adopt: true,
+    adoptBranch: 'worktree-6195-y',
+    planTextFn: () => SPECCED_TEXT,
+    planStatusFn: FREE,
+    acquireAllFn: WIN,
+  });
+  assert.ok(
+    !calls.some(
+      (a) => a[0] === 'push' && a.some((x) => String(x).includes(':refs/heads/worktree-6195-y')),
+    ),
+    "no push carries a delete of the other plan's branch",
+  );
+  assert.ok(!('sourceRetired' in r), 'a kept source leaves sourceRetired absent');
+  assert.match(
+    err.text,
+    /kept source branch "worktree-6195-y" on origin: it belongs to plan 6195, not plan 6281/,
+  );
+});
+
+test('adopt (mocked): a SAME-PLAN worktree-prefixed source is still retired (plan 3767 behaviour)', (t) => {
+  const calls = [];
+  captureStderr(t);
+  const r = cutWorktree('/main', '901-x', {
+    run: tipEchoRun(calls),
+    installDeps: false,
+    adopt: true,
+    adoptBranch: 'worktree-901-old',
+    planTextFn: () => SPECCED_TEXT,
+    planStatusFn: FREE,
+    acquireAllFn: WIN,
+  });
+  assert.equal(r.sourceRetired, true);
+  assert.ok(
+    calls.some((a) => a[0] === 'push' && a.includes(':refs/heads/worktree-901-old')),
+    'the same-plan source is deleted',
+  );
+});
+
+test('adopt (mocked): a source branch with no plan id in its name is kept', (t) => {
+  const calls = [];
+  const err = captureStderr(t);
+  const r = cutWorktree('/main', '901-x', {
+    run: tipEchoRun(calls),
+    installDeps: false,
+    adopt: true,
+    adoptBranch: 'claude/foo',
+    planTextFn: () => SPECCED_TEXT,
+    planStatusFn: FREE,
+    acquireAllFn: WIN,
+  });
+  assert.ok(
+    !calls.some(
+      (a) => a[0] === 'push' && a.some((x) => String(x).includes(':refs/heads/claude/foo')),
+    ),
+    'no delete of an unowned source',
+  );
+  assert.ok(!('sourceRetired' in r));
+  assert.match(err.text, /kept source branch "claude\/foo" on origin: its name carries no plan id/);
+});
+
+test('adopt (mocked): a date-named drain branch is not read as a plan id — kept, not retired', (t) => {
+  const calls = [];
+  const err = captureStderr(t);
+  const r = cutWorktree('/main', '2026-x', {
+    run: tipEchoRun(calls),
+    installDeps: false,
+    adopt: true,
+    adoptBranch: 'claude/drain-2026-05-23-record-split',
+    planTextFn: () => SPECCED_TEXT,
+    planStatusFn: FREE,
+    acquireAllFn: WIN,
+  });
+  assert.ok(
+    !calls.some(
+      (a) =>
+        a[0] === 'push' && a.some((x) => String(x).includes(':refs/heads/claude/drain-2026-05-23')),
+    ),
+    'a date-named source is never deleted on a plan-id coincidence',
+  );
+  assert.ok(!('sourceRetired' in r));
+  assert.match(err.text, /its name carries no plan id/);
+});
+
 test('adopt (mocked): plain --adopt (source IS the spine) issues NO delete — sourceRetired stays absent', () => {
   const calls = [];
   const run = (args) => {
@@ -1110,7 +2294,9 @@ test('adopt (mocked): plain --adopt (source IS the spine) issues NO delete — s
     run,
     installDeps: false,
     adopt: true,
+    planTextFn: () => SPECCED_TEXT,
     planStatusFn: FREE,
+    acquireAllFn: WIN,
   });
   assert.ok(!('sourceRetired' in r), 'no retirement is attempted for the plain adopt path');
   assert.ok(!calls.some((a) => a[0] === 'push' && a.includes('--delete')), 'nothing was deleted');
@@ -1140,7 +2326,9 @@ test('adopt (mocked): override with a DIVERGENT origin/worktree-<slug> refuses B
         installDeps: false,
         adopt: true,
         adoptBranch: 'claude/drain-901',
+        planTextFn: () => SPECCED_TEXT,
         planStatusFn: FREE,
+        acquireAllFn: WIN,
       }),
     /NOT an ancestor|non-fast-forward/,
   );
@@ -1167,7 +2355,9 @@ test('adopt (mocked): override with a fast-forwardable origin/worktree-<slug> pr
     installDeps: false,
     adopt: true,
     adoptBranch: 'claude/drain-901',
+    planTextFn: () => SPECCED_TEXT,
     planStatusFn: FREE,
+    acquireAllFn: WIN,
   });
   assert.equal(r.adopted, true, 'an ff-safe spine tip does not block the adopt');
   assert.ok(
@@ -1205,7 +2395,9 @@ test('adopt (mocked): a TRANSIENT merge-base failure rethrows the real error, ne
         installDeps: false,
         adopt: true,
         adoptBranch: 'claude/drain-901',
+        planTextFn: () => SPECCED_TEXT,
         planStatusFn: FREE,
+        acquireAllFn: WIN,
       }),
     (e) => {
       assert.match(e.message, /index\.lock/, 'the REAL error surfaces');
@@ -1220,6 +2412,7 @@ test('adopt (mocked): the held-claim re-run line carries the --adopt=<branch> ov
     planId: '901',
     held: true,
     youAreHolder: false,
+    sha: 'a'.repeat(40),
     holder: { sessionUuid: 'S-dead', host: 'cloudbox', iso: '2026-07-16T02:00:00Z', ageSec: 93600 },
   });
   assert.throws(
@@ -1248,6 +2441,7 @@ test('adopt (mocked): a claim held by ANOTHER session REFUSES before any git op,
     planId: '901',
     held: true,
     youAreHolder: false,
+    sha: 'a'.repeat(40),
     holder: { sessionUuid: 'S-dead', host: 'cloudbox', iso: '2026-07-16T02:00:00Z', ageSec: 93600 },
   });
   assert.throws(
@@ -1263,7 +2457,8 @@ test('adopt (mocked): a claim held by ANOTHER session REFUSES before any git op,
       }),
     (e) => {
       assert.match(e.message, /REFUSED/);
-      assert.match(e.message, /release-claim\.mjs release 901 --force/);
+      // plan 5741: the hint names the holder's claim sha this refusal judged
+      assert.match(e.message, /release-claim\.mjs release 901 --force --expect-holder a{40}/);
       // spec pin 3: the prior holder is read BEFORE the release remediation is printed,
       // and the re-run line carries it so the operator's release doesn't lose it
       assert.match(
@@ -1286,6 +2481,7 @@ test('adopt (mocked): a claim held by YOURSELF proceeds (the plan-1830 --lock-on
     run,
     installDeps: false,
     adopt: true,
+    planTextFn: () => SPECCED_TEXT,
     planStatusFn: () => ({ planId: '901', held: true, youAreHolder: true, holder: {} }),
   });
   assert.equal(r.adopted, true, 'self-held claim is the sanctioned takeover, not a steal');
@@ -1298,6 +2494,7 @@ test('adopt (mocked): an UNPARSEABLE held claim record still refuses (never gues
         run: () => '',
         installDeps: false,
         adopt: true,
+        planTextFn: () => SPECCED_TEXT,
         planStatusFn: () => ({ planId: '901', held: true, youAreHolder: false, holder: null }),
       }),
     /UNPARSEABLE/,
@@ -1315,7 +2512,9 @@ test('adopt (mocked): no origin branch → refuse pointing at the plain fresh-cu
         },
         installDeps: false,
         adopt: true,
+        planTextFn: () => SPECCED_TEXT,
         planStatusFn: FREE,
+        acquireAllFn: WIN,
       }),
     /nothing to adopt|fresh-cut/,
   );
@@ -1329,7 +2528,9 @@ test('adopt (mocked): a slug with no leading plan id refuses (claim gate is keye
         run: () => '',
         installDeps: false,
         adopt: true,
+        planTextFn: () => SPECCED_TEXT,
         planStatusFn: FREE,
+        acquireAllFn: WIN,
       }),
     /plan slug with a leading numeric id/,
   );
@@ -1350,12 +2551,16 @@ test('adopt (real git): worktree HEAD == origin/worktree-<slug>, pushed work pre
       encoding: 'utf8',
     }).trim();
 
-    // A adopts. The claim gate runs the REAL planStatus — refs/claims/901 is unheld on
-    // origin, so this also exercises the released-claim happy path end-to-end.
+    // A adopts. The claim gate runs the REAL planStatus — plan 901's claim is unheld on
+    // origin, so this also exercises the released-claim happy path end-to-end, and (plan 5741
+    // task 3) the cut ACQUIRES that claim itself through ref-lease.
     const r = cutWorktree(s.A, slug, {
+      planTextFn: () => SPECCED_TEXT,
       installDeps: false,
       adopt: true,
       takenOverFrom: 'session=S-dead host=cloudbox iso=2026-07-16T02:00:00Z',
+      selfId: 'S-adopter',
+      ownerEnv: { CLAUDE_CODE_SESSION_ID: 'S-adopter' },
     });
     const wt = join(s.A, '.claude', 'worktrees', slug);
     const wtHead = execFileSync('git', ['-C', wt, 'rev-parse', 'HEAD'], {
@@ -1369,15 +2574,195 @@ test('adopt (real git): worktree HEAD == origin/worktree-<slug>, pushed work pre
     assert.ok(existsSync(join(wt, 'cloud-work.txt')), 'the pushed work is present');
     const owner = JSON.parse(readFileSync(join(wt, '.owner'), 'utf8'));
     assert.equal(owner.takenOverFrom, 'session=S-dead host=cloudbox iso=2026-07-16T02:00:00Z');
+    // plan 5741 task 3: the adopt ends HOLDING the claim, and `.owner` names it.
+    const tip = execFileSync('git', ['-C', s.A, 'ls-remote', 'origin', claimRef('901')], {
+      encoding: 'utf8',
+    })
+      .trim()
+      .split(/\s+/)[0];
+    assert.ok(tip, 'the claim ref now exists on origin');
+    execFileSync('git', ['-C', s.A, 'fetch', '-q', 'origin', claimRef('901')]);
+    const body = execFileSync('git', ['-C', s.A, 'cat-file', 'commit', tip], { encoding: 'utf8' });
+    assert.match(body, /^claim plan=901$/m);
+    assert.match(body, /^session=S-adopter$/m);
+    assert.deepEqual(r.claims, [{ planId: '901', sha: tip, acquiredHere: true }]);
+    assert.deepEqual(owner.claims, [{ planId: '901', sha: tip, sessionUuid: 'S-adopter' }]);
     assert.equal(
       owner.sessionUuid,
-      null,
-      'TOFU binding is preserved — the hook claims on first write',
+      'S-adopter',
+      'the claim session is this Claude Code session, so .owner binds to it up front',
     );
     assert.equal(r.adopted, true);
   } finally {
     s.cleanup();
   }
+});
+
+test('adopt (real git): a claim session that is not this Claude Code session leaves .owner unbound (TOFU)', () => {
+  const s = makeOriginAndClones();
+  try {
+    const slug = '904-Infra-dead-cloud';
+    execFileSync('git', ['-C', s.B, 'checkout', '-q', '-b', `worktree-${slug}`]);
+    writeFileSync(join(s.B, 'x.txt'), 'x\n');
+    execFileSync('git', ['-C', s.B, 'add', '-A']);
+    execFileSync('git', ['-C', s.B, 'commit', '-qm', 'wip']);
+    execFileSync('git', ['-C', s.B, 'push', '-q', 'origin', `worktree-${slug}`]);
+    cutWorktree(s.A, slug, {
+      planTextFn: () => SPECCED_TEXT,
+      installDeps: false,
+      adopt: true,
+      selfId: 'codex-thread-1',
+      ownerEnv: {},
+    });
+    const owner = JSON.parse(
+      readFileSync(join(s.A, '.claude', 'worktrees', slug, '.owner'), 'utf8'),
+    );
+    assert.equal(owner.sessionUuid, null, 'the hook binds trust-on-first-write');
+    assert.equal(owner.claims[0].sessionUuid, 'codex-thread-1');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('cut (real git): a fresh cut of a plan held by ANOTHER session refuses before any worktree exists', () => {
+  const s = makeOriginAndClones();
+  try {
+    const slug = '905-Infra-held';
+    const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+    const claimSha = execFileSync('git', ['-C', s.B, 'commit-tree', EMPTY_TREE], {
+      encoding: 'utf8',
+      input: 'claim plan=905\nsession=S-live\nhost=otherbox\niso=2026-11-07T02:00:00Z\n',
+    }).trim();
+    execFileSync('git', ['-C', s.B, 'push', '-q', 'origin', `${claimSha}:${claimRef('905')}`]);
+    assert.throws(
+      () => cutWorktree(s.A, slug, { installDeps: false, selfId: 'S-me' }),
+      (e) => {
+        assert.match(e.message, /cut-worktree REFUSED/);
+        assert.match(e.message, /plan 905 — claimed by \[session=S-live/);
+        return true;
+      },
+    );
+    assert.ok(!existsSync(join(s.A, '.claude', 'worktrees', slug)), 'no worktree on refusal');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('cut (real git): a fresh cut of an unheld plan ends holding the claim it reports', () => {
+  const s = makeOriginAndClones();
+  try {
+    const ok = cutWorktree(s.A, '906-Infra-unheld', {
+      planTextFn: () => SPECCED_TEXT,
+      installDeps: false,
+      selfId: 'S-me',
+      ownerEnv: {},
+    });
+    assert.equal(ok.claims.length, 1);
+    assert.equal(ok.claims[0].acquiredHere, true);
+    const held = execFileSync('git', ['-C', s.A, 'ls-remote', 'origin', claimRef('906')], {
+      encoding: 'utf8',
+    }).trim();
+    assert.ok(held.startsWith(ok.claims[0].sha), 'origin holds the claim the cut reported');
+  } finally {
+    s.cleanup();
+  }
+});
+
+function failingAddRun(addError, calls = []) {
+  return (args) => {
+    calls.push(args);
+    if (args[0] === 'worktree' && args[1] === 'add') throw addError;
+    return '';
+  };
+}
+
+test('cut (mocked): a failed worktree add hands back the claim the cut acquired', () => {
+  const released = [];
+  const addError = new Error('worktree add failed');
+  assert.throws(
+    () =>
+      cutWorktree('/main', '7002-Infra-unheld', {
+        run: failingAddRun(addError),
+        installDeps: false,
+        selfId: 'S-me',
+        planTextFn: () => SPECCED_TEXT,
+        planStatusFn: (_dir, planId) => ({ planId, held: false }),
+        acquireAllFn: WIN,
+        releaseOwnFn: (_dir, opts) => released.push(opts),
+      }),
+    (e) => e === addError,
+  );
+  assert.deepEqual(released, [
+    { planId: '7002', expectedSha: WIN_SHA, reason: 'cut-worktree: worktree add failed' },
+  ]);
+});
+
+test('cut (mocked): a failed worktree add never releases a claim the cut did not take', () => {
+  const released = [];
+  const addError = new Error('worktree add failed');
+  assert.throws(
+    () =>
+      cutWorktree('/main', '7003-Infra-mine', {
+        run: failingAddRun(addError),
+        installDeps: false,
+        selfId: 'S-me',
+        planTextFn: () => SPECCED_TEXT,
+        planStatusFn: (_dir, planId) => ({
+          planId,
+          held: true,
+          youAreHolder: true,
+          sha: 'b'.repeat(40),
+          holder: { sessionUuid: 'S-me' },
+        }),
+        acquireAllFn: () => assert.fail('a self-held claim is never re-acquired'),
+        releaseOwnFn: (_dir, opts) => released.push(opts),
+      }),
+    (e) => e === addError,
+  );
+  assert.deepEqual(released, []);
+});
+
+test('cut (mocked): an acquire that loses a race refuses naming the live holder, before any add', () => {
+  const calls = [];
+  assert.throws(
+    () =>
+      cutWorktree('/main', '7004-Infra-raced', {
+        run: failingAddRun(new Error('unreachable'), calls),
+        installDeps: false,
+        selfId: 'S-me',
+        planTextFn: () => SPECCED_TEXT,
+        planStatusFn: (_dir, planId) => ({ planId, held: false }),
+        acquireAllFn: () => ({
+          won: false,
+          lost: true,
+          lostOn: '7004',
+          holder: { sessionUuid: 'S-rival', host: 'box', iso: '2026-11-07T10:00:00Z' },
+        }),
+      }),
+    /claim acquire lost: plan 7004 was claimed by another session \[session=S-rival host=box/,
+  );
+  assert.ok(
+    !calls.some((a) => a[0] === 'worktree' && a[1] === 'add'),
+    'no worktree add after a lost acquire',
+  );
+});
+
+test('cut (mocked): a fresh cut with no session id cuts under an existing claim without acquiring', () => {
+  const r = cutWorktree('/main', '7005-Infra-headless', {
+    run: () => '',
+    installDeps: false,
+    selfId: null,
+    planTextFn: () => SPECCED_TEXT,
+    planStatusFn: (_dir, planId) => ({
+      planId,
+      held: true,
+      youAreHolder: false,
+      sha: 'd'.repeat(40),
+      holder: { sessionUuid: 'random-uuid' },
+    }),
+    acquireAllFn: () => assert.fail('nothing to acquire'),
+  });
+  assert.deepEqual(r.claims, [{ planId: '7005', sha: 'd'.repeat(40), acquiredHere: false }]);
 });
 
 test('adopt (real git): a REAL held refs/claims/<id> refuses with the holder in the message', () => {
@@ -1404,7 +2789,10 @@ test('adopt (real git): a REAL held refs/claims/<id> refuses with the holder in 
       (e) => {
         assert.match(e.message, /REFUSED/);
         assert.match(e.message, /session=S-dead/);
-        assert.match(e.message, /release-claim\.mjs release 902 --force/);
+        assert.ok(
+          e.message.includes(`release-claim.mjs release 902 --force --expect-holder ${claimSha}`),
+          'the release hint names the real claim sha',
+        );
         return true;
       },
     );
@@ -1431,6 +2819,7 @@ test('adopt (real git): --adopt=<override> normalizes the work onto origin/workt
     }).trim();
 
     cutWorktree(s.A, slug, {
+      planTextFn: () => SPECCED_TEXT,
       installDeps: false,
       adopt: true,
       adoptBranch: `claude/drain-${slug}`,
@@ -1467,6 +2856,7 @@ test('adopt (real git): override refuses when a genuinely divergent origin/workt
     assert.throws(
       () =>
         cutWorktree(s.A, slug, {
+          planTextFn: () => SPECCED_TEXT,
           installDeps: false,
           adopt: true,
           adoptBranch: `claude/drain-${slug}`,
@@ -1482,30 +2872,116 @@ test('adopt (real git): override refuses when a genuinely divergent origin/workt
   }
 });
 
-// ── plan 2599: --adopt is batch-aware — adoptGates() reads the batch manifest's
-// members[] and runs the SAME held-claim gate once per member instead of once for
-// planIdOf(slug). Four acceptance branches: (1) every member unheld → proceeds like a
-// solo adopt; (2) ≥1 member held by another session → refuse naming EVERY held member,
-// no git mutation; (3) missing manifest → refuse naming the expected path; (4) an
-// unparseable manifest → the same refusal class.
+// ── plan 2599: --adopt is batch-aware — adoptGates() reads the batch's members and runs the
+// SAME held-claim gate once per member instead of once for planIdOf(slug). plan 5741 task 4: the
+// members are read off the claims (every claim whose `batch` field names the slug), through the
+// `batchMembersFn` seam these tests fill; there is no manifest file any more.
 
-// A throwaway mainDir with a real `docs/superpowers/batches/<slug>/manifest.json` on
-// disk — adoptGates() reads this file for real (readFileSync/existsSync), even though
-// every OTHER IO in these tests is mocked via the injected `run` (mirrors the mocked
-// adopt tests above, which likewise leave real fs paths uninvolved except this one).
-function makeBatchMainDir(slug, manifestText) {
+// A throwaway mainDir plus the member list its batch claims would report. `members` null means
+// no claim names the batch; `released` is what the released-claims read returns.
+const batchSeams = new Map();
+function makeBatchMainDir(slug, members, { released = [] } = {}) {
   const mainDir = mkdtempSync(join(tmpdir(), 'cut-wt-batch-'));
-  const batchDir = join(mainDir, 'docs/superpowers/batches', slug);
-  mkdirSync(batchDir, { recursive: true });
-  if (manifestText !== null) {
-    writeFileSync(join(batchDir, 'manifest.json'), manifestText);
-  }
+  batchSeams.set(mainDir, (dir, s, opts = {}) => {
+    assert.equal(s, slug, 'the members are read for the slug being cut');
+    return opts.released ? released : (members ?? []);
+  });
   return mainDir;
 }
+const cutBatch = (mainDir, slug, opts) =>
+  cutWorktree(mainDir, slug, { batchMembersFn: batchSeams.get(mainDir), ...opts });
+
+test('adopt (mocked, batch): no claim, live or released, names the batch ⇒ refuses, no git mutation', () => {
+  const slug = 'batch-2026-07-27-sonnet-smalls-2';
+  const mainDir = makeBatchMainDir(slug, null);
+  try {
+    const calls = [];
+    assert.throws(
+      () =>
+        cutBatch(mainDir, slug, {
+          run: (a) => {
+            calls.push(a);
+            return '';
+          },
+          installDeps: false,
+          adopt: true,
+        }),
+      /--adopt REFUSED — no claim, live or released, names batch/,
+    );
+    assert.deepEqual(calls, [], 'no git op ran — the member read fired before any exec()');
+  } finally {
+    rmSync(mainDir, { recursive: true, force: true });
+  }
+});
+
+test('adopt (mocked, batch): a dead batch whose member claims were RELEASED re-takes exactly those members', () => {
+  const slug = 'batch-2026-07-27-sonnet-smalls-2';
+  const mainDir = makeBatchMainDir(slug, [], { released: ['2550', '2553'] });
+  try {
+    const statusCalls = [];
+    const taken = [];
+    const run = (args) => (args[0] === 'ls-remote' ? `abc\trefs/heads/worktree-${slug}\n` : '');
+    const r = cutBatch(mainDir, slug, {
+      run,
+      installDeps: false,
+      adopt: true,
+      planTextFn: () => SPECCED_TEXT,
+      planStatusFn: (dir, planId) => {
+        statusCalls.push(planId);
+        return { planId, held: false };
+      },
+      acquireAllFn: (dir, { claims }) => {
+        taken.push(...claims);
+        return WIN(dir, { claims });
+      },
+    });
+    assert.equal(r.adopted, true);
+    assert.deepEqual(statusCalls, ['2550', '2553']);
+    assert.deepEqual(
+      taken.map((c) => c.planId),
+      ['2550', '2553'],
+    );
+    for (const c of taken) {
+      assert.match(
+        c.message,
+        new RegExp(`^batch=${slug}$`, 'm'),
+        'the re-taken claim records its batch',
+      );
+    }
+  } finally {
+    rmSync(mainDir, { recursive: true, force: true });
+  }
+});
+
+test('adopt (mocked, batch): an unreadable claim namespace refuses as itself, no git mutation', () => {
+  const slug = 'batch-2026-07-27-sonnet-smalls-2';
+  const mainDir = mkdtempSync(join(tmpdir(), 'cut-wt-batch-'));
+  try {
+    const calls = [];
+    assert.throws(
+      () =>
+        cutWorktree(mainDir, slug, {
+          run: (a) => {
+            calls.push(a);
+            return '';
+          },
+          installDeps: false,
+          adopt: true,
+          batchMembersFn: () => {
+            throw new Error('ls-remote timed out');
+          },
+        }),
+      /--adopt REFUSED — the member claims of batch .* could not be read from origin \(ls-remote timed out\)/,
+    );
+    assert.deepEqual(calls, []);
+  } finally {
+    rmSync(mainDir, { recursive: true, force: true });
+  }
+});
 
 test('adopt (mocked, batch): all member claims unheld ⇒ gates pass, proceeds like a solo adopt', () => {
   const slug = 'batch-2026-07-27-sonnet-smalls-2';
-  const mainDir = makeBatchMainDir(slug, JSON.stringify({ members: ['2550', '2553'] }));
+  const mainDir = makeBatchMainDir(slug, ['2550', '2553']);
   try {
     const calls = [];
     const statusCalls = [];
@@ -1513,16 +2989,18 @@ test('adopt (mocked, batch): all member claims unheld ⇒ gates pass, proceeds l
       calls.push(args);
       return args[0] === 'ls-remote' ? `abc\trefs/heads/worktree-${slug}\n` : '';
     };
-    const r = cutWorktree(mainDir, slug, {
+    const r = cutBatch(mainDir, slug, {
       run,
       installDeps: false,
       adopt: true,
+      planTextFn: () => SPECCED_TEXT,
       planStatusFn: (dir, planId) => {
         statusCalls.push(planId);
         return { planId, held: false };
       },
+      acquireAllFn: WIN,
     });
-    assert.deepEqual(statusCalls, ['2550', '2553'], 'gated every member, in manifest order');
+    assert.deepEqual(statusCalls, ['2550', '2553'], 'gated every member, in claim order');
     assert.equal(r.adopted, true);
     assert.equal(r.adoptedFrom, `origin/worktree-${slug}`);
     assert.deepEqual(calls[0], ['ls-remote', 'origin', `refs/heads/worktree-${slug}`]);
@@ -1537,14 +3015,15 @@ test('adopt (mocked, batch): all member claims unheld ⇒ gates pass, proceeds l
 
 test('adopt (mocked, batch): a member held by ANOTHER session refuses, naming EVERY held member, no git mutation', () => {
   const slug = 'batch-2026-07-27-sonnet-smalls-2';
-  const mainDir = makeBatchMainDir(slug, JSON.stringify({ members: ['2550', '2553'] }));
+  const mainDir = makeBatchMainDir(slug, ['2550', '2553']);
   try {
     const calls = [];
     const holders = {
-      2550: { held: true, youAreHolder: false, holder: null }, // unparseable
+      2550: { held: true, youAreHolder: false, sha: 'b'.repeat(40), holder: null }, // unparseable
       2553: {
         held: true,
         youAreHolder: false,
+        sha: 'c'.repeat(40),
         holder: {
           sessionUuid: 'S-dead',
           host: 'cloudbox',
@@ -1555,31 +3034,31 @@ test('adopt (mocked, batch): a member held by ANOTHER session refuses, naming EV
     };
     assert.throws(
       () =>
-        cutWorktree(mainDir, slug, {
+        cutBatch(mainDir, slug, {
           run: (a) => {
             calls.push(a);
             return '';
           },
           installDeps: false,
           adopt: true,
+          planTextFn: () => SPECCED_TEXT,
           planStatusFn: (dir, planId) => ({ planId, ...holders[planId] }),
         }),
       (e) => {
         assert.match(e.message, /REFUSED/);
         // both members named — one UNPARSEABLE, one with full holder provenance
-        assert.match(e.message, /refs\/claims\/2550.*UNPARSEABLE/);
+        assert.match(e.message, /plan 2550 — HELD by \[UNPARSEABLE/);
         assert.match(
           e.message,
-          /refs\/claims\/2553.*session=S-dead host=cloudbox iso=2026-07-27T02:00:00Z/,
+          /plan 2553 — HELD by \[session=S-dead host=cloudbox iso=2026-07-27T02:00:00Z/,
         );
         // a release-claim line PER held member
-        assert.match(e.message, /release-claim\.mjs release 2550 --force/);
-        assert.match(e.message, /release-claim\.mjs release 2553 --force/);
+        assert.match(e.message, /release-claim\.mjs release 2550 --force --expect-holder b{40}/);
+        assert.match(e.message, /release-claim\.mjs release 2553 --force --expect-holder c{40}/);
         // ONE combined re-run line carrying --taken-over-from
         assert.match(e.message, new RegExp(`cut-worktree\\.mjs ${slug} --adopt --taken-over-from`));
-        // ruling 2: the per-member --lock-only recipe is discoverable in the same message
-        assert.match(e.message, /claim-plan\.mjs acquire 2550 --slug .* --lock-only/);
-        assert.match(e.message, /claim-plan\.mjs acquire 2553 --slug .* --lock-only/);
+        // plan 5741 task 3: the adopt claims the members itself, so no by-hand --lock-only step
+        assert.doesNotMatch(e.message, /--lock-only/);
         return true;
       },
     );
@@ -1591,13 +3070,14 @@ test('adopt (mocked, batch): a member held by ANOTHER session refuses, naming EV
 
 test('adopt (mocked, batch): a batch member held by YOURSELF proceeds (no refusal for that member)', () => {
   const slug = 'batch-2026-07-27-sonnet-smalls-2';
-  const mainDir = makeBatchMainDir(slug, JSON.stringify({ members: ['2550', '2553'] }));
+  const mainDir = makeBatchMainDir(slug, ['2550', '2553']);
   try {
     const run = (args) => (args[0] === 'ls-remote' ? `abc\trefs/heads/worktree-${slug}\n` : '');
-    const r = cutWorktree(mainDir, slug, {
+    const r = cutBatch(mainDir, slug, {
       run,
       installDeps: false,
       adopt: true,
+      planTextFn: () => SPECCED_TEXT,
       planStatusFn: (dir, planId) => ({ planId, held: true, youAreHolder: true, holder: {} }),
     });
     assert.equal(r.adopted, true, 'every member self-held is the sanctioned takeover, not a steal');
@@ -1606,163 +3086,9 @@ test('adopt (mocked, batch): a batch member held by YOURSELF proceeds (no refusa
   }
 });
 
-test('adopt (mocked, batch): a missing manifest refuses, naming the expected manifest path, no git mutation', () => {
-  const slug = 'batch-2026-07-27-sonnet-smalls-2';
-  const mainDir = makeBatchMainDir(slug, null); // no manifest.json written at all
-  try {
-    const expectedPath = join(mainDir, 'docs/superpowers/batches', slug, 'manifest.json');
-    const calls = [];
-    assert.throws(
-      () =>
-        cutWorktree(mainDir, slug, {
-          run: (a) => {
-            calls.push(a);
-            return '';
-          },
-          installDeps: false,
-          adopt: true,
-        }),
-      (e) => {
-        assert.match(e.message, /REFUSED/);
-        assert.ok(e.message.includes(expectedPath), 'names the expected manifest path');
-        return true;
-      },
-    );
-    // ruling 3: never degrades to a branch-only adopt — no git op ran at all
-    assert.deepEqual(calls, [], 'no git op ran — the manifest gate fired before any exec()');
-  } finally {
-    rmSync(mainDir, { recursive: true, force: true });
-  }
-});
-
-test('adopt (mocked, batch): an unparseable manifest refuses in the same class as a missing one', () => {
-  const slug = 'batch-2026-07-27-sonnet-smalls-2';
-  const mainDir = makeBatchMainDir(slug, '{ this is not json');
-  try {
-    const expectedPath = join(mainDir, 'docs/superpowers/batches', slug, 'manifest.json');
-    assert.throws(
-      () =>
-        cutWorktree(mainDir, slug, {
-          run: () => '',
-          installDeps: false,
-          adopt: true,
-        }),
-      (e) => {
-        assert.match(e.message, /REFUSED/);
-        assert.ok(e.message.includes(expectedPath), 'names the expected manifest path');
-        return true;
-      },
-    );
-  } finally {
-    rmSync(mainDir, { recursive: true, force: true });
-  }
-});
-
-test("adopt (mocked, batch): a manifest with an empty members[] refuses (parseBatchManifest's null contract)", () => {
-  const slug = 'batch-2026-07-27-sonnet-smalls-2';
-  const mainDir = makeBatchMainDir(slug, JSON.stringify({ members: [] }));
-  try {
-    assert.throws(
-      () =>
-        cutWorktree(mainDir, slug, {
-          run: () => '',
-          installDeps: false,
-          adopt: true,
-        }),
-      /REFUSED/,
-    );
-  } finally {
-    rmSync(mainDir, { recursive: true, force: true });
-  }
-});
-
-// ── plan 2599 review fixes: the four confirmed defects the first round's fan-out found.
-
-// A mainDir whose manifest sits at the LEGACY docs/handoff/batches/<slug>.json path — the
-// shape a batch claimed before the plan-1467 migration still has on disk.
-function makeLegacyBatchMainDir(slug, manifestText) {
-  const mainDir = mkdtempSync(join(tmpdir(), 'cut-wt-batch-legacy-'));
-  mkdirSync(join(mainDir, 'docs/handoff/batches'), { recursive: true });
-  writeFileSync(join(mainDir, 'docs/handoff/batches', `${slug}.json`), manifestText);
-  return mainDir;
-}
-
-test('adopt (mocked, batch): a LEGACY-path manifest resolves — a grandfathered batch is still adoptable [review 2599 [0]]', () => {
-  const slug = 'batch-2026-07-27-sonnet-smalls-2';
-  const mainDir = makeLegacyBatchMainDir(slug, JSON.stringify({ members: ['2550', '2553'] }));
-  try {
-    const statusCalls = [];
-    const r = cutWorktree(mainDir, slug, {
-      run: (args) => (args[0] === 'ls-remote' ? `abc\trefs/heads/worktree-${slug}\n` : ''),
-      installDeps: false,
-      adopt: true,
-      planStatusFn: (dir, planId) => {
-        statusCalls.push(planId);
-        return { planId, held: false };
-      },
-    });
-    assert.deepEqual(statusCalls, ['2550', '2553'], 'gated every member off the legacy manifest');
-    assert.equal(r.adopted, true, 'a legacy-path batch is NOT refused as "manifest not found"');
-  } finally {
-    rmSync(mainDir, { recursive: true, force: true });
-  }
-});
-
-test('adopt (mocked, batch): the not-found refusal names BOTH probed paths [review 2599 [0]]', () => {
-  const slug = 'batch-2026-07-27-sonnet-smalls-2';
-  const mainDir = makeBatchMainDir(slug, null);
-  try {
-    assert.throws(
-      () => cutWorktree(mainDir, slug, { run: () => '', installDeps: false, adopt: true }),
-      (e) => {
-        assert.match(e.message, /REFUSED/);
-        assert.match(e.message, /docs\/superpowers\/batches\/.*\/manifest\.json/);
-        assert.match(e.message, /docs\/handoff\/batches\/.*\.json/);
-        return true;
-      },
-    );
-  } finally {
-    rmSync(mainDir, { recursive: true, force: true });
-  }
-});
-
-test('adopt (mocked, batch): an unusable member entry refuses in the torn-manifest class, no git mutation [review 2599 [1]]', () => {
-  const slug = 'batch-2026-07-27-sonnet-smalls-2';
-  const mainDir = makeBatchMainDir(slug, JSON.stringify({ members: ['2550', 'not-a-plan-id'] }));
-  try {
-    const calls = [];
-    assert.throws(
-      () =>
-        cutWorktree(mainDir, slug, {
-          run: (a) => {
-            calls.push(a);
-            return '';
-          },
-          installDeps: false,
-          adopt: true,
-          planStatusFn: (dir, planId) => {
-            if (!/^\d+$/.test(planId)) throw new Error(`cannot derive a plan id from "${planId}"`);
-            return { planId, held: false };
-          },
-        }),
-      (e) => {
-        assert.match(e.message, /REFUSED/);
-        assert.match(e.message, /unusable member entry "not-a-plan-id"/);
-        // review 2599 r3 [0]: the regex's own reason travels with the refusal
-        assert.match(e.message, /cannot derive a plan id from "not-a-plan-id"/);
-        assert.match(e.message, /no branch-only fallback/i);
-        return true;
-      },
-    );
-    assert.deepEqual(calls, [], 'refused before any git op ran');
-  } finally {
-    rmSync(mainDir, { recursive: true, force: true });
-  }
-});
-
 test('adopt (mocked, batch): --taken-over-from pre-fills from the first READABLE holder, not held[0] [review 2599 [2]]', () => {
   const slug = 'batch-2026-07-27-sonnet-smalls-2';
-  const mainDir = makeBatchMainDir(slug, JSON.stringify({ members: ['2550', '2553'] }));
+  const mainDir = makeBatchMainDir(slug, ['2550', '2553']);
   try {
     const holders = {
       2550: { held: true, youAreHolder: false, holder: null }, // unparseable — first in order
@@ -1774,10 +3100,11 @@ test('adopt (mocked, batch): --taken-over-from pre-fills from the first READABLE
     };
     assert.throws(
       () =>
-        cutWorktree(mainDir, slug, {
+        cutBatch(mainDir, slug, {
           run: () => '',
           installDeps: false,
           adopt: true,
+          planTextFn: () => SPECCED_TEXT,
           planStatusFn: (dir, planId) => ({ planId, ...holders[planId] }),
         }),
       (e) => {
@@ -1795,16 +3122,17 @@ test('adopt (mocked, batch): --taken-over-from pre-fills from the first READABLE
   }
 });
 
-test('adopt (mocked, batch): the --lock-only recipe covers ONLY the held members [review 2599 [3]]', () => {
+test('adopt (mocked, batch): the release lines cover ONLY the held members [review 2599 [3]]', () => {
   const slug = 'batch-2026-07-27-sonnet-smalls-2';
-  const mainDir = makeBatchMainDir(slug, JSON.stringify({ members: ['2550', '2553', '2560'] }));
+  const mainDir = makeBatchMainDir(slug, ['2550', '2553', '2560']);
   try {
     assert.throws(
       () =>
-        cutWorktree(mainDir, slug, {
+        cutBatch(mainDir, slug, {
           run: () => '',
           installDeps: false,
           adopt: true,
+          planTextFn: () => SPECCED_TEXT,
           planStatusFn: (dir, planId) =>
             planId === '2553'
               ? {
@@ -1816,9 +3144,9 @@ test('adopt (mocked, batch): the --lock-only recipe covers ONLY the held members
               : { planId, held: false },
         }),
       (e) => {
-        assert.match(e.message, /acquire 2553 --slug .* --lock-only/);
-        assert.doesNotMatch(e.message, /acquire 2550 --slug/, 'unheld member got no recipe line');
-        assert.doesNotMatch(e.message, /acquire 2560 --slug/, 'unheld member got no recipe line');
+        assert.match(e.message, /release-claim\.mjs release 2553 --force/);
+        assert.doesNotMatch(e.message, /release 2550 /, 'unheld member got no release line');
+        assert.doesNotMatch(e.message, /release 2560 /, 'unheld member got no release line');
         return true;
       },
     );
@@ -1829,15 +3157,16 @@ test('adopt (mocked, batch): the --lock-only recipe covers ONLY the held members
 
 test('adopt (mocked, batch): a transient claim-probe failure surfaces as ITSELF, not as a torn manifest [review 2599 r2 [0]]', () => {
   const slug = 'batch-2026-07-27-sonnet-smalls-2';
-  const mainDir = makeBatchMainDir(slug, JSON.stringify({ members: ['2550', '2553'] }));
+  const mainDir = makeBatchMainDir(slug, ['2550', '2553']);
   try {
     assert.throws(
       () =>
-        cutWorktree(mainDir, slug, {
+        cutBatch(mainDir, slug, {
           run: () => '',
           installDeps: false,
           adopt: true,
           // The member ids are perfectly valid; the ls-remote behind planStatus blipped.
+          planTextFn: () => SPECCED_TEXT,
           planStatusFn: () => {
             throw new Error('fatal: unable to access origin: Could not resolve host');
           },
@@ -1877,7 +3206,9 @@ test('adopt (mocked): both tips are read in ONE ls-remote — two reads are not 
     installDeps: false,
     adopt: true,
     adoptBranch: 'claude/drain-901',
+    planTextFn: () => SPECCED_TEXT,
     planStatusFn: FREE,
+    acquireAllFn: WIN,
   });
   assert.equal(r.sourceRetired, true);
   const retireProbe = calls.filter(
@@ -1917,7 +3248,9 @@ test('adopt (mocked): a LEASE-rejected delete prints a manual command that KEEPS
       installDeps: false,
       adopt: true,
       adoptBranch: 'claude/drain-901',
+      planTextFn: () => SPECCED_TEXT,
       planStatusFn: FREE,
+      acquireAllFn: WIN,
     });
   } finally {
     process.stderr.write = orig;
@@ -1966,7 +3299,9 @@ test('adopt (mocked): the retire push is ONE atomic push leasing BOTH refs, not 
     installDeps: false,
     adopt: true,
     adoptBranch: 'claude/drain-901',
+    planTextFn: () => SPECCED_TEXT,
     planStatusFn: FREE,
+    acquireAllFn: WIN,
   });
   assert.equal(r.sourceRetired, true);
   const retire = calls.find((a) => a[0] === 'push' && a.includes(':refs/heads/claude/drain-901'));
@@ -2012,7 +3347,9 @@ test('adopt (mocked): a FAILED equality proof prints NO runnable retire command'
       installDeps: false,
       adopt: true,
       adoptBranch: 'claude/drain-901',
+      planTextFn: () => SPECCED_TEXT,
       planStatusFn: FREE,
+      acquireAllFn: WIN,
     });
   } finally {
     process.stderr.write = orig;
@@ -2171,6 +3508,21 @@ test('resolvePlanForSlug: a batch slug, a slug with no id, and an untracked plan
   }
 });
 
+test('resolvePlanForSlug: reads the plan text from the store, not the main checkout disk (plan 6903)', () => {
+  const s = makeOriginAndClones();
+  try {
+    landNested(s, s.A, 'docs/superpowers/plans/in-progress/1234-Infra-x.md', SPARSE_BODY.trim());
+    // An epic task's viewed file sits one folder deeper, so its store path has no file on disk.
+    rmSync(join(s.A, 'docs/superpowers/plans/in-progress/1234-Infra-x.md'), { force: true });
+    const r = resolvePlanForSlug(s.A, '1234-Infra-x');
+    assert.ok(r, 'a plan with no file at its store path on disk still resolves');
+    assert.equal(r.basename, '1234-Infra-x.md');
+    assert.match(r.text, new RegExp(`${MUTATION_BANNER_LABEL}: NO`));
+  } finally {
+    s.cleanup();
+  }
+});
+
 test('cutWorktree (mocked): a SPARSE cut adds --no-checkout, applies the cone, then populates with one checkout; DENSE argv is byte-identical to before', () => {
   const calls = [];
   const wtCalls = [];
@@ -2296,17 +3648,19 @@ function makeSparseOrigin() {
     'coord.config.json',
     `${JSON.stringify({ planWorktreeExcludedPaths: PLAN_WORKTREE_EXCLUDED_PATHS }, null, 2)}\n`,
   );
-  put('docs/superpowers/plans/in-progress/1234-Infra-x.md', SPARSE_BODY);
-  put('docs/superpowers/plans/in-progress/1235-DQ-y.md', SPARSE_BODY);
+  // plan 6924: a real cut now runs the stub check on an unheld claim, so these plans are specced.
+  const SPECCED = `---\nstage: specced\nspecReview: ${'a'.repeat(40)}\nspecReviewBy: opus-5-5/xhigh\n---\n`;
+  put('docs/superpowers/plans/in-progress/1234-Infra-x.md', `${SPECCED}${SPARSE_BODY}`);
+  put('docs/superpowers/plans/in-progress/1235-DQ-y.md', `${SPECCED}${SPARSE_BODY}`);
   put(
     'docs/superpowers/plans/in-progress/1236-Coord-z.md',
-    `${SPARSE_BODY}\nreads render-store rows.\n`,
+    `${SPECCED}${SPARSE_BODY}\nreads fetch-store rows.\n`,
   );
   put('backend/package.json', '{"name":"backend"}\n');
   put('backend/src/data/shards/SE/order.json', '[]\n');
   put('backend/data/README.md', '# data\n');
   put('backend/data/other-study/rows.json', '[]\n');
-  for (let i = 0; i < 20; i++) put(`backend/data/data-pipeline/render-store/r${i}.json`, '{}\n');
+  for (let i = 0; i < 20; i++) put(`backend/data/data-pipeline/fetch-store/r${i}.json`, '{}\n');
   put('backend/data/data-pipeline/observations/o.jsonl', '{}\n');
   put('frontend/src/page.tsx', '// page\n');
   execFileSync('git', ['-C', s.A, 'add', '-A']);
@@ -2323,7 +3677,7 @@ test('cutWorktree (real git): an Infra plan is cut SPARSE -- excluded folder abs
     const wt = join(s.A, '.claude', 'worktrees', '1234-Infra-x');
     assert.equal(r.sparse, true, r.modeRule);
     assert.ok(
-      !existsSync(join(wt, 'backend', 'data', 'data-pipeline', 'render-store')),
+      !existsSync(join(wt, 'backend', 'data', 'data-pipeline', 'fetch-store')),
       'excluded store off disk',
     );
     for (const kept of [
@@ -2344,7 +3698,7 @@ test('cutWorktree (real git): an Infra plan is cut SPARSE -- excluded folder abs
     assert.equal(g('rev-parse', '--abbrev-ref', 'HEAD').trim(), 'worktree-1234-Infra-x');
     assert.match(g('config', '--worktree', '--get', 'core.sparseCheckoutCone'), /true/);
     // Index and commit still carry the excluded files (skip-worktree), only the disk differs.
-    assert.match(g('ls-files', '-v', '--', 'backend/data/data-pipeline/render-store'), /^S /m);
+    assert.match(g('ls-files', '-v', '--', 'backend/data/data-pipeline/fetch-store'), /^S /m);
     assert.equal(
       g('ls-tree', '-r', '--name-only', 'HEAD', '--', 'backend/data/data-pipeline')
         .trim()
@@ -2363,7 +3717,7 @@ test('cutWorktree (real git): an Infra plan is cut SPARSE -- excluded folder abs
       worktreePath: '.claude/worktrees/1234-Infra-x',
       widened: true,
     });
-    assert.ok(existsSync(join(wt, 'backend/data/data-pipeline/render-store/r0.json')));
+    assert.ok(existsSync(join(wt, 'backend/data/data-pipeline/fetch-store/r0.json')));
     assert.ok(existsSync(join(wt, 'backend/data/data-pipeline/observations/o.jsonl')));
     assert.equal(g('status', '--porcelain').trim(), '');
     assert.equal(widenWorktree(s.A, '1234-Infra-x').widened, false, 'idempotent');
@@ -2379,7 +3733,7 @@ test('widenWorktree (real git): a MALFORMED coord.config.json in the worktree st
     cutWorktree(s.A, '1234-Infra-x', { push: false, installDeps: false });
     const wt = join(s.A, '.claude', 'worktrees', '1234-Infra-x');
     assert.ok(
-      !existsSync(join(wt, 'backend', 'data', 'data-pipeline', 'render-store')),
+      !existsSync(join(wt, 'backend', 'data', 'data-pipeline', 'fetch-store')),
       'still sparse before the widen',
     );
     // Corrupt the worktree's OWN coord.config.json (widenWorktree resolves it from `absWt`,
@@ -2389,7 +3743,7 @@ test('widenWorktree (real git): a MALFORMED coord.config.json in the worktree st
     // The widen itself must have happened despite the unreadable config.
     assert.equal(w.widened, true);
     assert.ok(
-      existsSync(join(wt, 'backend/data/data-pipeline/render-store/r0.json')),
+      existsSync(join(wt, 'backend/data/data-pipeline/fetch-store/r0.json')),
       'the excluded store landed on disk even though the config could not be read for the message',
     );
   } finally {
@@ -2406,7 +3760,7 @@ test('narrowWorktree (real git): a worktree cut DENSE gets narrowed on demand --
     cutWorktree(s.A, '1235-DQ-y', { push: false, installDeps: false });
     const wt = join(s.A, '.claude', 'worktrees', '1235-DQ-y');
     assert.ok(
-      existsSync(join(wt, 'backend/data/data-pipeline/render-store/r0.json')),
+      existsSync(join(wt, 'backend/data/data-pipeline/fetch-store/r0.json')),
       'dense: store on disk before narrowing',
     );
     const n = narrowWorktree(s.A, '1235-DQ-y');
@@ -2416,7 +3770,7 @@ test('narrowWorktree (real git): a worktree cut DENSE gets narrowed on demand --
     assert.ok(n.freedBytes > 0, 'freed nonzero bytes');
     assert.deepEqual(n.untracked, []);
     assert.ok(
-      !existsSync(join(wt, 'backend/data/data-pipeline/render-store')),
+      !existsSync(join(wt, 'backend/data/data-pipeline/fetch-store')),
       'excluded store off disk',
     );
     const g = (...a) => execFileSync('git', ['-C', wt, ...a], { encoding: 'utf8' });
@@ -2436,7 +3790,7 @@ test('narrowWorktree (real git): the slug-less {dir} entry point works with no m
     assert.equal(n.branch, null);
     assert.equal(n.worktreePath, wt);
     assert.equal(n.narrowed, true);
-    assert.ok(!existsSync(join(wt, 'backend/data/data-pipeline/render-store')));
+    assert.ok(!existsSync(join(wt, 'backend/data/data-pipeline/fetch-store')));
   } finally {
     s.cleanup();
   }
@@ -2459,14 +3813,14 @@ test('narrowWorktree (real git): round-trips with widenWorktree -- narrow then w
     const wt = join(s.A, '.claude', 'worktrees', '1234-Infra-x');
     const g = (...a) => execFileSync('git', ['-C', wt, ...a], { encoding: 'utf8' });
     assert.equal(widenWorktree(s.A, '1234-Infra-x').widened, true);
-    assert.ok(existsSync(join(wt, 'backend/data/data-pipeline/render-store/r0.json')));
+    assert.ok(existsSync(join(wt, 'backend/data/data-pipeline/fetch-store/r0.json')));
     assert.equal(g('status', '--porcelain').trim(), '');
     assert.equal(narrowWorktree(s.A, '1234-Infra-x').narrowed, true);
-    assert.ok(!existsSync(join(wt, 'backend/data/data-pipeline/render-store')));
+    assert.ok(!existsSync(join(wt, 'backend/data/data-pipeline/fetch-store')));
     assert.equal(g('status', '--porcelain').trim(), '');
     const w = widenWorktree(s.A, '1234-Infra-x');
     assert.equal(w.widened, true);
-    assert.ok(existsSync(join(wt, 'backend/data/data-pipeline/render-store/r0.json')));
+    assert.ok(existsSync(join(wt, 'backend/data/data-pipeline/fetch-store/r0.json')));
     assert.equal(g('status', '--porcelain').trim(), '');
   } finally {
     s.cleanup();
@@ -2492,12 +3846,12 @@ test('CLI: --widen and --narrow together is a flag error (exit 2), never a silen
   assert.match(res.stderr, /--narrow --dir <worktree-path>/);
 });
 
-test('cutWorktree (real git): a DQ plan, a body naming render-store, --dense and a batch slug are all cut DENSE and byte-identical to a plain worktree add', () => {
+test('cutWorktree (real git): a DQ plan, a body naming fetch-store, --dense and a batch slug are all cut DENSE and byte-identical to a plain worktree add', () => {
   const s = makeSparseOrigin();
   try {
     const cases = [
       ['1235-DQ-y', {}, 'category DQ'],
-      ['1236-Coord-z', {}, 'body mentions "render-store"'],
+      ['1236-Coord-z', {}, 'body mentions "fetch-store"'],
       ['1234-Infra-x', { dense: true }, '--dense'],
       ['batch-2026-09-12-abc', {}, /not resolved/],
     ];
@@ -2508,7 +3862,7 @@ test('cutWorktree (real git): a DQ plan, a body naming render-store, --dense and
       if (rule instanceof RegExp) assert.match(r.modeRule, rule);
       else assert.equal(r.modeRule, rule);
       assert.ok(
-        existsSync(join(wt, 'backend/data/data-pipeline/render-store/r0.json')),
+        existsSync(join(wt, 'backend/data/data-pipeline/fetch-store/r0.json')),
         `${slug}: dense tree on disk`,
       );
       const g = (...a) => execFileSync('git', ['-C', wt, ...a], { encoding: 'utf8' });
@@ -2537,13 +3891,13 @@ test('cutWorktree (real git): a sparse worktree survives a rebase onto a master 
     writeFileSync(join(wt, 'docs', 'ours.md'), 'ours\n');
     g('add', 'docs/ours.md');
     g('commit', '-qm', 'ours');
-    s.B && landNested(s, s.B, 'backend/data/data-pipeline/render-store/r0.json', '{"sibling":1}');
+    s.B && landNested(s, s.B, 'backend/data/data-pipeline/fetch-store/r0.json', '{"sibling":1}');
     s.B && landNested(s, s.B, 'backend/data/new-study/x.json', '[]');
     g('fetch', '-q', 'origin');
     g('rebase', '-q', 'origin/master');
     assert.equal(g('status', '--porcelain').trim(), '', 'clean after a non-conflicting rebase');
     assert.ok(
-      !existsSync(join(wt, 'backend', 'data', 'data-pipeline', 'render-store')),
+      !existsSync(join(wt, 'backend', 'data', 'data-pipeline', 'fetch-store')),
       'excluded store still off disk',
     );
     assert.ok(
@@ -2560,9 +3914,9 @@ test('cutWorktree (real git): a sparse worktree survives a rebase onto a master 
     // helper checks git's own pattern list, so the hand widening is seen and undone), the sibling
     // edits the same file. git materialises the conflicted path outside the cone; the resolution
     // is ordinary; the rest of the store never comes in.
-    g('sparse-checkout', 'add', 'backend/data/data-pipeline/render-store');
-    writeFileSync(join(wt, 'backend/data/data-pipeline/render-store/r1.json'), '{"ours":1}\n');
-    g('add', 'backend/data/data-pipeline/render-store/r1.json');
+    g('sparse-checkout', 'add', 'backend/data/data-pipeline/fetch-store');
+    writeFileSync(join(wt, 'backend/data/data-pipeline/fetch-store/r1.json'), '{"ours":1}\n');
+    g('add', 'backend/data/data-pipeline/fetch-store/r1.json');
     g('commit', '-qm', 'ours-r1');
     const admin = g('rev-parse', '--absolute-git-dir').trim();
     assert.ok(existsSync(join(admin, PLAN_SPARSE_MARKER)), 'marker untouched by the hand widen');
@@ -2572,34 +3926,34 @@ test('cutWorktree (real git): a sparse worktree survives a rebase onto a master 
       're-narrowed after the hand widen',
     );
     assert.ok(
-      !existsSync(join(wt, 'backend/data/data-pipeline/render-store')),
+      !existsSync(join(wt, 'backend/data/data-pipeline/fetch-store')),
       'store off disk again',
     );
-    s.B && landNested(s, s.B, 'backend/data/data-pipeline/render-store/r1.json', '{"theirs":1}');
+    s.B && landNested(s, s.B, 'backend/data/data-pipeline/fetch-store/r1.json', '{"theirs":1}');
     g('fetch', '-q', 'origin');
     assert.throws(() => g('rebase', 'origin/master'), /CONFLICT|conflict/i);
     // The conflicted file is on disk and resolvable; the rest of the cone holds. The ONE
     // difference from a dense resolution: staging a path outside the cone needs `add --sparse`
     // (a plain `add` refuses it) -- the runbook's resolution recipe carries that flag.
-    assert.ok(existsSync(join(wt, 'backend/data/data-pipeline/render-store/r1.json')));
-    writeFileSync(join(wt, 'backend/data/data-pipeline/render-store/r1.json'), '{"merged":1}\n');
+    assert.ok(existsSync(join(wt, 'backend/data/data-pipeline/fetch-store/r1.json')));
+    writeFileSync(join(wt, 'backend/data/data-pipeline/fetch-store/r1.json'), '{"merged":1}\n');
     assert.throws(
-      () => g('add', 'backend/data/data-pipeline/render-store/r1.json'),
+      () => g('add', 'backend/data/data-pipeline/fetch-store/r1.json'),
       /sparse/i,
       'a plain add refuses an out-of-cone path',
     );
-    g('add', '--sparse', 'backend/data/data-pipeline/render-store/r1.json');
+    g('add', '--sparse', 'backend/data/data-pipeline/fetch-store/r1.json');
     execFileSync('git', ['-C', wt, '-c', 'core.editor=true', 'rebase', '--continue'], {
       encoding: 'utf8',
     });
     g('sparse-checkout', 'reapply');
     assert.equal(g('status', '--porcelain').trim(), '');
     assert.ok(
-      !existsSync(join(wt, 'backend/data/data-pipeline/render-store/r0.json')),
+      !existsSync(join(wt, 'backend/data/data-pipeline/fetch-store/r0.json')),
       'the rest of the store never came in',
     );
     assert.ok(
-      !existsSync(join(wt, 'backend/data/data-pipeline/render-store/r1.json')),
+      !existsSync(join(wt, 'backend/data/data-pipeline/fetch-store/r1.json')),
       'reapply drops the resolved file off disk again',
     );
   } finally {
@@ -2693,7 +4047,9 @@ for (const scenario of [
       let installs = 0;
       const options = {
         push: !scenario.startsWith('tag '),
+        planTextFn: () => SPECCED_TEXT,
         planStatusFn: FREE,
+        acquireAllFn: WIN,
         adopt: !['plain collision', 'tag plain'].includes(scenario),
         adoptBranch: scenario === 'other collision' ? 'claude/drain-953' : source,
         runInstall: () => {
@@ -2746,7 +4102,11 @@ for (const scenario of [
         if (scenario === 'local old equal') {
           assert.equal(g(s.A, 'for-each-ref', '--format=%(refname)', `refs/heads/${old}`), '');
           g(s.A, 'worktree', 'remove', '--force', join(s.A, worktreePathFor(slug)));
-          cutWorktree(s.A, slug, { push: false, installDeps: false });
+          cutWorktree(s.A, slug, {
+            push: false,
+            installDeps: false,
+            planTextFn: () => SPECCED_TEXT,
+          });
         }
         if (scenario === 'normalise') {
           const updates = readFileSync(join(s.root, 'origin.git', 'updates'), 'utf8');
@@ -2786,7 +4146,9 @@ test('plan 5385: normalise refreshes tracking locally without fetch', () => {
   cutWorktree('/main', '953-SOL-identity', {
     adopt: true,
     adoptBranch: old,
+    planTextFn: () => SPECCED_TEXT,
     planStatusFn: FREE,
+    acquireAllFn: WIN,
     installDeps: false,
     run: (args) => {
       calls.push(args);
@@ -2816,7 +4178,9 @@ test('plan 5385: normalise reports recovery after tracking cleanup failure', () 
       cutWorktree('/main checkout', '953-SOL-identity', {
         adopt: true,
         adoptBranch: old,
+        planTextFn: () => SPECCED_TEXT,
         planStatusFn: FREE,
+        acquireAllFn: WIN,
         installDeps: false,
         run: (args) => {
           calls.push(args);
@@ -2833,4 +4197,354 @@ test('plan 5385: normalise reports recovery after tracking cleanup failure', () 
       return true;
     },
   );
+});
+
+const updateScript = fileURLToPath(new URL('../cut-worktree.mjs', import.meta.url));
+const excludedStore = 'backend/data/data-pipeline/fetch-store';
+const firstStudy = 'backend/data/new-study/nested/rows.json';
+
+function gitIn(dir, ...args) {
+  return execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+}
+
+function updateFixture(t, slug = '1234-Infra-x') {
+  const s = makeSparseOrigin();
+  t.after(s.cleanup);
+  cutWorktree(s.A, slug, { push: false, installDeps: false });
+  const wt = join(s.A, '.claude', 'worktrees', slug);
+  return {
+    ...s,
+    wt,
+    g: (...args) => gitIn(wt, ...args),
+    land: (path, content = '[]') => landNested(s, s.B, path, content),
+  };
+}
+
+function updateCli(...args) {
+  // Local fixture commands take under a second after setup. Bound child Git startup as well.
+  const run = spawnSync(process.execPath, [updateScript, ...args], {
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  if (run.error) throw run.error;
+  return run;
+}
+
+function updateOk(wt) {
+  const run = updateCli('--update', '--dir', wt);
+  assert.equal(run.status, 0, run.stderr);
+  return JSON.parse(run.stdout);
+}
+
+function updateRefused(args, diagnostic) {
+  const run = updateCli('--update', ...args);
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr, diagnostic);
+  return run.stderr;
+}
+
+test('plan 7255: refresh repairs a sibling omitted by a raw merge', (t) => {
+  const { wt, g, land } = updateFixture(t);
+  land(firstStudy);
+  g('fetch', 'origin');
+  g('merge', 'origin/master');
+  assert.ok(!existsSync(join(wt, firstStudy)));
+  const head = g('rev-parse', 'HEAD').trim();
+  assert.deepEqual(updateOk(wt), { updated: true, merged: false, head, sparse: 'refreshed' });
+  assert.equal(readFileSync(join(wt, firstStudy), 'utf8'), '[]\n');
+});
+
+test('plan 7255: successive updates include incoming and branch-only siblings', (t) => {
+  const { wt, g, land } = updateFixture(t);
+  const branchOnly = 'backend/data/branch-only/rows.json';
+  mkdirSync(dirname(join(wt, branchOnly)));
+  writeFileSync(join(wt, branchOnly), '[]\n');
+  g('add', '--sparse', branchOnly);
+  g('commit', '-qm', 'branch-only study');
+  const branchHead = g('rev-parse', 'HEAD').trim();
+  const secondStudy = 'backend/data/data-pipeline/new-study/nested/rows.json';
+  for (const path of [firstStudy, secondStudy]) {
+    land(path);
+    assert.equal(updateOk(wt).merged, true);
+    assert.ok(existsSync(join(wt, path)));
+    assert.ok(existsSync(join(wt, branchOnly)));
+    assert.ok(!existsSync(join(wt, excludedStore)));
+    const storeEntries = g('ls-files', '-t', '--', excludedStore).trim().split('\n');
+    assert.equal(storeEntries.length, 20);
+    assert.ok(storeEntries.every((entry) => entry.startsWith('S ')));
+  }
+  assert.ok(existsSync(join(wt, firstStudy)));
+  g('merge-base', '--is-ancestor', branchHead, 'HEAD');
+});
+
+test('plan 7255: widened worktrees update and keep the store on disk', (t) => {
+  const { wt, g, land } = updateFixture(t);
+  const widen = updateCli('--widen', '--dir', wt);
+  assert.equal(widen.status, 0, widen.stderr);
+  land(firstStudy);
+  assert.equal(updateOk(wt).sparse, 'widened');
+  assert.equal(g('config', '--worktree', '--get', 'core.sparseCheckout').trim(), 'false');
+  assert.ok(existsSync(join(wt, excludedStore, 'r0.json')));
+  assert.ok(existsSync(join(wt, firstStudy)));
+});
+
+test('plan 7255: dense and unmanaged worktrees update without refreshing a cone', (t) => {
+  const { wt, g, land } = updateFixture(t, '1235-DQ-y');
+  land(firstStudy);
+  assert.equal(updateOk(wt).sparse, 'dense');
+  assert.ok(existsSync(join(wt, excludedStore, 'r0.json')));
+  g('sparse-checkout', 'set', '--cone', 'frontend');
+  const cone = g('sparse-checkout', 'list');
+  land('backend/data/later-study/rows.json');
+  const updated = updateOk(wt);
+  assert.equal(updated.merged, true);
+  assert.equal(updated.sparse, 'unmanaged');
+  assert.equal(g('sparse-checkout', 'list'), cone);
+  assert.ok(!existsSync(join(wt, firstStudy)));
+});
+
+test('plan 7255: staged and unstaged kept-path edits survive a refresh', (t) => {
+  const { wt, g, land } = updateFixture(t);
+  const file = join(wt, 'backend/data/README.md');
+  writeFileSync(file, 'staged\n');
+  g('add', 'backend/data/README.md');
+  writeFileSync(file, 'unstaged\n');
+  const snapshot = () => [g('diff'), g('diff', '--cached'), readFileSync(file, 'utf8')];
+  const before = snapshot();
+  land(firstStudy);
+  assert.equal(updateOk(wt).sparse, 'refreshed');
+  assert.deepEqual(snapshot(), before);
+});
+
+test('plan 7255: an unrelated staged edit never rides into the update merge commit', (t) => {
+  const { wt, g, land } = updateFixture(t);
+  writeFileSync(join(wt, 'branch-only.txt'), 'ours\n');
+  g('add', 'branch-only.txt');
+  g('commit', '-qm', 'diverge');
+  const head = g('rev-parse', 'HEAD');
+  const path = 'backend/data/README.md';
+  writeFileSync(join(wt, path), 'staged\n');
+  g('add', path);
+  land(firstStudy);
+
+  const run = updateCli('--update', '--dir', wt);
+  assert.equal(g('rev-parse', 'HEAD'), head);
+  assert.equal(g('show', `:${path}`), 'staged\n');
+  assert.match(g('diff', '--cached', '--', path), /^\+staged$/m);
+  assert.notEqual(run.status, 0);
+  assert.ok(!existsSync(join(g('rev-parse', '--absolute-git-dir').trim(), 'MERGE_HEAD')));
+  assert.match(
+    run.stderr,
+    /Your local changes to the following files would be overwritten by merge/,
+  );
+});
+
+test('plan 7255: a fast-forward leaves an unrelated edit staged', (t) => {
+  const { wt, g, land } = updateFixture(t);
+  const path = 'backend/data/README.md';
+  const committed = g('show', `HEAD:${path}`);
+  writeFileSync(join(wt, path), 'staged\n');
+  g('add', path);
+  land(firstStudy);
+
+  assert.equal(updateOk(wt).merged, true);
+  assert.equal(g('rev-parse', 'HEAD'), g('rev-parse', 'origin/master'));
+  assert.equal(g('show', `HEAD:${path}`), committed);
+  assert.equal(g('show', `:${path}`), 'staged\n');
+  assert.match(g('diff', '--cached', '--', path), /^\+staged$/m);
+});
+
+test('plan 7255: conflict survives refusal and resolution can retry the refresh', (t) => {
+  const { wt, g, land } = updateFixture(t);
+  const path = 'backend/data/README.md';
+  const file = join(wt, path);
+  writeFileSync(file, 'ours\n');
+  g('commit', '-qam', 'ours');
+  land(path, 'theirs');
+  land(firstStudy);
+  const message = updateRefused(['--dir', wt], /resolve.*commit.*rerun/is);
+  assert.ok(message.includes(wt));
+  const mergeHead = g('rev-parse', 'MERGE_HEAD');
+  assert.match(readFileSync(file, 'utf8'), /<<<<<<< /);
+  land('origin-advanced.txt');
+  updateRefused(['--dir', wt], /MERGE_HEAD.*in progress/i);
+  assert.equal(g('rev-parse', 'MERGE_HEAD'), mergeHead);
+  assert.equal(g('rev-parse', 'origin/master'), mergeHead, 'refusal happens before fetch');
+  writeFileSync(file, 'resolved\n');
+  g('add', path);
+  g('commit', '-qm', 'resolve');
+  assert.equal(updateOk(wt).sparse, 'refreshed');
+  assert.ok(existsSync(join(wt, firstStudy)));
+});
+
+test('plan 7255: an emptied exclude list turns a sparse worktree dense on update', (t) => {
+  const { wt, g, land } = updateFixture(t);
+  const storeFile = join(wt, excludedStore, 'r0.json');
+  assert.ok(!existsSync(storeFile));
+  land('coord.config.json', JSON.stringify({ planWorktreeExcludedPaths: [] }));
+
+  assert.equal(updateOk(wt).sparse, 'widened');
+  assert.equal(g('config', '--worktree', '--get', 'core.sparseCheckout').trim(), 'false');
+  assert.ok(existsSync(storeFile));
+  const head = g('rev-parse', 'HEAD').trim();
+  assert.deepEqual(updateOk(wt), { updated: true, merged: false, head, sparse: 'widened' });
+});
+
+test('plan 7255: an emptied exclude list reports a failed dense switch and retries', async (t) => {
+  const { wt, g, land } = updateFixture(t);
+  // front-door-ok: simulating a Git disable failure needs the _git seam, which the CLI cannot reach.
+  const { updateWorktree } = await import('./cut-worktree.mjs');
+  const { git } = await import('./coord-git.mjs');
+  const storeFile = join(wt, excludedStore, 'r0.json');
+  land('coord.config.json', JSON.stringify({ planWorktreeExcludedPaths: [] }));
+
+  assert.throws(
+    () =>
+      updateWorktree(wt, {
+        attempts: 1,
+        delayMs: 1,
+        _git(dir, args, opts) {
+          if (args[0] === 'sparse-checkout' && args[1] === 'disable') {
+            throw Object.assign(new Error('fatal: simulated disable failure'), {
+              stderr: 'fatal: simulated disable failure',
+            });
+          }
+          return git(dir, args, opts);
+        },
+      }),
+    /merge succeeded.*HEAD advanced.*sparse refresh failed.*dense/is,
+  );
+  assert.equal(g('config', '--worktree', '--get', 'core.sparseCheckout').trim(), 'true');
+  assert.ok(!existsSync(storeFile));
+
+  const retry = updateOk(wt);
+  assert.equal(retry.sparse, 'widened');
+  assert.equal(retry.merged, false);
+  assert.ok(existsSync(storeFile));
+});
+
+test('plan 7255: new excludes cannot narrow away a tracked edit', (t) => {
+  const { wt, g, land } = updateFixture(t);
+  const file = join(wt, 'backend/data/other-study/rows.json');
+  writeFileSync(file, '[1]\n');
+  const before = g('rev-parse', 'HEAD').trim();
+  land(
+    'coord.config.json',
+    JSON.stringify({
+      planWorktreeExcludedPaths: [...PLAN_WORKTREE_EXCLUDED_PATHS, 'backend/data/other-study'],
+    }),
+  );
+  const diagnostic = updateRefused(
+    ['--dir', wt],
+    /merge succeeded.*HEAD advanced.*sparse refresh failed.*rerun/is,
+  );
+  const after = g('rev-parse', 'HEAD').trim();
+  assert.notEqual(after, before);
+  assert.ok(diagnostic.includes(after));
+  assert.match(diagnostic, /other-study/);
+  assert.equal(readFileSync(file, 'utf8'), '[1]\n');
+  assert.equal(g('config', '--worktree', '--get', 'core.sparseCheckout').trim(), 'true');
+  assert.match(g('sparse-checkout', 'list'), /other-study/);
+});
+
+test('plan 7255: index lock preserves sparse mode and retry keeps the same HEAD', async (t) => {
+  const { wt, g, land } = updateFixture(t);
+  // front-door-ok: injecting an index lock at sparse refresh needs the _git seam, which the CLI cannot reach.
+  const { updateWorktree } = await import('./cut-worktree.mjs');
+  const { git } = await import('./coord-git.mjs');
+  const admin = g('rev-parse', '--absolute-git-dir').trim();
+  const marker = join(admin, PLAN_SPARSE_MARKER);
+  const lock = join(admin, 'index.lock');
+  const oldMarker = readFileSync(marker, 'utf8');
+  writeFileSync(join(wt, 'branch-only.txt'), 'ours\n');
+  g('add', 'branch-only.txt');
+  g('commit', '-qm', 'diverge');
+  const before = g('rev-parse', 'HEAD').trim();
+  land(firstStudy);
+  const sets = [];
+  assert.throws(
+    () =>
+      updateWorktree(wt, {
+        attempts: 2,
+        delayMs: 1,
+        _git(dir, args, opts) {
+          if (args[0] === 'sparse-checkout' && args[1] === 'set') {
+            sets.push(args);
+            if (sets.length === 1) writeFileSync(lock, '');
+          }
+          return git(dir, args, opts);
+        },
+      }),
+    /merge succeeded.*HEAD advanced.*sparse refresh failed.*index\.lock/is,
+  );
+  assert.equal(sets.length, 2);
+  assert.ok(sets.every((args) => args.includes('--sparse-index')));
+  const head = g('rev-parse', 'HEAD').trim();
+  const count = g('rev-list', '--count', 'HEAD');
+  assert.notEqual(head, before);
+  assert.equal(g('config', '--worktree', '--get', 'core.sparseCheckout').trim(), 'true');
+  assert.equal(readFileSync(marker, 'utf8'), oldMarker);
+  unlinkSync(lock);
+  assert.deepEqual(updateOk(wt), { updated: true, merged: false, head, sparse: 'refreshed' });
+  assert.equal(g('rev-list', '--count', 'HEAD'), count);
+  assert.ok(existsSync(join(wt, firstStudy)));
+});
+
+test('plan 7255: older Git falls back to plain cone mode', async (t) => {
+  const { wt, land } = updateFixture(t);
+  // front-door-ok: simulating older Git needs the _git seam, which the CLI cannot reach.
+  const { updateWorktree } = await import('./cut-worktree.mjs');
+  const { git } = await import('./coord-git.mjs');
+  land(firstStudy);
+  const sets = [];
+  const result = updateWorktree(wt, {
+    _git(dir, args, opts) {
+      if (args[0] === 'sparse-checkout' && args[1] === 'set') {
+        sets.push(args.includes('--sparse-index'));
+        if (args.includes('--sparse-index')) throw new Error('error: unknown option sparse-index');
+      }
+      return git(dir, args, opts);
+    },
+  });
+  assert.deepEqual(sets, [true, false]);
+  assert.equal(result.sparse, 'refreshed');
+  assert.ok(existsSync(join(wt, firstStudy)));
+});
+
+test('plan 7255: update refuses invalid directories, branches and flags', (t) => {
+  const { A, wt, g, land } = updateFixture(t);
+  const originBefore = g('rev-parse', 'origin/master');
+  land(firstStudy);
+  updateRefused(['--dir', A], /linked worktree/i);
+  updateRefused(['--dir', join(wt, 'backend')], /worktree root/i);
+  g('switch', '-qc', 'ordinary');
+  updateRefused(['--dir', wt], /worktree-\*/);
+  g('switch', '-q', '--detach');
+  updateRefused(['--dir', wt], /detached/i);
+  updateRefused([], /--update requires --dir/);
+  for (const flag of [
+    '--widen',
+    '--narrow',
+    '--dense',
+    '--no-install',
+    '--adopt',
+    '--taken-over-from=who',
+  ]) {
+    updateRefused(['--dir', wt, flag], /--update takes no other flag/);
+  }
+  assert.equal(g('rev-parse', 'origin/master'), originBefore, 'invalid requests never fetched');
+});
+
+test('plan 7255: native dirty-overwrite refusal preserves the edit', (t) => {
+  const { wt, g, land } = updateFixture(t);
+  const path = 'backend/data/README.md';
+  const file = join(wt, path);
+  writeFileSync(file, 'uncommitted\n');
+  const head = g('rev-parse', 'HEAD');
+  land(path, 'incoming');
+  const message = updateRefused(['--dir', wt], /local changes.*overwritten by merge/is);
+  assert.doesNotMatch(message, /resolve.*commit.*rerun/is);
+  assert.equal(g('rev-parse', 'HEAD'), head);
+  assert.ok(!existsSync(join(g('rev-parse', '--absolute-git-dir').trim(), 'MERGE_HEAD')));
+  assert.equal(readFileSync(file, 'utf8'), 'uncommitted\n');
 });

@@ -245,11 +245,6 @@
       "class3962": "PURE-MOVE"
     },
     {
-      "module": "scripts/findings-sidecar-io.mjs",
-      "destination": "scripts/coord/",
-      "class3962": "PURE-MOVE"
-    },
-    {
       "module": "scripts/review-diff-scope.mjs",
       "destination": "scripts/coord/",
       "class3962": "SPLIT"

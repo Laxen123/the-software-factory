@@ -1437,40 +1437,105 @@ test('4395 review A: a body-only edit with an unchanged invalid stamp is still a
   }
 });
 
-test('4663: write-gate refuses new inherited-premises violations and admits their removal', () => {
+// --- plan 6874: a priority value outside high|medium|low is refused at write time ------------
+
+test('6874: changing priority medium to normal is REFUSED with illegal-priority-value', () => {
   const s = makeOrigin();
   try {
-    const body = '---\nprogram: test-program\n---\n# Child\n';
-    const rel = writePlan(s.dir, 'ready', '4663-Coord-child.md', body);
+    writePlan(s.dir, 'ready', '6901-Coord-x.md', prioPlan(6901, { tier: 'medium' }));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'medium on master');
+    const rel = writePlan(s.dir, 'ready', '6901-Coord-x.md', prioPlan(6901, { tier: 'normal' }));
     assert.throws(
-      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'test' }),
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }),
       (e) => {
-        assert.deepEqual(
-          e.boardInvariantViolations.map((v) => v.kind),
-          ['inherited-premises'],
-        );
+        assert.ok(e instanceof BoardInvariantError);
+        const v = e.boardInvariantViolations[0];
+        assert.equal(v.kind, 'priority-stamp');
+        assert.equal(v.problem, 'illegal-priority-value');
+        assert.match(e.message, /high/);
+        assert.match(e.message, /medium/);
+        assert.match(e.message, /low/);
         return true;
       },
     );
-    const stacked =
-      body.replace(
-        'program: test-program',
-        'program: test-program\nstage: specced\nspecReview: abc1234',
-      ) + '\n**Status:** 📋 STUB — filed.\n';
-    writeFileSync(join(s.dir, rel), stacked);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('6874 r1: fixing another violation while swapping unbacked-high for an illegal value is REFUSED', () => {
+  const s = makeOrigin();
+  try {
+    const stub = '\n**Status:** 📋 STUB — filed.\n';
+    const fixed = '\n**Status:** 📋 READY — filed.\n';
+    writePlan(s.dir, 'ready', '6905-Coord-x.md', prioPlan(6905, { tier: 'high' }, stub));
     s.g('add', '-A');
-    s.g('commit', '-qm', 'violating pre-image');
-    writeFileSync(
-      join(s.dir, rel),
-      stacked + '\n## Inherited premises\nVerified mechanism in scripts/tool.mjs.\n',
+    s.g('commit', '-qm', 'unbacked high + stub status on master');
+    // pre = {priority-stamp:unbacked-high, stage-status-prose}; post = {priority-stamp:illegal}.
+    const rel = writePlan(
+      s.dir,
+      'ready',
+      '6905-Coord-x.md',
+      prioPlan(6905, { tier: 'normal' }, fixed),
     );
-    const remaining = assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'test' });
-    assert.deepEqual(
-      remaining.map((v) => v.kind),
-      ['stage-status-prose'],
+    assert.throws(
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }),
+      (e) => e.boardInvariantViolations.some((v) => v.problem === 'illegal-priority-value'),
     );
-    const pending = writePlan(s.dir, 'pending-approval', '4664-Coord-child.md', body);
-    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [pending], { tool: 'test' }), []);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('6874: a new plan with priority normal is refused through the PENDING entry point', () => {
+  const s = makeOrigin();
+  try {
+    assert.throws(
+      () =>
+        assertBoardInvariantsForPending(
+          ioFromDir(s.dir),
+          [{ path: `${PLANS}/ready/6902-Coord-x.md`, content: prioPlan(6902, { tier: 'normal' }) }],
+          { tool: 'next-plan-id' },
+        ),
+      (e) => e.boardInvariantViolations.some((v) => v.problem === 'illegal-priority-value'),
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('6874: a body-only edit of a plan that carried priority normal unchanged is admitted', () => {
+  const s = makeOrigin();
+  try {
+    writePlan(s.dir, 'ready', '6903-Coord-x.md', prioPlan(6903, { tier: 'normal' }));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'normal already on master');
+    const rel = writePlan(
+      s.dir,
+      'ready',
+      '6903-Coord-x.md',
+      prioPlan(6903, { tier: 'normal' }, 'more body\n'),
+    );
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }), []);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('6874: changing normal to urgent is refused; Low is admitted (case ignored)', () => {
+  const s = makeOrigin();
+  try {
+    writePlan(s.dir, 'ready', '6904-Coord-x.md', prioPlan(6904, { tier: 'normal' }));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'normal on master');
+    const urgent = writePlan(s.dir, 'ready', '6904-Coord-x.md', prioPlan(6904, { tier: 'urgent' }));
+    assert.throws(
+      () => assertBoardInvariants(ioFromDir(s.dir), [urgent], { tool: 'edit-plan' }),
+      (e) => e.boardInvariantViolations.some((v) => v.problem === 'illegal-priority-value'),
+    );
+    const low = writePlan(s.dir, 'ready', '6904-Coord-x.md', prioPlan(6904, { tier: 'Low' }));
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [low], { tool: 'edit-plan' }), []);
   } finally {
     s.cleanup();
   }
@@ -1590,6 +1655,106 @@ test('5400: collectTouchedPlans skips a path the io does not have (the moved-awa
       fromTree.map((t) => t.path),
       [rel],
     );
+  } finally {
+    s.cleanup();
+  }
+});
+
+// --- plan 5730: the `residency` kind ------------------------------------------------------
+// What a ready/ plan must keep to STAY there (plan-record's residencyBlockers: a parseable
+// 💰 banner and a cleared spec-review stamp), judged under the plan-2892 strict-improvement rule.
+const RES_BANNER = '> 💰 **Cost forecast:** Cash $0 · Claude $0 — fixture.';
+const residentPlan = (id, { banner = true, stamped = true } = {}) =>
+  `---\nsummary: 'x'\nstage: ${stamped ? 'specced\nspecReview: abc1234\nspecReviewBy: test/high' : 'stub'}\n---\n\n` +
+  `# ${id} resident\n\n${banner ? `${RES_BANNER}\n\n` : ''}Body.\n`;
+
+test('5730: an in-place write that clears ONE residency violation is ADMITTED; the other stays grandfathered', () => {
+  const s = makeOrigin();
+  try {
+    const rel = writePlan(
+      s.dir,
+      'ready',
+      '5731-Coord-x.md',
+      residentPlan(5731, { banner: false, stamped: false }),
+    );
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'ready plan with neither banner nor stamp');
+    writeFileSync(join(s.dir, rel), residentPlan(5731, { banner: true, stamped: false }));
+    // Admitted outright: the cleared banner is gone, the unchanged spec-review gap is inherited.
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }), []);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('5730: an unchanged pre-existing residency violation plus an unrelated body edit is ADMITTED', () => {
+  const s = makeOrigin();
+  try {
+    const rel = writePlan(s.dir, 'ready', '5734-Coord-x.md', residentPlan(5734, { banner: false }));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'a legacy ready plan with no banner');
+    writeFileSync(
+      join(s.dir, rel),
+      residentPlan(5734, { banner: false }).replace('Body.', 'Body, edited.'),
+    );
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }), []);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('5730: a fresh write of a banner-less plan into ready/ is not judged by residency', () => {
+  // Lane ENTRY (a new file, or a move into ready/) belongs to plan-record's admissionBlockers,
+  // which move-plan, stamp-lib --move and next-plan-id --ready already run; residency judges
+  // only a plan staying at its ready/ path, so judging entry here would be a duplicate.
+  const s = makeOrigin();
+  try {
+    const rel = writePlan(
+      s.dir,
+      'ready',
+      '5735-Coord-x.md',
+      residentPlan(5735, { banner: false, stamped: false }),
+    );
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }), []);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('5730: an in-place write that strips a ready/ plan of its banner is REFUSED, naming board-write-gate residency', () => {
+  const s = makeOrigin();
+  try {
+    const rel = writePlan(s.dir, 'ready', '5732-Coord-x.md', residentPlan(5732));
+    s.g('add', '-A');
+    s.g('commit', '-qm', 'a resident ready plan');
+    writeFileSync(join(s.dir, rel), residentPlan(5732, { banner: false }));
+    assert.throws(
+      () => assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }),
+      (e) => {
+        assert.ok(e instanceof BoardInvariantError);
+        assert.deepEqual(
+          e.boardInvariantViolations.map((v) => `${v.kind}:${v.code}`),
+          ['residency:cost-banner'],
+        );
+        assert.match(e.message, /board-write-gate residency/);
+        return true;
+      },
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('5730: residency is a ready/ rule only — the same bare plan in waiting-operator/ passes', () => {
+  const s = makeOrigin();
+  try {
+    const rel = writePlan(
+      s.dir,
+      'waiting-operator',
+      '5733-Coord-x.md',
+      residentPlan(5733, { banner: false, stamped: false }),
+    );
+    assert.deepEqual(assertBoardInvariants(ioFromDir(s.dir), [rel], { tool: 'edit-plan' }), []);
   } finally {
     s.cleanup();
   }

@@ -30,11 +30,39 @@ are not plan records. Mint, body edits, moves and stamps use their existing owni
 publish one plans-ref commit, with no master plan commit. The existing ID-floor ref is separate.
 
 `node scripts/plan-store-ref.mjs refresh --main [--dry-run] [--repo <checkout>]` renders the
-familiar plan tree and board in MAIN only. Successful writes and SessionStart refresh this view;
+familiar plan tree and board in MAIN only. Successful writes refresh this view, and SessionStart
+starts one background refresh that it does not wait for (a failure surfaces on the next start);
 code worktrees read authoritative snapshots without generated dirt. Refresh preserves local and
 staged edits, reports conflicts, and never writes view edits back to authority. Until the host
 retires tracked projections, generated MAIN dirt must never be hand-staged or merged into the
 store. A failed refresh does not undo a successful authoritative publication.
+
+A move (`move-plan`) or body edit (`edit-plan`) is one record write: one store snapshot per run,
+one read of the claims and the landing queue, and a publish that rebuilds on a moved tip and
+retries for up to five minutes instead of failing when another session wrote first. The refresh
+after it touches only the changed paths, the board and the in-progress plans when the view shows
+the tip the write built on. Every lane-door gate still runs on that snapshot, unchanged (plan
+6083).
+
+**Store layout (plan 6315).** The ref holds `manifest.json` (schema, record keys, receipts and the
+frozen import fingerprint), one `records/<key>.json` per plan, `metadata/board.md`,
+`metadata/board-sessions.json` and `metadata/record-index.json`. The index is derived: per record
+its blob id, path, original path and id. A load lists `records/` once, trusts each index entry
+whose blob id matches, and opens only the records whose entry is missing or stale (an older writer
+changed them and left the index alone). Every write by current code saves the repaired index.
+Deleting the index loses nothing: the next load rebuilds every entry and the next write saves it.
+It sits outside `records/` on purpose: an older loader lists `records/` strictly and never lists
+`metadata/`, so older checkouts and cloud drains keep reading and writing the store unchanged.
+
+A record's body opens on first read. Path, folder and id come from the index, so listing,
+resolving and board matching open nothing; the live lanes open together on the first body read,
+and archived records open one at a time until eight have opened, after which the rest of the
+archive opens in one call. The whole-store rules (unique keys, a blob for every key, the
+`records/` listing equal to the manifest, unique paths, safe paths) run over the index on every
+load; the per-record rules run whenever a record opens, which includes every record a write
+changes. Writers on one machine take a publish turn: a lock file in the shared git directory,
+held for one attempt (read the tip, build, push). It only delays a writer, for at most a minute,
+and a dead or stale holder is set aside; a writer on another machine still meets the push lease.
 
 Claim projection publishes the session before plans/board and retains its claim on partial
 failure. Resume the original claim command with `--resume-projection`; do not reacquire blindly.
@@ -45,17 +73,17 @@ its cutover tail completed. Adoption never activates the authority merely by cop
 
 ## The lane set
 
-| Lane                     | Meaning                                                                                                                                                                                                                                                                                 | Who may pick it up                                            |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| **resting** (unapproved) | Default landing spot for a freshly authored item. Not yet reviewed for framing, scope, or cost.                                                                                                                                                                                         | Nobody, by default — see below.                               |
-| **ready**                | Released: reviewed enough to hand to any worker, including an unattended one. Nobody is currently working it.                                                                                                                                                                           | Any agent or scheduler.                                       |
-| **in-progress**          | A worker holds the claim lock (see `claims.md`) and is actively executing, or is paused mid-execution.                                                                                                                                                                                  | Nobody else — it is held.                                     |
-| **waiting-blocked**      | Blocked on a _named_ upstream item landing first.                                                                                                                                                                                                                                       | Whoever clears the blocker, or a promotion job once it lands. |
-| **waiting-operator**     | Blocked on a human decision or a manual action only a human can take. Cost alone is never a reason to sit here.                                                                                                                                                                         | The human who owns the decision.                              |
-| **waiting-date**         | Blocked on a calendar trip — including a recurring item whose entire job is to fire on a cadence and never leave this state.                                                                                                                                                            | Whoever picks it up once the date arrives.                    |
-| **waiting-condition**    | Blocked on an external condition that **may never occur**. This is the one lane where "nothing ever happens" is an acceptable, planned-for outcome.                                                                                                                                     | Whoever picks it up if the condition fires.                   |
-| **archive**              | Shipped or closed. Terminal.                                                                                                                                                                                                                                                            | Nobody — it is done.                                          |
-| **parked** _(optional)_  | A deliberate long-term freeze: alive and resurrectable, but explicitly not being worked and excluded from every scan (no scheduler sees it, no lint enforces its shape). Distinct from `archive` (not terminal) and from `waiting-*` (nothing is actively watching for it to un-block). | Nobody, until an explicit un-park move.                       |
+| Lane                     | Meaning                                                                                                                                                                                                                                                                                                     | Who may pick it up                                                                                                    |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| **resting** (unapproved) | Default landing spot for a freshly authored item. Not yet reviewed for framing, scope, or cost.                                                                                                                                                                                                             | Nobody, by default — see below.                                                                                       |
+| **ready**                | Released: reviewed enough to hand to any worker, including an unattended one. Nobody is currently working it.                                                                                                                                                                                               | Any agent or scheduler.                                                                                               |
+| **in-progress**          | A worker holds the claim lock (see `claims.md`) and is actively executing, or is paused mid-execution.                                                                                                                                                                                                      | Nobody else — it is held.                                                                                             |
+| **waiting-blocked**      | Blocked on a _named_ upstream item landing first.                                                                                                                                                                                                                                                           | Whoever clears the blocker, or a promotion job once it lands.                                                         |
+| **waiting-operator**     | Blocked on a human decision or a manual action only a human can take. Cost alone is never a reason to sit here. Work that needs only a session on the human's machine is not such an action: a cloud hand-back sends it to ready with `move-plan <id> ready --local-leg` (one cycle of `cloudExec: false`). | The human who owns the decision.                                                                                      |
+| **waiting-date**         | Blocked on a calendar trip — including a recurring item whose entire job is to fire on a cadence and never leave this state.                                                                                                                                                                                | `node scripts/coord/date-status.mjs --promote` once the date arrives (the spec sweep runs it every cycle; plan 6673). |
+| **waiting-condition**    | Blocked on an external condition that **may never occur**. This is the one lane where "nothing ever happens" is an acceptable, planned-for outcome.                                                                                                                                                         | Whoever picks it up if the condition fires.                                                                           |
+| **archive**              | Shipped or closed. Terminal.                                                                                                                                                                                                                                                                                | Nobody — it is done.                                                                                                  |
+| **parked** _(optional)_  | A deliberate long-term freeze: alive and resurrectable, but explicitly not being worked and excluded from every scan (no scheduler sees it, no lint enforces its shape). Distinct from `archive` (not terminal) and from `waiting-*` (nothing is actively watching for it to un-block).                     | Nobody, until an explicit un-park move.                                                                               |
 
 An item moves between lanes only through a small set of sanctioned moves — promote, claim, block,
 unblock, park, archive — each of which is a single atomic operation that updates the record's
@@ -63,6 +91,8 @@ unblock, park, archive — each of which is a single atomic operation that updat
 that leaves the file sitting in the wrong directory; state and location change together or not at
 all. A lint sweeps the whole tree on every push and refuses a file whose header contradicts the
 folder it sits in (for example, a "reviewed" stamp on a file still resting in the unapproved lane).
+
+**One owner of lifecycle facts: the typed plan record.** Every lifecycle fact a tool routes on (stage, spec review, lane stamps, cost banner, Blocked-by, unblock marker, grill questions) is read through one typed record, `readPlanRecord` in `scripts/coord/plan-record.mjs`, which parses the stored text and keeps no second copy. The same module holds the one lane-entry predicate (`admissionBlockers`), the residency check for an item already in a lane (`residencyBlockers`) and the table of which stamp tool owns which lifecycle stamp key (`LIFECYCLE_STAMP_OWNERS`). Movers, the mint, the land's promoter and the scheduler ask it; prose editors refuse to change an owned stamp and point at its stamp tool. Markers a move sets (the Blocked-by line, `unblock:`) are not stamps: they stay editable, and the lane-entry gates judge them at the next move. Adding a gate there adds it to every writer at once.
 
 **The concrete folder names.** The shipped tools spell the lanes as directories under the plans root:
 `pending-approval/` (resting), `ready/`, `in-progress/`, `waiting-blocked/`, `waiting-operator/`,
@@ -90,7 +120,9 @@ no error anywhere, which on a coordination surface is worse than a crash.
 cadence declares `heartbeat: <days>` in its frontmatter. On land, the landing spine re-files it to
 `waiting-date/`, bumps the date on its blocked-by line by that many days, and stamps a last-run
 status line, instead of archiving it. Without the key a recurring item archives and is then re-filed
-by hand, and the archive-consistency lint fires on every push in between.
+by hand, and the archive-consistency lint fires on every push in between. A heartbeat plan's date is
+the line-start `**Trip-date:**` line (the one `node scripts/coord/date-status.mjs` reads and `--promote`
+keeps when it releases the plan).
 
 ## waiting-trip
 
@@ -216,13 +248,20 @@ tools:
   or condition that gates the item. A live blocked-by line is only legal inside a `waiting-*` lane;
   a write-time gate refuses to leave one standing on an item filed anywhere a scheduler would
   otherwise treat as immediately takeable, and refuses to leave a stale one (the blocker already
-  cleared) standing at all.
+  cleared) standing at all. A blocker has cleared when its archive carries the shipped stamp, or
+  when it was folded into another plan (the `foldedInto` key) whose archive does; a fold is judged
+  by the plan it was folded into.
 - **loop** — `hitl` or `afk`: does resolving the questions that remain mid-run need a human live? A
   separate axis from both the executor lane and the waiting lanes (an `afk` item can still be
   approval-parked; a `hitl` item can be fully unblocked). It is forward-only (absent means
   "unstamped", not `afk`) and it is **a note to humans, not a guard**: the drain oracle does not read
   it, so never rely on it to keep an item out of an unattended run. An item that needs a human live
   belongs in a waiting lane, or must say so in its body where the oracle's prose gate can see it.
+- **epic and epicStep**: `epic: <slug>` names the epic (a big goal held in its own file) a plan
+  serves, or `epic: none` says the plan stands alone; a task also carries `epicStep: <n>`, the step
+  of the epic's order of work it delivers. They are the only record of which plan belongs where. A malformed
+  value is a printed fact; the one refusal is the admission rule for a move into `ready/` (see
+  § Epics and tasks).
 
 ## Executor lanes and model allocation
 
@@ -269,7 +308,7 @@ flip moves both together. A flip never touches an item that is already stamped.
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Front-loadable (every hard call can be made now) | Stamp reviewed, with whatever lane the toggle names (the alternate-vendor lane only when the item is eligible for it); write the execution notes so the orchestrator may dispatch it whole. |
 | Interleaved (judgment recurs through execution)  | Stamp reviewed with no execution notes (or `sol` when eligible): the orchestrator holds the judgment under the thin-orchestrator doctrine; a small item runs inline.                        |
-| Mechanical (no judgment at all)                  | Self-stamp `specReview: exempt-mechanical` — no review pass needed. Every writer into `ready/` then backfills the toggle's lane and adds or omits the basename lane marker to match.        |
+| Mechanical (no judgment at all)                  | Self-stamp `specReview: exempt-mechanical` — no review pass needed. Every writer into `ready/` then backfills the toggle’s lane in frontmatter.                                             |
 
 A **hard gate** overrides the table, and it is a run-time refusal: an item touching a coordination
 mutex or write-spine path (`COORD_SPINE_PATHS` in `scripts/coord/claude-lane-dispatch.mjs`) is never
@@ -307,12 +346,12 @@ Four further questions ride the same pass:
   verify — against the wire schema, the merge logic and the phase order, not by assertion — which
   step receives the undecided value and in which pass it is decided. An item that cannot answer is
   not ready to move the decision.
-- **Inherited premises.** An item that is one child of a larger program assumes whatever the
-  program assumed, and those premises are never among its own cited claims, so a premise check
-  never looks at them. The child carries an `## Inherited premises` section — one line per
-  mechanism, each naming where it can be verified — copied from the parent's proven-mechanisms list
-  at mint time, and the review verifies it like any other claim. The index lint enforces the section
-  for a `program:` child in `ready/`.
+- **The epic's proven mechanisms.** An item that is a task of an epic assumes whatever the epic
+  assumed, and those premises are never among its own cited claims, so a premise check never looks
+  at them. The epic's file keeps them once, under `## Proven mechanisms`, each line naming where it
+  can be verified; the review verifies each line the item leans on like any other claim, and an
+  empty section on an epic with landed tasks is a finding. No code checks that an item carries a
+  copy of them (the old per-item section and its guard were retired, see § Epics and tasks).
 - **Files this plan changes.** A plan carries ONE explicit `## Files this plan changes` list
   (plan 4376): a bullet list, one backticked repo-relative path per bullet, naming the files the
   plan creates or edits (new files count) and never its do-not-touch or read-first files. A folder
@@ -322,13 +361,21 @@ Four further questions ride the same pass:
   (one flat list); inside the section list markers are reserved for entries, so ANY other
   list-marker line (`+`, a bullet glyph, numbered, or indented) is invalid whatever it says, and
   notes go in plain unmarked sentences, which are ignored. Paths in `coord.config.json`'s
-  `land.overlapIgnorePaths` (typically the whole documentation folder: two plans editing the same
-  doc is no reason to run them one after the other) never count as shared, on top of the
-  coordination-only prefixes. The drain's overlap-in-flight check reads only this list, so a plan without one is never
+  `land.overlapIgnorePaths` never count as shared, on top of the coordination-only prefixes. An
+  entry is a folder (a trailing `/`), an exact file path, or `**/<basename>` (that file name at
+  any depth). Typically it holds the whole documentation folder (two plans editing the same doc is
+  no reason to run them one after the other) and any other file whose parallel edits git merges on
+  its own, a generator rebuilds, or a land conflict costs little to settle; the project's runbook
+  names each such entry and how a land blocked on it is settled. The drain's overlap-in-flight check reads only this list, so a plan without one is never
   deferred, and the same list doubles as a dispatch's "files you may modify" allowlist. The spec
   pass writes it and the `--spec-review` stamp refuses a `spendClass: code-change` plan without a
   valid one (`exempt-mechanical` excepted); the index lint fails a `ready/` plan whose list is
   malformed or empty. One parser and validator, `scripts/coord/plan-file-list.mjs`, serves all three.
+  Since 2026-12-02 (plan 7263), the drain also checks every other concrete slash-containing path on
+  a bullet that names several (a child of a folder declared on that bullet is covered by the folder).
+  The stamp and lint report such a bullet as malformed and ask for one backticked path per bullet,
+  with code symbols and examples in plain prose.
+- **`seedFields:`** (plan 6902). An optional frontmatter key on a plan that writes data shards: the top-level record field names it writes, for example `[fees, visitFee, homeVisitCharges]` or `[websiteUrl]`. The spec pass reads them from the plan's writer, never guesses. With it, the overlap-in-flight check lets the plan run beside another shard-writing plan whose fields share none of its fields or groups (`coord.config.json` `seedShardFields`; `docs/runbooks/cloud-drain-autonomy.md`). Without it, today's wait applies. The lint warns on an unknown field name and never blocks.
 
 **Shapes that up-tier regardless of how mechanical they read**, because their failure mode is a
 silently wrong conclusion rather than a broken diff: (1) **world-claim items**, whose deliverable is
@@ -559,6 +606,8 @@ Only a question that genuinely needs one of a fixed set of **human-only axes** m
 | `hold`        | A blanket hold the human imposed (operator lane only)                                          |
 | `manual`      | An out-of-band action (operator lane only)                                                     |
 
+A project may keep its own standing rules for this step, for example how a rule already settled for one market applies to another. The source project keeps them in `docs/runbooks/plans-spec-pass.md` § Grill at spec time, and a session reads them there before it parks a `policy` question. <!-- dangling-ok: the source project's spec-pass runbook, not shipped in the kit -->
+
 A question that fits no axis is, by definition, a session decision — never a park. Two shapes are
 never a question at all: "land now, or wait for a better moment?" on an already reviewed and gated
 item (landing is one self-invoked call — run it), and "may I write this debt-ledger line?" (filing
@@ -570,7 +619,7 @@ one. Write the question into a `## Grill questions` section in the item body, in
 its own `` `[axis: <tag>]` `` marker, and any context or recommended answer goes INDENTED underneath;
 a bullet, a bold line, a sub-heading or bare unindented prose anywhere in the section is refused
 outright, never read as a question of its own. Then park the item with
-`node scripts/move-plan.mjs <id> waiting-grill`, which refuses:
+`node scripts/move-plan.mjs <id> waiting-grill --blocked-by "<the question in one line>"`, which refuses:
 
 - a body with no non-empty `## Grill questions` section, or one that is not the numbered-list-only
   shape (naming the offending line);
@@ -594,7 +643,9 @@ the rulings exist.
 **Which lane: route by what the human's reply looks like.** A go/no-go or timing call on an
 already-specified action goes to `waiting-operator/`, with an `unblock: decision` marker and a
 blocked-by line carrying one axis tag (`unblock: manual` — the human must personally act — admits
-only the `manual` and `access` axes). A reply that is _content_ which must be written into the body
+only the `manual` and `access` axes; `access` means a step by the human in person, never work that
+only needs a session on the human's machine, which goes to `ready/` through `move-plan <id> ready
+--local-leg`). A reply that is _content_ which must be written into the body
 before execution can be fully specified, and that fits an axis, goes to `waiting-grill/`. An item
 needing both parks in the grill lane first; the approval hold follows once the rulings exist.
 
@@ -624,15 +675,24 @@ arrives a day late and turns out to be the hand-off's own recommendation. So:
 - **Filter first.** A technical-design or plan-scope fork is answered on the spot and written to
   `## Session decisions` (§ Grill at spec time), never parked. Only a genuinely human-only question
   still parks.
+- **A local-machine remainder is not a park.** When the cloud part is done and what is left needs
+  only a session on the human's machine (no step by the human in person), hand the item back with
+  `node scripts/move-plan.mjs <id> ready --local-leg "<what is left for the local session>"`: one commit moves it to `ready/`
+  with `cloudExec: false` and a `cloudExecRestore` marker, and the weekly re-file
+  (`resetCloudLandState`) restores `cloudExec: true` for the next cycle (plan 6244).
 - **Self-move out of `in-progress/`.** Write the decision into a `## Grill questions` section first
   (numbered list, each item opening with its axis marker, context indented), naming the exact
-  decision and the recommended answer, then run `node scripts/move-plan.mjs <id> waiting-grill`. If
+  decision and the recommended answer, then run `node scripts/move-plan.mjs <id> waiting-grill --blocked-by "<the question in one line>"`
+  (the reason is required; the move's lane door (§ The lane door) also refuses a plain wait on another plan and an
+  unchanged re-park). If
   the body genuinely cannot carry a questions section, fall back to
   `move-plan <id> waiting-operator --blocked-by "[axis: <tag>] <the decision>" --unblock decision`
   — never leave the item un-moved.
 - **Keep the hand-off section** naming the branch pushed to the remote: that branch is the durable
   pointer for whoever adopts the work.
-- **Release the claim** (`node scripts/release-claim.mjs release <id>`). A held claim does not help
+- **Release the claim** (`node scripts/release-claim.mjs release <id> --expect-holder <sha>`, your
+  own claim's `sha` from `claim-plan.mjs status <id>`; since plan 5741 the move has already paused
+  it, and exit 3 or 4 means it is no longer yours, so stop and report). A held claim does not help
   adoption — adoption refuses a claim held by another session at any age — it only forces every
   later body edit through an override and reads as "claimed" to every drain until someone
   force-releases it.
@@ -642,6 +702,44 @@ Return paths: the grilling sitting sweeps `waiting-grill/`; the `/unblock-lane` 
 which it reports, and spec-blocked stubs, which it hands to a review pass). A board-wide review pass
 reports the grill lane's size and oldest age and nudges a sitting once it holds three or more items
 or its oldest is a week old.
+
+## The lane door
+
+A park is only useful when it carries a question a human must answer. A move into
+`waiting-operator/` or `waiting-grill/` (by `move-plan.mjs`, or the combined
+`stamp-exec-model … --move` form) therefore passes three checks the parking session cannot write
+its way past:
+
+- **A plain wait on another item is refused.** A Blocked-by line or grill item that only names
+  another item and says it must land first (no choice, no question) is a dependency, not a
+  question. The refusal prints the `move-plan <id> waiting-blocked --blocked-by "…"` command, the
+  lane the land step clears by item id. An operator-imposed `[axis: hold]` is never this case.
+- **An unchanged re-park is refused.** A question that matches the item's previous park in either
+  lane (whitespace, list numbering and the status line aside) names that park's commit: nothing
+  changed, so parking again cannot help. Change the question, or record the answer and route the
+  item elsewhere.
+- **The lane-door judge reads every question.** `move-plan` sends each parked question, with the
+  item's title and summary, to a fresh no-tool model call (`scripts/coord/operator-lane-judge.mjs`;
+  its instructions are the reviewable `scripts/coord/operator-lane-judge-prompt.md`) that did not
+  write it, and gets back `operator` or `session` per question with a one-line reason. The verdict
+  is stamped in the item body as a `## Operator-lane judge` section in the same commit as the move.
+
+`coord.config.json` `operatorLaneJudge.mode` decides what the judge does:
+
+- `off` (the core default): the judge is not called and nothing is stamped; the first two checks
+  still apply.
+- `stamp`: the verdict is recorded and the park goes through whatever it says.
+- `refuse`: a `session` verdict refuses the park, printing the judge's reason and the option it
+  would pick, so the session decides the question itself under `## Session decisions`.
+
+`--operator-park "<reason>"` lets a park through a `session` verdict (the human said to park it, or
+the session has a concrete reason the judge could not see) and writes the reason into the stamp. A
+judge that cannot run (no binary, a timeout, an unreadable reply) never stops a move: the stamp
+reads `unjudged`. An approval-gate park (the card park the gate tool makes, told apart by the gate
+tool's own Blocked-by line for a gate the item's body names) skips the judge, the plain-wait refusal
+and the cross-lane re-park check; any other park of an item that declares `approvalGates` passes all
+three. A `waiting-grill/` park states its reason like every other waiting lane: `--blocked-by` is
+required there too.
 
 ## Batch lanes
 
@@ -675,28 +773,30 @@ recorded in the claim.
 **Lifecycle:**
 
 1. `claim-plan.mjs batch <ids…> --slug batch-<date>-<theme>` — an all-or-release claim of every
-   member, projected as ONE commit: every member moves to `in-progress/`, gets a board row tagged
-   with the batch slug, and shares one session entry; a write-once membership manifest lands in the
-   batch's own folder under `docs/superpowers/batches/<batch-slug>/`.
+   member in one atomic push, projected as ONE commit: every member moves to `in-progress/`, gets a
+   board row tagged with the batch slug, and shares one session entry. Each member's claim records
+   the batch slug, and that is the membership record (plan 5741 retired the write-once manifest
+   file).
 2. `cut-worktree.mjs <batch-slug>` — one worktree and one branch for the whole train.
 3. A conductor (the `batch-train` skill) runs a fresh worker per member, sequentially, each
    member's commits prefixed `<id>:`.
 4. ONE review over the branch's whole diff.
-5. `done-worktree.mjs <batch-slug>` — batch-aware purely by manifest presence: one queue slot, one
-   review marker, then one close-out commit that archives every member still in `in-progress/`
-   (promoting their unblocked dependents), skips any member that was re-parked, releases every
-   member's claim, removes every member's board row, and deletes the manifest.
+5. `done-worktree.mjs <batch-slug>` — batch-aware by the live member claims that name the batch:
+   one queue slot, one review marker, then one close-out commit that archives every member still
+   in `in-progress/` (promoting their unblocked dependents), skips any member that was re-parked,
+   releases every member's claim and removes every member's board row.
 
 **Derailment.** A member that goes wrong mid-train has its commits dropped, is moved to a waiting
-lane, has its claim released and its board row removed. The manifest is never rewritten —
-membership is static and live status is read off each member's folder, so a re-parked member's
-close-out disposition reads "re-parked, skipped", not "archived".
+lane, has its claim released and its board row removed (`claim-plan.mjs derail <id>`). Releasing
+its claim is what takes it out of the batch. Live status is read off each member's folder, so a
+member re-parked without a derail reads "re-parked, skipped" at close-out, not "archived".
 
-**Where batch state lives.** No batch database: the write-once manifest (membership), one claim per
-member (the live claim), and each item's folder (live status) are the whole model. **Crash-resume**
-follows from it: a bare re-invoke of the land is idempotent, because manifest presence IS "batch
-still live" (the successful close-out deletes it in the same commit that archives the members), and
-a batch-prefixed landing-queue entry is pruned once its manifest no longer exists.
+**Where batch state lives.** No batch database: one claim per member (the live claim, carrying
+the batch slug and the member's session state) and each item's folder (live status) are the whole
+model. **Crash-resume** follows from it: a bare re-invoke of the land is idempotent. Live member
+claims mean "batch still live"; after the merge, when the land has already released them, a
+re-invoke reads the members off the released claims and finishes the close-out while any member is
+un-archived. A batch-prefixed landing-queue entry is pruned once no live claim names the batch.
 
 **The proposed-batch roster.** A board-wide review pass writes each proposed batch as a folder under
 `docs/superpowers/batches/<slug>/` (a README with slug, lane, members and theme, plus a
@@ -709,6 +809,35 @@ gate's lane rule), and **drift** (a member no longer in
 machine-parseable block the parser defines and the writer conforms to:
 
 ````text
+## Epics and tasks
+
+An **epic** is one big goal, held in its own file, one per slug, in the folder `docs/superpowers/plans/1.epics/`. It is never built and never lands. A **task** is a plan that names an epic; a **stand-alone plan** says `epic: none`; a **step** is one line of the epic's order of work; the **orchestrator** is the one session that runs an epic at a given time; a **shared surface** is a file many plans pass through, listed in config.
+
+- **The file** carries a goal, the statements that prove it done, an order of work (a fenced `steps` block, one line per step, `<n> | <step name> | <needs>`, the last step the proof step), what is left out, the mechanisms its tasks assume, open questions, a next line and a dated log. Only its orchestrator writes it, and it is published by explicit path through the master publisher, because the plan store holds plans and the board only.
+- **Membership lives on the plan**, in the two keys above, set from the command line with `edit-plan.mjs <id> --set epic=<slug> --set epicStep=<n>` (repeatable, with `--also <id…>` for more plans in one commit). The epic file lists no plan ids, so the two can never disagree. Task state is counted from the plan's folder, never typed by hand.
+- **Views** are read-only: the epic overview and the per-epic view, and a shared-surface view that lists every open plan naming a file under a surface, or any other file two open plans both name.
+- **The orchestrator** takes the epic through a claim keyed by the epic's slug (a second session told to run the epic takes it over; the file is the memory), approves the epic's tasks, hands them to the cloud drains where the cloud rubric allows, sends helpers to build what cannot run in the cloud and never builds a plan inline itself (operator's pick 2026-11-28), and writes the file back before any wait that outlasts a turn. It releases the claim at the end of the sitting. Its sitting is the skill master `coord/skills/epic/SKILL.md`; the views are the skill `coord/skills/epics/SKILL.md`. <!-- dangling-ok: the two epic skills are not in the kit manifest yet (plan 6858 decision S8) -->
+- **The admission rule.** A plan leaving the holding or parked lane for the ready lane, or minted
+  straight into it, must name an epic or say none (`epic: <slug>` or `epic: none`). It is one gate in
+  the one lane-entry list, behind the config switch `requireEpicKey` (default off in the shared
+  defaults, so a repo that does not run epics is unaffected). It reads the plan only, never an epic
+  file. It is judged only on a move into the ready lane from the holding lane, from the parked lane or
+  as a ready mint, and never on a move from the in-progress lane or any waiting lane, so no
+  unattended mover can strand a keyless item; the land's promotion of waiting items never asks it.
+- **Spec passes** route an item of an epic like any other item, keep its legal existing keys and never
+  write the epic file. See `coord/skills/spec-pass/SKILL.md` § Tasks of an epic.
+- **Retired:** the `program` grouping tag and the per-item inherited-premises section with its
+  guard. An epic's file replaces both; the tag was taken off every item outside the archive, an
+  archived item keeps it as history, and a hand-typed one is inert. `edit-plan.mjs --unset <key>`
+  removes a frontmatter key (repeatable, combinable with `--set` and `--also`, same guards).
+- **Version skew.** A work copy cut before the retirement runs its older scripts: it still demands
+  the premises section of an item carrying the old tag and does not ask for `epic:`. Taking the tag
+  off every item only removes violations of the old guard, so after that it has nothing to key on in
+  any copy.
+- **A drain is not changed:** it still picks one plan at a time from `ready/`. A step order reaches a drain only as a wait between plans, written at approval.
+
+Command names, the file format and the claim's exit codes: the project's own `docs/runbooks/plans-workflow.md` § Epics and tasks (plan 6858). <!-- dangling-ok: the project-side workflow runbook, not shipped in the kit -->
+
 ## Dependencies
 
 ```dependencies

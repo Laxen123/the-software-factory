@@ -4,7 +4,7 @@
 // --test-force-exit calls process.exit() after unpipe, discarding queued tail results even though
 // all bodies ran. Blocking writes preserve the report while keeping the timeout hang backstop.
 // WHERE IT IS WIRED. nightly-windows-suite.mjs,
-// battery-flake-harness.mjs, coord/land/gates-runner.mjs and .github/workflows/ci.yml, [dangling-ok: the project-side battery runners that build this argv]
+// battery-flake-harness.mjs, coord/land/gates-runner.mjs, [dangling-ok: the project-side battery runners that build this argv]
 // beside --test-force-exit.
 // WHY THE `?flush` QUERY. Builders import the constants without touching stdout; only the
 // query-bearing preload instance changes the test-file child's pipe. Imports nothing.

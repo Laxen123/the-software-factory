@@ -1,45 +1,7 @@
+// Shared session ownership, findings and verdict vocabularies.
+// Marker-line parsing remains only for the one-time legacy import.
 import { errText } from './coord-git.mjs';
-// scripts/coord/review-markers.mjs — moved from scripts/done-worktree-lib.mjs (plan 3959 T2). (dangling-ok: historical pre-move path, code lives here now)
-//
-// The generic review-tooling core: session-entry resolution, the sha-pinned marker family
-// (review/wiki/conclusion parse+upsert+identity), and the findings-sidecar/disposition
-// machinery. No fs, no child_process, no git — every function here is a total function of its
-// inputs, same contract done-worktree-lib.mjs's own header states (the IO shell feeds these
-// functions git/fs output and consumes their decisions). No vetapp-specific vocabulary: nothing
-// here mentions a clinic, a market, or a deploy target.
-//
-// Rule 3 (docs/coord/scripts-layout.md): a non-test module under scripts/coord/ may
-// import only scripts/coord/** and node: builtins. Two callers this module's functions used to
-// default a parameter FROM broke that boundary — LEGACY_PATHS (scripts/coord/coord-config.mjs) and
-// SESSION_ENTRY_DATE_SHAPE (scripts/coord/build-handoff-lib.mjs) both live outside scripts/coord/. No
-// PRODUCTION call site of the affected functions ever relied on either default (every real
-// caller — record-marker-cli.mjs, done-worktree.mjs, record-review.mjs — already passes `paths`
-// explicitly), so:
-//   - `paths` is now a REQUIRED parameter (no default) on isArchiveSessionPath,
-//     sessionEntryPathspec, rankSessionFiles, pickSessionFile, resolveSessionEntry — a pure
-//     signature narrowing, not a behavior change for any real caller.
-//   - SESSION_ENTRY_DATE_SHAPE's value is inlined as SESSION_ENTRY_BASENAME_SHAPE below (the
-//     literal is tiny and stable); review-markers.test.mjs pins it equal to the canonical
-//     build-handoff-lib.mjs export so a future edit to either cannot drift silently — the same
-//     "second, independently-maintained copy + a drift-asserting test" pattern this file's own
-//     PYTEST_PREFLIGHT_CLOSURE precedent in done-worktree-lib.mjs already uses.
-//
-// findingsGate, reviewSeam, enqueueReadinessRefusal, isReviewableDiff, conclusionReviewSeam, and
-// the wiki/conclusion marker-family delegates (parseWikiMarker*, parseConclusionMarker*,
-// upsertWikiMarker, upsertConclusionMarker) stay in done-worktree-lib.mjs: they call the private
-// `seam()` helper against the land spine's `SEAM` enum (both explicitly staying per this plan's
-// own "Inherited premises" until program step 3), so they are land-spine gates, not generic
-// marker plumbing — done-worktree-lib.mjs imports the primitives it still needs (MARKER_FAMILIES,
-// parseMarkerCurrent, parseMarkerAny, upsertMarker, markerIdentityMatch, classifyAndBlocks,
-// findingWithCanonicalKey) back from here for their sole benefit.
 
-// ── session-entry resolution (plan 2838 protocol) ──────────────────────────────────
-
-// plan 2838: a session ENTRY is a `.md` file matching `<YYYY-MM-DD>-…-session-<n>.md` — never a
-// sidecar (findingsSidecarPath's `.findings.json`, which legitimately quotes sibling slugs in its
-// findings' free text). Inlined from build-handoff-lib.mjs's SESSION_ENTRY_DATE_SHAPE — see this
-// file's header for why it is a second literal rather than an import, and
-// review-markers.test.mjs for the drift guard.
 const SESSION_ENTRY_BASENAME_SHAPE = String.raw`\d{4}-\d{2}-\d{2}`;
 const SESSION_ENTRY_BASENAME_RX = new RegExp(`^${SESSION_ENTRY_BASENAME_SHAPE}-.+\\.md$`, 'i');
 
@@ -200,9 +162,7 @@ export function resolveSessionEntry(grep, slug, paths, readEntry = null) {
   // its own prose. Without a reader the grep stands alone — the pre-verification behaviour.
   let anchored = rankSessionFiles(grep(sessionEntryAnchor(slug), spec, 'regex'), paths);
   const ranked = anchored;
-  // plan 4021 review round 2 (b4b258/71e883): a dropped candidate is still RECORDED with why, so
-  // the per-family marker walk (resolveSessionChainOverRefs → pickMarkerSourceEntry) can halt on
-  // it instead of silently walking past it. The write target below is unchanged.
+
   const rejected = [];
   if (anchored.length && typeof readEntry === 'function') {
     anchored = anchored.filter((p) => {
@@ -287,24 +247,6 @@ export function assertSessionEntryOwner(resolution, slug, readEntry) {
   return { ...resolution, sf: null, ownerConflict: { path: resolution.sf, owner } };
 }
 
-// plan 4021 review round 2 (ae1b7d): the ONE ref-walking session-entry CHAIN resolver, shared by
-// record-marker-cli.findSessionEntryChain and done-worktree.findSessionFileUncached so the writer
-// and the land gate can never resolve differently. I/O is injected per ref: `grepFor(ref)` returns
-// resolveSessionEntry's grep, `readEntryFor(ref)` its reader. Fail CLOSED per ref and never fall
-// through on a refusal (a wrong-owner or un-disambiguatable answer on one ref is not improved by
-// asking the next); `report(message)` receives the refusal text. Review round 3 (5ffd98/41f896): a
-// lookup that THROWS on a ref — a grep or read failure its wrapper could not classify as absence —
-// is a refusal as well, reported with its reason; it is never "no hit there" followed by a
-// fall-through to an older ref. Returns { sf, entries, anchored, ref } or null.
-//
-// `entries` is the per-family marker WALK, newest first, for pickMarkerSourceEntry: owned paths as
-// strings, and every anchored candidate the resolver had to DROP as `{ path, halt }` (review
-// b4b258/71e883) so the walk halts on it rather than resurrecting an older marker past it. One
-// exception: a candidate NEWER than `sf` whose own Branch line names another owner (or declares
-// none) is positively not this slug's entry, so it is left out; an unreadable one is kept
-// wherever it sits, because "could not read" is never "not ours". Review round 3 (939d7d): the
-// candidates a fresher ref dropped while resolving NOTHING there are carried into the next ref's
-// walk, ranked among its own candidates under that same rule.
 export function resolveSessionChainOverRefs({
   refs,
   slug,
@@ -429,12 +371,6 @@ export function isFsPathAbsentError(e, probeLink) {
   }
 }
 
-// The ONE origin-first candidate read (the origin/master copy, then the working-tree copy) behind
-// record-marker-cli.readSessionCandidates and done-worktree.sessionDocCandidates. Non-strict keeps
-// the historical contract (every failure is skipped) for advisory readers. `strict` is for marker
-// SOURCE selection: only a genuine absence is skipped, and any other failure THROWS, so
-// pickMarkerSourceEntry halts on it instead of judging the entry from its one readable copy.
-// `probeTree` is the lstat of the working-tree path; without it a tree ENOENT cannot prove absence.
 export function originFirstCandidates(showOrigin, readTree, { strict = false, probeTree } = {}) {
   const out = [];
   try {
@@ -450,80 +386,6 @@ export function originFirstCandidates(showOrigin, readTree, { strict = false, pr
   return out;
 }
 
-// plan 4021: the READ-side marker source for one marker family. resolveSessionEntry's `sf` (the
-// NEWEST owned entry) stays the WRITE target of every record-*/repin; this only decides which
-// entry a land-time READ of ONE family consults. Why: an adopting session's `claim-plan acquire`
-// mints a fresh anchored entry with no markers, and newest-wins let it shadow the older entry that
-// holds the branch's still-valid Review:/Wiki: marker (plan 3982, twice on 2026-09-14).
-//
-// `entries` is newest-first: [sf, ...older anchored candidates]. `read(path) → string[]` yields
-// that entry's candidate contents (the caller's origin-first, working-tree-second view; a write
-// path passes the one tree it writes).
-//   - Every content of every entry consulted is OWNERSHIP-checked, the newest included (review
-//     321957): the resolver verified the owner on a REF, but a caller may read another copy (the
-//     working tree) that says something else. For an anchored resolution a content must name
-//     `slug`; for a legacy one (`anchored: false`, a single entry with no Branch line) it must
-//     not name ANOTHER slug — the same line assertSessionEntryOwner draws.
-//   - The newest entry wins whenever all its contents are owned and one carries a marker of
-//     `family`, even a STALE one: a newer record supersedes, and validity stays the caller's
-//     parseMarkerCurrent.
-//   - Otherwise the walk goes to the newest OLDER entry that is readable, wholly owned, and
-//     carries a marker of `family`. Older entries that are readable, owned and marker-less are
-//     skipped (the adoption shape).
-//   - The walk HALTS — the family resolves to no marker, exactly the pre-4021 land behaviour — at
-//     the first entry that is UNREADABLE (the read throws or yields nothing: review 0b3b0d, "we
-//     could not find out" is never "nothing recorded") or CONTESTED (a content naming another
-//     owner). Halting rather than skipping is deliberate: skipping an entry we could not judge is
-//     exactly how an older marker would be resurrected past a newer record nobody could read.
-//     A halt returns `{ path: entries[0], contents: [], fallback: false, halted: {reason, path} }`.
-//   - Nothing recorded for this family anywhere → the newest entry, not a fallback.
-//   - Review round 2: an entry may arrive as `{ path, halt }` — a candidate the resolver itself
-//     could not read or attribute (resolveSessionChainOverRefs). The walk halts on it exactly as
-//     on a read failure here. A legacy copy is ownerless only when it has NO Branch line at all
-//     (review bb4455): `**Branch:** none` declares "no worktree", which never supplies a marker.
-// Family-scoped: a Review marker never makes an entry the Wiki source, and vice versa.
-// Returns { path, contents, fallback, halted? }, or null for an empty list.
-export function pickMarkerSourceEntry(family, slug, entries, read, { anchored = true } = {}) {
-  if (!Array.isArray(entries) || !entries.length) return null;
-  const pathOf = (e) => (typeof e === 'string' ? e : e.path);
-  const newest = pathOf(entries[0]);
-  const readOrNull = (e) => {
-    if (typeof e !== 'string') return null;
-    try {
-      const out = read(e);
-      return Array.isArray(out) && out.length ? out : null;
-    } catch {
-      return null;
-    }
-  };
-  if (!slug) return { path: newest, contents: readOrNull(entries[0]) || [], fallback: false };
-  const halt = (reason, path) => ({
-    path: newest,
-    contents: [],
-    fallback: false,
-    halted: { reason, path },
-  });
-  const owns = (c, legacyOk) => {
-    const owner = sessionEntryOwnerSlug(c);
-    return owner === slug || (legacyOk && owner === null);
-  };
-  const hasMarker = (contents) => contents.some((c) => parseMarkerAny(family, c));
-  let newestContents = null;
-  for (const [i, e] of entries.entries()) {
-    if (typeof e !== 'string') return halt(e.halt, e.path);
-    const contents = readOrNull(e);
-    if (!contents) return halt('unreadable', e);
-    if (!contents.every((c) => owns(c, i === 0 && !anchored))) return halt('owner', e);
-    if (i === 0) newestContents = contents;
-    if (hasMarker(contents)) return { path: e, contents, fallback: i > 0 };
-  }
-  return { path: newest, contents: newestContents, fallback: false };
-}
-
-// plan 4021 (review fb94f6): the raw text of the LAST line in `content` carrying a marker of
-// `family` — the per-line twin of parseMarkerAny's last-match rule — or null. Unaltered, so every
-// trailing token the family's writers splice after the sha (patch-id, review scope, review-round,
-// past-cap) survives a carry-forward.
 export function markerLineOf(family, content) {
   const rx = new RegExp(markerRegExp(family).source, 'i');
   let last = null;
@@ -531,22 +393,6 @@ export function markerLineOf(family, content) {
   return last;
 }
 
-// Pure: `content` with every machine-marker line of `family` removed (whole line incl. newline;
-// anchored on `@ <sha>` so a prose `**Review:**` line is never matched). The ONE strip rule,
-// shared by upsertMarker and carryMarkerLine so a carried line and a written line replace alike.
-// Review round 2 (f4cea5): built FROM markerRegExp, the parser's own grammar, so a line
-// markerLineOf/parseMarkerAny recognise is always a line this strips (no duplicate after a carry).
-export function stripMarkerLines(family, content) {
-  const stripRx = new RegExp(`^.*${markerRegExp(family).source}.*\\r?\\n?`, 'gim');
-  return String(content).replace(stripRx, '');
-}
-
-// plan 4021 review round 3 (ac5821): the trailing tokens record-review splices after
-// `@ <sha>[ patch-id:…]`, in exactly the grammar it writes them (describeReviewScope,
-// appendMarkerRoundSuffix, describeReviewPastCap). Read from the start of the tail, one token at a
-// time; the first text that is not one of them ends the metadata. A token whose own text is
-// marker-shaped (a past-cap reason quoting `Review: NITS @ <sha>`) ends it too and is dropped:
-// parseMarkerAny keeps the LAST match, so preserving it would re-parse as the marker itself.
 const MARKER_TRAILING_TOKEN_RX =
   /^\s+(?:scope-narrowed\[excluded=\d+\]|review-round:\d+|past-cap-reason="(?:\\.|[^"\\])*")/;
 function markerTrailingTokens(rest) {
@@ -560,69 +406,6 @@ function markerTrailingTokens(rest) {
   return kept;
 }
 
-// plan 4021 review round 3 (3ba933/4de3b4): the FULL recorded identity of the last `family` marker
-// line in `content` — verdict, detail, sha, patch-id AND its grammar-defined trailing tokens — so a
-// freshness check compares everything the land contract reads. Null when no marker line exists.
-export function markerLineIdentity(family, content) {
-  const line = markerLineOf(family, content);
-  if (line === null) return null;
-  const m = new RegExp(markerRegExp(family).source, 'i').exec(line);
-  const parsed = parseMarkerAny(family, m[0]);
-  return {
-    result: parsed[family.resultField],
-    detail: parsed.detail ?? '',
-    sha: parsed.sha,
-    patchId: parsed.patchId,
-    tail: markerTrailingTokens(line.slice(m.index + m[0].length)).trim(),
-  };
-}
-
-// Is `now` still the marker a gate approved as `gate`? Every identity field must match, and the
-// (sha, patch-id) pin must be either the gate's own or HEAD's (a sibling already re-pinned it).
-export function markerIdentityUnchanged(gate, now, headSha, headPatchId = null) {
-  if (!gate || !now) return false;
-  if (now.result !== gate.result || now.detail !== gate.detail || now.tail !== gate.tail) {
-    return false;
-  }
-  const pin = (sha, pid) => `${String(sha).toLowerCase()} ${normalizeMarkerPatchId(pid) ?? ''}`;
-  const nowPin = pin(now.sha, now.patchId);
-  return nowPin === pin(gate.sha, gate.patchId) || nowPin === pin(headSha, headPatchId);
-}
-
-// plan 4021 review round 2 (998229/59ba2e/781252): RE-PIN the last marker line of `family` in
-// place — only its `@ <sha>` and patch-id token move; the verdict, detail and the trailing tokens
-// after them (scope, review-round, past-cap-reason) are kept unchanged. Round 3 (ac5821): only
-// tokens of that grammar are kept (markerTrailingTokens), never arbitrary trailing text. Placement
-// matches upsertMarker (every same-family line stripped, the marker appended last). Null when
-// `content` carries no marker of the family. Pure.
-export function repinMarkerLine(family, content, sha, patchId = null) {
-  const line = markerLineOf(family, content);
-  if (line === null) return null;
-  const m = new RegExp(markerRegExp(family).source, 'i').exec(line);
-  const pid = normalizeMarkerPatchId(patchId);
-  const head = m[0].slice(0, m[0].indexOf('@'));
-  const moved =
-    line.slice(0, m.index) +
-    `${head}@ ${sha}${pid ? ` patch-id:${pid}` : ''}` +
-    markerTrailingTokens(line.slice(m.index + m[0].length));
-  const cleaned = stripMarkerLines(family, content);
-  const sep = cleaned === '' || cleaned.endsWith('\n') ? '' : '\n';
-  return `${cleaned}${sep}${moved}\n`;
-}
-
-// plan 4021 (review fb94f6): CARRY FORWARD — `content` (the newest owned entry) with the marker
-// line of `family` copied UNALTERED from `sourceText` (the older owned entry pickMarkerSourceEntry
-// fell back to), replacing any marker line of that family already there. Returns null when the
-// source carries no such marker. Pure; the write flows own the I/O and the rollback.
-export function carryMarkerLine(family, content, sourceText) {
-  const line = markerLineOf(family, sourceText);
-  if (line === null) return null;
-  const cleaned = stripMarkerLines(family, content);
-  const sep = cleaned === '' || cleaned.endsWith('\n') ? '' : '\n';
-  return `${cleaned}${sep}${line}\n`;
-}
-
-// plan 2838: the ONE wrong-owner refusal message, twin of ambiguousSessionEntryMessage.
 export function sessionEntryOwnerMessage(tool, slug, conflict) {
   return (
     `${tool}: REFUSED — the only session entry matching "${slug}" belongs to ANOTHER session:\n` +
@@ -662,33 +445,6 @@ export function ambiguousSessionEntryMessage(tool, slug, candidates) {
   );
 }
 
-// ── recording protocol guard ────────────────────────────────────────────────────────
-
-// The record-side counterpart of the parse*Marker staleness guards below (plan 1105). A
-// review/wiki marker may only be recorded from INSIDE worktree-<slug>, because only there does
-// ambient HEAD equal the sha parseReviewMarker / parseWikiMarker recompute against at land time.
-// Recording from any other checkout (notably the MAIN checkout on master, even with --slug) would
-// silently pin THAT checkout's tip — a sha the staleness guard always rejects, so the land
-// mis-seams REVIEW_NEEDED / WIKI_CHECKPOINT despite a recorded verdict. Returns { ok:true } to
-// proceed, else { ok:false, message } (`tool` names the caller for the message, e.g.
-// 'record-review'); a detached HEAD gets an accurate, non-"cd-in" hint.
-export function checkRecordBranch(branch, slug, tool = 'record') {
-  if (branch === `worktree-${slug}`) return { ok: true };
-  const where = (branch || '').trim() === 'HEAD' ? 'a detached HEAD' : `"${branch}"`;
-  return {
-    ok: false,
-    message:
-      `${tool}: on ${where}, but recording requires being on the worktree-${slug} branch — ` +
-      `checkout/cd into that worktree to record (HEAD here is a different commit than the worktree ` +
-      `tip the land's staleness guard recomputes, so it would pin a sha the land rejects).`,
-  };
-}
-
-// Pure: do two hex shas identify the SAME commit? True when one is a prefix of the other (handles
-// a 7-char marker sha vs a 40-char HEAD, and vice-versa) with both ≥7 hex (guards a trivially-short
-// match; HEAD is always full-length so this only bites a too-short marker sha). The ONE staleness
-// predicate the review marker, the wiki marker, and the findings record all share, so they can
-// never drift.
 export function sameCommitSha(a, b) {
   const x = String(a || '').toLowerCase();
   const y = String(b || '').toLowerCase();
@@ -704,7 +460,7 @@ export function sameCommitSha(a, b) {
 // `verdict`).
 // ── plan 2162: review PROVENANCE vocabulary (referenced by the review family below) ──
 // The review method token records HOW a review ran so the land gate (and any audit) can tell a
-// full /sonnet-review fan-out from the single-agent substitute a dispatched subagent falls back
+// full /claude-review fan-out from the single-agent substitute a dispatched subagent falls back
 // to (it has no Workflow tool).
 // REVIEW_METHODS itself is derived from REVIEW_ENGINES below (plan 5364).
 // plan 5364 (finding 4): the review ENGINE table — the ONE home of what each review engine is,
@@ -719,22 +475,32 @@ export function sameCommitSha(a, b) {
 //   statsShape (parsed stats.json) => boolean — recognises THIS engine's stats file, or null when
 //              the engine leaves no distinguishing stats (code-review counts are hand-supplied).
 //              gpt-review.mjs writes `claudeArm` on EVERY exit-0 stats.json and copy-review writes
-//              gpt-review's shape under identity.kind 'copy-bundle'; the sonnet-review return is
+//              gpt-review's shape under identity.kind 'copy-bundle'; the claude-review return is
 //              `{findings, stats}` (or the bare stats object) and never carries either marker.
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isGptReviewStats = (parsed) =>
   isObject(parsed) && (isObject(parsed.claudeArm) || parsed.identity?.kind === 'copy-bundle');
-const isSonnetReviewStats = (parsed) =>
+const isClaudeReviewStats = (parsed) =>
   isObject(parsed) &&
   !isGptReviewStats(parsed) &&
   (isObject(parsed.stats) ? 'verifierAgents' in parsed.stats : 'verifierAgents' in parsed);
+// plan 6059: /sonnet-review was renamed /claude-review. THE one legacy alias table: an old name a
+// record, a --review-method flag, a Workflow name or a launch command may still carry, mapped to
+// its current engine name. Every reader that compares a review lane / method / workflow name goes
+// through canonicalReviewLane (or an engine lookup below, which calls it), never a bare string
+// compare against the old name. Writers emit the current name only.
+export const REVIEW_LANE_ALIASES = Object.freeze({ 'sonnet-review': 'claude-review' });
+export const canonicalReviewLane = (name) =>
+  typeof name === 'string' && Object.hasOwn(REVIEW_LANE_ALIASES, name)
+    ? REVIEW_LANE_ALIASES[name]
+    : name;
 export const REVIEW_ENGINES = [
   {
-    name: 'sonnet-review',
+    name: 'claude-review',
     fanOut: true,
     cli: null,
-    workflow: 'sonnet-review',
-    statsShape: isSonnetReviewStats,
+    workflow: 'claude-review',
+    statsShape: isClaudeReviewStats,
   },
   { name: 'code-review', fanOut: true, cli: null, workflow: 'code-review', statsShape: null },
   {
@@ -749,37 +515,33 @@ export const REVIEW_ENGINES = [
 // they are not in REVIEW_ENGINES; kept as one named constant beside the derivation.
 const REVIEW_PROVENANCE_TIERS = ['substitute', 'self-read'];
 export const REVIEW_METHODS = [...REVIEW_ENGINES.map((e) => e.name), ...REVIEW_PROVENANCE_TIERS];
-export const reviewEngineByName = (name) => REVIEW_ENGINES.find((e) => e.name === name) ?? null;
+export const reviewEngineByName = (name) => {
+  const canon = canonicalReviewLane(name);
+  return REVIEW_ENGINES.find((e) => e.name === canon) ?? null;
+};
 export const reviewEngineByCliBasename = (base) =>
   REVIEW_ENGINES.find((e) => e.cli !== null && e.cli === base) ?? null;
-export const reviewEngineByWorkflowName = (name) =>
-  REVIEW_ENGINES.find((e) => e.workflow !== null && e.workflow === name) ?? null;
+export const reviewEngineByWorkflowName = (name) => {
+  const canon = canonicalReviewLane(name);
+  return REVIEW_ENGINES.find((e) => e.workflow !== null && e.workflow === canon) ?? null;
+};
 // The engine whose stats file this is, or null when none (or several) claim it — never a guess.
 export function inferReviewEngineFromStats(parsed) {
   const hits = REVIEW_ENGINES.filter((e) => e.statsShape && e.statsShape(parsed));
   return hits.length === 1 ? hits[0].name : null;
 }
-// The methods for which finder/verifier/adjudicator counts are MEANINGFUL — a real fan-out.
-// buildReviewProvenance drops counts for any other method, so a stale --review-stats attached to
-// `substitute` can't forge a `substitute f=6 v=4 adj=1` token. Derived from REVIEW_ENGINES.
+
 export const REVIEW_FANOUT_METHODS = REVIEW_ENGINES.filter((e) => e.fanOut).map((e) => e.name);
-// The ONE rendering of the "no provenance declared" state — shared by markerStatusRow (the
-// land-halt table), record-review's report line, and done-worktree's land log, so a future audit
-// grep can't miss two of three hand-drifted spellings.
+
 export const REVIEW_PROVENANCE_UNDECLARED = 'provenance undeclared';
 
 export const MARKER_FAMILIES = {
   review: {
     label: 'Review',
     verdicts: ['PASS', 'NITS', 'BUGS-FOUND'],
-    // plan 2162: when a review marker carries no detail (legacy, or provenance undeclared),
-    // markerStatusRow renders this hint instead of a bare verdict.
+
     undeclaredDetailHint: REVIEW_PROVENANCE_UNDECLARED,
-    // plan 2162: the review marker carries a DETAIL — the review PROVENANCE (how the review ran:
-    // sonnet-review full fan-out vs a hand-rolled substitute, with finder/verifier/refute-
-    // adjudicator counts). The detail is built by buildReviewProvenance below. The detail group
-    // is optional in markerRegExp, so a legacy `Review: PASS @ <sha>` still parses (as
-    // provenance-undeclared).
+
     hasDetail: true,
     resultField: 'verdict',
   },
@@ -804,6 +566,12 @@ export const MARKER_FAMILIES = {
     hasDetail: true,
     resultField: 'verdict',
   },
+  acceptance: {
+    label: 'Acceptance',
+    verdicts: ['ALL-MET', 'GAPS', 'NOTHING-TO-COMPARE'],
+    hasDetail: true,
+    resultField: 'verdict',
+  },
 };
 
 // ── plan 2743: the rebase-STABLE half of a marker's identity ──────────────────────
@@ -814,7 +582,7 @@ export const MARKER_FAMILIES = {
 // patch-id (land-lib.rangePatchId — the branch's whole content-diff vs its merge-base with
 // origin/master), written as a trailing ` patch-id:<value>` token:
 //
-//   Review: PASS:sonnet-review f=6 v=4 adj=1 @ <sha> patch-id:<hex|empty>
+//   Review: PASS:claude-review f=6 v=4 adj=1 @ <sha> patch-id:<hex|empty>
 //
 // The token is OPTIONAL in the grammar — the same backward-compat trick plan 2162 used for the
 // detail group. A legacy sha-only marker still parses (patchId null) and still takes the
@@ -839,16 +607,6 @@ export function normalizeMarkerPatchId(value) {
   return PATCH_ID_VALUE_RX.test(s) ? s : null;
 }
 
-// The family's marker regex. The detail group `[^\n@]*` keeps the marker one line delimited by
-// ` @ <sha>` (upsertMarker sanitizes '@'/newlines out of the detail for the same reason). Built
-// fresh per call so the 'g' lastIndex can never leak between parses. Group order: verdict,
-// [detail], sha, [patch-id] — parseMarkerAny consumes them positionally through that same
-// `family.hasDetail` switch.
-//
-// Exported so a caller needing a PER-LINE test (record-review.mjs's recordedReviewRound, which
-// walks the session entry line by line to find the round token on the marker's own line) can
-// reuse this instead of restating the family's shape as a second hand-rolled regex that can
-// drift from MARKER_FAMILIES.
 export function markerRegExp(family) {
   const detail = family.hasDetail ? '(?::([^\\n@]*))?' : '';
   return new RegExp(
@@ -857,11 +615,6 @@ export function markerRegExp(family) {
   );
 }
 
-// Staleness-BLIND parse (plan 1528 A1): the LAST marker in `text` as { <resultField>, detail?,
-// sha } regardless of whether it matches HEAD. Feeds the mechanical re-pin (record-*.mjs repin):
-// a STALE marker whose recorded tip is patch-id-identical to HEAD is re-recordable without a
-// human; repinDecision owns that gate — this parser never decides, it only surfaces what was
-// recorded.
 export function parseMarkerAny(family, text) {
   if (!text) return null;
   let last = null;
@@ -885,99 +638,6 @@ export function parseMarkerAny(family, text) {
   return last;
 }
 
-// plan 2086: the ONE marker-status display line — shared by done-worktree.mjs's land-halt marker
-// table and record-marker.mjs's `check` command so the two can never print different text for the
-// same repo state. Pure: `marker` is a parseMarkerAny result (staleness-blind) or null (nothing
-// recorded).
-// plan 2743: `headPatchId` (optional, value or thunk) lets the row tell a genuinely stale marker
-// apart from one the read side now honors via its rebase-stable identity — without it a
-// patch-id-current marker would be labelled "STALE" in the very table a session reads to decide
-// what to do about it. Omitted ⇒ byte-identical output to before.
-// plan 3295: `seedOnlyDelta` (optional, 5th arg) is threaded straight through to
-// markerIdentityMatch — omitted (the wiki/conclusion rows never pass it) the row renders
-// byte-identical to before.
-// plan 4415: `deltaCarry` (optional, 6th arg) is the live-check carry — see markerIdentityMatch.
-export function markerStatusRow(
-  family,
-  marker,
-  headSha,
-  headPatchId = null,
-  seedOnlyDelta = null,
-  deltaCarry = null,
-) {
-  if (!marker) return `${family.label}: not recorded`;
-  const fresh = sameCommitSha(marker.sha, headSha);
-  const how = fresh
-    ? null
-    : markerIdentityMatch(
-        marker.sha,
-        marker.patchId,
-        headSha,
-        headPatchId,
-        seedOnlyDelta,
-        deltaCarry,
-      );
-  const rebasePinned = how === 'patch-id';
-  const seedOnlyPinned = how === 'seed-only';
-  const deltaCarried = how === 'delta-carry';
-  // plan 2162: surface the detail (for review, the provenance token) so a land-halt marker table
-  // and `record-marker check` show HOW the review ran, not just the verdict — this is the
-  // visibility half of ending the silent review-downgrade. A hasDetail family with no detail
-  // recorded falls back to its declarative `undeclaredDetailHint` (review sets it to
-  // REVIEW_PROVENANCE_UNDECLARED so a legacy / undeclared review marker reads as such); a family
-  // with no hint renders bare. Kept in the MARKER_FAMILIES table, NOT a hardcoded label check
-  // here, so the next hasDetail family opts in by adding the field.
-  const detail = family.hasDetail
-    ? marker.detail
-      ? ` (${marker.detail})`
-      : family.undeclaredDetailHint
-        ? ` (${family.undeclaredDetailHint})`
-        : ''
-    : '';
-  return (
-    `${family.label}: ${marker[family.resultField]}${detail} @ ${marker.sha.slice(0, 9)} — ` +
-    (fresh
-      ? 'fresh (pins HEAD)'
-      : rebasePinned
-        ? `fresh (patch-id ${marker.patchId.slice(0, 9)} pins HEAD ${headSha.slice(0, 9)} across a rebase)`
-        : seedOnlyPinned
-          ? `fresh (seed-only delta carries HEAD ${headSha.slice(0, 9)} from ${marker.sha.slice(0, 9)})`
-          : deltaCarried
-            ? `fresh (later commits pass the family delta classifier; carried from ${marker.sha.slice(0, 7)})`
-            : `STALE (HEAD is ${headSha.slice(0, 9)})`)
-  );
-}
-
-// Staleness-GUARDED parse: the last marker ONLY when its <sha> identifies the same commit as
-// `currentSha` (mutual hex-prefix match, ≥7 chars — sameCommitSha). Null when there is no marker,
-// the sha is stale (a verdict for an older tip must NOT auto-skip the land-time gate), or
-// `text`/`currentSha` is missing. The staleness guard is the whole safety story — a recorded
-// verdict counts only for the exact tip it covered.
-// plan 2743: the ONE dual-identity comparator — "does this recorded (sha, patch-id) pair still
-// describe `currentSha`?" — shared by parseMarkerCurrent (markers) and findingsRecordIsCurrent
-// (the findings sidecar, in done-worktree-lib.mjs). Those two MUST agree. Returns HOW it matched
-// — 'sha' (fast path, no git) or 'patch-id' (rebase-stable fallback) — or null when stale, so a
-// caller can tell them apart. `headPatchId` is a value or a thunk; omitted ⇒ sha-only, the
-// pre-2743 behavior.
-//
-// A MISSING `recordedSha` is not an early return (operator ruling 2026-08-03, plan 2743 grill
-// Q2): the three inline implementations this comparator replaced fell through to the patch-id
-// comparison whenever the sha check failed — including when the record carried no sha at all —
-// and an early return silently NARROWED findingsRecordIsCurrent for a sidecar written with a
-// valid patchId and no sha. `sameCommitSha` already returns false for a falsy argument, so the
-// fall-through is exactly the prior behavior with no extra guard. `currentSha` DOES still guard:
-// with no current tip there is nothing to be current WITH, and the fast path could not run at
-// all.
-// plan 3295: `seedOnlyDelta` (optional, 5th arg — value or a `(recordedSha, currentSha) =>
-// boolean` predicate) is the REVIEW-only third fallback, tried only after BOTH the sha fast path
-// and the patch-id fallback have failed — same laziness contract as `headPatchId`. It is never
-// wired into the wiki/conclusion call sites, so this stays a review opt-in, not a change to the
-// shared comparator's default behavior for any other family.
-// plan 4415: `deltaCarry` (optional, 6th arg — same value-or-predicate contract) is the
-// LIVE-CHECK-only fourth fallback, tried after sha, patch-id and seed-only all failed and answering
-// 'delta-carry'. The seed-only arm's 'seed-only' label and row wording are review vocabulary, so
-// this is its own argument rather than a reuse of the 5th; findingsRecordIsCurrent shares this
-// comparator and never passes either, so the sidecar ignores the arm.
 export function markerIdentityMatch(
   recordedSha,
   recordedPatchId,
@@ -1012,239 +672,6 @@ export function markerIdentityMatch(
   }
   return null;
 }
-
-// plan 2743 adds the rebase-stable SECOND chance, without touching the fast path: the sha
-// comparison above still decides first and still spawns no git. Only on a sha MISMATCH, and only
-// when the marker carries a patch-id, is `headPatchId` consulted — HEAD's own range patch-id,
-// passed either as a value or as a THUNK the caller memoizes. Equal ⇒ the branch's content-diff
-// vs master is byte-equivalent across the re-sha, i.e. a pure rebase: the review still covers
-// exactly this content, so the marker is CURRENT and NO re-pin commit is needed. Unequal or
-// uncomputable ⇒ stale, bit-for-bit today's behavior.
-//
-// This is the same proof repinDecision already demanded before agreeing to re-pin — the
-// difference is only that honoring it here costs nothing, where re-pinning costs a commit on
-// master. The result carries `rebasePinned: true` so a caller can tell the two apart.
-//
-// Keeping the core PURE: with `headPatchId` omitted the function is exactly as pure as before
-// (text in, no git), which is how the unit tests drive it.
-export function parseMarkerCurrent(
-  family,
-  text,
-  currentSha,
-  headPatchId = null,
-  seedOnlyDelta = null,
-  deltaCarry = null,
-) {
-  if (!text || !currentSha) return null;
-  const last = parseMarkerAny(family, text);
-  if (!last) return null;
-  const how = markerIdentityMatch(
-    last.sha,
-    last.patchId,
-    currentSha,
-    headPatchId,
-    seedOnlyDelta,
-    deltaCarry,
-  );
-  if (!how) return null;
-  if (how === 'patch-id') return { ...last, rebasePinned: true };
-  // plan 3295: seed-only carry — review only (nothing else ever passes seedOnlyDelta, so `how`
-  // can never be 'seed-only' for any other family).
-  if (how === 'seed-only') return { ...last, seedOnlyCarried: true };
-  // plans 4415/4668: delta carry for live-check and review currency.
-  if (how === 'delta-carry') return { ...last, deltaCarried: true };
-  return last;
-}
-
-// Pure: upsert a single machine marker into a handoff session entry. Strips any prior
-// machine-marker line(s) (whole line incl. its newline; anchored so a prose `**Review:**` line
-// without `@ <sha>` is never matched), appends the fresh one — idempotent, one marker, newest sha
-// wins. The detail (when the family carries one) is sanitized: an '@' (e.g. "see @anchor") or a
-// newline in it would make the written marker parse back null and wedge the land on an
-// already-recorded decision.
-// plan 2743: `patchId` (optional) writes the rebase-stable identity token after the sha. A value
-// outside rangePatchId's vocabulary is DROPPED by normalizeMarkerPatchId rather than written — a
-// marker must never carry a token its own parser reads back as null. Omitted / null ⇒ a sha-only
-// marker, exactly the legacy line. The strip regex below needs no change: its trailing `.*`
-// already swallows any token following the sha.
-export function upsertMarker(family, content, verdict, sha, detail = '', patchId = null) {
-  let tail = '';
-  if (family.hasDetail) {
-    const clean = String(detail || '')
-      .replace(/[@\r\n]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    tail = clean ? `:${clean}` : '';
-  }
-  const pid = normalizeMarkerPatchId(patchId);
-  const marker = `${family.label}: ${verdict}${tail} @ ${sha}${pid ? ` patch-id:${pid}` : ''}`;
-  const cleaned = stripMarkerLines(family, content);
-  const sep = cleaned === '' || cleaned.endsWith('\n') ? '' : '\n';
-  return `${cleaned}${sep}${marker}\n`;
-}
-
-// Review family delegates (plan 337 contract: parseReviewMarker returns the bare verdict string;
-// read via recordedReviewMarker() in the spine to auto-skip REVIEW_NEEDED — plan 2162 folded the
-// verdict+provenance read into one lookup).
-// plans 3295/4668: the review delegates expose seed-only and no-logic delta carries — a review
-// marker recorded at sha X is honored at tip Y when the X..Y delta is seed-data-only (operator
-// ruling 2026-08-19). parseWikiMarker / parseConclusionMarker (done-worktree-lib.mjs) deliberately
-// do NOT take the seed-only param, so that carry can never reach those families by accident.
-// plan 4695: parseWikiMarker alone also takes the no-logic `deltaCarry` (the review classifier);
-// the conclusion family still takes neither.
-export function parseReviewMarker(
-  text,
-  currentSha,
-  headPatchId = null,
-  seedOnlyDelta = null,
-  deltaCarry = null,
-) {
-  const m = parseMarkerCurrent(
-    MARKER_FAMILIES.review,
-    text,
-    currentSha,
-    headPatchId,
-    seedOnlyDelta,
-    deltaCarry,
-  );
-  return m ? m.verdict : null;
-}
-
-export function parseReviewMarkerAny(text) {
-  return parseMarkerAny(MARKER_FAMILIES.review, text);
-}
-
-// plan 2162: the staleness-GUARDED review marker as the full { verdict, detail, sha } object
-// (detail = the provenance token) — for surfacing HOW the review ran at land time, where
-// parseReviewMarker (bare verdict) is not enough. Null when stale/absent, same as
-// parseReviewMarker.
-export function parseReviewMarkerFull(
-  text,
-  currentSha,
-  headPatchId = null,
-  seedOnlyDelta = null,
-  deltaCarry = null,
-) {
-  return parseMarkerCurrent(
-    MARKER_FAMILIES.review,
-    text,
-    currentSha,
-    headPatchId,
-    seedOnlyDelta,
-    deltaCarry,
-  );
-}
-
-// plan 1528 A1: the patch-id gate for a mechanical marker re-pin — pure over the two range
-// patch-ids (each computed by land-lib.rangePatchId over merge-base(origin/master, tip)..tip).
-// Identical + both computable ⇒ the branch's content-vs-master diff is byte-equivalent across the
-// re-sha (a pure rebase / clean replay), so re-recording the review + wiki markers at the new tip
-// is bookkeeping, not judgment. Any other state refuses: `rework: true` marks the one arm (both
-// computable but DIFFERENT) that proves the branch content actually changed — Phase B's requeue
-// trip reads that flag; the uncomputable arms (old tip GC'd / unresolvable) refuse WITHOUT the
-// rework claim.
-//
-// plan 4338 (operator ruling R3): `catchUp` is an OPTIONAL second chance for the one arm that
-// would otherwise claim rework — a THUNK answering "is HEAD exactly the conflict-free catch-up of
-// the marker's tip with master?" (land-lib.cleanCatchUp). Called only when the range patch-ids
-// DIFFER. `true` ⇒ the difference is context only (master moved lines next to the branch's hunks),
-// nothing was authored, and the re-pin is permitted (`catchUpOnly: true` says why). Anything else —
-// no thunk, false, null, a throw — falls through to today's rework refusal unchanged.
-export function repinDecision({
-  markerSha,
-  headSha,
-  oldPatchId,
-  newPatchId,
-  catchUp = null,
-  deltaCarry = null,
-}) {
-  if (!markerSha) return { repin: false, why: 'no marker recorded' };
-  if (!headSha) return { repin: false, why: 'no HEAD sha' };
-  if (sameCommitSha(markerSha, headSha))
-    return { repin: false, why: 'marker already pins HEAD — nothing to re-pin' };
-  // plan 4668: a no-logic carry is a re-pin, never a new review round.
-  try {
-    if (deltaCarry && deltaCarry(markerSha, headSha) === true)
-      return { repin: true, noLogicCarried: true };
-  } catch {
-    /* A failed carry proof falls through to the existing identity checks. */
-  }
-  if (!oldPatchId || !newPatchId)
-    return {
-      repin: false,
-      why: 'patch-id uncomputable (recorded tip unresolvable in this checkout, or diff failed) — re-review instead',
-    };
-  if (oldPatchId !== newPatchId && typeof catchUp === 'function') {
-    let proven = false;
-    try {
-      proven = catchUp() === true;
-    } catch {
-      proven = false;
-    }
-    if (proven)
-      return {
-        repin: true,
-        catchUpOnly: true,
-        why: 'HEAD is the conflict-free catch-up of the marker tip with master — own work unchanged (plan 4338 R3)',
-      };
-  }
-  if (oldPatchId !== newPatchId)
-    return {
-      repin: false,
-      rework: true,
-      why: 'patch-ids differ — the branch content changed since the marker (rework, not a pure rebase); re-review the delta',
-    };
-  return { repin: true };
-}
-
-// Pure: upsert the review marker (plan 337, written by scripts/record-review.mjs) — the
-// review-family delegate of the generic upsertMarker above. plan 2162: `detail` carries the
-// review provenance token (buildReviewProvenance) — sanitized + one-line by upsertMarker.
-// Defaults to '' so every existing call site (and a provenance-undeclared record) still works.
-export function upsertReviewMarker(content, verdict, sha, detail = '', patchId = null) {
-  return upsertMarker(MARKER_FAMILIES.review, content, verdict, sha, detail, patchId);
-}
-
-// ── plan 2162: review PROVENANCE — HOW a recorded review ran ──────────────────────
-// Method vocabulary (REVIEW_METHODS, above the family table): sonnet-review = the full
-// /sonnet-review Workflow fan-out; code-review = the built-in Opus-xhigh fan-out; gpt-review = the
-// codex-CLI Luna-finder/Sol-adjudicator fan-out (plan 2663, the local-session default); substitute
-// = a hand-rolled agent pass (no angle fan-out, no per-location verifiers, no refute-
-// adjudication); self-read = the no-new-logic self-read tier. The detail token is `<method> [f=N
-// v=N adj=N]`.
-// Pure: build the provenance detail string from a method + optional counts. Returns '' when no
-// method is given (a provenance-undeclared record). Counts are emitted ONLY for a fan-out method
-// (REVIEW_FANOUT_METHODS) and ONLY when they are non-negative INTEGERS — a null/''/float/negative
-// count is DROPPED, never coerced to 0 (a coerced `adj=0` would falsely certify zero
-// refute-adjudications). Because parseable `f=`/`v=`/`adj=` are digits-only, dropping a
-// non-integer here keeps the written marker and any re-read in sync. The `:`/`@`/newline that
-// would break the one-line marker grammar can't occur (method is from the fixed vocabulary,
-// counts are integers), and upsertMarker sanitizes defensively anyway.
-export function buildReviewProvenance({ method, finders, verifiers, adjudicated } = {}) {
-  if (!method) return '';
-  const parts = [String(method)];
-  if (REVIEW_FANOUT_METHODS.includes(method)) {
-    const num = (v) => {
-      if (v === null || v === undefined || v === '') return null;
-      const n = Number(v);
-      return Number.isInteger(n) && n >= 0 ? n : null;
-    };
-    const f = num(finders);
-    const v = num(verifiers);
-    const a = num(adjudicated);
-    if (f !== null) parts.push(`f=${f}`);
-    if (v !== null) parts.push(`v=${v}`);
-    if (a !== null) parts.push(`adj=${a}`);
-  }
-  return parts.join(' ');
-}
-
-// ── plan 1205: review-findings record (findings-as-data land gate) ─────────────────
-// A code review that reports findings persists them as DATA (scripts/record-review.mjs
-// --findings) so the land can require each to be DISPOSITIONED before merging — closing the
-// "pre-existing, I'll skip it" escape (operator directive 2026-06-30). The record is sha-pinned
-// exactly like the `Review:` marker; a stale record (sha != HEAD) is ignored, so a re-review
-// re-collects findings against the new tip.
 
 const VALID_DISPOSITION_TYPES = new Set(['plan', 'fixed', 'wontfix', 'deferred-by-tag']);
 
@@ -1340,107 +767,6 @@ export function normalizeRounds(rounds) {
   return Number.isSafeInteger(rounds) && rounds >= 1 ? rounds : 1;
 }
 
-// Marks an identity whose duplicate prior entries disagree about their disposition. Such an
-// identity carries NOTHING forward: the finding reopens and a human dispositions it explicitly,
-// rather than this code guessing which conflicting decision was meant (plan 3545 round 9).
-const CONFLICTING_DUPLICATE = Symbol('conflicting-duplicate-disposition');
-
-// plan 2864: `rounds` is the content-distinct review-round counter
-// (docs/coord/review.md § Stopping rule) — the caller (record-review.mjs's
-// prepare()) computes it against the prior record's `rounds` and the crossSha/patch-id-rework
-// decision; this builder just stamps whatever integer it's handed, defaulting to 1 (the
-// first-record case, and every existing call site that predates this field). Not derived from
-// `prior` here — building `withoutCarry` / `withCarry` twice per record must not double-count.
-export function buildFindingsRecord(
-  verdict,
-  sha,
-  findings,
-  prior = null,
-  { carryAcrossSha = false, patchId = null, slug = null, rounds = null } = {},
-) {
-  const priorFindings = Array.isArray(prior?.findings) ? prior.findings : [];
-  const priorByKey =
-    prior && (sameCommitSha(prior.sha, sha) || carryAcrossSha)
-      ? (() => {
-          const seenByIdentity = new Map();
-          for (const f of priorFindings) {
-            if (!f || typeof f !== 'object' || Array.isArray(f)) continue;
-            const id = normalizeFindingIdentity(f);
-            if (!id) continue;
-            const key = findingKey(id.file, id.line, id.summary);
-            // Compare through the canonical validator, so an invalid value is never "a decision"
-            // and two spellings of the same decision still count as agreeing.
-            const decision = JSON.stringify(normalizeDisposition(f.disposition) ?? null);
-            const prior = seenByIdentity.get(key);
-            if (prior === undefined) seenByIdentity.set(key, decision);
-            else if (prior !== decision) seenByIdentity.set(key, CONFLICTING_DUPLICATE);
-          }
-          return new Map(
-            [...seenByIdentity]
-              .filter(([, decision]) => decision !== CONFLICTING_DUPLICATE && decision !== 'null')
-              .map(([key, decision]) => [key, JSON.parse(decision)]),
-          );
-        })()
-      : null;
-  const seen = new Set();
-  const out = [];
-  for (const [index, f] of (Array.isArray(findings) ? findings : []).entries()) {
-    const identity = normalizeFindingIdentity(f);
-    if (!identity) {
-      const { malformedFile, malformedNote } = malformedFindingEntry(f, index);
-      out.push({
-        key: null,
-        file: '',
-        line: null,
-        // Present only when the entry actually claimed a path, so a pathless placeholder keeps
-        // exactly the shape it has always had.
-        ...(malformedFile ? { malformedFile } : {}),
-        summary: `Malformed finding entry at index ${index}: ${malformedNote}`,
-        disposition: null,
-      });
-      continue;
-    }
-    const { file, line, summary } = identity;
-    const key = findingKey(file, line, summary);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    // An OMITTED disposition field carries forward the prior; an explicit one (incl. null) wins.
-    const explicit = f && typeof f === 'object' && 'disposition' in f;
-    let disposition = normalizeDisposition(f?.disposition);
-    if (disposition == null && !explicit && priorByKey?.has(key)) disposition = priorByKey.get(key);
-    const tags = normalizeFindingTags(f);
-    out.push({
-      key,
-      file,
-      line,
-      summary,
-      verdict: f?.verdict || null,
-      kind: f?.kind || null,
-      ...tags,
-      disposition,
-    });
-  }
-  // plan 2743: the sidecar carries the SAME rebase-stable identity as the marker. Without it the
-  // marker survives a pure rebase (its patch-id fallback) while the sidecar does not, and the land
-  // halts at FINDINGS_OPEN demanding a fresh review for a NITS/BUGS-FOUND branch whose findings are
-  // all dispositioned.
-  const pid = normalizeMarkerPatchId(patchId);
-  // plan 2838: the sidecar now names its OWNER. Before this it carried no branch/plan identity at
-  // all, so a whole-file replace of another session's dispositioned findings was not merely
-  // reachable through a mis-resolve — it was undetectable afterwards. With the slug stamped,
-  // sidecarOwnerConflict can refuse the write independently of how the entry was resolved.
-  // Forward-only, exactly like plan 2743's patchId: a legacy sidecar has no `slug` and is
-  // therefore un-ownable (nothing to conflict with) until its next record stamps one.
-  const owner = String(slug || '').trim();
-  const base = { sha };
-  if (pid) base.patchId = pid;
-  if (owner) base.slug = owner;
-  // plan 2864: always stamped (unlike patchId/slug, which are omitted when absent) — "first
-  // record ⇒ rounds:1" is the documented contract, not an optional extra.
-  base.rounds = normalizeRounds(rounds);
-  return { ...base, verdict, findings: out };
-}
-
 function oneLine(value, fallback) {
   const text = String(value || '')
     .trim()
@@ -1465,7 +791,15 @@ export function normalizeFindingTags(finding) {
   };
 }
 
+export function hasPlanDecision(finding) {
+  const decision = finding?.planDecision;
+  return ['planId', 'section', 'quote'].every(
+    (field) => typeof decision?.[field] === 'string' && decision[field].trim() !== '',
+  );
+}
+
 export function isMustFixFinding(finding) {
+  if (hasPlanDecision(finding)) return false;
   const verdict = finding?.verdict;
   // plan 3623 item 2: ONE partition, not two — a REFUTED/PLAUSIBLE judgment is itself the "this
   // is advisory" signal (settled, regardless of tags). Collapsing the old two-list shape means a
@@ -1501,34 +835,18 @@ export function deferredByTagDisposition(finding) {
   };
 }
 
-// plan 2838, defence in depth: may `slug` write this sidecar? A whole-file replace of someone
-// else's dispositioned findings should not be reachable AT ALL — not even when the resolver is
-// right and the operator simply passed the wrong --slug. Returns null when the write is allowed,
-// or the refusal message naming both owners. An UNOWNED (legacy, pre-2838) record allows the
-// write: its owner is genuinely unknown, and failing closed there would wedge every branch whose
-// sidecar predates this plan. Pure.
-//
-// `sidecarOwnedBy` is the same predicate as a boolean — the land-side reader
-// (done-worktree.recordedFindings) needs a silent fail-closed FILTER rather than an
-// operator-facing message, and the two must not drift.
-export function sidecarOwnedBy(record, slug) {
-  const owner = String(record?.slug || '').trim();
-  return !owner || owner === String(slug || '').trim();
-}
-
-export function sidecarOwnerConflict(prior, slug, sidecarRel) {
-  const owner = String(prior?.slug || '').trim();
-  const mine = String(slug || '').trim();
-  if (!owner || !mine || owner === mine) return null;
-  return (
-    `REFUSED — ${sidecarRel} already holds the review record for a DIFFERENT plan:\n` +
-    `  sidecar owner: ${owner}\n` +
-    `  recording as:  ${mine}\n` +
-    `Writing it would REPLACE that session's findings and their dispositions wholesale ` +
-    `(plan 2838's observed incident). Nothing was written. If the session entry this resolved ` +
-    `to is the wrong one, add a \`**Branch:** \\\`worktree-${mine}\\\`\` line to your own entry; ` +
-    `if the sidecar's owner is genuinely stale, remove it deliberately first.`
-  );
+// plan 5742 S9: an advisory finding (not must-fix) with no disposition yet gets the
+// `deferred-by-tag` disposition at write time. Moved here from record-review.mjs so the runner,
+// record-review and the review-record store share ONE copy. Pure (returns a new record).
+export function autoDispositionAdvisoryFindings(record) {
+  return {
+    ...record,
+    findings: record.findings.map((finding) =>
+      isMustFixFinding(finding) || finding.disposition
+        ? finding
+        : { ...finding, disposition: deferredByTagDisposition(finding) },
+    ),
+  };
 }
 
 // Pure: how the land gate views ONE finding — 'ok' (dispositioned, plan exists) | 'open'
@@ -1636,19 +954,6 @@ export function parseFindingsRecord(text) {
     rounds: normalizeRounds(r.rounds),
     findings: r.findings.map(findingWithCanonicalKey),
   };
-}
-
-// Apply a disposition to one finding by key. Returns { record, found }. Pure (clones).
-// disposition is normalized; pass null to re-open. `found:false` ⇒ no finding had that key.
-export function dispositionFinding(record, key, disposition) {
-  let found = false;
-  const norm = disposition == null ? null : normalizeDisposition(disposition);
-  const findings = (record?.findings || []).map((f) => {
-    if (f.key !== key) return f;
-    found = true;
-    return { ...f, disposition: norm };
-  });
-  return { record: { ...record, findings }, found };
 }
 
 // The findings sidecar lives beside the session entry — same dir, `.findings.json` in place of

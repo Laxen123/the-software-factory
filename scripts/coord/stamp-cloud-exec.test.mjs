@@ -20,7 +20,7 @@ import {
   upsertCloudReposBanner,
 } from './stamp-cloud-exec.mjs';
 import { parseCloudRepos, VALID_CLOUD_REPOS, CLOUD_REPOS } from './cloud-repos-lib.mjs';
-import { parsePlanMeta } from './queue-drain.mjs';
+import { parseDrainMeta } from './queue-drain.mjs';
 import { DEFAULT_BODY, makeIsolatedRepo } from '../test-helpers/stamp-cloud-exec-test-helpers.mjs';
 
 // ─────────────────────────── pure-function tests ───────────────────────────
@@ -558,7 +558,7 @@ test('cloud environment consumers: admission and pinned downgrade behavior for e
     }[env];
     for (const [index, lane] of ['trusted', 'full', 'browser'].entries()) {
       assert.equal(
-        parsePlanMeta('4521-Coord-test.md', body, { cloudOnly: true, lane }).exclude,
+        parseDrainMeta('4521-Coord-test.md', body, { cloudOnly: true, lane }).exclude,
         expected[index],
       );
     }
@@ -870,4 +870,143 @@ test('stamp-cloud-exec: strict grammar refuses malformed argv before writes', ()
     assert.ok(result.stderr.includes(message), `${JSON.stringify(argv)}: ${result.stderr}`);
     assert.ok(result.stderr.includes('usage:'), result.stderr);
   }
+});
+
+// ── plan 6197: the cloudExecRubric stamp (S2) and the stamp-time word-check warning (S4) ──
+
+// The verdict bullet of plan 6170 that the drain's word check matched (plans-ref 2f81e554d95)
+// and the reworded one that cleared it (02dde12ca2d).
+const OLD_6170 =
+  "- **cloudExec: true.** Code, fixture tests, one seed correction and a sweep over stored data. The live `find-social-pages.py --ids item-1497` run needs the operator's logged-in chrome-fb profile or a paid Apify read; it is carved out of acceptance for plan 6153 or the next logged-in pass.";
+const NEW_6170 =
+  '- **cloudExec: true.** Code, fixture tests, one seed correction and a sweep over stored data. The live `find-social-pages.py --ids item-1497` run needs the chrome-fb Facebook profile or a paid Apify read; it is carved out of acceptance for plan 6153 or the next logged-in pass.';
+const OPERATOR_GATE_LINE = 'The work is account-gated until the export arrives.';
+const withLine = (line, fm = '') =>
+  DEFAULT_BODY.replace('seedWrite: false', `seedWrite: false${fm}`).replace(
+    'Body.',
+    `## Spec-pass verdict\n\n${line}`,
+  );
+
+test('6197: a false stamp with --rubric 6-yes writes cloudExecRubric: [6-yes]', () => {
+  const { axis } = buildCloudExecAxis('false', { reason: '#6: a yes', rubric: '6-yes' });
+  const out = axis.mutateBody(DEFAULT_BODY);
+  assert.match(out, /^cloudExecRubric: \[6-yes\]$/m);
+  assert.match(out, /^cloudExec: false$/m);
+  const multi = buildCloudExecAxis('false', { reason: 'x', rubric: '#6-yes, 5' }).axis;
+  assert.match(multi.mutateBody(DEFAULT_BODY), /^cloudExecRubric: \[6-yes, 5\]$/m);
+});
+
+test('6197: an unknown --rubric value, a bare 6, an empty list and --rubric on a true stamp are refused', () => {
+  assert.throws(
+    () => buildCloudExecAxis('false', { reason: 'x', rubric: '9' }),
+    /unknown cloudExec rubric value `9`/,
+  );
+  assert.throws(
+    () => buildCloudExecAxis('false', { reason: 'x', rubric: '6' }),
+    /unknown cloudExec rubric value `6`/,
+  );
+  assert.throws(
+    () => buildCloudExecAxis('false', { reason: 'x', rubric: ' , ' }),
+    /REQUIRES at least one value/,
+  );
+  assert.throws(
+    () => buildCloudExecAxis('true', { rubric: '6-yes' }),
+    /--rubric is only legal alongside a `false` stamp/,
+  );
+});
+
+test('6197: a later true stamp removes cloudExecRubric; a false restamp without --rubric keeps it', () => {
+  const stamped = buildCloudExecAxis('false', { reason: 'x', rubric: '6-yes' }).axis.mutateBody(
+    DEFAULT_BODY,
+  );
+  const t = buildCloudExecAxis('true').axis.mutateBody(stamped);
+  assert.doesNotMatch(t, /cloudExecRubric/);
+  assert.match(t, /^cloudExec: true$/m);
+  const f = buildCloudExecAxis('false', { reason: 'new reason' }).axis.mutateBody(stamped);
+  assert.match(f, /^cloudExecRubric: \[6-yes\]$/m);
+  assert.match(f, /cloudExec: false\*\* — new reason/);
+});
+
+test('6197: stamp-cloud-exec CLI: false --rubric 6-yes writes the key, true removes it and prints the word-check warning, an unknown value exits 2', () => {
+  const repo = makeIsolatedRepo({ body: withLine(OPERATOR_GATE_LINE) });
+  const path = 'origin/master:docs/superpowers/plans/ready/1000-Other-foo.md';
+  try {
+    let res = runStamp(
+      repo.dir,
+      ['1000', 'false', '--reason', '#6: a yes', '--rubric', 'nope'],
+      repo.stampCloudExec,
+    );
+    assert.equal(res.code, 2, `${res.stdout}${res.stderr}`);
+    res = runStamp(
+      repo.dir,
+      ['1000', 'false', '--reason', '#6: a yes', '--rubric', '6-yes'],
+      repo.stampCloudExec,
+    );
+    assert.equal(res.code, 0, `${res.stdout}${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.match(repo.g('show', path), /^cloudExecRubric: \[6-yes\]$/m);
+    res = runStamp(repo.dir, ['1000', 'true'], repo.stampCloudExec);
+    assert.equal(res.code, 0, `${res.stdout}${res.stderr}`);
+    assert.match(res.stderr, /drain's word check will still exclude this plan/);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.doesNotMatch(repo.g('show', path), /cloudExecRubric/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('7011: a true stamp warns on the old 6170 sentence for loop: hitl and still stamps', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const { axis } = buildCloudExecAxis('true');
+  const body = withLine(OLD_6170, '\nloop: hitl');
+  assert.doesNotThrow(() => axis.preflight(body));
+  assert.equal(warn.mock.callCount(), 1);
+  const msg = warn.mock.calls[0].arguments[0];
+  assert.match(msg, /WARNING — stamped cloudExec: true, but the drain's word check/);
+  assert.match(msg, /operator-interactive matched "operator's logged-in"/);
+  assert.ok(msg.includes(OLD_6170), 'the warning quotes the matched line');
+  assert.match(axis.mutateBody(body), /^cloudExec: true$/m);
+});
+
+test('7011: a true stamp still warns and names the line for a gate-reader match', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const { axis } = buildCloudExecAxis('true');
+  axis.preflight(withLine(OPERATOR_GATE_LINE));
+  assert.equal(warn.mock.callCount(), 1);
+  assert.ok(
+    warn.mock.calls[0].arguments[0].includes(
+      `operator-gated matched "account-gated" in: ${OPERATOR_GATE_LINE}`,
+    ),
+  );
+});
+
+test('7011: no warning for browser prose cleared by the stamp, reworded prose, operatorGated: false, or frontmatter only', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const { axis } = buildCloudExecAxis('true');
+  axis.preflight(withLine(OLD_6170));
+  axis.preflight(withLine(NEW_6170, '\nloop: hitl'));
+  axis.preflight(withLine(OLD_6170, '\nloop: hitl\noperatorGated: false'));
+  axis.preflight(
+    withLine('Code and fixture tests.', '\nloop: hitl').replace(
+      'summary: Test plan for stamp-cloud-exec',
+      "summary: needs the operator's logged-in chrome",
+    ),
+  );
+  assert.equal(warn.mock.callCount(), 0);
+});
+
+test('6197 review 2: a false restamp without --rubric prints a NOTE naming the kept list', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const stamped = buildCloudExecAxis('false', { reason: 'x', rubric: '6-yes' }).axis.mutateBody(
+    DEFAULT_BODY,
+  );
+  buildCloudExecAxis('false', { reason: '#3: a key' }).axis.preflight(stamped);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(
+    warn.mock.calls[0].arguments[0],
+    /NOTE — kept the existing cloudExecRubric: \[6-yes\]/,
+  );
+  buildCloudExecAxis('false', { reason: '#3: a key', rubric: '3' }).axis.preflight(stamped);
+  buildCloudExecAxis('false', { reason: '#3: a key' }).axis.preflight(DEFAULT_BODY);
+  assert.equal(warn.mock.callCount(), 1);
 });

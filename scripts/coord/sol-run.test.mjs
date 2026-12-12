@@ -1017,3 +1017,35 @@ test('--cloud forces danger-full-access and refuses --sandbox and --fake-child i
     'danger-full-access',
   );
 });
+
+test('the spawned child cannot see parent API keys', async () => {
+  const f = fixture(`
+    import { writeSync } from 'node:fs';
+    writeSync(1, JSON.stringify({
+      codex: process.env.CODEX_API_KEY ?? null,
+      openai: process.env.OPENAI_API_KEY ?? null,
+      batch: process.env.OPENAI_BATCH_API_KEY,
+    }) + '\\n');
+  `);
+  try {
+    const result = await invoke(f, [], {
+      CODEX_API_KEY: 'fake-codex-key',
+      OPENAI_API_KEY: 'fake-openai-key',
+      OPENAI_BATCH_API_KEY: 'fake-batch-key',
+    });
+    assert.equal(result.code, 0, result.stderr);
+    const log = readFileSync(f.log, 'utf8');
+    assert.ok(
+      log.includes(
+        JSON.stringify({
+          codex: null,
+          openai: null,
+          batch: 'fake-batch-key',
+        }),
+      ),
+      log,
+    );
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});

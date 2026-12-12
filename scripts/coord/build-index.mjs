@@ -227,27 +227,8 @@ export function collectSpecs({
   return { specs, warnings };
 }
 
-// ─── In-process, mainDir-parameterised INDEX maintenance (plan 926) ──────────
-// main() below regenerates THIS checkout's docs/INDEX.md off the module-level
-// REPO_ROOT, by spawning a process. These three helpers do the same work for an
-// ARBITRARY mainDir, IN-PROCESS (no spawned `node build-index.mjs` child) — so a
-// caller that must regenerate + stage docs/INDEX.md inside ONE commit (move-plan,
-// claim-plan) closes the wide clobber window a child-process spawn opens. ROOT
-// CAUSE (plan 924/926): between a spawned build-index's writeFileSync and the
-// caller's pathspec commit there is a full process lifetime, during which a
-// PARALLEL coord process on the shared main checkout can forcibly overwrite the
-// working-tree docs/INDEX.md (a sibling coordWrite rollback's `git restore`, a
-// sibling build-index's writeFileSync, a sibling move-plan rollback's `git
-// checkout`) — so the pathspec commit (which re-reads the WORKING TREE) captures a
-// STALE INDEX (the moved file is in its new folder but its bullet stayed in the
-// old). In-process regen shrinks that window to consecutive synchronous git calls.
-
-// Regenerate mainDir's docs/INDEX.md text (both generated regions) from its tracked
-// plan/spec set — the in-process equivalent of `build-index --print` for ANY checkout.
-// Reads the set straight from mainDir's git index via collectPlans/collectSpecs' IO
-// seams, and coord.config.json from mainDir (NOT the module REPO_ROOT, which is this
-// file's own checkout and can differ from the main checkout when imported from a linked
-// worktree). Returns the full regenerated INDEX text.
+// Regenerate the stored SPECS region from the supplied checkout or tree.
+// push-master uses the same regeneration on the tip of each publish attempt.
 export function regenerateIndex(mainDir, { io = currentPlanIo(mainDir) } = {}) {
   return regenerateIndexContent(io);
 }
@@ -286,19 +267,22 @@ export function regenerateIndexContent(io, { config } = {}) {
     readFile,
     loadConfig: () => cfg,
   });
-  // plan 1945 (sonnet-review finding): this in-process regen (claim-plan.mjs,
-  // move-plan.mjs, stamp-lib.mjs all call it, alongside indexIsCurrent
-  // below) used to silently omit a bad-filename ACTIVE plan just like the pre-1945
-  // CLI did. Not thrown here — these callers run for an UNRELATED plan's write, and
-  // throwing would crash that write over a stray file elsewhere in the tree (the
-  // exact over-broad failure the CLI's own --check-only scope avoids, see main()).
-  // The pre-push `build-index --check` (lint-plan-index.mjs, unconditional on every
-  // push) is what actually blocks a push until the file is renamed; this is a loud
-  // diagnostic for whoever is watching this process's stderr in the meantime.
+  // Report malformed plan filenames without interrupting a push-master spec publish.
+  // The CLI's --check mode reports them as errors and returns a failing status.
   for (const e of errors) console.error(`build-index: ERROR ${e}`);
   const { specs } = collectSpecs({ lsFiles: () => specPaths, readFile });
   const current = readFile(INDEX_REL);
   return staticPlanIndex(spliceSpecsBlock(current, renderSpecsBlock(specs)));
+}
+
+export function isSpecPath(rel) {
+  return rel.startsWith(SPECS_PREFIX) && rel.endsWith('.md');
+}
+
+export function refreshedIndexText(io) {
+  if (!io.exists(INDEX_REL)) return null;
+  const next = regenerateIndexContent(io);
+  return next === io.read(INDEX_REL) ? null : next;
 }
 
 // Full ephemeral view, including the historical ledger's sole surviving rows.

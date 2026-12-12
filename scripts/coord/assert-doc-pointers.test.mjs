@@ -14,6 +14,7 @@
 // Each has a test below; they were not hypothetical — every one was a real hit on the first
 // full-corpus run.
 import { test } from 'node:test';
+import { EPIC_FOLDER } from './epic-file.mjs';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -31,6 +32,7 @@ import {
   lintDocument,
   listCorpus,
   main,
+  makeSectionChecker,
   normalizeToken,
   placeholdersToGlobs,
   readGrandfather,
@@ -102,6 +104,24 @@ test('listCorpus filters whatever the file lister hands it', () => {
     'wiki/hot.md',
   ]);
   assert.deepEqual(files, ['docs/runbooks/a.md', 'wiki/hot.md']);
+});
+
+test('plan 7000: corpus and reference lint keep epics inside the plans folder', () => {
+  const slug = `${EPIC_FOLDER}/alpha.md`;
+  const plan = 'docs/superpowers/plans/ready/x.md';
+  assert.deepEqual(
+    listCorpus('/nowhere', () => [slug, plan]),
+    [slug],
+  );
+  const missing = `${EPIC_FOLDER}/missing.md`;
+  const { findings } = lintDocument('docs/x.md', {
+    text: [missing, plan].map((path) => `\`${path}\``).join('\n'),
+    resolvePath: allMissing,
+  });
+  assert.deepEqual(
+    findings.map((finding) => finding.path),
+    [missing],
+  );
 });
 
 // ── the token contract: anchor + extension ───────────────────────────────────────
@@ -611,4 +631,227 @@ test('an unknown flag is a caller bug (exit 2), never a silent clean pass', () =
 test('the corpus config is data a future row can extend', () => {
   assert.ok(CORPUS.includePrefixes.includes('docs/'));
   assert.ok(CORPUS.excludePrefixes.includes('docs/superpowers/plans/'));
+});
+
+const sourceDoc = 'docs/runbooks/source.md';
+const targetDoc = 'docs/runbooks/target.md';
+const sectionProject = { GRANDFATHER_FILE: 'snapshot.txt', sectionTargets: () => ['4.0'] };
+
+test('shared section checker counts hidden pointers and preserves the lines of duplicate stale rows', () => {
+  const reads = [];
+  const checker = makeSectionChecker({
+    readTarget(path) {
+      reads.push(path);
+      return path === targetDoc ? '# Current title' : null;
+    },
+    stepNames: () => ['4.0'],
+    snapshotText: [
+      '# Frozen snapshot',
+      `${sourceDoc} ${targetDoc}#old-title`,
+      `${sourceDoc} ${targetDoc}#current-title`,
+      '',
+      `${sourceDoc} ${targetDoc}#current-title note`,
+      `docs/other.md ${targetDoc}#different`,
+    ].join('\n'),
+    snapshotFile: 'snapshot.txt',
+  });
+  const pointer = { doc: sourceDoc, line: 1, path: targetDoc, name: 'Old title' };
+  assert.deepEqual(checker.check(pointer), { status: 'grandfathered' });
+  assert.deepEqual(checker.check({ ...pointer, line: 2 }), { status: 'grandfathered' });
+  assert.deepEqual(checker.check({ ...pointer, name: 'Current title' }), { status: 'landing' });
+  assert.deepEqual(checker.check({ ...pointer, name: '4.0' }), { status: 'landing' });
+  assert.deepEqual(checker.check({ ...pointer, path: 'docs/absent.md' }), {
+    status: 'missing-file',
+  });
+  assert.equal(checker.hiddenCount, 2);
+  assert.deepEqual(reads, [targetDoc, 'docs/absent.md']);
+  assert.deepEqual(
+    checker.stale(sourceDoc),
+    [3, 5].map((line) => ({
+      doc: 'snapshot.txt',
+      line,
+      kind: 'stale-snapshot',
+      message: `section snapshot row hides no finding: ${sourceDoc} ${targetDoc}#current-title`,
+    })),
+  );
+});
+
+function runSectionLint(root, source, target, options = {}, argv = ['--json']) {
+  const docs = { [sourceDoc]: source, [targetDoc]: target };
+  const lines = [];
+  const errors = [];
+  const { log, error } = console;
+  console.log = (line) => lines.push(line);
+  console.error = (line) => errors.push(line);
+  try {
+    const code = main(argv, {
+      root,
+      files: options.files ?? [sourceDoc],
+      readDoc: (path) => docs[path] ?? null,
+      makeResolver: () => ({ resolvePath: allOk, gitAvailable: true }),
+      sectionProject: options.sectionProject,
+    });
+    return { code, errors, payload: lines.length ? JSON.parse(lines.join('\n')) : null };
+  } finally {
+    console.log = log;
+    console.error = error;
+  }
+}
+
+test('a renamed heading reports one section finding with the source line and resolved path', () => {
+  withFixture(({ root }) => {
+    const { code, payload } = runSectionLint(root, '\nSee `target.md` § Old title', '# New title');
+    assert.equal(code, 0);
+    assert.deepEqual(payload.findings, [
+      {
+        doc: sourceDoc,
+        line: 2,
+        kind: 'section',
+        path: targetDoc,
+        name: 'Old title',
+        message: `section does not exist: ${targetDoc} § Old title`,
+      },
+    ]);
+  });
+});
+
+test('bold leads, shortened headings, folded case and unnumbered heading names resolve', () => {
+  withFixture(({ root }) => {
+    const source = [
+      '`target.md` §§ **First instruction**, then proceed',
+      '`target.md` § The glossary kept near the end',
+      '`target.md` § `Sweep body content`',
+      '`target.md` § Batch sweep',
+    ].join('\n');
+    const target = [
+      '- **First instruction** Follow these steps.',
+      '## The glossary — definitions used here',
+      '## Sweep body CONTENT',
+      '### 3. Batch sweep',
+    ].join('\n');
+    assert.deepEqual(runSectionLint(root, source, target).payload.findings, []);
+  });
+});
+
+test('step numbers and their run-on forms can resolve through the optional seam', () => {
+  withFixture(({ root }) => {
+    const source = '`target.md` § 4.0\n`target.md` § 4.0 step 2';
+    const withoutSeam = runSectionLint(root, source, '# Summary');
+    assert.deepEqual(
+      withoutSeam.payload.findings.map(({ name }) => name),
+      ['4.0', '4.0 step 2'],
+    );
+    assert.deepEqual(
+      runSectionLint(root, source, '# Summary', { sectionProject }).payload.findings,
+      [],
+    );
+  });
+});
+
+test('similar step numbers, one-word bold leads and inline code do not absorb misses', () => {
+  withFixture(({ root }) => {
+    const names = ['4.0', '4.0d extra', '6.9.99', 'Run order', 'the rubric'];
+    const source = names.map((name) => `\`target.md\` § ${name}`).join('\n');
+    const target = '**Run**\n### The `x/` gate on a `y` stamp (plan 1)';
+    const seam = { sectionTargets: () => ['4.0d', '4', '6.9'] };
+    const { payload } = runSectionLint(root, source, target, { sectionProject: seam });
+    assert.deepEqual(
+      payload.findings.map(({ name }) => name),
+      ['4.0', '6.9.99', 'Run order', 'the rubric'],
+    );
+    const shorter = { sectionTargets: () => ['4'] };
+    const { payload: parentOnly } = runSectionLint(root, '`target.md` § 4.0d', '', {
+      sectionProject: shorter,
+    });
+    assert.deepEqual(
+      parentOnly.findings.map(({ name }) => name),
+      ['4.0d'],
+    );
+  });
+});
+
+test('waived section pointers do not report findings', () => {
+  withFixture(({ root }) => {
+    const source = [
+      '`target.md` § Old title <!-- doc-pointer-ok: historical -->',
+      '<!-- doc-pointer-ok-section: historical -->',
+      '`target.md` § Another old title',
+    ].join('\n');
+    assert.deepEqual(runSectionLint(root, source, '# Current title').payload.findings, []);
+  });
+});
+
+test('the section snapshot hides a miss, prints a note and leaves the file count alone', () => {
+  withFixture(({ root, write }) => {
+    const source = '`target.md` § Old title';
+    const target = '# Current title';
+    const options = { sectionProject };
+    write(sectionProject.GRANDFATHER_FILE, `# History\n${sourceDoc} ${targetDoc}#old-title\n`);
+    const { code, errors } = runSectionLint(root, source, target, options, ['--check']);
+    assert.equal(code, 0);
+    assert.deepEqual(errors, [
+      'assert-doc-pointers: NOTE — 1 section pointers hidden by snapshot.txt',
+    ]);
+    assert.deepEqual(runSectionLint(root, source, target, options).payload, {
+      findings: [],
+      grandfathered: 0,
+      docs: 1,
+    });
+    const full = runSectionLint(root, source, target, options, [
+      '--json',
+      '--no-grandfather',
+      '--check',
+    ]);
+    assert.equal(full.code, 1);
+    assert.deepEqual(
+      full.payload.findings.map(({ kind }) => kind),
+      ['section'],
+    );
+  });
+});
+
+test('a snapshot row whose pointer now lands is stale only when its document is linted', () => {
+  withFixture(({ root, write }) => {
+    write(
+      sectionProject.GRANDFATHER_FILE,
+      [
+        '# History',
+        '',
+        `${sourceDoc} ${targetDoc}#old-title`,
+        `docs/unnamed.md ${targetDoc}#gone`,
+      ].join('\n'),
+    );
+    const { payload } = runSectionLint(root, '`target.md` § Old title', '# Old title', {
+      sectionProject,
+    });
+    assert.deepEqual(payload.findings, [
+      {
+        doc: sectionProject.GRANDFATHER_FILE,
+        line: 3,
+        kind: 'stale-snapshot',
+        message: `section snapshot row hides no finding: ${sourceDoc} ${targetDoc}#old-title`,
+      },
+    ]);
+  });
+});
+
+test('a scoped section check reads targets but does not lint pointers in unnamed documents', () => {
+  withFixture(({ root }) => {
+    const options = { files: [sourceDoc, targetDoc] };
+    const source = '`target.md` § Current title';
+    const target = '# Current title\n`source.md` § Gone';
+    assert.deepEqual(
+      runSectionLint(root, source, target, options, ['--json', sourceDoc]).payload.findings,
+      [],
+    );
+    assert.deepEqual(
+      runSectionLint(root, source, target, options).payload.findings.map(({ doc }) => doc),
+      [targetDoc],
+    );
+  });
+});
+
+test('runbook history is outside the shared pointer lint corpus', () => {
+  assert.equal(isCorpusFile('docs/runbooks/history/example.md'), false);
+  assert.equal(isCorpusFile('docs/runbooks/claude-md-history.md'), false);
 });

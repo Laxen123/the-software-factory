@@ -17,13 +17,10 @@ import { currentPlanIo } from './plan-reader-io.mjs';
 import { basename } from 'node:path';
 import { asIo } from './tree-io.mjs';
 import { canonicalExecLane } from './exec-model-default-lib.mjs';
-import {
-  findStageFolderViolations,
-  findInheritedPremisesViolations,
-  STAGE_FOLDER_SCOPE,
-} from './lint-plan-index.mjs';
+import { findStageFolderViolations, STAGE_FOLDER_SCOPE } from './lint-plan-index.mjs';
 import { findBlockedByInActiveFolder, LIVE_BLOCKED_FOLDERS } from './lint-stale-blocked.mjs';
 import { makeArchiveIsShipped } from './blocked-by-lib.mjs';
+import { residencyBlockers } from './plan-record.mjs';
 import {
   dropBlockedBy,
   findStageStatusProseViolations as findStageStatusProseViolationsImpl,
@@ -47,6 +44,8 @@ import {
   priorityStampProblem,
   priorityStampFixHint,
   readPriorityTier,
+  isValidPriorityValue,
+  PRIORITY_VALUES,
   PLAN_PATH_RX,
 } from './build-index-lib.mjs';
 
@@ -391,10 +390,6 @@ function evaluateEntry(entry, { allowLiveBlockedBy, corpusView, derivedStatus })
     out.push({ kind: 'stage-folder', detail: v.trim() });
   }
 
-  for (const v of findInheritedPremisesViolations(one)) {
-    out.push({ kind: 'inherited-premises', detail: v.trim() });
-  }
-
   // Legacy Status contract only. In the active store, lifecycle is structured and
   // the retained prose is historical; validating it would police a generated view.
   for (const v of derivedStatus ? [] : findStageStatusProseViolations(one)) {
@@ -442,6 +437,35 @@ function evaluateEntry(entry, { allowLiveBlockedBy, corpusView, derivedStatus })
     });
   }
 
+  // plan 6874 — the VALUE itself: a `priority:` outside high|medium|low (a mint with
+  // `priority: normal` went through because readPriorityTier turns it into medium). Same kind
+  // as the stamp problems above so assertTouched's inheritance filter forgives a value a plan
+  // already carried unchanged at HEAD.
+  const rawPriority = readFrontmatterScalar(entry.content, 'priority');
+  if (!isValidPriorityValue(rawPriority)) {
+    out.push({
+      kind: 'priority-stamp',
+      problem: 'illegal-priority-value',
+      detail:
+        `${entry.basename}: illegal-priority-value — \`priority: ${rawPriority}\` is not one of ` +
+        `${PRIORITY_VALUES.join('|')} (an absent key means medium). Write one of those values.`,
+    });
+  }
+
+  // (4) plan 5730 — residency: what must keep holding for the plan to STAY in its folder
+  // (ready/: a parseable cost banner and a cleared spec-review stamp), from the typed record's
+  // residencyBlockers. One violation per blocker `code`, so violationKeys can tell a write that
+  // clears one of the two from one that changes nothing. assertTouched judges it regression-only.
+  for (const b of residencyBlockers(entry.content, entry.folder, {
+    basename: entry.basename,
+    costBannerIntro:
+      `${entry.basename}: board-write-gate residency — a ready/ plan must keep a parseable ` +
+      `💰 Cost forecast banner (the drain reads it).`,
+    specReviewIntro: 'board-write-gate residency — a ready/ plan must keep its spec-review stamp:',
+  })) {
+    out.push({ kind: 'residency', code: b.code, detail: b.message });
+  }
+
   return out;
 }
 
@@ -452,7 +476,17 @@ function evaluateEntry(entry, { allowLiveBlockedBy, corpusView, derivedStatus })
  * finding per kind per entry).
  */
 export function violationKeys(violations) {
-  return new Set((violations || []).map((v) => v.kind));
+  // A `residency` violation also carries its blocker `code` (plan 5730): the kind reports up to
+  // two findings per entry, so the code keeps each one its own identity.
+  // A `priority-stamp` violation carries its `problem` (plan 6874 r1): unbacked-high and
+  // illegal-priority-value must not collapse into one key, or swapping one for the other
+  // while fixing a different violation would read as a strict improvement.
+  return new Set(
+    (violations || []).map((v) => {
+      const sub = v.code ?? v.problem;
+      return sub ? `${v.kind}:${sub}` : v.kind;
+    }),
+  );
 }
 
 /**
@@ -580,6 +614,25 @@ function assertTouched(io, touched, { tool, allowLiveBlockedBy, corpus = null })
       preViolations = preViolations.filter((v) => !isInherited(v));
       if (!post.length) continue;
     }
+    // plan 5730 — residency judges ONLY an in-place edit of a plan that already sat at this
+    // same path at HEAD ("staying in ready/"). A write that creates a plan file or moves one
+    // INTO the folder is lane ENTRY, which plan-record's admissionBlockers already judges
+    // (move-plan, stamp-lib's --move, next-plan-id --ready); judging it here too would be a
+    // duplicate. For an in-place edit it is REGRESSION-ONLY: a code the plan already carried at
+    // HEAD is grandfathered (the lints and the drain report it) and dropped from both sides,
+    // like an inherited priority stamp above; only a code the write INTRODUCES is refused. A
+    // code the write clears stays on the pre side, so clearing it counts as a strict improvement.
+    const stays = pre !== null && pre.path === entry.path;
+    const preResidency = new Set(
+      preViolations.filter((v) => v.kind === 'residency').map((v) => v.code),
+    );
+    const postResidency = new Set(post.filter((v) => v.kind === 'residency').map((v) => v.code));
+    const unjudged = (codes) => (v) => v.kind === 'residency' && (!stays || codes.has(v.code));
+    if (postResidency.size || (!stays && preResidency.size)) {
+      post = post.filter((v) => !unjudged(preResidency)(v));
+      preViolations = preViolations.filter((v) => !unjudged(postResidency)(v));
+      if (!post.length) continue;
+    }
     if (isStrictImprovement(violationKeys(preViolations), violationKeys(post))) {
       admitted.push(...post);
       continue;
@@ -606,6 +659,7 @@ function assertTouched(io, touched, { tool, allowLiveBlockedBy, corpus = null })
     '    stage/folder    → route it out:      node scripts/move-plan.mjs <id> ready|<waiting-state>',
     '    live Blocked-by → move, do not edit: node scripts/move-plan.mjs <id> waiting-blocked',
     '    Status prose    → stamp wins, edit the line: node scripts/edit-plan.mjs <id> --find … --replace …',
+    '    residency       → keep the ready/ banner and spec-review stamp, or route it out: node scripts/move-plan.mjs <id> <waiting-state>',
     '',
     '  Stacked violations are NOT a deadlock (plan 2892): a write that clears at least one',
     '  of them and adds none is admitted even while the others remain, so you can fix them',

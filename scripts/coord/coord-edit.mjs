@@ -56,6 +56,9 @@ import { BATCHES_DIR_REL } from './batch-paths.mjs';
 // plan 4071 T2: assertCoordPathInCone's `excludes` is caller-injected (coord.config.json's
 // `coordCheckoutExcludedTopLevel`), resolved here from `mainDir`.
 import { loadCoordConfig } from './coord-config.mjs';
+import { runPublishChecks } from './publish-checks.mjs';
+import { PLAN_PATH_RX } from './build-index-lib.mjs';
+import { lifecycleFieldChanges, lifecycleFieldRefusal } from './plan-record.mjs';
 
 // Arg surface (via the shared coord-git parseFlags, plan 1769): --paths consumes EVERY
 // following non-flag token (so multiple paths work), --message takes one value, --dry is a
@@ -259,6 +262,44 @@ function syncMainAfterLand(mainDir, { changes, changed, inHead }, env) {
   }
 }
 
+// plan 5730: a hand edit of a plan file may not change a lifecycle stamp — each one has an owning
+// stamp tool (plan-record's LIFECYCLE_STAMP_OWNERS). Judged per edited plan file HEAD carries and
+// the edit keeps (a delete is not a stamp edit). coord-edit has no override flag, so the refusal
+// has none: the caller runs the named tool. Throws LIFECYCLE_FIELD before anything publishes.
+// Defence in depth only: since the plans store owns plan records (generated plan files are
+// untracked on master), assertCarveout refuses a real plan path before this runs, so on today's
+// layout it fires only for a tracked plan file (legacy layout, or a fixture repo).
+function assertNoLifecycleChange(mainDir, edit, env) {
+  const lines = [];
+  for (const f of edit.inHead) {
+    if (!PLAN_PATH_RX.test(f) || edit.changes[f] == null) continue;
+    const before = String(git(mainDir, ['show', `${edit.base}:${f}`], { env }));
+    const changes = lifecycleFieldChanges(before, edit.changes[f].toString('utf8'));
+    if (changes.length)
+      lines.push(lifecycleFieldRefusal('coord-edit', changes, { override: false }));
+  }
+  if (!lines.length) return;
+  const e = new Error(lines.join('\n'));
+  e.code = 'LIFECYCLE_FIELD';
+  throw e;
+}
+
+// Plan 7369: the push table's publish checks judge the bytes about to land, before the publish.
+// A refusal throws PUBLISH_CHECK with the lines the check printed already on the log; nothing
+// has been pushed. Shared by coordEdit() and the --dry branch.
+function assertPublishChecks(mainDir, changed, { _checks, log, captured }) {
+  const { refused } = _checks({ dir: mainDir, paths: changed, log, captured });
+  if (!refused.length) return;
+  const e = new Error(
+    `coord-edit: NOT landed: the ${refused.map((r) => r.name).join(', ')} check refused ` +
+      `[${changed.join(', ')}]. Its lines above name each file, line and fix; fix them in the ` +
+      'main checkout and re-run. Nothing was pushed.',
+  );
+  e.code = 'PUBLISH_CHECK';
+  e.checks = refused;
+  throw e;
+}
+
 // Read the hand-edit from $MAIN's working tree and publish it with publishToMaster. Kill-safe by
 // construction: $MAIN is never written before the publish succeeds (the publish touches no working
 // tree, index or lock), so a kill mid-land leaves the edit intact on disk and a re-run re-reads
@@ -268,7 +309,15 @@ function syncMainAfterLand(mainDir, { changes, changed, inHead }, env) {
 // `_git` is a test seam threaded only into the publish (fetch / push / object writes).
 export function coordEdit(
   mainDir,
-  { relPaths, message, tool = 'coord-edit', attempts = PUBLISH_ATTEMPTS, _git = git },
+  {
+    relPaths,
+    message,
+    tool = 'coord-edit',
+    attempts = PUBLISH_ATTEMPTS,
+    _git = git,
+    _checks = runPublishChecks,
+    log = console.error,
+  },
 ) {
   if (!relPaths?.length) throw new Error('coordEdit: relPaths required');
   if (typeof message !== 'string' || !message.trim())
@@ -282,8 +331,10 @@ export function coordEdit(
     e.code = 'NO_CHANGES';
     throw e;
   }
+  assertNoLifecycleChange(mainDir, edit, env);
   const { coordCheckoutExcludedTopLevel: coneExcludes } = loadCoordConfig(mainDir);
   for (const rel of edit.changed) assertCoordPathInCone(rel, { tool, excludes: coneExcludes });
+  assertPublishChecks(mainDir, edit.changed, { _checks, log, captured: edit.changes });
   let res;
   try {
     res = publishToMaster({
@@ -358,7 +409,7 @@ export async function main() {
       }
       throw e;
     }
-    const { files, changed } = captureEdit(mainDir, paths, { env, untracked });
+    const { files, changed, changes } = captureEdit(mainDir, paths, { env, untracked });
     try {
       assertNoCorruption(mainDir, files, env);
     } catch (e) {
@@ -371,6 +422,17 @@ export async function main() {
     if (!changed.length) {
       console.error(`coord-edit: no uncommitted changes in [${paths.join(', ')}] to land`);
       return 2;
+    }
+    try {
+      assertPublishChecks(mainDir, changed, {
+        _checks: runPublishChecks,
+        log: console.error,
+        captured: changes,
+      });
+    } catch (e) {
+      if (e.code !== 'PUBLISH_CHECK') throw e;
+      console.error(`[dry] would be refused by ${e.checks.map((r) => r.name).join(', ')}`);
+      return 1;
     }
     console.log(
       `[dry] would land edits to:\n${changed
@@ -389,6 +451,14 @@ export async function main() {
     if (e.code === 'NO_CHANGES') {
       console.error(e.message);
       return 2;
+    }
+    if (e.code === 'PUBLISH_CHECK') {
+      console.error(e.message);
+      return 1;
+    }
+    if (e.code === 'LIFECYCLE_FIELD') {
+      console.error(e.message);
+      return 1;
     }
     if (e.code === 'PATCH_CONFLICT' || e.code === 'CORRUPTED_PREIMAGE') {
       console.error(e.message);

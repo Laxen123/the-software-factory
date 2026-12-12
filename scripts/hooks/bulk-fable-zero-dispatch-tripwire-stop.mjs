@@ -57,8 +57,10 @@ import { currentPlanIo, readPlanText } from '../coord/plan-reader-io.mjs';
 // repo's live `git worktree list` 2026-07-12 — every non-batch worktree
 // follows this exactly). We derive the id from the branch name, locate the
 // matching plan file (in-progress/, falling back to ready/ for a session that
-// hasn't been claim-moved yet), and read its frontmatter once per Stop event
-// (cheap: one git call + one small file read).
+// hasn't been claim-moved yet). The branch's plan id is read once per
+// transcript (one git rev-parse) and cached; the plan itself is read from the
+// plan store (raw, local refs, no fetch) only on a Stop that could warn: zero
+// dispatches and at least the inline-call threshold (plan 6928 task 6).
 //
 // KNOWN LIMITATION (documented per the plan's own escape hatch): a batch-train
 // branch (`worktree-batch-<date>-<slug>`, no leading plan-id digits) or any
@@ -95,7 +97,7 @@ import { readFrontmatterScalar, readH1, findPlanFileById } from '../coord/build-
 import { readExecModel } from '../coord/build-index-lib.mjs';
 import { canonicalExecLane } from '../coord/exec-model-default-lib.mjs';
 import { execLaneEntry } from '../coord/exec-lanes.mjs';
-import { slugFromBranch } from '../coord/redgreen-lib.mjs';
+import { planIdFromBranch } from '../coord/claim-plan-lib.mjs';
 import { loadCoordConfig } from '../coord/coord-config.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -148,21 +150,11 @@ export function isBulkShaped(text) {
   return BULK_SHAPE_TESTS.some((re) => re.test(String(text || '')));
 }
 
-// The plan id off a standard pickup-plan worktree branch (`worktree-<id>-<slug>`).
-// null for anything else (batch-train branches, master, a hand-named branch) — the
-// documented detection-limit carve-out (see file header). Composes with redgreen-lib's
-// canonical slugFromBranch (plan 1754 F4 — the redo of a reverted 1747 cleanup) rather
-// than re-deriving the `worktree-` strip itself: slugFromBranch already owns
-// `worktree-<slug>` → `<slug>` (null for anything else, including a batch-train
-// branch, which has no leading digits in its slug either — the batch-branch→null
-// behavior this function must preserve falls out of the SAME digit-prefix test below,
-// unchanged).
-export function planIdFromBranch(branch) {
-  const slug = slugFromBranch(branch);
-  if (!slug) return null;
-  const m = slug.match(/^(\d{3,})-/);
-  return m ? m[1] : null;
-}
+// The plan id off a plan execution branch (`worktree-<id>-<slug>`, `claude/drain-<id>-<slug>`);
+// null for anything else (batch-train branches, master, a hand-named branch) — the documented
+// detection-limit carve-out (see file header). One shared parser (plan 6307 review): it lives in
+// claim-plan-lib.mjs and is re-exported here for this hook's callers and tests.
+export { planIdFromBranch };
 
 // Locate `<id>-*.md` under docs/superpowers/plans/in-progress/ (the normal case for a
 // session actively executing), falling back to ready/ (a session that hasn't been
@@ -194,15 +186,14 @@ export function locatePlanFile(id, repoRoot = REPO_ROOT, readDir = readdirSync) 
 // that it's actually the session's own worktree checkout. Caching the result (F8,
 // below) makes this a ONE-TIME trust rather than a per-Stop one, which if anything
 // narrows the window, but does not remove it.
-export function detectBulkFablePlan(
-  cwd,
-  {
-    repoRoot = REPO_ROOT,
-    readDir = readdirSync,
-    readFile = (p) => readFileSync(p, 'utf8'),
-    gitBranch,
-  } = {},
-) {
+export function detectBulkFablePlan(cwd, opts = {}) {
+  const id = branchPlanId(cwd, opts);
+  return id ? detectBulkFablePlanById(id, opts) : null;
+}
+
+// The cheap half of the detection: one `git rev-parse`, then the plan id off the branch name.
+// null when the branch carries no plan id (the documented limitation) or git cannot tell.
+export function branchPlanId(cwd, { gitBranch } = {}) {
   let branch;
   try {
     branch = gitBranch
@@ -215,9 +206,38 @@ export function detectBulkFablePlan(
   } catch {
     return null; // not a git repo / detached in a way rev-parse can't resolve — can't tell, skip
   }
-  const id = planIdFromBranch(branch);
-  if (!id) return null; // not a standard single-plan worktree — documented limitation
-  const io = !gitBranch && readDir === readdirSync ? currentPlanIo(repoRoot) : null;
+  return planIdFromBranch(branch) || null; // not a standard single-plan worktree — documented limitation
+}
+
+// Plan 6928: how the tripwire opens the plan store. The tripwire reads only four record
+// fields (execModel, bulkShaped, summary, H1), so it skips the two costs that do not touch
+// them (measured 2026-11-29, n=5: 4.5 s median with neither skipped, 0.55 s with both):
+//   - `raw`: the board view only rewrites an in-progress plan's `**Status:**` body line from
+//     the claims and the landing queue (board-view.mjs boardViewIo -> renderPlanStatus), which
+//     cost 3.5 s to read; the four fields and the listed paths are the same either way.
+//   - `fetch: false`: no network fetch of master and the plans ref inside a Stop hook (about
+//     2 s here, 7 to 19 s on a loaded box per plan-store-ref.mjs fetchBothOnce, against this
+//     hook's 15 s limit); the local tracking refs are read instead, and an absent one still
+//     falls back to the remote check.
+export const PLAN_READ_OPTIONS = Object.freeze({ raw: true, fetch: false });
+
+// The expensive half: open the plan store, find `<id>-*.md` in in-progress/ or ready/, and
+// judge its lane and shape. `openPlanIo` is injectable so tests can hand in a store.
+export function detectBulkFablePlanById(
+  id,
+  {
+    repoRoot = REPO_ROOT,
+    readDir = readdirSync,
+    readFile = (p) => readFileSync(p, 'utf8'),
+    gitBranch,
+    openPlanIo,
+  } = {},
+) {
+  const io = openPlanIo
+    ? openPlanIo(repoRoot)
+    : !gitBranch && readDir === readdirSync
+      ? currentPlanIo(repoRoot, PLAN_READ_OPTIONS)
+      : null;
   const planPath = io
     ? io
         .list('docs/superpowers/plans', { recursive: true })
@@ -433,7 +453,14 @@ export function discardTallyForOtherTranscript(state, transcriptPath) {
     next = rest;
   }
   if (next.detectionTranscriptPath !== transcriptPath) {
-    const { detectionComputed, detection, detectionTranscriptPath, ...rest } = next;
+    // branchPlanId (plan 6928) is the detection's cheap half and rides the same stamp.
+    const {
+      detectionComputed,
+      detection,
+      detectionTranscriptPath,
+      branchPlanId: cachedPlanId,
+      ...rest
+    } = next;
     next = rest;
   }
   return next;
@@ -529,23 +556,42 @@ function main() {
   // session_id).
   if (transcriptPath) state = discardTallyForOtherTranscript(state, transcriptPath);
 
-  // F8 — cache branch/plan detection once per session: a git rev-parse + two
-  // readdirSync + a plan-file read/parse are otherwise identical turn-over-turn
-  // (branch + claimed plan don't change mid-session).
-  let info;
-  if (state && state.detectionComputed) {
-    info = state.detection; // may legitimately be null — a cached "not a bulk-fable plan"
-  } else {
-    info = detectBulkFablePlan(process.cwd()) || null;
+  // F8 — cache branch/plan detection once per session: a git rev-parse + a plan store
+  // read/parse are otherwise identical turn-over-turn (branch + claimed plan don't change
+  // mid-session).
+  //
+  // Plan 6928: the detection is split in two. The cheap half (the plan id off the branch,
+  // one git rev-parse) runs on the first Stop, so a branch with no plan id still caches
+  // "not a bulk-fable plan" at once. The expensive half (the plan store read, 6.7 s median
+  // on the first Stop of a plan worktree, 2026-11-29, n=7) runs only on a Stop whose counts
+  // could warn: zero dispatches and at least THRESHOLD inline calls. Every other Stop's
+  // answer is silence whatever the plan says, so the warning fires on exactly the Stops it
+  // did before.
+  let info; // undefined = plan not read yet; null = cached "not a bulk-fable plan"
+  let planId = null;
+  const markDetected = (detection) => {
+    info = detection;
     state = {
       ...(state || {}),
       detectionComputed: true,
-      detection: info,
+      detection,
       detectionTranscriptPath: transcriptPath,
     };
     stateDirty = true;
+  };
+  if (state && state.detectionComputed) {
+    info = state.detection; // may legitimately be null — a cached "not a bulk-fable plan"
+  } else if (state && typeof state.branchPlanId === 'string' && state.branchPlanId) {
+    planId = state.branchPlanId;
+  } else {
+    planId = branchPlanId(process.cwd());
+    if (!planId) markDetected(null);
+    else {
+      state = { ...(state || {}), branchPlanId: planId, detectionTranscriptPath: transcriptPath };
+      stateDirty = true;
+    }
   }
-  if (!info) return flush();
+  if (info === null) return flush();
 
   // F9: no existsSync guard here — a nonexistent/unreadable transcript already
   // fails open via tallyToolUseCached's own null-on-read-failure below.
@@ -564,8 +610,18 @@ function main() {
     tallyTranscriptPath: transcriptPath,
   };
   stateDirty = true;
+
+  const couldWarn = counted.dispatch === 0 && counted.inline >= THRESHOLD;
+  if (couldWarn && info === undefined) {
+    try {
+      markDetected(detectBulkFablePlanById(planId) || null);
+    } catch {
+      // fail open, as before: an unreadable plan store warns nothing and is not cached
+    }
+  }
   flush(); // the one write for this Stop (detection merge + tally together)
 
+  if (!info) return; // not a bulk-fable plan, or its plan could not be read this Stop
   if (counted.dispatch > 0) return; // at least one delegation happened — doctrine satisfied
   if (counted.inline < THRESHOLD) return; // hasn't crossed the threshold yet
 

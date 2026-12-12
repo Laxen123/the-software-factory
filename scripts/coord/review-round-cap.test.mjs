@@ -22,12 +22,11 @@ import {
   fixBriefRequired,
   fixDeltaChangedLines,
   isPastCap,
-  lastEscapeExit,
   ledgerEntryIdentityKey,
   pastCapEscapeDecision,
   planIdFromSlug,
   planSlugFromBranch,
-  readConsecutiveEscapes,
+  readEscapeState,
   readLaunchCount,
   recordLaunch,
   resolveReviewTargetBranch,
@@ -39,6 +38,8 @@ import {
   validatePastCapReason,
 } from './review-round-cap.mjs';
 import { endRefOf } from './git-range.mjs';
+import { readHeartbeatRunAnchor } from './read-plan-stamps.mjs';
+import { warnBeforeReviewLaunch, reviewLaunchCapDecision } from './gpt-review.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
 const mkdtempSync = trackedMkdtempSync();
@@ -534,38 +535,38 @@ test('exitOfPastCapReason reads the sanctioned prefix and null for anything else
   assert.equal(exitOfPastCapReason(undefined), null);
 });
 
-test('readConsecutiveEscapes counts only TRAILING escapes, never non-consecutive ones', () => {
+test('readEscapeState.consecutiveEscapes counts only TRAILING escapes, never non-consecutive ones', () => {
   const repo = makeRepo();
   try {
     const branch = 'worktree-3527-SOL-cap';
-    assert.equal(readConsecutiveEscapes(repo.dir, '3527'), 0, 'empty ledger');
+    assert.equal(readEscapeState(repo.dir, '3527').consecutiveEscapes, 0, 'empty ledger');
     recordLaunch(repo.dir, '3527', { branch }); // round 1, clean
-    assert.equal(readConsecutiveEscapes(repo.dir, '3527'), 0);
+    assert.equal(readEscapeState(repo.dir, '3527').consecutiveEscapes, 0);
     recordLaunch(repo.dir, '3527', { branch, pastCapReason: 'run: first escape' }); // round 2
-    assert.equal(readConsecutiveEscapes(repo.dir, '3527'), 1);
+    assert.equal(readEscapeState(repo.dir, '3527').consecutiveEscapes, 1);
     recordLaunch(repo.dir, '3527', { branch, pastCapReason: 'run: second in a row' }); // round 3
-    assert.equal(readConsecutiveEscapes(repo.dir, '3527'), 2);
+    assert.equal(readEscapeState(repo.dir, '3527').consecutiveEscapes, 2);
     recordLaunch(repo.dir, '3527', { branch }); // round 4, clean — breaks the trailing streak
-    assert.equal(readConsecutiveEscapes(repo.dir, '3527'), 0);
+    assert.equal(readEscapeState(repo.dir, '3527').consecutiveEscapes, 0);
     // E3(a): a run: at round 5 with a clean round between must not resurrect the earlier streak.
     recordLaunch(repo.dir, '3527', { branch, pastCapReason: 'run: unrelated later escape' });
-    assert.equal(readConsecutiveEscapes(repo.dir, '3527'), 1);
+    assert.equal(readEscapeState(repo.dir, '3527').consecutiveEscapes, 1);
   } finally {
     repo.cleanup();
   }
 });
 
-test('lastEscapeExit reports the newest entry only, null on an empty or non-escaped ledger', () => {
+test('readEscapeState.lastExit reports the newest entry only, null on an empty or non-escaped ledger', () => {
   const repo = makeRepo();
   try {
     const branch = 'worktree-3527-SOL-cap';
-    assert.equal(lastEscapeExit(repo.dir, '3527'), null, 'empty ledger');
+    assert.equal(readEscapeState(repo.dir, '3527').lastExit, null, 'empty ledger');
     recordLaunch(repo.dir, '3527', { branch, pastCapReason: 'simplify: drop the fragile bit' });
-    assert.equal(lastEscapeExit(repo.dir, '3527'), 'simplify');
+    assert.equal(readEscapeState(repo.dir, '3527').lastExit, 'simplify');
     recordLaunch(repo.dir, '3527', { branch, pastCapReason: 'run: ship it' });
-    assert.equal(lastEscapeExit(repo.dir, '3527'), 'run');
+    assert.equal(readEscapeState(repo.dir, '3527').lastExit, 'run');
     recordLaunch(repo.dir, '3527', { branch });
-    assert.equal(lastEscapeExit(repo.dir, '3527'), null, 'newest entry did not escape');
+    assert.equal(readEscapeState(repo.dir, '3527').lastExit, null, 'newest entry did not escape');
   } finally {
     repo.cleanup();
   }
@@ -646,7 +647,11 @@ test('recordLaunch: a second consecutive run: escape is denied WITHOUT writing t
     // The defect this closes: a denied attempt used to still append a ledger entry, inflating
     // the very count it was computed from. The ledger must be UNCHANGED after a denial.
     assert.equal(readLaunchCount(repo.dir, '3527'), 5, 'a denied attempt writes nothing');
-    assert.equal(readConsecutiveEscapes(repo.dir, '3527'), 1, 'still just the one recorded escape');
+    assert.equal(
+      readEscapeState(repo.dir, '3527').consecutiveEscapes,
+      1,
+      'still just the one recorded escape',
+    );
     // Retrying with a DIFFERENT exit is allowed — the denial did not corrupt the ledger into
     // some inconsistent state that blocks every future launch.
     assert.equal(recordLaunch(repo.dir, '3527', { branch, pastCapReason: 'simplify: drop it' }), 6);
@@ -835,10 +840,10 @@ test('recordLaunch: a past-cap-reason body still parses correctly when a review-
         'into the reason text instead of being read back as an identity',
     );
     // The real regression surface: ledgerEntryPastCapReason/escapeStateFromBodies must still read
-    // the reason correctly (via readConsecutiveEscapes/lastEscapeExit) with the identity line
+    // the reason correctly (via readEscapeState) with the identity line
     // present ahead of it.
-    assert.equal(readConsecutiveEscapes(repo.dir, '3527'), 1);
-    assert.equal(lastEscapeExit(repo.dir, '3527'), 'run');
+    assert.equal(readEscapeState(repo.dir, '3527').consecutiveEscapes, 1);
+    assert.equal(readEscapeState(repo.dir, '3527').lastExit, 'run');
   } finally {
     repo.cleanup();
   }
@@ -1744,4 +1749,360 @@ test('resolve-target-branch CLI: --base <sha> is returned verbatim, never re-res
   } finally {
     repo.cleanup();
   }
+});
+
+// The plan reader's IO seam keeps these fixtures offline and independent of the real store.
+function heartbeatAnchor(content, ioOverrides = {}, now = Date.parse('2026-11-01T12:00:00Z')) {
+  return readHeartbeatRunAnchor('5598', '/fixture', {
+    now,
+    currentPlanIoFn: (_root, options) => {
+      assert.equal(options.fetch, false);
+      return {
+        list: () => ['docs/superpowers/plans/in-progress/infra/5598-test.md'],
+        read: () => content,
+        ...ioOverrides,
+      };
+    },
+  });
+}
+
+const HEARTBEAT_BODY =
+  '---\nheartbeat: 31\n---\n**Status:** Waiting. Last run: 2026-10-04 (landed abc)\n';
+const HEARTBEAT_WINDOW = { heartbeat: true, windowStart: '2026-10-05T00:00:00.000Z' };
+const IN_PROGRESS_HEARTBEAT_BODY =
+  '---\nheartbeat: 31\n---\n**Status:** 🔄 IN PROGRESS\n**Trip-date:** 2026-11-01 (monthly, recurring)\n';
+
+function seedLaunches(repo, timestamps, { reason, identityKey } = {}) {
+  let parent;
+  timestamps.forEach((timestamp, index) => {
+    const body = [
+      `review-launch:${index + 1}`,
+      'branch:worktree-5598-test',
+      ...(timestamp === null ? [] : [`launched-at:${timestamp}`]),
+      ...(identityKey ? [`review-identity:${identityKey}`] : []),
+      ...(reason ? ['past-cap-reason:', reason] : []),
+    ].join('\n');
+    parent = repo.g('commit-tree', EMPTY_TREE_SHA, ...(parent ? ['-p', parent] : []), '-m', body);
+  });
+  if (parent) repo.g('update-ref', reviewRoundsRef('5598'), parent);
+}
+
+test('heartbeat anchor reads the Status land date offline and starts on the following UTC day', () => {
+  assert.deepEqual(heartbeatAnchor(HEARTBEAT_BODY), HEARTBEAT_WINDOW);
+  assert.deepEqual(heartbeatAnchor(HEARTBEAT_BODY.replace('2026-10-04', '2024-02-29')), {
+    heartbeat: true,
+    windowStart: '2024-03-01T00:00:00.000Z',
+  });
+  assert.deepEqual(heartbeatAnchor(HEARTBEAT_BODY.replace(/\n/g, '\r\n')), HEARTBEAT_WINDOW);
+});
+
+test('in-progress heartbeat derives the run window from Trip-date and starts at round 1', () => {
+  const anchor = heartbeatAnchor(IN_PROGRESS_HEARTBEAT_BODY);
+  assert.deepEqual(anchor, { heartbeat: true, windowStart: '2026-10-02T00:00:00.000Z' });
+  const repo = makeRepo();
+  try {
+    seedLaunches(repo, Array(5).fill('2026-09-01T00:00:00Z'));
+    assert.equal(readLaunchCount(repo.dir, '5598', { anchor }), 0);
+    assert.equal(recordLaunch(repo.dir, '5598', { anchor }), 1);
+    assert.match(
+      capDenialMessage({ planId: '5598', launchOrdinal: 5, anchor }),
+      /since the 2026-10-01 run/,
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('Status Last run wins over Trip-date, with fallback when Last run is invalid', () => {
+  const body = HEARTBEAT_BODY + '**Trip-date:** 2026-11-01 (monthly)\n';
+  assert.deepEqual(heartbeatAnchor(body), HEARTBEAT_WINDOW);
+  assert.equal(
+    heartbeatAnchor(body.replace('2026-10-04', '2026-13-45')).windowStart,
+    '2026-10-02T00:00:00.000Z',
+  );
+});
+
+test('future, missing and malformed run anchors retain the lifetime cap', () => {
+  const repo = makeRepo();
+  try {
+    seedLaunches(repo, Array(5).fill('2026-09-01T00:00:00Z'));
+    for (const body of [
+      IN_PROGRESS_HEARTBEAT_BODY.replace('2026-11-01', '2099-11-01'),
+      IN_PROGRESS_HEARTBEAT_BODY.replace(/^\*\*Trip-date:.*$/m, ''),
+      IN_PROGRESS_HEARTBEAT_BODY.replace('2026-11-01', '2026-13-45'),
+      HEARTBEAT_BODY.replace('2026-10-04', '2099-11-01'),
+    ]) {
+      const anchor = heartbeatAnchor(body);
+      assert.deepEqual(anchor, { heartbeat: true, windowStart: null });
+      assert.ok(readLaunchCount(repo.dir, '5598', { anchor }) >= 5);
+      assert.ok(isPastCap(recordLaunch(repo.dir, '5598', { anchor })));
+    }
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('window start equal to now is valid; one millisecond in the future fails closed', () => {
+  const start = Date.parse('2026-10-02T00:00:00.000Z');
+  assert.equal(
+    heartbeatAnchor(IN_PROGRESS_HEARTBEAT_BODY, {}, start).windowStart,
+    '2026-10-02T00:00:00.000Z',
+  );
+  assert.equal(heartbeatAnchor(IN_PROGRESS_HEARTBEAT_BODY, {}, start - 1).windowStart, null);
+});
+
+test('heartbeat anchor fails closed on malformed cadence, dates, absent or unreadable plans', () => {
+  for (const cadence of ['0', '-1', '7d', '7.5', '']) {
+    assert.deepEqual(heartbeatAnchor(HEARTBEAT_BODY.replace('31', cadence)), {
+      heartbeat: false,
+      windowStart: null,
+    });
+  }
+  for (const date of ['2026-02-30', '2026-13-01', 'unknown', '2026-10-04extra']) {
+    assert.equal(heartbeatAnchor(HEARTBEAT_BODY.replace('2026-10-04', date)).windowStart, null);
+  }
+  assert.equal(heartbeatAnchor(HEARTBEAT_BODY.replace('**Status:**', 'Other:')).windowStart, null);
+  assert.equal(heartbeatAnchor(HEARTBEAT_BODY, { list: () => [] }).windowStart, null);
+  assert.equal(
+    heartbeatAnchor(HEARTBEAT_BODY, {
+      read: () => {
+        throw Error('unreadable');
+      },
+    }).windowStart,
+    null,
+  );
+  assert.deepEqual(
+    readHeartbeatRunAnchor('5598', '/fixture', {
+      currentPlanIoFn: () => {
+        throw Error('snapshot unavailable');
+      },
+    }),
+    { heartbeat: false, windowStart: null },
+  );
+});
+
+test('heartbeat ignores five old launches, including the Last-run day, and reports round 1 with monotonic ledger identity', () => {
+  const repo = makeRepo();
+  try {
+    seedLaunches(repo, Array(5).fill('2026-10-04T23:59:59.999Z'), { identityKey: 'same' });
+    const options = { readHeartbeatRunAnchorFn: () => heartbeatAnchor(HEARTBEAT_BODY) };
+    assert.equal(readLaunchCount(repo.dir, '5598', options), 0);
+    assert.equal(
+      recordLaunch(repo.dir, '5598', {
+        ...options,
+        branch: 'worktree-5598-test',
+        identityKey: 'same',
+      }),
+      1,
+    );
+    assert.match(repo.g('log', '-1', '--format=%B', reviewRoundsRef('5598')), /^review-launch:6\n/);
+    assert.equal(readLaunchCount(repo.dir, '5598', options), 1);
+    assert.deepEqual(recordLaunch(repo.dir, '5598', { ...options, identityKey: 'same' }), {
+      ordinal: 1,
+      resumed: true,
+      denied: false,
+    });
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('heartbeat fifth current-run launch is denied; entries exactly at window start count', () => {
+  const repo = makeRepo();
+  try {
+    seedLaunches(repo, ['2026-09-01T00:00:00Z', ...Array(4).fill(HEARTBEAT_WINDOW.windowStart)]);
+    const options = { anchor: HEARTBEAT_WINDOW };
+    assert.equal(readLaunchCount(repo.dir, '5598', options), 4);
+    const ordinal = recordLaunch(repo.dir, '5598', { ...options, identityKey: 'denied' });
+    assert.equal(ordinal, 5);
+    assert.equal(isPastCap(ordinal), true);
+    assert.match(
+      capDenialMessage({ planId: '5598', launchOrdinal: ordinal, ...options }),
+      /since the 2026-10-04 run/,
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('missing or malformed launch timestamps stay in a heartbeat window', () => {
+  const repo = makeRepo();
+  try {
+    seedLaunches(repo, [null, 'nonsense', '', '2026-10-04T12:00:00Z']);
+    assert.equal(readLaunchCount(repo.dir, '5598', { anchor: HEARTBEAT_WINDOW }), 3);
+    const emptyEntry = repo.g(
+      'commit-tree',
+      EMPTY_TREE_SHA,
+      '-p',
+      reviewRoundsRef('5598'),
+      '-m',
+      '',
+    );
+    repo.g('update-ref', reviewRoundsRef('5598'), emptyEntry);
+    assert.equal(readLaunchCount(repo.dir, '5598', { anchor: HEARTBEAT_WINDOW }), 4);
+    assert.equal(recordLaunch(repo.dir, '5598', { anchor: HEARTBEAT_WINDOW }), 5);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('one-shot takeover, missing heartbeat anchor, and throwing anchor reads retain lifetime counting', () => {
+  const repo = makeRepo();
+  try {
+    seedLaunches(repo, Array(5).fill('2026-09-01T00:00:00Z'));
+    const readers = [
+      () => heartbeatAnchor(HEARTBEAT_BODY.replace('heartbeat: 31\n', '')),
+      () => heartbeatAnchor(HEARTBEAT_BODY.replace('Last run:', 'Earlier run:')),
+      () => {
+        throw Error('anchor read failed');
+      },
+    ];
+    for (const readHeartbeatRunAnchorFn of readers) {
+      const options = { readHeartbeatRunAnchorFn };
+      assert.ok(readLaunchCount(repo.dir, '5598', options) >= 5);
+      const ordinal = recordLaunch(repo.dir, '5598', {
+        ...options,
+        branch: 'worktree-5598-takeover',
+      });
+      assert.equal(isPastCap(ordinal), true);
+    }
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('heartbeat escape state and in-CAS consecutive-run check exclude the previous run', () => {
+  const repo = makeRepo();
+  try {
+    seedLaunches(repo, ['2026-10-04T12:00:00Z'], { reason: 'run: previous month' });
+    const options = { anchor: HEARTBEAT_WINDOW };
+    assert.deepEqual(readEscapeState(repo.dir, '5598', options), {
+      consecutiveEscapes: 0,
+      lastExit: null,
+    });
+    assert.equal(
+      recordLaunch(repo.dir, '5598', {
+        ...options,
+        launchFloor: 4,
+        pastCapReason: 'run: current run',
+      }),
+      5,
+    );
+    assert.deepEqual(readEscapeState(repo.dir, '5598', options), {
+      consecutiveEscapes: 1,
+      lastExit: 'run',
+    });
+    assert.deepEqual(
+      recordLaunch(repo.dir, '5598', { ...options, pastCapReason: 'run: another' }),
+      {
+        denied: true,
+        ordinal: 6,
+        consecutiveEscapes: 2,
+      },
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('heartbeat newest session without a Review marker leaves marker floor zero', () => {
+  const repo = makeRepo();
+  try {
+    repo.g('update-ref', 'HEAD', repo.g('commit-tree', EMPTY_TREE_SHA, '-m', 'fixture'));
+    const context = warnBeforeReviewLaunch(repo.dir, {
+      branchName: 'worktree-5598-test',
+      paths: { sessionsDir: 'docs/handoff/sessions' },
+      refreshBeforeRead: false,
+      readLaneByIdFn: () => null,
+      findSessionFn: () => 'docs/handoff/sessions/newest.md',
+      readCandidatesFn: () => ['# New heartbeat session\nStatus: started\n'],
+      warn: () => {},
+      returnContext: true,
+    });
+    assert.equal(context.markerRoundFloor, 0);
+    assert.equal(
+      recordLaunch(repo.dir, '5598', {
+        anchor: HEARTBEAT_WINDOW,
+        launchFloor: context.markerRoundFloor,
+      }),
+      1,
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('denied identity stays denied on plain retry and a past-cap retry records a fresh reason', () => {
+  const repo = makeRepo();
+  try {
+    seedLaunches(repo, Array(4).fill('2026-10-05T12:00:00Z'));
+    const options = { anchor: HEARTBEAT_WINDOW, identityKey: 'denied-identity' };
+    assert.equal(recordLaunch(repo.dir, '5598', options), 5);
+    assert.match(repo.g('log', '-1', '--format=%B', reviewRoundsRef('5598')), /^denied:true$/m);
+    assert.equal(
+      readLaunchCount(repo.dir, '5598', options),
+      5,
+      'ordinary denials retain existing round accounting',
+    );
+    assert.equal(
+      recordLaunch(repo.dir, '5598', options),
+      6,
+      'plain retry must be a fresh denied attempt',
+    );
+    const reason = 'run: operator-authorized retry';
+    assert.equal(recordLaunch(repo.dir, '5598', { ...options, pastCapReason: reason }), 7);
+    const body = repo.g('log', '-1', '--format=%B', reviewRoundsRef('5598'));
+    assert.ok(body.includes(`past-cap-reason:\n${reason}`));
+    assert.doesNotMatch(body, /^denied:true$/m);
+    assert.deepEqual(recordLaunch(repo.dir, '5598', options), {
+      ordinal: 7,
+      resumed: true,
+      denied: false,
+    });
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('resume bypasses missing brief; brief denial never charges; cap denial records and wins over brief', async () => {
+  const { dir, g } = makeRepo();
+  writeFileSync(join(dir, 'a.mjs'), 'export const a = 0;');
+  g('add', '.');
+  g('commit', '-qm', 'base');
+  const base = g('rev-parse', 'HEAD');
+  writeFileSync(
+    join(dir, 'a.mjs'),
+    Array.from({ length: 20 }, (_, n) => `export const a${n} = ${n};`).join('\n'),
+  );
+  g('add', '.');
+  g('commit', '-qm', 'tip');
+  const tip = g('rev-parse', 'HEAD');
+  const context = {
+    slug: '5800-Brief',
+    branch: 'worktree-5800-Brief',
+    identityKey: 'same',
+    previousRecord: null,
+  };
+  const deps = { readLaneByIdFn: () => null };
+  assert.equal(reviewLaunchCapDecision(dir, context, deps).denied, false);
+  Object.assign(context, {
+    markerRoundFloor: 4,
+    reviewedTip: base,
+    tip,
+    previousRecord: { findings: [{ verdict: 'CONFIRMED' }] },
+  });
+  assert.equal(reviewLaunchCapDecision(dir, context, deps).resumed, true);
+  assert.equal(readLaunchCount(dir, '5800'), 1);
+  const brief = reviewLaunchCapDecision(
+    dir,
+    { ...context, markerRoundFloor: 1, identityKey: 'new' },
+    deps,
+  );
+  assert.equal(brief.briefDenied, true);
+  assert.equal(readLaunchCount(dir, '5800'), 1);
+  const capped = reviewLaunchCapDecision(dir, { ...context, identityKey: 'new' }, deps);
+  assert.equal(capped.denied, true);
+  assert.equal(capped.briefDenied, undefined);
+  assert.equal(capped.launchOrdinal, 5);
+  assert.equal(readLaunchCount(dir, '5800'), 5);
 });

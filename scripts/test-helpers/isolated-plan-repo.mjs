@@ -53,7 +53,7 @@ import {
   existsSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ALL_PLAN_FOLDERS } from '../coord/build-index-lib.mjs';
 import { UNCOPIED_ROOT_DIRS, isCopiedFile } from '../coord/assert-scripts-self-contained.mjs';
@@ -73,8 +73,24 @@ for (const k of [
 ])
   delete process.env[k];
 
+// plan 6032: no copied tool may ever reach a real `claude` binary through the operator-lane judge
+// (writing-tests.md: environment as a parameter). Process-global so every spawned tool inherits
+// it; a test that exercises the judge points this at its own stub script for that run.
+process.env.COORD_OPERATOR_LANE_JUDGE_CMD = 'none';
+
 // This helper lives one level below scripts/ — the tool tree it copies is its parent.
 const SCRIPTS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
+
+// Process-global on purpose: runTool, direct test spawnSync calls, and format-transform's
+// worker spawn (env: gitRepoIsolatedEnv(), which passes NODE_PATH through) all inherit it.
+// NODE_PATH only affects CJS require.resolve, which the worker uses; unlike a symlinked
+// node_modules this leaves no filesystem footprint (plan 5689).
+function prependRealNodeModulesToNodePath() {
+  const realNodeModules = join(SCRIPTS_DIR, '..', 'node_modules');
+  const existing = process.env.NODE_PATH;
+  if (existing?.split(delimiter)[0] === realNodeModules) return;
+  process.env.NODE_PATH = existing ? `${realNodeModules}${delimiter}${existing}` : realNodeModules;
+}
 
 // The superset every consumer needs (move-plan's tests exercise parked/, plan 1426;
 // the extra empty folders are inert for the tools that never target them). Derived from
@@ -151,6 +167,7 @@ export function makeIsolatedRepo({ prefix, startFolder = 'ready', basename, body
   const scriptsDir = join(dir, 'scripts');
   mkdirSync(scriptsDir, { recursive: true });
   copyScriptsTree(SCRIPTS_DIR, scriptsDir, true);
+  prependRealNodeModulesToNodePath();
 
   // plan 3958: caller-supplied coord.config.json (see the option's own comment above) — written
   // ONLY when a caller opts in, so the scaffold's default fixture stays genuinely config-less.

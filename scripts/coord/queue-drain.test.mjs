@@ -1,5 +1,5 @@
 // scripts/queue-drain.test.mjs — unit tests for the read-only eligibility
-// oracle. Pure functions only (no fs/git): parsePlanMeta / selectEligible /
+// oracle. Pure functions only (no fs/git): parseDrainMeta / selectEligible /
 // parseCost. Required scenarios (plan 231 Phase 1): empty / all-blocked /
 // landing-mutex / operator-gated / 🟩-first sort / malformed Blocked-by.
 
@@ -195,12 +195,12 @@ test('local direct CLI reports the oracle failure prefix exactly once', () => {
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  parsePlanMeta,
+  parseDrainMeta,
   selectEligible,
   parseCost,
   readReadyMetas,
@@ -228,15 +228,18 @@ import {
   reapRowIfStale,
   reapStaleLandingRows,
   buildOverlapContext,
+  overlapSeedConfig,
   overlapIgnorePrefixes,
+  boardViews,
 } from './queue-drain.mjs';
 import { CLOUD_ENV_TIERS } from './cloud-env-rungs.mjs';
 import { buildBoard, renderReadyBoard } from './ready-board.mjs';
-// plan 4551: the claude lane's dispatch rule — the meta() fixture simulates parsePlanMeta's
-// output, so it carries the same verdict parsePlanMeta computes from the body.
+// plan 4551: the claude lane's dispatch rule — the meta() fixture simulates parseDrainMeta's
+// output, so it carries the same verdict parseDrainMeta computes from the body.
 import { claudeLaneDispatch } from './claude-lane-dispatch.mjs';
 import { parseFilesThisPlanChanges } from './plan-file-list.mjs';
 import { canonicalPlanId } from './batch-paths.mjs';
+import { formatLandingHeldLine, parseLandingHeldLine } from './board-lib.mjs';
 import { readSeedMarker, MUTATION_BANNER_LABEL, ARCHIVE_FOLDER } from './build-index-lib.mjs';
 
 // plan 3958: MUTATION_BANNER_LABEL self-resolves to 'SEED-WRITE' in vetapp's real checkout and
@@ -244,7 +247,7 @@ import { readSeedMarker, MUTATION_BANNER_LABEL, ARCHIVE_FOLDER } from './build-i
 // the parsers under test actually READ (not a test title, which is just a label) must use it
 // instead of the literal 'SEED-WRITE' text, or it silently stops matching in the kit.
 const sw = (s) => s.replaceAll('SEED-WRITE', MUTATION_BANNER_LABEL);
-// plan 3962 P1: parsePlanMeta no longer carries its own cloudRepos valid-key set (that edge to
+// plan 3962 P1: parseDrainMeta no longer carries its own cloudRepos valid-key set (that edge to
 // the project registry was cut — see queue-drain.mjs's import comment); this TEST is a project
 // file, so it supplies the real vetapp set explicitly, exactly as main() does from
 // coord.config.json at runtime.
@@ -281,20 +284,20 @@ function meta({
   exclude = null,
   cost = null,
   staleBlockedBy = null,
-  // plan 2556: `{ slug, otherwise }` on a batch-held plan (see parsePlanMeta) — the
+  // plan 2556: `{ slug, otherwise }` on a batch-held plan (see parseDrainMeta) — the
   // input selectEligible's runnableBatches pass reads. Null on every other plan.
   batchHold = null,
   // plan 3111: the `adoptBranch:` stamp — the explicit assertion that the branch origin
   // carries for this id is DEAD work to inherit, not a live rival's marker.
   adoptBranch = null,
   // plan 3461 round 3: `toItem()` (queue-drain.mjs) no longer defaults a missing `lane` to
-  // 'sonnet' — a real `parsePlanMeta` output always carries one (a non-null `execLaneInfo` by
+  // 'sonnet' — a real `parseDrainMeta` output always carries one (a non-null `execLaneInfo` by
   // construction), so a candidate meta reaching `toItem()` with no lane is now a thrown
-  // invariant violation, not a silent default. This fixture SIMULATES parsePlanMeta's output,
+  // invariant violation, not a silent default. This fixture SIMULATES parseDrainMeta's output,
   // so it must supply the field explicitly instead of relying on the removed implicit default.
   // 'claude' since plan 4551 (the resolved lane of an unstamped / sonnet / fable plan).
   lane = 'claude',
-  // plan 4551: parsePlanMeta's claude-lane dispatch verdict; a body-less fixture reads as
+  // plan 4551: parseDrainMeta's claude-lane dispatch verdict; a body-less fixture reads as
   // orchestrator-held (no execution notes). toItem() refuses a claude-lane meta without one.
   dispatch = lane === 'claude' ? claudeLaneDispatch({ body: '' }) : null,
 }) {
@@ -472,24 +475,27 @@ test('parseCost: legacy "no LLM spend" prose zero is unchanged', () => {
   assert.equal(c.claude, null);
 });
 
-// --- parsePlanMeta -----------------------------------------------------------
+// --- parseDrainMeta -----------------------------------------------------------
 
-test('parsePlanMeta: id + SEED-WRITE banner', () => {
-  const m = parsePlanMeta('231-Other-autonomous-ready-queue-drain.md', plan({ seed: 'NO' }));
+test('parseDrainMeta: id + SEED-WRITE banner', () => {
+  const m = parseDrainMeta('231-Other-autonomous-ready-queue-drain.md', plan({ seed: 'NO' }));
   assert.equal(m.id, 231);
   assert.equal(m.seedWrite, 'no');
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta: a 4-digit id is parsed; a full-date legacy plan stays Infinity (plan 1002)', () => {
+test('parseDrainMeta: a 4-digit id is parsed; a full-date legacy plan stays Infinity (plan 1002)', () => {
   // the fix: a 4-digit id (plan 1000+) parses in full, not Infinity (was `/^(\d{3})-/` → no match)
-  assert.equal(parsePlanMeta('1001-Other-acct-foo.md', plan({ seed: 'NO' })).id, 1001);
+  assert.equal(parseDrainMeta('1001-Other-acct-foo.md', plan({ seed: 'NO' })).id, 1001);
   // date-safety preserved: a legacy full-date plan (no NNN prefix) must NOT parse "2026" as an id
-  assert.equal(parsePlanMeta('2026-05-16-card-ux-followups.md', plan({ seed: 'NO' })).id, Infinity);
+  assert.equal(
+    parseDrainMeta('2026-05-16-card-ux-followups.md', plan({ seed: 'NO' })).id,
+    Infinity,
+  );
 });
 
-test('parsePlanMeta: 🟥 banner detected', () => {
-  const m = parsePlanMeta('150-P07-seed-thing.md', plan({ seed: 'YES' }));
+test('parseDrainMeta: 🟥 banner detected', () => {
+  const m = parseDrainMeta('150-P07-seed-thing.md', plan({ seed: 'YES' }));
   assert.equal(m.seedWrite, 'yes');
 });
 
@@ -498,36 +504,36 @@ test('parsePlanMeta: 🟥 banner detected', () => {
 // (colon INSIDE the bold, value OUTSIDE) used to parse seedWrite=null, which
 // isSeedWrite() conservatively treats as 🟥 — so a genuine 🟩 docs/wiki plan
 // got silently dropped by the LANDING mutex (observed live: plan 943).
-test('parsePlanMeta: SEED-WRITE banner — colon+value both inside bold (**SEED-WRITE: no**)', () => {
-  const m = parsePlanMeta('900-X-thing.md', sw('> 🟩 **SEED-WRITE: no** — test.\n'));
+test('parseDrainMeta: SEED-WRITE banner — colon+value both inside bold (**SEED-WRITE: no**)', () => {
+  const m = parseDrainMeta('900-X-thing.md', sw('> 🟩 **SEED-WRITE: no** — test.\n'));
   assert.equal(m.seedWrite, 'no');
 });
 
-test('parsePlanMeta: SEED-WRITE banner — colon inside bold, value outside (**SEED-WRITE:** no)', () => {
-  const m = parsePlanMeta('943-X-thing.md', sw('> 🟩 **SEED-WRITE:** no.\n'));
+test('parseDrainMeta: SEED-WRITE banner — colon inside bold, value outside (**SEED-WRITE:** no)', () => {
+  const m = parseDrainMeta('943-X-thing.md', sw('> 🟩 **SEED-WRITE:** no.\n'));
   assert.equal(m.seedWrite, 'no');
 });
 
-test('parsePlanMeta: SEED-WRITE banner — no markdown emphasis (🟥 SEED-WRITE yes)', () => {
-  const m = parsePlanMeta('901-X-thing.md', sw('> 🟥 SEED-WRITE yes — mutates seed.\n'));
+test('parseDrainMeta: SEED-WRITE banner — no markdown emphasis (🟥 SEED-WRITE yes)', () => {
+  const m = parseDrainMeta('901-X-thing.md', sw('> 🟥 SEED-WRITE yes — mutates seed.\n'));
   assert.equal(m.seedWrite, 'yes');
 });
 
-test('parsePlanMeta: SEED-WRITE MAYBE parses (not null) so the mutex stays conservative 🟥', () => {
+test('parseDrainMeta: SEED-WRITE MAYBE parses (not null) so the mutex stays conservative 🟥', () => {
   // MAYBE is captured (not dropped to null); isSeedWrite() treats anything !=
   // 'no' as 🟥, so a "maybe" plan is conservatively withheld under the mutex.
-  const m = parsePlanMeta('902-X-thing.md', sw('> **SEED-WRITE:** MAYBE — unsure.\n'));
+  const m = parseDrainMeta('902-X-thing.md', sw('> **SEED-WRITE:** MAYBE — unsure.\n'));
   assert.equal(m.seedWrite, 'maybe');
 });
 
-// Cross-consistency (plan 1324): parsePlanMeta and readSeedMarker both route
+// Cross-consistency (plan 1324): parseDrainMeta and readSeedMarker both route
 // through the ONE shared parse (build-index-lib readSeedWriteValue), so across
 // the full live-convention banner table they must never disagree in the
 // mutex-relevant direction — a plan the drain mutexes as seed-write while the
 // INDEX bullet renders it 🟩 (the 2026-07-02 1278/1282 drift), or vice versa.
 // The one deliberate divergence stays: a MISSING banner is 🟩 on the display
 // side but conservatively seed-write for the mutex (asserted separately below).
-test('parsePlanMeta ⇄ readSeedMarker: agree across the live-convention banner table (plan 1324)', () => {
+test('parseDrainMeta ⇄ readSeedMarker: agree across the live-convention banner table (plan 1324)', () => {
   // Every banner that carries SOME signal — a parseable value (YES/NO/MAYBE)
   // and/or an emoji. Signal-less mentions (no emoji + unparseable value) are
   // the missing-banner class, asserted in the divergence test below.
@@ -545,7 +551,7 @@ test('parsePlanMeta ⇄ readSeedMarker: agree across the live-convention banner 
     if (emoji) table.push(`> ${emoji}**${MUTATION_BANNER_LABEL}** — bare form, no value\n`);
   }
   for (const body of table) {
-    const drainSeedy = parsePlanMeta('900-X-t.md', body).seedWrite !== 'no'; // isSeedWrite()
+    const drainSeedy = parseDrainMeta('900-X-t.md', body).seedWrite !== 'no'; // isSeedWrite()
     const marker = readSeedMarker(body);
     if (marker === '🟩' && drainSeedy)
       assert.fail(`drain mutexes as seed-write but INDEX renders 🟩: ${JSON.stringify(body)}`);
@@ -563,12 +569,12 @@ test('no parseable signal: display defaults 🟩, mutex stays conservative (docu
     sw('> **SEED-WRITE: conditional** — no emoji\n'),
   ]) {
     assert.equal(readSeedMarker(body), '🟩');
-    assert.equal(parsePlanMeta('901-X-t.md', body).seedWrite, null); // null ⇒ isSeedWrite() true
+    assert.equal(parseDrainMeta('901-X-t.md', body).seedWrite, null); // null ⇒ isSeedWrite() true
   }
 });
 
-test('parsePlanMeta: operator-gated body excluded (account-gated, like 221)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: operator-gated body excluded (account-gated, like 221)', () => {
+  const m = parseDrainMeta(
     '221-SEO-recon.md',
     plan({
       extra: 'Operator supplies the volume export (paid/account-gated, not agent-accessible).',
@@ -577,8 +583,8 @@ test('parsePlanMeta: operator-gated body excluded (account-gated, like 221)', ()
   assert.equal(m.exclude, 'operator');
 });
 
-test('parsePlanMeta: cross-plan Blocked-by excluded as blocked', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: cross-plan Blocked-by excluded as blocked', () => {
+  const m = parseDrainMeta(
     '177-P07-thing.md',
     plan({ extra: '**Blocked-by:** 009-common-services-backfill-v2 landing' }),
   );
@@ -588,13 +594,13 @@ test('parsePlanMeta: cross-plan Blocked-by excluded as blocked', () => {
 // --- Blocked-by / archive check (plan 1819) ----------------------------------
 //
 // A Blocked-by line naming a plan is verified against a precomputed
-// `archivedIds` Set (parsePlanMeta stays pure — no fs read here) instead of
+// `archivedIds` Set (parseDrainMeta stays pure — no fs read here) instead of
 // being trusted at face value: archived ⇒ stale line, include + warn; not
 // archived (still in flight elsewhere, or the id matches no plan file at all)
 // ⇒ unchanged conservative exclude.
 
-test('parsePlanMeta: Blocked-by naming an ARCHIVED plan is stale — included, with a staleBlockedBy warning (plan 1819)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: Blocked-by naming an ARCHIVED plan is stale — included, with a staleBlockedBy warning (plan 1819)', () => {
+  const m = parseDrainMeta(
     '1790-Other-downstream.md',
     plan({ extra: '**Blocked-by:** plan 1760 (in flight)' }),
     { archivedIds: new Set(['1760']) },
@@ -604,8 +610,8 @@ test('parsePlanMeta: Blocked-by naming an ARCHIVED plan is stale — included, w
   assert.match(m.staleBlockedBy, /archived/);
 });
 
-test('parsePlanMeta: Blocked-by naming a plan still in flight (not in archivedIds) stays excluded as blocked — unchanged (plan 1819)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: Blocked-by naming a plan still in flight (not in archivedIds) stays excluded as blocked — unchanged (plan 1819)', () => {
+  const m = parseDrainMeta(
     '1790-Other-downstream.md',
     plan({ extra: '**Blocked-by:** plan 1760 (in flight)' }),
     { archivedIds: new Set(['1761']) }, // a DIFFERENT plan is archived — 1760 itself is not
@@ -614,8 +620,8 @@ test('parsePlanMeta: Blocked-by naming a plan still in flight (not in archivedId
   assert.equal(m.staleBlockedBy, null);
 });
 
-test('parsePlanMeta: Blocked-by id matching no plan file anywhere stays excluded — conservative, unchanged (plan 1819)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: Blocked-by id matching no plan file anywhere stays excluded — conservative, unchanged (plan 1819)', () => {
+  const m = parseDrainMeta(
     '1790-Other-downstream.md',
     plan({ extra: '**Blocked-by:** plan 9999 (unknown)' }),
     { archivedIds: new Set() },
@@ -624,8 +630,8 @@ test('parsePlanMeta: Blocked-by id matching no plan file anywhere stays excluded
   assert.equal(m.staleBlockedBy, null);
 });
 
-test('parsePlanMeta: archivedIds omitted (default empty Set) is byte-identical to pre-1819 — plan-shaped Blocked-by still excludes (plan 1819)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: archivedIds omitted (default empty Set) is byte-identical to pre-1819 — plan-shaped Blocked-by still excludes (plan 1819)', () => {
+  const m = parseDrainMeta(
     '177-P07-thing.md',
     plan({ extra: '**Blocked-by:** 009-common-services-backfill-v2 landing' }),
   );
@@ -636,8 +642,8 @@ test('parsePlanMeta: archivedIds omitted (default empty Set) is byte-identical t
 // Review fix: a multi-blocker line ("plan 1055 and plan 1541") is stale only
 // when EVERY named blocker id is archived — a single still-open blocker keeps
 // the whole line 'blocked', even though an earlier-named sibling already landed.
-test('parsePlanMeta: multi-blocker line, only the FIRST-named id archived — stays excluded, not stale (plan 1819 review fix)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: multi-blocker line, only the FIRST-named id archived — stays excluded, not stale (plan 1819 review fix)', () => {
+  const m = parseDrainMeta(
     '1790-Other-downstream.md',
     plan({
       extra:
@@ -649,8 +655,8 @@ test('parsePlanMeta: multi-blocker line, only the FIRST-named id archived — st
   assert.equal(m.staleBlockedBy, null);
 });
 
-test('parsePlanMeta: multi-blocker line, only the SECOND-named id archived — stays excluded, not stale (plan 1819 review fix)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: multi-blocker line, only the SECOND-named id archived — stays excluded, not stale (plan 1819 review fix)', () => {
+  const m = parseDrainMeta(
     '1790-Other-downstream.md',
     plan({
       extra:
@@ -662,8 +668,8 @@ test('parsePlanMeta: multi-blocker line, only the SECOND-named id archived — s
   assert.equal(m.staleBlockedBy, null);
 });
 
-test('parsePlanMeta: multi-blocker line, ALL named ids archived — stale, included, warning names both (plan 1819 review fix)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: multi-blocker line, ALL named ids archived — stale, included, warning names both (plan 1819 review fix)', () => {
+  const m = parseDrainMeta(
     '1790-Other-downstream.md',
     plan({
       extra:
@@ -687,12 +693,12 @@ test('parsePlanMeta: multi-blocker line, ALL named ids archived — stale, inclu
 // the SAME shipped-stamp test and hard-refuses the claim, every run, on a plan the
 // oracle offered as merely 'blocked' — no different-looking than any other blocked
 // plan. `archivedUnshippedIds` (the sibling Set to `archivedIds`, both produced by
-// one readArchivedIds scan) lets parsePlanMeta name this case
+// one readArchivedIds scan) lets parseDrainMeta name this case
 // `blocker_archived_unshipped` instead, so the plan is excluded — never reaches
 // the gate — WITH a reason distinct from "blocker still in flight".
 
-test('parsePlanMeta: Blocked-by naming a plan ARCHIVED WITHOUT the shipped stamp gets its own exclude reason, not generic blocked (plan 2496)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: Blocked-by naming a plan ARCHIVED WITHOUT the shipped stamp gets its own exclude reason, not generic blocked (plan 2496)', () => {
+  const m = parseDrainMeta(
     '1790-Other-downstream.md',
     plan({ extra: '**Blocked-by:** plan 1760 (superseded upstream)' }),
     { archivedIds: new Set(), archivedUnshippedIds: new Set(['1760']) },
@@ -703,13 +709,13 @@ test('parsePlanMeta: Blocked-by naming a plan ARCHIVED WITHOUT the shipped stamp
   assert.match(m.excludeReason, /not-shipped/);
 });
 
-test('parsePlanMeta: Blocked-by naming a plan ARCHIVED WITH the shipped stamp still clears normally — no regression of plan 1819 (plan 2496)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: Blocked-by naming a plan ARCHIVED WITH the shipped stamp still clears normally — no regression of plan 1819 (plan 2496)', () => {
+  const m = parseDrainMeta(
     '1790-Other-downstream.md',
     plan({ extra: '**Blocked-by:** plan 1760 (landed upstream)' }),
     // A shipped id must win even when (by construction it never would, but this
     // pins the precedence explicitly) it were also present in archivedUnshippedIds:
-    // the ALL-shipped branch is checked FIRST in parsePlanMeta.
+    // the ALL-shipped branch is checked FIRST in parseDrainMeta.
     { archivedIds: new Set(['1760']), archivedUnshippedIds: new Set(['1760']) },
   );
   assert.equal(m.exclude, null);
@@ -717,8 +723,8 @@ test('parsePlanMeta: Blocked-by naming a plan ARCHIVED WITH the shipped stamp st
   assert.match(m.staleBlockedBy, /archived/);
 });
 
-test('parsePlanMeta: multi-blocker line, all archived but only SOME shipped — blocker_archived_unshipped, not stale (plan 2496)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: multi-blocker line, all archived but only SOME shipped — blocker_archived_unshipped, not stale (plan 2496)', () => {
+  const m = parseDrainMeta(
     '1790-Other-downstream.md',
     plan({
       extra:
@@ -730,8 +736,8 @@ test('parsePlanMeta: multi-blocker line, all archived but only SOME shipped — 
   assert.equal(m.staleBlockedBy, null);
 });
 
-test('parsePlanMeta: multi-blocker line, one archived-unshipped and one still fully open — stays generic blocked, not the new reason (plan 2496)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: multi-blocker line, one archived-unshipped and one still fully open — stays generic blocked, not the new reason (plan 2496)', () => {
+  const m = parseDrainMeta(
     '1790-Other-downstream.md',
     plan({
       extra:
@@ -744,8 +750,8 @@ test('parsePlanMeta: multi-blocker line, one archived-unshipped and one still fu
   assert.match(m.excludeReason, /1541/);
 });
 
-test('parsePlanMeta: archivedUnshippedIds omitted (default empty Set) is byte-identical to pre-2496 behaviour — still excludes as generic blocked', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: archivedUnshippedIds omitted (default empty Set) is byte-identical to pre-2496 behaviour — still excludes as generic blocked', () => {
+  const m = parseDrainMeta(
     '1790-Other-downstream.md',
     plan({ extra: '**Blocked-by:** plan 1760 (superseded upstream)' }),
     { archivedIds: new Set() }, // no archivedUnshippedIds passed at all
@@ -758,11 +764,11 @@ test('parsePlanMeta: archivedUnshippedIds omitted (default empty Set) is byte-id
 //
 // Spec-sweeps/board-passes "clear" a stale blocker by striking it through
 // (`~~2123~~ CLEARED …`) instead of erasing it. Strip-then-classify: struck
-// plan ids must not feed extractBlockedPlanIds (no staleBlockedBy resurrection),
+// plan ids must not feed the shared id reader (no staleBlockedBy resurrection),
 // and a struck bare-id line's remainder is judged on its own.
 
-test('parsePlanMeta: a struck bare-id "(i)" — ~~2123~~ CLEARED … — classifies eligible with NO staleBlockedBy noise', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: a struck bare-id "(i)" — ~~2123~~ CLEARED … — classifies eligible with NO staleBlockedBy noise', () => {
+  const m = parseDrainMeta(
     '2142-DQ-thing.md',
     plan({
       extra:
@@ -774,8 +780,8 @@ test('parsePlanMeta: a struck bare-id "(i)" — ~~2123~~ CLEARED … — classif
   assert.equal(m.staleBlockedBy, null);
 });
 
-test('parsePlanMeta: a struck "plan NNNN" reference "(ii)" classifies eligible with no staleBlockedBy', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: a struck "plan NNNN" reference "(ii)" classifies eligible with no staleBlockedBy', () => {
+  const m = parseDrainMeta(
     '2143-DQ-thing.md',
     plan({ extra: '**Blocked-by:** ~~plan 2123~~ CLEARED — superseded by the national refresh.' }),
     { archivedIds: new Set(['2123']) },
@@ -784,8 +790,8 @@ test('parsePlanMeta: a struck "plan NNNN" reference "(ii)" classifies eligible w
   assert.equal(m.staleBlockedBy, null);
 });
 
-test('parsePlanMeta: an UN-struck reference alongside a struck one "(iii)" still blocks — stripping loosens nothing else', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: an UN-struck reference alongside a struck one "(iii)" still blocks — stripping loosens nothing else', () => {
+  const m = parseDrainMeta(
     '2144-DQ-thing.md',
     plan({ extra: '**Blocked-by:** ~~plan 2123~~ now blocked by plan 2200' }),
     { archivedIds: new Set(['2123']) }, // 2200 is not archived
@@ -794,21 +800,21 @@ test('parsePlanMeta: an UN-struck reference alongside a struck one "(iii)" still
   assert.match(m.excludeReason, /2200/);
 });
 
-test('parsePlanMeta: a bare struck-only line with NO annotation ("~~2123~~") stays conservatively malformed, not silently eligible', () => {
+test('parseDrainMeta: a bare struck-only line with NO annotation ("~~2123~~") stays conservatively malformed, not silently eligible', () => {
   // own-diff regression re-check: guarding the classification block on the STRIPPED
   // value's truthiness (rather than the raw line's) would make this empty-after-strip
   // case skip classification entirely and leave exclude=null — the dangerous
   // direction. A bare strikethrough with no "CLEARED …" annotation carries no
   // evidence at all and must stay excluded, same as pre-plan-2174 behavior.
-  const m = parsePlanMeta('2147-DQ-thing.md', plan({ extra: '**Blocked-by:** ~~2123~~' }));
+  const m = parseDrainMeta('2147-DQ-thing.md', plan({ extra: '**Blocked-by:** ~~2123~~' }));
   assert.equal(m.exclude, 'malformed');
 });
 
-test('parsePlanMeta: sonnet-review regression — a CLEARED first clause does NOT mask a still-open blocker named LATER in the same line', () => {
+test('parseDrainMeta: sonnet-review regression — a CLEARED first clause does NOT mask a still-open blocker named LATER in the same line', () => {
   // review-flagged failure: "~~2123~~ CLEARED (spec-sweep) — 2123 landed. Still
   // blocked by plan 2200." must still block on 2200 — the leading "cleared" word
   // must not short-circuit classification before extraction sees the rest.
-  const m = parsePlanMeta(
+  const m = parseDrainMeta(
     '2146-DQ-thing.md',
     plan({
       extra:
@@ -829,8 +835,8 @@ test('parsePlanMeta: sonnet-review regression — a CLEARED first clause does NO
 // after plan 2174 added BLOCKED_CLEARED_RX (a cleared-looking first line now
 // resolves the whole plan as eligible before the second line is ever read).
 
-test('parsePlanMeta: a cleared FIRST Blocked-by line does not mask an open blocker named on a SEPARATE second line', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: a cleared FIRST Blocked-by line does not mask an open blocker named on a SEPARATE second line', () => {
+  const m = parseDrainMeta(
     '2180-DQ-thing.md',
     plan({
       extra:
@@ -843,8 +849,8 @@ test('parsePlanMeta: a cleared FIRST Blocked-by line does not mask an open block
   assert.match(m.excludeReason, /2200/);
 });
 
-test('parsePlanMeta: two plain Blocked-by lines both naming open blockers still block on either', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: two plain Blocked-by lines both naming open blockers still block on either', () => {
+  const m = parseDrainMeta(
     '2181-DQ-thing.md',
     plan({
       extra:
@@ -857,7 +863,7 @@ test('parsePlanMeta: two plain Blocked-by lines both naming open blockers still 
   assert.match(m.excludeReason, /1541/);
 });
 
-test('parsePlanMeta: own-diff sonnet-review CONFIRMED regression — an explicit "none" FIRST Blocked-by line must not mask an open blocker named on a SEPARATE second line', () => {
+test('parseDrainMeta: own-diff sonnet-review CONFIRMED regression — an explicit "none" FIRST Blocked-by line must not mask an open blocker named on a SEPARATE second line', () => {
   // BLOCKED_NONE_RX is only start-anchored (`^(none|n\/?a)\b`), designed when only a
   // single Blocked-by line was ever read. Joining "none" + "plan 1055 (still pending)"
   // produces "none plan 1055 (still pending)", which still matches `^none\b` — testing
@@ -865,7 +871,7 @@ test('parsePlanMeta: own-diff sonnet-review CONFIRMED regression — an explicit
   // read as an explicit no-blocker and skip extraction entirely, exactly the class of
   // bug this plan exists to fix. Id-extraction now runs first, so a real plan-id
   // reference anywhere in the joined text always wins over a leading "none".
-  const m = parsePlanMeta(
+  const m = parseDrainMeta(
     '2182-DQ-thing.md',
     plan({
       extra: '**Blocked-by:** none\n' + '**Blocked-by:** plan 1055 (still pending schema change)',
@@ -875,8 +881,8 @@ test('parsePlanMeta: own-diff sonnet-review CONFIRMED regression — an explicit
   assert.match(m.excludeReason, /1055/);
 });
 
-test('parsePlanMeta: an explicit "none" Blocked-by line with no plan id anywhere in the joined text stays eligible (unchanged)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: an explicit "none" Blocked-by line with no plan id anywhere in the joined text stays eligible (unchanged)', () => {
+  const m = parseDrainMeta(
     '2183-DQ-thing.md',
     plan({
       extra: '**Blocked-by:** none (392 has landed; this is its open follow-up).',
@@ -885,49 +891,49 @@ test('parsePlanMeta: an explicit "none" Blocked-by line with no plan id anywhere
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta: a bare "cleared" token (no `~~`) is treated as an explicit none, like "none"/"n/a"', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: a bare "cleared" token (no `~~`) is treated as an explicit none, like "none"/"n/a"', () => {
+  const m = parseDrainMeta(
     '2145-DQ-thing.md',
     plan({ extra: '**Blocked-by:** cleared — 2096 landed 2026-07-20 (build log).' }),
   );
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta: operator Blocked-by excluded as operator', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: operator Blocked-by excluded as operator', () => {
+  const m = parseDrainMeta(
     '300-X-thing.md',
     plan({ extra: '**Blocked-by:** operator green-light on cost' }),
   );
   assert.equal(m.exclude, 'operator');
 });
 
-test('parsePlanMeta: "Blocked-by: none (…)" is eligible, not malformed (407 regression)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: "Blocked-by: none (…)" is eligible, not malformed (407 regression)', () => {
+  const m = parseDrainMeta(
     '407-DQ-thing.md',
     plan({ extra: '**Blocked-by:** none (392 has landed; this is its open follow-up).' }),
   );
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta: n/a and bare-dash Blocked-by are eligible', () => {
-  assert.equal(parsePlanMeta('a.md', plan({ extra: '**Blocked-by:** n/a' })).exclude, null);
-  assert.equal(parsePlanMeta('b.md', plan({ extra: '**Blocked-by:** —' })).exclude, null);
+test('parseDrainMeta: n/a and bare-dash Blocked-by are eligible', () => {
+  assert.equal(parseDrainMeta('a.md', plan({ extra: '**Blocked-by:** n/a' })).exclude, null);
+  assert.equal(parseDrainMeta('b.md', plan({ extra: '**Blocked-by:** —' })).exclude, null);
   assert.equal(
-    parsePlanMeta('c.md', plan({ extra: '**Blocked-by:** none — ready.' })).exclude,
+    parseDrainMeta('c.md', plan({ extra: '**Blocked-by:** none — ready.' })).exclude,
     null,
   );
 });
 
-test('parsePlanMeta: malformed Blocked-by excluded conservatively', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: malformed Blocked-by excluded conservatively', () => {
+  const m = parseDrainMeta(
     '301-X-thing.md',
     plan({ extra: '**Blocked-by:** ¯\\_(ツ)_/¯ something unparseable' }),
   );
   assert.equal(m.exclude, 'malformed');
 });
 
-test('parsePlanMeta: 203-shape is eligible with $0 cost', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: 203-shape is eligible with $0 cost', () => {
+  const m = parseDrainMeta(
     '203-UI-animalband.md',
     plan({ extra: '**Cost forecast:** ~30 min focused work + test. No LLM spend.' }),
   );
@@ -943,7 +949,7 @@ test('parsePlanMeta: 203-shape is eligible with $0 cost', () => {
 // forecast, lean field mask…", which parsed as unknown-cost and blocked its
 // promotion to ready/ three times despite a perfectly parseable $0 banner.
 
-test('parsePlanMeta: anchored banner wins over an earlier frontmatter prose mention (2320 regression)', () => {
+test('parseDrainMeta: anchored banner wins over an earlier frontmatter prose mention (2320 regression)', () => {
   const content = [
     '---',
     "summary: 'operator-approved cost forecast, lean field mask, ship it'",
@@ -952,12 +958,12 @@ test('parsePlanMeta: anchored banner wins over an earlier frontmatter prose ment
     '',
     plan({ extra: '> 💰 **Cost forecast:** $0 — console checks only; no LLM/API spend.' }),
   ].join('\n');
-  const m = parsePlanMeta('2320-Infra-thing.md', content);
+  const m = parseDrainMeta('2320-Infra-thing.md', content);
   assert.equal(m.cost.unknown, false);
   assert.equal(m.cost.usd, 0);
 });
 
-test('parsePlanMeta: anchored banner tolerates a bracketed qualifier and picks the real total, not the frontmatter prose', () => {
+test('parseDrainMeta: anchored banner tolerates a bracketed qualifier and picks the real total, not the frontmatter prose', () => {
   const content = [
     '---',
     "summary: 'this plan needed a real cost forecast before shipping'",
@@ -967,13 +973,13 @@ test('parsePlanMeta: anchored banner tolerates a bracketed qualifier and picks t
       extra: '> 💰 **Cost forecast (FIRMED):** ~$8–12 total across two batches.',
     }),
   ].join('\n');
-  const m = parsePlanMeta('2321-Infra-thing.md', content);
+  const m = parseDrainMeta('2321-Infra-thing.md', content);
   assert.equal(m.cost.unknown, false);
   assert.equal(m.cost.usd, 12);
 });
 
-test('parsePlanMeta: legacy plan with no anchored banner line still parses via the loose fallback (unchanged)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: legacy plan with no anchored banner line still parses via the loose fallback (unchanged)', () => {
+  const m = parseDrainMeta(
     '900-Legacy-thing.md',
     plan({ extra: 'Cost forecast: ~$4, one small batch.' }),
   );
@@ -981,8 +987,8 @@ test('parsePlanMeta: legacy plan with no anchored banner line still parses via t
   assert.equal(m.cost.usd, 4);
 });
 
-test('parsePlanMeta: no cost-forecast mention anywhere is unknown', () => {
-  const m = parsePlanMeta('901-Legacy-thing.md', plan({ extra: 'Just a plain plan body.' }));
+test('parseDrainMeta: no cost-forecast mention anywhere is unknown', () => {
+  const m = parseDrainMeta('901-Legacy-thing.md', plan({ extra: 'Just a plain plan body.' }));
   assert.equal(m.cost.unknown, true);
 });
 
@@ -993,8 +999,8 @@ test('parsePlanMeta: no cost-forecast mention anywhere is unknown', () => {
 // needs 💰 and "Cost forecast" to share a line; everything after the label is
 // peeled with the same `[:*\s]*` the pre-2360 loose match always used.
 
-test('parsePlanMeta: dollar figure INSIDE the bold run still parses (1059 shape)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: dollar figure INSIDE the bold run still parses (1059 shape)', () => {
+  const m = parseDrainMeta(
     '1059-Other-thing.md',
     plan({ extra: '> 💰 **Cost forecast: ~$0** for Phase 1 (pure code).' }),
   );
@@ -1002,8 +1008,8 @@ test('parsePlanMeta: dollar figure INSIDE the bold run still parses (1059 shape)
   assert.equal(m.cost.usd, 0);
 });
 
-test('parsePlanMeta: no-blockquote banner still parses (1268 shape)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: no-blockquote banner still parses (1268 shape)', () => {
+  const m = parseDrainMeta(
     '1268-Infra-thing.md',
     plan({ extra: '**💰 Cost forecast:** $0 — small change.' }),
   );
@@ -1011,8 +1017,8 @@ test('parsePlanMeta: no-blockquote banner still parses (1268 shape)', () => {
   assert.equal(m.cost.usd, 0);
 });
 
-test('parsePlanMeta: emoji-inside-bold banner still parses (1065 shape)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: emoji-inside-bold banner still parses (1065 shape)', () => {
+  const m = parseDrainMeta(
     '1065-Other-thing.md',
     plan({ extra: '> **💰 Cost forecast:** $0 (pure code + tests + docs).' }),
   );
@@ -1020,7 +1026,7 @@ test('parsePlanMeta: emoji-inside-bold banner still parses (1065 shape)', () => 
   assert.equal(m.cost.usd, 0);
 });
 
-test('parsePlanMeta: a frontmatter summary that quotes a 💰 banner VERBATIM does not shadow the real body banner', () => {
+test('parseDrainMeta: a frontmatter summary that quotes a 💰 banner VERBATIM does not shadow the real body banner', () => {
   // Adversarial beyond the 2320 shape: the summary doesn't just mention the
   // phrase, it quotes a whole (bogus) banner, 💰 included — stripFrontmatter
   // keeps the scan out of the frontmatter entirely, so only the real body
@@ -1032,7 +1038,7 @@ test('parsePlanMeta: a frontmatter summary that quotes a 💰 banner VERBATIM do
     '',
     plan({ extra: '> 💰 **Cost forecast:** $0 — the real one.' }),
   ].join('\n');
-  const m = parsePlanMeta('2322-Infra-thing.md', content);
+  const m = parseDrainMeta('2322-Infra-thing.md', content);
   assert.equal(m.cost.unknown, false);
   assert.equal(m.cost.usd, 0);
 });
@@ -1052,18 +1058,18 @@ test('parsePlanMeta: a frontmatter summary that quotes a 💰 banner VERBATIM do
 // the test below documents the accepted trade-off explicitly rather than
 // asserting behavior the corpus evidence doesn't support.
 
-test('parsePlanMeta: KNOWN TRADE-OFF — contrived prose combining 💰 and "cost forecast" can still shadow a real banner below it (accepted: no real plan does this; see the corpus-diff comment on ANCHORED_COST_BANNER_RX)', () => {
+test('parseDrainMeta: KNOWN TRADE-OFF — contrived prose combining 💰 and "cost forecast" can still shadow a real banner below it (accepted: no real plan does this; see the corpus-diff comment on ANCHORED_COST_BANNER_RX)', () => {
   const content = plan({
     extra:
       'we debated whether to add a 💰 Cost forecast section up front, decided to add one below.\n\n' +
       '> 💰 **Cost forecast:** $50 — actual estimate.',
   });
-  const m = parsePlanMeta('2323-Infra-thing.md', content);
+  const m = parseDrainMeta('2323-Infra-thing.md', content);
   assert.equal(m.cost.unknown, true);
 });
 
-test('parsePlanMeta: a real non-bold banner shape (common in the corpus) still parses correctly', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: a real non-bold banner shape (common in the corpus) still parses correctly', () => {
+  const m = parseDrainMeta(
     '2311-DQ-thing.md',
     plan({ extra: '💰 Cost forecast: ~1 short session. No LLM/pipeline spend.' }),
   );
@@ -1071,7 +1077,7 @@ test('parsePlanMeta: a real non-bold banner shape (common in the corpus) still p
   assert.equal(m.cost.usd, 0);
 });
 
-test('parsePlanMeta: the loose FALLBACK is body-scoped too — a legacy plan with no real banner is not shadowed by a frontmatter mention', () => {
+test('parseDrainMeta: the loose FALLBACK is body-scoped too — a legacy plan with no real banner is not shadowed by a frontmatter mention', () => {
   const content = [
     '---',
     "summary: 'legacy plan, real Cost forecast: $999 mentioned only here'",
@@ -1079,7 +1085,7 @@ test('parsePlanMeta: the loose FALLBACK is body-scoped too — a legacy plan wit
     '',
     plan({ extra: 'Some legacy plan with no banner at all.' }),
   ].join('\n');
-  const m = parsePlanMeta('2324-Infra-thing.md', content);
+  const m = parseDrainMeta('2324-Infra-thing.md', content);
   assert.equal(m.cost.unknown, true);
 });
 
@@ -1090,10 +1096,10 @@ test('OPERATOR_GATE_RX matches account-gated but not benign operator mentions', 
 
 // --- operator-interactive exclusion (plan 443) -------------------------------
 
-test('parsePlanMeta: claude-in-chrome body excluded operator-interactive (438 shape)', () => {
+test('parseDrainMeta: claude-in-chrome body excluded operator-interactive (438 shape)', () => {
   // Marker isolated so the reason names it deterministically; the realistic 438
   // body also carries "operator's logged-in Chrome" (any one marker is enough).
-  const m = parsePlanMeta(
+  const m = parseDrainMeta(
     '438-DQ-social-media-liveness-monitor.md',
     plan({ extra: 'reads run via claude-in-chrome (no Graph API / no paid scrape).' }),
   );
@@ -1102,8 +1108,8 @@ test('parsePlanMeta: claude-in-chrome body excluded operator-interactive (438 sh
   assert.match(m.excludeReason, /claude-in-chrome/);
 });
 
-test('parsePlanMeta: Google Flow body excluded operator-interactive (437 shape)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: Google Flow body excluded operator-interactive (437 shape)', () => {
+  const m = parseDrainMeta(
     '437-UI-icon-system-unification.md',
     plan({
       extra:
@@ -1114,8 +1120,8 @@ test('parsePlanMeta: Google Flow body excluded operator-interactive (437 shape)'
   assert.match(m.excludeReason, /google flow/i);
 });
 
-test('parsePlanMeta: "operator approval checkpoint" body excluded operator-interactive', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: "operator approval checkpoint" body excluded operator-interactive', () => {
+  const m = parseDrainMeta(
     '999-X-thing.md',
     plan({ extra: 'a mandatory chip-preview operator-approval checkpoint before wiring.' }),
   );
@@ -1123,13 +1129,79 @@ test('parsePlanMeta: "operator approval checkpoint" body excluded operator-inter
   assert.match(m.excludeReason, /operator-interactive/);
 });
 
-test('parsePlanMeta: clean all-code body stays eligible (no false positive — 435 shape)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: clean all-code body stays eligible (no false positive — 435 shape)', () => {
+  const m = parseDrainMeta(
     '435-DQ-seed-price-row-orphan-dedupe.md',
     plan({ extra: '$0 — deterministic edits over seed; no LLM/API/scraping spend.' }),
   );
   assert.equal(m.exclude, null);
   assert.equal(m.excludeReason, null);
+});
+
+// --- cloud stamp and browser reader (plan 7011) ------------------------------
+
+const browserBackground7011 =
+  "Background: a tail describing the operator's logged-in browser trips the interactive gate.";
+const cloudStamps7011 = ['cloudExec: true', 'cloudEnv: full'];
+
+test('7011: a true cloud stamp keeps the skipped browser match on local and cloud oracle items', () => {
+  const reason = operatorInteractiveReasonInBody(browserBackground7011);
+  assert.ok(reason);
+  for (const options of [{}, { cloudOnly: true, lane: 'full' }]) {
+    const m = parseDrainMeta(
+      '7011-Coord-browser-reader.md',
+      planFm(cloudStamps7011, browserBackground7011),
+      options,
+    );
+    assert.equal(m.exclude, null);
+    assert.equal(m.browserWordsSilenced, reason);
+    assert.equal(selectEligible([m]).next.browserWordsSilenced, reason);
+  }
+});
+
+test('7011: loop: hitl keeps the browser reader active on a cloud-stamped plan', () => {
+  for (const loop of ['hitl', 'HiTL']) {
+    const m = parseDrainMeta(
+      '7011-Coord-browser-reader.md',
+      planFm([...cloudStamps7011, `loop: ${loop}`], browserBackground7011),
+    );
+    assert.equal(m.exclude, 'operator');
+    assert.match(m.excludeReason, /operator-interactive/);
+    assert.equal(m.browserWordsSilenced, null);
+  }
+});
+
+test('7011: local-only and unstamped plans still report the browser exclusion and remedy', () => {
+  const expectedReason =
+    'operator-interactive: needs the operator\'s live browser/session (matched "operator\'s logged-in")' +
+    '; if the plan needs no live operator: reword the line, stamp cloudExec: true through the spec pass, or stamp operatorGated: false';
+  for (const content of [
+    planFm(['cloudExec: false'], browserBackground7011),
+    plan({ extra: browserBackground7011 }),
+  ]) {
+    const m = parseDrainMeta('7011-Coord-browser-reader.md', content);
+    assert.equal(m.exclude, 'operator');
+    assert.equal(m.excludeReason, expectedReason);
+    assert.equal(m.browserWordsSilenced, null);
+  }
+});
+
+test('7011: a cloud-stamped plan with no browser match omits the skipped match from the item', () => {
+  const m = parseDrainMeta('7011-Coord-browser-reader.md', planFm(cloudStamps7011));
+  assert.equal(m.exclude, null);
+  assert.equal(m.browserWordsSilenced, null);
+  assert.equal(Object.hasOwn(selectEligible([m]).next, 'browserWordsSilenced'), false);
+});
+
+test('7011: operator gate prose and operatorGated: true still exclude cloud-stamped plans', () => {
+  for (const content of [
+    planFm(cloudStamps7011, 'Operator supplies the volume export.'),
+    planFm([...cloudStamps7011, 'operatorGated: true']),
+  ]) {
+    const m = parseDrainMeta('7011-Coord-browser-reader.md', content);
+    assert.equal(m.exclude, 'operator');
+    assert.match(m.excludeReason, /operator-gated/);
+  }
 });
 
 // --- operator-gate SCOPING (plan 2368) ---------------------------------------
@@ -1139,7 +1211,7 @@ test('parsePlanMeta: clean all-code body stays eligible (no false positive — 4
 // frontmatter, no close-out tails, and a declared-intent `operatorGated:` stamp
 // that beats the text heuristic entirely.
 
-test('parsePlanMeta: a frontmatter summary combining operator+suppl does not gate a body that needs no operator (plan 2368)', () => {
+test('parseDrainMeta: a frontmatter summary combining operator+suppl does not gate a body that needs no operator (plan 2368)', () => {
   // OPERATOR_GATE_RX's `[\s\S]{0,40}` window crosses newlines, so this could match
   // frontmatter→body as well as within the summary itself.
   const content = [
@@ -1149,16 +1221,16 @@ test('parsePlanMeta: a frontmatter summary combining operator+suppl does not gat
     '',
     plan({ extra: 'Deterministic regex hardening + unit tests. No operator input at all.' }),
   ].join('\n');
-  const m = parsePlanMeta('2368-Coord-thing.md', content);
+  const m = parseDrainMeta('2368-Coord-thing.md', content);
   assert.equal(m.exclude, null);
   assert.equal(m.excludeReason, null);
 });
 
-test('parsePlanMeta: BOTH directions — a body that only QUOTES the gate phrases is not gated, one that states a real dependency still is (plan 2368)', () => {
+test('parseDrainMeta: BOTH directions — a body that only QUOTES the gate phrases is not gated, one that states a real dependency still is (plan 2368)', () => {
   // The false-NEGATIVE direction is the dangerous one: a fix that silences
   // self-documentation by also silencing real operator dependencies would let an
   // operator-dependent plan into an unattended drain. Pin both.
-  const quoting = parsePlanMeta(
+  const quoting = parseDrainMeta(
     '2368-Coord-thing.md',
     plan({
       extra:
@@ -1168,7 +1240,7 @@ test('parsePlanMeta: BOTH directions — a body that only QUOTES the gate phrase
   );
   assert.equal(quoting.exclude, 'operator'); // unstamped prose still gates — see the stamp test below
 
-  const real = parsePlanMeta(
+  const real = parseDrainMeta(
     '221-SEO-recon.md',
     plan({ extra: 'Operator supplies the volume export (not agent-accessible).' }),
   );
@@ -1176,7 +1248,7 @@ test('parsePlanMeta: BOTH directions — a body that only QUOTES the gate phrase
   assert.match(real.excludeReason, /operator-gated/);
 });
 
-test('parsePlanMeta: operatorGated: false beats the text heuristic; operatorGated: true forces the gate (plan 2368)', () => {
+test('parseDrainMeta: operatorGated: false beats the text heuristic; operatorGated: true forces the gate (plan 2368)', () => {
   // The declared-intent stamp is the only mechanism that separates "needs an
   // operator" from "talks about operator-gating" — this plan's own Background
   // sentence is the live case: writing down what the bug is trips the bug.
@@ -1185,10 +1257,10 @@ test('parsePlanMeta: operatorGated: false beats the text heuristic; operatorGate
       'Background: a summary combining "operator" and a "suppl*" word trips the gate, and a\n' +
       "tail describing the operator's logged-in browser trips the interactive gate.",
   });
-  const gatedByProse = parsePlanMeta('2368-Coord-thing.md', body);
+  const gatedByProse = parseDrainMeta('2368-Coord-thing.md', body);
   assert.equal(gatedByProse.exclude, 'operator');
 
-  const stampedFalse = parsePlanMeta(
+  const stampedFalse = parseDrainMeta(
     '2368-Coord-thing.md',
     ['---', 'operatorGated: false', '---', '', body].join('\n'),
   );
@@ -1197,7 +1269,7 @@ test('parsePlanMeta: operatorGated: false beats the text heuristic; operatorGate
 
   // And the forcing direction: a plan with no gate LANGUAGE at all can still declare
   // that it needs the operator.
-  const stampedTrue = parsePlanMeta(
+  const stampedTrue = parseDrainMeta(
     '999-X-thing.md',
     ['---', 'operatorGated: true', '---', '', plan({ extra: 'Deterministic code edits.' })].join(
       '\n',
@@ -1207,7 +1279,7 @@ test('parsePlanMeta: operatorGated: false beats the text heuristic; operatorGate
   assert.match(stampedTrue.excludeReason, /operator-gated/);
 });
 
-test("parsePlanMeta: a close-out tail describing the operator's session does not gate the drainable body (2403's real shape, plan 2368)", () => {
+test("parseDrainMeta: a close-out tail describing the operator's session does not gate the drainable body (2403's real shape, plan 2368)", () => {
   // 2403 was structured per the repo's own split-don't-sink convention — the
   // operator-needing work carved into a named tail so the body CAN drain — and
   // OPERATOR_INTERACTIVE_RX excluded it anyway. Fixture mirrors 2403's real
@@ -1228,12 +1300,12 @@ test("parsePlanMeta: a close-out tail describing the operator's session does not
       'node --test scripts/…',
     ].join('\n'),
   });
-  const m = parsePlanMeta('2403-Infra-thing.md', content);
+  const m = parseDrainMeta('2403-Infra-thing.md', content);
   assert.equal(m.exclude, null);
   assert.equal(m.excludeReason, null);
 
   // Control: the SAME marker in the drainable body (not in a tail) still gates.
-  const inBody = parsePlanMeta(
+  const inBody = parseDrainMeta(
     '2403-Infra-thing.md',
     plan({ extra: "## Scope\n\nThe sweep reads the operator's logged-in CDP Chrome tabs." }),
   );
@@ -1316,7 +1388,7 @@ test('closeoutTailSpans: SPANS, so dropping a section cannot fabricate adjacency
   assert.ok(operatorInteractiveReason(closeoutTailSpans(body).join('\n')));
 });
 
-test('parsePlanMeta: a Blocked-by line inside a frontmatter block scalar is not the plan’s own blocker (plan 2368)', () => {
+test('parseDrainMeta: a Blocked-by line inside a frontmatter block scalar is not the plan’s own blocker (plan 2368)', () => {
   const content = [
     '---',
     'summary: |',
@@ -1327,12 +1399,12 @@ test('parsePlanMeta: a Blocked-by line inside a frontmatter block scalar is not 
     '',
     plan({ extra: 'No blockers.' }),
   ].join('\n');
-  const m = parsePlanMeta('2368-Coord-thing.md', content);
+  const m = parseDrainMeta('2368-Coord-thing.md', content);
   assert.equal(m.blockedBy, null);
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta: a frontmatter block scalar containing a bare --- no longer truncates the strip (plan 2368)', () => {
+test('parseDrainMeta: a frontmatter block scalar containing a bare --- no longer truncates the strip (plan 2368)', () => {
   // stripFrontmatter used to terminate on the first line that TRIMMED to `---`, so
   // the embedded fence below ended the frontmatter early and the bogus banner quoted
   // after it parsed as the real one. The closing fence is now column-0 only.
@@ -1347,7 +1419,7 @@ test('parsePlanMeta: a frontmatter block scalar containing a bare --- no longer 
     '',
     plan({ extra: '> 💰 **Cost forecast:** $0 — the real one.' }),
   ].join('\n');
-  const m = parsePlanMeta('2368-Coord-thing.md', content);
+  const m = parseDrainMeta('2368-Coord-thing.md', content);
   assert.equal(m.cost.unknown, false);
   assert.equal(m.cost.usd, 0);
 });
@@ -1361,7 +1433,7 @@ test('parsePlanMeta: a frontmatter block scalar containing a bare --- no longer 
 // above.
 
 // Shared close-out-tail fixture bodies (plan 2543 review fix: extracted so the
-// parsePlanMeta tests below and the tailOnlyBlockedByLines threading test further
+// parseDrainMeta tests below and the tailOnlyBlockedByLines threading test further
 // down exercise the SAME literals instead of each re-typing near-identical copies —
 // a future change to the close-out-tail heading shape now needs one edit, not four).
 const TAIL_ONLY_BLOCKER_EXTRA = [
@@ -1396,27 +1468,27 @@ const TAIL_NO_BLOCKER_EXTRA = [
   'purely descriptive prose, no blocker.',
 ].join('\n');
 
-test('parsePlanMeta: a Blocked-by line INSIDE a close-out tail does not gate the drainable body (plan 2446)', () => {
+test('parseDrainMeta: a Blocked-by line INSIDE a close-out tail does not gate the drainable body (plan 2446)', () => {
   const content = plan({ extra: TAIL_ONLY_BLOCKER_EXTRA });
-  const m = parsePlanMeta('2446-Coord-thing.md', content, { archivedIds: new Set() });
+  const m = parseDrainMeta('2446-Coord-thing.md', content, { archivedIds: new Set() });
   assert.equal(m.blockedBy, null, 'the tail-only line must not surface as the plan’s Blocked-by');
   assert.equal(m.exclude, null, 'must not gate the drainable body');
   assert.match(m.tailBlockedBySkipped, /3000/, 'but a loud note names what was skipped');
 });
 
-test('parsePlanMeta: a REAL body Blocked-by still gates even when the tail carries its OWN (unrelated) Blocked-by (plan 2446)', () => {
+test('parseDrainMeta: a REAL body Blocked-by still gates even when the tail carries its OWN (unrelated) Blocked-by (plan 2446)', () => {
   const content = plan({ extra: TAIL_AND_BODY_BLOCKER_EXTRA });
-  const m = parsePlanMeta('2446-Coord-thing.md', content, { archivedIds: new Set() });
+  const m = parseDrainMeta('2446-Coord-thing.md', content, { archivedIds: new Set() });
   assert.equal(m.blockedBy, 'plan 2199 must land first');
   assert.equal(m.exclude, 'blocked');
   assert.match(m.excludeReason, /2199/);
   assert.match(m.tailBlockedBySkipped, /3000/);
 });
 
-test('parsePlanMeta: no tailBlockedBySkipped field at all when there is no close-out tail Blocked-by (plan 2446)', () => {
-  const plain = parsePlanMeta('2446-Coord-thing.md', plan({ extra: 'No blockers.' }));
+test('parseDrainMeta: no tailBlockedBySkipped field at all when there is no close-out tail Blocked-by (plan 2446)', () => {
+  const plain = parseDrainMeta('2446-Coord-thing.md', plan({ extra: 'No blockers.' }));
   assert.equal(plain.tailBlockedBySkipped, null);
-  const withTailButNoBlocker = parsePlanMeta(
+  const withTailButNoBlocker = parseDrainMeta(
     '2446-Coord-thing.md',
     plan({ extra: TAIL_NO_BLOCKER_EXTRA }),
   );
@@ -1425,7 +1497,7 @@ test('parsePlanMeta: no tailBlockedBySkipped field at all when there is no close
 
 // ── plan 2543: tailScopedBody/tailOnlyBlockedByLines are now EXPORTED so
 // blocked-by-lib.mjs imports them directly instead of keeping an independent copy
-// of the tail-scoping wrapper + multiset-diff algorithm, and parsePlanMeta computes
+// of the tail-scoping wrapper + multiset-diff algorithm, and parseDrainMeta computes
 // tailScopedBody ONCE per plan and threads it into both extractBlockedByLine and
 // tailOnlyBlockedByLines instead of each re-deriving it. These tests pin that
 // threading a precomputed scopedBody through tailOnlyBlockedByLines gives the exact
@@ -1534,19 +1606,23 @@ test('selectEligible: malformed-only → all_blocked', () => {
 
 // --- plan 3443 gpt-review round: Fixes 1-7 ---------------------------------------------
 //
-// A held-row builder — lets a test control the touched
-// cell (the stamp) and the resume cell independently, and optionally stamp a `batch=` marker
-// into the claim cell (Fix 3).
-function landingRow({
-  slug,
-  ref = `in-progress/${slug}.md`,
-  touched = '2026-08-25T06:00:00.000Z',
-  resume = '—',
+// plan 5741 task 4: the reaper reads the plans whose CLAIM is LANDING (`board.mjs landing-held`
+// prints one board-lib grammar line per plan) and pauses a stale one on its claim
+// (`board.mjs set-state <id> PAUSED --expect-holder <claim>`), then best-effort writes the REAPED
+// note on the row (`board.mjs update <slug> --resume <note>`). These builders make the lines and
+// the parsed `held` value the reaper takes, through board-lib's own grammar.
+function landingHeldLine({
+  planId = '3439',
+  slug = `${planId}-Infra-x`,
+  stateAt = '2026-08-25T06:00:00.000Z',
+  claimSha = 'c1a1aaaa',
   batch = null,
-}) {
-  const claim = batch ? `\`${ref}\` · session 1 · batch=\`${batch}\`` : `\`${ref}\` · session 1`;
-  return `| ${slug} | \`abc1234\` | 🟢 LANDING | ${claim} | ${touched} | ${resume} |`;
+} = {}) {
+  return formatLandingHeldLine({ planId, stateAt, claimSha, batch }, slug);
 }
+const heldOf = (opts) => parseLandingHeldLine(landingHeldLine(opts));
+const isPauseWrite = (cmd, args) => cmd === 'node' && args[1] === 'set-state';
+const isNoteWrite = (cmd, args) => cmd === 'node' && args[1] === 'update';
 
 // A rev-parse stub that always reports "ref does not resolve" (git exit 1) — the
 // no-branch-progress case every Fix 3/4/5 test below wants as an inert default.
@@ -1581,18 +1657,15 @@ test('queueStateFor (Fix 1): a present queue entry with an UNPARSEABLE heartbeat
   assert.equal(result.queueHeartbeatFresh, null);
 });
 
-test('reapRowIfStale (Fix 1): a present queue entry with an absent heartbeat is NEVER reaped, even with a very old stamp and no branch progress', () => {
-  const rowLine = landingRow({
-    slug: '3439-Infra-x',
-    touched: 'x · landing@2026-08-25T00:00:00.000Z',
-  });
+test('reapRowIfStale (Fix 1): a present queue entry with an absent heartbeat is NEVER reaped, even with a very old LANDING time and no branch progress', () => {
+  const held = heldOf({ stateAt: '2026-08-25T00:00:00.000Z' });
   const nowMs = Date.parse('2026-08-25T08:00:00.000Z'); // 8h old — way past the 45m threshold
-  let boardUpdateCalled = false;
-  const reaped = reapRowIfStale('/scripts', '/repo', '3439-Infra-x', rowLine, nowMs, {
+  let writeCalled = false;
+  const reaped = reapRowIfStale('/scripts', '/repo', held, nowMs, {
     _exec: (cmd, args) => {
       if (cmd === 'node' && args[1] === 'status') return JSON.stringify({ position: 1 }); // present, no heartbeatIso
-      if (cmd === 'node' && args[1] === 'update') {
-        boardUpdateCalled = true;
+      if (isPauseWrite(cmd, args) || isNoteWrite(cmd, args)) {
+        writeCalled = true;
         return '';
       }
       const r = noBranchProgress(cmd, args);
@@ -1602,7 +1675,7 @@ test('reapRowIfStale (Fix 1): a present queue entry with an absent heartbeat is 
     log: () => {},
   });
   assert.equal(
-    boardUpdateCalled,
+    writeCalled,
     false,
     'an unreadable heartbeat must fail toward "leave it held", not toward reaping',
   );
@@ -1610,19 +1683,16 @@ test('reapRowIfStale (Fix 1): a present queue entry with an absent heartbeat is 
 });
 
 test('reapRowIfStale (Fix 1): a present queue entry with an unparseable heartbeat is NEVER reaped', () => {
-  const rowLine = landingRow({
-    slug: '3439-Infra-x',
-    touched: 'x · landing@2026-08-25T00:00:00.000Z',
-  });
+  const held = heldOf({ stateAt: '2026-08-25T00:00:00.000Z' });
   const nowMs = Date.parse('2026-08-25T08:00:00.000Z');
-  let boardUpdateCalled = false;
-  const reaped = reapRowIfStale('/scripts', '/repo', '3439-Infra-x', rowLine, nowMs, {
+  let writeCalled = false;
+  const reaped = reapRowIfStale('/scripts', '/repo', held, nowMs, {
     _exec: (cmd, args) => {
       if (cmd === 'node' && args[1] === 'status') {
         return JSON.stringify({ position: 1, heartbeatIso: 'garbage' });
       }
-      if (cmd === 'node' && args[1] === 'update') {
-        boardUpdateCalled = true;
+      if (isPauseWrite(cmd, args) || isNoteWrite(cmd, args)) {
+        writeCalled = true;
         return '';
       }
       const r = noBranchProgress(cmd, args);
@@ -1631,7 +1701,7 @@ test('reapRowIfStale (Fix 1): a present queue entry with an unparseable heartbea
     },
     log: () => {},
   });
-  assert.equal(boardUpdateCalled, false);
+  assert.equal(writeCalled, false);
   assert.equal(reaped, false);
 });
 
@@ -1639,10 +1709,10 @@ test('reapRowIfStale (Fix 1): a present queue entry with an unparseable heartbea
 // plan 4532: the drain no longer reads "is the seed lane held" at all; the reaper survives as
 // board hygiene (reapStaleLandingRows), so these pin ITS fetch + fail-toward-not-reaping contract.
 
-test('reapStaleLandingRows (Fix 2): runs ONE `git fetch --prune origin` before any staleness read, whenever a row is held', () => {
-  const rows = [
-    landingRow({ slug: '3439-Infra-x', touched: 'x · landing@2026-08-25T00:00:00.000Z' }),
-    landingRow({ slug: '3440-Infra-y', touched: 'x · landing@2026-08-25T00:00:00.000Z' }),
+test('reapStaleLandingRows (Fix 2): runs ONE `git fetch --prune origin` before any staleness read, whenever a plan is LANDING', () => {
+  const lines = [
+    landingHeldLine({ planId: '3439', stateAt: '2026-08-25T00:00:00.000Z' }),
+    landingHeldLine({ planId: '3440', slug: '3440-Infra-y', stateAt: '2026-08-25T00:00:00.000Z' }),
   ];
   const calls = [];
   reapStaleLandingRows({
@@ -1650,7 +1720,7 @@ test('reapStaleLandingRows (Fix 2): runs ONE `git fetch --prune origin` before a
     repoRoot: '/repo',
     _exec: (cmd, args) => {
       calls.push([cmd, args]);
-      if (cmd === 'node' && args[1] === 'landing-held') return rows.join('\n') + '\n';
+      if (cmd === 'node' && args[1] === 'landing-held') return lines.join('\n') + '\n';
       if (cmd === 'git' && args.includes('fetch')) return '';
       // a live queue entry with a fresh heartbeat — never stale, so nothing is written
       if (cmd === 'node' && args[1] === 'status') {
@@ -1663,7 +1733,7 @@ test('reapStaleLandingRows (Fix 2): runs ONE `git fetch --prune origin` before a
     log: () => {},
   });
   const fetchCalls = calls.filter((c) => c[0] === 'git' && c[1].includes('fetch'));
-  assert.equal(fetchCalls.length, 1, 'exactly one fetch for the whole call, never per-row');
+  assert.equal(fetchCalls.length, 1, 'exactly one fetch for the whole call, never per-plan');
   // `--prune` (re-review round 2): a deleted execution branch must not leave a remote-tracking
   // ref behind for the branch probe to answer from.
   assert.deepEqual(fetchCalls[0][1], ['-C', '/repo', 'fetch', '--prune', 'origin']);
@@ -1674,7 +1744,7 @@ test('reapStaleLandingRows (Fix 2): runs ONE `git fetch --prune origin` before a
 });
 
 test('reapStaleLandingRows (Fix 2): a fetch failure reaps NOTHING — no reap machinery runs on unrefreshed refs', () => {
-  const rows = [landingRow({ slug: '3439-Infra-x' })];
+  const lines = [landingHeldLine()];
   const logs = [];
   const calls = [];
   const reaped = reapStaleLandingRows({
@@ -1682,7 +1752,7 @@ test('reapStaleLandingRows (Fix 2): a fetch failure reaps NOTHING — no reap ma
     repoRoot: '/repo',
     _exec: (cmd, args) => {
       calls.push([cmd, args]);
-      if (cmd === 'node' && args[1] === 'landing-held') return rows.join('\n') + '\n';
+      if (cmd === 'node' && args[1] === 'landing-held') return lines.join('\n') + '\n';
       if (cmd === 'git' && args.includes('fetch')) throw new Error('could not resolve host');
       throw new Error(`unexpected call reached reap machinery: ${cmd} ${JSON.stringify(args)}`);
     },
@@ -1694,8 +1764,8 @@ test('reapStaleLandingRows (Fix 2): a fetch failure reaps NOTHING — no reap ma
     'a fetch WAS attempted',
   );
   assert.ok(
-    !calls.some((c) => c[0] === 'node' && (c[1][1] === 'status' || c[1][1] === 'update')),
-    'no reap machinery (queue status / board update) ran once the fetch failed',
+    !calls.some((c) => c[0] === 'node' && ['status', 'set-state', 'update'].includes(c[1][1])),
+    'no reap machinery (queue status / claim pause / row note) ran once the fetch failed',
   );
   assert.ok(
     logs.some((m) => /fetch/i.test(m)),
@@ -1703,19 +1773,19 @@ test('reapStaleLandingRows (Fix 2): a fetch failure reaps NOTHING — no reap ma
   );
 });
 
-test('reapStaleLandingRows: a provably-stale row is flipped to PAUSED and its slug returned; nothing held → nothing spawned past the board read', () => {
-  const iso = '2026-08-25T06:00:00.000Z';
-  const rowLine = landingRow({ slug: '3439-Infra-x', touched: `x · landing@${iso}` });
-  const updates = [];
+test('reapStaleLandingRows: a provably-stale LANDING claim is paused on that claim and its plan id returned; nothing LANDING → nothing spawned past the board read', () => {
+  const sha = 'c1a1aaaa';
+  const line = landingHeldLine({ planId: '3439', claimSha: sha });
+  const writes = [];
   const reaped = reapStaleLandingRows({
     scriptsDir: '/scripts',
     repoRoot: '/repo',
     _exec: (cmd, args) => {
-      if (cmd === 'node' && args[1] === 'landing-held') return rowLine + '\n';
+      if (cmd === 'node' && args[1] === 'landing-held') return line + '\n';
       if (cmd === 'git' && args.includes('fetch')) return '';
       if (cmd === 'node' && args[1] === 'status') return JSON.stringify({ position: 0 });
-      if (cmd === 'node' && args[1] === 'update') {
-        updates.push(args);
+      if (isPauseWrite(cmd, args) || isNoteWrite(cmd, args)) {
+        writes.push(args.slice(1));
         return '';
       }
       const r = noBranchProgress(cmd, args);
@@ -1724,9 +1794,11 @@ test('reapStaleLandingRows: a provably-stale row is flipped to PAUSED and its sl
     },
     log: () => {},
   });
-  assert.deepEqual(reaped, ['3439-Infra-x']);
-  assert.equal(updates.length, 1);
-  assert.ok(updates[0].includes('PAUSED'));
+  assert.deepEqual(reaped, ['3439']);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[0], ['set-state', '3439', 'PAUSED', '--expect-holder', sha]);
+  assert.deepEqual(writes[1].slice(0, 3), ['update', '3439-Infra-x', '--resume']);
+  assert.match(writes[1][3], /^REAPED .* auto-paused by queue-drain$/);
 
   const calls = [];
   const none = reapStaleLandingRows({
@@ -1735,7 +1807,7 @@ test('reapStaleLandingRows: a provably-stale row is flipped to PAUSED and its sl
     _exec: (cmd, args) => {
       calls.push([cmd, args]);
       const e = new Error('not held');
-      e.status = 1; // board.mjs landing-held's documented "not held"
+      e.status = 1; // board.mjs landing-held's documented "nothing is LANDING"
       throw e;
     },
     log: () => {},
@@ -1744,57 +1816,68 @@ test('reapStaleLandingRows: a provably-stale row is flipped to PAUSED and its sl
   assert.equal(calls.length, 1, 'only the board read — no fetch, no reap machinery');
 });
 
-// plan 3443 re-review round 2: a genuinely DEAD batch-member row must still be reapable.
-//
-// An earlier pass forced every batch-member row with no queue entry to "unknown" so a
-// mis-resolved batch slug could never trigger a reap. That was wrong twice over: a LIVE batch is
-// already protected by the branch probe (the test below pins that), and a dead batch's queue
-// entry is gone permanently — so "unknown" never resolves and the row becomes unreapable
-// forever, re-creating the indefinite seed-lane wedge this plan exists to end, for batch rows.
-test('reapRowIfStale (re-review): a genuinely dead batch-member row IS reaped — "unknown" must not be permanent', () => {
-  const rowLine = landingRow({
-    slug: '3439-Infra-x',
-    batch: 'batch-2026-08-25-smalls',
-    touched: 'x · landing@2026-08-25T00:00:00.000Z',
+test('reapStaleLandingRows: an unparseable landing-held line is dropped, never reaped', () => {
+  const calls = [];
+  const reaped = reapStaleLandingRows({
+    scriptsDir: '/scripts',
+    repoRoot: '/repo',
+    _exec: (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === 'node' && args[1] === 'landing-held') return '3439 LANDING since garbled\n';
+      throw new Error(`unexpected: ${cmd} ${JSON.stringify(args)}`);
+    },
+    log: () => {},
   });
+  assert.deepEqual(reaped, []);
+  assert.equal(calls.length, 1, 'nothing readable is LANDING, so no fetch and no reap machinery');
+});
+
+// plan 3443 re-review round 2: a genuinely DEAD batch member must still be reapable.
+//
+// An earlier pass forced every batch member with no queue entry to "unknown" so a mis-resolved
+// batch slug could never trigger a reap. That was wrong twice over: a LIVE batch is already
+// protected by the branch probe (the test below pins that), and a dead batch's queue entry is
+// gone permanently — so "unknown" never resolves and the plan becomes unreapable forever,
+// re-creating the indefinite seed-lane wedge this plan exists to end, for batch members.
+test('reapRowIfStale (re-review): a genuinely dead batch member IS reaped — "unknown" must not be permanent', () => {
+  const opts = { batch: 'batch-2026-08-25-smalls', stateAt: '2026-08-25T00:00:00.000Z' };
+  const line = landingHeldLine(opts);
   const nowMs = Date.parse('2026-08-25T08:00:00.000Z'); // 8h old, no queue entry, no branch
-  let boardUpdateCalled = false;
-  const reaped = reapRowIfStale('/scripts', '/repo', '3439-Infra-x', rowLine, nowMs, {
+  let pauseCalled = false;
+  const reaped = reapRowIfStale('/scripts', '/repo', heldOf(opts), nowMs, {
     _exec: (cmd, args) => {
       if (cmd === 'node' && args[1] === 'status') return JSON.stringify({ position: 0 }); // absent
-      if (cmd === 'node' && args[1] === 'landing-held') return rowLine + '\n'; // TOCTOU re-check
-      if (cmd === 'node' && args[1] === 'update') {
-        boardUpdateCalled = true;
+      if (cmd === 'node' && args[1] === 'landing-held') return line + '\n'; // TOCTOU re-check
+      if (isPauseWrite(cmd, args)) {
+        pauseCalled = true;
         return '';
       }
+      if (isNoteWrite(cmd, args)) return '';
       const r = noBranchProgress(cmd, args);
       if (r !== undefined) return r;
       throw new Error(`unexpected: ${cmd} ${JSON.stringify(args)}`);
     },
     log: () => {},
   });
-  assert.equal(boardUpdateCalled, true, 'a dead batch row must not be permanently unreapable');
+  assert.equal(pauseCalled, true, 'a dead batch member must not be permanently unreapable');
   assert.equal(reaped, true);
 });
 
 // ...and the reason the guard above was unnecessary: a LIVE batch is protected by the BRANCH
 // probe, which Fix 3 routed to the batch slug. The batch's execution branch exists and has moved
-// since the stamp, so the row is not stale no matter what the queue lookup says.
+// since the LANDING time, so the plan is not stale no matter what the queue lookup says.
 test('reapRowIfStale (re-review): a LIVE batch is protected by the batch-slug BRANCH probe, not by the queue answer', () => {
-  const rowLine = landingRow({
-    slug: '3439-Infra-x',
-    batch: 'batch-2026-08-25-smalls',
-    touched: 'x · landing@2026-08-25T00:00:00.000Z',
-  });
+  const opts = { batch: 'batch-2026-08-25-smalls', stateAt: '2026-08-25T00:00:00.000Z' };
+  const line = landingHeldLine(opts);
   const nowMs = Date.parse('2026-08-25T08:00:00.000Z');
   const probedRefs = [];
-  let boardUpdateCalled = false;
-  const reaped = reapRowIfStale('/scripts', '/repo', '3439-Infra-x', rowLine, nowMs, {
+  let writeCalled = false;
+  const reaped = reapRowIfStale('/scripts', '/repo', heldOf(opts), nowMs, {
     _exec: (cmd, args) => {
       if (cmd === 'node' && args[1] === 'status') return JSON.stringify({ position: 0 }); // absent
-      if (cmd === 'node' && args[1] === 'landing-held') return rowLine + '\n';
-      if (cmd === 'node' && args[1] === 'update') {
-        boardUpdateCalled = true;
+      if (cmd === 'node' && args[1] === 'landing-held') return line + '\n';
+      if (isPauseWrite(cmd, args) || isNoteWrite(cmd, args)) {
+        writeCalled = true;
         return '';
       }
       if (cmd === 'git' && args.includes('rev-parse')) {
@@ -1802,17 +1885,17 @@ test('reapRowIfStale (re-review): a LIVE batch is protected by the batch-slug BR
         return 'deadbeef\n';
       }
       if (cmd === 'git' && args.includes('log')) {
-        return `${Math.floor(Date.parse('2026-08-25T04:00:00.000Z') / 1000)}\n`; // after the stamp
+        return `${Math.floor(Date.parse('2026-08-25T04:00:00.000Z') / 1000)}\n`; // after LANDING
       }
       throw new Error(`unexpected: ${cmd} ${JSON.stringify(args)}`);
     },
     log: () => {},
   });
-  assert.equal(boardUpdateCalled, false, 'a live batch is never reaped');
+  assert.equal(writeCalled, false, 'a live batch is never reaped');
   assert.equal(reaped, false);
   assert.ok(
     probedRefs.some((r) => r.includes('batch-2026-08-25-smalls')),
-    'the branch probe used the BATCH slug, not the member row slug',
+    'the branch probe used the BATCH slug, not the member plan slug',
   );
   assert.ok(
     !probedRefs.some((r) => r.includes('3439-Infra-x')),
@@ -1820,35 +1903,34 @@ test('reapRowIfStale (re-review): a LIVE batch is protected by the batch-slug BR
   );
 });
 
-// An ORDINARY row with no queue entry reads as genuinely absent — unchanged by any of the above.
-test('reapRowIfStale (re-review): an ORDINARY row with no queue entry is still reaped', () => {
-  const rowLine = landingRow({
-    slug: '3439-Infra-x',
-    touched: 'x · landing@2026-08-25T00:00:00.000Z',
-  });
+// An ORDINARY plan with no queue entry reads as genuinely absent — unchanged by any of the above.
+test('reapRowIfStale (re-review): an ORDINARY plan with no queue entry is still reaped', () => {
+  const opts = { stateAt: '2026-08-25T00:00:00.000Z' };
+  const line = landingHeldLine(opts);
   const nowMs = Date.parse('2026-08-25T08:00:00.000Z');
-  let boardUpdateCalled = false;
-  const reaped = reapRowIfStale('/scripts', '/repo', '3439-Infra-x', rowLine, nowMs, {
+  let pauseCalled = false;
+  const reaped = reapRowIfStale('/scripts', '/repo', heldOf(opts), nowMs, {
     _exec: (cmd, args) => {
       if (cmd === 'node' && args[1] === 'status') return JSON.stringify({ position: 0 });
-      if (cmd === 'node' && args[1] === 'landing-held') return rowLine + '\n'; // TOCTOU re-check
-      if (cmd === 'node' && args[1] === 'update') {
-        boardUpdateCalled = true;
+      if (cmd === 'node' && args[1] === 'landing-held') return line + '\n'; // TOCTOU re-check
+      if (isPauseWrite(cmd, args)) {
+        pauseCalled = true;
         return '';
       }
+      if (isNoteWrite(cmd, args)) return '';
       const r = noBranchProgress(cmd, args);
       if (r !== undefined) return r;
       throw new Error(`unexpected: ${cmd} ${JSON.stringify(args)}`);
     },
     log: () => {},
   });
-  assert.equal(boardUpdateCalled, true);
+  assert.equal(pauseCalled, true);
   assert.equal(reaped, true);
 });
 
 // plan 3443 re-review round 2: a git commit timestamp is whole Unix SECONDS — `%ct` is an
-// integer and `%cI` renders it as `2026-08-25T15:52:59+00:00`, never with a fraction. `landing@`
-// carries milliseconds. So a commit in the same second as the claim compares 00.000 against
+// integer and `%cI` renders it as `2026-08-25T15:52:59+00:00`, never with a fraction. The LANDING
+// time carries milliseconds. So a commit in the same second as the claim compares 00.000 against
 // 00.812 and reads as "no progress" — toward reaping a live land. Truncating the STAMP to its
 // second and comparing `>=` makes them comparable and rounds the shared second toward progress.
 //
@@ -1856,7 +1938,7 @@ test('reapRowIfStale (re-review): an ORDINARY row with no queue entry is still r
 // this with `…:00.750Z`, which git cannot produce — so the test passed while the code did
 // nothing.
 test('branchProgressedSince (re-review): a commit in the SAME second as a ms-precision stamp counts as progress', () => {
-  const landingIso = '2026-08-25T00:00:00.812Z'; // the real shape stampLanding writes
+  const landingIso = '2026-08-25T00:00:00.812Z'; // the real shape a LANDING stateAt carries
   const tipSec = Math.floor(Date.parse('2026-08-25T00:00:00.000Z') / 1000); // same second, "before"
   const progressed = branchProgressedSince('/repo', '3439-Infra-x', landingIso, {
     _exec: (cmd, args) => {
@@ -1881,17 +1963,18 @@ test('branchProgressedSince (re-review): a commit a full second BEFORE the stamp
   assert.equal(progressed, false, 'the rounding is one second wide, not unbounded');
 });
 
-// --- Fix 3: a batch MEMBER row must not be reaped off the row's OWN slug ---------------
+// --- Fix 3: a batch MEMBER must not be reaped off its OWN slug -------------------------
 
-test('reapRowIfStale (Fix 3): a batch MEMBER row whose BATCH is live (queue entry + fresh heartbeat under the BATCH slug) is NEVER reaped', () => {
+test('reapRowIfStale (Fix 3): a batch MEMBER whose BATCH is live (queue entry + fresh heartbeat under the BATCH slug) is NEVER reaped', () => {
   const nowMs = Date.parse('2026-08-25T08:00:00.000Z');
-  const rowLine = landingRow({
+  const held = heldOf({
+    planId: '3309',
     slug: '3309-P02-member',
     batch: 'batch-2026-08-25-sonnet-smalls',
-    touched: 'x · landing@2026-08-25T06:00:00.000Z', // 120m old — well past the 45m threshold
+    stateAt: '2026-08-25T06:00:00.000Z', // 120m old — well past the 45m threshold
   });
   const statusCalls = [];
-  const reaped = reapRowIfStale('/scripts', '/repo', '3309-P02-member', rowLine, nowMs, {
+  const reaped = reapRowIfStale('/scripts', '/repo', held, nowMs, {
     _exec: (cmd, args) => {
       if (cmd === 'node' && args[1] === 'status') {
         statusCalls.push(args[2]);
@@ -1912,20 +1995,21 @@ test('reapRowIfStale (Fix 3): a batch MEMBER row whose BATCH is live (queue entr
   assert.deepEqual(
     statusCalls,
     ['batch-2026-08-25-sonnet-smalls'],
-    'the queue lookup must use the BATCH slug, never the member row slug',
+    'the queue lookup must use the BATCH slug, never the member plan slug',
   );
-  assert.equal(reaped, false, 'a live batch must never be reaped via a member row');
+  assert.equal(reaped, false, 'a live batch must never be reaped via a member');
 });
 
-test('reapRowIfStale (Fix 3): an unparseable batch= marker treats queue state as UNKNOWN without shelling out, and is never reaped', () => {
+// plan 5741 task 4: the analogue of the old "unparseable batch= marker" case. A LANDING claim
+// whose plan slug cannot be resolved and that names no batch (`plan=- batch=-`) has nothing to
+// look the queue or branch up by: UNKNOWN, and never reaped.
+test('reapRowIfStale (Fix 3): a LANDING claim with no resolvable slug and no batch is UNKNOWN without shelling out, and is never reaped', () => {
   const nowMs = Date.parse('2026-08-25T08:00:00.000Z');
-  // `batch=` present but no value follows — batchSlugOfCell returns null for this shape.
-  const rowLine =
-    '| 3309-P02-member | `abc1234` | 🟢 LANDING | `in-progress/3309-P02-member.md` · batch= | ' +
-    'x · landing@2026-08-25T06:00:00.000Z | — |';
+  const line = landingHeldLine({ planId: '3309', slug: null, stateAt: '2026-08-25T06:00:00.000Z' });
+  assert.match(line, / plan=- batch=-$/, 'the fixture is the unresolved-slug line shape');
   const calls = [];
   const logs = [];
-  const reaped = reapRowIfStale('/scripts', '/repo', '3309-P02-member', rowLine, nowMs, {
+  const reaped = reapRowIfStale('/scripts', '/repo', parseLandingHeldLine(line), nowMs, {
     _exec: (cmd, args) => {
       calls.push([cmd, args]);
       const e = new Error('must not be called');
@@ -1938,101 +2022,168 @@ test('reapRowIfStale (Fix 3): an unparseable batch= marker treats queue state as
   assert.deepEqual(
     calls,
     [],
-    'an unparseable batch marker must short-circuit before any queue/branch shell-out',
+    'an unresolved slug must short-circuit before any queue/branch shell-out',
   );
   assert.ok(
-    logs.some((m) => /batch/i.test(m)),
-    'logs why the row is being treated as unknown',
+    logs.some((m) => /could not be resolved/.test(m) && /never reaping/.test(m)),
+    'logs why the plan is being treated as unknown',
   );
 });
 
-// --- Fix 4: TOCTOU — re-check the row immediately before the board write --------------
+// --- Fix 4: TOCTOU — re-check the claim immediately before the write -------------------
 
-test('reapRowIfStale (Fix 4): the landing@ stamp changing between verdict and write ABORTS the reap', () => {
+// The shared stale-plan exec for the Fix 4 tests: no queue entry, no branch, and `landing-held`
+// answers with whatever the re-check should see.
+function toctouExec({ recheck, onPause = () => '', onNote = () => '' }) {
+  const seen = { landingHeld: 0, pause: 0, note: 0 };
+  const _exec = (cmd, args) => {
+    if (cmd === 'node' && args[1] === 'status') return JSON.stringify({ position: 0 });
+    if (cmd === 'node' && args[1] === 'landing-held') {
+      seen.landingHeld++;
+      return recheck();
+    }
+    if (isPauseWrite(cmd, args)) {
+      seen.pause++;
+      return onPause(args);
+    }
+    if (isNoteWrite(cmd, args)) {
+      seen.note++;
+      return onNote(args);
+    }
+    const r = noBranchProgress(cmd, args);
+    if (r !== undefined) return r;
+    throw new Error(`unexpected: ${cmd} ${JSON.stringify(args)}`);
+  };
+  return { _exec, seen };
+}
+
+test('reapRowIfStale (Fix 4): the LANDING time changing between verdict and write ABORTS the reap', () => {
   const oldIso = '2026-08-25T06:00:00.000Z';
-  const newIso = '2026-08-25T07:55:00.000Z'; // a resumed session re-stamped it moments ago
-  const rowLine = landingRow({ slug: '3439-Infra-x', touched: `x · landing@${oldIso}` });
-  const freshRowLine = landingRow({ slug: '3439-Infra-x', touched: `x · landing@${newIso}` });
+  const newIso = '2026-08-25T07:55:00.000Z'; // a resumed session re-entered LANDING moments ago
   const nowMs = Date.parse('2026-08-25T08:00:00.000Z');
-  let landingHeldCalls = 0;
-  let boardUpdateCalled = false;
   const logs = [];
-  const reaped = reapRowIfStale('/scripts', '/repo', '3439-Infra-x', rowLine, nowMs, {
-    _exec: (cmd, args) => {
-      if (cmd === 'node' && args[1] === 'status') return JSON.stringify({ position: 0 });
-      if (cmd === 'node' && args[1] === 'landing-held') {
-        landingHeldCalls++;
-        return freshRowLine + '\n'; // the re-check sees the row re-stamped
-      }
-      if (cmd === 'node' && args[1] === 'update') {
-        boardUpdateCalled = true;
-        return '';
-      }
-      const r = noBranchProgress(cmd, args);
-      if (r !== undefined) return r;
-      throw new Error(`unexpected: ${cmd} ${JSON.stringify(args)}`);
-    },
+  const { _exec, seen } = toctouExec({
+    recheck: () => landingHeldLine({ stateAt: newIso }) + '\n',
+  });
+  const reaped = reapRowIfStale('/scripts', '/repo', heldOf({ stateAt: oldIso }), nowMs, {
+    _exec,
     log: (m) => logs.push(m),
   });
   assert.equal(reaped, false, 'the reap must be aborted');
-  assert.equal(boardUpdateCalled, false, 'the board write must never fire once the stamp changed');
-  assert.equal(landingHeldCalls, 1, 'a re-check landing-held read happens right before the write');
-  assert.ok(logs.some((m) => /stamp/i.test(m)));
+  assert.equal(seen.pause, 0, 'the claim pause must never fire once the LANDING time changed');
+  assert.equal(seen.note, 0);
+  assert.equal(seen.landingHeld, 1, 'a re-check landing-held read happens right before the write');
+  assert.ok(logs.some((m) => /changed between the verdict and the write/.test(m)));
 });
 
-test('reapRowIfStale (Fix 4): the row still being present, LANDING, and same-stamped at write time REAPS normally', () => {
-  const iso = '2026-08-25T06:00:00.000Z';
-  const rowLine = landingRow({ slug: '3439-Infra-x', touched: `x · landing@${iso}` });
+test('reapRowIfStale (Fix 4): the claim sha changing between verdict and write ABORTS the reap', () => {
   const nowMs = Date.parse('2026-08-25T08:00:00.000Z');
-  let boardUpdateCalled = false;
-  const reaped = reapRowIfStale('/scripts', '/repo', '3439-Infra-x', rowLine, nowMs, {
-    _exec: (cmd, args) => {
-      if (cmd === 'node' && args[1] === 'status') return JSON.stringify({ position: 0 });
-      if (cmd === 'node' && args[1] === 'landing-held') return rowLine + '\n'; // unchanged
-      if (cmd === 'node' && args[1] === 'update') {
-        boardUpdateCalled = true;
-        return '';
-      }
-      const r = noBranchProgress(cmd, args);
-      if (r !== undefined) return r;
-      throw new Error(`unexpected: ${cmd} ${JSON.stringify(args)}`);
-    },
-    log: () => {},
+  const logs = [];
+  // A takeover re-claimed the plan and re-entered LANDING with the same stamp text.
+  const { _exec, seen } = toctouExec({
+    recheck: () => landingHeldLine({ claimSha: 'beef2222' }) + '\n',
   });
-  assert.equal(reaped, true, 'a genuinely stale, unchanged row is still reaped');
-  assert.equal(boardUpdateCalled, true);
+  const reaped = reapRowIfStale('/scripts', '/repo', heldOf({ claimSha: 'c1a1aaaa' }), nowMs, {
+    _exec,
+    log: (m) => logs.push(m),
+  });
+  assert.equal(reaped, false);
+  assert.equal(seen.pause, 0, "a different claim is never paused on another claim's verdict");
+  assert.ok(logs.some((m) => /claim c1a1aaaa .*now claim beef2222/.test(m)));
 });
 
-// --- Fix 5: the landing@ stamp is read from cell 4 ONLY --------------------------------
-
-test('reapRowIfStale (Fix 5): a stray landing@ token in the resume cell must not stand in for a MISSING cell-4 stamp', () => {
-  // Cell 4 (touched) carries no landing@ stamp at all; cell 5 (resume) carries an ancient one
-  // (a leftover REAPED note's own text mentioning a ~5-year-old stamp). Without a real cell-4
-  // stamp, staleness can never be proven — this must NOT reap regardless of what else is stale.
-  const rowLine =
-    '| 3439-Infra-x | `abc1234` | 🟢 LANDING | `in-progress/3439-Infra-x.md` · session 1 | ' +
-    '2026-08-25T07:58:00.000Z | REAPED 2026-08-24T00:00:00.000Z: stale — ' +
-    'landing@2020-01-01T00:00:00.000Z auto-flipped by queue-drain |';
+test('reapRowIfStale (Fix 4): a plan no longer LANDING at write time ABORTS the reap', () => {
   const nowMs = Date.parse('2026-08-25T08:00:00.000Z');
-  let boardUpdateCalled = false;
-  const reaped = reapRowIfStale('/scripts', '/repo', '3439-Infra-x', rowLine, nowMs, {
-    _exec: (cmd, args) => {
-      if (cmd === 'node' && args[1] === 'status') return JSON.stringify({ position: 0 });
-      if (cmd === 'node' && args[1] === 'update') {
-        boardUpdateCalled = true;
-        return '';
-      }
-      const r = noBranchProgress(cmd, args);
-      if (r !== undefined) return r;
-      throw new Error(`unexpected: ${cmd} ${JSON.stringify(args)}`);
+  const logs = [];
+  const { _exec, seen } = toctouExec({
+    recheck: () => {
+      const e = new Error('not held');
+      e.status = 1; // nothing is LANDING any more
+      throw e;
     },
-    log: () => {},
+  });
+  const reaped = reapRowIfStale('/scripts', '/repo', heldOf(), nowMs, {
+    _exec,
+    log: (m) => logs.push(m),
+  });
+  assert.equal(reaped, false);
+  assert.equal(seen.pause, 0);
+  assert.ok(logs.some((m) => /no longer LANDING at write time/.test(m)));
+});
+
+test('reapRowIfStale (Fix 4): the same claim still LANDING since the same time at write time REAPS normally', () => {
+  const nowMs = Date.parse('2026-08-25T08:00:00.000Z');
+  const pauses = [];
+  const { _exec, seen } = toctouExec({
+    recheck: () => landingHeldLine() + '\n', // unchanged
+    onPause: (args) => {
+      pauses.push(args.slice(1));
+      return '';
+    },
+  });
+  const reaped = reapRowIfStale('/scripts', '/repo', heldOf(), nowMs, { _exec, log: () => {} });
+  assert.equal(reaped, true, 'a genuinely stale, unchanged LANDING is still reaped');
+  assert.deepEqual(pauses, [['set-state', '3439', 'PAUSED', '--expect-holder', 'c1a1aaaa']]);
+  assert.equal(seen.note, 1, 'the REAPED note goes on the plan row');
+});
+
+test('reapRowIfStale: a refused claim pause is no reap and writes no note; a failed note still counts the reap', () => {
+  const nowMs = Date.parse('2026-08-25T08:00:00.000Z');
+  const refused = toctouExec({
+    recheck: () => landingHeldLine() + '\n',
+    onPause: () => {
+      throw new Error('holder changed');
+    },
   });
   assert.equal(
-    boardUpdateCalled,
+    reapRowIfStale('/scripts', '/repo', heldOf(), nowMs, { _exec: refused._exec, log: () => {} }),
     false,
-    'cell 4 carries no stamp — cannot prove staleness, so a stray resume-cell token must be ignored',
   );
+  assert.equal(refused.seen.note, 0, 'no REAPED note for a plan whose claim was not paused');
+
+  const noteFails = toctouExec({
+    recheck: () => landingHeldLine() + '\n',
+    onNote: () => {
+      throw new Error('board write lost a race');
+    },
+  });
+  const logs = [];
+  assert.equal(
+    reapRowIfStale('/scripts', '/repo', heldOf(), nowMs, {
+      _exec: noteFails._exec,
+      log: (m) => logs.push(m),
+    }),
+    true,
+    'the claim is paused; the row note is best effort',
+  );
+  assert.ok(logs.some((m) => /could not write the REAPED note/.test(m)));
+});
+
+// --- Fix 5: a LANDING with no readable time can never be proven stale -------------------
+// plan 5741 task 4: the LANDING time is the claim's `stateAt`, so the old "stray landing@ token
+// in the resume cell" case no longer exists; its analogue is a claim whose LANDING time is
+// unknown (`since unknown`), which must never reap however stale everything else looks.
+
+test('reapRowIfStale (Fix 5): a LANDING claim with an unknown LANDING time is never reaped', () => {
+  const line = landingHeldLine({ stateAt: null });
+  assert.match(line, / since unknown /, 'the fixture is the unknown-time line shape');
+  const nowMs = Date.parse('2026-08-25T08:00:00.000Z');
+  let writeCalled = false;
+  const reaped = reapRowIfStale('/scripts', '/repo', parseLandingHeldLine(line), nowMs, {
+    _exec: (cmd, args) => {
+      if (cmd === 'node' && args[1] === 'status') return JSON.stringify({ position: 0 });
+      if (cmd === 'node' && args[1] === 'landing-held') return line + '\n';
+      if (isPauseWrite(cmd, args) || isNoteWrite(cmd, args)) {
+        writeCalled = true;
+        return '';
+      }
+      const r = noBranchProgress(cmd, args);
+      if (r !== undefined) return r;
+      throw new Error(`unexpected: ${cmd} ${JSON.stringify(args)}`);
+    },
+    log: () => {},
+  });
+  assert.equal(writeCalled, false, 'no LANDING time — staleness cannot be proven');
   assert.equal(reaped, false);
 });
 
@@ -2215,7 +2366,7 @@ test('selectEligible: null banner treated as 🟥 for sort/mutex', () => {
     cost: parseCost(null),
     exclude: null,
     // plan 3461 round 3: toItem() no longer defaults a missing lane — this hand-built meta
-    // (bypassing the meta() helper) must supply it explicitly, same as any real parsePlanMeta
+    // (bypassing the meta() helper) must supply it explicitly, same as any real parseDrainMeta
     // output does, and (plan 4551) the claude lane's dispatch verdict with it.
     lane: 'claude',
     dispatch: claudeLaneDispatch({ body: '' }),
@@ -2298,8 +2449,8 @@ function planFm(frontmatterLines, extra = '') {
   return `${fm}\n\n> 🟩 **${MUTATION_BANNER_LABEL}: NO** — test.\n\n# Test plan\n\n${extra}\n`;
 }
 
-test('parsePlanMeta: execModel: claude is eligible', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: execModel: claude is eligible', () => {
+  const m = parseDrainMeta(
     '1301-Other-sonnet-shape.md',
     planFm(['execModel: claude', 'stage: specced']),
   );
@@ -2307,8 +2458,8 @@ test('parsePlanMeta: execModel: claude is eligible', () => {
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta: legacy plan with NO stage/execModel frontmatter fields is eligible (grandfather)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: legacy plan with NO stage/execModel frontmatter fields is eligible (grandfather)', () => {
+  const m = parseDrainMeta(
     '900-Other-legacy-plan.md',
     plan({ extra: '**Cost forecast:** $0 — no LLM spend.' }), // no frontmatter block at all
   );
@@ -2318,35 +2469,35 @@ test('parsePlanMeta: legacy plan with NO stage/execModel frontmatter fields is e
   assert.equal(m.exclude, null); // absent execModel ⇒ sonnet; absent stage ⇒ specced
 });
 
-test('parsePlanMeta: frontmatter present but WITHOUT execModel/stage keys is also eligible (grandfather)', () => {
-  const m = parsePlanMeta('901-Other-partial-fm.md', planFm(['seedWrite: false']));
+test('parseDrainMeta: frontmatter present but WITHOUT execModel/stage keys is also eligible (grandfather)', () => {
+  const m = parseDrainMeta('901-Other-partial-fm.md', planFm(['seedWrite: false']));
   assert.equal(m.execModel, null);
   assert.equal(m.stage, null);
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta (plan 2328): priority: high is read from frontmatter; other/absent values are normal', () => {
-  const hi = parsePlanMeta('2340-DQ-urgent.md', planFm(['priority: high']));
+test('parseDrainMeta (plan 2328): priority: high is read from frontmatter; other/absent values are normal', () => {
+  const hi = parseDrainMeta('2340-DQ-urgent.md', planFm(['priority: high']));
   assert.equal(hi.priority, true);
   assert.equal(hi.priorityTier, 'high');
   assert.equal(hi.exclude, null); // the stamp never gates
   // The boolean flag (`priority`) stays `high`-only, byte-identical to pre-2520 — a `low` stamp,
   // a garbage value, and no frontmatter at all all read `priority: false` here.
-  assert.equal(parsePlanMeta('a.md', planFm(['priority: low'])).priority, false);
-  assert.equal(parsePlanMeta('b.md', planFm(['priority: true'])).priority, false);
-  assert.equal(parsePlanMeta('c.md', plan({ seed: 'NO' })).priority, false);
+  assert.equal(parseDrainMeta('a.md', planFm(['priority: low'])).priority, false);
+  assert.equal(parseDrainMeta('b.md', planFm(['priority: true'])).priority, false);
+  assert.equal(parseDrainMeta('c.md', plan({ seed: 'NO' })).priority, false);
 });
 
-test('parsePlanMeta (plan 2520): priorityTier carries the three-tier vocabulary — medium is the default for absent AND for an escaped bad value', () => {
-  assert.equal(parsePlanMeta('a.md', planFm(['priority: low'])).priorityTier, 'low');
-  assert.equal(parsePlanMeta('b.md', planFm(['priority: medium'])).priorityTier, 'medium');
-  assert.equal(parsePlanMeta('c.md', plan({ seed: 'NO' })).priorityTier, 'medium'); // unstamped
-  assert.equal(parsePlanMeta('d.md', planFm(['priority: normal'])).priorityTier, 'medium'); // illegal, warns
-  assert.equal(parsePlanMeta('e.md', planFm(['priority: HIGH'])).priorityTier, 'high'); // case-insensitive
+test('parseDrainMeta (plan 2520): priorityTier carries the three-tier vocabulary — medium is the default for absent AND for an escaped bad value', () => {
+  assert.equal(parseDrainMeta('a.md', planFm(['priority: low'])).priorityTier, 'low');
+  assert.equal(parseDrainMeta('b.md', planFm(['priority: medium'])).priorityTier, 'medium');
+  assert.equal(parseDrainMeta('c.md', plan({ seed: 'NO' })).priorityTier, 'medium'); // unstamped
+  assert.equal(parseDrainMeta('d.md', planFm(['priority: normal'])).priorityTier, 'medium'); // illegal, warns
+  assert.equal(parseDrainMeta('e.md', planFm(['priority: HIGH'])).priorityTier, 'high'); // case-insensitive
 });
 
-test('parsePlanMeta: stage: stub with no specReview is excluded with reason "stub"', () => {
-  const m = parsePlanMeta('1304-Other-stub-plan.md', planFm(['stage: stub', 'execModel: claude']));
+test('parseDrainMeta: stage: stub with no specReview is excluded with reason "stub"', () => {
+  const m = parseDrainMeta('1304-Other-stub-plan.md', planFm(['stage: stub', 'execModel: claude']));
   assert.equal(m.stage, 'stub');
   assert.equal(m.specReview, null);
   assert.equal(m.exclude, 'stub');
@@ -2356,8 +2507,8 @@ test('parsePlanMeta: stage: stub with no specReview is excluded with reason "stu
 
 // ── plan 4202: specReviewBy: undeclared → exclude code 'provenance', never 'stub' ──────
 
-test('parsePlanMeta: a real specReview stamped with specReviewBy: undeclared is excluded with reason "provenance" (plan 4202)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: a real specReview stamped with specReviewBy: undeclared is excluded with reason "provenance" (plan 4202)', () => {
+  const m = parseDrainMeta(
     '1320-Other-undeclared.md',
     planFm([
       'stage: specced',
@@ -2370,8 +2521,8 @@ test('parsePlanMeta: a real specReview stamped with specReviewBy: undeclared is 
   assert.match(m.excludeReason, /specReviewBy: undeclared/);
 });
 
-test('parsePlanMeta: undeclared provenance excludes on stage: stub too — never the bare-stub "stub" code', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: undeclared provenance excludes on stage: stub too — never the bare-stub "stub" code', () => {
+  const m = parseDrainMeta(
     '1321-Other-undeclared-stub.md',
     planFm(['stage: stub', 'specReview: 9f8e7d6', 'specReviewBy: undeclared', 'execModel: claude']),
   );
@@ -2379,36 +2530,36 @@ test('parsePlanMeta: undeclared provenance excludes on stage: stub too — never
   assert.doesNotMatch(m.excludeReason, /without a specReview stamp/);
 });
 
-test('parsePlanMeta: specReviewBy is case-insensitive; an absent specReviewBy (legacy) is never "provenance"', () => {
-  const upper = parsePlanMeta(
+test('parseDrainMeta: specReviewBy is case-insensitive; an absent specReviewBy (legacy) is never "provenance"', () => {
+  const upper = parseDrainMeta(
     '1322-Other-undeclared-upper.md',
     planFm(['stage: specced', 'specReview: 9f8e7d6', 'specReviewBy: UNDECLARED']),
   );
   assert.equal(upper.exclude, 'provenance');
 
-  const legacy = parsePlanMeta(
+  const legacy = parseDrainMeta(
     '1323-Other-legacy.md',
     planFm(['stage: specced', 'specReview: 9f8e7d6']),
   );
   assert.equal(legacy.exclude, null);
 
-  const declared = parsePlanMeta(
+  const declared = parseDrainMeta(
     '1324-Other-declared.md',
     planFm(['stage: specced', 'specReview: 9f8e7d6', 'specReviewBy: fable-5.1/xhigh']),
   );
   assert.equal(declared.exclude, null);
 });
 
-test('parsePlanMeta: exempt-mechanical is never excluded as "provenance", even with a garbage specReviewBy', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: exempt-mechanical is never excluded as "provenance", even with a garbage specReviewBy', () => {
+  const m = parseDrainMeta(
     '1325-Other-exempt.md',
     planFm(['stage: stub', 'specReview: exempt-mechanical', 'specReviewBy: undeclared']),
   );
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta: stage: stub + specReview: exempt-mechanical is eligible', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: stage: stub + specReview: exempt-mechanical is eligible', () => {
+  const m = parseDrainMeta(
     '1305-Other-stub-exempt.md',
     planFm(['stage: stub', 'specReview: exempt-mechanical', 'execModel: claude']),
   );
@@ -2416,8 +2567,8 @@ test('parsePlanMeta: stage: stub + specReview: exempt-mechanical is eligible', (
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta: stage: stub + specReview: <sha> is eligible', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: stage: stub + specReview: <sha> is eligible', () => {
+  const m = parseDrainMeta(
     '1306-Other-stub-sha.md',
     planFm(['stage: stub', 'specReview: a1b2c3d', 'execModel: claude']),
   );
@@ -2425,8 +2576,8 @@ test('parsePlanMeta: stage: stub + specReview: <sha> is eligible', () => {
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta: a FABLE- filename segment with NO execModel frontmatter is still eligible — proves the filter reads frontmatter, never the filename', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: a FABLE- filename segment with NO execModel frontmatter is still eligible — proves the filter reads frontmatter, never the filename', () => {
+  const m = parseDrainMeta(
     '1307-FABLE-Category-heavy-model-looking-name.md',
     planFm(['stage: specced']), // deliberately no execModel key
   );
@@ -2438,8 +2589,8 @@ test('parsePlanMeta: a FABLE- filename segment with NO execModel frontmatter is 
 // survive the raw readFrontmatterKey compare intact ("fable # umbrella tracker…"
 // never equals the bare string 'fable'), so the plan silently escaped the fable
 // exclusion. readFrontmatterScalar strips the comment before the compare.
-test('parsePlanMeta: execModel with a trailing YAML comment (plan 1015 shape) still reads as the bare value', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: execModel with a trailing YAML comment (plan 1015 shape) still reads as the bare value', () => {
+  const m = parseDrainMeta(
     '1015-Other-umbrella-tracker.md',
     planFm(['execModel: claude # umbrella tracker — NOT drain-eligible', 'stage: specced']),
   );
@@ -2455,8 +2606,8 @@ test('parsePlanMeta: execModel with a trailing YAML comment (plan 1015 shape) st
 // `"fable" # note` (last char is comment text, not a closing quote, so it never fires),
 // and the old readFrontmatterScalar only stripped the comment, leaving `"fable"` (with
 // quotes) to fail the bare-string compare and silently escape the fable exclusion.
-test('parsePlanMeta: execModel with a QUOTED value and a trailing YAML comment still reads as the bare value', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: execModel with a QUOTED value and a trailing YAML comment still reads as the bare value', () => {
+  const m = parseDrainMeta(
     '1310-Other-quoted-fable.md',
     planFm(['execModel: "claude" # note', 'stage: specced']),
   );
@@ -2465,14 +2616,14 @@ test('parsePlanMeta: execModel with a QUOTED value and a trailing YAML comment s
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta: stub exclusion is case-insensitive on stage and survives a comment on specReview', () => {
-  const stubUpper = parsePlanMeta(
+test('parseDrainMeta: stub exclusion is case-insensitive on stage and survives a comment on specReview', () => {
+  const stubUpper = parseDrainMeta(
     '1308-Other-stub-upper.md',
     planFm(['stage: STUB', 'execModel: claude']),
   );
   assert.equal(stubUpper.exclude, 'stub');
 
-  const stubWithComment = parsePlanMeta(
+  const stubWithComment = parseDrainMeta(
     '1309-Other-stub-comment.md',
     planFm([
       'stage: stub',
@@ -2570,8 +2721,8 @@ test('selectEligible: a pure all-operator pool still reports all_need_operator (
 
 // --- plan 2459 Task 2: runnable-batch hold gate (leak B) ---------------------
 
-test('parsePlanMeta: a member of a runnable batch (batchHeldBy has it) is excluded as batch, naming the slug + both legal moves', () => {
-  const m = parsePlanMeta('2460-FABLE-x.md', plan({ extra: '> 💰 **Cost forecast:** $0' }), {
+test('parseDrainMeta: a member of a runnable batch (batchHeldBy has it) is excluded as batch, naming the slug + both legal moves', () => {
+  const m = parseDrainMeta('2460-FABLE-x.md', plan({ extra: '> 💰 **Cost forecast:** $0' }), {
     batchHeldBy: new Map([['2460', 'batch-claim-projection']]),
   });
   assert.equal(m.exclude, 'batch');
@@ -2580,13 +2731,13 @@ test('parsePlanMeta: a member of a runnable batch (batchHeldBy has it) is exclud
   assert.match(m.excludeReason, /--override-batch-solo/);
 });
 
-test('parsePlanMeta: a ZERO-PADDED legacy plan id still matches its batch hold (plan 2459 review regression)', () => {
-  // parsePlanMeta derives `id` as Number(...), so `007-…md` becomes 7. Before the fix the
+test('parseDrainMeta: a ZERO-PADDED legacy plan id still matches its batch hold (plan 2459 review regression)', () => {
+  // parseDrainMeta derives `id` as Number(...), so `007-…md` becomes 7. Before the fix the
   // lookup used String(id) === '7' against a map keyed on the roster's raw '007', missed, and
   // left exclude null — the guard failing OPEN for every legacy sub-100 id, which is precisely
   // the solo-claim dissolution it was built to stop. readRunnableBatchMembers now canonicalizes
   // its keys, so the map a real caller passes is keyed '7'.
-  const m = parsePlanMeta(
+  const m = parseDrainMeta(
     '007-P07-scrape-concurrency-sweep.md',
     plan({ extra: '> 💰 **Cost forecast:** $0' }),
     {
@@ -2597,20 +2748,20 @@ test('parsePlanMeta: a ZERO-PADDED legacy plan id still matches its batch hold (
   assert.match(m.excludeReason, /batch-legacy/);
 });
 
-test('parsePlanMeta: a plan NOT in batchHeldBy is unaffected — default empty Map is byte-identical to pre-2459', () => {
-  const m = parsePlanMeta('2460-FABLE-x.md', plan({ extra: '> 💰 **Cost forecast:** $0' }));
+test('parseDrainMeta: a plan NOT in batchHeldBy is unaffected — default empty Map is byte-identical to pre-2459', () => {
+  const m = parseDrainMeta('2460-FABLE-x.md', plan({ extra: '> 💰 **Cost forecast:** $0' }));
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta: the stub/specReview gate wins over a batch hold — a stub still needs a spec-pass regardless of batch membership', () => {
-  const m = parsePlanMeta('2460-FABLE-x.md', planFm(['stage: stub']), {
+test('parseDrainMeta: the stub/specReview gate wins over a batch hold — a stub still needs a spec-pass regardless of batch membership', () => {
+  const m = parseDrainMeta('2460-FABLE-x.md', planFm(['stage: stub']), {
     batchHeldBy: new Map([['2460', 'batch-x']]),
   });
   assert.equal(m.exclude, 'stub');
 });
 
-test('parsePlanMeta: a batch hold wins over Blocked-by — it names an alternative claim path, not an upstream dependency', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: a batch hold wins over Blocked-by — it names an alternative claim path, not an upstream dependency', () => {
+  const m = parseDrainMeta(
     '2460-FABLE-x.md',
     plan({ extra: '**Blocked-by:** plan 900 (still in flight)\n\n> 💰 **Cost forecast:** $0' }),
     { batchHeldBy: new Map([['2460', 'batch-x']]) },
@@ -2618,8 +2769,8 @@ test('parsePlanMeta: a batch hold wins over Blocked-by — it names an alternati
   assert.equal(m.exclude, 'batch');
 });
 
-test('parsePlanMeta: operator-gating still takes precedence over a batch hold (checked earlier in the chain)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: operator-gating still takes precedence over a batch hold (checked earlier in the chain)', () => {
+  const m = parseDrainMeta(
     '2460-FABLE-x.md',
     plan({ extra: 'Operator supplies the export first.\n\n> 💰 **Cost forecast:** $0' }),
     { batchHeldBy: new Map([['2460', 'batch-x']]) },
@@ -2702,8 +2853,8 @@ test('selectEligible: a pure operator pool still reports all_need_operator with 
 // `eligible`. The check was structurally dead in BOTH lanes. `runnableBatches` answers
 // the question the prompt actually needed, without ever relaxing the hold.
 
-test('parsePlanMeta: a batch-held plan with no Blocked-by carries batchHold {slug, otherwise:null} — otherwise-eligible', () => {
-  const m = parsePlanMeta('2460-FABLE-x.md', plan({ extra: '> 💰 **Cost forecast:** $0' }), {
+test('parseDrainMeta: a batch-held plan with no Blocked-by carries batchHold {slug, otherwise:null} — otherwise-eligible', () => {
+  const m = parseDrainMeta('2460-FABLE-x.md', plan({ extra: '> 💰 **Cost forecast:** $0' }), {
     batchHeldBy: new Map([['2460', 'batch-x']]),
   });
   assert.equal(m.exclude, 'batch');
@@ -2714,8 +2865,8 @@ test('parsePlanMeta: a batch-held plan with no Blocked-by carries batchHold {slu
 // BOTH batch-held and blocked-by an open upstream reports `exclude: 'batch'` — visually
 // indistinguishable from a member that is merely waiting for its train. Reporting that
 // batch as runnable would send a drain to claim a train one of whose cars cannot move.
-test('parsePlanMeta: a batch-held plan that is ALSO blocked-by an open upstream records otherwise:blocked', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: a batch-held plan that is ALSO blocked-by an open upstream records otherwise:blocked', () => {
+  const m = parseDrainMeta(
     '2460-FABLE-x.md',
     plan({ extra: '**Blocked-by:** plan 900 (still in flight)\n\n> 💰 **Cost forecast:** $0' }),
     { batchHeldBy: new Map([['2460', 'batch-x']]) },
@@ -2724,8 +2875,8 @@ test('parsePlanMeta: a batch-held plan that is ALSO blocked-by an open upstream 
   assert.equal(m.batchHold.otherwise, 'blocked');
 });
 
-test('parsePlanMeta: a batch-held plan whose Blocked-by line is STALE is otherwise-eligible, and staleBlockedBy stays null (pre-2556 output preserved)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: a batch-held plan whose Blocked-by line is STALE is otherwise-eligible, and staleBlockedBy stays null (pre-2556 output preserved)', () => {
+  const m = parseDrainMeta(
     '2460-FABLE-x.md',
     plan({ extra: '**Blocked-by:** plan 900\n\n> 💰 **Cost forecast:** $0' }),
     { batchHeldBy: new Map([['2460', 'batch-x']]), archivedIds: new Set(['900']) },
@@ -2737,8 +2888,8 @@ test('parsePlanMeta: a batch-held plan whose Blocked-by line is STALE is otherwi
   assert.equal(m.staleBlockedBy, null);
 });
 
-test('parsePlanMeta: a plan no batch holds has batchHold null', () => {
-  const m = parsePlanMeta('2460-FABLE-x.md', plan({ extra: '> 💰 **Cost forecast:** $0' }));
+test('parseDrainMeta: a plan no batch holds has batchHold null', () => {
+  const m = parseDrainMeta('2460-FABLE-x.md', plan({ extra: '> 💰 **Cost forecast:** $0' }));
   assert.equal(m.batchHold, null);
 });
 
@@ -2841,42 +2992,42 @@ test('selectEligible: runnableBatches rides the SUCCESS shape too, and defaults 
 // --- plan 1781: cloudExec axis + --cloud gating -------------------------------
 
 // A plan body WITH a frontmatter block carrying an explicit cloudExec value
-// (parsePlanMeta reads it from frontmatter only). `cloud` = 'true'|'false'|null.
+// (parseDrainMeta reads it from frontmatter only). `cloud` = 'true'|'false'|null.
 function fmPlan({ cloud = null, extra = '' } = {}) {
   const fm = ['---', 'summary: test', ...(cloud === null ? [] : [`cloudExec: ${cloud}`]), '---'];
   return `${fm.join('\n')}\n\n> 🟩 **${MUTATION_BANNER_LABEL}: no** — test.\n\n# Test plan\n\n${extra}\n`;
 }
 
-test('parsePlanMeta: cloudExec is read from frontmatter (true/false/absent → normalized)', () => {
-  assert.equal(parsePlanMeta('1000-X-t.md', fmPlan({ cloud: 'true' })).cloudExec, 'true');
-  assert.equal(parsePlanMeta('1000-X-t.md', fmPlan({ cloud: 'false' })).cloudExec, 'false');
-  assert.equal(parsePlanMeta('1000-X-t.md', fmPlan({ cloud: null })).cloudExec, null);
+test('parseDrainMeta: cloudExec is read from frontmatter (true/false/absent → normalized)', () => {
+  assert.equal(parseDrainMeta('1000-X-t.md', fmPlan({ cloud: 'true' })).cloudExec, 'true');
+  assert.equal(parseDrainMeta('1000-X-t.md', fmPlan({ cloud: 'false' })).cloudExec, 'false');
+  assert.equal(parseDrainMeta('1000-X-t.md', fmPlan({ cloud: null })).cloudExec, null);
 });
 
-test('parsePlanMeta: off-cloud (default) NEVER cloud-excludes, whatever cloudExec says', () => {
+test('parseDrainMeta: off-cloud (default) NEVER cloud-excludes, whatever cloudExec says', () => {
   for (const c of ['true', 'false', null]) {
-    const m = parsePlanMeta('1000-X-t.md', fmPlan({ cloud: c }));
+    const m = parseDrainMeta('1000-X-t.md', fmPlan({ cloud: c }));
     assert.notEqual(m.exclude, 'cloud');
   }
 });
 
-test('parsePlanMeta --cloud: only cloudExec:true is admitted; false and absent are excluded', () => {
-  const yes = parsePlanMeta('1000-X-t.md', fmPlan({ cloud: 'true' }), { cloudOnly: true });
+test('parseDrainMeta --cloud: only cloudExec:true is admitted; false and absent are excluded', () => {
+  const yes = parseDrainMeta('1000-X-t.md', fmPlan({ cloud: 'true' }), { cloudOnly: true });
   assert.equal(yes.exclude, null);
 
-  const no = parsePlanMeta('1000-X-t.md', fmPlan({ cloud: 'false' }), { cloudOnly: true });
+  const no = parseDrainMeta('1000-X-t.md', fmPlan({ cloud: 'false' }), { cloudOnly: true });
   assert.equal(no.exclude, 'cloud');
   assert.match(no.excludeReason, /cloudExec: false/);
 
-  const absent = parsePlanMeta('1000-X-t.md', fmPlan({ cloud: null }), { cloudOnly: true });
+  const absent = parseDrainMeta('1000-X-t.md', fmPlan({ cloud: null }), { cloudOnly: true });
   assert.equal(absent.exclude, 'cloud');
   assert.match(absent.excludeReason, /unset/);
 });
 
-test('parsePlanMeta --cloud: the cloud gate fires FIRST, ahead of operator/blocked gates', () => {
+test('parseDrainMeta --cloud: the cloud gate fires FIRST, ahead of operator/blocked gates', () => {
   // A plan that is BOTH operator-gated AND not cloud-stamped reports the cloud reason.
   const body = fmPlan({ cloud: null, extra: 'Operator supplies the export first.' });
-  const m = parsePlanMeta('1000-X-t.md', body, { cloudOnly: true });
+  const m = parseDrainMeta('1000-X-t.md', body, { cloudOnly: true });
   assert.equal(m.exclude, 'cloud');
 });
 
@@ -2951,7 +3102,7 @@ function withReadyDir(fn) {
 // plan 1819: readReadyMetas resolves the archive dir as the SIBLING of readyDir
 // (`dirname(readyDir)/archive`) — mirror that layout with a throwaway `<root>/
 // ready` + `<root>/archive` pair so the CLI end-to-end wiring (not just the pure
-// parsePlanMeta call) is exercised.
+// parseDrainMeta call) is exercised.
 function withPlansDirs(fn) {
   const root = mkdtempSync(join(tmpdir(), 'qdrain-plans-'));
   const readyDir = join(root, 'ready');
@@ -3064,7 +3215,7 @@ test('CLI: a ready/ plan Blocked-by naming TWO plans, BOTH archived-and-shipped,
 
 // plan 2496 end-to-end: a real archive/ scan (readArchivedIds) partitioning into
 // shipped + unshipped, wired all the way through readReadyMetas/the CLI — not just
-// the pure parsePlanMeta unit above.
+// the pure parseDrainMeta unit above.
 test('CLI: a ready/ plan Blocked-by naming TWO plans, one archived-shipped and one archived-but-NOT-shipped, gets blocker_archived_unshipped (plan 2496)', () => {
   withPlansDirs(({ readyDir, archiveDir }) => {
     writeFileSync(
@@ -3172,8 +3323,8 @@ test('CLI: an unknown flag is rejected (parseFlags), not silently swallowed', ()
 // an absent execModel all resolve to the ONE claude lane, under every requested lane spelling.
 for (const requestedLane of [undefined, 'claude', 'sonnet', 'fable']) {
   for (const execModel of [null, 'claude']) {
-    test(`parsePlanMeta (plan 4551): execModel ${execModel ?? '(absent)'} under requestedLane ${requestedLane ?? '(default)'} is the eligible claude lane`, () => {
-      const m = parsePlanMeta(
+    test(`parseDrainMeta (plan 4551): execModel ${execModel ?? '(absent)'} under requestedLane ${requestedLane ?? '(default)'} is the eligible claude lane`, () => {
+      const m = parseDrainMeta(
         '1810-Infra-lane-shape.md',
         planFm([...(execModel ? [`execModel: ${execModel}`] : []), 'stage: specced']),
         requestedLane === undefined ? {} : { requestedLane },
@@ -3186,25 +3337,25 @@ for (const requestedLane of [undefined, 'claude', 'sonnet', 'fable']) {
   }
 }
 
-test('parsePlanMeta (plan 4551): an unknown requestedLane throws — never a silent default pool', () => {
+test('parseDrainMeta (plan 4551): an unknown requestedLane throws — never a silent default pool', () => {
   assert.throws(
     () =>
-      parsePlanMeta('1811-Infra-x.md', planFm(['execModel: claude', 'stage: specced']), {
+      parseDrainMeta('1811-Infra-x.md', planFm(['execModel: claude', 'stage: specced']), {
         requestedLane: 'opus',
       }),
     /unrecognized execModel/,
   );
 });
 
-test('parsePlanMeta (plan 4551): a sol plan carries no claude dispatch verdict', () => {
-  const m = parsePlanMeta('1812-SOL-Infra-x.md', planFm(['execModel: sol', 'stage: specced']));
+test('parseDrainMeta (plan 4551): a sol plan carries no claude dispatch verdict', () => {
+  const m = parseDrainMeta('1812-SOL-Infra-x.md', planFm(['execModel: sol', 'stage: specced']));
   assert.equal(m.lane, 'sol');
   assert.equal(m.exclude, null);
   assert.equal(m.dispatch, null);
 });
 
-test('parsePlanMeta: a stub with no specReview is STILL excluded as stub under any lane spelling — the stage gate is not bypassed', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: a stub with no specReview is STILL excluded as stub under any lane spelling — the stage gate is not bypassed', () => {
+  const m = parseDrainMeta(
     '1813-Infra-fable-stub.md',
     planFm(['execModel: claude', 'stage: stub']),
     {
@@ -3215,8 +3366,8 @@ test('parsePlanMeta: a stub with no specReview is STILL excluded as stub under a
   assert.match(m.excludeReason, /spec-pass/);
 });
 
-test('parsePlanMeta: operator-gating still takes precedence over the lane gate', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: operator-gating still takes precedence over the lane gate', () => {
+  const m = parseDrainMeta(
     '1814-Infra-fable-operator.md',
     planFm(['execModel: claude', 'stage: specced'], 'Operator supplies the export first.'),
     { requestedLane: 'fable' },
@@ -3442,8 +3593,8 @@ test('CLI --env: the unsupported-value error message is table-driven, not hardco
 // axis and admits both cloudEnv: full AND trusted/absent plans; only the trusted
 // lane still excludes cloudEnv: full. The old 'trusted-env' exclusion is retired.)
 
-test('parsePlanMeta cloudOnly: cloudEnv: full is excluded as full-env from the default (trusted) pool', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly: cloudEnv: full is excluded as full-env from the default (trusted) pool', () => {
+  const m = parseDrainMeta(
     '1925-Infra-full-shape.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: full']),
     { cloudOnly: true },
@@ -3453,8 +3604,8 @@ test('parsePlanMeta cloudOnly: cloudEnv: full is excluded as full-env from the d
   assert.match(m.excludeReason, /Full-egress environment/);
 });
 
-test('parsePlanMeta cloudOnly: absent cloudEnv reads as trusted — eligible in the default pool (pre-1925 unchanged)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly: absent cloudEnv reads as trusted — eligible in the default pool (pre-1925 unchanged)', () => {
+  const m = parseDrainMeta(
     '1926-Infra-trusted-shape.md',
     planFm(['stage: specced', 'cloudExec: true']),
     { cloudOnly: true },
@@ -3463,8 +3614,8 @@ test('parsePlanMeta cloudOnly: absent cloudEnv reads as trusted — eligible in 
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta cloudOnly+fullEnv: cloudEnv: full is eligible in the full lane', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly+fullEnv: cloudEnv: full is eligible in the full lane', () => {
+  const m = parseDrainMeta(
     '1927-Infra-full-lane.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: full']),
     { cloudOnly: true, lane: 'full' },
@@ -3472,8 +3623,8 @@ test('parsePlanMeta cloudOnly+fullEnv: cloudEnv: full is eligible in the full la
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta cloudOnly+fullEnv: absent cloudEnv (trusted) is ELIGIBLE in the full superset lane (plan 2003 — was trusted-env)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly+fullEnv: absent cloudEnv (trusted) is ELIGIBLE in the full superset lane (plan 2003 — was trusted-env)', () => {
+  const m = parseDrainMeta(
     '1928-Infra-trusted-in-full.md',
     planFm(['stage: specced', 'cloudExec: true']),
     { cloudOnly: true, lane: 'full' },
@@ -3481,8 +3632,8 @@ test('parsePlanMeta cloudOnly+fullEnv: absent cloudEnv (trusted) is ELIGIBLE in 
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta cloudOnly+fullEnv: an explicit cloudEnv: trusted is ELIGIBLE too (plan 2003 — the full lane is a superset)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly+fullEnv: an explicit cloudEnv: trusted is ELIGIBLE too (plan 2003 — the full lane is a superset)', () => {
+  const m = parseDrainMeta(
     '1929-Infra-explicit-trusted.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: trusted']),
     { cloudOnly: true, lane: 'full' },
@@ -3490,14 +3641,14 @@ test('parsePlanMeta cloudOnly+fullEnv: an explicit cloudEnv: trusted is ELIGIBLE
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta cloudOnly+fullEnv: cloudExec unset/false still excludes as cloud FIRST — the safety gate precedes env routing', () => {
-  const unstamped = parsePlanMeta(
+test('parseDrainMeta cloudOnly+fullEnv: cloudExec unset/false still excludes as cloud FIRST — the safety gate precedes env routing', () => {
+  const unstamped = parseDrainMeta(
     '1930-Infra-unstamped.md',
     planFm(['stage: specced', 'cloudEnv: full']),
     { cloudOnly: true, lane: 'full' },
   );
   assert.equal(unstamped.exclude, 'cloud');
-  const falseStamped = parsePlanMeta(
+  const falseStamped = parseDrainMeta(
     '1931-Infra-false.md',
     planFm(['stage: specced', 'cloudExec: false', 'cloudEnv: full']),
     { cloudOnly: true, lane: 'full' },
@@ -3505,8 +3656,8 @@ test('parsePlanMeta cloudOnly+fullEnv: cloudExec unset/false still excludes as c
   assert.equal(falseStamped.exclude, 'cloud');
 });
 
-test('parsePlanMeta: fullEnv is INERT without cloudOnly — a local drain reads the unchanged full pool', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: fullEnv is INERT without cloudOnly — a local drain reads the unchanged full pool', () => {
+  const m = parseDrainMeta(
     '1932-Infra-local.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: full']),
     { lane: 'full' },
@@ -3514,8 +3665,8 @@ test('parsePlanMeta: fullEnv is INERT without cloudOnly — a local drain reads 
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta (no cloudOnly): a cloudEnv: full plan stays eligible locally', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta (no cloudOnly): a cloudEnv: full plan stays eligible locally', () => {
+  const m = parseDrainMeta(
     '1933-Infra-local-default.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: full']),
   );
@@ -3523,8 +3674,8 @@ test('parsePlanMeta (no cloudOnly): a cloudEnv: full plan stays eligible locally
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta cloudOnly+fullEnv: a full-env stub with no specReview is STILL excluded as stub — the stage gate is not bypassed', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly+fullEnv: a full-env stub with no specReview is STILL excluded as stub — the stage gate is not bypassed', () => {
+  const m = parseDrainMeta(
     '1934-Infra-full-stub.md',
     planFm(['stage: stub', 'cloudExec: true', 'cloudEnv: full']),
     { cloudOnly: true, lane: 'full' },
@@ -3638,8 +3789,8 @@ test('CLI --env: an unsupported value is rejected with a clear error', () => {
 // 2241 evidence shows a Full-egress environment does NOT establish on its own —
 // `fullEnv` alone must never satisfy this gate.)
 
-test('parsePlanMeta cloudOnly: cloudEnv: browser is excluded as browser-env from the default (trusted) pool', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly: cloudEnv: browser is excluded as browser-env from the default (trusted) pool', () => {
+  const m = parseDrainMeta(
     '2250-Infra-browser-shape.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: browser']),
     { cloudOnly: true },
@@ -3649,8 +3800,8 @@ test('parsePlanMeta cloudOnly: cloudEnv: browser is excluded as browser-env from
   assert.match(m.excludeReason, /verified live headless-Chromium egress/);
 });
 
-test('parsePlanMeta cloudOnly+fullEnv: cloudEnv: browser is STILL excluded — fullEnv alone does not satisfy it (the 2241 lesson)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly+fullEnv: cloudEnv: browser is STILL excluded — fullEnv alone does not satisfy it (the 2241 lesson)', () => {
+  const m = parseDrainMeta(
     '2251-Infra-browser-in-full.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: browser']),
     { cloudOnly: true, lane: 'full' },
@@ -3658,8 +3809,8 @@ test('parsePlanMeta cloudOnly+fullEnv: cloudEnv: browser is STILL excluded — f
   assert.equal(m.exclude, 'browser-env');
 });
 
-test('parsePlanMeta cloudOnly+browserEnv: cloudEnv: browser is eligible in the browser lane', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly+browserEnv: cloudEnv: browser is eligible in the browser lane', () => {
+  const m = parseDrainMeta(
     '2252-Infra-browser-lane.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: browser']),
     { cloudOnly: true, lane: 'browser' },
@@ -3667,8 +3818,8 @@ test('parsePlanMeta cloudOnly+browserEnv: cloudEnv: browser is eligible in the b
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta cloudOnly+browserEnv: cloudEnv: full is ALSO eligible — browser is a superset of full', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly+browserEnv: cloudEnv: full is ALSO eligible — browser is a superset of full', () => {
+  const m = parseDrainMeta(
     '2253-Infra-full-in-browser.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: full']),
     { cloudOnly: true, lane: 'browser' },
@@ -3676,8 +3827,8 @@ test('parsePlanMeta cloudOnly+browserEnv: cloudEnv: full is ALSO eligible — br
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta cloudOnly+browserEnv: absent cloudEnv (trusted) is ALSO eligible — browser is top of the superset ladder', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly+browserEnv: absent cloudEnv (trusted) is ALSO eligible — browser is top of the superset ladder', () => {
+  const m = parseDrainMeta(
     '2254-Infra-trusted-in-browser.md',
     planFm(['stage: specced', 'cloudExec: true']),
     { cloudOnly: true, lane: 'browser' },
@@ -3685,8 +3836,8 @@ test('parsePlanMeta cloudOnly+browserEnv: absent cloudEnv (trusted) is ALSO elig
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta: browserEnv is INERT without cloudOnly — a local drain reads the unchanged full pool', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: browserEnv is INERT without cloudOnly — a local drain reads the unchanged full pool', () => {
+  const m = parseDrainMeta(
     '2255-Infra-local-browser.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: browser']),
     { lane: 'browser' },
@@ -3816,7 +3967,7 @@ test('readReadyMetas: a waiting-grill/ plan is invisible to the drain (plan 2034
 // ── plan 2459 Task 2: readReadyMetas end-to-end batch-hold wiring ────────────
 // Batches live TWO levels up from ready/ (…/plans/ready → …/plans → …/superpowers/
 // {plans,batches}) — mirror that exact nesting so the real batchesDir derivation
-// (not just the pure parsePlanMeta call above) is exercised.
+// (not just the pure parseDrainMeta call above) is exercised.
 
 function withSuperpowersDirs(fn) {
   const root = mkdtempSync(join(tmpdir(), 'qdrain-super-'));
@@ -4973,8 +5124,8 @@ test('selectEligible: a runnableBatches entry exposes no internal _rank handle',
 // 2206/2269 production proof), so `--env full` admits it directly; there is no
 // separate `--env webkit` CLI lane. Only the plain-cloud Trusted lane excludes it.)
 
-test('parsePlanMeta cloudOnly: cloudEnv: webkit is excluded as webkit-env from the default (trusted) pool', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly: cloudEnv: webkit is excluded as webkit-env from the default (trusted) pool', () => {
+  const m = parseDrainMeta(
     '2313-Infra-webkit-shape.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: webkit']),
     { cloudOnly: true },
@@ -4984,8 +5135,8 @@ test('parsePlanMeta cloudOnly: cloudEnv: webkit is excluded as webkit-env from t
   assert.match(m.excludeReason, /WebKit browser-render egress/);
 });
 
-test('parsePlanMeta cloudOnly+fullEnv: cloudEnv: webkit is ELIGIBLE — a Full-egress lane has WebKit live egress (the 2313 point)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly+fullEnv: cloudEnv: webkit is ELIGIBLE — a Full-egress lane has WebKit live egress (the 2313 point)', () => {
+  const m = parseDrainMeta(
     '2314-Infra-webkit-in-full.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: webkit']),
     { cloudOnly: true, lane: 'full' },
@@ -4993,8 +5144,8 @@ test('parsePlanMeta cloudOnly+fullEnv: cloudEnv: webkit is ELIGIBLE — a Full-e
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta cloudOnly+browserEnv: cloudEnv: webkit is ALSO eligible — browser is top of the superset ladder', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly+browserEnv: cloudEnv: webkit is ALSO eligible — browser is top of the superset ladder', () => {
+  const m = parseDrainMeta(
     '2315-Infra-webkit-in-browser.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: webkit']),
     { cloudOnly: true, lane: 'browser' },
@@ -5002,13 +5153,13 @@ test('parsePlanMeta cloudOnly+browserEnv: cloudEnv: webkit is ALSO eligible — 
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta cloudOnly+fullEnv: cloudEnv: browser stays excluded while webkit passes — the rungs stay distinct', () => {
-  const mWebkit = parsePlanMeta(
+test('parseDrainMeta cloudOnly+fullEnv: cloudEnv: browser stays excluded while webkit passes — the rungs stay distinct', () => {
+  const mWebkit = parseDrainMeta(
     '2316-Infra-webkit.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: webkit']),
     { cloudOnly: true, lane: 'full' },
   );
-  const mBrowser = parsePlanMeta(
+  const mBrowser = parseDrainMeta(
     '2317-Infra-browser.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: browser']),
     { cloudOnly: true, lane: 'full' },
@@ -5017,8 +5168,8 @@ test('parsePlanMeta cloudOnly+fullEnv: cloudEnv: browser stays excluded while we
   assert.equal(mBrowser.exclude, 'browser-env');
 });
 
-test('parsePlanMeta: cloudEnv: webkit is INERT without cloudOnly — a local drain reads the unchanged full pool', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: cloudEnv: webkit is INERT without cloudOnly — a local drain reads the unchanged full pool', () => {
+  const m = parseDrainMeta(
     '2318-Infra-local-webkit.md',
     planFm(['stage: specced', 'cloudExec: true', 'cloudEnv: webkit']),
     {},
@@ -5111,13 +5262,13 @@ test('CLI --env webkit is NOT a lane value — rejected like any unsupported --e
 // part rather than fail, same posture as stamp-cloud-exec.test.mjs's equivalent tests.
 const [FIRST_VALID_CLOUD_REPO_KEY] = VALID_CLOUD_REPOS;
 
-test('parsePlanMeta (plan 2577): cloudRepos parses to a key list and NEVER gates', (t) => {
+test('parseDrainMeta (plan 2577): cloudRepos parses to a key list and NEVER gates', (t) => {
   if (!FIRST_VALID_CLOUD_REPO_KEY) {
     t.skip('this checkout configures no coord.config.json cloudRepos rows');
     return;
   }
   const key = FIRST_VALID_CLOUD_REPO_KEY;
-  const m = parsePlanMeta('2531-Other-policy.md', planFm([`cloudRepos: ${key}`]), {
+  const m = parseDrainMeta('2531-Other-policy.md', planFm([`cloudRepos: ${key}`]), {
     validCloudRepoKeys: VALID_CLOUD_REPOS,
   });
   assert.deepEqual(m.cloudRepos, [key]);
@@ -5126,9 +5277,9 @@ test('parsePlanMeta (plan 2577): cloudRepos parses to a key list and NEVER gates
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta (plan 2577): absent cloudRepos is an empty list, and an unknown key is DROPPED not thrown', (t) => {
+test('parseDrainMeta (plan 2577): absent cloudRepos is an empty list, and an unknown key is DROPPED not thrown', (t) => {
   assert.deepEqual(
-    parsePlanMeta('a.md', plan({ seed: 'NO' }), { validCloudRepoKeys: VALID_CLOUD_REPOS })
+    parseDrainMeta('a.md', plan({ seed: 'NO' }), { validCloudRepoKeys: VALID_CLOUD_REPOS })
       .cloudRepos,
     [],
   );
@@ -5136,7 +5287,7 @@ test('parsePlanMeta (plan 2577): absent cloudRepos is an empty list, and an unkn
   // the whole drain selection down (the stamp tool is the strict half that refuses it). Portable
   // regardless of the registry's contents — 'bogus-repo' is unknown in any registry, empty or not.
   assert.deepEqual(
-    parsePlanMeta('b.md', planFm(['cloudRepos: bogus-repo']), {
+    parseDrainMeta('b.md', planFm(['cloudRepos: bogus-repo']), {
       validCloudRepoKeys: VALID_CLOUD_REPOS,
     }).cloudRepos,
     [],
@@ -5149,23 +5300,23 @@ test('parsePlanMeta (plan 2577): absent cloudRepos is an empty list, and an unkn
   }
   const key = FIRST_VALID_CLOUD_REPO_KEY;
   assert.deepEqual(
-    parsePlanMeta('c.md', planFm([`cloudRepos: bogus-repo, ${key}`]), {
+    parseDrainMeta('c.md', planFm([`cloudRepos: bogus-repo, ${key}`]), {
       validCloudRepoKeys: VALID_CLOUD_REPOS,
     }).cloudRepos,
     [key],
   );
   assert.deepEqual(
-    parsePlanMeta('d.md', planFm([`cloudRepos: ${key.toUpperCase()}`]), {
+    parseDrainMeta('d.md', planFm([`cloudRepos: ${key.toUpperCase()}`]), {
       validCloudRepoKeys: VALID_CLOUD_REPOS,
     }).cloudRepos,
     [key],
   );
 });
 
-test('parsePlanMeta (plan 3962 P1): with no validCloudRepoKeys supplied, every token is dropped', () => {
-  // The default ([]) — a core-destined parsePlanMeta carries no registry of its own; a direct
+test('parseDrainMeta (plan 3962 P1): with no validCloudRepoKeys supplied, every token is dropped', () => {
+  // The default ([]) — a core-destined parseDrainMeta carries no registry of its own; a direct
   // caller that supplies nothing gets the unconfigured-repo behaviour, not vetapp's real set.
-  assert.deepEqual(parsePlanMeta('e.md', planFm(['cloudRepos: hobby-main'])).cloudRepos, []);
+  assert.deepEqual(parseDrainMeta('e.md', planFm(['cloudRepos: hobby-main'])).cloudRepos, []);
 });
 
 // --- plan 2863: the already-executed-on-origin gate ------------------------------------------
@@ -5323,7 +5474,7 @@ test('collapseSameShaBranches: two DEAD same-sha entries still collapse (fresh:f
   );
 });
 
-test('selectEligible (plan 3767): a FRESH same-sha pair keeps the pre-3767 hands-off answer', () => {
+test('selectEligible (plan 3767, 5741 S26): a FRESH same-sha pair is never collapsed — selected, the twin named as an alternative', () => {
   const onOriginIds = new Map([
     [
       '3652',
@@ -5341,11 +5492,12 @@ test('selectEligible (plan 3767): a FRESH same-sha pair keeps the pre-3767 hands
     ],
   ]);
   const r = selectEligible([meta({ id: 3652 })], { onOriginIds });
-  assert.equal(r.excluded[0].exclude, 'already-on-origin');
-  assert.equal(
-    r.excluded[0].reason,
-    handsOffOnOriginReason,
-    'a live stake is hands-off, never collapsed into a selectable single branch',
+  assert.deepEqual(r.excluded, []);
+  assert.equal(r.next.adoptBranch, 'worktree-3652-X');
+  assert.deepEqual(
+    r.next.adoptAlternatives,
+    ['claude/drain-3652-X'],
+    'a live stake is never folded away, so its twin stays visible as an alternative',
   );
 });
 
@@ -5381,20 +5533,23 @@ test('planIdsFromRemoteHeads: equals a hand fold of parseExecutionHeads on mixed
   assert.deepEqual(planIdsFromRemoteHeads(fixture), handFold);
 });
 
-test('selectEligible (plan 2863): a candidate whose id is on origin is EXCLUDED with a reason', () => {
+test('selectEligible (plan 5741 S26): a candidate whose id is on origin is SELECTED with the branch to adopt', () => {
   const metas = [meta({ id: 2855 }), meta({ id: 2900 })];
   const r = selectEligible(metas, { onOriginIds: originMap({ 2855: 'worktree-2855-X-test' }) });
-  assert.equal(r.next.slug, '2900-X-test', 'the clean plan is still picked');
-  const hit = r.excluded.find((e) => e.slug === '2855-X-test');
-  assert.equal(hit.exclude, 'already-on-origin');
-  assert.match(hit.reason, /already exists on origin/);
-  assert.match(hit.reason, /adopt/, 'the reason names the operator action');
+  assert.deepEqual(r.excluded, [], 'nothing is excluded for having a branch on origin');
+  assert.equal(r.next.slug, '2855-X-test');
+  assert.equal(r.next.adoptBranch, 'worktree-2855-X-test');
+  assert.ok(!('adoptAlternatives' in r.next), 'one branch carries no alternatives');
+  assert.ok(!('adoptStaleStamp' in r.next), 'no stamp carries no stale-stamp field');
+  const clean = r.eligible.find((e) => e.slug === '2900-X-test');
+  assert.ok(!('adoptBranch' in clean), 'a plan with no branch on origin adopts nothing');
 });
 
-test('selectEligible (plan 2863): the gate does NOT mutate the caller metas (stays pure)', () => {
+test('selectEligible (plan 2863, 5741 S26): the adopt derivation does NOT mutate the caller metas (stays pure)', () => {
   const metas = [meta({ id: 2855 })];
   selectEligible(metas, { onOriginIds: originMap({ 2855: 'worktree-2855-X-test' }) });
   assert.equal(metas[0].exclude, null, 'the input meta must be untouched');
+  assert.equal(metas[0].adoptBranch, null, 'the derived target lands on a copy only');
 });
 
 test('selectEligible (plan 2863): absent/empty id-set FAILS OPEN — nothing is excluded', () => {
@@ -5407,25 +5562,34 @@ test('selectEligible (plan 2863): absent/empty id-set FAILS OPEN — nothing is 
   }
 });
 
-test('selectEligible (plan 2863): a pool excluded ONLY by the origin gate → all_already_on_origin', () => {
+test('selectEligible (plan 5741 S26): a pool whose every plan is on origin is fully selectable', () => {
   const r = selectEligible([meta({ id: 2855 }), meta({ id: 2858 })], {
     onOriginIds: originMap({ 2855: 'worktree-2855-X-test', 2858: 'worktree-2858-X-test' }),
   });
-  assert.equal(r.reason, 'all_already_on_origin');
-  assert.notEqual(r.reason, 'all_blocked', 'never misreport adoption-pending work as blocked');
-  assert.equal(r.excluded.length, 2);
+  assert.equal(r.reason, undefined, 'no nothing-runnable reason');
+  assert.deepEqual(
+    r.eligible.map((e) => [e.slug, e.adoptBranch]),
+    [
+      ['2855-X-test', 'worktree-2855-X-test'],
+      ['2858-X-test', 'worktree-2858-X-test'],
+    ],
+  );
 });
 
-test('selectEligible (plan 2863): mixed with other lifecycle gates → all_fable_or_stub, not all_blocked', () => {
+test('selectEligible (plan 5741 S26): an on-origin plan beside a stub is selected; the stub stays excluded', () => {
   const r = selectEligible([meta({ id: 2855 }), meta({ id: 2860, exclude: 'stub' })], {
     onOriginIds: originMap({ 2855: 'worktree-2855-X-test' }),
   });
-  assert.equal(r.reason, 'all_fable_or_stub');
+  assert.equal(r.next.slug, '2855-X-test');
+  assert.deepEqual(
+    r.excluded.map((e) => e.exclude),
+    ['stub'],
+  );
 });
 
-test('selectEligible (plan 2863): the gate never overrides an EXISTING exclusion', () => {
-  // A plan already excluded for a stronger reason keeps that reason — the origin gate only ever
-  // stamps plans that were otherwise runnable, so no diagnosis is masked.
+test('selectEligible (plan 2863): the origin read never overrides an EXISTING exclusion', () => {
+  // A plan already excluded for a stronger reason keeps that reason, and no adopt target is
+  // derived for it — the derivation only ever touches plans that were otherwise runnable.
   const r = selectEligible([meta({ id: 2855, exclude: 'blocked' })], {
     onOriginIds: originMap({ 2855: 'worktree-2855-X-test' }),
   });
@@ -5466,23 +5630,30 @@ test('originExecutedPlanIds (plan 2863): reads origin ONCE and parses the id-set
   ]);
 });
 
-const alreadyOnOriginReason =
-  'already-on-origin: an execution branch for this plan id already exists on origin — the work was ' +
-  'done by an earlier firing and awaits adoption, not redoing. Adopt it: ' +
-  '`cut-worktree.mjs <slug> --adopt` for a `worktree-<slug>` branch, or ' +
-  '`cut-worktree.mjs <slug> --adopt=claude/drain-<slug>` for an unclaimed drain branch. ' +
-  'If that branch is DEAD work this plan should INHERIT (a cap-killed session re-filed to ready/), ' +
-  'stamp it so a drain can take the plan instead of skipping it forever: ' +
-  '`node scripts/plan-adopt-branch.mjs <id>` (plan 3111)';
-
-const handsOffOnOriginReason =
-  'already-on-origin: this branch carries NO commits of its own and is not yet provably older ' +
-  'than the dead-seed threshold of ' +
-  `${DEAD_SEED_MIN_AGE_MS / (60 * 60 * 1000)}h, so a drain may be staking it right now — hands ` +
-  'off. It is NOT adoptable and NOT deletable; re-check after that threshold. On a ' +
-  'PAT-limited account a drain ' +
-  'runs UNCLAIMED by design, so the absence of ' +
-  '`refs/claims/<id>` is NOT evidence the session is gone.';
+test('originExecutedPlanIds (plan 6083): onlyPlanId judges only that plan heads, same answer for it', () => {
+  const out =
+    'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/worktree-2861-X-y\n' +
+    'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/heads/worktree-2862-X-z\n' +
+    'cccccccccccccccccccccccccccccccccccccccc\trefs/heads/claude/drain-2861-X-y\n';
+  const judged = [];
+  const opts = {
+    _exec: () => out,
+    _deadSeed: (sha) => {
+      judged.push(sha);
+      return { dead: false, ageMs: null, reason: 'carries-work' };
+    },
+    log: () => {},
+  };
+  const all = originExecutedPlanIds('/repo', opts);
+  judged.length = 0;
+  const one = originExecutedPlanIds('/repo', { ...opts, onlyPlanId: '02861' });
+  assert.deepEqual([...one.keys()], ['2861']);
+  assert.deepEqual(one.get('2861'), all.get('2861'));
+  assert.deepEqual(judged.sort(), [
+    'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    'cccccccccccccccccccccccccccccccccccccccc',
+  ]);
+});
 
 // plan 3619 adds `status-heartbeat` — a live drain publishing on the gate-exempt status channel.
 // It is the STRONGEST of the three: the other two only fail to prove the session is gone, this one
@@ -5493,64 +5664,24 @@ assert.deepEqual([...HANDS_OFF_VERDICT_REASONS].sort(), [
   'status-heartbeat',
 ]);
 
-test('originExecutedPlanIds + selectEligible (plan 3583): a fresh empty stake is hands-off', () => {
-  const onOriginIds = originExecutedPlanIds('/repo', {
-    _exec: () =>
-      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/claude/drain-3583-Coord-live\n',
-    _deadSeed: () => ({ dead: false, ageMs: 2 * 60 * 1000, reason: 'fresh' }),
-    log: () => {},
-  });
-  const result = selectEligible([meta({ id: 3583 })], { onOriginIds });
-  assert.equal(result.excluded[0].exclude, 'already-on-origin');
-  assert.equal(result.excluded[0].reason, handsOffOnOriginReason);
-  assert.match(
-    result.excluded[0].reason,
-    new RegExp(`${DEAD_SEED_MIN_AGE_MS / (60 * 60 * 1000)}h`),
-  );
-  assert.doesNotMatch(result.excluded[0].reason, /--adopt/);
-  assert.doesNotMatch(result.excluded[0].reason, /--delete/);
-});
-
-test('originExecutedPlanIds + selectEligible (plan 3583): a marker staked AT the current origin/master tip is hands-off', () => {
-  // The plan-2863 marker writer stakes origin/master itself. At that exact tip the
-  // `<tip>..origin/master` ancestry path is empty, so deadSeedVerdict reports age-unknown.
-  const onOriginIds = originExecutedPlanIds('/repo', {
-    _exec: () =>
-      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/claude/drain-3583-Coord-live\n',
-    _deadSeed: () => ({ dead: false, ageMs: null, reason: 'age-unknown' }),
-    log: () => {},
-  });
-  const result = selectEligible([meta({ id: 3583 })], { onOriginIds });
-  assert.equal(result.excluded[0].exclude, 'already-on-origin');
-  assert.equal(result.excluded[0].reason, handsOffOnOriginReason);
-});
-
-test('originExecutedPlanIds + selectEligible (plan 3583): carries-work and git-error are not hands-off', () => {
-  for (const reason of ['carries-work', 'git-error']) {
+for (const reason of ['fresh', 'age-unknown', 'carries-work', 'git-error']) {
+  test(`originExecutedPlanIds + selectEligible (plan 5741 S26): a ${reason} head is selected and adopted, never excluded`, () => {
+    // Pre-R1 a fresh / age-unknown stake was excluded hands-off and a carries-work one was excluded
+    // for adoption. Every run now claims first, so a live run's plan is not in ready/ at all; one
+    // that IS in ready/ is handed out with the branch to adopt.
     const onOriginIds = originExecutedPlanIds('/repo', {
       _exec: () =>
-        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/claude/drain-3583-Coord-work\n',
-      _deadSeed: () => ({ dead: false, ageMs: null, reason }),
+        'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/claude/drain-3583-Coord-live\n',
+      _deadSeed: () => ({ dead: false, ageMs: reason === 'fresh' ? 2 * 60 * 1000 : null, reason }),
       log: () => {},
     });
     const result = selectEligible([meta({ id: 3583 })], { onOriginIds });
-    assert.equal(result.excluded[0].reason, alreadyOnOriginReason, reason);
-    assert.notEqual(result.excluded[0].reason, handsOffOnOriginReason, reason);
-  }
-});
-
-test('originExecutedPlanIds + selectEligible (plan 3583): carrying work keeps the old reason byte-for-byte', () => {
-  const onOriginIds = originExecutedPlanIds('/repo', {
-    _exec: () => 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/worktree-3583-Coord-work\n',
-    _deadSeed: () => ({ dead: false, ageMs: null, reason: 'carries-work' }),
-    log: () => {},
+    assert.deepEqual(result.excluded, [], reason);
+    assert.equal(result.next.adoptBranch, 'claude/drain-3583-Coord-live', reason);
   });
-  const result = selectEligible([meta({ id: 3583 })], { onOriginIds });
-  assert.equal(result.excluded[0].exclude, 'already-on-origin');
-  assert.equal(result.excluded[0].reason, alreadyOnOriginReason);
-});
+}
 
-test('selectEligible (plan 3583): mixed fresh and carrying branches keep the old NOTE byte-for-byte', () => {
+test('selectEligible (plan 5741 S26): mixed fresh and carrying branches adopt the worktree- branch, naming the other', () => {
   const fresh = 'claude/drain-3583-Coord-live';
   const work = 'worktree-3583-Coord-work';
   const result = selectEligible([meta({ id: 3583 })], {
@@ -5561,12 +5692,9 @@ test('selectEligible (plan 3583): mixed fresh and carrying branches keep the old
       ],
     }),
   });
-  assert.equal(result.excluded[0].exclude, 'already-on-origin');
-  assert.equal(
-    result.excluded[0].reason,
-    `${alreadyOnOriginReason}. NOTE: origin holds 2 execution branches for this id (${fresh}, ${work}) — ` +
-      'decide which one is the truth before adopting either.',
-  );
+  assert.deepEqual(result.excluded, []);
+  assert.equal(result.next.adoptBranch, work);
+  assert.deepEqual(result.next.adoptAlternatives, [fresh]);
 });
 
 test('originExecutedPlanIds (plan 2863): an ls-remote failure fails OPEN and warns LOUDLY', () => {
@@ -5608,6 +5736,58 @@ test('originExecutedPlanIds: the default dead-seed verdict receives the injected
       status: null,
     },
   ]);
+});
+
+// plan 6155: 60 open heads cost two batched ancestry calls plus one age call per tip that IS on
+// master, never one `merge-base` per head (47.6 s of 60 sequential calls on 2026-11-14).
+test('originExecutedPlanIds (plan 6155): 60 heads take two batched ancestry calls, not 60', () => {
+  const shas = Array.from({ length: 60 }, (_, i) => (i + 1).toString(16).padStart(40, '0'));
+  const onMaster = new Set(shas.slice(0, 4)); // 4 of 60 dead seeds, as measured
+  const calls = [];
+  const oldCt = Math.floor((Date.parse('2026-11-14T00:00:00Z') - 7 * 3600 * 1000) / 1000);
+  const _git = (_dir, args, opts) => {
+    calls.push(args[0]);
+    if (args[0] === 'cat-file') return shas.map((s) => `${s} commit`).join('\n');
+    if (args[0] === 'rev-list') {
+      assert.equal(opts.input.trim().split('\n').length, 60, 'ids go on stdin');
+      return shas.filter((s) => !onMaster.has(s)).join('\n');
+    }
+    if (args[0] === 'log') return `${oldCt}\n`;
+    throw new Error(`unexpected git ${args.join(' ')}`);
+  };
+  const logs = [];
+  const ids = originExecutedPlanIds('/repo', {
+    _exec: () => shas.map((s, i) => `${s}\trefs/heads/worktree-${4000 + i}-Infra-x`).join('\n'),
+    _readStatuses: () => new Map(),
+    _git,
+    now: () => Date.parse('2026-11-14T00:00:00Z'),
+    log: (l) => logs.push(l),
+  });
+  assert.equal(calls.filter((c) => c === 'merge-base').length, 0);
+  assert.equal(calls.filter((c) => c === 'cat-file' || c === 'rev-list').length, 2);
+  assert.equal(calls.filter((c) => c === 'log').length, 4, 'one age call per on-master tip');
+  assert.equal(ids.size, 56);
+  assert.equal(logs.filter((l) => /DEAD SEED/.test(l)).length, 4);
+});
+
+test('originExecutedPlanIds (plan 6155): a failed batch falls back to per-tip, never to dead', () => {
+  const sha = 'a'.repeat(40);
+  const calls = [];
+  const logs = [];
+  const ids = originExecutedPlanIds('/repo', {
+    _exec: () => `${sha}\trefs/heads/worktree-4100-Infra-x\n`,
+    _readStatuses: () => new Map(),
+    _git: (_dir, args) => {
+      calls.push(args[0]);
+      if (args[0] === 'cat-file') throw new Error('cat-file died');
+      if (args[0] === 'merge-base') throw new Error('exit 1'); // carries work
+      throw new Error(`unexpected git ${args.join(' ')}`);
+    },
+    log: (l) => logs.push(l),
+  });
+  assert.deepEqual(calls, ['cat-file', 'merge-base']);
+  assert.equal(ids.get('4100')[0].name, 'worktree-4100-Infra-x', 'the head survives');
+  assert.match(logs[0], /batched ancestry check failed/);
 });
 
 test('originExecutedPlanIds: drops a dead seed and logs its exact cleanup line once', () => {
@@ -5705,7 +5885,7 @@ test('originExecutedPlanIds + selectEligible: all-dead branches make the plan el
   assert.equal(result.next.slug, '3517-X-test');
 });
 
-test('originExecutedPlanIds + selectEligible: dead+real becomes the single-branch exclusion', () => {
+test('originExecutedPlanIds + selectEligible: dead+real adopts the real branch with no alternatives', () => {
   const real = 'worktree-3517-Infra-real';
   const onOriginIds = originExecutedPlanIds('/repo', {
     _exec: () =>
@@ -5718,8 +5898,9 @@ test('originExecutedPlanIds + selectEligible: dead+real becomes the single-branc
     log: () => {},
   });
   const result = selectEligible([meta({ id: 3517 })], { onOriginIds });
-  assert.equal(result.excluded[0].exclude, 'already-on-origin');
-  assert.doesNotMatch(result.excluded[0].reason, /decide which one is the truth/);
+  assert.deepEqual(result.excluded, []);
+  assert.equal(result.next.adoptBranch, real);
+  assert.ok(!('adoptAlternatives' in result.next), 'the dropped dead seed is not an alternative');
   assert.deepEqual(onOriginIds.get('3517'), [
     {
       name: real,
@@ -5770,7 +5951,7 @@ test('originExecutedPlanIds: emits exactly one log line for each dropped head', 
 
 test('planIdsFromRemoteHeads: a LEGACY date-prefixed branch never poisons the id-set', () => {
   // The bug this pins: `\d{3,}` alone matches `worktree-2026-05-17-vetpris-…` and adds id 2026 —
-  // while `parsePlanMeta` gives those legacy date-slugged plans id Infinity. The two sides disagree,
+  // while `parseDrainMeta` gives those legacy date-slugged plans id Infinity. The two sides disagree,
   // and `docs/superpowers/plans/archive/2026-FABLE-Price-…` is a REAL plan whose id is 2026, so one
   // unrelated date-slugged branch would have withheld it from every cloud firing.
   const ids = planIdsFromRemoteHeads(
@@ -5816,23 +5997,14 @@ test('originExecutedPlanIds: asks origin for ONLY the two execution namespaces',
   assert.ok(args.includes('refs/heads/worktree-*'), 'scopes the worktree namespace');
 });
 
-test('selectEligible: the already-on-origin reason names BOTH adoption commands', () => {
-  // A `claude/drain-<slug>` branch needs `--adopt=claude/drain-<slug>`; a bare `--adopt` looks for
-  // `origin/worktree-<slug>` and refuses. A reason line naming only the bare form misdirects.
-  const r = selectEligible([meta({ id: 2855 })], {
-    onOriginIds: originMap({ 2855: 'worktree-2855-X-test' }),
-  });
-  assert.match(r.excluded[0].reason, /--adopt=claude\/drain-<slug>/);
-  assert.match(r.excluded[0].reason, /`cut-worktree\.mjs <slug> --adopt`/);
-});
-
 // --- plan 3111: the adopt carve-out ------------------------------------------------------------
 // The plan-2863 gate above could not tell a LIVE rival's branch from a DEAD predecessor's HAND-OFF
 // and excluded both, so a cap-killed cloud session's plan — deliberately re-filed to ready/ with its
 // branch preserved and its body saying CONTINUE IT — was invisible to every cloud drain forever,
 // while its exclusion reason told the reader to "adopt it". The only possible adopter WAS the drain
-// the gate had just withheld it from (measured live on 3073/3084/3092). These pin the carve-out and,
-// just as importantly, that plan 2863's protection is otherwise untouched.
+// the gate had just withheld it from (measured live on 3073/3084/3092). Plan 5741 R1 / S26 then
+// removed the exclusion outright: every plan with a branch on origin is selected with an adopt
+// target (stamp, else the worktree- branch, else the first), and these pin that rule.
 
 test('planIdsFromRemoteHeads (plan 3111): TWO branches for one id are both carried, in order', () => {
   const ids = planIdsFromRemoteHeads(
@@ -5862,8 +6034,8 @@ test('planIdsFromRemoteHeads (plan 3111): TWO branches for one id are both carri
 });
 
 test('planIdsFromRemoteHeads (plan 3111): a repeated branch name is de-duped', () => {
-  // The ambiguity COUNT is a decision input now (>1 ⇒ adopt-ambiguous), so a duplicate line must
-  // not manufacture ambiguity out of one branch.
+  // The branch COUNT is a decision input (>1 ⇒ `adoptAlternatives`), so a duplicate line must
+  // not manufacture an alternative out of one branch.
   const line = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/worktree-2855-X-test';
   const ids = planIdsFromRemoteHeads([line, line].join('\n'));
   assert.deepEqual(ids.get('2855'), [
@@ -5892,15 +6064,14 @@ test('selectEligible (plan 3111): a stamp matching origin SELECTS the plan and c
   assert.deepEqual(r.excluded, []);
 });
 
-test('selectEligible (plan 3111): plan 2863 is INTACT — an UNSTAMPED plan on origin is still excluded', () => {
-  // The regression guard for the carve-out ever being widened: no stamp, branch on origin ⇒
-  // already-on-origin, byte-identical to the pre-3111 behaviour.
+test('selectEligible (plan 5741 S26): an UNSTAMPED plan on origin is selected with the derived branch', () => {
   const r = selectEligible([meta({ id: 3073 })], {
     onOriginIds: originMap({ 3073: 'worktree-3073-App-no-prices' }),
   });
-  assert.equal(r.excluded[0].exclude, 'already-on-origin');
-  assert.equal(r.reason, 'all_already_on_origin');
-  assert.equal(r.next, undefined);
+  assert.equal(r.reason, undefined);
+  assert.deepEqual(r.excluded, []);
+  assert.equal(r.next.adoptBranch, 'worktree-3073-App-no-prices');
+  assert.ok(!('adoptStaleStamp' in r.next));
 });
 
 test('selectEligible (plan 3111): a stamp naming a branch origin no longer carries is INERT', () => {
@@ -5914,20 +6085,25 @@ test('selectEligible (plan 3111): a stamp naming a branch origin no longer carri
   assert.deepEqual(r.excluded, []);
 });
 
-test('selectEligible (plan 3111): a stamp plus a SECOND branch on origin → adopt-ambiguous naming both', () => {
-  const branches = ['claude/drain-3073-App-no-prices', 'worktree-3073-App-no-prices'];
-  const r = selectEligible([meta({ id: 3073, adoptBranch: 'worktree-3073-App-no-prices' })], {
+test('selectEligible (plan 5741 S26 rule 1): a stamp plus a SECOND branch adopts the stamp, naming the other', () => {
+  const branches = ['worktree-3073-App-no-prices', 'claude/drain-3073-App-no-prices'];
+  const r = selectEligible([meta({ id: 3073, adoptBranch: 'claude/drain-3073-App-no-prices' })], {
     onOriginIds: originMap({ 3073: branches }),
   });
-  assert.equal(r.excluded[0].exclude, 'adopt-ambiguous');
-  for (const b of branches) assert.ok(r.excluded[0].reason.includes(b), `names ${b}`);
-  assert.equal(r.next, undefined);
+  assert.deepEqual(r.excluded, []);
+  assert.equal(
+    r.next.adoptBranch,
+    'claude/drain-3073-App-no-prices',
+    'the stamp outranks the worktree- rule',
+  );
+  assert.deepEqual(r.next.adoptAlternatives, ['worktree-3073-App-no-prices']);
+  assert.ok(!('adoptStaleStamp' in r.next), 'the stamp matched, so it is not stale');
 });
 
 // --- selectEligible: same-sha collapse vs. genuine divergence (plan 3767) ------------------------
 // The 3652 fixture (T5's live incident): a `claude/drain-3652-…` and a `worktree-3652-…` at the
-// IDENTICAL tip. The 2855 fixture (plan 3111's original motivating case): three branches, three
-// different tips — still a human call, unchanged.
+// IDENTICAL tip. The 2855 fixture (plan 3111's original motivating case): branches at different
+// tips — never collapsed, so the ones not adopted are named as `adoptAlternatives` (plan 5741 S26).
 
 test('selectEligible (plan 3767): the 3652 fixture — a same-sha pair, stamped on the worktree- name, SELECTS', () => {
   const onOriginIds = new Map([
@@ -5984,7 +6160,7 @@ test('selectEligible (plan 3767): the 3652 fixture stamped on the RETIRED (claud
   );
 });
 
-test('selectEligible (plan 3767): the SAME 3652 fixture, UNSTAMPED, excludes already-on-origin naming ONE branch — never "decide which"', () => {
+test('selectEligible (plan 3767, 5741 S26): the SAME 3652 fixture, UNSTAMPED, adopts the collapsed worktree- branch with no alternatives', () => {
   const onOriginIds = new Map([
     [
       '3652',
@@ -6002,16 +6178,15 @@ test('selectEligible (plan 3767): the SAME 3652 fixture, UNSTAMPED, excludes alr
     ],
   ]);
   const r = selectEligible([meta({ id: 3652 })], { onOriginIds });
-  assert.equal(r.excluded[0].exclude, 'already-on-origin');
-  assert.doesNotMatch(r.excluded[0].reason, /decide which one is the truth/);
-  assert.match(
-    r.excluded[0].reason,
-    /origin also carries claude\/drain-3652-X at the same tip/,
-    'the collapsed duplicate is still named, as a footnote',
+  assert.deepEqual(r.excluded, []);
+  assert.equal(r.next.adoptBranch, 'worktree-3652-X');
+  assert.ok(
+    !('adoptAlternatives' in r.next),
+    'a same-tip duplicate is one branch, not an alternative',
   );
 });
 
-test('selectEligible (plan 3767): the 2855 fixture — DIVERGENT shas stay adopt-ambiguous with the "decide which" NOTE', () => {
+test('selectEligible (plan 3767, 5741 S26): the 2855 fixture — DIVERGENT shas, stamped, adopt the stamp and name the other', () => {
   const onOriginIds = new Map([
     [
       '2855',
@@ -6039,11 +6214,12 @@ test('selectEligible (plan 3767): the 2855 fixture — DIVERGENT shas stay adopt
     [meta({ id: 2855, adoptBranch: 'worktree-2855-across-persistence-boundaries' })],
     { onOriginIds },
   );
-  assert.equal(r.excluded[0].exclude, 'adopt-ambiguous');
-  assert.match(r.excluded[0].reason, /which one a taker should continue is a human call/);
+  assert.deepEqual(r.excluded, []);
+  assert.equal(r.next.adoptBranch, 'worktree-2855-across-persistence-boundaries');
+  assert.deepEqual(r.next.adoptAlternatives, ['claude/drain-2855-vocabulary']);
 });
 
-test('selectEligible (plan 3767): DIFFERENT shas on an UNSTAMPED id keep the "decide which" NOTE, unchanged', () => {
+test('selectEligible (plan 3767, 5741 S26 rule 2): DIFFERENT shas on an UNSTAMPED id adopt the worktree- branch', () => {
   const onOriginIds = new Map([
     [
       '2855',
@@ -6061,52 +6237,57 @@ test('selectEligible (plan 3767): DIFFERENT shas on an UNSTAMPED id keep the "de
     ],
   ]);
   const r = selectEligible([meta({ id: 2855 })], { onOriginIds });
-  assert.equal(r.excluded[0].exclude, 'already-on-origin');
-  assert.match(r.excluded[0].reason, /decide which one is the truth before adopting either/);
+  assert.deepEqual(r.excluded, []);
+  assert.equal(r.next.adoptBranch, 'worktree-2855-b', 'worktree- beats an earlier claude/drain-');
+  assert.deepEqual(r.next.adoptAlternatives, ['claude/drain-2855-a']);
 });
 
-test('selectEligible (plan 3111): a pool of only ambiguous plans → all_adopt_ambiguous', () => {
-  const r = selectEligible(
-    [
-      meta({ id: 3073, adoptBranch: 'worktree-3073-X' }),
-      meta({ id: 3084, adoptBranch: 'worktree-3084-X' }),
-    ],
-    {
-      onOriginIds: originMap({
-        3073: ['worktree-3073-X', 'claude/drain-3073-X'],
-        3084: ['worktree-3084-X', 'claude/drain-3084-X'],
-      }),
-    },
-  );
-  assert.equal(r.reason, 'all_adopt_ambiguous');
-  assert.notEqual(
-    r.reason,
-    'all_already_on_origin',
-    'the operator action differs — adopt vs decide',
-  );
-  assert.notEqual(r.reason, 'all_blocked');
-});
-
-test('selectEligible (plan 3111): adopt-ambiguous MIXED with a lifecycle gate → all_fable_or_stub', () => {
-  const r = selectEligible(
-    [meta({ id: 3073, adoptBranch: 'worktree-3073-X' }), meta({ id: 3080, exclude: 'stub' })],
-    { onOriginIds: originMap({ 3073: ['worktree-3073-X', 'claude/drain-3073-X'] }) },
-  );
-  assert.equal(r.reason, 'all_fable_or_stub', 'never the outright-wrong all_blocked');
-});
-
-test('selectEligible (plan 3111): a STALE stamp (origin carries a different branch) still excludes', () => {
-  // The carve-out fires on an EXACT name match only — that is what stops a stale sticker from
-  // waving a live rival's branch through.
+test('selectEligible (plan 5741 S26): a STALE stamp (origin carries a different branch) is replaced and reported', () => {
   const r = selectEligible([meta({ id: 3073, adoptBranch: 'worktree-3073-old-attempt' })], {
     onOriginIds: originMap({ 3073: 'claude/drain-3073-fresh-rival' }),
   });
-  assert.equal(r.excluded[0].exclude, 'already-on-origin');
-  assert.match(r.excluded[0].reason, /STALE/);
-  assert.ok(
-    r.excluded[0].reason.includes('claude/drain-3073-fresh-rival'),
-    'names what origin has',
-  );
+  assert.deepEqual(r.excluded, []);
+  assert.equal(r.next.adoptBranch, 'claude/drain-3073-fresh-rival', 'the derived target wins');
+  assert.equal(r.next.adoptStaleStamp, 'worktree-3073-old-attempt', 'the stale stamp is named');
+  assert.ok(!('adoptAlternatives' in r.next));
+});
+
+test('selectEligible (plan 5741 S26): a stale stamp with SEVERAL branches on origin falls to rule 2 and names the rest', () => {
+  const r = selectEligible([meta({ id: 3073, adoptBranch: 'worktree-3073-old-attempt' })], {
+    onOriginIds: originMap({
+      3073: ['claude/drain-3073-a', 'worktree-3073-b', 'claude/drain-3073-c'],
+    }),
+  });
+  assert.equal(r.next.adoptBranch, 'worktree-3073-b');
+  assert.equal(r.next.adoptStaleStamp, 'worktree-3073-old-attempt');
+  assert.deepEqual(r.next.adoptAlternatives, ['claude/drain-3073-a', 'claude/drain-3073-c']);
+});
+
+test('selectEligible (plan 5741 S26 rule 3): no worktree- branch on origin adopts the FIRST branch in list order', () => {
+  const r = selectEligible([meta({ id: 3073 })], {
+    onOriginIds: originMap({ 3073: ['claude/drain-3073-first', 'claude/drain-3073-second'] }),
+  });
+  assert.equal(r.next.adoptBranch, 'claude/drain-3073-first');
+  assert.deepEqual(r.next.adoptAlternatives, ['claude/drain-3073-second']);
+});
+
+test('selectEligible (plan 5741 S26 rule 2): among several worktree- branches the FIRST in list order wins', () => {
+  const r = selectEligible([meta({ id: 3073 })], {
+    onOriginIds: originMap({
+      3073: ['claude/drain-3073-a', 'worktree-3073-first', 'worktree-3073-second'],
+    }),
+  });
+  assert.equal(r.next.adoptBranch, 'worktree-3073-first');
+  assert.deepEqual(r.next.adoptAlternatives, ['claude/drain-3073-a', 'worktree-3073-second']);
+});
+
+test('selectEligible (plan 5741 S26): an unreadable origin (null) derives nothing — the stamp passes through untouched', () => {
+  const r = selectEligible([meta({ id: 3073, adoptBranch: 'worktree-3073-old-attempt' })], {
+    onOriginIds: null,
+  });
+  assert.equal(r.next.adoptBranch, 'worktree-3073-old-attempt');
+  assert.ok(!('adoptStaleStamp' in r.next));
+  assert.ok(!('adoptAlternatives' in r.next));
 });
 
 test('selectEligible (plan 3111): the carve-out does NOT resurrect a plan excluded for another reason', () => {
@@ -6124,7 +6305,7 @@ test('toItem (plan 3111): adoptBranch is absent from the payload when the plan c
 });
 
 // plan 3461 round 3: `toItem()` used to default a missing `m.lane` to 'sonnet' as "defense in
-// depth". That default was backwards — a real `parsePlanMeta` output always carries a non-null
+// depth". That default was backwards — a real `parseDrainMeta` output always carries a non-null
 // lane by construction (an unresolvable execModel excludes the plan before it ever becomes a
 // candidate), so a candidate reaching `toItem()` with no lane means the invariant itself broke,
 // not that this plan happens to be an ordinary sonnet plan. Silently stamping 'sonnet' there
@@ -6170,7 +6351,7 @@ test("toItem (plan 3461 round 3): the plan's OWN lane is carried through unchang
   assert.equal(r.eligible[0].lane, 'sol');
 });
 
-// plan 4551: toItem() accepts only CANONICAL lanes — parsePlanMeta resolves a legacy `sonnet` /
+// plan 4551: toItem() accepts only CANONICAL lanes — parseDrainMeta resolves a legacy `sonnet` /
 // `fable` stamp to 'claude' before a meta reaches it, so a raw legacy name there is a broken
 // invariant, never a lane.
 test('toItem (plan 4551): a raw legacy lane name reaching toItem() throws — metas carry the canonical lane', () => {
@@ -6306,26 +6487,21 @@ test('selectEligible/toItem: emitted plan path uses the CONFIGURED ready folder 
   }
 });
 
-test('selectEligible (plan 3111 review, finding 4): an UNSTAMPED id with TWO origin branches names both', () => {
-  // The gate must still exclude (plan 2863 is right here regardless — there is no stamp to
-  // discriminate on), but a reason that says "adopt it" while withholding that there is more
-  // than one "it" can send a reader at the wrong rival branch.
+test('selectEligible (plan 5741 S26): an UNSTAMPED id with TWO origin branches adopts one and names the other', () => {
   const branches = ['claude/drain-3073-X', 'worktree-3073-X'];
   const r = selectEligible([meta({ id: 3073 })], { onOriginIds: originMap({ 3073: branches }) });
-  assert.equal(r.excluded[0].exclude, 'already-on-origin');
-  for (const b of branches) assert.ok(r.excluded[0].reason.includes(b), `names ${b}`);
-  assert.match(r.excluded[0].reason, /decide which one is the truth/);
+  assert.deepEqual(r.excluded, []);
+  assert.equal(r.next.adoptBranch, 'worktree-3073-X');
+  assert.deepEqual(r.next.adoptAlternatives, ['claude/drain-3073-X']);
 });
 
-test('selectEligible (plan 3111 review, finding 4): ONE branch keeps the pre-3111 reason exactly', () => {
+test('toItem (plan 5741 S26): ONE branch on origin carries neither adoptAlternatives nor adoptStaleStamp', () => {
   const one = selectEligible([meta({ id: 3073 })], {
     onOriginIds: originMap({ 3073: 'worktree-3073-X' }),
   });
-  assert.ok(
-    !/NOTE: origin holds/.test(one.excluded[0].reason),
-    'no multi-branch note on one branch',
-  );
-  assert.match(one.excluded[0].reason, /already exists on origin/);
+  assert.equal(one.next.adoptBranch, 'worktree-3073-X');
+  assert.ok(!('adoptAlternatives' in one.next), 'an optional field must not appear on one branch');
+  assert.ok(!('adoptStaleStamp' in one.next));
 });
 
 // --- plan 3341 / reversed by plan 3461: execModel: sol — a third lane. Plan 3341 made it
@@ -6339,15 +6515,15 @@ test('selectEligible (plan 3111 review, finding 4): ONE branch keeps the pre-311
 // and never silently mis-bucketed as a generic lane refusal now that the lane itself admits
 // it everywhere else.
 
-test('parsePlanMeta: execModel: sol is ADMITTED to the default (sonnet) LOCAL drain (plan 3461 — sol is drain-claimable and lane-agnostic)', () => {
-  const m = parsePlanMeta('3341-Infra-sol-shape.md', planFm(['execModel: sol', 'stage: specced']));
+test('parseDrainMeta: execModel: sol is ADMITTED to the default (sonnet) LOCAL drain (plan 3461 — sol is drain-claimable and lane-agnostic)', () => {
+  const m = parseDrainMeta('3341-Infra-sol-shape.md', planFm(['execModel: sol', 'stage: specced']));
   assert.equal(m.execModel, 'sol');
   assert.equal(m.exclude, null);
   assert.equal(m.excludeReason, null);
 });
 
-test('parsePlanMeta requestedLane fable (legacy alias): execModel: sol is admitted to the claude pool — sol has no --lane value of its own (plan 3461)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta requestedLane fable (legacy alias): execModel: sol is admitted to the claude pool — sol has no --lane value of its own (plan 3461)', () => {
+  const m = parseDrainMeta(
     '3342-Infra-sol-in-fable-lane.md',
     planFm(['execModel: sol', 'stage: specced']),
     { requestedLane: 'fable' },
@@ -6356,8 +6532,8 @@ test('parsePlanMeta requestedLane fable (legacy alias): execModel: sol is admitt
   assert.equal(m.excludeReason, null);
 });
 
-test('parsePlanMeta cloudOnly (trusted, default): execModel: sol is still excluded by its OWN environment reason — the LANE gate no longer refuses it, but the ENV axis is unchanged by plan 3461', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly (trusted, default): execModel: sol is still excluded by its OWN environment reason — the LANE gate no longer refuses it, but the ENV axis is unchanged by plan 3461', () => {
+  const m = parseDrainMeta(
     '3343-Infra-sol-trusted-cloud.md',
     planFm(['execModel: sol', 'stage: specced', 'cloudExec: true']),
     { cloudOnly: true },
@@ -6370,8 +6546,8 @@ test('parsePlanMeta cloudOnly (trusted, default): execModel: sol is still exclud
 // plan 3380 lifted SOL_FULL_EGRESS_CLOUD_SUPPORTED (the environment refusal on full-egress
 // cloud), and plan 3461 lifted the LANE refusal that used to catch a `sol` plan after the
 // env axis cleared. So a full/browser render is now fully ADMITTED — neither axis excludes.
-test('parsePlanMeta cloudOnly+fullEnv: execModel: sol is ADMITTED — the ENV axis cleared since plan 3380 and the LANE axis cleared since plan 3461', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly+fullEnv: execModel: sol is ADMITTED — the ENV axis cleared since plan 3380 and the LANE axis cleared since plan 3461', () => {
+  const m = parseDrainMeta(
     '3344-Infra-sol-full-cloud.md',
     planFm(['execModel: sol', 'stage: specced', 'cloudExec: true']),
     { cloudOnly: true, lane: 'full' },
@@ -6380,8 +6556,8 @@ test('parsePlanMeta cloudOnly+fullEnv: execModel: sol is ADMITTED — the ENV ax
   assert.equal(m.excludeReason, null);
 });
 
-test('parsePlanMeta cloudOnly+browserEnv: execModel: sol is ADMITTED — browser is a SUPERSET of full, so it clears the same cleared env+lane axes', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly+browserEnv: execModel: sol is ADMITTED — browser is a SUPERSET of full, so it clears the same cleared env+lane axes', () => {
+  const m = parseDrainMeta(
     '3345-Infra-sol-browser-cloud.md',
     planFm(['execModel: sol', 'stage: specced', 'cloudExec: true']),
     { cloudOnly: true, lane: 'browser' },
@@ -6390,8 +6566,8 @@ test('parsePlanMeta cloudOnly+browserEnv: execModel: sol is ADMITTED — browser
   assert.equal(m.excludeReason, null);
 });
 
-test('parsePlanMeta: execModel: sol is UNAFFECTED by the environment axis without cloudOnly — LOCAL admits it on both axes (plan 3461)', () => {
-  const m = parsePlanMeta('3346-Infra-sol-local.md', planFm(['execModel: sol', 'stage: specced']));
+test('parseDrainMeta: execModel: sol is UNAFFECTED by the environment axis without cloudOnly — LOCAL admits it on both axes (plan 3461)', () => {
+  const m = parseDrainMeta('3346-Infra-sol-local.md', planFm(['execModel: sol', 'stage: specced']));
   // Not one of the cloud-only env exclude codes, and not excluded at all — LOCAL never
   // even evaluates solEnvExclusion (cloudOnly is false), and the lane gate now admits it.
   assert.notEqual(m.exclude, 'sol-env-trusted');
@@ -6399,8 +6575,8 @@ test('parsePlanMeta: execModel: sol is UNAFFECTED by the environment axis withou
   assert.equal(m.exclude, null);
 });
 
-test('parsePlanMeta cloudOnly: cloud-safety (cloudExec) still gates FIRST, ahead of the sol env axis', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta cloudOnly: cloud-safety (cloudExec) still gates FIRST, ahead of the sol env axis', () => {
+  const m = parseDrainMeta(
     '3347-Infra-sol-unstamped-cloud.md',
     planFm(['execModel: sol', 'stage: specced']), // no cloudExec: true
     { cloudOnly: true },
@@ -6408,8 +6584,8 @@ test('parsePlanMeta cloudOnly: cloud-safety (cloudExec) still gates FIRST, ahead
   assert.equal(m.exclude, 'cloud');
 });
 
-test('parsePlanMeta: an unrecognized execModel value excludes as exec-lane-malformed — it must NEVER silently join the sonnet pool (the exact misroute plan 3341 exists to close off)', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta: an unrecognized execModel value excludes as exec-lane-malformed — it must NEVER silently join the sonnet pool (the exact misroute plan 3341 exists to close off)', () => {
+  const m = parseDrainMeta(
     '3348-Infra-typo-execmodel.md',
     planFm(['execModel: sonnet-high', 'stage: specced']),
   );
@@ -6418,7 +6594,7 @@ test('parsePlanMeta: an unrecognized execModel value excludes as exec-lane-malfo
 });
 
 test('selectEligible: a pool excluded only by the sol ENV axis (trusted cloud) -> all_fable_or_stub (lifecycle, not blocked)', () => {
-  const solTrustedCloud = parsePlanMeta(
+  const solTrustedCloud = parseDrainMeta(
     '3350-Infra-sol-b.md',
     planFm(['execModel: sol', 'stage: specced', 'cloudExec: true']),
     { cloudOnly: true },
@@ -6428,7 +6604,7 @@ test('selectEligible: a pool excluded only by the sol ENV axis (trusted cloud) -
 });
 
 test('selectEligible: an all-sol LOCAL pool is fully eligible, not excluded at all (plan 3461 reverses the pre-3461 all_fable_or_stub bucket for this case)', () => {
-  const solLocal = parsePlanMeta(
+  const solLocal = parseDrainMeta(
     '3349-Infra-sol-a.md',
     planFm(['execModel: sol', 'stage: specced']),
   );
@@ -6437,13 +6613,15 @@ test('selectEligible: an all-sol LOCAL pool is fully eligible, not excluded at a
   assert.equal(r.eligible.length, 1);
 });
 
-// ── plan 3619: a gate-blocked drain is its own state, not "never started" ──
+// ── plan 3619: a gate-blocked drain's heartbeat reaches the head reader ──
 //
 // The 2026-09-01 plan-3595 stall: a live drain held 4 finished commits ~3.5h behind a failing
 // scripts-battery gate, and because the ONLY channel for a drain's state is a successful push, its
 // stake marker on origin was byte-identical to one belonging to a session that never started. The
 // oracle read it as `already-on-origin … hands off` and the dead-seed clock counted toward freeing
-// the plan for a SECOND drain to redo the work. These tests pin the new, distinct state.
+// the plan for a SECOND drain to redo the work. Since plan 5741 R1 that drain holds the claim, so
+// the oracle no longer excludes on it; these tests pin the head reader's `gateBlocked` bit (the
+// overlap check still reads it) and that selection no longer special-cases it.
 
 const GATE_BLOCKED_STATUS = {
   slug: '3595-SOL-Infra-recurring-oneoff-archive-sweep',
@@ -6546,46 +6724,10 @@ test('originExecutedPlanIds (plan 3619): an unreadable status channel degrades t
   assert.match(logged.join('\n'), /drain statuses unreadable/);
 });
 
-test('selectEligible (plan 3619): a gate-blocked marker renders DISTINCTLY from a never-started one', () => {
-  const gateBlocked = selectEligible([meta({ id: 3595 })], {
-    onOriginIds: new Map([
-      [
-        '3595',
-        [
-          {
-            name: GATE_BLOCKED_STATUS.branch,
-            fresh: true,
-            livenessUnknown: false,
-            gateBlocked: true,
-            status: GATE_BLOCKED_STATUS,
-          },
-        ],
-      ],
-    ]),
-  });
-  assert.equal(gateBlocked.excluded[0].exclude, 'gate-blocked');
-  assert.notEqual(
-    gateBlocked.excluded[0].exclude,
-    'already-on-origin',
-    'the whole point: it must not read as a plan awaiting adoption or a threshold',
-  );
-
-  // The same marker WITHOUT a heartbeat is the old, indistinguishable state — the control.
-  const neverStarted = selectEligible([meta({ id: 3595 })], {
-    onOriginIds: new Map([
-      [
-        '3595',
-        [{ name: GATE_BLOCKED_STATUS.branch, fresh: true, gateBlocked: false, status: null }],
-      ],
-    ]),
-  });
-  assert.equal(neverStarted.excluded[0].exclude, 'already-on-origin');
-  assert.notEqual(neverStarted.excluded[0].reason, gateBlocked.excluded[0].reason);
-});
-
-test('selectEligible (plan 3619): the gate-blocked reason names the held commits, the gate and the session', () => {
-  // The reason string IS the operator-facing surface: the ready-board renders the exclude code in
-  // its Cloud cell and this text as the footnote, so everything a human needs to act has to be here.
+test('selectEligible (plan 3619, 5741 S26): a gate-blocked marker no longer excludes — the plan is selected with its branch', () => {
+  // Pre-R1 a live gate-blocked drain ran unclaimed, so its plan sat in ready/ and this oracle had to
+  // hold it back. Under R1 that drain holds the claim, so its plan is not in ready/; a plan that IS
+  // in ready/ with such a branch is handed out like any other, adopting the branch.
   const r = selectEligible([meta({ id: 3595 })], {
     onOriginIds: new Map([
       [
@@ -6602,85 +6744,8 @@ test('selectEligible (plan 3619): the gate-blocked reason names the held commits
       ],
     ]),
   });
-  const reason = r.excluded[0].reason;
-  assert.match(reason, /4 commits/);
-  assert.match(reason, /scripts-battery/);
-  assert.match(reason, /cse_01DypFRSuzjnWGnLodeBDWiC/);
-  assert.match(reason, /claude\/status\/3595-SOL-Infra-recurring-oneoff-archive-sweep/);
-  // The WORK branch too (review fix): the reader's next move is to look at the held commits, and
-  // pointing only at the heartbeat left them to guess where those are.
-  assert.match(
-    reason,
-    /Its work is on `claude\/drain-3595-SOL-Infra-recurring-oneoff-archive-sweep`/,
-  );
-  assert.match(reason, /NOT a dead seed/);
-});
-
-test('selectEligible (plan 3619): a gate-blocked marker outranks an adoptBranch stamp', () => {
-  // A stamp says "this branch is DEAD work, inherit it". A live heartbeat says the opposite, and
-  // the heartbeat is the fresher evidence — waving a drain into a worktree on top of a session that
-  // is still working is precisely the double-execution this whole gate exists to prevent.
-  const r = selectEligible([meta({ id: 3595, adoptBranch: GATE_BLOCKED_STATUS.branch })], {
-    onOriginIds: new Map([
-      [
-        '3595',
-        [
-          {
-            name: GATE_BLOCKED_STATUS.branch,
-            fresh: true,
-            livenessUnknown: false,
-            gateBlocked: true,
-            status: GATE_BLOCKED_STATUS,
-          },
-        ],
-      ],
-    ]),
-  });
-  assert.equal(r.excluded[0].exclude, 'gate-blocked');
-  assert.equal(r.next, undefined, 'the adopt carve-out must NOT hand this plan out');
-});
-
-test('selectEligible (plan 3619): the singular held-commit count reads naturally', () => {
-  const r = selectEligible([meta({ id: 3595 })], {
-    onOriginIds: new Map([
-      [
-        '3595',
-        [
-          {
-            name: 'claude/drain-3595-x',
-            fresh: true,
-            livenessUnknown: false,
-            gateBlocked: true,
-            status: { ...GATE_BLOCKED_STATUS, heldCommits: 1 },
-          },
-        ],
-      ],
-    ]),
-  });
-  assert.match(r.excluded[0].reason, /1 commit /);
-});
-
-test('selectEligible (plan 3619): a status with no held count and no gate name still reads honestly', () => {
-  const r = selectEligible([meta({ id: 3595 })], {
-    onOriginIds: new Map([
-      [
-        '3595',
-        [
-          {
-            name: 'claude/drain-3595-x',
-            fresh: true,
-            livenessUnknown: false,
-            gateBlocked: true,
-            status: { slug: '3595-x', heldCommits: null, blockedOn: null, session: null },
-          },
-        ],
-      ],
-    ]),
-  });
-  const reason = r.excluded[0].reason;
-  assert.match(reason, /an unreported number of commits/);
-  assert.match(reason, /an unnamed gate/);
-  assert.doesNotMatch(reason, /Session:/, 'no session id ⇒ no dangling "Session:" fragment');
+  assert.deepEqual(r.excluded, []);
+  assert.equal(r.next.adoptBranch, GATE_BLOCKED_STATUS.branch);
 });
 
 // gpt-review round 2 (plan 3767): `fresh: false` is not proof of death. `originExecutedPlanIds`
@@ -6749,15 +6814,15 @@ function landHandoffPlan({
 // routine bodies written before plan 4551 still pass `--lane fable`).
 const FABLE_FULL = { cloudOnly: true, requestedLane: 'fable', lane: 'full' };
 
-test('parsePlanMeta --cloud (plan 4255): a COMPLETE land hand-off of a cloudExec:false plan is admitted, land-only', () => {
-  const m = parsePlanMeta('4255-X-test.md', landHandoffPlan(), FABLE_FULL);
+test('parseDrainMeta --cloud (plan 4255): a COMPLETE land hand-off of a cloudExec:false plan is admitted, land-only', () => {
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan(), FABLE_FULL);
   assert.equal(m.exclude, null, m.excludeReason);
   assert.equal(m.landHandoff, true);
   assert.equal(m.landPhaseAdmit, true, 'admitted THROUGH the land carrier, not cloudExec');
 });
 
-test('parsePlanMeta --cloud (plan 4255): an UNBUILT cloudExec:false plan is still never admitted', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta --cloud (plan 4255): an UNBUILT cloudExec:false plan is still never admitted', () => {
+  const m = parseDrainMeta(
     '4255-X-test.md',
     landHandoffPlan({ carrier: false, adopt: null, note: false }),
     FABLE_FULL,
@@ -6766,20 +6831,20 @@ test('parsePlanMeta --cloud (plan 4255): an UNBUILT cloudExec:false plan is stil
   assert.match(m.excludeReason, /cloudExec: false/);
 });
 
-test('parsePlanMeta --cloud (plan 4255): landCloudExec:true WITHOUT adoptBranch is never admitted', () => {
-  const m = parsePlanMeta('4255-X-test.md', landHandoffPlan({ adopt: null }), FABLE_FULL);
+test('parseDrainMeta --cloud (plan 4255): landCloudExec:true WITHOUT adoptBranch is never admitted', () => {
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan({ adopt: null }), FABLE_FULL);
   assert.equal(m.exclude, 'cloud');
   assert.match(m.excludeReason, /adoptBranch/);
 });
 
-test('parsePlanMeta --cloud (plan 4255): landCloudExec:true WITHOUT the hand-off note is never admitted', () => {
-  const m = parsePlanMeta('4255-X-test.md', landHandoffPlan({ note: false }), FABLE_FULL);
+test('parseDrainMeta --cloud (plan 4255): landCloudExec:true WITHOUT the hand-off note is never admitted', () => {
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan({ note: false }), FABLE_FULL);
   assert.equal(m.exclude, 'cloud');
   assert.match(m.excludeReason, /Cloud-land hand-off/);
 });
 
-test('parsePlanMeta --cloud (plan 4255): the hand-off routes full — a trusted lane refuses a full land', () => {
-  const m = parsePlanMeta('4255-X-test.md', landHandoffPlan(), {
+test('parseDrainMeta --cloud (plan 4255): the hand-off routes full — a trusted lane refuses a full land', () => {
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan(), {
     cloudOnly: true,
     requestedLane: 'fable',
     lane: 'trusted',
@@ -6787,8 +6852,8 @@ test('parsePlanMeta --cloud (plan 4255): the hand-off routes full — a trusted 
   assert.equal(m.exclude, 'full-env');
 });
 
-test('parsePlanMeta --cloud (plan 4255): a hand-off routes to full, never to trusted', () => {
-  const m = parsePlanMeta('4255-X-test.md', landHandoffPlan(), {
+test('parseDrainMeta --cloud (plan 4255): a hand-off routes to full, never to trusted', () => {
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan(), {
     cloudOnly: true,
     requestedLane: 'fable',
     lane: 'trusted',
@@ -6796,8 +6861,8 @@ test('parsePlanMeta --cloud (plan 4255): a hand-off routes to full, never to tru
   assert.equal(m.exclude, 'full-env');
 });
 
-test('parsePlanMeta --cloud (plan 4255): the build-phase operator gate does not hold back a built branch', () => {
-  const m = parsePlanMeta(
+test('parseDrainMeta --cloud (plan 4255): the build-phase operator gate does not hold back a built branch', () => {
+  const m = parseDrainMeta(
     '4255-X-test.md',
     landHandoffPlan({ extra: 'Operator supplies the export first.' }),
     FABLE_FULL,
@@ -6805,9 +6870,9 @@ test('parsePlanMeta --cloud (plan 4255): the build-phase operator gate does not 
   assert.equal(m.exclude, null, m.excludeReason);
 });
 
-test('parsePlanMeta --cloud (plan 4255, one lane since plan 4551): a land hand-off is admitted under every claude-lane spelling', () => {
+test('parseDrainMeta --cloud (plan 4255, one lane since plan 4551): a land hand-off is admitted under every claude-lane spelling', () => {
   for (const requestedLane of ['claude', 'sonnet', 'fable']) {
-    const m = parsePlanMeta('4255-X-test.md', landHandoffPlan(), {
+    const m = parseDrainMeta('4255-X-test.md', landHandoffPlan(), {
       cloudOnly: true,
       requestedLane,
       lane: 'full',
@@ -6817,26 +6882,26 @@ test('parsePlanMeta --cloud (plan 4255, one lane since plan 4551): a land hand-o
   }
 });
 
-test('parsePlanMeta (plan 4255): off-cloud a complete hand-off is flagged but never land-phase-admitted', () => {
-  const m = parsePlanMeta('4255-X-test.md', landHandoffPlan(), { requestedLane: 'fable' });
+test('parseDrainMeta (plan 4255): off-cloud a complete hand-off is flagged but never land-phase-admitted', () => {
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan(), { requestedLane: 'fable' });
   assert.equal(m.landHandoff, true);
   assert.equal(m.landPhaseAdmit, false);
 });
 
 // --- plan 4374: a plan the cloud failed to land twice is never offered to a CLOUD drain again ---
-test('parsePlanMeta --cloud (plan 4374): landBounces below the cap is still admitted', () => {
-  const m = parsePlanMeta('4255-X-test.md', landHandoffPlan({ bounces: 1 }), FABLE_FULL);
+test('parseDrainMeta --cloud (plan 4374): landBounces below the cap is still admitted', () => {
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan({ bounces: 1 }), FABLE_FULL);
   assert.equal(m.exclude, null, m.excludeReason);
 });
 
 // plan 5282: the cloud-land bounce counter is retired (a land runs no tests, so a cloud land has
 // nothing to bounce on). A plan still carrying `landBounces: 2` is admitted like any other.
-test('parsePlanMeta --cloud (plan 5282): a stale landBounces at the old cap no longer excludes a plan', () => {
+test('parseDrainMeta --cloud (plan 5282): a stale landBounces at the old cap no longer excludes a plan', () => {
   for (const cloudOpts of [FABLE_FULL, { cloudOnly: true, lane: 'full' }]) {
-    const m = parsePlanMeta('4255-X-test.md', landHandoffPlan({ bounces: 2 }), cloudOpts);
+    const m = parseDrainMeta('4255-X-test.md', landHandoffPlan({ bounces: 2 }), cloudOpts);
     assert.equal(m.exclude, null, m.excludeReason);
   }
-  const plain = parsePlanMeta(
+  const plain = parseDrainMeta(
     '4255-X-test.md',
     landHandoffPlan({ cloud: 'true', carrier: false, note: false, bounces: 2 }),
     FABLE_FULL,
@@ -6844,15 +6909,15 @@ test('parsePlanMeta --cloud (plan 5282): a stale landBounces at the old cap no l
   assert.notEqual(plain.exclude, 'land-bounced');
 });
 
-test('parsePlanMeta (plan 4374): a LOCAL view ignores landBounces', () => {
-  const m = parsePlanMeta('4255-X-test.md', landHandoffPlan({ cloud: 'true', bounces: 2 }), {
+test('parseDrainMeta (plan 4374): a LOCAL view ignores landBounces', () => {
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan({ cloud: 'true', bounces: 2 }), {
     requestedLane: 'fable',
   });
   assert.notEqual(m.exclude, 'land-bounced');
 });
 
 test('selectEligible (plan 4255): a land-phase admit whose branch is on origin is selected with landOnly', () => {
-  const m = parsePlanMeta('4255-X-test.md', landHandoffPlan(), FABLE_FULL);
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan(), FABLE_FULL);
   const r = selectEligible([m], { onOriginIds: originMap({ 4255: 'worktree-4255-X-test' }) });
   assert.equal(r.next.slug, '4255-X-test');
   assert.equal(r.next.adoptBranch, 'worktree-4255-X-test');
@@ -6860,7 +6925,7 @@ test('selectEligible (plan 4255): a land-phase admit whose branch is on origin i
 });
 
 test('selectEligible (plan 4255): a land-phase admit whose branch is GONE from origin is excluded, never re-executed', () => {
-  const m = parsePlanMeta('4255-X-test.md', landHandoffPlan(), FABLE_FULL);
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan(), FABLE_FULL);
   for (const onOriginIds of [null, new Map(), originMap({ 9999: 'worktree-9999-other' })]) {
     const r = selectEligible([m], { onOriginIds });
     assert.equal(r.next, undefined, 'nothing selected');
@@ -6873,7 +6938,7 @@ test("selectEligible (plan 4255): a cloudExec:true hand-off whose branch vanishe
   // Review fix (gpt-review r1, findings c0d8db/0ccdde/04487a): pinning landOnly on a hand-off whose
   // branch is gone told the drain "adopt, never re-execute" for a branch it cannot adopt, so the
   // plan cycled ready → refused adopt → ready forever. A cloud-safe plan re-executes instead.
-  const m = parsePlanMeta('4255-X-test.md', landHandoffPlan({ cloud: 'true' }), FABLE_FULL);
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan({ cloud: 'true' }), FABLE_FULL);
   assert.equal(m.landPhaseAdmit, false);
   for (const onOriginIds of [new Map(), originMap({ 9999: 'worktree-9999-other' })]) {
     const r = selectEligible([m], { onOriginIds });
@@ -6882,21 +6947,41 @@ test("selectEligible (plan 4255): a cloudExec:true hand-off whose branch vanishe
   }
 });
 
+// plan 5741 S26: origin carries a DIFFERENT branch for the id than the hand-off's stamp. The adopt
+// derivation re-targets execution to it, but a land must never merge a branch the hand-off did not
+// name: the land-only plan is excluded, the cloud-safe one drops landOnly and adopts the other.
+test('selectEligible (plan 5741 S26): a stale-stamped land-phase admit is excluded, never landed off another branch', () => {
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan(), FABLE_FULL);
+  const r = selectEligible([m], { onOriginIds: originMap({ 4255: 'claude/drain-4255-rival' }) });
+  assert.equal(r.next, undefined, 'nothing selected');
+  assert.equal(r.excluded[0].exclude, 'cloud');
+  assert.match(r.excluded[0].reason, /not on origin/);
+});
+
+test('selectEligible (plan 5741 S26): a stale-stamped cloudExec:true hand-off adopts the other branch, not land-only', () => {
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan({ cloud: 'true' }), FABLE_FULL);
+  const r = selectEligible([m], { onOriginIds: originMap({ 4255: 'claude/drain-4255-rival' }) });
+  assert.equal(r.next.slug, '4255-X-test');
+  assert.equal(r.next.landOnly, undefined, 'the named built branch is gone ⇒ not land-only');
+  assert.equal(r.next.adoptBranch, 'claude/drain-4255-rival');
+  assert.equal(r.next.adoptStaleStamp, 'worktree-4255-X-test');
+});
+
 test('selectEligible (plan 4255): a cloudExec:true hand-off whose branch IS on origin stays landOnly', () => {
-  const m = parsePlanMeta('4255-X-test.md', landHandoffPlan({ cloud: 'true' }), FABLE_FULL);
+  const m = parseDrainMeta('4255-X-test.md', landHandoffPlan({ cloud: 'true' }), FABLE_FULL);
   const r = selectEligible([m], { onOriginIds: originMap({ 4255: 'worktree-4255-X-test' }) });
   assert.equal(r.next.landOnly, true);
 });
 
-test('parsePlanMeta (plan 4255, review r4 c35d3b): a complete hand-off is never batch-held — it is land-only, not train work', () => {
+test('parseDrainMeta (plan 4255, review r4 c35d3b): a complete hand-off is never batch-held — it is land-only, not train work', () => {
   const heldBy = new Map([['4255', 'batch-with-a-handed-off-member']]);
-  const cloud = parsePlanMeta('4255-X-test.md', landHandoffPlan(), {
+  const cloud = parseDrainMeta('4255-X-test.md', landHandoffPlan(), {
     ...FABLE_FULL,
     batchHeldBy: heldBy,
   });
   assert.equal(cloud.exclude, null, cloud.excludeReason);
   assert.equal(cloud.batchHold, null);
-  const local = parsePlanMeta('4255-X-test.md', landHandoffPlan(), {
+  const local = parseDrainMeta('4255-X-test.md', landHandoffPlan(), {
     requestedLane: 'fable',
     batchHeldBy: heldBy,
   });
@@ -6905,7 +6990,7 @@ test('parsePlanMeta (plan 4255, review r4 c35d3b): a complete hand-off is never 
     null,
     'the local oracle reports it solo too, so queue-drain local view can drop it as landOnly',
   );
-  const unbuilt = parsePlanMeta(
+  const unbuilt = parseDrainMeta(
     '4255-X-test.md',
     landHandoffPlan({ cloud: 'true', carrier: false, adopt: null, note: false }),
     { ...FABLE_FULL, batchHeldBy: heldBy },
@@ -7315,6 +7400,140 @@ test('selectEligible (plan 4340 fix 1/A): all-overlap pool -> all_overlap_in_fli
   assert.equal(mixed.reason, 'all_fable_or_stub');
 });
 
+// ── plan 6263: since the Phase 2 cutover master carries no plan files, so the overlap check reads
+// the in-progress listing and the ready bodies through the plan reader (`planIo`), not git paths.
+function fakePlanIo(files) {
+  return {
+    source: 'plans',
+    sha: 'f'.repeat(40),
+    list(dir) {
+      const prefix = `${dir.replace(/\/+$/, '')}/`;
+      return Object.keys(files).filter((p) => p.startsWith(prefix));
+    },
+    read(path) {
+      return Object.hasOwn(files, path) ? files[path] : null;
+    },
+  };
+}
+// an _exec that answers the branch fetch, the tip age and the branch diff, and throws on any
+// git read of a plan path (ls-tree / cat-file) — the plan store holds no plan-file paths.
+function ovExecNoPlanPaths(diffs) {
+  const inner = ovExec({ tracked: [], diffs });
+  return (cmd, args, opts) => {
+    const a = args.join(' ');
+    if (a.includes('ls-tree') || a.includes('cat-file'))
+      throw new Error('plan paths must come from the plan reader: ' + a);
+    return inner(cmd, args, opts);
+  };
+}
+
+test('buildOverlapContext (plan 6263): reads in-progress + ready bodies through planIo and defers the overlapping plan', () => {
+  const planIo = fakePlanIo({
+    [OV_IN_PROGRESS_4300]: '# A\n',
+    'docs/superpowers/plans/ready/4301-X-test.md': fl('scripts/coord/queue-drain.mjs'),
+  });
+  const logs = [];
+  const ctx = buildOverlapContext(
+    '/repo',
+    [meta({ id: 4301 })],
+    new Map([['4300', [{ name: 'worktree-4300-A', fresh: true }]]]),
+    OV_PREFIXES,
+    {
+      planIo,
+      _exec: ovExecNoPlanPaths({ 'worktree-4300-A': ['scripts/coord/queue-drain.mjs'] }),
+      log: (l) => logs.push(l),
+      nowMs: OV_NOW,
+    },
+  );
+  assert.deepEqual(logs, []);
+  assert.deepEqual([...ctx.inFlight.keys()], ['4300']);
+  assert.deepEqual(ctx.surfaceById.get('4301'), ['scripts/coord/queue-drain.mjs']);
+  const r = selectEligible([meta({ id: 4301 })], { overlap: ctx });
+  assert.equal(r.excluded[0]?.exclude, 'overlap-in-flight');
+});
+
+test('buildOverlapContext (plan 6263): an empty in-progress listing while branches are on origin warns the check is OFF', () => {
+  const logs = [];
+  const ctx = buildOverlapContext(
+    '/repo',
+    [meta({ id: 4301 })],
+    new Map([['4300', [{ name: 'worktree-4300-A', fresh: true }]]]),
+    OV_PREFIXES,
+    {
+      _exec: ovExec({ tracked: ['docs/superpowers/plans/FOG.md'] }),
+      log: (l) => logs.push(l),
+      nowMs: OV_NOW,
+    },
+  );
+  assert.equal(ctx, null);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /overlap-in-flight check is OFF for this pass \(no plan in progress at /);
+});
+
+test('buildOverlapContext (plan 6263): an empty listing with no branch on origin returns null quietly', () => {
+  const logs = [];
+  const opts = {
+    planIo: fakePlanIo({}),
+    _exec: ovExecNoPlanPaths({}),
+    log: (l) => logs.push(l),
+    nowMs: OV_NOW,
+  };
+  assert.equal(
+    buildOverlapContext('/repo', [meta({ id: 4301 })], new Map(), OV_PREFIXES, opts),
+    null,
+  );
+  assert.deepEqual(logs, []);
+});
+
+test('buildOverlapContext (plan 6263 review): a ready body is read at the candidate exact path, never by a shared id', () => {
+  const planIo = fakePlanIo({
+    [OV_IN_PROGRESS_4300]: '# A\n',
+    'docs/superpowers/plans/ready/4301-X-test.md': fl('scripts/coord/queue-drain.mjs'),
+    // a second ready record carrying the same id, listed after the candidate's own file
+    'docs/superpowers/plans/ready/zz/4301-Other.md': fl('docs/PIPELINE.md'),
+  });
+  const ctx = buildOverlapContext(
+    '/repo',
+    [meta({ id: 4301 })],
+    new Map([['4300', [{ name: 'worktree-4300-A', fresh: true }]]]),
+    OV_PREFIXES,
+    {
+      planIo,
+      _exec: ovExecNoPlanPaths({ 'worktree-4300-A': ['scripts/coord/queue-drain.mjs'] }),
+      log: () => {},
+      nowMs: OV_NOW,
+    },
+  );
+  assert.deepEqual(ctx.surfaceById.get('4301'), ['scripts/coord/queue-drain.mjs']);
+});
+
+test('buildOverlapContext (plan 6263 review): the in-flight branch named is one whose diff contributed paths', () => {
+  const ctx = buildOverlapContext(
+    '/repo',
+    [meta({ id: 4301 })],
+    new Map([
+      [
+        '4300',
+        [
+          { name: 'worktree-4300-A', fresh: true },
+          { name: 'worktree-4300-B', fresh: true },
+        ],
+      ],
+    ]),
+    OV_PREFIXES,
+    {
+      _exec: ovExec({
+        tracked: [...OV_TRACKED, OV_IN_PROGRESS_4300],
+        diffs: { 'worktree-4300-A': [], 'worktree-4300-B': ['docs/PIPELINE.md'] },
+        bodies: [fl('docs/PIPELINE.md')],
+      }),
+      log: () => {},
+      nowMs: OV_NOW,
+    },
+  );
+  assert.equal(ctx.inFlight.get('4300').branch, 'worktree-4300-B');
+});
+
 // ── plan 4376: the ready side reads ONE explicit `## Files this plan changes` list ──────────────
 // Each case runs the real buildOverlapContext + selectEligible for candidate 4301 against a live
 // in-flight plan 4300 whose branch diff is `diff`. Returns the candidate's exclude reason (or null).
@@ -7362,6 +7581,16 @@ test('overlap surface (plan 4376): a real listed file still defers against the i
     ovDecide(fl('scripts/coord/queue-drain.mjs'), ['scripts/coord/queue-drain.mjs']),
     'overlap-in-flight',
   );
+});
+
+test('overlap surface (plan 7263): the second path on a legacy bullet participates in selection', () => {
+  const inFlight = ['scripts/coord/battery-test-map.json'];
+  const body = fl('backend/scripts/market-status-ends.mjs').trimEnd();
+  assert.equal(
+    ovDecide(body + ', `scripts/coord/battery-test-map.json`\n', inFlight),
+    'overlap-in-flight',
+  );
+  assert.equal(ovDecide(body + ', `scripts/project/market-status.test.mjs`\n', inFlight), null);
 });
 
 test('overlap surface (plan 4376): a NEW file in the list defers against a branch that creates it', () => {
@@ -7457,20 +7686,20 @@ test('overlap surface (plan 4376): a deep folder entry defers against a file und
 // says why; the cloud view keeps excluding it (plan 4374).
 test('plan 5282: a stale bounce count alone no longer makes a plan local land-only', () => {
   const content = landHandoffPlan({ cloud: 'true', carrier: false, note: false, bounces: 2 });
-  const local = parsePlanMeta('4255-X-test.md', content, { requestedLane: 'fable' });
+  const local = parseDrainMeta('4255-X-test.md', content, { requestedLane: 'fable' });
   assert.equal(local.localLandOnly, false);
-  const cloud = parsePlanMeta('4255-X-test.md', content, FABLE_FULL);
+  const cloud = parseDrainMeta('4255-X-test.md', content, FABLE_FULL);
   assert.notEqual(cloud.exclude, 'land-bounced');
 });
 
 test('plan 4398: below the bounce cap, or with no built branch, a local view is NOT land-only', () => {
-  const once = parsePlanMeta(
+  const once = parseDrainMeta(
     '4255-X-test.md',
     landHandoffPlan({ cloud: 'true', carrier: false, note: false, bounces: 1 }),
     { requestedLane: 'fable' },
   );
   assert.equal(once.localLandOnly, false);
-  const noBranch = parsePlanMeta(
+  const noBranch = parseDrainMeta(
     '4255-X-test.md',
     landHandoffPlan({ cloud: 'true', carrier: false, note: false, bounces: 2, adopt: null }),
     { requestedLane: 'fable' },
@@ -7486,7 +7715,7 @@ test('plan 4398 (review 5f6704/4e97de): a completed hand-off hand-flipped to lan
     note: true,
     extra: '',
   }).replace('adoptBranch:', 'landCloudExec: false\nadoptBranch:');
-  const local = parsePlanMeta('4255-X-test.md', content, { requestedLane: 'fable' });
+  const local = parseDrainMeta('4255-X-test.md', content, { requestedLane: 'fable' });
   assert.equal(local.localLandOnly, true);
   const r = selectEligible([local], {});
   assert.equal(r.next.landOnly, true);
@@ -7501,7 +7730,7 @@ test('plan 4398 (review ee9610): a bare landCloudExec:false beside an adoptBranc
     note: false,
     extra: '',
   }).replace('adoptBranch:', 'landCloudExec: false\nadoptBranch:');
-  const local = parsePlanMeta('4255-X-test.md', content, { requestedLane: 'fable' });
+  const local = parseDrainMeta('4255-X-test.md', content, { requestedLane: 'fable' });
   assert.equal(local.localLandOnly, false);
   assert.equal(selectEligible([local], {}).next.landOnly, undefined);
 });
@@ -7511,7 +7740,7 @@ test('plan 4398 (review 30e490/8653e2): a CLOUD view excludes a completed hand-o
     'adoptBranch:',
     'landCloudExec: false\nadoptBranch:',
   );
-  const cloud = parsePlanMeta('4255-X-test.md', content, FABLE_FULL);
+  const cloud = parseDrainMeta('4255-X-test.md', content, FABLE_FULL);
   assert.equal(cloud.exclude, 'land-local-only');
   assert.match(cloud.excludeReason, /landCloudExec: false/);
 });
@@ -7553,10 +7782,10 @@ test('plan 4864: a cloud-built plan bounced once and hand-flipped is local land-
       'adoptBranch:',
       'landCloudExec: false\nadoptBranch:',
     ) + '\n## Cloud-land bounce 2026-10-14\nBuilt and pushed.\n';
-  const cloud = parsePlanMeta('4255-X-test.md', content, FABLE_FULL);
+  const cloud = parseDrainMeta('4255-X-test.md', content, FABLE_FULL);
   assert.equal(cloud.exclude, 'land-local-only');
   assert.match(cloud.excludeReason, /landCloudExec: false/);
-  const local = parsePlanMeta('4255-X-test.md', content, { requestedLane: 'fable' });
+  const local = parseDrainMeta('4255-X-test.md', content, { requestedLane: 'fable' });
   assert.equal(local.exclude, null, local.excludeReason);
   assert.equal(local.localLandOnly, true);
   const r = selectEligible([local], {});
@@ -7653,13 +7882,13 @@ test('5529: hand-back exclusion preserves land-local-only precedence and local e
       destination: 'ready/',
       reason: 'needs local work',
     });
-  assert.equal(parsePlanMeta('4255-X-test.md', body, FABLE_FULL).exclude, 'land-local-only');
+  assert.equal(parseDrainMeta('4255-X-test.md', body, FABLE_FULL).exclude, 'land-local-only');
   const building = body
     .replace('landCloudExec: false', 'landCloudExec: true')
     .replace('## Cloud-land hand-off', '## Past hand-off');
-  const cloud = parsePlanMeta('4255-X-test.md', building, FABLE_FULL);
+  const cloud = parseDrainMeta('4255-X-test.md', building, FABLE_FULL);
   assert.equal(cloud.exclude, 'cloud-handbacks');
-  const local = parsePlanMeta('4255-X-test.md', building, { requestedLane: 'fable' });
+  const local = parseDrainMeta('4255-X-test.md', building, { requestedLane: 'fable' });
   assert.equal(local.exclude, null);
   const result = selectEligible([local], {});
   assert.equal(result.next.landOnly, undefined);
@@ -7699,4 +7928,887 @@ test('5529: exhausted batch member keeps the train local and names the cloud blo
       { id: '2600', cause: 'cloud-handbacks' },
     ]);
   });
+});
+
+// --- plan 6316: one plan-store load per run, one --board run per board, the overlap diff cache ---
+
+// readReadyMetas hands its plan reader to onSnapshot and reuses one it is given, so a run's later
+// plan reads (the overlap check, the batch roster, the second --board view) load nothing again.
+test('readReadyMetas (plan 6316): a given planIo is read instead of a fresh store load, and onSnapshot hands the reader back', () => {
+  const readyPath = 'docs/superpowers/plans/ready/7100-Infra-reuse.md';
+  const reads = [];
+  const io = {
+    source: 'plans',
+    sha: 'b'.repeat(40),
+    policySha: 'a'.repeat(40),
+    exists: () => true,
+    list: (dir) => [readyPath].filter((p) => p.startsWith(dir + '/')),
+    prefetch: () => {},
+    read: (p) => {
+      reads.push(p);
+      return p === readyPath ? cliPlanBody({ cloud: 'true' }) : null;
+    },
+  };
+  let snap = null;
+  // repoRoot names no repo at all: a fresh store load here would throw, so success proves reuse
+  const metas = readReadyMetas('unused', {
+    repoRoot: join(tmpdir(), 'qdrain-6316-no-such-repo'),
+    planIo: io,
+    onSnapshot: (s) => {
+      snap = s;
+    },
+  });
+  assert.deepEqual(
+    metas.map((m) => m.id),
+    [7100],
+  );
+  assert.deepEqual(reads, [readyPath]);
+  assert.equal(snap.io, io, 'the very reader is handed back');
+  assert.equal(snap.planSha, 'b'.repeat(40));
+  assert.equal(snap.originSha, 'a'.repeat(40));
+});
+
+// --board prints exactly what the two --env calls print, side by side, in one run.
+function boardPlanBody({ browser = false } = {}) {
+  const fm = [
+    '---',
+    'summary: board test',
+    'cloudExec: true',
+    ...(browser ? ['cloudEnv: browser'] : []),
+    '---',
+  ];
+  return `${fm.join('\n')}\n\n> 🟩 **${MUTATION_BANNER_LABEL}: no** — test.\n> 💰 **Cost forecast:** $0 — no LLM.\n\n# Board test plan\n\nBody.\n`;
+}
+
+test('queue-drain CLI --board (plan 6316): full and browser halves equal the --env full and --env browser outputs, exit code is the full one', () => {
+  withReadyDir((dir) => {
+    writeFileSync(join(dir, '7201-Infra-plain.md'), boardPlanBody());
+    writeFileSync(join(dir, '7202-Infra-browser.md'), boardPlanBody({ browser: true }));
+    const full = runQueueDrain(dir, ['--cloud', '--env', 'full']);
+    const browser = runQueueDrain(dir, ['--cloud', '--env', 'browser']);
+    const board = runQueueDrain(dir, ['--cloud', '--board']);
+    assert.ok(full.json && browser.json && board.json, 'all three print JSON');
+    assert.deepEqual(board.json.full, full.json);
+    assert.deepEqual(board.json.browser, browser.json);
+    assert.equal('browserError' in board.json, false);
+    assert.equal(board.code, full.code);
+    // the browser view really differs here, so the halves are not one view printed twice
+    assert.notDeepEqual(full.json.eligible, browser.json.eligible);
+  });
+});
+
+test('queue-drain CLI --board (plan 6316): requires --cloud and refuses --env', () => {
+  withReadyDir((dir) => {
+    writeFileSync(join(dir, '7201-Infra-plain.md'), boardPlanBody());
+    for (const args of [
+      ['--board'],
+      ['--cloud', '--board', '--env', 'full'],
+      ['--local', '--board'],
+    ]) {
+      const r = runQueueDrain(dir, args);
+      assert.equal(r.code, 2, `${args.join(' ')} must fail`);
+      assert.match(r.stderr, /--board requires --cloud|mutually exclusive|--local/);
+    }
+  });
+});
+
+// The overlap diff cache. A fake git with real-ish state: remote tips, local objects (a fetch
+// brings a tip's object in), commit dates, one merge base, file lists per tip.
+const C_REF = 'f'.repeat(40);
+const C_MB = 'e'.repeat(40);
+const cSha = (c) => c.repeat(40);
+const C_IN_PROGRESS = [
+  'docs/superpowers/plans/in-progress/4300-A.md',
+  'docs/superpowers/plans/in-progress/4310-C.md',
+  'docs/superpowers/plans/in-progress/4320-D.md',
+];
+function cacheGit({
+  remote,
+  dates,
+  diffsBySha,
+  failDiff = new Set(),
+  present,
+  calls,
+  bodies,
+  lsRemoteFails = false,
+}) {
+  return (cmd, args, opts = {}) => {
+    const a = args.slice(2); // drop `-C <repo>`
+    calls.push(a);
+    const [verb] = a;
+    if (verb === 'ls-tree') return nul([...OV_TRACKED, ...C_IN_PROGRESS]);
+    if (verb === 'cat-file' && a[1] === '--batch-check')
+      return (
+        String(opts.input)
+          .split('\n')
+          .filter(Boolean)
+          .map((s) => (present.has(s) ? `${s} commit 200` : `${s} missing`))
+          .join('\n') + '\n'
+      );
+    if (verb === 'cat-file') return catBatch(bodies);
+    if (verb === 'merge-base') return `${C_MB}\n`;
+    if (verb === 'ls-remote') {
+      if (lsRemoteFails) throw new Error('ls-remote failed');
+      return a
+        .filter((x) => x.startsWith('refs/heads/'))
+        .map((r) => r.slice('refs/heads/'.length))
+        .filter((n) => remote[n])
+        .map((n) => `${remote[n]}\trefs/heads/${n}\n`)
+        .join('');
+    }
+    if (verb === 'log')
+      return (
+        a
+          .slice(3)
+          .map((s) => `${s}\0${dates[s]}`)
+          .join('\n') + '\n'
+      );
+    if (verb === 'fetch') {
+      for (const r of a.filter((x) => x.startsWith('+refs/heads/'))) {
+        const name = r.slice('+refs/heads/'.length).split(':')[0];
+        present.add(remote[name]);
+      }
+      return '';
+    }
+    if (verb === 'for-each-ref')
+      return a
+        .filter((x) => x.startsWith('refs/remotes/origin/'))
+        .map((r) => r.slice('refs/remotes/origin/'.length))
+        .map((n) => `${n}\0${dates[remote[n]]}\0${remote[n]}\n`)
+        .join('');
+    if (verb === 'diff') {
+      const tip = a[a.length - 1].split('...')[1];
+      if (failDiff.has(tip)) throw new Error('diff failed');
+      return nul(diffsBySha[tip]);
+    }
+    throw new Error('unexpected ' + a.join(' '));
+  };
+}
+function cacheScenario() {
+  const recent = OV_NOW / 1000 - 60;
+  const remote = {
+    'worktree-4300-A': cSha('1'),
+    'worktree-4310-C': cSha('2'),
+    'worktree-4320-D': cSha('3'), // dead: no commit for 7h
+  };
+  return {
+    remote,
+    dates: { [cSha('1')]: recent, [cSha('2')]: recent, [cSha('3')]: OV_NOW / 1000 - 7 * 3600 },
+    diffsBySha: {
+      [cSha('1')]: ['docs/PIPELINE.md'],
+      [cSha('2')]: ['backend/x.py'],
+      [cSha('3')]: ['docs/PIPELINE.md'],
+    },
+    present: new Set(),
+    bodies: [fl('docs/PIPELINE.md'), fl('backend/x.py')],
+  };
+}
+const cOrigin = (remote) =>
+  new Map([
+    ['4300', [{ name: 'worktree-4300-A', sha: remote['worktree-4300-A'] }]],
+    ['4310', [{ name: 'worktree-4310-C', sha: remote['worktree-4310-C'] }]],
+    ['4320', [{ name: 'worktree-4320-D', sha: remote['worktree-4320-D'] }]],
+  ]);
+const cMetas = () => [meta({ id: 4301 }), meta({ id: 4311 })];
+const cVerdicts = (ctx) =>
+  selectEligible(cMetas(), { overlap: ctx }).excluded.map((e) => [e.slug ?? e.id, e.exclude]);
+function cRun(state, cacheFile, extra = {}) {
+  const calls = [];
+  const ctx = buildOverlapContext('/repo', cMetas(), cOrigin(state.remote), OV_PREFIXES, {
+    ref: C_REF,
+    _exec: cacheGit({ ...state, calls, ...extra }),
+    log: () => {},
+    nowMs: OV_NOW,
+    cacheFile,
+  });
+  const count = (verb) => calls.filter((c) => c[0] === verb).length;
+  return { ctx, calls, count };
+}
+const cTmpCache = () => join(mkdtempSync(join(tmpdir(), 'qdrain-ovcache-')), 'cache.json');
+
+test('buildOverlapContext cache (plan 6316): a warm run with no tip changed fetches nothing and diffs nothing, same verdicts', () => {
+  const state = cacheScenario();
+  const file = cTmpCache();
+  const cold = cRun(state, file);
+  assert.equal(cold.count('fetch'), 1);
+  assert.equal(cold.count('diff'), 2, 'the two live branches are diffed; the dead one is not');
+  assert.ok(existsSync(file), 'the cache is written');
+  const warm = cRun(state, file);
+  assert.equal(warm.count('fetch'), 0, 'no in-flight branch fetch on a warm run');
+  assert.equal(warm.count('diff'), 0, 'no git diff --name-only on a warm run');
+  assert.equal(warm.count('merge-base'), 0, 'same master: the merge base comes from the memo');
+  assert.deepEqual([...warm.ctx.inFlight].sort(), [...cold.ctx.inFlight].sort());
+  assert.deepEqual([...warm.ctx.surfaceById].sort(), [...cold.ctx.surfaceById].sort());
+  assert.deepEqual(cVerdicts(warm.ctx), cVerdicts(cold.ctx));
+  assert.deepEqual([...cold.ctx.inFlight.keys()].sort(), ['4300', '4310']);
+  // the dead branch stays dead on the warm run: its age comes from the local commit object
+  assert.equal(warm.ctx.inFlight.has('4320'), false);
+});
+
+test('buildOverlapContext cache (plan 6316): with no cache file the run is today’s path exactly', () => {
+  const state = cacheScenario();
+  const off = cRun(state, null);
+  assert.equal(off.count('cat-file'), 1, 'only the candidate-body read; no --batch-check');
+  assert.equal(off.count('merge-base'), 0);
+  assert.equal(off.count('diff'), 2);
+  const again = cRun(state, null);
+  assert.equal(again.count('fetch'), 1);
+  assert.equal(again.count('diff'), 2);
+});
+
+test('buildOverlapContext cache (plan 6316): a failed diff is never cached and is retried next pass', () => {
+  const state = cacheScenario();
+  const file = cTmpCache();
+  const cold = cRun(state, file, { failDiff: new Set([cSha('2')]) });
+  assert.deepEqual(
+    [...cold.ctx.inFlight.keys()],
+    ['4300'],
+    'the failed branch contributes nothing',
+  );
+  const warm = cRun(state, file);
+  // its tip object is local since the cold fetch, so it is diffed again locally, not fetched
+  assert.equal(warm.count('fetch'), 0);
+  const diffs = warm.calls.filter((c) => c[0] === 'diff');
+  assert.equal(diffs.length, 1, 'only the uncached branch is diffed again');
+  assert.ok(diffs[0].at(-1).endsWith(cSha('2')));
+  assert.deepEqual([...warm.ctx.inFlight.keys()].sort(), ['4300', '4310']);
+});
+
+test('buildOverlapContext cache (plan 6316): a moved tip is a miss; an unreadable cache file is a miss, never a throw', () => {
+  const state = cacheScenario();
+  const file = cTmpCache();
+  cRun(state, file);
+  state.remote['worktree-4300-A'] = cSha('4');
+  state.dates[cSha('4')] = OV_NOW / 1000 - 30;
+  state.diffsBySha[cSha('4')] = ['docs/OTHER.md'];
+  const moved = cRun(state, file);
+  assert.equal(moved.count('diff'), 1, 'only the moved branch is diffed');
+  assert.deepEqual(moved.ctx.inFlight.get('4300').paths, ['docs/OTHER.md']);
+  // the cache keeps only what the pass used: the moved tip's old entry is gone, no size cap needed
+  const kept = readFileSync(file, 'utf8');
+  assert.equal(kept.includes(cSha('1')), false);
+  assert.ok(kept.includes(cSha('4')));
+  writeFileSync(file, '{not json');
+  const corrupt = cRun(state, file);
+  assert.equal(corrupt.count('diff'), 2);
+  assert.deepEqual([...corrupt.ctx.inFlight.keys()].sort(), ['4300', '4310']);
+});
+
+test('boardViews (plan 6316): a browser view that throws leaves browser null with its message; the full view still prints', () => {
+  const full = { eligible: [], excluded: [], originSha: 'a' };
+  assert.deepEqual(
+    boardViews(full, () => {
+      throw new Error('browser view boom');
+    }),
+    { full, browser: null, browserError: 'browser view boom' },
+  );
+  const browser = { eligible: [], excluded: [], originSha: 'a' };
+  assert.deepEqual(
+    boardViews(full, () => browser),
+    { full, browser },
+  );
+});
+
+// plan 6316 review round 4: a commit pushed after the pass's opening ls-remote must still be seen.
+test('buildOverlapContext cache (plan 6316): tips are read fresh, so a newer commit than the opening read is fetched and diffed, never judged at the stale local sha', () => {
+  const state = cacheScenario();
+  const file = cTmpCache();
+  cRun(state, file); // every tip object is now local
+  const stale = cOrigin(state.remote); // the opening ls-remote, taken before the push below
+  state.remote['worktree-4300-A'] = cSha('5');
+  state.dates[cSha('5')] = OV_NOW / 1000 - 10;
+  state.diffsBySha[cSha('5')] = ['docs/NEW.md'];
+  const calls = [];
+  const ctx = buildOverlapContext('/repo', cMetas(), stale, OV_PREFIXES, {
+    ref: C_REF,
+    _exec: cacheGit({ ...state, calls }),
+    log: () => {},
+    nowMs: OV_NOW,
+    cacheFile: file,
+  });
+  const fetch = calls.find((c) => c[0] === 'fetch');
+  assert.ok(
+    fetch?.some((x) => x.includes('worktree-4300-A')),
+    'the moved branch is fetched',
+  );
+  assert.deepEqual(ctx.inFlight.get('4300').paths, ['docs/NEW.md']);
+});
+
+test('buildOverlapContext cache (plan 6316): a failed fresh-tip read sends every branch down the fetch path', () => {
+  const state = cacheScenario();
+  const file = cTmpCache();
+  cRun(state, file);
+  const r = cRun(state, file, { lsRemoteFails: true });
+  assert.equal(r.count('fetch'), 1);
+  assert.equal(r.count('cat-file'), 1, 'no --batch-check: the local pass did not run');
+  assert.deepEqual([...r.ctx.inFlight.keys()].sort(), ['4300', '4310']);
+});
+
+// ── plan 6902: the overlap check counts a shared record file only when the fields overlap ────────
+// A candidate that declares `seedFields` is not deferred for a data shard (or its sidecar) the
+// in-flight branch changed only in OTHER fields. The in-flight side is MEASURED (merge-base blob vs
+// tip blob, one cat-file --batch); the table (bookkeeping + groups) is injected, never the repo's.
+const SD_DIR = 'backend/src/data/seed';
+const SD_JSON = `${SD_DIR}/records/NO/record-7.json`;
+const SD_SIDE = `${SD_DIR}/records/NO/record-7.sidecar`;
+const SD_TABLE = {
+  bookkeeping: {
+    verifications: { merge: 'entries', why: 'fixture' },
+    dataSource: { merge: 'subkeys', why: 'fixture' },
+    statusCheckedAt: { merge: 'latest', why: 'fixture' },
+  },
+  groups: [
+    { name: 'prices', fields: ['prices', 'fees'], why: 'fixture' },
+    { name: 'acute', fields: ['hours', 'akutAvailability'], why: 'fixture' },
+    // named by the table but carried by no fixture shard yet: still a KNOWN declared name
+    { name: 'hospital', fields: ['animalHospital'], why: 'fixture' },
+  ],
+};
+const SD_CFG = {
+  seedShardDir: SD_DIR,
+  shardIdPattern: 'records/[A-Z]{2}/(record-\\d+)\\.json',
+  seedShardFields: SD_TABLE,
+};
+const SD_BASE = {
+  name: 'A',
+  websiteUrl: 'http://a.example',
+  prices: [1],
+  fees: [],
+  verifications: [],
+  statusCheckedAt: '2026-01-01',
+};
+const SD_MB = 'c'.repeat(40);
+// Runs buildOverlapContext against a fake git whose in-flight branch 4300 changed `diff` paths and
+// whose blobs are `base` (merge-base) / `tip` (branch). A doc of `null` is a missing blob, a string a
+// raw (maybe malformed) body, an object is JSON-encoded.
+function sdContext({
+  tip,
+  base = SD_BASE,
+  diff = [SD_JSON, SD_SIDE],
+  surface = [SD_JSON, SD_SIDE],
+  seed = overlapSeedConfig(SD_CFG),
+  failBlobs = false,
+  calls = [],
+} = {}) {
+  const text = (d) => (d === null || typeof d === 'string' ? d : JSON.stringify(d));
+  const inner = ovExec({ tracked: [], diffs: { 'worktree-4300-A': diff } });
+  const exec = (cmd, args, opts) => {
+    calls.push(args);
+    const a = args.join(' ');
+    if (a.includes('merge-base')) return `${SD_MB}\n`;
+    if (a.includes('cat-file')) {
+      if (failBlobs) throw new Error('cat-file failed');
+      return catBatch(
+        String(opts.input)
+          .split('\n')
+          .filter(Boolean)
+          .map((s) => {
+            const [rev, path] = [s.slice(0, s.indexOf(':')), s.slice(s.indexOf(':') + 1)];
+            return path === SD_JSON ? text(rev === SD_MB ? base : tip) : null;
+          }),
+      );
+    }
+    return inner(cmd, args, opts);
+  };
+  return buildOverlapContext(
+    '/repo',
+    [meta({ id: 4301 })],
+    new Map([['4300', [{ name: 'worktree-4300-A', fresh: true }]]]),
+    OV_PREFIXES,
+    {
+      planIo: fakePlanIo({
+        [OV_IN_PROGRESS_4300]: '# A\n',
+        'docs/superpowers/plans/ready/4301-X-test.md': fl(...surface),
+      }),
+      _exec: exec,
+      log: () => {},
+      nowMs: OV_NOW,
+      seed,
+    },
+  );
+}
+const sdVerdict = (ctx, seedFields) =>
+  selectEligible([{ ...meta({ id: 4301 }), seedFields }], { overlap: ctx }).excluded[0] ?? null;
+const sdTip = (patch) => ({ ...SD_BASE, ...patch });
+
+test('overlapSeedConfig (plan 6902): needs the dir, the pattern and the table; order.json is no shard', () => {
+  assert.equal(overlapSeedConfig({ ...SD_CFG, seedShardFields: null }), null);
+  assert.equal(overlapSeedConfig({ ...SD_CFG, seedShardDir: null }), null);
+  assert.equal(overlapSeedConfig(null), null);
+  const { shardRx, table } = overlapSeedConfig(SD_CFG);
+  assert.equal(table, SD_TABLE);
+  assert.ok(shardRx.test(SD_JSON));
+  assert.equal(shardRx.test(`${SD_DIR}/records/NO/order.json`), false);
+  assert.equal(shardRx.test(`${SD_DIR}/chains.json`), false);
+  assert.equal(shardRx.test(SD_SIDE), false, 'the sidecar is matched through its .json');
+});
+
+test('selectEligible (plan 6902): declared fields disjoint from the measured in-flight fields -> not deferred', () => {
+  const ctx = sdContext({
+    tip: sdTip({
+      websiteUrl: 'http://b.example',
+      verifications: [{ n: 1 }],
+      statusCheckedAt: '2026-02-02',
+    }),
+  });
+  assert.deepEqual(ctx.inFlight.get('4300').shardFields, {
+    [SD_JSON]: ['statusCheckedAt', 'verifications', 'websiteUrl'],
+  });
+  assert.equal(sdVerdict(ctx, ['prices']), null);
+  assert.equal(sdVerdict(ctx, ['prices', 'animalHospital']), null);
+});
+
+test('selectEligible (plan 6902): the same field, or a field of the same group, is deferred', () => {
+  const web = sdContext({ tip: sdTip({ websiteUrl: 'http://b.example' }) });
+  const hit = sdVerdict(web, ['prices', 'websiteUrl']);
+  assert.equal(hit.exclude, 'overlap-in-flight');
+  assert.match(hit.reason, /in-flight plan 4300/);
+  const fees = sdContext({ tip: sdTip({ fees: [{ x: 1 }] }) });
+  assert.equal(
+    sdVerdict(fees, ['prices']).exclude,
+    'overlap-in-flight',
+    'prices and fees are one group',
+  );
+  assert.equal(sdVerdict(fees, ['websiteUrl']), null);
+  // a field added or removed by the branch counts as changed
+  const added = sdContext({ tip: { ...SD_BASE, animalHospital: true } });
+  assert.equal(sdVerdict(added, ['animalHospital']).exclude, 'overlap-in-flight');
+  const { websiteUrl: _gone, ...noSite } = SD_BASE;
+  const removed = sdContext({ tip: noSite });
+  assert.equal(sdVerdict(removed, ['websiteUrl']).exclude, 'overlap-in-flight');
+});
+
+test('selectEligible (plan 6902): an unknown declared name (a typo) defers; a table-only name still frees', () => {
+  const ctx = sdContext({ tip: sdTip({ websiteUrl: 'http://b.example' }) });
+  assert.equal(sdVerdict(ctx, ['prices', 'webstieUrl']).exclude, 'overlap-in-flight');
+  assert.equal(sdVerdict(ctx, ['webstieUrl']).exclude, 'overlap-in-flight');
+  assert.equal(
+    sdVerdict(ctx, ['prices', 'animalHospital']),
+    null,
+    'in the table, no shard carries it',
+  );
+  assert.equal(sdVerdict(ctx, ['prices', 'verifications']), null, 'a bookkeeping name is known');
+  // a name only a shard carries (not in the table) is known too
+  const odd = sdContext({
+    base: { ...SD_BASE, oddKey: 1 },
+    tip: { ...SD_BASE, oddKey: 1, name: 'B' },
+  });
+  assert.equal(sdVerdict(odd, ['oddKey']), null);
+});
+
+test('buildOverlapContext (plan 7226): a verification entry names exact fields', () => {
+  const entry = { verifiedFields: ['websiteUrl', 'hours.periods[0]'], priorValues: { phone: 1 } };
+  const ctx = sdContext({ tip: sdTip({ verifications: [entry] }) });
+  assert.deepEqual(ctx.inFlight.get('4300').shardFields[SD_JSON], ['verifications']);
+  assert.deepEqual(ctx.inFlight.get('4300').shardNamed[SD_JSON], ['hours', 'phone', 'websiteUrl']);
+  assert.equal(sdVerdict(ctx, ['akutAvailability']), null);
+  assert.equal(sdVerdict(ctx, ['hours']).exclude, 'overlap-in-flight');
+  const valueChanged = sdContext({ tip: sdTip({ hours: { mon: '9-17' } }) });
+  assert.equal(sdVerdict(valueChanged, ['akutAvailability']).exclude, 'overlap-in-flight');
+  assert.equal(sdVerdict(ctx, ['websiteUrl']).exclude, 'overlap-in-flight');
+  assert.equal(sdVerdict(ctx, ['prices']), null);
+  // a removed entry and a replaced one count the same; an entry kept as is does not
+  const kept = { verifiedFields: ['name'] };
+  const removed = sdContext({
+    base: { ...SD_BASE, verifications: [kept, entry] },
+    tip: sdTip({ verifications: [kept] }),
+  });
+  assert.equal(sdVerdict(removed, ['websiteUrl']).exclude, 'overlap-in-flight');
+  const untouched = sdContext({
+    base: { ...SD_BASE, verifications: [kept] },
+    tip: sdTip({ verifications: [kept], websiteUrl: 'http://b.example' }),
+  });
+  assert.equal(sdVerdict(untouched, ['name']), null);
+  const replaced = sdContext({
+    base: { ...SD_BASE, verifications: [{ verifiedFields: ['fees'] }] },
+    tip: sdTip({ verifications: [{ verifiedFields: ['fees'], note: 'x' }] }),
+  });
+  assert.equal(sdVerdict(replaced, ['fees']).exclude, 'overlap-in-flight');
+  assert.equal(sdVerdict(replaced, ['prices']), null);
+});
+
+test('selectEligible (plan 6902): a plan with no seedFields gets the same code and reason text as without the rule', () => {
+  const tip = sdTip({ websiteUrl: 'http://b.example' });
+  const withRule = sdVerdict(sdContext({ tip }), null);
+  const without = sdVerdict(sdContext({ tip, seed: null }), ['prices']);
+  assert.equal(withRule.exclude, 'overlap-in-flight');
+  assert.equal(
+    without.exclude,
+    'overlap-in-flight',
+    'no table in the config: every shared shard counts',
+  );
+  assert.equal(withRule.reason, without.reason);
+  assert.equal(
+    sdVerdict(sdContext({ tip }), [])?.exclude,
+    'overlap-in-flight',
+    'an empty list declares nothing',
+  );
+});
+
+test('selectEligible (plan 6902): any other shared path defers regardless of seedFields, and the reason drops the freed shards', () => {
+  const ctx = sdContext({
+    tip: sdTip({ websiteUrl: 'http://b.example' }),
+    diff: [SD_JSON, SD_SIDE, 'scripts/coord/x.mjs'],
+    surface: [SD_JSON, SD_SIDE, 'scripts/coord/x.mjs'],
+  });
+  const hit = sdVerdict(ctx, ['prices']);
+  assert.equal(hit.exclude, 'overlap-in-flight');
+  assert.match(hit.reason, /on 1 path\(s\) \(scripts\/coord\/x\.mjs\)/);
+  assert.doesNotMatch(hit.reason, /record-7/);
+});
+
+test('selectEligible (plan 6902): bookkeeping-only changes never count, and a sidecar-only surface is judged through its shard', () => {
+  const ctx = sdContext({
+    tip: sdTip({ verifications: [{ n: 1 }], statusCheckedAt: '2026-02-02', dataSource: { a: 1 } }),
+    surface: [SD_SIDE],
+  });
+  assert.equal(sdVerdict(ctx, ['prices']), null);
+  assert.equal(
+    sdVerdict(ctx, ['verifications']),
+    null,
+    'a declared bookkeeping field never collides',
+  );
+});
+
+test('buildOverlapContext (plan 6902): an unreadable, malformed or both-missing blob fails open to deferral', () => {
+  const tip = sdTip({ websiteUrl: 'http://b.example' });
+  const failed = sdContext({ tip, failBlobs: true });
+  assert.deepEqual(
+    failed.inFlight.get('4300').paths,
+    [SD_JSON, SD_SIDE],
+    'the branch still contributes its paths',
+  );
+  assert.equal(failed.inFlight.get('4300').shardFields, undefined);
+  assert.equal(sdVerdict(failed, ['prices']).exclude, 'overlap-in-flight');
+  assert.equal(sdVerdict(sdContext({ tip: '{not json' }), ['prices']).exclude, 'overlap-in-flight');
+  assert.equal(
+    sdVerdict(sdContext({ tip: null, base: null }), ['prices']).exclude,
+    'overlap-in-flight',
+  );
+  assert.equal(sdVerdict(sdContext({ tip: '[1]' }), ['prices']).exclude, 'overlap-in-flight');
+});
+
+test('buildOverlapContext (plan 6902): a shard the branch added or deleted changes every field it has', () => {
+  const added = sdContext({ base: null, tip: sdTip({}) });
+  assert.equal(sdVerdict(added, ['prices']).exclude, 'overlap-in-flight');
+  const deleted = sdContext({ tip: null });
+  assert.equal(sdVerdict(deleted, ['websiteUrl']).exclude, 'overlap-in-flight');
+});
+
+test('buildOverlapContext (plan 6902): no seed option means no blob read at all (today path)', () => {
+  const calls = [];
+  const ctx = sdContext({ tip: sdTip({ websiteUrl: 'x' }), seed: null, calls });
+  assert.equal(calls.filter((c) => c.includes('cat-file')).length, 0);
+  assert.equal(calls.filter((c) => c.includes('merge-base')).length, 0);
+  assert.equal(ctx.seed, undefined);
+  assert.equal(ctx.inFlight.get('4300').shardFields, undefined);
+});
+
+test('buildOverlapContext cache (plan 6902): the measured fields ride the diff cache key; only a complete read is stored', () => {
+  const state = cacheScenario();
+  state.diffsBySha[cSha('1')] = [SD_JSON, SD_SIDE];
+  state.bodies = [fl(SD_JSON, SD_SIDE), fl('backend/x.py')];
+  const file = cTmpCache();
+  const run = (tip) => {
+    const calls = [];
+    const inner = cacheGit({ ...state, calls });
+    const map = {
+      [`${C_MB}:${SD_JSON}`]: JSON.stringify(SD_BASE),
+      [`${cSha('1')}:${SD_JSON}`]: typeof tip === 'string' ? tip : JSON.stringify(tip),
+    };
+    const exec = (cmd, args, opts = {}) => {
+      if (args[2] === 'cat-file' && args[3] === '--batch' && String(opts.input).includes(SD_DIR)) {
+        calls.push(['seed-blobs']);
+        return catBatch(
+          String(opts.input)
+            .split('\n')
+            .filter(Boolean)
+            .map((s) => (Object.hasOwn(map, s) ? map[s] : null)),
+        );
+      }
+      return inner(cmd, args, opts);
+    };
+    const ctx = buildOverlapContext('/repo', cMetas(), cOrigin(state.remote), OV_PREFIXES, {
+      ref: C_REF,
+      _exec: exec,
+      log: () => {},
+      nowMs: OV_NOW,
+      cacheFile: file,
+      seed: overlapSeedConfig(SD_CFG),
+    });
+    return { ctx, reads: calls.filter((c) => c[0] === 'seed-blobs').length };
+  };
+  // an unparseable tip blob is a failed read: not stored, retried next pass
+  const bad = run('{not json');
+  assert.equal(bad.reads, 1);
+  assert.equal(bad.ctx.inFlight.get('4300').shardFields, undefined);
+  assert.equal(run('{not json').reads, 1, 'a failed read is retried next pass');
+  const cold = run(sdTip({ websiteUrl: 'http://b.example' }));
+  assert.equal(cold.reads, 1);
+  assert.deepEqual(cold.ctx.inFlight.get('4300').shardFields, { [SD_JSON]: ['websiteUrl'] });
+  const warm = run('{not json'); // would fail if it were read again
+  assert.equal(warm.reads, 0, 'a complete measurement is served from the cache');
+  assert.deepEqual(warm.ctx.inFlight.get('4300').shardFields, { [SD_JSON]: ['websiteUrl'] });
+  // Each older cache shape is re-measured. The bad tip would be skipped on a cache hit.
+  for (const missing of ['keys', 'named']) {
+    const stored = JSON.parse(readFileSync(file, 'utf8'));
+    assert.ok(stored.shardFields.length > 0 && stored.shardFields.every((e) => e[missing]));
+    for (const entry of stored.shardFields) delete entry[missing];
+    writeFileSync(file, JSON.stringify(stored));
+    assert.equal(run('{not json').reads, 1, `an entry without ${missing} is re-measured`);
+    const refreshed = run(sdTip({ verifications: [{ verifiedFields: ['hours'] }] }));
+    assert.equal(refreshed.reads, 1);
+    const cached = run('{not json');
+    assert.equal(cached.reads, 0);
+    assert.deepEqual(cached.ctx.inFlight.get('4300').shardNamed, { [SD_JSON]: ['hours'] });
+  }
+});
+
+test('parseDrainMeta (plan 6902): seedFields reaches the meta; absent or empty is null', () => {
+  const body = (line) => `---\nstage: specced\n${line}---\n\n${plan({ seed: 'NO' })}`;
+  const m = parseDrainMeta('4301-X-test.md', body('seedFields: [prices, fees, animalHospital]\n'));
+  assert.deepEqual([...m.seedFields], ['prices', 'fees', 'animalHospital']);
+  assert.equal(parseDrainMeta('4301-X-test.md', body('')).seedFields, null);
+  assert.equal(parseDrainMeta('4301-X-test.md', body('seedFields: []\n')).seedFields, null);
+});
+
+// ── plan 6442: the drain's ported fold rule gives makeArchiveIsShipped's answer ─────────────
+// Same bodies through both: blocked-by-lib's factory and readReadyMetas (disk tree, and the
+// origin read pinned at a commit), whose `blocker_archived_unshipped` exclusion is the drain's
+// "not shipped". A blocker whose chain leaves archive/ reads 'blocked' in the drain (its id is
+// in neither archive set), which is the same "not shipped".
+import { makeArchiveIsShipped as libIsShipped } from './blocked-by-lib.mjs';
+
+const FOLD_SHIPPED = '**Status:** ✅ COMPLETED 2026-11-19\n';
+const foldTo = (t) => `---\nfoldedInto: "${t}"\n---\n\n**Status:** 🗄️ FOLDED into plan ${t}\n`;
+const FOLD_PARITY = [
+  {
+    label: 'folded into a shipped archive',
+    files: { 'archive/6406-b.md': foldTo('6418'), 'archive/6418-c.md': FOLD_SHIPPED },
+    shipped: true,
+  },
+  {
+    label: 'folded into an unshipped archive',
+    files: {
+      'archive/6406-b.md': foldTo('6418'),
+      'archive/6418-c.md': '**Status:** 🗄️ SUPERSEDED by plan 1\n',
+    },
+    shipped: false,
+  },
+  {
+    label: 'folded into a plan still in progress',
+    files: { 'archive/6406-b.md': foldTo('6418'), 'in-progress/6418-c.md': FOLD_SHIPPED },
+    shipped: false,
+  },
+  {
+    label: 'chain B → C → D',
+    files: {
+      'archive/6406-b.md': foldTo('6407'),
+      'archive/6407-c.md': foldTo('6418'),
+      'archive/6418-d.md': FOLD_SHIPPED,
+    },
+    shipped: true,
+  },
+  {
+    label: 'stamped COMPLETED but folded into a plan in progress',
+    files: {
+      'archive/6406-b.md': `---\nfoldedInto: "6418"\n---\n\n${FOLD_SHIPPED}`,
+      'in-progress/6418-c.md': '**Status:** 🔄 IN PROGRESS\n',
+    },
+    shipped: false,
+  },
+  {
+    label: 'stamped COMPLETED and folded into a shipped archive',
+    files: {
+      'archive/6406-b.md': `---\nfoldedInto: "6418"\n---\n\n${FOLD_SHIPPED}`,
+      'archive/6418-c.md': FOLD_SHIPPED,
+    },
+    shipped: true,
+  },
+  {
+    label: 'cycle B → C → B',
+    files: { 'archive/6406-b.md': foldTo('6407'), 'archive/6407-c.md': foldTo('6406') },
+    shipped: false,
+  },
+  {
+    label: 'fold status line, no key',
+    files: {
+      'archive/6406-b.md': '**Status:** 🗄️ SUPERSEDED by plan 6418 — tasks folded into it.\n',
+      'archive/6418-c.md': FOLD_SHIPPED,
+    },
+    shipped: false,
+  },
+];
+
+function drainSaysShipped(meta) {
+  return meta.exclude !== 'blocker_archived_unshipped' && meta.exclude !== 'blocked';
+}
+
+for (const fx of FOLD_PARITY) {
+  test(`6442 parity: ${fx.label} — lib, drain tree and drain origin agree (${fx.shipped})`, () => {
+    const relById = new Map();
+    for (const short of Object.keys(fx.files))
+      relById.set(short.match(/\/(\d{3,})-/)[1], `docs/superpowers/plans/${short}`);
+    const byRel = Object.fromEntries(
+      Object.entries(fx.files).map(([k, v]) => [`docs/superpowers/plans/${k}`, v]),
+    );
+    assert.equal(libIsShipped(relById, (rel) => byRel[rel])('6406'), fx.shipped);
+
+    const root = mkdtempSync(join(tmpdir(), 'qd-fold-'));
+    try {
+      const origin = join(root, 'origin.git');
+      const work = join(root, 'work');
+      const git = (...a) =>
+        execFileSync('git', ['-C', work, ...a], { encoding: 'utf8', stdio: 'pipe' });
+      execFileSync('git', ['init', '--bare', '-q', '-b', 'master', origin]);
+      mkdirSync(work);
+      git('init', '-q', '-b', 'master');
+      git('config', 'user.email', 't@t.t');
+      git('config', 'user.name', 'T');
+      git('config', 'commit.gpgsign', 'false');
+      git('remote', 'add', 'origin', origin);
+      const plans = join(work, 'docs', 'superpowers', 'plans');
+      const readyDir = join(plans, 'ready');
+      mkdirSync(readyDir, { recursive: true });
+      writeFileSync(join(readyDir, '6411-Other-waiter.md'), blockedPlanBody('plan 6406'));
+      for (const [short, content] of Object.entries(fx.files)) {
+        mkdirSync(join(plans, dirname(short)), { recursive: true });
+        writeFileSync(join(plans, short), content);
+      }
+      git('add', '-A');
+      git('commit', '-qm', 'fixture');
+      git('push', '-q', 'origin', 'master');
+
+      const [tree] = readReadyMetas(readyDir, { source: 'tree' });
+      assert.equal(drainSaysShipped(tree), fx.shipped, `tree: ${JSON.stringify(tree.exclude)}`);
+      const [atRef] = readReadyMetas(readyDir, { source: 'origin', repoRoot: work });
+      assert.equal(drainSaysShipped(atRef), fx.shipped, `origin: ${JSON.stringify(atRef.exclude)}`);
+      // An injected exec routes the origin read through the commit-pinned git reader instead of
+      // the plan-store reader; real git behind it.
+      const [pinned] = readReadyMetas(readyDir, {
+        source: 'origin',
+        repoRoot: work,
+        _exec: (cmd, args, opts) => execFileSync(cmd, args, opts),
+      });
+      assert.equal(
+        drainSaysShipped(pinned),
+        fx.shipped,
+        `at-ref: ${JSON.stringify(pinned.exclude)}`,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+// ── plan 6765: an unblock: tail, a quarter date and the plan's own id are never a blocker ──
+test('plan 6765: a cut at unblock: runs per line, so a later Blocked-by line still blocks', () => {
+  const m = parseDrainMeta(
+    '1790-Other-downstream.md',
+    plan({
+      extra:
+        '**Blocked-by:** plan 1760 landed — unblock: plan 0999 drops out\n**Blocked-by:** plan 1761 still open',
+    }),
+    { archivedIds: new Set(['1760']) },
+  );
+  assert.equal(m.exclude, 'blocked');
+  assert.match(m.excludeReason, /1761/);
+  // with both named blockers archived the line is stale: 0999 (after unblock:) never counted
+  const stale = parseDrainMeta(
+    '1790-Other-downstream.md',
+    plan({
+      extra:
+        '**Blocked-by:** plan 1760 landed — unblock: plan 0999 drops out\n**Blocked-by:** plan 1761 still open',
+    }),
+    { archivedIds: new Set(['1760', '1761']) },
+  );
+  assert.equal(stale.exclude, null);
+});
+
+test('plan 6765: a Blocked-by line naming only the plan itself does not exclude it as blocked', () => {
+  const m = parseDrainMeta(
+    '1790-Other-downstream.md',
+    plan({ extra: "**Blocked-by:** plan 1790's own earlier phase landed" }),
+  );
+  // review round 1 (02c4ad): a self-only line is a stale line, never 'malformed' and never 'blocked'.
+  assert.equal(m.exclude, null);
+  assert.match(m.staleBlockedBy, /names only this plan itself/);
+});
+
+test('plan 6765: a self-only line that also names the operator still waits on the operator', () => {
+  const m = parseDrainMeta(
+    '1790-Other-downstream.md',
+    plan({ extra: "**Blocked-by:** plan 1790's earlier phase, then an operator decision" }),
+  );
+  assert.equal(m.exclude, 'operator');
+});
+
+test('plan 6765: an unblock: inside inline code never cuts the line', () => {
+  const m = parseDrainMeta(
+    '1790-Other-downstream.md',
+    plan({ extra: '**Blocked-by:** plan 1760 landed; `unblock:` note; plan 1761 still open' }),
+    { archivedIds: new Set(['1760']) },
+  );
+  assert.equal(m.exclude, 'blocked');
+  assert.match(m.excludeReason, /1761/);
+});
+
+test('plan 6765: a cued plan id followed by a quarter label is still a blocker', () => {
+  const m = parseDrainMeta(
+    '1790-Other-downstream.md',
+    plan({ extra: '**Blocked-by:** plan 2041 Q2 rerun must finish' }),
+  );
+  assert.equal(m.exclude, 'blocked');
+  assert.match(m.excludeReason, /2041/);
+});
+
+test('plan 6765: a 2027-Q1 date is not read as a plan id', () => {
+  const m = parseDrainMeta(
+    '1790-Other-downstream.md',
+    plan({ extra: '**Blocked-by:** plan 1760 (in flight), then a rerun in 2027-Q1' }),
+    { archivedIds: new Set(['1760']) },
+  );
+  assert.equal(m.exclude, null);
+  assert.match(m.staleBlockedBy, /plan 1760 — all archived/);
+});
+
+// Plan 6923: the drain reads ids through the shared reader (blocker-ids.mjs), so a plural list and
+// `#N` are blockers, and a backticked id or a branch name is not.
+test('plan 6923: a plural list "plans 6144 and 6145 land" blocks (it read no id and was malformed before)', () => {
+  const m = parseDrainMeta(
+    '1790-Other-downstream.md',
+    plan({ extra: '**Blocked-by:** plans 6144 and 6145 land' }),
+    { archivedIds: new Set(['6144']) },
+  );
+  assert.equal(m.exclude, 'blocked');
+  assert.match(m.excludeReason, /6145/);
+});
+
+test('plan 6923: "#6145 lands" blocks while 6145 is open', () => {
+  const m = parseDrainMeta(
+    '1790-Other-downstream.md',
+    plan({ extra: '**Blocked-by:** #6145 lands' }),
+  );
+  assert.equal(m.exclude, 'blocked');
+  assert.match(m.excludeReason, /6145/);
+});
+
+test('plan 6923: an id that is only inside a code span does not block', () => {
+  const m = parseDrainMeta(
+    '1790-Other-downstream.md',
+    plan({ extra: '**Blocked-by:** `plan 6145` is context only' }),
+  );
+  assert.notEqual(m.exclude, 'blocked');
+});
+
+test('plan 6923: a branch name in a Blocked-by line names no plan', () => {
+  const line = '**Blocked-by:** plan 4320 — adopt branch worktree-4288-x';
+  const open = parseDrainMeta('1790-Other-downstream.md', plan({ extra: line }));
+  assert.equal(open.exclude, 'blocked');
+  assert.match(open.excludeReason, /4320/);
+  // with 4320 archived the line has no live blocker left; 4288 (inside the branch name) would still block
+  const cleared = parseDrainMeta('1790-Other-downstream.md', plan({ extra: line }), {
+    archivedIds: new Set(['4320']),
+  });
+  assert.equal(cleared.exclude, null);
 });

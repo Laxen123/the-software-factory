@@ -43,17 +43,11 @@ import { fileURLToPath } from 'node:url';
 import { parseFlags } from './parse-flags.mjs';
 import { upsertFrontmatterKey } from './build-index-lib.mjs';
 import { stampFrontmatterAxis } from './stamp-lib.mjs';
+import { VALID_EVIDENCE } from './plan-record.mjs';
 
-// The five-value evidence-floor vocabulary (docs/coord/plan-lanes.md § The evidence
-// floor). Order-preserved for usage/error messages — no ranking semantics, unlike
-// stamp-cloud-exec's CLOUD_ENV_RUNGS ladder.
-export const VALID_EVIDENCE = [
-  'observed-wave',
-  'observed-live',
-  'observed-measured',
-  'operator',
-  'latent',
-];
+// The five-value evidence-floor vocabulary lives in plan-record.mjs beside the other closed
+// stamp-value lists (plan 6580 T1); re-exported so this module's importers keep working.
+export { VALID_EVIDENCE };
 
 const USAGE = `usage: stamp-evidence.mjs <id|basename> <${VALID_EVIDENCE.join('|')}> [--dry]`;
 

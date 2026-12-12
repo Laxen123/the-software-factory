@@ -1,5 +1,5 @@
 ---
-description: Show the plan-504 landing queue as a quick human-readable FIFO table (# / Plan / Lane / Enqueued / Origin, head row marked). Read-only — never mutates the queue. Optional `check` / `live` argument also probes whether the head slot is a live land or a stale head that may be steal-eligible (board row, plan folder, branch-merged, last-commit age).
+description: Show the plan-504 landing queue as a quick human-readable FIFO table (# / Plan / Lane / Enqueued / Origin, head row marked). Read-only — never mutates the queue. Optional `check` / `live` argument also probes whether the head slot is a live land or a stale head that may be steal-eligible (the plan claims' LANDING state, plan folder, branch-merged, last-commit age).
 ---
 
 # /landing-queue
@@ -47,12 +47,12 @@ This step is **read-only**. The renderer only spawns `status --json`; it perform
 If `$ARGUMENTS` is empty, stop after Step 1. Otherwise, the head slot holds the land mutex until it dequeues — a head whose session has died blocks everyone behind it. Probe whether the head (`# 1`) is a **live land** or a **stale head**:
 
 1. **Heartbeat age** — `node scripts/landing-queue.mjs status <head-slug> --json` already showed it's head; the raw `status` line shows its `heartbeat=` ISO. A heartbeat equal to its enqueue time (never bumped) is a soft staleness signal. **Do NOT run `heartbeat` yourself** — that resets the staleness clock and masks a dead head.
-2. **Board row** — search the configured `boardFile` ([coord-config.mjs](../../scripts/coord/coord-config.mjs)), consumed by [in-progress-board.mjs](../../scripts/project/in-progress-board.mjs); in this repo it is [docs/handoff/board.md](../../docs/handoff/board.md). Find the head slug. `🟢 LANDING` = actively mid-merge (healthy). `🔄 ACTIVE` / `⏸ PAUSED` while at the head of the queue is suspicious (enqueued to land but not landing).
+2. **Claim state** — since plan 5741 a plan's LANDING / ACTIVE / PAUSED state lives on its claim, not on the board row. Run `node scripts/board.mjs landing-held`: it prints one line per plan whose claim is LANDING, as `<id> LANDING since <iso|unknown> claim=<sha> plan=<slug|-> batch=<slug|->`. Find the head's plan id (or its batch slug). A line for it = actively mid-merge (healthy). No line while at the head of the queue is suspicious (enqueued to land but not landing); `node scripts/claim-plan.mjs status <id>` shows the claim and its state.
 3. **Plan folder** — `docs/superpowers/plans/in-progress/<slug>.md` present (not yet landed) vs `archive/<slug>.md` (already landed → orphan queue entry the next queue op self-heals).
 4. **Branch merged** — `git merge-base --is-ancestor worktree-<slug> origin/master` (exit 0 = merged).
 5. **Commit recency** — `git show -s --format="%cr" worktree-<slug>` (last commit age) and the head of the branch.
 
-Report a one-line verdict: **live land** (board `🟢 LANDING` and/or recent commits — leave it alone) vs **stale head** (no LANDING row, no recent commits, heartbeat never bumped — a waiter may `steal` the slot once the holder is confirmed gone, per `landing-queue.mjs steal --confirm-holder-gone`). Do not steal automatically — surface the verdict and let the operator decide.
+Report a one-line verdict: **live land** (its claim is LANDING in `landing-held` and/or recent commits — leave it alone) vs **stale head** (no LANDING claim, no recent commits, heartbeat never bumped — a waiter may `steal` the slot once the holder is confirmed gone, per `landing-queue.mjs steal --confirm-holder-gone`). Do not steal automatically — surface the verdict and let the operator decide.
 
 ## Sleeping until your turn (a waiting land session)
 

@@ -13,6 +13,7 @@ scrubGitRepoSelectors();
 // run for real. The shared allowlist is asserted via the exported decide()/classify.
 
 import { test } from 'node:test';
+import { EPIC_FOLDER } from './epic-file.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -31,6 +32,7 @@ import {
 import { bashExe, shellEnv } from './sh-exec.mjs';
 import { scriptFile } from '../test-helpers/repo-script-path.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+import { runHookCounting } from '../test-helpers/hook-process-count.mjs';
 
 const mkdtempSync = trackedMkdtempSync();
 
@@ -111,6 +113,7 @@ for (const rel of [
   'docs/superpowers/specs/2026-x.md',
   'docs/superpowers/batches/proposed.md',
   'docs/superpowers/batches/batch-x/batch.md',
+  `${EPIC_FOLDER}/some-epic.md`,
   'docs/handoff/board.md',
   'docs/handoff/sessions/2026-06-22-session-1.md',
   'docs/INDEX.md',
@@ -260,6 +263,67 @@ test('decide(): worktree / allowlisted / ignored / code (isIgnored injected)', (
       .allow,
     true,
   );
+});
+
+test('plan 7000: the MAIN guard denies the old epic folder and names its replacement', () => {
+  const { proj, env } = makeProject();
+  const { out } = runGuard({
+    proj,
+    env,
+    file: join(proj, 'docs', 'superpowers', 'epics', 'some-epic.md'),
+  });
+  assert.ok(isDenied(out), out);
+  assert.match(out, new RegExp(`${EPIC_FOLDER.replaceAll('.', '\\.')}/`));
+  assert.equal(classifyAllowlist('docs/superpowers/epics/some-epic.md'), 'other');
+  assert.equal(classifyAllowlist('docs/superpowers/epics/sub/x.md'), 'other');
+  assert.equal(classifyAllowlist('docs/superpowers/epics/x.mjs'), 'other');
+});
+
+test('plan 7366: the MAIN guard denies the retired numbered epic folder', () => {
+  const { proj, env } = makeProject();
+  const { out } = runGuard({
+    proj,
+    env,
+    file: join(proj, 'docs/superpowers/plans/2.epics/some-epic.md'),
+  });
+  assert.ok(isDenied(out), out);
+  assert.match(out, new RegExp(`${EPIC_FOLDER.replaceAll('.', '\\.')}/`));
+});
+
+test('plan 7366: retired numbered epic paths are not commit-safe docs', () => {
+  const paths = [
+    'docs/superpowers/plans/FOG.md',
+    `${EPIC_FOLDER}/some-epic.md`,
+    'docs/superpowers/plans/2.epics/foo.md',
+    'docs/superpowers/plans/2.epics/helper.mjs',
+  ];
+  assert.deepEqual(
+    paths.map((path) => [path, classifyAllowlist(path), isCommitSafe(path)]),
+    [
+      [paths[0], 'doc', true],
+      [paths[1], 'doc', true],
+      [paths[2], 'other', false],
+      [paths[3], 'other', false],
+    ],
+  );
+});
+
+test('classifyAllowlist keeps scripts in the numbered epic folder in other', () => {
+  const script = `${EPIC_FOLDER}/x.mjs`;
+  assert.equal(classifyAllowlist(script), 'other');
+  assert.equal(isCommitSafe(script), false);
+});
+
+test('classifyAllowlist keeps nested Markdown in the numbered epic folder in other', () => {
+  const nested = `${EPIC_FOLDER}/sub/x.md`;
+  assert.equal(classifyAllowlist(nested), 'other');
+  assert.equal(isCommitSafe(nested), false);
+});
+
+test('classifyAllowlist keeps top-level epic Markdown in doc', () => {
+  const epic = `${EPIC_FOLDER}/uk-prices.md`;
+  assert.equal(classifyAllowlist(epic), 'doc');
+  assert.equal(isCommitSafe(epic), true);
 });
 
 test('classifyAllowlist: plan 5400 Group B admits country docs, account-state and the config-key files', () => {
@@ -528,4 +592,54 @@ test('decide(): a colon-DROPPED (not U+F03A-substituted) mangled name hits the r
     'mangled-scratchpad',
     'the Temp...claude...scratchpad regex fallback (no U+F03A present) must still produce the dedicated reason',
   );
+});
+
+// ── plan 6928 S5: process starts of the hook script ────────────────────────────
+
+const COUNT_NAMES = ['node', 'dirname', 'git', 'cat'];
+
+function countRun({ proj, env, file, extraEnv = {} }) {
+  return runHookCounting({
+    hook: HOOK.replaceAll('\\', '/'),
+    input: JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: file }, cwd: proj }),
+    cwd: proj,
+    prepareCwd: () => {},
+    env: { ...env, MCCG_HOOK_ROOT: proj, ...extraEnv },
+    names: COUNT_NAMES,
+    label: 'main-checkout-clean-guard.sh',
+  });
+}
+
+test('plan 6928: no dirname starts on a denied or an allowed payload; one ordinary payload starts exactly one node', () => {
+  const { proj, env } = makeProject();
+  const denied = countRun({ proj, env, file: join(proj, 'backend', 'src', 'foo.ts') });
+  assert.equal(isDenied(denied.stdout), true);
+  assert.equal(denied.count('dirname'), 0, denied.starts.join(','));
+  assert.equal(denied.count('node'), 1, denied.starts.join(','));
+  const allowed = countRun({ proj, env, file: join(proj, 'CLAUDE.md') });
+  assert.equal(isDenied(allowed.stdout), false);
+  assert.equal(allowed.count('dirname'), 0, allowed.starts.join(','));
+  assert.equal(allowed.count('node'), 1, allowed.starts.join(','));
+});
+
+test('plan 6928: CLEAN_MAIN_AUTHORIZED=1 starts no process and answers as before (empty, exit 0)', () => {
+  const { proj, env } = makeProject();
+  const r = countRun({
+    proj,
+    env,
+    file: join(proj, 'backend', 'src', 'foo.ts'),
+    extraEnv: { CLEAN_MAIN_AUTHORIZED: '1' },
+  });
+  assert.deepEqual(r.starts, []);
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout, '');
+  // The same payload through the real hook gives the same answer.
+  const plain = runGuard({
+    proj,
+    env,
+    file: join(proj, 'backend', 'src', 'foo.ts'),
+    extraEnv: { CLEAN_MAIN_AUTHORIZED: '1' },
+  });
+  assert.equal(plain.out, '');
+  assert.equal(plain.code, 0);
 });

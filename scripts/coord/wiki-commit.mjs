@@ -74,7 +74,15 @@ import { gitExec } from './child-env.mjs';
 //   changes directly instead of carrying wiki commits on their feature branches.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, mkdtempSync } from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+  rmSync,
+  mkdtempSync,
+  statSync,
+} from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -106,6 +114,7 @@ import { slugFromBranch } from './redgreen-lib.mjs';
 import { selectDataTriggeredTests, DATA_DEPENDENCY_MAP } from './select-battery-tests.mjs';
 import { resolveUpdatedOnlyConflicts, UPDATED_LINE_RE } from './wiki-updated-merge-driver.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
+import { parseWorktreePorcelain } from './worktree-porcelain.mjs';
 
 function git(dir, args, opts = {}) {
   return gitExec(dir, args, opts);
@@ -159,12 +168,17 @@ export function checkSizeOrThrow(dir, relPaths, { hookBasenames } = {}) {
 // exact gap this force-select exists to close, reopened invisibly. This proxy path is never read
 // from disk; it only has to MATCH the map's `wiki/entities/**` glob. If the map ever grows a
 // second test over that glob, a registry commit correctly runs that one too.
+// plan 6378: a registry edit can ALSO unmap a seed chainId (the seed chainId check lives in the
+// seed-keyed wiki-loader-coverage test, which a wiki page save no longer runs), so the forced
+// selection asks the map a second question: what does a seed path select? Same discipline: a proxy
+// path under backend/src/data/seed/ that only has to MATCH the map's seed glob, never read from disk.
 // (CHAIN_REGISTRY_REL itself is declared beside normalizeWikiPaths, the exception it belongs to;
 // the forward reference resolves at call time — this function only ever runs from
 // main()/commitWikiPages, never at module eval.)
 const CHAIN_PAGE_PROXY_REL = 'wiki/entities/chains/__registry_coverage_proxy__.md';
+const CHAIN_SEED_PROXY_REL = 'backend/src/data/seed/__registry_coverage_proxy__.json';
 
-// plan 2070 Group B: the wiki-loader-coverage gate. This helper is the ONE path wiki pages
+// plan 2070 Group B (plan 6378: now the wiki PAGE-checks gate): This helper is the ONE path wiki pages
 // reach master through that NEVER runs `scripts/hooks/pre-push.sh`'s battery (or its own data-triggered
 // block, same plan) — a page-add carrying an unmapped seed chainId or an illegal
 // `triggerPaths:` would otherwise land straight to master undetected until an unrelated
@@ -190,12 +204,16 @@ const CHAIN_PAGE_PROXY_REL = 'wiki/entities/chains/__registry_coverage_proxy__.m
 // unrelated session's scripts/-touching push. The registry is therefore force-selected here: if
 // it rides the commit, the bijection is checked, page or no page. Belt-and-braces on the
 // page+registry commit (the pages already select it), load-bearing on the registry-only one.
+// plan 6378: a page-only save selects ONLY wiki-page-checks.test.mjs (cheap: reads pages, no seed
+// load, no git fixtures); a registry-riding save also selects wiki-loader-coverage.test.mjs for the
+// seed chainId check, which can take ~100 s on a loaded box (accepted, plan 6378 D3).
 export function checkWikiLoaderCoverageOrThrow(
   dir,
   relPaths,
   // `dataDependencyMap` (plan 3958): DATA_DEPENDENCY_MAP itself is read from coord.config.json's
   // `dataDependencyMap` row (self-resolved at module load) — vetapp's row is what maps
-  // 'wiki/entities/**' to wiki-loader-coverage.test.mjs; the public coord-kit's own neutral
+  // 'wiki/entities/**' and 'wiki/concepts/**' to wiki-page-checks.test.mjs (the seed glob maps to
+  // wiki-loader-coverage.test.mjs, forced only when the registry rides the commit); the public coord-kit's own neutral
   // config carries no such row, degrading to the generic default alone. A test that needs to
   // pin this gate's bijection behaviour injects a synthetic map here instead of depending on
   // the calling checkout's live config.
@@ -203,7 +221,7 @@ export function checkWikiLoaderCoverageOrThrow(
 ) {
   const mapped = selectDataTriggeredTests(relPaths, dataDependencyMap);
   const forced = relPaths.includes(CHAIN_REGISTRY_REL)
-    ? selectDataTriggeredTests([CHAIN_PAGE_PROXY_REL], dataDependencyMap)
+    ? selectDataTriggeredTests([CHAIN_PAGE_PROXY_REL, CHAIN_SEED_PROXY_REL], dataDependencyMap)
     : [];
   const selected = [...new Set([...mapped, ...forced])]
     .sort()
@@ -218,10 +236,12 @@ export function checkWikiLoaderCoverageOrThrow(
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   try {
-    // 120s cap, same bound as the pre-push data-triggered block's `run_bounded 120` (this
-    // runs synchronously inside coordWrite's mutate() while holding the cross-session coord
-    // lock — an unbounded hang here (e.g. this test's own `git ls-files` stalling on a
-    // concurrent index/ref lock) would wedge every other parallel session's coord writes).
+    // 120s cap, same bound as the pre-push data-triggered block's `run_bounded 120`. Since plan
+    // 5400 the default publish path calls this BEFORE coordWrite, against the caller's own
+    // checkout, so it no longer holds the cross-session coord lock while the tests run; the cap
+    // stays so a wiki save can never hang on a stuck test (e.g. this test's own `git ls-files`
+    // stalling on a concurrent index/ref lock). Raising it is not the fix for a slow run: select
+    // fewer files (plan 6378).
     _execFileSync('node', ['--test', ...selected], {
       cwd: dir,
       encoding: 'utf8',
@@ -230,10 +250,10 @@ export function checkWikiLoaderCoverageOrThrow(
     });
   } catch (e) {
     throw new Error(
-      `wiki-commit: refusing to commit — ${selected.join(', ')} FAILED against this commit's ` +
-        'post-merge content (an unmapped seed chainId, an illegal wiki triggerPaths:, or a ' +
-        'broken loader-registry bijection, OR the run hit the 120s cap). Fix the page(s) or ' +
-        `the registry, confirm green with \`node --test ${selected.join(' ')}\`, then retry. ` +
+      `wiki-commit: refusing to commit — the selected check file(s) (${selected.join(', ')}) ` +
+        "FAILED against this commit's post-merge content, OR the run hit the 120s cap. See the " +
+        'failing test below, fix the page(s) or the registry, confirm green with ' +
+        `\`node --test ${selected.join(' ')}\`, then retry. ` +
         `(plan 2070 — this data class never reaches .husky/pre-push's own battery.)\n${errText(e)}`,
     );
   }
@@ -313,6 +333,101 @@ export function gitShowBlobsOrNull(dir, ref, relPaths, { _execFileSync = execFil
 // need one path at a time — same null-on-absent-path semantics, one subprocess either way).
 export function gitShowBlobOrNull(dir, ref, relPath) {
   return gitShowBlobsOrNull(dir, ref, [relPath]).get(relPath);
+}
+
+// plan 5898 S1: named pages carrying an UNCOMMITTED edit, differing from origin/master, in some
+// OTHER checkout of the shared .git. Read-only: a stale-but-clean checkout (page unchanged from
+// its own HEAD) is never reported, only a real working-tree edit.
+//
+// plan 5898 review round 4: every probe that cannot answer FLAGS the page with a reason naming
+// what failed, never skips it. The caller only reaches this on a noop, so a false flag costs one
+// refusal the operator can read, while a false skip silently drops a write-back. `_git` and `_stat`
+// are test seams (same shape as gitShowBlobsOrNull's `_execFileSync`).
+export function findPagesEditedElsewhere(
+  sourceDir,
+  relPaths,
+  { _git = git, _stat = statSync } = {},
+) {
+  const key = (path) =>
+    process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
+  const firstLine = (error) => errText(error).split(/\r?\n/)[0];
+  let listing;
+  try {
+    listing = _git(sourceDir, ['worktree', 'list', '--porcelain']);
+  } catch (error) {
+    return relPaths.map((rel) => ({
+      checkout: sourceDir,
+      page: rel,
+      reason: `could not list the other checkouts (git worktree list failed: ${firstLine(error)})`,
+    }));
+  }
+  // THE one porcelain parser. A bare entry carries no `HEAD` line and has no working tree to probe.
+  const others = parseWorktreePorcelain(listing.replace(/\r/g, ''))
+    .filter((entry) => entry.head !== null)
+    .map((entry) => entry.path);
+  const found = [];
+  for (const other of others) {
+    if (key(other) === key(sourceDir)) continue;
+    try {
+      _stat(other);
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue; // the checkout is gone: nothing there to drop
+      for (const rel of relPaths) {
+        found.push({
+          checkout: other,
+          page: rel,
+          reason: `could not inspect the checkout directory: ${firstLine(error)}`,
+        });
+      }
+      continue;
+    }
+    for (const rel of relPaths) {
+      const abs = join(other, rel);
+      try {
+        if (!_git(other, ['status', '--porcelain', '--', rel]).trim()) continue;
+      } catch (error) {
+        found.push({
+          checkout: other,
+          page: rel,
+          reason: `could not run git status there: ${firstLine(error)}`,
+        });
+        continue;
+      }
+      // The sibling HAS an uncommitted change to the page: from here a failure to read master's
+      // copy, its index or its working copy (an unmerged entry has no stage 0; an oversized blob;
+      // a directory where the page was) flags it, never skips, naming the object that failed.
+      let step = "origin/master's copy";
+      try {
+        const master = gitShowBlobOrNull(sourceDir, 'origin/master', rel);
+        // Flag when the working copy, the staged (index) blob, or a STAGED DELETION differs from
+        // master. A page absent from the index (empty `ls-files -s`) is told apart from a git error.
+        step = 'the index entry';
+        const inIndex = _git(other, ['ls-files', '-s', '--', rel]).trim() !== '';
+        step = 'the staged copy';
+        const staged = inIndex
+          ? execFileSync('git', ['-C', other, 'show', `:${rel}`], {
+              maxBuffer: GIT_MAXBUFFER,
+              env: gitRepoIsolatedEnv(),
+              stdio: ['ignore', 'pipe', 'ignore'],
+            })
+          : null;
+        step = 'the working copy';
+        const working = existsSync(abs) ? readFileSync(abs) : null;
+        const same = (buf) => (master ? master.equals(buf) : false);
+        const workingSame = working ? same(working) : master === null;
+        const indexSame = inIndex ? same(staged) : master === null;
+        if (workingSame && indexSame) continue;
+        found.push({ checkout: other, page: rel });
+      } catch (error) {
+        found.push({
+          checkout: other,
+          page: rel,
+          reason: `could not read ${step}: ${firstLine(error)}`,
+        });
+      }
+    }
+  }
+  return found;
 }
 
 // plan 3415 Item C review round 3 (finding 13nxuip): the warning printed when the pre-guard
@@ -1110,7 +1225,7 @@ export async function main() {
         }
         // plan 2764: the append-only journal must never gain structural duplication.
         // This seat is load-bearing rather than belt-and-braces: the coord push runs NO git
-        // hooks (branch-hygiene § "The coord-checkout push runs NO git hooks"), so the pre-push
+        // hooks (shared-git-safety.md § "The coord write push runs NO git hooks"), so the pre-push
         // copy of this lint provably cannot see a wiki-commit write — and all eight copies of
         // wiki/log.md's history arrived through exactly this path. Placed with the same
         // reasoning as checkSizeOrThrow's E1 call: against the content that will actually be
@@ -1152,6 +1267,18 @@ export async function main() {
     }
   }
   if (res.noop) {
+    // plan 5898 S1: a noop here only says THIS checkout's copy matches master. A page edited in
+    // ANOTHER checkout of the shared .git (MAIN, a sibling worktree) would be dropped silently,
+    // so name it and refuse. Nothing differing anywhere keeps the plain noop below (exit 0).
+    const elsewhere = findPagesEditedElsewhere(sourceDir, relPaths);
+    if (elsewhere.length) {
+      console.error(
+        'wiki-commit: nothing to commit from this checkout, but the named page(s) are edited in ' +
+          'ANOTHER checkout and would be dropped. Run wiki-commit from that checkout:\n' +
+          elsewhere.map((e) => `  ${e.page} — ${e.reason ?? 'edited'} in ${e.checkout}`).join('\n'),
+      );
+      return 2;
+    }
     // plan 1604: the OLD message here ("edited them inside a plan worktree? They land via your
     // branch merge — no helper needed") was the root-cause guidance the plan-1536 landing-queue
     // incident traced to — do not resurrect it. A worktree session always routes through this

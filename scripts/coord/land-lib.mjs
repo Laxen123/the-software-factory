@@ -20,6 +20,7 @@ import { changedPaths } from './git-range.mjs';
 // rather than "an ephemeral worktree".
 import { rmSync, existsSync, statSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { disarmWorktreeLinks } from './junction-guard.mjs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
@@ -69,8 +70,7 @@ const tryRun = (cwd, args, opts = {}) => git(cwd, args, { stdio: 'pipe', ...opts
 // `git diff merge-base(baseRef, tip)..tip | git patch-id --stable`, first field.
 // Two tips with EQUAL range patch-ids carry a byte-equivalent content change vs
 // baseRef (whitespace/line-number-insensitive), which is exactly the "pure rebase,
-// nothing re-authored" proof the mechanical marker re-pin (record-review/record-wiki
-// `repin`, done-worktree-lib.repinDecision) gates on. An EMPTY diff hashes to the
+// nothing re-authored" proof used by patch-id record keys. An EMPTY diff hashes to the
 // stable literal 'empty' (patch-id emits nothing on empty input — two empty ranges
 // must still compare equal). Returns null on ANY failure (unresolvable tip, no
 // merge-base, git error) — callers treat null as "cannot prove identity → refuse".
@@ -85,14 +85,46 @@ export const PATCH_ID_FETCH_REMOTE = 'origin';
 export const PATCH_ID_FETCH_BRANCH = 'master';
 export const PATCH_ID_FETCH_REF = `${PATCH_ID_FETCH_REMOTE}/${PATCH_ID_FETCH_BRANCH}`;
 
-export function rangePatchId(dir, tip, baseRef = PATCH_ID_FETCH_REF) {
+// plan 5742 S8: `pathFilter` (optional) narrows the identity to the paths it returns true for —
+// the review record's key passes reviewable-paths.mjs's isReviewablePath, so a commit touching
+// only docs or tests leaves the key unchanged. With no surviving path the value is 'empty'.
+// Filtered mode lists and diffs with --no-renames, so a rename contributes both of its sides and
+// the filter judges each on its own; the diff is taken per chunk of literal pathspecs (one
+// command line stays short on Windows) and concatenated, which `patch-id --stable` sums
+// order-insensitively. With no `pathFilter` the computation is exactly the unfiltered one above.
+const PATCH_ID_PATHSPEC_CHUNK = 200;
+
+export function rangePatchId(dir, tip, baseRef = PATCH_ID_FETCH_REF, { pathFilter } = {}) {
   try {
     const base = run(dir, ['merge-base', baseRef, tip]);
     if (!base) return null;
-    const paths = git(dir, ['diff', '--name-only', '-z', base, tip]).split('\0').filter(Boolean);
+    const filtered = typeof pathFilter === 'function';
+    let paths = git(dir, [
+      'diff',
+      '--name-only',
+      ...(filtered ? ['--no-renames'] : []),
+      '-z',
+      base,
+      tip,
+    ])
+      .split('\0')
+      .filter(Boolean);
+    if (filtered) {
+      paths = paths.filter((p) => pathFilter(p));
+      if (!paths.length) return 'empty';
+    }
     const oldTree = formatTree(dir, { tree: base, base, paths });
     const newTree = formatTree(dir, { tree: tip, base, paths });
-    const diff = git(dir, ['diff', oldTree, newTree]);
+    let diff;
+    if (filtered) {
+      diff = '';
+      for (let i = 0; i < paths.length; i += PATCH_ID_PATHSPEC_CHUNK) {
+        const specs = paths.slice(i, i + PATCH_ID_PATHSPEC_CHUNK).map((p) => `:(literal)${p}`);
+        diff += git(dir, ['diff', '--no-renames', oldTree, newTree, '--', ...specs]);
+      }
+    } else {
+      diff = git(dir, ['diff', oldTree, newTree]);
+    }
     if (!diff.trim()) return 'empty';
     // through the hardened coord-git wrapper like every other git child in this file
     // (its opts spread carries `input` as the child's stdin — review 1528 [14]).
@@ -200,11 +232,8 @@ export function catchUpDrift(dir, oldTip, newTip, baseRef = PATCH_ID_FETCH_REF) 
 }
 
 // plan 2743: the ONE lazy-memoized wrapper over rangePatchId — `git diff | git patch-id` over a
-// whole branch range is the most expensive call in the marker flows, and the rebase-stable marker
-// identity needs it at several points per invocation (the repin pre-check AND its gate; a marker
-// read across two session-doc candidates AND three family rows). Returns a THUNK so the cost is
-// paid only if something actually asks, and at most once: the overwhelmingly common case — a
-// marker whose sha already pins HEAD — never calls it at all.
+// whole branch range can be expensive. Returns a THUNK so the cost is paid only when
+// a caller asks, and at most once per thunk.
 //
 // Lives here, beside rangePatchId, rather than being hand-rolled per consumer: it was written
 // twice in the first cut of plan 2743 (record-marker-cli + done-worktree), which is exactly the
@@ -217,15 +246,10 @@ export function catchUpDrift(dir, oldTip, newTip, baseRef = PATCH_ID_FETCH_REF) 
 // re-read as "this tip has no computable patch-id" — i.e. every marker stale — for the whole
 // process, where independent thunks each retry on their own. (Keying on a ref NAME rather than a
 // resolved commit was the second, weaker objection.) Shared mutable state on the land spine is
-// not worth a perf win on a path that only runs when a marker is already stale.
+// not worth a perf win in record-key computation.
 //
-// The cost of that choice is stated and accepted, not overlooked: done-worktree builds more than
-// one thunk for the same (worktree, HEAD) in a single land — the review-marker read, the
-// wiki/conclusion reads, the marker status table, the findings gate — so a STALE marker can pay
-// `git diff | git patch-id` more than once. The common case pays nothing at all (a marker whose
-// sha pins HEAD never invokes the thunk), and the alternative fix — threading ONE thunk through
-// six signatures for a pure perf property — is the worse trade. If it is ever judged to matter,
-// thread the thunk explicitly; do NOT re-introduce a process-wide cache here.
+// Separate thunks may compute the same key more than once. If that cost matters,
+// share a thunk explicitly rather than adding a process-wide cache.
 export function rangePatchIdOnce(dir, tip, baseRef = PATCH_ID_FETCH_REF) {
   let value;
   let computed = false;
@@ -238,9 +262,8 @@ export function rangePatchIdOnce(dir, tip, baseRef = PATCH_ID_FETCH_REF) {
   };
 }
 
-// plan 3447: ONE shared fetch-before-patch-id policy, called by both the record path
-// (record-review.mjs, immediately before its rangePatchIdOnce call) and the repin path
-// (record-marker-cli.mjs's `repin` command). rangePatchIdOnce/rangePatchId above default
+// plan 3447: ONE shared fetch-before-patch-id policy, used by the record paths
+// (record-review.mjs and record-marker-cli.mjs). rangePatchIdOnce/rangePatchId above default
 // baseRef to 'origin/master' — the LOCAL tracking ref — and nothing on the record path ever
 // refreshed it before this: a marker's cached patch-id could be computed against a stale
 // base, so its identity means something different than what the land gate reads it to mean.
@@ -249,7 +272,7 @@ export function rangePatchIdOnce(dir, tip, baseRef = PATCH_ID_FETCH_REF) {
 // imports FROM both land-lib.mjs and record-marker-cli.mjs, so an import the other direction
 // would cycle): `git fetch --no-tags origin master`, non-interactive env, a 30s timeout, and
 // NON-FATAL on any failure — an unreachable remote must degrade to "proceed on the best
-// available local ref", never crash a record/repin call that was otherwise fine to run.
+// available local ref", never crash a record call that was otherwise fine to run.
 export const PATCH_ID_FETCH_TIMEOUT_MS = 30_000;
 
 export function fetchOriginBeforePatchId(
@@ -301,8 +324,6 @@ export function fetchOriginBeforePatchId(
 // round-trip again for a value already computed. NON-FATAL throughout — a failed fetch degrades
 // to the local ref exactly as the bare policy does, never crashing an otherwise-valid record.
 //
-// NOTE the repin path deliberately does NOT use this: its fetch must be EAGER, because the
-// pre-gate below it reads origin/master directly rather than through a patch-id.
 // Deliberately NO baseRef option (review finding 5e31ef / 176415): the policy above refreshes
 // `origin/master` and nothing else, so a wrapper that let a caller compute against, say,
 // origin/release would fetch the wrong ref and hand back a patch-id against a stale base — the
@@ -585,7 +606,7 @@ export function reclaimLandDirIfSafe(
   MAIN,
   dir,
   branch,
-  { staleMs = LAND_REGISTRATION_STALE_MS, _rmSync } = {},
+  { staleMs = LAND_REGISTRATION_STALE_MS, _rmSync, _disarm = disarmWorktreeLinks } = {},
 ) {
   // plan 2481: evict any memoized indexLockPath(dir) unconditionally at entry — evicting a dir
   // owned by a live sibling process is harmless (the cache is process-local), and this is the
@@ -605,17 +626,24 @@ export function reclaimLandDirIfSafe(
     }
     if (entry.locked) tryUnlockRegistration(MAIN, dir);
   }
-  try {
-    run(MAIN, ['worktree', 'remove', '--force', dir]);
-  } catch {
-    /* fall through to prune / rmSync below */
+  // plan 6579: unlink links at the top two levels before any deleter runs. Placed AFTER every
+  // `return false` gate above (a live sibling's folder is never touched) and after the unlock. A
+  // link that cannot be unlinked stops every deleter here; prune still runs and the last line
+  // returns false, which every caller already handles.
+  const armed = _disarm(dir) === 'failed';
+  if (!armed) {
+    try {
+      run(MAIN, ['worktree', 'remove', '--force', dir]);
+    } catch {
+      /* fall through to prune / rmSync below */
+    }
   }
   try {
     run(MAIN, ['worktree', 'prune']);
   } catch {
     /* best-effort */
   }
-  if (existsSync(dir)) {
+  if (!armed && existsSync(dir)) {
     // plan 1621 (coord-git.mjs's resolveCoordCheckout) hit the identical rmSync EBUSY/EPERM/
     // ENOTEMPTY class here — a killed process leaving an open handle under
     // `.git/worktrees/<name>/` (docs/coord/worktrees.md). Generalized by plan 1640:
@@ -876,6 +904,7 @@ export function landBranchViaCheckout(MAIN, branch, summary, opts = {}) {
   // the bare remote that BOTH the ephemeral worktree and any racing sibling push to
   const originUrl = run(tmp, ['config', '--get', 'remote.origin.url']);
   let raced = false;
+  const formatMemo = opts.formatMemo || new Map();
   try {
     for (let i = 0; i < 6; i++) {
       run(tmp, ['fetch', 'origin', 'master']);
@@ -946,7 +975,7 @@ export function landBranchViaCheckout(MAIN, branch, summary, opts = {}) {
           base: mergeBase,
           head,
         });
-      mergedTree = formatTree(MAIN, { tree: mergedTree, base: mergeBase });
+      mergedTree = formatTree(MAIN, { tree: mergedTree, base: mergeBase, memo: formatMemo });
       if (mergedTree !== run(tmp, ['rev-parse', `${mergeSha}^{tree}`])) {
         const sealed = run(MAIN, [
           'commit-tree',
@@ -1003,12 +1032,21 @@ export function landBranchViaCheckout(MAIN, branch, summary, opts = {}) {
     // `tmp` path (landDirBaseFor), and without this the cache would keep watching an admin dir this
     // teardown is about to make stale.
     invalidateIndexLockPath(tmp);
+    // plan 6579: unlink links first; nothing in this `finally` may throw (the merge is pushed).
+    let armed = false;
     try {
-      run(MAIN, ['worktree', 'remove', '--force', tmp]);
+      armed = (opts._disarm || disarmWorktreeLinks)(tmp) === 'failed';
     } catch {
-      /* fall through */
+      armed = true;
     }
-    if (existsSync(tmp)) {
+    if (!armed) {
+      try {
+        run(MAIN, ['worktree', 'remove', '--force', tmp]);
+      } catch {
+        /* fall through */
+      }
+    }
+    if (!armed && existsSync(tmp)) {
       try {
         rmSync(tmp, { recursive: true, force: true });
       } catch {
@@ -1117,7 +1155,8 @@ export function landBranchViaEphemeral(MAIN, branch, summary, opts = {}) {
   } catch {
     /* best-effort */
   }
-  const fallback = () => landBranchViaCheckout(MAIN, branch, summary, opts);
+  const formatMemo = new Map();
+  const fallback = () => landBranchViaCheckout(MAIN, branch, summary, { ...opts, formatMemo });
 
   let originUrl;
   let head;
@@ -1182,7 +1221,7 @@ export function landBranchViaEphemeral(MAIN, branch, summary, opts = {}) {
     if (!tree) return fallback();
     if (opts.transformMergeTree)
       tree = opts.transformMergeTree({ MAIN, repoDir: MAIN, tree, base, head });
-    tree = formatTree(MAIN, { tree, base });
+    tree = formatTree(MAIN, { tree, base, memo: formatMemo });
 
     let sha;
     try {
@@ -1225,66 +1264,50 @@ export function landBranchViaEphemeral(MAIN, branch, summary, opts = {}) {
   throw new Error(`land-lib: could not push ${branch} after 6 attempts`);
 }
 
-// plan 5282 (design § 4.2): the PRE-QUEUE MERGE TEST. Will `tip` merge cleanly onto the current
-// origin/master? One `git fetch origin master <branch>`, then the SAME `git merge-tree
-// --write-tree` the lander itself runs (mergeTreeWriteTree above — in the object database, no
-// checkout, ~94 ms), so a clean answer here means the head will make exactly this merge unless
-// master moves meanwhile. A non-clean answer is re-asked with `--name-only` to NAME the conflicting
-// files, and each file is attributed to the plan(s) that landed it (attributeConflict). An error
-// that is not a conflict (an unresolvable tip, a git failure) is reported as not-clean with the
-// detail — the land refuses rather than queueing on an unproven merge.
+// plan 5282 (design § 4.2): the PRE-QUEUE MERGE TEST. Will `tip` merge cleanly onto `masterTip`?
+// The SAME `git merge-tree --write-tree` the lander itself runs (mergeTreeWriteTree above — in the
+// object database, no checkout, ~94 ms), so a clean answer here means the head will make exactly
+// this merge unless master moves meanwhile. A non-clean answer is re-asked with `--name-only` to
+// NAME the conflicting files, and each file is attributed to the plan(s) that landed it
+// (attributeConflict). An error that is not a conflict (an unresolvable tip, a git failure) is
+// reported as not-clean with the detail — the land refuses rather than queueing on an unproven merge.
 //
-// review 77671d: a FAILED fetch is never a pass. It used to be swallowed, and the merge-tree then
-// ran against whatever origin/master ref was already on disk — a transient fetch failure with an
-// older ref present read clean, the land queued, and only the head found the real conflict. Now a
-// failed fetch returns at once, before any merge-tree, with `fetchFailed` set to the git error
-// text; the spine halts COORD_CONTENTION on it (contention, not a conflict: a re-run re-tests).
+// plan 5729: it fetches NOTHING. Both inputs are the shas the land snapshot pinned from its one
+// checked fetch (land-snapshot.mjs), whose failure already halts COORD_CONTENTION — so the old
+// review-77671d `fetchFailed` arm (a swallowed fetch reading a stale ref clean) cannot arise here.
 //
-// Returns { clean: true, masterTip, fetchFailed: null },
-// { clean: false, masterTip, files, culprits, detail, fetchFailed: null } (a conflict or a git
-// error), or { clean: false, masterTip: null, files: [], culprits: [], detail, fetchFailed }.
-// `run` is injected (the spine passes gitMain, so the MAIN-checkout fetch keeps index.lock retry).
+// Returns { clean: true, masterTip } or { clean: false, masterTip, files, culprits, detail } (a
+// conflict or a git error). `run` is injected (the spine passes gitMain, for index.lock retry).
 export function mergeTestOntoMaster(
   MAIN,
-  branch,
   tip,
+  masterTip,
   { run: _run = run, recoverMergeTree = null } = {},
 ) {
-  try {
-    _run(MAIN, ['fetch', 'origin', 'master', branch]);
-  } catch (e) {
-    const fetchFailed = String(errText(e) || e?.message || e || 'unknown error');
-    return {
-      clean: false,
-      masterTip: null,
-      files: [],
-      culprits: [],
-      detail: `the fetch of origin master ${branch} failed: ${fetchFailed}`,
-      fetchFailed,
-    };
-  }
-  let masterTip = null;
   let pinnedTip;
+  let pinnedMaster;
   try {
-    masterTip = _run(MAIN, ['rev-parse', 'origin/master']).trim();
-    pinnedTip = /^[0-9a-f]{40,64}$/.test(tip)
+    pinnedTip = /^[0-9a-f]{40,64}$/.test(tip ?? '')
       ? tip
       : _run(MAIN, ['rev-parse', `${tip}^{commit}`]).trim();
-    if (!/^[0-9a-f]{40,64}$/.test(masterTip) || !/^[0-9a-f]{40,64}$/.test(pinnedTip))
+    pinnedMaster = /^[0-9a-f]{40,64}$/.test(masterTip ?? '')
+      ? masterTip
+      : _run(MAIN, ['rev-parse', `${masterTip}^{commit}`]).trim();
+    if (!/^[0-9a-f]{40,64}$/.test(pinnedMaster) || !/^[0-9a-f]{40,64}$/.test(pinnedTip))
       throw new Error('merge test could not pin its commit inputs');
   } catch (e) {
     return {
       clean: false,
-      masterTip,
+      masterTip: masterTip ?? null,
       files: [],
       culprits: [],
       detail: `merge test could not pin its commit inputs: ${errText(e) || e.message}`,
-      fetchFailed: null,
     };
   }
+  masterTip = pinnedMaster;
   const base = masterTip;
   if (mergeTreeWriteTree(MAIN, base, pinnedTip, { run: _run, recoverMergeTree }))
-    return { clean: true, masterTip, fetchFailed: null };
+    return { clean: true, masterTip };
   let files = [];
   let detail = '';
   try {
@@ -1311,9 +1334,10 @@ export function mergeTestOntoMaster(
     } catch {
       forkPoint = null;
     }
-    if (forkPoint) culprits = attributeConflict(MAIN, files, forkPoint, { run: _run });
+    if (forkPoint)
+      culprits = attributeConflict(MAIN, files, forkPoint, { run: _run, tip: masterTip });
   }
-  return { clean: false, masterTip, files, culprits, detail, fetchFailed: null };
+  return { clean: false, masterTip, files, culprits, detail };
 }
 
 // plan 1000 (Task 3): attribute a land conflict to the sibling plan(s) that actually moved
@@ -1329,14 +1353,22 @@ export function mergeTestOntoMaster(
 // commit, so a direct-to-master commit with no plan tag is still surfaced, never dropped.
 // `run` is injected for tests. NEVER throws — a git failure for a path yields an empty
 // attribution for it (a diagnostic must never crash an already-blocked land).
-export function attributeConflict(wtPath, conflictedPaths, base, { run: _run = run } = {}) {
+// plan 5729 review b6da70: `tip` is the master tip the conflict was found against — the merge
+// test passes its pinned sha, so a concurrent fetch moving origin/master cannot drag newer,
+// unrelated commits into the culprit list. Callers outside the land keep the ref.
+export function attributeConflict(
+  wtPath,
+  conflictedPaths,
+  base,
+  { run: _run = run, tip = 'origin/master' } = {},
+) {
   const SEP = '\u0000';
   return conflictedPaths.map((path) => {
     let raw;
     try {
       raw = _run(wtPath, [
         'log',
-        `${base}..origin/master`,
+        `${base}..${tip}`,
         '--full-history',
         // LITERAL "%x00" — a real null byte in a command arg makes child_process throw.
         '--format=%H%x00%s',
@@ -1551,7 +1583,7 @@ export function mergeBranchToMaster(
   // assertLandable would otherwise re-block the resume on contention/divergence
   // that the landed branch no longer cares about — and just sync local master.
   if (branchAlreadyLanded(MAIN, branch, { run: _run, tip: expectedHead })) {
-    const sha = landedMergeSha(MAIN, branch, { run: _run });
+    const sha = landedMergeSha(MAIN, branch, { run: _run, tip: expectedHead });
     if (syncMain) syncLocalMaster(MAIN, branch, sha, _run);
     return sha;
   }
@@ -1593,10 +1625,41 @@ export function branchAlreadyLanded(MAIN, branch, { run: _run = run, tip = null 
 // plan 502: best-effort recovery of the ORIGINAL merge sha for the archive note —
 // the spine's merge commits are always `Merge <branch>: …` (--no-ff), so a subject
 // grep finds it; fall back to the branch tip (still identifies the landed content).
-export function landedMergeSha(MAIN, branch, { run: _run = run } = {}) {
+// plan 6871: only a merge whose second parent IS the branch tip counts. A recurring plan reuses
+// one branch name every cycle, so the newest `Merge <branch>:` merge may belong to an earlier
+// cycle; an empty cycle (tip already on master, no merge of its own) gets the tip itself, a key
+// no earlier cycle used. `tip` defaults to origin/<branch>; when it cannot be resolved the old
+// answer (newest `Merge <branch>:` merge, else origin/<branch>) stands.
+export function landedMergeSha(MAIN, branch, { run: _run = run, tip = null } = {}) {
+  let resolved = String(tip || '').trim();
+  if (!resolved) {
+    try {
+      resolved = String(_run(MAIN, ['rev-parse', `origin/${branch}`]) || '').trim();
+    } catch {
+      resolved = '';
+    }
+  }
   try {
     // --fixed-strings: a branch name with regex metachars must match literally,
     // never be interpreted as a (basic-regex) pattern.
+    if (resolved) {
+      const rows = String(
+        _run(MAIN, [
+          'log',
+          '--merges',
+          '--ancestry-path',
+          '--fixed-strings',
+          `--grep=Merge ${branch}:`,
+          '--format=%H %P',
+          `${resolved}..origin/master`,
+        ]) || '',
+      )
+        .split('\n')
+        .map((l) => l.trim().split(/\s+/))
+        .filter((f) => f[0]);
+      const own = rows.find((f) => f[2] === resolved);
+      return own ? own[0] : resolved;
+    }
     const found = _run(MAIN, [
       'log',
       'origin/master',

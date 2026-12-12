@@ -104,7 +104,7 @@ waits on work that was not ready when it took the slot. Queue position is not re
   conflict is `LAND_BLOCKED` with the files named, and the item never enqueues; the author merges
   the trunk into the branch, resolves, pushes once and re-runs the land. The branch is never rebased.
 - **The merge stays pinned to the tip the land validated.** A remote branch that moved past that
-  tip — another push after review — is refused at the merge (the tip-drift check) and the land
+  tip — another push after review — is refused at the merge (`branch-tip-moved`) and the land
   restarts from the top.
 - **No test runs at the head, or anywhere in the land.** The head visit is a merge and a push; the
   branch's tests ran once, at its author's push (`land-spine.md`).

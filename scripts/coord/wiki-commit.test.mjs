@@ -9,7 +9,7 @@ scrubGitRepoSelectors();
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { rmSync, writeFileSync, readFileSync, mkdirSync } from 'node:fs';
+import { rmSync, writeFileSync, readFileSync, mkdirSync, copyFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,11 +28,13 @@ import {
   CHAIN_REGISTRY_REL,
   wikiPagesOnly,
   describeStaleFetchFailure,
+  findPagesEditedElsewhere,
 } from './wiki-commit.mjs';
 import { collectHookReferencedBasenames } from './wiki-size-lint.mjs';
 // plan 3411: the canonical selector, so the derivation test below asserts against the SAME
 // source wiki-commit.mjs derives from rather than a second copy of the expected test name.
 import { selectDataTriggeredTests } from './select-battery-tests.mjs';
+import { moduleReferences } from './module-graph.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
 const mkdtempSync = trackedMkdtempSync();
@@ -595,7 +597,7 @@ test('checkWikiLoaderCoverageOrThrow: a RED mapped test refuses the commit', () 
         checkWikiLoaderCoverageOrThrow(dir, ['wiki/entities/page.md'], {
           dataDependencyMap: FIXTURE_DATA_DEPENDENCY_MAP,
         }),
-      /wiki-loader-coverage\.test\.mjs FAILED/,
+      /\(scripts\/wiki-loader-coverage\.test\.mjs\) FAILED/,
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -767,6 +769,154 @@ test('plan 3411: the registry-forced selection is derived from DATA_DEPENDENCY_M
       dataDependencyMap: FIXTURE_DATA_DEPENDENCY_MAP,
     });
     assert.deepEqual(argv, ['--test', ...viaPage.slice().sort()]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// plan 6378: a wiki save runs only the checks that read pages. These pin the REAL map (no injected
+// dataDependencyMap) against the real checkout, so a map edit that re-selects a slow or non-page
+// check on a page save (the 2026-11-18 ETIMEDOUT) fails here. `_execFileSync` captures the argv.
+const REAL_REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const selectedFor = (relPaths) => {
+  let argv = null;
+  checkWikiLoaderCoverageOrThrow(REAL_REPO_ROOT, relPaths, {
+    _execFileSync: (_cmd, args) => {
+      argv = args;
+    },
+  });
+  return argv && argv.slice(1);
+};
+
+test('plan 6378: a wiki page + wiki/log.md selects exactly scripts/wiki-page-checks.test.mjs (real map)', () => {
+  assert.deepEqual(selectedFor(['wiki/entities/platforms/example-platform.md', 'wiki/log.md']), [
+    'scripts/wiki-page-checks.test.mjs',
+  ]);
+  assert.deepEqual(selectedFor(['wiki/concepts/pricing-standing-rules.md']), [
+    'scripts/wiki-page-checks.test.mjs',
+  ]);
+  // wiki/log.md alone (and WIKI.md alone) selects nothing: no spawn at all.
+  assert.equal(selectedFor(['wiki/log.md']), null);
+  assert.equal(selectedFor(['WIKI.md']), null);
+});
+
+test('plan 6378: the chain registry selects exactly the page checks + the seed chainId check (real map)', () => {
+  const sel = selectedFor([CHAIN_REGISTRY_REL]);
+  assert.deepEqual(sel, [
+    'scripts/wiki-loader-coverage.test.mjs',
+    'scripts/wiki-page-checks.test.mjs',
+  ]);
+  assert.deepEqual(
+    selectedFor([CHAIN_REGISTRY_REL, 'wiki/entities/chains/x.md', 'wiki/log.md']),
+    sel,
+  );
+});
+
+test('plan 6378: no wiki-save selection contains the git-fixture or prettier-ignore files (real map)', () => {
+  for (const paths of [
+    ['wiki/entities/chains/x.md', 'wiki/log.md', 'WIKI.md'],
+    [CHAIN_REGISTRY_REL],
+  ]) {
+    const sel = selectedFor(paths) ?? [];
+    for (const banned of [
+      'backend-sparse-excluded.test.mjs',
+      'assert-wiki-prettier-ignored.test.mjs',
+    ]) {
+      assert.ok(!sel.some((f) => f.endsWith(banned)), `${paths} must not select ${banned}: ${sel}`);
+    }
+  }
+});
+
+// plan 6378: the page-reading checks still turn a bad page away THROUGH wiki-commit. Each case runs
+// the REAL scripts/wiki-page-checks.test.mjs (with its import closure copied) inside a throwaway git
+// repo carrying fixture wiki pages and a one-row fixture registry, selected by the REAL map.
+const relImports = (src) => {
+  const refs = moduleReferences(src);
+  // A parser-unavailable / parse-error verdict returns no specs; fail loudly rather than copy a
+  // closure missing its imports.
+  if (refs.reason === 'parser-unavailable' || refs.reason === 'parse-error')
+    throw new Error(`fixture import scan failed: ${refs.reason}`);
+  return refs.specs.filter((spec) => spec.startsWith('.'));
+};
+function copyImportClosure(entryRel, destRoot) {
+  const seen = new Set();
+  const queue = [entryRel];
+  while (queue.length) {
+    const rel = queue.shift();
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    const src = join(REAL_REPO_ROOT, rel);
+    mkdirSync(dirname(join(destRoot, rel)), { recursive: true });
+    copyFileSync(src, join(destRoot, rel));
+    for (const imp of relImports(readFileSync(src, 'utf8'))) {
+      queue.push(join(dirname(rel), imp).replace(/\\/g, '/'));
+    }
+  }
+}
+function makePageCheckFixture(pages) {
+  const dir = mkdtempSync(join(tmpdir(), 'wiki-commit-pagechecks-'));
+  copyImportClosure('scripts/wiki-page-checks.test.mjs', dir);
+  writeFileSync(
+    join(dir, 'scripts', 'project', 'wiki-chain-registry.mjs'),
+    "export const CHAINS = [{ file: 'known.md', chainIds: [] }];\nexport const WAIVED_CHAIN_IDS = new Set();\n",
+  );
+  const all = {
+    'wiki/entities/chains/known.md': '---\ntitle: known\n---\n# known\n',
+    'wiki/entities/platforms/good.md':
+      "---\naliases: ['good']\ntriggerPaths: ['scripts/wiki-page-checks.test.mjs']\n---\n# good\n",
+    ...pages,
+  };
+  for (const [rel, body] of Object.entries(all)) {
+    mkdirSync(dirname(join(dir, rel)), { recursive: true });
+    writeFileSync(join(dir, rel), body);
+  }
+  const git = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
+  git('init', '-q');
+  git('add', '-A');
+  return dir;
+}
+for (const [name, pages, relPaths, pattern] of [
+  [
+    'a triggerPaths: entry that resolves to no file',
+    {
+      'wiki/entities/platforms/bad.md':
+        "---\naliases: ['bad']\ntriggerPaths: ['scripts/no-such-file-6378.mjs']\n---\n# bad\n",
+    },
+    ['wiki/entities/platforms/bad.md'],
+    /triggerPaths that match no tracked file[\s\S]*no-such-file-6378/,
+  ],
+  [
+    'a duplicate page slug across scanned dirs',
+    {
+      'wiki/entities/platforms/dup.md': '---\naliases: []\n---\n# dup\n',
+      'wiki/entities/services/dup.md': '---\naliases: []\n---\n# dup\n',
+    },
+    ['wiki/entities/services/dup.md'],
+    /page slug\(s\) used by more than one scanned dir[\s\S]*dup/,
+  ],
+  [
+    'a chain page with no registry row',
+    { 'wiki/entities/chains/orphan.md': '---\ntitle: orphan\n---\n# orphan\n' },
+    ['wiki/entities/chains/orphan.md'],
+    /no chain-wiki-loader CHAINS entry[\s\S]*orphan\.md/,
+  ],
+]) {
+  test(`plan 6378: wiki-commit's page-check selection still refuses ${name}`, () => {
+    const dir = makePageCheckFixture(pages);
+    try {
+      assert.throws(() => checkWikiLoaderCoverageOrThrow(dir, relPaths), pattern);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('plan 6378: the page-check fixture itself is GREEN (the refusals above are for the stated cause)', () => {
+  const dir = makePageCheckFixture({});
+  try {
+    assert.doesNotThrow(() =>
+      checkWikiLoaderCoverageOrThrow(dir, ['wiki/entities/platforms/good.md']),
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1026,6 +1176,247 @@ test('plan 1616 item 5: a real non-dry worktree-session wiki-commit.mjs write-ba
       /worktree-session edit/,
       'the branch checkout never kept the edit',
     );
+  } finally {
+    f.cleanup();
+  }
+});
+
+function namesCheckout(stderr, dir) {
+  return stderr.includes(dir) || stderr.includes(dir.replaceAll('\\', '/'));
+}
+
+test('plan 5898 S1: a noop from checkout A for a page edited only in checkout B exits 2 and names B', () => {
+  const f = makeWikiWorktreeOriginRepo('worktree-5898-edited-elsewhere');
+  try {
+    // Edit the page ONLY in MAIN's disk; the worktree's copy matches master, so its own noop
+    // used to print "nothing to commit" and exit 0, dropping the write-back.
+    writeFileSync(join(f.main, 'wiki', 'entities', 'page.md'), '# page\nedited in main\n');
+    const res = spawnSync(
+      process.execPath,
+      [CLI, 'wiki/entities/page.md', '-m', 'chore(wiki): plan 5898 test'],
+      { cwd: f.wtDir, encoding: 'utf8', env: { ...process.env, COORD_MAIN_DIR: '' } },
+    );
+    assert.equal(res.status, 2, res.stdout + res.stderr);
+    assert.match(res.stderr, /wiki\/entities\/page\.md/);
+    assert.ok(namesCheckout(res.stderr, f.main), `names the other checkout: ${res.stderr}`);
+    assert.doesNotMatch(res.stdout, /nothing to commit/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plan 5898 S1: a staged edit in checkout B whose working copy equals master still exits 2 and names B', () => {
+  const f = makeWikiWorktreeOriginRepo('worktree-5898-staged-elsewhere');
+  try {
+    const abs = join(f.main, 'wiki', 'entities', 'page.md');
+    const original = readFileSync(abs);
+    writeFileSync(abs, '# page\nstaged in main\n');
+    f.g(f.main, 'add', 'wiki/entities/page.md');
+    writeFileSync(abs, original); // working copy back to master; only the index differs
+    const res = spawnSync(
+      process.execPath,
+      [CLI, 'wiki/entities/page.md', '-m', 'chore(wiki): plan 5898 test'],
+      { cwd: f.wtDir, encoding: 'utf8', env: { ...process.env, COORD_MAIN_DIR: '' } },
+    );
+    assert.equal(res.status, 2, res.stdout + res.stderr);
+    assert.ok(namesCheckout(res.stderr, f.main), `names the other checkout: ${res.stderr}`);
+  } finally {
+    f.cleanup();
+  }
+});
+
+for (const [label, args] of [
+  ['git rm', ['rm', '-q', 'wiki/entities/page.md']],
+  ['git rm --cached', ['rm', '-q', '--cached', 'wiki/entities/page.md']],
+]) {
+  test(`plan 5898 S1: a staged deletion (${label}) in checkout B exits 2 and names B`, () => {
+    const f = makeWikiWorktreeOriginRepo('worktree-5898-deleted-elsewhere');
+    try {
+      let checkout = f.main;
+      if (label === 'git rm --cached') {
+        checkout = join(f.root, 'sibling');
+        f.g(f.main, 'worktree', 'add', '-q', checkout, '-b', 'cached-delete-sibling');
+      }
+      f.g(checkout, ...args);
+      const res = spawnSync(
+        process.execPath,
+        [CLI, 'wiki/entities/page.md', '-m', 'chore(wiki): plan 5898 test'],
+        { cwd: f.wtDir, encoding: 'utf8', env: { ...process.env, COORD_MAIN_DIR: '' } },
+      );
+      assert.equal(res.status, 2, res.stdout + res.stderr);
+      assert.ok(namesCheckout(res.stderr, checkout), `names the other checkout: ${res.stderr}`);
+    } finally {
+      f.cleanup();
+    }
+  });
+}
+
+test('plan 6870: MAIN restores the index entry for a staged deletion of an unchanged page', () => {
+  const f = makeWikiWorktreeOriginRepo('worktree-6870-cached-delete');
+  try {
+    const rel = 'wiki/entities/page.md';
+    f.g(f.main, 'rm', '-q', '--cached', rel);
+    assert.equal(f.g(f.main, 'ls-files', '-s', '--', rel), '');
+    // Plan 6870's computeMirrorAbsorb treats published history as having no work to keep in MAIN.
+    const res = spawnSync(process.execPath, [CLI, rel, '-m', 'chore(wiki): plan 6870 test'], {
+      cwd: f.wtDir,
+      encoding: 'utf8',
+      env: { ...process.env, COORD_MAIN_DIR: '' },
+    });
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(res.stdout, /nothing to commit/);
+    assert.ok(f.g(f.main, 'ls-files', '-s', '--', rel).trim());
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plan 5898 S1: an unstaged working-tree deletion in checkout B counts as an edit (exit 2, names B)', () => {
+  const f = makeWikiWorktreeOriginRepo('worktree-5898-unstaged-delete');
+  try {
+    rmSync(join(f.main, 'wiki', 'entities', 'page.md'));
+    const res = spawnSync(
+      process.execPath,
+      [CLI, 'wiki/entities/page.md', '-m', 'chore(wiki): plan 5898 test'],
+      { cwd: f.wtDir, encoding: 'utf8', env: { ...process.env, COORD_MAIN_DIR: '' } },
+    );
+    assert.equal(res.status, 2, res.stdout + res.stderr);
+    assert.ok(namesCheckout(res.stderr, f.main), `names the other checkout: ${res.stderr}`);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plan 5898 S1: a conflicted (unmerged) page in checkout B exits 2 and names B', () => {
+  const f = makeWikiWorktreeOriginRepo('worktree-5898-conflicted');
+  try {
+    const rel = 'wiki/entities/page.md';
+    f.g(f.main, 'checkout', '-q', '-b', 'side');
+    writeFileSync(join(f.main, rel), '# page\nside\n');
+    f.g(f.main, 'commit', '-qam', 'side edit');
+    f.g(f.main, 'checkout', '-q', 'master');
+    writeFileSync(join(f.main, rel), '# page\nmaster\n');
+    f.g(f.main, 'commit', '-qam', 'master edit');
+    assert.throws(() => execFileSync('git', ['-C', f.main, 'merge', 'side'], { stdio: 'ignore' }));
+    const res = spawnSync(process.execPath, [CLI, rel, '-m', 'chore(wiki): plan 5898 test'], {
+      cwd: f.wtDir,
+      encoding: 'utf8',
+      env: { ...process.env, COORD_MAIN_DIR: '' },
+    });
+    assert.equal(res.status, 2, res.stdout + res.stderr);
+    assert.ok(namesCheckout(res.stderr, f.main), `names the other checkout: ${res.stderr}`);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plan 5898 review round 4: a failed git worktree list flags every named page, never an empty list', () => {
+  const failing = (_dir, args) => {
+    if (args[0] === 'worktree') throw new Error('fatal: simulated worktree list failure');
+    throw new Error(`unexpected git call: ${args.join(' ')}`);
+  };
+  const found = findPagesEditedElsewhere('/nowhere', ['wiki/a.md', 'wiki/b.md'], { _git: failing });
+  assert.deepEqual(
+    found.map((e) => e.page),
+    ['wiki/a.md', 'wiki/b.md'],
+  );
+  for (const e of found) {
+    assert.match(e.reason, /could not list the other checkouts/);
+    assert.match(e.reason, /simulated worktree list failure/);
+  }
+});
+
+test('plan 5898 review round 4: a bare entry in the worktree list is never probed', () => {
+  const calls = [];
+  const fake = (dir, args) => {
+    calls.push([dir, ...args].join(' '));
+    if (args[0] === 'worktree') return `worktree ${tmpdir()}\nbare\n\nworktree /self\nHEAD abc\n`;
+    throw new Error('probe should not run');
+  };
+  assert.deepEqual(findPagesEditedElsewhere('/self', ['wiki/a.md'], { _git: fake }), []);
+  assert.equal(calls.length, 1, calls.join('\n'));
+});
+
+test('plan 5898 review round 5: a whitespace-only block separator still yields the next sibling', () => {
+  const sibling = tmpdir();
+  const fake = (_dir, args) => {
+    if (args[0] === 'worktree')
+      return `worktree /self\nHEAD aaa\n \nworktree ${sibling}\nHEAD bbb\n`;
+    throw new Error('status unavailable');
+  };
+  const found = findPagesEditedElsewhere('/self', ['wiki/a.md'], { _git: fake });
+  assert.deepEqual(
+    found.map((e) => e.checkout),
+    [sibling],
+  );
+});
+
+test('plan 5898 review round 5: a sibling directory that cannot be inspected is named; a missing one is skipped', () => {
+  const fake = (_dir, args) => {
+    if (args[0] === 'worktree')
+      return 'worktree /self\nHEAD a\n\nworktree /denied\nHEAD b\n\nworktree /gone\nHEAD c\n';
+    throw new Error('probe should not run');
+  };
+  const stat = (path) => {
+    const e = new Error(`${path === '/gone' ? 'ENOENT' : 'EACCES'}: simulated`);
+    e.code = path === '/gone' ? 'ENOENT' : 'EACCES';
+    throw e;
+  };
+  const found = findPagesEditedElsewhere('/self', ['wiki/a.md'], { _git: fake, _stat: stat });
+  assert.equal(found.length, 1, JSON.stringify(found));
+  assert.equal(found[0].checkout, '/denied');
+  assert.match(found[0].reason, /could not inspect the checkout directory/);
+});
+
+test('plan 5898 review round 4: a sibling whose git status fails is named, not skipped (exit 2)', () => {
+  const f = makeWikiWorktreeOriginRepo('worktree-5898-status-fails');
+  try {
+    const broken = join(f.root, 'broken');
+    f.g(f.main, 'worktree', 'add', '-q', broken, '-b', 'broken-sibling');
+    writeFileSync(join(broken, '.git'), 'gitdir: /nonexistent/gitdir\n');
+    const res = spawnSync(
+      process.execPath,
+      [CLI, 'wiki/entities/page.md', '-m', 'chore(wiki): plan 5898 test'],
+      { cwd: f.wtDir, encoding: 'utf8', env: { ...process.env, COORD_MAIN_DIR: '' } },
+    );
+    assert.equal(res.status, 2, res.stdout + res.stderr);
+    assert.ok(namesCheckout(res.stderr, broken), `names the unreadable checkout: ${res.stderr}`);
+    assert.match(res.stderr, /could not run git status/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plan 5898 review round 4: a working copy that cannot be read is reported as the working copy, not the staged copy', () => {
+  const f = makeWikiWorktreeOriginRepo('worktree-5898-working-unreadable');
+  try {
+    const abs = join(f.main, 'wiki', 'entities', 'page.md');
+    rmSync(abs);
+    mkdirSync(abs);
+    writeFileSync(join(abs, 'inner.md'), 'x\n');
+    const res = spawnSync(
+      process.execPath,
+      [CLI, 'wiki/entities/page.md', '-m', 'chore(wiki): plan 5898 test'],
+      { cwd: f.wtDir, encoding: 'utf8', env: { ...process.env, COORD_MAIN_DIR: '' } },
+    );
+    assert.equal(res.status, 2, res.stdout + res.stderr);
+    assert.match(res.stderr, /could not read the working copy/);
+    assert.doesNotMatch(res.stderr, /could not read the staged copy/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plan 5898 S1: a page unchanged everywhere stays a plain noop (exit 0)', () => {
+  const f = makeWikiWorktreeOriginRepo('worktree-5898-unchanged');
+  try {
+    const res = spawnSync(
+      process.execPath,
+      [CLI, 'wiki/entities/page.md', '-m', 'chore(wiki): plan 5898 test'],
+      { cwd: f.wtDir, encoding: 'utf8', env: { ...process.env, COORD_MAIN_DIR: '' } },
+    );
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(res.stdout, /nothing to commit/);
   } finally {
     f.cleanup();
   }

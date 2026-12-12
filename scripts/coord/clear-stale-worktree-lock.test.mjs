@@ -218,12 +218,30 @@ test(
   },
 );
 
-test('removes a STALE lock on a worktree-private index (real rev-parse path)', () => {
+// The helper runs as a child with the real process probe. On Windows that probe sees the whole
+// box (CIM has no cwd), so a git command of any other session on the machine spares the lock by
+// design (plan 5489's short rule). There the test cannot tell, so when the helper names the live
+// git process it saw, the test SKIPS (a pass would hide a real regression); anywhere else the lock
+// must be gone (plan 6577 local leg). Returns true when the test was skipped.
+function assertRemovedOrSkippedByBoxGit(t, wtLock, stderr, message) {
+  if (!existsSync(wtLock)) return false;
+  const spared = /spared index\.lock \(live-git-process: ([^)\r\n]*)/.exec(stderr);
+  if (process.platform === 'win32' && spared) {
+    t.skip(
+      `the box-wide Windows git-process probe saw another live git process (${spared[1]}), so the lock was spared by design and this test cannot tell`,
+    );
+    return true;
+  }
+  assert.fail(`${message}. stderr: ${stderr}`);
+}
+
+test('removes a STALE lock on a worktree-private index (real rev-parse path)', (t) => {
   const { wtDir, wtLock } = makeRepoWithWorktree();
   plantLock(wtLock, 60_000);
   assert.ok(existsSync(wtLock), 'precondition: worktree lock present');
-  runHelper(wtDir); // no GIT_* — exercises the production cwd→git-dir resolution
-  assert.equal(existsSync(wtLock), false, 'stale worktree lock should be removed');
+  // no GIT_* — exercises the production cwd→git-dir resolution
+  const stderr = runHelperCaptureStderr(wtDir);
+  assertRemovedOrSkippedByBoxGit(t, wtLock, stderr, 'stale worktree lock should be removed');
 });
 
 test('leaves a FRESH lock untouched (a live op may hold it)', () => {
@@ -265,11 +283,13 @@ test('NEVER touches the MAIN/shared index lock (structural scope gate)', () => {
   assert.equal(existsSync(mainLock), true, 'shared main index lock must never be cleared');
 });
 
-test('honours WORKTREE_LOCK_STALE_MS=0 (no falsy-zero coercion)', () => {
+test('honours WORKTREE_LOCK_STALE_MS=0 (no falsy-zero coercion)', (t) => {
   const { wtDir, wtLock } = makeRepoWithWorktree();
   plantLock(wtLock, 0); // age ~0
-  runHelper(wtDir, { WORKTREE_LOCK_STALE_MS: '0' }); // 0 ⇒ clear regardless of idle age
-  assert.equal(existsSync(wtLock), false, '0 override must clear even a fresh lock');
+  // 0 ⇒ clear regardless of idle age
+  const stderr = runHelperCaptureStderr(wtDir, { WORKTREE_LOCK_STALE_MS: '0' });
+  assert.doesNotMatch(stderr, /idle < /, '0 must never be coerced back to a default');
+  assertRemovedOrSkippedByBoxGit(t, wtLock, stderr, '0 override must clear even a fresh lock');
 });
 
 test('no lock present is a clean no-op', () => {

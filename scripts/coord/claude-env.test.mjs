@@ -5,7 +5,12 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ACCOUNT_OVERRIDE_VARS, cleanClaudeEnv } from './claude-env.mjs';
+import {
+  ACCOUNT_OVERRIDE_VARS,
+  DISABLE_HOOKS_ARGS,
+  WORKER_ISOLATION_ARGS,
+  cleanClaudeEnv,
+} from './claude-env.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 
 test('cleanClaudeEnv strips CLAUDE_CODE_OAUTH_TOKEN and ANTHROPIC_API_KEY, keeps everything else', () => {
@@ -50,5 +55,25 @@ test(
     assert.ok(m, 'claude_hooks.py no longer defines _ACCOUNT_OVERRIDE_VARS as a tuple literal');
     const py = [...m[1].matchAll(/["']([A-Z0-9_]+)["']/g)].map((x) => x[1]);
     assert.deepEqual([...py].sort(), [...ACCOUNT_OVERRIDE_VARS].sort());
+  },
+);
+
+test(
+  'WORKER_ISOLATION_ARGS and DISABLE_HOOKS_ARGS match claude_hooks.py (drift test)',
+  { skip: !existsSync(PY_TWIN) && 'no backend/scripts/lib/claude_hooks.py in this checkout' },
+  () => {
+    const src = readFileSync(PY_TWIN, 'utf8');
+    const strings = (re) => {
+      const m = re.exec(src);
+      assert.ok(m, 'claude_hooks.py no longer defines the constant as a tuple literal: ' + re);
+      return [...m[1].matchAll(/["']([^"']+)["']/g)].map((x) => x[1]);
+    };
+    assert.deepEqual(
+      [...WORKER_ISOLATION_ARGS],
+      strings(/^WORKER_ISOLATION_ARGS[^=]*=\s*\(([^)]*)\)/m),
+    );
+    const settings = /^DISABLE_HOOKS_SETTINGS\s*=\s*'([^']*)'/m.exec(src);
+    assert.ok(settings, 'claude_hooks.py no longer defines DISABLE_HOOKS_SETTINGS');
+    assert.deepEqual([...DISABLE_HOOKS_ARGS], ['--settings', settings[1]]);
   },
 );

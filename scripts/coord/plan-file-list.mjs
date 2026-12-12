@@ -1,4 +1,4 @@
-// scripts/coord/plan-file-list.mjs (plan 4376) — the ONE parser + validator for a plan's
+// scripts/coord/plan-file-list.mjs (plan 4376) -- the ONE parser + validator for a plan's
 // `## Files this plan changes` list.
 //
 // WHY ONE MODULE. Three consumers must agree on what a valid entry is, or a plan can pass one
@@ -8,7 +8,7 @@
 // (lint-plan-index.mjs `findFileListViolations`).
 //
 // LEAF MODULE: imports only from ./build-index-lib.mjs. Never import queue-drain.mjs or anything
-// heavy — plan-promotable-lib.mjs's header contract is "imports only LEAF modules", and the lint
+// heavy -- plan-promotable-lib.mjs's header contract is "imports only LEAF modules", and the lint
 // must stay light. Pure: no IO.
 //
 // The shape (design D1/D2 of plan 4376):
@@ -30,6 +30,10 @@
 //   R4 Prose: a line with no list marker is ignored (notes go in plain sentences).
 //   R5 Drive-letter paths (`C:/x`) are rejected as absolute.
 //   R6 Square brackets are allowed (Next.js `[city]` routes); `* ? { }` stay forbidden.
+//   R7 After a valid first entry, recover distinct backticked paths with a slash and no angle
+//      brackets, and report one malformed bullet (plan 7263). A declared folder covers paths
+//      under its full prefix across bullets. Only a folder on the same bullet covers examples
+//      beginning with its last segment plus `/`.
 // A second section with the same heading is invalid (its entries are still merged).
 
 import { HEADING_LEVEL_RX } from './build-index-lib.mjs';
@@ -77,14 +81,14 @@ export function validateFileListEntry(entry) {
  *
  * Returns `{ present, paths, invalid }`:
  *   - `present`: the heading exists (fence-aware), even when the list under it is empty;
- *   - `paths`: the VALID entries, in order, de-duplicated (a folder keeps its trailing `/`, so
- *     `sharedChangedPaths` reads it as a prefix), merged across EVERY such section;
- *   - `invalid`: `[{ line, reason }]` for each bullet that is not a valid entry (`line` is the
- *     bullet text as written), each other list-marker line carrying a backtick
+ *   - `paths`: the valid declarations and recovered paths, in order, de-duplicated and merged
+ *     across sections. Declared folders keep their trailing `/` and cover extra child spans;
+ *   - `invalid`: `[{ line, reason }]` for each malformed bullet, including bullets with several
+ *     concrete paths (`line` is the bullet text as written), each other list-marker line
  *     (`not-a-top-level-bullet`), each deeper heading inside the section
  *     (`sub-heading-inside-list`), and a second or later section heading (`duplicate-section`).
  * A section runs from its heading to the NEXT level-1/2 heading, or EOF; fenced blocks are
- * skipped. Prose lines are ignored (see R1-R6 in the header). An absent body / section yields
+ * skipped. Prose lines are ignored (see R1-R7 in the header). An absent body / section yields
  * `{ present: false, paths: [], invalid: [] }`. Pure.
  */
 export function parseFilesThisPlanChanges(body) {
@@ -143,9 +147,45 @@ export function parseFilesThisPlanChanges(body) {
       invalid.push({ line: line.trim(), reason });
       continue;
     }
-    if (seen.has(m[1])) continue;
-    seen.add(m[1]);
-    paths.push(m[1]);
+    const first = m[1];
+    const extraPaths = new Set();
+    for (const [, entry] of line.slice(m[0].length).matchAll(/`([^`]*)`/g)) {
+      if (
+        entry !== first &&
+        entry.includes('/') &&
+        !/[<>]/.test(entry) &&
+        !validateFileListEntry(entry)
+      ) {
+        extraPaths.add(entry);
+      }
+    }
+    const bulletFolders = extraPaths.size
+      ? [first, ...extraPaths].filter((path) => path.endsWith('/'))
+      : [];
+    const folders = extraPaths.size
+      ? [...paths.filter((path) => path.endsWith('/')), ...bulletFolders]
+      : [];
+    for (const entry of [first, ...extraPaths]) {
+      if (seen.has(entry)) continue;
+      if (
+        entry !== first &&
+        (folders.some((folder) => folder !== entry && entry.startsWith(folder)) ||
+          bulletFolders.some((folder) => {
+            const relativePrefix = folder.slice(folder.lastIndexOf('/', folder.length - 2) + 1);
+            return folder !== entry && entry.startsWith(relativePrefix);
+          }))
+      )
+        continue;
+      seen.add(entry);
+      paths.push(entry);
+    }
+    if (extraPaths.size) {
+      const extras = [...extraPaths].map((path) => `\`${path}\``).join(', ');
+      invalid.push({
+        line: line.trim(),
+        reason: `several-paths-on-one-bullet (one backticked path per bullet; declare each extra write on its own "- \`path\`" bullet and put examples in plain prose: ${extras})`,
+      });
+    }
   }
   return { present: sections > 0, paths, invalid };
 }

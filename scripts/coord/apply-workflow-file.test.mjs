@@ -168,15 +168,15 @@ test('copies a non-js/mjs extension WITHOUT a syntax check, even if it would fai
 test('successful apply: full-file-from-scratch copy, byte-identical, overwrites existing content', (t) => {
   const repoRoot = makeFakeRepo();
   withCleanup(t, repoRoot);
-  const targetPath = join(repoRoot, '.claude', 'workflows', 'sonnet-review.js');
+  const targetPath = join(repoRoot, '.claude', 'workflows', 'claude-review.js');
   writeFileSync(targetPath, 'export const meta = { name: "old" };\n', 'utf8');
 
   const newContent = 'export const meta = { name: "new" };\nexport function run() { return 1; }\n';
-  const from = makeScratchFile(newContent, 'sonnet-review.js');
+  const from = makeScratchFile(newContent, 'claude-review.js');
   t.after(() => rmSync(from, { force: true }));
 
   const result = applyWorkflowFile({
-    target: '.claude/workflows/sonnet-review.js',
+    target: '.claude/workflows/claude-review.js',
     from,
     repoRoot,
   });
@@ -278,7 +278,7 @@ test('refuses when the .claude/workflows ROOT itself is a symlink escaping the r
     return;
   }
   assert.throws(
-    () => assertTargetContained({ target: '.claude/workflows/sonnet-review.js', repoRoot }),
+    () => assertTargetContained({ target: '.claude/workflows/claude-review.js', repoRoot }),
     /outside the repo root/,
   );
 });
@@ -354,7 +354,7 @@ test('preserves the existing target file mode across the atomic replace', (t) =>
 test('a .js workflow opening with `export const meta` applies (module-detection independence)', (t) => {
   // gpt-review 02d6d0: the staged copy is checked in a temp dir with no ancestor package.json and
   // this repo sets no `"type"`, so a `.js` file's ESM-ness rests on Node's syntax auto-detection.
-  // sonnet-review.js is exactly this shape; the gate must not depend on that heuristic holding.
+  // claude-review.js is exactly this shape; the gate must not depend on that heuristic holding.
   const repoRoot = makeFakeRepo();
   withCleanup(t, repoRoot);
   const body = "export const meta = { name: 'x' }\nif (!1) {\n  return { error: 'nope' }\n}\n";

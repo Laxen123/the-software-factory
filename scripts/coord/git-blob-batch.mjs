@@ -44,3 +44,41 @@ export function readBlobBuffers(git, shas, { chunk = 256 } = {}) {
   }
   return blobs;
 }
+
+// Windows CreateProcessW caps lpCommandLine at 32,767 characters:
+// https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw
+// Plan 5464 budgets 16,000 characters for paths in each git call, under half the limit,
+// leaving room for the git executable, fixed arguments, and environment.
+const ARGV_PATH_BUDGET = 16000;
+
+export function chunkPaths(paths, budget = ARGV_PATH_BUDGET) {
+  const chunks = [];
+  let chunk = [];
+  let size = 0;
+  for (const path of paths) {
+    const cost = path.length + 3;
+    if (chunk.length && size + cost > budget) {
+      chunks.push(chunk);
+      chunk = [];
+      size = 0;
+    }
+    chunk.push(path);
+    size += cost;
+  }
+  if (chunk.length) chunks.push(chunk);
+  return chunks;
+}
+
+export function listTreeEntries(git, tree, paths = []) {
+  const slices = paths.length ? chunkPaths(paths) : [[]];
+  return slices.flatMap((slice) =>
+    String(git(['ls-tree', '-z', tree, '--', ...slice]))
+      .split('\0')
+      .filter(Boolean)
+      .map((record) => {
+        const at = record.indexOf('\t');
+        const [mode, type, sha] = record.slice(0, at).split(' ');
+        return { path: record.slice(at + 1), mode, type, sha };
+      }),
+  );
+}

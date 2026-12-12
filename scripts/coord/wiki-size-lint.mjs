@@ -117,7 +117,14 @@ import {
   parseFrontmatterKeys,
   listWikiMarkdownFiles,
 } from './wiki-coverage-sweep.mjs';
-import { splitFrontmatter, splitFold, ALL_CACHE_ROOTS, PAGE_SEND_CAP } from './wiki-fold.mjs';
+import {
+  splitFrontmatter,
+  splitFold,
+  pageSendCut,
+  REPORT_MARKER_ROOT,
+  PAGE_SEND_CAP,
+  decodeKey,
+} from './wiki-fold.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
 
 export const KB = 1024;
@@ -590,6 +597,11 @@ export function classifyAndBucketPage(repoRoot, rel, hookBasenames, wikiRecordDi
     rawHasFold = rawFold.head.length < rawText.length;
     const tailBytes = lfNormalizedByteLength(Buffer.from(rawFold.tail, 'latin1'));
     page = { rel, size: headBytes, totalSize: size, tailBytes, cls };
+    // plan 6592: what the loaders actually send of this page, measured with their own cut on the
+    // decoded text (the loaders read the page as UTF-8). Present only when the top part is cut,
+    // so every warn record of this page carries it and formatBudgetWarning can name the loss.
+    const sendCut = pageSendCut(text);
+    if (sendCut) page.sendCut = sendCut;
     if (tailBytes > PULL_WARN) {
       sizeExtras.push({ ...page, kind: 'tail', size: tailBytes, limit: PULL_WARN });
     }
@@ -760,6 +772,26 @@ export const fmtKB = (n) => (n / KB).toFixed(1) + ' KB';
 // wiki-commit.mjs's write-time check — so the two surfaces can never describe the same page
 // differently (the same single-owner reasoning that put classifyAndBucketPage in one place).
 // Returns { severity, message }; the caller prefixes its own tool name.
+// plan 6592: the one sentence that names what the loaders do not send of a cut top part, built
+// from pageSendCut's result (wiki-fold.mjs). Empty when the page is sent whole.
+function quoteHeadings(titles) {
+  const q = titles.map((t) => `"## ${t}"`);
+  return q.length <= 1 ? q.join('') : `${q.slice(0, -1).join(', ')} and ${q[q.length - 1]}`;
+}
+export function sendCutSentence(cut) {
+  if (!cut) return '';
+  const parts = [];
+  if (cut.cutInside === '') parts.push('the text above the first "## " section is cut partway');
+  else if (cut.cutInside) parts.push(`"## ${cut.cutInside}" is cut partway`);
+  if (cut.neverSent.length) {
+    parts.push(
+      `${quoteHeadings(cut.neverSent)} ${cut.neverSent.length === 1 ? 'is' : 'are'} never sent`,
+    );
+  }
+  const tail = parts.length ? `: ${parts.join('; ')}` : '';
+  return ` The loaders send ${fmtKB(cut.sentBytes)} of this top part${tail}.`;
+}
+
 export function formatBudgetWarning(w) {
   if (w.nearCap) {
     // plan 4403: no edit is ever refused on size, so this never promises a refusal. It says
@@ -771,7 +803,8 @@ export function formatBudgetWarning(w) {
         `${fmtKB(w.cap)} soft ceiling (no edit is refused on size). The loaders send only the ` +
         `first ${fmtKB(PAGE_SEND_CAP)} of a head, so the rest never reaches a session: move dated ` +
         `history below \`<!-- fold -->\` or leave it for the weekly wiki-tidy routine ` +
-        `(WIKI.md § "Page budgets").`,
+        `(WIKI.md § "Page budgets").` +
+        sendCutSentence(w.sendCut),
     };
   }
   // plan 2618: the long-line advisory — a paragraph-sized entry on an injected page.
@@ -837,7 +870,9 @@ export function formatBudgetWarning(w) {
   }
   return {
     severity: 'WARN',
-    message: `${w.rel} — ${fmtKB(w.size)} (${w.cls === 'injected' ? 'injected head' : w.cls} budget warns above ${fmtKB(w.limit)})`,
+    message:
+      `${w.rel} — ${fmtKB(w.size)} (${w.cls === 'injected' ? 'injected head' : w.cls} budget warns above ${fmtKB(w.limit)})` +
+      sendCutSentence(w.sendCut),
   };
 }
 
@@ -864,11 +899,15 @@ export function formatBudgetFailure(f) {
 // ── injected-bytes report (plan 4403, session decision S2) ───────────────────
 //
 // `--report` sums the marker files the loaders leave under their tmpdir roots: one JSON line
-// `{hook, bytes, at}` per page per context (loader-common `markInjected`), a legacy `1` for a
+// `{hook, bytes, at}` per page per context (the subject index `commit`, heads root), a legacy `1` for a
 // marker written without meta. Rows are per page per day: loads (distinct contexts that got
 // the page) and bytes pushed. Markers are best-effort and swept on compaction/session end, so
-// this is a floor on what was pushed, not a ledger.
-export function summarizeMarkers(roots = ALL_CACHE_ROOTS, { days = 30, now = Date.now() } = {}) {
+// this is a floor on what was pushed, not a ledger. Plan 6591: a record may carry `run` (who the
+// run was: `review:<seat>`, `claude:session`, ...); rows split by it and a record without it is `?`.
+export function summarizeMarkers(
+  roots = [REPORT_MARKER_ROOT],
+  { days = 30, now = Date.now() } = {},
+) {
   const cutoff = now - days * 24 * 3600 * 1000;
   const rows = new Map();
   for (const root of roots) {
@@ -905,8 +944,9 @@ export function summarizeMarkers(roots = ALL_CACHE_ROOTS, { days = 30, now = Dat
         if (at === undefined || at < cutoff) continue;
         const day = new Date(at).toISOString().slice(0, 10);
         const hook = meta?.hook ?? '?';
-        const id = `${day}\t${hook}\t${key}`;
-        const row = rows.get(id) ?? { day, key, hook, loads: 0, bytes: 0 };
+        const run = typeof meta?.run === 'string' && meta.run ? meta.run : '?';
+        const id = `${day}\t${hook}\t${key}\t${run}`;
+        const row = rows.get(id) ?? { day, key: decodeKey(key), hook, run, loads: 0, bytes: 0 };
         row.loads += 1;
         row.bytes += Number(meta?.bytes) || 0;
         rows.set(id, row);
@@ -918,8 +958,15 @@ export function summarizeMarkers(roots = ALL_CACHE_ROOTS, { days = 30, now = Dat
 
 export function formatReport(rows) {
   if (rows.length === 0) return 'wiki-size-lint --report: no loader markers found.';
-  const head = ['day', 'page', 'hook', 'loads', 'bytes'];
-  const body = rows.map((r) => [r.day, r.key, r.hook, String(r.loads), String(r.bytes)]);
+  const head = ['day', 'page', 'hook', 'loads', 'bytes', 'run'];
+  const body = rows.map((r) => [
+    r.day,
+    r.key,
+    r.hook,
+    String(r.loads),
+    String(r.bytes),
+    r.run ?? '?',
+  ]);
   const widths = head.map((h, i) => Math.max(h.length, ...body.map((r) => r[i].length)));
   const line = (cells) =>
     cells
@@ -939,7 +986,7 @@ export function main(argv = process.argv.slice(2)) {
   if (argv.includes('--report')) {
     const i = argv.indexOf('--days');
     const days = i >= 0 && Number(argv[i + 1]) > 0 ? Number(argv[i + 1]) : 30;
-    console.log(formatReport(summarizeMarkers(ALL_CACHE_ROOTS, { days })));
+    console.log(formatReport(summarizeMarkers([REPORT_MARKER_ROOT], { days })));
     return;
   }
   const repoRoot = process.cwd();

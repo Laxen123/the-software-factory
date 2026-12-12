@@ -154,7 +154,7 @@ export function assertTargetContained({ target, repoRoot = REPO_ROOT } = {}) {
  *  a bare `node --check`. Measured: two of this project's own workflow files early-return at
  *  their own top level, so a one-pass gate refuses 2 of the 3
  *  real workflow files and the sanctioned route cannot update them at all (gpt-review c8e951).
- *  Pass 1 checks the content as written (this is what `sonnet-review.js` needs — it uses
+ *  Pass 1 checks the content as written (this is what `claude-review.js` needs — it uses
  *  top-level `export`, which is legal in a module and illegal inside a function wrapper, so the
  *  two shapes are mutually exclusive and cannot share one pass). ONLY when pass 1 fails
  *  specifically on an illegal top-level return does pass 2 re-check it wrapped in an async
@@ -181,7 +181,7 @@ function assertSyntaxOk(content, { target, ext }) {
       // return. The second is module DETECTION: the staged copy is checked in a temp dir with no
       // ancestor `package.json`, and this repo's root sets no `"type"`, so whether a `.js`
       // workflow parses as ESM rests on Node's automatic module-syntax detection rather than on
-      // anything we control. It does detect today (Node 22.22 — `sonnet-review.js`, a `.js` file
+      // anything we control. It does detect today (Node 22.22 — `claude-review.js`, a `.js` file
       // opening with `export const meta`, round-trips clean), but a runtime that did not would
       // report `Unexpected token 'export'` and, with a return-only trigger, refuse a file that is
       // perfectly valid to the workflow runtime. Accepting both keeps the gate honest across that

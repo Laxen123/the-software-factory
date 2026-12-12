@@ -42,7 +42,7 @@
 //
 // The sweep is `clearAllRegisteredMarkers` — loader-common's own union-clearing entry point,
 // covering every registered root PLUS the opt-in ones — never a hand-rolled walk over
-// CACHE_ROOTS. A root added to loader-common later is therefore covered without editing any
+// ALL_CACHE_ROOTS. A root added to loader-common later is therefore covered without editing any
 // test file. It also takes the per-context `<session>-agent-<agentId>` sibling dirs, so a
 // test that fires a loader with an `agent_id` needs no extra bookkeeping.
 //

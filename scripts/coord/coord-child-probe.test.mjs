@@ -55,6 +55,22 @@ test('listWindowsProcessRows: a SINGLE CIM match serializes as a bare object, no
   assert.equal(rows[0].pid, 9);
 });
 
+test('listWindowsProcessRows: a raw control character in one command line keeps the list readable (6099)', () => {
+  // Windows PowerShell 5.1 ConvertTo-Json -Compress leaves a 0x1A (and other control
+  // characters) raw inside a string; seen live 2026-11-13. The other rows must still parse.
+  const raw = String.fromCharCode(26);
+  const json =
+    '[{"ProcessId":1,"CommandLine":"node x.mjs --note \\"a ' +
+    raw +
+    ' b\\"","CreationDateIso":"2026-11-13T15:00:00.000Z"},' +
+    '{"ProcessId":2,"CommandLine":"git -C C:\\\\repo\\\\.claude\\\\worktrees\\\\x status","CreationDateIso":"2026-11-13T15:00:01.000Z"}]\r\n';
+  assert.throws(() => JSON.parse(json.trim()), /control character/, 'the fixture is the bad shape');
+  const rows = listWindowsProcessRows({ exec: () => json });
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].commandLine, `node x.mjs --note "a ${raw} b"`);
+  assert.match(rows[1].commandLine, /worktrees\\x status/);
+});
+
 test('listWindowsProcessRows: empty CIM output (no processes carry a CommandLine) yields no rows', () => {
   assert.deepEqual(listWindowsProcessRows({ exec: () => '' }), []);
   assert.deepEqual(listWindowsProcessRows({ exec: () => '[]' }), []);

@@ -198,16 +198,16 @@ test('shouldBlock uses the passed rx (docs/handoff layout) on a worktree branch'
 });
 
 test('projection boundary follows configured lanes, plans root and board path', () => {
-  const opts = {
-    isProjection: projectionFilter({
-      paths: derivePaths('custom/handoff'),
-      planStore: { plansRoot: 'custom/plans' },
-      lanes: { ready: 'go', archive: 'history', order: ['ready'] },
-    }),
+  const config = {
+    paths: derivePaths('custom/handoff'),
+    planStore: { plansRoot: 'custom/plans', viewFolders: { ready: '4.go' } },
+    lanes: { ready: 'go', archive: 'history', order: ['ready'] },
   };
+  const opts = { isProjection: projectionFilter(config) };
   for (const path of [
     'custom/handoff/board.md',
     'custom/plans/go/nested/9.md',
+    'custom/plans/4.go/nested/9.md',
     'custom/plans/history/old.md',
   ]) {
     assert.equal(classifyBlock('master', [path], {}, COORDINATION_RX, opts)?.mode, 'projection');
@@ -215,6 +215,8 @@ test('projection boundary follows configured lanes, plans root and board path', 
   for (const path of [
     'custom/plans/ready/9.md',
     'custom/plans/FOG.md',
+    'custom/plans/1.epics/alpha.md',
+    'custom/plans/4.go/data.json',
     'custom/plans/go/data.json',
     'custom/handoff/board.md.bak',
   ]) {
@@ -441,7 +443,7 @@ test('filterMergeInheritedPaths: an ambient GIT_DIR cannot redirect the rev/merg
 // index, which does not carry the pathspec commit's staged content. So a pathspec commit of a
 // guarded coord path, made while the default index holds only an unguarded file, read as carrying
 // nothing guarded and slipped the guard — exactly the scenario reproduced below.
-function makeHookRepo(branchName, { trackedProjections = [] } = {}) {
+function makeHookRepo(branchName, { trackedProjections = [], unborn = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ccb-idx-'));
   const g = (...a) =>
     execFileSync('git', ['-C', dir, '-c', 'user.email=t@t.t', '-c', 'user.name=t', ...a], {
@@ -454,7 +456,7 @@ function makeHookRepo(branchName, { trackedProjections = [] } = {}) {
     writeFileSync(join(dir, path), 'legacy projection\n');
   }
   g('add', '.');
-  g('commit', '-qm', 'init');
+  if (!unborn) g('commit', '-qm', 'init');
   // The hook runs THIS worktree's own check-coordination-branch.mjs — the exact invocation
   // `.husky/pre-commit`'s first line makes (`node scripts/check-coordination-branch.mjs`),
   // just addressed absolutely since the hook's cwd is the TEMP repo, not this checkout.
@@ -498,7 +500,8 @@ test('real pre-commit hook refuses force-added projections on worktree/master/MA
     );
     g('add', '.gitignore');
     g('commit', '-qm', 'ignore generated views');
-    const projection = 'docs/superpowers/plans/ready/5450-hook check.md';
+    const projection = 'docs/superpowers/plans/4.ready/9999-Coord-x.md';
+    mkdirSync(join(linked, projection, '..'), { recursive: true });
     writeFileSync(join(linked, projection), 'force-added view\n');
     for (const branch of ['worktree-5450-projections', 'master']) {
       if (branch === 'master') {
@@ -558,6 +561,7 @@ test('real pre-commit hook refuses force-added projections on worktree/master/MA
     // MAIN still refuses ordinary hand commits, but projection-specific guidance
     // takes precedence there, even under the existing coord/wiki override.
     mkdirSync(join(root.dir, 'docs/superpowers/plans/ready'), { recursive: true });
+    mkdirSync(join(root.dir, projection, '..'), { recursive: true });
     writeFileSync(join(root.dir, projection), 'MAIN force-added view\n');
     root.g('add', '-f', projection);
     for (const override of ['', '1']) {
@@ -569,6 +573,49 @@ test('real pre-commit hook refuses force-added projections on worktree/master/MA
     rmSync(root.dir, { recursive: true, force: true });
   }
 });
+
+for (const [name, configSource, unborn] of [
+  ['the unstaged config drops viewFolders', 'staged'],
+  ['the staged config drops viewFolders', 'HEAD'],
+  ['only the working-tree config lists the folder', 'working tree'],
+  ['the staged config lists the folder on an unborn branch', 'staged', true],
+]) {
+  test(`pre-commit hook refuses a numbered projection when ${name}`, () => {
+    const root = makeHookRepo('master', { unborn });
+    try {
+      const cwd = unborn ? root.dir : join(root.dir, 'linked');
+      if (!unborn) root.g('worktree', 'add', '-q', '-b', 'worktree-7000-staged-config', cwd);
+      const g = (...args) => root.g('-C', cwd, ...args);
+      const config = join(cwd, 'coord.config.json');
+      const projection = 'docs/superpowers/plans/97.ready/9999-Coord-x.md';
+      const configured = { planStore: { viewFolders: { ready: '97.ready' } } };
+      const unconfigured = { planStore: {} };
+      const writeConfig = (value) => writeFileSync(config, JSON.stringify(value));
+      if (configSource === 'HEAD') {
+        writeConfig(configured);
+        g('add', 'coord.config.json');
+        g('commit', '-qm', 'configure a numbered view');
+      }
+      mkdirSync(join(cwd, projection, '..'), { recursive: true });
+      writeFileSync(join(cwd, projection), 'generated view\n');
+      writeConfig(configSource === 'staged' ? configured : unconfigured);
+      g('add', '-f', 'coord.config.json', projection);
+      writeConfig(configSource === 'working tree' ? configured : unconfigured);
+
+      const refused = spawnSync(
+        'git',
+        ['-C', cwd, '-c', 'user.email=t@t.t', '-c', 'user.name=t', 'commit', '-m', 'projection'],
+        // The existing real-hook fixtures in this file run local Git and a single Node guard.
+        { encoding: 'utf8', timeout: 15_000 },
+      );
+      assert.equal(refused.status, 1, refused.stdout + refused.stderr);
+      assert.match(refused.stderr, /plan projection guard/);
+      assert.ok(refused.stderr.includes(projection), refused.stderr);
+    } finally {
+      rmSync(root.dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test('pre-commit hook: attached and detached MAIN refuse ordinary hand commits; linked worktrees remain allowed', () => {
   const { dir, g } = makeHookRepo('master');

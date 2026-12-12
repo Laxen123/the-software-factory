@@ -63,12 +63,13 @@ function evaluate(cmd) {
   if (CD_RX.test(cmd)) {
     return (
       `bash-shape-guard: this command opens with \`cd\` (or chains one after a ` +
-      `separator). On Windows/Git Bash under Claude Code 2.1.232 such a command is ` +
-      `NEVER auto-approved — it always stops the operator for a manual click. ` +
+      `separator). This repository refuses such a command on every machine: on the ` +
+      `operator's Windows machine Claude Code stops it for a manual click, and one ` +
+      `habit on every box keeps written instructions free of it. ` +
       `Rewrite without cd: the Bash tool's working directory already persists, and ` +
-      `every tool takes an absolute path — use git -C "C:/abs/repo" …, ` +
-      `python -X utf8 "C:/abs/script.py", node "C:/abs/script.mjs", ` +
-      `pnpm --dir "C:/abs/pkg" …, and literal absolute paths in redirects.`
+      `every tool takes an absolute path — use git -C "/abs/repo" …, ` +
+      `python -X utf8 "/abs/script.py", node "/abs/script.mjs", ` +
+      `pnpm --dir "/abs/pkg" …, and literal absolute paths in redirects.`
     );
   }
   return null;

@@ -20,10 +20,10 @@
 //   ONE thing is genuinely unsafe, and it is repo-specific: an IMMEDIATE prune
 //   (`--prune=now`, bare `git prune`, `-c gc.pruneExpire=now`) deletes a loose object that
 //   no ref, index or HEAD points at YET. This repo enters exactly that window on every
-//   coordination write: `claim-plan.mjs` (plan claims + the session counter),
-//   `spec-sweep-lock.mjs`, and `usage-broadcast.mjs` all build an object with
-//   `git commit-tree`/`hash-object` and only THEN `git push` it to a `refs/claims/*` /
-//   `refs/coord/*` ref. Between those two steps the object is unreferenced locally and an
+//   coordination write: `ref-lease.mjs` (plan claims, their events and the per-plan spec-pass locks,
+//   plan 7009, via `coord-refs.mjs`), `claim-plan.mjs` (the session counter), and `usage-broadcast.mjs`
+//   all build an object with `git commit-tree`/`hash-object` and only THEN `git push` it to a
+//   coordination ref (`refs/heads/coord/*`, `refs/usage-state`). Between those two steps the object is unreferenced locally and an
 //   immediate prune deletes it — the push then fails, or pushes a ref whose object is gone.
 //   At the default 2-week expiry the same object survives untouched (mtime grace).
 //
@@ -397,8 +397,8 @@ export function verdict({ classification, liveness, override = false }) {
   if (override) {
     lines.push(
       'OVERRIDDEN: GIT_MAINTENANCE_GUARD_OVERRIDE=1 is set — running anyway. Be sure no other ' +
-        'session is mid-`claim-plan`/`spec-sweep-lock`/`usage-broadcast` (each has a window where a ' +
-        'fresh object is referenced by nothing local).',
+        'session is mid-`claim-plan`, a per-plan spec-pass lock write (`spec-sweep-lock`) or ' +
+        '`usage-broadcast` (each has a window where a fresh object is referenced by nothing local).',
     );
     return { allow: true, code: 0, lines };
   }

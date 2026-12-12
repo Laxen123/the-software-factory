@@ -12,17 +12,29 @@
 // `setDeadLandToast` dependency (no-op default) before `main` runs. A checkout without a project
 // layer simply keeps the no-op default; a present-but-broken project module surfaces its load
 // error through the same exit-5 arm as any other startup failure.
+//
+// plan 6902: the project's merge-recovery callback rides the same seam. The land plugin's
+// `watcherMergeRecovery` (data shards merged field by field, validator off) is pushed into the
+// core module's `setMergeRecovery`, so the advisory stale-while-queued probe does not report a
+// conflict the land's own recovery step would resolve.
 import { pathToFileURL } from 'node:url';
-import { main, setDeadLandToast } from './coord/landing-queue-watch.mjs';
+import { main, setDeadLandToast, setMergeRecovery } from './coord/landing-queue-watch.mjs';
 import { importOptional } from './coord/optional-import.mjs';
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  importOptional(
-    new URL('./project/land-notify.mjs', import.meta.url),
-    () => import('./project/land-notify.mjs'),
-  )
-    .then((notify) => {
+  Promise.all([
+    importOptional(
+      new URL('./project/land-notify.mjs', import.meta.url),
+      () => import('./project/land-notify.mjs'),
+    ),
+    importOptional(
+      new URL('./project/land-plugin.mjs', import.meta.url),
+      () => import('./project/land-plugin.mjs'),
+    ),
+  ])
+    .then(([notify, plugin]) => {
       if (notify?.deadLandToast) setDeadLandToast(notify.deadLandToast);
+      if (plugin?.watcherMergeRecovery) setMergeRecovery(plugin.watcherMergeRecovery);
       return main(process.argv.slice(2));
     })
     .then(
