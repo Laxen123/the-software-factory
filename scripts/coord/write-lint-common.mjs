@@ -195,30 +195,8 @@ export function runWriteLintHook(lints, injectionEnvelope) {
   } catch {
     return; // fail silent
   }
-  const ti = payload?.tool_input || {};
-  const fp = ti.file_path || '';
   const root = process.env.CLAUDE_PROJECT_DIR || process.cwd();
-  if (!fp || !inFrontendSrc(fp, root)) return;
-  const applicable = lints.filter((l) => l.lintableExtension(fp));
-  if (!applicable.length) return;
-  let content;
-  if (typeof ti.content === 'string') {
-    content = ti.content; // Write payload already carries the written content
-  } else {
-    try {
-      content = readFileSync(fp, 'utf8');
-    } catch {
-      return; // deleted/unreadable → nothing to lint
-    }
-  }
-  const warnings = [];
-  for (const l of applicable) {
-    try {
-      warnings.push(...l.lintFile(fp, content));
-    } catch {
-      // fail silent per lint — one lint's parse error must not mute the others
-    }
-  }
+  const warnings = writeLintWarnings(lints, payload?.tool_input || {}, root);
   if (warnings.length) {
     process.stdout.write(
       JSON.stringify(
@@ -230,4 +208,30 @@ export function runWriteLintHook(lints, injectionEnvelope) {
       ) + '\n',
     );
   }
+}
+
+export function writeLintWarnings(lints, ti, root) {
+  const fp = ti.file_path || '';
+  if (!fp || !inFrontendSrc(fp, root)) return [];
+  const applicable = lints.filter((l) => l.lintableExtension(fp));
+  if (!applicable.length) return [];
+  let content;
+  if (typeof ti.content === 'string') {
+    content = ti.content; // Write payload already carries the written content
+  } else {
+    try {
+      content = readFileSync(fp, 'utf8');
+    } catch {
+      return []; // deleted/unreadable → nothing to lint
+    }
+  }
+  const warnings = [];
+  for (const l of applicable) {
+    try {
+      warnings.push(...l.lintFile(fp, content));
+    } catch {
+      // fail silent per lint — one lint's parse error must not mute the others
+    }
+  }
+  return warnings;
 }

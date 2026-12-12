@@ -33,6 +33,7 @@ import {
   resolveCodexBin,
   stripApiKeys,
 } from './codex-transport.mjs';
+import { coordinationSessionId } from './coord-session-id.mjs';
 import {
   confirmTreeDead,
   killProcessTree,
@@ -342,12 +343,27 @@ export function isExpectedStdinRace(error) {
   return code === 'EPIPE' || code === 'EOF' || code.startsWith('ERR_STREAM_');
 }
 
+// The writer works on its parent's claim, so it carries the parent's coordination id. Without it
+// the worktree owner guard, which Codex runs too since plan 7865, sees the writer's own thread id
+// and denies every patch in the parent's worktree (both local writers of 2026-12-12, plan 7857).
+// An ambiguous parent identity passes nothing on: guessing an owner is worse than a denied write.
+function writerEnv(env) {
+  const childEnv = stripApiKeys(env);
+  try {
+    const owner = coordinationSessionId(env);
+    if (owner) childEnv.COORD_SESSION_ID = owner;
+  } catch {
+    // unresolved: the child keeps its own identity
+  }
+  return childEnv;
+}
+
 async function superviseChild(options, resume, sessionId, log) {
   const invocation = childCommand(options, resume, sessionId);
   if (resume) log.write(`sol-run: resume target ${sessionId ?? '--last'}\n`);
   const child = spawnWithTreeKill(invocation.command, invocation.args, {
     cwd: options.cwd,
-    env: stripApiKeys(options.codexAccount?.env ?? process.env),
+    env: writerEnv(options.codexAccount?.env ?? process.env),
     stdio: [invocation.input == null ? 'ignore' : 'pipe', 'pipe', 'pipe'],
   });
   if (invocation.input != null) {

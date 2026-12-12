@@ -2598,31 +2598,32 @@ test('adopt (real git): worktree HEAD == origin/worktree-<slug>, pushed work pre
   }
 });
 
-test('adopt (real git): a claim session that is not this Claude Code session leaves .owner unbound (TOFU)', () => {
-  const s = makeOriginAndClones();
-  try {
-    const slug = '904-Infra-dead-cloud';
-    execFileSync('git', ['-C', s.B, 'checkout', '-q', '-b', `worktree-${slug}`]);
-    writeFileSync(join(s.B, 'x.txt'), 'x\n');
-    execFileSync('git', ['-C', s.B, 'add', '-A']);
-    execFileSync('git', ['-C', s.B, 'commit', '-qm', 'wip']);
-    execFileSync('git', ['-C', s.B, 'push', '-q', 'origin', `worktree-${slug}`]);
-    cutWorktree(s.A, slug, {
-      planTextFn: () => SPECCED_TEXT,
-      installDeps: false,
-      adopt: true,
-      selfId: 'codex-thread-1',
-      ownerEnv: {},
-    });
-    const owner = JSON.parse(
-      readFileSync(join(s.A, '.claude', 'worktrees', slug, '.owner'), 'utf8'),
-    );
-    assert.equal(owner.sessionUuid, null, 'the hook binds trust-on-first-write');
-    assert.equal(owner.claims[0].sessionUuid, 'codex-thread-1');
-  } finally {
-    s.cleanup();
-  }
-});
+for (const native of [true, false])
+  test('adopt (real git): bind only a matching native Codex session, present=' + native, () => {
+    const s = makeOriginAndClones();
+    try {
+      const slug = '904-Infra-dead-cloud';
+      execFileSync('git', ['-C', s.B, 'checkout', '-q', '-b', `worktree-${slug}`]);
+      writeFileSync(join(s.B, 'x.txt'), 'x\n');
+      execFileSync('git', ['-C', s.B, 'add', '-A']);
+      execFileSync('git', ['-C', s.B, 'commit', '-qm', 'wip']);
+      execFileSync('git', ['-C', s.B, 'push', '-q', 'origin', `worktree-${slug}`]);
+      cutWorktree(s.A, slug, {
+        planTextFn: () => SPECCED_TEXT,
+        installDeps: false,
+        adopt: true,
+        selfId: 'codex-thread-1',
+        ownerEnv: native ? { CODEX_THREAD_ID: 'codex-thread-1' } : {},
+      });
+      const owner = JSON.parse(
+        readFileSync(join(s.A, '.claude', 'worktrees', slug, '.owner'), 'utf8'),
+      );
+      assert.equal(owner.sessionUuid, native ? 'codex-thread-1' : null);
+      assert.equal(owner.claims[0].sessionUuid, 'codex-thread-1');
+    } finally {
+      s.cleanup();
+    }
+  });
 
 test('cut (real git): a fresh cut of a plan held by ANOTHER session refuses before any worktree exists', () => {
   const s = makeOriginAndClones();

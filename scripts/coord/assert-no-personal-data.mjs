@@ -199,7 +199,7 @@ export function scanText(text, { denylist = [] } = {}) {
 // buffer, since scanTree walks files strictly one at a time.
 const BINARY_SNIFF_BYTES = 8192;
 const sniffBuffer = Buffer.alloc(BINARY_SNIFF_BYTES);
-function looksBinary(absPath) {
+export function looksBinary(absPath) {
   const fd = openSync(absPath, 'r');
   let bytesRead;
   try {

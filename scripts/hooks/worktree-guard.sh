@@ -561,7 +561,9 @@ trigger_re='(^|[;&|(])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:
 # pushed via `cd ../obsidian && git push`) does not. Without this, the guard
 # blocked any cross-repo push purely because THIS repo has worktrees.
 _repo_common_dir() {  # $1 = dir → absolute common .git dir, or nothing
-  ( cd "$1" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd ) || true
+  ( cd "$1" 2>/dev/null &&
+    common_dir=$(git rev-parse --git-common-dir 2>/dev/null) &&
+    cd "$common_dir" 2>/dev/null && pwd ) || true
 }
 push_dir=""
 # Reuses $git_opts_re (defined above, next to trigger_re) — same grammar as
@@ -816,8 +818,18 @@ fi
 # skips dot-names, so .scratch is excluded for free (worktree slugs are
 # `<planid>-…`, never dot-prefixed); with no match the pattern stays literal
 # and fails the -d test, covering the missing-dir case too.
+# Anchor the glob at MAIN even when the hook starts in a subdirectory or
+# linked worktree. Keep the command's cwd for relative git targets.
+if [ -z "$this_common" ]; then
+  if [ -d .git ]; then
+    this_common="$PWD/.git"
+  else
+    this_common=$(_repo_common_dir ".")
+  fi
+fi
+main_dir=${this_common%/*}
 wt_exists=0
-for _wt in .claude/worktrees/*/; do
+for _wt in "${main_dir:-.}"/.claude/worktrees/*/; do
   if [ -d "$_wt" ]; then wt_exists=1; break; fi
 done
 if [ "$wt_exists" -eq 0 ]; then
@@ -825,8 +837,8 @@ if [ "$wt_exists" -eq 0 ]; then
 fi
 
 # Plan 5443: allow plan 5282's LAND_BLOCKED merge-up recovery only in a linked
-# worktree of THIS repo on its own worktree-* branch. A bare git merge resolves
-# to the hook cwd (MAIN) and stays denied: the hook never reads the payload cwd.
+# worktree of THIS repo on its own worktree-* branch. A bare git merge stays
+# denied: the recovery needs an explicit target.
 # The literal worktree- also lives in scripts/coord/reconcile-worktree-branches.mjs
 # BRANCH_PREFIX, post-checkout-claim-guard.mjs, check-coordination-branch.mjs,
 # and exec-model-stamp.mjs EXECUTION_BRANCH_PREFIXES.
@@ -1064,11 +1076,12 @@ if _cmd_pushes; then
   # hook's own cwd — otherwise a worktree source push can be judged against a
   # docs-clean main checkout and wrongly auto-allowed. No `cd`/`-C` prefix at
   # all ($push_dir empty) legitimately pushes from the cwd, which stays correct.
-  # Plan 6928: one git start; the `grep -v '^$' | sort -u` and the allow-set grep are
-  # `_all_allowed` over its lines that hold a character.
+  # Plan 6928: one git log for a resolved repo; the `grep -v '^$' | sort -u` and
+  # the allow-set grep are `_all_allowed` over its lines that hold a character.
+  log_out=""
   if [ -n "$push_dir" ]; then
     log_out=$(git -C "$push_dir" log origin/master..HEAD --name-only --pretty=format: 2>/dev/null || true)
-  else
+  elif [ -n "$this_common" ]; then
     log_out=$(git log origin/master..HEAD --name-only --pretty=format: 2>/dev/null || true)
   fi
   changed=()

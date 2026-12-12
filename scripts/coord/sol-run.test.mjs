@@ -1049,3 +1049,33 @@ test('the spawned child cannot see parent API keys', async () => {
     rmSync(f.dir, { recursive: true, force: true });
   }
 });
+
+test('the writer carries its parent session as COORD_SESSION_ID', async () => {
+  const none = {
+    COORD_SESSION_ID: '',
+    CLAUDE_CODE_SESSION_ID: '',
+    CODEX_SESSION_ID: '',
+    CODEX_THREAD_ID: '',
+    GROK_SESSION_ID: '',
+  };
+  const cases = [
+    [{ CLAUDE_CODE_SESSION_ID: 'claude-parent' }, 'claude-parent'],
+    [{ CLAUDE_CODE_SESSION_ID: 'claude-parent', COORD_SESSION_ID: 'explicit' }, 'explicit'],
+    // two hosts disagree: no owner is guessed
+    [{ CLAUDE_CODE_SESSION_ID: 'claude-parent', CODEX_THREAD_ID: 'codex-thread' }, ''],
+  ];
+  for (const [parent, expected] of cases) {
+    const f = fixture(`
+      import { writeSync } from 'node:fs';
+      writeSync(1, JSON.stringify({ owner: process.env.COORD_SESSION_ID ?? '' }) + '\\n');
+    `);
+    try {
+      const result = await invoke(f, [], { ...none, ...parent });
+      assert.equal(result.code, 0, result.stderr);
+      const log = readFileSync(f.log, 'utf8');
+      assert.ok(log.includes(JSON.stringify({ owner: expected })), log);
+    } finally {
+      rmSync(f.dir, { recursive: true, force: true });
+    }
+  }
+});

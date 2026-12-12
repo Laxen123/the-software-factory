@@ -457,7 +457,7 @@ export function cutWorktree(
     // plan 5741 task 3: the claim seams. `planStatusFn` reads a plan's claim (default: the real
     // ref read; see `statusFn` below for the one test-only skip); `acquireAllFn` / `releaseOwnFn` are ref-lease's writers; `selfId` is
     // this process's coordination session id; `ownerEnv` is where the `.owner` binding reads the
-    // Claude Code session id from.
+    // native session id from.
     planStatusFn,
     acquireAllFn,
     releaseOwnFn = releaseOwn,
@@ -975,12 +975,8 @@ export function cutWorktree(
       (plan ? ` (plan ${plan.rel})` : '') +
       '\n',
   );
-  // 2b. Plan 958: stamp a creator-only `.owner` so the worktree-owner-guard
-  //     PreToolUse hook can bind ownership trust-on-first-write. `sessionUuid`
-  //     stays null here — cut-worktree (run via Bash) has no access to the harness
-  //     `session_id` (no env var; it's delivered only to hooks on stdin), so the
-  //     hook claims `sessionUuid` on the owning session's FIRST Edit/Write into the
-  //     worktree, and denies a later write by any other session. The file is removed
+  // 2b. Bind matching native claims at creation. Without a matching identity the
+  //     guard falls back to trust on first write (plan 958). The file is removed
   //     with the worktree at done-worktree teardown. Best-effort: if the write
   //     fails (e.g. a mocked `run` in tests didn't create the dir), the hook's TOFU
   //     still binds on first write when `.owner` is absent.
@@ -1006,7 +1002,7 @@ export function cutWorktree(
     // record is already gone, so failing here would be worse than a lossy marker).
     // plan 5741 task 3: stamped FROM the claim. `claims[]` records the exact claim commit(s)
     // this worktree was cut under. `sessionUuid` binds the worktree-owner-guard up front only
-    // when every claim's session is this process's own Claude Code session (the id the hook
+    // when every claim's session is this process's own Claude or Codex session (the id the hook
     // sees as `session_id`); otherwise it stays null and the hook binds trust-on-first-write.
     const owner = {
       host: hostname(),
@@ -1767,11 +1763,17 @@ function takeClaims(mainDir, slug, gate, { acquireClaims, selfId }) {
 }
 
 // The `.owner` binding (plan 5741 task 3): the claims' session, but only when every claim's
-// session is this process's own Claude Code session — the identity the worktree-owner-guard hook
-// sees as `session_id`. A Codex/Grok id, a random headless id, or a mixed batch stays null, and
+// session is this process's own Claude or Codex session — the identity the worktree-owner-guard hook
+// sees as `session_id`. A Grok id, a random headless id, or a mixed batch stays null, and
 // the hook binds trust-on-first-write as before.
 function ownerSessionFor(claims, env) {
-  const own = env.CLAUDE_CODE_SESSION_ID;
+  const own = coordinationSessionId({
+    COORD_SESSION_ID:
+      env.CODEX_THREAD_ID || env.CODEX_SESSION_ID ? env.COORD_SESSION_ID : undefined,
+    CLAUDE_CODE_SESSION_ID: env.CLAUDE_CODE_SESSION_ID,
+    CODEX_THREAD_ID: env.CODEX_THREAD_ID,
+    CODEX_SESSION_ID: env.CODEX_SESSION_ID,
+  });
   if (!own || claims.length === 0) return null;
   return claims.every((c) => c.sessionUuid === own) ? own : null;
 }

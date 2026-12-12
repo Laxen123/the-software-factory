@@ -27,7 +27,7 @@
 // hazard as its parent doing so; isolation:"worktree" subagents write to agent-*
 // worktrees, which match the .claude/worktrees/ exemption anyway).
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 // plan 2615: the shared reader (bounded EAGAIN retry + a temp-file diagnostic). Was a local
 // `readFileSync(0)` in a bare catch, which made a Windows read failure indistinguishable from
 // empty input — the silent-skip class this plan exists to close. Fail-open shape unchanged.
@@ -136,10 +136,19 @@ export function decide({
   if (cwd && !isAbsolutePath(norm)) {
     norm = `${normalizeRel(cwd).replace(/\/$/, '')}/${norm}`;
   }
-  if (norm.includes('/.claude/worktrees/')) return { allow: true, reason: 'worktree' };
   const root = repoRootOfFn(norm);
   if (!root) return { allow: true, reason: 'no-repo' }; // can't classify → fail-open
   const normRoot = normalizeRel(root).replace(/\/$/, '');
+  const rel = norm.startsWith(`${normRoot}/`) ? norm.slice(normRoot.length + 1) : norm;
+  const worktreePath = process.platform === 'win32' ? rel.toLowerCase() : rel;
+  const checkoutPath = process.platform === 'win32' ? normRoot.toLowerCase() : normRoot;
+  if (
+    /^\.claude\/worktrees\/[^/]+\//.test(worktreePath) ||
+    (/\/\.claude\/worktrees\/[^/]+$/.test(checkoutPath) &&
+      statSync(`${normRoot}/.git`, { throwIfNoEntry: false })?.isFile())
+  ) {
+    return { allow: true, reason: 'worktree' };
+  }
   // Only protect the checkout this guard belongs to. A file in a DIFFERENT repo (a
   // sibling project like tandapp/ or petfood/, edited from a vetapp session) cannot
   // dirty THIS repo's tree, so never block it — mirrors worktree-guard.sh's
@@ -156,7 +165,6 @@ export function decide({
         : normRoot === hookRootNorm;
     if (!same) return { allow: true, reason: 'cross-repo', rel: norm };
   }
-  const rel = norm.startsWith(`${normRoot}/`) ? norm.slice(normRoot.length + 1) : norm;
   const movedTo = movedDocFolder(rel);
   if (movedTo) return { allow: false, rel, movedTo };
   if (classifyAllowlist(rel, { configPaths: configPathsFn(root) }) !== 'other')
@@ -200,7 +208,6 @@ function runGuard() {
   } catch {
     /* malformed → empty filePath → fail-open */
   }
-  const cleanAuthorized = String(process.env.CLEAN_MAIN_AUTHORIZED || '') === '1';
   // This guard's own checkout root — the only checkout it protects (cross-repo edits
   // from this session, e.g. into a sibling project, are never blocked). Resolved from
   // the module's own location; MCCG_HOOK_ROOT overrides it (an explicit pin + the
@@ -208,13 +215,8 @@ function runGuard() {
   const hookRoot = process.env.MCCG_HOOK_ROOT
     ? normalizeRel(process.env.MCCG_HOOK_ROOT)
     : repoRootOf(fileURLToPath(import.meta.url));
-  const res = decide({ filePath, cleanAuthorized, isIgnored: isGitIgnored, hookRoot, cwd });
-  if (res.allow) return; // empty stdout = allow
-  const reason = res.movedTo
-    ? `main-checkout-clean-guard: refusing to edit "${res.rel}". Use "${res.movedTo}" for the moved files.`
-    : res.reason === 'mangled-scratchpad'
-      ? MANGLED_DENY_REASON(res.rel)
-      : DENY_REASON(res.rel);
+  const reason = mainEditDenial(filePath, cwd, hookRoot);
+  if (!reason) return;
   process.stdout.write(
     JSON.stringify({
       hookSpecificOutput: {
@@ -224,6 +226,17 @@ function runGuard() {
       },
     }),
   );
+}
+
+export function mainEditDenial(filePath, cwd, hookRoot) {
+  const cleanAuthorized = process.env.CLEAN_MAIN_AUTHORIZED === '1';
+  const res = decide({ filePath, cleanAuthorized, isIgnored: isGitIgnored, hookRoot, cwd });
+  if (res.allow) return; // empty stdout = allow
+  return res.movedTo
+    ? `main-checkout-clean-guard: refusing to edit "${res.rel}". Use "${res.movedTo}" for the moved files.`
+    : res.reason === 'mangled-scratchpad'
+      ? MANGLED_DENY_REASON(res.rel)
+      : DENY_REASON(res.rel);
 }
 
 // The exported entry point carries the fail-open contract (any unexpected error → empty stdout,
