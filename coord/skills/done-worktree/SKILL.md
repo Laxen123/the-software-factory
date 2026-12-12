@@ -23,6 +23,10 @@ follow their own project handbook.
    `origin/<branch>` equals HEAD. For plans with `runRecords:`, run
    `node scripts/project/run-records.mjs archive --plan <id>` before the final push.
    After code review, run `node scripts/coord/acceptance-check.mjs <slug>` from the worktree (plan 7531).
+   If the plan promised a data write and its save ran but rightly changed nothing, name the report this
+   branch commits in the plan's frontmatter before landing, with the result line the project asks for
+   (the project: `seedZeroSaveReport`, `docs/runbooks/plans-authoring.md`, plan 7915). <!-- dangling-ok: the kit does not ship docs/runbooks -->
+   Otherwise the close-out records the work as not delivered and parks the plans waiting on it.
    The land prints the advisory record and proceeds. Fix each unmet line, explain it in the session entry, or [carry it forward](references/carry-forwards.md).
 
 ### 2.5. Pre-merge code review (content-gated)

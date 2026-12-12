@@ -1186,6 +1186,8 @@ export async function phasePreflight() {
         planText: plan?.text ?? null,
         changed,
         seedShardDir,
+        planId,
+        wtPath,
       });
       if (warning) process.stderr.write(`${warning}\n`);
     } catch {

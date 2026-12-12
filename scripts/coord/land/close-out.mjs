@@ -1140,6 +1140,10 @@ export function recordDeliveryFact(MAIN, planAbs, state, { memberId = null } = {
       body,
       mergeSha: state.deliveryCandidateSha || state.mergeSha,
       memberId,
+      planId: (planAbs
+        .split(/[\\/]/)
+        .pop()
+        .match(/^(\d{3,})/) || [])[1],
     });
     const next = D.blockedByLib.withDeliveryFact(body, fact);
     if (next !== body) writeFileSync(planAbs, next);

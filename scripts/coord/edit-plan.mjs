@@ -632,6 +632,9 @@ export const PROTECTED_STAMP_KEYS = new Set([
   // plan 6860 S9: the epic key decides admission, so a body rewrite must not drop it silently.
   'epic',
   'epicStep',
+  // plan 7915: the two keys the land's delivery fact reads; losing one parks every dependent.
+  'seedWritePhase',
+  'seedZeroSaveReport',
 ]);
 
 function protectedSections(content) {
