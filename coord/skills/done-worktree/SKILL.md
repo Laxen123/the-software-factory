@@ -28,6 +28,11 @@ follow their own project handbook.
    (the project: `seedZeroSaveReport`, `docs/runbooks/plans-authoring.md`, plan 7915). <!-- dangling-ok: the kit does not ship docs/runbooks -->
    Otherwise the close-out records the work as not delivered and parks the plans waiting on it.
    The land prints the advisory record and proceeds. Fix each unmet line, explain it in the session entry, or [carry it forward](references/carry-forwards.md).
+3. Landing rules (the project, `CLAUDE.md` § Plans, specs, landing). Once the acceptance criteria are met and
+   review is recorded, run the land yourself without asking. Finish every phase, settle every open
+   proving or sanity report item with the operator first (fix or explicit disposition) and never split
+   a plan to land. While phases remain, an instruction to "land it" selects the eventual route (local by
+   default, cloud only on the operator's request) unless the operator explicitly directs immediate action. <!-- dangling-ok: the kit does not ship CLAUDE.md -->
 
 ### 2.5. Pre-merge code review (content-gated)
 

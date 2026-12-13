@@ -72,7 +72,7 @@ Apply the Claude-lane doctrine with `codex exec` workers. See [the Sol recipe](r
 
 ### 9. Do the work — and push after every commit
 
-Execute the plan's steps. If it calls for subagent execution, follow the project's execution skill (`superpowers:executing-plans` or `superpowers:subagent-driven-development` where available). Push after every commit on the worktree branch with `git push origin worktree-<slug>`.
+Execute the plan's steps. If it calls for subagent execution, follow the project's executor rules (the project: `CLAUDE.md` § Plans, specs, landing and § Ownership and approvals) and the plan's own `## Execution notes` section where present. Push after every commit on the worktree branch with `git push origin worktree-<slug>`.
 
 ### 10. Write the COMPLETION update on master
 
