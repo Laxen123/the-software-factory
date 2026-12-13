@@ -1,6 +1,8 @@
 # Spec-pass helper
 
-Check the one plan in your brief at the verified `origin/master` SHA. The main session owns the locks, operator questions, stamps and routes. A native Codex child is read-only and returns the proposed body changes to its parent. Use the brief's scope on every host.
+Check the one plan in your brief at the verified `origin/master` SHA. The main session owns the locks, operator questions, stamps and routes. A native Codex plan helper is read-only and returns proposed edits. Use the brief's scope on every host.
+
+An Astra plan helper on Codex can work alone or assign bounded questions to non-Astra subagents under the [Codex runtime](../../codex-runtime.md#optional-research-by-subagents). Choose the questions, models and efforts as the review develops. Check the cited sources yourself at the pinned revision and resolve conflicting claims. A research result is evidence for your review. You own C1 through C5, the Epic check when applicable, acceptance, litmus, the exit test and the final recommendation. If a necessary claim cannot be verified, report the gap and return the review as incomplete.
 
 ## Verify the plan
 
@@ -127,6 +129,6 @@ A one-way door (schema axis, data model or public URL structure), new subsystem,
 
 ## Edit and return
 
-Read the exact raw plan body with `node scripts/plan-store-ref.mjs read <id> --raw > <file>` and keep the printed stderr `baseSha` at read time. Author from those bytes. Pass that SHA to `node scripts/edit-plan.mjs <id> --body <file> --base-sha <sha>`. The pinned plans-ref commit and record blob SHA also work. Do not recapture the base at write time. Write the body to a file without shell expansion of dollar amounts. Stay within your brief's write authorization.
+Read the exact raw plan body with `node scripts/plan-store-ref.mjs read <id> --raw` and keep the printed stderr `baseSha` at read time. Author from those bytes. An authorized writer saves the body to a file without shell expansion of dollar amounts, then passes that SHA to `node scripts/edit-plan.mjs <id> --body <file> --base-sha <sha>`. The pinned plans-ref commit and record blob SHA also work. Do not recapture the base at write time. On Codex the plan helper returns the proposed body and frontmatter edits and the parent performs the write.
 
-Return C1–C5 and the litmus and exit-test lines, the proposed lane and read default, cloud verdict with env or concrete numbered reasons, evidence, spend class, loop, epic keys and Epic check, and proposed route with Blocked-by. Include every operator question with axis and answer recommendation, every visitor or search-engine claim decided in Session decisions, and any newly discovered relation. Give the last lines of the edit result and the base SHA, then stop.
+Return C1–C5 and the litmus and exit-test lines, the proposed lane and read default, cloud verdict with env or concrete numbered reasons, evidence, spend class, loop, epic keys and Epic check, and proposed route with Blocked-by. Include every operator question with axis and answer recommendation, every visitor or search-engine claim decided in Session decisions, and any newly discovered relation. Give the base SHA and, if authorized to write, the last lines of the edit result. On Codex include the acceptance criteria, proposed edits, actual model and effort, thread ID and agent path, plus any research findings and how you checked them.

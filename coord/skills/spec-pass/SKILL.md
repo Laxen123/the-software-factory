@@ -34,12 +34,13 @@ If another session holds the claim, skip all writes and stamps, use no claimed o
 
 **1. Relate the plans.** Read the summary, file list, category, epic keys and Blocked-by line and the open board. Record relatives and whether they share files, a fault, an order dependency, a duplicate or a contradiction. Use `parseFilesThisPlanChanges` in `scripts/coord/plan-file-list.mjs` for shared files. Include every open task of the same epic via `node scripts/epics-view.mjs <slug>`. <!-- dangling-ok: epic view is a project script -->
 
-**2. Dispatch.** For two or more stubs, give each plan its own fresh general-purpose Agent with `model: opus` and `effort: xhigh` explicitly pinned. Use one foreground message, without forks or worktree isolation. Renew the locks immediately before dispatch and record each returned `agentId`. Wait for every helper. Keep related plans in separate briefs.
-Changing a helper model or effort pin is the operator’s call. No helper runs on Fable. A native Codex pass gives every plan, including one stub, a fresh read-only Sol xhigh helper following [Codex runtime](../codex-runtime.md#spec-pass-helpers). The parent alone writes.
+**2. Dispatch.** On Claude, for two or more stubs, give each plan its own fresh general-purpose Agent with `model: opus` and `effort: xhigh` explicitly pinned. Use one foreground message, without forks or worktree isolation. Renew the locks immediately before dispatch and record each returned `agentId`. Wait for every helper. Keep related plans in separate briefs.
+On Claude, changing a helper model or effort pin is the operator’s call. No helper runs on Fable.
+A native Codex pass, including one started by board-pass, defaults to an Astra orchestrator and a fresh `gpt-6.3-astra` xhigh helper for every plan, including one stub. Each Astra plan helper can delegate bounded read-only research to eligible non-Astra subagents. The parent owns all writes. Use the Codex brief changes below and [Codex runtime](../codex-runtime.md#spec-pass-helpers).
 Other sessions unable to dispatch Opus xhigh take one stub inline under their runtime (see [Grok runtime](../grok-runtime.md)) and leave the others as stubs. Keep the model and effort pins when dispatching.
-**For one stub without a helper, read both this skill and [the helper reference](references/helper.md), then do steps 1 to 4 yourself.**
+**Where the host's runtime permits one stub without a helper, read both this skill and [the helper reference](references/helper.md), then do steps 1 to 4 yourself.**
 
-**The helper's brief.** Fill in the placeholders and keep the fixed lines for the dispatch guard.
+**The helper's brief.** Fill in the placeholders and keep the fixed goal, Plan and Lock lines for the dispatch guard. Use the template as written on Claude.
 
 ```
 ## SCOPE - DO NOT EXCEED
@@ -69,6 +70,13 @@ Return, and then stop:
 - any relation to another plan that this brief did not name;
 - whether your edit-plan write succeeded (the command's last lines), and the base sha you used.
 ```
+
+**Native Codex brief.** Keep the fixed goal, Plan and Lock lines. Apply these replacements to the template.
+
+- Replace point 2 and its continuation lines with read-only scope and permission to propose body and frontmatter edits.
+- Keep point 3's prohibitions and explicitly forbid claiming a plan or writing files. For a reviewer verified as Astra, replace the ban on starting helpers with permission to assign bounded read-only research to eligible non-Astra subagents under the [Codex runtime](../codex-runtime.md#spec-pass-helpers).
+- Replace the corrected-body write instruction with a request for proposed body changes and the verdict. Keep the verdict checklist and replace the last return bullet with the captured base SHA, proposed edits, reviewer's thread ID and agent path.
+- For a relay, require the same helper to resume the review after the parent returns the evidence.
 
 **3. Collect results.** A helper returns and stops. Undo any stray writes outside its scope. A helper with an incomplete result or a failed start or run leaves its plan a stub.
 

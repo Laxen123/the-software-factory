@@ -7,7 +7,7 @@
 //   node scripts/stamp-exec-model.mjs <id|basename> <claude|sol> \
 //        [--spec-review <sha|exempt-mechanical> [--cost-agent <agentId>] [--lock-run <run>]] [--dry]
 //   A native Codex spec-pass helper (plan 6822) replaces --cost-agent with
-//        --provenance "gpt-6.2-sol/xhigh" --codex-child <thread id> --codex-agent-path <path>
+//        --provenance "gpt-6.3-astra/xhigh" --codex-child <thread id> --codex-agent-path <path>
 //   e.g.  node scripts/stamp-exec-model.mjs 1209 claude
 //         node scripts/stamp-exec-model.mjs 1209-FABLE-Other-foo.md claude
 //         node scripts/stamp-exec-model.mjs 1298 claude --spec-review a1b2c3d

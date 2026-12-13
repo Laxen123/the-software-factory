@@ -330,11 +330,12 @@ export function specCostFrontmatterValue(usage) {
 
 // --- plan 6822: a native Codex spec-pass helper's review identity and cost --------------
 //
-// A Codex spec pass gives each plan a fresh `gpt-6.2-sol` helper at xhigh effort. Its work is
-// recorded in that child's own rollout, `${CODEX_HOME ?? ~/.codex}/sessions/**/rollout-*-<child
-// thread id>.jsonl`, found by the exact thread id (rolloutForThread), never by recency. This path
-// is SEPARATE from resolveSpecPassCost: a missing Codex record never falls back to a Claude
-// transcript or to the parent's own usage.
+// A Codex spec pass defaults to a fresh `gpt-6.3-astra` helper per plan at xhigh effort (plan 7939).
+// The resolver verifies the actual plan helper's model and effort, including approved overrides.
+// The review is recorded in that child's own rollout at
+// `${CODEX_HOME ?? ~/.codex}/sessions/**/rollout-*-<child thread id>.jsonl`. rolloutForThread
+// finds it by exact thread id. This path is separate from resolveSpecPassCost. A missing Codex
+// record never falls back to a Claude transcript or the parent's usage.
 //
 // Identity (all must hold, or the review is INCOMPLETE and the caller stamps nothing):
 //   - a `session_meta` record whose payload.id is the child thread id;

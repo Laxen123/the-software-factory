@@ -1,6 +1,6 @@
 ---
 name: board-pass
-description: 'Use when the operator asks for a board pass, a plan-board review/sweep, "/board-pass", or a periodic look at all open plans. Heavy-model only (Fable/Opus) — TWO-PHASE: Phase 1 sweeps pending-approval/ + the whole board, chains spec-pass (batch mode) + a batch/fold sweep + a waiting-lane audit into ONE ranked report; Phase 2, on the operator''s per-item "go" between phases, executes the approved folds/promotions/stamps/routes IN-SKILL, reusing Phase 1''s analysis. Stamps and objectively-met promotions are pre-authorized in Phase 1; everything else is a Phase-1 proposal that only runs once approved. Never executes plan WORK — only board curation.'
+description: 'Use for /board-pass or a review of open plans. Use Fable or Opus on Claude and the host runtime elsewhere. Codex spec passes use Astra by default. Phase 1 runs spec-pass and ranks batch, fold and waiting-lane findings. It applies pre-authorized stamps, promotions with proven conditions, fog graduations and batch changes. Phase 2 acts on remaining proposals after item-by-item operator approval. Board curation only.'
 ---
 
 # board-pass — the periodic heavy-model pass over the whole plan board
@@ -11,6 +11,8 @@ The returned snapshot owns current lifecycle/body and board state; the familiar
 plan folders and board file are rendered views. Never substitute their tracked or
 on-disk copies after an authority fault. Explicit historical Git/source evidence
 keeps its specified commit. Continue using the existing writer commands for edits.
+
+For native Codex, follow the [Codex runtime](../codex-runtime.md#spec-pass-helpers).
 
 One command, two phases, one report, one execute pass. Phase 1 is the unchanged sweep-and-propose
 product; Phase 2 is new (plan 1373 D1) — it collapses the old "board-pass proposes, then a SEPARATE
@@ -100,15 +102,17 @@ without a judgment call on a correctness-critical surface?): write `## Execution
 execute immediately in Phase 1 (a stamp is a verdict, not a mutation the operator needs to bless).
 
 **Sweep mechanics — one helper per plan (plan 6486).** The stubs of a board pass go through the
-spec-pass skill's own rule: `coord/skills/spec-pass/SKILL.md` § Before step 1. With two or more
+spec-pass skill's own rule: `coord/skills/spec-pass/SKILL.md` § Before step 1. On Claude, with two or more
 stubs the main session relates them first, gives every plan its own helper (Opus, xhigh effort,
 both pinned on the dispatch; operator ruling 2026-11-21), and reconciles the returns before it
 stamps and routes. The helper judges each plan and the main session reconciles them, so the older
 rule here (one read-only Sonnet verifier per stub at four or more, with the heavy model making
 every verdict itself) is retired; there is one fan-out rule and it lives in the spec-pass skill.
-A native Codex board pass follows that skill's Codex rule (each plan, one stub included, gets a
-fresh `gpt-6.2-sol` helper at xhigh effort), whose host-specific invocation is
-`coord/skills/codex-runtime.md` § Spec-pass helpers (plan 6822).
+A spec pass in either phase of a native Codex board pass follows the
+[Codex spec-pass procedure](../codex-runtime.md#spec-pass-helpers).
+By default an Astra orchestrator starts one fresh `gpt-6.3-astra` xhigh helper
+per plan, including a one-stub pass. Each Astra helper may delegate read-only research to
+eligible non-Astra subagents. The orchestrator owns the locks, reconciliation and writes (plan 7939).
 
 **Operator in-session → ask mid-sweep, never defer the question.** Sweep momentum is not a reason to
 skip spec-pass step 3b: when a plan's front-loadable call needs OPERATOR judgment and the operator is
@@ -374,7 +378,8 @@ to waiting-trip") — Phase 2 carries out exactly those approved items, reusing 
   backstop as Phase 1's waiting-lane audit either way: a promotion landing in `ready/` without a
   `cloudExec` stamp gets one now (spec-pass step 4 rubric) — via the combined form above, or the
   standalone `stamp-cloud-exec.mjs <id> true|false [--env …] --reason "…"` when the promotion needs no
-  fresh exec-model/spec-review stamp.
+  fresh exec-model/spec-review stamp. For a fresh review, supply the
+  [applicable review provenance](../spec-pass/references/verdict.md#provenance).
 - **Approved `waiting-operator` routes / closes** — apply the operator's pick from the decision digest:
   `move-plan` to the chosen lane (or the combined form's `--move waiting-operator --unblock
 <manual|decision>` when a stamp is landing in the same breath), or archive with the drafted "not doing
@@ -387,6 +392,7 @@ to waiting-trip") — Phase 2 carries out exactly those approved items, reusing 
 - **Remaining stamps** — call spec-pass's stamp authority (frontmatter `stage`/`execModel`/`specReview`,
   and — since plan 3973 (T2) — `cloudExec`/`cloudEnv` and a lane move in the SAME commit via
   `stamp-exec-model.mjs`'s combined form above) for anything the operator wants re-verdicted on the spot.
+  Supply the [applicable review provenance](../spec-pass/references/verdict.md#provenance).
 
 **What Phase 2 never does:** run a `batch-train` (a batch folder is auto-approved at proposal — already
 runnable for the operator or the drain to claim separately; board-pass curates the batch, it does not
@@ -399,8 +405,9 @@ the next pass's report).
 
 ## Rules
 
-- Heavy model only (Fable/Opus) — never run on the drain/executor model; never from a worktree
-  (plan-body edits and moves are master-side coord ops via the coord tools, in both phases).
+- Use Fable or Opus on Claude and the applicable runtime on other hosts. Keep board curation off the
+  drain/executor model. Never run from a worktree. Use the coord tools for plan-body edits and moves
+  in both phases.
 - Phase 1 pre-authorized without asking: spec-pass stamps, promotions whose gate is **objectively met**
   (blocker archived, date passed, condition demonstrably fired), fog-sweep graduations (minting stubs
   from graduated fog patches + clearing them, step 2b), reconciling the batch folders +
