@@ -140,6 +140,8 @@ re-having the same conversation. Writing the decision down immediately, rather t
 some later cleanup pass, is what turns a moment's agreement into something the rest of the system
 can actually rely on.
 
+**Let the tool supply the command form it can determine.** When the repository knows the correct form of a command, have the tool produce it consistently (operator decision 2026-09-12, plan 3969).
+
 **Prefer minimum technical debt: fix the structural cause, not the local symptom, when the two
 differ.** A quick patch that makes one instance of a problem go away while leaving the mechanism
 that produced it intact is often the faster fix in the moment and the more expensive one overall,

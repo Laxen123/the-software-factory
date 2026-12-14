@@ -637,8 +637,8 @@ any question whose axis looks wrong (to `## Session decisions`, or to the correc
 human is asked something they did not need to answer, interviews the rest, records the answers as
 `## Operator rulings`, folds durable defaults into the owning docs, and routes each item out. A
 recorded answer MOVES its question to the rulings section (preferred), or stays behind for the
-record marked with the literal token. `move-plan <id> ready` out of the grill lane is refused until
-the rulings exist.
+record marked with the literal token. Entry to `ready/` from any lane is refused if the body has
+nonempty `## Grill questions` and no `## Operator rulings` (2026-07-18, plan 2034).
 
 **Which lane: route by what the human's reply looks like.** A go/no-go or timing call on an
 already-specified action goes to `waiting-operator/`, with an `unblock: decision` marker and a

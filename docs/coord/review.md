@@ -137,6 +137,8 @@ and the provenance record above are for.
 
 ## Findings as data
 
+A wrong or missing warning or log line is advisory and does not by itself block landing (2026-10-25, plan 5200 review).
+
 Every finding a review surfaces gets an explicit **disposition** — never left implicitly "noted" and
 forgotten:
 
@@ -473,6 +475,8 @@ reviewable path makes the record stale, and the review must run again for the de
 repin step and no rule that carries a record from one commit to another for code review any more.
 Do not look for one.
 
+Each call to `rangePatchIdOnce` keeps its own cached result. A failed patch-id lookup is never shared with another call (operator decision 2026-08-03, plan 2743).
+
 **A re-run at the same key merges, it never drops (plan 5779 Group B).** When any runner or self-attested tier
 writes at the key the stored record already has (including `empty`, a change with no reviewable
 path, because FINDINGS_OPEN reads that record too), every stored finding the new round did not
@@ -606,6 +610,8 @@ Evidence basis: `output/reports/gpt56terra-finder-bakeoff-2026-07-30/verdict.md`
 **Angle roster.** Read `FINDERS` and `FINDER_ANGLE_MODELS` in the [review runner](../../scripts/coord/gpt-review.mjs) (`MODEL_LUNA`, `MODEL_SOL`, `FINDERS`, `FINDER_ANGLE_MODELS`, `DEFAULT_CONCURRENCY`). Shared correctness, cleanup and data-grounding prompts retain their independent review mandates.
 
 Test-cost findings are advisory and never block a land. The angle flags expensive tests and recommends DROP, FOLD, SPEED UP or NO NEW TEST. It cites measured runtime facts when available. Verifiers judge whether the cheaper form tests the same behavior. The runner forces `blocksLand: false` after adjudication. CONFIRMED and PLAUSIBLE findings initially clear as `deferred-by-tag`; round end publishes them as lines in `docs/handoff/infra-debt.md` and records their `wontfix` ledger pointers. UNVERIFIED test-cost findings appear only in the summary, outside `findings.json`. The summary has a separate test-cost section. Stats carry `testCost: { findings, secondsFlagged, unverified }`. Disposition an acted-on finding as `--fixed` so later rounds do not re-flag the deletion.
+
+When reducing test run time, preserve coverage for silent, costly failures such as bad data writes, lost work and wrong values on the site. Tests for failures that are obvious and cheap to spot may use thinner coverage (operator decision 2026-09-29, plan 4391).
 
 **Grounding angle route (plans 4798 and 4809).** Current routing comes from `FINDER_ANGLE_MODELS` in the [review runner](../../scripts/coord/gpt-review.mjs) (`MODEL_LUNA`, `MODEL_SOL`, `FINDERS`, `FINDER_ANGLE_MODELS`, `DEFAULT_CONCURRENCY`). `GPT_REVIEW_ANGLE_ROUTE=0` or `--no-angle-route` restores the legacy route and arm. The route never stacks with the arm. `--no-claude-arm` still disables the arm in the opt-out lane. It changes nothing while routing is on.
 

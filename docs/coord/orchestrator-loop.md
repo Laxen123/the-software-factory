@@ -95,6 +95,7 @@ It prints one JSON decision and never mutates anything. It reads the usage meter
 - `decision: "stop"` (`five_hour_hardstop`) → go to Step 6.
 
 Current thresholds are [orchestrator-budget.mjs](../../scripts/coord/orchestrator-budget.mjs) `DEFAULTS` or the command output. Follow the dispatch/hold/stop verdict.
+The operator set the pacer's dispatch ceiling to keep 25 percent of the five-hour window in reserve, so local drains hold at 75 percent used, the same reserve as the cloud usage gate. The two constants stay separate knobs and should not be merged (operator decision 2026-07-25, plan 2412).
 
 Override flags: `--dispatch-ceiling`, `--hard-stop`, `--seven-day-ceiling`. Keep at most about three
 workers in flight. The reserve, not a fixed worker count, is the real throttle — the pacer holds you

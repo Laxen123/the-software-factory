@@ -55,6 +55,8 @@ tool rather than the raw underlying command: the tool claims the work item and c
 atomic step, and a bare invocation of the underlying command is flagged precisely because it cannot
 make that same guarantee.
 
+After `cut-worktree.mjs --adopt` safely moves a source branch to the standard branch for the plan, it may retire the source only if both belong to that same plan. A source from another plan or without a plan ID stays on origin (2026-11-16, plan 6307).
+
 An **ownership guard** enforces the "one writer" rule at the tool layer rather than only in process:
 the first agent to write into a freshly cut tree is recorded as its owner, and a later write attempt
 by a _different_ agent identity into the same tree is denied outright, not merely discouraged. This
