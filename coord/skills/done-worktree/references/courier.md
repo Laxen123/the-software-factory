@@ -37,7 +37,7 @@ Your task ends when the spine process exits and the JSON is returned. One spine 
 ` })
 ```
 
-`runner` is the helper for run-and-report jobs: Bash, Read and Grep only. A project or a session whose Agent tool does not list `runner` dispatches `general-purpose` with the same prompt.
+`runner` is the helper for run-and-report jobs: Bash, Read and Grep only. Where the Agent tool does not list `runner`, start a fresh session in the repo so its helper definitions load, or dispatch another listed type you have checked excludes the page-publishing tools and holds the tools this job needs, with the same model pin; `general-purpose` only in a project without helper definitions whose own session holds no page-publishing tool (a helper inherits its parent's connectors). Never leave the type out: that starts the unrestricted default helper. Otherwise the orchestrator runs the spine inline.
 
 Keep the positive task contract. A list of prohibited destructive commands can itself trigger the permission classifier.
 

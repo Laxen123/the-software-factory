@@ -1,6 +1,6 @@
 # Web verifier subagent prompt template
 
-The orchestrator substitutes `{{FINDING_JSON}}` and `{{RUN_DIR}}` before dispatch. Send the result as the `prompt` argument to the `Agent` tool with `subagent_type: general-purpose`, `model: sonnet`, and ensure the agent has access to `mcp__plugin_playwright_playwright__*` tools.
+The orchestrator substitutes `{{FINDING_JSON}}` and `{{RUN_DIR}}` before dispatch. Send the result as the `prompt` argument to the `Agent` tool with `subagent_type: builder` (the helper without the page-publishing tools; never leave the type out), `model: sonnet`. A `builder` keeps the session's browser connectors as deferred tools; check that a Playwright MCP server is connected before dispatch.
 
 ---
 
@@ -16,11 +16,11 @@ Think carefully and reason at high effort before responding.
 
 ## Protocol
 
-1. **Open a fresh Playwright session.** Use `mcp__plugin_playwright_playwright__browser_navigate` to load `repro_check.input`. Do NOT trust prior browser state.
-2. **Resize to the specified viewport** (`repro_check.viewport`, default `375x812`) via `mcp__plugin_playwright_playwright__browser_resize`.
+1. **Open a fresh Playwright session.** Load the connected Playwright MCP server's tools with ToolSearch (they are deferred; their names end in `browser_navigate`, `browser_resize`, `browser_take_screenshot` and so on), then use its `browser_navigate` to load `repro_check.input`. Do NOT trust prior browser state.
+2. **Resize to the specified viewport** (`repro_check.viewport`, default `375x812`) via its `browser_resize`.
 3. **Dismiss cookie consent if present.** Many sites hide body content behind an "accept all" button (for example `Godkänn alla` on Swedish sites). Click it. Note this step in your evidence.
 4. **Wait for the page to settle.** Use `browser_wait_for` with a marker selector OR network-idle. NEVER assert against a half-rendered DOM — see CLAUDE.md's Playwright wait-discipline rule.
-5. **Capture a screenshot** to `{{RUN_DIR}}/screenshots/<finding_id>.png` via `mcp__plugin_playwright_playwright__browser_take_screenshot`.
+5. **Capture a screenshot** to `{{RUN_DIR}}/screenshots/<finding_id>.png` via its `browser_take_screenshot`.
 6. **Execute the `repro_check`:**
    - `playwright_dom` → `browser_evaluate` with a JS snippet that queries `selector` and tests `expected`. Capture the actual result.
    - `playwright_a11y` → `browser_snapshot` (accessibility tree) and inspect for the claimed property.

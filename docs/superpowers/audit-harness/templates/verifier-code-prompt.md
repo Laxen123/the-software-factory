@@ -1,6 +1,6 @@
 # Code / doc verifier subagent prompt template
 
-For findings whose `repro_check.type` is `file_grep`, `file_read`, or `command`. Substitute `{{FINDING_JSON}}` and `{{RUN_DIR}}`. Send as the `prompt` to `Agent` with `subagent_type: general-purpose`, `model: sonnet`. The agent needs Read / Grep / Bash only — no Playwright.
+For findings whose `repro_check.type` is `file_grep`, `file_read`, or `command`. Substitute `{{FINDING_JSON}}` and `{{RUN_DIR}}`. Send as the `prompt` to `Agent` with `subagent_type: builder` (the helper without the page-publishing tools; never leave the type out), `model: sonnet`. The agent needs Read / Grep / Bash only — no Playwright.
 
 ---
 

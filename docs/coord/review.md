@@ -680,6 +680,8 @@ Argument shape: `<level> [target]`
 
 ### What to do
 
+Start the workflow only from a session whose own tool list holds no page-publishing tool, such as a headless `claude -p` session in the worktree: a Workflow stage takes no helper type and inherits its parent session's tools, and no dispatched helper may carry the page-publishing tools. An interactive session that holds them does not start it directly.
+
 1. Invoke the **Workflow** tool to run `.claude/workflows/claude-review.js` with `args` set to the invocation arguments string, unchanged (e.g. `"high"`, `"xhigh 1042"`, `"high only review .claude/**"`). Prefer `name: "claude-review"`; if the runtime cannot resolve the workflow by name (the backing file is `.js`, while the other workflows in this repo are `.mjs`, so name-discovery may not index it), fall back to `scriptPath` with the absolute path to `.claude/workflows/claude-review.js` in the current checkout. This command's instruction to call Workflow IS the opt-in — you do not need to ask first.
 2. The workflow runs in the background and returns a structured result: `{ level, target, summary, findings[], refuted[], stats }`. Each finding has `file`, `line`, `summary`, `failure_scenario`, `verdict` (CONFIRMED / PLAUSIBLE).
 3. Present the result like a `/code-review` report: lead with the one-line summary, then list findings most-severe first with `file:line`, the verdict, and the failure scenario. Note the `stats` line (finders / candidates / verifier agents / `escalated` = how many Opus adjudicator agents ran, i.e. distinct refuted locations / reported) so the cost/coverage is visible. If `findings` is empty, say so plainly.

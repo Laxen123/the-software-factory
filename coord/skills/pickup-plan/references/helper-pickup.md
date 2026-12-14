@@ -4,7 +4,8 @@ Read this when an Opus orchestrator is delegating the mechanical pickup through 
 
 The orchestrator runs FIRST ACTION before dispatch. If the ID is unknown, identify it first.
 Use a Sonnet writing helper at Medium effort. Pin the model explicitly. Use the `builder` agent type
-when listed, otherwise `general-purpose`. Keep short plans (roughly fewer than 15 turns) inline.
+(`subagent_type: "builder"`). Where the Agent tool does not list `builder`, start a fresh session in the repo so its helper definitions load, or dispatch another listed type you have checked excludes the page-publishing tools and holds the tools this job needs, with the same model pin; `general-purpose` only in a project without helper definitions whose own session holds no page-publishing tool (a helper inherits its parent's connectors). Never leave the type out: that starts the unrestricted default helper. Otherwise run the pickup inline.
+Keep short plans (roughly fewer than 15 turns) inline.
 A Sonnet or Haiku orchestrator runs pickup inline.
 
 Give the helper the plan name or ID, host, and any known session number. Use this brief:
