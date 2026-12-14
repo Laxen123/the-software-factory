@@ -186,7 +186,7 @@ Read `docs/superpowers/audit-harness/templates/reviewer-prompt.md`. For each `i`
 
 Send a **single message with N parallel `Agent` tool calls** (parallelism is critical — N sequential calls multiplies wall time):
 
-- `subagent_type: builder` (the helper without the page-publishing tools). Where the Agent tool does not list `builder`, start a fresh session in the repo so its helper definitions load, or use another listed type you have checked excludes the page-publishing tools and holds the tools a reviewer needs, with the same model; `general-purpose` only in a project without helper definitions whose own session holds no page-publishing tool. Never leave the type out. Otherwise the audit does not run
+- `subagent_type: builder` (the helper without the publishing tools, the Artifact and Claude Docs families). Where the Agent tool does not list `builder`, start a fresh session in the repo so its helper definitions load, or use another listed type you have checked excludes both families and holds the tools a reviewer needs, with the same model (never `Explore` or `Plan`, which keep the Claude Docs tools); `general-purpose` only in a project without helper definitions whose own session's tool list shows neither family. Never leave the type out. Otherwise the audit does not run
 - `model: sonnet` (or as overridden)
 - `description: "Audit reviewer <i> of <N> on <target>"`
 - `prompt`: the substituted template
@@ -229,7 +229,7 @@ Pick the verifier template based on `repro_check.type`:
 
 For each finding, substitute `{{FINDING_JSON}}` (the full finding JSON) and `{{RUN_DIR}}` (e.g., `docs/superpowers/audits/<run-slug>`).
 
-Dispatch in batches of 4 parallel `Agent` calls. Every verifier is a `builder` (`subagent_type: builder`): it keeps the session's browser connectors as deferred tools, so web verifiers reach Playwright, and it carries no page-publishing tool. Code verifiers use the same type. Model: as configured.
+Dispatch in batches of 4 parallel `Agent` calls. Every verifier is a `builder` (`subagent_type: builder`): it keeps the session's browser connectors as deferred tools, so web verifiers reach Playwright, and it carries no publishing tool of either family. Code verifiers use the same type. Model: as configured.
 
 For each verifier, expect a single JSON object response. Append to `docs/superpowers/audits/<run-slug>/verdicts.jsonl`. If the verifier returns invalid JSON or errors, record a synthetic verdict `{finding_id: <id>, verdict: "ambiguous", reason: "verifier failed to return parseable verdict: <error>"}`.
 

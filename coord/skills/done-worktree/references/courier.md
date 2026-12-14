@@ -37,7 +37,7 @@ Your task ends when the spine process exits and the JSON is returned. One spine 
 ` })
 ```
 
-`runner` is the helper for run-and-report jobs: Bash, Read and Grep only. Where the Agent tool does not list `runner`, start a fresh session in the repo so its helper definitions load, or dispatch another listed type you have checked excludes the page-publishing tools and holds the tools this job needs, with the same model pin; `general-purpose` only in a project without helper definitions whose own session holds no page-publishing tool (a helper inherits its parent's connectors). Never leave the type out: that starts the unrestricted default helper. Otherwise the orchestrator runs the spine inline.
+`runner` is the helper for run-and-report jobs: Bash, Read and Grep only. Where the Agent tool does not list `runner`, start a fresh session in the repo so its helper definitions load, or dispatch another listed type you have checked excludes both publishing families (`mcp__claude-artifacts__*` and `mcp__claude_ai_Claude_Docs__*`) and holds the tools this job needs, with the same model pin; never `Explore` or `Plan`, which keep the Claude Docs tools; `general-purpose` only in a project without helper definitions whose own session's tool list shows neither family (a helper inherits its parent's connectors, and a plain headless `claude -p` session holds the Claude Docs tools). Never leave the type out: that starts the unrestricted default helper. Otherwise the orchestrator runs the spine inline.
 
 Keep the positive task contract. A list of prohibited destructive commands can itself trigger the permission classifier.
 

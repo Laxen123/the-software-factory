@@ -1,6 +1,6 @@
 # Reviewer subagent prompt template
 
-The orchestrator substitutes `{{TARGET}}`, `{{TARGET_TYPE}}`, `{{CATEGORIES}}`, `{{REVIEWER_INDEX}}`, and `{{N_REVIEWERS}}` before dispatch. Send the result as the `prompt` argument to the `Agent` tool with `subagent_type: builder` (the helper without the page-publishing tools; never leave the type out), `model: sonnet`.
+The orchestrator substitutes `{{TARGET}}`, `{{TARGET_TYPE}}`, `{{CATEGORIES}}`, `{{REVIEWER_INDEX}}`, and `{{N_REVIEWERS}}` before dispatch. Send the result as the `prompt` argument to the `Agent` tool with `subagent_type: builder` (the helper without the publishing tools, the Artifact and Claude Docs families; never leave the type out), `model: sonnet`.
 
 ---
 

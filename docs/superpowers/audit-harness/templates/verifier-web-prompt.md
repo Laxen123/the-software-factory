@@ -1,6 +1,6 @@
 # Web verifier subagent prompt template
 
-The orchestrator substitutes `{{FINDING_JSON}}` and `{{RUN_DIR}}` before dispatch. Send the result as the `prompt` argument to the `Agent` tool with `subagent_type: builder` (the helper without the page-publishing tools; never leave the type out), `model: sonnet`. A `builder` keeps the session's browser connectors as deferred tools; check that a Playwright MCP server is connected before dispatch.
+The orchestrator substitutes `{{FINDING_JSON}}` and `{{RUN_DIR}}` before dispatch. Send the result as the `prompt` argument to the `Agent` tool with `subagent_type: builder` (the helper without the publishing tools, the Artifact and Claude Docs families; never leave the type out), `model: sonnet`. A `builder` keeps the session's browser connectors as deferred tools; check that a Playwright MCP server is connected before dispatch.
 
 ---
 
