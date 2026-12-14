@@ -63,6 +63,7 @@ function buildFixtureKit(baseDir) {
   write(kitRoot, '.gitignore', 'node_modules/\n.scratch/\n.claude/worktrees/\n.drain-status/\n');
   write(kitRoot, '.prettierignore', 'node_modules/\n.husky/\npnpm-lock.yaml\n');
   write(kitRoot, 'drain.env.example', 'GIT_PUSH_TOKEN=\n');
+  write(kitRoot, 'scripts/windows-job-interop.cs', '// windows helper\n');
   write(kitRoot, 'wiki/index.md', '# Index\n');
   write(kitRoot, 'wiki/hot.md', '# Hot\n');
   write(kitRoot, 'wiki/log.md', '# Log\n');
@@ -215,6 +216,12 @@ test('coord-init: (a) fresh target — everything created, hooks + allow merged'
   assert.ok(created.has('.prettierignore'));
   // plan 4491: the cloud-env key-names template rides SINGLE_FILES; a real drain.env never ships
   assert.ok(created.has('drain.env.example'));
+  // plan 8039: the Windows job helper ships and is copied to the same path as the wrapper
+  assert.ok(created.has('scripts/windows-job-interop.cs'));
+  assert.equal(
+    readFileSync(join(target, 'scripts/windows-job-interop.cs'), 'utf8'),
+    '// windows helper\n',
+  );
   assert.ok(!created.has('drain.env'));
   assert.ok(created.has('wiki/index.md'));
   assert.ok(created.has('wiki/hot.md'));

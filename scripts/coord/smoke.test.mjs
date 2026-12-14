@@ -14,13 +14,13 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync as fsMkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync as fsMkdtempSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
-import { runSteps } from './smoke.mjs';
+import { commandExcerpt, runSteps, smokeChildEnv } from './smoke.mjs';
 
 const mkdtempSync = trackedMkdtempSync({ _mkdtempSync: fsMkdtempSync });
 
@@ -135,4 +135,119 @@ test('CLI: --kit <fake> --no-install --json against a stub coord-init -> BLOCKED
   assert.deepEqual(out.records, [
     { step: 'mint', ok: false, exitCode: null, note: 'command not shipped: next-plan-id' },
   ]);
+});
+
+// ── plan 8039: --no-install prettier probe and plans-ref chatter filter ───────────────────────
+
+// A stub coord-init that ships a mint command (so the smoke does not stop as "not shipped") and
+// optionally a demo-local prettier package. `mintBody` is the source of scripts/next-plan-id.mjs.
+function writeShippingStub(kitDir, { mintBody, withPrettier = false, withFormatWorker = false }) {
+  const initPath = join(kitDir, 'scripts', 'coord', 'coord-init.mjs');
+  mkdirSync(join(kitDir, 'scripts', 'coord'), { recursive: true });
+  writeFileSync(
+    initPath,
+    [
+      "import { mkdirSync, writeFileSync } from 'node:fs';",
+      "import { join } from 'node:path';",
+      "const target = process.argv[process.argv.indexOf('--target') + 1];",
+      "mkdirSync(join(target, 'scripts'), { recursive: true });",
+      `writeFileSync(join(target, 'scripts', 'next-plan-id.mjs'), ${JSON.stringify(mintBody)});`,
+      withFormatWorker
+        ? "mkdirSync(join(target, 'scripts', 'coord'), { recursive: true });" +
+          "writeFileSync(join(target, 'scripts', 'coord', 'format-transform.mjs'), '');"
+        : '',
+      withPrettier
+        ? "mkdirSync(join(target, 'node_modules', 'prettier'), { recursive: true });" +
+          'writeFileSync(join(target, \'node_modules\', \'prettier\', \'package.json\'), \'{"name":"prettier","main":"index.js"}\');' +
+          "writeFileSync(join(target, 'node_modules', 'prettier', 'index.js'), 'module.exports = {};');" +
+          "writeFileSync(join(target, '.gitignore'), 'node_modules/\\n');"
+        : '',
+      '',
+    ].join('\n'),
+  );
+}
+
+function runSmoke(kitDir, extra = []) {
+  return spawnSync(process.execPath, [SMOKE_MJS, '--kit', kitDir, ...extra], {
+    encoding: 'utf8',
+    timeout: 120_000,
+    // A globally installed prettier (NODE_PATH) would satisfy the probe and hide the case.
+    env: { ...process.env, NODE_PATH: '' },
+  });
+}
+
+test('CLI: --no-install with a shipped mint but no prettier -> exit 2, one actionable line, no mint attempt', () => {
+  const kitDir = mkdtempSync(join(tmpdir(), 'coord-kit-smoke-fixture-'));
+  const marker = join(kitDir, 'mint-ran');
+  writeShippingStub(kitDir, {
+    withFormatWorker: true,
+    mintBody: `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'x');\n`,
+  });
+  const res = runSmoke(kitDir, ['--no-install', '--json']);
+  assert.equal(res.status, 2, res.stderr);
+  const lines = res.stderr.trim().split('\n');
+  assert.equal(lines.length, 1, res.stderr);
+  assert.match(lines[0], /prettier/i);
+  assert.match(lines[0], /without --no-install/);
+  assert.equal(res.stdout.trim(), '');
+  assert.equal(existsSync(marker), false);
+});
+
+test('CLI: --no-install with a shipped mint but no format worker skips the prettier probe', () => {
+  const kitDir = mkdtempSync(join(tmpdir(), 'coord-kit-smoke-fixture-'));
+  const marker = join(kitDir, 'mint-ran');
+  writeShippingStub(kitDir, {
+    mintBody: `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'x');\n`,
+  });
+  const res = runSmoke(kitDir, ['--no-install', '--json']);
+  assert.notEqual(res.status, 2, res.stderr);
+  assert.doesNotMatch(res.stderr, /prettier/i);
+  assert.equal(existsSync(marker), true, 'smoke ran its normal steps, so mint was attempted');
+});
+
+test('smokeChildEnv: child steps run under the C locale so git text is untranslated', () => {
+  const saved = { LC_ALL: process.env.LC_ALL, LANGUAGE: process.env.LANGUAGE };
+  process.env.LC_ALL = 'sv_SE.UTF-8';
+  process.env.LANGUAGE = 'sv';
+  try {
+    const env = smokeChildEnv();
+    assert.equal(env.LC_ALL, 'C');
+    assert.equal(env.LANGUAGE, 'C');
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('CLI: a failing shipped step keeps its real error within 500 chars despite plans-ref noise and a long stack', () => {
+  const kitDir = mkdtempSync(join(tmpdir(), 'coord-kit-smoke-fixture-'));
+  writeShippingStub(kitDir, {
+    withPrettier: true,
+    mintBody: [
+      'const noise = "fatal: couldn\'t find remote ref refs/heads/coord/plans\\n".repeat(40);',
+      "const stack = Array.from({ length: 200 }, (_, i) => `    at frame${i} (file.mjs:${i}:1)`).join('\\n');",
+      "process.stderr.write(noise + 'Error: real mint failure: prettier-free fixture\\n' + stack + '\\n');",
+      'process.exit(1);',
+      '',
+    ].join('\n'),
+  });
+  const res = runSmoke(kitDir, ['--no-install', '--json']);
+  assert.equal(res.status, 1, res.stderr);
+  const out = JSON.parse(res.stdout.trim().split('\n').pop());
+  const note = out.records.at(-1).note;
+  assert.equal(out.records.at(-1).step, 'mint');
+  assert.ok(note.length <= 500, String(note.length));
+  assert.match(note, /Error: real mint failure/);
+  assert.doesNotMatch(note, /couldn't find remote ref/);
+});
+
+test('commandExcerpt: filters only first-use missing plans-ref lines; keeps the original when nothing else remains', () => {
+  const noise = "fatal: couldn't find remote ref refs/heads/coord/plans";
+  assert.equal(commandExcerpt(`${noise}\nError: boom\n${noise}`), 'Error: boom');
+  assert.equal(commandExcerpt(`${noise}\n${noise}`), `${noise} ${noise}`);
+  assert.equal(commandExcerpt('fatal: other git failure'), 'fatal: other git failure');
+  assert.equal(commandExcerpt(`${'x'.repeat(900)}`).length, 500);
+  assert.equal(commandExcerpt(''), '');
 });

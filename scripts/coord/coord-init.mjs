@@ -113,6 +113,7 @@ const RECURSIVE_DIR_CATEGORIES = [
 export const SINGLE_FILES = [
   'docs/superpowers/AUDIT-RUNBOOK.md',
   'scripts/prepush-job-wrapper.ps1',
+  'scripts/windows-job-interop.cs',
   'drain.env.example',
   'scripts/project/root-entry-allowlist.json',
   'scripts/jsconfig.json',

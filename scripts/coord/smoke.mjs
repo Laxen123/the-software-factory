@@ -15,8 +15,8 @@ import { gitExec } from './child-env.mjs';
 // build brief's "Measured facts") is not a failure of the smoke test itself: it is recorded
 // `{ ok:false, exitCode:null, note:"command not shipped: <name>" }` and the run stops there,
 // exit 3 (BLOCKED) — distinct from exit 1 (a shipped step that genuinely failed). Exit 0 only
-// when all seven steps ran and passed. This is why running this file against the REAL kit at
-// this sha stops at "mint" with exit 3: next-plan-id.mjs is not shipped yet.
+// when all seven steps ran and passed. A minimal kit that ships no next-plan-id.mjs stops at "mint"
+// with exit 3. The real kit ships the mint command, so it runs all seven steps.
 //
 // The step runner (`runSteps`) is a PURE function over `{ name, run(ctx) }` records — it knows
 // nothing about git, npm, or file existence, only "run the next step, stop on the first failure,
@@ -31,9 +31,10 @@ import { gitExec } from './child-env.mjs';
 //                      way, see its own header).
 //     --keep           don't delete the scratch tmp dir afterwards; its path is printed.
 //     --json           print `{ kit, demo, records, exitCode }` instead of one line per step.
-//     --no-install     skip `pnpm install` in the demo repo (for a fast/offline test run — the
-//                       seven coordination commands don't need node_modules to run themselves,
-//                       only a project's own build/test gates would).
+//     --no-install     skip `pnpm install` in the demo repo (for a fast/offline run of a kit that
+//                       ships no formatter dependency). A kit that ships mint needs Prettier in the
+//                       demo for the format worker, so under --no-install it exits 2 with one line
+//                       naming prettier; rerun without --no-install.
 //
 // Exit codes: 0 all seven steps passed; 1 a shipped step failed; 2 setup itself failed (no
 // coord-init.mjs under --kit, git/npm plumbing error); 3 a step's command was not shipped.
@@ -47,6 +48,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
@@ -97,6 +99,52 @@ function excerpt(text) {
   return (text || '').replace(/\s+/g, ' ').trim().slice(0, 500);
 }
 
+// Child steps run under the C locale so git's messages are untranslated English and the
+// first-use filter below matches whatever the operator's locale is.
+const SMOKE_LOCALE_ENV = { LC_ALL: 'C', LANGUAGE: 'C' };
+export function smokeChildEnv() {
+  return spawnEnv(SMOKE_LOCALE_ENV);
+}
+
+// First use of a fresh demo: git reports the not-yet-created plans ref before the command's real
+// error (plan 8039). Only those lines are dropped; if nothing else is left the original text is
+// kept so the diagnostic never goes empty.
+const PLANS_REF_FIRST_USE =
+  /refs\/heads\/coord\/plans.*(couldn't find|does not exist|not found|unknown revision|bad revision)|(couldn't find|unknown revision|bad revision).*refs\/heads\/coord\/plans/i;
+
+export function commandExcerpt(text) {
+  const raw = text || '';
+  const kept = raw.split('\n').filter((line) => !PLANS_REF_FIRST_USE.test(line));
+  return excerpt(kept.join('\n').trim() ? kept.join('\n') : raw);
+}
+
+// Under --no-install the demo has no node_modules, but the land step's format worker needs
+// Prettier. Resolve it from the demo exactly as scripts/coord/format-transform.mjs does (the demo
+// package, then the demo's own formatter file); a package in the source checkout never counts.
+// Returns an actionable message, or null when Prettier resolves (or the mint or format worker is not
+// shipped, so no Prettier-needing step runs).
+export function missingPrettierMessage(demoDir) {
+  // Only a demo that ships both the mint and the format worker reaches a Prettier-needing step.
+  if (
+    !existsSync(join(demoDir, 'scripts', 'next-plan-id.mjs')) ||
+    !existsSync(join(demoDir, 'scripts', 'coord', 'format-transform.mjs'))
+  ) {
+    return null;
+  }
+  for (const anchor of [
+    join(demoDir, 'package.json'),
+    join(demoDir, 'scripts', 'coord', 'format-transform.mjs'),
+  ]) {
+    try {
+      createRequire(anchor).resolve('prettier');
+      return null;
+    } catch {
+      /* try the next anchor */
+    }
+  }
+  return 'prettier is not installed in the demo repo, which --no-install skips; rerun without --no-install so the land step can format';
+}
+
 // Best-effort JSON parse of a command's stdout: most of the seven commands print exactly one
 // `console.log(JSON.stringify(...))` line, but tolerate stray console.log noise ahead of it by
 // scanning from the last line backwards for the first one that parses.
@@ -124,7 +172,7 @@ function runCommand(baseDir, name, args = [], { cwd = baseDir, timeoutMs } = {})
   }
   const res = spawnSync(process.execPath, [abs, ...args], {
     cwd,
-    env: spawnEnv(),
+    env: smokeChildEnv(),
     encoding: 'utf8',
     timeout: timeoutMs,
     maxBuffer: 64 * 1024 * 1024,
@@ -142,7 +190,7 @@ function runCommand(baseDir, name, args = [], { cwd = baseDir, timeoutMs } = {})
       ok: false,
       exitCode: res.status,
       blocked: false,
-      note: excerpt(res.stderr || res.stdout) || `exit ${res.status}`,
+      note: commandExcerpt(res.stderr || res.stdout) || `exit ${res.status}`,
     };
   }
   return {
@@ -156,7 +204,7 @@ function runCommand(baseDir, name, args = [], { cwd = baseDir, timeoutMs } = {})
 }
 
 function git(cwd, args, extraEnv = {}) {
-  return gitExec(cwd, args, { env: extraEnv });
+  return gitExec(cwd, args, { env: { ...SMOKE_LOCALE_ENV, ...extraEnv } });
 }
 
 // ── the seven real steps ──────────────────────────────────────────────────────────────────────
@@ -419,7 +467,7 @@ export async function main(argv) {
 
     const initRes = spawnSync(process.execPath, [coordInitAbs, '--target', demoDir], {
       cwd: kitDir,
-      env: spawnEnv(),
+      env: smokeChildEnv(),
       encoding: 'utf8',
     });
     if (initRes.status !== 0) {
@@ -438,7 +486,7 @@ export async function main(argv) {
       const pnpm = resolvePnpm(['install']);
       const installRes = spawnSync(pnpm.file, pnpm.args, {
         cwd: demoDir,
-        env: spawnEnv(),
+        env: smokeChildEnv(),
         encoding: 'utf8',
         ...pnpm.options,
       });
@@ -447,6 +495,11 @@ export async function main(argv) {
           `pnpm install failed (exit ${installRes.status}): ${excerpt(installRes.stderr || installRes.stdout)}`,
         );
       }
+    }
+
+    if (flags.noInstall) {
+      const missing = missingPrettierMessage(demoDir);
+      if (missing) throw new Error(missing);
     }
 
     // A stub/minimal coord-init may create nothing at all — guarantee the initial commit is
@@ -465,7 +518,7 @@ export async function main(argv) {
     records = result.records;
     exitCode = result.exitCode;
   } catch (e) {
-    console.error(`smoke: setup failed: ${e.message || e}`);
+    console.error(`smoke: setup failed: ${excerpt(e.message || String(e))}`);
     if (!flags.keep) safeRmSync(tmpDir);
     return 2;
   }

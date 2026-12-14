@@ -1,12 +1,31 @@
 # the-software-factory
 
+```text
+          )      )      )
+         (      (      (
+        _)_    _)_    _)_
+       |   |  |   |  |   |      T H E   S O F T W A R E   F A C T O R Y
+    ___|   |__|   |__|   |___
+   |   _    _    _    _      |  many agents, one repository, one queue
+   |  |_|  |_|  |_|  |_|     |  Claude Code  /  Codex  /  Grok
+   |_________________________|
+
+   [plan] [plan] [plan] --> claim --> build --> review --> land --> main
+   =====================================================================
+     o      o      o      o      o      o      o      o      o      o
+```
+
 ## What is this?
 
-the-software-factory is a coordination layer that lets many Claude Code sessions work on one repository
+the-software-factory is a coordination layer that lets many coding-agent sessions work on one repository
 at the same time without stepping on each other. It turns the repository into a work queue.
 Each piece of work is a plan file. A session claims a plan, works on it in its own git
 worktree, gets the change reviewed, and lands it on the main branch in turn. Everything is
 plain files and git: no server, no database.
+
+Claude Code, Codex and Grok can all claim plans from the same queue. Claude Code has the
+bundled setup in this kit; Codex and Grok follow runtime guides that your own project supplies,
+and the kit adds optional Codex tools (see Prerequisites).
 
 This is an MIT-licensed copy of a system extracted from a real project. It is refreshed from
 that project from time to time, and only when every safety check on the copy passes.
@@ -228,4 +247,4 @@ MIT — see `LICENSE`.
 
 ---
 
-extracted from the project at 9bdb7ca1b2451896910ea4a974147b3c3a995d71 on 2026-12-14
+extracted from the project at f769de581b09e02cf3c245615a73cc04c15a040b on 2026-12-14
