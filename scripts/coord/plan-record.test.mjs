@@ -824,3 +824,22 @@ test('6860: legalParentEpicLines copies only a legal parent epic', async () => {
   assert.deepEqual(legalParentEpicLines({ epic: 'Bad Value', epicStep: 2 }), []);
   assert.deepEqual(legalParentEpicLines(null), []);
 });
+
+test('plan 8053: the delivery fact and its correction record are owned by --correct-delivery, never a generic edit', () => {
+  const before = plan({ front: 'delivery: not-delivered' });
+  const after = plan({ front: 'delivery: delivered\ndeliveryCorrected: "{}"' });
+  assert.deepEqual(
+    lifecycleFieldChanges(before, after).map(({ key, owner }) => [key, owner]),
+    [
+      ['delivery', 'node scripts/done-worktree.mjs --correct-delivery'],
+      ['deliveryCorrected', 'node scripts/done-worktree.mjs --correct-delivery'],
+    ],
+  );
+  assert.deepEqual(
+    lifecycleFieldChanges(
+      plan({ front: 'seedZeroSaveReport: a.md' }),
+      plan({ front: 'seedZeroSaveReport: b.md' }),
+    ),
+    [],
+  );
+});

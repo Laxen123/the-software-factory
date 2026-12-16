@@ -1197,11 +1197,42 @@ export function makeAdoptBranchLsRemote(resolve, preResolved) {
   };
 }
 
+// plan 4502 S1 / plan 8053: the ONE generator of the system park line for a dependent whose every
+// open blocker archived without proof of its promised work, and its exact parser. The parser is
+// what lets `--correct-delivery` tell this system park from a hand-written hold (it accepts only
+// these bytes; anything else is left for the operator). `event` names what released the pass:
+// `landed` for a land, `delivery corrected` for a correction.
+export function undeliveredParkLine({ named, archivedId, event = 'landed', date, mergeSha }) {
+  return (
+    `**Blocked-by:** [axis: hold] blocker plan ${named.join(', ')} archived without proof of ` +
+    `its promised work (\`delivery: not-delivered|unverified\`, recorded from its land diff) ` +
+    `— plan ${archivedId} ${event} ${date} (\`${mergeSha}\`)`
+  );
+}
+const UNDELIVERED_PARK_RX =
+  /^\*\*Blocked-by:\*\* \[axis: hold\] blocker plan (\d{3,}(?:, \d{3,})*) archived without proof of its promised work \(`delivery: not-delivered\|unverified`, recorded from its land diff\) — plan (\d{3,}) (landed|delivery corrected) (\d{4}-\d{2}-\d{2}) \(`([0-9a-f]{7,64})`\)$/;
+/** The parsed system park line, or null for any other text. */
+export function parseUndeliveredParkLine(line) {
+  const text = String(line ?? '').trimEnd();
+  const m = UNDELIVERED_PARK_RX.exec(
+    text.startsWith('**Blocked-by:**') ? text : `**Blocked-by:** ${text}`,
+  );
+  return m
+    ? { named: m[1].split(', '), archivedId: m[2], event: m[3], date: m[4], mergeSha: m[5] }
+    : null;
+}
+
 export function promoteWaitingBlocked(
   MAIN,
   archivedBase,
   state,
-  { writeText, readCeiling, executedPlanIds = _preResolvedExecutedPlanIds, heartbeat = false } = {},
+  {
+    writeText,
+    readCeiling,
+    executedPlanIds = _preResolvedExecutedPlanIds,
+    heartbeat = false,
+    event = 'landed',
+  } = {},
 ) {
   const D = landDeps();
   // plan 3961 T3.1: the default can no longer sit in the parameter list itself — default
@@ -1358,10 +1389,6 @@ export function promoteWaitingBlocked(
         : null;
     if (undeliveredIds) {
       const named = undeliveredIds.join(', ');
-      const deliveryKey = D.blockedByLib.DELIVERY_KEY;
-      const reason =
-        `[axis: hold] blocker plan ${named} archived without proof of its promised work ` +
-        `(\`${deliveryKey}: not-delivered|unverified\`, recorded from its land diff)`;
       const opDest = `docs/superpowers/plans/waiting-operator/${baseName}`;
       D.spine.tryStep(state, `park ${baseName} in waiting-operator (undelivered blocker)`, () => {
         // Same move idiom, body-first ordering and mirror strip as the banner/evidence arm below
@@ -1370,11 +1397,14 @@ export function promoteWaitingBlocked(
         const newBody = D.blockedByLib.stripBlockedByMirror(
           D.planBodyState.setUnblock(
             D.planBodyState.stampWaitingOperatorStatus(
-              D.blockedByLib.rewriteFirstBlockedByLine(
-                body,
-                () =>
-                  `**Blocked-by:** ${reason} — plan ${archivedId} landed ${state.date} ` +
-                  `(\`${state.mergeSha}\`)`,
+              D.blockedByLib.rewriteFirstBlockedByLine(body, () =>
+                undeliveredParkLine({
+                  named: undeliveredIds,
+                  archivedId,
+                  event,
+                  date: state.date,
+                  mergeSha: state.mergeSha,
+                }),
               ),
               {
                 date: state.date,
@@ -1429,7 +1459,7 @@ export function promoteWaitingBlocked(
     const route = routeReleasedPlan(planRecord, {
       baseName,
       label: 'done-worktree',
-      releasedNote: () => `last plan-blocker ${archivedId} landed ${state.date}`,
+      releasedNote: () => `last plan-blocker ${archivedId} ${event} ${state.date}`,
       warn: (line) => process.stderr.write(`${line}\n`),
       // plan 4071 (T2/D1): evidenceGated comes from coord.config.json's planCategories.evidenceGated.
       // Any throw (a bad config value included) downgrades to the warning, never aborts the land.
@@ -1504,10 +1534,10 @@ export function promoteWaitingBlocked(
               body,
               (oldLine) =>
                 `~~${oldLine}~~ CLEARED ${state.date} — last plan-blocker ${archivedId} ` +
-                `landed (\`${state.mergeSha}\`); awaiting spec-pass`,
+                `${event} (\`${state.mergeSha}\`); awaiting spec-pass`,
             ),
             `**Status:** 📋 STUB — re-filed waiting-blocked→pending-approval ${state.date} ` +
-              `(last plan-blocker ${archivedId} landed).`,
+              `(last plan-blocker ${archivedId} ${event}).`,
           ),
         );
         if (!D.env.DRY) ensureDestination(MAIN, paDest);
@@ -1531,7 +1561,7 @@ export function promoteWaitingBlocked(
         // announcing a completed move even when tryStep had swallowed a failure above.
         process.stderr.write(
           `done-worktree: unblocked but not specced — moved ${baseName} from waiting-blocked/ ` +
-            `to pending-approval/ (last plan-blocker ${archivedId} landed); awaiting a spec-pass.\n`,
+            `to pending-approval/ (last plan-blocker ${archivedId} ${event}); awaiting a spec-pass.\n`,
         );
       });
       continue;
@@ -1578,7 +1608,7 @@ export function promoteWaitingBlocked(
               D.blockedByLib.rewriteFirstBlockedByLine(body, () =>
                 spendHold
                   ? `**Blocked-by:** ${gateText}`
-                  : `**Blocked-by:** ${gateText} (last plan-blocker ${archivedId} landed ${state.date})`,
+                  : `**Blocked-by:** ${gateText} (last plan-blocker ${archivedId} ${event} ${state.date})`,
               ),
               { date: state.date, reason: gateText },
             ),

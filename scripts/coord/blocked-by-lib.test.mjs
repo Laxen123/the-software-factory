@@ -27,6 +27,8 @@ import {
   hasFoldStatusLine,
   readDeliveryFact,
   isUndeliveredArchiveContent,
+  correctDeliveryFact,
+  readDeliveryCorrection,
   ARCHIVE_COMPLETED_RX,
   STRIKETHROUGH_RX,
   BLOCKED_BY_LINE_RE,
@@ -1894,4 +1896,29 @@ test('referencedBlockerIds: plan 6037 line — a roster count is not plan 115 (p
       ['6782'],
     );
   }
+});
+
+test('plan 8053: correctDeliveryFact turns an undelivered fact into delivered once, with its record and stamps', () => {
+  const record = { from: 'not-delivered', on: '2026-12-15', proof: 'report', source: 'abc' };
+  const next = correctDeliveryFact(DELIVERY_ARCHIVE('not-delivered'), {
+    record,
+    stamps: { seedZeroSaveReport: 'output/reports/r.md' },
+  });
+  assert.equal(readDeliveryFact(next), 'delivered');
+  assert.equal(isShippedArchiveContent(next), true);
+  assert.deepEqual(readDeliveryCorrection(next), record);
+  assert.match(next, /^seedZeroSaveReport: output\/reports\/r\.md$/m);
+  assert.equal((next.match(/^delivery:/gm) || []).length, 1, 'one delivery key');
+  assert.throws(() => correctDeliveryFact(next, { record }), /no not-delivered or unverified/);
+  const unverified = correctDeliveryFact(DELIVERY_ARCHIVE('unverified'), { record });
+  assert.equal(readDeliveryFact(unverified), 'delivered');
+  for (const body of [DELIVERY_ARCHIVE('delivered'), DELIVERY_ARCHIVE(null)])
+    assert.throws(() => correctDeliveryFact(body, { record }), /no not-delivered/);
+  const damaged = DELIVERY_ARCHIVE('not-delivered').replace(
+    '---\n\n',
+    'deliveryCorrected: x\n---\n\n',
+  );
+  assert.deepEqual(readDeliveryCorrection(damaged), { unreadable: true });
+  assert.throws(() => correctDeliveryFact(damaged, { record }), /already records/);
+  assert.equal(readDeliveryCorrection(DELIVERY_ARCHIVE('not-delivered')), null);
 });

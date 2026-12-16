@@ -247,6 +247,8 @@ export const PROJECT_SPINE_DEFAULTS = Object.freeze({
   landDeliveryFact: () => null,
   // plan 5897: advisory preflight warning text for a plan whose delivery fact is likely wrong; no project layer -> none.
   seedPhaseAdvisory: () => null,
+  // plan 8053: the evidence check behind --correct-delivery; no project layer -> no proof (refused).
+  correctionProof: () => null,
 });
 
 /**

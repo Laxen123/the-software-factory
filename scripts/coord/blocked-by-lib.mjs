@@ -47,6 +47,8 @@ import {
   upsertFrontmatterKey,
   claimedIdOfBasename,
   readFrontmatterKey,
+  readFrontmatterScalar,
+  hasFrontmatterKey,
   WAITING_BLOCKED_FOLDER,
 } from './build-index-lib.mjs';
 import {
@@ -407,6 +409,51 @@ export function withDeliveryFact(content, fact) {
   if (!DELIVERY_FACTS.has(fact)) return content;
   if (readDeliveryFact(content) !== null) return content;
   return upsertFrontmatterKey(content, DELIVERY_KEY, fact);
+}
+
+// plan 8053: the ONE sanctioned change of a recorded fact. `done-worktree.mjs --correct-delivery`
+// (scripts/coord/land/correct-delivery.mjs) turns `not-delivered|unverified` into `delivered`
+// only after a proof check, and records what it changed under this key, a double-quoted JSON
+// object (old value, date, session, merge, proof kind, source revision). Both keys are owned by
+// that command (plan-record LIFECYCLE_STAMP_OWNERS), so a generic edit cannot write either.
+export const DELIVERY_CORRECTED_KEY = 'deliveryCorrected';
+
+/** The recorded correction (the parsed object), or null when the plan carries none. A value
+ * that is present but unreadable reads as `{ unreadable: true }`, never as "no correction", so a
+ * second correction cannot slip past a damaged first one. */
+export function readDeliveryCorrection(content) {
+  const text = String(content || '');
+  if (!hasFrontmatterKey(text, DELIVERY_CORRECTED_KEY)) return null;
+  try {
+    const value = JSON.parse(readFrontmatterScalar(text, DELIVERY_CORRECTED_KEY));
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? value
+      : { unreadable: true };
+  } catch {
+    return { unreadable: true };
+  }
+}
+
+/**
+ * plan 8053: `content` with its undelivered fact corrected to `delivered`, the correction record
+ * and any extra frontmatter stamps the proof names (e.g. the report pointer). Pure; throws when
+ * the body carries no `not-delivered|unverified` fact or already carries a correction, so a caller
+ * that skipped its own checks still cannot write a second correction or upgrade a legacy body.
+ * @param {string} content
+ * @param {{ record: object, stamps?: Record<string,string> }} args
+ */
+export function correctDeliveryFact(content, { record, stamps = {} }) {
+  if (!isUndeliveredArchiveContent(content))
+    throw new Error(`correctDeliveryFact: the body records no not-delivered or unverified fact`);
+  if (readDeliveryCorrection(content) !== null)
+    throw new Error(`correctDeliveryFact: the body already records a delivery correction`);
+  let next = upsertFrontmatterKey(content, DELIVERY_KEY, DELIVERY_DELIVERED, {
+    preserveComment: false,
+  });
+  for (const [key, value] of Object.entries(stamps)) {
+    next = upsertFrontmatterKey(next, key, value, { preserveComment: false });
+  }
+  return upsertFrontmatterKey(next, DELIVERY_CORRECTED_KEY, JSON.stringify(JSON.stringify(record)));
 }
 
 /** True iff the archived plan's land was recorded as NOT delivering its promised work, or as

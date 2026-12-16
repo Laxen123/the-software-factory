@@ -391,6 +391,8 @@ import * as atomicWrite from './coord/atomic-write.mjs';
 import * as execModelStamp from './coord/exec-model-stamp.mjs';
 import * as coordSessionId from './coord/coord-session-id.mjs';
 import { bindLandDeps, landDeps, withProjectGroups } from './coord/land/deps.mjs';
+// plan 8053: the separate --correct-delivery mode (runs before any land startup; see the entry below).
+import { CORRECT_DELIVERY_FLAG, runCorrectDelivery } from './coord/land/correct-delivery.mjs';
 // plan 4096 T1: the guarded optional-import seam the project plugin is loaded through.
 import { importOptional } from './coord/optional-import.mjs';
 // plan 4066 task 0: the member-level container net — asserted right after bindLandDeps() below
@@ -2283,7 +2285,19 @@ bindLandDeps(
 // scenario ever reaches.
 assertContainerManifests();
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+const isEntry = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+// plan 8053: `--correct-delivery <id> --report <path> [--preview]` is its own mode. It runs here,
+// before any land startup (no log tee, no queue, no claim, no merge, no teardown, no deploy), and
+// refuses to be mixed with any land argument.
+if (isEntry && process.argv.includes(CORRECT_DELIVERY_FLAG)) {
+  let code = 1;
+  try {
+    code = runCorrectDelivery(resolveMain(), process.argv.slice(2));
+  } catch (e) {
+    process.stderr.write(`correct-delivery: ${(e && e.stack) || e}\n`);
+  }
+  process.exit(code);
+} else if (isEntry) {
   // plan 4816: synchronous streaming tee, fail open even when scratch is unwritable.
   // Children inheriting OS file descriptors bypass these JS writes; retain their stdio semantics.
   if (!DRY) {

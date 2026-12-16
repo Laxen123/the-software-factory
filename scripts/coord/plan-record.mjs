@@ -1062,6 +1062,9 @@ export const LIFECYCLE_STAMP_OWNERS = Object.freeze({
   spendYesOn: 'node scripts/stamp-spend-yes.mjs',
   lane: 'node scripts/stamp-lane.mjs',
   seedWrite: 'node scripts/stamp-plan-seedwrite.mjs',
+  // plan 8053: the land records the delivery fact; only the proof-checked correction changes it.
+  delivery: 'node scripts/done-worktree.mjs --correct-delivery',
+  deliveryCorrected: 'node scripts/done-worktree.mjs --correct-delivery',
 });
 
 // The stamp's effective value (trailing `# comment` stripped, as every reader sees it), so a

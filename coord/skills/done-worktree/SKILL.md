@@ -23,10 +23,14 @@ follow their own project handbook.
    `origin/<branch>` equals HEAD. For plans with `runRecords:`, run
    `node scripts/project/run-records.mjs archive --plan <id>` before the final push.
    After code review, run `node scripts/coord/acceptance-check.mjs <slug>` from the worktree (plan 7531).
-   If the plan promised a data write and its save ran but rightly changed nothing, name the report this
-   branch commits in the plan's frontmatter before landing, with the result line the project asks for
-   (the project: `seedZeroSaveReport`, `docs/runbooks/plans-authoring.md`, plan 7915). <!-- dangling-ok: the kit does not ship docs/runbooks -->
+   If the plan promised a data write and its save ran but rightly changed nothing, or its own check found
+   nothing so the save was rightly not needed, name the report this branch commits in the plan's
+   frontmatter before landing, with the result line the project asks for (the project: `seedZeroSaveReport`,
+   `ran, 0 changed` or `not needed, 0 changed`, `docs/runbooks/plans-authoring.md`, plans 7915 and 8053). <!-- dangling-ok: the kit does not ship docs/runbooks -->
    Otherwise the close-out records the work as not delivered and parks the plans waiting on it.
+   A fact recorded wrongly that way is corrected afterwards only with
+   `node scripts/done-worktree.mjs --correct-delivery <id> --report <path> --preview`, then without
+   `--preview` (plan 8053, `docs/coord/land-spine.md` § Close-out).
    The land prints the advisory record and proceeds. Fix each unmet line, explain it in the session entry, or [carry it forward](references/carry-forwards.md).
 3. Landing rules (the project, `CLAUDE.md` § Plans, specs, landing). Once the acceptance criteria are met and
    review is recorded, run the land yourself without asking. Finish every phase, settle every open

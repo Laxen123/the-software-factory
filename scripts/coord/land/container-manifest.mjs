@@ -45,6 +45,7 @@ import { CONTAINER_READS as TEARDOWN_READS } from './teardown.mjs';
 import { CONTAINER_READS as REBASE_SYNC_READS } from './rebase-sync.mjs';
 import { CONTAINER_READS as QUEUE_PROBE_READS } from './queue-probe.mjs';
 import { CONTAINER_READS as LAND_SNAPSHOT_READS } from './land-snapshot.mjs';
+import { CONTAINER_READS as CORRECT_DELIVERY_READS } from './correct-delivery.mjs';
 
 /**
  * Module id → its declared container-read manifest, for every core module that reads the land
@@ -65,6 +66,7 @@ export const CORE_MODULE_MANIFESTS = Object.freeze({
   'rebase-sync.mjs': REBASE_SYNC_READS,
   'queue-probe.mjs': QUEUE_PROBE_READS,
   'land-snapshot.mjs': LAND_SNAPSHOT_READS,
+  'correct-delivery.mjs': CORRECT_DELIVERY_READS,
 });
 
 /**

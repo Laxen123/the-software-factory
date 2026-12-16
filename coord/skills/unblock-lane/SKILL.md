@@ -50,6 +50,12 @@ model should not be trusted with.
 | **ACTION-blocked**   | The operator must DO an out-of-band thing, not decide one (post a comment, get a sign-off, run a deploy, confirm each outreach recipient)                              | Report it as still-parked with the action named. **Never auto-promote, never interview** — asking "what should we do?" when the answer is already written and just needs doing wastes the operator's turn |
 | **SPEC-blocked**     | `stage: stub` waiting on a spec-pass, not on the operator at all                                                                                                       | Hand to `spec-pass` (standalone invocation or flag it for the next `board-pass` spec sweep). **Do not interview the operator** — no answer they give moves a stub forward; it needs the exit-test review  |
 
+**A parked plan whose Blocked-by reads `blocker plan <id> archived without proof of its promised
+work`** is the land's own park (plan 4502). If the blocker's work was in fact done, or rightly not
+needed, do not release the dependent by hand: correct the blocker with
+`node scripts/done-worktree.mjs --correct-delivery <id> --report <path> --preview`, then without
+`--preview` (plan 8053). The correction restores and routes every such park it can prove.
+
 Read the plan body far enough to tell which bucket it's actually in — the `unblock:` marker text alone
 can look like a question ("which approach?") when the real blocker is that a stub was never spec-passed,
 or look actionable when it's really an open fork only the operator can resolve. When genuinely unsure,
