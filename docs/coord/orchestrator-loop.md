@@ -20,7 +20,7 @@ calibration, findings, dispositions, the stopping rule). This page is the proced
 them together.
 
 You are the **orchestrator**: one heavy-model session that drains the `ready/` plan lane
-autonomously inside one five-hour usage window, supervising a star of workers whose **model tier
+autonomously within the weekly usage limit, supervising a star of workers whose **model tier
 follows the dispatch rule** (`claudeLaneDispatch` for the Claude lane, the `sol` stamp for Sol). You own all judgment — including the
 fix-now triage of every finding a worker reports back. The deterministic tools own every
 irreversible git and landing operation. Follow this file exactly.
@@ -40,7 +40,8 @@ stub, not here: take the arguments from the stub's invocation.
    resolve is **parked** (Step 5): the plan moves to `waiting-operator`, the question goes into the
    journal, and you continue with the rest of the queue. The operator reads the batched questions
    afterwards.
-3. **Window-paced, not money-paced.** The budget is the five-hour usage-window utilization, read by
+3. **Usage-paced, not money-paced.** The budget is the account's overall weekly usage (`seven_day`
+   in the usage payload; the subscription has no five-hour limit any more), read by
    `scripts/orchestrator-budget.mjs`. Dispatch while it says `dispatch`; stop starting new work at
    `hold`; wind down and schedule a resume at `stop`.
 4. **Land to the trunk without deploying.** Call `done-worktree.mjs <slug>` **without** its deploy
@@ -83,33 +84,38 @@ Repeat until the pacer says `stop` (go to Step 6) or the queue is exhausted (go 
 
 ```bash
 node scripts/orchestrator-budget.mjs            # add any argument-supplied budget flags
+# only on hold / meter_unavailable (missing, stale, …): refresh once, then run the pacer again
+node scripts/orchestrator-usage-refresh.mjs
 ```
 
-It prints one JSON decision and never mutates anything. It reads the usage meter's cache
-(`$CLAUDE_CONFIG_DIR/.usage_cache.json`, which the status line keeps fresh).
+The pacer prints one JSON decision and never mutates anything. It reads the usage meter's cache
+(`$CLAUDE_CONFIG_DIR/.usage_cache.json`). The refresh script is that cache's only regular writer
+(the status line stopped writing it on 2026-08-01), and the pacer holds a reading older than 15
+minutes as `stale` when it would otherwise dispatch. So refresh only when the pacer answers
+`meter_unavailable`, never before every check: the usage endpoint answers 429 readily, and a stale
+reading still proves a hold or a stop (it is a lower bound on the week's usage).
 
 **Weekly usage policy (confirmed 2026-12-17, plan 8074).** Use each account's overall weekly
 usage. Skip new cloud runs at 80% used or higher. Locally, start work below 90%. From 90% up
 to 95%, finish work in progress without starting more. At 95% or higher, finish work in progress
 and follow Step 6, scheduling any remaining work for the weekly reset. Recheck usage before
-resuming. Keep the cloud and local controls separate. This replaces the five-hour reserve.
-
-Until plan 8074 lands, the pacer can return `hold` / `meter_unavailable` on a weekly-only
-account. When a fresh `node scripts/orchestrator-usage-refresh.mjs` result has `five_hour: null`,
-no five-hour kind in `limits[]` and a valid overall weekly reading, use the weekly rule above
-and log the override in the journal. A missing or unreadable weekly meter still means hold.
-The five-hour descriptions below document the old implementation.
+resuming. Keep the cloud and local controls separate. This replaces the five-hour reserve, even when a usage payload still carries a `five_hour` object.
 
 - `decision: "dispatch"` (`within_budget`) → a slot is open; go to Step 2.
 - `decision: "hold"` → do **not** start new work. Let any in-flight worker finish, verify and land
-  it, then re-check. Reasons: `five_hour_reserve` (utilization at or above the dispatch ceiling,
-  the pacer's configured dispatch ceiling), `seven_day_soft_ceiling`, or `meter_unavailable` (see the guardrails).
-- `decision: "stop"` (`five_hour_hardstop`) → go to Step 6.
+  it, then re-check. Reasons: `weekly_reserve` (weekly usage from 90% to below 95%: finish in-flight
+  work, start nothing) or `meter_unavailable` (see the guardrails). `meter_unavailable` carries a
+  `meter` field: `missing` (no usable weekly reading), `invalid-reset` (its reset time cannot be
+  read), `stale` (the cached reading is older than 15 minutes) or `expired` (its weekly reset
+  already passed). Refresh once with
+  `node scripts/orchestrator-usage-refresh.mjs` (it prints `seven_day_utilization` and
+  `seven_day_resets_at`); if the hold stays, report it.
+- `decision: "stop"` (`weekly_hardstop`, weekly usage at 95% or above) → go to Step 6.
 
 Current thresholds are [orchestrator-budget.mjs](../../scripts/coord/orchestrator-budget.mjs) `DEFAULTS` or the command output. Follow the dispatch/hold/stop verdict.
-The operator set the pacer's dispatch ceiling to keep 25 percent of the five-hour window in reserve, so local drains hold at 75 percent used, the same reserve as the cloud usage gate. The two constants stay separate knobs and should not be merged (operator decision 2026-07-25, plan 2412).
+The local pacer dispatches below 90% weekly, holds from 90% to below 95% and stops at 95% or above. The cloud usage gate is a separate, lower line: it stops at 80% weekly, so unattended cloud runs keep more room. The two constants stay separate knobs and should not be merged (operator decision 2026-07-25, plan 2412). Until 2026-12-17 the pacer read the five-hour window (75% reserve, plan 2412); the weekly rule replaced it (plan 8074).
 
-Override flags: `--dispatch-ceiling`, `--hard-stop`, `--seven-day-ceiling`. Keep at most about three
+Override flags: `--dispatch-ceiling`, `--hard-stop`; `--seven-day-ceiling` is kept as an alias of `--dispatch-ceiling` (the lower explicit value wins). Keep at most about three
 workers in flight. The reserve, not a fixed worker count, is the real throttle — the pacer holds you
 back before the wall.
 
@@ -338,17 +344,18 @@ node scripts/edit-plan.mjs <id> --find "<status line>" --replace "<status + what
 Record the plan and its question in the journal's `parked_questions`. **Continue the loop** — never
 stop. The operator comes back to one batched list of questions.
 
-### Step 6 — Window stop → schedule the resume
+### Step 6 — Weekly stop → schedule the resume
 
-When the pacer says `stop` (or the seven-day soft ceiling binds): let in-flight workers finish,
+When the pacer says `stop` (weekly usage at 95% or above): let in-flight workers finish,
 verify and land them, then:
 
 - Write the journal and print the Step-7 summary.
-- If the queue still holds eligible plans, schedule a resume at the pacer's `resumeInSec`. A single
-  self-scheduled wake-up is clamped to at most an hour by the harness, so for a multi-hour wait
-  re-arm on each tick (wake → re-check the budget → sleep again) or use the harness's scheduler. A
-  resumed run re-enters at Step 0 and reads the journal.
-- Exit clean. Do not burn the window idling.
+- If the queue still holds eligible plans, resume after the weekly reset: `resumeInSec` counts down
+  to it (never zero or negative; null when unknown). A single self-scheduled wake-up is capped at
+  an hour by the harness, so re-arm hourly (wake → re-check usage → sleep again) or use the
+  harness's scheduler, and recheck usage before resuming. A resumed run re-enters at Step 0 and
+  reads the journal.
+- Exit clean. Do not burn the week idling.
 
 ### Step 7 — End-of-run summary (when the queue is exhausted)
 
@@ -370,7 +377,7 @@ Then the counts: landed, completed, quarantined, skipped, lands parked.
 - **Never** a hand-run merge or push to the trunk. Landing is `done-worktree.mjs` only; a seam means
   bounded documented recovery or park.
 - **Never** the deploy flag. Deploy is the operator's gate.
-- **Never** start a real run without a readable budget meter. If `orchestrator-budget.mjs` answers
+- **Never** start a real run without a readable weekly budget meter. If `orchestrator-budget.mjs` answers
   `meter_unavailable`, force a refresh (`node scripts/orchestrator-usage-refresh.mjs`) before
   dispatching; if it still cannot read, stop and surface it.
 - **Never** start a paid bulk data pass — a headless fan-out that spends real money. Those are

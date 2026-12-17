@@ -189,7 +189,7 @@ you took, inline or dispatched, in the journal entry:
    remaining window cannot finish. If the window closes mid-plan anyway, push the branch as work in
    progress and park with a handoff note in the plan body (per `/orchestrate` Steps 5–6) — never
    leave it dangling. **This session-level work-in-progress push is NOT the worker self-yield
-   contract:** this one is you saving your own run against the five-hour window; that one is a
+   contract:** this one is you saving your own run against the weekly usage limit; that one is a
    dispatched worker bounding its own context inside your run. Both can fire in the same iteration,
    and neither implies the other.
 

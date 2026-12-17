@@ -317,7 +317,10 @@ const fatal = (msg) => Object.assign(new Error(msg), { fatal: true });
 // child_process, ~15 coordination modules) for three constants + one regex. Imported here and
 // RE-EXPORTED under their existing names so every pre-existing consumer/test keeps working
 // unchanged.
-import { readParkedSpendFigures, withSpendYes } from './plan-cost-banner.mjs';
+import { readParkedSpendFigures, withSpendYes, promotionSpendHold } from './plan-cost-banner.mjs';
+import { readCloudExecStamp } from './build-index-lib.mjs';
+import { computeWaitingBlockedPromotions, planIndex } from './waiting-blocked-promotion.mjs';
+import { heartbeatReleaseFor } from './heartbeat-release.mjs';
 import { AXIS_TAG_RX, AXIS_TAGS, AXIS_TAGS_BY_UNBLOCK, GRILL_AXIS_TAGS } from './axis-tags.mjs';
 export { AXIS_TAGS, AXIS_TAGS_BY_UNBLOCK, GRILL_AXIS_TAGS };
 
@@ -1693,6 +1696,140 @@ function handbackProgressFacts(mainDir, basename, body, originMap, { target, loc
   return { branch, tip, priorTip, progress };
 }
 
+// plan 8072 gap 1: a blocker closed by hand (`move-plan <id> archive`, no land) re-checks the plans
+// waiting on it, in the SAME plan-store write as the archive. The shared computation
+// (waiting-blocked-promotion.mjs) decides every move from the post-archive view `io` + `changes`;
+// this helper only turns the moves into change-map entries and their print lines. It invokes no
+// land and needs no land container. Branch synchronization is best-effort: an unreadable origin
+// keeps each `adoptBranch:` stamp as it is.
+//
+// Returns { changes, dests, lines, warnings }: `changes` to lay over the archive's own map, the
+// new paths for the board check, the lines to print once the write publishes (or in --dry), and
+// warnings printed at compute time.
+export function archivePromotionChanges(mainDir, io, cfg, archiveChanges, { archivedId, date }) {
+  const view = overlayIo(io, archiveChanges);
+  const rels = lsPlans(view);
+  const { relById, statusOf } = planIndex(rels);
+  const read = (rel) => {
+    const content = view.read(rel);
+    if (content === null) throw new Error(`ENOENT: ${rel}`);
+    return content;
+  };
+  const warnings = [];
+  let ceiling;
+  let ceilingRead = false;
+  let ceilingError = null;
+  const result = computeWaitingBlockedPromotions({
+    rels,
+    read,
+    archivedId,
+    date,
+    event: 'archived',
+    evidence: null,
+    releaseFor: heartbeatReleaseFor({
+      readBlockerContent: (id) => (relById.has(id) ? view.read(relById.get(id)) : null),
+      statusOf,
+      repoRoot: mainDir,
+    }),
+    label: 'move-plan',
+    warn: (line) => warnings.push(line),
+    getEvidenceGated: () => cfg.planCategories?.evidenceGated ?? [],
+    getSpendHold: (baseName, body) => {
+      try {
+        if (readCloudExecStamp(body) !== 'true') return null;
+        if (!ceilingRead) {
+          ceilingRead = true;
+          try {
+            ceiling = readOperatorSpendCeilingUsd(mainDir);
+          } catch (e) {
+            ceilingError = e;
+          }
+        }
+        if (ceilingError) {
+          warnings.push(
+            `move-plan: WARNING — spend check failed for ${baseName}; no spend hold applied: ${ceilingError.message || ceilingError}`,
+          );
+          return null;
+        }
+        const spendHold = promotionSpendHold(baseName, body, ceiling);
+        return spendHold ? { spendHold, ceiling } : null;
+      } catch (e) {
+        warnings.push(
+          `move-plan: WARNING — spend check failed for ${baseName}; no spend hold applied: ${e?.message || e}`,
+        );
+        return null;
+      }
+    },
+  });
+  for (const baseName of result.unreadable)
+    warnings.push(
+      `move-plan: WARNING — could not read waiting-blocked/ plan ${baseName}; it was NOT re-checked (re-check it by hand).`,
+    );
+  for (const { baseName, lines } of result.tailSkipped)
+    warnings.push(
+      `move-plan: NOTE — ${baseName} has a **Blocked-by:** line inside a close-out-tail section, ` +
+        `NOT counted toward its blocker set (plan 2446): ${lines.join('; ')}`,
+    );
+  for (const { baseName, why } of result.left)
+    warnings.push(`move-plan: NOTE — left ${baseName} in waiting-blocked/: ${why}.`);
+  const changes = {};
+  const dests = [];
+  const lines = [];
+  // One origin read for every ready/ move (lazy: none when nothing reaches ready/).
+  let originMap;
+  for (const move of result.moves) {
+    if (move.kind === 'error') {
+      warnings.push(
+        `move-plan: WARNING — could not compute the move of ${move.baseName} (left in waiting-blocked/): ${move.error?.message || move.error}`,
+      );
+      continue;
+    }
+    let body = move.body;
+    if (move.kind === 'ready') {
+      if (move.cloudExecWarn) warnings.push(`move-plan: WARNING — ${move.cloudExecWarn}`);
+      if (body === null) {
+        body = move.originalBody;
+        warnings.push(
+          `move-plan: WARNING — releasing ${move.baseName} to ready/ without rewriting its body: ${move.bodyError?.message || move.bodyError}`,
+        );
+      }
+      try {
+        if (originMap === undefined) {
+          try {
+            originMap = timedPhase('adoptScan', () => originExecutedPlanIds(mainDir));
+          } catch {
+            originMap = null;
+          }
+        }
+        const stamped = adoptStampedBody(mainDir, move.dest, body, originMap);
+        body = stamped.body;
+        if (stamped.adopt.action !== 'noop')
+          lines.push(
+            `move-plan: adopt stamp — ${describeAdoptAction(move.baseName, stamped.adopt)}`,
+          );
+      } catch (e) {
+        warnings.push(
+          `move-plan: WARNING — ${move.baseName}'s adoptBranch stamp could not be synced (left as-is): ${e?.message || e}`,
+        );
+      }
+    }
+    changes[move.rel] = null;
+    changes[move.dest] = body;
+    dests.push(move.dest);
+    const lane = move.dest.split('/').slice(-2)[0];
+    const why =
+      move.kind === 'operator'
+        ? ` — ${move.gateText}`
+        : move.kind === 'undelivered'
+          ? ` — blocker ${move.named} archived without proof of its promised work`
+          : '';
+    lines.push(
+      `move-plan: released ${move.baseName} waiting-blocked/ → ${lane}/ (last plan-blocker ${archivedId} archived)${why}`,
+    );
+  }
+  return { changes, dests, lines, warnings };
+}
+
 // plan 6527 task 2: synchronous (it awaits nothing), so the in-process entry below is too. The
 // in-process options are null for the CLI: `claimStatus` stands in for the guard's own claim
 // read (the caller read and judged it seconds earlier), `bodyTransform` rewrites the tip's body
@@ -1755,6 +1892,15 @@ function mainImpl({
   // Returns null when the board is untouched (no board file / no matching row), else
   // { content, changed, repathed, removed, stripped, paused, refusal } — `refusal`
   // set (content unchanged) when a waiting move meets a mixed-plan 🔄 ACTIVE row.
+  // The archive stamps (✅ COMPLETED, archivedAt, archiveNote, foldedInto), shared by the write and
+  // the --dry dependents preview (plan 8072) so both judge the same archived body.
+  const archivedBodyFor = (content) =>
+    stampArchiveMetadata(stampArchivedStatus(content, { date, via: 'move-plan' }), {
+      archivedAt: date,
+      mergedSha: null,
+      archiveNote: flags['archive-note'] ?? null,
+      foldedInto: flags['folded-into'] ?? null,
+    });
   const boardSyncFor = (io, cfg, { basename, newRel }) => {
     const boardContent = io.read(cfg.paths.boardFile);
     if (boardContent === null) return null;
@@ -2197,6 +2343,20 @@ function mainImpl({
                 : applyAdoptBranchStamp(srcBody, dryResolved.names);
           console.log(`[dry] adopt stamp: ${describeAdoptAction(basename, dryAdopt)}`);
         }
+        // plan 8072: preview the dependents a hand archive releases — the same computation the
+        // real write runs, over the same post-archive view.
+        if (target === ARCHIVE_FOLDER && !renameOnly) {
+          const promotion = archivePromotionChanges(
+            mainDir,
+            io,
+            cfg,
+            { [oldRel]: null, [newRel]: archivedBodyFor(srcBody) },
+            { archivedId: planIdFromBasename(basename), date },
+          );
+          for (const w of promotion.warnings) console.error(`[dry] ${w}`);
+          for (const line of promotion.lines) console.log(`[dry] ${line}`);
+          if (!promotion.lines.length) console.log('[dry] dependents: none released');
+        }
         // plan 2082: preview the board-row path sync — same computation as the real
         // run (boardSyncFor), so the preview can never diverge from what the run does.
         const dryBoardSync = boardSyncFor(io, cfg, plan);
@@ -2291,13 +2451,7 @@ function mainImpl({
             operatorPark: flags['operator-park'],
           });
       } else if (target === ARCHIVE_FOLDER) {
-        body = stampArchivedStatus(body, { date, via: 'move-plan' });
-        body = stampArchiveMetadata(body, {
-          archivedAt: date,
-          mergedSha: null,
-          archiveNote: flags['archive-note'] ?? null,
-          foldedInto: flags['folded-into'] ?? null,
-        });
+        body = archivedBodyFor(body);
       } else if (target === PARKED_FOLDER) {
         // plain move (plan 1426): parked/ is a deliberate long-term freeze, not a
         // promotion/demotion — never adopt archive's ✅-COMPLETED stamp or any other
@@ -2428,8 +2582,25 @@ function mainImpl({
       // it DOES catch is a move that would park a `stage: specced` plan in
       // pending-approval/ — the same invariant the pre-push lint checks, applied here at
       // the moment the state is written instead of to whoever pushes next.
-      assertBoardInvariants(validationPlanIo(io, changes), [newRel], { tool: 'move-plan' });
-      return { result: { ...plan, pushed: true }, changes, subject: msg };
+      // plan 8072 gap 1: the archive and every dependent it releases publish as ONE write over
+      // the post-archive view; a newer tip recomputes both (this whole consumer re-runs).
+      let promotion = null;
+      if (target === ARCHIVE_FOLDER && !renameOnly) {
+        promotion = archivePromotionChanges(mainDir, io, cfg, changes, {
+          archivedId: planIdFromBasename(renamedTo),
+          date,
+        });
+        for (const w of promotion.warnings) console.error(w);
+        Object.assign(changes, promotion.changes);
+      }
+      assertBoardInvariants(validationPlanIo(io, changes), [newRel, ...(promotion?.dests ?? [])], {
+        tool: 'move-plan',
+      });
+      return {
+        result: { ...plan, pushed: true, releasedLines: promotion?.lines ?? [] },
+        changes,
+        subject: msg,
+      };
     }
   };
 
@@ -2483,6 +2654,8 @@ function mainImpl({
     }
   }
   const { result } = computed;
+  // plan 8072: dependents released by a hand archive are reported only once the write published.
+  if (!result.dry) for (const line of result.releasedLines ?? []) console.log(line);
   if (out) {
     out.result = result;
     out.body = computed.changes?.[result.newRel] ?? null;

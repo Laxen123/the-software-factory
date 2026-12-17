@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // scripts/coord/cloud-usage-guard.mjs — preflight usage-limit guard (plan 1958).
 //
-// Prints `USAGE-GUARD: STOP` (exit 10) when the account's rolling 5-hour usage
-// window is >= threshold% utilized (default 75 ⇒ <25% remaining), else
+// Prints `USAGE-GUARD: STOP` (exit 10) when the account's overall WEEKLY usage
+// (`seven_day`) is >= threshold% utilized (default 80 ⇒ <20% of the week left), else
 // `USAGE-GUARD: GO` (exit 0). A cloud drain routine runs this as step 0 and skips
 // its work on STOP, so background drains don't burn the operator's limit near a cap.
 //
@@ -28,18 +28,26 @@
 import { pathToFileURL } from 'node:url';
 import { usageRequest, readCredsToken } from './orchestrator-usage-refresh.mjs';
 import { httpsGetStatus } from './https-status.mjs';
-import { windowFromUsage, utilizationFromUsage } from './usage-parse.mjs';
+import { weeklyFromUsage } from './usage-parse.mjs';
 
 // Re-export the pure usage-payload parsers (they moved to the leaf usage-parse.mjs, plan
 // 1959 finding [3]) so existing importers — usage-broadcast's windowFromUsage, this
 // module's own evaluate() below — keep their import path.
-export { windowFromUsage, utilizationFromUsage } from './usage-parse.mjs';
+export {
+  windowFromUsage,
+  utilizationFromUsage,
+  weeklyFromUsage,
+  weeklyUtilizationFromUsage,
+} from './usage-parse.mjs';
 
-// 75 since plan 2412 (was 80): operator raised the background-work reserve from 20%
-// to 25% of the rolling 5-hour window. The routine bodies call `usage-broadcast.mjs
-// check` with NO --threshold, so this constant IS the live cliff for all vetapp
-// routine triggers — they inherit a change here on their next firing, no re-sync.
-const DEFAULT_THRESHOLD = 75; // utilization% at/above which we STOP (<25% remaining)
+// 80% of the WEEKLY limit — operator ruling 2026-12-17, plan 8074 (§ Operator rulings):
+// the subscription has no five-hour limit any more, so new cloud runs are skipped at 80% or
+// above of overall weekly usage. That keeps more room than the local pacer's 90% line
+// (orchestrator-budget.mjs DEFAULTS; a separate knob on purpose). Before plan 8074 this was
+// 75% of the rolling five-hour window (plan 2412). The routine bodies call
+// `usage-broadcast.mjs check` with NO --threshold, so this constant IS the live cliff for all
+// vetapp routine triggers — they inherit a change here on their next firing, no re-sync.
+const DEFAULT_THRESHOLD = 80; // weekly utilization% at/above which we STOP
 const STOP_EXIT = 10; // distinct from a fail-safe GO (0) and a crash (1)
 
 // BROAD — DISCOVERY only. `--report` lists NAMES matching this (values are never
@@ -136,6 +144,15 @@ export async function getUsage(token, { timeoutMs = 5000 } = {}) {
   };
 }
 
+// Pure: the one USAGE-GUARD line for a non-fail-safe result. The reset is named only when the
+// payload gave one (plan 8074 review 266980: never print "week resets null").
+export function guardLine(res, threshold) {
+  const reset = res.resetsAt ? `, week resets ${res.resetsAt}` : '';
+  return res.decision === 'STOP'
+    ? `USAGE-GUARD: STOP (weekly utilization ${res.utilization}%, ${res.remaining}% remaining, threshold ${threshold}%${reset}) via ${res.source}`
+    : `USAGE-GUARD: GO (weekly utilization ${res.utilization}%, ${res.remaining}% remaining) via ${res.source}`;
+}
+
 // Exported so usage-broadcast.mjs `check` shares the exact same --threshold
 // contract (default 80) instead of a drift-prone copy (review 1970 [4]).
 export function parseThreshold(args) {
@@ -146,8 +163,8 @@ export function parseThreshold(args) {
 }
 
 // The decision loop, injectable for testing (getUsageFn defaults to the live GET).
-// Tries candidates in order; the FIRST that returns a 200 with a usable 5-hour
-// utilization decides. If none do, fail-safe GO. Returns a structured result so
+// Tries candidates in order; the FIRST that returns a 200 with a usable WEEKLY
+// reading decides (plan 8074). If none do, fail-safe GO. Returns a structured result so
 // main() only formats — never re-decides.
 export async function evaluate({ candidates, getUsageFn, threshold }) {
   const attempts = [];
@@ -155,17 +172,19 @@ export async function evaluate({ candidates, getUsageFn, threshold }) {
     const { status, body, error } = await getUsageFn(c.token);
     attempts.push({ source: c.source, status, error });
     if (status !== 200) continue;
-    let util = null;
+    let weekly = null;
     try {
-      util = utilizationFromUsage(JSON.parse(body));
+      weekly = weeklyFromUsage(JSON.parse(body));
     } catch {
       /* bad JSON — treat as no usage from this source */
     }
-    if (util === null) continue;
+    if (weekly === null) continue;
+    const util = weekly.utilization;
     return {
       decision: verdict(util, threshold),
       utilization: util,
       remaining: Math.max(0, 100 - util),
+      resetsAt: weekly.resets_at,
       source: c.source,
       attempts,
     };
@@ -192,7 +211,7 @@ async function mainCore() {
 
   if (report) {
     const names = Object.keys(process.env).filter((n) => TOKEN_NAME_RE.test(n));
-    console.log(`[report] threshold=${threshold}% (STOP at/above)`);
+    console.log(`[report] window=weekly (seven_day) threshold=${threshold}% (STOP at/above)`);
     console.log(`[report] token-shaped env names: ${names.length ? names.join(', ') : '(none)'}`);
     console.log(
       `[report] bearer-shaped candidates: ${candidates.map((c) => c.source).join(', ') || '(none)'}`,
@@ -205,15 +224,11 @@ async function mainCore() {
 
   if (res.failSafe) {
     console.log(
-      `USAGE-GUARD: GO (usage-unknown — ${candidates.length} token candidate(s), none returned a 5-hour utilization)`,
+      `USAGE-GUARD: GO (usage-unknown — ${candidates.length} token candidate(s), none returned a weekly utilization)`,
     );
     return 0;
   }
-  console.log(
-    res.decision === 'STOP'
-      ? `USAGE-GUARD: STOP (utilization ${res.utilization}%, ${res.remaining}% remaining, threshold ${threshold}%) via ${res.source}`
-      : `USAGE-GUARD: GO (utilization ${res.utilization}%, ${res.remaining}% remaining) via ${res.source}`,
-  );
+  console.log(guardLine(res, threshold));
   return res.decision === 'STOP' ? STOP_EXIT : 0;
 }
 

@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 // scripts/orchestrator-usage-refresh.mjs — force-refresh the OAuth usage meter
-// (.usage_cache.json) that scripts/orchestrator-budget.mjs reads. Mirrors what
-// the statusline does in curl, in Node. The brain calls this before a 🟥
-// seed-write land because the cache can be ≤2.5 min stale (spec 2026-06-21,
-// plan 913 component 2).
+// (.usage_cache.json) that scripts/orchestrator-budget.mjs reads. It is the cache's only
+// regular writer: the status line stopped writing it on 2026-08-01 (it reads usage from what Claude Code hands it). The brain runs it whenever the pacer answers meter_unavailable
+// (docs/coord/orchestrator-loop.md Step 1) and before a seed-write land (plan 913 component 2);
+// the pacer holds a reading older than 15 minutes as stale (plan 8074).
 //
 // Pure usageRequest / tokenFromCredentials carry the unit tests; the fetch + fs
 // write are the thin CLI (not unit-tested — network/integration).
+//
+// The printed line reports the WEEKLY reading the pacer decides on (plan 8074: no five-hour
+// limit any more). refreshSummary is pure and unit-tested.
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -14,13 +17,14 @@ import { pathToFileURL } from 'node:url';
 import { resolveConfigDir } from './coord-config.mjs';
 import { atomicWriteJsonSync } from './atomic-write.mjs';
 import { httpsGetStatus } from './https-status.mjs';
+import { weeklyFromUsage } from './usage-parse.mjs';
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const OAUTH_BETA = 'oauth-2025-04-20';
 
 // --- pure --------------------------------------------------------------------
 
-// The HTTP request shape the statusline uses — bearer token + the OAuth beta header.
+// The HTTP request shape of the usage endpoint — bearer token + the OAuth beta header.
 export function usageRequest(token) {
   return {
     url: USAGE_URL,
@@ -31,6 +35,17 @@ export function usageRequest(token) {
 // Pull the access token out of a parsed .credentials.json (null if absent).
 export function tokenFromCredentials(creds) {
   return creds?.claudeAiOauth?.accessToken ?? null;
+}
+
+// The one JSON line main prints after a refresh: the weekly reading the pacer decides on
+// (null fields when the payload carries none — the pacer then holds on meter_unavailable).
+export function refreshSummary(data) {
+  const weekly = weeklyFromUsage(data);
+  return {
+    refreshed: true,
+    seven_day_utilization: weekly?.utilization ?? null,
+    seven_day_resets_at: weekly?.resets_at ?? null,
+  };
 }
 
 // --- fs / network ------------------------------------------------------------
@@ -80,7 +95,7 @@ async function refresh(opts = {}) {
   const data = await fetchUsage(token, opts);
   // Atomic write via the shared helper (plan 1761 — this was a third hand-rolled
   // tmp+rename copy, without the fsync / close-error / temp-cleanup hardening) so a
-  // concurrent statusline refresh — which writes the SAME .usage_cache.json every
+  // concurrent refresh by another session — which writes the SAME .usage_cache.json —
   // ~2.5 min — can never observe a torn file.
   atomicWriteJsonSync(join(cfgDir(), '.usage_cache.json'), data);
   return data;
@@ -89,12 +104,7 @@ async function refresh(opts = {}) {
 export async function main() {
   try {
     const data = await refresh();
-    console.log(
-      JSON.stringify({
-        refreshed: true,
-        five_hour_utilization: data?.five_hour?.utilization ?? null,
-      }),
-    );
+    console.log(JSON.stringify(refreshSummary(data)));
     return 0;
   } catch (e) {
     console.error('orchestrator-usage-refresh:', e.message);

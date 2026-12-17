@@ -12,7 +12,8 @@ import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 import { gitRepoIsolatedEnv, scrubGitRepoSelectors } from './child-env.mjs';
 scrubGitRepoSelectors();
 import '../done-worktree.mjs';
-import { promoteWaitingBlocked } from './land/close-out.mjs';
+import { promoteWaitingBlocked, parseUndeliveredParkLine } from './land/close-out.mjs';
+import { heartbeatReleaseFor } from './heartbeat-release.mjs';
 import {
   blockedByText,
   blockedByLines,
@@ -1921,4 +1922,339 @@ test('plan 8053: correctDeliveryFact turns an undelivered fact into delivered on
   assert.deepEqual(readDeliveryCorrection(damaged), { unreadable: true });
   assert.throws(() => correctDeliveryFact(damaged, { record }), /already records/);
   assert.equal(readDeliveryCorrection(DELIVERY_ARCHIVE('not-delivered')), null);
+});
+
+// ── plan 8072 gap 2: a heartbeat land counts EVERY heartbeat blocker's latest tick ─────────────
+// The live case: plan 7840 waits (since 2026-12-11) on 7823 (landed) and the four weekly
+// heartbeats 5909–5912. 5909, 5911 and 5912 ticked 2026-12-13 while 5910's last tick was
+// 2026-12-10; 5910 ticked 2026-12-17. The old predicate counted only the landing heartbeat.
+const HB = '---\nheartbeat: 7\n---\n\n**Status:** 📅 WAITING-DATE\n';
+const hbTemp = trackedMkdtempSync();
+const WAITER_7840 = (since = '2026-12-11', line = 'plans 7823, 5909, 5910, 5911 and 5912') =>
+  `---\nstage: specced\n${since ? `blockedSince: ${since}\n` : ''}---\n\n> 🟩 **SEED-WRITE: NO** — fixture.\n\n> 💰 **Cost forecast:** $0 — fixture.\n\n**Status:** waiting-blocked\n\n**Blocked-by:** ${line}\n`;
+const FIVE_BLOCKERS = {
+  'docs/superpowers/plans/archive/7823-Coord-parsed-seed-cache.md': SHIPPED_BODY,
+  'docs/superpowers/plans/waiting-date/5909-Pipe-se-weekly.md': HB,
+  'docs/superpowers/plans/waiting-date/5910-Pipe-no-weekly.md': HB,
+  'docs/superpowers/plans/waiting-date/5911-Pipe-dk-weekly.md': HB,
+  'docs/superpowers/plans/waiting-date/5912-Pipe-gb-weekly.md': HB,
+};
+function runHeartbeatLand({ waiter, files, archived, date, heartbeat = true, landedTick }) {
+  const root = hbTemp(join(tmpdir(), 'hb8072-'));
+  const git = (...args) =>
+    execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', env: gitRepoIsolatedEnv() });
+  const waiting = 'docs/superpowers/plans/waiting-blocked/7840-Coord-first-deploy-read.md';
+  git('init', '-q');
+  for (const [rel, content] of [[waiting, waiter], ...Object.entries(files)]) {
+    mkdirSync(join(root, rel, '..'), { recursive: true });
+    writeFileSync(join(root, rel), content);
+  }
+  git('add', '.');
+  const state = { date, mergeSha: 'abc1234', promoted: [] };
+  const moved = promoteWaitingBlocked(root, archived, state, {
+    heartbeat,
+    executedPlanIds: new Set(),
+    landedTick,
+  });
+  return { root, moved, waiting, state };
+}
+const ticksOn = (map) => (id) => map[id] ?? null;
+
+test('8072 A1: plan 7840 — the Dec 13 tick leaves 5910 open; the Dec 17 tick of 5910 releases it once', () => {
+  const dec13 = runHeartbeatLand({
+    waiter: WAITER_7840(),
+    files: FIVE_BLOCKERS,
+    archived: '5912-Pipe-gb-weekly.md',
+    date: '2026-12-13',
+    landedTick: ticksOn({ 5909: '2026-12-13', 5911: '2026-12-13', 5910: '2026-12-10' }),
+  });
+  try {
+    assert.deepEqual(dec13.moved, [], '5910 last ticked before the wait began');
+  } finally {
+    rmSync(dec13.root, { recursive: true, force: true });
+  }
+  const dec17 = runHeartbeatLand({
+    waiter: WAITER_7840(),
+    files: FIVE_BLOCKERS,
+    archived: '5910-Pipe-no-weekly.md',
+    date: '2026-12-17',
+    // origin/master still shows 5910's previous tick: the land's own tick is supplied by the land.
+    landedTick: ticksOn({
+      5909: '2026-12-13',
+      5911: '2026-12-13',
+      5912: '2026-12-13',
+      5910: '2026-12-10',
+    }),
+  });
+  try {
+    const ready = 'docs/superpowers/plans/ready/7840-Coord-first-deploy-read.md';
+    assert.deepEqual(dec17.moved, [ready]);
+    assert.deepEqual(dec17.state.promoted, ['7840-Coord-first-deploy-read.md']);
+    const body = readFileSync(join(dec17.root, ready), 'utf8');
+    assert.match(body, /unblocked-by: 5910 @ abc1234/);
+    assert.equal(readBlockedSince(body), null, 'the mirror leaves with the lane');
+    // A second pass over the same tree finds nothing left to move.
+    const again = promoteWaitingBlocked(dec17.root, '5910-Pipe-no-weekly.md', dec17.state, {
+      heartbeat: true,
+      executedPlanIds: new Set(),
+      landedTick: () => '2026-12-17',
+    });
+    assert.deepEqual(again, []);
+    assert.deepEqual(dec17.state.promoted, ['7840-Coord-first-deploy-read.md']);
+  } finally {
+    rmSync(dec17.root, { recursive: true, force: true });
+  }
+});
+
+for (const { label, archived, heartbeat, files, ticks, promotes } of [
+  {
+    label: 'heartbeats ticked first, then the archive lands',
+    archived: '7823-Coord-parsed-seed-cache.md',
+    heartbeat: false,
+    files: FIVE_BLOCKERS,
+    ticks: { 5909: '2026-12-13', 5910: '2026-12-14', 5911: '2026-12-13', 5912: '2026-12-13' },
+    promotes: true,
+  },
+  {
+    label: 'the archive landed first, then the last heartbeat ticks',
+    archived: '5911-Pipe-dk-weekly.md',
+    heartbeat: true,
+    files: FIVE_BLOCKERS,
+    ticks: { 5909: '2026-12-13', 5910: '2026-12-14', 5912: '2026-12-13' },
+    promotes: true,
+  },
+  {
+    label: 'an unrelated land is not an event for this waiter',
+    archived: '9999-Coord-unrelated.md',
+    heartbeat: false,
+    files: {
+      ...FIVE_BLOCKERS,
+      'docs/superpowers/plans/archive/9999-Coord-unrelated.md': SHIPPED_BODY,
+    },
+    ticks: { 5909: '2026-12-13', 5910: '2026-12-14', 5911: '2026-12-13', 5912: '2026-12-13' },
+    promotes: false,
+  },
+  {
+    label: 'a fold target landing wakes the waiter of its folded blocker',
+    archived: '7900-Coord-fold-target.md',
+    heartbeat: false,
+    files: {
+      ...FIVE_BLOCKERS,
+      'docs/superpowers/plans/archive/7823-Coord-parsed-seed-cache.md': foldedBody('7900'),
+      'docs/superpowers/plans/archive/7900-Coord-fold-target.md': SHIPPED_BODY,
+    },
+    ticks: { 5909: '2026-12-13', 5910: '2026-12-14', 5911: '2026-12-13', 5912: '2026-12-13' },
+    promotes: true,
+  },
+  {
+    label: 'a failed tick read never releases',
+    archived: '7823-Coord-parsed-seed-cache.md',
+    heartbeat: false,
+    files: FIVE_BLOCKERS,
+    ticks: 'throw',
+    promotes: false,
+  },
+  {
+    label: 'an invalid cadence is not a heartbeat',
+    archived: '7823-Coord-parsed-seed-cache.md',
+    heartbeat: false,
+    files: {
+      ...FIVE_BLOCKERS,
+      'docs/superpowers/plans/waiting-date/5910-Pipe-no-weekly.md': '---\nheartbeat: 7d\n---\n',
+    },
+    ticks: { 5909: '2026-12-13', 5910: '2026-12-14', 5911: '2026-12-13', 5912: '2026-12-13' },
+    promotes: false,
+  },
+  {
+    label: 'a same-day tick does not release',
+    archived: '7823-Coord-parsed-seed-cache.md',
+    heartbeat: false,
+    files: FIVE_BLOCKERS,
+    ticks: { 5909: '2026-12-13', 5910: '2026-12-11', 5911: '2026-12-13', 5912: '2026-12-13' },
+    promotes: false,
+  },
+]) {
+  test(`8072 A1: ${label}`, () => {
+    const landedTick =
+      ticks === 'throw'
+        ? () => {
+            throw new Error('git log failed');
+          }
+        : ticksOn(ticks);
+    const r = runHeartbeatLand({
+      waiter: WAITER_7840(),
+      files,
+      archived,
+      date: '2026-12-17',
+      heartbeat,
+      landedTick,
+    });
+    try {
+      assert.deepEqual(
+        r.moved,
+        promotes ? ['docs/superpowers/plans/ready/7840-Coord-first-deploy-read.md'] : [],
+      );
+      if (!promotes) assert.equal(gitIn(r.root, 'diff', '--name-only'), '');
+    } finally {
+      rmSync(r.root, { recursive: true, force: true });
+    }
+  });
+}
+
+function gitIn(root, ...args) {
+  return execFileSync('git', ['-C', root, ...args], {
+    encoding: 'utf8',
+    env: gitRepoIsolatedEnv(),
+  });
+}
+
+test('8072 A1: an undated wait never releases, even with every tick in hand', () => {
+  const r = runHeartbeatLand({
+    waiter: WAITER_7840(null),
+    files: FIVE_BLOCKERS,
+    archived: '5910-Pipe-no-weekly.md',
+    date: '2026-12-17',
+    landedTick: () => '2026-12-16',
+  });
+  try {
+    assert.deepEqual(r.moved, []);
+  } finally {
+    rmSync(r.root, { recursive: true, force: true });
+  }
+});
+
+test('8072 A1: a batch land releases a waiter whose last open blocker is one of its members', () => {
+  // The batch close-out runs the promoter once per archived member (archiveBatchMembers).
+  const files = {
+    ...FIVE_BLOCKERS,
+    'docs/superpowers/plans/archive/7823-Coord-parsed-seed-cache.md': SHIPPED_BODY,
+    'docs/superpowers/plans/archive/7824-Coord-batch-sibling.md': SHIPPED_BODY,
+  };
+  const r = runHeartbeatLand({
+    waiter: WAITER_7840('2026-12-11', 'plans 7823, 7824, 5909, 5910, 5911 and 5912'),
+    files,
+    archived: '7823-Coord-parsed-seed-cache.md',
+    date: '2026-12-17',
+    heartbeat: false,
+    landedTick: ticksOn({
+      5909: '2026-12-13',
+      5910: '2026-12-14',
+      5911: '2026-12-13',
+      5912: '2026-12-13',
+    }),
+  });
+  try {
+    assert.deepEqual(r.moved, ['docs/superpowers/plans/ready/7840-Coord-first-deploy-read.md']);
+    const second = promoteWaitingBlocked(r.root, '7824-Coord-batch-sibling.md', r.state, {
+      executedPlanIds: new Set(),
+      landedTick: () => '2026-12-14',
+    });
+    assert.deepEqual(second, [], 'the second member finds the waiter already moved');
+  } finally {
+    rmSync(r.root, { recursive: true, force: true });
+  }
+});
+
+test('8072 A1: two wait dates share one evidence cache, each answered on its own date', () => {
+  let reads = 0;
+  const cache = new Map();
+  const releaseFor = heartbeatReleaseFor({
+    readBlockerContent: () => HB,
+    landedTick: () => {
+      reads += 1;
+      return '2026-12-13';
+    },
+    tickCache: cache,
+  });
+  const early = releaseFor('---\nblockedSince: 2026-12-11\n---\n');
+  const late = releaseFor('---\nblockedSince: 2026-12-13\n---\n');
+  assert.equal(early('5909'), true);
+  assert.equal(late('5909'), false, 'a same-day tick does not release the later wait');
+  assert.equal(reads, 1, 'the tick is read once per blocker, never once per waiter');
+  // The land's own tick counts for its id alone, even before origin/master shows it.
+  const own = heartbeatReleaseFor({
+    readBlockerContent: () => HB,
+    landedTick: () => '2026-12-10',
+    currentTick: { id: '5910', date: '2026-12-17' },
+  })('---\nblockedSince: 2026-12-11\n---\n');
+  assert.equal(own('5910'), true);
+  assert.equal(own('5909'), false);
+  // An archived blocker is never released by a tick (it is judged by its stamps).
+  const archived = heartbeatReleaseFor({
+    readBlockerContent: () => HB,
+    statusOf: () => 'archive',
+    landedTick: () => '2026-12-16',
+  })('---\nblockedSince: 2026-12-11\n---\n');
+  assert.equal(archived('5909'), false);
+});
+
+test('8072 A1: an undelivered archive stays a hold even when every heartbeat ticked', () => {
+  const files = {
+    ...FIVE_BLOCKERS,
+    'docs/superpowers/plans/archive/7823-Coord-parsed-seed-cache.md':
+      DELIVERY_ARCHIVE('not-delivered'),
+  };
+  const r = runHeartbeatLand({
+    waiter: WAITER_7840(),
+    files,
+    archived: '5910-Pipe-no-weekly.md',
+    date: '2026-12-17',
+    landedTick: ticksOn({ 5909: '2026-12-13', 5911: '2026-12-13', 5912: '2026-12-13' }),
+  });
+  try {
+    assert.deepEqual(r.moved, [
+      'docs/superpowers/plans/waiting-operator/7840-Coord-first-deploy-read.md',
+    ]);
+  } finally {
+    rmSync(r.root, { recursive: true, force: true });
+  }
+});
+
+test('8072 review: a land with no readable merge sha never writes an unparseable park line', () => {
+  const sha = 'b'.repeat(40);
+  const files = {
+    ...FIVE_BLOCKERS,
+    'docs/superpowers/plans/archive/7823-Coord-parsed-seed-cache.md':
+      DELIVERY_ARCHIVE('not-delivered'),
+  };
+  for (const [label, archive, expect] of [
+    ['no land evidence: left in place', files, null],
+    [
+      "the undelivered blocker's own land is named",
+      {
+        ...files,
+        'docs/superpowers/plans/archive/7823-Coord-parsed-seed-cache.md': DELIVERY_ARCHIVE(
+          'not-delivered',
+        ).replace('---\n', `---\nmergedSha: "${sha}"\narchivedAt: 2026-12-09\n`),
+      },
+      `— plan 7823 landed 2026-12-09 (\`${sha}\`)`,
+    ],
+  ]) {
+    const root = hbTemp(join(tmpdir(), 'hb8072-null-'));
+    const waiting = 'docs/superpowers/plans/waiting-blocked/7840-Coord-first-deploy-read.md';
+    try {
+      gitIn(root, 'init', '-q');
+      for (const [rel, content] of [[waiting, WAITER_7840()], ...Object.entries(archive)]) {
+        mkdirSync(join(root, rel, '..'), { recursive: true });
+        writeFileSync(join(root, rel), content);
+      }
+      gitIn(root, 'add', '.');
+      const state = { date: '2026-12-17', mergeSha: null, promoted: [] };
+      const moved = promoteWaitingBlocked(root, '5910-Pipe-no-weekly.md', state, {
+        heartbeat: true,
+        executedPlanIds: new Set(),
+        landedTick: ticksOn({ 5909: '2026-12-13', 5911: '2026-12-13', 5912: '2026-12-13' }),
+      });
+      if (expect === null) assert.deepEqual(moved, [], label);
+      else {
+        const dest = 'docs/superpowers/plans/waiting-operator/7840-Coord-first-deploy-read.md';
+        assert.deepEqual(moved, [dest], label);
+        const line = readFileSync(join(root, dest), 'utf8').match(/^\*\*Blocked-by:\*\*.*$/m)[0];
+        assert.ok(line.endsWith(expect), line);
+        assert.ok(parseUndeliveredParkLine(line), 'the correction parser reads it');
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 });

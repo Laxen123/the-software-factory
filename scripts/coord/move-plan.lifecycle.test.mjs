@@ -1,6 +1,11 @@
 // New test file justification: per-file cloud chunk budget (plan 4567)
 // Plan release, respec, archive, parked, and index lifecycle.
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+// front-door-ok: the plan 8072 A4 gate table runs the hand-archive promoter in process, one case per gate without an isolated repo each; the CLI path is covered by the A2 tests.
+import { archivePromotionChanges } from './move-plan.mjs';
 import { isolatedRepoFactory, runTool } from '../test-helpers/isolated-plan-repo.mjs';
 import {
   DEFAULT_PLAN_BODY,
@@ -624,3 +629,352 @@ test('move-plan: a move that does not start in archive/ leaves the archive regio
     repo.cleanup();
   }
 });
+
+// ── plan 8072 gap 1: a hand archive re-checks the plans waiting on it, in the SAME commit ──────
+// The live case: plan 7432 (NL-14) waited on 7426, 7428 and 7431. 7426 and 7428 landed; 7431 (a
+// domain purchase, no code) was archived by hand and 7432 sat in waiting-blocked/ for 11 days.
+const NL_SPECCED = (title) =>
+  [
+    '---',
+    `summary: ${title}`,
+    'stage: specced',
+    'specReview: abc123def456',
+    'specReviewBy: fable-5.1/medium',
+    '---',
+    '',
+    sw('> 🟩 **SEED-WRITE: no**'),
+    '> 💰 **Cost forecast:** $0 — no LLM spend.',
+    '',
+    '**Status:** 📋 READY — opened 2026-12-01.',
+    '',
+    `# ${title}`,
+    '',
+  ].join('\n');
+const SHIPPED_ARCHIVE = (title) =>
+  NL_SPECCED(title).replace(
+    /\*\*Status:\*\*.*$/m,
+    '**Status:** ✅ COMPLETED — archived 2026-12-06 (done-worktree).',
+  );
+const WAITER_7432 = NL_SPECCED('7432-Infra-nl-14-workspace')
+  .replace('stage: specced', 'stage: specced\nblockedSince: 2026-12-05')
+  .replace(
+    /\*\*Status:\*\*.*$/m,
+    '**Status:** ⏸ WAITING-BLOCKED\n\n**Blocked-by:** plans 7426, 7428 and 7431 (the Dutch domain and mail first)',
+  );
+const P = 'docs/superpowers/plans';
+function makeNlRepo({ open7428 = false } = {}) {
+  const repo = makeIsolatedRepo({
+    startFolder: 'ready',
+    basename: '7431-Biz-nl-buy-domain.md',
+    body: NL_SPECCED('7431-Biz-nl-buy-domain'),
+  });
+  const files = {
+    [`${P}/archive/7426-Infra-nl-12-dns.md`]: SHIPPED_ARCHIVE('7426-Infra-nl-12-dns'),
+    [open7428 ? `${P}/ready/7428-Infra-nl-13-mail.md` : `${P}/archive/7428-Infra-nl-13-mail.md`]:
+      open7428 ? NL_SPECCED('7428-Infra-nl-13-mail') : SHIPPED_ARCHIVE('7428-Infra-nl-13-mail'),
+    [`${P}/waiting-blocked/7432-Infra-nl-14-workspace.md`]: WAITER_7432,
+  };
+  for (const [rel, content] of Object.entries(files)) writeFileSync(join(repo.dir, rel), content);
+  repo.g('add', '-A');
+  repo.g('commit', '-qm', 'seed the NL chain');
+  repo.g('push', '-q', 'origin', 'master');
+  return repo;
+}
+const originTree = (repo) => {
+  repo.g('fetch', '-q', 'origin', 'master');
+  return repo.g('ls-tree', '-r', '--name-only', 'origin/master');
+};
+
+test('8072 A2: archiving 7431 by hand releases 7432 in the same commit (7426 and 7428 shipped)', () => {
+  const repo = makeNlRepo();
+  try {
+    const res = runMovePlan(
+      repo.dir,
+      ['7431', 'archive', '--archive-note', 'no code so no worktree or land'],
+      repo.movePlan,
+    );
+    assert.equal(res.code, 0, `stdout:${res.stdout}\nstderr:${res.stderr}`);
+    assert.match(
+      res.stdout,
+      /released 7432-Infra-nl-14-workspace\.md waiting-blocked\/ → ready\/ \(last plan-blocker 7431 archived\)/,
+    );
+    const tree = originTree(repo);
+    assert.match(tree, /archive\/7431-Biz-nl-buy-domain\.md/);
+    assert.match(tree, /ready\/7432-Infra-nl-14-workspace\.md/);
+    assert.doesNotMatch(tree, /waiting-blocked\/7432/);
+    const changed = repo.g('show', '--name-only', '--format=', 'origin/master');
+    assert.match(changed, /archive\/7431-Biz-nl-buy-domain\.md/, 'the archive rides the commit');
+    assert.match(changed, /ready\/7432-Infra-nl-14-workspace\.md/, 'so does the release');
+    const body = repo.g('show', `origin/master:${P}/ready/7432-Infra-nl-14-workspace.md`);
+    assert.match(body, /re-filed waiting-blocked→ready .* \(unblocked-by: 7431 @ hand-archive\)/);
+    assert.doesNotMatch(body, /^\*\*Blocked-by:\*\*/m);
+    assert.doesNotMatch(body, /^blocked(?:By|Reason|Since):/m);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('8072 A2: --dry previews the same release and writes nothing', () => {
+  const repo = makeNlRepo();
+  try {
+    const before = originTree(repo);
+    const res = runMovePlan(repo.dir, ['7431', 'archive', '--dry'], repo.movePlan);
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(
+      res.stdout,
+      /\[dry\] move-plan: released 7432-Infra-nl-14-workspace\.md waiting-blocked\/ → ready\//,
+    );
+    assert.equal(originTree(repo), before, 'a preview publishes nothing');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('8072 A2: an archive that is not the last open blocker moves nobody', () => {
+  const repo = makeNlRepo({ open7428: true });
+  try {
+    const res = runMovePlan(repo.dir, ['7431', 'archive'], repo.movePlan);
+    assert.equal(res.code, 0, res.stderr);
+    assert.doesNotMatch(res.stdout, /released/);
+    const tree = originTree(repo);
+    assert.match(tree, /waiting-blocked\/7432-Infra-nl-14-workspace\.md/);
+    assert.match(tree, /archive\/7431-Biz-nl-buy-domain\.md/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('8072 A2: a failed publish leaves both plans unmoved; the retry moves 7432 once', async () => {
+  const repo = makeNlRepo();
+  try {
+    const before = originTree(repo);
+    const mod = await import(pathToFileURL(repo.movePlan).href);
+    const { readPlanSnapshotForWrite } = await import(
+      pathToFileURL(join(repo.dir, 'scripts', 'coord', 'plan-store-ref.mjs')).href
+    );
+    const snap = readPlanSnapshotForWrite(repo.dir, { boardSources: {} });
+    const originUrl = repo.g('remote', 'get-url', 'origin').trim();
+    repo.g('remote', 'set-url', 'origin', join(repo.dir, 'no-such-origin.git'));
+    assert.throws(() =>
+      mod.movePlanInProcess({
+        mainDir: repo.dir,
+        planId: '7431',
+        target: 'archive',
+        takeSnapshot: () => snap,
+        claimStatus: { held: false },
+      }),
+    );
+    repo.g('remote', 'set-url', 'origin', originUrl);
+    assert.equal(originTree(repo), before, 'neither the archive nor the release published');
+    const res = runMovePlan(repo.dir, ['7431', 'archive'], repo.movePlan);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal((res.stdout.match(/released 7432/g) || []).length, 1, 'reported once');
+    const tree = originTree(repo);
+    assert.equal((tree.match(/7432-Infra-nl-14-workspace\.md/g) || []).length, 1);
+    assert.match(tree, /ready\/7432-Infra-nl-14-workspace\.md/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('8072 A2: a sibling moving 7432 first forces a recompute; the archive then releases nobody', async () => {
+  const repo = makeNlRepo();
+  try {
+    const mod = await import(pathToFileURL(repo.movePlan).href);
+    const { readPlanSnapshotForWrite } = await import(
+      pathToFileURL(join(repo.dir, 'scripts', 'coord', 'plan-store-ref.mjs')).href
+    );
+    const boardSources = {};
+    const stale = readPlanSnapshotForWrite(repo.dir, { boardSources });
+    // The sibling: 7432 re-filed by hand after the stale snapshot was taken.
+    const sib = runMovePlan(repo.dir, ['7432', 'ready'], repo.movePlan);
+    assert.equal(sib.code, 0, sib.stderr);
+    const logged = [];
+    const realLog = console.log;
+    console.log = (...a) => logged.push(a.join(' '));
+    try {
+      mod.movePlanInProcess({
+        mainDir: repo.dir,
+        planId: '7431',
+        target: 'archive',
+        takeSnapshot: () => stale,
+        boardSources,
+        claimStatus: { held: false },
+      });
+    } finally {
+      console.log = realLog;
+    }
+    assert.ok(!logged.some((l) => /released 7432/.test(l)), logged.join('\n'));
+    const tree = originTree(repo);
+    assert.match(tree, /archive\/7431-Biz-nl-buy-domain\.md/);
+    assert.equal((tree.match(/7432-Infra-nl-14-workspace\.md/g) || []).length, 1);
+    assert.match(tree, /ready\/7432-Infra-nl-14-workspace\.md/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// ── plan 8072 A4: the hand-archive promoter routes through every release gate ──────────────────
+// archivePromotionChanges is called in process over an in-memory tree; the mainDir is a plain
+// folder with only a coord config, so origin is unreadable (the branch-sync failure case).
+const A4P = 'docs/superpowers/plans';
+const A4_DONE = '---\n---\n\n**Status:** ✅ COMPLETED — archived 2026-12-17 (move-plan).\n';
+const A4_WAITER = ({
+  fm = '',
+  cost = '> 💰 **Cost forecast:** $0 — fixture.',
+  line = 'plan 7431',
+  tail = '',
+} = {}) =>
+  [
+    '---',
+    'summary: a waiter',
+    'stage: specced',
+    'specReview: abc123def456',
+    'specReviewBy: fable-5.1/medium',
+    'blockedBy: ["[[7431-Biz-nl-buy-domain]]"]',
+    'blockedReason: "plan 7431"',
+    'blockedSince: 2026-12-05',
+    fm.trimEnd(),
+    '---',
+    '',
+    sw('> 🟩 **SEED-WRITE: no**'),
+    cost,
+    '',
+    '**Status:** ⏸ WAITING-BLOCKED',
+    '',
+    `**Blocked-by:** ${line}`,
+    '',
+    tail,
+  ]
+    .filter((l, i) => !(i === 8 && l === ''))
+    .join('\n');
+function a4Run(waiterBase, waiterBody, extra = {}) {
+  const files = {
+    [`${A4P}/archive/7431-Biz-nl-buy-domain.md`]: A4_DONE,
+    [`${A4P}/waiting-blocked/${waiterBase}`]: waiterBody,
+    ...extra,
+  };
+  const io = {
+    list: (dir = '', { recursive = false } = {}) =>
+      Object.keys(files).filter(
+        (p) => p.startsWith(`${dir}/`) && (recursive || !p.slice(dir.length + 1).includes('/')),
+      ),
+    read: (p) => files[p] ?? null,
+  };
+  const mainDir = mkdtempSync(join(tmpdir(), 'a4-archive-'));
+  writeFileSync(
+    join(mainDir, 'coord.config.json'),
+    JSON.stringify({ operatorSpendCeilingUsd: 100 }),
+  );
+  try {
+    return archivePromotionChanges(
+      mainDir,
+      io,
+      { planCategories: { evidenceGated: ['Pipe', 'DQ', 'App', 'UI'] } },
+      {},
+      { archivedId: '7431', date: '2026-12-17' },
+    );
+  } finally {
+    rmSync(mainDir, { recursive: true, force: true });
+  }
+}
+const a4Lane = (r, base) => {
+  const dest = Object.keys(r.changes).find((p) => p.endsWith(`/${base}`) && r.changes[p] !== null);
+  return dest ? dest.split('/').slice(-2)[0] : 'waiting-blocked';
+};
+
+for (const { label, base = '7432-Infra-nl-14.md', body, lane, check, extra } of [
+  {
+    label: 'a clean specced waiter → ready/, adoptBranch kept when origin is unreadable',
+    body: A4_WAITER({ fm: 'adoptBranch: worktree-7432-Infra-nl-14' }),
+    lane: 'ready',
+    check: (text) => {
+      assert.match(text, /unblocked-by: 7431 @ hand-archive/);
+      assert.match(text, /^adoptBranch: worktree-7432-Infra-nl-14$/m);
+      assert.doesNotMatch(text, /^blocked(?:By|Reason|Since):/m);
+      assert.doesNotMatch(text, /^\*\*Blocked-by:\*\*/m);
+    },
+  },
+  {
+    label: 'an unspecced stub → pending-approval/',
+    body: A4_WAITER().replace(
+      'stage: specced\nspecReview: abc123def456\nspecReviewBy: fable-5.1/medium',
+      'stage: stub',
+    ),
+    lane: 'pending-approval',
+    check: (text) =>
+      assert.match(
+        text,
+        /CLEARED 2026-12-17 — last plan-blocker 7431 archived; awaiting spec-pass/,
+      ),
+  },
+  {
+    label: 'a missing cost banner → waiting-operator/',
+    body: A4_WAITER({ cost: '' }),
+    lane: 'waiting-operator',
+    check: (text) => assert.match(text, /^unblock: /m),
+  },
+  {
+    label: 'a latent product finding → waiting-operator/ (evidence floor)',
+    base: '7433-DQ-nl-latent.md',
+    body: A4_WAITER({ fm: 'evidence: latent' }),
+    lane: 'waiting-operator',
+  },
+  {
+    label: 'an open grill question → waiting-operator/',
+    body: A4_WAITER({
+      tail: '## Grill questions\n\n1. [axis: policy] Which mailbox?\n   Recommended: the shared one.\n',
+    }),
+    lane: 'waiting-operator',
+    check: (text) => assert.match(text, /^unblock: decision$/m),
+  },
+  {
+    label: "a 6-yes cloud stamp waits for the operator's yes",
+    body: A4_WAITER({ fm: 'cloudExec: false\ncloudExecRubric: [6-yes]' }),
+    lane: 'waiting-operator',
+    check: (text) => assert.match(text, /\[axis: hold\]/),
+  },
+  {
+    label: 'a cloud plan over the spend ceiling → waiting-operator/ under money',
+    body: A4_WAITER({
+      fm: 'cloudExec: true',
+      cost: '> 💰 **Cost forecast:** Cash $500 · Claude $0 — fixture.',
+    }),
+    lane: 'waiting-operator',
+    check: (text) => assert.match(text, /\[axis: money\]/),
+  },
+  {
+    label: 'a solely undelivered blocker parks with that blocker’s own land',
+    body: A4_WAITER({ line: 'plans 7431 and 7420' }),
+    extra: {
+      [`${A4P}/archive/7420-Infra-nl-10.md`]: `---\nmergedSha: "${'a'.repeat(40)}"\narchivedAt: 2026-12-04\ndelivery: not-delivered\n---\n\n**Status:** ✅ COMPLETED — archived 2026-12-04 (done-worktree).\n`,
+    },
+    lane: 'waiting-operator',
+    check: (text) =>
+      assert.match(
+        text,
+        new RegExp(`— plan 7420 landed 2026-12-04 \\(\`${'a'.repeat(40)}\`\\)$`, 'm'),
+      ),
+  },
+  {
+    label: 'an undelivered blocker with no land evidence stays for the operator',
+    body: A4_WAITER({ line: 'plans 7431 and 7420' }),
+    extra: {
+      [`${A4P}/archive/7420-Infra-nl-10.md`]:
+        '---\ndelivery: unverified\n---\n\n**Status:** ✅ COMPLETED — archived 2026-12-04 (done-worktree).\n',
+    },
+    lane: 'waiting-blocked',
+  },
+]) {
+  test(`8072 A4: hand archive — ${label}`, () => {
+    const r = a4Run(base, body, extra);
+    assert.equal(a4Lane(r, base), lane, JSON.stringify({ lines: r.lines, warnings: r.warnings }));
+    if (lane !== 'waiting-blocked') {
+      assert.equal(r.changes[`${A4P}/waiting-blocked/${base}`], null, 'the old path leaves');
+      assert.equal(r.lines.filter((l) => /released/.test(l)).length, 1);
+    } else {
+      assert.deepEqual(r.changes, {});
+    }
+    if (check) check(r.changes[`${A4P}/${lane}/${base}`]);
+  });
+}

@@ -20,7 +20,11 @@ import {
   // front-door-ok: the lint's pure finders are its seam; main() only prints their results.
   findUnfollowableFolds,
 } from './lint-stale-blocked.mjs';
-import { makeArchiveIsShipped, makeFoldChainWalker } from './blocked-by-lib.mjs';
+import { makeArchiveIsShipped, makeFoldChainWalker, classifyBlocked } from './blocked-by-lib.mjs';
+import { loadCorpus } from './lint-stale-blocked.mjs';
+import { heartbeatReleaseFor } from './heartbeat-release.mjs';
+import { buildBlockedTree } from './view-blocked.mjs';
+import { computeWaitingBlockedPromotions } from './waiting-blocked-promotion.mjs';
 
 const corpus = (map) => (id) => map[id] ?? null;
 
@@ -643,4 +647,177 @@ test('6442: a fold target that names no tracked plan is named; a plain SUPERSEDE
     foldsOf(c, 'plans 6406 and 1760').map((f) => [f.blocker, f.reason]),
     [['6406', 'unknown-target']],
   );
+});
+
+// ── plan 8072: lint, viewer and promoter agree on the same inputs ──────────────────────────────
+// The two live cases as one corpus: 7432 (its last blocker 7431 archived by hand) and 7840 (five
+// blockers, four of them weekly heartbeats ticking on different days). Every reader gets the SAME
+// io and the SAME tick reader; event selection and destination are tested apart from clearance.
+const P8072 = 'docs/superpowers/plans';
+const SPECCED8072 = (fm, line) =>
+  `---\nstage: specced\nspecReview: abc\nspecReviewBy: x\n${fm}---\n\n> 🟩 **SEED-WRITE: NO** — fixture.\n\n> 💰 **Cost forecast:** $0 — fixture.\n\n**Status:** waiting\n\n**Blocked-by:** ${line}\n`;
+const DONE8072 = '---\n---\n\n**Status:** ✅ COMPLETED — archived 2026-12-06 (move-plan).\n';
+const HB8072 = '---\nheartbeat: 7\n---\n';
+const FILES8072 = {
+  'archive/7426-Infra-nl-12.md': DONE8072,
+  'archive/7428-Infra-nl-13.md': DONE8072,
+  'archive/7431-Biz-nl-domain.md': DONE8072,
+  'waiting-blocked/7432-Infra-nl-14.md': SPECCED8072('', 'plans 7426, 7428 and 7431'),
+  'archive/7823-Coord-cache.md': DONE8072,
+  'waiting-date/5909-Pipe-se.md': HB8072,
+  'waiting-date/5910-Pipe-no.md': HB8072,
+  'waiting-date/5911-Pipe-dk.md': HB8072,
+  'waiting-date/5912-Pipe-gb.md': HB8072,
+  'waiting-blocked/7840-Coord-deploy-read.md': SPECCED8072(
+    'blockedSince: 2026-12-11\n',
+    'plans 7823, 5909, 5910, 5911 and 5912',
+  ),
+};
+const TICKS8072 = {
+  5909: '2026-12-13',
+  5910: '2026-12-17',
+  5911: '2026-12-13',
+  5912: '2026-12-13',
+};
+function corpus8072(files = FILES8072, ticks = TICKS8072) {
+  const paths = Object.keys(files).map((f) => `${P8072}/${f}`);
+  const io = { list: () => paths, read: (p) => files[p.slice(P8072.length + 1)] ?? null };
+  return { io, paths, files, corpus: loadCorpus({ io, landedTick: (id) => ticks[id] ?? null }) };
+}
+const promote8072 = ({ paths, files }, archivedId, opts = {}) =>
+  computeWaitingBlockedPromotions({
+    rels: paths,
+    read: (rel) => files[rel.slice(P8072.length + 1)],
+    archivedId,
+    date: '2026-12-17',
+    getEvidenceGated: () => [],
+    releaseFor: heartbeatReleaseFor({
+      readBlockerContent: (id) => {
+        const f = Object.keys(files).find((k) => k.split('/').pop().startsWith(`${id}-`));
+        return f ? files[f] : null;
+      },
+      landedTick: (id) => (opts.ticks ?? TICKS8072)[id] ?? null,
+      statusOf: (id) => {
+        const f = Object.keys(files).find((k) => k.split('/').pop().startsWith(`${id}-`));
+        return f ? f.split('/')[0] : null;
+      },
+    }),
+    ...opts,
+  });
+
+test('8072 A3: the lint, the viewer and the promoter see the same blockers and the same clearance', () => {
+  const world = corpus8072();
+  const { corpus } = world;
+  const lint = findStaleBlocked(corpus.entries, corpus.statusOf, corpus.isShipped, corpus);
+  assert.deepEqual(lint.map((f) => f.id).sort(), ['7432', '7840']);
+  const tree = buildBlockedTree(corpus);
+  assert.deepEqual([...tree.groups.ready].sort(), ['7432', '7840']);
+  // The promoter, on each plan's own event, releases exactly those plans with the same blockers.
+  const byHand = promote8072(world, '7431', { event: 'archived' });
+  const byTick = promote8072(world, '5910', { heartbeat: true });
+  assert.deepEqual(
+    byHand.moves.map((m) => [m.baseName, m.kind]),
+    [['7432-Infra-nl-14.md', 'ready']],
+  );
+  assert.deepEqual(
+    byTick.moves.map((m) => [m.baseName, m.kind]),
+    [['7840-Coord-deploy-read.md', 'ready']],
+  );
+  const lintIds = Object.fromEntries(lint.map((f) => [f.id, [...f.ids].sort()]));
+  assert.deepEqual(lintIds['7840'], ['5909', '5910', '5911', '5912', '7823']);
+  assert.deepEqual(lintIds['7432'], ['7426', '7428', '7431']);
+});
+
+test('8072 A3: the old one-tick predicate kept 5909, 5911 and 5912 open for 7840', () => {
+  const { corpus } = corpus8072();
+  const entry = corpus.entries.find((e) => e.basename.startsWith('7840-'));
+  const since = '2026-12-11';
+  const oldPredicate = (id) => id === '5910' && since < '2026-12-17';
+  const c = classifyBlocked(entry.content, corpus.statusOf, '7840', corpus.isShipped, oldPredicate);
+  assert.deepEqual(c.openIds, ['5909', '5911', '5912']);
+});
+
+test('8072 A3: event selection — an unrelated event releases nobody, even a clear plan', () => {
+  const world = corpus8072();
+  assert.deepEqual(
+    promote8072(world, '7426', { event: 'archived' }).moves.map((m) => m.baseName),
+    ['7432-Infra-nl-14.md'],
+  );
+  assert.deepEqual(promote8072(world, '9999', { event: 'archived' }).moves, []);
+  // A heartbeat tick that does not release the waiter is not its event.
+  const early = promote8072(world, '5910', {
+    heartbeat: true,
+    ticks: { ...TICKS8072, 5910: '2026-12-10' },
+  });
+  assert.deepEqual(early.moves, []);
+});
+
+test('8072 A3: destination — the same clearance routes a stub to pending-approval/', () => {
+  const files = {
+    ...FILES8072,
+    'waiting-blocked/7432-Infra-nl-14.md': SPECCED8072('', 'plans 7426, 7428 and 7431').replace(
+      'stage: specced\nspecReview: abc\nspecReviewBy: x\n',
+      'stage: stub\n',
+    ),
+  };
+  const world = corpus8072(files);
+  const lint = findStaleBlocked(
+    world.corpus.entries,
+    world.corpus.statusOf,
+    world.corpus.isShipped,
+    world.corpus,
+  );
+  assert.ok(
+    lint.some((f) => f.id === '7432'),
+    'the lint calls it clear',
+  );
+  const moves = promote8072(world, '7431', { event: 'archived' }).moves;
+  assert.deepEqual(
+    moves.map((m) => [m.baseName, m.kind]),
+    [['7432-Infra-nl-14.md', 'pending-approval']],
+  );
+  assert.match(
+    moves[0].body,
+    /CLEARED 2026-12-17 — last plan-blocker 7431 archived; awaiting spec-pass/,
+  );
+});
+
+test('8072 A3: blocker sets agree — lint ids equal promoter ids, and the viewer shows the same open set', () => {
+  const world = corpus8072();
+  const lint = findStaleBlocked(
+    world.corpus.entries,
+    world.corpus.statusOf,
+    world.corpus.isShipped,
+    world.corpus,
+  );
+  const promoterIds = Object.fromEntries(
+    [
+      ...promote8072(world, '7431', { event: 'archived' }).moves,
+      ...promote8072(world, '5910', { heartbeat: true }).moves,
+    ].map((m) => [m.baseName.slice(0, 4), [...m.ids].sort()]),
+  );
+  for (const f of lint) assert.deepEqual(promoterIds[f.id], [...f.ids].sort(), f.id);
+  // Both directions: the promoter moves no plan the lint does not call clear.
+  assert.deepEqual(Object.keys(promoterIds).sort(), lint.map((f) => f.id).sort());
+  const tree = buildBlockedTree(world.corpus);
+  for (const id of ['7432', '7840']) assert.deepEqual(tree.nodes.get(id)?.waitsOn ?? [], [], id);
+  // The Dec 13 state: 5910's newest tick predates the wait. All three readers keep 5910 open.
+  const dec13 = corpus8072(FILES8072, { ...TICKS8072, 5910: '2026-12-10' });
+  const lint13 = findStaleBlocked(
+    dec13.corpus.entries,
+    dec13.corpus.statusOf,
+    dec13.corpus.isShipped,
+    dec13.corpus,
+  );
+  assert.ok(!lint13.some((f) => f.id === '7840'));
+  const node = buildBlockedTree(dec13.corpus).nodes.get('7840');
+  assert.deepEqual(
+    node.waitsOn.map((w) => w.id),
+    ['5910'],
+  );
+  const p13 = promote8072(dec13, '5912', {
+    heartbeat: true,
+    ticks: { ...TICKS8072, 5910: '2026-12-10' },
+  });
+  assert.deepEqual(p13.moves, []);
 });

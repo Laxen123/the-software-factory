@@ -22,13 +22,10 @@ import { currentPlanIo, planEntries, readPlanText } from './plan-reader-io.mjs';
 // Exit codes:  0 clean (or advisory with findings) · 1 --check with findings · 2 error.
 
 import { readFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
 import { dirname, join, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { gitRepoIsolatedEnv } from './child-env.mjs';
 import {
   classifyBlocked,
-  readBlockedSince,
   makeArchiveIsShipped,
   makeFoldChainWalker,
   hasFoldStatusLine,
@@ -36,7 +33,7 @@ import {
   tailOnlyBlockedByLines,
   CLEARED_DECLARATION_RX,
 } from './blocked-by-lib.mjs';
-import { readHeartbeatDays } from './done-worktree-lib.mjs';
+import { heartbeatReleaseFor, gitLandedTick } from './heartbeat-release.mjs';
 import { getUnblock } from './plan-body-state.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 import {
@@ -60,57 +57,9 @@ import { PLAN_PATH_RX } from './build-index-lib.mjs';
 // `() => false` when omitted), return findings whose every named blocker has cleared
 // ('promotable' = safe to move, 'review' = a non-plan gate also remains). 'blocked' /
 // 'none' are not surfaced.
-// A landed tick is the newest matching merge on origin/master, not a body edit or re-file.
-// A failed git read never releases a waiter. Callers may inject landedTick or repoRoot.
-function gitLandedTick(id, repoRoot = REPO_ROOT) {
-  if (!/^\d+$/.test(id)) return null;
-  try {
-    const epoch = execFileSync(
-      'git',
-      [
-        '-C',
-        repoRoot,
-        'log',
-        '-1',
-        '--format=%ct',
-        '--extended-regexp',
-        `--grep=^Merge worktree-${id}-.+: done ${id}-.+`,
-        'origin/master',
-      ],
-      { encoding: 'utf8', env: gitRepoIsolatedEnv() },
-    ).trim();
-    if (!epoch || !Number.isFinite(Number(epoch))) return null;
-    return new Date(Number(epoch) * 1000).toISOString().slice(0, 10);
-  } catch {
-    return null;
-  }
-}
-
-export function heartbeatReleaseFor({
-  readBlockerContent = () => null,
-  repoRoot = REPO_ROOT,
-  landedTick = (id) => gitLandedTick(id, repoRoot),
-  tickCache: ticks = new Map(),
-} = {}) {
-  return (content) => {
-    const since = readBlockedSince(content);
-    return (id) => {
-      if (since === null) return false;
-      if (!ticks.has(id)) {
-        let tick = null;
-        try {
-          const blocker = readBlockerContent(id);
-          if (blocker && readHeartbeatDays(blocker) !== null) tick = landedTick(id);
-        } catch {
-          /* unreadable blocker or tick stays blocked */
-        }
-        ticks.set(id, tick);
-      }
-      const tick = ticks.get(id);
-      return tick !== null && since < tick;
-    };
-  };
-}
+// plan 8072: the heartbeat release resolver and its git tick reader live in heartbeat-release.mjs,
+// shared with every promoter; re-exported here for the viewer and existing importers.
+export { heartbeatReleaseFor, gitLandedTick };
 
 export function findStaleBlocked(entries, statusOf, isShipped, options = {}) {
   const releaseFor = heartbeatReleaseFor(options);

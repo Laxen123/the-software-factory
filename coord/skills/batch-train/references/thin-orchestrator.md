@@ -229,7 +229,7 @@ green or a bound is spent.
   tune them per dispatch when the work's shape justifies it. The CONTRACT — declared budget, WIP
   commit, compact handoff, fresh re-dispatch — is what binds.
 - **Do not conflate it with the session-level window wip-push** (an inline Claude-lane plan pushing WIP
-  because the 5-hour usage window closed, `docs/coord/local-drain-loop.md` § Modification 2).
+  because the weekly usage limit was reached, `docs/coord/local-drain-loop.md` § Modification 2).
   That is an orchestrator saving its own run; this is one dispatched worker bounding its own
   context. Both can be in play at once and neither implies the other.
 

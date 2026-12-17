@@ -609,15 +609,9 @@ export function statusAlreadyCompleted(txt) {
 // (which is exactly what tripped the archive-consistency lint on every re-file before
 // this plan). Returns the positive integer day count, or null when the key is absent /
 // non-positive / unparseable → the normal archive close-out path. Pure.
-export function readHeartbeatDays(content) {
-  const raw = readFrontmatterScalar(content, 'heartbeat');
-  // Validate the WHOLE value is a bare positive integer — Number.parseInt would silently
-  // accept `7d` / `7,0` as 7, quietly wiring a mistyped cadence instead of failing closed to
-  // the normal archive path. A malformed value → null (archive), never a wrong heartbeat.
-  if (!/^\d+$/.test(String(raw || '').trim())) return null;
-  const n = Number.parseInt(raw, 10);
-  return n > 0 ? n : null;
-}
+// plan 8072: the definition moved to heartbeat-release.mjs (the shared heartbeat resolver reads
+// it, and that module must not import this one); re-exported so every existing importer keeps it.
+export { readHeartbeatDays } from './heartbeat-release.mjs';
 
 // runDate (`YYYY-MM-DD`) + days → the next trip date (`YYYY-MM-DD`). Computed in UTC so
 // it never drifts a day across a DST boundary, and pure (the Date is built from an

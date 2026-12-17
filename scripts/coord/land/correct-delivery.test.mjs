@@ -451,3 +451,73 @@ test('plan 8053: every unproven or ineligible correction is refused and leaves t
     r.cleanup();
   }
 });
+
+// plan 8072: a proven system park whose original wait also named a heartbeat gets its wait date
+// back with its Blocked-by line, so the heartbeat's tick after that date counts; a manual hold
+// naming the same plans stays where it is.
+function heartbeatParkWorld() {
+  const r = repo();
+  const m101 = r.land([
+    { subject: 'code', files: { 'scripts/tool.mjs': 'x\n', [REPORT]: `# 101\n\n${NOT_NEEDED}` } },
+  ]);
+  const line = undeliveredParkLine({
+    named: ['101'],
+    archivedId: '101',
+    date: '2026-12-14',
+    mergeSha: m101,
+  });
+  r.activate(
+    {
+      'archive/101-Pipe-target.md': archived({ merge: m101 }),
+      'waiting-date/5910-Pipe-weekly.md': `---\nheartbeat: 7\n---\n\n${GREEN}\n\n${COST}\n`,
+      'waiting-blocked/220-Pipe-heartbeat.md': waiting({
+        blocked: 'plans 101 and 5910',
+        fm: 'blockedSince: 2026-12-11\n',
+      }),
+      'waiting-operator/221-Pipe-manual.md': waiting({
+        blocked: '[axis: hold] hold until plans 101 and 5910 are read by hand',
+        fm: 'unblock: decision\nblockedSince: 2026-12-11\n',
+      }),
+    },
+    [['101-Pipe-target', m101]],
+  );
+  // The land's park: the line replaced, `unblock: decision` added and the mirror (with its
+  // wait date) stripped, in one store write so the history keeps the waiting-blocked/ version.
+  r.write(undefined, (reader) => {
+    const from = `${P}/waiting-blocked/220-Pipe-heartbeat.md`;
+    const parked = reader
+      .read(from)
+      .replace(/^\*\*Blocked-by:\*\*.*$/m, line)
+      .replace('blockedSince: 2026-12-11\n', '')
+      .replace('---\nsummary', '---\nunblock: decision\nsummary');
+    return { [from]: null, [`${P}/waiting-operator/220-Pipe-heartbeat.md`]: parked };
+  });
+  return r;
+}
+
+for (const { label, tick, lane } of [
+  { label: 'a tick after the original wait releases it', tick: '2026-12-13', lane: 'ready' },
+  {
+    label: 'a tick before the original wait leaves it',
+    tick: '2026-12-10',
+    lane: 'waiting-operator',
+  },
+]) {
+  test(`plan 8072: correction restores the wait date of a proven system park — ${label}`, () => {
+    const r = heartbeatParkWorld();
+    try {
+      const run = correct(r, ['--correct-delivery', '101', '--report', REPORT], {
+        landedTick: (id) => (id === '5910' ? tick : null),
+      });
+      assert.equal(run.code, 0, run.out);
+      assert.equal(laneOf(r, '220'), lane, run.out);
+      if (lane === 'ready')
+        assert.doesNotMatch(readPlanSnapshot(r.dir).readPlan('220').text, /^blockedSince:/m);
+      else assert.match(run.out, /left 220-Pipe-heartbeat\.md .* still blocked: plan 5910/);
+      assert.equal(laneOf(r, '221'), 'waiting-operator', 'a manual hold is never restored');
+      assert.match(run.out, /left 221-Pipe-manual\.md .* manual hold/);
+    } finally {
+      r.cleanup();
+    }
+  });
+}

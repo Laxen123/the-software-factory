@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // scripts/coord/usage-broadcast.mjs — the usage broadcast (plan 1970, follow-up to 1958).
 //
-// Cloud routines cannot read the account's 5-hour usage anywhere in the sandbox
+// Cloud routines cannot read the account's usage anywhere in the sandbox
 // (plan 1958 closed every token route with live evidence: no .credentials.json,
 // FD-passed session token, 8.0h expiry on a provisioned copy, setup-token 403 on
 // the usage endpoint). But they CAN read the repo they cloned. So the machine
@@ -9,9 +9,9 @@
 // itself:
 //
 //   publish  (local, scheduled every ~10 min)
-//     For every local account (~/.claude* config dirs), read five_hour
-//     {utilization, resets_at} — cache-first from <configDir>/.usage_cache.json
-//     (statusline keeps it fresh during active use; the endpoint itself
+//     For every local account (~/.claude* config dirs), read the WEEKLY window
+//     seven_day {utilization, resets_at} — cache-first from <configDir>/.usage_cache.json
+//     (fresh when a session ran orchestrator-usage-refresh recently; the endpoint itself
 //     rate-limits, 429 observed live), else the oauth/usage endpoint. Push one
 //     usage-state.json to the dedicated ref refs/usage-state on origin, from a
 //     dedicated bare repo (NEVER the main checkout: no .husky pre-push every
@@ -22,12 +22,23 @@
 //     sandbox, .claude.json locally), and print USAGE-GUARD: STOP (exit 10) /
 //     GO (exit 0).
 //
-// THE DECISION RULE (the monotonicity insight, operator 2026-07-17): within a
-// 5-hour window utilization only ever RISES; it resets at five_hour.resets_at.
+// THE DECISION RULE (the monotonicity insight, operator 2026-07-17): within one
+// usage window utilization only ever RISES; it resets at that window's resets_at.
 // So a published reading >= threshold with a FUTURE resets_at is trustworthy
 // regardless of publish age — resets_at IS the staleness horizon. There is no
 // mtime/aging cutoff on purpose: a machine that sleeps at 85% keeps the drains
 // skipped until the window actually resets, then fails open.
+//
+// THE WINDOW is the account's overall WEEKLY usage (seven_day) since plan 8074 (operator
+// ruling 2026-12-17: no five-hour limit any more; new cloud runs skip at 80% or above,
+// cloud-usage-guard.mjs DEFAULT_THRESHOLD). five_hour is neither published nor read.
+//
+// THE PUBLISHER'S RECORD (plan 8074): what this machine last pushed lives in its own ref
+// PUBLISHED_REF in the bare repo. When that record is missing or unreadable the publisher
+// recovers it from the published ref on origin (a confirmed-absent remote is a first
+// publish; a failed lookup skips the cycle, never guesses), and every push carries a lease
+// on the remote value the record names, so an intervening publication is never overwritten.
+// The record advances only after a successful push.
 //
 // FAIL-OPEN everywhere (same contract as cloud-usage-guard.mjs): missing ref,
 // missing account, parse error, fetch error → GO. A broken broadcast must never
@@ -38,28 +49,39 @@ import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicWriteJsonSync, rmTempPath, TMP_SEP } from './atomic-write.mjs';
-import { getUsage, parseThreshold, verdict, windowFromUsage } from './cloud-usage-guard.mjs';
+import { getUsage, parseThreshold, verdict, weeklyFromUsage } from './cloud-usage-guard.mjs';
 import { loadCoordConfig, resolveConfigDir } from './coord-config.mjs';
 import { githubUrlFromProxyOrigin } from './ensure-coord-reroute.mjs';
 import { reapStaleExclusive, releaseOwned, tryCreateExclusive } from './excl-lock.mjs';
+import { USAGE_CACHE_FRESH_MS } from './usage-parse.mjs';
 import { tokenFromCredentials } from './orchestrator-usage-refresh.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 import { currentCheckoutRoot, gitRepoIsolatedEnv } from './child-env.mjs';
 
 const BROADCAST_REF = process.env.USAGE_BROADCAST_REF || 'refs/usage-state';
 const LOCAL_REF = 'refs/usage-broadcast-state'; // where `check` fetches the ref locally
+// The publisher's own record of its last successful push, inside its bare repo (plan 8074).
+// Deliberately NOT BROADCAST_REF: that local copy was found as 41 zero bytes on 2026-12-17,
+// which made every update-ref fail and every cycle publish as if for the first time.
+const PUBLISHED_REF = 'refs/usage-broadcast/published';
+// The ref the recovery fetches the remote publication into, inside a THROWAWAY repo: a repo
+// holding a zero-filled ref can neither fetch nor receive objects (measured 2026-12-17: "did
+// not send all necessary objects", "missing necessary objects"), and git cannot delete such
+// a ref, so the recovery never fetches into the publisher's own repo.
+const RECOVERED_REF = 'refs/usage-broadcast/recovered';
 const PAYLOAD_FILE = 'usage-state.json';
 const STOP_EXIT = 10; // same contract as cloud-usage-guard.mjs (threshold default lives there too)
-const CACHE_FRESH_MS = 15 * 60 * 1000; // .usage_cache.json younger than this skips the API
 const GIT_TIMEOUT_MS = 30_000;
 // Resolve lazily: importing the pure helpers must not read the host's config.
 export function resolveStateDir({
@@ -100,23 +122,17 @@ export function parseMs(v) {
 }
 
 // One broadcast entry for an account, from a parsed usage payload. null when the
-// payload has no usable five_hour window (seven_day alone can't gate anything).
+// payload has no usable WEEKLY window (plan 8074; a five_hour object is ignored).
 export function entryFromUsage(usage, { configDir, sampledAt }) {
-  const five = windowFromUsage(usage, 'five_hour');
-  if (!five) return null;
-  return {
-    configDir,
-    sampledAt,
-    five_hour: five,
-    seven_day: windowFromUsage(usage, 'seven_day'),
-  };
+  const weekly = weeklyFromUsage(usage);
+  if (!weekly) return null;
+  return { configDir, sampledAt, seven_day: weekly };
 }
 
-// May a PREVIOUS broadcast entry stand in when this cycle produced no fresh
-// reading for the account? Only while its own resets_at horizon is still ahead —
-// past that, the window it described no longer exists.
+// Is an entry's weekly window still current? Only while its own resets_at horizon is
+// still ahead — past that, the week it described is over.
 export function entryStillValid(entry, nowMs) {
-  const t = parseMs(entry?.five_hour?.resets_at);
+  const t = parseMs(entry?.seven_day?.resets_at);
   return t !== null && t > nowMs;
 }
 
@@ -127,12 +143,15 @@ export function entryStillValid(entry, nowMs) {
 // cycle's reading can be a STALE-CACHE fallback, and letting it overwrite a
 // fresher published entry would downgrade e.g. a live 90% to a pre-spike 70%
 // and flip check() to a false GO (review 1970 [1]).
+// Both sides must still be current: an expired previous entry is dropped, and so is an
+// expired fresh one (a stale cache from last week must not be published as this week's).
 export function mergeReadings({ fresh, previous, nowMs }) {
   const out = {};
   for (const [uuid, entry] of Object.entries(previous ?? {})) {
     if (entryStillValid(entry, nowMs)) out[uuid] = entry;
   }
   for (const [uuid, entry] of Object.entries(fresh)) {
+    if (!entryStillValid(entry, nowMs)) continue;
     const prevT = parseMs(out[uuid]?.sampledAt);
     const freshT = parseMs(entry?.sampledAt);
     if (prevT !== null && (freshT === null || prevT > freshT)) continue;
@@ -152,7 +171,7 @@ export function accountsChanged(a, b) {
     const v = {};
     for (const uuid of Object.keys(accounts ?? {}).sort()) {
       const e = accounts[uuid];
-      v[uuid] = { five_hour: e.five_hour ?? null, seven_day: e.seven_day ?? null };
+      v[uuid] = { seven_day: e.seven_day ?? null };
     }
     return v;
   };
@@ -162,21 +181,23 @@ export function accountsChanged(a, b) {
 // The Step-0 decision for one account's entry. Fail-open: only a usable
 // utilization with a FUTURE resets_at can STOP. sampledAt is deliberately not
 // consulted — resets_at is the staleness horizon (see header).
+// Reads the entry's WEEKLY window (plan 8074); an old payload entry that also carries a
+// five_hour object decides on its seven_day all the same.
 export function decide({ entry, nowMs, threshold }) {
   if (!entry) return { decision: 'GO', reason: 'no-entry-for-account' };
-  const util = entry.five_hour?.utilization;
-  if (typeof util !== 'number' || Number.isNaN(util)) {
+  const util = entry.seven_day?.utilization;
+  if (typeof util !== 'number' || !Number.isFinite(util) || util < 0) {
     return { decision: 'GO', reason: 'no-utilization' };
   }
-  const resetsMs = parseMs(entry.five_hour?.resets_at);
+  const resetsMs = parseMs(entry.seven_day?.resets_at);
   if (resetsMs === null) return { decision: 'GO', reason: 'bad-resets-at', util };
-  if (resetsMs <= nowMs) return { decision: 'GO', reason: 'window-reset-since-publish', util };
+  if (resetsMs <= nowMs) return { decision: 'GO', reason: 'week-reset-since-publish', util };
   const v = verdict(util, threshold);
   return {
     decision: v,
     reason: v === 'STOP' ? 'over-threshold' : 'under-threshold',
     util,
-    resetsAt: entry.five_hour.resets_at,
+    resetsAt: entry.seven_day.resets_at,
   };
 }
 
@@ -322,7 +343,7 @@ function discoverConfigDirs() {
   return out;
 }
 
-// Best-effort reading for one config dir: fresh statusline cache first (the
+// Best-effort reading for one config dir: a fresh usage cache first (the
 // endpoint rate-limits — 429 observed live even on single calls), then a live
 // endpoint call with the dir's own token (skipped when the token is already past
 // its 8h expiresAt — a guaranteed 401, or while a 429 backoff horizon is in
@@ -337,7 +358,7 @@ function discoverConfigDirs() {
 // drew the 429.
 async function readAccountUsage({ dir, name, uuid }, backoffMap) {
   const cacheEntry = readCacheEntry(dir, name);
-  if (cacheEntry && Date.now() - cacheEntry.mtimeMs < CACHE_FRESH_MS) {
+  if (cacheEntry && Date.now() - cacheEntry.mtimeMs < USAGE_CACHE_FRESH_MS) {
     return { entry: cacheEntry.entry, source: 'cache' };
   }
   const creds = readJson(join(dir, '.credentials.json'));
@@ -443,39 +464,183 @@ function readPayloadJson(ref, opts) {
   return JSON.parse(git(['cat-file', 'blob', blob], opts));
 }
 
-function pushPayload(payload, originUrl, bare) {
+// The publisher's record: the commit it last pushed, read from PUBLISHED_REF. null when the
+// ref is missing, unreadable or does not hold a parseable payload.
+function readRecord(bare) {
+  try {
+    const sha = git(['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`], {
+      gitDir: bare,
+    });
+    if (!/^[0-9a-f]{40,64}$/.test(sha)) return null;
+    const payload = readPayloadJson(sha, { gitDir: bare });
+    if (!payload || typeof payload.accounts !== 'object' || payload.accounts === null) return null;
+    return { sha, accounts: payload.accounts };
+  } catch {
+    return null;
+  }
+}
+
+// Point PUBLISHED_REF at `commit`. Its failure never fails the cycle: without a record the
+// next cycle recovers from the remote again (one ls-remote + fetch), which is still correct.
+function writeRecord(bare, commit, log, why) {
+  try {
+    git(['update-ref', PUBLISHED_REF, commit], { gitDir: bare });
+  } catch (e) {
+    log(`publish: WARN publisher record update failed after ${why} (${errDetail(e)})`);
+  }
+}
+
+// Ask the remote what `ref` holds: { ok: true, sha: '<sha>' } or { ok: true, sha: '' } when it
+// CONFIRMS the ref is absent; { ok: false, reason } when the lookup itself fails. The one
+// ls-remote parser, shared by resolvePrevious and the push-failure decision.
+export function remoteRefSha(bare, originUrl, ref) {
+  let listing;
+  try {
+    listing = git(['ls-remote', originUrl, ref], { gitDir: bare });
+  } catch (e) {
+    return { ok: false, reason: `remote lookup failed (${errDetail(e)})` };
+  }
+  const line = listing
+    .split('\n')
+    .map((l) => l.trim().split(/\s+/))
+    .find((parts) => parts[1] === ref);
+  return { ok: true, sha: line ? line[0] : '' };
+}
+
+// What this publisher builds on this cycle (plan 8074):
+//   { ok: true, accounts, expected, source }  expected = the remote value the push leases on
+//                                             ('' = the remote ref must not exist yet)
+//   { ok: false, reason }                     history is uncertain → skip the cycle
+// Source order: the publisher's own record; else the verified remote publication, read
+// through a throwaway repo; else, only when the remote CONFIRMS the ref is absent, a first
+// publish. A recovery writes no record: the record only ever names a commit this publisher
+// pushed itself, and the next successful push writes it.
+// `ref` is the published ref (BROADCAST_REF unless a test names another: stock git refuses a
+// one-level ref like refs/usage-state on a local origin, GitHub accepts it).
+export function resolvePrevious({ bare, originUrl, log = () => {}, ref = BROADCAST_REF }) {
+  const record = readRecord(bare);
+  if (record)
+    return { ok: true, accounts: record.accounts, expected: record.sha, source: 'record' };
+
+  const remote = remoteRefSha(bare, originUrl, ref);
+  if (!remote.ok) return { ok: false, reason: remote.reason };
+  if (!remote.sha) return { ok: true, accounts: {}, expected: '', source: 'first-publish' };
+
+  let sha;
+  let payload;
+  let scratch = null;
+  try {
+    scratch = mkdtempSync(join(tmpdir(), 'usage-broadcast-recovery-'));
+    // git-init-env-ok: init --bare <dir> is immune to a leaked GIT_DIR (plan 4876 matrix)
+    git(['init', '--bare', '--quiet', scratch]);
+    git(['fetch', '--quiet', '--no-tags', originUrl, `+${ref}:${RECOVERED_REF}`], {
+      gitDir: scratch,
+    });
+    sha = git(['rev-parse', '--verify', '--quiet', `${RECOVERED_REF}^{commit}`], {
+      gitDir: scratch,
+    });
+    payload = readPayloadJson(sha, { gitDir: scratch });
+  } catch (e) {
+    return { ok: false, reason: `remote publication unreadable (${errDetail(e)})` };
+  } finally {
+    if (scratch) {
+      try {
+        rmSync(scratch, { recursive: true, force: true });
+      } catch {
+        /* a leftover temp repo is inert */
+      }
+    }
+  }
+  if (!payload || typeof payload.accounts !== 'object' || payload.accounts === null) {
+    return { ok: false, reason: 'remote publication has no accounts object' };
+  }
+  log(
+    `publish: publisher record missing or unreadable — recovered ${sha.slice(0, 10)} from the remote`,
+  );
+  return { ok: true, accounts: payload.accounts, expected: sha, source: 'recovered' };
+}
+
+// Push `payload` with a lease on `expected`. Returns { pushed: true, commit } or
+// { pushed: false, leaseRejected, detail }. Only a successful push moves the record.
+export function pushPayload(payload, { originUrl, bare, expected, log, ref }) {
   const json = `${JSON.stringify(payload, null, 2)}\n`;
   const blob = git(['hash-object', '-w', '--stdin'], { gitDir: bare, input: json });
   const tree = git(['mktree'], { gitDir: bare, input: `100644 blob ${blob}\t${PAYLOAD_FILE}\n` });
   const commit = git(['commit-tree', tree, '-m', `usage-state ${payload.publishedAt}`], {
     gitDir: bare,
   });
-  git(['push', '--quiet', originUrl, `+${commit}:${BROADCAST_REF}`], { gitDir: bare });
-  // Record what was ACTUALLY pushed as a local ref in the bare repo — this is the
-  // next cycle's retention floor. A git ref update is atomic, and because it only
-  // happens after a successful push it can never claim more than reality; if it
-  // fails, the next cycle just re-pushes the same payload (self-healing). This
-  // replaced a state.json whose silently-swallowed write failure could stale the
-  // merge floor and re-open the downgrade race (review-2 1970 [2]/[6]).
-  // Its OWN failure must not report the already-successful publish as failed
-  // (review-3 1970 [1]) — warn and carry on.
   try {
-    git(['update-ref', BROADCAST_REF, commit], { gitDir: bare });
-  } catch (e) {
-    log(
-      `publish: WARN local retention ref update failed (${errDetail(e)}) — push itself succeeded`,
+    // No '+' on the refspec: the lease alone grants the (non-fast-forward) update, and only
+    // while the remote still holds `expected` (empty = must not exist).
+    git(
+      ['push', '--quiet', `--force-with-lease=${ref}:${expected}`, originUrl, `${commit}:${ref}`],
+      { gitDir: bare },
     );
+  } catch (e) {
+    // Whether the lease refused is decided by what the remote holds now, never by the wording
+    // of git's stderr (a transport may print no such line). A failed lookup is a plain failure:
+    // the record stays and the next cycle retries.
+    const remote = remoteRefSha(bare, originUrl, ref);
+    return {
+      pushed: false,
+      leaseRejected: remote.ok && remote.sha !== expected,
+      detail: errDetail(e),
+    };
   }
-  return commit;
+  writeRecord(bare, commit, log, 'push');
+  return { pushed: true, commit };
 }
 
-// The last payload this machine actually pushed (empty on first run / lost repo).
-function lastPublishedAccounts(bare) {
-  try {
-    return readPayloadJson(BROADCAST_REF, { gitDir: bare })?.accounts ?? {};
-  } catch {
-    return {};
+// One publish cycle after the readings are in, under the publish lock. Exported for the
+// isolated-repository tests (plan 8074 A3/A4). Returns { action, ... } with action one of
+// 'pushed' | 'unchanged' | 'skipped' | 'lease-rejected'; a plain push failure throws.
+export function publishAccounts({
+  bare,
+  originUrl,
+  fresh,
+  nowMs,
+  notes = [],
+  log = () => {},
+  ref = BROADCAST_REF,
+}) {
+  const prev = resolvePrevious({ bare, originUrl, log, ref });
+  if (!prev.ok) {
+    log(`publish: WARN history uncertain — ${prev.reason}; skipped this cycle (no overwrite)`);
+    return { action: 'skipped', reason: prev.reason };
   }
+  const accounts = mergeReadings({ fresh, previous: prev.accounts, nowMs });
+  // A first publish with nothing current to say pushes nothing either.
+  if (!accountsChanged(accounts, prev.accounts)) {
+    log(
+      `publish: unchanged (${Object.keys(accounts).length} account(s); ${prev.source}; ${notes.join(', ')}) — skipped push`,
+    );
+    return { action: 'unchanged', accounts };
+  }
+  const payload = { version: 1, publishedAt: new Date(nowMs).toISOString(), accounts };
+  const res = pushPayload(payload, { originUrl, bare, expected: prev.expected, log, ref });
+  if (!res.pushed) {
+    if (res.leaseRejected) {
+      // The remote moved since our record (another publisher, or a lost record's stale
+      // view). Drop the record so the next cycle recovers the newer publication and merges.
+      try {
+        git(['update-ref', '-d', PUBLISHED_REF], { gitDir: bare });
+      } catch {
+        /* an unreadable record is ignored by readRecord anyway */
+      }
+      log(
+        `publish: WARN remote changed since the publisher record (${res.detail}); record dropped, next cycle recovers`,
+      );
+      return { action: 'lease-rejected', detail: res.detail };
+    }
+    throw new Error(`push failed: ${res.detail}`);
+  }
+  const summary = Object.values(accounts)
+    .map((e) => `${e.configDir}:${e.seven_day.utilization}%`)
+    .join(' ');
+  log(
+    `publish: pushed ${res.commit.slice(0, 10)} → ${ref} (weekly ${summary}; ${prev.source}; ${notes.join(', ')})`,
+  );
+  return { action: 'pushed', commit: res.commit, accounts };
 }
 
 async function publish() {
@@ -508,7 +673,6 @@ async function publishLocked() {
     })),
   );
   const bare = ensureBareRepo();
-  const previous = lastPublishedAccounts(bare);
   const readings = await readingsP;
   const fresh = {};
   const notes = [];
@@ -542,23 +706,8 @@ async function publishLocked() {
     }
   }
 
-  const accounts = mergeReadings({ fresh, previous, nowMs });
-  if (!accountsChanged(accounts, previous)) {
-    log(
-      `publish: unchanged (${Object.keys(accounts).length} account(s); ${notes.join(', ')}) — skipped push`,
-    );
-    return 0;
-  }
-
-  const payload = { version: 1, publishedAt: new Date(nowMs).toISOString(), accounts };
   const originUrl = git(['remote', 'get-url', 'origin'], { cwd: scriptRepoRoot() });
-  const commit = pushPayload(payload, originUrl, bare);
-  const summary = Object.values(accounts)
-    .map((e) => `${e.configDir}:${e.five_hour.utilization}%`)
-    .join(' ');
-  log(
-    `publish: pushed ${commit.slice(0, 10)} → ${BROADCAST_REF} (${summary}; ${notes.join(', ')})`,
-  );
+  publishAccounts({ bare, originUrl, fresh, nowMs, notes, log });
   return 0;
 }
 
@@ -617,13 +766,13 @@ function check(args) {
   const res = decide({ entry, nowMs: Date.now(), threshold });
   if (res.decision === 'STOP') {
     console.log(
-      `USAGE-GUARD: STOP (${res.util}% five-hour utilization ≥ ${threshold}%, window resets ${res.resetsAt})`,
+      `USAGE-GUARD: STOP (${res.util}% weekly utilization ≥ ${threshold}%, week resets ${res.resetsAt})`,
     );
     return STOP_EXIT;
   }
   const detail =
     res.reason === 'under-threshold'
-      ? `${res.util}% five-hour utilization < ${threshold}%`
+      ? `${res.util}% weekly utilization < ${threshold}%`
       : `${res.reason}${typeof res.util === 'number' ? ` at ${res.util}%` : ''}`;
   console.log(`USAGE-GUARD: GO (${detail})`);
   return 0;

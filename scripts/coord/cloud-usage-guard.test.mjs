@@ -3,12 +3,17 @@
 // (not unit-tested — network/integration), same split as orchestrator-usage-refresh.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   looksBearer,
   isSendableName,
   collectTokenCandidates,
   verdict,
   utilizationFromUsage,
+  weeklyFromUsage,
+  weeklyUtilizationFromUsage,
+  parseThreshold,
+  guardLine,
   evaluate,
   getUsage,
   parseRetryAfterS,
@@ -16,7 +21,16 @@ import {
 
 // Fake getUsageFn factory: maps token -> a canned { status, body } (or error).
 const fakeFetch = (byToken) => async (token) => byToken[token] ?? { status: 0, error: 'unmapped' };
-const usageBody = (util) => JSON.stringify({ five_hour: { utilization: util } });
+// The 2026-12-17 payload shape: weekly only, no five-hour window (plan 8074).
+const WEEK_RESET = '2026-12-21T17:00:00+00:00';
+const usageBody = (util) =>
+  JSON.stringify({ five_hour: null, seven_day: { utilization: util, resets_at: WEEK_RESET } });
+const mixedBody = (five, seven) =>
+  JSON.stringify({
+    five_hour: { utilization: five, resets_at: '2026-12-17T11:00:00Z' },
+    seven_day: { utilization: seven, resets_at: WEEK_RESET },
+  });
+const fiveHourOnlyBody = (util) => JSON.stringify({ five_hour: { utilization: util } });
 const cand = (source, token) => ({ source, token });
 
 test('looksBearer accepts a long opaque token', () => {
@@ -219,4 +233,131 @@ test('parseRetryAfterS parses delta-seconds, rejects date form / garbage / absen
   assert.equal(parseRetryAfterS(''), null);
   assert.equal(parseRetryAfterS(undefined), null);
   assert.equal(parseRetryAfterS(null), null);
+});
+
+// --- weekly decision (plan 8074, operator ruling 2026-12-17) ----------------------
+
+test('weeklyFromUsage reads seven_day, accepts 0, rejects negative / non-finite / missing', () => {
+  assert.deepEqual(weeklyFromUsage({ seven_day: { utilization: 0, resets_at: WEEK_RESET } }), {
+    utilization: 0,
+    resets_at: WEEK_RESET,
+  });
+  assert.equal(weeklyUtilizationFromUsage({ seven_day: { utilization: 38 } }), 38);
+  for (const u of [-1, Number.NaN, Number.POSITIVE_INFINITY, '38', null]) {
+    assert.equal(weeklyFromUsage({ seven_day: { utilization: u } }), null, String(u));
+  }
+  assert.equal(weeklyFromUsage({ five_hour: { utilization: 10 } }), null);
+  assert.equal(weeklyFromUsage(null), null);
+});
+
+test('parseThreshold defaults to 80 (weekly) and keeps an explicit --threshold', () => {
+  assert.equal(parseThreshold([]), 80);
+  assert.equal(parseThreshold(['--threshold', '60']), 60);
+  assert.equal(parseThreshold(['--threshold', 'x']), 80);
+});
+
+test('evaluate: weekly-only payload GOes below 80 and STOPs at 80 and at 98', async () => {
+  const run = (util) =>
+    evaluate({
+      candidates: [cand('credentials.json', 'T')],
+      getUsageFn: fakeFetch({ T: { status: 200, body: usageBody(util) } }),
+      threshold: parseThreshold([]),
+    });
+  assert.equal((await run(0)).decision, 'GO');
+  assert.equal((await run(79.9)).decision, 'GO');
+  const at80 = await run(80);
+  assert.equal(at80.decision, 'STOP');
+  assert.equal(at80.resetsAt, WEEK_RESET);
+  assert.equal((await run(98)).decision, 'STOP');
+});
+
+test('evaluate: mixed payload decides on the weekly reading both ways', async () => {
+  const run = (five, seven) =>
+    evaluate({
+      candidates: [cand('credentials.json', 'T')],
+      getUsageFn: fakeFetch({ T: { status: 200, body: mixedBody(five, seven) } }),
+      threshold: 80,
+    });
+  const lowWeek = await run(99, 20);
+  assert.equal(lowWeek.decision, 'GO');
+  assert.equal(lowWeek.utilization, 20);
+  const highWeek = await run(1, 85);
+  assert.equal(highWeek.decision, 'STOP');
+  assert.equal(highWeek.utilization, 85);
+});
+
+test('evaluate: a five-hour-only 200 is no weekly reading and falls through to the next candidate', async () => {
+  const res = await evaluate({
+    candidates: [cand('env:CLAUDE_OAUTH_TOKEN', 'A'), cand('credentials.json', 'B')],
+    getUsageFn: fakeFetch({
+      A: { status: 200, body: fiveHourOnlyBody(99) },
+      B: { status: 200, body: usageBody(81) },
+    }),
+    threshold: 80,
+  });
+  assert.equal(res.decision, 'STOP');
+  assert.equal(res.source, 'credentials.json');
+  const alone = await evaluate({
+    candidates: [cand('credentials.json', 'A')],
+    getUsageFn: fakeFetch({ A: { status: 200, body: fiveHourOnlyBody(99) } }),
+    threshold: 0,
+  });
+  assert.equal(alone.failSafe, true);
+  assert.equal(alone.decision, 'GO');
+});
+
+test('guardLine names the weekly reset only when the payload gave one (review 266980)', () => {
+  const base = { utilization: 85, remaining: 15, source: 'credentials.json' };
+  assert.equal(
+    guardLine({ ...base, decision: 'STOP', resetsAt: WEEK_RESET }, 80),
+    `USAGE-GUARD: STOP (weekly utilization 85%, 15% remaining, threshold 80%, week resets ${WEEK_RESET}) via credentials.json`,
+  );
+  const noReset = guardLine({ ...base, decision: 'STOP', resetsAt: null }, 80);
+  assert.equal(
+    noReset,
+    'USAGE-GUARD: STOP (weekly utilization 85%, 15% remaining, threshold 80%) via credentials.json',
+  );
+  assert.doesNotMatch(noReset, /null/);
+  assert.equal(
+    guardLine(
+      { ...base, utilization: 40, remaining: 60, decision: 'GO', resetsAt: WEEK_RESET },
+      80,
+    ),
+    'USAGE-GUARD: GO (weekly utilization 40%, 60% remaining) via credentials.json',
+  );
+});
+
+// Review 8074 round 2 (key 3rwy6i): the parser is also tested against a REAL payload. The
+// fixture is the usage endpoint's own answer captured 2026-12-17 (no five-hour window; only
+// five_hour, seven_day, seven_day_opus, seven_day_sonnet and limits are kept, verbatim).
+const REAL_PAYLOAD = JSON.parse(
+  readFileSync(
+    new URL('./fixtures/usage-payload-weekly-only-2026-12-17.json', import.meta.url),
+    'utf8',
+  ),
+);
+
+test('real 2026-12-17 payload: weeklyFromUsage reads a finite utilization and a parseable reset', () => {
+  const w = weeklyFromUsage(REAL_PAYLOAD);
+  assert.ok(w, 'the real payload carries a weekly window');
+  assert.equal(Number.isFinite(w.utilization), true);
+  assert.equal(w.utilization, REAL_PAYLOAD.seven_day.utilization);
+  assert.equal(Number.isFinite(Date.parse(w.resets_at)), true);
+  assert.equal(weeklyUtilizationFromUsage(REAL_PAYLOAD), REAL_PAYLOAD.seven_day.utilization);
+  assert.equal(REAL_PAYLOAD.five_hour, null, 'the real payload has no five-hour window');
+});
+
+test('real 2026-12-17 payload: evaluate decides on its weekly number (GO below 80, STOP at threshold 0)', async () => {
+  const body = JSON.stringify(REAL_PAYLOAD);
+  const run = (threshold) =>
+    evaluate({
+      candidates: [cand('credentials.json', 'T')],
+      getUsageFn: fakeFetch({ T: { status: 200, body } }),
+      threshold,
+    });
+  assert.ok(REAL_PAYLOAD.seven_day.utilization < 80);
+  const go = await run(80);
+  assert.equal(go.decision, 'GO');
+  assert.equal(go.utilization, REAL_PAYLOAD.seven_day.utilization);
+  assert.equal((await run(0)).decision, 'STOP');
 });

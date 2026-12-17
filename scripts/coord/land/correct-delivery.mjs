@@ -48,9 +48,16 @@ import {
   makeFoldChainWalker,
   readDeliveryCorrection,
   readDeliveryFact,
+  readBlockedSince,
   rewriteFirstBlockedByLine,
 } from '../blocked-by-lib.mjs';
-import { hasFrontmatterKey, readFrontmatterScalar, PLAN_PATH_RX } from '../build-index-lib.mjs';
+import { heartbeatReleaseFor } from '../heartbeat-release.mjs';
+import {
+  hasFrontmatterKey,
+  readFrontmatterScalar,
+  upsertFrontmatterKey,
+  PLAN_PATH_RX,
+} from '../build-index-lib.mjs';
 import { clearUnblock } from '../plan-body-state.mjs';
 
 export const CONTAINER_READS = Object.freeze({
@@ -244,7 +251,13 @@ export function parkedFromHistory(MAIN, plansTip, key, currentLine, { run = git 
     return { error: 'the Blocked-by line was edited after the park' };
   const original = firstLine(versions[i].rec.text);
   if (!original) return { error: 'the waiting-blocked/ version carries no Blocked-by line' };
-  return { original, parkSha: versions[i - 1].sha };
+  // plan 8072: the wait date travels with the line, so a heartbeat blocker that ticked after the
+  // original wait began is judged against that wait, not against the park.
+  return {
+    original,
+    parkSha: versions[i - 1].sha,
+    blockedSince: readBlockedSince(versions[i].rec.text),
+  };
 }
 
 /**
@@ -253,7 +266,7 @@ export function parkedFromHistory(MAIN, plansTip, key, currentLine, { run = git 
  * land promoter that runs next routes it. Returns one verdict per examined dependent.
  */
 function reconsiderOperatorParks(MAIN, ctx) {
-  const { archivedId, io, manifest, plansTip, run, statusOf, isShipped } = ctx;
+  const { archivedId, io, manifest, plansTip, run, statusOf, isShipped, releaseFor } = ctx;
   const verdicts = [];
   const lane = `${PLANS_ROOT}/waiting-operator/`;
   for (const rel of io.list(`${PLANS_ROOT}/waiting-operator`, { recursive: true })) {
@@ -301,8 +314,12 @@ function reconsiderOperatorParks(MAIN, ctx) {
       leave(`ambiguous: ${history.error}`);
       continue;
     }
-    const restored = clearUnblock(rewriteFirstBlockedByLine(body, () => history.original));
-    const c = classifyBlocked(restored, statusOf, key, isShipped);
+    const unparked = clearUnblock(rewriteFirstBlockedByLine(body, () => history.original));
+    const restored = history.blockedSince
+      ? upsertFrontmatterKey(unparked, 'blockedSince', history.blockedSince)
+      : unparked;
+    // plan 8072: the same heartbeat release the promoter applies next (each blocker's latest tick).
+    const c = classifyBlocked(restored, statusOf, key, isShipped, releaseFor(restored));
     if (!c.ids.includes(archivedId)) {
       leave('its original Blocked-by line does not name this plan');
       continue;
@@ -330,7 +347,7 @@ function reconsiderOperatorParks(MAIN, ctx) {
  */
 export function computeCorrection(MAIN, reader, ctx) {
   const D = landDeps();
-  const { id, report, date, session, snapshot, run = git, executedPlanIds } = ctx;
+  const { id, report, date, session, snapshot, run = git, executedPlanIds, landedTick } = ctx;
   const io = reader.io;
   const record = snapshot.readPlan(id);
   const fresh = record ? io.read(record.path) : null;
@@ -376,18 +393,27 @@ export function computeCorrection(MAIN, reader, ctx) {
       rel === record.path ? corrected : readFileSync(`${MAIN}/${rel}`, 'utf8');
     const walkFold = makeFoldChainWalker(relById, read);
     const isShipped = makeArchiveIsShipped(relById, read, { walkFold });
+    const statusOf = (pid) => statusMap.get(pid) ?? null;
+    const releaseFor = heartbeatReleaseFor({
+      readBlockerContent: (pid) => (relById.has(pid) ? read(relById.get(pid)) : null),
+      statusOf,
+      repoRoot: MAIN,
+      ...(landedTick ? { landedTick } : {}),
+    });
     verdicts = reconsiderOperatorParks(MAIN, {
       archivedId: id,
       io: { list: (dir, o) => io.list(dir, o) },
       manifest: snapshot.manifest,
       plansTip: snapshot.sha,
       run,
-      statusOf: (pid) => statusMap.get(pid) ?? null,
+      statusOf,
       isShipped,
+      releaseFor,
     });
     moved = promoteWaitingBlocked(MAIN, record.basename, state, {
       executedPlanIds,
       event: 'delivery corrected',
+      ...(landedTick ? { landedTick } : {}),
     });
   });
   const failed = [...(state.teardownErrors || []), ...(state.unreadableBlocked || [])];
@@ -472,6 +498,7 @@ export function runCorrectDelivery(MAIN, argv, opts = {}) {
     run,
     snapshot,
     executedPlanIds: opts.executedPlanIds,
+    landedTick: opts.landedTick,
   });
   let first;
   let snapshot0;

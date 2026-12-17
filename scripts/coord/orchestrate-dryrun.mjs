@@ -29,7 +29,7 @@ import { readFileSync, mkdirSync } from 'node:fs';
 import { join, dirname, basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveConfigDir } from './coord-config.mjs';
-import { paceDecision } from './orchestrator-budget.mjs';
+import { cacheMtimeMs, paceDecision } from './orchestrator-budget.mjs';
 import { selectEligible, readReadyMetas } from './queue-drain.mjs';
 import {
   emptyState,
@@ -288,8 +288,11 @@ function run(argv) {
   // 2. real pacer over the live (or fixture) usage cache.
   const cachePath =
     typeof flags.cache === 'string' ? flags.cache : join(resolveConfigDir(), '.usage_cache.json');
+  // The cache file's age rides along so a stale reading holds, as in the real pacer; mtime is
+  // taken BEFORE the read so a racing refresh can only look older, never fresher.
+  const sampledAtMs = cacheMtimeMs(cachePath) ?? undefined;
   const cache = readCache(cachePath);
-  const pace = paceDecision(cache, { now: Date.now() });
+  const pace = paceDecision(cache, { now: Date.now(), sampledAtMs });
 
   // 3. build the pace sequence. --stop-after N forces a stop after N dispatches
   // (demos the window-stop → resume path on demand); otherwise the live decision

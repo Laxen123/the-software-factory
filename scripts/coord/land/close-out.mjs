@@ -1,9 +1,15 @@
 // Archive/repark, board, session and dependent routing share the close-out tree IO seam.
 // Normal lands seal this overlay into the merge; legacy recovery publishes it via coordWrite.
-import { PLAN_PATH_RX } from '../build-index-lib.mjs';
 // plan 5730: the ready/ gates come from the one lane-admission predicate (a pure leaf).
 import { readPlanRecord, legalParentEpicLines } from '../plan-record.mjs';
-import { routeReleasedPlan } from '../promotion-route.mjs';
+import {
+  computeWaitingBlockedPromotions,
+  planIndex,
+  undeliveredParkLine,
+  parseUndeliveredParkLine,
+  PLANS_ROOT,
+} from '../waiting-blocked-promotion.mjs';
+import { heartbeatReleaseFor, gitMergeTickDate } from '../heartbeat-release.mjs';
 import { mkdirSync, rmSync } from 'node:fs';
 import {
   existsSync,
@@ -41,7 +47,6 @@ export const CONTAINER_READS = Object.freeze({
     'buildPlanIdIndex',
     'carryForwardAlreadyFiled',
     'carryForwardMints',
-    'classifyBlocked',
     'classifyCarryForwards',
     'isMvBadSource',
     'isRowAbsentError',
@@ -54,18 +59,7 @@ export const CONTAINER_READS = Object.freeze({
   ]),
   atomicWrite: Object.freeze(['atomicWriteTextSync']),
   batchPaths: Object.freeze(['batchMdRel', 'stampBatchStatus']),
-  blockedByLib: Object.freeze([
-    'DELIVERY_KEY',
-    'makeArchiveIsShipped',
-    'makeArchiveIsUndelivered',
-    'makeFoldChainWalker',
-    'readBlockedSince',
-    'readDeliveryFact',
-    'rewriteFirstBlockedByLine',
-    'stripBlockedByMirror',
-    'tailOnlyBlockedByLines',
-    'withDeliveryFact',
-  ]),
+  blockedByLib: Object.freeze(['DELIVERY_KEY', 'readDeliveryFact', 'withDeliveryFact']),
   boardLib: Object.freeze([
     'findRowLineIndex',
     'removeRows',
@@ -73,25 +67,11 @@ export const CONTAINER_READS = Object.freeze({
     'rowSlugsForPlanIdLines',
     'splitBoard',
   ]),
-  buildIndexLib: Object.freeze([
-    'MUTATION_BANNER_FLAG',
-    'READY_FOLDER',
-    'WAITING_BLOCKED_FOLDER',
-    'cloudExecUnstampedWarning',
-    'isWaitingFolder',
-  ]),
+  buildIndexLib: Object.freeze(['MUTATION_BANNER_FLAG', 'isWaitingFolder']),
   drainRun: Object.freeze(['carryForwardSlug', 'readOperatorSpendCeilingUsd']),
   dry: Object.freeze(['heartbeatDays']),
   env: Object.freeze(['DRY']),
-  execModelStamp: Object.freeze(['ensureExecModelForExemptMechanical']),
-  planBodyState: Object.freeze([
-    'setStatusLine',
-    'setUnblock',
-    'stampArchivedStatus',
-    'stampHeartbeatRun',
-    'stampPromotedStatus',
-    'stampWaitingOperatorStatus',
-  ]),
+  planBodyState: Object.freeze(['stampArchivedStatus', 'stampHeartbeatRun']),
   planCostBanner: Object.freeze(['promotionSpendHold']),
   queueDrain: Object.freeze(['originExecutedPlanIds', 'readCloudExecStamp']),
   spawn: Object.freeze(['node', 'run']),
@@ -1197,31 +1177,14 @@ export function makeAdoptBranchLsRemote(resolve, preResolved) {
   };
 }
 
-// plan 4502 S1 / plan 8053: the ONE generator of the system park line for a dependent whose every
-// open blocker archived without proof of its promised work, and its exact parser. The parser is
-// what lets `--correct-delivery` tell this system park from a hand-written hold (it accepts only
-// these bytes; anything else is left for the operator). `event` names what released the pass:
-// `landed` for a land, `delivery corrected` for a correction.
-export function undeliveredParkLine({ named, archivedId, event = 'landed', date, mergeSha }) {
-  return (
-    `**Blocked-by:** [axis: hold] blocker plan ${named.join(', ')} archived without proof of ` +
-    `its promised work (\`delivery: not-delivered|unverified\`, recorded from its land diff) ` +
-    `— plan ${archivedId} ${event} ${date} (\`${mergeSha}\`)`
-  );
-}
-const UNDELIVERED_PARK_RX =
-  /^\*\*Blocked-by:\*\* \[axis: hold\] blocker plan (\d{3,}(?:, \d{3,})*) archived without proof of its promised work \(`delivery: not-delivered\|unverified`, recorded from its land diff\) — plan (\d{3,}) (landed|delivery corrected) (\d{4}-\d{2}-\d{2}) \(`([0-9a-f]{7,64})`\)$/;
-/** The parsed system park line, or null for any other text. */
-export function parseUndeliveredParkLine(line) {
-  const text = String(line ?? '').trimEnd();
-  const m = UNDELIVERED_PARK_RX.exec(
-    text.startsWith('**Blocked-by:**') ? text : `**Blocked-by:** ${text}`,
-  );
-  return m
-    ? { named: m[1].split(', '), archivedId: m[2], event: m[3], date: m[4], mergeSha: m[5] }
-    : null;
-}
+// plan 4502 S1 / plan 8053: the system park line generator and its exact parser live with the
+// shared promotion computation (plan 8072); re-exported so existing importers keep them.
+export { undeliveredParkLine, parseUndeliveredParkLine };
 
+// The land's waiting-blocked promoter (plan 8072): the shared computation decides every move;
+// this wrapper keeps the reads, writes, messages and state lists of the close-out tree. A
+// heartbeat tick counts each heartbeat blocker's latest tick (the shared resolver), with this
+// land's own tick supplied before origin/master shows it.
 export function promoteWaitingBlocked(
   MAIN,
   archivedBase,
@@ -1232,13 +1195,11 @@ export function promoteWaitingBlocked(
     executedPlanIds = _preResolvedExecutedPlanIds,
     heartbeat = false,
     event = 'landed',
+    landedTick,
   } = {},
 ) {
   const D = landDeps();
-  // plan 3961 T3.1: the default can no longer sit in the parameter list itself — default
-  // parameter expressions evaluate before the function body runs, and `D` (from `landDeps()`)
-  // does not exist yet at that point. Resolved here instead, immediately after `D` is bound;
-  // behavior is unchanged (a caller-supplied `writeText` still wins, exactly as before).
+  // plan 3961 T3.1: defaults that need `D` resolve after it is bound.
   if (writeText === undefined)
     writeText = pendingCloseOut() ? writeFileSync : D.atomicWrite.atomicWriteTextSync;
   // plan 4534: lazy once-per-pass ceiling read, including a failed read.
@@ -1248,317 +1209,151 @@ export function promoteWaitingBlocked(
   let ceilingError;
   let ceilingFailed = false;
   if (D.env.DRY) return [];
-  // `\d{3,}` throughout this fn so a 4-digit plan id (1000+) is parsed in full, not
-  // truncated to its first 3 digits — else landing a 4-digit plan computes a wrong
-  // archivedId and skips 4-digit waiting-blocked plans from auto-promotion (plan 1002).
+  // `\d{3,}` so a 4-digit plan id is parsed in full (plan 1002).
   const archivedId = (archivedBase.match(/^(\d{3,})/) || [])[1];
   if (!archivedId) return [];
 
-  // id → status-folder map from the (staged) index. The just-archived plan's
-  // `git mv … archive/` was staged above, so statusOf(archivedId) === 'archive' here.
   let tracked;
   try {
     tracked = closeOutRun('git', ['-C', MAIN, 'ls-files', 'docs/superpowers/plans'])
       .split('\n')
       .filter(Boolean);
   } catch (e) {
-    // plan 5897 D5: never `return []` here. A routing skipped at THIS land is never retried by a
-    // later one (a dependent is only re-examined when ITS blocker archives), so fail loudly on the
-    // resumable path the runbook documents instead of silently dropping every promotion.
+    // plan 5897 D5: never `return []` here; fail loudly on the resumable path instead of silently
+    // dropping every promotion this event owes.
     throw new Error(
       `promoteWaitingBlocked: git ls-files failed (${e.message || e}); fix and re-run ` +
         `done-worktree ${state.slug ?? '<slug>'} --finish-close-out`,
     );
   }
-  const statusMap = new Map();
-  // plan 1836: id -> tracked rel path, so an id that resolves to 'archive' can have its
-  // content lazily read (via isShipped below) without a second corpus scan.
-  const relById = new Map();
-  for (const rel of tracked) {
-    const m = rel.match(PLAN_PATH_RX);
-    if (m) {
-      statusMap.set(m[2], m[1]);
-      relById.set(m[2], rel);
-    }
+  const { relById, statusOf } = planIndex(tracked);
+  // plan 5897 (c): a candidate read goes through tryStep, so a failed read is a recorded step.
+  const read = (rel) =>
+    rel.startsWith(`${PLANS_ROOT}/waiting-blocked/`)
+      ? D.spine.tryStep(state, `read ${rel}`, () => readFileSync(`${MAIN}/${rel}`, 'utf8'))
+      : readFileSync(`${MAIN}/${rel}`, 'utf8');
+  // plan 5712 / plan 8072: each heartbeat blocker's latest tick, this land's own included. A
+  // resumed close-out dates its own tick by the landed merge when that merge is readable.
+  const releaseFor = heartbeatReleaseFor({
+    readBlockerContent: (id) =>
+      relById.has(id) ? readFileSync(`${MAIN}/${relById.get(id)}`, 'utf8') : null,
+    statusOf,
+    repoRoot: MAIN,
+    ...(landedTick ? { landedTick } : {}),
+    currentTick: heartbeat
+      ? { id: archivedId, date: gitMergeTickDate(archivedId, state.mergeSha, MAIN) ?? state.date }
+      : null,
+  });
+  const result = computeWaitingBlockedPromotions({
+    rels: tracked,
+    read,
+    archivedId,
+    date: state.date,
+    event,
+    evidence: state.mergeSha ?? null,
+    heartbeat,
+    factFailed: state.deliveryFactFailed || [],
+    releaseFor,
+    warn: (line) => process.stderr.write(`${line}\n`),
+    // plan 4071 (T2/D1): any throw downgrades to the router's warning, never aborts the land.
+    getEvidenceGated: () => closeOutConfig(MAIN).planCategories.evidenceGated,
+    getSpendHold: (baseName, body) => {
+      let spendHold = null;
+      try {
+        if (D.queueDrain.readCloudExecStamp(body) === 'true') {
+          if (!ceilingRead) {
+            ceilingRead = true;
+            try {
+              ceiling = readCeiling(MAIN);
+            } catch (e) {
+              ceilingFailed = true;
+              ceilingError = e;
+            }
+          }
+          if (ceilingFailed) {
+            process.stderr.write(
+              `done-worktree: WARNING — spend check failed for ${baseName}; no spend hold applied: ${ceilingError?.message || String(ceilingError)}\n`,
+            );
+          } else {
+            spendHold = D.planCostBanner.promotionSpendHold(baseName, body, ceiling);
+          }
+        }
+      } catch (e) {
+        // plan 4534 S3: never abort a land; the drain still guards runtime spend.
+        process.stderr.write(
+          `done-worktree: WARNING — spend check failed for ${baseName}; no spend hold applied: ${e?.message || String(e)}\n`,
+        );
+      }
+      return spendHold ? { spendHold, ceiling } : null;
+    },
+  });
+  for (const baseName of result.unreadable) {
+    (state.unreadableBlocked ||= []).push(baseName);
+    process.stderr.write(
+      `done-worktree: WARNING — could not read waiting-blocked/ candidate ${baseName}; it was ` +
+        `NOT routed this land (re-check it by hand).\n`,
+    );
   }
-  const statusOf = (id) => statusMap.get(id) ?? null;
-  // plan 1836: an archived blocker only counts as CLEARED when its body carries the
-  // ✅ COMPLETED stamp (archive/ alone holds "shipped OR closed" plans — see
-  // blocked-by-lib.mjs's classifyBlocked doc). Lazy + memoized: reads at most one file
-  // per referenced-and-archived blocker id, not the whole archive/ tree.
-  // plan 6442: one fold-chain walker shared by the shipped test (a folded blocker is judged by
-  // its fold target) and the selection test below (a dependent of a folded plan is examined when
-  // the fold target lands), so each archive is read once per pass.
-  const walkFold = D.blockedByLib.makeFoldChainWalker(relById, (rel) =>
-    readFileSync(`${MAIN}/${rel}`, 'utf8'),
-  );
-  const isShipped = D.blockedByLib.makeArchiveIsShipped(
-    relById,
-    (rel) => readFileSync(`${MAIN}/${rel}`, 'utf8'),
-    { walkFold },
-  );
-  // plan 6442: true when `id` is the plan just archived, or an archived plan whose fold chain
-  // reaches it (the folded work landed with it). Lazy and memoized through walkFold, so only
-  // the archived blockers waiting-blocked/ plans actually name are walked.
-  const landsWithArchived = (id) =>
-    id === archivedId || (statusOf(id) === 'archive' && walkFold(id).chain.includes(archivedId));
-  // plan 4502 S1: an archive recorded `delivery: not-delivered|unverified` is NOT shipped (isShipped above
-  // already says so — it stays the one gate). This twin only ROUTES: a dependent whose every
-  // remaining blocker is such an archive has nothing left that could ever clear it, so it is
-  // parked for the operator instead of sleeping in waiting-blocked/ forever.
-  const isUndeliveredOnDisk = D.blockedByLib.makeArchiveIsUndelivered(relById, (rel) =>
-    readFileSync(`${MAIN}/${rel}`, 'utf8'),
-  );
-  // plan 4502 review: a blocker whose fact this land FAILED to record (recordDeliveryFact's
-  // fail-closed list) reads as not shipped and undelivered for this pass.
-  const factFailed = new Set(state.deliveryFactFailed || []);
-  const isShippedOrHeld = (id) => !factFailed.has(id) && isShipped(id);
-  const isUndelivered = (id) => factFailed.has(id) || isUndeliveredOnDisk(id);
+  // plan 2446: printed on every pass the plan is still in waiting-blocked/.
+  for (const { baseName, lines } of result.tailSkipped) {
+    (state.tailBlockedBySkipped ||= []).push(baseName);
+    process.stderr.write(
+      `done-worktree: NOTE — ${baseName} has a **Blocked-by:** line inside a close-out-tail ` +
+        `section, NOT counted toward its drainable body's blocker set (plan 2446): ` +
+        `${lines.join('; ')}\n`,
+    );
+  }
+  for (const { baseName, why } of result.left)
+    process.stderr.write(`done-worktree: NOTE — left ${baseName} in waiting-blocked/: ${why}.\n`);
 
-  const candidates = tracked.filter(
-    (r) => r.startsWith('docs/superpowers/plans/waiting-blocked/') && /\/\d{3,}-[^/]*\.md$/.test(r),
-  );
-
-  // Review fix (plan 3111, round-1 finding 18 then round-2 findings 4/14 — all CONFIRMED):
-  // resolve origin's execution branches ONCE for the whole promotion pass, not once per
-  // promoted plan (N blocking `ls-remote` calls at a 20s timeout each, inside the close-out
-  // spine), and resolve them LAZILY — on the first plan that actually reaches the promotion,
-  // not merely because `waiting-blocked/` is non-empty. Round 1 keyed on `candidates.length`,
-  // which made every land with ANY waiting-blocked file pay the round trip even when each one
-  // is unrelated to the archived plan, review-held or banner-held and nothing is promoted.
-  //
-  // Memoized across the loop via `resolved`, so a pass that promotes several plans still reads
-  // origin once. Shared with syncAdoptBranchStamp through its ONE `lsRemote` seam (round-2
-  // finding 14 removed the second `branchMap` input). A throw can never reach the spine:
-  // `null` propagates as "origin unreadable", which STRIPS NOTHING.
+  // plan 3111: origin's execution branches, read once and lazily, on the first ready/ move.
   const adoptBranchLsRemote = makeAdoptBranchLsRemote(
     () => D.queueDrain.originExecutedPlanIds(MAIN),
     executedPlanIds,
   );
-
   const moved = [];
-  for (const rel of candidates) {
-    let baseName = rel.split('/').pop();
-    const selfId = (baseName.match(/^(\d{3,})/) || [])[1] || null;
-    const read = D.spine.tryStep(state, `read ${rel}`, () =>
-      readFileSync(`${MAIN}/${rel}`, 'utf8'),
-    );
-    // plan 5897 (c): tryStep answers null for a failed read; name the candidate on stderr and in
-    // state.unreadableBlocked (printed in the land summary) instead of passing it over silently.
-    if (read === null) {
-      (state.unreadableBlocked ||= []).push(baseName);
-      process.stderr.write(
-        `done-worktree: WARNING — could not read waiting-blocked/ candidate ${baseName}; it was ` +
-          `NOT routed this land (re-check it by hand).\n`,
-      );
-    }
-    const body = read || '';
-    // plan 2446: a **Blocked-by:** line parked inside a close-out tail is never
-    // counted toward classifyBlocked's blocker set below (the tail rule is skip,
-    // not gate) — but the unsafe direction (an author mistakenly parking the plan's
-    // REAL blocker there) must not be silent. Printed on every pass this plan is
-    // still in waiting-blocked/, regardless of which blocker this particular land
-    // just archived, so it keeps surfacing until the author fixes it.
-    const tailSkipped = D.blockedByLib.tailOnlyBlockedByLines(body);
-    if (tailSkipped.length) {
-      (state.tailBlockedBySkipped ||= []).push(baseName);
-      process.stderr.write(
-        `done-worktree: NOTE — ${baseName} has a **Blocked-by:** line inside a close-out-tail ` +
-          `section, NOT counted toward its drainable body's blocker set (plan 2446): ` +
-          `${tailSkipped.join('; ')}\n`,
-      );
-    }
-    const since = heartbeat ? D.blockedByLib.readBlockedSince(body) : null;
-    const isReleased = (id) =>
-      heartbeat && id === archivedId && since !== null && since < state.date;
-    const c = D.L.classifyBlocked(body, statusOf, selfId, isShippedOrHeld, isReleased);
-    // only act on a plan whose dependency set actually INCLUDES the plan we just
-    // archived — otherwise an unrelated land would re-promote it on every pass.
-    // plan 6442: or names a plan that was folded into it (directly or along a fold chain).
-    if (!c.ids.some(landsWithArchived)) continue;
-    if (heartbeat && !isReleased(archivedId)) continue;
-    // plan 4502 S1: every still-open blocker is an archive whose land did NOT deliver its
-    // promised work. Never ready/ (nor pending-approval/ — a spec-pass cannot supply the missing
-    // work either): waiting-operator/, naming each such blocker and the missing fact, under the
-    // `hold` axis with `unblock: decision` (reopen the blocker, or rule the dependent unblocked).
-    const undeliveredIds =
-      c.kind === 'blocked' &&
-      c.openIds.length > 0 &&
-      c.openIds.every((id) => statusOf(id) === 'archive' && isUndelivered(id))
-        ? c.openIds
-        : null;
-    if (undeliveredIds) {
-      const named = undeliveredIds.join(', ');
-      const opDest = `docs/superpowers/plans/waiting-operator/${baseName}`;
-      D.spine.tryStep(state, `park ${baseName} in waiting-operator (undelivered blocker)`, () => {
-        // Same move idiom, body-first ordering and mirror strip as the banner/evidence arm below
-        // (its comments carry the why: plain `git mv` so a tracked duplicate fails loudly, the
-        // body computed before the move so a throw moves nothing).
-        const newBody = D.blockedByLib.stripBlockedByMirror(
-          D.planBodyState.setUnblock(
-            D.planBodyState.stampWaitingOperatorStatus(
-              D.blockedByLib.rewriteFirstBlockedByLine(body, () =>
-                undeliveredParkLine({
-                  named: undeliveredIds,
-                  archivedId,
-                  event,
-                  date: state.date,
-                  mergeSha: state.mergeSha,
-                }),
-              ),
-              {
-                date: state.date,
-                reason: `blocker ${named} archived without proof of its promised work`,
-              },
-            ),
-            'decision',
-          ),
+  // Park and stub moves: plain `git mv` (a tracked duplicate at the destination fails loudly), the
+  // body already computed, so a failed write moves the file back and the step records the failure.
+  const parkMove = (move, step, after) =>
+    D.spine.tryStep(state, step, () => {
+      ensureDestination(MAIN, move.dest);
+      closeOutGit(MAIN, ['mv', move.rel, move.dest]);
+      try {
+        writeText(`${MAIN}/${move.dest}`, move.body);
+      } catch (e) {
+        closeOutGit(MAIN, ['mv', move.dest, move.rel]);
+        throw new Error(
+          `could not rewrite ${move.baseName} after moving it to ${move.dest.split('/').slice(-2)[0]}/ ` +
+            `(moved back, left in waiting-blocked/): ${e.message || e}`,
         );
-        if (!D.env.DRY) ensureDestination(MAIN, opDest);
-        closeOutGit(MAIN, ['mv', rel, opDest]);
-        if (!D.env.DRY) {
-          try {
-            writeText(`${MAIN}/${opDest}`, newBody);
-          } catch (e) {
-            // plan 5897 (a): move the file back and rethrow so tryStep records the failed step
-            // and the on-disk state (still in waiting-blocked/) agrees with it.
-            closeOutGit(MAIN, ['mv', opDest, rel]);
-            throw new Error(
-              `could not rewrite ${baseName} after moving it to waiting-operator/ (moved back, ` +
-                `left in waiting-blocked/): ${e.message || e}`,
-            );
-          }
-        }
-        moved.push(opDest);
-        (state.promotedOldPaths ||= []).push(rel);
-        (state.promotedToOperator ||= []).push(baseName);
-        process.stderr.write(
-          `done-worktree: WARNING — moved ${baseName} from waiting-blocked/ to waiting-operator/ ` +
-            `instead of promoting it: blocker ${named} archived without proof of its promised work.\n`,
+      }
+      moved.push(move.dest);
+      (state.promotedOldPaths ||= []).push(move.rel);
+      after();
+    });
+  for (const move of result.moves) {
+    const { baseName } = move;
+    if (move.kind === 'error') {
+      D.spine.tryStep(state, move.step, () => {
+        throw new Error(
+          `could not rewrite ${baseName} for its move (left in waiting-blocked/): ${move.error?.message || move.error}`,
         );
       });
       continue;
     }
-    // plan 3975 ruling (operator, 2026-09-12): "unblocked" is kind 'review' OR
-    // 'promotable' — both mean every named plan-blocker is archived-and-shipped
-    // (classifyBlocked's own doc). Neither kind sleeps in waiting-blocked/ any longer;
-    // where it goes next depends on ONE thing — is it specced? — never on `c.gate`
-    // (a non-plan gate word surviving in the Blocked-by line no longer parks a
-    // SPECCED plan here at all; see the ready/-gate branch below).
-    if (c.kind !== 'review' && c.kind !== 'promotable') continue;
-    // "Specced" is the SAME predicate move-plan <id> ready's own promotion gate uses
-    // (specReviewGateError): `stage: specced` passes, `specReview: exempt-mechanical`
-    // passes, a missing `stage:` key at all passes (the grandfather clause for a
-    // legacy pre-plan-1292 plan), and only an explicit `stage: stub` with no
-    // specReview stamp fails. A non-null return here means NOT specced.
-    const planRecord = readPlanRecord(body, { basename: baseName });
-    // plan 6673: the routing decision (specced? ready/ gates? spend hold?) lives in the shared
-    // promotion-route leaf, the same router date-status --promote calls. This function keeps
-    // every read through the land container (the lazy ceiling read below, the config read),
-    // every write and every message.
-    const route = routeReleasedPlan(planRecord, {
-      baseName,
-      label: 'done-worktree',
-      releasedNote: () => `last plan-blocker ${archivedId} ${event} ${state.date}`,
-      warn: (line) => process.stderr.write(`${line}\n`),
-      // plan 4071 (T2/D1): evidenceGated comes from coord.config.json's planCategories.evidenceGated.
-      // Any throw (a bad config value included) downgrades to the warning, never aborts the land.
-      getEvidenceGated: () => closeOutConfig(MAIN).planCategories.evidenceGated,
-      getSpendHold: () => {
-        let spendHold = null;
-        try {
-          if (D.queueDrain.readCloudExecStamp(body) === 'true') {
-            if (!ceilingRead) {
-              ceilingRead = true;
-              try {
-                ceiling = readCeiling(MAIN);
-              } catch (e) {
-                ceilingFailed = true;
-                ceilingError = e;
-              }
-            }
-            if (ceilingFailed) {
-              process.stderr.write(
-                `done-worktree: WARNING — spend check failed for ${baseName}; no spend hold applied: ${ceilingError?.message || String(ceilingError)}\n`,
-              );
-            } else {
-              spendHold = D.planCostBanner.promotionSpendHold(baseName, body, ceiling);
-            }
-          }
-        } catch (e) {
-          // plan 4534 S3: never abort a land; the drain still guards runtime spend.
-          process.stderr.write(
-            `done-worktree: WARNING — spend check failed for ${baseName}; no spend hold applied: ${e?.message || String(e)}\n`,
-          );
-        }
-        return spendHold ? { spendHold, ceiling } : null;
-      },
-    });
-    if (route.to === 'pending-approval') {
-      // plan 1371 D7: pending-approval/ is the folder an un-reviewed stub rests in —
-      // not another sleep in waiting-blocked/. A spec-pass or the operator's approval
-      // is this plan's exit from here, same as a fresh mint. Strike the stale
-      // Blocked-by line through IN PLACE (never drop it outright — the struck line is
-      // the audit trail of what this plan was waiting on) and note the clearance.
-      const paDest = `docs/superpowers/plans/pending-approval/${baseName}`;
-      D.spine.tryStep(state, `park ${baseName} in pending-approval`, () => {
-        // Review round 2: this arm deliberately matches the sibling ready/ arm's move
-        // idiom below (plain ensureMvDestDir + gitMain(['mv', …]), no `-f`) instead of
-        // movePlanFileIdempotent — that helper's `-f` is documented (its own header
-        // comment) as the archive/heartbeat mover's tolerance for a leftover UNTRACKED
-        // destination copy from a crashed prior run, with a restore-move half-state
-        // healer this route does not need. Worse, `-f` would silently OVERWRITE a
-        // TRACKED file already at the destination, where a plain `git mv` fails safely
-        // — and a tracked file already at pending-approval/<baseName> here means a
-        // duplicate-plan board violation that must fail loudly, not be clobbered.
-        //
-        // review fix F4: the Status line must be rewritten too, same as the sibling
-        // --respec feature (move-plan.mjs's respecToPendingApproval) — otherwise the
-        // moved file still reads its stale waiting-blocked **Status:** line after
-        // landing in pending-approval/, leaving the branch internally inconsistent.
-        //
-        // Review round 2 (R2-3): the new body is computed HERE, before the move — pure
-        // string work, so a throw during computation aborts this whole tryStep callback
-        // (nothing below it runs: no move, no `moved.push`) rather than leaving the plan
-        // already re-filed with a stale or half-written body. The disk WRITE stays AFTER
-        // the move (same as the sibling ready/ arm, and for the same reason: it must land
-        // at `paDest`, which the pathspec-scoped close-out commit already names) — only a
-        // genuine disk-write failure can still fall in that post-move window.
-        //
-        // plan 4324: the plan is leaving waiting-blocked/, so its blockedBy/blockedReason
-        // frontmatter mirror is stripped in the same write (the shared authority, never a
-        // hand-rolled key delete).
-        const newBody = D.blockedByLib.stripBlockedByMirror(
-          D.planBodyState.setStatusLine(
-            D.blockedByLib.rewriteFirstBlockedByLine(
-              body,
-              (oldLine) =>
-                `~~${oldLine}~~ CLEARED ${state.date} — last plan-blocker ${archivedId} ` +
-                `${event} (\`${state.mergeSha}\`); awaiting spec-pass`,
-            ),
-            `**Status:** 📋 STUB — re-filed waiting-blocked→pending-approval ${state.date} ` +
-              `(last plan-blocker ${archivedId} ${event}).`,
-          ),
+    if (move.kind === 'undelivered') {
+      parkMove(move, `park ${baseName} in waiting-operator (undelivered blocker)`, () => {
+        (state.promotedToOperator ||= []).push(baseName);
+        process.stderr.write(
+          `done-worktree: WARNING — moved ${baseName} from waiting-blocked/ to waiting-operator/ ` +
+            `instead of promoting it: blocker ${move.named} archived without proof of its promised work.\n`,
         );
-        if (!D.env.DRY) ensureDestination(MAIN, paDest);
-        closeOutGit(MAIN, ['mv', rel, paDest]);
-        if (!D.env.DRY) {
-          try {
-            writeText(`${MAIN}/${paDest}`, newBody);
-          } catch (e) {
-            process.stderr.write(
-              `done-worktree: WARNING — moved ${baseName} to pending-approval/ but could not ` +
-                `rewrite its Blocked-by line (the stale line and its blockedBy/blockedReason ` +
-                `mirror may survive; stamp-blocked-by.mjs --check reports it): ${e.message || e}\n`,
-            );
-          }
-        }
-        moved.push(paDest);
-        (state.promotedOldPaths ||= []).push(rel);
+      });
+      continue;
+    }
+    if (move.kind === 'pending-approval') {
+      parkMove(move, `park ${baseName} in pending-approval`, () => {
         (state.promotedToPending ||= []).push(baseName);
-        // Review round 2 (R2-4): printed on the SUCCESS path only, from inside the
-        // tryStep callback — it used to sit OUTSIDE tryStep and fire unconditionally,
-        // announcing a completed move even when tryStep had swallowed a failure above.
         process.stderr.write(
           `done-worktree: unblocked but not specced — moved ${baseName} from waiting-blocked/ ` +
             `to pending-approval/ (last plan-blocker ${archivedId} ${event}); awaiting a spec-pass.\n`,
@@ -1566,192 +1361,54 @@ export function promoteWaitingBlocked(
       });
       continue;
     }
-    if (route.to === 'waiting-operator') {
-      // plan 3975 ruling: either ready/-gate failing on a SPECCED plan is an operator
-      // matter, not a reason to leave it asleep in waiting-blocked/ — park it in
-      // waiting-operator/ instead, naming the failed gate right in the Blocked-by line
-      // (the text is composed by the shared router).
-      // Review fix F1: the park stamps `unblock: manual|decision` in the SAME write (the router
-      // picks the value; move-plan's OPERATOR_UNBLOCK gate refuses a park without one).
-      const { gateText, unblock: unblockValue, spendHeld: spendHold } = route;
-      const opDest = `docs/superpowers/plans/waiting-operator/${baseName}`;
-      D.spine.tryStep(state, `park ${baseName} in waiting-operator`, () => {
-        // Review round 2: this arm deliberately matches the sibling ready/ arm's move
-        // idiom below (plain ensureMvDestDir + gitMain(['mv', …]), no `-f`) instead of
-        // movePlanFileIdempotent — that helper's `-f` is documented (its own header
-        // comment) as the archive/heartbeat mover's tolerance for a leftover UNTRACKED
-        // destination copy from a crashed prior run, with a restore-move half-state
-        // healer this route does not need. Worse, `-f` would silently OVERWRITE a
-        // TRACKED file already at the destination, where a plain `git mv` fails safely
-        // — and a tracked file already at waiting-operator/<baseName> here means a
-        // duplicate-plan board violation that must fail loudly, not be clobbered.
-        //
-        // Review round 2 (R2-2): stamp the Status line via the SAME shared helper
-        // drain-run.mjs's parkToWaitingOperator already uses for this exact purpose
-        // (plan-body-state's stampWaitingOperatorStatus) — otherwise this park leaves
-        // the moved body's Status line stale, unlike the sibling pending-approval arm
-        // above, which already rewrites its own Status line via setStatusLine.
-        //
-        // Review round 2 (R2-3): the new body is computed HERE, before the move — pure
-        // string work, so a throw during computation aborts this whole tryStep callback
-        // (nothing below it runs: no move, no `moved.push`) rather than leaving the plan
-        // already re-filed WITHOUT the mandatory `unblock:` marker waiting-operator/
-        // requires. The disk WRITE stays AFTER the move (same as the sibling ready/ arm,
-        // and for the same reason: it must land at `opDest`, which the pathspec-scoped
-        // close-out commit already names) — only a genuine disk-write failure can still
-        // fall in that post-move window.
-        //
-        // plan 4324: leaving waiting-blocked/ → strip the blockedBy/blockedReason mirror.
-        const newBody = D.blockedByLib.stripBlockedByMirror(
-          D.planBodyState.setUnblock(
-            D.planBodyState.stampWaitingOperatorStatus(
-              D.blockedByLib.rewriteFirstBlockedByLine(body, () =>
-                spendHold
-                  ? `**Blocked-by:** ${gateText}`
-                  : `**Blocked-by:** ${gateText} (last plan-blocker ${archivedId} ${event} ${state.date})`,
-              ),
-              { date: state.date, reason: gateText },
-            ),
-            unblockValue,
-          ),
-        );
-        if (!D.env.DRY) ensureDestination(MAIN, opDest);
-        closeOutGit(MAIN, ['mv', rel, opDest]);
-        if (!D.env.DRY) {
-          try {
-            writeText(`${MAIN}/${opDest}`, newBody);
-          } catch (e) {
-            // plan 5897 (a): move the file back and rethrow so tryStep records the failed step
-            // and the on-disk state (still in waiting-blocked/) agrees with it.
-            closeOutGit(MAIN, ['mv', opDest, rel]);
-            throw new Error(
-              `could not rewrite ${baseName} after moving it to waiting-operator/ (moved back, ` +
-                `left in waiting-blocked/): ${e.message || e}`,
-            );
-          }
-        }
-        moved.push(opDest);
-        (state.promotedOldPaths ||= []).push(rel);
+    if (move.kind === 'operator') {
+      parkMove(move, `park ${baseName} in waiting-operator`, () => {
         (state.promotedToOperator ||= []).push(baseName);
-        // Review round 2 (R2-4): printed on the SUCCESS path only, from inside the
-        // tryStep callback — it used to sit OUTSIDE tryStep and fire unconditionally,
-        // announcing a completed move even when tryStep had swallowed a failure above.
         process.stderr.write(
           `done-worktree: WARNING — moved ${baseName} from waiting-blocked/ to waiting-operator/ ` +
-            `instead of ready/: ${gateText}.\n`,
+            `instead of ready/: ${move.gateText}.\n`,
         );
       });
       continue;
     }
-    // Plan 2973: THIRD arm, deliberately WARN-AND-PROMOTE — unlike the two arms above, this
-    // one never parks the plan. An absent `cloudExec:` stamp breaks nothing downstream (the
-    // plan still drains locally, queue-drain.mjs --cloud simply excludes it), whereas a throw
-    // here — or holding it back like the banner/evidence arms — would abort a LAND MID-FLIGHT
-    // over a bookkeeping gap that costs nothing to fix later with one stamp command. So: print
-    // the same shared warning to stderr, do NOT push to a `state.promote*Pending` list, do NOT
-    // `continue` — execution falls straight through to the promotion below.
-    const cloudExecWarn = D.buildIndexLib.cloudExecUnstampedWarning(baseName, body);
-    if (cloudExecWarn) process.stderr.write(`done-worktree: WARNING — ${cloudExecWarn}\n`);
-    // plan 3468: writer 3 of 3 into ready/ must apply plan 3461's Sol-default ruling too;
-    // plan 3463 closed the two interactive writers, while this close-out path still let an
-    // exempt-mechanical plan enter ready/ without an execModel frontmatter stamp.
-    const promotedBody = D.execModelStamp.ensureExecModelForExemptMechanical(body);
-    const dest = `docs/superpowers/plans/ready/${baseName}`;
+    // ready/: plan 2973 warns on an absent cloudExec stamp and still promotes.
+    if (move.cloudExecWarn)
+      process.stderr.write(`done-worktree: WARNING — ${move.cloudExecWarn}\n`);
     D.spine.tryStep(state, `promote ${baseName}`, () => {
-      // plan 1452/1475 (item 2): git mv does NOT create the destination directory; a status lane
-      // with zero files in it (a fresh sibling's ready/) is absent from the checkout. coord-git's
-      // shared ensureMvDestDir mkdirs it first (recursive, idempotent) — no-op in DRY mode since
-      // gitMain's own DRY branch never touches the real filesystem there.
-      if (!D.env.DRY) ensureDestination(MAIN, dest);
-      closeOutGit(MAIN, ['mv', rel, dest]);
-      // plan 2378 step 4: apply the SAME body treatment move-plan's promote path applies
-      // (plan-body-state's stampPromotedStatus → dropBlockedBy + a promoted Status line).
-      // Until now this close-out promoter re-filed a waiting-blocked/ dependent as a pure
-      // R100 rename with no body rewrite, so the two promotion paths disagreed about body
-      // hygiene and a plan promoted THIS way kept a now-dead **Blocked-by:** line in
-      // ready/ — 2358 after 2357 archived, same day (2026-07-25). Functionally tolerated
-      // (queue-drain's staleBlockedBy path still lets such a plan through) but the body
-      // lies, and a stale Blocked-by in ready/ is exactly what the new lint bucket in
-      // lint-stale-blocked.mjs reports. Fixing it at the source leaves that lint nothing
-      // to find rather than teaching it to tolerate the shape.
-      //
-      // Written AFTER the `git mv` so the content lands at `dest`, which the pathspec-
-      // scoped close-out commit already names (via `moved`). Best-effort by design: this
-      // runs inside the close-out spine, where a throw would abort a land MID-FLIGHT for a
-      // cosmetic body fix — the same WARN-AND-CONTINUE contract as the cost-banner arm
-      // above. The promotion itself (the part that matters) is already staged.
-      if (!D.env.DRY) {
-        try {
-          // Reuse `body` — already read from `rel` at the top of this iteration, and
-          // `git mv` moves bytes without changing them, so a second readFileSync of the
-          // destination would return the identical content (review finding: redundant
-          // re-read). One read per candidate, not two.
-          //
-          // Review fix (plan 3111 round 3, finding 1 — CONFIRMED): ATOMIC replace, not a
-          // truncating writeFileSync. Pre-existing line, but the identical failure class the
-          // adopt-stamp write immediately below was just hardened against, in the same function
-          // and on the same file: a plain write opens O_TRUNC, so an ENOSPC/EIO partway through
-          // leaves a TORN plan body — and the catch below only WARNS, so the close-out commit a
-          // few lines later stages that truncated body and lands a corrupted plan in ready/.
-          //
-          // plan 4324: leaving waiting-blocked/ → strip the blockedBy/blockedReason mirror in
-          // the same atomic write.
-          writeText(
-            `${MAIN}/${dest}`,
-            D.blockedByLib.stripBlockedByMirror(
-              D.planBodyState.stampPromotedStatus(promotedBody, {
-                target: D.buildIndexLib.READY_FOLDER,
-                fromStatus: D.buildIndexLib.WAITING_BLOCKED_FOLDER,
-                date: state.date,
-                // plan 4502 S2: name the land that cleared it, so it can be re-checked.
-                unblockedBy: { id: archivedId, sha: state.mergeSha },
-              }),
-            ),
+      ensureDestination(MAIN, move.dest);
+      closeOutGit(MAIN, ['mv', move.rel, move.dest]);
+      // Best-effort body rewrite (plan 2378 step 4): the promotion itself is already staged. An
+      // atomic write (plan 3111 round 3), so a failed write never leaves a torn body.
+      try {
+        if (move.bodyError)
+          throw new Error(
+            `could not rewrite ${baseName}: ${move.bodyError.message || move.bodyError}`,
           );
-        } catch (e) {
-          process.stderr.write(
-            `done-worktree: WARNING — promoted ${baseName} to ready/ but could not rewrite its ` +
-              `body (the stale Blocked-by line and its blockedBy/blockedReason mirror may survive; ` +
-              `stamp-blocked-by.mjs --check reports it): ${e.message || e}\n`,
-          );
-        }
-        // plan 3111: writer 3 of 3 into ready/. Bring the promoted plan's `adoptBranch:` stamp
-        // into agreement with what origin carries, in the same close-out commit that promotes it —
-        // otherwise a plan auto-promoted here can enter the drain's queue carrying a dead pointer,
-        // or (the case this plan exists for) WITHOUT the stamp its preserved branch needs, and be
-        // excluded by the plan-2863 gate forever.
-        //
-        // BEST-EFFORT, NEVER THROWS — the same contract as the body rewrite immediately above and
-        // the bannerErr arm earlier: this is a NETWORK call newly entering the land close-out
-        // spine, and the failure mode to avoid is a transient `ls-remote` blip aborting an
-        // otherwise-successful land. The authority already converts every failure into
-        // 'unavailable' + a warning (which STRIPS NOTHING — an unreadable origin must never be
-        // mistaken for "no branches found"); the try/catch is the belt-and-suspenders that makes
-        // "cannot throw" true by construction rather than by the callee's good behaviour.
-        // Ordering: AFTER the stampPromotedStatus write, because both mutate the same file and the
-        // authority reads it from disk.
-        try {
-          const adopt = syncCloseOutAdopt(MAIN, dest, {
-            lsRemote: adoptBranchLsRemote,
-          });
-          if (adopt.action !== 'noop')
-            process.stderr.write(
-              `done-worktree: adopt stamp — ${D.planAdoptBranch.describeAdoptAction(baseName, adopt)}\n`,
-            );
-        } catch (e) {
-          process.stderr.write(
-            `done-worktree: WARNING — promoted ${baseName} to ready/ but its adoptBranch stamp ` +
-              `could not be synced (left as-is): ${e.message || e}\n`,
-          );
-        }
+        writeText(`${MAIN}/${move.dest}`, move.body);
+      } catch (e) {
+        process.stderr.write(
+          `done-worktree: WARNING — promoted ${baseName} to ready/ but could not rewrite its ` +
+            `body (the stale Blocked-by line and its blockedBy/blockedReason mirror may survive; ` +
+            `stamp-blocked-by.mjs --check reports it): ${e.message || e}\n`,
+        );
       }
-      // Dependent promotions share the close-out overlay with the archive.
-      // Plan lists are built on read from their final locations.
-      moved.push(dest);
-      // `git mv` also stages the deletion of the OLD path (`rel`); the pathspec-
-      // scoped close-out commit must name it too or the deletion is stranded
-      // (plan 378). Mirrors move-plan.mjs committing both oldRel + newRel.
-      (state.promotedOldPaths ||= []).push(rel);
+      // plan 3111: bring the `adoptBranch:` stamp into agreement with origin in the same
+      // close-out. Never throws: an unreadable origin strips nothing.
+      try {
+        const adopt = syncCloseOutAdopt(MAIN, move.dest, { lsRemote: adoptBranchLsRemote });
+        if (adopt.action !== 'noop')
+          process.stderr.write(
+            `done-worktree: adopt stamp — ${D.planAdoptBranch.describeAdoptAction(baseName, adopt)}\n`,
+          );
+      } catch (e) {
+        process.stderr.write(
+          `done-worktree: WARNING — promoted ${baseName} to ready/ but its adoptBranch stamp ` +
+            `could not be synced (left as-is): ${e.message || e}\n`,
+        );
+      }
+      moved.push(move.dest);
+      // plan 378: the pathspec-scoped close-out commit names the old path too.
+      (state.promotedOldPaths ||= []).push(move.rel);
       state.promoted.push(baseName);
     });
   }
