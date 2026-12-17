@@ -88,6 +88,18 @@ node scripts/orchestrator-budget.mjs            # add any argument-supplied budg
 It prints one JSON decision and never mutates anything. It reads the usage meter's cache
 (`$CLAUDE_CONFIG_DIR/.usage_cache.json`, which the status line keeps fresh).
 
+**Weekly usage policy (confirmed 2026-12-17, plan 8074).** Use each account's overall weekly
+usage. Skip new cloud runs at 80% used or higher. Locally, start work below 90%. From 90% up
+to 95%, finish work in progress without starting more. At 95% or higher, finish work in progress
+and follow Step 6, scheduling any remaining work for the weekly reset. Recheck usage before
+resuming. Keep the cloud and local controls separate. This replaces the five-hour reserve.
+
+Until plan 8074 lands, the pacer can return `hold` / `meter_unavailable` on a weekly-only
+account. When a fresh `node scripts/orchestrator-usage-refresh.mjs` result has `five_hour: null`,
+no five-hour kind in `limits[]` and a valid overall weekly reading, use the weekly rule above
+and log the override in the journal. A missing or unreadable weekly meter still means hold.
+The five-hour descriptions below document the old implementation.
+
 - `decision: "dispatch"` (`within_budget`) → a slot is open; go to Step 2.
 - `decision: "hold"` → do **not** start new work. Let any in-flight worker finish, verify and land
   it, then re-check. Reasons: `five_hour_reserve` (utilization at or above the dispatch ceiling,
@@ -135,6 +147,11 @@ node scripts/cut-worktree.mjs <slug>          # worktree cut off the remote trun
 `acquire` moves the plan `ready/` → `in-progress/` and projects the board, the index and a session
 stub in one step. Also pass the item's mutation-banner value (`yes` or `no`) through the claim
 tool's own flag for it — the tool's usage line names that flag.
+
+**A plan that carries `adoptBranch:` was started before** (a cloud hand-back or an earlier cycle pushed
+its work). Cut it with `node scripts/cut-worktree.mjs <slug> --adopt` (or `--adopt=<that branch>` when
+the stamp names another branch), never a fresh cut: a fresh cut starts an empty branch beside the
+pushed one, and its first push is refused as non-fast-forward. Seen 2026-12-17 on plan 7821.
 
 Then, for a `whole-plan-worker` verdict, dispatch ONE worker for the plan with the dispatch tool, the model **pinned explicitly** to the
 cheap tier (an unpinned dispatch silently inherits your own heavy model); for `orchestrator-held`, work inline or dispatch task by task under the same pinning rule.
