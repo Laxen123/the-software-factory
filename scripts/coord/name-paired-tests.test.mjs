@@ -401,6 +401,8 @@ test("THIS repo's pushTests block pairs site text, the on-call fixture and a sna
     'frontend/src/components/clinic-profile/__tests__/JustNuCard.test.tsx', // project-word-ok: real copy test in pushTests
     'frontend/src/lib/__tests__/build-city-anchor-sentence.test.ts', // project-word-ok: real copy test in pushTests
     'frontend/src/app/_components/Landing/__tests__/index.copy.test.tsx', // project-word-ok: real copy test in pushTests (plan 7220)
+    'frontend/src/lib/__tests__/data-credits.test.ts', // project-word-ok: real app-content reader in pushTests (plan 8077)
+    'frontend/src/lib/__tests__/metodik-page-constants.test.ts', // project-word-ok: real app-content reader in pushTests (plan 8077)
   ].sort();
   const opts = { suites, repoRoot };
   assert.deepEqual(pairedTestsFor([textFile], opts), {
@@ -559,10 +561,62 @@ test("THIS repo's pushTests block runs the tests that pin a pushed emergency, wa
       `${pp}thin/test_thin_shown_price_fix.py`,
       [`${pp}thin/prompts/shape.md`, `${pp}thin/prompts/judge_objection.md`],
     ],
+    // Plan 8077: the credits test pins the scanned JSON inputs, region borders and drawings, map
+    // manifests and generated copy; the methodology test pins app content, the quarterly data and
+    // loader, the methodology page and the exception source.
+    [
+      fe,
+      'frontend/src/lib/__tests__/data-credits.test.ts',
+      [
+        'backend/src/data/postal-codes-se.json',
+        'frontend/src/data/scb-vet-kpi.json',
+        'shared/data/app-content.json',
+        'shared/data/price-index/se.json',
+        'shared/src/generated/app-content/copy.se.ts',
+        'frontend/src/lib/lan/se-lan-boundaries.json',
+        'frontend/src/lib/lan/no-fylke-svg.json',
+        'frontend/src/lib/clinic-profile/clinic-map-manifest.json', // project-word-ok: real map manifest folder
+        'frontend/src/lib/city-map-manifest.json',
+      ],
+    ],
+    [
+      fe,
+      'frontend/src/lib/__tests__/metodik-page-constants.test.ts',
+      [
+        'shared/data/app-content.json',
+        'shared/src/generated/app-content/copy.se.ts',
+        'shared/data/price-index/se.json',
+        'frontend/src/lib/prisatlas/quarterly-index.ts',
+        'frontend/src/lib/prisatlas/quarterly-source.ts',
+        'frontend/src/lib/prisatlas/__tests__/quarterly-fixture.ts',
+        'frontend/src/app/metodik/page.tsx',
+        'frontend/src/lib/__tests__/foreign-copy-swedish-facts.exceptions.ts',
+      ],
+    ],
   ];
   for (const [suite, pinned, files] of rows) {
     for (const file of files)
       assert.ok(picks(file, suite).includes(pinned), `${file} selects ${pinned}`);
+  }
+  // Plan 8077: both app-content readers run once for app content, and neither is added for a
+  // per-record data shard, a test fixture or an unrelated module.
+  const credits = 'frontend/src/lib/__tests__/data-credits.test.ts';
+  const methodology = 'frontend/src/lib/__tests__/metodik-page-constants.test.ts';
+  const forContent = picks('shared/data/app-content.json', fe);
+  assert.equal(forContent.filter((test) => test === credits).length, 1);
+  assert.equal(forContent.filter((test) => test === methodology).length, 1);
+  for (const unrelated of [
+    'backend/src/data/seed/clinics/SE/clinic-001.json', // project-word-ok: real clinic shard folder
+    'frontend/src/lib/__tests__/fixtures/5197-frozen/metodik-clinic-930.json', // project-word-ok: real test fixture
+    'frontend/src/lib/__tests__/fixtures/x-map-manifest.json',
+    'frontend/src/lib/lan/se-lan.ts',
+    'frontend/src/lib/price/akut.ts', // project-word-ok: real unrelated module
+  ]) {
+    assert.ok(!picks(unrelated, fe).includes(credits), `${unrelated} does not select ${credits}`);
+    assert.ok(
+      !picks(unrelated, fe).includes(methodology),
+      `${unrelated} does not select ${methodology}`,
+    );
   }
   // A tested deploy gains nothing: with the rows off, no pinned file selects any of these tests.
   const all = [...new Set(rows.flatMap(([, , files]) => files))];
