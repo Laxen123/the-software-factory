@@ -378,25 +378,9 @@ const PLAN_LINT_CHANGED = [
   '^docs/superpowers/specs/',
   '^coord\\.config\\.json$',
   '^scripts/coord/battery-test-map\\.json$',
-  '^scripts/coord/(' +
-    'atomic-write|axis-tags|batch-paths|blocked-by-lib|blocker-ids|board-lib|board-view|board-write-gate|' +
-    'build-handoff-lib|build-index-lib|build-index|child-env|claim-plan-lib|claim-plan|' +
-    'claude-env|claude-lane-dispatch|codex-auth-lib|codex-transport|cloud-env-rungs|cloud-exec-banner|cloud-land-lib|compute-push-diff|' +
-    'coord-child-probe|coord-config|coord-git|coord-metrics|coord-op-stats|coord-refs|' +
-    'coord-session-id|cut-worktree|dir-basename-truncate|disk-headroom|done-worktree-lib|' +
-    'drain-run|headless-claude|drain-status|drift-attribution-lib|ensure-coord-reroute|env-file|excl-lock|exec-lanes|' +
-    'exec-model-default-lib|exec-model-stamp|format-transform|git-blob-batch|git-fetch-retry|git-range|' +
-    'index-archive-row|junction-guard|kill-tree|land-lib|landing-queue-lib|landing-queue-ref|' +
-    'lint-plan-index|lint-stale-blocked|lock-path|' +
-    'main-checkout-allowlist|module-graph|move-plan|operator-lane-judge|parse-flags|plan-adopt-branch|' +
-    'plan-archive-meta|plan-body-state|plan-cost-banner|plan-file-list|plan-id-index|' +
-    'plan-lane-segments|plan-reader-io|plan-record|plan-store-paths|plan-store-ref|push-telemetry-lib|' +
-    'pwsh-exec|queue-drain|reap-cloud-landed-worktrees|redgreen-lib|ref-lease|release-claim|' +
-    'review-markers|reviewable-paths|scripts-anchor|select-battery-tests|session-env|sh-exec|sol-run|slug-charset|spawn-detached-worktree-child|' +
-    'stamp-lib|stdin-read|strip-js|sweep-deferred-worktrees|sync-sleep|test-skip-log|' +
-    'token-list-lib|tree-io|worktree-install|worktree-lock|worktree-porcelain' +
-    ')\\.mjs$',
-  '^scripts/coord/land/(deadline-watchdog|deadline|deps|seam-exit|teardown)\\.mjs$',
+  // Plan 8084 (spec: archived plan 6998): every non-test module at any depth under
+  // scripts/coord/, so a new import into the lint's closure never needs a name added here.
+  '^scripts/coord/(?:[^/]+/)*(?![^/]*\\.test\\.mjs$)[^/]+\\.mjs$',
   '^scripts/lint-plan-index\\.mjs$',
 ].join('|');
 
