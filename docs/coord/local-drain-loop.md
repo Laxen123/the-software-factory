@@ -38,7 +38,8 @@ scheduled drains.
 At EVERY Step-2 iteration, instead of the bare `node scripts/queue-drain.mjs`, run:
 
 ```bash
-git pull --ff-only
+node scripts/heal-main.mjs
+node scripts/plan-store-ref.mjs refresh --main
 node scripts/queue-drain.mjs --local
 ```
 
@@ -77,7 +78,13 @@ checkout's `ready/` lane but emits repository-RELATIVE paths, so a foreign worki
 mis-resolves the stamp reads into `staleDropped[]`. **Fast-forward first — a bare `git fetch` is
 NOT enough:** the oracle and the stamp reads consume the WORKING TREE, so a stale local trunk lists
 plans other sessions already claimed or re-filed, and hides the lane moves the remote already
-carries.
+carries. MAIN is a detached fast-forward mirror, so `git pull` refuses there ("Cannot fast-forward
+to multiple branches") and a hand `git merge` is blocked by the worktree guard: `heal-main.mjs`
+fast-forwards it, and `plan-store-ref.mjs refresh --main` rewrites the plan folders (a `view-busy`
+answer means another session is refreshing; retry shortly). Seen 2026-12-18; the procedure is
+`docs/runbooks/shared-git-safety.md` § Bringing MAIN up to date (/pull). Until plan 8086 lands, <!-- dangling-ok: the adopting project owns its MAIN mirror procedure -->
+`--local` drops every plan as stale in the numbered view (`4.ready/`): pick from the plain
+`node scripts/queue-drain.mjs` output and take its `cloudExec` per entry, never a by-hand file read.
 
 **Heavy-model gate.** The Claude lane is orchestrated by an Opus-class session, so pick a
 `lane: "claude"` entry ONLY if the running session's own model is heavy-tier. A cheap-tier session
