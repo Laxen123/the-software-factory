@@ -4,7 +4,7 @@ import {
   readCloudHandbacks,
   lastCloudHandbackReason,
 } from './cloud-land-lib.mjs';
-import { currentPlanIo, planEntries } from './plan-reader-io.mjs';
+import { currentPlanIo, planEntries, readPlanText } from './plan-reader-io.mjs';
 import { blockerIdsOfLine } from './blocker-ids.mjs';
 // scripts/queue-drain.mjs — read-only eligibility oracle for the autonomous
 // `ready/`-queue drain (plan 231, Phase 1).
@@ -3998,7 +3998,44 @@ function stampFor(
   return { kind: 'stamp', stamp: readCloudExecStamp(content) };
 }
 
-function partitionPools(pools, { readFile, exists = existsSync } = {}) {
+// One stamp lookup for singles and batch members. A supplied nonempty stamp is used as given in a
+// plan-store view (no read, no existence call); the tree view still confirms the file exists. A
+// missing or empty stamp is read through the SAME plan-store snapshot the offer came from
+// (`planIo`, plan 8086), never a numbered MAIN folder; a null read is ENOENT, and a missing
+// required reader fails closed.
+function stampOf(planPath, supplied, { store, planIo, readFile, exists }) {
+  const given = typeof supplied === 'string' && supplied !== '' ? supplied : null;
+  if (store) {
+    if (given) return { kind: 'stamp', stamp: given };
+    if (!planIo || typeof planIo.read !== 'function') {
+      return {
+        kind: 'unreadable',
+        code: 'NO_PLAN_READER',
+        message: `no plan-store reader was handed back for ${planPath}`,
+        store: true,
+      };
+    }
+    let content;
+    try {
+      content = readPlanText(planIo, planPath);
+    } catch (e) {
+      const code = (e && e.code) || 'UNKNOWN';
+      if (code === 'ENOENT' || code === 'ENOTDIR') return { kind: 'missing', code };
+      return { kind: 'unreadable', code, message: (e && e.message) || String(e), store: true };
+    }
+    return { kind: 'stamp', stamp: readCloudExecStamp(content) };
+  }
+  if (given) {
+    return exists(planPath) ? { kind: 'stamp', stamp: given } : { kind: 'missing', code: 'ENOENT' };
+  }
+  return stampFor(planPath, { readFile, exists });
+}
+
+function partitionPools(
+  pools,
+  { readFile, exists = existsSync, planSource = null, planIo = null } = {},
+) {
+  const store = planSource === 'plans';
   const localOnly = [];
   const droppedCloudEligible = [];
   const staleDropped = [];
@@ -4007,36 +4044,30 @@ function partitionPools(pools, { readFile, exists = existsSync } = {}) {
   for (const [poolLane, res] of pools) {
     for (const e of (res && res.eligible) || []) {
       const lane = typeof e.lane === 'string' && e.lane ? e.lane : poolLane;
-      let stamp;
-      if (typeof e.cloudExec === 'string' && e.cloudExec !== '') {
-        if (!exists(e.path)) {
-          staleDropped.push({ slug: e.slug, lane: poolLane, path: e.path, code: 'ENOENT' });
-          continue;
-        }
-        stamp = e.cloudExec;
-      } else {
-        const r = stampFor(e.path, { readFile, exists });
-        if (r.kind === 'missing') {
-          staleDropped.push({ slug: e.slug, lane: poolLane, path: e.path, code: r.code });
-          continue;
-        }
-        if (r.kind === 'unreadable') {
-          unreadable.push({
-            slug: e.slug,
-            lane: poolLane,
-            path: e.path,
-            code: r.code,
-            message: r.message,
-          });
-          warnings.push(
-            `UNREADABLE ${e.slug} (${poolLane}): ${e.path} failed to read with ${r.code} — this is ` +
-              `NOT the mid-move race; the stamp could not be judged. Check the cwd (run from the ` +
-              `MAIN checkout) before treating it as queue churn.`,
-          );
-          continue;
-        }
-        stamp = r.stamp;
+      const r = stampOf(e.path, e.cloudExec, { store, planIo, readFile, exists });
+      if (r.kind === 'missing') {
+        staleDropped.push({ slug: e.slug, lane: poolLane, path: e.path, code: r.code });
+        continue;
       }
+      if (r.kind === 'unreadable') {
+        unreadable.push({
+          slug: e.slug,
+          lane: poolLane,
+          path: e.path,
+          code: r.code,
+          message: r.message,
+        });
+        warnings.push(
+          r.store
+            ? `UNREADABLE ${e.slug} (${poolLane}): ${e.path} failed to read from the plan store ` +
+                `with ${r.code} — the stamp could not be judged.`
+            : `UNREADABLE ${e.slug} (${poolLane}): ${e.path} failed to read with ${r.code} — this is ` +
+                `NOT the mid-move race; the stamp could not be judged. Check the cwd (run from the ` +
+                `MAIN checkout) before treating it as queue churn.`,
+        );
+        continue;
+      }
+      const stamp = r.stamp;
       const localLandOnly = e.landOnly === true && e.landLocalOnly === true;
       if (
         !localLandOnly &&
@@ -4085,7 +4116,11 @@ function localBatchDisposition(b, lane, stamps) {
   };
 }
 
-function partitionBatches(pools, { readFile, exists = existsSync } = {}) {
+function partitionBatches(
+  pools,
+  { readFile, exists = existsSync, planSource = null, planIo = null } = {},
+) {
+  const store = planSource === 'plans';
   const localBatches = [];
   const droppedCloudEligibleBatches = [];
   const skippedBatches = [];
@@ -4099,19 +4134,9 @@ function partitionBatches(pools, { readFile, exists = existsSync } = {}) {
       const supplied = Array.isArray(b.memberCloudExec) ? b.memberCloudExec : null;
       for (let i = 0; i < paths.length; i++) {
         const p = paths[i];
-        const s =
-          supplied && typeof supplied[i] === 'string' && supplied[i] !== '' ? supplied[i] : null;
-        if (s) {
-          if (!exists(p)) {
-            unresolvable = { path: p, code: 'ENOENT' };
-            break;
-          }
-          stamps.push(s);
-          continue;
-        }
-        const r = stampFor(p, { readFile, exists });
+        const r = stampOf(p, supplied ? supplied[i] : null, { store, planIo, readFile, exists });
         if (r.kind !== 'stamp') {
-          unresolvable = { path: p, code: r.code, message: r.message };
+          unresolvable = { path: p, code: r.code, message: r.message, store };
           break;
         }
         stamps.push(r.stamp);
@@ -4120,7 +4145,12 @@ function partitionBatches(pools, { readFile, exists = existsSync } = {}) {
         warnings.push(
           `BATCH ${b.slug} (${lane}) skipped: member ${unresolvable.path} could not be read ` +
             `(${unresolvable.code}) so the train's cloud-eligibility is unjudgeable. ` +
-            `${unresolvable.message ?? 'Likely the mid-move race — it re-reads next iteration.'}`,
+            `${
+              unresolvable.message ??
+              (unresolvable.store
+                ? 'The plan-store snapshot has no such member.'
+                : 'Likely the mid-move race — it re-reads next iteration.')
+            }`,
         );
         continue;
       }
@@ -4366,7 +4396,7 @@ function runQueueDrain(argv) {
   // readReadyMetas's `onSnapshot` callback; main() reports exactly what it read rather than
   // re-resolving anything of its own. Feeds ready-board.mjs's per-run header (originHeaderLine +
   // the Fix-D degradation warning + the fix-round-3 unreadable-skip warning).
-  const output = flags.local ? localEligibility(result) : result;
+  const output = flags.local ? localEligibility(result, { planSource, planIo }) : result;
   console.log(
     JSON.stringify(
       { ...output, originSha, planSha, planSource, originFetchFailed, originSkippedUnreadable },

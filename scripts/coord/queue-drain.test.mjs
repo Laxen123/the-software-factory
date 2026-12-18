@@ -257,7 +257,9 @@ import { VALID_CLOUD_REPOS } from './cloud-repos-lib.mjs';
 // reaches queue-drain.mjs's module-scope-resolved READY_FOLDER — this test file's own
 // already-imported module is vetapp's own unconfigured instance and would trivially "pass"
 // without proving anything.
-import { makeIsolatedRepo } from '../test-helpers/isolated-plan-repo.mjs';
+import { updatePlanStoreManifest } from './plan-store-ref.mjs'; // front-door-ok: plan 5518 prescribes flipping the retired-view manifest in fixtures.
+import { makeIsolatedRepo, seedPlanStore } from '../test-helpers/isolated-plan-repo.mjs';
+import { PLANS_REF } from './coord-refs.mjs';
 import { DEAD_SEED_MIN_AGE_MS } from './coord-git.mjs';
 // plan 3748: proves the split-banner gate behaviour THROUGH the existing,
 // byte-identical shouldPauseForCost — no second gate, no drain-run.mjs edit.
@@ -8811,4 +8813,373 @@ test('plan 6923: a branch name in a Blocked-by line names no plan', () => {
     archivedIds: new Set(['4320']),
   });
   assert.equal(cleared.exclude, null);
+});
+
+// ── plan 8086: the local view reads stamps from the plan-store snapshot, not numbered MAIN folders ──
+const STORE_READY = 'docs/superpowers/plans/ready';
+function countingStoreIo(files) {
+  const reads = [];
+  const io = {
+    source: 'plans',
+    sha: 'c'.repeat(40),
+    policySha: 'a'.repeat(40),
+    exists: () => {
+      throw new Error('a store view must not probe existence');
+    },
+    prefetch: () => {},
+    list: (dir) => Object.keys(files).filter((p) => p.startsWith(`${dir}/`)),
+    read: (p) => {
+      reads.push(p);
+      const v = files[p];
+      if (v instanceof Error) throw v;
+      return v === undefined ? null : v;
+    },
+  };
+  return { io, reads };
+}
+const noDisk = () => {
+  throw new Error('a store view must not touch the working tree');
+};
+const storeOpts = (io) => ({ planSource: 'plans', planIo: io, exists: noDisk, readFile: noDisk });
+const storeEntry = (slug, cloudExec, extra = {}) => ({
+  slug,
+  path: `${STORE_READY}/${slug}.md`,
+  cloudExec,
+  lane: 'claude',
+  ...extra,
+});
+
+test('plan 8086: a store view uses supplied stamps with no read and no existence call', () => {
+  const { io, reads } = countingStoreIo({});
+  const result = localEligibility(
+    {
+      eligible: [
+        storeEntry('f', 'false'),
+        storeEntry('u', 'unset'),
+        storeEntry('t', 'true'),
+        storeEntry('typo', 'yes'),
+        storeEntry('nofm', 'no-frontmatter'),
+        storeEntry('land', 'true', { landOnly: true, landLocalOnly: true }),
+        storeEntry('exhausted', 'true', { cloudHandbacksExhausted: true }),
+      ],
+    },
+    storeOpts(io),
+  );
+  assert.deepEqual(reads, []);
+  assert.deepEqual(
+    result.localOnly.map((e) => e.slug),
+    ['f', 'u', 'typo', 'nofm', 'land', 'exhausted'],
+  );
+  assert.deepEqual(result.droppedCloudEligible, [{ slug: 't', lane: 'claude' }]);
+  assert.ok(result.localOnly.every((e) => e.lane === 'claude'));
+  assert.equal(result.staleDropped.length, 0);
+  assert.equal(result.unreadable.length, 0);
+  assert.match(result.warnings.join('\n'), /NO USABLE FRONTMATTER/);
+  assert.match(result.warnings.join('\n'), /UNRECOGNIZED/);
+});
+
+test('plan 8086: a store view reads only a missing or empty stamp, from that path on the same reader', () => {
+  const files = {
+    [`${STORE_READY}/miss.md`]: cliPlanBody({ cloud: 'false' }),
+    [`${STORE_READY}/empty.md`]: cliPlanBody({ cloud: 'true' }),
+    [`${STORE_READY}/bare.md`]: cliPlanBody({}),
+  };
+  const { io, reads } = countingStoreIo(files);
+  const result = localEligibility(
+    {
+      eligible: [
+        storeEntry('miss', undefined),
+        storeEntry('empty', ''),
+        storeEntry('bare', null),
+        storeEntry('given', 'false'),
+      ],
+    },
+    storeOpts(io),
+  );
+  assert.deepEqual(reads, [
+    `${STORE_READY}/miss.md`,
+    `${STORE_READY}/empty.md`,
+    `${STORE_READY}/bare.md`,
+  ]);
+  assert.deepEqual(
+    result.localOnly.map((e) => [e.slug, e.cloudExec]),
+    [
+      ['miss', 'false'],
+      ['bare', 'unset'],
+      ['given', 'false'],
+    ],
+  );
+  assert.deepEqual(result.droppedCloudEligible, [{ slug: 'empty', lane: 'claude' }]);
+});
+
+test('plan 8086: store read failures name the code; none blames the cwd or a mid-move race', () => {
+  const code = (c) => Object.assign(new Error(`${c} boom`), { code: c });
+  const { io } = countingStoreIo({
+    [`${STORE_READY}/nul.md`]: undefined,
+    [`${STORE_READY}/enoent.md`]: code('ENOENT'),
+    [`${STORE_READY}/enotdir.md`]: code('ENOTDIR'),
+    [`${STORE_READY}/denied.md`]: code('EACCES'),
+  });
+  const result = localEligibility(
+    {
+      eligible: ['nul', 'enoent', 'enotdir', 'denied'].map((s) => storeEntry(s, '')),
+    },
+    storeOpts(io),
+  );
+  assert.deepEqual(
+    result.staleDropped.map((e) => [e.slug, e.code, e.path]),
+    [
+      ['nul', 'ENOENT', `${STORE_READY}/nul.md`],
+      ['enoent', 'ENOENT', `${STORE_READY}/enoent.md`],
+      ['enotdir', 'ENOTDIR', `${STORE_READY}/enotdir.md`],
+    ],
+  );
+  assert.deepEqual(
+    result.unreadable.map((e) => [e.slug, e.code, e.path]),
+    [['denied', 'EACCES', `${STORE_READY}/denied.md`]],
+  );
+  assert.equal(result.localOnly.length, 0);
+  const text = JSON.stringify(result);
+  assert.doesNotMatch(text, /WRONG CWD|mid-move|MAIN checkout/);
+});
+
+test('plan 8086: a store view with no reader fails closed for an unsupplied stamp only', () => {
+  const result = localEligibility(
+    { eligible: [storeEntry('given', 'false'), storeEntry('need', '')] },
+    { planSource: 'plans', planIo: null, exists: noDisk, readFile: noDisk },
+  );
+  assert.deepEqual(
+    result.localOnly.map((e) => e.slug),
+    ['given'],
+  );
+  assert.deepEqual(
+    result.unreadable.map((e) => [e.slug, e.code]),
+    [['need', 'NO_PLAN_READER']],
+  );
+});
+
+test('plan 8086: a tree view keeps its disk checks even when a plan reader is also present', () => {
+  const { io } = countingStoreIo({});
+  const result = localEligibility(
+    { eligible: [storeEntry('gone', 'false')] },
+    { planSource: 'tree', planIo: io, exists: () => false },
+  );
+  assert.equal(result.staleDropped.length, 1);
+  assert.equal(result.localOnly.length, 0);
+});
+
+const storeBatch = (slug, stamps, extra = {}) => ({
+  slug,
+  members: stamps.map((_, i) => String(i + 1)),
+  memberPaths: stamps.map((_, i) => `${STORE_READY}/${slug}-${i + 1}.md`),
+  memberCloudExec: stamps,
+  ...extra,
+});
+
+test('plan 8086: store batches read only the members without a supplied stamp', () => {
+  const files = {
+    [`${STORE_READY}/m-2.md`]: cliPlanBody({ cloud: 'false' }),
+    [`${STORE_READY}/c-1.md`]: cliPlanBody({ cloud: 'true' }),
+    [`${STORE_READY}/c-2.md`]: cliPlanBody({ cloud: 'true' }),
+  };
+  const { io, reads } = countingStoreIo(files);
+  const result = localEligibility(
+    {
+      runnableBatches: [
+        storeBatch('m', ['true', '']),
+        storeBatch('c', [undefined, undefined]),
+        storeBatch('ex', ['true', 'true'], { memberCloudHandbacksExhausted: [false, true] }),
+        storeBatch('l', ['unset', 'false']),
+      ],
+      skippedBatches: [{ slug: 'held', reason: 'blocked' }],
+    },
+    storeOpts(io),
+  );
+  assert.deepEqual(reads, [
+    `${STORE_READY}/m-2.md`,
+    `${STORE_READY}/c-1.md`,
+    `${STORE_READY}/c-2.md`,
+  ]);
+  assert.deepEqual(
+    result.localBatches.map((b) => b.slug),
+    ['m', 'ex', 'l'],
+  );
+  assert.deepEqual(result.localBatches[0].memberCloudExec, ['true', 'false']);
+  assert.deepEqual(
+    result.droppedCloudEligibleBatches.map((b) => b.slug),
+    ['c'],
+  );
+  assert.match(result.warnings[0], /MIXED cloudExec BATCH m/);
+  assert.equal(result.skippedBatches[0].reason, 'blocked');
+});
+
+test('plan 8086: a store batch with an unreadable member is withheld with its path and code', () => {
+  const code = (c) => Object.assign(new Error(`${c} boom`), { code: c });
+  const { io } = countingStoreIo({
+    [`${STORE_READY}/nul-1.md`]: undefined,
+    [`${STORE_READY}/dir-1.md`]: code('ENOTDIR'),
+    [`${STORE_READY}/acc-1.md`]: code('EACCES'),
+  });
+  const result = localEligibility(
+    {
+      runnableBatches: ['nul', 'dir', 'acc'].map((s) => storeBatch(s, [''])),
+    },
+    storeOpts(io),
+  );
+  assert.equal(result.localBatches.length, 0);
+  assert.equal(result.warnings.length, 3);
+  assert.match(result.warnings[0], /nul-1\.md.*ENOENT/);
+  assert.match(result.warnings[1], /dir-1\.md.*ENOTDIR/);
+  assert.match(result.warnings[2], /acc-1\.md.*EACCES/);
+  assert.doesNotMatch(result.warnings.join('\n'), /mid-move|WRONG CWD/);
+});
+
+test('plan 8086: a populated store passes readReadyMetas, selectEligible and localEligibility with no disk files', () => {
+  const files = {
+    [`${STORE_READY}/8101-Infra-plain.md`]: cliPlanBody({}),
+    [`${STORE_READY}/8102-Infra-false.md`]: cliPlanBody({ cloud: 'false' }),
+    [`${STORE_READY}/8103-Infra-cloud.md`]: cliPlanBody({ cloud: 'true' }),
+  };
+  const { io, reads } = countingStoreIo(files);
+  let snap = null;
+  const metas = readReadyMetas('unused', {
+    repoRoot: join(tmpdir(), 'qdrain-8086-no-such-repo'),
+    planIo: io,
+    onSnapshot: (s) => {
+      snap = s;
+    },
+  });
+  const result = selectEligible(metas);
+  const readsBefore = reads.length;
+  const local = localEligibility(result, {
+    planSource: snap.planSource,
+    planIo: snap.io,
+    exists: noDisk,
+    readFile: noDisk,
+  });
+  assert.equal(snap.planSource, 'plans');
+  assert.equal(reads.length, readsBefore, 'the oracle supplied every stamp: no further read');
+  assert.deepEqual(local.localOnly.map((e) => [e.slug, e.cloudExec]).sort(), [
+    ['8101-Infra-plain', 'unset'],
+    ['8102-Infra-false', 'false'],
+  ]);
+  assert.deepEqual(
+    local.droppedCloudEligible.map((e) => e.slug),
+    ['8103-Infra-cloud'],
+  );
+  assert.equal(local.staleDropped.length, 0);
+  assert.equal(local.unreadable.length, 0);
+});
+
+// plan 8086 A4: the real CLI against an isolated populated plan store whose MAIN carries NO plain
+// `ready/` files (the numbered-folder view), so only the store snapshot can supply the offer.
+function withStoreOnlyRepo(files, fn, { batchMembers = null } = {}) {
+  const names = Object.keys(files);
+  const repo = makeIsolatedRepo({
+    prefix: 'qd8086',
+    basename: names[0],
+    body: files[names[0]],
+  });
+  try {
+    for (const n of names.slice(1)) {
+      writeFileSync(join(repo.dir, 'docs/superpowers/plans/ready', n), files[n]);
+    }
+    if (batchMembers)
+      writeBatchMdFixture(join(repo.dir, 'docs/superpowers/batches'), 'batch-8086', {
+        members: batchMembers,
+      });
+    repo.g('add', '-A');
+    repo.g('commit', '-qm', 'more plans');
+    repo.g('push', '-q', 'origin', 'master');
+    seedPlanStore(repo.dir);
+    updatePlanStoreManifest(repo.dir, { phase2Complete: true, evidence: { fixture: true } });
+    repo.g('rm', '-q', '-r', '--', 'docs/superpowers/plans');
+    repo.g('commit', '-qm', 'numbered view: no plain ready files');
+    repo.g('push', '-q', 'origin', 'master');
+    return fn(repo);
+  } finally {
+    repo.cleanup();
+  }
+}
+// The sha the fixture published to the plan-store ref on origin (what the CLI reads as its snapshot).
+function planStoreTipOf(repo) {
+  const tip = repo.g('ls-remote', 'origin', PLANS_REF).split('\t')[0];
+  assert.match(tip, /^[0-9a-f]{40}$/, 'the fixture published a plan-store ref');
+  return tip;
+}
+function runLocalCli(repo) {
+  const r = spawnSync(
+    process.execPath,
+    [repo.toolPath('queue-drain.mjs'), '--local', '--no-heal'],
+    { cwd: repo.dir, encoding: 'utf8', env: { ...process.env, COORD_MAIN_DIR: repo.dir } },
+  );
+  let json = null;
+  try {
+    json = JSON.parse(r.stdout);
+  } catch {
+    /* reported by the assertions */
+  }
+  return { code: r.status, json, stderr: r.stderr };
+}
+
+test('plan 8086 CLI: --local offers store plans though MAIN has no plain ready files', () => {
+  withStoreOnlyRepo(
+    {
+      '8101-Infra-plain.md': cliPlanBody({}),
+      '8102-Infra-false.md': cliPlanBody({ cloud: 'false' }),
+      '8103-Infra-cloud.md': cliPlanBody({ cloud: 'true' }),
+    },
+    (repo) => {
+      assert.equal(
+        existsSync(join(repo.dir, 'docs/superpowers/plans/ready/8101-Infra-plain.md')),
+        false,
+      );
+      const r = runLocalCli(repo);
+      assert.ok(r.json, r.stderr);
+      assert.equal(r.json.planSource, 'plans', JSON.stringify(r.json));
+      assert.equal(
+        r.json.planSha,
+        planStoreTipOf(repo),
+        'planSha is the published plan-store snapshot',
+      );
+      assert.deepEqual(
+        r.json.localOnly.map((e) => e.slug).sort(),
+        ['8101-Infra-plain', '8102-Infra-false'],
+        JSON.stringify(r.json),
+      );
+      assert.deepEqual(
+        r.json.droppedCloudEligible.map((e) => e.slug),
+        ['8103-Infra-cloud'],
+      );
+      assert.deepEqual(r.json.staleDropped, []);
+      assert.deepEqual(r.json.unreadable, []);
+      assert.equal(r.code, 0, r.stderr);
+    },
+  );
+});
+
+test('plan 8086 CLI: --local returns a batch-only store fixture with the existing exit 1', () => {
+  withStoreOnlyRepo(
+    {
+      '8201-Infra-a.md': cliPlanBody({ cloud: 'false' }),
+      '8202-Infra-b.md': cliPlanBody({}),
+    },
+    (repo) => {
+      const r = runLocalCli(repo);
+      assert.ok(r.json, r.stderr);
+      assert.equal(r.json.planSource, 'plans');
+      assert.equal(r.json.planSha, planStoreTipOf(repo));
+      assert.deepEqual(r.json.localOnly, []);
+      assert.deepEqual(r.json.staleDropped, []);
+      assert.deepEqual(r.json.unreadable, []);
+      assert.deepEqual(
+        r.json.localBatches.map((b) => b.slug),
+        ['batch-8086'],
+      );
+      assert.deepEqual(r.json.localBatches[0].memberCloudExec, ['false', 'unset']);
+      assert.deepEqual(r.json.warnings, []);
+      assert.equal(r.code, 1, r.stderr);
+    },
+    { batchMembers: ['8201', '8202'] },
+  );
 });

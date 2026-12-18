@@ -56,15 +56,15 @@ to a local session. The filter reads through the same frontmatter reader the ora
 
 The JSON on stdout carries these buckets, plus a `warnings[]` list (also echoed to stderr):
 
-| Bucket                          | Meaning                                                                                                                  | Claim from it?                        |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------- |
-| `localOnly[]`                   | Locally-executable singles, each carrying the stamp actually read (`"false"`, `"unset"` or `"no-frontmatter"`)           | **Yes** — the only single-plan source |
-| `localBatches[]`                | Execution batches every member of which is takeable right now                                                            | **Yes, first** — see below            |
-| `droppedCloudEligible[]`        | Singles stamped `true` — they belong to the scheduled drains                                                             | Never; informational                  |
-| `droppedCloudEligibleBatches[]` | Batches every member of which is stamped `true`                                                                          | Never; informational                  |
-| `staleDropped[]`                | A mid-move race: the file vanished between the oracle's listing and the stamp read (another session claimed or re-filed) | Never; the next iteration re-reads    |
-| `unreadable[]`                  | NOT a race: the file was there but could not be read (a wrong working directory, a permission problem)                   | Never; report it as a defect          |
-| `skippedBatches[]`              | The oracle's own withheld trains, each with the member that withheld it                                                  | Never; report it                      |
+| Bucket                          | Meaning                                                                                                                    | Claim from it?                        |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `localOnly[]`                   | Locally-executable singles, each carrying the stamp actually read (`"false"`, `"unset"` or `"no-frontmatter"`)             | **Yes** — the only single-plan source |
+| `localBatches[]`                | Execution batches every member of which is takeable right now                                                              | **Yes, first** — see below            |
+| `droppedCloudEligible[]`        | Singles stamped `true` — they belong to the scheduled drains                                                               | Never; informational                  |
+| `droppedCloudEligibleBatches[]` | Batches every member of which is stamped `true`                                                                            | Never; informational                  |
+| `staleDropped[]`                | The offered plan is absent from the plan-store snapshot (or, in a tree read, vanished from disk): another session moved it | Never; the next iteration re-reads    |
+| `unreadable[]`                  | NOT a race: the plan could not be read (a store read error, or on a tree read a wrong working directory or permission)     | Never; report it as a defect          |
+| `skippedBatches[]`              | The oracle's own withheld trains, each with the member that withheld it                                                    | Never; report it                      |
 
 Pick from `localOnly[]` only, value-ranked exactly as `/orchestrate` Step 2 says (unblockers first,
 then cheap high-confidence wins, then window fit). The
@@ -73,18 +73,21 @@ stamp each entry carries is what the end-of-run "unstamped" list is built from. 
 off as queue churn. Re-run the filter on every iteration: the queue shifts as sessions land, stamp
 and file.
 
-**Run it from the MAIN checkout** (where the orchestrator operates): the oracle lists the main
-checkout's `ready/` lane but emits repository-RELATIVE paths, so a foreign working directory
-mis-resolves the stamp reads into `staleDropped[]`. **Fast-forward first — a bare `git fetch` is
-NOT enough:** the oracle and the stamp reads consume the WORKING TREE, so a stale local trunk lists
-plans other sessions already claimed or re-filed, and hides the lane moves the remote already
-carries. MAIN is a detached fast-forward mirror, so `git pull` refuses there ("Cannot fast-forward
-to multiple branches") and a hand `git merge` is blocked by the worktree guard: `heal-main.mjs`
-fast-forwards it, and `plan-store-ref.mjs refresh --main` rewrites the plan folders (a `view-busy`
-answer means another session is refreshing; retry shortly). Seen 2026-12-18; the procedure is
-`docs/runbooks/shared-git-safety.md` § Bringing MAIN up to date (/pull). Until plan 8086 lands, <!-- dangling-ok: the adopting project owns its MAIN mirror procedure -->
-`--local` drops every plan as stale in the numbered view (`4.ready/`): pick from the plain
-`node scripts/queue-drain.mjs` output and take its `cloudExec` per entry, never a by-hand file read.
+**Stamps come from the plan store, not MAIN's folders** (plan 8086). When the oracle reports
+`planSource: "plans"` (every normal run), the filter takes a supplied stamp as given and reads a
+missing one from the same plan-store snapshot that supplied the offer, for singles and for each
+batch member alike. It never looks in MAIN's numbered lane folders (`4.ready/` and so on), which
+are a generated view that may be stale or missing. A plan that moves after the snapshot is caught at
+claim time. The disk checks (`ENOENT` on a vanished file, the wrong-directory diagnostic when the
+plans root does not resolve) apply only to a tree read, such as `--ready <dir>`.
+
+**Run it from the MAIN checkout** (where the orchestrator operates), after bringing MAIN up to date
+with the two commands above: MAIN is a detached fast-forward mirror, so `git pull` refuses there
+("Cannot fast-forward to multiple branches") and a hand `git merge` is blocked by the worktree
+guard. `heal-main.mjs` fast-forwards it, and `plan-store-ref.mjs refresh --main` rewrites the plan
+folders (a `view-busy` answer means another session is refreshing; retry shortly). A bare
+`git fetch` is NOT enough for the code the filter runs. The procedure is
+`docs/runbooks/shared-git-safety.md` § Bringing MAIN up to date (/pull). <!-- dangling-ok: the adopting project owns its MAIN mirror procedure -->
 
 **Heavy-model gate.** The Claude lane is orchestrated by an Opus-class session, so pick a
 `lane: "claude"` entry ONLY if the running session's own model is heavy-tier. A cheap-tier session
