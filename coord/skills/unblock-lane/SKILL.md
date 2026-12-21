@@ -100,6 +100,7 @@ One `AskUserQuestion` per plan:
 
 ## D4 — On an answer, route it
 
+- **A mail-request close-out park** (`phase: mail-closeout`, `[axis: manual]`, `unblock: manual`; plan 8131) → the answer is a reply send or a waiver. Hand it back to the project's mail close-out command, which records it and archives; never move the plan to `in-progress/` or start a build (the move is refused).
 - **A decision on an approval gate park** (`approvalGates`, plan 5250) → run
   `node scripts/approval-gate.mjs record <id> --gate <gate> --approve-recommended`, or
   `node scripts/approval-gate.mjs record <id> --gate <gate> --decisions <file>` for item-specific

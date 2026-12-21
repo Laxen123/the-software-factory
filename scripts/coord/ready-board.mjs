@@ -558,13 +558,16 @@ export function buildBoard({
         seen.add(id);
 
         const code = eligible ? null : shortCode(e);
+        // plan 8131: the drain's own `mail-closeout` verdict (a delivered mail-request plan in its
+        // close-out-only phase). Read from the oracle entry, never re-derived from the plan file.
+        const mailCloseout = !eligible && e.exclude === 'mail-closeout';
         // Scoped to the `batch` code specifically, NOT to "any excluded row that appears in a
         // runnable batch": a member excluded by a gate ABOVE the batch gate (cloud, lane, env,
         // stub) withholds its whole train and so can never appear in `runnableBatches` — but
         // pinning the code here means a future oracle change cannot quietly turn some OTHER ⛔
         // into a 🚃.
         const viaTrain = code === 'batch' ? (viaTrainOf.get(canonicalPlanId(id)) ?? null) : null;
-        if (code) {
+        if (code && !mailCloseout) {
           const reason = e.reason ?? '(no reason given)';
           // The GLYPH joins the footnote key (NUL-separated, so no component boundary can be
           // forged): two rows sharing a code AND a reason but differing in runnability must stay
@@ -629,6 +632,11 @@ export function buildBoard({
           cost: e.cost ?? null,
           eligible,
           code,
+          // plan 8131: the close-out group's reason, and the waiver note of an eligible
+          // high-priority plan whose file overlap the drain waived. Both are the drain's words.
+          mailCloseout,
+          closeoutReason: mailCloseout ? (e.reason ?? null) : null,
+          overlapWaived: eligible ? (e.overlapWaivedReason ?? null) : null,
           // note 5: the slug of the runnable train that holds this row, else null. Carries the
           // slug rather than a boolean so the cell/footnote could name the train later without
           // re-deriving it, and so a debugging reader can see WHICH train made the row takeable.
@@ -697,6 +705,8 @@ export function buildBoard({
       // runtime condition worth a check here.
       ...laneCounts,
       total: rows.length,
+      // plan 8131: rows in the local mail-request close-out group (counted in `total`, never takeable).
+      mailCloseout: rows.filter((r) => r.mailCloseout).length,
       // plan 3341 review round 2 (finding D, key 17f5cf): the catch-all for a lane string that
       // is none of the recognised ones — see the comment above this object.
       other: rows.filter((r) => !KNOWN_LANES.has(r.lane)).length,
@@ -804,7 +814,10 @@ export function renderReadyBoard(board) {
         .map((lane) => `${lane} ${counts[lane]}`)
         .join(' · ') +
       (counts.other ? ` · other ${counts.other}` : '') +
-      `) — ${counts.takeable} takeable by a cloud drain now.`,
+      `) — ${counts.takeable} takeable by a cloud drain now.` +
+      (counts.mailCloseout
+        ? ` ${counts.mailCloseout} more continue locally as mail-request close-outs (not buildable).`
+        : ''),
   );
   if (!rows.length) {
     out.push('(ready/ is empty.)');
@@ -825,7 +838,30 @@ export function renderReadyBoard(board) {
     cloudCell(r),
     costCell(r.cost),
   ];
-  out.push(renderBox(headers, orderRowsByEpic(rows).map(rowCells), { centerCols: [0, 3] }));
+  // plan 8131: close-out-only mail-request plans get their own labelled group, not a ⛔ row: they
+  // are delivered work continued locally, not blocked work. The drain decided; this only groups.
+  const buildRows = rows.filter((r) => !r.mailCloseout);
+  const closeoutRows = rows.filter((r) => r.mailCloseout);
+  if (buildRows.length) {
+    out.push(renderBox(headers, orderRowsByEpic(buildRows).map(rowCells), { centerCols: [0, 3] }));
+  }
+  if (closeoutRows.length) {
+    out.push('Mail-request close-out (delivered, continued locally, not buildable):');
+    out.push(
+      renderBox(
+        ['Plan', 'Title', 'State'],
+        closeoutRows.map((r) => [r.id, titleOf(r.slug), '📬 mail-closeout (local)']),
+        { centerCols: [0] },
+      ),
+    );
+    for (const r of closeoutRows) {
+      if (r.closeoutReason) out.push(`📬 mail-closeout (${r.id}) — ${r.closeoutReason}`);
+    }
+  }
+  // plan 8131: an eligible plan whose file overlap the drain waived for a valid high priority.
+  for (const r of rows) {
+    if (r.overlapWaived) out.push(`⚡ overlap waived (${r.id}) — ${r.overlapWaived}`);
+  }
 
   // One block per DISTINCT CAUSE — the oracle's verbatim reason, with the plan ids that carry it.
   // Two plans blocked on two different upstreams get two blocks, each naming its own rows; plans

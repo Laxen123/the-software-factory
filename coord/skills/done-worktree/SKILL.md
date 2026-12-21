@@ -96,6 +96,8 @@ command with `timeout`.
 
 On the shared local checkout, a top-level branch push runs in the background with an inner `timeout 1800` prefix (CLAUDE.md, Push retry discipline), and a land takes neither.
 
+**A mail-request plan does not archive at land (plan 8131).** A plan with `mailRequests:` frontmatter is re-filed to `ready/` with `phase: mail-closeout` and a `mergeReceipt:`; claim, queue slot and worktree are released as for any land. A re-run finds it there and does nothing more. The project's mail close-out command archives it once every request is verified and answered; `move-plan` refuses that archive without `--mail-closeout-verified`.
+
 ## When the normal path stops
 
 `QUEUE_WAIT`, `QUEUE_AT_HEAD` and a lost merge-push race keep the queue slot. All other halts

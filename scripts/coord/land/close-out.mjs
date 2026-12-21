@@ -9,7 +9,17 @@ import {
   parseUndeliveredParkLine,
   PLANS_ROOT,
 } from '../waiting-blocked-promotion.mjs';
-import { heartbeatReleaseFor, gitMergeTickDate } from '../heartbeat-release.mjs';
+import { heartbeatReleaseFor, gitMergeTickDate, readHeartbeatDays } from '../heartbeat-release.mjs';
+// plan 8131: the mail-request close-out phase names (shared with queue-drain, ready-board,
+// claim-plan and move-plan). Imported directly — a core module may import scripts/coord/**.
+import {
+  READY_FOLDER,
+  MAIL_CLOSEOUT_PHASE,
+  isMailCloseoutPhase,
+  readMailRequestIds,
+  readMergeReceipt,
+  upsertFrontmatterKey,
+} from '../build-index-lib.mjs';
 import { mkdirSync, rmSync } from 'node:fs';
 import {
   existsSync,
@@ -346,6 +356,44 @@ function archiveMetadata(state) {
   };
 }
 
+// plan 8131: does this landed plan go to the mail-request close-out phase instead of archive/?
+// A plan carrying `mailRequests:` (the ledger mail ids it serves) stays open after merge until the
+// change is verified live and the reply is sent or waived. A heartbeat plan keeps its own
+// re-file (its cadence wins), and a plan already in the phase stays in it on a re-run.
+export function isMailCloseoutRefile(body) {
+  const text = String(body ?? '');
+  if (readHeartbeatDays(text) != null) return false;
+  return readMailRequestIds(text).length > 0 || isMailCloseoutPhase(text);
+}
+
+// plan 8131: the merge receipt the close-out stamps. `sha` is the confirmed master merge on the
+// plan-store path; on the legacy sealed path (no plan store) the close-out is built inside the
+// merge itself, so the sha is the reviewed branch tip and `shaKind` says so.
+export function mailCloseoutReceipt(state, now = new Date()) {
+  return {
+    sha: state.mergeSha,
+    ...(state.deliveryCandidateSha ? { shaKind: 'branch-tip' } : {}),
+    branch: state.branch || `worktree-${state.slug}`,
+    landedAt: now.toISOString(),
+    ...(state.sessionN != null ? { session: state.sessionN } : {}),
+  };
+}
+
+// plan 8131: stamp `phase: mail-closeout` + `mergeReceipt:` on the re-filed body. A body that
+// already carries the phase and a receipt for the SAME sha is returned unchanged, so a replay
+// after a completed or interrupted close-out never re-dates the receipt.
+export function stampMailCloseout(body, receipt) {
+  const prior = readMergeReceipt(body);
+  if (isMailCloseoutPhase(body) && prior && prior.sha === receipt.sha) return body;
+  const json = JSON.stringify(receipt).replace(/'/g, "''");
+  return upsertFrontmatterKey(
+    upsertFrontmatterKey(body, 'phase', MAIL_CLOSEOUT_PHASE, { preserveComment: false }),
+    'mergeReceipt',
+    `'${json}'`,
+    { preserveComment: false },
+  );
+}
+
 // The single-plan close-out (steps 3-15 of the original closeOut, extracted verbatim under
 // plan 1364 Ship 3 so the batch branch above can sit beside it without duplicating the shared
 // tail — LANDING row release / dequeue / carry-forward minting / `state.closedOut = true`,
@@ -431,16 +479,33 @@ function closeOutSingle(MAIN, state) {
   // wrapping the injected value in a one-key frontmatter string) so the two can never diverge
   // on what counts as a valid heartbeat — and so `readHeartbeatDays` stays the single source of
   // truth (it already returns null-or-positive-int, so no follow-on re-check is needed).
+  const srcBody =
+    !D.env.DRY && src && existsSync(`${MAIN}/${src}`)
+      ? readFileSync(`${MAIN}/${src}`, 'utf8')
+      : null;
   const heartbeatDays = D.env.DRY
     ? D.L.readHeartbeatDays('---\nheartbeat: ' + (D.dry.heartbeatDays() ?? '') + '\n---\n')
-    : src && existsSync(`${MAIN}/${src}`)
-      ? D.L.readHeartbeatDays(readFileSync(`${MAIN}/${src}`, 'utf8'))
+    : srcBody !== null
+      ? D.L.readHeartbeatDays(srcBody)
       : null;
   const heartbeat = heartbeatDays != null;
   // Mark the outcome so formatReport says "re-filed to waiting-date/", not "archived" — set
   // regardless of whether the stamp below runs, so the report is honest even on an edge where
   // the moved file is momentarily absent.
   if (heartbeat) state.heartbeatReparked = base;
+  // plan 8131: a delivered mail-request plan is re-filed to ready/ in the close-out-only phase
+  // instead of archived. A re-run finds it already in ready/ (a live folder, so src === dest)
+  // and reads the same frontmatter, so the decision is stable across replays.
+  const mailCloseout = !heartbeat && srcBody !== null && isMailCloseoutRefile(srcBody);
+  if (mailCloseout) {
+    if (!state.mergeSha) {
+      throw new Error(
+        `done-worktree: refusing to re-file ${base} for the mail-request close-out without a ` +
+          'merge sha (plan 8131: a merge receipt is never stamped without a merge).',
+      );
+    }
+    state.mailCloseoutRefiled = base;
+  }
 
   // ── ATOMIC CLOSE-OUT MOVE (plan 399; heartbeat re-file plan 1329) ─────
   // The plan move, archive metadata, dependent moves and bookkeeping land in the same
@@ -454,9 +519,12 @@ function closeOutSingle(MAIN, state) {
   // the VERIFY step a few hundred lines below (`expectDir`, ~13439) already read them through
   // ARCHIVE_FOLDER / WAITING_DATE_FOLDER — a renamed lane would break the two asymmetrically
   // (the write would land in the OLD name, the verify would look for the NEW one).
+  // plan 8131: ready/<base> for a mail-request close-out re-file.
   const dest = heartbeat
     ? `docs/superpowers/plans/${D.buildIndexLib.WAITING_DATE_FOLDER}/${base}`
-    : `docs/superpowers/plans/${D.buildIndexLib.ARCHIVE_FOLDER}/${base}`;
+    : mailCloseout
+      ? `docs/superpowers/plans/${READY_FOLDER}/${base}`
+      : `docs/superpowers/plans/${D.buildIndexLib.ARCHIVE_FOLDER}/${base}`;
   // plan 651: idempotent across a crashed prior run's half-staged move (the bare
   // `if (src) git mv` used to crash on a leftover untracked dest copy / missing src).
   movePlanFileIdempotent(MAIN, src, dest);
@@ -507,6 +575,11 @@ function closeOutSingle(MAIN, state) {
             }),
           );
         }
+      } else if (mailCloseout) {
+        // plan 8131: the plan stays open — no ✅ COMPLETED, no archive metadata; only the
+        // phase and the merge receipt (idempotent for the same sha).
+        const stamped = stampMailCloseout(body, mailCloseoutReceipt(state));
+        if (stamped !== body) writeFileSync(planAbs, stamped);
       } else {
         const archived = D.L.statusAlreadyCompleted(body)
           ? body
@@ -515,13 +588,16 @@ function closeOutSingle(MAIN, state) {
       }
     }
     // plan 4502 S1: record the land's delivery fact on the archived body BEFORE the promoter
-    // below reads it — a heartbeat re-file never archives, so it records none.
-    if (!heartbeat) recordDeliveryFact(MAIN, planAbs, state);
+    // below reads it — a heartbeat re-file never archives, so it records none. plan 8131: nor
+    // does a mail-request re-file; its merge receipt is the delivery proof until the final archive.
+    if (!heartbeat && !mailCloseout) recordDeliveryFact(MAIN, planAbs, state);
   }
 
   // 6b: a heartbeat tick releases waiters whose blockedSince is strictly before its date
-  // (plan 5712); an archive land promotes dependents as before.
-  const promotedMoves = promoteWaitingBlocked(MAIN, base, state, { heartbeat });
+  // (plan 5712); an archive land promotes dependents as before. plan 8131: a mail-request
+  // re-file archives nothing, so its dependents wait for the final archive (move-plan promotes
+  // them then).
+  const promotedMoves = mailCloseout ? [] : promoteWaitingBlocked(MAIN, base, state, { heartbeat });
 
   // plan 427: populate the summary the archive note + commit subject interpolate (from
   // the moved plan's frontmatter, now at `dest`). DRY leaves it null → dry-run note
@@ -688,6 +764,29 @@ export function archiveBatchMembers(MAIN, state, lsPlans, planIndex) {
       // were dead (always true, added on this branch in Ship 3). Removed; both calls now run
       // unconditionally.
       const base = src.split('/').pop();
+      // plan 8131: a mail-request member is re-filed to ready/ in the close-out-only phase, the
+      // same as the single-plan path — a batch merge must never archive it early. A replay finds
+      // it already in ready/ (src === dest) with the same receipt and changes nothing.
+      const memberBody = existsSync(`${MAIN}/${src}`) ? readFileSync(`${MAIN}/${src}`, 'utf8') : '';
+      if (isMailCloseoutRefile(memberBody)) {
+        if (!state.mergeSha) {
+          throw new Error(
+            `done-worktree: refusing to re-file batch member ${base} for the mail-request ` +
+              'close-out without a merge sha (plan 8131).',
+          );
+        }
+        const ready = `docs/superpowers/plans/${READY_FOLDER}/${base}`;
+        movePlanFileIdempotent(MAIN, src, ready);
+        removeStaleCopies(MAIN, base);
+        const readyAbs = `${MAIN}/${ready}`;
+        if (existsSync(readyAbs)) {
+          const body = readFileSync(readyAbs, 'utf8');
+          const stamped = stampMailCloseout(body, mailCloseoutReceipt(state));
+          if (stamped !== body) writeFileSync(readyAbs, stamped);
+        }
+        dispositions.push({ id, disposition: 'mail-closeout', path: ready });
+        continue;
+      }
       // plan 3960 review fix: ARCHIVE_FOLDER (configured), not a literal 'archive' — matches the
       // single-plan close-out's own dest at closeOutSingle above.
       const arch = `docs/superpowers/plans/${D.buildIndexLib.ARCHIVE_FOLDER}/${base}`;

@@ -7,6 +7,7 @@ import { isSeamExit } from './seam-exit.mjs';
 import { currentPlanIo } from '../plan-store-ref.mjs';
 import { readLease } from '../ref-lease.mjs';
 import { disarmWorktreeLinks } from '../junction-guard.mjs';
+import { isMailCloseoutPhase, readMergeReceipt } from '../build-index-lib.mjs';
 
 // plan 4066 task 0: the member-level container-read manifest for this module — see
 // preflight.mjs's own CONTAINER_READS comment for what asserts it and when, and
@@ -347,6 +348,11 @@ export function gatherCloseOutFacts(
     planBasename: null,
     planBasenameMatchesSlug: null,
     planHeartbeat: false,
+    // plan 8131: a mail-request plan that re-filed to ready/ in the mail-closeout phase, and whether
+    // its merge receipt parses — planFinishCloseOut then reads ready/+receipt as the finished
+    // state (not an archive leftover), also after the branch is gone.
+    planMailCloseout: false,
+    planMergeReceipt: false,
     fetchOk: false,
     // Tri-state: true / false / null-unknown. An unanswered probe is NEVER downgraded to
     // "absent" — planFinishCloseOut refuses on null rather than reporting a false all-clear.
@@ -430,9 +436,14 @@ export function gatherCloseOutFacts(
         const base = facts.planBasename.replace(/\.md$/i, '');
         facts.planBasenameMatchesSlug = base.toLowerCase() === String(slug).toLowerCase();
         try {
-          facts.planHeartbeat = D.L.readHeartbeatDays(currentIo().read(rel)) != null;
+          const text = currentIo().read(rel);
+          facts.planHeartbeat = D.L.readHeartbeatDays(text) != null;
+          facts.planMailCloseout = facts.planFolder === 'ready' && isMailCloseoutPhase(text);
+          facts.planMergeReceipt = facts.planMailCloseout && readMergeReceipt(text) !== null;
         } catch {
           facts.planHeartbeat = false; // unreadable body → treat as an ordinary (archiving) plan
+          facts.planMailCloseout = false;
+          facts.planMergeReceipt = false;
         }
       }
     } catch {

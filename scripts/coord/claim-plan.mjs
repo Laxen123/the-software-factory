@@ -52,6 +52,8 @@ import {
   isHighPriorityTier,
   idClaimPattern,
   claimedIdOfBasename,
+  MAIL_CLOSEOUT_PHASE,
+  isMailCloseoutPhase,
 } from './build-index-lib.mjs';
 import {
   upsertRow,
@@ -1727,10 +1729,102 @@ export function freshenOriginOnce(mainDir) {
   }
 }
 
+// plan 8131: the refusal an ordinary or batch pickup of a mail-closeout plan gets.
+export function mailCloseoutPickupRefusal(planId, cmd) {
+  return (
+    `claim-plan ${cmd}: plan ${planId} is in the ${MAIL_CLOSEOUT_PHASE} phase — its build ` +
+    'already merged and only the mail-request close-out remains (verify live, then the ' +
+    'confirmation reply or a waiver). A pickup would start a second build. Continue it with ' +
+    `the project mail close-out command (plan ${planId}).`
+  );
+}
+
+// plan 8131: `acquire <id> --closeout` — the ONE owner of a delivered mail-request plan's
+// continuation. The same ref-CAS claim as any acquire (a second session loses with won:false),
+// but no projection: no worktree, no landing-queue slot, no board row, no move to in-progress/ —
+// the plan stays where it rests (ready/, or waiting-operator/ while a send waits) with its phase
+// and merge receipt. Refused for a plan not in the phase. `--slug` is optional (defaults to the
+// plan basename) and, when given, must carry the plan id. Freed by
+// `node scripts/release-claim.mjs release <id>`.
+export function doAcquireCloseout(mainDir, planId, flags, deps = {}) {
+  const mint = deps.mintSessionNumber || mintSessionNumber;
+  const readH = deps.readHolder || readHolder;
+  for (const name of ['resume', 'lock-only', 'resume-projection']) {
+    if (flags[name] === true)
+      throw new Error(`claim-plan acquire: --closeout cannot be combined with --${name}`);
+  }
+  if (flags.slug !== undefined) {
+    assertSlugCharset(flags.slug, 'slug');
+    if (!String(flags.slug).startsWith(`${planId}-`))
+      throw new Error(
+        `claim-plan acquire: --slug "${flags.slug}" must begin with the plan id "${planId}-".`,
+      );
+  }
+  (deps.freshenOrigin || freshenOriginOnce)(mainDir);
+  let content = null;
+  let path = null;
+  try {
+    const resolved = resolvePlanAtOrigin(mainDir, planId);
+    content = resolved.content ?? readAtOrigin(mainDir, resolved.sha, resolved.path);
+    path = resolved.path;
+  } catch (error) {
+    if (error.code) throw error;
+    content = null;
+  }
+  if (content === null || !isMailCloseoutPhase(content)) {
+    throw new Error(
+      `claim-plan acquire: --closeout claims only a plan in the ${MAIL_CLOSEOUT_PHASE} phase; ` +
+        `plan ${planId} ${content === null ? 'has no claimable plan file' : 'is not in it'}. ` +
+        'An ordinary pickup takes no --closeout.',
+    );
+  }
+  const slug = flags.slug || path.split('/').pop().replace(/\.md$/, '');
+  const host = flags.host || hostname();
+  const sessionUuid = coordinationSessionId() || randomUUID();
+  const iso = new Date().toISOString();
+  const a = acquireRef(mainDir, {
+    planId,
+    message: buildClaimMessage({ planId, sessionUuid, host, iso }),
+  });
+  if (!a.won) {
+    let holder = null;
+    try {
+      const h = readH(mainDir, planId);
+      holder = h ? parseClaimMessage(h.body) : null;
+    } catch {
+      /* holder unknown — still a clean loss */
+    }
+    return { won: false, planId, holder, closeout: true };
+  }
+  let sessionNum;
+  try {
+    sessionNum = mint(mainDir);
+  } catch (e) {
+    try {
+      releaseOwnClaimRef(mainDir, planId, a.sha);
+    } catch {
+      /* best-effort — reconcile-board surfaces a leak if this release also fails */
+    }
+    throw e;
+  }
+  return {
+    won: true,
+    planId,
+    slug,
+    sessionNum,
+    claimSha: a.sha,
+    closeout: true,
+    projected: false,
+    path,
+  };
+}
+
 export function doAcquire(mainDir, idOrName, flags, deps = {}) {
   const mint = deps.mintSessionNumber || mintSessionNumber;
   const readH = deps.readHolder || readHolder;
   const planId = planIdOf(idOrName);
+  // plan 8131: the mail-request close-out claim takes the same ref-CAS lock and nothing else.
+  if (flags.closeout === true) return doAcquireCloseout(mainDir, planId, flags, deps);
   const slug = flags.slug;
   if (!slug) throw new Error('claim-plan acquire: --slug <slug> is required');
   // plan 2353: takeover mode — resolve (and project) a plan already in `in-progress/`.
@@ -1822,6 +1916,10 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
        guarded); downstream resolution surfaces its own, accurate "cannot resolve" error */
   }
   if (gateContent !== null) {
+    // plan 8131: a delivered mail-request plan is past its build; an ordinary pickup would cut a
+    // second build of merged work. Only the close-out driver may claim it (with --closeout).
+    if (isMailCloseoutPhase(gateContent))
+      throw new Error(mailCloseoutPickupRefusal(planId, 'acquire'));
     // plan 2502: pin the seedLane read to the SAME sha the plan body above resolved against —
     // loadCoordConfig(mainDir) alone would read mainDir's own possibly-stale coord.config.json,
     // reintroducing the fresh-plan/stale-config split plan 2395 closed for the plan file itself.
@@ -2218,6 +2316,11 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
     }
     return { id, path, content };
   });
+  // plan 8131: a mail-closeout member is merged work awaiting its close-out, never a batch car.
+  for (const m of members) {
+    if (m.content !== null && isMailCloseoutPhase(m.content))
+      throw new Error(mailCloseoutPickupRefusal(m.id, 'batch'));
+  }
   const cfg = loadCoordConfigAtOrigin(mainDir, originSha);
   const elig = checkBatchEligibility(members, {
     force,
@@ -2688,11 +2791,17 @@ const CLAIM_SPEC = {
     'model-id',
     'dispatch-mode',
   ],
-  boolean: ['lock-only', 'force', 'resume', 'resume-projection'],
+  boolean: ['lock-only', 'force', 'resume', 'resume-projection', 'closeout'],
   strict: {
     usage: 'claim-plan acquire|batch|derail|status|mint-session [arguments] [flags]',
     requireValues: true,
-    exclusive: [['resume', 'lock-only']],
+    exclusive: [
+      ['resume', 'lock-only'],
+      // plan 8131: a close-out claim never projects, resumes or stays lock-only-by-flag.
+      ['closeout', 'resume'],
+      ['closeout', 'lock-only'],
+      ['closeout', 'resume-projection'],
+    ],
     domains: Object.fromEntries(
       ['stub-ok', 'blocked-ok', 'override-batch-solo'].map((name) => [
         name,
@@ -2787,13 +2896,22 @@ export async function main() {
   }
   if (cmd !== 'acquire') {
     console.error(
-      `claim-plan: unknown command "${cmd}" (use: acquire <id|basename> --slug <slug> [--category C] [--seed-write yes|no] [--host H] [--lock-only] [--resume] [--stub-ok "<note>"] [--blocked-ok "<note>"] [--override-batch-solo "<note>"] [--model-id <id>] [--dispatch-mode ${DISPATCH_MODES.join('|')}] | batch <id1> <id2> [...] --slug <batch-slug> [--host H] [--force] [--stub-ok "<note>"] [--blocked-ok "<note>"] [--model-id <id>] [--dispatch-mode ${DISPATCH_MODES.join('|')}] | derail <id> [--force] | status <id> | mint-session)`,
+      `claim-plan: unknown command "${cmd}" (use: acquire <id|basename> --slug <slug> [--category C] [--seed-write yes|no] [--host H] [--lock-only] [--resume] [--stub-ok "<note>"] [--blocked-ok "<note>"] [--override-batch-solo "<note>"] [--model-id <id>] [--dispatch-mode ${DISPATCH_MODES.join('|')}] | batch <id1> <id2> [...] --slug <batch-slug> [--host H] [--force] [--stub-ok "<note>"] [--blocked-ok "<note>"] [--model-id <id>] [--dispatch-mode ${DISPATCH_MODES.join('|')}] | acquire <id> --closeout [--slug <slug>] (plan 8131: mail-request close-out owner, no projection) | derail <id> [--force] | status <id> | mint-session)`,
     );
     return 2;
   }
   const mainDir = resolveMain();
   const result = doAcquire(mainDir, positionals[0], flags);
   console.log(JSON.stringify(result));
+  // plan 8131: the close-out claim has no projection and no doctrine block to print.
+  if (result.closeout) {
+    console.error(
+      result.won
+        ? `claim-plan: WON the mail-request close-out of ${result.planId} as session ${result.sessionNum} (claim ${result.claimSha.slice(0, 8)}); plan stays in place. Release: node scripts/release-claim.mjs release ${result.planId}`
+        : `claim-plan: the mail-request close-out of ${result.planId} is TAKEN${result.holder ? ` by session ${result.holder.sessionUuid} (host ${result.holder.host}, ${result.holder.iso})` : ''}.`,
+    );
+    return 0;
+  }
   if (!result.won) {
     console.error(
       `claim-plan: ${result.planId} is TAKEN${result.holder ? ` by session ${result.holder.sessionUuid} (host ${result.holder.host}, ${result.holder.iso})` : ''} — pick another plan.`,

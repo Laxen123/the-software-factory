@@ -40,6 +40,9 @@ import {
   WAITING_GRILL_FOLDER,
   WAITING_TRIP_FOLDER,
   WAITING_DATE_FOLDER,
+  ARCHIVE_FOLDER,
+  MAIL_CLOSEOUT_PHASE,
+  isMailCloseoutPhase,
   assertEvidenceFloorOk,
   cloudExecUnstampedWarning,
   claimedIdOfBasename,
@@ -956,6 +959,47 @@ export function grillExitBlocker(record, { to } = {}) {
   );
 }
 
+// plan 8131: the archive guard of the mail-request close-out phase. A delivered MAIL plan archives
+// only through the project mail close-out command, which passes the verified payload
+// (move-plan --mail-closeout-verified) after its terminal ledger check: every linked item live,
+// the confirmation sent or the reply waived. Any other archive (a fold, an abandonment, a hand
+// move) is never delivery proof, so every writer refuses it. The payload is no general override:
+// it is refused on a plan not in the phase. waiting-operator/ and back to ready/ are allowed and
+// keep `phase:` and `mergeReceipt:` as they are; every other lane is refused by
+// mailCloseoutTargetBlocker below (it has no build left).
+export function mailCloseoutArchiveBlocker(record, { to, mailCloseoutVerified = false } = {}) {
+  const inPhase = isMailCloseoutPhase(record.text);
+  if (to === ARCHIVE_FOLDER && inPhase && !mailCloseoutVerified)
+    return blocker(
+      'mail-closeout-archive',
+      `move-plan: refusing to archive ${record.basename || 'this plan'} — it is in the ${MAIL_CLOSEOUT_PHASE} ` +
+        'phase and its mail request is not proven closed. Archive it only through ' +
+        'the project mail close-out command (it checks the ledger, then archives with ' +
+        '--mail-closeout-verified).',
+    );
+  if (mailCloseoutVerified && !inPhase)
+    return blocker(
+      'mail-closeout-archive',
+      `move-plan: --mail-closeout-verified applies only to a plan in the ${MAIL_CLOSEOUT_PHASE} phase.`,
+    );
+  return null;
+}
+
+// plan 8131: a plan in the close-out phase has no build left, so it may only sit in ready/ or
+// waiting-operator/ or archive through the guarded door above; a move to in-progress/ or any
+// other lane is refused by every writer.
+const MAIL_CLOSEOUT_TARGETS = [READY_FOLDER, WAITING_OPERATOR_FOLDER, ARCHIVE_FOLDER];
+export function mailCloseoutTargetBlocker(record, { to } = {}) {
+  if (!isMailCloseoutPhase(record.text) || !to || MAIL_CLOSEOUT_TARGETS.includes(to)) return null;
+  return blocker(
+    'mail-closeout-target',
+    `move-plan: refusing to move ${record.basename || 'this plan'} to ${to}/ — it is in the ${MAIL_CLOSEOUT_PHASE} ` +
+      'phase (mail-request close-out only, no build left). Drive it with ' +
+      'the project mail close-out command; it may only sit in ready/ or waiting-operator/ ' +
+      'or archive through that script.',
+  );
+}
+
 // THE lane-entry gate list, in the order the gates have always run (first refusal wins for a
 // throwing caller). Adding a gate here adds it to every writer at once. `onlyIfClean` marks a
 // gate that costs a history walk and runs only when every earlier gate passed — the order it
@@ -981,6 +1025,8 @@ export const ADMISSION_GATES = Object.freeze(
     ['grill-duplicate', grillDuplicateBlocker, { onlyIfClean: true }],
     ['operator-lane-judge', operatorLaneJudgeBlocker, { onlyIfClean: true }],
     ['grill-exit', grillExitBlocker],
+    ['mail-closeout-archive', mailCloseoutArchiveBlocker],
+    ['mail-closeout-target', mailCloseoutTargetBlocker],
   ].map(([code, judge, flags = {}]) => Object.freeze({ code, judge, ...flags })),
 );
 
@@ -1065,6 +1111,10 @@ export const LIFECYCLE_STAMP_OWNERS = Object.freeze({
   // plan 8053: the land records the delivery fact; only the proof-checked correction changes it.
   delivery: 'node scripts/done-worktree.mjs --correct-delivery',
   deliveryCorrected: 'node scripts/done-worktree.mjs --correct-delivery',
+  // plan 8131: only the land's close-out re-file stamps the mail-request phase and its merge
+  // receipt, so a hand edit can never fake delivery proof.
+  phase: 'node scripts/done-worktree.mjs <slug> (the mail-request close-out re-file)',
+  mergeReceipt: 'node scripts/done-worktree.mjs <slug> (the mail-request close-out re-file)',
 });
 
 // The stamp's effective value (trailing `# comment` stripped, as every reader sees it), so a

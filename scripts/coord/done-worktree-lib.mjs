@@ -2608,6 +2608,12 @@ export function formatReport(s) {
     // plan 1329: a heartbeat plan is re-filed to waiting-date/ for its next run, NOT archived —
     // report it as such so the operator's post-land skim isn't misled into a false "archived".
     lines.push(`Plan re-filed (heartbeat): ${s.heartbeatReparked} → waiting-date/`);
+  } else if (s.mailCloseoutRefiled) {
+    // plan 8131: a delivered mail-request plan stays open after merge — not archived.
+    lines.push(
+      `Plan re-filed to ready/ for the mail-request close-out: ${s.mailCloseoutRefiled} ` +
+        '(phase mail-closeout; continue with the project mail close-out command)',
+    );
   } else if (s.planArchived == null) {
     // plan 6871: a close-out that moved no plan file (e.g. its receipt was already recorded)
     // must not read as an archive, and must not send a finished non-recurring plan to waiting-date.
@@ -3149,7 +3155,16 @@ export function planFinishCloseOut(facts) {
   // successfully re-filed heartbeat as "still owes the archive step" forever, re-enter the
   // close-out on every pass and never converge, reporting exit 1 on a land it had just finished
   // correctly (gpt-review).
-  const terminalFolder = f.planHeartbeat ? 'waiting-date' : 'archive';
+  // plan 8131: a mail-request plan (`planMailCloseout`: it carries `mailRequests:` or is already in
+  // the mail-closeout phase) re-files to ready/. A plan merely sitting in ready/ proves nothing,
+  // so the plan-file prover also needs the close-out's own merge receipt (`planMergeReceipt`).
+  const terminalFolder = f.planHeartbeat
+    ? 'waiting-date'
+    : f.planMailCloseout
+      ? 'ready'
+      : 'archive';
+  const terminalReached =
+    f.planFolder === terminalFolder && (!f.planMailCloseout || f.planMergeReceipt === true);
   const landedVia =
     f.branchOnOrigin === true && f.branchMerged === true
       ? 'branch-merged'
@@ -3157,7 +3172,7 @@ export function planFinishCloseOut(facts) {
         // unanswered: an archived plan alone does not distinguish "landed, branch torn down" from
         // "archived by a supersession move-plan that never landed anything". Pairing it with a
         // proven-absent branch is what makes it evidence about THIS land (gpt-review).
-        f.branchOnOrigin === false && f.planFolder === terminalFolder
+        f.branchOnOrigin === false && terminalReached
         ? 'plan-archived'
         : null;
   if (!landedVia) {
@@ -3176,7 +3191,7 @@ export function planFinishCloseOut(facts) {
   // the clear, never toward "already clean" — each of those clears is itself idempotent and
   // exit-0 on a no-op, so attempting one costs nothing while skipping one strands a slot.
   const residues = [];
-  if (f.planFolder !== terminalFolder || f.boardRow !== false) residues.push('archive');
+  if (!terminalReached || f.boardRow !== false) residues.push('archive');
   if (f.queueEntry !== false) residues.push('queue');
   if (f.claimOnOrigin !== false) residues.push('claim');
   if (f.branchOnOrigin === true) residues.push('branch-remote');

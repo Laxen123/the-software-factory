@@ -9183,3 +9183,90 @@ test('plan 8086 CLI: --local returns a batch-only store fixture with the existin
     { batchMembers: ['8201', '8202'] },
   );
 });
+
+// ── plan 8131: valid high priority waives ONLY the file-overlap stamp; mail-closeout is never selected ──
+const fm8131 = (keys) => `---\n${keys.join('\n')}\n---\n\n` + plan({ seed: 'NO' });
+const HIGH_MAIL_REQUEST = ['priority: high', 'priorityBy: directive mail-request'];
+const ov8131 = () =>
+  ov({
+    inFlight: new Map([['4300', { branch: 'worktree-4300-A', paths: ['scripts/shared.mjs'] }]]),
+    surfaceById: new Map(
+      ['4301', '4302', '4303', '4304', '4305', '4306'].map((id) => [id, ['scripts/shared.mjs']]),
+    ),
+  });
+const decide8131 = (files, opts = {}) =>
+  selectEligible(
+    files.map(([name, content]) => parseDrainMeta(name, content, opts)),
+    { overlap: ov8131() },
+  );
+
+test('plan 8131: attributed high priority stays eligible past a file overlap and carries a waiver note', () => {
+  const r = decide8131([
+    ['4301-Mail-a.md', fm8131(HIGH_MAIL_REQUEST)],
+    ['4302-Other-b.md', fm8131(['priority: high', 'priorityBy: operator 2026-12-01'])],
+    ['4303-Other-c.md', fm8131(['priority: medium'])],
+    ['4304-Other-d.md', fm8131(['priority: high'])], // unattributed
+    ['4305-Other-e.md', fm8131(['priority: hgih', 'priorityBy: directive mail-request'])], // malformed
+    ['4306-Other-f.md', fm8131(['priority: low'])],
+  ]);
+  assert.deepEqual(r.eligible.map((e) => e.slug).sort(), ['4301-Mail-a', '4302-Other-b']);
+  for (const e of r.eligible) {
+    assert.equal(e.overlapWaived.inId, '4300');
+    assert.deepEqual(e.overlapWaived.shared, ['scripts/shared.mjs']);
+    assert.match(e.overlapWaivedReason, /overlap waived: valid high priority.*plan 4300/);
+  }
+  assert.deepEqual(r.excluded.map((e) => [e.slug, e.exclude]).sort(), [
+    ['4303-Other-c', 'overlap-in-flight'],
+    ['4304-Other-d', 'overlap-in-flight'],
+    ['4305-Other-e', 'overlap-in-flight'],
+    ['4306-Other-f', 'overlap-in-flight'],
+  ]);
+});
+
+test('plan 8131: the overlap waiver never lifts another exclusion', () => {
+  const r = decide8131([
+    [
+      '4301-Mail-a.md',
+      fm8131(HIGH_MAIL_REQUEST).replace(
+        '# Test plan',
+        '**Blocked-by:** plan 4300 (in flight)\n\n# Test plan',
+      ),
+    ],
+    ['4302-Mail-b.md', fm8131([...HIGH_MAIL_REQUEST, 'operatorGated: true'])],
+  ]);
+  assert.equal(r.eligible?.length ?? 0, 0);
+  assert.ok(r.excluded.every((e) => e.exclude !== 'overlap-in-flight'));
+  assert.ok(r.excluded.every((e) => e.exclude));
+});
+
+test('plan 8131: a mail-closeout plan is excluded in every view and wins over a land hand-off', () => {
+  const closeout = fm8131([
+    ...HIGH_MAIL_REQUEST,
+    'phase: mail-closeout',
+    'cloudExec: true',
+    'adoptBranch: worktree-4301-Mail-a',
+    'landCloudExec: true',
+  ]);
+  for (const opts of [
+    {},
+    { cloudOnly: true },
+    { cloudOnly: true, requestedLane: 'sol' },
+    { batchHeldBy: new Map([['4301', 'some-batch']]) },
+  ]) {
+    const m = parseDrainMeta('4301-Mail-a.md', closeout, opts);
+    assert.equal(m.exclude, 'mail-closeout', JSON.stringify(opts));
+    assert.match(m.excludeReason, /^mail-closeout: delivered mail-request plan/);
+    const r = selectEligible([m], { overlap: ov8131() });
+    assert.equal(r.eligible?.length ?? 0, 0);
+    assert.equal(r.excluded[0].exclude, 'mail-closeout');
+  }
+  // A batch containing it is withheld: the member is not takeable.
+  const m = parseDrainMeta('4301-Mail-a.md', closeout);
+  const other = parseDrainMeta('4302-Other-b.md', fm8131(['priority: medium']));
+  const sel = selectEligible([m, other], {
+    batches: [{ slug: 'b', lane: '🟩', members: ['4301', '4302'] }],
+  });
+  assert.equal(sel.runnableBatches?.length ?? 0, 0);
+  // A plain plan with another phase value is untouched.
+  assert.equal(parseDrainMeta('4306-Other-f.md', fm8131(['phase: build'])).exclude, null);
+});

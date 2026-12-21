@@ -1321,6 +1321,43 @@ test('buildClaimOps: a --body with priority: high and priorityBy: directive 2141
   }
 });
 
+test('buildClaimOps: a --body with priority: high and priorityBy: directive mail-request mints cleanly (plan 8131)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nextid-backed-high-mail-request-'));
+  try {
+    const bodyFile = join(dir, 'body.md');
+    writeFileSync(
+      bodyFile,
+      "---\nsummary: 'x'\npriority: high\npriorityBy: directive mail-request\n---\n\n" +
+        sw('> 🟩 SEED-WRITE: NO\n\n# T\n\nbody\n'),
+    );
+    const ops = buildClaimOps(dir, { category: 'Other', slug: 'x', body: bodyFile });
+    assert.equal(readFrontmatterKey(ops.planBody, 'priority'), 'high');
+    assert.equal(readFrontmatterKey(ops.planBody, 'priorityBy'), 'directive mail-request');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('claim CLI: refuses to mint an unknown priorityBy directive and names mail-request as legal (plan 8131)', () => {
+  const r = makeCheckout();
+  try {
+    const bodyFile = join(r.seed, 'body.md');
+    writeFileSync(
+      bodyFile,
+      sw(
+        "---\nsummary: 'x'\npriority: high\npriorityBy: directive made-up\n---\n\n> 🟩 SEED-WRITE: NO\n\n# T\n\nbody\n",
+      ),
+    );
+    const rest = ['--category', 'Other', '--slug', 'made-up-directive-x', '--body', bodyFile];
+    assert.throws(
+      () => claimVia(r.seed, [], rest),
+      (e) => /mail-request/.test(`${e.stderr || ''}${e.message || ''}`),
+    );
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('claim CLI: refuses to mint a --body carrying a priorityBy stranded on a non-high plan (plan 3999)', () => {
   const r = makeCheckout();
   try {

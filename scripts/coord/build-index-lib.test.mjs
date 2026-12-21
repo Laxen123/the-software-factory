@@ -820,8 +820,8 @@ test('plan 2520: all five priority consumers call the shared isHighPriorityTier/
 
 // ── plan 3999: priorityBy vocabulary + shared validator ────────────────────────────────────
 
-test('PRIORITY_BY_DIRECTIVES: today carries exactly the one standing class (grammar-omnibus-carryforward retired by plan 3961)', () => {
-  assert.deepEqual(PRIORITY_BY_DIRECTIVES, ['2141-critical-path']);
+test('PRIORITY_BY_DIRECTIVES: carries exactly the two standing classes (grammar-omnibus-carryforward retired by plan 3961; mail-request added by plan 8131)', () => {
+  assert.deepEqual(PRIORITY_BY_DIRECTIVES, ['2141-critical-path', 'mail-request']);
 });
 
 test('isValidPriorityByValue: absent is legal', () => {
@@ -2426,4 +2426,25 @@ test('readExecModel: strips a trailing YAML comment and lowercases', () => {
   assert.equal(readExecModel('---\nexecModel: SONNET\n---\n'), 'sonnet');
   assert.equal(readExecModel('---\nsummary: x\n---\n'), '');
   assert.equal(readExecModel('# no frontmatter'), '');
+});
+
+// plan 8131: the `mail-request` directive is a legal attribution; an unknown one and a bare high are not.
+test('priorityStampProblem (plan 8131): `directive mail-request` clears a high plan', () => {
+  const content = [
+    '---',
+    'priority: high',
+    'priorityBy: directive mail-request',
+    '---',
+    '# P',
+  ].join('\n');
+  assert.equal(priorityStampProblem(content), null);
+  assert.equal(isValidPriorityByValue('directive mail-request'), true);
+});
+
+test('priorityStampProblem (plan 8131): an unknown directive is refused, and a bare high stays unbacked', () => {
+  const made = ['---', 'priority: high', 'priorityBy: directive made-up', '---', '# P'].join('\n');
+  assert.equal(priorityStampProblem(made), 'bad-priorityBy-value');
+  assert.equal(isValidPriorityByValue('directive made-up'), false);
+  const bare = ['---', 'priority: high', '---', '# P'].join('\n');
+  assert.equal(priorityStampProblem(bare), 'unbacked-high');
 });

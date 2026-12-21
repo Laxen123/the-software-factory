@@ -1130,7 +1130,52 @@ export function isHighPriorityTier(content, opts) {
 // buildOmnibusSuccessorBody) was retired by plan 3961 (operator, 2026-09-14) — grammar/extraction
 // edge cases now route to a one-line entry in the project's domain debt ledger instead. The directive
 // name is removed rather than kept as a dead legal value.
-export const PRIORITY_BY_DIRECTIVES = ['2141-critical-path'];
+// plan 8131: 'mail-request' is the standing class for a MAIL plan minted from a verified outside
+// request by the project's mail-intake command (see the project's mail runbook
+// § Priority). The mint writes `priority: high` + `priorityBy: directive mail-request` together.
+export const PRIORITY_BY_DIRECTIVES = ['2141-critical-path', 'mail-request'];
+
+// plan 8131 — the close-out-only phase of a delivered mail-request plan. A landed MAIL plan that
+// carries `mailRequests:` frontmatter (the ledger mail ids it serves) is NOT archived at land:
+// close-out re-files it to ready/ with `phase: mail-closeout` and a `mergeReceipt:` JSON scalar
+// (sha, branch, landedAt). The plan keeps its id; build resources (claim, queue slot, worktree)
+// are released normally. Readers: queue-drain (excludes it from every selection), ready-board
+// (shows it as local continuation), claim-plan (refuses an ordinary acquire), move-plan (guards
+// the final archive), the project mail close-out command (drives the phase to its end).
+export const MAIL_CLOSEOUT_PHASE = 'mail-closeout';
+
+// `phase:` frontmatter, lower-cased, or null when absent.
+export function readPlanPhase(content) {
+  const raw = readFrontmatterScalar(content, 'phase');
+  return raw ? String(raw).trim().toLowerCase() : null;
+}
+
+// true iff the plan is in the mail-request close-out-only phase.
+export function isMailCloseoutPhase(content) {
+  return readPlanPhase(content) === MAIL_CLOSEOUT_PHASE;
+}
+
+// `mailRequests:` frontmatter as a list of ledger mail ids (comma or space separated), [] if absent.
+export function readMailRequestIds(content) {
+  const raw = readFrontmatterScalar(content, 'mailRequests');
+  if (!raw) return [];
+  return String(raw)
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+// `mergeReceipt:` frontmatter parsed as JSON, or null when absent or unparseable.
+export function readMergeReceipt(content) {
+  const raw = readFrontmatterScalar(content, 'mergeReceipt');
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(String(raw).replace(/^'(.*)'$/s, '$1'));
+    return v && typeof v === 'object' && typeof v.sha === 'string' ? v : null;
+  } catch {
+    return null;
+  }
+}
 
 // The date is captured as ONE `YYYY-MM-DD` group (not y/m/d separately) so it can be handed
 // straight to the shared `isCalendarDate` (exec-model-default-lib.mjs) without re-assembling it.

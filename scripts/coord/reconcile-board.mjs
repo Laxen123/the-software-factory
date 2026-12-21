@@ -47,6 +47,7 @@ import { parseLsRemote, parseClaimMessage } from './claim-plan-lib.mjs';
 // Legacy constructors only — this step does not flip the namespace.
 import { claimRefCandidates, claimRef } from './coord-refs.mjs';
 import { heldClaimsMap } from './claim-plan.mjs';
+import { isMailCloseoutPhase } from './build-index-lib.mjs';
 // plan 3814: the landing queue is the strongest in-flight liveness signal outside the board
 // (a slug holding a FIFO slot is a live land or a live claim-holder waiting to land) — pulled
 // from the pure lib, never the heavy `landing-queue.mjs` CLI, so this reporter's import graph
@@ -297,10 +298,20 @@ export function queuePlanIds(entries) {
 // orphanRefs) exactly as classifyReconcile already computed them — this never widens
 // `orphanRows`, and it runs in main() AFTER the plan-3756 released-tombstone filter so a
 // released ref can never be resurrected into `live` by a stale board/queue signal.
-export function splitLiveOrphanRefs(orphanRefs, { allRowIds, queueSlugIds }) {
+// plan 8131: `closeoutIds` (optional Set of plan ids) are plans in the mail-closeout phase. Their
+// `claim-plan acquire --closeout` claim has no board row and no queue slot by design and lives
+// until the mail request is closed, so it is `live` with reason 'closeout', never a stale orphan.
+export function splitLiveOrphanRefs(
+  orphanRefs,
+  { allRowIds, queueSlugIds, closeoutIds = new Set() },
+) {
   const live = [];
   const stillOrphan = [];
   for (const r of orphanRefs) {
+    if (closeoutIds.has(r.planId)) {
+      live.push({ ...r, liveReason: 'closeout' });
+      continue;
+    }
     const onBoard = allRowIds.has(r.planId);
     const onQueue = queueSlugIds.has(r.planId);
     if (onBoard || onQueue) {
@@ -311,6 +322,31 @@ export function splitLiveOrphanRefs(orphanRefs, { allRowIds, queueSlugIds }) {
     }
   }
   return { live, orphanRefs: stillOrphan };
+}
+
+// plan 8131: which of `planIds` name a plan whose file sits in the mail-closeout phase. The claim
+// payload carries no closeout marker (it is the ordinary claim message), so the plan's own
+// `phase:` is the signal. Any read failure reads as "not closeout" (the old orphan behaviour).
+export function closeoutPlanIds(planIds, io) {
+  const out = new Set();
+  if (!planIds.length) return out;
+  let listing = [];
+  try {
+    listing = io.list('docs/superpowers/plans', { recursive: true });
+  } catch {
+    return out;
+  }
+  for (const id of planIds) {
+    const rx = new RegExp(`/(ready|waiting-operator)/${id}-(?![0-9])[^/]*\\.md$`);
+    const rel = listing.find((p) => rx.test(p));
+    if (!rel) continue;
+    try {
+      if (isMailCloseoutPhase(io.read(rel))) out.add(String(id));
+    } catch {
+      /* unreadable plan — stays an ordinary orphan-ref */
+    }
+  }
+  return out;
 }
 
 // Orphan-refs older than staleMin (age from the claim commit's iso). Unknown age
@@ -721,6 +757,10 @@ function runReconcile() {
   const { live, orphanRefs: stillOrphanRefs } = splitLiveOrphanRefs(orphanRefs, {
     allRowIds,
     queueSlugIds,
+    closeoutIds: closeoutPlanIds(
+      orphanRefs.map((r) => r.planId),
+      planIo,
+    ),
   });
   orphanRefs = stillOrphanRefs;
   const nowMs = Date.now();

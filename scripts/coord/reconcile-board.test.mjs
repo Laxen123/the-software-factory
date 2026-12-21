@@ -11,6 +11,7 @@ import {
   allRowsFromBoard,
   queuePlanIds,
   splitLiveOrphanRefs,
+  closeoutPlanIds,
   staleRefs,
   fetchClaimsMap,
   fetchOriginMasterForReconcile,
@@ -1074,4 +1075,46 @@ test('F5: fetchOk defaults to false (not undefined) — omitting it skips the gi
     content: 'LOCAL CONTENT',
     source: 'local working tree (origin read failed)',
   });
+});
+
+// plan 8131: a `--closeout` claim on a mail-closeout plan has no board row and no queue slot by
+// design and lives long; it must never come out as a stale orphan-ref.
+test('plan 8131: a claim on a mail-closeout plan is live (closeout), never a stale orphan-ref', () => {
+  const plans = {
+    'docs/superpowers/plans/ready/8200-Coord-mail-x.md':
+      '---\nmailRequests: m-1\nphase: mail-closeout\n---\nbody',
+    'docs/superpowers/plans/waiting-operator/8201-Coord-mail-y.md':
+      '---\nphase: mail-closeout\n---\nbody',
+    'docs/superpowers/plans/ready/8202-Coord-ordinary.md': '---\nstage: specced\n---\nbody',
+  };
+  const io = { list: () => Object.keys(plans), read: (p) => plans[p] };
+  const closeoutIds = closeoutPlanIds(['8200', '8201', '8202', '8299'], io);
+  assert.deepEqual([...closeoutIds].sort(), ['8200', '8201']);
+  const old = '2026-01-01T00:00:00Z';
+  const refs = ['8200', '8201', '8202'].map((planId) => ({ planId, sha: `s${planId}`, iso: old }));
+  const { live, orphanRefs } = splitLiveOrphanRefs(refs, {
+    allRowIds: new Set(),
+    queueSlugIds: new Set(),
+    closeoutIds,
+  });
+  assert.deepEqual(
+    live.map((r) => [r.planId, r.liveReason]),
+    [
+      ['8200', 'closeout'],
+      ['8201', 'closeout'],
+    ],
+  );
+  assert.deepEqual(
+    orphanRefs.map((r) => r.planId),
+    ['8202'],
+    'an ordinary plan stays an orphan-ref',
+  );
+  // an unreadable plan listing degrades to the old behaviour (nothing is closeout)
+  const broken = {
+    list: () => {
+      throw new Error('no origin');
+    },
+    read: () => '',
+  };
+  assert.equal(closeoutPlanIds(['8200'], broken).size, 0);
 });

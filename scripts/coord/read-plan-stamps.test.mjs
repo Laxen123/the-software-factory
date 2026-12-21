@@ -286,7 +286,33 @@ test('readPlanStamps: reads a stamped priorityBy, lower-cased, past byte 1500', 
 test('read-plan-stamps re-exports PRIORITY_BY_DIRECTIVES from build-index-lib.mjs (plan 3999)', () => {
   // A plain mirror of build-index-lib.mjs's own array, not a second source of truth.
   // grammar-omnibus-carryforward was retired by plan 3961.
-  assert.deepEqual(PRIORITY_BY_DIRECTIVES, ['2141-critical-path']);
+  assert.deepEqual(PRIORITY_BY_DIRECTIVES, ['2141-critical-path', 'mail-request']);
+});
+
+test('readPlanStamps: priorityBy directive mail-request is read through (plan 8131)', () => {
+  assert.equal(
+    readPlanStamps(planContent({ keys: ['priority: high', 'priorityBy: directive mail-request'] }))
+      .priorityBy,
+    'directive mail-request',
+  );
+});
+
+test('readPlanStamps surfaces priorityBy as written; the shared validator refuses an unknown directive and an unattributed high (plan 8131)', async () => {
+  // read-plan-stamps is a consumer: it reads the value through, and build-index-lib's
+  // priorityStampProblem (the one validator, re-used by the mint and the push lint) judges it.
+  const { priorityStampProblem } = await import('./build-index-lib.mjs');
+  const madeUp = planContent({ keys: ['priority: high', 'priorityBy: directive made-up'] });
+  assert.equal(readPlanStamps(madeUp).priorityBy, 'directive made-up');
+  assert.equal(priorityStampProblem(madeUp), 'bad-priorityBy-value');
+  const bare = planContent({ keys: ['priority: high'] });
+  assert.equal(readPlanStamps(bare).priorityBy, null);
+  assert.equal(priorityStampProblem(bare), 'unbacked-high');
+  assert.equal(
+    priorityStampProblem(
+      planContent({ keys: ['priority: high', 'priorityBy: directive mail-request'] }),
+    ),
+    null,
+  );
 });
 
 test('readPlanStamps: a trailing YAML inline comment is stripped (plan 1015 shape)', () => {

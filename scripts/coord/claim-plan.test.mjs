@@ -2272,3 +2272,130 @@ test('plan 4502 S6: rebindWorktreeOwnerOnTakeover — absent and already-unbound
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ── plan 8131: the mail-request close-out claim — one owner, no projection ──────────────────────
+const MAIL_FM = [
+  'summary: "mail plan"',
+  'stage: specced',
+  'specReview: 9f8e7d6',
+  'specReviewBy: opus',
+  'mailRequests: m-1',
+  'phase: mail-closeout',
+  `mergeReceipt: '{"sha":"${'a'.repeat(40)}","branch":"worktree-8301-Coord-mail","landedAt":"2026-12-21T10:00:00.000Z"}'`,
+];
+const PLAIN_FM = [
+  'summary: "plain"',
+  'stage: specced',
+  'specReview: 9f8e7d6',
+  'specReviewBy: opus',
+];
+const noMint = { mintSessionNumber: () => 77 };
+const originTree = (dir) =>
+  execFileSync('git', ['-C', dir, 'ls-tree', '-r', '--name-only', 'origin/master'], {
+    encoding: 'utf8',
+  });
+
+test('plan 8131: acquire --closeout takes the ref-CAS claim without projecting; a second session loses; release frees it', () => {
+  const r = makeBareOrigin();
+  let coordDir;
+  try {
+    coordDir = seedPlanViaCoordCheckoutSim(r.dir, 'ready', '8301-Coord-mail.md', MAIL_FM);
+    const treeBefore = originTree(r.dir);
+    const won = withCoordIdentityEnv({ COORD_SESSION_ID: 'mail-owner-a' }, () =>
+      doAcquire(r.dir, '8301', { closeout: true }, noMint),
+    );
+    assert.equal(won.won, true);
+    assert.equal(won.closeout, true);
+    assert.equal(won.projected, false);
+    assert.equal(won.slug, '8301-Coord-mail', 'slug defaults to the plan basename');
+    assert.equal(won.path, 'docs/superpowers/plans/ready/8301-Coord-mail.md');
+    assert.match(r.lsClaims(), /claims\/8301/);
+    // No projection: origin/master is untouched — the plan stays in ready/ with its phase, no
+    // in-progress/ move, no board row, no session entry.
+    execFileSync('git', ['-C', r.dir, 'fetch', '-q', 'origin', 'master']);
+    assert.equal(originTree(r.dir), treeBefore);
+    // A second session's close-out claim is a clean loss.
+    const lost = withCoordIdentityEnv({ COORD_SESSION_ID: 'mail-owner-b' }, () =>
+      doAcquire(r.dir, '8301', { closeout: true }, noMint),
+    );
+    assert.equal(lost.won, false);
+    assert.equal(lost.holder.sessionUuid, 'mail-owner-a');
+    // Release by the owner frees it; then another session can take it.
+    const rel = releaseClaim(r.dir, '8301', { sessionUuid: 'mail-owner-a' });
+    assert.equal(rel.released, true);
+    const next = withCoordIdentityEnv({ COORD_SESSION_ID: 'mail-owner-b' }, () =>
+      doAcquire(r.dir, '8301', { closeout: true }, noMint),
+    );
+    assert.equal(next.won, true);
+  } finally {
+    if (coordDir) rmSync(coordDir, { recursive: true, force: true });
+    r.cleanup();
+  }
+});
+
+test('plan 8131: an ordinary acquire of a mail-closeout plan is refused, pointing at the close-out driver, before any ref', () => {
+  const r = makeBareOrigin();
+  let coordDir;
+  try {
+    coordDir = seedPlanViaCoordCheckoutSim(r.dir, 'ready', '8302-Coord-mail.md', MAIL_FM);
+    for (const flags of [
+      { slug: '8302-Coord-mail' },
+      { slug: '8302-Coord-mail', 'lock-only': true },
+    ])
+      assert.throws(
+        () => doAcquire(r.dir, '8302', flags, noMint),
+        /mail-closeout phase[\s\S]*project mail close-out command \(plan 8302\)/,
+      );
+    assert.doesNotMatch(r.lsClaims(), /claims\/8302/);
+  } finally {
+    if (coordDir) rmSync(coordDir, { recursive: true, force: true });
+    r.cleanup();
+  }
+});
+
+test('plan 8131: --closeout on a plan NOT in the phase is refused, and never combines with --resume/--lock-only', () => {
+  const r = makeBareOrigin();
+  let coordDir;
+  try {
+    coordDir = seedPlanViaCoordCheckoutSim(r.dir, 'ready', '8303-Coord-plain.md', PLAIN_FM);
+    assert.throws(
+      () => doAcquire(r.dir, '8303', { closeout: true }, noMint),
+      /--closeout claims only a plan in the mail-closeout phase/,
+    );
+    for (const flag of ['resume', 'lock-only', 'resume-projection'])
+      assert.throws(
+        () => doAcquire(r.dir, '8303', { closeout: true, [flag]: true }, noMint),
+        new RegExp(`--closeout cannot be combined with --${flag}`),
+      );
+    assert.throws(
+      () => doAcquire(r.dir, '8303', { closeout: true, slug: 'wrong-slug' }, noMint),
+      /must begin with the plan id "8303-"/,
+    );
+    assert.doesNotMatch(r.lsClaims(), /claims\/8303/);
+  } finally {
+    if (coordDir) rmSync(coordDir, { recursive: true, force: true });
+    r.cleanup();
+  }
+});
+
+test('plan 8131: a batch with a mail-closeout member is refused before any ref', () => {
+  const r = makeBareOrigin();
+  const dirs = [];
+  try {
+    const body = (fm, name) => ['---', ...fm, '---', '', `# ${name}`, ''].join('\n');
+    dirs.push(
+      pushConfigAndPlansViaCoordCheckoutSim(r.dir, {}, [
+        { folder: 'ready', basename: '8304-Coord-mail.md', bodyText: body(MAIL_FM, '8304') },
+        { folder: 'ready', basename: '8305-Coord-plain.md', bodyText: body(PLAIN_FM, '8305') },
+      ]),
+    );
+    assert.throws(
+      () => doAcquireBatch(r.dir, ['8304', '8305'], { slug: 'batch-mail' }),
+      /claim-plan batch: plan 8304 is in the mail-closeout phase/,
+    );
+    assert.doesNotMatch(r.lsClaims(), /claims\//);
+  } finally {
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+    r.cleanup();
+  }
+});

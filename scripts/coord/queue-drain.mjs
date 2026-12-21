@@ -235,6 +235,10 @@ import {
   HEADING_LEVEL_RX,
   FENCE_DELIM_RX,
   readPriorityTier,
+  // plan 8131: the attribution check behind the overlap waiver and the close-out phase test.
+  priorityStampProblem,
+  isMailCloseoutPhase,
+  MAIL_CLOSEOUT_PHASE,
   PRIORITY_SORT_WEIGHT,
   walkPlanStatusDir,
   // plan 3816: the ONE plans-root-relative-path classifier (statusFolder/category/basename,
@@ -1114,6 +1118,11 @@ export function parseDrainMeta(
   // ⚡ marker / board row flag / done-worktree's queue-priority check again.
   const priorityTier = readPriorityTier(content);
   const priority = priorityTier === 'high';
+  // plan 8131: true only for a `high` tier whose `priorityBy:` stamp is valid (attributed). A
+  // malformed, absent, medium/low or unattributed value is never valid, so applyOverlapInFlight
+  // waives the file-overlap stamp for exactly the attributed-high case and nothing else.
+  const priorityValid = priority && priorityStampProblem(content) === null;
+  const mailCloseout = isMailCloseoutPhase(content);
   // Same shared gate move-plan.mjs's assertSpecReviewOk uses (build-index-lib.mjs;
   // plan 1292 bugfix — this used to be an inline `stage === 'stub' && !specReview`
   // compare that couldn't drift from move-plan's rule, and now literally can't).
@@ -1288,7 +1297,15 @@ export function parseDrainMeta(
       staleBlockedBy: null,
     };
   };
-  if (cloudOnly && cloudWontLandHere) {
+  if (mailCloseout) {
+    // plan 8131: a delivered mail-request plan in its close-out-only phase is continued locally by
+    // the project mail close-out command and never built again. First in the chain so it
+    // beats the land-handoff admits and every cloud, batch, local and rebuild selection below.
+    exclude = MAIL_CLOSEOUT_PHASE;
+    excludeReason =
+      'mail-closeout: delivered mail-request plan in its close-out-only phase; continued locally ' +
+      'by the project mail close-out command, never built again';
+  } else if (cloudOnly && cloudWontLandHere) {
     // plan 4398 (review 30e490 / 8653e2): a completed hand-off flipped to `landCloudExec: false`
     // by hand — with `cloudExec: true` it would otherwise be admitted and a cloud drain would re-run
     // a build that is already done and waiting for a local land. Local views never reach this branch.
@@ -1423,6 +1440,7 @@ export function parseDrainMeta(
     localLandOnly, // plan 4398 C1
     priority,
     priorityTier,
+    priorityValid,
     operatorGatedStamp,
     browserWordsSilenced,
     exclude,
@@ -1532,6 +1550,12 @@ function toItem(m) {
   // plan 2328: only present when stamped — a driver/human reading the oracle JSON
   // sees WHY this plan jumped the cost/lane ordering.
   if (m.priority) item.priority = true;
+  // plan 8131: set by applyOverlapInFlight when a valid high-priority plan skipped the overlap
+  // stamp; the board prints the note from here and never re-decides.
+  if (m.overlapWaived) {
+    item.overlapWaived = m.overlapWaived;
+    item.overlapWaivedReason = m.overlapWaivedReason;
+  }
   // plan 2368: only present when stamped. A `false` stamp OVERRODE the operator-gate
   // text heuristics for this plan, so it must be visible next to the plan that drained
   // — a wrong stamp should be auditable, not silent (review finding).
@@ -2128,6 +2152,7 @@ export function selectEligible(
           m.exclude === 'cloud-handbacks' ||
           m.exclude === 'sol' ||
           m.exclude === 'overlap-in-flight' ||
+          m.exclude === MAIL_CLOSEOUT_PHASE ||
           CLOUD_ENV_EXCLUDE_CODES.has(m.exclude) ||
           SOL_ENV_EXCLUDE_CODES.has(m.exclude),
       )
@@ -2847,6 +2872,20 @@ function applyOverlapInFlight(metas, overlap) {
       }
       if (hits.length === 0) return m;
       const [first, ...rest] = hits;
+      // plan 8131: an attributed high-priority plan starts despite shared files. ONLY this stamp
+      // is waived: every earlier gate (operator, batch, claim, dependency, seed, land) already ran
+      // and landing order is untouched. The note rides the item so the board can say why.
+      if (m.priorityValid) {
+        return {
+          ...m,
+          overlapWaived: { inId: first.inId, branch: first.branch ?? null, shared: first.shared },
+          overlapWaivedReason:
+            `overlap waived: valid high priority, shares ${first.shared.length} path(s) with ` +
+            `in-flight plan ${first.inId}${first.branch ? ` (${first.branch})` : ''} ` +
+            `(${first.shared.slice(0, 5).join(', ')}${first.shared.length > 5 ? ', …' : ''})` +
+            `${rest.length ? ` and ${rest.length} more in-flight plan(s)` : ''}`,
+        };
+      }
       return {
         ...m,
         exclude: 'overlap-in-flight',

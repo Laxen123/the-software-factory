@@ -978,3 +978,130 @@ for (const { label, base = '7432-Infra-nl-14.md', body, lane, check, extra } of 
     if (check) check(r.changes[`${A4P}/${lane}/${base}`]);
   });
 }
+
+// ── plan 8131: the archive guard of the mail-request close-out phase ───────────────────────────
+const MAIL_RECEIPT = `'{"sha":"${'a'.repeat(40)}","branch":"worktree-050-Infra-foo","landedAt":"2026-12-21T10:00:00.000Z"}'`;
+const MAIL_CLOSEOUT_BODY = SPECCED_BODY.replace(
+  'specReviewBy: fable-5.1/medium\n',
+  `specReviewBy: fable-5.1/medium\nmailRequests: m-1\nphase: mail-closeout\nmergeReceipt: ${MAIL_RECEIPT}\n`,
+);
+
+test('plan 8131: a mail-closeout plan archives only with --mail-closeout-verified', () => {
+  const repo = makeIsolatedRepo({ startFolder: 'ready', body: MAIL_CLOSEOUT_BODY });
+  try {
+    const tree = () => repo.g('ls-tree', '-r', '--name-only', 'origin/master');
+    // A plain hand archive (an abandonment) and a fold are both refused: neither proves delivery.
+    const hand = runMovePlan(
+      repo.dir,
+      ['050', 'archive', '--archive-note', 'abandoned by hand'],
+      repo.movePlan,
+    );
+    assert.notEqual(hand.code, 0, `${hand.stdout}\n${hand.stderr}`);
+    assert.match(hand.stderr, /mail-closeout phase[\s\S]*project mail close-out command/);
+    const fold = runMovePlan(
+      repo.dir,
+      ['050', 'archive', '--folded-into', '060', '--mail-closeout-verified', '--dry'],
+      repo.movePlan,
+    );
+    assert.equal(fold.code, 2);
+    assert.match(fold.stderr, /cannot combine with --folded-into/);
+    const offArchive = runMovePlan(
+      repo.dir,
+      ['050', 'ready', '--mail-closeout-verified', '--dry'],
+      repo.movePlan,
+    );
+    assert.equal(offArchive.code, 2);
+    assert.match(offArchive.stderr, /--mail-closeout-verified requires an archive target/);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.match(tree(), /ready\/050-Infra-foo\.md/, 'still open in ready/');
+    // The verified archive (only the project mail close-out command passes it) goes through, with its note.
+    const ok = runMovePlan(
+      repo.dir,
+      [
+        '050',
+        'archive',
+        '--mail-closeout-verified',
+        '--archive-note',
+        'Mail request closed: change live, confirmation sent.',
+      ],
+      repo.movePlan,
+    );
+    assert.equal(ok.code, 0, `${ok.stdout}\n${ok.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const body = repo.g('show', 'origin/master:docs/superpowers/plans/archive/050-Infra-foo.md');
+    assert.match(body, /^archiveNote: .*Mail request closed/m);
+    assert.match(body, /^mergeReceipt: /m, 'the receipt rides into the archive');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('plan 8131: --mail-closeout-verified is refused on a plan not in the phase (no general override)', () => {
+  const repo = makeIsolatedRepo({ startFolder: 'ready', body: SPECCED_BODY });
+  try {
+    const res = runMovePlan(
+      repo.dir,
+      ['050', 'archive', '--mail-closeout-verified', '--archive-note', 'x'],
+      repo.movePlan,
+    );
+    assert.notEqual(res.code, 0, `${res.stdout}\n${res.stderr}`);
+    assert.match(res.stderr, /applies only to a plan in the mail-closeout phase/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('plan 8131: the waiting-operator park and the return to ready/ keep phase and mergeReceipt', () => {
+  const repo = makeIsolatedRepo({ startFolder: 'ready', body: MAIL_CLOSEOUT_BODY });
+  try {
+    const park = runMovePlan(
+      repo.dir,
+      [
+        '050',
+        'waiting-operator',
+        '--blocked-by',
+        '[axis: manual] Only the confirmation send (or a waiver) remains for mail request m-1.',
+        '--unblock',
+        'manual',
+        '--operator-park',
+        'mail-request close-out: each send needs its own operator yes (plan 8131)',
+      ],
+      repo.movePlan,
+    );
+    assert.equal(park.code, 0, `${park.stdout}\n${park.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    let body = repo.g(
+      'show',
+      'origin/master:docs/superpowers/plans/waiting-operator/050-Infra-foo.md',
+    );
+    assert.match(body, /^phase: mail-closeout$/m);
+    assert.match(
+      body,
+      new RegExp(`^mergeReceipt: ${MAIL_RECEIPT.replace(/[{}"[\]]/g, '\\$&')}$`, 'm'),
+    );
+    assert.match(body, /^unblock: manual$/m);
+    const back = runMovePlan(repo.dir, ['050', 'ready'], repo.movePlan);
+    assert.equal(back.code, 0, `${back.stdout}\n${back.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    body = repo.g('show', 'origin/master:docs/superpowers/plans/ready/050-Infra-foo.md');
+    assert.match(body, /^phase: mail-closeout$/m);
+    assert.match(body, /^mergeReceipt: /m);
+    assert.match(body, /^mailRequests: m-1$/m);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('plan 8131: a mail-closeout plan cannot move to in-progress/ or another lane', () => {
+  const repo = makeIsolatedRepo({ startFolder: 'ready', body: MAIL_CLOSEOUT_BODY });
+  try {
+    const res = runMovePlan(repo.dir, ['050', 'in-progress', '--dry'], repo.movePlan);
+    assert.notEqual(res.code, 0, `${res.stdout}\n${res.stderr}`);
+    assert.match(res.stderr, /mail-closeout phase[\s\S]*project mail close-out command/);
+    const parked = runMovePlan(repo.dir, ['050', 'parked', '--dry'], repo.movePlan);
+    assert.notEqual(parked.code, 0, `${parked.stdout}\n${parked.stderr}`);
+    assert.match(parked.stderr, /mail-closeout phase/);
+  } finally {
+    repo.cleanup();
+  }
+});

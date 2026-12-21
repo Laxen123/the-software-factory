@@ -843,3 +843,33 @@ test('plan 8053: the delivery fact and its correction record are owned by --corr
     [],
   );
 });
+
+// plan 8131: the archive guard of the mail-request close-out phase, through the shared gate list.
+test('plan 8131: admissionBlockers refuses archiving a mail-closeout plan unless verified', () => {
+  const inPhase = '---\nstage: specced\nphase: mail-closeout\nmailRequests: m-1\n---\n# T\n';
+  const plain = '---\nstage: specced\n---\n# T\n';
+  const codes = (text, opts) =>
+    admissionBlockers(readPlanRecord(text, { basename: '8131-x.md' }), opts).map((b) => b.code);
+  assert.ok(ADMISSION_GATE_ORDER.includes('mail-closeout-archive'));
+  assert.ok(codes(inPhase, { to: 'archive' }).includes('mail-closeout-archive'));
+  assert.ok(
+    !codes(inPhase, { to: 'archive', mailCloseoutVerified: true }).includes(
+      'mail-closeout-archive',
+    ),
+  );
+  assert.ok(
+    codes(plain, { to: 'archive', mailCloseoutVerified: true }).includes('mail-closeout-archive'),
+  );
+  assert.ok(!codes(plain, { to: 'archive' }).includes('mail-closeout-archive'));
+  assert.ok(!codes(inPhase, { to: 'ready' }).includes('mail-closeout-archive'));
+  // Only the land's re-file stamps the phase and the receipt; edit-plan refuses a hand change.
+  const changed = lifecycleFieldChanges(
+    plain,
+    inPhase.replace('mailRequests: m-1\n', "mergeReceipt: '{}'\n"),
+  );
+  assert.deepEqual(
+    changed.map((c) => c.key),
+    ['phase', 'mergeReceipt'],
+  );
+  assert.match(LIFECYCLE_STAMP_OWNERS.phase, /^node scripts\/done-worktree\.mjs/);
+});

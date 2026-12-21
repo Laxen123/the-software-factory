@@ -1324,7 +1324,9 @@ const MOVE_SPEC = {
     'local-leg',
   ],
   // `timings` (plan 5476 T0): per-phase milliseconds on stderr, same as PLAN_STORE_TIMINGS=1.
-  boolean: ['dry', 'no-push', 'force', 'timings'],
+  // `mail-closeout-verified` (plan 8131): passed only by the project mail close-out command
+  // after its terminal ledger check; the one door through which a mail-closeout plan archives.
+  boolean: ['dry', 'no-push', 'force', 'timings', 'mail-closeout-verified'],
   strict: {
     usage: 'move-plan <id|basename> [target-status] [--rename <basename>] [flags]',
     requireValues: true,
@@ -1397,6 +1399,20 @@ function parseAndValidateArgs(argv, { quiet = false } = {}) {
   if (flags['archive-note'] !== undefined && target !== ARCHIVE_FOLDER) {
     console.error('move-plan: --archive-note requires an archive target');
     return { exitCode: 2 };
+  }
+  // plan 8131: --mail-closeout-verified is the delivery-proven archive of a mail-request plan;
+  // a fold is never delivery proof, so the two never combine.
+  if (flags['mail-closeout-verified'] === true) {
+    if (target !== ARCHIVE_FOLDER) {
+      console.error('move-plan: --mail-closeout-verified requires an archive target');
+      return { exitCode: 2 };
+    }
+    if (flags['folded-into'] !== undefined) {
+      console.error(
+        'move-plan: --mail-closeout-verified cannot combine with --folded-into (a fold is not delivery proof)',
+      );
+      return { exitCode: 2 };
+    }
   }
   // plan 6442: `--folded-into <plan id>` records a fold as the `foldedInto` frontmatter key, so a
   // dependent blocked on this plan is judged by the plan it was folded into. Archive moves only;
@@ -1569,6 +1585,8 @@ function contentEntryGates(
     operatorPark: flags['operator-park'],
     // plan 6860: the epic-key switch (coord.config.json requireEpicKey), judged by the gate.
     requireEpicKey: cfg.requireEpicKey === true,
+    // plan 8131: the mail-request close-out archive door (plan-record mailCloseoutArchiveBlocker).
+    mailCloseoutVerified: flags['mail-closeout-verified'] === true,
   };
   // Plan 2973: WARN-only, never a refusal; only on the producer's ready/ route (a waiting-* park
   // with the stamp still pending is the NORMAL mid-4c state). Printed before the first refusal
