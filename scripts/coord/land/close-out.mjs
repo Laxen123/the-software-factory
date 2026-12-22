@@ -84,7 +84,7 @@ export const CONTAINER_READS = Object.freeze({
   planBodyState: Object.freeze(['stampArchivedStatus', 'stampHeartbeatRun']),
   planCostBanner: Object.freeze(['promotionSpendHold']),
   queueDrain: Object.freeze(['originExecutedPlanIds', 'readCloudExecStamp']),
-  spawn: Object.freeze(['node', 'run']),
+  spawn: Object.freeze(['node']),
   spine: Object.freeze(['emitSeam', 'landDeliveryFact', 'resolvePlanRelForSlug', 'tryStep']),
 });
 
@@ -1024,17 +1024,23 @@ function mintCarryForwardItems(MAIN, state, mints) {
   if (!mints.length) return;
   const tmpDir = `${MAIN}/output`;
   if (!D.env.DRY) mkdirSync(tmpDir, { recursive: true }); // once, not per-bullet
-  // plan 665 G2: snapshot the tracked plan files ONCE so the per-item idempotency check
-  // (carryForwardAlreadyFiled) doesn't re-shell `git ls-files` per bullet. A stub minted
-  // earlier in THIS loop is absent from the snapshot, but each item has a distinct slug so
-  // it can never false-match a later item; the snapshot's only job is detecting stubs filed
-  // by a PRIOR (interrupted) close-out run.
-  const planFiles = D.env.DRY
-    ? []
-    : D.spawn
-        .run('git', ['-C', MAIN, 'ls-files', 'docs/superpowers/plans'])
-        .split('\n')
-        .filter(Boolean);
+  // plan 665 G2: snapshot the plan files ONCE for the per-item idempotency check
+  // (carryForwardAlreadyFiled). A stub minted earlier in THIS loop is absent from the snapshot,
+  // but each item has a distinct slug so it can never false-match a later item; the snapshot's
+  // only job is detecting stubs filed by a PRIOR (interrupted) close-out run.
+  // plan 8299: plan files live in the plan store, not in git's index.
+  let planIo = null;
+  let planFiles = [];
+  if (!D.env.DRY) {
+    try {
+      planIo = readPlanSnapshot(MAIN).io;
+      planFiles = planIo.list('docs/superpowers/plans', { recursive: true });
+    } catch (e) {
+      (state.teardownErrors ||= []).push(
+        `already-filed follow-up check skipped, the plan store could not be read: ${e.message || e}`,
+      );
+    }
+  }
   for (let i = 0; i < mints.length; i++) {
     const item = mints[i];
     const slug = D.drainRun.carryForwardSlug(item.title);
@@ -1045,7 +1051,7 @@ function mintCarryForwardItems(MAIN, state, mints) {
       !D.env.DRY &&
       D.L.carryForwardAlreadyFiled({
         files: planFiles,
-        readBody: (rel) => readFileSync(`${MAIN}/${rel}`, 'utf8'),
+        readBody: (rel) => planIo.read(rel) ?? '',
         parentSlug: state.slug,
         itemSlug: slug,
       })

@@ -800,7 +800,7 @@ export function runFinishCloseOut(MAIN, slug) {
       // branch is the adopter's only durable pointer at the work, so it stays until the
       // bookkeeping provably landed.
       outcomes.archive = `FAILED: ${e.message || e}`;
-      process.stderr.write(`${D.L.formatFinishCloseOutReport(slug, plan, outcomes)}\n`);
+      process.stderr.write(`${D.L.formatFinishCloseOutReport(slug, plan, outcomes, state)}\n`);
       return 1;
     }
   } else if (need.has('queue')) {
@@ -891,7 +891,7 @@ export function runFinishCloseOut(MAIN, slug) {
     });
   }
 
-  process.stdout.write(`${D.L.formatFinishCloseOutReport(slug, plan, outcomes)}\n`);
+  process.stdout.write(`${D.L.formatFinishCloseOutReport(slug, plan, outcomes, state)}\n`);
   // The deferred-worktree idle sweep still runs for this mode — just AFTER the clears rather than
   // before them, so it can never mutate the local state gatherCloseOutFacts reasoned about
   // (gpt-review r1 asked for the move, r2 for it not to be lost). Best-effort; never throws.

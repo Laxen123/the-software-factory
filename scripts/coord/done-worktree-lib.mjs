@@ -2354,6 +2354,71 @@ export function carryForwardSectionItems(lines, fenced, section) {
   return { items, numbered, isNumbered };
 }
 
+// plan 8299: an item that says "none", or names a plan number, a debt ledger or "(filed ...)", is
+// not a follow-up without an owner. The number must follow the word "plan": a date or a count
+// elsewhere in the item names nobody.
+function namesItsOwner(item) {
+  const t = String(item)
+    .replace(/^\s*(?:[-*]|\d+[.)])\s+/, '')
+    .replace(/^\[[ xX]\]\s+/, '')
+    .replace(/^[\s*_~`]+/, '');
+  return (
+    /^(?:none|nothing)\b/i.test(t) ||
+    /\bplans?\b\W{0,4}\d{3,}\b/i.test(t) ||
+    /\w-debt\b/i.test(t) ||
+    /\((?:already\s+)?filed\b/i.test(t)
+  );
+}
+
+// A bold line, with or without a list marker, where a heading was meant.
+const BOLD_LEAD_RX = /^\s*(?:(?:[-*]|\d+[.)])\s+)?\*\*/;
+
+/**
+ * plan 8299: what a session entry names as follow-ups. Pure. Every level-2 section from
+ * carryForwardSections is read, else the first deeper one.
+ * - `items`: from the first read section its dash items and its numbered items with a
+ *   disposition; from later sections only items with a disposition, an exact repeat once.
+ * - `bare`: the other items of those sections that name no owner. Printed, never filed or asked.
+ * - `outside`: lines marked `→ open new plan` that are not an item of a read section.
+ * - `boldHeading`: when `outside` is not empty, the first bold line that should be a heading.
+ */
+export function sessionFollowUps(lines, fenced) {
+  const ls = lines ?? [];
+  const sections = carryForwardSections(ls, fenced);
+  const level2 = sections.filter((x) => x.level === 2);
+  const read = level2.length ? level2 : sections.slice(0, 1);
+  const items = [];
+  const bare = [];
+  const seen = new Set();
+  read.forEach((section, n) => {
+    const found = carryForwardSectionItems(ls, fenced, section);
+    found.items.forEach((item, k) => {
+      const key = item.trim();
+      if (n > 0 && seen.has(key)) return;
+      seen.add(key);
+      const decided = classifyCarryForwards([item]).auto.length > 0;
+      if (decided || (n === 0 && !found.isNumbered[k])) items.push(item);
+      else if (!namesItsOwner(item)) bare.push(item);
+    });
+  });
+  const inRead = (i) => read.some((x) => i > x.start && i < x.end);
+  const outside = [];
+  let boldHeading = null;
+  for (let i = 0; i < ls.length; i++) {
+    if (fenced?.[i]) continue;
+    const l = String(ls[i]);
+    if (carryForwardMints([l]).length && !(CF_ITEM_RE.test(l) && inRead(i))) outside.push(l.trim());
+    if (
+      !boldHeading &&
+      !inRead(i) &&
+      BOLD_LEAD_RX.test(l) &&
+      CF_SECTION_NAME_RX.test(l.replace(BOLD_LEAD_RX, ''))
+    )
+      boldHeading = l.trim();
+  }
+  return { items, bare, outside, boldHeading: outside.length ? boldHeading : null };
+}
+
 export function classifyCarryForwards(bullets) {
   const auto = [];
   const ask = [];
@@ -2483,7 +2548,7 @@ export const CARRY_FORWARD_MARKER = 'carry-forward-of';
 // The (parentSlug, itemSlug) pair is the key — itemSlug alone could collide across parents
 // (two parents with a same-named follow-up). Distinguishes "mint done" (marker present) from
 // "mint not done" (absent), so a resumed close-out files exactly the un-minted remainder.
-// Pure: `files` = `git ls-files docs/superpowers/plans` lines (any status folder, incl.
+// Pure: `files` = the plan store's plan paths (any status folder, incl.
 // archive/ — an already-archived stub still counts as filed); `readBody(relPath)` reads one.
 export function carryForwardAlreadyFiled({ files, readBody, parentSlug, itemSlug }) {
   const esc = escapeRegex(String(itemSlug));
@@ -2586,6 +2651,63 @@ export function doNotCloseBanner(code, state = {}, hhmm = '') {
   return `${code === SEAM.QUEUE_AT_HEAD ? '🟢' : '🔴'} ${seamShortReason(code, state)}${hhmm ? ` · ${hhmm}` : ''}`;
 }
 
+// The follow-up lines of the land report, shared with the --finish-close-out report (plan 8299).
+function followUpReportLines(s) {
+  const lines = [];
+  // plan 1419: every mint rests in pending-approval/ now, so name the resting folder
+  // on each minted-plan line rather than leaving the operator to assume ready/.
+  lines.push(
+    `New plans opened: ${
+      s.newPlans && s.newPlans.length
+        ? s.newPlans.map((p) => `${p} (pending-approval/)`).join(', ')
+        : 'none'
+    }`,
+  );
+  // plan 1419: the `(ready)` bullet flag is retired — it no longer branches the mint
+  // destination, but a legacy author still writing it deserves a heads-up rather than
+  // a silent no-op, so name each title that carried the token.
+  if (s.legacyReadyMints && s.legacyReadyMints.length) {
+    lines.push(
+      `(ready) is retired — stub rests in pending-approval/: ${s.legacyReadyMints.join(', ')}`,
+    );
+  }
+  // plan 406: a carry-forward `→ open new plan` bullet that FAILED to mint must be
+  // surfaced, not swallowed — otherwise a flaky claim/move-plan re-introduces the
+  // exact silent-drop this minting set out to fix. Name the bullet + error so the
+  // operator can mint it by hand from the (still-intact) handoff entry.
+  if (s.mintErrors && s.mintErrors.length) {
+    lines.push(`Carry-forward mint FAILED (open these by hand from the handoff entry):`);
+    for (const e of s.mintErrors) lines.push(`  - ${e}`);
+  }
+  // plan 6574: follow-ups nobody owns, plan-body mint bullets the session entry overrode, and a
+  // failed plan-body read. Each line exists only when its state field is set.
+  if (s.unownedFollowUps) {
+    const u = s.unownedFollowUps;
+    const outside = u.sessionOutside || [];
+    const total =
+      (u.sessionItems || 0) + outside.length + (u.bodySection || 0) + (u.bodyOtherHeadings || 0);
+    lines.push(
+      `Follow-ups with no owner (printed above, not filed): ${total} (session entry items: ${u.sessionItems || 0}; session entry lines outside its lists: ${outside.length}; plan body Carry-forward: ${u.bodySection || 0}; plan body other headings: ${u.bodyOtherHeadings || 0})`,
+    );
+    // plan 8299: nobody reads the warnings above in an unattended land, so print their text.
+    for (const t of outside) lines.push(`  - ${t}`);
+  }
+  if (s.carryForwardsSkipped && s.carryForwardsSkipped.length) {
+    lines.push(
+      `Follow-ups already filed by an earlier close-out: ${s.carryForwardsSkipped.join('; ')}`,
+    );
+  }
+  if (s.bodyMintsSkipped) {
+    lines.push(
+      `Plan-body mint bullets not minted (the session entry governs): ${s.bodyMintsSkipped}`,
+    );
+  }
+  if (s.bodyFollowUpsUnread) {
+    lines.push(`Plan-body follow-ups NOT read (read failed): ${s.bodyFollowUpsUnread}`);
+  }
+  return lines;
+}
+
 // ── Report (the SKILL.md step-12 block + a Lane line) ─────────────────
 /** @param {object} s rolled-up run state */
 export function formatReport(s) {
@@ -2651,48 +2773,7 @@ export function formatReport(s) {
         `${s.unreadableBlocked.join(', ')}`,
     );
   }
-  // plan 1419: every mint rests in pending-approval/ now, so name the resting folder
-  // on each minted-plan line rather than leaving the operator to assume ready/.
-  lines.push(
-    `New plans opened: ${
-      s.newPlans && s.newPlans.length
-        ? s.newPlans.map((p) => `${p} (pending-approval/)`).join(', ')
-        : 'none'
-    }`,
-  );
-  // plan 1419: the `(ready)` bullet flag is retired — it no longer branches the mint
-  // destination, but a legacy author still writing it deserves a heads-up rather than
-  // a silent no-op, so name each title that carried the token.
-  if (s.legacyReadyMints && s.legacyReadyMints.length) {
-    lines.push(
-      `(ready) is retired — stub rests in pending-approval/: ${s.legacyReadyMints.join(', ')}`,
-    );
-  }
-  // plan 406: a carry-forward `→ open new plan` bullet that FAILED to mint must be
-  // surfaced, not swallowed — otherwise a flaky claim/move-plan re-introduces the
-  // exact silent-drop this minting set out to fix. Name the bullet + error so the
-  // operator can mint it by hand from the (still-intact) handoff entry.
-  if (s.mintErrors && s.mintErrors.length) {
-    lines.push(`Carry-forward mint FAILED (open these by hand from the handoff entry):`);
-    for (const e of s.mintErrors) lines.push(`  - ${e}`);
-  }
-  // plan 6574: follow-ups nobody owns, plan-body mint bullets the session entry overrode, and a
-  // failed plan-body read. Each line exists only when its state field is set.
-  if (s.unownedFollowUps) {
-    const u = s.unownedFollowUps;
-    const total = (u.sessionNumbered || 0) + (u.bodySection || 0) + (u.bodyOtherHeadings || 0);
-    lines.push(
-      `Follow-ups with no owner (printed above, not filed): ${total} (session entry numbered items: ${u.sessionNumbered || 0}; plan body Carry-forward: ${u.bodySection || 0}; plan body other headings: ${u.bodyOtherHeadings || 0})`,
-    );
-  }
-  if (s.bodyMintsSkipped) {
-    lines.push(
-      `Plan-body mint bullets not minted (the session entry governs): ${s.bodyMintsSkipped}`,
-    );
-  }
-  if (s.bodyFollowUpsUnread) {
-    lines.push(`Plan-body follow-ups NOT read (read failed): ${s.bodyFollowUpsUnread}`);
-  }
+  lines.push(...followUpReportLines(s));
   lines.push(`Killed: ${s.killed || 0} processes`);
   lines.push(
     `Memory reclaimed: ${m.moved} moved, ${m.dup} dup deleted, ${m.diverged} diverged left for review`,
@@ -3212,7 +3293,7 @@ export function planFinishCloseOut(facts) {
  * One-line-per-residue operator report. Pure so the exact wording is asserted in tests
  * rather than eyeballed in a transcript.
  */
-export function formatFinishCloseOutReport(slug, plan, outcomes = {}) {
+export function formatFinishCloseOutReport(slug, plan, outcomes = {}, state = null) {
   if (!plan.proven)
     return `done-worktree: REFUSED --finish-close-out for "${slug}" — ${plan.refusalReason}`;
   if (plan.alreadyClosed)
@@ -3225,5 +3306,11 @@ export function formatFinishCloseOutReport(slug, plan, outcomes = {}) {
       `${plan.residues.length} residue(s) to clear.`,
   ];
   for (const r of plan.residues) lines.push(`  ${r}: ${outcomes[r] || 'pending'}`);
+  // plan 8299: a resumed close-out files follow-ups too, so it reports them like a land does.
+  // Its first line always prints, so a lone "New plans opened: none" is nothing to say.
+  if (state && plan.residues.includes('archive')) {
+    const said = followUpReportLines(state);
+    if (said.length > 1 || state.newPlans?.length) lines.push(...said);
+  }
   return lines.join('\n');
 }

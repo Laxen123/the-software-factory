@@ -1884,9 +1884,10 @@ function pruneCloudDiskHeadroom(MAIN, keep) {
  * plan 4066 task 2b: moved to scripts/coord/land/spine.mjs (imported back below) — see that
  * file's own header. Called only from the entrypoint guard at the bottom of this file. */
 
-// Read the "Carry-forward" / "What's left" bullets from this session's handoff
-// entry. Empty (→ no ambiguity) when not found; disposition-named bullets
-// auto-execute, bare ones raise CARRYFORWARD_AMBIGUOUS (classifyCarryForwards).
+// Read the follow-up items of every level-2 "Carry-forward" / "What's left" / "Remaining"
+// section of this session's handoff entry (sessionFollowUps). Empty (→ no ambiguity) when not
+// found; disposition-named bullets auto-execute, and only a bare dash bullet of the first section
+// raises CARRYFORWARD_AMBIGUOUS (classifyCarryForwards). What is not read is printed.
 function readSessionCarryForwards(wtPath, state) {
   // test-only hook (mirrors DW_FAKE_DIFF): `|`-separated bullets so the dry-run can
   // exercise the close-out carry-forward classify + mint without a scratch handoff.
@@ -1952,34 +1953,38 @@ function readSessionCarryForwards(wtPath, state) {
       }
     }
     // plan 6574: the shared fence-aware scanner (carryForwardSections), never a regex of its own.
-    // First level-2 section, else the first deeper one (a nested `### Remaining ...` never wins
-    // over the real level-2 section).
     const lines = txt.split('\n').map((l) => l.replace(/\r$/, ''));
     const fenced = scanFences(lines).map((f) => f.fence || f.inFence);
-    const sections = L.carryForwardSections(lines, fenced);
-    const section = sections.find((x) => x.level === 2) ?? sections[0];
-    if (!section) return [];
-    // plan 6460: dash/star items are returned as before; a numbered item is returned (as a `- `
-    // bullet) only when it names a disposition. A bare numbered item is warned once, never sent
-    // to the ambiguity gate (the plan-body reader's plan-5897 D4 treatment).
-    const { items, numbered, isNumbered } = L.carryForwardSectionItems(lines, fenced, section);
-    const bareNumbered = L.classifyCarryForwards(numbered).ask.length;
-    if (bareNumbered > 0) {
+    const { items, bare, outside, boldHeading } = L.sessionFollowUps(lines, fenced);
+    if (bare.length || outside.length) {
       // plan 6574: the land report names what nobody owns (stderr is read by nobody in a drain).
       state.unownedFollowUps = {
-        sessionNumbered: bareNumbered,
+        sessionItems: bare.length,
+        sessionOutside: outside,
         bodySection: 0,
         bodyOtherHeadings: 0,
       };
-      process.stderr.write(
-        `done-worktree: WARNING — the session hand-off entry's Carry-forward list has ` +
-          `${bareNumbered} numbered item(s) with no disposition (→ open new plan / shipped in / ` +
-          `won't fix / folded into / already); they are NOT minted or gated. Add a disposition ` +
-          `if one is a real follow-up.\n`,
-      );
+      const list = (texts) => texts.map((t) => `    ${t.trim().slice(0, 200)}\n`).join('');
+      let warning =
+        `done-worktree: WARNING — the session hand-off entry names follow-up text that is NOT ` +
+        `minted or gated.\n`;
+      if (bare.length)
+        warning +=
+          `  ${bare.length} item(s) with no disposition (→ open new plan / shipped in / won't ` +
+          `fix / folded into / already). Add one if it is a real follow-up:\n` +
+          list(bare);
+      if (outside.length)
+        warning +=
+          `  ${outside.length} line(s) marked → open new plan outside the lists the land reads. ` +
+          `File each by hand if it is a real follow-up:\n` +
+          list(outside);
+      if (boldHeading)
+        warning +=
+          `  "${boldHeading.slice(0, 200)}" is a bold line, not a heading; make it a heading ` +
+          `(## Carry-forward or ## What's left).\n`;
+      process.stderr.write(warning);
     }
-    // A numbered item is kept iff the shared classifier puts it in `auto` (no second regex).
-    return items.filter((l, i) => !isNumbered[i] || L.classifyCarryForwards([l]).auto.length > 0);
+    return items;
   } catch (e) {
     // review-fix round 3 (finding d39244): this used to be a bare `catch { return []; }`,
     // swallowing ANY unexpected throw from this whole block — resolveMain() failing,
@@ -2118,7 +2123,7 @@ function readPlanBodyFromStore(planId) {
  * `→ open new plan` bullets are used only when the session entry names none (see cfIsMint). Warns (never gates) on bare body bullets and
  * on a body section the session entry does not mirror. `seams` injects both reads for tests.
  * @param {string|null} wtPath
- * @param {{ slug: string, teardownErrors?: string[], unownedFollowUps?: { sessionNumbered: number, bodySection: number, bodyOtherHeadings: number }, bodyMintsSkipped?: number, bodyFollowUpsUnread?: string }} state
+ * @param {{ slug: string, teardownErrors?: string[], unownedFollowUps?: { sessionItems: number, sessionOutside: string[], bodySection: number, bodyOtherHeadings: number }, bodyMintsSkipped?: number, bodyFollowUpsUnread?: string }} state
  * @param {{ readSession?: Function, readPlanText?: (planId: string) => string|null }} [seams]
  */
 export function readCarryForwards(wtPath, state, seams = {}) {
@@ -2140,7 +2145,12 @@ export function readCarryForwards(wtPath, state, seams = {}) {
     const carried = planBodyCarriedBlocks(text);
     const noteUnowned = (key, n) => {
       if (!(n > 0) || !state) return;
-      state.unownedFollowUps ||= { sessionNumbered: 0, bodySection: 0, bodyOtherHeadings: 0 };
+      state.unownedFollowUps ||= {
+        sessionItems: 0,
+        sessionOutside: [],
+        bodySection: 0,
+        bodyOtherHeadings: 0,
+      };
       state.unownedFollowUps[key] = n;
     };
     noteUnowned('bodySection', body.bare.length);

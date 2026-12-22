@@ -546,6 +546,12 @@ high effort through `claude -p` with read-only tools. It answers each acceptance
 outside `## Files this plan changes`. For older plans it can read numbered or bulleted lines
 under an `Acceptance…` or `Done when` heading.
 
+The command works from any checkout of the repository: it finds the work copy whose branch is
+`worktree-<slug>`, judges that branch and prints the path when it is another folder (plan 8307).
+It stops with one error line, no model call and no record when no work copy has that branch checked
+out, or when the branch holds no change against `origin/master`. An older record stays as it was.
+A replay names its own commits and looks up no work copy.
+
 Only the runner writes `acceptance` records on `refs/heads/coord/reviews`. The verdict is
 `ALL-MET`, `GAPS` or `NOTHING-TO-COMPARE`, and `findings` stays empty. The all-paths patch-id
 and the acceptance-section hash in `contentFingerprint` both have to match for the record to

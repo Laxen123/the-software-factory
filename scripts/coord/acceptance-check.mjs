@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { DISABLE_HOOKS_ARGS, WORKER_ISOLATION_ARGS, cleanClaudeEnv } from './claude-env.mjs';
 import { loadCoordConfigAtOrigin } from './coord-config.mjs';
 import { git } from './coord-git.mjs';
+import { detachedWorktreeCandidate, resolveWorktreeFromPorcelain } from './done-worktree-lib.mjs';
 import { spawnWithTreeKill, waitForExit } from './kill-tree.mjs';
 import { parseFilesThisPlanChanges } from './plan-file-list.mjs';
 import { readPlanSnapshot } from './plan-store-ref.mjs';
 import { findSessionEntryChain } from './record-marker-cli.mjs';
+import { slugFromBranch } from './redgreen-lib.mjs';
 import { batchMembersFromClaims } from './ref-lease.mjs';
 import {
   buildReviewRecord,
@@ -18,6 +20,7 @@ import {
   reviewSubjectId,
   writeReviewRecord,
 } from './review-record-store.mjs';
+import { parseWorktreePorcelain } from './worktree-porcelain.mjs';
 
 const TOOL = 'acceptance-check';
 const MODEL = 'opus';
@@ -144,6 +147,32 @@ function optionsFor(argv) {
   }
   if (values['no-record'] && !values.out) throw new Error('--no-record requires --out <dir>');
   return { ...values, replay, slug: positionals[0] };
+}
+
+/**
+ * The work copy whose branch is `worktree-<slug>`, with the full slug read off that branch. The land's
+ * lookup also matches a folder name, and long folder names are cut short, so a folder match counts
+ * only when its branch continues the given slug and no other work copy fits as well (plan 8307).
+ */
+function findWorkCopy(porcelain, slug) {
+  const entries = parseWorktreePorcelain(porcelain);
+  const fits = entries
+    .map((entry) => resolveWorktreeFromPorcelain([entry], slug))
+    .filter((found) => slugFromBranch(found?.branch)?.startsWith(slug));
+  const live = fits.filter(({ wtPath }) => existsSync(wtPath));
+  const isExact = ({ branch }) => slugFromBranch(branch) === slug;
+  const found = fits.find(isExact) ?? live[0] ?? fits[0];
+  if (live.length > 1 && !isExact(found)) {
+    throw new Error(
+      `the folder name ${slug} fits ${live.map(({ branch }) => branch).join(' and ')}; give the full slug`,
+    );
+  }
+  if (live.includes(found)) return { path: found.wtPath, slug: slugFromBranch(found.branch) };
+  const detached = detachedWorktreeCandidate(entries, slug);
+  let hint = '';
+  if (found) hint = `; the folder ${found.wtPath} is gone`;
+  else if (detached) hint = `; ${detached.wtPath} is on a detached HEAD`;
+  throw new Error(`no work copy has the branch worktree-${slug} checked out${hint}`);
 }
 
 function isInside(path, folder) {
@@ -566,11 +595,23 @@ export async function main(
 ) {
   try {
     const options = optionsFor(argv);
-    const subject = reviewSubjectId(options.plan ?? options.slug);
-    if (!subject) throw new Error('slug does not identify a plan or batch');
     const gitOutput = (directory, args, opts) =>
       runGit(directory, args, { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
-    const root = gitOutput(cwd, ['rev-parse', '--show-toplevel']).trim();
+    const topLevel = (directory) => gitOutput(directory, ['rev-parse', '--show-toplevel']).trim();
+    const startedIn = topLevel(cwd);
+    let root = startedIn;
+    if (!options.replay) {
+      // Started from the main checkout, HEAD is master and the diff is empty, so the slug picks the folder.
+      const workCopy = findWorkCopy(
+        gitOutput(startedIn, ['worktree', 'list', '--porcelain']),
+        options.slug,
+      );
+      options.slug = workCopy.slug;
+      root = topLevel(workCopy.path);
+      if (root !== startedIn) log(`Judging the work copy ${root}`);
+    }
+    const subject = reviewSubjectId(options.plan ?? options.slug);
+    if (!subject) throw new Error('slug does not identify a plan or batch');
     const readGit = (args, opts) => gitOutput(root, args, opts);
     const commit = (ref) => {
       try {
@@ -591,6 +632,17 @@ export async function main(
       readGit(['merge-base', base, tip]).trim() !== base
     )
       throw new Error('a replay with a divergent base requires --no-record');
+    const changed = readGit(['diff', '--no-renames', '--name-only', '-z', base, tip])
+      .split('\0')
+      .filter(Boolean);
+    if (!options.replay && !changed.length) {
+      const uncommitted = readGit(['--no-optional-locks', 'status', '--porcelain']).trim();
+      throw new Error(
+        `nothing on worktree-${options.slug} to compare with origin/master${
+          uncommitted ? `; ${root} has uncommitted changes` : ''
+        }`,
+      );
+    }
     const batch = /^batch-/i.test(subject);
     const ids = batch ? readMembers(root, subject) : [subject];
     if (!ids.length) throw new Error(`no claimed members found for ${subject}`);
@@ -625,9 +677,6 @@ export async function main(
       ...baseCfg.derivedShardDirs,
     ].filter(Boolean);
     const isShardPath = (path) => shardDirs.some((dir) => isInside(path, dir));
-    const changed = readGit(['diff', '--no-renames', '--name-only', '-z', base, tip])
-      .split('\0')
-      .filter(Boolean);
     const shards = changed.filter(isShardPath);
     const paths = changed.filter((path) => !isShardPath(path));
     const planned = plans.flatMap(({ text }) => parseFilesThisPlanChanges(text).paths);

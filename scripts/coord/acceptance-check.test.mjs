@@ -10,6 +10,7 @@ import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { acceptanceSectionFingerprint, main, parseAcceptanceLines } from './acceptance-check.mjs';
 import { git } from './coord-git.mjs';
+import { MAX_PATH_HEADROOM_DIR_SLUG, truncateDirBasename } from './dir-basename-truncate.mjs';
 
 const ID = '7531';
 const SLUG = `${ID}-acceptance`;
@@ -669,5 +670,194 @@ test('a validation retry resumes with only a correction and records bytes for bo
   assert.deepEqual(promptSizes[1].sections, { correction: Buffer.byteLength(second.prompt) });
   for (const summary of promptSizes) {
     assert.ok(fixture.logs.some((line) => line.includes(JSON.stringify(summary))));
+  }
+});
+
+/** A main checkout on `master` plus one linked work copy, the shape every land and drain runs in. */
+function linkedRepo(
+  t,
+  { slug = SLUG, branch = `worktree-${slug}`, folder = slug, commit = true, plan } = {},
+) {
+  const parent = mkdtempSync(join(tmpdir(), 'acceptance-linked-'));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const mainCheckout = join(parent, 'main');
+  const copyFolder = join(parent, 'copies', folder);
+  mkdirSync(mainCheckout);
+  const inMain = (...args) => git(mainCheckout, args, { timeout: 10_000 });
+  const inCopy = (...args) => git(copyFolder, args, { timeout: 10_000 });
+  inMain('init', '-q', '-b', 'master');
+  inMain('config', 'user.name', 'Acceptance Test');
+  inMain('config', 'user.email', 'acceptance@example.invalid');
+  inMain('config', 'core.hooksPath', join(parent, 'no-hooks'));
+  writeFileSync(
+    join(mainCheckout, 'coord.config.json'),
+    JSON.stringify({ seedShardDir: 'data/records', derivedShardDirs: ['data/derived'] }),
+  );
+  inMain('add', '.');
+  inMain('commit', '-qm', 'base');
+  inMain('update-ref', 'refs/remotes/origin/master', 'HEAD');
+  inMain('worktree', 'add', '-q', '-b', branch, copyFolder);
+  // Git's own spelling of the path, which is what the tool prints on every platform.
+  const workCopy = inCopy('rev-parse', '--show-toplevel').trim();
+  if (commit) {
+    writeFileSync(join(workCopy, 'guide.md'), 'Updated guide\n');
+    inCopy('add', '.');
+    inCopy('commit', '-qm', 'subject');
+  }
+  const errors = [];
+  const logs = [];
+  const records = [];
+  const text = plan ?? PLAN;
+  // `main` turns a throwing stand-in into exit 1, so refusal tests count these starts instead.
+  const model = fakeClaude(envelope([met()], GUIDE_READING));
+  const deps = {
+    cwd: mainCheckout,
+    env: { COORD_SESSION_ID: 'test-session' },
+    readPlans: () => ({ readPlan: (id) => (id === ID ? { text } : null) }),
+    spawn: model.spawn,
+    fail: (line) => errors.push(line),
+    log: (line) => logs.push(line),
+    writeRecord: (_root, record) => records.push(record),
+  };
+  return { mainCheckout, workCopy, inMain, inCopy, deps, errors, logs, records, model };
+}
+
+async function assertRefused(fixture, slug, expected) {
+  assert.equal(await main([slug], fixture.deps), 1);
+  assert.deepEqual(fixture.errors, [expected]);
+  assert.equal(fixture.model.calls.length, 0);
+  assert.deepEqual(fixture.records, []);
+}
+
+test('8307 A1: started from the main checkout it judges the linked work copy and prints its path', async (t) => {
+  const fixture = linkedRepo(t);
+  assert.equal(await main([SLUG], fixture.deps), 0, fixture.errors.join('\n'));
+  assert.equal(fixture.records.length, 1);
+  assert.equal(fixture.records[0].tip, fixture.inCopy('rev-parse', 'HEAD').trim());
+  assert.equal(fixture.records[0].base, fixture.inMain('rev-parse', 'HEAD').trim());
+  assert.equal(fixture.model.calls[0].options.cwd, fixture.workCopy);
+  assert.ok(fixture.logs.some((line) => line.includes(fixture.workCopy)));
+});
+
+test('8307 A1: started from the work copy it judges the same commit without naming a path', async (t) => {
+  const fixture = linkedRepo(t);
+  assert.equal(
+    await main([SLUG], { ...fixture.deps, cwd: fixture.workCopy }),
+    0,
+    fixture.errors.join('\n'),
+  );
+  assert.equal(fixture.records[0].tip, fixture.inCopy('rev-parse', 'HEAD').trim());
+  assert.ok(!fixture.logs.some((line) => line.includes(fixture.workCopy)));
+});
+
+test('8307 A2: a branch with no change stops before the model and leaves the record alone', async (t) => {
+  const empty = `acceptance-check: nothing on worktree-${SLUG} to compare with origin/master`;
+  await assertRefused(linkedRepo(t, { commit: false }), SLUG, empty);
+  // A plan without acceptance lines used to file NOTHING-TO-COMPARE here.
+  await assertRefused(linkedRepo(t, { commit: false, plan: PLAN_FILES }), SLUG, empty);
+
+  const uncommitted = linkedRepo(t, { commit: false });
+  writeFileSync(join(uncommitted.workCopy, 'forgotten.md'), 'Not committed\n');
+  await assertRefused(
+    uncommitted,
+    SLUG,
+    `${empty}; ${uncommitted.workCopy} has uncommitted changes`,
+  );
+});
+
+test('8307 A2: a branch that changes only data shards is not empty', async (t) => {
+  const fixture = linkedRepo(t, { commit: false, plan: PLAN_FILES });
+  mkdirSync(join(fixture.workCopy, 'data/records'), { recursive: true });
+  writeFileSync(join(fixture.workCopy, 'data/records/a.json'), '"changed"');
+  fixture.inCopy('add', '.');
+  fixture.inCopy('commit', '-qm', 'data only');
+  assert.equal(await main([SLUG], fixture.deps), 0, fixture.errors.join('\n'));
+  assert.equal(fixture.records[0].shardChangeCount, 1);
+});
+
+test('8307 A3: no work copy, a detached one and another plan’s branch are each refused in one line', async (t) => {
+  const missing = `acceptance-check: no work copy has the branch worktree-${SLUG} checked out`;
+  await assertRefused(linkedRepo(t, { slug: '7540-other' }), SLUG, missing);
+  await assertRefused(linkedRepo(t, { branch: 'worktree-7540-other' }), SLUG, missing);
+
+  const detached = linkedRepo(t);
+  detached.inCopy('checkout', '-q', '--detach');
+  await assertRefused(detached, SLUG, `${missing}; ${detached.workCopy} is on a detached HEAD`);
+
+  const gone = linkedRepo(t);
+  rmSync(gone.workCopy, { recursive: true, force: true });
+  await assertRefused(gone, SLUG, `${missing}; the folder ${gone.workCopy} is gone`);
+});
+
+test('8307 A3: a folder name that fits two work copies is refused, and the full slug still works', async (t) => {
+  const folder = `${ID}-shared-start`;
+  const fixture = linkedRepo(t, { slug: `${folder}-first`, folder });
+  const second = join(fixture.mainCheckout, '..', 'elsewhere', folder);
+  fixture.inMain('worktree', 'add', '-q', '-b', `worktree-${folder}-second`, second);
+  await assertRefused(
+    fixture,
+    folder,
+    `acceptance-check: the folder name ${folder} fits worktree-${folder}-first and worktree-${folder}-second; give the full slug`,
+  );
+  fixture.errors.length = 0;
+  assert.equal(await main([`${folder}-first`], fixture.deps), 0, fixture.errors.join('\n'));
+  // A registration whose folder is gone is no second candidate.
+  rmSync(second, { recursive: true, force: true });
+  const again = fakeClaude(envelope([met()], GUIDE_READING));
+  assert.equal(
+    await main([folder], { ...fixture.deps, spawn: again.spawn }),
+    0,
+    fixture.errors.join('\n'),
+  );
+  const tip = fixture.inCopy('rev-parse', 'HEAD').trim();
+  assert.deepEqual(
+    fixture.records.map((record) => record.tip),
+    [tip, tip],
+  );
+});
+
+test('8307 A4: a replay never looks up work copies and an empty replay still answers', async (t) => {
+  const fixture = linkedRepo(t, { plan: PLAN_FILES });
+  const gitCalls = [];
+  const head = fixture.inMain('rev-parse', 'HEAD').trim();
+  assert.equal(
+    await main(['--plan', ID, '--tip', head, '--base', head, '--no-record', '--out', 'out'], {
+      ...fixture.deps,
+      runGit: (cwd, args, opts) => {
+        gitCalls.push(args);
+        return git(cwd, args, opts);
+      },
+    }),
+    0,
+    fixture.errors.join('\n'),
+  );
+  assert.ok(gitCalls.length > 0);
+  assert.ok(!gitCalls.some(([verb]) => verb === 'worktree'));
+  assert.ok(existsSync(join(fixture.mainCheckout, 'out', 'answer.json')));
+});
+
+test('8307 A5: a batch is found by slug or shortened folder name and filed under the full slug', async (t) => {
+  const slug = 'batch-2026-12-22-acceptance-check-finds-its-work-copy';
+  const folder = truncateDirBasename(slug, { maxLen: MAX_PATH_HEADROOM_DIR_SLUG });
+  assert.notEqual(folder, slug);
+  for (const given of [slug, folder]) {
+    const fixture = linkedRepo(t, { slug, folder });
+    const membersFor = [];
+    fixture.model = fakeClaude(envelope([met({ label: `${ID}:A1` })], GUIDE_READING));
+    assert.equal(
+      await main([given], {
+        ...fixture.deps,
+        spawn: fixture.model.spawn,
+        readMembers: (_root, found) => {
+          membersFor.push(found);
+          return [ID];
+        },
+      }),
+      0,
+      fixture.errors.join('\n'),
+    );
+    assert.deepEqual(membersFor, [slug]);
+    assert.equal(fixture.records[0].planId, slug);
+    assert.equal(fixture.records[0].tip, fixture.inCopy('rev-parse', 'HEAD').trim());
   }
 });

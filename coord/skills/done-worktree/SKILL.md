@@ -22,7 +22,9 @@ follow their own project handbook.
 2. Finish the plan and meet its acceptance criteria. Ensure the worktree is clean and
    `origin/<branch>` equals HEAD. For plans with `runRecords:`, run
    `node scripts/project/run-records.mjs archive --plan <id>` before the final push.
-   After code review, run `node scripts/coord/acceptance-check.mjs <slug>` from the worktree (plan 7531).
+   After code review, run `node scripts/coord/acceptance-check.mjs <slug>` from any checkout (plans 7531, 8307).
+   If it stops because the branch holds no change, it writes no record: commit and run it again, or land
+   without a record when the plan changes no file.
    If the plan promised a data write and its save ran but rightly changed nothing, or its own check found
    nothing so the save was rightly not needed, name the report this branch commits in the plan's
    frontmatter before landing, with the result line the project asks for (the project: `seedZeroSaveReport`,

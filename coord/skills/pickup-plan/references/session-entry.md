@@ -10,9 +10,13 @@ one line led by the state emoji because the session index reads them.
 - **Status**. Ready for land, or ⏸ PAUSED with a Resume condition. The land seals ✅ COMPLETED.
 - **Finished**. Record the time as YYYY-MM-DD HH:MM.
 - **What shipped**. Concrete bullets with commits, seed deltas, services deployed or metric changes as applicable.
-- **What's left**. If partial, say what remains and why.
-- **Carry-forward**. Numbered list of follow-ups.
+- `## What's left`. If partial, say what remains and why.
+- `## Carry-forward`. Numbered list of follow-ups. Each one carries `→ open new plan: <title>` or
+  says where it went.
 - **Files touched**. Code block of changed paths.
+
+Write `## What's left` and `## Carry-forward` as headings. A bold line such as `**Carry-forward**`
+is not a heading, and the land does not read the list under it.
 
 From MAIN publish only this session's explicit path through the coordination tool:
 

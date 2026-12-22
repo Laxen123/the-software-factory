@@ -4,8 +4,17 @@ Read this before landing a plan with unfinished items or resolving `CARRYFORWARD
 
 ## What the land reads
 
-- In the worktree's latest session entry, the land reads the first level-2 section whose heading
+- In the worktree's latest session entry, the land reads every level-2 section whose heading
   starts with “Carry-forward”, “What's left” or “Remaining”, falling back to the first deeper match.
+- Only the first section read can stop the land with a question, for a dash item with no
+  disposition. From later sections the land uses the items with a disposition, an exact repeat
+  once. Their other items are printed and counted, never asked.
+- A line marked `→ open new plan` outside those lists is printed and counted, also in the land
+  report, and files nothing. A bold line such as `**Carry-forward**` is not a heading.
+- An item with no disposition is not counted when it starts with “none” or “nothing”, or names a
+  plan number, a debt ledger or “(filed …)”.
+- A resumed close-out reads the same way. It names the follow-ups an earlier close-out already
+  filed.
 - In the plan body, it reads every matching level-2 section, including “Remaining work” and
   “Carry-forward to parent”. Both sources ignore fenced examples and stop a section at the next
   heading of the same or a higher level. Under subheadings, only items with a disposition count.
