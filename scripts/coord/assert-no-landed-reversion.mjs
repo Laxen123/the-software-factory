@@ -70,7 +70,7 @@ import { gitExec } from './child-env.mjs';
 //     data (coord.config.json's seedShardDir / seedLaneFile / derivedShardDirs /
 //     derivedGlobalFiles). A shard is re-`json.dump`ed in full by every apply, so a legitimate
 //     re-apply always removes lines another plan added — the same prototype run above flagged
-//     clinic-2126.json (-46, 29 attributed to plan 2205) for precisely that reason. Those
+//     one record shard (-46, 29 attributed to plan 2205) for precisely that reason. Those
 //     trees have their own control: the single merging queue head (plan 504; the plan-1300/1867 scoped
 //     lock was retired by plan 5398) merges one land at a time and a stale push is refused. Including them here would
 //     only manufacture the false-positive class this rule exists to end.
@@ -1601,7 +1601,7 @@ export function culpritTestEvidence(wtPath, findings, { runner } = {}) {
   // but a real one for the fallback sibling-test path) are just as safe to fold together.
   const ranByTargetKey = new Map();
   const runOnce = (targets) => {
-    const key = [...targets].sort().join(' ');
+    const key = [...targets].sort().join('\0');
     if (ranByTargetKey.has(key)) return ranByTargetKey.get(key);
     const result = runCulpritTests(wtPath, targets, { runner });
     ranByTargetKey.set(key, result);

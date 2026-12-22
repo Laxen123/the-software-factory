@@ -54,7 +54,8 @@
 // suppresses the warning with no other observable change to spec's output.
 //
 // CONTRACT WITH battery-ledger.mjs: this file's ONLY output is a stream of complete JSON lines,
-// each either `{"file":"<absolute path>","passed":<bool>,"durationMs":<n>}\n` (the file FINISHED)
+// each either `{"file":"<absolute path>","passed":<bool>,"durationMs":<n>}\n` (the file FINISHED;
+// a failed one may carry `failureLine`, see THE `failureLine` FIELD)
 // or `{"file":"<absolute path>","started":true}\n` (plan 4421: the file BEGAN) — see that module's
 // `parseLedgerEvents` for the reader half (including its truncation-safety handling of a
 // SIGKILLed run's in-flight line).
@@ -71,6 +72,19 @@
 // lines, which reads downstream as "nothing stalled": today's order. The line carries no `passed`
 // key on purpose, so every existing `passed`-keyed reader (the green merge, `events-count`, the
 // land's failure harvest) skips it without a code change.
+// THE `failureLine` FIELD (plan 8297). A failed line carries the file's first failure text, one
+// trimmed line, so nobody copies another file's text into a red list. It is the first failed
+// test's error (a suite that only reports its subtests, and a test cancelled by its parent, say
+// nothing about the cause). A file with no failed test inside takes its first stderr line that
+// names an Error. Measured 2026-12-22 on node v24.22.0, repeating plan 8297's Node 22 checks:
+//   - the inner failed test's events arrive before the file's own `test:fail`, and its
+//     `test:complete` also before the file's own `test:complete`;
+//   - a file that cannot load sends its error only as `test:stderr` (the file's own error is just
+//     "test failed"), and `data.file` there is the ARGV STRING, not the absolute path;
+//   - with several files running, `test:complete` is sent as things happen but `test:stderr` and
+//     `test:fail` wait for the file's turn in report order, so stderr can arrive AFTER the file's
+//     own `test:complete`. The verdict line is still written at once (a killed run keeps it); when
+//     the text comes later, a second failed line adds it at the file's own `test:fail`.
 // This reporter performs NO fs reads, NO key derivation, NO merge logic — it only observes the
 // live test:complete stream and yields text; node's own `--test-reporter-destination` plumbing is
 // what makes those yields land on disk incrementally (the same mechanism the pre-existing tapfile
@@ -78,22 +92,85 @@
 
 import { setMaxListeners } from 'node:events';
 import { resolve } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 
 setMaxListeners(20);
 
+// The one rule for a failure line, shared with full-suite-failed-files.mjs: the first non-empty
+// line, without colour codes, at most 200 characters (the Vitest reader's bound since plan 7153).
+export function firstFailureLine(message) {
+  const line = stripVTControlCharacters(message)
+    .split(/\r\n?|\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  return line?.slice(0, 200) ?? '';
+}
+
+// `Error: …`, `TypeError: …`, `Error [ERR_MODULE_NOT_FOUND]: …`; not a `…Warning:` line.
+const NAMES_AN_ERROR = /Error(?: \[\w+\])?:/;
+// plan 8297: these two repeat what another entry failed with, so they are never the cause.
+const NOT_A_CAUSE = new Set(['subtestsFailed', 'cancelledByParent']);
+
+function errorText(error) {
+  const cause = error?.cause;
+  const message = cause?.message ?? (typeof cause === 'string' ? cause : error?.message);
+  return typeof message === 'string' ? firstFailureLine(message) : '';
+}
+
 export default async function* batteryLedgerReporter(source) {
+  const open = new Map(); // file → { testFailed, testLine, stderrLine }, until its text is settled
+  const settled = new Set(); // files that need no more text: late stderr is ignored
+  const stateOf = (file) => {
+    if (!open.has(file)) open.set(file, { testFailed: false, testLine: '', stderrLine: '' });
+    return open.get(file);
+  };
+  const failureLineOf = (file) => {
+    const state = open.get(file);
+    return (state?.testFailed ? state.testLine : state?.stderrLine) || undefined;
+  };
+  const settle = (file) => {
+    open.delete(file);
+    settled.add(file);
+  };
+
   for await (const event of source) {
-    if (event.type !== 'test:complete' && event.type !== 'test:dequeue') continue;
-    if (event.data?.nesting !== 0) continue;
-    const { name, file, details } = event.data;
+    const data = event.data;
+    if (typeof data?.file !== 'string') continue;
+    if (event.type === 'test:stderr') {
+      const file = resolve(process.cwd(), data.file);
+      if (settled.has(file) || typeof data.message !== 'string') continue;
+      const line = data.message.split(/\r?\n/).find((text) => NAMES_AN_ERROR.test(text));
+      if (line) stateOf(file).stderrLine ||= firstFailureLine(line);
+      continue;
+    }
+    if (!['test:complete', 'test:dequeue', 'test:fail'].includes(event.type)) continue;
+    const { name, file, details } = data;
+    if (typeof name !== 'string') continue;
     // See the module header: the file-level wrapper's `name` is the exact invocation string for
     // that file, so resolving it against THIS process's own cwd reproduces node's own resolution
     // of `file` — a real subtest's human-readable `name` essentially never does.
-    if (typeof name !== 'string' || typeof file !== 'string') continue;
-    if (resolve(process.cwd(), name) !== file) continue;
+    const isFile = data.nesting === 0 && resolve(process.cwd(), name) === file;
+    if (!isFile) {
+      if (event.type !== 'test:complete' || details?.passed !== false || data.todo !== undefined) {
+        continue;
+      }
+      const state = stateOf(file);
+      state.testFailed = true;
+      if (!NOT_A_CAUSE.has(details.error?.failureType)) {
+        state.testLine ||= errorText(details.error);
+      }
+      continue;
+    }
     if (event.type === 'test:dequeue') {
       // plan 4421: the file has a slot and is starting — see the `started` LINE header above.
       yield `${JSON.stringify({ file, started: true })}\n`;
+      continue;
+    }
+    if (event.type === 'test:fail') {
+      // The file's own entry, after all of its output: add the text its verdict line lacked.
+      const failureLine = settled.has(file) ? undefined : failureLineOf(file);
+      if (failureLine) yield `${JSON.stringify({ file, passed: false, failureLine })}\n`;
+      settle(file);
       continue;
     }
     // plan 4236 T5: the file's own wall time rides along (additive — every reader keys on
@@ -101,6 +178,9 @@ export default async function* batteryLedgerReporter(source) {
     // from instead of ad-hoc logs. Absent when node reports no finite duration.
     const ms = Number(details?.duration_ms);
     const durationMs = Number.isFinite(ms) && ms >= 0 ? Math.round(ms) : undefined;
-    yield `${JSON.stringify({ file, passed: !!details?.passed, durationMs })}\n`;
+    const passed = !!details?.passed;
+    const failureLine = passed ? undefined : failureLineOf(file);
+    yield `${JSON.stringify({ file, passed, durationMs, failureLine })}\n`;
+    if (passed || failureLine) settle(file);
   }
 }

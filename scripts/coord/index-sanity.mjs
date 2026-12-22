@@ -236,7 +236,7 @@ export function checkIndexSanity(mainDir, { exec = execFileSync, statFn = statSy
   const commonDir = resolveCommonDirPath({ anchor: mainDir });
   const indexPath = join(commonDir, 'index');
   const raw = rawIndexFileCheck(indexPath, { statFn });
-  const memoKey = [mainDir, headSha, raw.state, raw.size ?? '', raw.mtimeMs ?? ''].join(' ');
+  const memoKey = [mainDir, headSha, raw.state, raw.size ?? '', raw.mtimeMs ?? ''].join('\0');
   const cached = _sanityMemo.get(memoKey);
   if (cached) return cached;
 

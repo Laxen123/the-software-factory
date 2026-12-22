@@ -415,7 +415,7 @@ export function joinAndClassify(dispatchRows, endingRows) {
     // queue-operation copy, the attachment copy). Identical result text for the same dispatch is
     // one ending delivered three times, not three endings — a genuine re-notification after a
     // resume carries different text, so dedupe on the text and keep those.
-    const key = `${e.toolUseId} ${e.result || ''}`;
+    const key = `${e.toolUseId}\0${e.result || ''}`;
     if (seenEnding.has(key)) continue;
     seenEnding.add(key);
     const list = endingsById.get(e.toolUseId) || [];

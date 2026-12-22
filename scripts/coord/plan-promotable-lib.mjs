@@ -228,11 +228,17 @@ function findFileListBlocker(basename, content, { specReview } = {}) {
       kind: 'files-list-invalid',
       detail:
         `${basename}: \`## Files this plan changes\` has invalid entries:\n` +
-        list.invalid.map((i) => `        ${i.line}  (${i.reason})`).join('\n') +
+        list.invalid
+          .map(
+            (i) =>
+              `        ${i.line}  (${i.reason})` +
+              (i.section === 'possible' ? '  [## Files this plan may change]' : ''),
+          )
+          .join('\n') +
         `\n      ${fix}`,
     };
   }
-  if (list.paths.length === 0) {
+  if (list.definite.length === 0) {
     return {
       kind: 'files-list-empty',
       detail: `${basename}: \`## Files this plan changes\` has no valid bullet. ${fix}`,

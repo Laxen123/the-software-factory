@@ -702,7 +702,7 @@ export function findingKey(file, line, summary) {
 // the output.
 export function malformedFindingPathText(value) {
   if (typeof value !== 'string') return '';
-  const flat = value.replace(/[\s -]+/g, ' ').trim();
+  const flat = value.replace(/[\s\0-]+/g, ' ').trim();
   return flat.length > 120 ? `${flat.slice(0, 117)}...` : flat;
 }
 

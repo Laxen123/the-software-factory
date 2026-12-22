@@ -82,6 +82,12 @@ park handoff (the first park has no `adoptBranch` stamp yet). Extract the dossie
 `.scratch/<id>-<gate>-dossier.html`, then show it to the operator through the render MCP or the
 Hobby handbook's local `http.server` fallback. Review the branch blob, not a worktree copy.
 
+**Ask from the live plan, never from a copy.** Right before each question, in the same turn, run
+`node scripts/plan-store-ref.mjs read <id>` and build the question from that output. Compare the `baseSha`
+it prints with the one from triage: a different value means the plan changed, so sort it into its bucket
+again (D2) first. Read the plan once more before you write the answer (D4). If `baseSha` moved while the
+operator was answering, tell them what changed, and ask again when the answer no longer fits.
+
 One `AskUserQuestion` per plan:
 
 - **Header** = the plan id.
@@ -192,6 +198,7 @@ when invoked broadly.
 | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Asking a question for an ACTION-blocked plan                           | The plan doesn't need a decision, it needs the operator to go do the named thing — a question just adds a turn with no useful answer.                    |
 | Interviewing a SPEC-blocked stub                                       | No operator answer turns a stub into a specced plan; that needs the spec-pass exit test.                                                                 |
+| Asking from a copy of the plan saved when the walk began               | Another session can rewrite the plan in between, and the operator answers a question that no longer stands (2026-12-07, plan 7302).                      |
 | Promoting a resolved-decision stub straight to `ready/`                | Skips the ready-gate (D5) — hand it to spec-pass with the decision recorded first.                                                                       |
 | Re-deriving a new triage heuristic or ranking order                    | Duplicates board-pass Phase 1's classifier/digest logic (D6) — the exact drift plan 1373 D7 was meant to close.                                          |
 | Offering "build it now" and then claiming the plan                     | The operator expects a yes to mean `ready/`; claiming moves it to `in-progress/` and cuts a worktree nobody asked for (2026-12-07, plans 7577 and 7578). |

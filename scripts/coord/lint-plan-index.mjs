@@ -124,9 +124,11 @@ export function findFileListViolations(entries) {
     if (!list.present) continue;
     const name = rel.split('/').pop();
     for (const inv of list.invalid) {
-      violations.push(`  ${name}: \`## Files this plan changes\` entry ${inv.line} ${inv.reason}.`);
+      const heading =
+        inv.section === 'possible' ? 'Files this plan may change' : 'Files this plan changes';
+      violations.push(`  ${name}: \`## ${heading}\` entry ${inv.line} ${inv.reason}.`);
     }
-    if (list.invalid.length === 0 && list.paths.length === 0) {
+    if (list.invalid.length === 0 && list.definite.length === 0) {
       violations.push(
         `  ${name}: \`## Files this plan changes\` is present but lists no file — an empty ` +
           `list would silently exempt the plan from the overlap-in-flight check.`,

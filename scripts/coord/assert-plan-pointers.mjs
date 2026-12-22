@@ -240,7 +240,7 @@ export function extractPlanClaims(text, patterns = PENDING_PATTERNS) {
       re.lastIndex = 0;
       for (const m of line.matchAll(re)) {
         const id = canonicalPlanId(m[1]);
-        const key = `${lineNo} ${id}`;
+        const key = `${lineNo}\0${id}`;
         if (seen.has(key)) continue;
         seen.add(key);
         claims.push({ line: lineNo, id, pattern: name, text: m[0].trim() });

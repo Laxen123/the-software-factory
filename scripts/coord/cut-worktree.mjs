@@ -219,6 +219,29 @@ export async function loadReplaceRules(mainDir, modulePath) {
   };
 }
 
+// The files under `folder` (relative to `root`, '' for the root itself) that no normal command
+// recreates, read from disk. Returned paths are relative to `root`, which is what the rules match
+// on. Stops once it holds `limit` of them.
+function nonRegenerablePathsUnder(root, folder, replaceRules, limit = Infinity) {
+  const offenders = [];
+  const walk = (absolute, relative) => {
+    for (const entry of readdirSync(absolute, { withFileTypes: true })) {
+      const path = relative ? `${relative}/${entry.name}` : entry.name;
+      const directory = entry.isDirectory() && !entry.isSymbolicLink();
+      // Skip whole reproducible directories and generated files, never same-named links.
+      if ((directory || entry.isFile()) && isRegenerableIgnoredPath(path, directory, replaceRules))
+        continue;
+      if (!directory && replaceRules.isDisposableCache(root, path)) continue;
+      if (path === '.git' && entry.isFile()) continue; // A removed worktree's stale gitdir pointer.
+      if (directory) walk(join(absolute, entry.name), path);
+      else offenders.push(path);
+      if (offenders.length >= limit) return;
+    }
+  };
+  walk(join(root, folder), folder);
+  return offenders;
+}
+
 // Message-length cap, not a safety bound: one offender or many causes the same refusal,
 // so the unregistered-directory walk may stop at this cap.
 const REFUSAL_PATH_DISPLAY_LIMIT = 3;
@@ -228,23 +251,7 @@ function unregisteredNonRegenerablePaths(dir, replaceRules = NO_REPLACE_RULES) {
   const root = lstatSync(dir, { throwIfNoEntry: false });
   if (!root) return [];
   if (!root.isDirectory()) return ['.']; // A root link is a leaf too, never a traversal target.
-  const offenders = [];
-  const walk = (absolute, relative = '') => {
-    for (const entry of readdirSync(absolute, { withFileTypes: true })) {
-      const path = relative ? `${relative}/${entry.name}` : entry.name;
-      const directory = entry.isDirectory() && !entry.isSymbolicLink();
-      // Skip whole reproducible directories and generated files, never same-named links.
-      if ((directory || entry.isFile()) && isRegenerableIgnoredPath(path, directory, replaceRules))
-        continue;
-      if (!directory && replaceRules.isDisposableCache(dir, path)) continue;
-      if (path === '.git' && entry.isFile()) continue; // A removed worktree's stale gitdir pointer.
-      if (directory) walk(join(absolute, entry.name), path);
-      else offenders.push(path);
-      if (offenders.length >= REFUSAL_PATH_DISPLAY_LIMIT) return;
-    }
-  };
-  walk(dir);
-  return offenders;
+  return nonRegenerablePathsUnder(dir, '', replaceRules, REFUSAL_PATH_DISPLAY_LIMIT);
 }
 
 export function branchFor(slug) {
@@ -672,7 +679,7 @@ export function cutWorktree(
             .split('\0')
             .filter((line) => line && line.slice(3) !== '.owner');
           if (dirt.length) failures.push(`${dirt.length} uncommitted/untracked file(s)`);
-          let ignored = gitWithLockRetry(entry.path, [
+          const ignored = gitWithLockRetry(entry.path, [
             'status',
             '--porcelain',
             '--ignored=traditional',
@@ -683,31 +690,16 @@ export function cutWorktree(
             .filter((line) => line.startsWith('!! '))
             .map((line) => line.slice(3))
             .filter((path) => !isRegenerableIgnoredPath(path, undefined, replaceRules))
-            .filter((path) => !replaceRules.isDisposableCache(entry.path, path));
-          // Matching mode expands unignored containers (e.g. frontend/) while leaving
-          // reproducible trees collapsed so we can skip them. Then expand remaining
-          // ignored trees into files: .scratch/ may mix the review cache and personal notes.
-          for (const [ignoredMode, untrackedMode] of [
-            ['matching', 'normal'],
-            ['traditional', 'all'],
-          ]) {
-            if (!ignored.length) break;
-            ignored = gitWithLockRetry(entry.path, [
-              '--literal-pathspecs',
-              'status',
-              '--porcelain',
-              `--ignored=${ignoredMode}`,
-              `--untracked-files=${untrackedMode}`,
-              '-z',
-              '--',
-              ...ignored,
-            ])
-              .split('\0')
-              .filter((line) => line.startsWith('!! '))
-              .map((line) => line.slice(3))
-              .filter((path) => !isRegenerableIgnoredPath(path, undefined, replaceRules))
-              .filter((path) => !replaceRules.isDisposableCache(entry.path, path));
-          }
+            .filter((path) => !replaceRules.isDisposableCache(entry.path, path))
+            // git names a folder whose whole content is ignored once, with a trailing slash. Read
+            // its files from disk: .scratch/ may mix the review cache and personal notes. Asking
+            // git again would put every folder on one command line, and Windows caps that at
+            // 32,767 characters (plan 8286). No limit here: the message counts the files.
+            .flatMap((path) =>
+              path.endsWith('/')
+                ? nonRegenerablePathsUnder(entry.path, path.slice(0, -1), replaceRules)
+                : [path],
+            );
           if (ignored.length)
             failures.push(
               `${ignored.length} ignored file(s) that are not regenerable: ${ignored.slice(0, REFUSAL_PATH_DISPLAY_LIMIT).join(', ')}${ignored.length > REFUSAL_PATH_DISPLAY_LIMIT ? ', ...' : ''}`,

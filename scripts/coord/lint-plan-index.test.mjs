@@ -262,6 +262,30 @@ test('CLI retains plan record, file list, nesting and duplicate-id validation', 
       '# Files\n\n## Files this plan changes\n\n',
       /files-this-plan-changes/,
     ],
+    [
+      'possible section without a definite one (8138)',
+      'ready/901-Coord-files.md',
+      '# Files\n\n## Files this plan may change\n\n- `scripts/example.mjs`\n',
+      /Files this plan may change.*possible-without-definite/,
+    ],
+    [
+      'annotation in the possible section (8138)',
+      'ready/901-Coord-files.md',
+      '# Files\n\n## Files this plan changes\n\n- `scripts/a.mjs`\n\n## Files this plan may change\n\n- `backend/data/page-sets/SE/item-1.json` refresh-copies only\n',
+      /Files this plan may change.*annotation-in-possible-section/,
+    ],
+    [
+      'misspelled refresh-copies annotation (8138)',
+      'ready/901-Coord-files.md',
+      '# Files\n\n## Files this plan changes\n\n- `backend/data/page-sets/SE/item-1.json` Refresh-copies only.\n',
+      /Files this plan changes.*annotation-misspelled/,
+    ],
+    [
+      'malformed possible bullet (8138)',
+      'ready/901-Coord-files.md',
+      '# Files\n\n## Files this plan changes\n\n- `scripts/a.mjs`\n\n## Files this plan may change\n\n- `scripts/*.mjs`\n',
+      /Files this plan may change.*glob/,
+    ],
     ['deep category', 'ready/infra/sub/901-Coord-deep.md', '# Deep\n', /EXACTLY one/],
     ['uppercase category', 'ready/Infra/901-Coord-case.md', '# Case\n', /lowercase/],
     ['archive category', 'archive/infra/901-Coord-old.md', '# Old\n', /stays FLAT/],
@@ -286,6 +310,11 @@ test('CLI retains plan record, file list, nesting and duplicate-id validation', 
       repo,
       'docs/superpowers/plans/ready/infra/901-Coord-valid.md',
       '# Valid\n\n## Files this plan changes\n\n- `scripts/example.mjs`\n',
+    );
+    addPlan(
+      repo,
+      'docs/superpowers/plans/ready/infra/902-Coord-valid-both.md',
+      '# Both\n\n## Files this plan changes\n\n- `scripts/example.mjs`\n- `backend/data/page-sets/SE/item-1.json` refresh-copies only\n\n## Files this plan may change\n\n- `scripts/other.mjs`\n',
     );
     addPlan(repo, 'docs/superpowers/plans/ready/9000-Coord-distinct.md');
     addPlan(repo, 'docs/superpowers/plans/archive/900-addendum-notes.md');

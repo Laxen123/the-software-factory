@@ -944,6 +944,7 @@ test('bodyRegressions: protected heading stems normalize dates and dashes, and i
     'Spec-pass verification',
     'Grill questions',
     'Files this plan changes',
+    'Files this plan may change',
     'Session decisions',
     'Operator rulings',
     'Execution notes',

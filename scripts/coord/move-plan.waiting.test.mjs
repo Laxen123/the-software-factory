@@ -418,8 +418,8 @@ test('move-plan: a move OUT of waiting-blocked/ strips the blockedBy/blockedReas
 // the judge mode under test.
 
 const JUDGE_STUB = [
-  "import { appendFileSync } from 'node:fs';",
-  "const prompt = process.argv[process.argv.indexOf('-p') + 1];",
+  "import { appendFileSync, readFileSync } from 'node:fs';",
+  "const prompt = readFileSync(0, 'utf8');",
   'if (process.env.STUB_JUDGE_LOG) appendFileSync(process.env.STUB_JUDGE_LOG, `${prompt}\\n=====\\n`);',
   "if (process.env.STUB_JUDGE_FAIL) { process.stderr.write('boom'); process.exit(3); }",
   'process.stdout.write(JSON.stringify({ result: process.env.STUB_JUDGE_REPLY, total_cost_usd: 0 }));',

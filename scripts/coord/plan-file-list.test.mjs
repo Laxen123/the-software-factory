@@ -2,7 +2,13 @@
 // plan-file-list.mjs (the one-line justification for a new test file).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { validateFileListEntry, parseFilesThisPlanChanges } from './plan-file-list.mjs';
+import {
+  validateFileListEntry,
+  parseFilesThisPlanChanges,
+  FILES_THIS_PLAN_MAY_CHANGE_HEADING,
+  FILES_THIS_PLAN_MAY_CHANGE_HEADING_RX,
+  REFRESH_COPIES_ONLY_ANNOTATION,
+} from './plan-file-list.mjs';
 
 test('validateFileListEntry: accepts files (existing or new) and deep folders', () => {
   for (const ok of [
@@ -45,16 +51,18 @@ test('validateFileListEntry: rejects shallow folders, globs, absolute, dot, tild
 });
 
 test('parseFilesThisPlanChanges: absent section', () => {
-  assert.deepEqual(parseFilesThisPlanChanges('# X\n\nprose with `scripts/a.mjs`\n'), {
+  const empty = {
     present: false,
+    definitePresent: false,
+    possiblePresent: false,
     paths: [],
     invalid: [],
-  });
-  assert.deepEqual(parseFilesThisPlanChanges(undefined), {
-    present: false,
-    paths: [],
-    invalid: [],
-  });
+    definite: [],
+    possible: [],
+    definiteEntries: [],
+  };
+  assert.deepEqual(parseFilesThisPlanChanges('# X\n\nprose with `scripts/a.mjs`\n'), empty);
+  assert.deepEqual(parseFilesThisPlanChanges(undefined), empty);
 });
 
 test('parseFilesThisPlanChanges: reads valid bullets, ignores prose, trailing text, other sections', () => {
@@ -103,7 +111,10 @@ test('parseFilesThisPlanChanges: invalid entries are reported with the bullet an
 
 test('parseFilesThisPlanChanges: present but empty section', () => {
   const r = parseFilesThisPlanChanges('## Files this plan changes\n\n(none yet)\n\n## Next\n');
-  assert.deepEqual(r, { present: true, paths: [], invalid: [] });
+  assert.deepEqual(
+    { present: r.present, paths: r.paths, invalid: r.invalid },
+    { present: true, paths: [], invalid: [] },
+  );
 });
 
 test('7263: recovers every path from the legacy 6972 bullet and diagnoses it once', () => {
@@ -130,11 +141,10 @@ test('7263: ignores duplicates, bare tokens, templates and invalid additional sp
     '- `package.json` mentions `README.md` and `backend/data/<CC>/<plan-id>.json`',
     '- `scripts/x.mjs` mentions `scripts/*.mjs` and `C:/tmp/x.mjs`',
   ].join('\n');
-  assert.deepEqual(parseFilesThisPlanChanges(body), {
-    present: true,
-    paths: ['scripts/x.mjs', 'package.json'],
-    invalid: [],
-  });
+  const parsed = parseFilesThisPlanChanges(body);
+  assert.equal(parsed.present, true);
+  assert.deepEqual(parsed.paths, ['scripts/x.mjs', 'package.json']);
+  assert.deepEqual(parsed.invalid, []);
 });
 
 test('7263: scans a repeated first entry and recovers a distinct bracketed route only once', () => {
@@ -283,7 +293,10 @@ test('parseFilesThisPlanChanges: a deeper heading inside the section is invalid,
     assert.match(x.invalid[0].reason, /sub-heading-inside-list/);
   }
   const l1 = parseFilesThisPlanChanges('## Files this plan changes\n# Top\n- `scripts/x.mjs`\n');
-  assert.deepEqual(l1, { present: true, paths: [], invalid: [] });
+  assert.deepEqual(
+    { present: l1.present, paths: l1.paths, invalid: l1.invalid },
+    { present: true, paths: [], invalid: [] },
+  );
 });
 
 test('parseFilesThisPlanChanges: marker lines carrying a backtick are invalid (R3)', () => {
@@ -366,6 +379,24 @@ test('parseFilesThisPlanChanges: a ``` snippet inside a ```` example does not en
   assert.deepEqual(r.invalid, []);
 });
 
+test('parseFilesThisPlanChanges: a fence line with text after the run does not close the fence (plan 8138 review 2)', () => {
+  const body = [
+    '## Files this plan changes',
+    '- `scripts/a.mjs`',
+    '```md',
+    '```js',
+    '- `scripts/fenced.mjs`',
+    '``` not closing',
+    '- `scripts/fenced2.mjs`',
+    '```  ',
+    '- `scripts/b.mjs`',
+    '',
+  ].join('\n');
+  const r = parseFilesThisPlanChanges(body);
+  assert.deepEqual(r.paths, ['scripts/a.mjs', 'scripts/b.mjs']);
+  assert.deepEqual(r.invalid, []);
+});
+
 test('parseFilesThisPlanChanges: a drive-letter and a bracketed route entry (R5, R6)', () => {
   const body = [
     '## Files this plan changes',
@@ -377,4 +408,261 @@ test('parseFilesThisPlanChanges: a drive-letter and a bracketed route entry (R5,
   assert.deepEqual(r.paths, ['frontend/src/app/veterinar/[city]/klinik/[record]/page.tsx']);
   assert.equal(r.invalid.length, 1);
   assert.match(r.invalid[0].reason, /drive letter/);
+});
+
+// ───────────── plan 8138: the optional `## Files this plan may change` section ─────────────
+
+const DEF = '## Files this plan changes';
+const POS = '## Files this plan may change';
+const body = (...lines) => lines.join('\n');
+
+test('8138: the possible heading constant and regex match the exact heading only', () => {
+  assert.equal(FILES_THIS_PLAN_MAY_CHANGE_HEADING, 'Files this plan may change');
+  assert.ok(FILES_THIS_PLAN_MAY_CHANGE_HEADING_RX.test(POS));
+  assert.ok(!FILES_THIS_PLAN_MAY_CHANGE_HEADING_RX.test('## Files this plan may change today'));
+  assert.equal(REFRESH_COPIES_ONLY_ANNOTATION, 'refresh-copies only');
+});
+
+test('8138: a definite-only plan keeps its old fields; definite mirrors paths, possible is empty', () => {
+  const r = parseFilesThisPlanChanges(body(DEF, '', '- `scripts/a.mjs`', '- `docs/x/y/`'));
+  assert.deepEqual(r.paths, ['scripts/a.mjs', 'docs/x/y/']);
+  assert.deepEqual(r.definite, r.paths);
+  assert.deepEqual(r.possible, []);
+  assert.equal(r.possiblePresent, false);
+  assert.deepEqual(r.invalid, []);
+  assert.deepEqual(r.definiteEntries, [
+    { path: 'scripts/a.mjs', refreshCopiesOnly: false },
+    { path: 'docs/x/y/', refreshCopiesOnly: false },
+  ]);
+});
+
+test('8138: both sections parse separately and paths is the union, definite first', () => {
+  const r = parseFilesThisPlanChanges(
+    body(
+      DEF,
+      '- `scripts/a.mjs`',
+      '',
+      POS,
+      '- `scripts/b.mjs`',
+      '- `scripts/a.mjs`',
+      '',
+      '## Next',
+    ),
+  );
+  assert.deepEqual(r.definite, ['scripts/a.mjs']);
+  assert.deepEqual(r.possible, ['scripts/b.mjs']);
+  assert.deepEqual(r.paths, ['scripts/a.mjs', 'scripts/b.mjs']);
+  assert.equal(r.present, true);
+  assert.equal(r.possiblePresent, true);
+  assert.deepEqual(r.invalid, []);
+});
+
+test('8138: definite coverage wins, exact match and parent folder', () => {
+  const r = parseFilesThisPlanChanges(
+    body(
+      DEF,
+      '- `scripts/coord/a.mjs`',
+      '- `frontend/src/lib/`',
+      '',
+      POS,
+      '- `scripts/coord/a.mjs`',
+      '- `frontend/src/lib/akut-card.ts`',
+      '- `frontend/src/lib/deep/folder/`',
+      '- `shared/src/other.ts`',
+    ),
+  );
+  assert.deepEqual(r.possible, ['shared/src/other.ts']);
+  assert.deepEqual(r.paths, ['scripts/coord/a.mjs', 'frontend/src/lib/', 'shared/src/other.ts']);
+  // a possible FOLDER does not cover a definite file: the definite stays definite
+  const r2 = parseFilesThisPlanChanges(
+    body(DEF, '- `scripts/coord/a.mjs`', '', POS, '- `scripts/coord/sub/dir/`'),
+  );
+  assert.deepEqual(r2.definite, ['scripts/coord/a.mjs']);
+  assert.deepEqual(r2.possible, ['scripts/coord/sub/dir/']);
+});
+
+test('8138: possible without definite is invalid but its paths stay in paths', () => {
+  const only = parseFilesThisPlanChanges(body(POS, '- `scripts/b.mjs`'));
+  assert.equal(only.present, true);
+  assert.equal(only.definitePresent, false);
+  assert.deepEqual(only.paths, ['scripts/b.mjs']);
+  assert.deepEqual(only.definite, []);
+  assert.equal(only.invalid.length, 1);
+  assert.match(only.invalid[0].reason, /^possible-without-definite/);
+  assert.equal(only.invalid[0].section, 'possible');
+  // an empty definite section (prose only) is the same
+  const emptyDef = parseFilesThisPlanChanges(body(DEF, '(none)', '', POS, '- `scripts/b.mjs`'));
+  assert.match(emptyDef.invalid.at(-1).reason, /^possible-without-definite/);
+  assert.deepEqual(emptyDef.paths, ['scripts/b.mjs']);
+  // a definite section with only an invalid bullet has zero valid definite paths
+  const badDef = parseFilesThisPlanChanges(body(DEF, '- `backend/`', '', POS, '- `scripts/b.mjs`'));
+  assert.ok(badDef.invalid.some((i) => /^possible-without-definite/.test(i.reason)));
+  // an empty possible section beside a valid definite is fine
+  const emptyPos = parseFilesThisPlanChanges(body(DEF, '- `scripts/a.mjs`', '', POS, '(nothing)'));
+  assert.equal(emptyPos.possiblePresent, true);
+  assert.deepEqual(emptyPos.invalid, []);
+  assert.deepEqual(emptyPos.possible, []);
+});
+
+test('8138: possible section follows the same malformed, sub-heading, duplicate and R7 rules', () => {
+  const r = parseFilesThisPlanChanges(
+    body(
+      DEF,
+      '- `scripts/a.mjs`',
+      '',
+      POS,
+      '- `scripts/b.mjs`',
+      '  - `scripts/nested.mjs`',
+      '- not a path',
+      '- `backend/`',
+      '### Sub',
+      '- `scripts/c.mjs`',
+    ),
+  );
+  assert.ok(r.invalid.every((i) => i.section === 'possible'));
+  assert.ok(r.invalid.some((i) => /not-a-top-level-bullet/.test(i.reason)));
+  assert.ok(r.invalid.some((i) => /first token is not a backticked path/.test(i.reason)));
+  assert.ok(r.invalid.some((i) => /shallower/.test(i.reason)));
+  assert.ok(r.invalid.some((i) => /sub-heading-inside-list/.test(i.reason)));
+  assert.deepEqual(r.possible, ['scripts/b.mjs', 'scripts/c.mjs']);
+  // a repeated possible heading is duplicate-section and entries still merge
+  const dup = parseFilesThisPlanChanges(
+    body(DEF, '- `scripts/a.mjs`', POS, '- `scripts/b.mjs`', '## Mid', POS, '- `scripts/c.mjs`'),
+  );
+  assert.deepEqual(dup.possible, ['scripts/b.mjs', 'scripts/c.mjs']);
+  assert.equal(dup.invalid.length, 1);
+  assert.match(dup.invalid[0].reason, /^duplicate-section/);
+  assert.equal(dup.invalid[0].section, 'possible');
+  // R7 recovery inside the possible section
+  const rec = parseFilesThisPlanChanges(
+    body(
+      DEF,
+      '- `scripts/a.mjs`',
+      POS,
+      '- `docs/runbooks/cloud-routines/` mentions `docs/runbooks/cloud-routines/x.md` and `scripts/q.mjs`',
+    ),
+  );
+  assert.deepEqual(rec.possible, ['docs/runbooks/cloud-routines/', 'scripts/q.mjs']);
+  assert.match(rec.invalid[0].reason, /^several-paths-on-one-bullet/);
+  assert.equal(rec.invalid[0].section, 'possible');
+});
+
+test('8138: a section ends at the other kind heading; fenced examples do not count', () => {
+  const r = parseFilesThisPlanChanges(
+    body(DEF, '- `scripts/a.mjs`', POS, '- `scripts/b.mjs`', DEF, '- `scripts/c.mjs`'),
+  );
+  assert.deepEqual(r.definite, ['scripts/a.mjs', 'scripts/c.mjs']);
+  assert.deepEqual(r.possible, ['scripts/b.mjs']);
+  assert.match(r.invalid[0].reason, /^duplicate-section/);
+  const fenced = parseFilesThisPlanChanges(
+    body('```md', POS, '- `scripts/b.mjs`', '```', '', DEF, '- `scripts/a.mjs`'),
+  );
+  assert.equal(fenced.possiblePresent, false);
+  assert.deepEqual(fenced.invalid, []);
+  assert.deepEqual(fenced.paths, ['scripts/a.mjs']);
+  const fencedOnly = parseFilesThisPlanChanges(body('````md', POS, '- `x/y/z.mjs`', '````'));
+  assert.equal(fencedOnly.present, false);
+});
+
+test('8138: refresh-copies only sets refreshCopiesOnly on a definite file or folder entry, exactly', () => {
+  const r = parseFilesThisPlanChanges(
+    body(
+      DEF,
+      '- `backend/data/page-sets/SE/item-1.json` refresh-copies only',
+      '- `backend/data/page-sets/SE/` refresh-copies only  ',
+      '- `backend/data/page-sets/NO/item-2.json`',
+      '- `backend/data/page-sets/NO/item-4.json` refresh-copies only, plus more',
+      '- `backend/data/page-sets/SE/item-1.json`',
+    ),
+  );
+  assert.deepEqual(r.definiteEntries, [
+    { path: 'backend/data/page-sets/SE/item-1.json', refreshCopiesOnly: true },
+    { path: 'backend/data/page-sets/SE/', refreshCopiesOnly: true },
+    { path: 'backend/data/page-sets/NO/item-2.json', refreshCopiesOnly: false },
+    { path: 'backend/data/page-sets/NO/item-4.json', refreshCopiesOnly: false },
+    { path: 'backend/data/page-sets/SE/item-1.json', refreshCopiesOnly: false },
+  ]);
+  // entries are not deduplicated, `definite` is
+  assert.equal(new Set(r.definite).size, r.definite.length);
+  assert.deepEqual(r.invalid, []);
+});
+
+test('8138: a near-miss spelling of the annotation is invalid, never silently unannotated', () => {
+  const misspelled = [
+    'refresh copies only',
+    'Refresh-copies only',
+    'refresh-copies-only',
+    'refresh-copies only.',
+    'refresh_copies only',
+    ': refresh-copies only',
+  ];
+  const r = parseFilesThisPlanChanges(
+    body(
+      DEF,
+      ...misspelled.map((text, i) => `- \`backend/data/page-sets/SE/item-${i}.json\` ${text}`),
+      '- `backend/data/page-sets/SE/item-90.json` refresh-copies only, plus more',
+      POS,
+      '- `backend/data/page-sets/SE/item-91.json` Refresh copies only',
+    ),
+  );
+  assert.equal(r.invalid.length, misspelled.length + 1);
+  for (const entry of r.invalid) {
+    assert.match(entry.reason, /^annotation-misspelled/);
+    assert.ok(entry.reason.includes('`refresh-copies only`'), entry.reason);
+  }
+  assert.equal(r.invalid.at(-1).section, 'possible');
+  assert.deepEqual(
+    r.definiteEntries.map((e) => e.refreshCopiesOnly),
+    [...misspelled.map(() => false), false],
+  );
+});
+
+test('8138: the annotation in the possible section is invalid, grants nothing, and the path stays', () => {
+  const r = parseFilesThisPlanChanges(
+    body(
+      DEF,
+      '- `scripts/a.mjs`',
+      POS,
+      '- `backend/data/page-sets/SE/item-9.json` refresh-copies only',
+    ),
+  );
+  assert.equal(r.invalid.length, 1);
+  assert.match(r.invalid[0].reason, /^annotation-in-possible-section/);
+  assert.equal(r.invalid[0].section, 'possible');
+  assert.deepEqual(r.possible, ['backend/data/page-sets/SE/item-9.json']);
+  assert.deepEqual(r.definiteEntries, [{ path: 'scripts/a.mjs', refreshCopiesOnly: false }]);
+});
+
+test('8138: plan 8135 shape, six possible implementation files and two definite tests', () => {
+  const six = [
+    'shared/src/search-card-item.ts',
+    'shared/src/search-card-price-rows.ts',
+    'frontend/src/lib/item-card/card-price.ts',
+    'frontend/src/lib/item-card/right-chip.ts',
+    'frontend/src/lib/city-stats.ts',
+    'frontend/src/lib/akut-card.ts',
+  ];
+  const tests = [
+    'frontend/src/lib/__tests__/search-card-price-rows.parity.test.ts',
+    'backend/tests/seed-pricelist-rescrape-dedup-sanity.test.ts',
+  ];
+  const r = parseFilesThisPlanChanges(
+    body(
+      DEF,
+      '',
+      ...tests.map((p) => `- \`${p}\``),
+      '',
+      POS,
+      '',
+      ...six.map((p) => `- \`${p}\``),
+      '',
+      '## Spec-pass verdict',
+    ),
+  );
+  assert.deepEqual(r.definite, tests);
+  assert.deepEqual(r.possible, six);
+  assert.deepEqual(r.paths, [...tests, ...six]);
+  assert.equal(r.definiteEntries.length, 2);
+  assert.ok(r.definiteEntries.every((e) => !e.refreshCopiesOnly));
+  assert.deepEqual(r.invalid, []);
 });

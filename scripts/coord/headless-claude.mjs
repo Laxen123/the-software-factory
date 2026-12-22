@@ -40,9 +40,10 @@ export function buildClaudeArgs(prompt, { extraArgs = [], advisor: advisorOverri
 // plan 6032: the arguments of a NO-TOOL one-shot call (a judge reads text and answers; it needs no
 // tool, no permission bypass, no advisor, no MCP server, no skill and no saved session). The
 // system prompt replaces the default one, which keeps the call short and the judge's framing its
-// own.
-export function buildNoToolArgs(prompt, { systemPrompt, model } = {}) {
-  const args = ['-p', prompt, '--output-format', 'json', '--tools', ''];
+// own. The prompt is not here: it goes in on stdin, because Windows caps a command line at 32,767
+// characters and a judge may read more than that (plan 8286).
+export function buildNoToolArgs({ systemPrompt, model } = {}) {
+  const args = ['-p', '--output-format', 'json', '--tools', ''];
   args.push('--no-session-persistence', ...WORKER_ISOLATION_ARGS);
   if (model) args.push('--model', model);
   if (systemPrompt) args.push('--system-prompt', systemPrompt);
@@ -61,13 +62,14 @@ export function runNoToolClaudeSync(
   prompt,
   { systemPrompt, model, timeoutMs, command = 'claude', env, cwd } = {},
 ) {
-  const args = buildNoToolArgs(prompt, { systemPrompt, model });
+  const args = buildNoToolArgs({ systemPrompt, model });
   const isScript = /\.(mjs|cjs|js)$/i.test(command);
   const bin = isScript ? process.execPath : command;
   const argv = isScript ? [command, ...args] : args;
   let r;
   try {
     r = spawnSync(bin, argv, {
+      input: prompt,
       encoding: 'utf8',
       env: env ?? cleanClaudeEnv(),
       cwd,
@@ -80,7 +82,10 @@ export function runNoToolClaudeSync(
   } catch (e) {
     return { ok: false, error: `spawn failed: ${e.message}` };
   }
-  if (r.error) {
+  // A child that exits before it has read the whole prompt leaves an EPIPE error NEXT TO its exit
+  // code, and the code with the child's own text is the answer (plan 8286). With no exit code the
+  // error is all there is: a failed spawn, a timeout, too much output.
+  if (r.error && r.status === null) {
     const why = r.error.code === 'ETIMEDOUT' ? `timed out after ${timeoutMs}ms` : r.error.message;
     return { ok: false, error: why };
   }

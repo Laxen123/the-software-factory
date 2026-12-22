@@ -472,6 +472,77 @@ test('EMPIRICAL: three simultaneous --test-reporter pairs (spec+tap+ledger) neve
   }
 });
 
+// plan 8297: the failed line carries the file's first failure text. Read the raw lines, since
+// parseLedgerEvents drops the field.
+const failureLines = (out) => {
+  const found = {};
+  for (const event of parseTruncationSafeJsonLines(out)) {
+    if (event.failureLine === undefined) continue;
+    assert.equal(event.passed, false, JSON.stringify(event));
+    found[event.file.split(/[\\/]/).pop()] ??= event.failureLine;
+  }
+  return found;
+};
+
+function writeSource(dir, name, ...lines) {
+  writeFileSync(join(dir, name), lines.join('\n') + '\n');
+}
+
+test('EMPIRICAL: a failed line carries the first failure text of a failed test, and of a file that cannot load', () => {
+  const dir = fixtureDir('battery-ledger-empirical-text-');
+  try {
+    const head = "import { test, describe, before } from 'node:test';";
+    // Runs first and stays slow, so node holds back the other files' output: their `test:stderr`
+    // then arrives after their own `test:complete`.
+    writeSlowFile(dir, '0slow.test.mjs', 1500);
+    writeSource(
+      dir,
+      'assert.test.mjs',
+      head,
+      "console.error('Error: a logged line beside a failed test');",
+      "describe('g', () => { test('t', () => { throw new TypeError('  inner boom\\nsecond'); }); });",
+      "test('later', () => { throw new Error('later boom'); });",
+    );
+    writeSource(
+      dir,
+      'hook.test.mjs',
+      head,
+      "describe('g', () => { before(() => { throw new Error('hook boom'); }); test('x', () => {}); });",
+    );
+    writeSource(dir, 'load.test.mjs', "import './missing-module.mjs';");
+    writeSource(dir, 'silent.test.mjs', "console.error('no reason given');", 'process.exit(3);');
+    writeSource(
+      dir,
+      'warns.test.mjs',
+      head,
+      "console.error('Error: only a warning');",
+      "test('ok', () => {});",
+    );
+    writeSource(dir, 'long.test.mjs', `throw new RangeError('${'x'.repeat(300)}');`);
+    const files = ['0slow', 'assert', 'hook', 'load', 'long', 'silent', 'warns'];
+    const { out } = runReporterOnly(
+      dir,
+      files.map((name) => `${name}.test.mjs`),
+    );
+    const found = failureLines(out);
+    assert.deepEqual(Object.keys(found).sort(), [
+      'assert.test.mjs',
+      'hook.test.mjs',
+      'load.test.mjs',
+      'long.test.mjs',
+    ]);
+    assert.equal(found['assert.test.mjs'], 'inner boom');
+    assert.equal(found['hook.test.mjs'], 'hook boom');
+    assert.match(found['load.test.mjs'], /^Error \[ERR_MODULE_NOT_FOUND\]: Cannot find module /);
+    assert.equal(found['long.test.mjs'], `RangeError: ${'x'.repeat(188)}`);
+    const { passed, failed } = parseLedgerEvents(out);
+    assert.equal(passed.size, 2);
+    assert.equal(failed.size, 5);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ── defaultNonTtyReporter: the version→reporter mapping ───────────────────────────────────────
 // Relocated here from done-worktree-lib.test.mjs by plan 3962 Decision 5, alongside
 // defaultNonTtyReporter() itself. The AGREEMENT with node's real behaviour is pinned

@@ -8,6 +8,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { blockedByText } from './blocked-by-lib.mjs';
+import { GIT_MAXBUFFER } from './child-env.mjs';
 import { movePlanInProcess } from './move-plan.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 import { readFrontmatterScalar } from './build-index-lib.mjs';
@@ -148,14 +149,14 @@ export function validateRecord(record, { plan, gate, items }) {
 function defaultRun(file, args, options) {
   return spawnSync(file, args, options);
 }
-function runtime(root, run) {
+export function runtime(root, run) {
   function command(file, args, options = {}) {
     if (typeof file !== 'string' || !Array.isArray(args) || args.some((a) => typeof a !== 'string'))
       fail('INVALID_ARGV', 'expected file and string args');
     const result = run(file, args, {
       cwd: root,
       encoding: 'utf8',
-      maxBuffer: 32 * 1024 * 1024,
+      maxBuffer: GIT_MAXBUFFER,
       timeout: 600000,
       ...options,
     });

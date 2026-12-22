@@ -5,7 +5,8 @@
 // template and only ever deletes remote-tracking refs, surfacing local heads.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, cpSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -320,4 +321,88 @@ test('repair: healthy findings-empty input is a no-op (no git children spawned)'
   const { healed, surfaced } = repairCorruption(commonDir, [], { _exec });
   assert.equal(healed.length + surfaced.length, 0);
   assert.equal(_exec.calls.length, 0);
+});
+
+// Plan 8138 review: a copy-refresh registration left from an earlier config must not outlive it.
+// The registrar reads the config of the checkout it sits in, so each case runs a COPY of the
+// coord scripts inside a throwaway repo whose coord.config.json is the case's config.
+const CR_COMMAND = 'node scripts/coord/copy-refresh-merge-driver.mjs %O %A %B %P';
+function runRegistrarWith(copyRefresh, seedDrivers) {
+  const root = mkdtempSync(join(tmpdir(), 'gmh-emd-'));
+  const here = dirname(fileURLToPath(import.meta.url));
+  cpSync(here, join(root, 'scripts', 'coord'), {
+    recursive: true,
+    filter: (src) => !src.endsWith('.test.mjs'),
+  });
+  writeFileSync(join(root, 'coord.config.json'), JSON.stringify({ land: { copyRefresh } }));
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  git('init', '-q');
+  for (const [name, command] of seedDrivers) git('config', `merge.${name}.driver`, command);
+  execFileSync('node', [join(root, 'scripts', 'coord', 'ensure-merge-drivers.mjs')], {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: 'pipe',
+  });
+  return (name) => {
+    try {
+      return git('config', '--local', `merge.${name}.driver`);
+    } catch {
+      return null;
+    }
+  };
+}
+
+test('ensure-merge-drivers: no copy-refresh spec unsets a stale copy-refresh registration, never another driver', () => {
+  const read = runRegistrarWith(null, [
+    ['page-set-copy-refresh', CR_COMMAND],
+    ['other-name', CR_COMMAND],
+    ['custom-driver', 'node scripts/other.mjs %O %A %B'],
+  ]);
+  assert.equal(read('page-set-copy-refresh'), null);
+  assert.equal(read('other-name'), null);
+  assert.equal(read('custom-driver'), 'node scripts/other.mjs %O %A %B');
+  assert.match(read('wiki-updated') ?? '', /wiki-updated-merge-driver/);
+});
+
+test('ensure-merge-drivers: a stale key with several values never stops later stale keys going (plan 8138 review 2)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'gmh-multi-'));
+  const here = dirname(fileURLToPath(import.meta.url));
+  cpSync(here, join(root, 'scripts', 'coord'), {
+    recursive: true,
+    filter: (src) => !src.endsWith('.test.mjs'),
+  });
+  writeFileSync(join(root, 'coord.config.json'), JSON.stringify({ land: { copyRefresh: null } }));
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('config', '--add', 'merge.aaa-stale.driver', CR_COMMAND);
+  git('config', '--add', 'merge.aaa-stale.driver', CR_COMMAND);
+  git('config', 'merge.zzz-stale.driver', CR_COMMAND);
+  execFileSync('node', [join(root, 'scripts', 'coord', 'ensure-merge-drivers.mjs')], {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: 'pipe',
+  });
+  let left = '';
+  try {
+    left = git('config', '--local', '--get-regexp', '^merge\\.(aaa|zzz)-stale\\.driver$');
+  } catch {
+    /* exit 1: no key matches, which is the wanted state */
+  }
+  assert.equal(left, '');
+});
+
+test('ensure-merge-drivers: a renamed copy-refresh driver drops the old name and keeps the new one', () => {
+  const read = runRegistrarWith(
+    {
+      driver: 'renamed-copy-refresh',
+      pathPattern: '^data/(?<country>[A-Z]{2})/(?<id>item-[0-9]+)\\.json$',
+      identity: { country: 'country', id: 'itemId' },
+      rows: 'pages',
+      rowKey: 'url',
+      evidence: ['textSha256', 'renderedAt'],
+    },
+    [['page-set-copy-refresh', CR_COMMAND]],
+  );
+  assert.equal(read('page-set-copy-refresh'), null);
+  assert.equal(read('renamed-copy-refresh'), CR_COMMAND);
 });

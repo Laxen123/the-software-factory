@@ -3,9 +3,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, copyFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, cpSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const driver = fileURLToPath(new URL('./render-store-meta-merge-driver.mjs', import.meta.url));
@@ -230,17 +230,12 @@ test('merge-tree uses the registered driver for last_seen-only branch difference
     git('config', 'user.name', 'Fixture');
     git('config', 'user.email', 'fixture@example.test');
     // Exercise the prepare registration entrypoint, including its compatibility shim.
+    // The whole folder, not a list of names: a new import once broke the list (plan 8317).
     const scripts = join(root, 'scripts', 'coord');
-    mkdirSync(scripts, { recursive: true });
-    for (const name of [
-      'ensure-wiki-merge-driver.mjs',
-      'ensure-merge-drivers.mjs',
-      'render-store-meta-merge-driver.mjs',
-      'render-store-timestamp.mjs',
-      'render-store-sightings.mjs',
-    ]) {
-      copyFileSync(fileURLToPath(new URL(name, import.meta.url)), join(scripts, name));
-    }
+    cpSync(dirname(driver), scripts, {
+      recursive: true,
+      filter: (src) => !src.endsWith('.test.mjs'),
+    });
     for (let i = 0; i < 2; i++)
       execFileSync(process.execPath, [join(scripts, 'ensure-wiki-merge-driver.mjs')], {
         cwd: root,

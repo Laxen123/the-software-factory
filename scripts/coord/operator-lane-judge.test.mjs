@@ -262,8 +262,8 @@ test('judgeRunnerFromEnv: off mode or the none seam builds no runner', () => {
 });
 
 test('buildNoToolArgs: a no-tool one-shot with the system prompt and model, never a permission bypass', () => {
-  const args = buildNoToolArgs('q', { systemPrompt: 'sys', model: 'sonnet' });
-  assert.deepEqual(args.slice(0, 6), ['-p', 'q', '--output-format', 'json', '--tools', '']);
+  const args = buildNoToolArgs({ systemPrompt: 'sys', model: 'sonnet' });
+  assert.deepEqual(args.slice(0, 5), ['-p', '--output-format', 'json', '--tools', '']);
   assert.ok(args.includes('--no-session-persistence'));
   assert.deepEqual(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2), [
     '--model',
@@ -320,6 +320,38 @@ test('runNoToolClaudeSync: reads the envelope; a non-zero exit, a timeout or jun
       timeoutMs: 2000,
     });
     assert.equal(missing.ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runNoToolClaudeSync (plan 8286): the prompt travels on stdin, and a child that never reads it keeps its own error', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'headless-claude-stdin-'));
+  try {
+    const echo = join(dir, 'echo.mjs');
+    writeFileSync(
+      echo,
+      "import { readFileSync } from 'node:fs';\n" +
+        "const result = JSON.stringify({ stdin: readFileSync(0, 'utf8'), argv: process.argv.slice(2) });\n" +
+        'process.stdout.write(JSON.stringify({ result }));\n',
+    );
+    const prompt = 'long prompt '.repeat(4000).slice(0, 40000);
+    const r = runNoToolClaudeSync(prompt, { command: echo, timeoutMs: 20000 });
+    assert.equal(r.ok, true, r.error);
+    const seen = JSON.parse(r.text);
+    assert.equal(seen.stdin, prompt);
+    assert.ok(!seen.argv.some((arg) => arg.includes('long prompt')));
+
+    const refused = join(dir, 'refused.mjs');
+    writeFileSync(
+      refused,
+      'process.stdout.write(JSON.stringify({ is_error: true, result: "Failed to authenticate" }));\n' +
+        'process.exit(1);\n',
+    );
+    assert.equal(
+      runNoToolClaudeSync('x'.repeat(1_000_000), { command: refused, timeoutMs: 20000 }).error,
+      'exit 1: Failed to authenticate',
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

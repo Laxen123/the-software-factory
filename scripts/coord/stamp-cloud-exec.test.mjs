@@ -15,10 +15,12 @@ import {
   stripCloudExecReason,
   findClaudeDirReference,
   assertNoBrowserDowngrade,
+  assertBrowserEnvForLiveCheck,
   buildCloudExecAxis,
   VALID_CLOUD_ENV,
   upsertCloudReposBanner,
 } from './stamp-cloud-exec.mjs';
+import { registerLiveCheckPaths } from './reviewable-paths.mjs';
 import { parseCloudRepos, VALID_CLOUD_REPOS, CLOUD_REPOS } from './cloud-repos-lib.mjs';
 import { parseDrainMeta } from './queue-drain.mjs';
 import { DEFAULT_BODY, makeIsolatedRepo } from '../test-helpers/stamp-cloud-exec-test-helpers.mjs';
@@ -1009,4 +1011,27 @@ test('6197 review 2: a false restamp without --rubric prints a NOTE naming the k
   buildCloudExecAxis('false', { reason: '#3: a key', rubric: '3' }).axis.preflight(stamped);
   buildCloudExecAxis('false', { reason: '#3: a key' }).axis.preflight(DEFAULT_BODY);
   assert.equal(warn.mock.callCount(), 1);
+});
+
+// ───────────── plan 8138: a possible UI file still needs a browser-capable environment ─────────────
+
+test('8138: assertBrowserEnvForLiveCheck reads the full union, a possible UI file selects a live check', () => {
+  // The project registers which paths select a recipe; stand one in for the frontend source tree.
+  registerLiveCheckPaths((path) => path.startsWith('frontend/src/'));
+  const definiteOnly =
+    '---\ncloudEnv: trusted\n---\n\n## Files this plan changes\n\n- `scripts/coord/a.mjs`\n';
+  assert.doesNotThrow(() => assertBrowserEnvForLiveCheck(definiteOnly, undefined, '/repo'));
+  const possibleUi =
+    definiteOnly + '\n## Files this plan may change\n\n- `frontend/src/lib/akut-card.ts`\n';
+  assert.throws(
+    () => assertBrowserEnvForLiveCheck(possibleUi, undefined, '/repo'),
+    (e) => e.fatal === true && /frontend\/src\/lib\/akut-card\.ts/.test(e.message),
+  );
+  assert.throws(() => assertBrowserEnvForLiveCheck(possibleUi, 'trusted', '/repo'), /live check/);
+  assert.doesNotThrow(() => assertBrowserEnvForLiveCheck(possibleUi, 'webkit', '/repo'));
+  assert.doesNotThrow(() => assertBrowserEnvForLiveCheck(possibleUi, 'browser', '/repo'));
+  // a possible-only body (invalid on its own) still counts every path, the safe direction
+  const possibleOnly =
+    '---\ncloudEnv: trusted\n---\n\n## Files this plan may change\n\n- `frontend/src/lib/akut-card.ts`\n';
+  assert.throws(() => assertBrowserEnvForLiveCheck(possibleOnly, undefined, '/repo'), /live check/);
 });

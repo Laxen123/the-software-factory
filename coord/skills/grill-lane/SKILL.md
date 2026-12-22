@@ -78,6 +78,14 @@ them, narrowed to the items the check could not settle). A plan body saying a qu
 operator "whatever the search returns" does not override this: run the check anyway. Misfire: plan
 4609's record-2016 website question was put to the operator, and a two-minute CVR lookup then settled it.
 
+**Before you settle a question because an earlier ruling seems to cover it, test your answer on the
+ruling's own words.** Take each case the question names and write down what your answer does there. If it
+gives any of them the result the ruling rejected, ask the operator. A question a helper parks after a
+ruling in the same sitting is asked too, unless a ruling answers it word for word. A consequence you
+mentioned to the operator beside another question is not a ruling on that consequence. Misfire: plan 7119
+(2026-11-30), where the operator had ruled that a horse price called wrong must not hide the dog and cat
+prices, and the session's own answer to a parked question about a fee hid them.
+
 Since plan 6032 every park carries an `## Operator-lane judge` stamp: read it first. An item the judge read
 as `session` is the first candidate for the re-route above (to `## Session decisions`, with the judge's pick
 as the starting option); an item it read as `operator` still gets this check. Detail:
@@ -90,7 +98,7 @@ decision digest uses. Don't invent a second ordering.
 
 For each plan (after D0's re-check has cleared any mistagged questions):
 
-1. **Read the body in full**, not just the `## Grill questions` section. The questions were written
+1. **Read the body in full**, not just the `## Grill questions` section, with `node scripts/plan-store-ref.mjs read <id>` in the turn you ask its first question, never from a copy made when the walk began. The questions were written
    at park time with full context loaded; you need enough of that context back to conduct the
    interview and to recognise a question that has since dissolved (see D5).
 2. **Run the interview with the `grilling` skill** — one question at a time, each carrying your

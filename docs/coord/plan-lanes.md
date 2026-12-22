@@ -375,6 +375,28 @@ Four further questions ride the same pass:
   a bullet that names several (a child of a folder declared on that bullet is covered by the folder).
   The stamp and lint report such a bullet as malformed and ask for one backticked path per bullet,
   with code symbols and examples in plain prose.
+  **Possible paths and the copy-refresh annotation (plan 8138).** A plan may also carry an
+  optional `## Files this plan may change` section for files it will touch only if an
+  investigation says so. It follows every rule above and needs a nonempty definite list beside
+  it; a path covered by a definite entry (the same file, or a definite folder above it) is
+  dropped from it. Only the overlap decision tells the two apart. The overlap-in-flight check
+  reads the definite paths only, so a possible path never defers the plan. Dispatch, the cloud
+  capability check, acceptance and every file search read both sections (`paths` is their
+  union). The executor promotes a possible path to the definite section through `edit-plan`
+  before it edits that file, never after. If two investigations converge on one file, the second
+  land may still need a merge: the plan was allowed to start, not promised a clean land.
+  A definite bullet may end with the exact suffix `refresh-copies only` after its closing
+  backtick. It marks a file the plan only refreshes copied evidence in. It counts on a definite
+  entry (a file or a folder) and nowhere else: in the possible section it is invalid and grants
+  nothing. The drain skips the wait on such a file only when the project configures a
+  copy-refresh file set (`land.copyRefresh`; null means no file set and no skip), every
+  covering definite declaration carries the suffix, the merge driver is registered, and each
+  live branch's change from its merge base to its tip is proved to be copy-only evidence on
+  existing rows. Every other case keeps the wait and stays a whole-file conflict at land:
+  mixed or unknown intent, a missing driver, an added or deleted file, an unreadable blob, a
+  failed measurement, or any change beyond the evidence fields. Two branches that refresh
+  different rows merge; two that write competing values for one row conflict. The project's
+  runbook names its file set.
 - **`seedFields:`** (plan 6902). An optional frontmatter key on a plan that writes data shards: the top-level record field names it writes, for example `[fees, visitFee, homeVisitCharges]` or `[websiteUrl]`. The spec pass reads them from the plan's writer, never guesses. With it, the overlap-in-flight check lets the plan run beside another shard-writing plan whose fields share none of its fields or groups (`coord.config.json` `seedShardFields`; `docs/runbooks/cloud-drain-autonomy.md`). Without it, today's wait applies. The lint warns on an unknown field name and never blocks.
 
 **Shapes that up-tier regardless of how mechanical they read**, because their failure mode is a

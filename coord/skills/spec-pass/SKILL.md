@@ -56,8 +56,8 @@ Other sessions unable to dispatch Opus xhigh take one stub inline under their ru
 Plan: <id> <basename>. Verify against origin/master <sha>.
 Lock: run=<the run acquire printed, also after an exit 4 for a plan in reacquired or rollbackFailed; the single word unlocked instead of run=<…> only for a plan the run holds no lock on after an exit 4 and that is absent from taken, reacquired, rollbackFailed, lost, heldByOthers and deferred>
 Its relatives, and what to check against each: <id: relation, what to check> ...
-Read coord/skills/spec-pass/references/helper.md in full, then: verify the claims against the repo, challenge
-the framing, write the acceptance lines, apply the exit test, and, for a plan that names an epic, the Epic check; write the corrected body with its
+Read coord/skills/spec-pass/references/helper.md in full, then: verify the claims against the repo, open the
+committed text of every operator decision the plan cites and compare its reach with the plan's, challenge the framing, write the acceptance lines, apply the exit test, and, for a plan that names an epic, the Epic check; write the corrected body with its
 `## Spec-pass verdict` section through edit-plan.mjs (the body stays `stage: stub`; the main session stamps).
 
 Return, and then stop:

@@ -1275,6 +1275,58 @@ test('plan 5870: replaces spent checkouts with ignored build, review and test ar
   }
 });
 
+// Windows caps one command line at 32,767 characters (CreateProcessW); git's own trace shows what
+// each call was given, so the limit is checked on every platform.
+test('plan 8286: a spent checkout with 700 ignored cache folders is replaced with no long git call', () => {
+  const LIMIT = 32767;
+  const s = makeHeartbeatCheckout(false);
+  const trace = join(s.root, 'git-trace.jsonl');
+  const before = process.env.GIT_TRACE2_EVENT;
+  try {
+    writeFileSync(join(s.wt, '.gitignore'), 'cache-*/\n');
+    s.g(s.wt, 'add', '.gitignore');
+    s.g(s.wt, 'commit', '-qm', 'ignore cache folders');
+    s.g(s.wt, 'push', 'origin', 'HEAD:master');
+    const folders = Array.from(
+      { length: 700 },
+      (_, i) => `cache-${String(i).padStart(4, '0')}-${'x'.repeat(50)}`,
+    );
+    assert.ok(folders.join(' ').length > LIMIT);
+    for (const folder of folders) {
+      mkdirSync(join(s.wt, folder, '__pycache__'), { recursive: true });
+      writeFileSync(join(s.wt, folder, '__pycache__/x.pyc'), '');
+    }
+    const personal = join(s.wt, folders[699], 'notes.txt');
+    writeFileSync(personal, 'personal\n');
+    assert.throws(
+      () => cutWorktree(s.A, s.slug, s.options),
+      (e) =>
+        e.message.includes(`1 ignored file(s) that are not regenerable: ${folders[699]}/notes.txt`),
+    );
+    unlinkSync(personal);
+
+    process.env.GIT_TRACE2_EVENT = trace;
+    cutWorktree(s.A, s.slug, s.options);
+    const starts = readFileSync(trace, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.event === 'start');
+    assert.ok(
+      starts.some(({ argv }) => argv.includes('--ignored=traditional')),
+      'the trace covers the spent check',
+    );
+    const longest = Math.max(...starts.map(({ argv }) => argv.join(' ').length));
+    assert.ok(longest <= LIMIT, `a git call took ${longest} characters`);
+    assert.equal(s.g(s.target, 'rev-parse', 'HEAD'), s.g(s.A, 'rev-parse', 'origin/master'));
+    assert.equal(existsSync(join(s.target, folders[0])), false);
+  } finally {
+    if (before === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = before;
+    s.cleanup();
+  }
+});
+
 test('plan 5958: project paths refuse with no injected rules; generic entries still allow it', () => {
   const s = makeHeartbeatCheckout(false);
   try {

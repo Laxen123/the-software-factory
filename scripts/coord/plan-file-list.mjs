@@ -35,11 +35,29 @@
 //      under its full prefix across bullets. Only a folder on the same bullet covers examples
 //      beginning with its last segment plus `/`.
 // A second section with the same heading is invalid (its entries are still merged).
+// Plan 8138: the optional `## Files this plan may change` section (possible edits) is scanned by
+// the SAME section scanner. Definite coverage wins: a possible path equal to, or under a definite
+// folder of, a definite entry is dropped from `possible`. `paths` stays the union (definite then
+// possible) so dispatch, cloud checks and acceptance keep counting every path. Using the possible
+// section without a nonempty definite section is `invalid` (possible-without-definite). The
+// suffix `refresh-copies only` after a definite bullet's first backtick sets refreshCopiesOnly;
+// on a possible bullet it is `invalid` and grants nothing. This parser never knows which paths
+// are page sets.
 
 import { HEADING_LEVEL_RX } from './build-index-lib.mjs';
 
 export const FILES_THIS_PLAN_CHANGES_HEADING = 'Files this plan changes';
 export const FILES_THIS_PLAN_CHANGES_HEADING_RX = /^##[ \t]+Files this plan changes[ \t\r]*$/i;
+// Plan 8138: the optional second section. Paths the plan MAY change (possible edits). It follows
+// the same rules as the definite section (R1-R7) and needs a nonempty definite section beside it.
+export const FILES_THIS_PLAN_MAY_CHANGE_HEADING = 'Files this plan may change';
+export const FILES_THIS_PLAN_MAY_CHANGE_HEADING_RX =
+  /^##[ \t]+Files this plan may change[ \t\r]*$/i;
+// The one annotation a definite bullet may carry after its closing backtick (plan 8138).
+export const REFRESH_COPIES_ONLY_ANNOTATION = 'refresh-copies only';
+
+// Lowercase with every non-alphanumeric dropped: the shape a near-miss annotation spelling shares.
+const squashAnnotation = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
 
 const MIN_FOLDER_SEGMENTS = 3;
 const FORBIDDEN_CHARS_RX = /[*?{}]/;
@@ -51,6 +69,8 @@ const LIST_MARKER_RX = new RegExp(`^[ \\t]*(?:[-*+${BULLET_GLYPH}]|\\d+[.)])[ \\
 // A fence opener: 3+ backticks or tildes (CommonMark). It closes only on the same character
 // repeated at least as many times, so a ``` snippet inside a ```` example does not close it.
 const FENCE_OPEN_RX = /^[ \t]{0,3}(`{3,}|~{3,})/;
+// A closing fence carries only trailing whitespace after the run (CommonMark); an opener may carry an info string.
+const FENCE_CLOSE_REST_RX = /^[ \t]{0,3}(?:`+|~+)[ \t]*$/;
 
 /**
  * Validate ONE list entry (the text between the backticks). Returns a reason string when it is
@@ -76,23 +96,12 @@ export function validateFileListEntry(entry) {
   return null;
 }
 
-/**
- * Parse a plan body's `## Files this plan changes` section(s).
- *
- * Returns `{ present, paths, invalid }`:
- *   - `present`: the heading exists (fence-aware), even when the list under it is empty;
- *   - `paths`: the valid declarations and recovered paths, in order, de-duplicated and merged
- *     across sections. Declared folders keep their trailing `/` and cover extra child spans;
- *   - `invalid`: `[{ line, reason }]` for each malformed bullet, including bullets with several
- *     concrete paths (`line` is the bullet text as written), each other list-marker line
- *     (`not-a-top-level-bullet`), each deeper heading inside the section
- *     (`sub-heading-inside-list`), and a second or later section heading (`duplicate-section`).
- * A section runs from its heading to the NEXT level-1/2 heading, or EOF; fenced blocks are
- * skipped. Prose lines are ignored (see R1-R7 in the header). An absent body / section yields
- * `{ present: false, paths: [], invalid: [] }`. Pure.
- */
-export function parseFilesThisPlanChanges(body) {
+// One scan of a body for ONE section kind. `headingRx` picks the section; `section` labels invalid
+// entries from the possible section. Returns { sections, paths, entries, invalid }.
+function scanSection(body, headingRx, { possible = false } = {}) {
   const lines = String(body ?? '').split('\n');
+  const entries = []; // one per valid bullet's first path (not deduplicated)
+  const tag = (inv) => (possible ? { ...inv, section: 'possible' } : inv);
   const paths = [];
   const seen = new Set();
   const invalid = [];
@@ -103,7 +112,12 @@ export function parseFilesThisPlanChanges(body) {
     const line = rawLine.replace(/\r$/, '');
     const fenceRun = FENCE_OPEN_RX.exec(line)?.[1] ?? null;
     if (fence) {
-      if (fenceRun && fenceRun[0] === fence[0] && fenceRun.length >= fence.length) fence = null;
+      const closes =
+        fenceRun &&
+        fenceRun[0] === fence[0] &&
+        fenceRun.length >= fence.length &&
+        FENCE_CLOSE_REST_RX.test(line);
+      if (closes) fence = null;
       continue;
     }
     if (fenceRun) {
@@ -111,43 +125,69 @@ export function parseFilesThisPlanChanges(body) {
       continue;
     }
     if (HEADING_LEVEL_RX.test(line) || /^#{1,6}[ \t]*$/.test(line)) {
-      if (FILES_THIS_PLAN_CHANGES_HEADING_RX.test(line)) {
+      if (headingRx.test(line)) {
         inSection = true;
         sections += 1;
         if (sections > 1) {
-          invalid.push({ line: line.trim(), reason: 'duplicate-section (keep ONE list)' });
+          invalid.push(tag({ line: line.trim(), reason: 'duplicate-section (keep ONE list)' }));
         }
       } else if (LEVEL_1_2_HEADING_RX.test(line)) {
         inSection = false;
       } else if (inSection) {
-        invalid.push({
-          line: line.trim(),
-          reason: 'sub-heading-inside-list (remove it; one flat list)',
-        });
+        invalid.push(
+          tag({
+            line: line.trim(),
+            reason: 'sub-heading-inside-list (remove it; one flat list)',
+          }),
+        );
       }
       continue;
     }
     if (!inSection) continue;
     if (!/^[-*][ \t]/.test(line)) {
       if (LIST_MARKER_RX.test(line)) {
-        invalid.push({
-          line: line.trim(),
-          reason: 'not-a-top-level-bullet (use a column-zero "- `path`" bullet)',
-        });
+        invalid.push(
+          tag({
+            line: line.trim(),
+            reason: 'not-a-top-level-bullet (use a column-zero "- `path`" bullet)',
+          }),
+        );
       }
       continue; // prose is ignored
     }
     const m = /^[-*][ \t]+`([^`]*)`/.exec(line);
     if (!m) {
-      invalid.push({ line: line.trim(), reason: 'first token is not a backticked path' });
+      invalid.push(tag({ line: line.trim(), reason: 'first token is not a backticked path' }));
       continue;
     }
     const reason = validateFileListEntry(m[1]);
     if (reason) {
-      invalid.push({ line: line.trim(), reason });
+      invalid.push(tag({ line: line.trim(), reason }));
       continue;
     }
     const first = m[1];
+    const trailing = line.slice(m[0].length).trim();
+    const annotated = trailing === REFRESH_COPIES_ONLY_ANNOTATION;
+    if (
+      !annotated &&
+      squashAnnotation(trailing) === squashAnnotation(REFRESH_COPIES_ONLY_ANNOTATION)
+    ) {
+      invalid.push(
+        tag({
+          line: line.trim(),
+          reason: `annotation-misspelled (the text after the path reads as the annotation but is not exactly \`${REFRESH_COPIES_ONLY_ANNOTATION}\`; write it exactly or remove it)`,
+        }),
+      );
+    }
+    if (annotated && possible) {
+      invalid.push(
+        tag({
+          line: line.trim(),
+          reason: `annotation-in-possible-section (\`${REFRESH_COPIES_ONLY_ANNOTATION}\` is only valid on a definite entry and grants nothing here)`,
+        }),
+      );
+    }
+    entries.push({ path: first, refreshCopiesOnly: annotated && !possible });
     const extraPaths = new Set();
     for (const [, entry] of line.slice(m[0].length).matchAll(/`([^`]*)`/g)) {
       if (
@@ -181,11 +221,66 @@ export function parseFilesThisPlanChanges(body) {
     }
     if (extraPaths.size) {
       const extras = [...extraPaths].map((path) => `\`${path}\``).join(', ');
-      invalid.push({
-        line: line.trim(),
-        reason: `several-paths-on-one-bullet (one backticked path per bullet; declare each extra write on its own "- \`path\`" bullet and put examples in plain prose: ${extras})`,
-      });
+      invalid.push(
+        tag({
+          line: line.trim(),
+          reason: `several-paths-on-one-bullet (one backticked path per bullet; declare each extra write on its own "- \`path\`" bullet and put examples in plain prose: ${extras})`,
+        }),
+      );
     }
   }
-  return { present: sections > 0, paths, invalid };
+  return { sections, paths, entries, invalid };
+}
+
+/**
+ * Parse a plan body's `## Files this plan changes` (definite) and optional
+ * `## Files this plan may change` (possible) sections.
+ *
+ * Returns `{ present, paths, invalid, definitePresent, possiblePresent, definite, possible,
+ * definiteEntries }`:
+ *   - `present`: either heading exists (fence-aware), even when its list is empty;
+ *   - `paths`: the deduplicated union of `definite` then `possible` (every path anyone may touch);
+ *   - `invalid`: `[{ line, reason }]` for each malformed bullet, including bullets with several
+ *     concrete paths (`line` is the bullet text as written), each other list-marker line
+ *     (`not-a-top-level-bullet`), each deeper heading inside a section
+ *     (`sub-heading-inside-list`), and a second or later section heading (`duplicate-section`).
+ *     Entries from the possible section carry `section: 'possible'`. Plan 8138 adds
+ *     `possible-without-definite` and `annotation-in-possible-section`;
+ *   - `definite`: valid definite declarations and recovered paths, in order, deduplicated;
+ *   - `possible`: the same for the possible section, minus every path covered by a definite
+ *     entry (exact match or a definite folder prefix);
+ *   - `definiteEntries`: `[{ path, refreshCopiesOnly }]`, ONE per valid definite bullet's first
+ *     path, NOT deduplicated, so a consumer can require every covering declaration to agree.
+ * A section runs from its heading to the NEXT level-1/2 heading, or EOF; fenced blocks are
+ * skipped. Prose lines are ignored (see R1-R7 in the header). An absent body / section yields
+ * `{ present: false, paths: [], invalid: [], ... }`. Pure.
+ */
+export function parseFilesThisPlanChanges(body) {
+  const def = scanSection(body, FILES_THIS_PLAN_CHANGES_HEADING_RX);
+  const pos = scanSection(body, FILES_THIS_PLAN_MAY_CHANGE_HEADING_RX, { possible: true });
+  const definiteFolders = def.paths.filter((p) => p.endsWith('/'));
+  const defSet = new Set(def.paths);
+  const possible = pos.paths.filter(
+    (p) => !defSet.has(p) && !definiteFolders.some((folder) => p.startsWith(folder)),
+  );
+  const invalid = [...def.invalid, ...pos.invalid];
+  const possiblePresent = pos.sections > 0;
+  if (possiblePresent && def.paths.length === 0) {
+    invalid.push({
+      line: `## ${FILES_THIS_PLAN_MAY_CHANGE_HEADING}`,
+      reason:
+        'possible-without-definite (the possible section needs a nonempty `## Files this plan changes` section beside it)',
+      section: 'possible',
+    });
+  }
+  return {
+    present: def.sections > 0 || possiblePresent,
+    definitePresent: def.sections > 0,
+    possiblePresent,
+    paths: [...new Set([...def.paths, ...possible])],
+    invalid,
+    definite: def.paths,
+    possible,
+    definiteEntries: def.entries,
+  };
 }

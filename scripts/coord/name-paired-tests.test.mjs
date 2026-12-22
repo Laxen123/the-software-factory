@@ -3,7 +3,7 @@
 // (plan 5282).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
 const mkdtempSync = trackedMkdtempSync();
@@ -945,5 +945,27 @@ test('an empty or whole-repo exclude entry fails config load', () => {
       /exclude entries must be paths below the repo root/,
       `exclude ${JSON.stringify(bad)}`,
     );
+  }
+});
+
+test("THIS repo's pushTests block runs the wall predicate pin test when the shared wall table is pushed, and nothing else (plan 8135)", (t) => {
+  const repoRoot = repoRootFrom(import.meta.dirname);
+  // Plan 8122 added a row to this table and nothing ran the predicate's version pin until the
+  // daily full suite (plan 8135): the table feeds `_render_integrity._CHALLENGE_PAGE_RE`.
+  const WALLS = 'backend/data/price-pipeline/render-walls.json'; // project-word-ok: this repo's real shared wall table; the test pins this repo's own pushTests block and skips only in a checkout without the table
+  const PIN = 'backend/scripts/price-pipeline/test_render_store_read.py'; // project-word-ok: this repo's real wall predicate pin test
+  if (!existsSync(join(repoRoot, WALLS))) {
+    t.skip('this checkout has no shared wall table');
+    return;
+  }
+  // Where the table exists, a missing or empty pushTests block is a failure, never a skip: the
+  // pin test would silently stop running on a table change (plan 8135 review wgh6ml / eb0531).
+  const config = loadPushTestsConfig(repoRoot);
+  assert.ok(config.suites.length > 0, 'coord.config.json configures no pushTests suites');
+  const sel = pairedTestsFor([WALLS], { suites: config.suites, repoRoot });
+  assert.deepEqual(sel['pytest-backend-scripts'], [PIN]);
+  for (const [suite, files] of Object.entries(sel)) {
+    if (suite === 'pytest-backend-scripts') continue;
+    assert.deepEqual(files, [], `suite ${suite} selects nothing for the wall table`);
   }
 });

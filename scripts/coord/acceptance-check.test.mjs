@@ -221,6 +221,34 @@ test('A6: docs-only committed diff gets a runner record keyed over all paths', a
   assert.match(call.prompt, /\+Updated guide/);
 });
 
+test('8138: a path under the possible section counts as planned, so only truly unlisted paths are unplanned', async (t) => {
+  const possible = '## Files this plan may change\n\n- `docs/maybe/notes.md` Possibly edited.';
+  const files = {
+    'docs/guides/current/guide.md': 'Updated guide\n',
+    'docs/maybe/notes.md': 'Possible edit\n',
+    'docs/stray/other.md': 'Never listed\n',
+  };
+  const fixture = repo(t, files, { plan: `${PLAN}\n\n${PLAN_FILES}\n\n${possible}` });
+  const reading = (path) => ({ path, reading: 'Adds an unlisted document.' });
+  const model = fakeClaude(envelope([met()], [reading('docs/stray/other.md')]));
+  assert.equal(
+    await main([SLUG], { ...fixture.deps, spawn: model.spawn }),
+    0,
+    fixture.errors.join('\n'),
+  );
+  assert.match(model.calls[0].prompt, /Unplanned paths: \["docs\/stray\/other.md"\]/);
+  // control: without the possible section the possible file is unplanned too
+  const control = repo(t, files, { plan: `${PLAN}\n\n${PLAN_FILES}` });
+  const controlModel = fakeClaude(
+    envelope([met()], [reading('docs/maybe/notes.md'), reading('docs/stray/other.md')]),
+  );
+  assert.equal(await main([SLUG], { ...control.deps, spawn: controlModel.spawn }), 0);
+  assert.match(
+    controlModel.calls[0].prompt,
+    /Unplanned paths: \["docs\/maybe\/notes.md","docs\/stray\/other.md"\]/,
+  );
+});
+
 test('names and counts shards, includes committed reports and computes uncovered paths', async (t) => {
   const report = 'output/reports/proof.md';
   const fixture = repo(

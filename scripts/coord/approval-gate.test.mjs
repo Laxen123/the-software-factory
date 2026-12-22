@@ -6,7 +6,14 @@ import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeIsolatedRepo, runTool } from '../test-helpers/isolated-plan-repo.mjs';
-import { main, parseGates, payloadSha256, sha256, validateRecord } from './approval-gate.mjs';
+import {
+  main,
+  parseGates,
+  payloadSha256,
+  runtime,
+  sha256,
+  validateRecord,
+} from './approval-gate.mjs';
 import { approvalGateParkLine } from './plan-record.mjs';
 import { readPlanStamps } from './read-plan-stamps.mjs';
 // front-door-ok: the plan prescribes the plan-store import fixture route used by plan-store-ref.test.mjs.
@@ -1365,4 +1372,11 @@ test("a cloud drain's claude/drain-<id> checkout is the plan's own branch", asyn
   const status = await invoke(repo, ['status', '1000']);
   assert.equal(status.code, 0, status.output);
   assert.equal(status.output, `probe: approved; branch: ${DRAIN}`);
+});
+
+test('runtime command (plan 8286): a 40 MB answer passes', () => {
+  const size = 40 * 1024 * 1024;
+  const { command } = runtime(dirname(fileURLToPath(import.meta.url)), spawnSync);
+  const big = `process.stdout.write('x'.repeat(${size}))`;
+  assert.equal(command(process.execPath, ['-e', big]).length, size);
 });

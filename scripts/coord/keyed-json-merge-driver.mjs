@@ -19,32 +19,18 @@
 // markers around the two sides' own bytes and exits 1, so the person settling it sees both
 // sides of every entry. Git's line merge is never used for the markers: it can conflict on one
 // region while a keyed conflict elsewhere merged line by line with no marker (plan 7197 review).
-import { readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
+import {
+  canonical,
+  decodeStrict,
+  isObject as object,
+  parse,
+  readInputs,
+  same,
+  writeConflict,
+} from './json-merge-driver-io.mjs';
 
 const ABSENT = Symbol('absent');
-const object = (value) =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) && !JSON.isRawJSON(value);
-
-// Equality on parsed JSON: object key order is ignored, number text is not (1 and 1.0 differ).
-function same(a, b) {
-  if (a === b) return true;
-  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
-  if (JSON.isRawJSON(a) || JSON.isRawJSON(b))
-    return JSON.isRawJSON(a) && JSON.isRawJSON(b) && a.rawJSON === b.rawJSON;
-  if (Array.isArray(a) || Array.isArray(b))
-    return (
-      Array.isArray(a) &&
-      Array.isArray(b) &&
-      a.length === b.length &&
-      a.every((item, i) => same(item, b[i]))
-    );
-  const keys = Object.keys(a);
-  return (
-    keys.length === Object.keys(b).length &&
-    keys.every((key) => Object.hasOwn(b, key) && same(a[key], b[key]))
-  );
-}
-
 // Three-way merge of one value; ABSENT stands for "not there".
 function mergeValue(base, ours, theirs, what) {
   if (same(ours, theirs)) return ours;
@@ -65,11 +51,6 @@ function compareCodePoints(a, b) {
     if (cp !== cq) return cp < cq ? -1 : 1;
   }
 }
-
-const parse = (text) =>
-  JSON.parse(text, (key, value, ctx) =>
-    typeof value === 'number' ? JSON.rawJSON(ctx.source) : value,
-  );
 
 // The entries of one side as an ordered Map of key -> entry.
 function entriesOf(container, idField) {
@@ -129,7 +110,7 @@ function mergeTexts(texts, containerKey, idField) {
     if (value !== ABSENT) merged.push([key, value]);
   }
   const container = idField ? merged.map(([, value]) => value) : Object.fromEntries(merged);
-  if (whole) return `${JSON.stringify(container, null, 2)}\n`;
+  if (whole) return canonical(container);
 
   // The other top-level keys: base order first, then keys new on either side by name.
   const [baseDoc, oursDoc, theirsDoc] = docs;
@@ -148,49 +129,20 @@ function mergeTexts(texts, containerKey, idField) {
     const value = mergeValue(get(baseDoc), get(oursDoc), get(theirsDoc), `top-level key ${key}`);
     if (value !== ABSENT) result[key] = value;
   }
-  return `${JSON.stringify(result, null, 2)}\n`;
+  return canonical(result);
 }
-
-// A file's bytes, or an empty buffer with the error kept when it cannot be read.
-function readBytes(path, errors) {
-  try {
-    return readFileSync(path);
-  } catch (error) {
-    errors.push(error);
-    return Buffer.alloc(0);
-  }
-}
-
-const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
 
 function main() {
   const [basePath, oursPath, theirsPath, containerKey, idField] = process.argv.slice(2);
-  const errors = [];
-  const bytes = [basePath, oursPath, theirsPath].map((path) => readBytes(path, errors));
+  const { bytes, errors } = readInputs([basePath, oursPath, theirsPath]);
   try {
     if (errors.length) throw errors[0];
-    const texts = bytes.map((buffer) => strictUtf8.decode(buffer));
+    const texts = bytes.map((buffer) => decodeStrict(buffer));
     const output = mergeTexts(texts, containerKey, idField);
     if (output !== texts[1]) writeFileSync(oursPath, output);
   } catch (error) {
     console.error(`keyed-json-merge-driver: ${error?.message ?? error}`);
-    const newline = Buffer.from('\n');
-    const side = (buffer) =>
-      buffer.length && buffer.at(-1) !== 0x0a ? Buffer.concat([buffer, newline]) : buffer;
-    try {
-      writeFileSync(
-        oursPath,
-        Buffer.concat([
-          Buffer.from('<<<<<<< ours\n'),
-          side(bytes[1]),
-          Buffer.from('=======\n'),
-          side(bytes[2]),
-          Buffer.from('>>>>>>> theirs\n'),
-        ]),
-      );
-    } catch (writeError) {
-      console.error(`keyed-json-merge-driver: could not write markers (${writeError.message})`);
-    }
+    writeConflict(oursPath, bytes, 'keyed-json-merge-driver');
     process.exitCode = 1;
   }
 }

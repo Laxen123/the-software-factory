@@ -135,7 +135,7 @@ import {
   collectPlanStampsAtRef,
   collectPlanStampsFromIo,
 } from './read-plan-stamps.mjs';
-import { originExecutedPlanIds } from './queue-drain.mjs';
+import { originExecutedPlanIds, overlapBlockerLine } from './queue-drain.mjs';
 import { resolveMain } from './coord-git.mjs';
 import { EPIC_NONE, epicKeyProblem, readPlanRecord } from './plan-record.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
@@ -584,8 +584,15 @@ export function buildBoard({
           const glyph = viaTrain ? '🚃' : '⛔';
           const label = viaTrain ? 'via-train' : code;
           const key = `${glyph}\0${label}\0${reason}`;
-          if (!footnotes.has(key)) footnotes.set(key, { glyph, label, reason, ids: [] });
-          footnotes.get(key).ids.push(id);
+          // plan 8138: an overlap row that carries its structured blockers is explained one line
+          // per blocking plan below the table, never grouped by its first reason; an older input
+          // without them keeps the grouped legacy footnote.
+          if (code === 'overlap-in-flight' && Array.isArray(e.overlap) && e.overlap.length > 0) {
+            // explained per blocking plan after the table
+          } else {
+            if (!footnotes.has(key)) footnotes.set(key, { glyph, label, reason, ids: [] });
+            footnotes.get(key).ids.push(id);
+          }
         }
         rows.push({
           id,
@@ -641,6 +648,10 @@ export function buildBoard({
           // slug rather than a boolean so the cell/footnote could name the train later without
           // re-deriving it, and so a debugging reader can see WHICH train made the row takeable.
           viaTrain,
+          overlap:
+            code === 'overlap-in-flight' && Array.isArray(e.overlap) && e.overlap.length > 0
+              ? e.overlap
+              : null,
         });
       }
     }
@@ -871,6 +882,12 @@ export function renderReadyBoard(board) {
   // "take the whole train via `claim-plan.mjs batch`" instruction an operator needs to act on it.
   for (const { glyph, label, reason, ids } of footnotes.values()) {
     out.push(`${glyph} ${label} (${ids.join(', ')}) — ${reason}`);
+  }
+  // plan 8138: one line per (waiting plan, blocking plan), in board row order then blocking plan id
+  for (const r of rows) {
+    if (!r.overlap) continue;
+    const blockers = [...r.overlap].sort((a, b) => Number(a.planId) - Number(b.planId));
+    for (const b of blockers) out.push(`⛔ overlap-in-flight (${r.id}) — ${overlapBlockerLine(b)}`);
   }
   if (rows.some((r) => r.fullEnv)) {
     out.push('(full) = needs a Full-egress runner. Every live drain routine is one — not a block.');

@@ -183,6 +183,15 @@ const DEFAULT_LAND = Object.freeze({
   // two plans editing the same doc is no reason to run them one after the other) is not a
   // coordination file. CORE default EMPTY.
   overlapIgnorePaths: Object.freeze([]),
+  // overlapDataRoots[] (plan 8138): repo-relative directory prefixes (each ends in `/`) whose files
+  // the drain's overlap explanation counts as `data` rather than `code`, ON TOP of the seed,
+  // derived and job-output paths. Explanation only: it never changes which plans are blocked.
+  // CORE default EMPTY.
+  overlapDataRoots: Object.freeze([]),
+  // copyRefresh (plan 8138): null = no copy-refresh merge driver and no overlap exemption. Shape
+  // { driver, pathPattern, identity: { country, id }, rows, rowKey, evidence: [a, b] }
+  // is validated by normalizeCopyRefresh below; the project's nouns live only in its config.
+  copyRefresh: null,
   worktreeMemoryReclaimScript: null,
   buildCommand: null,
 });
@@ -887,6 +896,74 @@ function normalizeOperatorLaneJudge(value) {
 // mis-read table would merge facts that are tied.
 export const SEED_SHARD_BOOKKEEPING_MERGES = Object.freeze(['entries', 'subkeys', 'latest']);
 const SEED_FIELD_RX = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// land.copyRefresh (plan 8138): null, or the spec of a JSON file family whose concurrent branches
+// may each refresh only two evidence fields of its rows. Strict: any malformed value throws.
+const COPY_REFRESH_KEYS = ['driver', 'pathPattern', 'identity', 'rows', 'rowKey', 'evidence'];
+function normalizeCopyRefresh(value) {
+  if (value === null || value === undefined) return null;
+  const fail = (why) => {
+    throw new Error(`coord-config: land.copyRefresh ${why}`);
+  };
+  if (typeof value !== 'object' || Array.isArray(value)) fail('must be null or an object');
+  for (const key of Object.keys(value)) {
+    if (!COPY_REFRESH_KEYS.includes(key)) fail(`has an unknown key "${key}"`);
+  }
+  const text = (key) => {
+    const v = value[key];
+    if (typeof v !== 'string' || !v.trim() || v !== v.trim()) {
+      fail(`.${key} must be a non-empty string without surrounding whitespace`);
+    }
+    return v;
+  };
+  const driver = text('driver');
+  if (!/^[a-z0-9-]+$/.test(driver)) fail('.driver must match [a-z0-9-]+');
+  const pathPattern = text('pathPattern');
+  if (!pathPattern.startsWith('^') || !pathPattern.endsWith('$')) {
+    fail('.pathPattern must start with ^ and end with $');
+  }
+  try {
+    new RegExp(pathPattern);
+  } catch (e) {
+    fail(`.pathPattern does not compile (${e.message})`);
+  }
+  for (const name of ['country', 'id']) {
+    if (!pathPattern.includes(`(?<${name}>`))
+      fail(`.pathPattern must have a named group "${name}"`);
+  }
+  const identity = value.identity;
+  if (!identity || typeof identity !== 'object' || Array.isArray(identity)) {
+    fail('.identity must be an object { country, id }');
+  }
+  for (const key of Object.keys(identity)) {
+    if (key !== 'country' && key !== 'id') fail(`.identity has an unknown key "${key}"`);
+  }
+  for (const key of ['country', 'id']) {
+    if (typeof identity[key] !== 'string' || !identity[key].trim()) {
+      fail(`.identity.${key} must be a non-empty string`);
+    }
+  }
+  const rows = text('rows');
+  const rowKey = text('rowKey');
+  const evidence = value.evidence;
+  if (
+    !Array.isArray(evidence) ||
+    evidence.length !== 2 ||
+    evidence.some((f) => typeof f !== 'string' || !f.trim()) ||
+    evidence[0] === evidence[1]
+  ) {
+    fail('.evidence must be two different non-empty field names');
+  }
+  if (evidence.includes(rowKey)) fail('.evidence must not include the rowKey field');
+  return {
+    driver,
+    pathPattern,
+    identity: { country: identity.country, id: identity.id },
+    rows,
+    rowKey,
+    evidence: [...evidence],
+  };
+}
+
 export function normalizeSeedShardFields(value) {
   if (value == null) return null;
   const fail = (why) => {
@@ -1058,6 +1135,8 @@ function normalizeLand(raw) {
     specReviewGatedFields,
     coordinationOnlyPathPrefixes,
     overlapIgnorePaths,
+    overlapDataRoots,
+    copyRefresh,
     worktreeMemoryReclaimScript,
     buildCommand,
   } = merged;
@@ -1137,6 +1216,24 @@ function normalizeLand(raw) {
     }
     seenIgnores.add(p);
   }
+  if (!Array.isArray(overlapDataRoots)) {
+    throw new Error('coord-config: land.overlapDataRoots must be an array of directory prefixes');
+  }
+  const seenDataRoots = new Set();
+  for (const p of overlapDataRoots) {
+    if (typeof p !== 'string' || !p.trim()) {
+      throw new Error('coord-config: land.overlapDataRoots has an empty/non-string entry');
+    }
+    if (p.includes('*') || p.startsWith('/') || p.startsWith('./') || !p.endsWith('/')) {
+      throw new Error(
+        `coord-config: land.overlapDataRoots entry "${p}" must be a repo-relative directory prefix ending in "/" with no "*", leading "/" or "./"`,
+      );
+    }
+    if (seenDataRoots.has(p)) {
+      throw new Error(`coord-config: land.overlapDataRoots lists "${p}" more than once`);
+    }
+    seenDataRoots.add(p);
+  }
   if (
     worktreeMemoryReclaimScript !== null &&
     (typeof worktreeMemoryReclaimScript !== 'string' || !worktreeMemoryReclaimScript.trim())
@@ -1186,6 +1283,8 @@ function normalizeLand(raw) {
     specReviewGatedFields: [...specReviewGatedFields],
     coordinationOnlyPathPrefixes: [...coordinationOnlyPathPrefixes],
     overlapIgnorePaths: [...overlapIgnorePaths],
+    overlapDataRoots: [...overlapDataRoots],
+    copyRefresh: normalizeCopyRefresh(copyRefresh),
     worktreeMemoryReclaimScript,
     buildCommand:
       buildCommand === null

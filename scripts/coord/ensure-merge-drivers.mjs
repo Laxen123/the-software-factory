@@ -2,7 +2,8 @@
 // scripts/coord/ensure-merge-drivers.mjs (plans 1528 A2, 5594 S5, 5604, 7197)
 // Idempotently register the wiki-updated, render-store-meta, render-store-superseded,
 // render-store-current (plan 6236), render-store-refusals, render-store-remote-shot,
-// manual-edit-causes and manual-edit-open-lines (plan 7197) merge drivers for THIS repo. Merge
+// manual-edit-causes and manual-edit-open-lines (plan 7197) merge drivers for THIS repo, plus the
+// copy-refresh driver (plan 8138) named by `land.copyRefresh` in coord.config.json, only when set. Merge
 // drivers aren't versionable (git ignores a committed .gitattributes driver without a
 // matching config entry, and config never travels with a clone), so registration rides
 // the existing setup path: package.json `prepare` (husky) runs this on every
@@ -17,7 +18,9 @@
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
-import { join, isAbsolute, resolve } from 'node:path';
+import { dirname, join, isAbsolute, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadCoordConfig } from './coord-config.mjs';
 
 const DRIVERS = [
   ['wiki-updated', 'node scripts/coord/wiki-updated-merge-driver.mjs %O %A %B'],
@@ -42,6 +45,12 @@ const DRIVERS = [
   ['manual-edit-causes', 'node scripts/coord/keyed-json-merge-driver.mjs %O %A %B causes'],
   ['manual-edit-open-lines', 'node scripts/coord/keyed-json-merge-driver.mjs %O %A %B . id'],
 ];
+// The row the git-config template mirrors (a parity test reads it); registered under the
+// `land.copyRefresh.driver` name when that is configured, with this command.
+const COPY_REFRESH_ROW = [
+  'page-set-copy-refresh',
+  'node scripts/coord/copy-refresh-merge-driver.mjs %O %A %B %P',
+];
 const ATTR_LINE = 'wiki/**/*.md merge=wiki-updated';
 
 // coord-git-repo-selector-waiver: operates on the CURRENT checkout (git-common-dir of the invoking cwd); the ambient repo is the intended target
@@ -56,7 +65,46 @@ try {
   // One driver whose key cannot be written (a held config lock, a key with several values)
   // never stops the drivers after it from being registered (plan 7197 review).
   const failed = [];
-  for (const [name, command] of DRIVERS) {
+  const drivers = [...DRIVERS];
+  // Plan 8138: the copy-refresh driver exists only when the project configures it. A config that
+  // cannot load leaves the other drivers registering exactly as before.
+  try {
+    const spec = loadCoordConfig(resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')).land
+      .copyRefresh;
+    if (spec) drivers.push([spec.driver, COPY_REFRESH_ROW[1]]);
+    // A registration left from an earlier config (the spec since removed or renamed) would still
+    // be selected by the tracked attributes and then fail with no spec; drop it. Only a key whose
+    // value is exactly the copy-refresh command goes; every other driver is left alone.
+    let registered = '';
+    try {
+      registered = git(['config', '--local', '--get-regexp', '^merge\\..*\\.driver$']);
+    } catch {
+      /* no merge drivers registered: nothing to drop */
+    }
+    const keep = spec ? `merge.${spec.driver}.driver` : null;
+    const stale = new Set();
+    for (const line of registered.split('\n')) {
+      const sep = line.indexOf(' ');
+      if (sep >= 0 && line.slice(sep + 1) === COPY_REFRESH_ROW[1] && line.slice(0, sep) !== keep) {
+        stale.add(line.slice(0, sep));
+      }
+    }
+    // One key per try: a key that cannot be unset (a held lock) never stops the keys after it.
+    for (const key of stale) {
+      try {
+        git(['config', '--local', '--unset-all', key]);
+      } catch (e) {
+        failed.push(
+          `${key} (stale copy-refresh key not removed; ${e.message?.split('\n')[0] ?? e})`,
+        );
+      }
+    }
+  } catch (e) {
+    console.error(
+      `ensure-merge-drivers: copy-refresh driver not registered (${e.message?.split('\n')[0] ?? e})`,
+    );
+  }
+  for (const [name, command] of drivers) {
     let current = null;
     try {
       // The same scope the write below goes to (the shared .git/config), so a driver set only
@@ -83,7 +131,7 @@ try {
     writeFileSync(attrPath, `${existing}${sep}${ATTR_LINE}\n`);
   }
   console.log(
-    'ensure-merge-drivers: wiki-updated, render-store-meta, render-store-superseded, render-store-current, render-store-refusals, render-store-remote-shot, manual-edit-causes and manual-edit-open-lines merge drivers registered (shared .git config, plans 1528/5594/5604/6236/7197)' +
+    'ensure-merge-drivers: wiki-updated, render-store-meta, render-store-superseded, render-store-current, render-store-refusals, render-store-remote-shot, manual-edit-causes and manual-edit-open-lines merge drivers (plus the configured copy-refresh driver, plan 8138) registered (shared .git config, plans 1528/5594/5604/6236/7197)' +
       (failed.length ? `, except the ${failed.length} named above` : ''),
   );
 } catch (e) {

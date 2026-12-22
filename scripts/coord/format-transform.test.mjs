@@ -262,7 +262,7 @@ test('a land with more changed paths than one Windows command line can carry for
     const shaOf = new Map(
       s
         .g(s.main, ['ls-tree', '-r', '-z', tree])
-        .split(' ')
+        .split('\0')
         .filter(Boolean)
         .map((r) => [r.slice(r.indexOf('	') + 1), r.split(' ')[2].split('	')[0]]),
     );

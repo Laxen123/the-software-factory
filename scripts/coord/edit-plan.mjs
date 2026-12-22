@@ -660,7 +660,7 @@ function protectedSections(content) {
       continue;
     }
     const stem =
-      /^(Execution notes|Grill questions|Files this plan changes|Session decisions|Operator rulings?|Inherited premises)\b/.exec(
+      /^(Execution notes|Grill questions|Files this plan changes|Files this plan may change|Session decisions|Operator rulings?|Inherited premises)\b/.exec(
         text,
       );
     if (stem) count(stem[1] === 'Operator ruling' ? 'Operator rulings' : stem[1]);

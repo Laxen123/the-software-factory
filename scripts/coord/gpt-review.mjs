@@ -1909,11 +1909,9 @@ export function findClaudeMdFiles(repoRoot, files) {
 // One `claude -p` call for the data-grounding hybrid arm: spawn via
 // spawnWithTreeKill (same tree-kill parity as runCodex — a subprocess timeout
 // can wedge if a grandchild holds the pipe, so tree-kill is not optional here
-// either), the prompt as a positional arg (this repo's established `claude -p`
-// convention — see a project-side classifier / backend/scripts/
-// closure-sweep/interpret-lib.mjs — not stdin; scope-block prompts stay well
-// under the Windows command-line length limit since they carry file lists +a
-// short summary, never the full diff text). Read-only posture: `--allowedTools`
+// either), the prompt on stdin like runCodex's (plan 8286: a scope block names
+// every changed file, so a wide diff took the prompt past the 32,767 characters
+// Windows allows one command line). Read-only posture: `--allowedTools`
 // is narrowed to Read/Grep/Glob plus the specific read-only `git` subcommands a
 // historical (`--end-ref`) replay needs (`git show <ref>:<path>` etc.), and
 // `--disallowedTools` explicitly blocks the write-capable built-ins
@@ -1995,10 +1993,9 @@ export function claudeArmSpawnEnv(env) {
 /** The argv of one Haiku-arm `claude -p` call (pure; plan 6585 pulled it out of runClaudeArm so a
  *  test can pin the whole list). The two worker flags sit right after the hooks pair and before
  *  any variadic tool list, so no flag is read as a tool name. */
-export function claudeArmArgs({ model, effort, prompt, repoRoot, maxTurns }) {
+export function claudeArmArgs({ model, effort, repoRoot, maxTurns }) {
   return [
     '-p',
-    prompt,
     '--model',
     model,
     '--effort',
@@ -2064,13 +2061,13 @@ export async function runClaudeArm({
     return { error: `scratch dir: ${e.message}`, wallS: 0 };
   }
   try {
-    const args = claudeArmArgs({ model, effort, prompt, repoRoot, maxTurns });
+    const args = claudeArmArgs({ model, effort, repoRoot, maxTurns });
     let child;
     try {
       child = spawnWithTreeKill(claudeBin, args, {
         cwd: scratchDir,
         env: claudeArmSpawnEnv(env ?? process.env),
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
     } catch (e) {
@@ -2102,6 +2099,10 @@ export async function runClaudeArm({
       stderr += d;
       probe?.bump();
     });
+    // As in runCodex: a child that exits without reading its prompt raises an async EPIPE here,
+    // and with no listener that would end the whole run; waitForExit reports the failure.
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(prompt);
     const { code, error } = await waitForExit(child);
     probe?.disarm();
     const wallS = Math.round((Date.now() - t0) / 1000);

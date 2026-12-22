@@ -8291,6 +8291,7 @@ function sdContext({
   seed = overlapSeedConfig(SD_CFG),
   failBlobs = false,
   calls = [],
+  copyRefresh = undefined,
 } = {}) {
   const text = (d) => (d === null || typeof d === 'string' ? d : JSON.stringify(d));
   const inner = ovExec({ tracked: [], diffs: { 'worktree-4300-A': diff } });
@@ -8326,6 +8327,7 @@ function sdContext({
       log: () => {},
       nowMs: OV_NOW,
       seed,
+      ...(copyRefresh === undefined ? {} : { copyRefresh }),
     },
   );
 }
@@ -9182,6 +9184,715 @@ test('plan 8086 CLI: --local returns a batch-only store fixture with the existin
     },
     { batchMembers: ['8201', '8202'] },
   );
+});
+
+// ── plan 8138: the overlap check counts DEFINITE paths and frees a shared copy-refresh path only
+// when the refresh is proven safe on every contributing in-flight branch. The spec is injected in
+// the resolved `land.copyRefresh` shape, never the repo's; nouns are neutral fixtures.
+const CR_SPEC = Object.freeze({
+  driver: 'copy-refresh-fixture',
+  pathPattern: '^data/records/(?<country>[A-Z]{2})/(?<id>item-[0-9]+)\\.json$',
+  identity: { country: 'country', id: 'itemId' },
+  rows: 'pages',
+  rowKey: 'url',
+  evidence: ['textSha256', 'renderedAt'],
+});
+const CR_DRIVER_CMD = 'node scripts/coord/copy-refresh-merge-driver.mjs %O %A %B %P';
+const CR_MB = 'd'.repeat(40);
+const CR_TIPS = { 'worktree-4300-A': '1'.repeat(40), 'worktree-4300-B': '2'.repeat(40) };
+const CR_CODE = 'scripts/tools/x.mjs';
+const crPath = (n) => `data/records/SE/item-${String(n).padStart(3, '0')}.json`;
+const crText = (doc) => JSON.stringify(doc, null, 2) + '\n';
+const crDoc = (path, pages) => {
+  const m = /\/([A-Z]{2})\/(item-\d+)\.json$/.exec(path);
+  return { country: m[1], itemId: m[2], label: 'X', pages };
+};
+const crPages = (first = {}) => [
+  {
+    url: 'https://a.example/',
+    kind: 'start',
+    textSha256: 'a'.repeat(64),
+    renderedAt: '2026-01-01T00:00:00Z',
+    ...first,
+  },
+  { url: 'https://a.example/b', kind: 'info', textSha256: 'b'.repeat(64), renderedAt: null },
+];
+const crBase = (path) => crText(crDoc(path, crPages()));
+// a measured copy refresh: only the first row's evidence pair moved
+const crCopy = (path) =>
+  crText(crDoc(path, crPages({ textSha256: 'c'.repeat(64), renderedAt: '2026-02-01T00:00:00Z' })));
+// a change outside the evidence fields
+const crField = (path) => crText(crDoc(path, crPages({ kind: 'staff' })));
+const crLine = (path, annotated = false) =>
+  '- `' + path + '`' + (annotated ? ' refresh-copies only' : '');
+const crBody = (definite, possible = null) =>
+  [
+    '# X',
+    '',
+    '## Files this plan changes',
+    '',
+    ...definite,
+    '',
+    ...(possible ? ['## Files this plan may change', '', ...possible, ''] : []),
+  ].join('\n');
+
+// Runs buildOverlapContext against a fake git. `branches[name] = { diff, tip: { path: text } }`
+// (a tip path absent from `tip` reads as crCopy; `null` is a missing blob); `base` overrides the
+// merge-base blob per path (default crBase). `attrs` maps path -> merge attribute (default: the
+// configured driver); `driverCmd: null` is an unregistered driver.
+function crContext({
+  bodies = {},
+  branches = { 'worktree-4300-A': { diff: [crPath(1)] } },
+  base = {},
+  attrs = null,
+  driverCmd = CR_DRIVER_CMD,
+  failBlobs = new Set(),
+  failMergeBase = false,
+  copyRefresh = CR_SPEC,
+  cacheFile = null,
+  ref = 'origin/master',
+  calls = [],
+} = {}) {
+  const tipToName = Object.fromEntries(Object.entries(CR_TIPS).map(([n, t]) => [t, n]));
+  const blob = (rev, path) => {
+    if (rev === CR_MB) return Object.hasOwn(base, path) ? base[path] : crBase(path);
+    const tip = branches[tipToName[rev]]?.tip ?? {};
+    return Object.hasOwn(tip, path) ? tip[path] : crCopy(path);
+  };
+  const exec = (cmd, args, opts = {}) => {
+    const a = args.slice(2); // drop `-C <repo>`
+    calls.push(a);
+    const [verb] = a;
+    if (verb === 'merge-base') {
+      if (failMergeBase) throw new Error('merge-base failed');
+      return `${CR_MB}\n`;
+    }
+    if (verb === 'cat-file' && a[1] === '--batch-check')
+      return (
+        String(opts.input)
+          .split('\n')
+          .filter(Boolean)
+          .map((s) => `${s} commit 200`)
+          .join('\n') + '\n'
+      );
+    if (verb === 'cat-file') {
+      const specs = String(opts.input).split('\n').filter(Boolean);
+      const tips = new Set(specs.map((s) => s.slice(0, s.indexOf(':'))));
+      if ([...failBlobs].some((n) => tips.has(CR_TIPS[n]))) throw new Error('cat-file failed');
+      return catBatch(
+        specs.map((s) => blob(s.slice(0, s.indexOf(':')), s.slice(s.indexOf(':') + 1))),
+      );
+    }
+    if (verb === 'check-attr') {
+      const paths = String(opts.input).split('\0').filter(Boolean);
+      return paths
+        .map((p) => `${p}\0merge\0${attrs ? (attrs[p] ?? 'unspecified') : CR_SPEC.driver}\0`)
+        .join('');
+    }
+    if (verb === 'config') {
+      if (driverCmd === null) throw new Error('exit 1');
+      return `${driverCmd}\n`;
+    }
+    if (verb === 'ls-remote')
+      return Object.keys(branches)
+        .map((n) => `${CR_TIPS[n]}\trefs/heads/${n}\n`)
+        .join('');
+    if (verb === 'log')
+      return (
+        a
+          .slice(3)
+          .map((s) => `${s}\0${OV_NOW / 1000 - 60}`)
+          .join('\n') + '\n'
+      );
+    if (verb === 'fetch') return '';
+    if (verb === 'for-each-ref')
+      return a
+        .filter((x) => x.startsWith('refs/remotes/origin/'))
+        .map((r) => r.slice('refs/remotes/origin/'.length))
+        .map((n) => `${n}\0${OV_NOW / 1000 - 60}\0${CR_TIPS[n]}\n`)
+        .join('');
+    if (verb === 'diff') {
+      const tip = a[a.length - 1].split('...')[1];
+      return nul(branches[tipToName[tip]].diff);
+    }
+    throw new Error('unexpected ' + a.join(' '));
+  };
+  const files = { [OV_IN_PROGRESS_4300]: '# A\n' };
+  for (const [id, body] of Object.entries(bodies))
+    files[`docs/superpowers/plans/ready/${id}-X-test.md`] = body;
+  return buildOverlapContext(
+    '/repo',
+    Object.keys(bodies).map((id) => meta({ id: Number(id) })),
+    new Map([['4300', Object.keys(branches).map((name) => ({ name, fresh: true }))]]),
+    OV_PREFIXES,
+    {
+      ref,
+      planIo: fakePlanIo(files),
+      _exec: exec,
+      log: () => {},
+      nowMs: OV_NOW,
+      copyRefresh,
+      cacheFile,
+    },
+  );
+}
+const crVerdict = (ctx, id = 4301) =>
+  selectEligible([meta({ id })], { overlap: ctx }).excluded.find(
+    (e) => e.slug === `${id}-X-test`,
+  ) ?? null;
+const crWaits = (ctx, id) => crVerdict(ctx, id)?.exclude === 'overlap-in-flight';
+
+test('overlap (plan 8138): a declared copy refresh of a file or a folder is freed against a measured copy refresh', () => {
+  const file = crContext({ bodies: { 4301: crBody([crLine(crPath(1), true)]) } });
+  assert.deepEqual(file.inFlight.get('4300').copyRefresh, {
+    [crPath(1)]: [{ branch: 'worktree-4300-A', ok: true, changedRows: 1 }],
+  });
+  assert.equal(file.copyRefresh.driverRegistered, true);
+  assert.equal(file.copyRefresh.attrs[crPath(1)], CR_SPEC.driver);
+  assert.equal(crVerdict(file), null, 'a proven copy refresh is no clash');
+  const folder = crContext({ bodies: { 4301: crBody([crLine('data/records/SE/', true)]) } });
+  assert.equal(crVerdict(folder), null, 'a marked folder covers the file under it');
+  // non-vacuity: the same pair without the feature waits
+  const off = crContext({ bodies: { 4301: crBody([crLine(crPath(1), true)]) }, copyRefresh: null });
+  assert.equal(crWaits(off, 4301), true);
+  assert.equal(off.copyRefresh, undefined);
+});
+
+test('overlap (plan 8138): the feature off reads no blob, no attribute and no config, and keeps the reason text', () => {
+  const calls = [];
+  const body = crBody([crLine(crPath(1), true)]);
+  const off = crContext({ bodies: { 4301: body }, copyRefresh: null, calls });
+  for (const verb of ['cat-file', 'check-attr', 'config', 'merge-base'])
+    assert.equal(calls.filter((c) => c[0] === verb).length, 0, verb);
+  const unmarked = crContext({ bodies: { 4301: crBody([crLine(crPath(1))]) } });
+  assert.equal(crVerdict(off).reason, crVerdict(unmarked).reason);
+  assert.match(crVerdict(off).reason, /in-flight plan 4300 \(worktree-4300-A\) on 1 path\(s\)/);
+});
+
+test('overlap (plan 8138): uncertain candidate intent keeps the wait', () => {
+  const p = crPath(1);
+  const cases = {
+    'no annotation': crBody([crLine(p)]),
+    'file marked, covering folder not': crBody([crLine(p, true), crLine('data/records/SE/')]),
+    'folder marked, file not': crBody([crLine('data/records/SE/', true), crLine(p)]),
+    'annotation only in the possible section': crBody([crLine(p)], [crLine(p, true)]),
+    'a marked definite entry beside an annotation in the possible section': crBody(
+      [crLine(p, true)],
+      [crLine('data/records/SE/item-099.json', true)],
+    ),
+    'possible-without-definite': crBody([], [crLine(p, true)]),
+    'a duplicate definite section':
+      crBody([crLine(p, true)]) + '\n## Files this plan changes\n\n' + crLine(p, true) + '\n',
+    'a recovered path on a several-path bullet': crBody([
+      '- `data/records/SE/item-099.json` and `' + p + '`',
+    ]),
+  };
+  for (const [label, body] of Object.entries(cases)) {
+    const ctx = crContext({ bodies: { 4301: body } });
+    assert.equal(crWaits(ctx, 4301), true, label);
+    assert.match(crVerdict(ctx).reason, /item-001\.json/, label);
+  }
+});
+
+test('overlap (plan 8138): an unproven merge keeps the wait (attribute, driver registration)', () => {
+  const body = { 4301: crBody([crLine(crPath(1), true)]) };
+  assert.equal(crWaits(crContext({ bodies: body, attrs: {} }), 4301), true, 'attribute missing');
+  assert.equal(
+    crWaits(crContext({ bodies: body, attrs: { [crPath(1)]: 'json-keyed' } }), 4301),
+    true,
+    'another driver',
+  );
+  assert.equal(crWaits(crContext({ bodies: body, attrs: { [crPath(1)]: 'set' } }), 4301), true);
+  assert.equal(crWaits(crContext({ bodies: body, driverCmd: null }), 4301), true, 'unregistered');
+  assert.equal(
+    crWaits(crContext({ bodies: body, driverCmd: 'git merge-file %A %O %B' }), 4301),
+    true,
+    'a registration naming another program',
+  );
+  assert.equal(crWaits(crContext({ bodies: body }), 4301), false, 'the proven pair is freed');
+});
+
+test('overlap (plan 8138): an in-flight change that is not a measured copy refresh keeps the wait', () => {
+  const p = crPath(1);
+  const body = { 4301: crBody([crLine(p, true)]) };
+  const one = (tip, extra = {}) =>
+    crContext({ bodies: body, branches: { 'worktree-4300-A': { diff: [p], tip } }, ...extra });
+  const verdictOf = (ctx) => ctx.inFlight.get('4300').copyRefresh[p][0];
+  const field = one({ [p]: crField(p) });
+  assert.equal(crWaits(field, 4301), true, 'a non-evidence field');
+  assert.equal(verdictOf(field).ok, false);
+  assert.match(verdictOf(field).reason, /changed outside textSha256 and renderedAt/);
+  const added = one({}, { base: { [p]: null } });
+  assert.equal(crWaits(added, 4301), true, 'added');
+  assert.match(verdictOf(added).reason, /added/);
+  const deleted = one({ [p]: null });
+  assert.equal(crWaits(deleted, 4301), true, 'deleted');
+  assert.match(verdictOf(deleted).reason, /deleted/);
+  const malformed = one({ [p]: '{not json' });
+  assert.equal(crWaits(malformed, 4301), true, 'a malformed blob');
+  const unreadable = one({ [p]: null }, { base: { [p]: null } });
+  assert.equal(crWaits(unreadable, 4301), true, 'both blobs unreadable');
+  const readFails = one({}, { failBlobs: new Set(['worktree-4300-A']) });
+  assert.equal(crWaits(readFails, 4301), true, 'the blob read throws');
+  assert.match(verdictOf(readFails).reason, /unreadable/);
+  const throws = one({}, { failMergeBase: true });
+  assert.equal(crWaits(throws, 4301), true, 'the measurement throws');
+  assert.match(verdictOf(throws).reason, /measurement failed/);
+  assert.deepEqual(throws.inFlight.get('4300').paths, [p], 'the branch keeps its paths');
+});
+
+test('overlap (plan 8138): every branch of the in-flight plan that changed the path must be copy-only', () => {
+  const p = crPath(1);
+  const body = { 4301: crBody([crLine(p, true)]) };
+  const mixed = crContext({
+    bodies: body,
+    branches: {
+      'worktree-4300-A': { diff: [p] },
+      'worktree-4300-B': { diff: [p], tip: { [p]: crField(p) } },
+    },
+  });
+  assert.deepEqual(
+    mixed.inFlight.get('4300').copyRefresh[p].map((v) => [v.branch, v.ok]),
+    [
+      ['worktree-4300-A', true],
+      ['worktree-4300-B', false],
+    ],
+  );
+  assert.deepEqual(mixed.inFlight.get('4300').branches, ['worktree-4300-A', 'worktree-4300-B']);
+  assert.equal(crWaits(mixed, 4301), true, 'one branch is not copy-only');
+  const both = crContext({
+    bodies: body,
+    branches: { 'worktree-4300-A': { diff: [p] }, 'worktree-4300-B': { diff: [p] } },
+  });
+  assert.equal(crWaits(both, 4301), false, 'both branches copy-only');
+  // a second branch that never touched the path adds no verdict for it, but its own path counts
+  const other = crContext({
+    bodies: { 4301: crBody([crLine(p, true), crLine(CR_CODE)]) },
+    branches: { 'worktree-4300-A': { diff: [p] }, 'worktree-4300-B': { diff: [CR_CODE] } },
+  });
+  assert.equal(other.inFlight.get('4300').copyRefresh[p].length, 1);
+  assert.match(crVerdict(other).reason, /on 1 path\(s\) \(scripts\/tools\/x\.mjs\)/);
+});
+
+test('overlap (plan 8138): a cached diff reuses the stored verdicts and reaches the same verdict', () => {
+  const p = crPath(1);
+  const file = cTmpCache();
+  const run = (tip, copyRefresh = CR_SPEC) => {
+    const calls = [];
+    const ctx = crContext({
+      bodies: { 4301: crBody([crLine(p, true)]) },
+      branches: { 'worktree-4300-A': { diff: [p], tip } },
+      cacheFile: file,
+      ref: C_REF,
+      copyRefresh,
+      calls,
+    });
+    const reads = calls.filter((c) => c[0] === 'cat-file' && c[1] === '--batch').length;
+    const diffs = calls.filter((c) => c[0] === 'diff').length;
+    return { ctx, reads, diffs };
+  };
+  const cold = run({});
+  assert.equal(cold.reads, 1);
+  assert.equal(crWaits(cold.ctx, 4301), false);
+  const warm = run({ [p]: '{not json' }); // would keep the wait if it were read again
+  assert.equal(warm.reads, 0, 'the verdict is served from the cache');
+  assert.equal(warm.diffs, 0, 'the diff is served from the cache');
+  assert.equal(crWaits(warm.ctx, 4301), false);
+  assert.ok(JSON.parse(readFileSync(file, 'utf8')).copyVerdicts.length > 0);
+  // another spec is a miss: measured again, and the malformed tip now keeps the wait
+  const respec = run({ [p]: '{not json' }, { ...CR_SPEC, evidence: ['renderedAt', 'textSha256'] });
+  assert.equal(respec.reads, 1);
+  assert.equal(crWaits(respec.ctx, 4301), true);
+  // a read that failed is never stored: the next pass reads again
+  const failedFile = cTmpCache();
+  const failing = () =>
+    crContext({
+      bodies: { 4301: crBody([crLine(p, true)]) },
+      branches: { 'worktree-4300-A': { diff: [p], tip: { [p]: null } } },
+      cacheFile: failedFile,
+      ref: C_REF,
+    });
+  assert.equal(crWaits(failing(), 4301), true);
+  const stored = JSON.parse(readFileSync(failedFile, 'utf8'));
+  assert.deepEqual(stored.copyVerdicts, []);
+});
+
+test('overlap (plan 8138): a failed measurement on one path beside a definite code hit keeps the wait and names the code path', () => {
+  const [p1, p2] = [crPath(1), crPath(2)];
+  const ctx = crContext({
+    bodies: { 4301: crBody([crLine(p1, true), crLine(p2, true), crLine(CR_CODE)]) },
+    branches: { 'worktree-4300-A': { diff: [p1, p2, CR_CODE], tip: { [p2]: '{not json' } } },
+  });
+  const verdicts = ctx.inFlight.get('4300').copyRefresh;
+  assert.equal(verdicts[p1][0].ok, true, 'the other path is still measured');
+  assert.equal(verdicts[p2][0].ok, false);
+  const hit = crVerdict(ctx);
+  assert.equal(hit.exclude, 'overlap-in-flight');
+  assert.match(hit.reason, /on 2 path\(s\)/);
+  assert.match(hit.reason, /scripts\/tools\/x\.mjs/);
+  assert.match(hit.reason, /item-002\.json/);
+  assert.doesNotMatch(hit.reason, /item-001\.json/, 'the proven path is dropped from the reason');
+});
+
+test('overlap (plan 8138): possible-only overlap never defers; definite code overlap still does', () => {
+  const ctx = crContext({
+    bodies: {
+      4301: crBody([crLine('scripts/tools/other.mjs')], [crLine(CR_CODE)]),
+      4302: crBody([crLine(CR_CODE)]),
+      4303: crBody([crLine('scripts/tools/')], [crLine(CR_CODE)]),
+    },
+    branches: { 'worktree-4300-A': { diff: [CR_CODE] } },
+  });
+  assert.deepEqual(ctx.surfaceById.get('4301'), ['scripts/tools/other.mjs']);
+  const r = selectEligible([meta({ id: 4301 }), meta({ id: 4302 }), meta({ id: 4303 })], {
+    overlap: ctx,
+  });
+  assert.deepEqual(
+    r.eligible.map((e) => e.slug),
+    ['4301-X-test'],
+    'only the possible-only candidate is selectable',
+  );
+  assert.deepEqual(
+    r.excluded.map((e) => [e.slug, e.exclude]),
+    [
+      ['4302-X-test', 'overlap-in-flight'],
+      ['4303-X-test', 'overlap-in-flight'],
+    ],
+    'a definite folder covering the possible file wins',
+  );
+});
+
+test('overlap (plan 8138): a fixture shaped like plan 8116 still waits on its two reader paths', () => {
+  const records = Array.from({ length: 24 }, (_, i) => crPath(i + 1));
+  const readers = ['tools/reader/lib_reader.py', 'tools/reader/read_items.py'];
+  const ctx = crContext({
+    bodies: { 4301: crBody([crLine('data/records/SE/', true), ...readers.map((r) => crLine(r))]) },
+    branches: { 'worktree-4300-A': { diff: [...records, ...readers] } },
+  });
+  assert.equal(
+    Object.values(ctx.inFlight.get('4300').copyRefresh).every((v) => v[0].ok),
+    true,
+    'every record change is a measured copy refresh',
+  );
+  const hit = crVerdict(ctx);
+  assert.equal(hit.exclude, 'overlap-in-flight');
+  assert.match(
+    hit.reason,
+    /on 2 path\(s\) \(tools\/reader\/lib_reader\.py, tools\/reader\/read_items\.py\)/,
+  );
+  const blobReads = [];
+  crContext({
+    bodies: { 4301: crBody([crLine('data/records/SE/', true)]) },
+    branches: { 'worktree-4300-A': { diff: [...records, ...readers] } },
+    calls: blobReads,
+  });
+  assert.equal(
+    blobReads.filter((c) => c[0] === 'cat-file' && c[1] === '--batch').length,
+    1,
+    'ONE blob read per branch for all its matching paths',
+  );
+  assert.equal(
+    blobReads.filter((c) => c[0] === 'check-attr').length,
+    1,
+    'ONE attribute read per pass',
+  );
+});
+
+test('overlap (plan 8138): batch members and land hand-offs are untouched; a freed candidate orders as before', () => {
+  const ctx = crContext({
+    bodies: {
+      4301: crBody([crLine(crPath(1), true)]),
+      4302: crBody([crLine(crPath(1))]),
+      4303: crBody([crLine(crPath(1), true)]),
+    },
+  });
+  const r = selectEligible(
+    [meta({ id: 4301 }), meta({ id: 4302 }), meta({ id: 4303, exclude: 'batch' })],
+    { overlap: ctx },
+  );
+  assert.deepEqual(
+    r.eligible.map((e) => e.slug),
+    ['4301-X-test'],
+  );
+  assert.deepEqual(
+    r.excluded.map((e) => [e.slug, e.exclude]),
+    [
+      ['4302-X-test', 'overlap-in-flight'],
+      ['4303-X-test', 'batch'],
+    ],
+  );
+});
+
+// --- plan 8138 (task 5): the structured blockers on an excluded row ----------------------------
+
+const OV_CLASSIFY = { recordRx: /^seed\/(rec-\d+)\.json$/, dataRoots: ['seed/', 'store/'] };
+const ovStructured = (o = {}) => ov({ classify: OV_CLASSIFY, ...o });
+
+test('plan 8138: an excluded overlap row carries one structured entry per blocking plan, in plan-id order', () => {
+  const codeFiles = ['a1.py', 'a2.py', 'a3.py', 'a4.py', 'a5.py', 'a6.py', 'a7.py'];
+  const r = selectEligible([meta({ id: 4301 })], {
+    overlap: ovStructured({
+      inFlight: new Map([
+        [
+          '4310',
+          {
+            branch: 'br-b1',
+            branches: ['br-b1', 'br-b2'],
+            paths: ['b.py', 'unrelated.py'],
+            branchPaths: { 'br-b1': ['unrelated.py'], 'br-b2': ['b.py'] },
+          },
+        ],
+        [
+          '4300',
+          {
+            branch: 'br-a',
+            branches: ['br-a'],
+            paths: [...codeFiles, 'seed/rec-1.json', 'seed/rec-1.sidecar', 'store/x.json'],
+          },
+        ],
+      ]),
+      surfaceById: new Map([
+        ['4301', [...codeFiles, 'b.py', 'seed/rec-1.json', 'seed/rec-1.sidecar', 'store/x.json']],
+      ]),
+    }),
+  });
+  const row = r.excluded[0];
+  assert.deepEqual(row.overlap, [
+    {
+      planId: '4300',
+      branches: ['br-a'],
+      paths: { code: 7, record: 2, data: 1 },
+      codePaths: ['a1.py', 'a2.py', 'a3.py', 'a4.py', 'a5.py'],
+      codeMore: 2,
+    },
+    {
+      planId: '4310',
+      branches: ['br-b2'], // br-b1 changed nothing that is still shared
+      paths: { code: 1, record: 0, data: 0 },
+      codePaths: ['b.py'],
+      codeMore: 0,
+    },
+  ]);
+  // the legacy text is untouched and still names the first blocker
+  assert.equal(
+    row.reason,
+    'overlap-in-flight: declared file surface overlaps in-flight plan 4300 (br-a) on 10 path(s) ' +
+      '(a1.py, a2.py, a3.py, a4.py, a5.py, …) and 1 more in-flight plan(s) — deferred until ' +
+      'it lands, re-evaluated every pass',
+  );
+});
+
+test('plan 8138: two candidates with the same first blocker keep their own later blockers', () => {
+  const inFlight = new Map([
+    ['4300', { branch: 'br-a', paths: ['shared.py', 'x.py', 'y.py'] }],
+    ['4310', { branch: 'br-b', paths: ['x.py'] }],
+    ['4320', { branch: 'br-c', paths: ['y.py'] }],
+  ]);
+  const r = selectEligible([meta({ id: 4301 }), meta({ id: 4302 })], {
+    overlap: ovStructured({
+      inFlight,
+      surfaceById: new Map([
+        ['4301', ['shared.py', 'x.py']],
+        ['4302', ['shared.py', 'y.py']],
+      ]),
+    }),
+  });
+  const by = Object.fromEntries(r.excluded.map((e) => [e.slug.slice(0, 4), e.overlap]));
+  assert.deepEqual(
+    by['4301'].map((b) => [b.planId, b.paths.code]),
+    [
+      ['4300', 2],
+      ['4310', 1],
+    ],
+  );
+  assert.deepEqual(
+    by['4302'].map((b) => [b.planId, b.paths.code]),
+    [
+      ['4300', 2],
+      ['4320', 1],
+    ],
+  );
+});
+
+test('plan 8138: without per-branch paths every contributing branch is named; no classify config counts everything as code', () => {
+  const r = selectEligible([meta({ id: 4301 })], {
+    overlap: ov({
+      inFlight: new Map([['4300', { branch: 'b1', branches: ['b1', 'b2'], paths: ['a.py'] }]]),
+      surfaceById: new Map([['4301', ['a.py']]]),
+    }),
+  });
+  assert.deepEqual(r.excluded[0].overlap[0].branches, ['b1', 'b2']);
+  assert.deepEqual(r.excluded[0].overlap[0].paths, { code: 1, record: 0, data: 0 });
+});
+
+test('plan 8138: a row that is not an overlap exclusion has no overlap key (additive JSON)', () => {
+  const r = selectEligible([meta({ id: 1, exclude: 'blocked' })]);
+  assert.equal('overlap' in r.excluded[0], false);
+});
+
+test('plan 8138: the board prints one line per blocking plan and keeps rows with the same first blocker apart', () => {
+  const blockers = (...b) =>
+    b.map(([planId, code, extra = {}]) => ({
+      planId,
+      branches: [`br-${planId}`],
+      paths: { code, record: 0, data: 0 },
+      codePaths: Array.from({ length: Math.min(code, 5) }, (_, i) => `f${i}.py`),
+      codeMore: Math.max(0, code - 5),
+      ...extra,
+    }));
+  const excluded = [
+    {
+      slug: '4301-X-test',
+      exclude: 'overlap-in-flight',
+      reason: 'overlap-in-flight: legacy text one',
+      overlap: blockers(['4300', 7], ['4310', 1]),
+    },
+    {
+      slug: '4302-X-test',
+      exclude: 'overlap-in-flight',
+      reason: 'overlap-in-flight: legacy text one',
+      overlap: blockers(['4300', 2], ['4320', 3]),
+    },
+  ];
+  const out = renderReadyBoard(buildBoard({ claude: { eligible: [], excluded }, stamps: {} }));
+  const lines = out.split('\n').filter((l) => l.startsWith('⛔ overlap-in-flight ('));
+  assert.equal(lines.length, 4);
+  assert.match(
+    lines[0],
+    /^⛔ overlap-in-flight \(4301\) — blocked by in-flight plan 4300 \(br-4300\): 7 code, 0 record, 0 data; code: f0\.py, f1\.py, f2\.py, f3\.py, f4\.py \+2 more$/,
+  );
+  assert.match(lines[1], /\(4301\) — blocked by in-flight plan 4310 .*1 code/);
+  assert.match(lines[2], /\(4302\) — blocked by in-flight plan 4300 .*2 code/);
+  assert.match(lines[3], /\(4302\) — blocked by in-flight plan 4320 .*3 code/);
+  assert.doesNotMatch(out, /legacy text one/);
+});
+
+test('plan 8138: an older input without the overlap key falls back to the legacy reason footnote', () => {
+  const excluded = [
+    { slug: '4301-X-test', exclude: 'overlap-in-flight', reason: 'overlap-in-flight: legacy text' },
+  ];
+  const out = renderReadyBoard(buildBoard({ claude: { eligible: [], excluded }, stamps: {} }));
+  assert.match(out, /⛔ overlap-in-flight \(4301\) — overlap-in-flight: legacy text/);
+  assert.doesNotMatch(out, /blocked by in-flight plan/);
+});
+
+test('CLI (plan 8138): a run with nothing to take lists each excluded plan on stderr; stdout stays one JSON document and exit stays 1', () => {
+  withPlansDirs(({ readyDir }) => {
+    writeFileSync(
+      join(readyDir, '1790-Other-downstream.md'),
+      blockedPlanBody('plan 1760 (in flight)'),
+    );
+    const res = runQueueDrain(readyDir, []);
+    assert.equal(res.code, 1);
+    assert.ok(res.json?.excluded?.length > 0, 'stdout is still the JSON document');
+    assert.match(res.stderr, /queue-drain: excluded 1790-Other-downstream \[blocked\] — /);
+  });
+});
+
+test('CLI (plan 8138): no empty-run warning when a runnable batch exists', () => {
+  withSuperpowersDirs(({ readyDir, batchesDir }) => {
+    writeBatchMdFixture(batchesDir, 'batch-y', { members: ['2600', '2601'] });
+    writeFileSync(join(readyDir, '2600-Infra-held.md'), cliPlanBody({}));
+    writeFileSync(join(readyDir, '2601-Infra-held.md'), cliPlanBody({}));
+    const res = runQueueDrain(readyDir, []);
+    assert.equal(res.code, 1);
+    assert.equal(res.json.runnableBatches.length, 1);
+    assert.doesNotMatch(res.stderr, /queue-drain: excluded/);
+  });
+});
+
+test('CLI (plan 8138): no empty-run warning when a single plan is eligible', () => {
+  withReadyDir((dir) => {
+    writeFileSync(join(dir, '2600-Infra-ok.md'), cliPlanBody({}));
+    const res = spawnSync(
+      process.execPath,
+      [join(SCRIPTS_DIR, 'queue-drain.mjs'), '--ready', dir, '--no-heal'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(res.status, 0);
+    assert.doesNotMatch(res.stderr, /queue-drain: excluded/);
+  });
+});
+
+// plan 8138: a configured data root decides which shared paths count as `data`; code and tests
+// outside every data root stay `code`.
+test('plan 8138: a path under a configured data root counts as data, the same path without it counts as code, a test file outside data roots is code', () => {
+  const shared = ['data/records/a.json', 'src/app.py', 'tests/test_app.py'];
+  const run = (classify) =>
+    selectEligible([meta({ id: 4301 })], {
+      overlap: ov({
+        classify,
+        inFlight: new Map([['4300', { branch: 'br-a', paths: shared }]]),
+        surfaceById: new Map([['4301', shared]]),
+      }),
+    }).excluded[0].overlap[0];
+  const withRoot = run({ recordRx: null, dataRoots: ['data/records/'] });
+  assert.deepEqual(withRoot.paths, { code: 2, record: 0, data: 1 });
+  assert.deepEqual(withRoot.codePaths, ['src/app.py', 'tests/test_app.py']);
+  assert.deepEqual(run({ recordRx: null, dataRoots: [] }).paths, { code: 3, record: 0, data: 0 });
+});
+
+test('overlap (plan 8138): a driver value that only mentions the script keeps the wait', () => {
+  for (const driverCmd of [
+    'true node scripts/coord/copy-refresh-merge-driver.mjs %O %A %B %P',
+    'node scripts/coord/copy-refresh-merge-driver.mjs %O %A %B',
+    'node scripts/coord/copy-refresh-merge-driver.mjs %O %A %B %P || true',
+    null,
+  ]) {
+    const ctx = crContext({
+      bodies: { 4301: crBody([crLine(crPath(1), true)]) },
+      driverCmd,
+    });
+    assert.equal(ctx.copyRefresh.driverRegistered, false, String(driverCmd));
+    assert.equal(crWaits(ctx, 4301), true, String(driverCmd));
+  }
+  const ok = crContext({ bodies: { 4301: crBody([crLine(crPath(1), true)]) } });
+  assert.equal(ok.copyRefresh.driverRegistered, true);
+});
+
+test('8138: copy-refresh on leaves declared-field, sidecar, order and priority behaviour unchanged', () => {
+  const pick = (r) => ({
+    eligible: r.eligible.map((e) => e.slug),
+    excluded: r.excluded.map((e) => [e.slug, e.exclude, e.reason]),
+  });
+  const variants = [undefined, CR_SPEC]; // feature off, then on
+  // (a) declared fields: a disjoint set is freed, a colliding one is deferred, on and off alike
+  const disjointTip = sdTip({ websiteUrl: 'http://b.example', statusCheckedAt: '2026-02-02' });
+  const hitTip = sdTip({ fees: [{ x: 1 }] });
+  const verdicts = variants.map((copyRefresh) => ({
+    freed: sdVerdict(sdContext({ tip: disjointTip, copyRefresh }), ['prices']),
+    deferred: sdVerdict(sdContext({ tip: hitTip, copyRefresh }), ['prices']),
+    // (c) a sidecar-only surface is judged through its shard; a non-shard path always defers
+    sidecar: sdVerdict(sdContext({ tip: disjointTip, surface: [SD_SIDE], copyRefresh }), [
+      'prices',
+    ]),
+    nonShard: sdVerdict(
+      sdContext({
+        tip: disjointTip,
+        diff: [SD_JSON, `${SD_DIR}/records/NO/order.json`],
+        surface: [SD_JSON, `${SD_DIR}/records/NO/order.json`],
+        copyRefresh,
+      }),
+      ['prices'],
+    ),
+  }));
+  assert.equal(verdicts[1].freed, null);
+  assert.equal(verdicts[1].sidecar, null);
+  assert.equal(verdicts[1].deferred.exclude, 'overlap-in-flight');
+  assert.equal(verdicts[1].nonShard.exclude, 'overlap-in-flight');
+  assert.deepEqual(verdicts[1], verdicts[0], 'on and off give the same verdicts and reasons');
+  // (b) priority first, then the existing sort; the freed candidate keeps its place
+  const cands = [
+    { ...meta({ id: 4301, cost: '$5' }), seedFields: ['prices'] },
+    { ...meta({ id: 4302, cost: '$1' }) },
+    { ...meta({ id: 4303, cost: '$9' }), priority: true, priorityTier: 'high' },
+  ];
+  const [off, on] = variants.map((copyRefresh) =>
+    pick(selectEligible(cands, { overlap: sdContext({ tip: disjointTip, copyRefresh }) })),
+  );
+  assert.equal(off.eligible[0], '4303-X-test', 'priority sorts first');
+  assert.ok(off.eligible.includes('4301-X-test'), 'the freed candidate is eligible');
+  assert.deepEqual(on, off);
 });
 
 // ── plan 8131: valid high priority waives ONLY the file-overlap stamp; mail-closeout is never selected ──

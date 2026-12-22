@@ -102,7 +102,7 @@ import { blockerIdsOfLine } from './blocker-ids.mjs';
 // second cloud axis, `cloudEnv: trusted | full` (stamped via
 // `stamp-cloud-exec.mjs <id> true --env full`), declares which network policy the
 // runner's environment must have: `full` = the plan's work needs Full-egress
-// (live clinic/platform-host fetches, a WebKit install for the mobile gate);
+// (live fetches from third-party hosts, a WebKit install for the mobile gate);
 // absent (or `trusted`) = drainable by any cloud runner. In plain `--cloud` mode
 // a `cloudEnv: full` plan is excluded as `exclude: 'full-env'` (a Trusted drain
 // would proxy-403 the very work the plan exists to do). `--cloud --env full` is a
@@ -149,7 +149,7 @@ import { blockerIdsOfLine } from './blocker-ids.mjs';
 // engines there would invalidate the cached shot corpus and change what the vision
 // judges see). WebKit satisfies the DOM-only class, and WebKit live egress WORKS in
 // a Full-egress environment — production fact, not hope: the plan-2206 NO/DK booking
-// sweep rendered ~328 live clinic pages through HTTPS_PROXY on cloud WebKit, and plan
+// sweep rendered ~328 live third-party pages through HTTPS_PROXY on cloud WebKit, and plan
 // 2269's shared render core ships `engine="webkit"` for exactly this (WebKit's
 // soup/GnuTLS stack tunnels cleanly through the egress relay that resets every
 // Chromium ClientHello — the 2241 defect is engine-specific). So there is NO new
@@ -292,6 +292,13 @@ import { landingRowReapVerdict, parseLandingHeldLine } from './board-lib.mjs';
 // never a re-rolled copy.
 import { ageIsFresh, DEFAULT_STEAL_STALE_MIN, sharedChangedPaths } from './landing-queue-lib.mjs';
 import { parseFilesThisPlanChanges } from './plan-file-list.mjs';
+// plan 8138: the merge driver's own strict base-to-side check, so the drain proves a branch's
+// change is copy-only with exactly the reader the land's merge will use.
+import {
+  COPY_REFRESH_DRIVER_COMMAND,
+  copyOnlyChange,
+  matchCopyRefreshPath,
+} from './copy-refresh-merge-driver.mjs';
 // resolveExecLane / EXEC_LANE_TABLE (plan 3341): the ONE fail-closed lane lookup —
 // claude/sol since plan 4551 ('' | null | undefined and the legacy `sonnet` / `fable` -> the
 // claude entry; `sol` -> its entry; anything else -> throws). Never re-implement the table
@@ -1412,8 +1419,8 @@ export function parseDrainMeta(
     blockedBy,
     cost,
     execModel,
-    // plan 6902: the clinic fields this plan declares it writes (null = undeclared = every field);
-    // read by applyOverlapInFlight to free a plan from a shared clinic file it never touches.
+    // plan 6902: the record fields this plan declares it writes (null = undeclared = every field);
+    // read by applyOverlapInFlight to free a plan from a shared record file it never touches.
     seedFields: record.seedFields,
     // plan 3461 round 2: the plan's OWN resolved lane ('claude' | 'sol' since plan 4551 — a
     // legacy `sonnet` / `fable` stamp resolves to 'claude'; `execModel` above keeps the raw
@@ -1614,6 +1621,8 @@ function toExcluded(m) {
   };
   // plan 2446: surfaced for an excluded plan too — same rationale as toItem above.
   if (m.tailBlockedBySkipped) excluded.tailBlockedBySkipped = m.tailBlockedBySkipped;
+  // plan 8138: one record per blocking in-flight plan (additive; `reason` keeps its legacy text)
+  if (m.overlapDetail) excluded.overlap = m.overlapDetail;
   return excluded;
 }
 
@@ -2235,13 +2244,18 @@ export function overlapDiffCachePath(repoRoot) {
 }
 
 function readOverlapDiffCache(file) {
-  const empty = { diffs: new Map(), mergeBases: new Map(), shardFields: new Map() };
-  if (!file) return empty;
+  const empty = () => ({
+    diffs: new Map(),
+    mergeBases: new Map(),
+    shardFields: new Map(),
+    copyVerdicts: new Map(),
+  });
+  if (!file) return empty();
   try {
     const value = JSON.parse(readFileSync(file, 'utf8'));
-    if (value?.version !== OVERLAP_DIFF_CACHE_VERSION) return empty;
+    if (value?.version !== OVERLAP_DIFF_CACHE_VERSION) return empty();
     // plan 6902: a sibling map, same `<merge-base> <tip>` key — the RAW changed top-level fields
-    // per clinic shard path (bookkeeping not yet dropped, so a changed table needs no flush). A
+    // per record shard path (bookkeeping not yet dropped, so a changed table needs no flush). A
     // cache written before this key existed simply has none and measures afresh.
     // An entry also carries `keys` (every top-level key either blob has, per shard) so a typo'd
     // declared field name can be told from a real one; an entry without them is a cache miss.
@@ -2275,19 +2289,48 @@ function readOverlapDiffCache(file) {
       if (OVERLAP_PAIR_RX.test(e?.key ?? '') && OVERLAP_SHA_RX.test(e?.base ?? ''))
         mergeBases.set(e.key, e.base);
     }
-    return { diffs, mergeBases, shardFields };
+    // plan 8138: a sibling map, same key — the copy-refresh verdict per matching path, with the
+    // spec it was judged under (another spec is a miss). A file without this key (an older
+    // writer) simply measures afresh; the version stays 1 so the other maps keep hitting.
+    const copyVerdicts = new Map();
+    for (const e of Array.isArray(value.copyVerdicts) ? value.copyVerdicts : []) {
+      if (
+        OVERLAP_PAIR_RX.test(e?.key ?? '') &&
+        typeof e.spec === 'string' &&
+        e.verdicts &&
+        typeof e.verdicts === 'object' &&
+        !Array.isArray(e.verdicts) &&
+        Object.values(e.verdicts).every(isCopyVerdict)
+      )
+        copyVerdicts.set(e.key, { spec: e.spec, verdicts: e.verdicts });
+    }
+    return { diffs, mergeBases, shardFields, copyVerdicts };
   } catch {
-    return empty;
+    return empty();
   }
+}
+
+// plan 8138: one stored copy-refresh verdict: `{ ok: true, changedRows }` or `{ ok: false, reason }`.
+function isCopyVerdict(v) {
+  return (
+    !!v &&
+    typeof v === 'object' &&
+    ((v.ok === true && Number.isInteger(v.changedRows)) ||
+      (v.ok === false && typeof v.reason === 'string'))
+  );
 }
 
 // Keeps only the entries this pass used; nothing is written when the pass learned nothing new.
 function writeOverlapDiffCache(
   file,
   cache,
-  { usedDiffs, newDiffs, usedBases, newBases, usedShards, newShards },
+  { usedDiffs, newDiffs, usedBases, newBases, usedShards, newShards, usedCopy, newCopy },
 ) {
-  if (!file || (newDiffs.size === 0 && newBases.size === 0 && newShards.size === 0)) return;
+  if (
+    !file ||
+    (newDiffs.size === 0 && newBases.size === 0 && newShards.size === 0 && newCopy.size === 0)
+  )
+    return;
   const kept = (map, used) => [...used].filter((k) => map.has(k)).map((k) => [k, map.get(k)]);
   try {
     mkdirSync(dirname(file), { recursive: true });
@@ -2301,6 +2344,11 @@ function writeOverlapDiffCache(
         keys: m.keys,
         named: m.named,
       })),
+      copyVerdicts: kept(cache.copyVerdicts, usedCopy).map(([key, m]) => ({
+        key,
+        spec: m.spec,
+        verdicts: m.verdicts,
+      })),
     });
   } catch {
     // best effort: a lost write only means the next pass diffs that branch again
@@ -2310,7 +2358,7 @@ function writeOverlapDiffCache(
 // plan 6902: the field-aware half of the overlap check. `overlapSeedConfig(cfg)` turns the project's
 // config (seedShardDir + shardIdPattern + the seedShardFields table, all project data) into
 // `{ shardRx, table }`, or null when any of the three is absent (= every shared shard counts, today's
-// behaviour). A clinic shard is a `.json` under the seed dir matching the pattern; its `.sidecar`
+// behaviour). A record shard is a `.json` under the seed dir matching the pattern; its `.sidecar`
 // sibling counts as the same shard. order.json, chains.json and derived dirs never match.
 export function overlapSeedConfig(cfg) {
   const dir = cfg?.seedShardDir;
@@ -2327,7 +2375,7 @@ export function overlapSeedConfig(cfg) {
   }
 }
 
-// The clinic shard `.json` path a changed path belongs to (`.sidecar` -> its `.json`), or null.
+// The record shard `.json` path a changed path belongs to (`.sidecar` -> its `.json`), or null.
 function seedShardJsonPath(path, seed) {
   const json = path.endsWith('.sidecar') ? `${path.slice(0, -'.sidecar'.length)}.json` : path;
   return seed.shardRx.test(json) ? json : null;
@@ -2373,6 +2421,105 @@ function measureShardFields(repoRoot, paths, baseSpec, tipSpec, _exec) {
     }
   });
   return { fields, keys, named, complete };
+}
+
+// plan 8138: the copy-refresh half of the overlap check. For each changed path matching
+// `land.copyRefresh`, read its merge-base and tip blobs in ONE `git cat-file --batch` (the same
+// pinned commits the branch diff named) and judge base -> tip with the merge driver's own
+// `copyOnlyChange`. Returns `{ verdicts: Map<path, verdict>, complete }`, one verdict per path:
+// `{ ok: true, changedRows }` or `{ ok: false, reason }`. A file the branch added or deleted, an
+// unreadable blob and any throw are a not-ok verdict for that path alone. `complete` is false when
+// any blob could not be read (a read failure is retried next pass, never cached).
+function measureCopyRefresh(repoRoot, paths, baseSpec, tipSpec, spec, _exec) {
+  const verdicts = new Map();
+  if (paths.length === 0) return { verdicts, complete: true };
+  let blobs;
+  try {
+    blobs = readBlobsBatched(
+      repoRoot,
+      [...paths.map((p) => `${baseSpec}:${p}`), ...paths.map((p) => `${tipSpec}:${p}`)],
+      { _exec },
+    );
+  } catch (e) {
+    for (const p of paths)
+      verdicts.set(p, { ok: false, reason: `blobs unreadable (${e.message})` });
+    return { verdicts, complete: false };
+  }
+  let complete = true;
+  paths.forEach((p, i) => {
+    try {
+      const [b, t] = [blobs[i] ?? null, blobs[paths.length + i] ?? null];
+      if (b === null || t === null) {
+        // `missing` and an unframed read both arrive as null, so neither is cached
+        complete = false;
+        verdicts.set(p, {
+          ok: false,
+          reason:
+            b === null && t === null
+              ? 'both blobs unreadable'
+              : b === null
+                ? 'added by the branch (or base blob unreadable)'
+                : 'deleted by the branch (or tip blob unreadable)',
+        });
+        return;
+      }
+      const v = copyOnlyChange(b, t, p, spec);
+      verdicts.set(
+        p,
+        v?.ok === true && Number.isInteger(v.changedRows)
+          ? { ok: true, changedRows: v.changedRows }
+          : { ok: false, reason: String(v?.reason ?? 'no verdict') },
+      );
+    } catch (e) {
+      complete = false;
+      verdicts.set(p, { ok: false, reason: `measurement failed (${e?.message ?? e})` });
+    }
+  });
+  return { verdicts, complete };
+}
+
+// plan 8138: the path matches `land.copyRefresh` (false on a null spec or a bad pattern).
+function isCopyRefreshPath(path, spec) {
+  if (!spec) return false;
+  try {
+    return matchCopyRefreshPath(path, spec) !== null;
+  } catch {
+    return false;
+  }
+}
+
+// plan 8138: the two once-per-pass proofs that a land's merge of a matching path really runs the
+// configured driver: the merge attribute of each path (`git check-attr --stdin -z merge`, ONE call)
+// and the driver's registration (`git config --get merge.<driver>.driver`, which must equal the
+// driver command; Git's default text merge is never proof). Any failure reads as unproven.
+// The exact command ensure-merge-drivers.mjs registers; a value that merely names the script (a
+// no-op wrapper, a missing argument) is not proof Git runs the driver.
+function copyRefreshMergeProof(git, paths, spec) {
+  const attrs = {};
+  if (paths.length > 0) {
+    try {
+      const out = String(
+        git(['check-attr', '--stdin', '-z', 'merge'], {
+          input: paths.join('\0') + '\0',
+          stdio: ['pipe', 'pipe', 'pipe'],
+        }),
+      ).split('\0');
+      // -z output: `<path> NUL <attribute> NUL <value> NUL` per path
+      for (let i = 0; i + 2 < out.length; i += 3) {
+        if (out[i + 1] === 'merge') attrs[out[i]] = out[i + 2];
+      }
+    } catch {
+      // no attributes read -> no path is proven
+    }
+  }
+  let driverRegistered = false;
+  try {
+    const cmd = String(git(['config', '--get', `merge.${spec.driver}.driver`])).trim();
+    driverRegistered = cmd === COPY_REFRESH_DRIVER_COMMAND;
+  } catch {
+    driverRegistered = false;
+  }
+  return { attrs, driverRegistered };
 }
 
 // plan 6902 S11: the shard's verification list is the one bookkeeping field whose entries are hand
@@ -2449,6 +2596,11 @@ export function buildOverlapInFlight(
     cacheFile = _exec === execFileSync && repoRoot ? overlapDiffCachePath(repoRoot) : null,
     // plan 6902: `{ shardRx, table }` from overlapSeedConfig, or null = today's check (no fields)
     seed = null,
+    // plan 8138: the resolved `land.copyRefresh` spec, or null = no copy-refresh exemption
+    copyRefresh = null,
+    // plan 8138: how the board counts a shared path, `{ recordRx, dataRoots }` (see
+    // overlapClassifyConfig); null = every path not matching the seed rule counts as code
+    classify = null,
   } = {},
 ) {
   if (!repoRoot || !onOriginIds || onOriginIds.size === 0) return null;
@@ -2516,7 +2668,10 @@ export function buildOverlapInFlight(
       newBases: new Set(),
       usedShards: new Set(),
       newShards: new Set(),
+      usedCopy: new Set(),
+      newCopy: new Set(),
     };
+    const copySpecKey = copyRefresh ? JSON.stringify(copyRefresh) : null;
     const mergeBaseOf = (tip) => {
       const memoKey = refSha ? `${refSha} ${tip}` : null;
       if (memoKey && cache.mergeBases.has(memoKey)) {
@@ -2654,12 +2809,16 @@ export function buildOverlapInFlight(
     const inFlight = new Map();
     for (const [id, branches] of liveBranches) {
       const paths = new Set();
-      // plan 6902: path -> raw changed top-level fields, for the clinic shards this id's branches
+      // plan 6902: path -> raw changed top-level fields, for the record shards this id's branches
       // changed and could be measured; `unmeasured` holds a shard path any branch could not read.
       const shardFields = new Map();
       const shardNamed = new Map();
       const shardKeys = new Map(); // path -> every top-level key either blob carries
       const unmeasured = new Set();
+      // plan 8138: matching path -> one verdict per branch that changed it, `{ branch, ok, ... }`
+      const copyVerdicts = new Map();
+      const branchNames = []; // every branch whose diff contributed paths, in order
+      const branchPaths = {}; // plan 8138: branch -> the paths its own diff changed
       let branchName = null;
       for (const b of branches) {
         if (!known(b.name)) continue;
@@ -2750,6 +2909,53 @@ export function buildOverlapInFlight(
               }
             }
           }
+          if (copyRefresh) {
+            const copyPaths = [
+              ...new Set(changed.filter((t) => isCopyRefreshPath(t, copyRefresh))),
+            ];
+            if (copyPaths.length > 0) {
+              // every branch that changed a path gets a verdict for it, failure included, so a
+              // branch can never go unmeasured; its own try keeps the branch's paths and the
+              // other measurements whatever happens here
+              const mine = new Map(
+                copyPaths.map((p) => [p, { ok: false, reason: 'not measured' }]),
+              );
+              try {
+                // the SAME pinned commits the diff named: an unpinned tip proves nothing
+                if (!tip) throw new Error('branch tip not pinned');
+                const cached = key ? cache.copyVerdicts.get(key) : null;
+                let verdicts;
+                if (
+                  cached &&
+                  cached.spec === copySpecKey &&
+                  copyPaths.every((p) => Object.hasOwn(cached.verdicts, p))
+                ) {
+                  used.usedCopy.add(key);
+                  verdicts = cached.verdicts;
+                } else {
+                  const base = mergeBaseOf(tip);
+                  const m = measureCopyRefresh(repoRoot, copyPaths, base, tip, copyRefresh, _exec);
+                  verdicts = Object.fromEntries(m.verdicts);
+                  // only a COMPLETE read is stored (a failed read is retried next pass)
+                  if (key && m.complete) {
+                    cache.copyVerdicts.set(key, { spec: copySpecKey, verdicts });
+                    used.usedCopy.add(key);
+                    used.newCopy.add(key);
+                  }
+                }
+                for (const p of copyPaths) if (isCopyVerdict(verdicts[p])) mine.set(p, verdicts[p]);
+              } catch (e) {
+                for (const p of copyPaths)
+                  mine.set(p, { ok: false, reason: `measurement failed (${e?.message ?? e})` });
+              }
+              for (const [p, v] of mine)
+                copyVerdicts.set(p, [...(copyVerdicts.get(p) ?? []), { branch: b.name, ...v }]);
+            }
+          }
+          if (changed.length > 0) {
+            branchNames.push(b.name);
+            branchPaths[b.name] = [...changed];
+          }
           // plan 6263 review: name a branch only once its diff actually contributed paths
           if (paths.size > 0) branchName ??= b.name;
         } catch {
@@ -2757,7 +2963,13 @@ export function buildOverlapInFlight(
         }
       }
       if (paths.size > 0) {
-        const entry = { branch: branchName, paths: [...paths] };
+        const entry = {
+          branch: branchName,
+          branches: branchNames,
+          paths: [...paths],
+          branchPaths,
+        };
+        if (copyVerdicts.size > 0) entry.copyRefresh = Object.fromEntries(copyVerdicts);
         for (const p of unmeasured) {
           shardFields.delete(p);
           shardKeys.delete(p);
@@ -2773,11 +2985,70 @@ export function buildOverlapInFlight(
     }
     writeOverlapDiffCache(cacheFile, cache, used);
     if (inFlight.size === 0) return null;
-    return seed ? { prefixes, inFlight, seed } : { prefixes, inFlight };
+    const result = seed ? { prefixes, inFlight, seed } : { prefixes, inFlight };
+    if (classify) result.classify = classify;
+    if (copyRefresh) {
+      // plan 8138: the attribute and driver proofs, once per pass, for every measured path
+      const measuredPaths = [
+        ...new Set([...inFlight.values()].flatMap((e) => Object.keys(e.copyRefresh ?? {}))),
+      ].sort();
+      result.copyRefresh = {
+        spec: copyRefresh,
+        ...(measuredPaths.length > 0
+          ? copyRefreshMergeProof(git, measuredPaths, copyRefresh)
+          : { attrs: {}, driverRegistered: false }),
+      };
+    }
+    return result;
   } catch (e) {
     log(`queue-drain: WARNING — overlap-in-flight check is OFF for this pass (${e.message}).`);
     return null;
   }
+}
+
+// plan 8138: a section-level declaration error. A plan carrying one gets no new exemption: its
+// whole union counts for overlap (possible paths included) and no copy-refresh path is freed.
+const OVERLAP_SECTION_ERRORS = [
+  'possible-without-definite',
+  'annotation-in-possible-section',
+  'duplicate-section',
+];
+// plan 8138: a bullet with several paths: its recovered extra paths are declarations whose
+// annotation cannot be read, so they never vouch for a copy refresh.
+const OVERLAP_SEVERAL_PATHS = 'several-paths-on-one-bullet';
+
+// plan 8138: one parsed file list -> the overlap surface (the DEFINITE paths; possible paths never
+// enter the overlap decision) and the copy-refresh intent `{ entries, granted }`: `entries` is one
+// `{ path, refreshCopiesOnly }` per definite declaration (recovered extra paths read as
+// unannotated), `granted` is false when an invalid declaration forbids any exemption.
+function overlapSurfaceOf(parsed) {
+  const invalid = Array.isArray(parsed.invalid) ? parsed.invalid : [];
+  const has = (prefix) => invalid.some((x) => String(x?.reason ?? '').startsWith(prefix));
+  const sectionError = OVERLAP_SECTION_ERRORS.some(has);
+  const definite = Array.isArray(parsed.definite) ? parsed.definite : parsed.paths;
+  const surface = sectionError ? parsed.paths : definite;
+  const entries = Array.isArray(parsed.definiteEntries) ? [...parsed.definiteEntries] : [];
+  const declared = new Set(entries.map((e) => e.path));
+  for (const p of definite)
+    if (!declared.has(p)) entries.push({ path: p, refreshCopiesOnly: false });
+  return { surface, intent: { entries, granted: !sectionError && !has(OVERLAP_SEVERAL_PATHS) } };
+}
+
+// plan 8138: why the candidate's own declarations do or do not vouch for a copy refresh of `path`:
+// null when every covering definite declaration (the exact file, or a folder it sits under) carries
+// the annotation, else the reason the wait stays.
+function copyIntentRefusal(intent, path) {
+  if (!intent) return 'no file list read for this plan';
+  if (!intent.granted) return 'an invalid file-list declaration grants no exemption';
+  const covering = intent.entries.filter(
+    (e) => e.path === path || (e.path.endsWith('/') && path.startsWith(e.path)),
+  );
+  if (covering.length === 0) return 'no definite declaration covers this path';
+  if (!covering.every((e) => e.refreshCopiesOnly === true))
+    return covering.some((e) => e.refreshCopiesOnly === true)
+      ? 'mixed intent: not every covering declaration is marked refresh-copies only'
+      : 'not declared refresh-copies only';
+  return null;
 }
 
 // The candidate half: each not-excluded candidate's declared file surface, read from its body, over
@@ -2812,21 +3083,138 @@ export function overlapSurfaces(
     } catch {
       // unreadable bodies -> empty surfaces -> never deferred
     }
+    // plan 8138: the copy-refresh intent per candidate, only when the exemption is configured
+    const copyIntentById = branches.copyRefresh ? new Map() : null;
     cands.forEach((m, i) => {
       if (typeof bodies[i] !== 'string') return;
-      const surface = parseFilesThisPlanChanges(bodies[i]).paths;
-      if (surface.length > 0) surfaceById.set(canonicalPlanId(m.id), surface);
+      const { surface, intent } = overlapSurfaceOf(parseFilesThisPlanChanges(bodies[i]));
+      const id = canonicalPlanId(m.id);
+      if (surface.length > 0) surfaceById.set(id, surface);
+      if (copyIntentById && surface.length > 0) copyIntentById.set(id, intent);
     });
     return {
       prefixes: branches.prefixes,
       inFlight: branches.inFlight,
       surfaceById,
       ...(branches.seed ? { seed: branches.seed } : {}),
+      ...(branches.classify ? { classify: branches.classify } : {}),
+      ...(branches.copyRefresh ? { copyRefresh: branches.copyRefresh, copyIntentById } : {}),
     };
   } catch (e) {
     log(`queue-drain: WARNING — overlap-in-flight check is OFF for this pass (${e.message}).`);
     return null;
   }
+}
+
+// plan 8138: the copy-refresh exemption for one candidate against one in-flight plan. A shared path
+// matching `land.copyRefresh` is EXEMPTED only when all hold: its merge attribute is the configured
+// driver, that driver is registered (naming the driver script), every covering definite declaration
+// of the candidate is marked `refresh-copies only` with no invalid declaration, and EVERY branch of
+// the in-flight plan that changed the path has a measured copy-only verdict for it. Anything else
+// keeps the path, with the first reason found. Returns `{ exempted, kept: [{ path, reason }] }`, or
+// null when no shared path matches.
+function copyRefreshVerdicts(shared, inf, overlap, intent) {
+  const { spec, attrs = {}, driverRegistered = false } = overlap.copyRefresh;
+  const exempted = [];
+  const kept = [];
+  for (const p of shared) {
+    if (!isCopyRefreshPath(p, spec)) continue;
+    const verdicts = inf.copyRefresh?.[p] ?? [];
+    const failed = verdicts.find((v) => v?.ok !== true);
+    let reason = copyIntentRefusal(intent, p);
+    if (reason) {
+      // the candidate's own declarations decide first
+    } else if (attrs[p] !== spec.driver)
+      reason = `merge attribute is ${attrs[p] ?? 'unknown'}, not ${spec.driver}`;
+    else if (!driverRegistered) reason = `merge driver ${spec.driver} is not registered`;
+    else if (verdicts.length === 0) reason = 'no measured branch change';
+    else if (failed) reason = `${failed.branch ?? 'a branch'}: ${failed.reason ?? 'not copy-only'}`;
+    if (reason) kept.push({ path: p, reason });
+    else exempted.push(p);
+  }
+  return exempted.length + kept.length > 0 ? { exempted, kept } : null;
+}
+
+// plan 8138: how a shared path is counted for the explanation. Config only, no project path in kit
+// code: a seed record is a `.json` under `seedShardDir` matching `shardIdPattern` (its `.sidecar`
+// sibling too); other data is anything under a configured data root; the rest counts as code.
+function overlapClassifyConfig(cfg) {
+  if (!cfg) return null;
+  const dataRoots = [
+    cfg.seedShardDir,
+    ...(cfg.derivedShardDirs ?? []),
+    ...(cfg.derivedGlobalFiles ?? []),
+    ...(cfg.jobOutputPrefixes ?? []),
+    ...(cfg.land?.overlapDataRoots ?? []),
+  ].filter((r) => typeof r === 'string' && r.length > 0);
+  let recordRx = null;
+  const dir = cfg.seedShardDir;
+  const pattern = cfg.shardIdPattern;
+  if (dir && pattern) {
+    const escaped = String(dir)
+      .replace(/\/+$/, '')
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    try {
+      recordRx = new RegExp(`^${escaped}/${pattern}$`);
+    } catch {
+      recordRx = null;
+    }
+  }
+  return { recordRx, dataRoots };
+}
+
+// 'record' | 'data' | 'code' for one shared path
+function classifyOverlapPath(path, overlap) {
+  const p = String(path).replaceAll('\\', '/');
+  const rx = overlap.classify?.recordRx ?? overlap.seed?.shardRx ?? null;
+  const json = p.endsWith('.sidecar') ? `${p.slice(0, -'.sidecar'.length)}.json` : p;
+  if (rx?.test(json)) return 'record';
+  for (const root of overlap.classify?.dataRoots ?? []) {
+    const r = root.replace(/\/+$/, '');
+    if (p === r || p.startsWith(`${r}/`)) return 'data';
+  }
+  const spec = overlap.copyRefresh?.spec;
+  if (spec) {
+    try {
+      if (matchCopyRefreshPath(p, spec)) return 'data';
+    } catch {
+      // a bad pattern classifies nothing
+    }
+  }
+  return 'code';
+}
+
+// plan 8138: one readable line for one blocking plan of an `overlap` row (the excluded-row key
+// `overlapDetailOf` builds); the ready board and the empty-run stderr list print the same text.
+export function overlapBlockerLine(b) {
+  const n = b.paths ?? {};
+  const branches = b.branches?.length ? ` (${b.branches.join(', ')})` : '';
+  const code = b.codePaths?.length
+    ? `; code: ${b.codePaths.join(', ')}${b.codeMore > 0 ? ` +${b.codeMore} more` : ''}`
+    : '';
+  return (
+    `blocked by in-flight plan ${b.planId}${branches}: ${n.code ?? 0} code, ` +
+    `${n.record ?? 0} record, ${n.data ?? 0} data${code}`
+  );
+}
+
+// The structured explanation of one blocking in-flight plan (plan 8138): its contributing
+// branches, the counts per class and the first five code paths.
+function overlapDetailOf(hit, overlap) {
+  const counts = { code: 0, record: 0, data: 0 };
+  const codePaths = [];
+  for (const p of hit.shared) {
+    const cls = classifyOverlapPath(p, overlap);
+    counts[cls] += 1;
+    if (cls === 'code') codePaths.push(p);
+  }
+  return {
+    planId: hit.inId,
+    branches: hit.branches,
+    paths: counts,
+    codePaths: codePaths.slice(0, 5),
+    codeMore: Math.max(0, codePaths.length - 5),
+  };
 }
 
 // Stamp `overlap-in-flight` onto a COPY of each single-plan candidate whose declared surface shares
@@ -2847,7 +3235,7 @@ function applyOverlapInFlight(metas, overlap) {
       for (const [inId, inf] of inFlight) {
         if (inId === id) continue;
         let shared = sharedChangedPaths(surface, inf.paths, overlap.prefixes);
-        // plan 6902: a shared clinic shard (or its sidecar) the in-flight branch changed only in
+        // plan 6902: a shared record shard (or its sidecar) the in-flight branch changed only in
         // fields this plan never declared writing, nor shares a group with, is not a clash. A shard
         // whose fields could not be measured, any other shared path, and a plan with no
         // `seedFields` all keep today's verdict.
@@ -2868,7 +3256,31 @@ function applyOverlapInFlight(metas, overlap) {
               !seedFieldsCollide(m.seedFields, measured, named ?? [], overlap.seed.table)
             );
           });
-        if (shared.length > 0) hits.push({ inId, branch: inf.branch, shared });
+        // plan 8138: then the copy-refresh gate (copyRefreshVerdicts above); every path it cannot
+        // prove keeps the wait, and the per-path decisions ride the hit for the board.
+        const hit = { inId, branch: inf.branch, branches: inf.branches ?? [inf.branch] };
+        if (shared.length > 0 && overlap.copyRefresh) {
+          const decided = copyRefreshVerdicts(
+            shared,
+            inf,
+            overlap,
+            overlap.copyIntentById?.get(id),
+          );
+          if (decided) {
+            shared = shared.filter((p) => !decided.exempted.includes(p));
+            hit.copyRefresh = decided;
+          }
+        }
+        if (shared.length > 0) {
+          // only the branches whose own diff changed a still-shared path are named
+          const set = new Set(shared);
+          const named = inf.branchPaths
+            ? hit.branches.filter((b) =>
+                (inf.branchPaths[b] ?? []).some((q) => set.has(String(q).replaceAll('\\', '/'))),
+              )
+            : hit.branches;
+          hits.push({ ...hit, branches: named.length > 0 ? named : hit.branches, shared });
+        }
       }
       if (hits.length === 0) return m;
       const [first, ...rest] = hits;
@@ -2888,6 +3300,10 @@ function applyOverlapInFlight(metas, overlap) {
       }
       return {
         ...m,
+        // plan 8138: the structured hits (in-flight id, contributing branches, shared paths and the
+        // copy-refresh decisions), kept for the explanation the board prints
+        overlapHits: hits,
+        overlapDetail: hits.map((h) => overlapDetailOf(h, overlap)),
         exclude: 'overlap-in-flight',
         excludeReason:
           `overlap-in-flight: declared file surface overlaps in-flight plan ${first.inId}` +
@@ -3032,7 +3448,7 @@ export function originExecutedPlanIds(
       // and two heads can share a sha while belonging to different plan ids with different statuses
       // (a marker and a worktree branch staked at the same tip is the ordinary case). Keying on sha
       // alone would let the first head's status decide the second head's verdict.
-      const verdictKey = `${head.sha} ${status?.heartbeatMs ?? ''}`;
+      const verdictKey = `${head.sha}\0${status?.heartbeatMs ?? ''}`;
       let cached = verdictsBySha.get(verdictKey);
       if (!cached) {
         try {
@@ -4389,8 +4805,12 @@ function runQueueDrain(argv) {
   // candidates — the same composition buildOverlapContext makes for a single view.
   const overlapOpts = {
     ref: originSha || 'origin/master',
-    // plan 6902: the field-aware clinic-shard rule; null (no table in the config) = today's check
+    // plan 6902: the field-aware record-shard rule; null (no table in the config) = today's check
     seed: overlapSeedConfig(cfg),
+    // plan 8138: the copy-refresh exemption; null (feature off in the config) = every path counts
+    copyRefresh: cfg?.land?.copyRefresh ?? null,
+    // plan 8138: the board's path classes (seed records, other data roots), all from the config
+    classify: overlapClassifyConfig(cfg),
     // plan 6263: the same plan-store snapshot readReadyMetas just read (never a fresh tip);
     // plan 6316: the very reader it loaded, not a second load of that snapshot.
     planIo: planSha
@@ -4436,6 +4856,15 @@ function runQueueDrain(argv) {
   // re-resolving anything of its own. Feeds ready-board.mjs's per-run header (originHeaderLine +
   // the Fix-D degradation warning + the fix-round-3 unreadable-skip warning).
   const output = flags.local ? localEligibility(result, { planSource, planIo }) : result;
+  // plan 8138: a run with nothing to take says why on STDERR (stdout stays the one JSON document)
+  if (result.reason && !(result.runnableBatches?.length > 0)) {
+    for (const e of result.excluded ?? []) {
+      console.error(
+        `queue-drain: excluded ${e.slug} [${e.exclude}] — ${e.reason ?? '(no reason)'}`,
+      );
+      for (const b of e.overlap ?? []) console.error(`  ${overlapBlockerLine(b)}`);
+    }
+  }
   console.log(
     JSON.stringify(
       { ...output, originSha, planSha, planSource, originFetchFailed, originSkippedUnreadable },

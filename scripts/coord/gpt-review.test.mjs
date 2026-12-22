@@ -10240,25 +10240,62 @@ test('runClaudeFinder (plan 4718): classifies the claude -p envelope into the co
 // runClaudeArm against a fake `claude` that reports the env it was started with. The fake is the
 // current platform's own executable form (a shebang script on POSIX, a .cmd shim on Windows —
 // the shape spawnWithTreeKill resolves), so nothing about the platform is faked.
+function fakeClaudeBin(dir, source) {
+  const script = joinPath(dir, 'fake-claude.cjs');
+  writeFileSync(script, source);
+  if (process.platform === 'win32') {
+    const bin = joinPath(dir, 'fake-claude.cmd');
+    writeFileSync(bin, `@"${process.execPath}" "${script}" %*\r\n`);
+    return bin;
+  }
+  const bin = joinPath(dir, 'fake-claude');
+  writeFileSync(bin, `#!${process.execPath}\nrequire(${JSON.stringify(script)});\n`);
+  chmodSync(bin, 0o755);
+  return bin;
+}
+
+test('runClaudeArm (plan 8286): the prompt travels on stdin, and a child that never reads it is an error, not a crash', async () => {
+  const dir = mkdtempSync(joinPath(tmpdir(), 'gptrev-claude-stdin-'));
+  const arm = (source, prompt) =>
+    runClaudeArm({
+      claudeBin: fakeClaudeBin(dir, source),
+      model: 'haiku',
+      effort: 'high',
+      prompt,
+      repoRoot: dir,
+      env: process.env,
+      liveness: null,
+    });
+  try {
+    const prompt = 'long prompt '.repeat(4000).slice(0, 40000);
+    const r = await arm(
+      'const stdin = require("node:fs").readFileSync(0, "utf8");\n' +
+        'process.stdout.write(JSON.stringify({ subtype: "success", num_turns: 1,' +
+        ' result: JSON.stringify({ stdin, argv: process.argv.slice(2) }) }));\n',
+      prompt,
+    );
+    assert.equal(r.error, undefined, `fake claude failed: ${r.error}`);
+    const seen = JSON.parse(r.envelope.result);
+    assert.equal(seen.stdin, prompt);
+    assert.ok(!seen.argv.some((arg) => arg.includes('long prompt')));
+
+    const failed = await arm('process.exit(1);\n', 'x'.repeat(1_000_000));
+    assert.ok(failed.error, 'an unread prompt ends as a transport error');
+    assert.equal(failed.envelope, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('runClaudeArm (plan 4718): the child is spawned with the background-task guard, and the caller env still reaches it', async () => {
   const dir = mkdtempSync(joinPath(tmpdir(), 'gptrev-fake-claude-'));
   try {
-    const script = joinPath(dir, 'fake-claude.cjs');
-    writeFileSync(
-      script,
+    const bin = fakeClaudeBin(
+      dir,
       'process.stdout.write(JSON.stringify({ subtype: "success", num_turns: 1, result: JSON.stringify({' +
         ' guard: process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS ?? null,' +
         ' passthrough: process.env.GPT_REVIEW_4718_PROBE ?? null }) }));\n',
     );
-    let bin;
-    if (process.platform === 'win32') {
-      bin = joinPath(dir, 'fake-claude.cmd');
-      writeFileSync(bin, `@"${process.execPath}" "${script}" %*\r\n`);
-    } else {
-      bin = joinPath(dir, 'fake-claude');
-      writeFileSync(bin, `#!${process.execPath}\nrequire(${JSON.stringify(script)});\n`);
-      chmodSync(bin, 0o755);
-    }
     const { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: _drop, ...base } = process.env;
     const r = await runClaudeArm({
       claudeBin: bin,
@@ -11121,42 +11158,38 @@ test('noise mark: the runner reads no families (no fetch) when no leftover can b
 
 test('claudeArmArgs (plan 6585): the whole argv, with the hooks pair and the worker flags before --max-turns and the variadic tool lists', () => {
   const root = '/r/repo';
-  assert.deepEqual(
-    claudeArmArgs({ model: 'haiku', effort: 'high', prompt: 'P', repoRoot: root, maxTurns: 7 }),
-    [
-      '-p',
-      'P',
-      '--model',
-      'haiku',
-      '--effort',
-      'high',
-      '--output-format',
-      'json',
-      '--settings',
-      '{"disableAllHooks":true}',
-      '--strict-mcp-config',
-      '--disable-slash-commands',
-      '--max-turns',
-      '7',
-      '--add-dir',
-      root,
-      '--allowedTools',
-      'Read',
-      'Grep',
-      'Glob',
-      `Bash(git -C ${root} show:*)`,
-      `Bash(git -C ${root} diff:*)`,
-      `Bash(git -C ${root} log:*)`,
-      `Bash(git -C ${root} grep:*)`,
-      `Bash(git -C ${root} ls-files:*)`,
-      `Bash(git -C ${root} blame:*)`,
-      '--disallowedTools',
-      'Write',
-      'Edit',
-      'MultiEdit',
-      'NotebookEdit',
-    ],
-  );
+  assert.deepEqual(claudeArmArgs({ model: 'haiku', effort: 'high', repoRoot: root, maxTurns: 7 }), [
+    '-p',
+    '--model',
+    'haiku',
+    '--effort',
+    'high',
+    '--output-format',
+    'json',
+    '--settings',
+    '{"disableAllHooks":true}',
+    '--strict-mcp-config',
+    '--disable-slash-commands',
+    '--max-turns',
+    '7',
+    '--add-dir',
+    root,
+    '--allowedTools',
+    'Read',
+    'Grep',
+    'Glob',
+    `Bash(git -C ${root} show:*)`,
+    `Bash(git -C ${root} diff:*)`,
+    `Bash(git -C ${root} log:*)`,
+    `Bash(git -C ${root} grep:*)`,
+    `Bash(git -C ${root} ls-files:*)`,
+    `Bash(git -C ${root} blame:*)`,
+    '--disallowedTools',
+    'Write',
+    'Edit',
+    'MultiEdit',
+    'NotebookEdit',
+  ]);
 });
 
 const decisionQuote = 'The last item is deliberately skipped.';
