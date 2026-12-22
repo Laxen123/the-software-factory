@@ -4,7 +4,14 @@
 // A local-only commit, named non-master branch or loose edit is reported and retained.
 import { healMasterSync } from './heal-main.mjs';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -78,6 +85,16 @@ function readLocalHostDenylist(dir) {
   }
   return list.map((h) => h.trim().toUpperCase()).filter((h) => h !== '');
 }
+// The first repair step (plan 8375): one fresh download of master's whole history. A client that
+// says it is shallow makes GitHub list every object by hand: 139 s and over 150 s for
+// --deepen=16000 on 2026-12-22, past the round limit below, so six drain runs ended with nothing
+// claimed. A client that asks for everything is served from ready-made packs: 46 s and 59 s the
+// same day, 219 MiB, 184k commits. The deepen rounds below stay as the fallback.
+// The limit: 56.2 s measured on a full-egress cloud container on 2026-12-22 (plan 8375 § Cloud
+// measurement). 300 s is about five times that and leaves 240 s of the total budget to the rounds.
+export const FULL_FETCH_TIMEOUT_MS = 300_000;
+// A private ref, so this fetch never races the box's other fetches for origin/master (plan 6545).
+const FULL_HISTORY_REF = 'refs/cloud-preflight/full-history';
 // Shallow-clone repair bounds (plan 4189, cumulative-deepen; plan 3274 original).
 // Measured 2026-08-28: this repo's full history is ~703k objects / ~520 MiB over ~84k
 // commits, and at the ~1.5 MiB/s cloud-egress rate observed the same day that is ~350s of
@@ -192,6 +209,9 @@ export function main({
   // stay on the real `git` closure / a direct read of `.git/shallow`, so a test injecting
   // a fake fetch still exercises the real detection logic.
   deepenFetch,
+  // plan 8375: the full-history fetch that runs before the rounds, `({ timeoutMs }) => void`;
+  // it must leave master's tip at FULL_HISTORY_REF.
+  fullFetch,
   // Object-fetch seam: (oids, { timeoutMs }) => void; detection stays on real git.
   hydrateFetch,
   // Ref-fetch seam: (refspec, { timeoutMs }) => void; shares the hydration budget.
@@ -319,6 +339,68 @@ export function main({
       }
     };
 
+    const readBoundaries = () => {
+      const raw = readShallowRaw();
+      return (raw === null ? '' : raw.toString('utf8'))
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+    };
+
+    // `--shallow-file ''` is git's own internal switch for "read this clone as not shallow"; it is
+    // undocumented, one more reason the rounds stay. `--refetch` downloads even when origin/master
+    // is already at the tip. `--refmap=` keeps the tracking refs out of it. Without
+    // `--no-auto-maintenance` a refetch starts a repack of the whole object store.
+    const runFullFetch =
+      fullFetch ||
+      (({ timeoutMs }) => {
+        runGit(C_LOCALE, { timeout: timeoutMs, killSignal: 'SIGTERM' })(
+          '--shallow-file',
+          '',
+          'fetch',
+          '--refetch',
+          `--filter=${REPAIR_FILTER}`,
+          '--refmap=',
+          '--no-tags',
+          '--no-auto-maintenance',
+          '--no-write-fetch-head',
+          '-q',
+          'origin',
+          `+refs/heads/master:${FULL_HISTORY_REF}`,
+        );
+      });
+
+    // The fetch leaves `.git/shallow` as it was. Drop each boundary inside the downloaded history,
+    // under git's own lock on that file; another ref's boundary stays (plan 4221). The rev-list
+    // reads past every boundary and fails on a missing parent, so it also proves the history whole.
+    // Returns how many boundaries stay.
+    const dropCompletedBoundaries = () => {
+      const complete = new Set(
+        runGit({ GIT_NO_LAZY_FETCH: '1' }, { maxBuffer: Infinity })(
+          '--shallow-file',
+          '',
+          'rev-list',
+          FULL_HISTORY_REF,
+        ).split('\n'),
+      );
+      const lock = `${shallowFilePath}.lock`;
+      writeFileSync(lock, '', { flag: 'wx' });
+      try {
+        const kept = readBoundaries().filter((b) => !complete.has(b));
+        if (kept.length > 0) {
+          writeFileSync(lock, `${kept.join('\n')}\n`);
+          renameSync(lock, shallowFilePath);
+        } else {
+          unlinkSync(shallowFilePath);
+          unlinkSync(lock);
+        }
+        return kept.length;
+      } catch (e) {
+        if (existsSync(lock)) unlinkSync(lock);
+        throw e;
+      }
+    };
+
     // The default seam (S1): a real `git fetch --deepen=<n>` (or, for the closer, the
     // literal string 'unshallow' → `git fetch --unshallow`), bounded by the caller's
     // `timeoutMs` and reusing the same `runGit`/ETIMEDOUT contract the rest of this file
@@ -381,11 +463,7 @@ export function main({
       if (git('rev-parse', '--is-shallow-repository').trim() !== 'true') {
         return { whole: true, remaining: 0 };
       }
-      const raw = readShallowRaw();
-      const boundaries = (raw === null ? '' : raw.toString('utf8'))
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
+      const boundaries = readBoundaries();
       if (boundaries.length === 0) return { whole: false, remaining: 0 };
       for (const b of boundaries) {
         try {
@@ -398,20 +476,44 @@ export function main({
       return { whole: true, remaining: boundaries.length };
     };
 
-    log(
-      `SHALLOW CLONE detected (.git/shallow) — repairing in bounded, cumulative ` +
-        `\`git fetch --deepen\` rounds (start ${DEEPEN_START}, max ${DEEPEN_MAX} ` +
-        `commits/round, ${DEEPEN_ROUND_TIMEOUT_MS}ms/round, ${totalBudgetMs}ms total ` +
-        `budget, override via ${UNSHALLOW_TIMEOUT_ENV}).`,
-    );
-
     const startTime = now();
+    const fullFetchTimeoutMs = Math.min(FULL_FETCH_TIMEOUT_MS, totalBudgetMs);
+    log(
+      'SHALLOW CLONE detected (.git/shallow) — fetching the full history of master afresh ' +
+        `(bounded to ${fullFetchTimeoutMs}ms).`,
+    );
+    let repairedBy = '';
+    let masterHistory = null;
+    try {
+      runFullFetch({ timeoutMs: fullFetchTimeoutMs });
+      masterHistory = { whole: true, remaining: dropCompletedBoundaries() };
+      repairedBy = `one full fetch, ${((now() - startTime) / 1000).toFixed(1)}s`;
+    } catch (e) {
+      log(
+        e.code === 'ETIMEDOUT'
+          ? `the full fetch TIMED OUT after ${fullFetchTimeoutMs}ms.`
+          : `the full fetch failed: ${e.message}`,
+      );
+    }
+    try {
+      git('update-ref', '-d', FULL_HISTORY_REF);
+    } catch (e) {
+      log(`${FULL_HISTORY_REF} not removed: ${e.message}`);
+    }
+    if (!repairedBy) {
+      log(
+        `falling back to bounded, cumulative \`git fetch --deepen\` rounds (start ` +
+          `${DEEPEN_START}, max ${DEEPEN_MAX} commits/round, ${DEEPEN_ROUND_TIMEOUT_MS}ms/round, ` +
+          `${totalBudgetMs}ms total budget, override via ${UNSHALLOW_TIMEOUT_ENV}).`,
+      );
+    }
+
     let depth = DEEPEN_START;
     let rounds = 0;
     // Completed rounds that actually MOVED the boundary — the only progress a rerun keeps
     // (S2), and so the one thing that turns a budget/closer stop into a PARTIAL (S5).
     let progressRounds = 0;
-    let fullyRepaired = false;
+    let fullyRepaired = repairedBy !== '';
     let noProgressRound = false;
     // S5: real progress was made and is kept in `.git/shallow` — a rerun, not a dead end.
     // Exit code stays 1 (the prompts' "on ANY non-zero exit do not proceed" contract is
@@ -426,7 +528,7 @@ export function main({
       return 1;
     };
 
-    while (true) {
+    while (!fullyRepaired) {
       const elapsedMs = now() - startTime;
       const remainingMs = totalBudgetMs - elapsedMs;
       if (remainingMs <= 0) break; // total budget exhausted — handled below the loop
@@ -566,9 +668,8 @@ export function main({
       }
     }
 
-    let masterHistory;
     try {
-      masterHistory = originMasterHistoryWhole();
+      masterHistory ??= originMasterHistoryWhole();
     } catch (e) {
       err(`cannot re-verify shallow-clone state after repair: ${e.message}`);
       return 1;
@@ -587,7 +688,7 @@ export function main({
       );
     } else {
       log(
-        `shallow-clone REPAIRED (${rounds} deepen round(s)) — full history fetched, ` +
+        `shallow-clone REPAIRED (${repairedBy || `${rounds} deepen round(s)`}) — full history fetched, ` +
           '.git/shallow cleared.',
       );
     }

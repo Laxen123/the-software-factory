@@ -7,7 +7,7 @@ scrubGitRepoSelectors();
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -20,6 +20,7 @@ import {
   DEEPEN_START,
   DEEPEN_FLOOR,
   DEEPEN_TOTAL_BUDGET_MS,
+  FULL_FETCH_TIMEOUT_MS,
   clearStaleShallowLock,
   gitProcessAlive,
 } from './cloud-checkout-preflight.mjs';
@@ -60,9 +61,22 @@ const CLOUD_HOST = 'runsc-container';
 const OK_ARGS = [OPT_IN_FLAG];
 const CLOUD_ENV = { [CLOUD_SIGNAL_ENV]: 'acct-uuid-test' };
 
-// One call shape for every scenario — override only the axis under test.
+// plan 8375: the full fetch runs before the deepen rounds, so a test of the rounds needs it to fail.
+const failingFullFetch = () => {
+  throw new Error('simulated full-fetch failure');
+};
+
+// One call shape for every scenario — override only the axis under test. A test that injects
+// `deepenFetch` is about the rounds, so its full fetch fails unless it says otherwise.
 const run = (s, over = {}) =>
-  main({ argv: OK_ARGS, dir: s.work.dir, host: CLOUD_HOST, env: CLOUD_ENV, ...over });
+  main({
+    argv: OK_ARGS,
+    dir: s.work.dir,
+    host: CLOUD_HOST,
+    env: CLOUD_ENV,
+    ...(over.deepenFetch ? { fullFetch: failingFullFetch } : {}),
+    ...over,
+  });
 
 // ── harness: bare origin + two clones (work = the checkout under test, other = a writer
 // that advances origin/master so `work` can be made behind/diverged without touching a
@@ -468,7 +482,8 @@ test('shallow clone is detected and unshallowed via the default --deepen seam; a
     );
     // Real git, DEFAULT seam (no injected `deepenFetch`) — proves the actual default
     // seam repairs a genuinely shallow clone, not just an injected fake standing in for it.
-    const [code, logLines] = captureLog(() => run(s));
+    // The full fetch fails here, so this is also the real fallback (plan 8375).
+    const [code, logLines] = captureLog(() => run(s, { fullFetch: failingFullFetch }));
     assert.equal(code, 0, `expected repair success, got log: ${logLines.join('\n')}`);
     assert.equal(isShallow(s), false, '.git/shallow must be cleared after the repair');
     const mb = s.work.g('merge-base', 'old-branch', 'origin/master').trim();
@@ -485,6 +500,92 @@ test('shallow clone is detected and unshallowed via the default --deepen seam; a
         `every --deepen round must run before the closer; got: ${joined}`,
       );
     }
+  } finally {
+    s.cleanup();
+  }
+});
+
+// ── the full fetch before the rounds (plan 8375) ───────────────────────────────────────
+const shallowFiles = (s) =>
+  readdirSync(join(s.work.dir, '.git')).filter((f) => f.startsWith('shallow'));
+
+test('plan 8375: the default full fetch alone repairs a clone whose origin/master is already at the tip', () => {
+  const s = makeShallowRepo();
+  try {
+    assert.equal(
+      sha(s, 'refs/remotes/origin/master'),
+      s.seed.g('rev-parse', 'master').trim(),
+      'fixture precondition: nothing new to fetch, the case a plain fetch would skip',
+    );
+    const [code, logLines] = captureLog(() => run(s));
+    const joined = logLines.join('\n');
+    assert.equal(code, 0, joined);
+    assert.equal(isShallow(s), false);
+    assert.match(joined, /shallow-clone REPAIRED \(one full fetch, [\d.]+s\)/);
+    assert.doesNotMatch(joined, /--deepen|falling back/, 'no round may run');
+    assert.equal(s.work.g('rev-list', '--count', 'origin/master').trim(), '5');
+    assert.deepEqual(shallowFiles(s), [], 'neither the shallow file nor its lock may remain');
+    assert.equal(hasRef(s, 'refs/cloud-preflight/full-history'), false);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 8375: a full fetch that reports success without the history falls back to the rounds', () => {
+  const s = makeShallowRepo();
+  try {
+    const [code, logLines] = captureLog(() => run(s, { fullFetch: () => {} }));
+    const joined = logLines.join('\n');
+    assert.equal(code, 0, joined);
+    assert.equal(isShallow(s), false);
+    assert.match(joined, /the full fetch failed: /);
+    assert.match(joined, /REPAIRED \(\d+ deepen round\(s\)\)/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 8375: after a rewritten master the refusal names the unlanded commits, not a wedged repair', () => {
+  const s = makeShallowRepo();
+  try {
+    s.work.g('switch', '-q', '--detach');
+    s.work.g('branch', '-q', '-D', 'master');
+    s.seed.g('reset', '-q', '--hard', 'HEAD~2');
+    s.seed.g('commit', '-q', '--allow-empty', '-m', 'rewritten');
+    s.seed.g('push', '-q', '--force', 'origin', 'master');
+    const [code, errLines] = captureErr(() => run(s));
+    const joined = errLines.join('\n');
+    assert.equal(code, 1, joined);
+    assert.match(joined, /commits absent from origin\/master/);
+    assert.doesNotMatch(joined, /wedged/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('plan 8375: a timed-out full fetch is named, and the rounds get only what is left of the budget', () => {
+  const s = makeShallowRepo();
+  try {
+    let clock = 0;
+    const timeouts = [];
+    const [code, logLines] = captureLog(() =>
+      run(s, {
+        now: () => clock,
+        fullFetch: ({ timeoutMs }) => {
+          timeouts.push(timeoutMs);
+          clock = DEEPEN_TOTAL_BUDGET_MS - 40_000;
+          throw Object.assign(new Error('simulated full-fetch timeout'), { code: 'ETIMEDOUT' });
+        },
+        deepenFetch: (_depth, { timeoutMs }) => {
+          timeouts.push(timeoutMs);
+          s.work.g('fetch', '--unshallow', 'origin');
+        },
+      }),
+    );
+    const joined = logLines.join('\n');
+    assert.equal(code, 0, joined);
+    assert.deepEqual(timeouts, [FULL_FETCH_TIMEOUT_MS, 40_000]);
+    assert.match(joined, new RegExp(`the full fetch TIMED OUT after ${FULL_FETCH_TIMEOUT_MS}ms`));
   } finally {
     s.cleanup();
   }
@@ -751,10 +852,15 @@ test('plan 4221: a leftover boundary unreachable from origin/master is accepted 
         .filter(Boolean);
     assert.equal(shallowLines().length, 2, 'fixture precondition: master + gone boundaries');
     assert.ok(shallowLines().includes(goneTip), 'fixture precondition: gone tip is a boundary');
+    // plan 8375: origin/master is also behind the remote tip here, as on a cached container.
+    s.seed.g('commit', '-q', '--allow-empty', '-m', 'c5');
+    s.seed.g('push', '-q', 'origin', 'master');
     const [code, logLines] = captureLog(() => run(s));
     const joined = logLines.join('\n');
     assert.equal(code, 0, `expected repair success, got log: ${joined}`);
     assert.deepEqual(shallowLines(), [goneTip], "only the other ref's boundary may remain");
+    assert.doesNotMatch(joined, /falling back/, 'the full fetch alone must do it (plan 8375)');
+    assert.equal(s.work.g('rev-list', '--count', 'origin/master').trim(), '6');
     assert.match(
       joined,
       /shallow-clone REPAIRED for origin\/master \(1 boundary line\(s\) remain on other refs, none reachable from origin\/master\)/,
