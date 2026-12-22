@@ -47,6 +47,8 @@ import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   buildScopeBlock,
+  // front-door-ok: the exits that print it need a codex that fails to start; the text is the contract (plan 8304)
+  codexLaneRecovery,
   canonFile,
   ensureCodexBootstrap,
   ensureCodexProjectTrust,
@@ -11546,4 +11548,21 @@ test('runner receipt counts before joining, carries copy answers, and tells find
       [copy.summary, 'established exception'],
     ],
   );
+});
+
+// plan 8304: every Codex exit names the account in use and where a helper takes the review.
+test('codexLaneRecovery: the account line, the retry when there is one, and the route for a helper', () => {
+  const line = 'codex account: work (/accounts/.codex-work)';
+  const failedFinders = codexLaneRecovery(line, { outDir: '/tmp/out' });
+  assert.match(failedFinders, /^\[gpt-review\] codex account: work \(\/accounts\/\.codex-work\)$/m);
+  assert.match(failedFinders, /Re-run with --out \/tmp\/out to retry only the failed calls, or/);
+  const noBinary = codexLaneRecovery(line);
+  assert.doesNotMatch(noBinary, /--out/);
+  for (const text of [failedFinders, noBinary]) {
+    assert.match(text, /fall back to \/claude-review/i);
+    assert.match(
+      text,
+      /A helper with no Workflow tool hands \/claude-review to the session that started it \(docs\/coord\/review\.md § Subagent note\)\./,
+    );
+  }
 });

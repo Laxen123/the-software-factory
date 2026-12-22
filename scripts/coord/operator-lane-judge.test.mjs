@@ -396,3 +396,88 @@ test('6244: the judge prompt sends a local-session-only remainder to `session` v
     /Work that only needs a session running on the operator's machine is not access\./,
   );
 });
+
+// ── plan 8304: which login the judge runs on ───────────────────────────────────────────────────
+
+/** Run `fn(command)` with a stub judge script that is removed afterwards. */
+function withStubJudge(source, fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'judge-login-'));
+  try {
+    const command = join(dir, 'judge.mjs');
+    writeFileSync(command, source);
+    return fn(command);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const LOGIN_HOME = join(tmpdir(), 'judge-home');
+const LOGIN_CFG = { mode: 'refuse', model: 'sonnet', timeoutMs: 20000, loginFolder: '~/.claude-x' };
+
+/** This process's environment with the judge stub and only the given CLAUDE_CONFIG_DIR. */
+function judgeEnv(command, configDir) {
+  const { CLAUDE_CONFIG_DIR: _ambient, ...env } = process.env;
+  return {
+    ...env,
+    COORD_OPERATOR_LANE_JUDGE_CMD: command,
+    ...(configDir ? { CLAUDE_CONFIG_DIR: configDir } : {}),
+  };
+}
+
+test('judgeRunnerFromEnv: the configured login folder is used only when the caller set none and it exists', () => {
+  const printsFolder =
+    'process.stdout.write(JSON.stringify({ result: process.env.CLAUDE_CONFIG_DIR ?? "none" }))';
+  withStubJudge(printsFolder, (command) => {
+    const folderSeen = ({ configDir, exists = () => true, loginFolder = '~/.claude-x' }) => {
+      const run = judgeRunnerFromEnv({ ...LOGIN_CFG, loginFolder }, judgeEnv(command, configDir), {
+        home: LOGIN_HOME,
+        exists,
+      });
+      const r = run('q');
+      assert.equal(r.ok, true, r.error);
+      return r.text;
+    };
+    assert.equal(folderSeen({}), join(LOGIN_HOME, '.claude-x'));
+    assert.equal(folderSeen({ configDir: '/caller/own' }), '/caller/own');
+    assert.equal(folderSeen({ exists: () => false }), 'none');
+    assert.equal(folderSeen({ loginFolder: null }), 'none');
+  });
+});
+
+test('judgeRunnerFromEnv: an expired login is stamped as a setup fault naming the folder, and never stops the move', () => {
+  const expired =
+    'process.stderr.write("Failed to authenticate: this login reached its time limit and cannot be renewed"); process.exit(1)';
+  withStubJudge(expired, (command) => {
+    const stampFor = ({ configDir, exists = () => true } = {}) => {
+      const runner = judgeRunnerFromEnv(LOGIN_CFG, judgeEnv(command, configDir), {
+        home: LOGIN_HOME,
+        exists,
+      });
+      const verdict = judgePark(record(), { to: 'waiting-grill', runner, now: NOW });
+      assert.deepEqual(sessionItems(verdict), [], 'an unjudged park hands nothing back');
+      const body = stampVerdict(BODY, verdict, { mode: 'refuse' });
+      assert.equal(readVerdictStamp(body).status, 'unjudged');
+      return body;
+    };
+    const configured = stampFor();
+    assert.match(
+      configured,
+      /setup fault: the login in ~\/\.claude-x cannot be used: exit 1: Failed/,
+    );
+    assert.ok(!configured.includes(LOGIN_HOME), 'the full home path is never stamped');
+    assert.match(stampFor({ exists: () => false }), /login in ~\/\.claude \(the default folder\)/);
+    assert.match(
+      stampFor({ configDir: join(LOGIN_HOME, '.claude-own') }),
+      /login in ~\/\.claude-own cannot/,
+    );
+  });
+  withStubJudge('process.stderr.write("rate limited"); process.exit(1)', (command) => {
+    const run = judgeRunnerFromEnv(LOGIN_CFG, judgeEnv(command), {
+      home: LOGIN_HOME,
+      exists: () => true,
+    });
+    const { error } = run('q');
+    assert.match(error, /^exit 1: rate limited/);
+    assert.doesNotMatch(error, /setup fault/);
+  });
+});

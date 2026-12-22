@@ -123,10 +123,11 @@ export function parseMs(v) {
 
 // One broadcast entry for an account, from a parsed usage payload. null when the
 // payload has no usable WEEKLY window (plan 8074; a five_hour object is ignored).
-export function entryFromUsage(usage, { configDir, sampledAt }) {
+// `email` (plan 8304) says whose number it is: a config-dir name is no proof of an account.
+export function entryFromUsage(usage, { configDir, sampledAt, email }) {
   const weekly = weeklyFromUsage(usage);
   if (!weekly) return null;
-  return { configDir, sampledAt, seven_day: weekly };
+  return { configDir, ...(email ? { email } : {}), sampledAt, seven_day: weekly };
 }
 
 // Is an entry's weekly window still current? Only while its own resets_at horizon is
@@ -337,8 +338,9 @@ function discoverConfigDirs() {
     } catch {
       continue;
     }
-    const uuid = readJson(join(dir, '.claude.json'))?.oauthAccount?.accountUuid;
-    if (uuid) out.push({ dir, name, uuid });
+    const account = readJson(join(dir, '.claude.json'))?.oauthAccount;
+    if (account?.accountUuid)
+      out.push({ dir, name, uuid: account.accountUuid, email: account.emailAddress });
   }
   return out;
 }
@@ -356,8 +358,8 @@ function discoverConfigDirs() {
 // The backoff map is keyed by account UUID (see the constant block) — the skip
 // must cover every dir that fronts the blocked account, not just the dir that
 // drew the 429.
-async function readAccountUsage({ dir, name, uuid }, backoffMap) {
-  const cacheEntry = readCacheEntry(dir, name);
+async function readAccountUsage({ dir, name, uuid, email }, backoffMap) {
+  const cacheEntry = readCacheEntry(dir, name, email);
   if (cacheEntry && Date.now() - cacheEntry.mtimeMs < USAGE_CACHE_FRESH_MS) {
     return { entry: cacheEntry.entry, source: 'cache' };
   }
@@ -378,7 +380,8 @@ async function readAccountUsage({ dir, name, uuid }, backoffMap) {
         /* bad JSON — fall through to stale cache */
       }
       const entry =
-        usage && entryFromUsage(usage, { configDir: name, sampledAt: new Date().toISOString() });
+        usage &&
+        entryFromUsage(usage, { configDir: name, sampledAt: new Date().toISOString(), email });
       if (entry) return { entry, source: 'endpoint' };
       miss = 'endpoint-unusable';
     } else {
@@ -392,14 +395,18 @@ async function readAccountUsage({ dir, name, uuid }, backoffMap) {
   return { entry: null, source: miss, rateLimited };
 }
 
-function readCacheEntry(dir, name) {
+function readCacheEntry(dir, name, email) {
   try {
     const cachePath = join(dir, '.usage_cache.json');
     const mtimeMs = statSync(cachePath).mtimeMs;
     const usage = readJson(cachePath);
     const entry =
       usage &&
-      entryFromUsage(usage, { configDir: name, sampledAt: new Date(mtimeMs).toISOString() });
+      entryFromUsage(usage, {
+        configDir: name,
+        sampledAt: new Date(mtimeMs).toISOString(),
+        email,
+      });
     return entry ? { entry, mtimeMs } : null;
   } catch {
     return null;
@@ -736,8 +743,9 @@ function checkRepoRoot() {
 // proxy origin (ensure-coord-reroute.mjs's derivation, never hardcoded — the
 // cloud sandbox pins origin to a git proxy only known to serve refs/heads/*,
 // and the routine preamble's credential helper answers github.com), or against
-// origin itself when it isn't the proxy (the local case).
-function fetchPayload(cwd) {
+// origin itself when it isn't the proxy (the local case). The one reader of the published numbers:
+// the stall sweep (scripts/project/wake-stalls.mjs, plan 8304) reads them here too.
+export function fetchPayload(cwd) {
   try {
     git(['fetch', '--quiet', 'origin', `+${BROADCAST_REF}:${LOCAL_REF}`], { cwd });
   } catch {

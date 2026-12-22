@@ -18,8 +18,9 @@
 // move's exit code.
 
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   WAITING_GRILL_FOLDER,
@@ -27,6 +28,7 @@ import {
   readFrontmatterScalar,
 } from './build-index-lib.mjs';
 import { AXIS_TAG_RX } from './axis-tags.mjs';
+import { cleanClaudeEnv } from './claude-env.mjs';
 import { runNoToolClaudeSync } from './headless-claude.mjs';
 import { isApprovalGatePark, readPlanRecord as readPlanRecordLeaf } from './plan-record.mjs';
 
@@ -236,21 +238,52 @@ export function makeLaneVerdictMemo({ runner, model, now } = {}) {
   return memo;
 }
 
+/** A folder as a stamp may print it: `~/…` inside the home folder, so no full home path is stored. */
+function tildeFolder(folder, home) {
+  const rel = relative(home, folder);
+  return !rel || rel.startsWith('..') || isAbsolute(rel)
+    ? folder
+    : `~/${rel.replaceAll('\\', '/')}`;
+}
+
 /**
  * The real runner for a CLI entry point, from coord config + env. Null when the mode is `off`
  * or the env seam says `none`.
+ *
+ * The login (plan 8304): a caller that set CLAUDE_CONFIG_DIR keeps it. Otherwise the configured
+ * `loginFolder` is used when it exists; with neither, `claude` picks its own default folder. A
+ * login that cannot be used is reported as a setup fault naming the folder, so the stamp does not
+ * read like a judge that failed on the question.
  */
-export function judgeRunnerFromEnv(judgeCfg, env = process.env) {
+export function judgeRunnerFromEnv(
+  judgeCfg,
+  env = process.env,
+  { home = homedir(), exists = existsSync } = {},
+) {
   if (!judgeCfg || judgeCfg.mode === 'off') return null;
   const cmd = env[JUDGE_COMMAND_ENV];
   if (cmd === 'none') return null;
-  return (prompt, { systemPrompt } = {}) =>
-    runNoToolClaudeSync(prompt, {
+  let folder = env.CLAUDE_CONFIG_DIR || null;
+  if (!folder && judgeCfg.loginFolder) {
+    const configured = judgeCfg.loginFolder.replace(/^~(?=\/)/, () => home);
+    if (exists(configured)) folder = join(configured);
+  }
+  const childEnv = cleanClaudeEnv(folder ? { ...env, CLAUDE_CONFIG_DIR: folder } : env);
+  return (prompt, { systemPrompt } = {}) => {
+    const reply = runNoToolClaudeSync(prompt, {
       systemPrompt,
       model: judgeCfg.model,
       timeoutMs: judgeCfg.timeoutMs,
       command: cmd || 'claude',
+      env: childEnv,
     });
+    if (reply.ok || !/failed to authenticate/i.test(reply.error)) return reply;
+    const shown = folder ? tildeFolder(folder, home) : '~/.claude (the default folder)';
+    return {
+      ok: false,
+      error: `setup fault: the login in ${shown} cannot be used: ${reply.error}`,
+    };
+  };
 }
 
 // ── The stamp ────────────────────────────────────────────────────────────────────────────────

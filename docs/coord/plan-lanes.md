@@ -745,6 +745,9 @@ its way past:
   its instructions are the reviewable `scripts/coord/operator-lane-judge-prompt.md`) that did not
   write it, and gets back `operator` or `session` per question with a one-line reason. The verdict
   is stamped in the item body as a `## Operator-lane judge` section in the same commit as the move.
+  The call runs on the caller's own `CLAUDE_CONFIG_DIR`, or, when none is set, on
+  `operatorLaneJudge.loginFolder` if that folder exists (the core default names none). A login that
+  cannot be used is stamped `unjudged` with `setup fault` and the folder's name.
 
 `coord.config.json` `operatorLaneJudge.mode` decides what the judge does:
 

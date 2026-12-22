@@ -107,6 +107,16 @@ test('entryFromUsage carries the weekly window and metadata, never five_hour (pl
   });
 });
 
+test('entryFromUsage carries the account email when it is known, and no key when it is not (plan 8304)', () => {
+  const usage = { seven_day: { utilization: 48, resets_at: FUTURE } };
+  const meta = { configDir: '.claude-vet', sampledAt: '2026-07-17T09:59:00Z' };
+  assert.equal(
+    entryFromUsage(usage, { ...meta, email: 'vet@example.com' }).email,
+    'vet@example.com',
+  );
+  assert.ok(!('email' in entryFromUsage(usage, meta)));
+});
+
 test('entryFromUsage accepts a weekly-only payload (0 included) and is null without a weekly window', () => {
   const weeklyOnly = { five_hour: null, seven_day: { utilization: 0, resets_at: FUTURE } };
   assert.equal(
@@ -231,6 +241,12 @@ test('errDetail prefers the fatal:/error: stderr line over a leading target line
 test('accountsChanged ignores sampledAt-only differences', () => {
   const a = { u1: entry(37, FUTURE, { sampledAt: '2026-07-17T09:00:00Z' }) };
   const b = { u1: entry(37, FUTURE, { sampledAt: '2026-07-17T09:10:00Z' }) };
+  assert.equal(accountsChanged(a, b), false);
+});
+
+test('accountsChanged ignores an entry that differs only in email (plan 8304)', () => {
+  const a = { u1: entry(37, FUTURE) };
+  const b = { u1: { ...entry(37, FUTURE), email: 'vet@example.com' } };
   assert.equal(accountsChanged(a, b), false);
 });
 

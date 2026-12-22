@@ -64,6 +64,23 @@ function decodeJwtPayload(token) {
 }
 
 /**
+ * Pure: whose login this is: `{ email, plan }` from the id_token's payload, null for whatever it
+ * does not say. An email and a plan name are not credentials; no token is ever returned. Each claim
+ * sits at top level or under its OpenAI namespace. The one reader for `codex-account.mjs` and the
+ * mint (plan 8304).
+ */
+export function loginIdentity(auth) {
+  const payload = decodeJwtPayload(auth?.tokens?.id_token);
+  const text = (v) => (typeof v === 'string' && v ? v : null);
+  return {
+    email: text(payload?.email ?? payload?.['https://api.openai.com/profile']?.email),
+    plan: text(
+      payload?.chatgpt_plan_type ?? payload?.['https://api.openai.com/auth']?.chatgpt_plan_type,
+    ),
+  };
+}
+
+/**
  * Pure: is the `access_token` expired, as of `now` (a REQUIRED parameter — the ambient-clock rule,
  * vetapp CLAUDE.md: a test injects a fixed instant, never races `Date.now()`). `now` is a `Date` or
  * an epoch-millisecond number.
@@ -121,8 +138,9 @@ export function decodeAuthB64(b64, now) {
   let auth;
   try {
     auth = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
-  } catch (e) {
-    return { ok: false, auth: null, reason: `not valid JSON after base64 decode (${e.message})` };
+  } catch {
+    // Never the parser's own message: it quotes the first characters of its input (plan 8304).
+    return { ok: false, auth: null, reason: 'not valid JSON after base64 decode' };
   }
   const reason = authPayloadReason(auth, now);
   if (reason) return { ok: false, auth, reason };
@@ -161,6 +179,11 @@ export function decodeAuthB64(b64, now) {
 // on every classification call to fix a two-character problem.
 const USAGE_LIMIT_RE = /usage limit(?:(?!\r?\n[ \t]*\r?\n)[\s\S]){0,200}?try again at ([^\n.]+)/i;
 
+// An account with no credits left (plan 8304). The vendor's whole sentence, never the three words
+// "out of credits": this reads a whole transcript, and a reviewed diff can quote those. Verbatim
+// as codex printed it on 2026-12-14. It names no reset date.
+const OUT_OF_CREDITS_RE = /workspace is out of credits\. Ask your workspace owner/i;
+
 /**
  * Pure: classify a codex failure from its transcript, so a drain can say "codex usage limit,
  * reported reset <date>" without a human opening `finders/*.stderr.txt`. One of `ok` /
@@ -183,6 +206,7 @@ export function codexFailureClass(text = '', code = 0) {
   if (usageLimitMatch) {
     return { class: 'usage-limit', reportedResetAt: usageLimitMatch[1].trim() };
   }
+  if (OUT_OF_CREDITS_RE.test(t)) return { class: 'usage-limit', reportedResetAt: null };
   const verdict = transportVerdict(t, code);
   if (verdict === 'TOKEN_ROTTEN') return { class: 'token-rotten', reportedResetAt: null };
   if (verdict === 'OK') return { class: 'ok', reportedResetAt: null };

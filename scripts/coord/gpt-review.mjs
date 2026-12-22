@@ -3323,6 +3323,18 @@ export function finderClaudeFallbackWarning(finderClaude) {
   return `DEGRADED — routed Haiku angles fell back to Luna (${reasons.join('; ')}). This is a degradation, not a clean review.`;
 }
 
+/** Pure: what every Codex exit ends with (plan 8304): the account the calls ran on, the retry when
+ *  this run left something to resume, and where the review goes instead, for a helper too. */
+export function codexLaneRecovery(accountLine, { outDir } = {}) {
+  const route = outDir
+    ? `Re-run with --out ${outDir} to retry only the failed calls, or fall back to /claude-review.`
+    : 'Fall back to /claude-review.';
+  return (
+    `[gpt-review] ${accountLine}\n[gpt-review] ${route} A helper with no Workflow tool hands ` +
+    '/claude-review to the session that started it (docs/coord/review.md § Subagent note).'
+  );
+}
+
 // Throws (loudly, with the offending token) on an unknown flag, a positional, or a
 // value-taking flag with no usable value. main() catches and exits 2 — see its call site.
 export function parseArgs(argv, env = process.env) {
@@ -5806,8 +5818,10 @@ export async function main() {
   // plan 5588: name the Codex account every call below will bill, and stop HERE on a bad
   // CODEX_ACCOUNT rather than failing every finder one by one (runCodex resolves the same
   // switch per call from the same process environment, so this line and the calls agree).
+  let accountLine;
   try {
-    log(describeCodexAccount(resolveCodexAccount()));
+    accountLine = describeCodexAccount(resolveCodexAccount());
+    log(accountLine);
   } catch (e) {
     console.error(`[gpt-review] ${e.message} — the codex lane cannot pick its account.`);
     process.exit(2);
@@ -5816,8 +5830,8 @@ export async function main() {
   const codexBin = resolveCodexBin();
   if (!codexBin) {
     console.error(
-      '[gpt-review] codex.cmd not found on PATH and the known fallback path is missing — codex CLI is unusable. ' +
-        'Fall back to /claude-review.',
+      '[gpt-review] codex.cmd not found on PATH and the known fallback path is missing — codex CLI is unusable.\n' +
+        codexLaneRecovery(accountLine),
     );
     process.exit(2);
     return;
@@ -5870,7 +5884,8 @@ export async function main() {
     log(`scope-summary: ERROR ${summaryRes.error}`);
     if (String(summaryRes.error).startsWith('spawn:')) {
       console.error(
-        '[gpt-review] codex failed to spawn on the very first call — treating as a transport failure.',
+        '[gpt-review] codex failed to spawn on the very first call — treating as a transport failure.\n' +
+          codexLaneRecovery(accountLine),
       );
       process.exit(2);
       return;
@@ -6031,7 +6046,7 @@ export async function main() {
       `[gpt-review] ${finderRun.finderErrors.length} finder call(s) failed after ${MAX_FINDER_RETRIES} ` +
         `retry round(s) — incomplete coverage, refusing to report a review:\n` +
         finderRun.finderErrors.map((e) => `  - ${e}`).join('\n') +
-        `\n[gpt-review] re-run with --out ${outDir} to retry only the failed calls, or fall back to /claude-review.` +
+        `\n${codexLaneRecovery(accountLine, { outDir })}` +
         (finderRun.finderClaude ? `\n${formatFinderClaudeSpend(finderRun.finderClaude)}` : ''),
     );
     process.exit(2);

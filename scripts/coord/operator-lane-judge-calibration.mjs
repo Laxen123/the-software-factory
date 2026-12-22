@@ -30,6 +30,7 @@ import { gitRepoIsolatedEnv } from './child-env.mjs';
 import { readPlanRecord } from './plan-record.mjs';
 import { blockedByText } from './blocked-by-lib.mjs';
 import { hasFrontmatterKey } from './build-index-lib.mjs';
+import { loadCoordConfig } from './coord-config.mjs';
 import { judgePark, judgeRunnerFromEnv, laneQuestions } from './operator-lane-judge.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -445,7 +446,14 @@ function summarize(v) {
 // The checkpoint is keyed by prompt revision, so a rerun after a prompt change never reuses old
 // verdicts: { revisions: { <git hash-object of the prompt>: { <entry key>: verdict } } }.
 function runJudge(toJudge, rev) {
-  const runner = judgeRunnerFromEnv({ mode: 'stamp', model: 'sonnet', timeoutMs: 60000 });
+  // The login the lane door itself uses (plan 8304); mode, model and timeout stay this run's own.
+  const { loginFolder } = loadCoordConfig(ROOT).operatorLaneJudge;
+  const runner = judgeRunnerFromEnv({
+    mode: 'stamp',
+    model: 'sonnet',
+    timeoutMs: 60000,
+    loginFolder,
+  });
   const store = loadJson(CHECKPOINT, { revisions: {} });
   const verdicts = (store.revisions[rev] ??= {});
   const failStore = loadJson(FAIL_LOG, { revisions: {} });

@@ -669,7 +669,7 @@ If the runner exits 2 for a codex-transport failure (not found, not authenticate
 
 ### Subagent note
 
-A dispatched subagent (thin-orchestrator lanes, `execModel` drains, `/orchestrate` / `/local-drain` workers) has NO Workflow tool, so it cannot run `/claude-review` or the built-in `/code-review` — but `/gpt-review` is a plain CLI, so a subagent CAN run the real fan-out itself (finders + verify + escalate), not just a single-agent substitute. The runner records that review itself (`runner` stamp), so it is a legitimate, non-downgraded record from a subagent, unlike `substitute`. See your project's `CLAUDE.md` § Review calibration and `docs/coord/review.md` § The calibration ladder.
+A dispatched subagent (thin-orchestrator lanes, `execModel` drains, `/orchestrate` / `/local-drain` workers) has NO Workflow tool, so it cannot run `/claude-review` or the built-in `/code-review` — but `/gpt-review` is a plain CLI, so a subagent CAN run the real fan-out itself (finders + verify + escalate), not just a single-agent substitute. The runner records that review itself (`runner` stamp), so it is a legitimate, non-downgraded record from a subagent, unlike `substitute`. When the Codex lane itself fails, the runner's failure text names the account it ran on, and the subagent hands `/claude-review` to the session that started it. See your project's `CLAUDE.md` § Review calibration and `docs/coord/review.md` § The calibration ladder.
 
 ## The /claude-review lane
 

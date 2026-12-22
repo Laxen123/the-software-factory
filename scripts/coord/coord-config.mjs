@@ -69,6 +69,9 @@ export const DEFAULT_OPERATOR_LANE_JUDGE = Object.freeze({
   // about ten times the 5.3 s one judge call took in a cloud drain sandbox, 2026-11-12 (plan 6032
   // execution decisions, in the plan body), and the 6.5 s mean of its 276-call calibration run.
   timeoutMs: 60000,
+  // The Claude config folder the judge runs on when the caller has set no CLAUDE_CONFIG_DIR
+  // (plan 8304). The core names none; a project names a folder one of its accounts keeps signed in.
+  loginFolder: null,
 });
 
 // mutationBanner.label — the plan-body banner text (🟥/🟩 **<label>:**) build-index-lib.mjs's
@@ -883,7 +886,12 @@ function normalizeOperatorLaneJudge(value) {
     Number.isInteger(v.timeoutMs) && v.timeoutMs > 0
       ? v.timeoutMs
       : DEFAULT_OPERATOR_LANE_JUDGE.timeoutMs;
-  return Object.freeze({ mode, model, timeoutMs });
+  const loginFolder =
+    typeof v.loginFolder === 'string' &&
+    (v.loginFolder.startsWith('~/') || isAbsoluteLikePath(v.loginFolder))
+      ? v.loginFolder
+      : DEFAULT_OPERATOR_LANE_JUDGE.loginFolder;
+  return Object.freeze({ mode, model, timeoutMs, loginFolder });
 }
 
 // plan 6902: seedShardFields — the ONE table both the land's field-by-field merge of a record
