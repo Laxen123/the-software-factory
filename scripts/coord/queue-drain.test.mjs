@@ -231,6 +231,7 @@ import {
   overlapSeedConfig,
   overlapIgnorePrefixes,
   boardViews,
+  overlapBlockerLine,
 } from './queue-drain.mjs';
 import { CLOUD_ENV_TIERS } from './cloud-env-rungs.mjs';
 import { buildBoard, renderReadyBoard } from './ready-board.mjs';
@@ -2569,13 +2570,15 @@ test('parseDrainMeta: stage: stub + specReview: exempt-mechanical is eligible', 
   assert.equal(m.exclude, null);
 });
 
-test('parseDrainMeta: stage: stub + specReview: <sha> is eligible', () => {
+// plan 8296: a stub owes a review whatever sha it carries (only exempt-mechanical passes), because
+// turning a plan back into a stub is the request for a new review of its text.
+test('parseDrainMeta: stage: stub + specReview: <sha> is excluded as a stub', () => {
   const m = parseDrainMeta(
     '1306-Other-stub-sha.md',
     planFm(['stage: stub', 'specReview: a1b2c3d', 'execModel: claude']),
   );
   assert.equal(m.specReview, 'a1b2c3d');
-  assert.equal(m.exclude, null);
+  assert.equal(m.exclude, 'stub');
 });
 
 test('parseDrainMeta: a FABLE- filename segment with NO execModel frontmatter is still eligible — proves the filter reads frontmatter, never the filename', () => {
@@ -8292,6 +8295,7 @@ function sdContext({
   failBlobs = false,
   calls = [],
   copyRefresh = undefined,
+  log = () => {},
 } = {}) {
   const text = (d) => (d === null || typeof d === 'string' ? d : JSON.stringify(d));
   const inner = ovExec({ tracked: [], diffs: { 'worktree-4300-A': diff } });
@@ -8324,7 +8328,7 @@ function sdContext({
         'docs/superpowers/plans/ready/4301-X-test.md': fl(...surface),
       }),
       _exec: exec,
-      log: () => {},
+      log,
       nowMs: OV_NOW,
       seed,
       ...(copyRefresh === undefined ? {} : { copyRefresh }),
@@ -8490,6 +8494,52 @@ test('buildOverlapContext (plan 6902): an unreadable, malformed or both-missing 
     'overlap-in-flight',
   );
   assert.equal(sdVerdict(sdContext({ tip: '[1]' }), ['prices']).exclude, 'overlap-in-flight');
+});
+
+// plan 8296: a record file the picker could not measure is said out loud; who is skipped is unchanged.
+function sdUnmeasured(opts, reasonRx) {
+  const lines = [];
+  const ctx = sdContext({ ...opts, log: (line) => lines.push(line) });
+  assert.equal(lines.length, 1, 'one line per branch');
+  assert.match(
+    lines[0],
+    /^queue-drain: WARNING — worktree-4300-A: 1 of 1 record file\(s\) not measured \(.+\)\.$/,
+  );
+  assert.match(lines[0], reasonRx);
+  const hit = sdVerdict(ctx, ['prices']);
+  assert.equal(hit.exclude, 'overlap-in-flight');
+  assert.equal(hit.overlap[0].unmeasured, 1, 'the sidecar and its record file count once');
+  assert.match(overlapBlockerLine(hit.overlap[0]), /; 1 record file\(s\) not measured$/);
+  // a plan that declares no fields is not told: the read changes nothing for it
+  for (const none of [null, []]) {
+    const plain = sdVerdict(ctx, none);
+    assert.equal(plain.exclude, 'overlap-in-flight');
+    assert.equal(Object.hasOwn(plain.overlap[0], 'unmeasured'), false);
+    assert.doesNotMatch(overlapBlockerLine(plain.overlap[0]), /not measured/);
+  }
+}
+
+test('buildOverlapContext (plan 8296): a read that throws logs the branch, count and error, and the row carries the count', () => {
+  sdUnmeasured(
+    { tip: sdTip({ websiteUrl: 'http://b.example' }), failBlobs: true },
+    /\(cat-file failed\)/,
+  );
+});
+
+test('buildOverlapContext (plan 8296): a read that answers missing logs the branch, count and reason, and the row carries the count', () => {
+  sdUnmeasured({ tip: null, base: null }, /\(both blobs missing\)/);
+});
+
+test('buildOverlapContext (plan 8296): a measured file logs nothing and leaves the row and line as before', () => {
+  const lines = [];
+  const ctx = sdContext({
+    tip: sdTip({ websiteUrl: 'http://b.example' }),
+    log: (line) => lines.push(line),
+  });
+  const hit = sdVerdict(ctx, ['websiteUrl']);
+  assert.deepEqual(lines, []);
+  assert.equal(Object.hasOwn(hit.overlap[0], 'unmeasured'), false);
+  assert.doesNotMatch(overlapBlockerLine(hit.overlap[0]), /not measured/);
 });
 
 test('buildOverlapContext (plan 6902): a shard the branch added or deleted changes every field it has', () => {

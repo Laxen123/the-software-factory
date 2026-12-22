@@ -67,9 +67,12 @@ themselves now — a `--blocked-by` naming a design/scope call with no `[axis: p
 access|data-ruling|hold]` marker is answered on the spot (write the chosen option to `## Session
 decisions`, `move-plan <id> ready` or the applicable lane) and never enters the DECISION bucket at all.
 Separately, a plan whose premise is refuted, that is superseded, or whose work already shipped elsewhere
-is a **session-owned close** — hand-archive it with a one-line reason (§ D4's "Drop it" confirm-round is
-for an operator CHOOSING to drop something mid-interview; this is the session recognising the plan is
-already dead before asking anything) and report it as DONE, not a proposal awaiting a nod. Only a row
+is a **session-owned close** — hand-archive it with `move-plan <id> archive`, one outcome switch and a
+one-line `--archive-note`: work that another plan took over or shipped is `--folded-into <that plan>`; a
+refuted, superseded or dropped plan is `--not-built`; work done with no land is `--delivered`, and the note
+says where (§ D4's "Drop it" confirm-round is for an operator CHOOSING to drop something mid-interview;
+this is the session recognising the plan is already dead before asking anything) and report it as DONE,
+not a proposal awaiting a nod. Only a row
 that survives both checks — a real, axis-tagged, still-alive question — reaches D2's three-bucket triage.
 
 ## D3 — Interview protocol (DECISION bucket only)
@@ -131,7 +134,8 @@ parked` (plan 1426) instead of leaving it nagging in `waiting-operator/`. `parke
   every scan (board-pass, this lane walk, INDEX, drain, claim) and the move is plain and reversible —
   the plan body stays intact and un-parks cleanly via `move-plan <id> <lane>`. This interview is the
   natural producer of `parked/` entries.
-- **"Drop it"** → propose a close (archive with a superseded/wontfix one-liner) — but closing is itself
+- **"Drop it"** → propose a close (`move-plan <id> archive --not-built`, the superseded/wontfix one-liner
+  as `--archive-note`) — but closing is itself
   **operator-confirmed, never unilateral**. Draft the one-liner, ask for the nod, then archive. When the
   drop verdict is **beyond-goal** (out of scope, not merely superseded/stale), also append gist + why +
   archive link to `docs/superpowers/plans/FOG.md` § "Out of scope" (plan 1668, via `coord-edit.mjs`) —

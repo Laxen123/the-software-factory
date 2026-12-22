@@ -30,6 +30,7 @@ import {
   clearUnblock,
   VALID_UNBLOCK,
 } from './plan-body-state.mjs';
+import { isShippedArchiveContent } from './blocked-by-lib.mjs';
 
 const BANNER = '> 🟩 **SEED-WRITE: NO** — touches scripts only';
 const COST = '> 💰 **Cost forecast:** $0';
@@ -371,6 +372,33 @@ test('stampArchivedStatus inserts a COMPLETED line when the body has no Status (
   const c = [BANNER, '', '# Title', 'body'].join('\n');
   const out = stampArchivedStatus(c, { date: '2026-06-14' });
   assert.match(out, /\*\*Status:\*\* ✅ COMPLETED — archived 2026-06-14\./);
+});
+
+// plan 8300 A3: the Status line says how the plan ended; only delivered counts as shipped.
+test('8300 A3: stampArchivedStatus writes one line per outcome; only delivered is shipped', () => {
+  const c = [BANNER, '', '**Status:** 📋 READY — opened 2026-06-01.', '', '# Title'].join('\n');
+  const at = { date: '2026-06-14', via: 'move-plan' };
+  const tail = 'archived 2026-06-14 (move-plan).';
+  for (const [extra, head, shipped] of [
+    [{}, '✅ COMPLETED', true],
+    [{ outcome: 'delivered' }, '✅ COMPLETED', true],
+    [{ outcome: 'not-built' }, '⛔ CLOSED, not built (see archiveNote)', false],
+    [
+      { outcome: 'folded', foldedInto: '7848' },
+      '🗄️ FOLDED into plan 7848, not built (see archiveNote)',
+      false,
+    ],
+  ]) {
+    const out = stampArchivedStatus(c, { ...at, ...extra });
+    assert.equal(out, c.replace(/\*\*Status:.*/, `**Status:** ${head} — ${tail}`));
+    assert.equal(isShippedArchiveContent(out), shipped, head);
+  }
+});
+
+test('8300 A3: stampArchivedStatus refuses an unknown outcome and a fold with no target', () => {
+  const at = { date: '2026-06-14' };
+  assert.throws(() => stampArchivedStatus('# T', { ...at, outcome: 'dropped' }), /outcome/);
+  assert.throws(() => stampArchivedStatus('# T', { ...at, outcome: 'folded' }), /foldedInto/);
 });
 
 // ── hasTripCondition ─────────────────────────────────────────────────────────

@@ -1303,11 +1303,15 @@ test('Gate 2: --stub-ok "<note>" WINS over the stub refusal and the Override not
   }
 });
 
-test('Gate 2: a stub WITH a real specReview sha PASSES (gate keys on specReview presence, stage is advisory)', () => {
+// plan 8296: stage: stub means a review is owed, whatever sha is left on the plan.
+test('Gate 2: a stub WITH a leftover specReview sha is REFUSED before the ref is acquired', () => {
   const r = makeRepoWithPlan({ frontmatterLines: ['stage: stub', 'specReview: 9f8e7d6'] });
   try {
-    const res = doAcquire(r.dir, '050-Infra-foo', { slug: '050-Infra-foo', 'lock-only': true });
-    assert.equal(res.won, true);
+    assert.throws(
+      () => doAcquire(r.dir, '050-Infra-foo', { slug: '050-Infra-foo', 'lock-only': true }),
+      /its specReview: 9f8e7d6 is no review of this text/,
+    );
+    assert.doesNotMatch(r.lsClaims(), /refs\/claims\/050/, 'no ref leaked');
   } finally {
     r.cleanup();
   }

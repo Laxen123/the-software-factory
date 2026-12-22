@@ -34,6 +34,7 @@ import {
   H1_RX,
   IN_PROGRESS_FOLDER,
   undeclaredProvenanceReason,
+  staleStubReviewReason,
   specReviewGateCode,
 } from './build-index-lib.mjs';
 // plan 2426: the stale-Blocked-by drop the claim projection applies. `dropStaleBlockedBy`
@@ -727,10 +728,9 @@ export function checkBatchEligibility(
 // self-claimed in its own mint window, no heavy-model review). `stubOk` (truthy —
 // the caller has already validated the operator's authorization note is non-empty)
 // bypasses the whole gate, INCLUDING the 🟥 narrowing — an explicit operator override
-// always wins over a structural refusal. Edge case (acceptance criteria): a stub
-// plan that already carries a real specReview sha PASSES — the gate keys on
-// specReview PRESENCE, `stage` is only the trigger for requiring one, never itself
-// re-checked once a specReview value exists. `pipelineFields` (plan 4071 D3): the
+// always wins over a structural refusal. A `stage: stub` plan owes a review whatever
+// stamp is left on it (plan 8296), so both refusals come from specReviewGateCode, the
+// same answer the pickers get; a stamped plan with no `stage` passes. `pipelineFields` (plan 4071 D3): the
 // Gate-1 field list, injected by the caller — defaults to `[]` (no fields gated),
 // never to the historical two-field literal, so a config-less caller narrows nothing
 // rather than silently inheriting vetapp-specific policy. Returns { ok:true } or
@@ -759,25 +759,27 @@ export function checkStubClaimGate(
       }
       return { ok: true };
     }
-    // plan 3943: a real specReview sha stamped with specReviewBy: undeclared means the
-    // stamping session never recorded WHICH model/effort produced the spec-pass verdict
-    // (plan 3004's self-report field) — a review of unknown provenance is exactly the
-    // "no premise was verified" gap this plan closes, so it cannot be drained any more
-    // than a bare stub can. Scoped to the literal `undeclared` value only — an ABSENT
-    // specReviewBy (every plan stamped before plan 3004 introduced the field) is a
-    // grandfathered legacy shape, not a provenance gap this check is about.
-    const specReviewBy = readFrontmatterScalar(content, 'specReviewBy');
-    if (specReviewGateCode(stage, specReview, specReviewBy) === 'provenance') {
-      // plan 4202: both the PREDICATE (specReviewGateCode) and the reason text come from the
-      // shared core (build-index-lib.mjs) so neither can drift from what the oracle/board/
-      // move-plan surfaces decide and say — only the stub-ok hint differs, since this is the
-      // one surface with an operator-override lane.
+  }
+  // plan 3943: a stamp with specReviewBy: undeclared is a review of unknown provenance and
+  // cannot be drained. Only the literal value: an absent specReviewBy is the legacy shape.
+  // plan 4202 / 8296: predicate and reason text come from the shared core; only the
+  // --stub-ok hint differs, since this is the one surface with an operator override.
+  const specReviewBy = readFrontmatterScalar(content, 'specReviewBy');
+  const code = specReviewGateCode(stage, specReview, specReviewBy);
+  if (code === 'provenance') {
+    return {
+      ok: false,
+      reason: undeclaredProvenanceReason('plan', specReview, { stubOkHint: true }),
+    };
+  }
+  if (specReview) {
+    if (code === 'stub') {
       return {
         ok: false,
-        reason: undeclaredProvenanceReason('plan', specReview, { stubOkHint: true }),
+        reason: staleStubReviewReason('plan', specReview, { stubOkHint: true }),
       };
     }
-    return { ok: true }; // any other non-empty specReview (a sha) always passes
+    return { ok: true };
   }
   const isStubStage = stage === 'stub' || stage === '';
   if (isStubStage) {

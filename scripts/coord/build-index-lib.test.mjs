@@ -1225,14 +1225,15 @@ test('specReviewGateError: stage other than stub (any case) → null', () => {
   );
 });
 
-test('specReviewGateError: stage: stub (any case) with a specReview stamp → null', () => {
-  assert.equal(
+test('specReviewGateError: stage: stub (any case) owes a review unless exempt-mechanical', () => {
+  // plan 8296: a plan turned back into a stub asks for a new review, so an old sha is no pass.
+  assert.match(
     specReviewGateError(
       '050-Infra-foo.md',
       '---\nstage: STUB\nspecReview: 328a351c0\n---\n# T',
       'ctx:',
     ),
-    null,
+    /is stage: stub, so its specReview: 328a351c0 is no review of this text/,
   );
   assert.equal(
     specReviewGateError(
@@ -1355,7 +1356,10 @@ test('specReviewGateCode: classifies stub vs provenance vs null in the documente
   assert.equal(specReviewGateCode(null, null, null), null);
   assert.equal(specReviewGateCode('specced', null, null), null);
   assert.equal(specReviewGateCode('stub', null, null), 'stub');
-  assert.equal(specReviewGateCode('stub', '9f8e7d6', null), null);
+  // plan 8296: any stamp on a stub is no review of its text, sha or placeholder alike.
+  assert.equal(specReviewGateCode('stub', '9f8e7d6', null), 'stub');
+  assert.equal(specReviewGateCode('stub', 'pending', null), 'stub');
+  assert.equal(specReviewGateCode('stub', 'exempt-mechanical', null), null);
   assert.equal(specReviewGateCode('stub', '9f8e7d6', 'undeclared'), 'provenance');
   assert.equal(specReviewGateCode('specced', '9f8e7d6', 'undeclared'), 'provenance');
   assert.equal(specReviewGateCode('stub', 'exempt-mechanical', 'undeclared'), null);

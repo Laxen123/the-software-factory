@@ -412,6 +412,30 @@ function armDeadline(D, landState) {
   });
 }
 
+/**
+ * plan 8300: the advisory warnings of a batch land, one member at a time. A member whose read
+ * fails is left out and the others are still judged; nothing is thrown.
+ */
+export function batchMemberAdvisories({ members, readPlanText, advise, shared = {} }) {
+  const texts = [];
+  for (const member of members ?? []) {
+    try {
+      const id = String(member);
+      const warning = advise({
+        ...shared,
+        planText: readPlanText(id),
+        planId: id,
+        memberId: id,
+        range: 'origin/master..HEAD',
+      });
+      if (warning) texts.push(warning);
+    } catch {
+      // advisory read: one member's failure must not silence the rest or touch the land
+    }
+  }
+  return texts;
+}
+
 export async function main() {
   const D = landDeps();
   // Refuse ambiguous nested-runtime ownership before preflight mutates queue state.
@@ -1178,18 +1202,26 @@ export async function phasePreflight() {
   state.lane = state.seedScope === null ? D.L.FREE_LANE : D.L.EXCLUSIVE_LANE;
   // plan 5897: ADVISORY only (print, never halt; no new gate). A YES plan whose diff touches no
   // project-data write and carries no run-phase stamp will have its dependents parked by the close-out.
-  if (!D.env.DRY && !state.batch) {
+  // plan 8300: a batch is judged per member, on the commits that name it.
+  if (!D.env.DRY) {
     try {
-      const planId = D.L.planIdForSlug(slug, '');
-      const plan = planId ? readPlanSnapshot(MAIN).readPlan(planId) : null;
-      const warning = D.spine.seedPhaseAdvisory({
-        planText: plan?.text ?? null,
-        changed,
-        seedShardDir,
-        planId,
-        wtPath,
-      });
-      if (warning) process.stderr.write(`${warning}\n`);
+      const shared = { changed, seedShardDir, wtPath };
+      let warnings;
+      if (state.batch) {
+        const store = readPlanSnapshot(MAIN);
+        warnings = batchMemberAdvisories({
+          members: state.batch.manifest?.members,
+          readPlanText: (id) => store.readPlan(id)?.text ?? null,
+          advise: D.spine.seedPhaseAdvisory,
+          shared,
+        });
+      } else {
+        const planId = D.L.planIdForSlug(slug, '');
+        const plan = planId ? readPlanSnapshot(MAIN).readPlan(planId) : null;
+        const planText = plan?.text ?? null;
+        warnings = [D.spine.seedPhaseAdvisory({ ...shared, planText, planId })];
+      }
+      for (const warning of warnings) if (warning) process.stderr.write(`${warning}\n`);
     } catch {
       // advisory read: a store hiccup must never touch the land
     }

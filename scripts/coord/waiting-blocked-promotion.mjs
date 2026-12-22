@@ -121,7 +121,8 @@ const evidenceTail = (sha) => (sha ? ` (\`${sha}\`)` : '');
  * @param {(baseName: string, body: string) => ({ spendHold: object, ceiling: unknown } | null)} o.getSpendHold
  * @param {(line: string) => void} [o.warn]
  * @param {string} [o.label]
- * @returns {{ moves: object[], unreadable: string[], tailSkipped: {baseName:string, lines:string[]}[], left: {baseName:string, why:string}[] }}
+ * @returns {{ moves: object[], unreadable: string[], tailSkipped: {baseName:string, lines:string[]}[], left: {baseName:string, why:string}[], stillWaiting: string[] }}
+ *   `stillWaiting` names the plans left blocked on the closed blocker itself (plan 8300).
  */
 export function computeWaitingBlockedPromotions({
   rels,
@@ -138,7 +139,7 @@ export function computeWaitingBlockedPromotions({
   warn = () => {},
   label = 'done-worktree',
 }) {
-  const out = { moves: [], unreadable: [], tailSkipped: [], left: [] };
+  const out = { moves: [], unreadable: [], tailSkipped: [], left: [], stillWaiting: [] };
   if (!archivedId) return out;
   const { relById, statusOf } = planIndex(rels);
   const readRel = (rel) => read(rel);
@@ -246,7 +247,12 @@ export function computeWaitingBlockedPromotions({
       continue;
     }
     // plan 3975: "unblocked" is kind 'review' OR 'promotable'; where it goes depends on the router.
-    if (c.kind !== 'review' && c.kind !== 'promotable') continue;
+    if (c.kind !== 'review' && c.kind !== 'promotable') {
+      // plan 8300: the closed blocker is itself still open for this plan (closed unshipped).
+      if (c.kind === 'blocked' && c.openIds.some(landsWithArchived))
+        out.stillWaiting.push(baseName);
+      continue;
+    }
     const planRecord = readPlanRecord(body, { basename: baseName });
     const route = routeReleasedPlan(planRecord, {
       baseName,

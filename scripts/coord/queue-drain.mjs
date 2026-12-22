@@ -2385,20 +2385,22 @@ function seedShardJsonPath(path, seed) {
 // path, in ONE `git cat-file --batch`. Returns `{ fields: Map<path, string[]>, complete }`: a path
 // whose blobs cannot be read or parsed is simply absent (unmeasured -> the check defers, fail open).
 // A shard added or removed by the branch changes every key it has. Key-by-key deep compare, so a
-// field present on only one side counts as changed. Also returns `keys`: every top-level key either
+// field present on only one side counts as changed. `error` is the first such path's error (null
+// when complete), for the caller's warning line. Also returns `keys`: every top-level key either
 // blob has, so a declared name no shard carries (a typo) can be told from a real field.
 // `named` tracks fields named by a changed verification entry without a value change.
 function measureShardFields(repoRoot, paths, baseSpec, tipSpec, _exec) {
   const fields = new Map();
   const keys = new Map();
   const named = new Map();
-  if (paths.length === 0) return { fields, keys, named, complete: true };
+  if (paths.length === 0) return { fields, keys, named, complete: true, error: null };
   const blobs = readBlobsBatched(
     repoRoot,
     [...paths.map((p) => `${baseSpec}:${p}`), ...paths.map((p) => `${tipSpec}:${p}`)],
     { _exec },
   );
   let complete = true;
+  let error = null;
   const parse = (text) => {
     if (text === null) return {};
     const v = JSON.parse(text);
@@ -2416,11 +2418,12 @@ function measureShardFields(repoRoot, paths, baseSpec, tipSpec, _exec) {
       named.set(p, [...new Set(names.filter((name) => !changed.has(name)))].sort());
       fields.set(p, [...changed].sort());
       keys.set(p, allKeys.sort());
-    } catch {
+    } catch (e) {
       complete = false;
+      error ??= e;
     }
   });
-  return { fields, keys, named, complete };
+  return { fields, keys, named, complete, error };
 }
 
 // plan 8138: the copy-refresh half of the overlap check. For each changed path matching
@@ -2862,6 +2865,8 @@ export function buildOverlapInFlight(
             if (shardPaths.length > 0) {
               // its own try: a measure failure must never drop the branch's paths (fail open to
               // today's deferral for these shards only)
+              let measureError = null;
+              let measuredNow = null;
               try {
                 const tipSpec = tip ?? `origin/${b.name}`;
                 let measured = key ? cache.shardFields.get(key) : null;
@@ -2878,6 +2883,7 @@ export function buildOverlapInFlight(
                     : String(git(['merge-base', ref, tipSpec])).trim();
                   if (!OVERLAP_SHA_RX.test(base)) throw new Error('unreadable merge base');
                   const m = measureShardFields(repoRoot, shardPaths, base, tipSpec, _exec);
+                  measureError = m.error;
                   measured = {
                     fields: Object.fromEntries(m.fields),
                     keys: Object.fromEntries(m.keys),
@@ -2890,6 +2896,7 @@ export function buildOverlapInFlight(
                     used.newShards.add(key);
                   }
                 }
+                measuredNow = measured;
                 for (const p of shardPaths) {
                   if (!Object.hasOwn(measured.fields, p)) unmeasured.add(p);
                   else {
@@ -2904,8 +2911,22 @@ export function buildOverlapInFlight(
                     ]);
                   }
                 }
-              } catch {
+              } catch (e) {
+                measureError = e;
                 for (const p of shardPaths) unmeasured.add(p);
+              }
+              // plan 8296: say what could not be measured; the plan is deferred either way
+              const missed = shardPaths.filter(
+                (p) => !measuredNow || !Object.hasOwn(measuredNow.fields, p),
+              ).length;
+              if (missed > 0) {
+                const why = String(measureError?.message ?? measureError)
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                log(
+                  `queue-drain: WARNING — ${b.name}: ${missed} of ${shardPaths.length} record ` +
+                    `file(s) not measured (${why}).`,
+                );
               }
             }
           }
@@ -2970,6 +2991,7 @@ export function buildOverlapInFlight(
           branchPaths,
         };
         if (copyVerdicts.size > 0) entry.copyRefresh = Object.fromEntries(copyVerdicts);
+        if (unmeasured.size > 0) entry.unmeasured = [...unmeasured];
         for (const p of unmeasured) {
           shardFields.delete(p);
           shardKeys.delete(p);
@@ -3192,9 +3214,10 @@ export function overlapBlockerLine(b) {
   const code = b.codePaths?.length
     ? `; code: ${b.codePaths.join(', ')}${b.codeMore > 0 ? ` +${b.codeMore} more` : ''}`
     : '';
+  const unmeasured = b.unmeasured > 0 ? `; ${b.unmeasured} record file(s) not measured` : '';
   return (
     `blocked by in-flight plan ${b.planId}${branches}: ${n.code ?? 0} code, ` +
-    `${n.record ?? 0} record, ${n.data ?? 0} data${code}`
+    `${n.record ?? 0} record, ${n.data ?? 0} data${code}${unmeasured}`
   );
 }
 
@@ -3214,6 +3237,7 @@ function overlapDetailOf(hit, overlap) {
     paths: counts,
     codePaths: codePaths.slice(0, 5),
     codeMore: Math.max(0, codePaths.length - 5),
+    ...(hit.unmeasured > 0 ? { unmeasured: hit.unmeasured } : {}),
   };
 }
 
@@ -3279,6 +3303,11 @@ function applyOverlapInFlight(metas, overlap) {
                 (inf.branchPaths[b] ?? []).some((q) => set.has(String(q).replaceAll('\\', '/'))),
               )
             : hit.branches;
+          // plan 8296: only a declaring plan is told, since the read changes no other verdict
+          if (m.seedFields?.length > 0 && inf.unmeasured) {
+            const shards = new Set(shared.map((p) => seedShardJsonPath(p, overlap.seed)));
+            hit.unmeasured = inf.unmeasured.filter((p) => shards.has(p)).length;
+          }
           hits.push({ ...hit, branches: named.length > 0 ? named : hit.branches, shared });
         }
       }

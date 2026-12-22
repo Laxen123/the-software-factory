@@ -410,9 +410,9 @@ the judgment failures humans catch and gates do not, so they are where heavy-mod
 make the stamps load-bearing:
 
 1. **Mint stamp** — every fresh mint is written `stage: stub`.
-2. **Promotion gate** — `move-plan <id> ready` refuses a stub with no `specReview`, naming the fix.
-   Every writer into `ready/` — the interactive mover, a mint straight to `ready/`, and the land's
-   auto-promotion of a newly unblocked item — runs the same check and the same two banner gates, so
+2. **Promotion gate** — `move-plan <id> ready` refuses a stub whatever `specReview` it carries, except
+   `exempt-mechanical`, naming the fix. Every writer into `ready/` — the interactive mover, a mint
+   straight to `ready/`, and the land's auto-promotion of a newly unblocked item — runs the same check and the same two banner gates, so
    no path into `ready/` is looser than the interactive one. An unspecced unblocked item routes back
    to `pending-approval/`; a specced one failing a banner gate routes to `waiting-operator/`.
    A newly unblocked cloud-executable item over the configured spend ceiling on either forecast
@@ -423,9 +423,9 @@ make the stamps load-bearing:
    the alternate-vendor lane is admitted by any drain run (an orchestrating drain session is already
    heavy-class), except in an environment with no route to that vendor's API, which refuses it
    permanently.
-4. **Claim gate** — claiming refuses a stub with no `specReview`, closing the self-pickup bypass the
-   promotion gate cannot see (an item claimed straight out of its own mint window never passes
-   through `ready/`). The override is `--stub-ok "<authorization note>"`, recorded in the claim.
+4. **Claim gate** — claiming refuses a stub whatever `specReview` it carries, except
+   `exempt-mechanical`, closing the self-pickup bypass the promotion gate
+   cannot see (an item claimed straight out of its own mint window never passes through `ready/`). The override is `--stub-ok "<authorization note>"`, recorded in the claim.
 
 A lane stamp never renames a file or branch. `/ready-plans` is the lane view.
 **History — 2026-10-27, plan 5395, operator ruling R1:** retired the 2026-07-02

@@ -510,7 +510,8 @@ test('move CLI persists archival Status without replacing the policy lane', () =
   const f = fixture();
   try {
     const script = fileURLToPath(new URL('./move-plan.mjs', import.meta.url));
-    const result = spawnSync(process.execPath, [script, '002', 'archive'], {
+    const args = [script, '002', 'archive', '--delivered', '--archive-note', 'x'];
+    const result = spawnSync(process.execPath, args, {
       cwd: f.dir,
       encoding: 'utf8',
       env: { ...process.env, HUSKY: '0' },

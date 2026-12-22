@@ -232,7 +232,11 @@ test('describeBoardSync names every action with its count', () => {
 // and inspect the published ORIGIN board independently of the local checkout.
 
 for (const { target, args, startFolder } of [
-  { target: 'archive', args: ['050', 'archive'], startFolder: 'in-progress' },
+  {
+    target: 'archive',
+    args: ['050', 'archive', '--delivered', '--archive-note', 'x'],
+    startFolder: 'in-progress',
+  },
   { target: 'parked', args: ['050', 'parked'], startFolder: 'ready' },
   { target: 'parked/denmark', args: ['050', 'parked/denmark'], startFolder: 'ready' },
 ]) {
@@ -397,7 +401,11 @@ test('move-plan → archive: a non-ff retry folds in a sibling board edit, one m
       rel: 'handoff-board.md',
       content: boardWith(ours, SIB_ROW),
     });
-    const res = runMovePlan(repo.dir, ['050', 'archive'], repo.movePlan);
+    const res = runMovePlan(
+      repo.dir,
+      ['050', 'archive', '--delivered', '--archive-note', 'x'],
+      repo.movePlan,
+    );
     assert.equal(res.code, 0, `expected exit 0\nstdout:${res.stdout}\nstderr:${res.stderr}`);
     const board = originBoard(repo);
     const sibling = [...dataRowsOf(splitBoard(board).body.split('\n'))].find(
@@ -425,7 +433,8 @@ for (const target of ['archive', 'in-progress']) {
       importPlanStore(repo.dir, { ready: true });
       updatePlanStoreManifest(repo.dir, { phase2Complete: true, evidence: { fixture: true } });
       const before = readPlanSnapshot(repo.dir).readPlan('050').text;
-      const result = runMovePlan(repo.dir, ['050', target], repo.movePlan);
+      const outcome = target === 'archive' ? ['--delivered', '--archive-note', 'x'] : [];
+      const result = runMovePlan(repo.dir, ['050', target, ...outcome], repo.movePlan);
       assert.equal(result.code, 0, result.stderr);
       const record = readPlanSnapshot(repo.dir).readPlan('050');
       assert.equal(record.statusFolder, target);

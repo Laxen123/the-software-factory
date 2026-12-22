@@ -121,6 +121,12 @@ says dense, `--dense` to force it), `--widen` and `--narrow` move an existing tr
 direction, and `--widen --dir <path>` serves a caller that holds a checkout but no slug — it needs no
 shared checkout at all, so it still works while that checkout is mid-merge.
 
+A plain cut of one plan first asks origin for the branch its `adoptBranch:` stamp names and for
+`worktree-<slug>`, and continues the first one that holds commits master lacks, as `--adopt` would
+(the result says `adopted: true`). It stops with the reason, before any tree exists, when origin does
+not answer, when the plan's text cannot be read, or when the clone's history is too short to tell
+whether the branch has landed.
+
 **Exclude the heavy stores, not the folder that holds them.** The large directories rarely sit
 alone: their parent usually also holds small contract files — schemas, thresholds, policy tables —
 that code reads by path at import time. Excluding the whole parent takes those with it, and the

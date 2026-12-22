@@ -122,13 +122,16 @@ test('assertSpecReviewOk: ready target refuses stage: stub without a specReview 
   );
 });
 
-test('assertSpecReviewOk: ready target allows stage: stub with a sha-shaped specReview', () => {
-  assert.doesNotThrow(() =>
-    assertSpecReviewOk(
-      'ready',
-      '---\nstage: stub\nspecReview: 328a351c0\n---\n# T\n\nbody',
-      '050-Infra-foo.md',
-    ),
+// plan 8296: a sha on a stub is left over from before it was sent back, so ready/ refuses it.
+test('assertSpecReviewOk: ready target refuses stage: stub with a sha-shaped specReview', () => {
+  assert.throws(
+    () =>
+      assertSpecReviewOk(
+        'ready',
+        '---\nstage: stub\nspecReview: 328a351c0\n---\n# T\n\nbody',
+        '050-Infra-foo.md',
+      ),
+    /its specReview: 328a351c0 is no review of this text/,
   );
 });
 

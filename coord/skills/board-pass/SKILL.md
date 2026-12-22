@@ -266,8 +266,10 @@ value cached in the roster doc, which would drift). Sol members carry 🔶 and c
   stamps whose banner reason the rubric no longer supports.
 - **Session-owned closes (plan 4069, operator ruling 2026-09-20) apply across every lane a plan
   might rest in, not just `waiting-operator/`.** A plan whose premise is refuted, that is superseded,
-  or whose work already shipped elsewhere is hand-archived by THIS pass, in Phase 1, with a one-line
-  reason — never proposed and never parked to ask ("close this superseded plan?" was itself 11% of the
+  or whose work already shipped elsewhere is hand-archived by THIS pass, in Phase 1, with
+  `move-plan <id> archive`, one outcome switch and a one-line `--archive-note`: work that another plan took
+  over or shipped is `--folded-into <that plan>`; a refuted, superseded or dropped plan is `--not-built`;
+  work done with no land is `--delivered`, and the note says where. Never proposed and never parked to ask ("close this superseded plan?" was itself 11% of the
   audited `waiting-operator/` corpus and is exactly the shape this closes). Archive is reversible, which
   is why it does not need the operator's turn first. § 5's report lists these as DONE closes, alongside
   the digest, never as an open proposal.
@@ -382,8 +384,8 @@ to waiting-trip") — Phase 2 carries out exactly those approved items, reusing 
   [applicable review provenance](../spec-pass/references/verdict.md#provenance).
 - **Approved `waiting-operator` routes / closes** — apply the operator's pick from the decision digest:
   `move-plan` to the chosen lane (or the combined form's `--move waiting-operator --unblock
-<manual|decision>` when a stamp is landing in the same breath), or archive with the drafted "not doing
-  this because…" note. **When the close verdict is beyond-goal** (killed as out of scope, not merely
+<manual|decision>` when a stamp is landing in the same breath), or `move-plan <id> archive --not-built`
+  with the drafted "not doing this because…" note as `--archive-note`. **When the close verdict is beyond-goal** (killed as out of scope, not merely
   superseded/stale), ALSO append one line — gist + why + link to the archived plan — to
   `docs/superpowers/plans/FOG.md` § "Out of scope" (plan 1668, via `coord-edit.mjs`). That ledger, not
   the archive body alone, is what stops the idea being re-proposed next sweep; its entries never

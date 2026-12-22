@@ -155,9 +155,9 @@ stub in one step. Also pass the item's mutation-banner value (`yes` or `no`) thr
 tool's own flag for it — the tool's usage line names that flag.
 
 **A plan that carries `adoptBranch:` was started before** (a cloud hand-back or an earlier cycle pushed
-its work). Cut it with `node scripts/cut-worktree.mjs <slug> --adopt` (or `--adopt=<that branch>` when
-the stamp names another branch), never a fresh cut: a fresh cut starts an empty branch beside the
-pushed one, and its first push is refused as non-fast-forward. Seen 2026-12-17 on plan 7821.
+its work). The plain cut above continues that pushed branch by itself, and the result then says
+`adopted: true`. Tell the worker that earlier work is on the branch, so it continues from there instead
+of building it again.
 
 Then, for a `whole-plan-worker` verdict, dispatch ONE worker for the plan with the dispatch tool, the model **pinned explicitly** to the
 cheap tier (an unpinned dispatch silently inherits your own heavy model); for `orchestrator-held`, work inline or dispatch task by task under the same pinning rule.

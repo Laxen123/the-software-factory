@@ -64,7 +64,7 @@ reliable instead of ad hoc:
    scoped same-PC seed lock of plan 1300).
 3. **Deploy-check** — verifies the project's deploy story is consistent; **never deploys itself** (deploy
    stays a separate, operator-gated step where the project requires manual deploys).
-4. **Archive** the plan(s) (`move-plan … archive`) and extract any remaining carry-forwards into NEW
+4. **Archive**: the land archives the plan(s) itself, so there is no hand command here. It also extracts any remaining carry-forwards into NEW
    plans (never left as an unfiled TODO).
 5. **Board + claim cleanup** — remove the ACTIVE row(s), release the claim ref(s) via `release-claim.mjs` (`--force --expect-holder <claimSha>` with the sha the preflight read, plan 5741).
 6. **Teardown** — the worktree directory and branch, local and remote.

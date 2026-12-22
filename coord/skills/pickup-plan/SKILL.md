@@ -46,7 +46,7 @@ Set `--seed-write` from the plan's banner. Require `won:true`. The win mints the
 
 ### 6. Create the worktree + push the empty branch
 
-Run `node scripts/cut-worktree.mjs <slug>`. The tool fetches the fresh origin tip, cuts from `origin/master` and pushes the empty branch. Resolve the returned `worktreePath` against MAIN, check its sparse or dense decision and confirm the checkout with `git worktree list`.
+Run `node scripts/cut-worktree.mjs <slug>`. The tool fetches the fresh origin tip, cuts from `origin/master` and pushes the empty branch. If origin already holds unlanded work on the plan’s branch, the same command continues that branch by itself and the result says `adopted: true`: read its log and diff before you build. Resolve the returned `worktreePath` against MAIN, check its sparse or dense decision and confirm the checkout with `git worktree list`.
 
 ### 7. Work in the worktree by absolute path
 

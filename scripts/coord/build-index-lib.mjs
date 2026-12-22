@@ -1455,6 +1455,17 @@ export function undeclaredProvenanceReason(lead, specReview, { stubOkHint = fals
   );
 }
 
+// plan 8296: the reason for a stub that still carries a stamp (a left-over sha or a placeholder).
+// Same `lead` / `stubOkHint` convention as undeclaredProvenanceReason above.
+export function staleStubReviewReason(lead, specReview, { stubOkHint = false } = {}) {
+  return (
+    `${lead} is stage: stub, so its specReview: ${specReview} is no review of this text — run ` +
+    `/spec-pass, or send a reviewed plan back with node scripts/move-plan.mjs <id> ` +
+    `pending-approval --respec "<reason>"` +
+    (stubOkHint ? `, or claim with --stub-ok "<authorization note>".` : `.`)
+  );
+}
+
 // plan 4202: classifies which (if either) of the two lifecycle gates a plan trips, so a
 // caller that needs the EXCLUDE CODE — not just a human-readable message — can tell "no
 // spec-pass ran at all" (a bare stub) apart from "a spec-pass ran, but of undeclared
@@ -1469,14 +1480,12 @@ export function undeclaredProvenanceReason(lead, specReview, { stubOkHint = fals
 //   2. a real (non-exempt) specReview value stamped with specReviewBy: undeclared → 'provenance',
 //      checked BEFORE the stage gate below so it fires on `stage: specced` too, not only `stub`.
 //   3. stage absent/empty or not 'stub' → null (legacy grandfather / already past stub).
-//   4. stage: stub with any other specReview value (a sha, or an absent specReviewBy — the
-//      grandfathered legacy shape for every plan stamped before plan 3004) → null.
-//   5. stage: stub with no specReview at all → 'stub'.
+//   4. stage: stub otherwise → 'stub', whatever specReview says (a left-over sha, a placeholder,
+//      or nothing): a plan turned back into a stub asks for a new review (plan 8296).
 export function specReviewGateCode(stage, specReview, specReviewBy) {
   if (specReview && String(specReview).toLowerCase() === 'exempt-mechanical') return null;
   if (specReview && String(specReviewBy || '').toLowerCase() === 'undeclared') return 'provenance';
   if (!stage || stage.toLowerCase() !== 'stub') return null;
-  if (specReview) return null;
   return 'stub';
 }
 
@@ -1489,7 +1498,7 @@ export function specReviewGateCode(stage, specReview, specReviewBy) {
 // to run the gate. `context` is a caller-supplied lead-in sentence (ending
 // short of the basename) so each caller's message stays in its own voice;
 // `basename` is the plan's filename. Returns an actionable error string when
-// stage is `stub` with no specReview stamp, OR when a real specReview is
+// stage is `stub` (unless exempt-mechanical), OR when a real specReview is
 // stamped with specReviewBy: undeclared (plan 4202 hoist — see
 // specReviewGateCode above for the full rule and order), else null.
 //
@@ -1497,10 +1506,9 @@ export function specReviewGateCode(stage, specReview, specReviewBy) {
 //   - stage absent/empty (legacy plan, minted before this gate landed) → null.
 //   - stage present but not 'stub' (already past stub, e.g. 'specced') → null,
 //     UNLESS a real specReview carries specReviewBy: undeclared (plan 4202).
-//   - stage: stub WITH any specReview value (a sha, or the self-declared
-//     'exempt-mechanical' for a no-judgment mechanical plan) → null, again
-//     unless that sha's specReviewBy is undeclared.
-//   - stage: stub WITHOUT a specReview stamp → the actionable message.
+//   - stage: stub with specReview: exempt-mechanical (the self-declared
+//     no-judgment exemption) → null.
+//   - stage: stub otherwise, stamped or not (plan 8296) → the actionable message.
 // `options.specReviewBy` is OPTIONAL (a 5th, options-shaped argument — every
 // pre-4202 caller passes only 4 positional args and keeps its old behaviour
 // untouched: an absent specReviewBy can never read as 'undeclared').
@@ -1514,6 +1522,9 @@ export function specReviewGateErrorFromValues(
   const code = specReviewGateCode(stage, specReview, specReviewBy);
   if (code === 'provenance') {
     return undeclaredProvenanceReason(`${context} ${basename}`, specReview);
+  }
+  if (code === 'stub' && specReview) {
+    return staleStubReviewReason(`${context} ${basename}`, specReview);
   }
   if (code === 'stub') {
     return (

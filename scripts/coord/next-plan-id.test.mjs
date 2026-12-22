@@ -1267,6 +1267,40 @@ test('claim CLI: refuses to mint a --body carrying priority: high with no priori
   }
 });
 
+// plan 8296: a placeholder specReview reads as a stamp, so the mint refuses it up front.
+test('claim CLI: refuses to mint specReview: pending, uses no id, and a re-file is still a no-op (plan 8296)', () => {
+  const r = makeCheckout();
+  try {
+    const bodyFile = join(r.seed, 'body.md');
+    const write = (specReview) =>
+      writeFileSync(
+        bodyFile,
+        sw(
+          `---\nsummary: 'x'\nspecReview: ${specReview}\n---\n\n> 🟩 SEED-WRITE: NO\n\n# T\n\nbody\n`,
+        ),
+      );
+    const rest = ['--category', 'Other', '--slug', 'placeholder-stamp-x', '--body', bodyFile];
+    write('pending');
+    assert.throws(
+      () => claimVia(r.seed, [], rest),
+      (e) => {
+        const msg = `${e.stderr || ''}${e.message || ''}`;
+        return (
+          /refusing to mint with specReview: pending/.test(msg) &&
+          /commit id/.test(msg) &&
+          /exempt-mechanical/.test(msg)
+        );
+      },
+    );
+    write('Exempt-Mechanical');
+    const id = claimVia(r.seed, [], rest).trim();
+    assert.equal(id, '230', 'the refused mint used up no number');
+    assert.equal(claimVia(r.seed, [], rest).trim(), id);
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('claim CLI: refuses to mint a --body carrying priority: normal (plan 6874)', () => {
   const r = makeCheckout();
   try {

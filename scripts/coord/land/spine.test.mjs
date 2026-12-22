@@ -30,6 +30,7 @@ import * as rebaseSync from './rebase-sync.mjs';
 import { planExistsAtLand } from './preflight.mjs';
 import { planIdInTree } from '../review-markers.mjs';
 import {
+  batchMemberAdvisories,
   initialLandState,
   landTimeoutVerdict,
   mergeTestFetchFailedReason,
@@ -466,4 +467,37 @@ test('plan 5282: advisory live-check has no halt seam', () => {
 
 test('plan 7531: advisory acceptance-check has no halt seam', () => {
   assert.equal(SEAM.ACCEPTANCE_CHECK, undefined);
+});
+
+test('plan 8300: a failing read for one batch member keeps the other warnings and throws nothing', () => {
+  const seen = [];
+  const texts = batchMemberAdvisories({
+    members: ['701', 702, '703', '704'],
+    readPlanText: (id) => {
+      if (id === '701') throw new Error('store read failed');
+      return `body of ${id}`;
+    },
+    advise: (args) => {
+      seen.push(args);
+      if (args.memberId === '703') throw new Error('git failed');
+      return args.memberId === '704' ? null : `warning ${args.memberId}`;
+    },
+    shared: { wtPath: '/wt' },
+  });
+  assert.deepEqual(texts, ['warning 702']);
+  assert.deepEqual(seen[0], {
+    wtPath: '/wt',
+    planText: 'body of 702',
+    planId: '702',
+    memberId: '702',
+    range: 'origin/master..HEAD',
+  });
+});
+
+test('plan 8300: a batch with no manifest has no member to warn about', () => {
+  const never = () => assert.fail('no member');
+  assert.deepEqual(
+    batchMemberAdvisories({ members: undefined, readPlanText: never, advise: never }),
+    [],
+  );
 });

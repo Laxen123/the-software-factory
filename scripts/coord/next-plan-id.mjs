@@ -61,6 +61,7 @@ import {
   spliceAtMatch,
   cloudExecUnstampedWarning,
   priorityStampProblem,
+  readFrontmatterScalar,
   priorityStampFixHint,
   readPriorityBy,
   readPriorityTier,
@@ -1130,6 +1131,15 @@ export async function doClaim(
           `${hint.guidance}${demoteSuffix}.`,
       );
     }
+  }
+  // plan 8296: a placeholder ('pending') reads as a stamp, so refuse it at the mint, for every
+  // folder. After preflightSlugGuard, so filing the same plan again stays a no-op.
+  const specReview = readFrontmatterScalar(ops.planBody, 'specReview');
+  if (specReview && !/^(exempt-mechanical|[0-9a-f]{7,40})$/i.test(specReview)) {
+    throw new Error(
+      `next-plan-id: refusing to mint with specReview: ${specReview} — it must be a commit id ` +
+        `(7 to 40 hex characters) or exempt-mechanical. Remove the line if no review was run.`,
+    );
   }
   // plan 1260: gate the banner ONLY on a genuine FRESH mint into ready/ — AFTER the
   // idempotent short-circuit above, so a re-claim of an already-existing (bannerless)

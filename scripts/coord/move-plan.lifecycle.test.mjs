@@ -26,6 +26,9 @@ const { makeIsolatedRepo, runMovePlan } = createMovePlanTestSupport({
   runTool,
 });
 
+// plan 8300: a hand archive names exactly one outcome.
+const DELIVERED = ['--delivered', '--archive-note', 'x'];
+
 // ── plan 1022/1371: release a stub to the orchestrator (pending-approval → ready) ──
 // The documented release valve — a fresh mint lands in pending-approval/ (not auto-
 // drainable); `move-plan <id> ready` hands it to the autonomous drain. A promotion
@@ -263,7 +266,7 @@ test('move-plan: archiving flips Status → ✅ COMPLETED and drops a LAND_BLOCK
   ].join('\n');
   const repo = makeIsolatedRepo({ startFolder: 'in-progress', body: LAND_BLOCKED_BODY });
   try {
-    const res = runMovePlan(repo.dir, ['050', 'archive'], repo.movePlan);
+    const res = runMovePlan(repo.dir, ['050', 'archive', ...DELIVERED], repo.movePlan);
     assert.equal(res.code, 0, `expected exit 0\nstdout:${res.stdout}\nstderr:${res.stderr}`);
     repo.g('fetch', '-q', 'origin', 'master');
     const movedRel = `docs/superpowers/plans/archive/${repo.basename}`;
@@ -293,7 +296,7 @@ test('move-plan: --dry reports the body rewrite for a promotion and for an archi
     assert.equal(promote.code, 0);
     assert.match(promote.stdout, /\[dry\] rewrite body: Status → 🔄 IN PROGRESS promotion stamp/);
     assert.doesNotMatch(promote.stdout, /regenerate docs\/INDEX\.md/);
-    const archive = runMovePlan(repo.dir, ['050', 'archive', '--dry'], repo.movePlan);
+    const archive = runMovePlan(repo.dir, ['050', 'archive', ...DELIVERED, '--dry'], repo.movePlan);
     assert.equal(archive.code, 0);
     assert.match(archive.stdout, /\[dry\] rewrite body: Status → ✅ COMPLETED/);
   } finally {
@@ -501,12 +504,13 @@ test('move-plan: unarchive leaves the frozen ledger unchanged', () => {
       repo.g('show', '--name-only', '--format=', 'origin/master'),
       /docs\/(PLANS-)?INDEX\.md/,
     );
-    const archived = runMovePlan(repo.dir, ['050', 'archive'], repo.movePlan);
+    const archived = runMovePlan(repo.dir, ['050', 'archive', ...DELIVERED], repo.movePlan);
     assert.equal(archived.code, 0, `${archived.stdout}\n${archived.stderr}`);
     repo.g('fetch', '-q', 'origin', 'master');
     const next = repo.g('show', 'origin/master:docs/superpowers/plans/archive/050-Infra-foo.md');
     assert.match(next, /^archivedAt:/m);
-    assert.doesNotMatch(next, /^(mergedSha|archiveNote):/m);
+    assert.doesNotMatch(next, /^mergedSha:/m);
+    assert.match(next, /^archiveNote: ['"]?x['"]?$/m, 'the new closure carries its own note');
   } finally {
     repo.cleanup();
   }
@@ -521,7 +525,8 @@ test('move-plan: archive stamps the plan metadata and preserves its body and fro
   });
   try {
     const before = repo.g('show', 'origin/master:docs/PLANS-INDEX.md');
-    const args = ['050', 'archive', '--archive-note', 'Superseded by plan 999: operator decision.'];
+    const note = 'Superseded by plan 999: operator decision.';
+    const args = ['050', 'archive', '--delivered', '--archive-note', note];
     const invalid = runMovePlan(
       repo.dir,
       ['050', 'ready', '--archive-note', 'reason', '--dry'],
@@ -569,7 +574,11 @@ test('move-plan: archive --folded-into writes the foldedInto key; refused off ar
     assert.equal(notAnId.code, 2);
     assert.match(notAnId.stderr, /--folded-into takes a plan id/);
     for (const bad of ['999', '050']) {
-      const res = runMovePlan(repo.dir, ['050', 'archive', '--folded-into', bad], repo.movePlan);
+      const res = runMovePlan(
+        repo.dir,
+        ['050', 'archive', '--folded-into', bad, '--archive-note', 'x'],
+        repo.movePlan,
+      );
       assert.notEqual(res.code, 0, `--folded-into ${bad} must be refused`);
       assert.match(res.stderr, new RegExp(`--folded-into ${bad} refused`));
     }
@@ -581,7 +590,7 @@ test('move-plan: archive --folded-into writes the foldedInto key; refused off ar
     );
     const dry = runMovePlan(
       repo.dir,
-      ['050', 'archive', '--folded-into', '060', '--dry'],
+      ['050', 'archive', '--folded-into', '060', '--archive-note', 'x', '--dry'],
       repo.movePlan,
     );
     assert.equal(dry.code, 0, dry.stderr);
@@ -690,7 +699,7 @@ test('8072 A2: archiving 7431 by hand releases 7432 in the same commit (7426 and
   try {
     const res = runMovePlan(
       repo.dir,
-      ['7431', 'archive', '--archive-note', 'no code so no worktree or land'],
+      ['7431', 'archive', '--delivered', '--archive-note', 'no code so no worktree or land'],
       repo.movePlan,
     );
     assert.equal(res.code, 0, `stdout:${res.stdout}\nstderr:${res.stderr}`);
@@ -718,7 +727,7 @@ test('8072 A2: --dry previews the same release and writes nothing', () => {
   const repo = makeNlRepo();
   try {
     const before = originTree(repo);
-    const res = runMovePlan(repo.dir, ['7431', 'archive', '--dry'], repo.movePlan);
+    const res = runMovePlan(repo.dir, ['7431', 'archive', ...DELIVERED, '--dry'], repo.movePlan);
     assert.equal(res.code, 0, res.stderr);
     assert.match(
       res.stdout,
@@ -733,7 +742,7 @@ test('8072 A2: --dry previews the same release and writes nothing', () => {
 test('8072 A2: an archive that is not the last open blocker moves nobody', () => {
   const repo = makeNlRepo({ open7428: true });
   try {
-    const res = runMovePlan(repo.dir, ['7431', 'archive'], repo.movePlan);
+    const res = runMovePlan(repo.dir, ['7431', 'archive', ...DELIVERED], repo.movePlan);
     assert.equal(res.code, 0, res.stderr);
     assert.doesNotMatch(res.stdout, /released/);
     const tree = originTree(repo);
@@ -760,13 +769,14 @@ test('8072 A2: a failed publish leaves both plans unmoved; the retry moves 7432 
         mainDir: repo.dir,
         planId: '7431',
         target: 'archive',
+        flags: DELIVERED,
         takeSnapshot: () => snap,
         claimStatus: { held: false },
       }),
     );
     repo.g('remote', 'set-url', 'origin', originUrl);
     assert.equal(originTree(repo), before, 'neither the archive nor the release published');
-    const res = runMovePlan(repo.dir, ['7431', 'archive'], repo.movePlan);
+    const res = runMovePlan(repo.dir, ['7431', 'archive', ...DELIVERED], repo.movePlan);
     assert.equal(res.code, 0, res.stderr);
     assert.equal((res.stdout.match(/released 7432/g) || []).length, 1, 'reported once');
     const tree = originTree(repo);
@@ -797,6 +807,7 @@ test('8072 A2: a sibling moving 7432 first forces a recompute; the archive then 
         mainDir: repo.dir,
         planId: '7431',
         target: 'archive',
+        flags: DELIVERED,
         takeSnapshot: () => stale,
         boardSources,
         claimStatus: { held: false },
@@ -809,6 +820,105 @@ test('8072 A2: a sibling moving 7432 first forces a recompute; the archive then 
     assert.match(tree, /archive\/7431-Biz-nl-buy-domain\.md/);
     assert.equal((tree.match(/7432-Infra-nl-14-workspace\.md/g) || []).length, 1);
     assert.match(tree, /ready\/7432-Infra-nl-14-workspace\.md/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// ── plan 8300: a hand archive names how the plan ended ─────────────────────────────────────────
+const OUTCOME_SWITCHES = [
+  '--delivered',
+  '--not-built',
+  '--folded-into <id>',
+  '--mail-closeout-verified',
+];
+
+test('8300 A1: an archive with no, two or an unexplained outcome exits 2 and publishes nothing', () => {
+  const repo = makeNlRepo({ open7428: true });
+  try {
+    const before = originTree(repo);
+    const tip = repo.g('rev-parse', 'origin/master');
+    for (const extra of [
+      [],
+      ['--archive-note', 'x'],
+      ['--delivered', '--not-built', '--archive-note', 'x'],
+      ['--delivered', '--folded-into', '7428', '--archive-note', 'x'],
+      ['--delivered', '--mail-closeout-verified', '--archive-note', 'x'],
+      ['--delivered'],
+      ['--not-built'],
+      ['--folded-into', '7428'],
+    ]) {
+      for (const dry of [[], ['--dry']]) {
+        const args = ['7431', 'archive', ...extra, ...dry];
+        const res = runMovePlan(repo.dir, args, repo.movePlan);
+        const label = `${args.join(' ')}\n${res.stdout}\n${res.stderr}`;
+        assert.equal(res.code, 2, label);
+        for (const s of OUTCOME_SWITCHES)
+          assert.match(res.stderr, new RegExp(`^\\s+${s}\\s`, 'm'), label);
+      }
+    }
+    for (const flag of ['--delivered', '--not-built']) {
+      const res = runMovePlan(repo.dir, ['7431', 'ready', flag, '--dry'], repo.movePlan);
+      assert.equal(res.code, 2, res.stderr);
+      assert.match(res.stderr, new RegExp(`${flag} requires an archive target`));
+    }
+    assert.equal(originTree(repo), before);
+    assert.equal(repo.g('rev-parse', 'origin/master'), tip, 'no refused call publishes');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('8300 A2: --not-built leaves the waiter in waiting-blocked/ and prints it', () => {
+  const repo = makeNlRepo();
+  try {
+    const args = ['7431', 'archive', '--not-built', '--archive-note', 'dropped'];
+    const before = originTree(repo);
+    const dry = runMovePlan(repo.dir, [...args, '--dry'], repo.movePlan);
+    assert.equal(dry.code, 0, dry.stderr);
+    assert.match(dry.stdout, /\[dry\] rewrite body: Status → ⛔ CLOSED, not built,/);
+    assert.match(
+      dry.stdout,
+      /\[dry\] move-plan: 7432-Infra-nl-14-workspace\.md still waits on 7431/,
+    );
+    assert.equal(originTree(repo), before, 'a preview publishes nothing');
+    const res = runMovePlan(repo.dir, args, repo.movePlan);
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
+    assert.match(res.stdout, /^move-plan: 7432-Infra-nl-14-workspace\.md still waits on 7431/m);
+    assert.doesNotMatch(res.stdout, /released/);
+    assert.match(originTree(repo), /waiting-blocked\/7432-Infra-nl-14-workspace\.md/);
+    const body = repo.g('show', `origin/master:${P}/archive/7431-Biz-nl-buy-domain.md`);
+    assert.match(
+      body,
+      /^\*\*Status:\*\* ⛔ CLOSED, not built \(see archiveNote\) — archived \d{4}-\d{2}-\d{2} \(move-plan\)\.$/m,
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('8300 A2: --folded-into an open plan releases nobody and writes the folded line', () => {
+  const repo = makeNlRepo();
+  try {
+    const target = `${P}/ready/7440-Infra-target.md`;
+    writeFileSync(join(repo.dir, target), NL_SPECCED('7440-Infra-target'));
+    repo.g('add', '-A');
+    repo.g('commit', '-qm', 'seed fold target');
+    repo.g('push', '-q', 'origin', 'master');
+    const res = runMovePlan(
+      repo.dir,
+      ['7431', 'archive', '--folded-into', '7440', '--archive-note', 'taken over'],
+      repo.movePlan,
+    );
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
+    assert.doesNotMatch(res.stdout, /released|still waits/);
+    assert.match(originTree(repo), /waiting-blocked\/7432-Infra-nl-14-workspace\.md/);
+    const body = repo.g('show', `origin/master:${P}/archive/7431-Biz-nl-buy-domain.md`);
+    assert.match(
+      body,
+      /^\*\*Status:\*\* 🗄️ FOLDED into plan 7440, not built \(see archiveNote\) — /m,
+    );
+    assert.match(body, /^foldedInto: "7440"$/m);
   } finally {
     repo.cleanup();
   }
@@ -993,7 +1103,7 @@ test('plan 8131: a mail-closeout plan archives only with --mail-closeout-verifie
     // A plain hand archive (an abandonment) and a fold are both refused: neither proves delivery.
     const hand = runMovePlan(
       repo.dir,
-      ['050', 'archive', '--archive-note', 'abandoned by hand'],
+      ['050', 'archive', '--delivered', '--archive-note', 'abandoned by hand'],
       repo.movePlan,
     );
     assert.notEqual(hand.code, 0, `${hand.stdout}\n${hand.stderr}`);

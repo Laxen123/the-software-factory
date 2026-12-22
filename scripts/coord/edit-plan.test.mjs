@@ -1164,6 +1164,14 @@ test('edit-plan CLI: a --body that strips a ready/ plan of its 💰 banner is re
 });
 
 test('edit-plan CLI: --find/--replace changing stage: or execModel: is refused naming the stamp tool; --allow-regress lets it through (plan 5730)', () => {
+  const resetArgs = [
+    '--find',
+    'stage: specced',
+    '--replace',
+    'stage: stub',
+    '--allow-regress',
+    'operator asked for the stage reset',
+  ];
   const repo = makeIsolatedRepo({ body: READY_BODY });
   try {
     const stage = runEdit(repo, ['--find', 'stage: specced', '--replace', 'stage: stub']);
@@ -1186,23 +1194,29 @@ test('edit-plan CLI: --find/--replace changing stage: or execModel: is refused n
     repo.g('fetch', '-q', 'origin', 'master');
     assert.equal(repo.g('show', `origin/master:${repo.srcRel}`), READY_BODY, 'nothing written');
 
-    const ok = runEdit(repo, [
-      '--find',
-      'stage: specced',
-      '--replace',
-      'stage: stub',
-      '--allow-regress',
-      'operator asked for the stage reset',
-    ]);
-    assert.equal(ok.status, 0, ok.stderr);
+    // plan 8296: a ready/ plan turned into a stub owes a review, so the ready check refuses it
+    // even with --allow-regress; the override itself is shown on a waiting plan below.
+    const ready = runEdit(repo, resetArgs);
+    assert.notEqual(ready.status, 0, ready.stdout);
+    assert.match(ready.stderr, /is no review of this text/);
     repo.g('fetch', '-q', 'origin', 'master');
-    assert.match(repo.g('show', `origin/master:${repo.srcRel}`), /^stage: stub$/m);
+    assert.equal(repo.g('show', `origin/master:${repo.srcRel}`), READY_BODY, 'nothing written');
+  } finally {
+    repo.cleanup();
+  }
+
+  const waiting = makeIsolatedRepo({ startFolder: 'waiting-operator', body: READY_BODY });
+  try {
+    const ok = runEdit(waiting, resetArgs);
+    assert.equal(ok.status, 0, ok.stderr);
+    waiting.g('fetch', '-q', 'origin', 'master');
+    assert.match(waiting.g('show', `origin/master:${waiting.srcRel}`), /^stage: stub$/m);
     assert.match(
-      repo.g('log', '-1', '--format=%s', 'origin/master'),
+      waiting.g('log', '-1', '--format=%s', 'origin/master'),
       /\[allow-regress: operator asked for the stage reset\]/,
     );
   } finally {
-    repo.cleanup();
+    waiting.cleanup();
   }
 });
 

@@ -305,12 +305,30 @@ export function stampPromotedStatus(content, { target, fromStatus, date, unblock
   return setStatusLine(dropBlockedBy(content), line);
 }
 
-// Archive: a landed/closed plan's body MUST end ✅ COMPLETED, with any stale
-// Blocked-by (incl. a `LAND_BLOCKED` parking note) dropped. `via` names the path
-// that archived it (e.g. 'done-worktree', 'move-plan') for the audit trail.
-export function stampArchivedStatus(content, { date, via } = {}) {
+// plan 8300: the words that open an archived Status line, per how the plan ended. Only the
+// delivered word counts as shipped (blocked-by-lib's ARCHIVE_COMPLETED_RX).
+export function archivedStatusWords(outcome = 'delivered', foldedInto = null) {
+  if (outcome === 'delivered') return '✅ COMPLETED';
+  if (outcome === 'not-built') return '⛔ CLOSED, not built';
+  if (outcome === 'folded') {
+    if (!foldedInto) throw new Error('archivedStatusWords: a folded outcome needs foldedInto');
+    return `🗄️ FOLDED into plan ${foldedInto}, not built`;
+  }
+  throw new Error(`archivedStatusWords: unknown outcome "${outcome}"`);
+}
+
+// Archive: the body's Status line says how the plan ended, with any stale Blocked-by
+// (incl. a `LAND_BLOCKED` parking note) dropped. `via` names the path that archived it
+// (e.g. 'done-worktree', 'move-plan') for the audit trail. The default outcome is delivered:
+// a land only archives what it delivered.
+export function stampArchivedStatus(
+  content,
+  { date, via, outcome = 'delivered', foldedInto = null } = {},
+) {
   const suffix = via ? ` (${via})` : '';
-  const line = `**Status:** ✅ COMPLETED — archived ${date}${suffix}.`;
+  const note = outcome === 'delivered' ? '' : ' (see archiveNote)';
+  const words = archivedStatusWords(outcome, foldedInto);
+  const line = `**Status:** ${words}${note} — archived ${date}${suffix}.`;
   return setStatusLine(dropBlockedBy(content), line);
 }
 

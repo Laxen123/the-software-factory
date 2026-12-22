@@ -969,6 +969,26 @@ test('checkStubClaimGate and specReviewGateErrorFromValues agree on WHICH plans 
   }
 });
 
+// plan 8296: a stub with a leftover or placeholder stamp is picked for review and not claimable.
+for (const specReview of ['9f8e7d6', 'pending']) {
+  test(`checkStubClaimGate: stage: stub with specReview: ${specReview} is refused, naming the stamp`, () => {
+    const content = fmUndeclared({ stage: 'stub', specReview, specReviewBy: 'fable-5.1/high' });
+    const r = checkStubClaimGate(content);
+    assert.equal(r.ok, false);
+    assert.ok(
+      r.reason.includes(`its specReview: ${specReview} is no review of this text`),
+      r.reason,
+    );
+    assert.match(r.reason, /--respec "<reason>"/);
+    assert.match(r.reason, /--stub-ok "<authorization note>"/);
+    assert.equal(checkStubClaimGate(content, { stubOk: true }).ok, true);
+  });
+}
+
+test('checkStubClaimGate: a stamp with no stage still passes', () => {
+  assert.equal(checkStubClaimGate('---\nspecReview: 9f8e7d6\n---\n\n# T\n').ok, true);
+});
+
 test('boardBatchPlanClaimCell: appends a batch pointer after boardPlanClaimCell, still lint-valid', () => {
   const cell = boardBatchPlanClaimCell({
     batchSlug: 'batch-2026-07-03-x',

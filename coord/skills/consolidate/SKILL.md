@@ -142,8 +142,8 @@ it's time to execute — consolidation does NOT start the work).
 
 **Out-of-scope kills feed the ledger (plan 1668).** When reconciliation reveals a candidate is not a
 fold member but simply beyond the product's goal, and the operator confirms killing it rather than
-folding it: archive with the one-liner as usual AND append gist + why + link to the archived plan to
-`docs/superpowers/plans/FOG.md` § "Out of scope" (via `coord-edit.mjs`, master-side). The ledger — not
+folding it: archive with `--not-built` and the one-liner as `--archive-note` AND append gist + why + link
+to the archived plan to `docs/superpowers/plans/FOG.md` § "Out of scope" (via `coord-edit.mjs`, master-side). The ledger — not
 the archive body alone — is what stops the idea being re-proposed by a later sweep; entries never
 graduate back (they return only as a fresh mint if the goal itself is redrawn).
 

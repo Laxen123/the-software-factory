@@ -86,26 +86,16 @@ that folder right after claim, so it lands with its inherited blocking state:
 node scripts/move-plan.mjs NNN waiting-<kind> --blocked-by "<carried reason>"   # + edit-plan for unblock:/trip-condition
 ```
 
-## Step 4 — Supersede-archive each original (two calls per plan)
+## Step 4 — Supersede-archive each original (one call per plan)
 
 For each original `<id>`:
 
 ```bash
-# (a) archive: git mv → archive/, stamps body Status → "✅ COMPLETED — archived <date> (move-plan).",
+# git mv → archive/, stamps body Status → "🗄️ FOLDED into plan NNN, not built (see archiveNote)",
 #     stamps archive metadata and commits+pushes. --folded-into NNN records the fold as the
 #     `foldedInto` key, so a plan blocked on <id> wakes when plan NNN lands (plan 6442).
 node scripts/move-plan.mjs <id> archive --folded-into NNN --archive-note "Superseded by plan NNN; tasks folded into Group X, not executed standalone."
-
-# (b) make the body HONEST: a folded-in plan was NOT completed — flip the stamped status to SUPERSEDED.
-#     Read the archived file's now-stamped "**Status:** ✅ COMPLETED — archived <date> (move-plan)." line
-#     VERBATIM and pass it as --find (edit-plan fails loud if --find is absent, so copy it exactly).
-node scripts/edit-plan.mjs <id> \
-  --find "**Status:** ✅ COMPLETED — archived <date> (move-plan)." \
-  --replace "**Status:** 🗄️ SUPERSEDED by plan NNN — tasks folded into \`<new-slug>\` (Group X); archived <date>, not executed standalone."
 ```
-
-The find/replace is idempotent (once replaced, the `✅ COMPLETED …` find string is gone, so a re-run
-no-ops via coordWrite's empty-diff short-circuit).
 
 ## Step 5 — Verify the archive note
 
@@ -132,12 +122,10 @@ attempt).
 
 ## Common mistakes
 
-| Mistake                                                               | Why it bites                                                                                                                                                                                     |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Execute this procedure without the caller's confirm gate having fired | You archived never-executed plans on a guess. The confirm gate belongs to the CALLER (consolidate step 3, or the board-pass Phase 1→2 operator turn) — this file has no gate of its own.         |
-| `--find` the **original** Status line for the supersede edit          | `move-plan archive` already rewrote Status to `✅ COMPLETED — archived <date> (move-plan).`; the original line is gone, `edit-plan` exits 2. Read the **post-archive** line and use it verbatim. |
-| Append a row to the frozen archive ledger                             | Use `move-plan --archive-note` or `index.mjs archive --note`; the renderer reads archive metadata.                                                                                               |
-| Confuse the two note flags                                            | `move-plan archive` takes `--archive-note`; `index.mjs archive` takes `--note`.                                                                                                                  |
-| Round the merged cost to `$0`                                         | Cost is the **sum**; a member with `$`/SDK spend keeps it. SEED-WRITE is `🟥` if **any** member is.                                                                                              |
-| Leave the body marked `✅ COMPLETED`                                  | A folded-in plan wasn't completed — that lies to the next reader. Step 4(b) flips it to SUPERSEDED.                                                                                              |
-| Do it in a worktree                                                   | Coordination-doc work lands on master; `check-coordination-branch` rejects the branch path. No worktree.                                                                                         |
+| Mistake                                                               | Why it bites                                                                                                                                                                             |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Execute this procedure without the caller's confirm gate having fired | You archived never-executed plans on a guess. The confirm gate belongs to the CALLER (consolidate step 3, or the board-pass Phase 1→2 operator turn) — this file has no gate of its own. |
+| Append a row to the frozen archive ledger                             | Use `move-plan --archive-note` or `index.mjs archive --note`; the renderer reads archive metadata.                                                                                       |
+| Confuse the two note flags                                            | `move-plan archive` takes `--archive-note`; `index.mjs archive` takes `--note`.                                                                                                          |
+| Round the merged cost to `$0`                                         | Cost is the **sum**; a member with `$`/SDK spend keeps it. SEED-WRITE is `🟥` if **any** member is.                                                                                      |
+| Do it in a worktree                                                   | Coordination-doc work lands on master; `check-coordination-branch` rejects the branch path. No worktree.                                                                                 |

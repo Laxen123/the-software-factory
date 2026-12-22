@@ -25,6 +25,11 @@ import { changedPaths } from './git-range.mjs';
 // An override source is retired after the cut only when it is an execution branch of the SAME
 // plan id (plan 6307); another plan's branch, or one with no plan id, is always kept on origin.
 //
+// A PLAIN cut of one plan turns into an adopt by itself (plan 8296) when origin holds the plan's
+// stamped `adoptBranch`, or else `worktree-<slug>`, with commits master lacks: it prints the branch
+// and returns `adopted: true`. It stops, before creating anything, when it cannot tell: origin does
+// not answer, the plan's text cannot be read, or a shallow clone hides whether the branch landed.
+//
 // THE CUT HOLDS THE CLAIM (plan 5741 task 3). Every cut of a plan slug — fresh or `--adopt` —
 // goes through ref-lease before it creates the worktree: a claim this session already holds is
 // used as-is; an UNHELD plan is acquired by the cut itself (`ref-lease.acquire`, or one atomic
@@ -70,6 +75,7 @@ import {
   gitWithLockRetry,
   resolveMain,
   lsRemoteTimed,
+  tipsOnMasterSet,
   parseFlags,
   ensurePlanSparseCheckout,
   widenPlanWorktree,
@@ -115,7 +121,7 @@ import { coordinationSessionId } from './coord-session-id.mjs';
 import { randomUUID } from 'node:crypto';
 // plan 3956: the dense-by-class rule reads the SEED-WRITE banner and the category segment through
 // the same readers the INDEX, the mint gate and the evidence floor use -- never a re-rolled regex.
-import { readSeedWriteValue, planCategoryOf } from './build-index-lib.mjs';
+import { readSeedWriteValue, planCategoryOf, readFrontmatterScalar } from './build-index-lib.mjs';
 // plan 1616: MAX_DIR_SLUG used to be an independently-declared local `40`, duplicating
 // land-lib.mjs's MAX_LAND_DIR_SLUG — both now alias the one canonical constant.
 import {
@@ -428,6 +434,59 @@ function refreshRetiredTracking(exec, source, branch, tip) {
   exec(['update-ref', `refs/remotes/origin/${branch}`, tip]);
 }
 
+// plan 8296: the pushed branch a plain cut of `slug` must continue, or null to cut fresh. The
+// branch on origin decides, not the stamp alone, because a stamp can outlive its branch.
+function resumeBranchFor(mainDir, slug, { textFor, exec }) {
+  if (isBatchSlug(slug)) return null;
+  let planId;
+  try {
+    planId = planIdOf(slug);
+  } catch {
+    return null;
+  }
+  let stamp;
+  try {
+    const found = textFor(planId);
+    const text = typeof found === 'string' ? found : found?.text;
+    stamp = text == null ? null : readFrontmatterScalar(text, 'adoptBranch');
+  } catch (e) {
+    throw new Error(
+      `cut-worktree REFUSED — plan ${planId}: reading its text failed (${e?.message ?? e}), so its ` +
+        `adoptBranch stamp is unknown. Nothing was created.`,
+    );
+  }
+  const wanted = [...new Set([stamp, branchFor(slug)].filter(Boolean))];
+  const listed = String(
+    lsRemoteTimed(
+      mainDir,
+      wanted.map((name) => `refs/heads/${name}`),
+    ) ?? '',
+  );
+  const tipOf = new Map(
+    listed
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => line.split(/\s+/))
+      .map(([sha, ref]) => [ref, sha]),
+  );
+  const onOrigin = wanted.filter((name) => tipOf.has(`refs/heads/${name}`));
+  if (onOrigin.length === 0) return null;
+  exec(['fetch', 'origin', 'master', ...onOrigin]);
+  const tips = onOrigin.map((name) => tipOf.get(`refs/heads/${name}`));
+  const onMaster = tipsOnMasterSet(mainDir, tips);
+  const branch = onOrigin.find((_, i) => !onMaster.has(tips[i]));
+  if (!branch) return null;
+  if (exec(['rev-parse', '--is-shallow-repository']).trim() === 'true') {
+    throw new Error(
+      `cut-worktree REFUSED — this clone is shallow, so it cannot tell whether origin/${branch} ` +
+        `has landed. Nothing was created. Run \`git fetch --unshallow origin\` and cut again, or ` +
+        `continue the branch regardless with --adopt=${branch}.`,
+    );
+  }
+  return branch;
+}
+
 // Cut the worktree for `slug` off the fresh origin tip. Steps, in order:
 //   1. fetch origin master   — refresh the remote-tracking ref so the cut is never stale
 //   2. worktree add -b worktree-<slug> .claude/worktrees/<dir-slug> origin/master
@@ -449,6 +508,8 @@ function refreshRetiredTracking(exec, source, branch, tip) {
 // record is normally gone by the time a released claim is adopted; the refusal message
 // pre-fills it while the record still exists). `planStatusFn` is a test seam over the real
 // refs/claims/<id> read.
+//
+// Without `adopt` (and without an injected `run`), resumeBranchFor() may turn the cut into an adopt.
 export function cutWorktree(
   mainDir,
   slug,
@@ -514,9 +575,6 @@ export function cutWorktree(
   const wtPath = worktreePathFor(slug);
   let srcBranch = adopt ? adoptBranch || branch : null;
   const localBranches = run ? [] : scanBranchNames(mainDir, slug, branch, srcBranch, adopt, exec);
-  // Review 1957 [6]: the 'unknown' fallback is computed ONCE — `.owner` and the result JSON
-  // must never disagree on the provenance string.
-  const takenOver = adopt ? takenOverFrom || 'unknown' : null;
   // Review 1957 [3]: ls-remote probes go through the shared TIMED helper (plan 1475's
   // lsRemoteTimed — a 5s fail-fast cap instead of an OS-level TCP/DNS hang). That real path
   // is adoptGates' own signature default; a mock wrapper is built ONLY when a test injected
@@ -536,6 +594,31 @@ export function cutWorktree(
   // test injected `run` and no claim seam, the same skip the idle sweep below takes.
   const statusFn = planStatusFn ?? (adopt || !run ? planStatus : null);
   const self = selfId !== undefined ? selfId : coordinationSessionId();
+  const freshClaim =
+    !adopt && statusFn
+      ? readClaimGate(mainDir, slug, {
+          adopt: false,
+          planStatusFn: statusFn,
+          selfId: self,
+          batchMembersFn,
+          stubGate,
+        })
+      : null;
+  // plan 8296: looked up after the claim check, so a refused plan costs no extra call to origin.
+  // Skipped under an injected `run`, the rule scanBranchNames follows.
+  if (!adopt && !run) {
+    const resume = resumeBranchFor(mainDir, slug, { textFor: stubGate.textFor, exec });
+    if (resume) {
+      adopt = true;
+      srcBranch = resume;
+      process.stderr.write(
+        `cut-worktree: origin/${resume} holds work master lacks, so this cut continues it\n`,
+      );
+    }
+  }
+  // Review 1957 [6]: the 'unknown' fallback is computed ONCE — `.owner` and the result JSON
+  // must never disagree on the provenance string.
+  const takenOver = adopt ? takenOverFrom || 'unknown' : null;
   const gate = adopt
     ? adoptGates(mainDir, slug, srcBranch, {
         exec,
@@ -546,17 +629,7 @@ export function cutWorktree(
         stubGate,
       })
     : null;
-  const claimGate = adopt
-    ? gate.claim
-    : statusFn
-      ? readClaimGate(mainDir, slug, {
-          adopt: false,
-          planStatusFn: statusFn,
-          selfId: self,
-          batchMembersFn,
-          stubGate,
-        })
-      : null;
+  const claimGate = adopt ? gate.claim : freshClaim;
   const acquireClaims = acquireAllFn ?? acquireAll;
   // plan 1286: when the dir name is a truncation of the slug, SAY so loudly — a session that
   // `cd`s to `.claude/worktrees/<full-slug>` instead of the returned worktreePath gets ENOENT

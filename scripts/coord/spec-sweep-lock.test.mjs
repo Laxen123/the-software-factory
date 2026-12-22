@@ -489,11 +489,17 @@ test('Done when 2: --pending takes the pending-approval stubs of that moment onl
       metadata: { stage: 'stub', specReview: 'abc1234', specReviewBy: 'undeclared' },
     },
     { id: '214', statusFolder: 'pending-approval', metadata: { specReview: 'abc1234' } },
+    {
+      id: '215',
+      statusFolder: 'pending-approval',
+      metadata: { stage: 'stub', specReview: 'pending' },
+    },
   ].map((record) => ({ ...record, basename: `${record.id}-Coord-x.md` }));
   const readPlanSnapshot = () => ({
     listPlans: ({ status }) => records.filter((r) => !status || r.statusFolder === status),
   });
-  const firstSet = ['201', '202', '208', '211', '212', '213'];
+  // plan 8296: a stub is swept whatever stamp is left on it (209 a sha, 215 a placeholder).
+  const firstSet = ['201', '202', '208', '209', '211', '212', '213', '215'];
   assert.deepEqual(await listPendingStubs('/mem', { readSnapshot: readPlanSnapshot }), firstSet);
   const r1 = await cli(m, ['acquire', '--pending', '--run', 'R1'], { readPlanSnapshot });
   assert.equal(r1.code, 0);

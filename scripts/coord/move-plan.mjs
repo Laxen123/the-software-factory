@@ -31,6 +31,8 @@ import { preserveStoredStatus } from './plan-body-state.mjs';
 // Usage:
 //   node scripts/move-plan.mjs <id|basename> <target-status> [--blocked-by "<text>"] [--dry] [--no-push] [--force]
 //   node scripts/move-plan.mjs <id|basename> [target-status] --rename <new-basename> [--dry] [--no-push]
+//   node scripts/move-plan.mjs <id|basename> archive (--delivered | --not-built | --folded-into <id>)
+//                                            --archive-note "<why>" [--dry]
 //   e.g.  node scripts/move-plan.mjs 134 ready
 //         node scripts/move-plan.mjs 232-DQ-... waiting-blocked --blocked-by "plan 246 landing"
 //         node scripts/move-plan.mjs 2713 --rename 2713-UI-se-basta-veterinar-ratings-landing.md
@@ -178,6 +180,7 @@ import {
   stampPromotedStatus,
   statusTokenForStage,
   stampArchivedStatus,
+  archivedStatusWords,
   // plan 4069 (task 1/2): the raw `## Grill questions` section text — the axis-tag scan and
   // the duplicate-re-park refusal both need the text itself, not just hasGrillQuestions' bit.
   setUnblock,
@@ -1326,7 +1329,17 @@ const MOVE_SPEC = {
   // `timings` (plan 5476 T0): per-phase milliseconds on stderr, same as PLAN_STORE_TIMINGS=1.
   // `mail-closeout-verified` (plan 8131): passed only by the project mail close-out command
   // after its terminal ledger check; the one door through which a mail-closeout plan archives.
-  boolean: ['dry', 'no-push', 'force', 'timings', 'mail-closeout-verified'],
+  // `delivered` / `not-built` (plan 8300): with `folded-into` and `mail-closeout-verified`, the
+  // outcomes an archive must name exactly one of.
+  boolean: [
+    'dry',
+    'no-push',
+    'force',
+    'timings',
+    'mail-closeout-verified',
+    'delivered',
+    'not-built',
+  ],
   strict: {
     usage: 'move-plan <id|basename> [target-status] [--rename <basename>] [flags]',
     requireValues: true,
@@ -1343,6 +1356,37 @@ const MOVE_SPEC = {
     ),
   },
 };
+
+// plan 8300: every switch that names how an archived plan ended, with when to use it.
+const ARCHIVE_OUTCOMES = [
+  ['delivered', '--delivered', 'work done with no land; the --archive-note says where'],
+  ['not-built', '--not-built', 'a refuted, superseded or dropped plan'],
+  ['folded-into', '--folded-into <id>', 'work that another plan took over or shipped'],
+  [
+    'mail-closeout-verified',
+    '--mail-closeout-verified',
+    'passed only by the project mail close-out command',
+  ],
+];
+
+/** The refusal text for an archive call that names no, two or an unexplained outcome, else null. */
+function archiveOutcomeError(flags) {
+  const named = ARCHIVE_OUTCOMES.filter(([flag]) => flags[flag] !== undefined).map(
+    ([flag]) => `--${flag}`,
+  );
+  let what = null;
+  if (named.length !== 1)
+    what = `an archive takes exactly one outcome, got ${named.join(' + ') || 'none'}`;
+  else if (named[0] !== '--mail-closeout-verified' && flags['archive-note'] === undefined)
+    what = `${named[0]} needs --archive-note "<why>"`;
+  if (!what) return null;
+  const choices = ARCHIVE_OUTCOMES.map(([, usage, when]) => `  ${usage.padEnd(26)}${when}`);
+  return [
+    `move-plan: ${what} (nothing written). Name one:`,
+    ...choices,
+    'The first three also need --archive-note "<why>".',
+  ].join('\n');
+}
 
 function parseAndValidateArgs(argv, { quiet = false } = {}) {
   let parsed;
@@ -1373,6 +1417,7 @@ function parseAndValidateArgs(argv, { quiet = false } = {}) {
       'usage: move-plan.mjs <id|basename> <target-status[/category]> [--blocked-by "<text>"] [--dry] [--no-push] [--force]\n' +
         '       move-plan.mjs <id|basename> ready --local-leg "<what is left for the local session>" [--dry] [--no-push]\n' +
         '       move-plan.mjs <id|basename> [target-status[/category]] --rename <new-basename> [--dry] [--no-push]\n' +
+        '       move-plan.mjs <id|basename> archive (--delivered | --not-built | --folded-into <id>) --archive-note "<why>" [--dry]\n' +
         '       move-plan.mjs <id|basename> pending-approval --respec "<reason>" [--dry] [--no-push]',
     );
     return { exitCode: 2 };
@@ -1399,6 +1444,12 @@ function parseAndValidateArgs(argv, { quiet = false } = {}) {
   if (flags['archive-note'] !== undefined && target !== ARCHIVE_FOLDER) {
     console.error('move-plan: --archive-note requires an archive target');
     return { exitCode: 2 };
+  }
+  for (const flag of ['delivered', 'not-built']) {
+    if (flags[flag] !== undefined && target !== ARCHIVE_FOLDER) {
+      console.error(`move-plan: --${flag} requires an archive target`);
+      return { exitCode: 2 };
+    }
   }
   // plan 8131: --mail-closeout-verified is the delivery-proven archive of a mail-request plan;
   // a fold is never delivery proof, so the two never combine.
@@ -1429,6 +1480,15 @@ function parseAndValidateArgs(argv, { quiet = false } = {}) {
       return { exitCode: 2 };
     }
     flags['folded-into'] = String(flags['folded-into']).trim();
+  }
+  // plan 8300: an archive says how the plan ended. After the two checks above, so their own
+  // messages come first, and before any read.
+  if (target === ARCHIVE_FOLDER && !renameOnly) {
+    const refusal = archiveOutcomeError(flags);
+    if (refusal) {
+      console.error(refusal);
+      return { exitCode: 2 };
+    }
   }
   // plan 6244 T1: `--local-leg "<what is left>"` is the cloud hand-back door for a plan whose
   // cloud part is done and whose remainder needs only a session on the operator's machine. It
@@ -1845,7 +1905,7 @@ export function archivePromotionChanges(mainDir, io, cfg, archiveChanges, { arch
       `move-plan: released ${move.baseName} waiting-blocked/ → ${lane}/ (last plan-blocker ${archivedId} archived)${why}`,
     );
   }
-  return { changes, dests, lines, warnings };
+  return { changes, dests, lines, warnings, stillWaiting: result.stillWaiting };
 }
 
 // plan 6527 task 2: synchronous (it awaits nothing), so the in-process entry below is too. The
@@ -1910,15 +1970,35 @@ function mainImpl({
   // Returns null when the board is untouched (no board file / no matching row), else
   // { content, changed, repathed, removed, stripped, paused, refusal } — `refusal`
   // set (content unchanged) when a waiting move meets a mixed-plan 🔄 ACTIVE row.
-  // The archive stamps (✅ COMPLETED, archivedAt, archiveNote, foldedInto), shared by the write and
+  // How the plan ended (plan 8300); the mail close-out archive is a delivery.
+  const archiveOutcome = () =>
+    flags['folded-into'] !== undefined ? 'folded' : flags['not-built'] ? 'not-built' : 'delivered';
+  // The archive stamps (Status, archivedAt, archiveNote, foldedInto), shared by the write and
   // the --dry dependents preview (plan 8072) so both judge the same archived body.
   const archivedBodyFor = (content) =>
-    stampArchiveMetadata(stampArchivedStatus(content, { date, via: 'move-plan' }), {
-      archivedAt: date,
-      mergedSha: null,
-      archiveNote: flags['archive-note'] ?? null,
-      foldedInto: flags['folded-into'] ?? null,
-    });
+    stampArchiveMetadata(
+      stampArchivedStatus(content, {
+        date,
+        via: 'move-plan',
+        outcome: archiveOutcome(),
+        foldedInto: flags['folded-into'] ?? null,
+      }),
+      {
+        archivedAt: date,
+        mergedSha: null,
+        archiveNote: flags['archive-note'] ?? null,
+        foldedInto: flags['folded-into'] ?? null,
+      },
+    );
+  // plan 8300: after a --not-built archive, name each plan that still waits on the closed one.
+  const stillWaitingLines = (promotion, basename) =>
+    flags['not-built']
+      ? promotion.stillWaiting.map(
+          (waiter) =>
+            `move-plan: ${waiter} still waits on ${planIdFromBasename(basename)} (closed, not ` +
+            `built): give it a new blocker or close it too`,
+        )
+      : [];
   const boardSyncFor = (io, cfg, { basename, newRel }) => {
     const boardContent = io.read(cfg.paths.boardFile);
     if (boardContent === null) return null;
@@ -2280,7 +2360,8 @@ function mainImpl({
           if (JUDGED_TARGETS.includes(target) && judgeMemo?.last)
             bodyDesc += ` + stamp the lane-door verdict (${judgeMemo.last.status})`;
         } else if (target === ARCHIVE_FOLDER) {
-          bodyDesc = 'Status → ✅ COMPLETED, drop stale Blocked-by, stamp archivedAt';
+          const words = archivedStatusWords(archiveOutcome(), flags['folded-into']);
+          bodyDesc = `Status → ${words}, drop stale Blocked-by, stamp archivedAt`;
           if (flags['archive-note'] !== undefined) bodyDesc += ' + archiveNote';
           if (flags['folded-into'] !== undefined)
             bodyDesc += ` + foldedInto ${flags['folded-into']}`;
@@ -2374,6 +2455,7 @@ function mainImpl({
           for (const w of promotion.warnings) console.error(`[dry] ${w}`);
           for (const line of promotion.lines) console.log(`[dry] ${line}`);
           if (!promotion.lines.length) console.log('[dry] dependents: none released');
+          for (const line of stillWaitingLines(promotion, basename)) console.log(`[dry] ${line}`);
         }
         // plan 2082: preview the board-row path sync — same computation as the real
         // run (boardSyncFor), so the preview can never diverge from what the run does.
@@ -2615,7 +2697,13 @@ function mainImpl({
         tool: 'move-plan',
       });
       return {
-        result: { ...plan, pushed: true, releasedLines: promotion?.lines ?? [] },
+        result: {
+          ...plan,
+          pushed: true,
+          releasedLines: promotion
+            ? [...promotion.lines, ...stillWaitingLines(promotion, renamedTo)]
+            : [],
+        },
         changes,
         subject: msg,
       };
@@ -2672,7 +2760,8 @@ function mainImpl({
     }
   }
   const { result } = computed;
-  // plan 8072: dependents released by a hand archive are reported only once the write published.
+  // plan 8072: dependents released by a hand archive are reported only once the write published
+  // (plan 8300: so are the ones still waiting).
   if (!result.dry) for (const line of result.releasedLines ?? []) console.log(line);
   if (out) {
     out.result = result;
@@ -2797,10 +2886,11 @@ export function movePlanInProcess({
   requireAdoptBranch = null,
   requireSource = null,
   dry = false,
+  flags = [],
 }) {
   const out = {};
   const code = mainImpl({
-    argv: [String(planId), target, ...(dry ? ['--dry'] : [])],
+    argv: [String(planId), target, ...flags, ...(dry ? ['--dry'] : [])],
     mainDir,
     boardSources,
     takeSnapshot,

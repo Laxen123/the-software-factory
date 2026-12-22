@@ -255,7 +255,7 @@ test('5529: two published cloud hand-backs exclude the plan and name its last re
 
 for (const [source, target, remote, count, extra] of [
   ['in-progress', 'waiting-blocked', 'true', 1, ['--blocked-by', 'plan 051 landing']],
-  ['in-progress', 'archive', 'true', 0, []],
+  ['in-progress', 'archive', 'true', 0, ['--delivered', '--archive-note', 'x']],
   ['pending-approval', 'ready', 'true', 0, []],
   ['in-progress', 'ready', 'false', 0, []],
 ])

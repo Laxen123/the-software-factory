@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   cutWorktree as realCutWorktree,
   branchFor,
@@ -973,7 +973,8 @@ test('plan 6924: a specced plan is cut and claimed; a held claim is cut with no 
         sha: WIN_SHA,
         holder: { sessionUuid: 'S-cut-test' },
       }),
-      planTextFn: () => assert.fail('a held claim is never stub-checked'),
+      // plan 8296: the text is read for the adoptBranch stamp; a held claim is still not stub-checked.
+      planTextFn: () => STUB_TEXT,
       acquireAllFn: () => assert.fail('a held claim is not acquired again'),
     });
     assert.ok(existsSync(resolve(s.A, worktreePathFor('6925-Coord-held-stub-cut'))));
@@ -1666,6 +1667,171 @@ const WIN = (_dir, { claims }) => ({
     sha: WIN_SHA,
   })),
 });
+
+// plan 8296: a plain cut continues the plan's pushed unlanded branch by itself.
+const stamped = (branch) =>
+  SPECCED_TEXT.replace('stage: specced\n', `stage: specced\nadoptBranch: ${branch}\n`);
+const HELD_BY_ME = (_dir, planId) => ({
+  planId,
+  held: true,
+  youAreHolder: true,
+  sha: WIN_SHA,
+  holder: { sessionUuid: 'S-cut-test' },
+});
+const RESUME_OPTS = {
+  installDeps: false,
+  selfId: 'S-cut-test',
+  ownerEnv: {},
+  planStatusFn: FREE,
+  acquireAllFn: WIN,
+  releaseOwnFn: () => {},
+};
+const rev = (dir, ...args) => gitIn(dir, 'rev-parse', ...args).trim();
+// B leaves `branch` on origin with one commit of its own, and returns that tip.
+function pushBranch(s, branch) {
+  gitIn(s.B, 'fetch', '-q', 'origin');
+  gitIn(s.B, 'checkout', '-q', '-b', branch, 'origin/master');
+  writeFileSync(join(s.B, 'earlier.txt'), 'earlier work\n');
+  gitIn(s.B, 'add', '-A');
+  gitIn(s.B, 'commit', '-qm', 'earlier work');
+  gitIn(s.B, 'push', '-q', 'origin', branch);
+  return rev(s.B, 'HEAD');
+}
+function withOrigin(body) {
+  const s = makeOriginAndClones();
+  try {
+    body(s);
+  } finally {
+    s.cleanup();
+  }
+}
+
+for (const [name, slug, opts] of [
+  [
+    'stamped, claim already held',
+    '8296-Coord-resume-held',
+    {
+      planStatusFn: HELD_BY_ME,
+      planTextFn: () => stamped('worktree-8296-Coord-resume-held'),
+      acquireAllFn: () => assert.fail('a held claim is not acquired again'),
+    },
+  ],
+  [
+    'stamped, claim taken by the cut',
+    '8297-Coord-resume-free',
+    { planTextFn: () => stamped('worktree-8297-Coord-resume-free') },
+  ],
+  ['no stamp, branch on origin', '8298-Coord-resume-bare', { planTextFn: () => SPECCED_TEXT }],
+]) {
+  test(`plan 8296: a plain cut continues the pushed branch (${name})`, () =>
+    withOrigin((s) => {
+      const tip = pushBranch(s, `worktree-${slug}`);
+      const r = cutWorktree(s.A, slug, { ...RESUME_OPTS, ...opts });
+      const wt = resolve(s.A, worktreePathFor(slug));
+      assert.equal(rev(wt, 'HEAD'), tip);
+      assert.equal(r.adopted, true);
+      writeFileSync(join(wt, 'next.txt'), 'next\n');
+      gitIn(wt, 'add', '-A');
+      gitIn(wt, 'commit', '-qm', 'next');
+      gitIn(wt, 'push', '-q', 'origin', `worktree-${slug}`);
+    }));
+}
+
+test('plan 8296: a stamp naming an older name of the plan is followed onto worktree-<slug>', () =>
+  withOrigin((s) => {
+    const slug = '8296-Coord-new-name';
+    const tip = pushBranch(s, 'worktree-8296-Coord-old-name');
+    const r = cutWorktree(s.A, slug, {
+      ...RESUME_OPTS,
+      planTextFn: () => stamped('worktree-8296-Coord-old-name'),
+    });
+    assert.equal(rev(resolve(s.A, worktreePathFor(slug)), 'HEAD'), tip);
+    assert.equal(r.adopted, true);
+    assert.equal(r.adoptedFrom, 'origin/worktree-8296-Coord-old-name');
+    const remote = gitIn(s.A, 'ls-remote', 'origin', `refs/heads/worktree-${slug}`);
+    assert.ok(remote.startsWith(tip), 'the work is on worktree-<slug>');
+  }));
+
+for (const [name, text, setup] of [
+  ['a stamp with no branch on origin', stamped('worktree-8296-Coord-gone'), () => {}],
+  [
+    'a published branch with no commit of its own',
+    SPECCED_TEXT,
+    (s, branch) => gitIn(s.A, 'push', '-q', 'origin', `master:refs/heads/${branch}`),
+  ],
+  [
+    'a branch already merged into master',
+    stamped('worktree-8296-Coord-fresh'),
+    (s, branch) => {
+      pushBranch(s, branch);
+      gitIn(s.B, 'push', '-q', 'origin', `${branch}:master`);
+    },
+  ],
+]) {
+  test(`plan 8296: ${name} is cut fresh from master`, () =>
+    withOrigin((s) => {
+      const slug = '8296-Coord-fresh';
+      setup(s, `worktree-${slug}`);
+      gitIn(s.B, 'fetch', '-q', 'origin');
+      gitIn(s.B, 'checkout', '-q', '-B', 'master', 'origin/master');
+      s.commitPush(s.B, 'later.txt', 'later');
+      const r = cutWorktree(s.A, slug, { ...RESUME_OPTS, planTextFn: () => text });
+      assert.equal(rev(resolve(s.A, worktreePathFor(slug)), 'HEAD'), rev(s.B, 'HEAD'));
+      assert.equal('adopted' in r, false);
+    }));
+}
+
+function assertCutStops(mainDir, slug, opts, expected) {
+  assert.throws(() => cutWorktree(mainDir, slug, { ...RESUME_OPTS, ...opts }), expected);
+  assert.equal(existsSync(resolve(mainDir, worktreePathFor(slug))), false);
+}
+
+test('plan 8296: an unreachable origin stops the cut', () =>
+  withOrigin((s) => {
+    gitIn(s.A, 'remote', 'set-url', 'origin', join(s.root, 'no-such.git'));
+    assertCutStops(
+      s.A,
+      '8296-Coord-offline',
+      { planTextFn: () => SPECCED_TEXT },
+      /does not appear to be a git repository/,
+    );
+  }));
+
+test('plan 8296: a held plan whose text cannot be read stops the cut', () =>
+  withOrigin((s) => {
+    assertCutStops(
+      s.A,
+      '8296-Coord-unreadable',
+      {
+        planStatusFn: HELD_BY_ME,
+        planTextFn: () => {
+          throw new Error('store is broken');
+        },
+      },
+      /plan 8296.*store is broken/s,
+    );
+  }));
+
+test('plan 8296: a shallow clone with a branch that looks unlanded stops the cut', () =>
+  withOrigin((s) => {
+    const slug = '8296-Coord-shallow';
+    // Merged, then buried: only the short history makes it look unlanded.
+    pushBranch(s, `worktree-${slug}`);
+    gitIn(s.B, 'push', '-q', 'origin', `worktree-${slug}:master`);
+    gitIn(s.B, 'checkout', '-q', 'master');
+    gitIn(s.B, 'pull', '-q', '--ff-only', 'origin', 'master');
+    s.commitPush(s.B, 'later.txt', 'later');
+    const shallow = join(s.root, 'shallow');
+    const url = pathToFileURL(join(s.root, 'origin.git')).href;
+    execFileSync('git', ['clone', '-q', '--depth', '1', '--no-single-branch', url, shallow]);
+    gitIn(shallow, 'config', 'extensions.worktreeConfig', 'true');
+    assertCutStops(
+      shallow,
+      slug,
+      { planTextFn: () => SPECCED_TEXT },
+      /shallow.*git fetch --unshallow origin.*--adopt=worktree-8296-Coord-shallow/s,
+    );
+  }));
 
 // ── plan 4533: publish failures still install, with one retry and an adopt-time refusal ────────
 test('plan 4533: a thrown push still installs once before rethrowing the original error', () => {

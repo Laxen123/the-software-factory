@@ -149,7 +149,8 @@ you took, inline or dispatched, in the journal entry:
 
    As in `/orchestrate` Step 3, also pass the item's mutation-banner value through the claim tool's
    own flag for it.
-   A plan carrying `adoptBranch:` is cut with `--adopt`, as `/orchestrate` Step 3 says.
+   The plain cut continues a branch that was pushed before by itself, and the result then says
+   `adopted: true` (`/orchestrate` Step 3).
 
 2. **Execute the plan YOURSELF in that worktree under the thin-orchestrator doctrine**
    (`coord/skills/batch-train/references/thin-orchestrator.md`; concept:
