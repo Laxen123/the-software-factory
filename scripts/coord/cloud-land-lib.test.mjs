@@ -857,7 +857,7 @@ test('6713: tip and progress line shapes, and the prior tip reads them back', ()
   assert.equal(lastCloudHandbackTip(tricky, BR), null);
 });
 
-test('6713: cloudHandbackProgress — the passing arms', () => {
+test('6713 / 8457 D4: cloudHandbackProgress — the passing arms', () => {
   const g1 = fakeGit();
   assert.deepEqual(
     cloudHandbackProgress({
@@ -880,6 +880,21 @@ test('6713: cloudHandbackProgress — the passing arms', () => {
     ['isAncestor', TIP_A, TIP_B],
     ['ownChange', TIP_B, TIP_A],
   ]);
+  // plan 8457 D2: the proof no longer asks for a data pass. D4: earlier lines that recorded no tip
+  // for this branch no longer spoil it; the hand-back is measured from origin/master.
+  for (const content of [
+    planText({ extraFm: ['spendClass: code-change'] }),
+    planText({}),
+    dataPass('\n## Cloud hand-backs\n\n- t s ready/ — r\n'),
+    dataPass(`\n## Cloud hand-backs\n\n- t s ready/ worktree-1-y@${TIP_A} — r\n`),
+  ]) {
+    const g = fakeGit();
+    assert.deepEqual(
+      cloudHandbackProgress({ content, target: 'ready', branch: BR, tip: TIP_B, git: g }),
+      { progress: true, priorTip: null },
+    );
+    assert.deepEqual(g.calls.at(-1), ['ownChange', TIP_B, null]);
+  }
 });
 
 test('6713: cloudHandbackProgress fails closed on every arm', () => {
@@ -888,12 +903,6 @@ test('6713: cloudHandbackProgress fails closed on every arm', () => {
   const cases = [
     ['waiting target', { target: 'waiting-blocked' }, fakeGit()],
     ['local leg', { localLeg: 'finish locally' }, fakeGit()],
-    [
-      'code-change plan',
-      { content: planText({ extraFm: ['spendClass: code-change'] }) },
-      fakeGit(),
-    ],
-    ['unstamped plan', { content: planText({}) }, fakeGit()],
     ['no branch', { branch: null }, fakeGit()],
     ['no tip', { tip: null }, fakeGit()],
     ['no git reader', {}, null],
@@ -904,18 +913,6 @@ test('6713: cloudHandbackProgress fails closed on every arm', () => {
     ['git throws', {}, fakeGit({ ownChange: new Error('boom') })],
     ['ancestry throws', { content: withPrior }, fakeGit({ isAncestor: new Error('boom') })],
     ['truthy non-boolean', {}, fakeGit({ ownChange: 'yes' })],
-    // review 8a9b72: earlier hand-backs exist but none recorded a tip for this branch (pre-6713
-    // lines, waiting-lane lines, another branch): no anchor, so no proof
-    [
-      'untipped earlier hand-back',
-      { content: dataPass('\n## Cloud hand-backs\n\n- t s ready/ — r\n') },
-      fakeGit(),
-    ],
-    [
-      'tip of another branch only',
-      { content: dataPass(`\n## Cloud hand-backs\n\n- t s ready/ worktree-1-y@${TIP_A} — r\n`) },
-      fakeGit(),
-    ],
   ];
   for (const [name, over, git] of cases) {
     const r = cloudHandbackProgress({ ...base, git, ...over });
@@ -926,4 +923,118 @@ test('6713: cloudHandbackProgress fails closed on every arm', () => {
       .priorTip,
     TIP_A,
   );
+});
+
+// plan 8457: one function decides whether a cloud hand-back counts (D1, D2), and both writers ask it.
+import { judgeCloudHandback, MAX_UNCOUNTED_PROGRESS_HANDBACKS } from './cloud-land-lib.mjs';
+
+const handBack = (content, args, line = {}) => {
+  const verdict = judgeCloudHandback({ content, ...args });
+  return recordCloudHandback(content, {
+    at: 't',
+    session: 's',
+    destination: `${args.target}/`,
+    reason: 'r',
+    branch: args.branch,
+    tip: args.tip,
+    ...verdict,
+    ...line,
+  });
+};
+
+test('8457 D1: a move to any waiting folder and a local leg write their line and leave the count', () => {
+  for (const base of [dataPass(), planText({ extraFm: ['cloudHandbacks: 1'] })]) {
+    const before = readCloudHandbacks(base);
+    for (const target of [
+      'waiting-date',
+      'waiting-blocked',
+      'waiting-operator',
+      'waiting-grill',
+      'waiting-trip',
+    ]) {
+      const out = handBack(base, { target });
+      assert.equal(readCloudHandbacks(out), before, target);
+      assert.match(out, new RegExp(`- t s ${target}/ — r`));
+    }
+    const leg = handBack(base, {
+      target: 'ready',
+      localLeg: 'read the walled pages',
+      branch: BR,
+      tip: TIP_A,
+      git: fakeGit({ ownChange: false }),
+    });
+    assert.equal(readCloudHandbacks(leg), before);
+    assert.match(leg, new RegExp(`- t s ready/ ${BR}@${TIP_A} — r`));
+  }
+});
+
+test('8457 D1: a move to ready/ with nothing new counts, and every failed proof counts', () => {
+  const ready = { target: 'ready', branch: BR, tip: TIP_A };
+  for (const args of [
+    { ...ready, git: fakeGit({ ownChange: false }) },
+    { ...ready, git: fakeGit({ ownChange: new Error('boom') }) },
+    { ...ready, git: fakeGit({ hasCommit: false }) },
+    { target: 'ready', branch: null, tip: null, git: fakeGit() },
+    ready,
+  ])
+    assert.deepEqual(judgeCloudHandback({ content: dataPass(), ...args }), {
+      counts: true,
+      progress: false,
+      priorTip: null,
+    });
+});
+
+test('8457 D2: only a plan that is not a data pass runs out of uncounted progress hand-backs', () => {
+  assert.equal(MAX_UNCOUNTED_PROGRESS_HANDBACKS, 3);
+  const sha = (n) => String(n).repeat(40);
+  const run = (content, times) => {
+    let out = content;
+    const counts = [];
+    for (let n = 1; n <= times; n++) {
+      out = handBack(out, { target: 'ready', branch: BR, tip: sha(n), git: fakeGit() });
+      counts.push(readCloudHandbacks(out));
+    }
+    return { out, counts };
+  };
+  const codeChange = planText({ extraFm: ['spendClass: code-change'] });
+  const { out, counts } = run(codeChange, 5);
+  assert.deepEqual(counts, [0, 0, 0, 1, 2]);
+  assert.equal(cloudHandbacksExhausted(out), true);
+  // the counted ones still say what they were measured from, so the next proof has its anchor
+  assert.match(out, new RegExp(`${BR}@${sha(4)} progress from ${sha(3)} — r`));
+  assert.deepEqual(run(planText({}), 5).counts, [0, 0, 0, 1, 2], 'no spendClass');
+  assert.deepEqual(run(dataPass(), 5).counts, [0, 0, 0, 0, 0]);
+  // a reason that merely says "progress from" is no progress line, nor is one from a past cycle
+  const words =
+    codeChange + '\n## Cloud hand-backs\n\n' + '- t s ready/ — progress from x\n'.repeat(4);
+  assert.deepEqual(run(words, 1).counts, [0]);
+  assert.deepEqual(run(resetCloudLandState(out), 4).counts, [0, 0, 0, 1]);
+});
+
+test('8457 D1: the two waits that closed plan 5912 to the cloud give a count of 0', () => {
+  let body = dataPass();
+  body = handBack(body, { target: 'waiting-grill' }, { at: '2026-12-13T05:00:00Z' });
+  body = handBack(body, { target: 'waiting-blocked' }, { at: '2026-12-20T05:00:00Z' });
+  assert.equal(readCloudHandbacks(body), 0);
+  assert.equal(cloudHandbacksExhausted(body), false);
+  assert.equal((body.match(/^- 2026-12-/gm) ?? []).length, 2);
+});
+
+test('8457 D3: a new cycle starts at zero and measures from origin/master again', () => {
+  const week = handBack(
+    planText({ extraFm: ['heartbeat: 7', 'cloudHandbacks: 1', 'spendClass: data-pass'] }),
+    { target: 'ready', branch: BR, tip: TIP_A, git: fakeGit({ ownChange: false }) },
+  );
+  assert.equal(readCloudHandbacks(week), 2);
+  const countOfOne = week.replace('cloudHandbacks: 2', 'cloudHandbacks: 1');
+  assert.equal(readCloudHandbacks(countOfOne), 1);
+  for (const input of [week, countOfOne, week.replaceAll('\n', '\r\n')]) {
+    const reset = resetCloudLandState(input);
+    assert.doesNotMatch(reset, /^cloudHandbacks:/m);
+    assert.match(reset, /^## Past cloud hand-backs\r?$/m);
+    assert.doesNotMatch(reset, /^## Cloud hand-backs/m);
+    assert.equal(resetCloudLandState(reset), reset);
+    assert.equal(lastCloudHandbackTip(reset, BR), null);
+    assert.equal(lastCloudHandbackReason(reset), null);
+  }
 });

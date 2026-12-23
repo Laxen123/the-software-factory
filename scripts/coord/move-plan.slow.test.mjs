@@ -254,7 +254,8 @@ test('5529: two published cloud hand-backs exclude the plan and name its last re
 });
 
 for (const [source, target, remote, count, extra] of [
-  ['in-progress', 'waiting-blocked', 'true', 1, ['--blocked-by', 'plan 051 landing']],
+  // plan 8457 D1: a wait writes its line and leaves the count
+  ['in-progress', 'waiting-blocked', 'true', 0, ['--blocked-by', 'plan 051 landing']],
   ['in-progress', 'archive', 'true', 0, ['--delivered', '--archive-note', 'x']],
   ['pending-approval', 'ready', 'true', 0, []],
   ['in-progress', 'ready', 'false', 0, []],
@@ -271,7 +272,8 @@ for (const [source, target, remote, count, extra] of [
       const snap = readPlanSnapshot(repo.dir);
       const body = snap.io.read(snap.readPlan('050').path);
       assert.equal(readCloudHandbacks(body), count);
-      if (count) assert.equal(lastCloudHandbackReason(body), 'plan 051 landing');
+      if (target === 'waiting-blocked')
+        assert.equal(lastCloudHandbackReason(body), 'plan 051 landing');
     } finally {
       repo.cleanup();
     }
@@ -320,7 +322,7 @@ test('6244: in-progress → ready --local-leg stamps cloudExec false + restore m
     assert.match(body, /^cloudEnv: full$/m);
     assert.doesNotMatch(body, /^cloudExecRubric:/m);
     assert.match(body, /\*\*cloudExec: false\*\* — .*run the local sweep leg/);
-    assert.equal(readCloudHandbacks(body), 1);
+    assert.equal(readCloudHandbacks(body), 0); // plan 8457 D1
     assert.equal(lastCloudHandbackReason(body), 'run the local sweep leg');
   } finally {
     repo.cleanup();
@@ -403,10 +405,20 @@ for (const spendClass of ['data-pass', 'code-change'])
       push(tip2);
       body = move('ready');
       if (spendClass === 'code-change') {
-        assert.equal(readCloudHandbacks(body), 2);
-        assert.match(body, new RegExp(`${branch}@${tip1} — handed back`));
-        assert.match(body, new RegExp(`${branch}@${tip2} — handed back`));
-        assert.equal(parseDrainMeta(repo.basename, body, options).exclude, 'cloud-handbacks');
+        // plan 8457 D2: new commits are progress here too, up to three times in one cycle.
+        assert.equal(readCloudHandbacks(body), 0);
+        const tip3 = commit(tip2, 'slice-3.txt');
+        move('in-progress');
+        push(tip3);
+        body = move('ready');
+        assert.equal(readCloudHandbacks(body), 0);
+        assert.equal(parseDrainMeta(repo.basename, body, options).exclude, null);
+        const tip4 = commit(tip3, 'slice-4.txt');
+        move('in-progress');
+        push(tip4);
+        body = move('ready');
+        assert.equal(readCloudHandbacks(body), 1);
+        assert.match(body, new RegExp(`${branch}@${tip4} progress from ${tip3} — handed back`));
         return;
       }
       assert.equal(readCloudHandbacks(body), 0);

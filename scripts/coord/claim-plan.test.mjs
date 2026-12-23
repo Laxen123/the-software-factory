@@ -29,6 +29,7 @@ import {
   gcReleasedClaimRefs,
   rebindWorktreeOwnerOnTakeover,
   claimDoctrineNotice,
+  claimCloudNotice,
 } from './claim-plan.mjs';
 import { refForPlan, buildClaimMessage } from './claim-plan-lib.mjs';
 import {
@@ -319,6 +320,7 @@ test('claimDoctrineNotice (plan 4551): current and absent claude stamps print th
       String(execModel),
     );
     assert.match(out, /4\. Mis-spec tripwire/);
+    assert.match(out, /^ {2}Under \/local-drain: hand the WHOLE plan to one helper, always;/m);
     assert.doesNotMatch(out, /set execModel sonnet|execModel FABLE/);
   }
   for (const execModel of ['sonnet', 'fable']) {
@@ -339,6 +341,7 @@ test('claimDoctrineNotice (plan 4551): a sol plan prints the sol notice and no d
     dispatch: null,
   });
   assert.match(out, /claim-plan: execModel SOL/);
+  assert.match(out, /^ {2}Under \/local-drain: hand the WHOLE plan to one helper, always;/m);
   assert.doesNotMatch(out, /dispatch: /);
 });
 
@@ -2398,4 +2401,33 @@ test('plan 8131: a batch with a mail-closeout member is refused before any ref',
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
     r.cleanup();
   }
+});
+
+// plan 8457 D6: a local claim says what the cloud can take, and never refuses.
+test('8457: claimCloudNotice speaks in three cases on the operator machine and never in a cloud session', () => {
+  const fm = (lines) => `---\nstage: specced\n${lines}\n---\n\n# x\n`;
+  const local = { cloudSession: false };
+  const cases = {
+    cloud: fm('cloudExec: true\ncloudEnv: browser'),
+    leg: fm('cloudExec: false\ncloudExecRestore: true'),
+    yes: fm('cloudExec: false\ncloudExecRubric: [6-yes]'),
+  };
+  assert.match(claimCloudNotice('900', cases.cloud, local), /cloudExec: true/);
+  assert.match(claimCloudNotice('900', cases.cloud, local), /page visits and model reads/);
+  const leg = claimCloudNotice('900', cases.leg, local);
+  assert.match(leg, /only the part its banner names/);
+  assert.match(leg, /move-plan\.mjs 900 ready/);
+  assert.match(leg, /stamp-cloud-exec\.mjs 900 true --env/);
+  assert.match(claimCloudNotice('900', cases.yes, local), /operator's yes/);
+  for (const body of Object.values(cases)) {
+    assert.equal(claimCloudNotice('900', body, local).includes('\n'), false, 'one line');
+    assert.equal(claimCloudNotice('900', body, { cloudSession: true }), null);
+  }
+  for (const body of [
+    fm('cloudExec: false\ncloudExecRubric: [1, 6-yes]'),
+    fm('cloudExec: false'),
+    fm('summary: x'),
+    null,
+  ])
+    assert.equal(claimCloudNotice('900', body, local), null);
 });

@@ -522,7 +522,7 @@ test('F4: land-blocked resume publishes without a raw metadata row', async (t) =
 });
 
 for (const remote of ['true', 'false']) {
-  test(`5529: operator-checkpoint park cloud=${remote} counts only a cloud hand-back`, () => {
+  test(`5529: operator-checkpoint park cloud=${remote} writes a line only in the cloud and never counts`, () => {
     const slug = '2358-Coord-handback';
     const fromRel = `docs/superpowers/plans/in-progress/${slug}.md`;
     const waitingRel = `docs/superpowers/plans/waiting-operator/${slug}.md`;
@@ -535,7 +535,7 @@ for (const remote of ['true', 'false']) {
       quarantineBlockedToOperator(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-10-30', 'abc1234');
       s.g('fetch', '-q', 'origin', 'master');
       const body = s.g('show', `origin/master:${waitingRel}`);
-      assert.equal(readCloudHandbacks(body), remote === 'true' ? 2 : 1);
+      assert.equal(readCloudHandbacks(body), 1); // plan 8457 D1: a park is a wait
       if (remote === 'true') {
         assert.match(
           lastCloudHandbackReason(body),
@@ -580,7 +580,7 @@ for (const remoteSession of ['5529-remote-fallback', undefined]) {
       quarantineBlockedToOperator(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-10-30', 'abc1234');
       s.g('fetch', '-q', 'origin', 'master');
       const body = s.g('show', `origin/master:${waitingRel}`);
-      assert.equal(readCloudHandbacks(body), 2);
+      assert.equal(readCloudHandbacks(body), 1);
       assert.match(body, new RegExp(` ${remoteSession ?? 'unknown'} waiting-operator/ —`));
       assert.equal(s.g('ls-tree', 'origin/master', '--', fromRel), '');
     } finally {

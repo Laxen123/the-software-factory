@@ -592,12 +592,24 @@ export function isOperatorYesOnly(record) {
 }
 
 // plan 6580 T7 (operator ruling 2026-11-23, paraphrased): such a plan never enters ready/ by a
-// hand route. The two roads that stay open: out of waiting-operator/ (where the yes is given) and
-// a hand-back from in-progress/ (the yes came before the build).
+// hand route. Out of waiting-operator/ (where the yes is given) it goes once the stamp is `true`
+// (plan 8457 D8: the yes was the only thing that kept it out of the cloud). The road that stays open
+// is a hand-back from in-progress/: the yes came before the build, and no stamp tool writes there.
 export function operatorYesBlocker(record, { from, to } = {}) {
   if (to !== READY_FOLDER || !isOperatorYesOnly(record)) return null;
-  if (from === WAITING_OPERATOR_FOLDER || from === IN_PROGRESS_FOLDER) return null;
+  if (from === IN_PROGRESS_FOLDER) return null;
   const id = record.basename?.match(/^\d+/)?.[0] ?? '<id>';
+  if (from === WAITING_OPERATOR_FOLDER)
+    return blocker(
+      'operator-yes',
+      `move-plan: cannot promote ${record.basename} to ready/ yet — it is still stamped cloudExec: false ` +
+        "for the operator's yes alone (cloudExecRubric [6-yes]). Once the yes is given nothing keeps it " +
+        'out of the cloud, so turn the stamp first, then move it (plan 8457).\n' +
+        `Run: node scripts/stamp-cloud-exec.mjs ${id} true --env <trusted|full|webkit|browser>\n` +
+        `Then: node scripts/move-plan.mjs ${id} ready\n` +
+        'If something else keeps it local, stamp that reason instead: ' +
+        `node scripts/stamp-cloud-exec.mjs ${id} false --rubric <list> --reason "<why>"`,
+    );
   return blocker(
     'operator-yes',
     `move-plan: cannot promote ${record.basename} to ready/ — it is stamped cloudExec: false with ` +

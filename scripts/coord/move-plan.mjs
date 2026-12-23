@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { isCloudSession } from './session-env.mjs';
-import { recordCloudHandback, cloudHandbackProgress } from './cloud-land-lib.mjs';
+import { recordCloudHandback, judgeCloudHandback } from './cloud-land-lib.mjs';
 import { stampLocalLeg, localLegRefusal } from './cloud-exec-banner.mjs';
 import {
   planStoreWrite as coordWrite,
@@ -1751,27 +1751,18 @@ function handbackProgressGit(mainDir) {
   };
 }
 
-// Plan 6713: the branch, tip and progress verdict a cloud hand-back to ready/ records. The branch
-// is the one the adopt stamp would name (exactly one, or the kept same-tip stamp); anything else
-// (none, several, origin unreadable) is no branch, so no proof and the hand-back counts.
-function handbackProgressFacts(mainDir, basename, body, originMap, { target, localLeg }) {
-  const none = { branch: null, tip: null, priorTip: null, progress: false };
+// Plan 6713: the branch and tip a cloud hand-back to ready/ records. The branch is the one the
+// adopt stamp would name (exactly one, or the kept same-tip stamp); anything else (none, several,
+// origin unreadable) is no branch, so no proof of progress.
+function handbackBranchTip(basename, body, originMap) {
+  const none = { branch: null, tip: null };
   const id = planIdFromBasename(basename);
   if (!id || !originMap) return none;
   const entries = originMap.get(id) ?? [];
   const resolved = resolveAdoptBranchNames(entries, body);
   const branch = resolved.keepStamp || (resolved.names.length === 1 ? resolved.names[0] : null);
   const tip = branch ? (entries.find((e) => e.name === branch)?.sha ?? null) : null;
-  if (!branch || !tip) return none;
-  const { progress, priorTip } = cloudHandbackProgress({
-    content: body,
-    target,
-    localLeg,
-    branch,
-    tip,
-    git: handbackProgressGit(mainDir),
-  });
-  return { branch, tip, priorTip, progress };
+  return branch && tip ? { branch, tip } : none;
 }
 
 // plan 8072 gap 1: a blocker closed by hand (`move-plan <id> archive`, no land) re-checks the plans
@@ -2495,20 +2486,26 @@ function mainImpl({
         fromStatus === 'in-progress' &&
         (target === 'ready' || target.startsWith('waiting-'))
       ) {
-        let handbackTip = { branch: null, tip: null, priorTip: null, progress: false };
+        let branchTip = { branch: null, tip: null };
         if (target === READY_FOLDER) {
           originMap = readOriginExecutionHeads(mainDir, basename);
-          handbackTip = handbackProgressFacts(mainDir, basename, body, originMap, {
-            target,
-            localLeg: flags['local-leg'],
-          });
+          branchTip = handbackBranchTip(basename, body, originMap);
         }
+        // Plan 8457: one judge says whether this hand-back counts against the cloud.
+        const verdict = judgeCloudHandback({
+          content: body,
+          target,
+          localLeg: flags['local-leg'],
+          ...branchTip,
+          git: handbackProgressGit(mainDir),
+        });
         body = recordCloudHandback(body, {
           at: new Date().toISOString(),
           session: coordinationId || process.env.CLAUDE_CODE_REMOTE_SESSION_ID || 'unknown',
           destination: `${targetPath()}/`,
           reason: flags['local-leg'] || flags['blocked-by'] || 'handed back',
-          ...handbackTip,
+          ...branchTip,
+          ...verdict,
         });
       }
       if (!renameOnly && fromStatus === ARCHIVE_FOLDER && target !== ARCHIVE_FOLDER) {

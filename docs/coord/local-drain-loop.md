@@ -7,16 +7,15 @@
 > into the stub.
 
 This command IS `/orchestrate` with THREE modifications: (1) the Step-2 pick excludes plans the
-unattended drains can take (the Claude-lane oracle, with `sol` plans folded in); (2) an
-orchestrator-held Claude-lane pick or a `sol`-lane pick is executed by THIS session inline, under
-the thin-orchestrator doctrine, instead of being dispatched whole to a worker; (3) a runnable
+unattended drains can take (the Claude-lane oracle, with `sol` plans folded in); (2) every
+single pick is built whole by a helper and never by THIS session; (3) a runnable
 execution batch is taken as one train. **Read [`orchestrator-loop.md`](orchestrator-loop.md) now and follow it
 exactly** — the same operating contract, bootstrap, pace check, claim/verify/land steps, parking,
 window stop, guardrails, and the same journal (`.scratch/orchestrator-state.json`: a `/local-drain`
-run and an `/orchestrate` run are the same run, resumed). Everything below overrides ONLY Step 2
-and, for inline, `sol`-lane and batch picks, Steps 3–4.
+run and an `/orchestrate` run are the same run, resumed). Everything below overrides ONLY Step 2,
+Steps 3–4 and, in rule 5 of the operating contract, the choice to work a plan inline.
 
-The concept behind the inline lane is [`subagents.md`](subagents.md) § The thin-orchestrator
+The concept behind this is [`subagents.md`](subagents.md) § The thin-orchestrator
 doctrine; the lane stamps are [`plan-lanes.md`](plan-lanes.md) § Executor lanes and model
 allocation; the eligibility stamp is [`cloud-drains.md`](cloud-drains.md) § The autonomy axis.
 
@@ -92,8 +91,8 @@ folders (a `view-busy` answer means another session is refreshing; retry shortly
 **Heavy-model gate.** The Claude lane is orchestrated by an Opus-class session, so pick a
 `lane: "claude"` entry ONLY if the running session's own model is heavy-tier. A cheap-tier session
 skips every entry and notes ONCE in the end-of-run summary: "session model below the heavy gate;
-N plans waiting". Never dispatch an `orchestrator-held` plan whole to a worker as a workaround:
-the heavy model's OWN context makes those judgment calls, not a briefed worker's.
+N plans waiting". Never hand an `orchestrator-held` or `sol` pick to a cheap-tier helper as a
+workaround: Modification 2 names the model for each pick.
 
 **`localBatches[]` — if a train is runnable you MUST take it.** The filter also partitions the
 oracles' runnable batches, in both lanes, so every host × lane combination has an automated batch
@@ -118,7 +117,7 @@ everywhere. Report the warning and take the train.
 
 **`execModel: sol` plans appear here too**, folded into the same bucket — the oracle admits them
 lane-agnostically, and there is no separate `sol` value for `--lane`. Execute a claimed `sol` pick
-per Modification 2, exactly like an orchestrator-held Claude-lane pick, with one substitution: the cheap workers are `codex exec` dispatches. (The one environment
+per Modification 2: an Opus helper decides and `codex exec` writes. (The one environment
 that refuses `sol` — an unattended sandbox with no route to the codex API endpoint — is irrelevant
 here, since this is the LOCAL drain.)
 
@@ -127,82 +126,93 @@ widen.** Report "local-only queue empty; N unattended-eligible plans left for th
 and proceed to `/orchestrate` Step 7. Never fall back to draining unattended-eligible plans under this
 command. The same holds for `droppedCloudEligibleBatches[]`.
 
-## Modification 2 — an orchestrator-held or sol-lane pick executes INLINE (thin-orchestrator)
+## Modification 2 — a helper builds every single pick, this session never does
 
-A `lane: "claude"` pick carries the dispatch verdict of `scripts/coord/claude-lane-dispatch.mjs`
-(`claudeLaneDispatch`) in its pick JSON and the claim print. A `whole-plan-worker` verdict (the body
-carries `## Execution notes for the drain` and names no coord-spine path) follows `/orchestrate`
-Steps 3–4 unchanged — claim, cut, dispatch one cheap-tier worker, verify the diff, fix-now-triage
-its findings, land — which means it INHERITS that step's budget + yield block and its
-triage-then-fresh-worker-per-cluster `fix` path. This file copies neither, so edit them in
-[`orchestrator-loop.md`](orchestrator-loop.md) only. An `orchestrator-held` pick, and a `sol` pick,
-replaces the whole-plan worker dispatch with inline execution, per
-`coord/skills/pickup-plan/SKILL.md` § 8.7 (the shared thin-orchestrator recipe). Record which path
-you took, inline or dispatched, in the journal entry:
+This session orchestrates. It never builds a claimed plan itself, whatever the plan's size or lane.
+The one exception is a single step a helper hands back because no helper can do it (step 4).
+The dispatch verdict in the pick JSON and the claim print (`claudeLaneDispatch`) decides only which
+model builds it. A single pick and a batch member follow one rule
+(`coord/skills/batch-train/SKILL.md` § 4):
 
-1. **Claim and cut with the same deterministic tools** — never by hand:
+| Pick                                                    | Helper    | Model    | What the helper follows                                                            |
+| ------------------------------------------------------- | --------- | -------- | ---------------------------------------------------------------------------------- |
+| `whole-plan-worker`                                     | `builder` | `sonnet` | The plan and its execution notes                                                   |
+| `orchestrator-held`, a coordination-spine plan included | `builder` | `opus`   | `coord/skills/batch-train/references/thin-orchestrator.md`, as a session would     |
+| `execModel: sol`, with or without execution notes       | `builder` | `opus`   | `coord/skills/pickup-plan/SKILL.md` § 8.7: the helper decides, `codex exec` writes |
+| A batch member                                          | `builder` | as above | Modification 3                                                                     |
+
+A coordination-spine plan never goes to a Sonnet helper (the plan-1704 gate). On a host without
+`builder`, read it as that runtime's own plan helper.
+
+1. **Look for the helper before the first claim.** When the Agent tool does not list `builder`,
+   follow the project's order for a missing helper type, without its last resort of working inline:
+   `docs/runbooks/helper-definitions.md` § When the Agent tool does not list a type. <!-- dangling-ok: the adopting project owns its helper definitions -->
+   When no helper can be started, claim nothing more, give a plan already claimed back
+   (`node scripts/move-plan.mjs <id> ready`, then `node scripts/release-claim.mjs release <id>`),
+   and report it in the end-of-run summary.
+
+2. **Claim and cut with the same deterministic tools**, never by hand:
 
    ```bash
-   node scripts/claim-plan.mjs acquire <id> --slug <slug> --dispatch-mode local-drain-inline --model-id <this session's own model id>
+   node scripts/claim-plan.mjs acquire <id> --slug <slug> --dispatch-mode orchestrate-worker --model-id <the helper's model>
    node scripts/cut-worktree.mjs <slug>
    ```
 
    As in `/orchestrate` Step 3, also pass the item's mutation-banner value through the claim tool's
-   own flag for it.
-   The plain cut continues a branch that was pushed before by itself, and the result then says
-   `adopted: true` (`/orchestrate` Step 3).
+   own flag for it, and tell the helper when the result says `adopted: true`.
 
-2. **Execute the plan YOURSELF in that worktree under the thin-orchestrator doctrine**
-   (`coord/skills/batch-train/references/thin-orchestrator.md`; concept:
-   [`subagents.md`](subagents.md)). Spend your own context on judgment — framing, placement,
-   correctness calls, verifying subagent output — and dispatch cheap-tier subagents (model pinned
-   explicitly, each carrying a `## SCOPE — DO NOT EXCEED` block) for bulk work: wide reads, corpus
-   scans, mechanical multi-file edits. A HARD delegable chunk whose decisions are already made (a
-   gnarly refactor or extraction) may instead go to a heavier tier at high effort. Small plans (up
-   to about a day of work) may run fully inline with no dispatches. **When this plan's own gates go
-   red, the burndown is a fan-out, not a grind:** triage the failures into root-cause clusters,
-   dispatch one scoped worker per cluster over DISJOINT write-sets, each carrying the self-yield
-   block, and run exactly ONE queued full-suite verification at the end (thin-orchestrator
-   § Bug-fix burndown and § Self-yield contract). Document every judgment call and its rationale in
-   commit messages and in the journal entry, as you make it. If the plan's subject has a page in the
-   wiki, read it IN FULL before the first edit, and never commit wiki changes on the worktree
-   branch.
+3. **Brief and dispatch** as in `/orchestrate` Step 3: its brief, its subject-context line, its
+   budget + yield block, the model written on the dispatch. Change the brief's status line to
+   `status ∈ {completed, blocked, needs_decision, yielded, session_step}` and add step 4's first
+   paragraph. For an Opus helper also add:
+   - It makes the calls the plan needs. It writes each one into its own plan's body as it makes it
+     (`node scripts/edit-plan.mjs`, and no other coordination doc) and lists it in `notes`. It
+     returns `needs_decision` only for a real fork.
+   - It hands bulk work to cheaper helpers of its own where its tool list offers the Agent tool,
+     and otherwise does that work itself.
+   - For a `sol` pick it sizes each writer's brief to a run that ends inside one foreground call. A
+     longer writer run is a `session_step`. If the SAME gate or review finding comes back unfixed
+     after two consecutive rework rounds on that lane, it finishes that one finding on the ordinary
+     lane and records the switch in the plan body, naming the finding. A round that shrinks or
+     changes the finding set keeps the plan on its lane, with no round limit.
 
-   **For a `sol` pick, the delegated workers are `codex exec` dispatches instead of cheap-tier
-   subagents** (pickup-plan § 8.7); everything else in this step is unchanged. If the SAME gate or
-   review finding comes back unfixed after two consecutive rework rounds on that lane, finish that
-   one finding on the ordinary lane and record the switch in the plan body, naming the finding. A
-   round that shrinks or changes the finding set keeps the plan on its lane, with no round limit —
-   the lane never blocks real work.
+4. **`session_step` is the one status for what a helper cannot do.** It means: everything up to the
+   step is committed and pushed, the tree is clean, and the next step is one of these four: a run
+   that outlives the helper's turn; a nested helper it cannot start (an independent second read, the
+   judge of a live check, a per-item bulk read the plan gives to a cheap model); publishing a page
+   or a doc; one edit the harness refused it. The helper returns `what`, `command` and `cwd` (or
+   `briefs`), `done_when` and `next`.
 
-3. **Standard land gates and review**, exactly as any worktree session: the type-check, test and
-   build gates the touched surface calls for. For an application- or tooling-source diff, run the
-   session's default review lane — **`/gpt-review` on a local session** (the Workflow-driven
-   `/claude-review high` is the fallback when the codex transport fails) — fix significant findings,
-   and record with `node scripts/record-review.mjs …` carrying findings and dispositions.
-   Dispositions follow the fix-now test ([`review.md`](review.md) § Disposition policy): `--fixed`
-   is the default; a deferral names the clause that failed and routes per the severity floor. Fix
-   rounds follow [`review.md`](review.md) § Stopping rule — dispatch the must-fix-only brief
-   `gpt-review` wrote (`.scratch/gpt-review/<slug>/review-fix-brief.md`, plan 5738; on the Workflow
-   lane generate it with `node scripts/review-fix-brief.mjs <slug> --round <n>`) to a fresh worker;
-   never fix inline.
+   This session verifies the push as for `yielded`, does exactly that step and nothing more, and
+   then sends a FRESH helper on the same model with `next` and the result. A long run starts in the
+   background, under `/orchestrate`'s guardrails and the project's own procedure:
+   `docs/runbooks/long-running-dispatch.md` § Running and watching a long job. <!-- dangling-ok: the adopting project owns its long-run procedure -->
+   A tool that refuses to start on this machine is never overridden on this session's own
+   authority: use the reason the plan gives, or park the plan. Write the command, its log and
+   `done_when` into the journal's `in_flight` entry, let no helper work in that worktree while the
+   run is going, and go on with other plans. A `session_step` is neither a yield nor a fix attempt,
+   and a waiting run does not count among the helpers in flight.
 
-4. **Land deterministically:** `node scripts/done-worktree.mjs <slug>` — NEVER the deploy flag, and
+5. **Fold each return** per `/orchestrate` Step 4. This session answers `needs_decision`, triages the
+   findings, checks the diff against its scope and sends the independent verifier for a data-writing
+   plan. A red gate or a must-fix finding goes to a fresh helper, never fixed here, within that
+   step's two tries per cluster. So does a land conflict, with the seam's documented recovery in the
+   brief. The helper of a coordination-spine plan returns the findings of its first review round
+   unfixed: this session decides the answer to each, and a fresh Opus helper writes it.
+
+6. **Several plans at once.** Every pick counts toward the workers-in-flight limit of `/orchestrate`
+   Step 1, each in its own worktree. The data-write rule of Step 2 and the landing queue are
+   unchanged.
+
+7. **Land deterministically:** `node scripts/done-worktree.mjs <slug>`, NEVER the deploy flag, and
    never a detached `--wait`. Record the land in the journal (`plans_landed` and `pending_deploy`)
-   with a `lane: "claude"` (or `lane: "sol"`) note on the entry.
+   with a `lane: "claude"` (or `lane: "sol"`) note. The end-of-run summary has one line per plan:
+   the model of the helper that built it, and every step or edit this session did itself, with the
+   reason.
 
-5. **Concurrency.** While a plan is mid-execution inline, do NOT start new whole-plan worker
-   dispatches. Workers dispatched earlier may keep running; fold their completions when the brain is
-   next free (after the inline plan lands or parks).
-
-6. **Window accounting.** An inline plan burns THIS session's context and usage, not a
-   worker's. Run the Step-1 pace check before every pick, and do not start an inline plan the
-   remaining window cannot finish. If the window closes mid-plan anyway, push the branch as work in
-   progress and park with a handoff note in the plan body (per `/orchestrate` Steps 5–6) — never
-   leave it dangling. **This session-level work-in-progress push is NOT the worker self-yield
-   contract:** this one is you saving your own run against the weekly usage limit; that one is a
-   dispatched worker bounding its own context inside your run. Both can fire in the same iteration,
-   and neither implies the other.
+8. **Window accounting.** Run the Step-1 pace check before every pick. At `hold`, a plan in flight
+   still gets its next helper. At `stop`, follow `/orchestrate` Step 6, and leave a plan whose run is
+   not finished with a handoff note in its body as well as its journal entry.
 
 ## Modification 3 — a `localBatches[]` pick executes as ONE train
 
@@ -221,7 +231,7 @@ record (plan 5741 retired the `manifest.json` file). NEVER pass `--force` or `--
 If the batch claim loses a race, fall back to a single-plan pick from `localOnly[]`. Then cut ONE
 worktree with `node scripts/cut-worktree.mjs <batch-slug>` and run the members back to back in it.
 
-**One train; dispatch by each member’s canonical lane first.** Invoke `batch-train` as part of this iteration. Read each member’s frontmatter through `resolveExecLane`: Sol always gets a fresh Opus car (`model: "opus"`) using `pickup-plan` § 8.7 Sol substitution, even with execution notes. Claude keeps its dispatch verdict (Sonnet for whole-plan-worker, Opus otherwise). All-Sol and mixed trains use the same composition test. Every car carries its member’s full scope, the other members’ files as forbidden, and the verbatim self-yield block. Only the conductor claims, cuts the shared worktree, reviews, releases and lands. Finish each car and all its writer processes before starting the next. Pass the parent’s actual coordination identity only into bounded child command trees per `coord/skills/codex-runtime.md`, never copy a remote holder identity. Record a Sol fallback per member; switching lanes never resets the at-most-two fix-attempt or self-yield budgets, and the solo unlimited-changing-findings allowance does not apply in a train. Derail when the remaining attempts cannot complete the member.
+**One train; dispatch by each member’s canonical lane first.** Invoke `batch-train` as part of this iteration. Read each member’s frontmatter through `resolveExecLane`: Sol always gets a fresh Opus car (`model: "opus"`) using `pickup-plan` § 8.7 Sol substitution, even with execution notes. Claude keeps its dispatch verdict (Sonnet for whole-plan-worker, Opus otherwise). Neither the batch pick nor the batch claim prints a member's verdict, so work it out from the member's body by the rule of `scripts/coord/claude-lane-dispatch.mjs`: a body that names a coordination-spine path, or has no `## Execution notes for the drain`, means Opus. All-Sol and mixed trains use the same composition test. Every car carries its member’s full scope, the other members’ files as forbidden, and the verbatim self-yield block. Only the conductor claims, cuts the shared worktree, reviews, releases and lands. Finish each car and all its writer processes before starting the next. Pass the parent’s actual coordination identity only into bounded child command trees per `coord/skills/codex-runtime.md`, never copy a remote holder identity. Record a Sol fallback per member; switching lanes never resets the at-most-two fix-attempt or self-yield budgets, and the solo unlimited-changing-findings allowance does not apply in a train. Derail when the remaining attempts cannot complete the member. Under this command the conductor's optional own-fix pass (`batch-train` step 6) goes to one fresh helper instead, inside the same two-attempt bound. A car's `session_step` is handled as in Modification 2 step 4, and the next car waits for it.
 
 Order the members by risk (shakiest last, unless another member depends on it), prefix
 every commit subject with `<id>: `, keep each member's commits contiguous, push after every commit,
@@ -249,8 +259,7 @@ heavy model does not upgrade "I could guess" into authority it does not have.
 - The eligibility authority stays `scripts/queue-drain.mjs` (`--lane claude`) plus
   the plan file's `cloudExec:` stamp. If a verdict looks wrong, that is a stamping question for a
   review pass — never restamp or hand-edit frontmatter from this drain.
-- `/orchestrate` itself dispatches whole-plan workers for `whole-plan-worker` verdicts and runs
-  lane-agnostic `sol` picks inline; inline execution of an `orchestrator-held` Claude-lane pick is a
-  `/local-drain` override.
+- `/orchestrate` itself still works `orchestrator-held` and `sol` picks in its own session or task by
+  task. Sending every pick whole to a helper is a `/local-drain` override.
 
 History: until 2026-10-06 (plan 4551) the Claude lane was two lanes, `sonnet` and `fable`.

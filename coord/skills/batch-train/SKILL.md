@@ -90,7 +90,7 @@ Before the next car boards, run whatever gates that car's diff touches (backend 
 
 ### 6. Derailment rule — bounded fix attempts, then derail
 
-The bound (archetype convergence, 2026-07-27): the car gets **ONE** fix attempt; if still red, the heavy conductor may take **ONE** bounded own-fix pass when the failure passes the plan-2531 fix-now test — matching the `/local-drain` heavy-conductor precedent ("you are the tier the one-attempt cap existed to defer to"). A member still red after that (at most two attempts total, and the conductor's attempt is OPTIONAL — derailing straight after the car's failed attempt is always legitimate triage) is derailed:
+The bound (archetype convergence, 2026-07-27): the car gets **ONE** fix attempt; if still red, the heavy conductor may take **ONE** bounded own-fix pass when the failure passes the plan-2531 fix-now test (under `/local-drain` this pass goes to a fresh helper: `docs/coord/local-drain-loop.md` § Modification 3). A member still red after that (at most two attempts total, and the conductor's attempt is OPTIONAL — derailing straight after the car's failed attempt is always legitimate triage) is derailed:
 
 1. Drop that member's commits from the branch — `git rebase --onto` removing the `<id>: ` commits (cleanly if they weren't interleaved with other cars' work; that's why step 4's one-car-at-a-time rule matters), or a revert if they were. A commit that names several members stays, and this member's part of it is taken back in a new commit.
 2. `node scripts/move-plan.mjs <id> <waiting-*>` with a note naming what broke.

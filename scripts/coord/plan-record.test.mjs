@@ -763,7 +763,7 @@ const YES_ONLY =
   'cloudExec: false\ncloudExecRubric: [6-yes]\n---\n\n' +
   '> 🟩 **SEED-WRITE: NO** — test.\n\n> 💰 **Cost forecast:** $0 — no LLM spend.\n\n# Yes-only plan\n';
 
-test('plan 6580: the operator-yes gate refuses every road into ready/ but waiting-operator and in-progress', () => {
+test('plan 6580: the operator-yes gate refuses every road into ready/ but in-progress', () => {
   const record = readPlanRecord(YES_ONLY, { basename: '900-Infra-yes-only.md' });
   assert.equal(isOperatorYesOnly(record), true);
   const codes = (from) =>
@@ -771,9 +771,27 @@ test('plan 6580: the operator-yes gate refuses every road into ready/ but waitin
   for (const from of ['pending-approval', 'waiting-blocked', 'waiting-date', undefined]) {
     assert.ok(codes(from).includes('operator-yes'), `refused from ${from ?? 'no folder'}`);
   }
-  for (const from of ['waiting-operator', 'in-progress']) {
-    assert.ok(!codes(from).includes('operator-yes'), `admitted from ${from}`);
-  }
+  assert.ok(!codes('in-progress').includes('operator-yes'), 'admitted from in-progress');
+  // plan 8457 D8: the yes was the only thing that kept it out of the cloud, so the stamp turns
+  // before the plan leaves the lane where the yes is given.
+  const given = admissionBlockers(record, { to: 'ready', from: 'waiting-operator' }).find(
+    (b) => b.code === 'operator-yes',
+  ).message;
+  assert.match(given, /node scripts\/stamp-cloud-exec\.mjs 900 true --env </);
+  assert.match(given, /node scripts\/move-plan\.mjs 900 ready/);
+  const restamped = readPlanRecord(
+    YES_ONLY.replace(
+      'cloudExec: false\ncloudExecRubric: [6-yes]',
+      'cloudExec: true\ncloudEnv: full',
+    ),
+    { basename: '900-Infra-yes-only.md' },
+  );
+  assert.ok(
+    !admissionBlockers(restamped, { to: 'ready', from: 'waiting-operator' })
+      .map((b) => b.code)
+      .includes('operator-yes'),
+    'admitted once stamped true',
+  );
   const msg = admissionBlockers(record, { to: 'ready', from: 'pending-approval' }).find(
     (b) => b.code === 'operator-yes',
   ).message;

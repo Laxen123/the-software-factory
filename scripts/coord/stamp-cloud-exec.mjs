@@ -590,8 +590,9 @@ export function buildCloudExecAxis(
   { env, repos, reason, rubric, overrideFlags = {} } = {},
 ) {
   assertOneOf(target, VALID_CLOUD_EXEC, { label: 'cloudExec value', prefix: 'stamp-cloud-exec' });
-  // plan 6197 S2: `--rubric` is FALSE-only and optional (the hourly spec sweep stamps without
-  // it). Raw text is parsed strictly here, so both CLIs refuse a typo the same way.
+  // plan 6197 S2: `--rubric` is FALSE-only. Raw text is parsed strictly here, so both CLIs refuse a
+  // typo the same way. plan 8457 D8: a `false` stamp needs it unless the plan already carries the
+  // key; that is judged in the preflight below, which sees the body.
   let rubricTokens;
   if (rubric !== undefined) {
     if (target !== 'false')
@@ -603,7 +604,7 @@ export function buildCloudExecAxis(
     if (rubricTokens.length === 0)
       throw new Error(
         `stamp-cloud-exec: --rubric REQUIRES at least one value — known values: ${VALID_CLOUD_EXEC_RUBRIC.join(', ')}. ` +
-          'Drop the flag if the reason cites no rubric number.',
+          'A reason with no number is no reason to keep a plan out of the cloud: stamp it `true`.',
       );
   }
   if (env !== undefined) {
@@ -737,6 +738,20 @@ export function buildCloudExecAxis(
             if (warning) console.warn(warning);
           }
         : (body) => {
+            // plan 8457 D8: 46 plans delivered since 2026-11-17 ran locally on a `false` stamp with
+            // no numbered reason. The one-cycle `--local-leg` stamp does not come through here.
+            const stored = parseCloudExecRubric(readFrontmatterScalar(body, 'cloudExecRubric'));
+            if (rubricTokens === undefined && stored.length === 0)
+              throw Object.assign(
+                new Error(
+                  'a `false` stamp REQUIRES --rubric <list>, the numbered reasons that keep the plan ' +
+                    `out of the cloud — known values: ${VALID_CLOUD_EXEC_RUBRIC.join(', ')} ` +
+                    '(docs/runbooks/cloud-drain-autonomy.md § cloudExec stamping rubric). ' +
+                    '6-yes is only for a yes the plan waits for before its first step; a yes in the ' +
+                    'middle is a park. If no number fits, stamp it `true`.',
+                ),
+                { fatal: true },
+              );
             // S6: reason prose may prompt a re-read, never decide cloud safety.
             if (/#6\b/.test(reason) && readPlanStamps(body).approvalGates) {
               console.warn(

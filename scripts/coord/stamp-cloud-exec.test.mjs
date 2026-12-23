@@ -147,7 +147,10 @@ test('5250 S6: the #6 hint is advisory for the parsed approvalGates frontmatter 
       'seedWrite: false\napprovalGates: [holdout, apply] # gates',
     ),
   ]) {
-    const { axis } = buildCloudExecAxis('false', { reason: '#6: a live exchange is needed' });
+    const { axis } = buildCloudExecAxis('false', {
+      reason: '#6: a live exchange is needed',
+      rubric: '6-account',
+    });
     assert.doesNotThrow(() => axis.preflight(body));
     const stamped = axis.mutateBody(body);
     assert.match(stamped, /^cloudExec: false$/m);
@@ -187,7 +190,8 @@ test('5250 S6: no hint for prose-only approvalGates, other reasons, absent stamp
       DEFAULT_BODY.replace('seedWrite: false', 'seedWrite: false\napprovalGates: [cards]'),
     ],
   ]) {
-    const { axis } = buildCloudExecAxis(target, { reason });
+    const rubric = target === 'false' ? '8' : undefined; // plan 8457 D8
+    const { axis } = buildCloudExecAxis(target, { reason, rubric });
     assert.doesNotThrow(() => axis.preflight?.(body));
   }
   assert.equal(warn.mock.callCount(), 0);
@@ -199,7 +203,15 @@ test('5250 S6: --dry false with #6 and approvalGates exits zero with an advisory
   try {
     const res = runStamp(
       repo.dir,
-      ['1000', 'false', '--reason', '#6: operator approves the cards', '--dry'],
+      [
+        '1000',
+        'false',
+        '--reason',
+        '#6: operator approves the cards',
+        '--rubric',
+        '6-yes',
+        '--dry',
+      ],
       repo.stampCloudExec,
     );
     assert.equal(res.code, 0, `expected exit 0\nstdout:${res.stdout}\nstderr:${res.stderr}`);
@@ -231,7 +243,7 @@ test('stamp-cloud-exec: stamping false sets cloudExec: false AND records the rea
   try {
     const res = runStamp(
       repo.dir,
-      ['1000', 'false', '--reason', 'needs Playwright/Chrome the sandbox lacks'],
+      ['1000', 'false', '--reason', 'needs Playwright/Chrome the sandbox lacks', '--rubric', '1'],
       repo.stampCloudExec,
     );
     assert.equal(res.code, 0, `expected exit 0\nstdout:${res.stdout}\nstderr:${res.stderr}`);
@@ -266,7 +278,7 @@ test('stamp-cloud-exec: re-stamping true STRIPS a prior false reason banner', ()
   try {
     let res = runStamp(
       repo.dir,
-      ['1000', 'false', '--reason', 'no local keys'],
+      ['1000', 'false', '--reason', 'no local keys', '--rubric', '3'],
       repo.stampCloudExec,
     );
     assert.equal(res.code, 0, `false stamp failed\nstdout:${res.stdout}\nstderr:${res.stderr}`);
@@ -397,7 +409,7 @@ test('stamp-cloud-exec: bare stamps leave an existing cloudEnv key untouched (in
     assert.equal(res.code, 0, `env stamp failed\nstdout:${res.stdout}\nstderr:${res.stderr}`);
     res = runStamp(
       repo.dir,
-      ['1000', 'false', '--reason', 'blocker appeared'],
+      ['1000', 'false', '--reason', 'blocker appeared', '--rubric', '5'],
       repo.stampCloudExec,
     );
     assert.equal(res.code, 0, `false stamp failed\nstdout:${res.stdout}\nstderr:${res.stderr}`);
@@ -528,7 +540,11 @@ test('stamp-cloud-exec: restamping cloudEnv: browser → --env browser (idempote
     let res = runStamp(repo.dir, ['1000', 'true', '--env', 'browser'], repo.stampCloudExec);
     assert.equal(res.code, 0);
     // a bare true restamp (no --env) leaves cloudEnv: browser untouched — independent axes
-    res = runStamp(repo.dir, ['1000', 'false', '--reason', 'temp'], repo.stampCloudExec);
+    res = runStamp(
+      repo.dir,
+      ['1000', 'false', '--reason', 'temp', '--rubric', '5'],
+      repo.stampCloudExec,
+    );
     assert.equal(res.code, 0, `false stamp failed\nstdout:${res.stdout}\nstderr:${res.stderr}`);
     res = runStamp(repo.dir, ['1000', 'true'], repo.stampCloudExec);
     assert.equal(res.code, 0, `bare restamp failed\nstdout:${res.stdout}\nstderr:${res.stderr}`);
@@ -787,7 +803,7 @@ test('stamp-cloud-exec: bare stamps leave an existing cloudRepos key untouched (
     assert.equal(res.code, 0, `repos stamp failed\nstdout:${res.stdout}\nstderr:${res.stderr}`);
     res = runStamp(
       repo.dir,
-      ['1000', 'false', '--reason', 'blocker appeared'],
+      ['1000', 'false', '--reason', 'blocker appeared', '--rubric', '5'],
       repo.stampCloudExec,
     );
     assert.equal(res.code, 0, `false stamp failed\nstdout:${res.stdout}\nstderr:${res.stderr}`);
@@ -1009,7 +1025,6 @@ test('6197 review 2: a false restamp without --rubric prints a NOTE naming the k
     /NOTE — kept the existing cloudExecRubric: \[6-yes\]/,
   );
   buildCloudExecAxis('false', { reason: '#3: a key', rubric: '3' }).axis.preflight(stamped);
-  buildCloudExecAxis('false', { reason: '#3: a key' }).axis.preflight(DEFAULT_BODY);
   assert.equal(warn.mock.callCount(), 1);
 });
 
@@ -1034,4 +1049,41 @@ test('8138: assertBrowserEnvForLiveCheck reads the full union, a possible UI fil
   const possibleOnly =
     '---\ncloudEnv: trusted\n---\n\n## Files this plan may change\n\n- `frontend/src/lib/akut-card.ts`\n';
   assert.throws(() => assertBrowserEnvForLiveCheck(possibleOnly, undefined, '/repo'), /live check/);
+});
+
+// plan 8457 D8: a `false` stamp names its numbered reason, or the plan already carries one.
+test('8457: a false stamp without --rubric is refused and writes nothing; a plan that carries the key is restamped', () => {
+  const repo = makeIsolatedRepo();
+  const path = 'origin/master:docs/superpowers/plans/ready/1000-Other-foo.md';
+  try {
+    let res = runStamp(repo.dir, ['1000', 'false', '--reason', 'why'], repo.stampCloudExec);
+    assert.equal(res.code, 2, `${res.stdout}${res.stderr}`);
+    assert.match(res.stderr, /--rubric/);
+    assert.match(res.stderr, /6-yes/);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.doesNotMatch(repo.g('show', path), /cloudExec/);
+    res = runStamp(
+      repo.dir,
+      ['1000', 'false', '--reason', 'why', '--rubric', '5'],
+      repo.stampCloudExec,
+    );
+    assert.equal(res.code, 0, `${res.stdout}${res.stderr}`);
+    res = runStamp(repo.dir, ['1000', 'false', '--reason', 'reworded'], repo.stampCloudExec);
+    assert.equal(res.code, 0, `${res.stdout}${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.match(repo.g('show', path), /^cloudExecRubric: \[5\]$/m);
+    assert.match(repo.g('show', path), /cloudExec: false\*\* — reworded/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// review 2bc9b5: the key alone is no reason; an empty or unknown list does not stand in for one.
+test('8457: a false restamp needs --rubric when the stored list names no known reason', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const { axis } = buildCloudExecAxis('false', { reason: 'why' });
+  const body = (line) => DEFAULT_BODY.replace('seedWrite: false', `seedWrite: false\n${line}`);
+  for (const line of ['cloudExecRubric: []', 'cloudExecRubric:', 'cloudExecRubric: [9]'])
+    assert.throws(() => axis.preflight(body(line)), /REQUIRES --rubric/, line);
+  assert.doesNotThrow(() => axis.preflight(body('cloudExecRubric: [5]')));
 });

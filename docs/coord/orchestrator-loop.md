@@ -406,5 +406,5 @@ Then the counts: landed, completed, quarantined, skipped, lands parked.
 ## See also
 
 [`local-drain-loop.md`](local-drain-loop.md) — the same loop restricted to plans only a local session
-can run, with the Sol-lane and orchestrator-held Claude-lane plans executed inline. [`cloud-drains.md`](cloud-drains.md) — the
+can run, with every plan built by a helper. [`cloud-drains.md`](cloud-drains.md) — the
 unattended variant, where a session has no operator to park questions for until later.

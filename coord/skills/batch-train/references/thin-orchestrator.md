@@ -22,6 +22,8 @@ the drain's pick JSON and `claim-plan acquire`'s doctrine print both carry it.
   dispatch, the zero-dispatch tripwire flags inline work there.
 - **`orchestrator-held`:** otherwise. The Opus session holds the judgment and works inline or dispatches
   task by task, under every rule below.
+- **Under `/local-drain`** the verdict picks only the helper's model, and the session builds nothing
+  itself: `docs/coord/local-drain-loop.md` § Modification 2.
 - **Coord-spine hard gate (plan 1704)** is this run-time refusal: a plan touching `COORD_SPINE_PATHS`
   (battery-lock, excl-lock, coord-edit) is never handed whole to a Sonnet helper,
   whatever its execution notes say. Spec-pass still never elects `sol` for a spine plan.
@@ -228,8 +230,9 @@ green or a bound is spent.
 - **The numbers are defaults, not physics.** 20 min / 5 fixes are the pinned starting values;
   tune them per dispatch when the work's shape justifies it. The CONTRACT — declared budget, WIP
   commit, compact handoff, fresh re-dispatch — is what binds.
-- **Do not conflate it with the session-level window wip-push** (an inline Claude-lane plan pushing WIP
-  because the weekly usage limit was reached, `docs/coord/local-drain-loop.md` § Modification 2).
+- **Do not conflate it with the session-level window wip-push** (a session that works a
+  Claude-lane plan inline, under `/orchestrate` or after a hand pickup, pushing WIP because the weekly
+  usage limit was reached).
   That is an orchestrator saving its own run; this is one dispatched worker bounding its own
   context. Both can be in play at once and neither implies the other.
 

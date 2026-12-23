@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { isCloudSession } from './session-env.mjs';
 import { resetCloudHandbacks } from './cloud-land-lib.mjs';
+import { CLOUD_EXEC_RESTORE_KEY } from './cloud-exec-banner.mjs';
+import { isOperatorYesOnly, readPlanRecord } from './plan-record.mjs';
 import { commitOnEmptyTree } from './coord-refs.mjs';
 // scripts/claim-plan.mjs — atomic ref-CAS plan-claim lock (plan 368).
 //
@@ -2073,6 +2075,7 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
   }
   // One base object so the lock-only and projected return shapes can never drift
   // (review r3 — this diff itself had to hand-add two fields to both literals).
+  const cloudNotice = claimCloudNotice(planId, gateContent);
   const resultBase = {
     won: true,
     planId,
@@ -2084,6 +2087,7 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
     dispatch,
     modelId,
     dispatchMode,
+    ...(cloudNotice ? { cloudNotice } : {}),
   };
   if (flags['lock-only'] === true) {
     // ref + session number won; projection deferred (used by tests / the dogfood).
@@ -2623,6 +2627,39 @@ export function doDerail(mainDir, idOrName, flags = {}, deps = {}) {
   return { planId, ...projection, released };
 }
 
+// plan 8457 D6 (operator decision 2026-12-23: what the cloud can do runs in the cloud): the one line
+// a claim on the operator's machine prints when the cloud could take the plan, or part of it. It
+// informs and never refuses. `content` is the plan body the claim read (null when unreadable).
+export function claimCloudNotice(planId, content, { cloudSession = isCloudSession() } = {}) {
+  if (cloudSession || !content) return null;
+  const cloudExec = readFrontmatterScalar(content, 'cloudExec').toLowerCase();
+  if (cloudExec === 'true')
+    return (
+      `claim-plan: ${planId} is stamped cloudExec: true, so the cloud can take it. Its page visits and ` +
+      'model reads go there unless the operator asked for them on this computer.'
+    );
+  if (cloudExec === 'false' && readFrontmatterScalar(content, CLOUD_EXEC_RESTORE_KEY))
+    return (
+      `claim-plan: ${planId} is a local leg: only the part its banner names needs this computer. When ` +
+      `that is done and cloud work is left, push, run node scripts/move-plan.mjs ${planId} ready, then ` +
+      `node scripts/stamp-cloud-exec.mjs ${planId} true --env <env>.`
+    );
+  if (isOperatorYesOnly(readPlanRecord(content)))
+    return (
+      `claim-plan: ${planId} was kept out of the cloud only for the operator's yes. Once the yes is ` +
+      'given the cloud can take it.'
+    );
+  return null;
+}
+
+// plan 8451: `/orchestrate` and `/local-drain` claim with the same flags, so the notice cannot tell
+// them apart and both lane blocks carry the /local-drain rule.
+const LOCAL_DRAIN_NOTICE_LINES = [
+  '  Under /local-drain: hand the WHOLE plan to one helper, always; never build it in this session.',
+  '  Model: sonnet for a whole-plan-worker verdict, opus for every other plan (spine and sol plans included).',
+  '  Rule: docs/coord/local-drain-loop.md, Modification 2.',
+];
+
 // plan 1627 / 4551: the doctrine notice `claim-plan acquire` prints on a successful claim, as a
 // pure function of the acquire result (exported so the dispatch-verdict line is testable without
 // a live claim). Returns the text to print, or null when there is nothing to say.
@@ -2695,6 +2732,7 @@ export function claimDoctrineNotice(result) {
         '  judgment fork back to you. orchestrator-held: you hold the judgment - work inline or',
         '  dispatch task by task under the rules below. A plan naming a coord spine path is',
         '  always orchestrator-held (plan-1704 hard gate).',
+        ...LOCAL_DRAIN_NOTICE_LINES,
         '  Mode test: small judgment-dense plan (~1 day, one surface) -> work INLINE; real bulk',
         '  (multi-file sweeps, corpus passes, many independent workers) -> Sonnet workers do the',
         '  bulk (Haiku 5.5 subagents, model pinned haiku, for many independent items).',
@@ -2727,6 +2765,7 @@ export function claimDoctrineNotice(result) {
         '',
         'claim-plan: execModel SOL - Sol (gpt-6.2-sol, via `codex exec`) writes the code; the',
         'Claude-side orchestrator is OPUS - this is an operator ruling, not a preference.',
+        ...LOCAL_DRAIN_NOTICE_LINES,
         '  The Claude-lane orchestrator doctrine DOES apply, with ONE substitution: the cheap',
         '  workers that touch files are `codex exec` dispatches, not Sonnet subagents - the',
         '  orchestrator still never bulk-reads or bulk-edits itself, and still verifies through',
@@ -2955,6 +2994,7 @@ export async function main() {
         ].join('\n'),
       );
     }
+    if (result.cloudNotice) console.error(result.cloudNotice);
     const doctrineNotice = claimDoctrineNotice(result);
     if (doctrineNotice) console.error(doctrineNotice);
   }

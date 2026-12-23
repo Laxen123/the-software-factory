@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { isCloudSession } from './session-env.mjs';
-import { recordCloudHandback } from './cloud-land-lib.mjs';
+import { recordCloudHandback, judgeCloudHandback } from './cloud-land-lib.mjs';
 import { coordinationSessionId } from './coord-session-id.mjs';
 import { pauseClaimIfActive } from './ref-lease.mjs';
 import { planIdOf } from './claim-plan-lib.mjs';
@@ -1184,13 +1184,15 @@ function parkToWaitingOperator(
       try {
         session = coordinationSessionId();
       } catch {
-        // An optional history label must not prevent the park or its counter update.
+        // An optional history label must not prevent the park or its history line.
       }
       body = recordCloudHandback(body, {
         at: new Date().toISOString(),
         session: session || process.env.CLAUDE_CODE_REMOTE_SESSION_ID || 'unknown',
         destination: `${WAITING_OPERATOR_FOLDER}/`,
         reason: blockedBy,
+        // plan 8457 D1: a park is a wait, so it writes its line and does not count.
+        ...judgeCloudHandback({ content: body, target: WAITING_OPERATOR_FOLDER }),
       });
     }
     body =

@@ -96,7 +96,7 @@ export function claudeLaneDispatch({ body } = {}) {
       mode: 'orchestrator-held',
       reason:
         'no "## Execution notes for the drain" section: the spec-pass did not front-load the ' +
-        'calls, so the orchestrator works it inline or dispatches it task by task.',
+        'calls, so it never goes whole to a Sonnet worker.',
     };
   }
   return {

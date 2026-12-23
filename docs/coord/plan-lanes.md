@@ -290,6 +290,9 @@ item:
 - `orchestrator-held` — anything else. The heavy session holds the judgment: it works inline or
   dispatches task by task. A small item runs inline.
 
+Under `/local-drain` the verdict picks only the helper's model, and the session builds nothing itself:
+[`local-drain-loop.md`](local-drain-loop.md) § Modification 2.
+
 The orchestrator records its inline-versus-dispatch choice in the run notes. Spend the scarce top tier first on the
 judgment surfaces a human reads live (review passes, grilling sittings), never on unattended
 execution, where a silently worse call surfaces only at review, if then.

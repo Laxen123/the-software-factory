@@ -53,9 +53,11 @@ export const CLOUD_LAND_FIT_HEADING = '## Cloud-land fit check';
 // Plan 6244: a plan handed to its local leg through `move-plan … --local-leg` (one cycle of
 // `cloudExec: false` plus the `cloudExecRestore` marker) starts the new cycle back on the cloud
 // lane. Only the marker triggers that; a plain `cloudExec: false` is kept.
+// Plan 8457 D3: the hand-back count belongs to one cycle too. The key goes and its section becomes
+// history, so the next cycle starts at zero and its progress proof is measured from origin/master.
 export function resetCloudLandState(content) {
   let out = restoreCloudExecAfterLocalLeg(content);
-  for (const key of [LAND_CLOUD_EXEC_KEY, 'adoptBranch', LAND_BOUNCES_KEY]) {
+  for (const key of [LAND_CLOUD_EXEC_KEY, 'adoptBranch', LAND_BOUNCES_KEY, CLOUD_HANDBACKS_KEY]) {
     let next = removeFrontmatterKey(out, key);
     while (next !== out) {
       out = next;
@@ -66,6 +68,7 @@ export function resetCloudLandState(content) {
     CLOUD_LAND_NOTE_HEADING,
     CLOUD_LAND_BOUNCE_HEADING,
     CLOUD_LAND_FIT_HEADING,
+    CLOUD_HANDBACKS_HEADING,
   ]) {
     out = out.replace(
       new RegExp(`^${heading}\\b`, 'gm'),
@@ -95,9 +98,14 @@ export const CLOUD_HANDBACKS_KEY = 'cloudHandbacks';
 // Source: the operator decision recorded in plan 5529 (2026-10-29, paraphrased and confirmed
 // there): count every kind of cloud hand-back, and at two let cloud drains skip the plan until a
 // local session claims it. Plan 6713 (operator ruling R1, 2026-11-25) narrowed WHICH hand-backs
-// count (a data pass's proven-progress hand-back to ready/ does not, see cloudHandbackProgress);
-// the value itself is unchanged.
+// count, and plan 8457 (operator decision 2026-12-23) narrowed it again: only a move to ready/ that
+// brings nothing new counts (judgeCloudHandback). The value itself is unchanged.
 export const MAX_CLOUD_HANDBACKS = 2;
+// Plan 8457 S2: how many progress hand-backs in one cycle leave the count alone, for a plan that is
+// not a data pass, so a session cannot loop on tiny commits. Source: the most hand-backs to ready/
+// any code-change plan needed since the count began on 2026-10-30 (plan 8097; measured over the
+// plan store 2026-12-23).
+export const MAX_UNCOUNTED_PROGRESS_HANDBACKS = 3;
 export const CLOUD_HANDBACKS_HEADING = '## Cloud hand-backs';
 
 export function readCloudHandbacks(content) {
@@ -144,12 +152,12 @@ function lastCloudHandbackTip(content, branch) {
   return null;
 }
 
-// Plan 6713 (operator ruling R1, 2026-11-25): is this cloud hand-back a data pass's PROGRESS
-// hand-back, which leaves `cloudHandbacks:` unchanged? The proof is git only and fails closed: any
-// missing fact, failed check or throw returns `progress: false`, so the hand-back counts as before.
-//   content   the body being moved (its stamped `spendClass` is read here, never a heuristic)
+// Plan 6713 (operator ruling R1, 2026-11-25), widened by plan 8457 D2 to every plan: did this
+// cloud hand-back bring new commits? The proof is git only and fails closed: any missing fact,
+// failed check or throw returns `progress: false`, and the hand-back then counts.
+//   content   the body being moved
 //   target    the destination folder name; only 'ready' can be progress
-//   localLeg  the `--local-leg` text; any value means not progress (plan 6244 hand-backs count)
+//   localLeg  the `--local-leg` text; any value means not progress
 //   branch    origin's one execution branch for the plan, tip its sha on origin
 //   git       { hasCommit(tip), isAncestor(prior, tip), ownChange(tip, prior|null) } — booleans;
 //             ownChange is "an own, non-merge, file-changing commit not on origin/master (and not
@@ -161,19 +169,13 @@ export function cloudHandbackProgress({ content, target, localLeg, branch, tip, 
     priorTip = lastCloudHandbackTip(content, branch);
     if (target !== 'ready') return { progress: false, priorTip };
     if (localLeg) return { progress: false, priorTip };
-    if (readFrontmatterScalar(content, 'spendClass') !== 'data-pass')
-      return { progress: false, priorTip };
     if (!branch || !tip || !git) return { progress: false, priorTip };
     if (git.hasCommit(tip) !== true) return { progress: false, priorTip };
+    // No line recorded a tip for this branch (no hand-back yet, or only waits and other branches):
+    // measured from origin/master, once, because this hand-back records its own tip (plan 8457 D4).
     if (priorTip) {
       if (priorTip === tip) return { progress: false, priorTip };
       if (git.isAncestor(priorTip, tip) !== true) return { progress: false, priorTip };
-    } else if (cloudHandbackLines(content).length > 0) {
-      // Earlier hand-backs exist but none recorded a tip for this branch (written before plan
-      // 6713, to a waiting lane, or for another branch): there is no anchor to measure progress
-      // from, so this one counts and records the tip the next hand-back is measured against. Only
-      // a plan with no hand-back yet is measured from origin/master (review 8a9b72).
-      return { progress: false, priorTip };
     }
     return { progress: git.ownChange(tip, priorTip) === true, priorTip };
   } catch {
@@ -181,15 +183,39 @@ export function cloudHandbackProgress({ content, target, localLeg, branch, tip, 
   }
 }
 
+// Plan 8457 D1/D2 (operator decision 2026-12-23): does this cloud hand-back count toward
+// MAX_CLOUD_HANDBACKS? The one judge both writers ask (move-plan.mjs, drain-run.mjs). It counts what
+// shows the cloud could not do the work: a move to ready/ with nothing new.
+//   - A move to a waiting folder never counts: a waiting plan is offered to nobody until its wait
+//     ends, so it cannot loop.
+//   - A `--local-leg` hand-back never counts: it already takes the plan off the cloud this cycle.
+//   - New commits never count for a data pass (plan 6713 R1). Any other plan has
+//     MAX_UNCOUNTED_PROGRESS_HANDBACKS of them in one cycle; after that each one counts.
+// Takes cloudHandbackProgress's arguments; returns what recordCloudHandback needs from the verdict.
+export function judgeCloudHandback(facts = {}) {
+  const { content, target, localLeg } = facts;
+  const { progress, priorTip } = cloudHandbackProgress(facts);
+  if (target !== 'ready' || localLeg) return { counts: false, progress, priorTip };
+  if (!progress) return { counts: true, progress, priorTip };
+  const bounded = readFrontmatterScalar(content, 'spendClass') !== 'data-pass';
+  const earlier = cloudHandbackLines(content).filter((line) =>
+    line.split(' — ')[0].includes(' progress from '),
+  ).length;
+  return { counts: bounded && earlier >= MAX_UNCOUNTED_PROGRESS_HANDBACKS, progress, priorTip };
+}
+
+// `counts` is judgeCloudHandback's verdict; a caller that passes none gets the plan 6713 behaviour
+// (everything but recorded progress counts).
 export function recordCloudHandback(
   content,
-  { at, session, destination, reason, branch, tip, priorTip, progress },
+  { at, session, destination, reason, branch, tip, priorTip, progress, counts },
 ) {
-  // Progress needs the tip it is recorded against; without one the hand-back counts.
+  // Progress needs the tip it is recorded against; without one it is no progress line.
   const isProgress = Boolean(progress && branch && tip);
-  const out = isProgress
-    ? String(content ?? '')
-    : upsertFrontmatterKey(content, CLOUD_HANDBACKS_KEY, String(readCloudHandbacks(content) + 1));
+  const out =
+    (counts ?? !isProgress)
+      ? upsertFrontmatterKey(content, CLOUD_HANDBACKS_KEY, String(readCloudHandbacks(content) + 1))
+      : String(content ?? '');
   const eol = out.includes('\r\n') ? '\r\n' : '\n';
   const singleLine = (value) =>
     String(value ?? '')

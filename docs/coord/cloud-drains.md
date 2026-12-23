@@ -94,10 +94,11 @@ This section is the single source every stamper adjudicates against — an unatt
 and an attended review pass alike. Rubric changes are made here, never inline in a prompt, so a rule
 change propagates without re-syncing every scheduled job's configuration.
 
-**The tool.** `node scripts/stamp-cloud-exec.mjs <id> true|false [--env <rung>] [--reason "…"]`
+**The tool.** `node scripts/stamp-cloud-exec.mjs <id> true|false [--env <rung>] [--reason "…"] [--rubric <list>]`
 writes the key atomically, the same way the other stamp tools do. A `false` stamp **requires**
 `--reason`, recorded as a body banner (`> ☁️ **cloudExec: false** — #<n> <evidence>`) beside the
-mutation and cost banners, so the WHY survives; stamping `true` strips a stale reason banner. The
+mutation and cost banners, so the WHY survives, and `--rubric`, the numbers of the reasons below, unless
+the item already carries that list; stamping `true` strips a stale reason banner. The
 tool refuses `in-progress/` and `archive/`, and is meant to run at verdict time whatever the item's
 route, so a later objective promotion into `ready/` finds the stamp already present. The review
 pass's stamp tool can fold the same stamp into its one verdict commit.
@@ -144,8 +145,8 @@ renumbered or reused for a different meaning.
 3. **An external credential deliberately withheld from the unattended environment.** The withheld
    set is a short, deliberate list — email-sending, production deploy control, a production database
    credential, DNS and domain control, social posting — and it never grows without a fresh human
-   go-ahead. A credential that is merely missing today but could reasonably be provisioned is not a
-   reason: provision it into every unattended environment and restamp `true`. A nested model-CLI
+   go-ahead. Any credential not on that list is not a reason, however long it has been missing: it is
+   a gap to close. Provision it into every unattended environment and stamp `true`. A nested model-CLI
    call from inside the sandbox is not a blocker on its own; it authenticates from the sandbox's own
    credentials.
 4. **Files in a repository outside the clone that is not in the extra-repo registry.** An unattended
@@ -160,15 +161,18 @@ renumbered or reused for a different meaning.
 6. **Human-as-oracle.** A decision the item explicitly routes to a human, or an action needing that
    human's own credentials or logged-in accounts. **Front-load first:** if the human's input depends
    only on a cheap read-only computation, the review pass computes it and asks (or parks) with the
-   result attached, and the routed mid-run decision disappears. `false` under #6 is for exchanges
-   that genuinely depend on mid-implementation state.
+   result attached, and the routed mid-run decision disappears. `false` under #6 is for the human's own
+   accounts (`6-account`) and for a yes the item waits for before its first step (`6-yes`). A yes, a look
+   or a sign-off in the middle is a park: the item is stamped `true`, an unattended run works up to that
+   point and parks it, and an unattended run goes on after the answer. Once a `6-yes` is given the stamp
+   turns `true` before the item goes back to work.
    A mid-run approval of a committed proposal, declared as an approval gate and applied by an
    allow-listed tool from a committed approval record, is a park, not human-as-oracle; #6 still
-   covers live back-and-forth, the human's own accounts, and decisions that change what gets built.
+   covers live back-and-forth and the human's own accounts.
    A project may let such a card carry the human's yes for a large run (a run roster: the items,
    the cost and what the run proves). A plan whose only #6 reason is that yes is then stamped
-   `true` and stops at its card; a run estimated over the spend ceiling is not released by a card
-   and keeps its yes in chat. The project's own runbook names which runs qualify.
+   `true` and stops at its card; a run estimated over the spend ceiling is not released by a card,
+   waits for its yes in chat, and is stamped `true` once it has it. The project's own runbook names which runs qualify.
 7. **Work that writes under `.claude/**`** — settings, commands, workflows. The harness raises a
 safety ask with no approver in an unattended run, and the session freezes until its window dies
 (observed freezes ran for hours). Do not rely on remembering this one: the stamp tool REFUSES a
