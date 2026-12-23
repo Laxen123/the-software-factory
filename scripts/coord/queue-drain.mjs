@@ -3207,7 +3207,8 @@ function classifyOverlapPath(path, overlap) {
 }
 
 // plan 8138: one readable line for one blocking plan of an `overlap` row (the excluded-row key
-// `overlapDetailOf` builds); the ready board and the empty-run stderr list print the same text.
+// `overlapDetailOf` builds). Only the stderr list of a run with nothing to take prints it; the
+// ready board names just the blocking plan (plan 8381).
 export function overlapBlockerLine(b) {
   const n = b.paths ?? {};
   const branches = b.branches?.length ? ` (${b.branches.join(', ')})` : '';

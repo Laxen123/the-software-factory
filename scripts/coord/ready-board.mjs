@@ -13,13 +13,13 @@ import { readPlanSnapshot, planIoOf } from './plan-store-ref.mjs';
 // take it right now — with the oracle's own blocked reasons as footnotes.
 //
 //   Ready plans: 3 (claude 2 · sol 1) — 2 takeable by a cloud drain now.
-//   ┌──────┬───────────────────────────────────┬───────────┬──────┬──────────────────┬────────────────┬─────────────────────┐
-//   │ Plan │               Title               │   Lane    │ Prio │       Epic       │     Cloud      │        Cost         │
-//   ├──────┼───────────────────────────────────┼───────────┼──────┼──────────────────┼────────────────┼─────────────────────┤
-//   │ 2383 │ Infra-review-source-page-coverage │ 🟣 claude │      │ source-pages · 2 │ ✅ ELIGIBLE    │ Cash $0 · Claude $5 │
-//   │ 2486 │ Infra-offline-pytest-gate         │ 🟣 claude │  ⚡  │                  │ ⛔ cloud-false │ >$2                 │
-//   │ 3341 │ Infra-update-executor-lane-docs   │ 🔶 sol    │      │                  │ ✅ ELIGIBLE    │                     │
-//   └──────┴───────────────────────────────────┴───────────┴──────┴──────────────────┴────────────────┴─────────────────────┘
+//   ┌──────┬───────────────────────────────────┬───────────┬──────┬──────────────────┬────────────────┬───────────┐
+//   │ Plan │               Title               │   Lane    │ Prio │       Epic       │     Cloud      │   Cost    │
+//   ├──────┼───────────────────────────────────┼───────────┼──────┼──────────────────┼────────────────┼───────────┤
+//   │ 2383 │ Infra-review-source-page-coverage │ 🟣 claude │      │ source-pages · 2 │ ✅ ELIGIBLE    │ Claude $5 │
+//   │ 2486 │ Infra-offline-pytest-gate         │ 🟣 claude │  ⚡  │                  │ ⛔ cloud-false │ >$2       │
+//   │ 3341 │ Infra-update-executor-lane-docs   │ 🔶 sol    │      │                  │ ✅ ELIGIBLE    │           │
+//   └──────┴───────────────────────────────────┴───────────┴──────┴──────────────────┴────────────────┴───────────┘
 //   ⛔ cloud-false (2486) — cloudExec: false — route to a local drain
 //
 // Prio column (plan 2582): the full three-tier `priority` stamp (`high`/`medium`/`low`, plan
@@ -135,7 +135,7 @@ import {
   collectPlanStampsAtRef,
   collectPlanStampsFromIo,
 } from './read-plan-stamps.mjs';
-import { originExecutedPlanIds, overlapBlockerLine } from './queue-drain.mjs';
+import { originExecutedPlanIds } from './queue-drain.mjs';
 import { resolveMain } from './coord-git.mjs';
 import { EPIC_NONE, epicKeyProblem, readPlanRecord } from './plan-record.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
@@ -348,6 +348,8 @@ export function shortCode(entry) {
   // + --provenance stamp, not the bare-stub "no spec-pass ran at all" fix).
   if (ex === 'provenance') return 'undeclared-provenance';
   if (ex === 'operator') return 'operator-gated';
+  // plan 8381: the board's shorter word; the drain's own code stays `overlap-in-flight`.
+  if (ex === 'overlap-in-flight') return 'overlap';
   return ex;
 }
 
@@ -587,7 +589,11 @@ export function buildBoard({
           // plan 8138: an overlap row that carries its structured blockers is explained one line
           // per blocking plan below the table, never grouped by its first reason; an older input
           // without them keeps the grouped legacy footnote.
-          if (code === 'overlap-in-flight' && Array.isArray(e.overlap) && e.overlap.length > 0) {
+          if (
+            e.exclude === 'overlap-in-flight' &&
+            Array.isArray(e.overlap) &&
+            e.overlap.length > 0
+          ) {
             // explained per blocking plan after the table
           } else {
             if (!footnotes.has(key)) footnotes.set(key, { glyph, label, reason, ids: [] });
@@ -649,7 +655,7 @@ export function buildBoard({
           // re-deriving it, and so a debugging reader can see WHICH train made the row takeable.
           viaTrain,
           overlap:
-            code === 'overlap-in-flight' && Array.isArray(e.overlap) && e.overlap.length > 0
+            e.exclude === 'overlap-in-flight' && Array.isArray(e.overlap) && e.overlap.length > 0
               ? e.overlap
               : null,
         });
@@ -803,12 +809,16 @@ export function priorityGlyphFor(priority) {
 // is set for — the banner's own "at least this much" convention. No `~` (the parser never
 // retains it — `usd` is already a plain number) and no per-model breakdown beyond Cash/Claude
 // (the banner grammar carries no richer data than that).
+// A split banner with cash at exactly $0 leaves the cash part out (plan 8381); `>$0` still shows.
 function fig(c) {
   return `${c.over ? '>' : ''}$${c.usd}`;
 }
 export function costCell(cost) {
   if (cost == null || cost.unknown) return '';
-  if (cost.split) return `Cash ${fig(cost)} · Claude ${fig(cost.claude)}`;
+  if (cost.split) {
+    const claude = `Claude ${fig(cost.claude)}`;
+    return cost.usd === 0 && !cost.over ? claude : `Cash ${fig(cost)} · ${claude}`;
+  }
   return fig(cost);
 }
 
@@ -883,11 +893,13 @@ export function renderReadyBoard(board) {
   for (const { glyph, label, reason, ids } of footnotes.values()) {
     out.push(`${glyph} ${label} (${ids.join(', ')}) — ${reason}`);
   }
-  // plan 8138: one line per (waiting plan, blocking plan), in board row order then blocking plan id
+  // plan 8138: one line per (waiting plan, blocking plan), in board row order then blocking plan id.
+  // Only the blocking plan's number (plan 8381); counts and paths stay in the drain's output.
   for (const r of rows) {
     if (!r.overlap) continue;
     const blockers = [...r.overlap].sort((a, b) => Number(a.planId) - Number(b.planId));
-    for (const b of blockers) out.push(`⛔ overlap-in-flight (${r.id}) — ${overlapBlockerLine(b)}`);
+    for (const b of blockers)
+      out.push(`⛔ overlap (${r.id}) — blocked by in-flight plan ${b.planId}`);
   }
   if (rows.some((r) => r.fullEnv)) {
     out.push('(full) = needs a Full-egress runner. Every live drain routine is one — not a block.');

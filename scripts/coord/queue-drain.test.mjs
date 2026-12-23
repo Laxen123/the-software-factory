@@ -7157,8 +7157,7 @@ test('selectEligible (plan 4340): 2026-09-28 replay — 7 candidates vs 1 in-fli
 
   // the /ready-plans board renders the exclusion with the in-flight plan id (footnote carries it)
   const rendered = renderReadyBoard(buildBoard({ claude: r, stamps: {} }));
-  assert.match(rendered, /overlap-in-flight/);
-  assert.match(rendered, /in-flight plan 4300/);
+  assert.match(rendered, /^⛔ overlap \(4301\) — blocked by in-flight plan 4300$/m);
   if (process.env.SHOW_OVERLAP_BOARD) console.log(rendered);
 });
 
@@ -9805,15 +9804,12 @@ test('plan 8138: the board prints one line per blocking plan and keeps rows with
     },
   ];
   const out = renderReadyBoard(buildBoard({ claude: { eligible: [], excluded }, stamps: {} }));
-  const lines = out.split('\n').filter((l) => l.startsWith('⛔ overlap-in-flight ('));
+  const lines = out.split('\n').filter((l) => l.startsWith('⛔ overlap ('));
   assert.equal(lines.length, 4);
-  assert.match(
-    lines[0],
-    /^⛔ overlap-in-flight \(4301\) — blocked by in-flight plan 4300 \(br-4300\): 7 code, 0 record, 0 data; code: f0\.py, f1\.py, f2\.py, f3\.py, f4\.py \+2 more$/,
-  );
-  assert.match(lines[1], /\(4301\) — blocked by in-flight plan 4310 .*1 code/);
-  assert.match(lines[2], /\(4302\) — blocked by in-flight plan 4300 .*2 code/);
-  assert.match(lines[3], /\(4302\) — blocked by in-flight plan 4320 .*3 code/);
+  assert.match(lines[0], /^⛔ overlap \(4301\) — blocked by in-flight plan 4300$/);
+  assert.match(lines[1], /^⛔ overlap \(4301\) — blocked by in-flight plan 4310$/);
+  assert.match(lines[2], /^⛔ overlap \(4302\) — blocked by in-flight plan 4300$/);
+  assert.match(lines[3], /^⛔ overlap \(4302\) — blocked by in-flight plan 4320$/);
   assert.doesNotMatch(out, /legacy text one/);
 });
 
@@ -9822,7 +9818,7 @@ test('plan 8138: an older input without the overlap key falls back to the legacy
     { slug: '4301-X-test', exclude: 'overlap-in-flight', reason: 'overlap-in-flight: legacy text' },
   ];
   const out = renderReadyBoard(buildBoard({ claude: { eligible: [], excluded }, stamps: {} }));
-  assert.match(out, /⛔ overlap-in-flight \(4301\) — overlap-in-flight: legacy text/);
+  assert.match(out, /⛔ overlap \(4301\) — overlap-in-flight: legacy text/);
   assert.doesNotMatch(out, /blocked by in-flight plan/);
 });
 

@@ -207,15 +207,17 @@ your report that you did not, and that green is therefore unverified.
 If the diff touches application or tooling source, review it before returning.
 You have no Workflow tool, so the Workflow-driven review lanes are NOT
 available to you, but /gpt-review IS — it is a plain CLI:
-  node scripts/gpt-review.mjs --range origin/<trunk>...HEAD --out .scratch/gpt-review/<slug>
-Run that real fan-out and record it with
-  --review-method gpt-review --review-stats <out>/stats.json.
+  node scripts/gpt-review.mjs --repo <absolute worktree path> --range origin/<trunk>...HEAD --out <absolute worktree path>/.scratch/gpt-review/<slug>
+(without --repo it reviews the checkout you stand in, which may be MAIN, and
+reports an empty range). Run that real fan-out. The runner records its own
+verdict: never run record-review.mjs for it, which refuses the method by name.
 Only if the codex transport is unusable, fall back to a single-agent read and
-`--review-method substitute`. Either way
-  node scripts/record-review.mjs <PASS|NITS|BUGS-FOUND> --review-method <lane>
-is your VERY LAST action, after EVERY commit: a commit pushed after it makes the
-review marker stale (its sha no longer equals HEAD) and re-stops the land. A
-NITS / BUGS-FOUND verdict MUST carry its findings (`--findings <json>`).
+record that one yourself:
+  node scripts/record-review.mjs <PASS|NITS|BUGS-FOUND> --review-method substitute
+with its findings (`--findings <json>`) on NITS / BUGS-FOUND. Either way the
+review is your VERY LAST action, after EVERY commit: a commit pushed after it
+makes the review marker stale (its sha no longer equals HEAD) and re-stops the
+land.
 Disposition `--fixed` what you fix (findings ON your target surface: fix them,
 up to 2 fix→re-check iterations). Do NOT file plans or `--wontfix` anything
 yourself — return every unfixed finding in `carry_forward[]` for the

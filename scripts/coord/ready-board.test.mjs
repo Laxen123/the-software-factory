@@ -276,6 +276,7 @@ test('shortCode splits the cloud gate by WHY — unstamped needs a spec-pass, cl
   assert.equal(shortCode({ exclude: 'cloud', cloudExec: null }), 'unstamped');
   assert.equal(shortCode({ exclude: 'cloud', cloudExec: 'false' }), 'cloud-false');
   assert.equal(shortCode({ exclude: 'blocked' }), 'blocked-by');
+  assert.equal(shortCode({ exclude: 'overlap-in-flight' }), 'overlap');
   assert.equal(shortCode({ exclude: 'stub' }), 'unspecced');
   assert.equal(shortCode({ exclude: 'operator' }), 'operator-gated');
   assert.equal(
@@ -1326,7 +1327,7 @@ test('7062: loadBoardInputs reads epic keys in the stamp walk', () => {
 // Cost is a property of the PLAN, not of its takeable-ness, so it rides eligible, excluded,
 // and browser-promoted rows alike.
 
-test('3955: a split-banner cost renders "Cash $X · Claude $Y" on one line', () => {
+test('3955: a split-banner cost with no cash renders "Claude $Y" alone (plan 8381)', () => {
   const board = buildBoard({
     claude: {
       eligible: [
@@ -1347,7 +1348,31 @@ test('3955: a split-banner cost renders "Cash $X · Claude $Y" on one line', () 
   });
   assert.equal(board.rows.find((r) => r.id === '10').cost.split, true);
   const out = renderReadyBoard(board);
-  assert.match(out, /Cash \$0 · Claude \$5/);
+  assert.match(out, /│ Claude \$5 +│/);
+  assert.doesNotMatch(out, /Cash/);
+});
+
+test('plan 8381: a split cost keeps both figures when cash is above zero or "at least" zero', () => {
+  const cost = (usd, over, claude) => ({
+    split: true,
+    usd,
+    over,
+    unknown: false,
+    claude: { usd: claude, over: false },
+  });
+  const board = buildBoard({
+    claude: {
+      eligible: [
+        { slug: '11-DQ-a', cost: cost(5, false, 55) },
+        { slug: '12-DQ-b', cost: cost(0, true, 5) },
+      ],
+      excluded: [],
+    },
+    stamps: { 11: stamp(), 12: stamp() },
+  });
+  const out = renderReadyBoard(board);
+  assert.match(out, /│ Cash \$5 · Claude \$55 +│/);
+  assert.match(out, /│ Cash >\$0 · Claude \$5 +│/);
 });
 
 test('3955: a legacy (unsplit) cost renders one figure with the `>` "at least" prefix', () => {
@@ -2420,7 +2445,7 @@ test('plan 8131: board and drain agree on waived high priority and the mail-clos
   }
   for (const id of ['4303', '4304', '4306']) {
     assert.equal(row(id).eligible, false, id);
-    assert.equal(row(id).code, 'overlap-in-flight', id);
+    assert.equal(row(id).code, 'overlap', id);
     assert.equal(row(id).overlapWaived, null, id);
   }
   assert.equal(row('4305').mailCloseout, true);
@@ -2436,6 +2461,11 @@ test('plan 8131: board and drain agree on waived high priority and the mail-clos
   assert.match(text, /overlap waived \(4301\)/);
   assert.match(text, /overlap waived \(4302\)/);
   assert.doesNotMatch(text, /overlap waived \(430[3456]\)/);
-  assert.match(text, /⛔ overlap-in-flight/);
+  for (const id of ['4303', '4304', '4306']) {
+    assert.match(
+      text,
+      new RegExp(`^⛔ overlap \\(${id}\\) — blocked by in-flight plan 4300$`, 'm'),
+    );
+  }
   assert.match(text, /1 more continue locally as mail-request close-outs \(not buildable\)/);
 });
