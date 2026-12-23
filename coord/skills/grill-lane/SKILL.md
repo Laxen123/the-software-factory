@@ -21,6 +21,13 @@ contract: the deliberate sitting where the operator answers them all at once.**
 Without this skill the lane is a graveyard. With it, the parking rule is honest: the questions
 were never dropped, just batched.
 
+## FIRST ACTION — rename this chat to `grill-lane`, before anything else
+
+Run [the rename step](../rename-session-step.md) before `git fetch`, the lane list or any plan read, so `/state`, the session picker and the CC Watcher widget show the sitting instead of the launch folder. The rename step's page owns the command, the clipboard fallback and when to skip it.
+
+- **The name.** `grill-lane-<id>` when the sitting was started on one named plan (e.g. `grill-lane-1782`); `grill-lane` for the whole lane, a theme or several plans. It stays the same as the walk moves from plan to plan.
+- **A walk inside another skill's unfinished work** (an epic sitting, a board pass, a plan this chat has claimed) **keeps that skill's chat name.**
+
 ## D1 — Who runs this, and on what model
 
 Operator-invoked, never a periodic sweep. **Heavy-model only (Fable/Opus)** — same tier as

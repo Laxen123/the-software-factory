@@ -25,6 +25,13 @@ the operator for a decision they can't make (an ACTION-blocked plan needs them t
 choose), or auto-promoting a plan that still needs an out-of-band act. **Triage every plan into exactly
 one bucket before asking anything.**
 
+## FIRST ACTION — rename this chat to `unblock-lane`, before anything else
+
+Run [the rename step](../rename-session-step.md) before `git fetch`, the lane list or any plan read, so `/state`, the session picker and the CC Watcher widget show the sitting instead of the launch folder. The rename step's page owns the command, the clipboard fallback and when to skip it.
+
+- **The name.** `unblock-lane-<id>` when the sitting was started on one named plan (e.g. `unblock-lane-1356`); `unblock-lane` for the whole lane, a theme or several plans. It stays the same as the walk moves from plan to plan.
+- **A walk inside another skill's unfinished work** (an epic sitting, a board pass, a plan this chat has claimed) **keeps that skill's chat name.**
+
 ## D0 — Read the lane-door stamp first (plan 6032)
 
 Before triage, read each plan's `## Operator-lane judge` stamp (written by `move-plan` at the park;
