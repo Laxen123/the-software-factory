@@ -28,8 +28,8 @@ import { USAGE_CACHE_FRESH_MS, weeklyFromUsage } from './usage-parse.mjs';
 // below 95% the brain finishes current tasks and starts none; at 95% or above it finishes
 // what is underway and waits for the weekly reset. The weekly rule replaces the five-hour
 // rule even on a payload that still carries a five_hour object. 90 keeps the reserve
-// interactive work had; unattended cloud runs keep more room with their own, separate
-// 80% line (cloud-usage-guard.mjs DEFAULT_THRESHOLD).
+// interactive work had; unattended cloud runs have their own, separate line
+// (cloud-usage-guard.mjs DEFAULT_THRESHOLD, 95% since plan 8452).
 //
 // `dispatchCeiling` stays DELIBERATELY SEPARATE from the cloud guard's threshold, NOT a
 // shared constant (plan 1959 finding [2], plan 2412, kept by plan 8074): this is a

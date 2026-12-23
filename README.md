@@ -247,4 +247,4 @@ MIT — see `LICENSE`.
 
 ---
 
-extracted from the project at b3e324b3d5e5fbf57839ff8f664c372b8ea9b90b on 2026-12-23
+extracted from the project at bd4aede04230dee0f575bd90352a6aa0a17064d0 on 2026-12-23

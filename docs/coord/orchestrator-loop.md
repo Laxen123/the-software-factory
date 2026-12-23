@@ -96,7 +96,7 @@ minutes as `stale` when it would otherwise dispatch. So refresh only when the pa
 reading still proves a hold or a stop (it is a lower bound on the week's usage).
 
 **Weekly usage policy (confirmed 2026-12-17, plan 8074).** Use each account's overall weekly
-usage. Skip new cloud runs at 80% used or higher. Locally, start work below 90%. From 90% up
+usage. Skip new cloud runs at 95% used or higher (plan 8452, 2026-12-23; it was 80%). Locally, start work below 90%. From 90% up
 to 95%, finish work in progress without starting more. At 95% or higher, finish work in progress
 and follow Step 6, scheduling any remaining work for the weekly reset. Recheck usage before
 resuming. Keep the cloud and local controls separate. This replaces the five-hour reserve, even when a usage payload still carries a `five_hour` object.
@@ -113,7 +113,7 @@ resuming. Keep the cloud and local controls separate. This replaces the five-hou
 - `decision: "stop"` (`weekly_hardstop`, weekly usage at 95% or above) → go to Step 6.
 
 Current thresholds are [orchestrator-budget.mjs](../../scripts/coord/orchestrator-budget.mjs) `DEFAULTS` or the command output. Follow the dispatch/hold/stop verdict.
-The local pacer dispatches below 90% weekly, holds from 90% to below 95% and stops at 95% or above. The cloud usage gate is a separate, lower line: it stops at 80% weekly, so unattended cloud runs keep more room. The two constants stay separate knobs and should not be merged (operator decision 2026-07-25, plan 2412). Until 2026-12-17 the pacer read the five-hour window (75% reserve, plan 2412); the weekly rule replaced it (plan 8074).
+The local pacer dispatches below 90% weekly, holds from 90% to below 95% and stops at 95% or above. The cloud usage gate is a separate line: it stops at 95% weekly, for every account and every routine (operator instruction 2026-12-23, plan 8452). The two constants stay separate knobs and should not be merged (operator decision 2026-07-25, plan 2412). Until 2026-12-17 the pacer read the five-hour window (75% reserve, plan 2412); the weekly rule replaced it (plan 8074).
 
 Override flags: `--dispatch-ceiling`, `--hard-stop`; `--seven-day-ceiling` is kept as an alias of `--dispatch-ceiling` (the lower explicit value wins). Keep at most about three
 workers in flight. The reserve, not a fixed worker count, is the real throttle — the pacer holds you

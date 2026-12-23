@@ -26,12 +26,12 @@
 // usage window utilization only ever RISES; it resets at that window's resets_at.
 // So a published reading >= threshold with a FUTURE resets_at is trustworthy
 // regardless of publish age — resets_at IS the staleness horizon. There is no
-// mtime/aging cutoff on purpose: a machine that sleeps at 85% keeps the drains
+// mtime/aging cutoff on purpose: a machine that sleeps at 96% keeps the drains
 // skipped until the window actually resets, then fails open.
 //
 // THE WINDOW is the account's overall WEEKLY usage (seven_day) since plan 8074 (operator
-// ruling 2026-12-17: no five-hour limit any more; new cloud runs skip at 80% or above,
-// cloud-usage-guard.mjs DEFAULT_THRESHOLD). five_hour is neither published nor read.
+// ruling 2026-12-17: no five-hour limit any more). New cloud runs skip at or above
+// cloud-usage-guard.mjs DEFAULT_THRESHOLD (95% since plan 8452). five_hour is neither published nor read.
 //
 // THE PUBLISHER'S RECORD (plan 8074): what this machine last pushed lives in its own ref
 // PUBLISHED_REF in the bare repo. When that record is missing or unreadable the publisher

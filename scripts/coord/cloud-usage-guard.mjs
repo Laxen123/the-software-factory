@@ -2,7 +2,7 @@
 // scripts/coord/cloud-usage-guard.mjs — preflight usage-limit guard (plan 1958).
 //
 // Prints `USAGE-GUARD: STOP` (exit 10) when the account's overall WEEKLY usage
-// (`seven_day`) is >= threshold% utilized (default 80 ⇒ <20% of the week left), else
+// (`seven_day`) is >= threshold% utilized (default 95 ⇒ 5% of the week or less left), else
 // `USAGE-GUARD: GO` (exit 0). A cloud drain routine runs this as step 0 and skips
 // its work on STOP, so background drains don't burn the operator's limit near a cap.
 //
@@ -40,14 +40,14 @@ export {
   weeklyUtilizationFromUsage,
 } from './usage-parse.mjs';
 
-// 80% of the WEEKLY limit — operator ruling 2026-12-17, plan 8074 (§ Operator rulings):
-// the subscription has no five-hour limit any more, so new cloud runs are skipped at 80% or
-// above of overall weekly usage. That keeps more room than the local pacer's 90% line
-// (orchestrator-budget.mjs DEFAULTS; a separate knob on purpose). Before plan 8074 this was
-// 75% of the rolling five-hour window (plan 2412). The routine bodies call
+// 95% of the WEEKLY limit, for every account and every routine — operator instruction
+// 2026-12-23, plan 8452: new cloud runs are skipped at 95% or above of overall weekly usage.
+// It was 80% from 2026-12-17 (plan 8074), and before that 75% of the rolling five-hour window
+// (plan 2412). The local pacer's lines (orchestrator-budget.mjs DEFAULTS) are a separate knob
+// on purpose. The routine bodies call
 // `usage-broadcast.mjs check` with NO --threshold, so this constant IS the live cliff for all
 // vetapp routine triggers — they inherit a change here on their next firing, no re-sync.
-const DEFAULT_THRESHOLD = 80; // weekly utilization% at/above which we STOP
+const DEFAULT_THRESHOLD = 95; // weekly utilization% at/above which we STOP
 const STOP_EXIT = 10; // distinct from a fail-safe GO (0) and a crash (1)
 
 // BROAD — DISCOVERY only. `--report` lists NAMES matching this (values are never
@@ -154,7 +154,7 @@ export function guardLine(res, threshold) {
 }
 
 // Exported so usage-broadcast.mjs `check` shares the exact same --threshold
-// contract (default 80) instead of a drift-prone copy (review 1970 [4]).
+// contract (default 95) instead of a drift-prone copy (review 1970 [4]).
 export function parseThreshold(args) {
   const i = args.indexOf('--threshold');
   if (i < 0) return DEFAULT_THRESHOLD;

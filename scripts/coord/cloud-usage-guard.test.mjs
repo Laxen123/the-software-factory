@@ -250,13 +250,13 @@ test('weeklyFromUsage reads seven_day, accepts 0, rejects negative / non-finite 
   assert.equal(weeklyFromUsage(null), null);
 });
 
-test('parseThreshold defaults to 80 (weekly) and keeps an explicit --threshold', () => {
-  assert.equal(parseThreshold([]), 80);
+test('parseThreshold defaults to 95 (weekly, plan 8452) and keeps an explicit --threshold', () => {
+  assert.equal(parseThreshold([]), 95);
   assert.equal(parseThreshold(['--threshold', '60']), 60);
-  assert.equal(parseThreshold(['--threshold', 'x']), 80);
+  assert.equal(parseThreshold(['--threshold', 'x']), 95);
 });
 
-test('evaluate: weekly-only payload GOes below 80 and STOPs at 80 and at 98', async () => {
+test('evaluate: weekly-only payload GOes below the default 95 and STOPs at 95 and at 98', async () => {
   const run = (util) =>
     evaluate({
       candidates: [cand('credentials.json', 'T')],
@@ -264,10 +264,11 @@ test('evaluate: weekly-only payload GOes below 80 and STOPs at 80 and at 98', as
       threshold: parseThreshold([]),
     });
   assert.equal((await run(0)).decision, 'GO');
-  assert.equal((await run(79.9)).decision, 'GO');
-  const at80 = await run(80);
-  assert.equal(at80.decision, 'STOP');
-  assert.equal(at80.resetsAt, WEEK_RESET);
+  assert.equal((await run(83)).decision, 'GO');
+  assert.equal((await run(94.9)).decision, 'GO');
+  const at95 = await run(95);
+  assert.equal(at95.decision, 'STOP');
+  assert.equal(at95.resetsAt, WEEK_RESET);
   assert.equal((await run(98)).decision, 'STOP');
 });
 
