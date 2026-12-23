@@ -746,6 +746,381 @@ test('coordWrite: a pre-receive hook decline throws at once with git’s message
   }
 });
 
+// ── plan 8480: a push origin answers with a bare "failed" ─────────────────────────────────────
+// `answers` scripts one entry per push: 'failed' (rejected, nothing arrived), 'arrived' (it reached
+// origin and was answered "failed" all the same), 'race' (a lost lease), 'hook' (a real refusal),
+// 'ok'. The last entry repeats. `before(n)` runs ahead of push n; `after(n)` runs behind it.
+const BARE_FAILED =
+  ' ! [remote rejected] 0123abc -> master (failed)\nerror: failed to push some refs';
+function scriptedPush(answers, { before, after, fetchFails } = {}) {
+  const seen = { pushes: 0, waits: [] };
+  const reject = (stderr) => Object.assign(new Error('Command failed: git push'), { stderr });
+  const _git = (d, args, opts) => {
+    if (args[0] === 'fetch' && fetchFails?.(seen))
+      throw reject('fatal: unable to access: Could not resolve host');
+    if (args[0] !== 'push') return git(d, args, opts);
+    const n = ++seen.pushes;
+    before?.(n);
+    const answer = answers[Math.min(n, answers.length) - 1];
+    if (answer === 'ok') return git(d, args, opts);
+    if (answer === 'arrived') git(d, args, opts);
+    after?.(n);
+    if (answer === 'race') throw reject(' ! [rejected]        master -> master (stale info)');
+    if (answer === 'hook')
+      throw reject(' ! [remote rejected] 0123abc -> master (pre-receive hook declined)');
+    throw reject(BARE_FAILED);
+  };
+  return { _git, _sleep: (ms) => seen.waits.push(ms), seen };
+}
+// Runs `fn` with console.error and console.log captured: { value | error, lines, out }.
+function captured(fn) {
+  const lines = [];
+  const out = [];
+  const realError = console.error;
+  const realLog = console.log;
+  console.error = (...a) => lines.push(a.join(' '));
+  console.log = (...a) => out.push(a.join(' '));
+  try {
+    return { value: fn(), lines, out };
+  } catch (error) {
+    return { error, lines, out };
+  } finally {
+    console.error = realError;
+    console.log = realLog;
+  }
+}
+const closingEntry = (dir, tool) =>
+  readCoordOpJournal(dir)
+    .filter((e) => e.tool === tool)
+    .at(-1);
+const appendLine = (runs) => (reader) => {
+  runs.push(reader.tip);
+  return { 'base.txt': `${reader.read('base.txt')}one more\n` };
+};
+const writeX = () => ({ 'x.txt': 'x\n' });
+
+// The one case whose "failed" comes from git itself: a proc-receive hook that reports
+// `ng <ref> failed` makes the client print the genuine line, so the classifier is held to what git
+// really writes and not to BARE_FAILED above. The hook is switched off while the publish waits.
+test('8480: a push answered "failed" once, then accepted, publishes with one stderr line and a journal count', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    const hook = join(origin, 'hooks', 'proc-receive');
+    writeFileSync(
+      hook,
+      "#!/bin/sh\nprintf '000eversion=1\\n0000'\n" +
+        "printf '0020ng refs/heads/master failed\\n0000'\ncat >/dev/null\n",
+    );
+    try {
+      execFileSync('chmod', ['+x', hook]);
+    } catch {
+      /* Windows: Git for Windows runs the hook through sh without the bit */
+    }
+    const hookFor = (...a) => execFileSync('git', ['--git-dir', origin, 'config', ...a]);
+    hookFor('receive.procReceiveRefs', 'refs/heads/master');
+    const seen = { pushes: 0, waits: [], answers: [] };
+    const _git = (d, args, opts) => {
+      if (args[0] !== 'push') return git(d, args, opts);
+      seen.pushes++;
+      try {
+        return git(d, args, opts);
+      } catch (e) {
+        seen.answers.push(errText(e));
+        throw e;
+      }
+    };
+    const _sleep = (ms) => {
+      seen.waits.push(ms);
+      hookFor('--unset', 'receive.procReceiveRefs');
+    };
+    const tool = 'unit-8480-once';
+    const { value, error, lines, out } = captured(() =>
+      publishToRef({
+        repoDir: dir,
+        ref: 'master',
+        mutate: writeX,
+        message: 'm',
+        tool,
+        _git,
+        _sleep,
+      }),
+    );
+    assert.equal(error, undefined);
+    assert.equal(value.ok, true);
+    assert.equal(value.sha, originTip(origin));
+    assert.equal(seen.pushes, 2);
+    assert.equal(seen.answers.length, 1);
+    assert.match(
+      seen.answers[0],
+      /! \[remote rejected\] \S+ -> master \(failed\)/,
+      "git's own line",
+    );
+    assert.equal(seen.waits.length, 1, 'one wait, through the seam');
+    assert.equal(lines.length, 1, lines.join('\n'));
+    assert.match(lines[0], /failed/);
+    assert.deepEqual(out, [], 'nothing on stdout');
+    const done = closingEntry(dir, tool);
+    assert.equal(done.phase, 'done');
+    assert.equal(done.remoteFailed, 1);
+
+    // a publish that met no "failed" writes no such key
+    publishToRef({
+      repoDir: dir,
+      ref: 'master',
+      mutate: () => ({ 'y.txt': 'y\n' }),
+      message: 'm',
+      tool: 'unit-8480-clean',
+    });
+    assert.equal('remoteFailed' in closingEntry(dir, 'unit-8480-clean'), false);
+  } finally {
+    cleanup();
+  }
+});
+
+for (const shape of ['plain', 'expectedTip', 'sibling on top']) {
+  test(`8480: a push that arrived but was answered "failed" is a success, written once (${shape})`, () => {
+    const { dir, origin, cleanup } = makeBareOrigin();
+    try {
+      const tip = originTip(origin);
+      const runs = [];
+      let arrived;
+      const { _git, _sleep, seen } = scriptedPush(['arrived', 'ok'], {
+        after: () => {
+          arrived = originTip(origin);
+          if (shape === 'sibling on top') sibPush(origin, 'sib.txt', 'sib\n');
+        },
+      });
+      const tool = 'unit-8480-arrived';
+      const { value, error } = captured(() =>
+        publishToRef({
+          repoDir: dir,
+          ref: 'master',
+          mutate: appendLine(runs),
+          ...(shape === 'expectedTip' ? { expectedTip: tip } : {}),
+          message: 'm',
+          tool,
+          _git,
+          _sleep,
+        }),
+      );
+      assert.equal(error, undefined);
+      assert.equal(value.ok, true);
+      assert.equal(value.sha, arrived, 'the sha of the commit that arrived');
+      assert.equal(value.noop, undefined);
+      assert.deepEqual(value.merged, []);
+      assert.equal(runs.length, 1, 'mutate ran once');
+      assert.equal(seen.pushes, 1);
+      assert.equal(originShow(origin, 'base.txt'), 'base\none more\n', 'the line is there once');
+      const done = closingEntry(dir, tool);
+      assert.equal(done.phase, 'done');
+      assert.equal(done.remoteFailed, 1);
+    } finally {
+      cleanup();
+    }
+  });
+}
+
+for (const shape of ['straight', 'coordWrite', 'deadlineMs', 'more tries asked for']) {
+  test(`8480: "failed" every time stops after 8 pushes with an honest error (${shape})`, () => {
+    const { dir, origin, cleanup } = makeBareOrigin();
+    try {
+      const tip = originTip(origin);
+      const { _git, _sleep, seen } = scriptedPush(['failed']);
+      const tool = 'unit-8480-always';
+      const opts = {
+        mutate: writeX,
+        message: 'm',
+        tool,
+        _git,
+        _sleep,
+        ...(shape === 'deadlineMs' ? { deadlineMs: 5 * 60 * 1000 } : {}),
+        ...(shape === 'more tries asked for' ? { attempts: 20 } : {}),
+      };
+      const { error, lines } = captured(() =>
+        shape === 'coordWrite'
+          ? coordWrite(dir, opts)
+          : publishToRef({ ...opts, repoDir: dir, ref: 'master' }),
+      );
+      assert.ok(error, 'the publish must throw');
+      assert.equal(seen.pushes, 8);
+      assert.equal(error.pushRefused, true);
+      assert.equal(error.publishExhausted, undefined);
+      assert.equal(error.coordWriteExhausted, undefined);
+      assert.match(error.message, /"failed" 8 times over \d+ s/);
+      assert.match(error.message, /\[remote rejected\] 0123abc -> master \(failed\)/);
+      assert.doesNotMatch(error.message, /kept advancing|transient contention/i);
+      assert.doesNotMatch(error.message, /could not be checked|lost to another session/);
+      assert.equal(coordErrorReason(error), 'push-refused');
+      assert.equal(lines.length, 7, 'one line per retry, none for the last answer');
+      assert.equal(originTip(origin), tip);
+      const end = closingEntry(dir, tool);
+      assert.equal(end.phase, 'error');
+      assert.equal(end.errorClass, 'pushRefused');
+      assert.equal(end.remoteFailed, 8);
+    } finally {
+      cleanup();
+    }
+  });
+}
+
+test('8480: a caller that asks for fewer tries keeps its own number, with a time limit too', () => {
+  const { dir, cleanup } = makeBareOrigin();
+  try {
+    for (const deadlineMs of [0, 5 * 60 * 1000]) {
+      const { _git, _sleep, seen } = scriptedPush(['failed']);
+      const { error } = captured(() =>
+        publishToRef({
+          repoDir: dir,
+          ref: 'master',
+          mutate: writeX,
+          message: 'm',
+          tool: 'unit-8480-few',
+          attempts: 2,
+          deadlineMs,
+          _git,
+          _sleep,
+        }),
+      );
+      assert.equal(error?.pushRefused, true);
+      assert.equal(seen.pushes, 2, `deadlineMs=${deadlineMs}`);
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test('8480: lost races before a last "failed" are named in the error', () => {
+  const { dir, cleanup } = makeBareOrigin();
+  try {
+    const { _git, _sleep } = scriptedPush(['race', 'race', 'failed']);
+    const tool = 'unit-8480-races-first';
+    const { error } = captured(() =>
+      coordWrite(dir, { mutate: writeX, message: 'm', tool, attempts: 3, _git, _sleep }),
+    );
+    assert.equal(error?.pushRefused, true, 'the last answer decides the tag (plan 8480 design 6)');
+    assert.match(error.message, /"failed" 1 time over \d+ s/);
+    assert.match(error.message, /2 other tries lost to another session/);
+  } finally {
+    cleanup();
+  }
+});
+
+test('8480: when the 8th push had arrived, the publish succeeds', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    const { _git, _sleep, seen } = scriptedPush([...Array(7).fill('failed'), 'arrived']);
+    const tool = 'unit-8480-last';
+    const { value, error } = captured(() =>
+      publishToRef({
+        repoDir: dir,
+        ref: 'master',
+        mutate: appendLine([]),
+        message: 'm',
+        tool,
+        _git,
+        _sleep,
+      }),
+    );
+    assert.equal(error, undefined);
+    assert.equal(value.ok, true);
+    assert.equal(value.sha, originTip(origin));
+    assert.equal(value.noop, undefined);
+    assert.equal(seen.pushes, 8);
+    assert.equal(originShow(origin, 'base.txt'), 'base\none more\n');
+    const done = closingEntry(dir, tool);
+    assert.equal(done.phase, 'done');
+    assert.equal(done.remoteFailed, 8);
+  } finally {
+    cleanup();
+  }
+});
+
+for (const via of ['straight', 'coordWrite']) {
+  const publish = (dir, opts) =>
+    via === 'coordWrite'
+      ? coordWrite(dir, opts)
+      : publishToRef({ ...opts, repoDir: dir, ref: 'master' });
+
+  test(`8480: "failed" answers followed by lost races end in today's message plus the count (${via})`, () => {
+    const { dir, origin, cleanup } = makeBareOrigin();
+    try {
+      const tip = originTip(origin);
+      const { _git, _sleep, seen } = scriptedPush(['failed', 'failed', 'race']);
+      const tool = 'unit-8480-mixed';
+      const { error } = captured(() =>
+        publish(dir, { mutate: writeX, message: 'm', tool, attempts: 4, _git, _sleep }),
+      );
+      assert.ok(error);
+      assert.equal(error[via === 'coordWrite' ? 'coordWriteExhausted' : 'publishExhausted'], true);
+      assert.equal(error.pushRefused, undefined);
+      assert.match(error.message, /kept advancing/);
+      assert.match(error.message, /"failed" 2 times/);
+      assert.equal(seen.pushes, 4);
+      assert.equal(originTip(origin), tip);
+      assert.equal(closingEntry(dir, tool).remoteFailed, 2);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test(`8480: when origin cannot be asked at the end, the error says so (${via})`, () => {
+    const { dir, cleanup } = makeBareOrigin();
+    try {
+      // through coordWrite the last answer is a lost race, straight it is a "failed"
+      const answers = via === 'coordWrite' ? ['failed', 'race'] : ['failed'];
+      const { _git, _sleep } = scriptedPush(answers, { fetchFails: (seen) => seen.pushes >= 2 });
+      const { error } = captured(() =>
+        publish(dir, {
+          mutate: writeX,
+          message: 'm',
+          tool: 'unit-8480-unchecked',
+          attempts: 2,
+          _git,
+          _sleep,
+        }),
+      );
+      assert.ok(error);
+      assert.match(error.message, /could not be checked whether .* arrived/);
+      assert.match(error.message, /Could not resolve host/);
+    } finally {
+      cleanup();
+    }
+  });
+}
+
+test('8480: giving up for any other reason still asks origin once whether a "failed" push arrived', () => {
+  const { dir, origin, cleanup } = makeBareOrigin();
+  try {
+    // origin shows the first commit only when the second push is refused for a real reason
+    let first;
+    const { _git, _sleep } = scriptedPush(['failed', 'hook'], {
+      before: (n) => {
+        if (n === 2) git(dir, ['push', '-q', 'origin', `${first}:refs/heads/master`]);
+      },
+    });
+    const spying = (d, args, opts) => {
+      if (args[0] === 'push') first ??= args.at(-1).split(':')[0];
+      return _git(d, args, opts);
+    };
+    const { value, error } = captured(() =>
+      publishToRef({
+        repoDir: dir,
+        ref: 'master',
+        mutate: writeX,
+        message: 'm',
+        tool: 'unit-8480-late',
+        _git: spying,
+        _sleep,
+      }),
+    );
+    assert.equal(error, undefined);
+    assert.equal(value.sha, first);
+    assert.equal(originTip(origin), first);
+  } finally {
+    cleanup();
+  }
+});
+
 // (2) The push is time-bounded; a killed push is ambiguous, so origin is asked.
 test('coordWrite: a push that times out is checked against origin — landed is success, else a clear timeout error', () => {
   const { dir, origin, cleanup } = makeBareOrigin();

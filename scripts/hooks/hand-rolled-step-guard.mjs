@@ -151,6 +151,9 @@ import {
   hasAuthorizeEscape,
   judgedText,
   envChdirGitCall,
+  isFastForwardOnlyMerge,
+  printedMergeWords,
+  pushMasterSources,
 } from './lib/shell-segments.mjs';
 import { loadCoordConfig } from '../coord/coord-config.mjs';
 
@@ -1508,10 +1511,13 @@ function classifyUnqueuedHeavyTestMain() {
 //   pytest-sweep=yes|no    unqueuedPytestSweepHits() has a hit
 //   git=merge|push-master|push-bare|none   gitCommandKind() of the shared kernel, on the judged text
 //   chdir=yes|no           a git merge or push runs through `env -C` / `env --chdir` (judged text)
+//   ff=yes|no              every merge is a fast-forward of origin/master (plan 8482, judged text)
+//   printed-merges=<n>     `merge` words an `echo` / `printf` only prints (plan 8482, judged text)
+//   push-src=<words>       what the pushes send to master, `*` when a list cannot say (plan 8482)
 // The judged text writes out a safe variable path from a plain assignment at the start of the same
 // command and blanks text no command runs (a note written to a file, an `echo` argument, a commit
 // message). Each answer is computed on its own: a throw leaves that answer at its quiet value
-// (escape no, the rest none/no) and the judged text falls back to the plain command, so the
+// (escape no, the rest none/no/0/empty) and the judged text falls back to the plain command, so the
 // shell's regexes then judge alone, as they did before this mode existed.
 function worktreeGuardReadMain() {
   const raw = readStdin();
@@ -1541,12 +1547,18 @@ function worktreeGuardReadMain() {
   const judged = answer(() => judgedText(cmd), cmd);
   const gitKind = answer(() => gitCommandKind(judged), 'none');
   const chdir = answer(() => envChdirGitCall(judged), false);
+  const ff = answer(() => isFastForwardOnlyMerge(judged), false);
+  const printed = answer(() => printedMergeWords(judged), 0);
+  const pushSrc = answer(() => pushMasterSources(judged), '');
   process.stdout.write(
     `escape=${escape ? 'yes' : 'no'}\n` +
       `stale-lock=${staleLock ? 'worktree' : 'none'}\n` +
       `pytest-sweep=${pytestSweep ? 'yes' : 'no'}\n` +
       `git=${gitKind}\n` +
-      `chdir=${chdir ? 'yes' : 'no'}\n--\n${judged}`,
+      `chdir=${chdir ? 'yes' : 'no'}\n` +
+      `ff=${ff ? 'yes' : 'no'}\n` +
+      `printed-merges=${printed}\n` +
+      `push-src=${pushSrc}\n--\n${judged}`,
   );
 }
 

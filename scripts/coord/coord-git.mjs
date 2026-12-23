@@ -3713,9 +3713,16 @@ export function assertPushReachedOrigin(
 // built. A lease rejection (a sibling pushed between our fetch and our push) rebuilds from the
 // fetch, jittered, bounded by `attempts`; exhaustion throws with `.publishExhausted`.
 //
+// A push origin answers with a bare "failed" (isBareRemoteFailure: no reason given) is retried by
+// the same loop, at most PUBLISH_ATTEMPTS times in one publish, also under a `deadlineMs`. Such a
+// push may have ARRIVED all the same, so each next attempt, and the end of a publish that gives up
+// for whatever reason, first asks whether origin carries one of those commits: if so the publish
+// succeeded and nothing is written twice. "failed" to the last try throws tagged `.pushRefused`.
+//
 // Two push failures are NOT contention and never retry:
 //   - a PERMANENT refusal (a pre-receive hook decline, a protected branch, an auth or permission
-//     error: isPermanentPushRefusal) throws at once with git's own message, tagged `.pushRefused`;
+//     error, any reason not known to pass: isPermanentPushRefusal) throws at once with git's own
+//     message, tagged `.pushRefused`;
 //   - a push that outlives `pushTimeoutMs` (COORD_PUSH_TIMEOUT_MS) is killed with its process
 //     tree. A killed push is ambiguous (the commit may have landed before the kill), so origin is
 //     asked: if it carries the sha the publish succeeded, else it throws tagged `.pushTimeout`.
@@ -3741,10 +3748,30 @@ export const PUBLISH_ATTEMPTS = 8;
 // claim-plan.mjs imports it for its own ref pushes.
 export const COORD_PUSH_TIMEOUT_MS = 120_000;
 
+const NAMED_REFUSAL_RX =
+  /hook declined|protected branch|permission to \S+ denied|permission denied|access denied|authentication failed|could not read username|the requested url returned error: 40[13]/i;
+
+// plan 8480: origin rejected the push with the single word "failed" and nothing else that names a
+// reason (`! [remote rejected] <src> -> <dst> (failed)`; seen 2026-11-07 and twice on 2026-12-05,
+// each time the same command worked when run again). Narrow on purpose: every rejected ref carries
+// that bare word, no known refusal is named anywhere, and there is no `remote: error:` line, which
+// is where a server prints its reason.
+export function isBareRemoteFailure(e) {
+  const out = errText(e);
+  const rejected = out.split('\n').filter((line) => /\[remote rejected\]/i.test(line));
+  return (
+    rejected.length > 0 &&
+    rejected.every((line) => /\s\(failed\)\s*$/.test(line)) &&
+    !NAMED_REFUSAL_RX.test(out) &&
+    !/^\s*remote:\s*error:/im.test(out)
+  );
+}
+
 // A push refusal that no amount of re-fetching can cure: the server ran a hook that said no, the
-// branch is protected, or the credentials are refused. Lease and race rejections (stale info,
-// non-fast-forward, fetch first, a server-side ref lock) are contention and stay retryable, so
-// they are excluded first.
+// branch is protected, the credentials are refused, or it gave a reason nobody here knows. Lease
+// and race rejections (stale info, non-fast-forward, fetch first, a server-side ref lock) are
+// contention and stay retryable, so they are excluded first; so is a rejection that gives no
+// reason at all (isBareRemoteFailure).
 export function isPermanentPushRefusal(e) {
   const out = errText(e);
   if (
@@ -3754,9 +3781,8 @@ export function isPermanentPushRefusal(e) {
   ) {
     return false;
   }
-  return /\[remote rejected\]|hook declined|protected branch|permission to \S+ denied|permission denied|access denied|authentication failed|could not read username|the requested url returned error: 40[13]/i.test(
-    out,
-  );
+  if (isBareRemoteFailure(e)) return false;
+  return /\[remote rejected\]/i.test(out) || NAMED_REFUSAL_RX.test(out);
 }
 
 const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -3821,6 +3847,20 @@ function mergeFileContents(repoDir, tmp, n, { baseBuf, tipBuf, oursBuf }, { env,
     return { merged: Buffer.from(out) };
   } catch (e) {
     if (Number.isInteger(e?.status) && e.status !== 0) return { conflict: true };
+    throw e;
+  }
+}
+
+// Does `tip` contain `sha`? Unlike isAncestorRef, a git error is thrown and never read as "no": the
+// publish loop writes again on a "no".
+function commitContains(repoDir, tip, sha, { env, _git }) {
+  if (!tip) return false;
+  if (tip === sha) return true;
+  try {
+    _git(repoDir, ['merge-base', '--is-ancestor', sha, tip], { env });
+    return true;
+  } catch (e) {
+    if (e?.status === 1) return false;
     throw e;
   }
 }
@@ -4187,6 +4227,7 @@ export function publishToRef({
   _git = git,
   _killTree = killProcessTree,
   _now = Date.now,
+  _sleep = sleepSync,
   // Plan 6315 task 1: a caller's phase timer (plan-store-ref's timedPhase). Each attempt's steps
   // run through it under one name each, so a slow attempt splits into fetch, read-tree, mutate,
   // the per-path writes, the tree, the push and the check that origin carries it.
@@ -4207,6 +4248,29 @@ export function publishToRef({
   const startedAt = _now();
   const token = `${process.pid}-${hostname()}-${Math.floor(Math.random() * 1e9)}`;
   journalCoordOp(repoDir, { tool, token, phase: 'start', ref }, { path: journalPath });
+  const env = { HUSKY: '0' }; // plan 2604: gitRaw's spawnEnv supplies+scrubs process.env
+  const trackingRef = `refs/remotes/origin/${ref}`;
+  // Origin's tip right now; null when the ref does not exist there yet.
+  const fetchTip = () => {
+    try {
+      gitWithLockRetry(
+        repoDir,
+        ['fetch', '--quiet', 'origin', `+refs/heads/${ref}:${trackingRef}`],
+        { env, _git },
+      );
+      return String(
+        _git(repoDir, ['rev-parse', '--verify', `${trackingRef}^{commit}`], { env }),
+      ).trim();
+    } catch (e) {
+      if (!isMissingRemoteRef(e)) throw e;
+      return null;
+    }
+  };
+  // plan 8480: the commits whose push origin answered with a bare "failed", each with what its
+  // publish reports. One of them may have arrived all the same.
+  const failed = [];
+  const failedTimes = () => `"failed" ${failed.length} time${failed.length === 1 ? '' : 's'}`;
+  const arrivedIn = (tip) => failed.find((c) => commitContains(repoDir, tip, c.sha, { env, _git }));
   let lastAttempt = 0;
   let closed = false;
   const close = (phase, extra = {}) => {
@@ -4221,21 +4285,29 @@ export function publishToRef({
         ref,
         attempts: lastAttempt,
         durationMs: _now() - startedAt,
+        ...(failed.length ? { remoteFailed: failed.length } : {}),
         ...extra,
       },
       { path: journalPath },
     );
   };
+  const arrivedResult = ({ sha, merged, formatted }) => {
+    close('done');
+    return { ok: true, sha, attempts: lastAttempt, merged, formatted };
+  };
   try {
     const who = label || `publishToRef(${tool})`;
-    const env = { HUSKY: '0' }; // plan 2604: gitRaw's spawnEnv supplies+scrubs process.env
     const fullMsg = `${message}\n\n${COORD_TRAILER}: ${tool}`;
-    const trackingRef = `refs/remotes/origin/${ref}`;
     const tmp = mkdtempSync(join(tmpdir(), 'publish-'));
     const idxEnv = { ...env, GIT_INDEX_FILE: join(tmp, 'index') };
     // index.sparse off for the private index: it is never a checkout, so it must never collapse.
     const idx = (args) => ['-c', 'index.sparse=false', ...args];
     let lastErr;
+    let lastWasFailed = false;
+    // plan 8480 S3: the time limit is there to wait out other sessions, not an origin that keeps
+    // answering "failed", so these tries are counted whatever `deadlineMs` says. The bound is the
+    // loop's own: 8 tries last about 40 s at the 4.2 s median push (COORD_PUSH_TIMEOUT_MS's note).
+    const failedMax = Math.min(attempts, PUBLISH_ATTEMPTS);
     try {
       // plan 6083: `attempts` is the floor; with `deadlineMs` a writer keeps rebuilding on the
       // moving tip until that much time has passed since the publish began, so contention is a
@@ -4244,7 +4316,14 @@ export function publishToRef({
         attempt <= attempts || (deadlineMs > 0 && _now() - startedAt < deadlineMs);
       for (let attempt = 1; more(attempt); attempt++) {
         lastAttempt = attempt;
-        if (attempt > 1) sleepSync(backoffMs(attempt - 2));
+        if (lastWasFailed) {
+          // stderr, never stdout: some callers print JSON there
+          console.error(
+            `${who}: origin answered the push to ${ref} with "failed" and no reason; checking ` +
+              `whether it arrived, else trying again (${failed.length} of at most ${failedMax})`,
+          );
+        }
+        if (attempt > 1) _sleep(backoffMs(attempt - 2));
         const releaseTurn = turn
           ? _phase('publish.turn', () => acquirePublishTurn(repoDir, ref, { env, _git, _now }))
           : null;
@@ -4260,24 +4339,12 @@ export function publishToRef({
           ) {
             tip = knownTip;
           } else {
-            try {
-              tip = _phase('publish.fetch', () => {
-                gitWithLockRetry(
-                  repoDir,
-                  ['fetch', '--quiet', 'origin', `+refs/heads/${ref}:${trackingRef}`],
-                  {
-                    env,
-                    _git,
-                  },
-                );
-                return String(
-                  _git(repoDir, ['rev-parse', '--verify', `${trackingRef}^{commit}`], { env }),
-                ).trim();
-              });
-            } catch (e) {
-              if (!isMissingRemoteRef(e)) throw e;
-            }
+            tip = _phase('publish.fetch', fetchTip);
           }
+          // plan 8480: before anything is judged or built on this tip, does it carry a commit
+          // whose push was answered "failed"?
+          const arrived = arrivedIn(tip);
+          if (arrived) return arrivedResult(arrived);
           // 2. strict CAS: content valid on one tip only
           if (expectedTip !== undefined && tip !== expectedTip) {
             close('error', { errorClass: 'expected-tip' });
@@ -4448,8 +4515,15 @@ export function publishToRef({
               close('done');
               return { ok: true, sha, attempts: attempt, merged, formatted };
             }
-            // 7. a permanent refusal surfaces at once; a lease / non-ff rejection rebuilds from the
-            // fetch; anything else surfaces
+            // 7. a bare "failed" and a lease / non-ff rejection rebuild from the fetch; a permanent
+            // refusal surfaces at once, and so does anything else
+            lastWasFailed = isBareRemoteFailure(e);
+            if (lastWasFailed) {
+              failed.push({ sha, merged, formatted });
+              lastErr = e;
+              if (failed.length >= failedMax) break;
+              continue;
+            }
             if (isPermanentPushRefusal(e)) {
               const err = new Error(
                 `${who}: origin refused the push to ${ref} and a retry cannot change that ` +
@@ -4480,15 +4554,46 @@ export function publishToRef({
         // A landed publish must never fail on temp cleanup.
       }
     }
+    const seconds = Math.round((_now() - startedAt) / 1000);
+    if (lastWasFailed) {
+      const races = lastAttempt - failed.length;
+      const err = new Error(
+        `${who}: origin answered the push to ${ref} with ${failedTimes()} over ${seconds} s and ` +
+          `gave no reason, so the publish stopped` +
+          (races ? ` (${races} other tries lost to another session)` : '') +
+          `: ${errText(lastErr).trim()}`,
+      );
+      err.pushRefused = true;
+      err.cause = lastErr;
+      throw err;
+    }
+    // Kept on its own as well: coordWrite words its exhaustion itself and carries this along.
+    const failedNote = failed.length
+      ? ` Origin also answered ${failedTimes()}, with no reason given.`
+      : '';
     const err = new Error(
       `${who}: push to origin/${ref} still rejected after ${lastAttempt} attempts` +
-        (deadlineMs > 0 ? ` over ${Math.round((_now() - startedAt) / 1000)} s` : '') +
-        ` — origin kept advancing. Transient contention; re-run.`,
+        (deadlineMs > 0 ? ` over ${seconds} s` : '') +
+        ` — origin kept advancing. Transient contention; re-run.${failedNote}`,
     );
     err.cause = lastErr;
     err.publishExhausted = true;
+    err.remoteFailedNote = failedNote;
     throw err;
   } catch (err) {
+    // plan 8480: whatever ends this publish, a push answered "failed" may have arrived since.
+    if (failed.length) {
+      try {
+        const arrived = arrivedIn(fetchTip());
+        if (arrived) return arrivedResult(arrived);
+      } catch (askErr) {
+        const note =
+          ` It could not be checked whether a push answered "failed" had arrived: ` +
+          errSummary(askErr);
+        if (err instanceof Error) err.message += note; // `mutate` may throw anything
+        if (err?.publishExhausted) err.remoteFailedNote += note;
+      }
+    }
     const errorClass = err?.pushUnverified
       ? 'pushUnverified'
       : err?.pushRefused
@@ -4567,9 +4672,9 @@ function coordConeExcludes(repoDir) {
 // Every path `mutate` returns (each attempt) and every declared `relPaths` entry passes the
 // cone check (assertCoordPathInCone over coordConeExcludes). Returns `{ attempts, sha }`, or
 // `{ attempts, noop: true, sha }` when nothing changed (sha = the tip). Exhaustion throws with
-// `coordWriteExhausted = true` (coordErrorReason: `exhausted-nonff`); a permanent push refusal
-// (`pushRefused`), a push timeout (`pushTimeout`) and an unverified push (`pushUnverified`) throw
-// straight through, never as contention.
+// `coordWriteExhausted = true` (coordErrorReason: `exhausted-nonff`); a permanent push refusal or
+// an origin that answered "failed" to the last try (`pushRefused`), a push timeout (`pushTimeout`)
+// and an unverified push (`pushUnverified`) throw straight through, never as contention.
 export function coordWrite(
   repoDir,
   {
@@ -4624,7 +4729,7 @@ export function coordWrite(
     const err = new Error(
       `coordWrite(${what}) blocked after ${attempts} attempts — origin/${ref} kept advancing. ` +
         `This is NORMAL transient contention; just re-run. If it persists, a sibling push is wedged ` +
-        `(check \`git ls-remote origin master\`).`,
+        `(check \`git ls-remote origin master\`).${e.remoteFailedNote || ''}`,
     );
     err.cause = e.cause || e;
     err.coordWriteExhausted = true;

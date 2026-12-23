@@ -600,6 +600,21 @@ export async function allocatePlanId({ scanIds, onPick, tryCommitPush, maxAttemp
 
 // --- CLI ---------------------------------------------------------------------
 
+// Does this publish error mean "the id is no longer free"? A sibling landed our id as a clean
+// fast-forward (writeArtifacts threw idTaken; plan 777, the non-ff arm alone missed that window) or
+// origin advanced and the push was non-ff: the mint re-scans and takes the next id. A push origin
+// REFUSED says nothing about the id, yet its text also matches isNonFastForward (`! [remote
+// rejected]`), so the tag decides first (plan 8480): the mint stops and shows git's own text.
+export function mintErrorMeansIdTaken(e) {
+  if (e.pushRefused) return false;
+  return Boolean(
+    e.idTaken ||
+    e.coordWriteExhausted ||
+    isNonFastForward(e) ||
+    (e.cause && isNonFastForward(e.cause)),
+  );
+}
+
 // Build the { scanIds, onPick, tryCommitPush } op-set that drives allocatePlanId
 // for a `claim`. Extracted from doClaim (plan 777) so a test can wrap `scanIds`
 // to land a sibling same-id file in the read→push window and assert the
@@ -994,17 +1009,7 @@ export function buildClaimOps(mainDir, flags, config) {
         tool: 'next-plan-id',
       });
     } catch (e) {
-      // A sibling landed our id as a clean fast-forward (writeArtifacts threw
-      // idTaken) OR origin advanced and the push was non-ff: both mean "this id
-      // is no longer free" → surface the bump signal so allocatePlanId re-scans
-      // + retries on the next id. (plan 777 added the idTaken arm — the non-ff
-      // arm alone missed the ff-dup window.)
-      if (
-        e.idTaken ||
-        e.coordWriteExhausted ||
-        isNonFastForward(e) ||
-        (e.cause && isNonFastForward(e.cause))
-      ) {
+      if (mintErrorMeansIdTaken(e)) {
         const nf = new Error(e.idTaken ? 'id-taken (ff-dup race)' : 'non-ff');
         nf.nonFastForward = true;
         throw nf;

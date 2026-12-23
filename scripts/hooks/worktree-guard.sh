@@ -169,8 +169,9 @@ esac
 # it), so this is dependency-free.
 #
 # ONE reader call answers everything this file asks (plan 6581): hand-rolled-step-guard.mjs
-# `--worktree-guard-read` prints a five-line header (escape, stale-lock scope, pytest-sweep,
-# git reader, `env -C` flag), a `--` line, then the command text as the guard should judge it:
+# `--worktree-guard-read` prints an eight-line header (escape, stale-lock scope, pytest-sweep,
+# git reader, `env -C` flag, and since plan 8482 fast-forward only, printed merge words and push
+# sources), a `--` line, then the command text as the guard should judge it:
 # carriage returns removed (plan 6922: also a safe variable path from a plain assignment at the
 # start of the same command written out, and text no command runs blanked). It replaces the
 # inline `node -e` extraction, the `grep` escape test and the two per-word `node` calls, so an
@@ -189,11 +190,15 @@ l_lock=""
 l_sweep=""
 l_git=""
 l_chdir=""
+l_ff=""
+l_printed=""
+l_src=""
 l_sep=""
 cmd=""
 {
   IFS= read -r l_escape && IFS= read -r l_lock && IFS= read -r l_sweep && IFS= read -r l_git &&
-    IFS= read -r l_chdir && IFS= read -r l_sep && IFS= read -r -d '' cmd
+    IFS= read -r l_chdir && IFS= read -r l_ff && IFS= read -r l_printed &&
+    IFS= read -r l_src && IFS= read -r l_sep && IFS= read -r -d '' cmd
 } <<<"$reader_out" || true
 cmd=${cmd%$'\n'}
 escape_ok=${l_escape#escape=}
@@ -201,6 +206,11 @@ stale_lock=${l_lock#stale-lock=}
 sweep_hit=${l_sweep#pytest-sweep=}
 git_kind=${l_git#git=}
 chdir_hit=${l_chdir#chdir=}
+# Plan 8482. A value the guard cannot use is the quiet one, which gives the answers as before.
+ff_only=${l_ff#ff=}
+printed_merges=${l_printed#printed-merges=}
+[[ $printed_merges =~ ^[1-9][0-9]{0,5}$ ]] || printed_merges=0
+push_src=${l_src#push-src=}
 
 # ── Fewer process starts on this slow path (plan 6928) ───────────────────────────────────────
 # The rules below give the answers they gave before; only process starts go. Three means, each
@@ -923,7 +933,8 @@ _merge_up_shape() {
     _count_lines "$(printf '%s' "$cmd" | grep -oE "$merge_word_re" || true)"
     merge_word_count=$_n
   fi
-  [ "$merge_word_count" -eq 1 ] || return 1
+  # Plan 8482: a word an `echo` / `printf` only prints is not a second merge.
+  [ $((merge_word_count - printed_merges)) -eq 1 ] || return 1
   # merge_cd_count: the `cd <dir>` segments.
   merge_cd_list=()
   merge_cds=""
@@ -1005,6 +1016,11 @@ _merge_up_shape() {
   ! _cmd_redirects || return 1
   return 0
 }
+# Plan 8482: a command whose every merge is `merge --ff-only origin/master` creates no commit and
+# publishes nothing. The reader judged the merges; a push or a git folder redirection still refuses.
+if [ "$ff_only" = yes ] && ! _cmd_pushes && ! _cmd_redirects; then
+  exit 0
+fi
 if _merge_up_shape; then
   merge_dir="${push_dir:-.}"
   # Plan 6928: _repo_common_dir of the push directory and of "." were read above (push_dir is
@@ -1058,9 +1074,19 @@ _all_allowed() {  # "$@" = the lines, in order, none empty
   [ -z "$_non" ]
 }
 echo_option_re='^-[neE]+$'
+# Plan 8482: the branches and commits the command pushes to master, judged together with HEAD.
+# `*` (every branch, a delete, a merge in the same command) gets no free pass on either path.
+src_list=()
+src_ok_re='^[A-Za-z0-9_./@^~{}][A-Za-z0-9_./@^~{}-]*$'
+if [ "$push_src" != '*' ] && [ -n "$push_src" ]; then
+  read -r -a src_list <<<"$push_src" || true  # split on blanks, never glob
+  for _x in "${src_list[@]}"; do
+    [[ $_x =~ $src_ok_re && $_x != ^* ]] || { src_list=(); break; }
+  done
+fi
 broad_add_re='git[[:space:]]+add[[:space:]]+(-A|-u|--all|--update|\.)([[:space:]]|$|&|;|\|)'
 add_re='git[[:space:]]+add[[:space:]]+[^&|;]+'
-if _cmd_pushes; then
+if [ "$push_src" != '*' ] && _cmd_pushes; then
   # Path 1 — separate commit-then-push: origin/master..HEAD has the file list.
   # Covers the canonical case where commit landed first, push follows.
   # Auto-allow: handoff lock + hook maintenance + pickup-plan plan-bookkeeping.
@@ -1080,9 +1106,9 @@ if _cmd_pushes; then
   # the allow-set grep are `_all_allowed` over its lines that hold a character.
   log_out=""
   if [ -n "$push_dir" ]; then
-    log_out=$(git -C "$push_dir" log origin/master..HEAD --name-only --pretty=format: 2>/dev/null || true)
+    log_out=$(git -C "$push_dir" log HEAD ${src_list[@]+"${src_list[@]}"} --not origin/master --name-only --pretty=format: -- 2>/dev/null || true)
   elif [ -n "$this_common" ]; then
-    log_out=$(git log origin/master..HEAD --name-only --pretty=format: 2>/dev/null || true)
+    log_out=$(git log HEAD ${src_list[@]+"${src_list[@]}"} --not origin/master --name-only --pretty=format: -- 2>/dev/null || true)
   fi
   changed=()
   mapfile -t _log_lines <<<"$log_out"

@@ -105,14 +105,18 @@ norm=${FILE//\\//}
 
 # Only gate writes that land inside some `.claude/worktrees/<slug>/<...>`. Pattern-
 # matching the path directly means we depend on neither CLAUDE_PROJECT_DIR nor git.
+# Plan 8482: the folder matches in any letter case (Windows ignores case), with bracket pairs as in
+# the filter above, so no process starts. The folder is then taken from the path as typed, so a
+# system that tells the two spellings apart reads the right owner file.
+wt_folder='/.[Cc][Ll][Aa][Uu][Dd][Ee]/[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss]/'
 case "$norm" in
-  */.claude/worktrees/*/*) : ;;
+  *$wt_folder*/*) : ;;
   *) exit 0 ;;
 esac
-before="${norm%%/.claude/worktrees/*}"
-after="${norm#*/.claude/worktrees/}"
+after="${norm#*$wt_folder}"
 slug="${after%%/*}"
-wtdir="${before}/.claude/worktrees/${slug}"
+rest_of_path="${after#*/}"
+wtdir="${norm%"/$rest_of_path"}"
 
 # `agent-*` isolation worktrees are exempt.
 case "$slug" in

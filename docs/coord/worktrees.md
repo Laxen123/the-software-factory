@@ -311,9 +311,11 @@ Four rules keep this safe, and a change here must keep all four:
    from. Ordinary ref-update rules still refuse a stale base.
 3. **The post-push check verifies the pinned sha reached the remote.** A failed verification throws
    to the caller as a non-zero exit, never a logged warning.
-4. **Only contention is retried.** A lease or non-fast-forward rejection rebuilds on the new tip. A
-   permanent refusal (a server hook, a protected branch, an auth error) throws at once with the
-   server's message. A push that outlives its time bound is killed; the remote is then asked whether
+4. **Only contention and a bare "failed" are retried.** A lease or non-fast-forward rejection
+   rebuilds on the new tip. A push the remote rejects with only the word "failed" is tried again a
+   bounded number of times, and each new try first asks whether the remote already carries that
+   commit, so nothing is written twice. A permanent refusal (a server hook, a protected branch, an
+   auth error, any other reason) throws at once with the server's message. A push that outlives its time bound is killed; the remote is then asked whether
    it already carries the commit, and the write either succeeds or throws a clear timeout error.
 
 **History.** Until 2026-10 these writes ran inside one disposable coordination checkout under one

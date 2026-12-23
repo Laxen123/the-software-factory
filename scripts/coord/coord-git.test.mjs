@@ -2167,6 +2167,13 @@ test('isPermanentPushRefusal: hook, protection and auth refusals are permanent; 
     'remote: Permission to o/r.git denied to someone.\nfatal: unable to access',
     'fatal: Authentication failed for https://example.invalid/r.git',
     'fatal: could not read Username for https://example.invalid: terminal prompts disabled',
+    // plan 8480: a bare "(failed)" beside anything that names a reason is that reason's refusal
+    ' ! [remote rejected] master -> master (failed)\nremote: error: GH006: update refused',
+    ' ! [remote rejected] master -> master (failed)\nremote: pre-receive hook declined',
+    ' ! [remote rejected] master -> master (failed)\nremote: protected branch',
+    ' ! [remote rejected] a -> a (failed)\n ! [remote rejected] b -> b (some new reason)',
+    ' ! [remote rejected] master -> master (a reason nobody has seen)',
+    ' ! [remote rejected] master -> master (it failed)',
   ])
     assert.equal(isPermanentPushRefusal({ stderr }), true, stderr);
   for (const stderr of [
@@ -2175,6 +2182,8 @@ test('isPermanentPushRefusal: hook, protection and auth refusals are permanent; 
     ' ! [rejected]        master -> master (non-fast-forward)',
     " ! [remote rejected] master -> master (cannot lock ref 'refs/heads/master': is at a but expected b)",
     ' ! [remote rejected] master -> master (failed to update ref)',
+    ' ! [remote rejected] 0123abc -> coord/reviews (failed)', // plan 8480: no reason given
+    ' ! [remote rejected] 0123abc -> coord/reviews (failed)\r\nerror: failed to push some refs',
     'fatal: unable to access: Could not resolve host',
   ])
     assert.equal(isPermanentPushRefusal({ stderr }), false, stderr);

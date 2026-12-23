@@ -219,18 +219,33 @@ guard that cannot read a variable refuses a command whose target is plain to see
   its own. Nothing but comments is blanked when any part of the command starts a shell, runs
   `source`, `.` or `eval`, or runs a program by its path, and nothing is blanked in a command whose
   output is piped on: a file the command just wrote, or its piped output, may be run.
+- **A printed word is not a second command.** When a guard counts how often a command merges, it
+  leaves out the words of a plain `echo` or `printf` whose text only reaches the screen, quoted or
+  not (`echo merge=$?`). A pipe, a redirect, a group, a loop or a substitution around the print
+  brings the words back into the count, since the text may then go somewhere else.
+- **A fast-forward of the trunk's own remote branch is not a merge by hand.** It creates no commit
+  and publishes nothing, so it passes when every merge in the command has `--ff-only`, names exactly
+  that branch and carries no option that could change this, and the command holds no push and no
+  redirection of the git folder. A target the guard cannot read is refused as before.
 - **A directory held in a variable is read only from a plain assignment of an absolute path at the
   start of the same command, made once.** The guard then writes the literal path out where a git
   call reads it. A variable set in an earlier call is never read (the guard sees one command at a
   time, and cannot know what a later `cd` or reassignment did), and neither is one that is
   reassigned, exported, read in, built from a substitution, a tilde or a glob, or relative to a
-  directory the command may change.
+  directory the command may change. The name does not count as used again when it is only an option
+  letter (`-C`), a drive letter (`C:/`) or text inside a here-document with a quoted tag. A quoted
+  Windows path with backslashes is read where the shell itself keeps the backslashes, and is written
+  out with forward slashes.
 - **A wrapper in front of the command is skipped in any order**: `timeout 600 env X=1 git push`
   reaches git exactly as `env X=1 timeout 600 git push` does. A directory option on the wrapper
   itself (`env -C <dir>`) is not read, so a guard that needs the directory refuses it and names the
-  form it does read (`git -C <dir>`).
+  form it does read (`git -C <dir>`). The text of `env -S "<command>"` is split and read as the
+  command, for questions about git only.
 - **A push target is read by position.** The word after `push` and its options is the remote; only
-  the words after it name what is pushed.
+  the words after it name what is pushed. A push of all branches (`--all`, `--mirror`, `--branches`,
+  a lone `:` or a `*` destination that covers the trunk) and a delete of the trunk count as a push to
+  the trunk. A free pass that depends on what is pushed judges the checked-out commit and every
+  source the push names, together.
 - **A command word hidden in a variable, a nested shell, an alias or `eval` is out of a guard's
   reach.** That is what the single-call escape phrase is for; the guard stops habits, not a
   deliberate bypass.

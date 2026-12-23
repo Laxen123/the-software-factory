@@ -24,6 +24,7 @@ import {
   findExistingSlugPlan,
   mintBanner,
   epicKeyMintWarning,
+  mintErrorMeansIdTaken,
   _getLoadConfigCallCount,
   _resetLoadConfigCallCount,
 } from './next-plan-id.mjs';
@@ -404,6 +405,25 @@ test('allocatePlanId rethrows non-nonFastForward errors immediately', async () =
       }),
     /pre-push hook failed/,
   );
+});
+
+// plan 8480: a refused push is not a taken id. Its text carries `! [remote rejected]`, which the
+// shared non-fast-forward test also matches, so the tag decides before the text does.
+test('mintErrorMeansIdTaken: a refused push never moves the mint to another id; a taken id and a lost race do', () => {
+  const refusal = ' ! [remote rejected] 0123abc -> coord/plans (pre-receive hook declined)';
+  const tagged = (props, message = 'x') => Object.assign(new Error(message), props);
+  assert.equal(mintErrorMeansIdTaken(tagged({ pushRefused: true }, refusal)), false);
+  assert.equal(
+    mintErrorMeansIdTaken(tagged({ pushRefused: true, cause: tagged({ stderr: refusal }) })),
+    false,
+    "nor through the cause that carries git's text",
+  );
+  assert.equal(mintErrorMeansIdTaken(tagged({ idTaken: true })), true);
+  assert.equal(mintErrorMeansIdTaken(tagged({ coordWriteExhausted: true })), true);
+  const race = ' ! [rejected]        master -> master (non-fast-forward)';
+  assert.equal(mintErrorMeansIdTaken(tagged({ stderr: race })), true);
+  assert.equal(mintErrorMeansIdTaken(tagged({ cause: tagged({ stderr: race }) })), true);
+  assert.equal(mintErrorMeansIdTaken(new Error('fatal: Could not resolve host')), false);
 });
 
 test('nextIdFromRepo computes the next id from a real tree (229 → 230)', () => {
