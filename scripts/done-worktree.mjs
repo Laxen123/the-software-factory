@@ -1303,10 +1303,14 @@ function coreSeamImpls() {
         ),
     },
     findings: {
-      check: (c) =>
-        seamResult(
-          L.findingsGate(c.reviewRecord?.current ? c.reviewRecord.record : null, c.planExists),
-        ),
+      check: (c) => {
+        const record = c.reviewRecord?.current ? c.reviewRecord.record : null;
+        const halt = L.findingsGate(record, c.planExists);
+        // plan 8478: say how many must-fix findings were closed by hand; never a reason to stop.
+        const closedByHand = halt ? null : L.handClosedMustFixLine(record);
+        if (closedByHand) console.log(closedByHand);
+        return seamResult(halt);
+      },
     },
     // plan 4056 (the seam fold): the one CORE-registered adopter of the three new landSeams
     // fields. Its guard, its --resume code and its marker family were all spelled inline by

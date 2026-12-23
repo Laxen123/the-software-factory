@@ -15,6 +15,7 @@ import {
   mapLine,
   ownEarlierLines,
   parseHunks,
+  parseParkedLine,
   parseReaderAnswer,
   quoteFound,
   recheckParkedLines,
@@ -106,6 +107,17 @@ test('a FIXED answer with a quote found in the code now drops the line through i
   assert.match(h.calls.prompts[0], /Code then \(f\.mjs at a{12}, lines 1-40\)/);
   assert.match(h.calls.prompts[0], /Code now \(f\.mjs at c{12}/);
   assert.ok(out.costUsd > 0 && out.reads.length === 1);
+});
+
+// plan 8475: a cause tag is not a plan pointer, so a tagged line is re-checked like any other.
+test('a line with a cause tag still parses, has no plan pointer and is still dropped on FIXED', () => {
+  const tagged = ledgerLine('tagged-thing', 1, 'f.mjs', 10, {
+    extra: ' Cause: `some-cause` (partly).',
+  });
+  const parsed = parseParkedLine(tagged);
+  assert.equal(parsed.subject, '6868');
+  assert.equal(parsed.hasPlanPointer, false);
+  assert.deepEqual(run(harness(ledgerOf(tagged))).deleted, ['tagged-thing']);
 });
 
 test('code the region of which no hunk touches is never read and nothing is published', () => {

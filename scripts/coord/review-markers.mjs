@@ -929,6 +929,12 @@ export function normalizeDisposition(d) {
   return { type: 'fixed' };
 }
 
+// Pure: does this answer leave the finding on a debt list? True for a wontfix whose reason names
+// one (`infra-debt.md …`), the pointer form docs/coord/review.md § Disposition policy prescribes.
+export function pointsAtDebtList(disposition) {
+  return disposition?.type === 'wontfix' && /\b[a-z]+-debt\b/i.test(disposition.reason ?? '');
+}
+
 // Parse + shallow-validate a findings-record sidecar's JSON. Returns the record, or null when
 // unparseable / shape-invalid. Callers gate only when a record EXISTS, so a corrupt record reads
 // as "absent" (fail-open against a wedge) — but record-review writes it, so in practice it is

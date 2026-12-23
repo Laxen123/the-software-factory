@@ -213,6 +213,15 @@ current item's own scope; close it explicitly (`--wontfix "<reason>"`); file a n
 (`--plan <id>`, observed-evidence rules per the evidence floor); or one line in the running debt
 ledger.
 
+**A must-fix finding closed by hand leaves a trace.** Answering a must-fix finding `--fixed` or
+`--wontfix` stores a `closure` beside the answer: the answer, the review round, the commit the
+working copy stood at and, for `--fixed`, whether the named file differs from the reviewed commit.
+Two warnings, never a denial: `--fixed` while the named file is unchanged, and `--wontfix` that
+points at a debt ledger, which asks you to check against the base branch that the change makes
+nothing worse and to say in the reason how you know. The land prints how many must-fix findings were
+closed by hand and goes on. `--plan` takes a plan id of three or more digits and refuses anything
+else.
+
 **The severity floor and the debt ledger.** A coordination or infrastructure item may be minted only
 when the issue **blocks lands or corrupts data**. Everything below that floor which fails the fix-now
 test goes as ONE LINE into the committed debt ledger `docs/handoff/infra-debt.md` — dated, one line,

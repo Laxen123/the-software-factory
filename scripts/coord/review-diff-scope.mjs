@@ -584,6 +584,8 @@ export function reviewLaunchCapDecision(
             `the previous-round fix-brief check was skipped for this launch.`,
         );
       }
+      // Must-fix only, on purpose (plan 5818): a minor finding deferred to a just-filed plan must not
+      // owe a fix note when the plan lookup lags or fails. The land itself stops on a missing plan.
       if (
         recordReadError ||
         !previous?.findings?.some((f) => isMustFixFinding(f) && findingBlocksLand(f, planExists))

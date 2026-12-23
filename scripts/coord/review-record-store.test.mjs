@@ -748,6 +748,76 @@ test('A12: same-key join keeps one finding and carries explicit answers in lead 
   assert.deepEqual(answeredByCopy.findings[0].planDecision, PLAN_DECISION);
 });
 
+// plan 8478: the trace of a must-fix finding closed by hand, one optional field beside its answer.
+const CLOSURE = { answer: 'fixed', round: 1, head: 'a'.repeat(40), fileChanged: false };
+const CLOSED = { ...MUST_FIX, disposition: { type: 'fixed' }, closure: CLOSURE };
+
+test('closure: a record that carries one is valid, and one that fits no answer is not kept', () => {
+  const rec = recordFor('8478', [CLOSED]);
+  assert.deepEqual(rec.findings[0].closure, CLOSURE);
+  assert.deepEqual(validateReviewRecord(rec), { ok: true, errors: [] });
+  assert.equal(rec.verdict, 'BUGS-FOUND');
+  for (const finding of [
+    { ...CLOSED, disposition: null },
+    { ...CLOSED, disposition: { type: 'wontfix', reason: 'by design' } },
+    { ...CLOSED, closure: 'fixed' },
+    { ...CLOSED, closure: ['fixed'] },
+    { ...CLOSED, closure: null },
+  ])
+    assert.equal('closure' in recordFor('8478', [finding]).findings[0], false);
+});
+
+test('closure: a same-key merge keeps it with the answer it belongs to', () => {
+  const stored = recordFor('8478', [CLOSED]);
+  const redrafted = mergeReviewRecord(recordFor('8478', [MUST_FIX]), stored);
+  assert.deepEqual(redrafted.findings[0].closure, CLOSURE);
+  const unseen = mergeReviewRecord(recordFor('8478', [ADVISORY]), stored);
+  assert.deepEqual(
+    unseen.findings.find((f) => f.summary === MUST_FIX.summary).closure,
+    CLOSURE,
+    'a finding the redraft did not see keeps both',
+  );
+
+  // An answer taken from another finding brings that finding's trace, or none.
+  const first = { ...MUST_FIX, summary: 'first copy', evidence: undefined };
+  const lead = { ...MUST_FIX, copies: [asCopy(first)] };
+  const fromCopy = mergeReviewRecord(
+    recordFor('8478', [lead]),
+    recordFor('8478', [{ ...first, disposition: { type: 'fixed' }, closure: CLOSURE }]),
+  );
+  assert.deepEqual(fromCopy.findings[0].closure, CLOSURE);
+  const untraced = mergeReviewRecord(
+    recordFor('8478', [{ ...lead, disposition: { type: 'fixed' } }]),
+    recordFor('8478', [CLOSED]),
+  );
+  assert.equal('closure' in untraced.findings[0], false, "the draft's own answer has no trace");
+  const priorUntraced = mergeReviewRecord(
+    recordFor('8478', [CLOSED]),
+    recordFor('8478', [{ ...MUST_FIX, disposition: { type: 'fixed' } }]),
+  );
+  assert.equal('closure' in priorUntraced.findings[0], false, 'nor has the prior answer');
+});
+
+test('closure: applying an answer replaces it, and reopening or a plan removes it', () => {
+  const rec = recordFor('8478', [CLOSED]);
+  const { key } = rec.findings[0];
+  const later = { answer: 'wontfix', round: 2, head: 'b'.repeat(40) };
+  const wontfix = { type: 'wontfix', reason: 'by design' };
+  const next = applyDispositions(rec, [{ key, disposition: wontfix, closure: later }]);
+  assert.deepEqual(next.findings[0].closure, later);
+  assert.equal(
+    JSON.stringify(recordFor('8478', next.findings).findings),
+    JSON.stringify(next.findings),
+    'an edited record and a rebuilt one are the same bytes',
+  );
+  for (const disposition of [null, { type: 'plan', planId: '5800' }, { type: 'fixed' }])
+    assert.equal(
+      'closure' in applyDispositions(rec, [{ key, disposition }]).findings[0],
+      false,
+      JSON.stringify(disposition),
+    );
+});
+
 test('same-key merge drops carried plan decisions and frees copies claimed by the latest run', () => {
   const copyFinding = { ...MUST_FIX, summary: 'also found separately' };
   const existing = recordFor('7531', [

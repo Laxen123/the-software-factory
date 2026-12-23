@@ -13,6 +13,10 @@
 // CLAUDE.md § Coordination), and a sweep's per-line delete verdicts need evidence this tool does
 // not have. It reports; a human (or a heavy session) decides.
 //
+// CAUSE LIST (plan 8475, optional): a `## Causes` section above `## Entries` holds a
+// `Read so far:` date range and one row per examined cause; an entry names its cause with a tag
+// (`CAUSE_TAG_RX`). A ledger without the section reports exactly as it would without this feature.
+//
 // The TAG CONTRACT is read from the ledger's own header — every backticked `[tag]` token above
 // `## Entries` — so the header stays the one place the allowed list lives. A ledger whose header
 // names no tags (grammar-debt.md) gets every check except the tag ones. A header whose declared
@@ -39,6 +43,7 @@
 //   node scripts/coord/infra-debt-report.mjs [--ledger <path>] [--json]
 //   node scripts/coord/infra-debt-report.mjs --check [--ledger <path>] [--max-sweep-age-days N]
 //   … --ref origin/master   reads the ledger committed at that ref instead of the working tree
+//   … --unread new|older    prints the unread entries of a ledger with a cause list, newest first
 //   A relative --ledger path resolves against the repo root (not the cwd), in both read modes.
 //   … --no-sweep-date-ok    a header with no last-sweep date is not by itself a reason (grammar-debt.md)
 // `--check` prints one verdict line (`INFRA-DEBT: OK …` / `INFRA-DEBT: SWEEP DUE …`) plus the
@@ -87,10 +92,18 @@ function daysBetween(fromIso, now) {
   return Math.floor((now.getTime() - Date.parse(`${fromIso}T00:00:00Z`)) / DAY_MS);
 }
 
-/** The header is everything above `## Entries` (or above the first entry when there is no such heading). */
+/**
+ * The header is everything above `## Entries` (or above the first entry when there is no such
+ * heading), and ends early at a `## Causes` line, so a row's text is never read as header text.
+ */
 function splitHeader(lines) {
   const entriesHeading = lines.findIndex((l) => /^##\s+Entries\s*$/.test(l));
-  if (entriesHeading !== -1) return { headerEnd: entriesHeading, bodyStart: entriesHeading + 1 };
+  if (entriesHeading !== -1) {
+    const causes = lines.slice(0, entriesHeading).indexOf('## Causes');
+    const bodyStart = entriesHeading + 1;
+    if (causes === -1) return { headerEnd: entriesHeading, bodyStart };
+    return { headerEnd: causes, bodyStart, causes: { start: causes + 1, end: entriesHeading } };
+  }
   const firstEntry = lines.findIndex((l) => ENTRY_RX.test(l));
   const end = firstEntry === -1 ? lines.length : firstEntry;
   return { headerEnd: end, bodyStart: end };
@@ -191,10 +204,142 @@ export function slugTokens(slug) {
   ];
 }
 
+const SLUG = '[a-z0-9]+(?:-[a-z0-9]+)*';
+/** The exact shape of an entry's cause tag. It may stand anywhere in the line; the last one counts. */
+const CAUSE_TAG_RX = new RegExp(
+  `\\bCause: \`(${SLUG})\` \\((still true|partly|fixed|cannot tell|no effect)\\)`,
+  'g',
+);
+const CAUSE_MENTION_RX = /\bCause:\s*`([^`\n]+)`/g;
+const PLAN_POINTER_RX = /\bPlan: ?(\d+)\b/g;
+const OPEN_FINDINGS = new Set(['still true', 'partly', 'cannot tell']);
+const READ_RX = /^Read so far: lines dated (\d{4}-\d{2}-\d{2}) to (\d{4}-\d{2}-\d{2})\b/;
+const ROW_RX = new RegExp(`^- \`(${SLUG})\` — (.+)$`);
+const ROW_FIELD_RES = [
+  /^(.+)$/, // title
+  /^examined (\d{4}-\d{2}-\d{2})$/,
+  /^seen: (latent|observed \d{4}-\d{2}-\d{2})$/,
+  /^decision: (plan \d+|wait until it happens \(operator \d{4}-\d{2}-\d{2}\)|not ranked)$/,
+  /^found: (.+)$/,
+];
+
+function parseCauseRow(raw) {
+  const head = ROW_RX.exec(raw);
+  const fields = head ? head[2].split(' · ') : [];
+  if (fields.length !== ROW_FIELD_RES.length) return null;
+  const values = fields.map((f, i) => ROW_FIELD_RES[i].exec(f.trim())?.[1]);
+  if (values.some((v) => v === undefined)) return null;
+  const dates = values
+    .slice(1, 4)
+    .join(' ')
+    .match(/\d{4}-\d{2}-\d{2}/g);
+  if (!dates.every(isValidIsoDate)) return null;
+  const [title, examined, seen, decision, found] = values;
+  return { slug: head[1], title, examined, seen, decision, found };
+}
+
+/**
+ * The lines of a `## Causes` section (heading excluded): the read range (null when missing or
+ * unreadable), the rows, and the rows that are broken. `firstLine` is the file line of `lines[0]`.
+ */
+export function parseCauses(lines, firstLine = 1) {
+  let readSoFar = null;
+  const rows = [];
+  const faults = [];
+  const seen = new Set();
+  lines.forEach((raw, i) => {
+    const line = firstLine + i;
+    const read = READ_RX.exec(raw);
+    if (read && !readSoFar) {
+      const [, from, to] = read;
+      if (isValidIsoDate(from) && isValidIsoDate(to) && from <= to) readSoFar = { from, to };
+    }
+    if (!ENTRY_RX.test(raw)) return;
+    const row = parseCauseRow(raw);
+    if (!row) faults.push(`:${line} row does not parse: ${raw.slice(0, 80)}`);
+    else if (seen.has(row.slug)) faults.push(`:${line} slug is there twice: \`${row.slug}\``);
+    else {
+      seen.add(row.slug);
+      rows.push({ line, ...row });
+    }
+  });
+  return { readSoFar, rows, faults };
+}
+
+/** What a ranking needs from a parsed ledger that has a cause list. */
+function analyzeCauses({ causes, entries }) {
+  const { readSoFar, rows } = causes;
+  const faults = [...causes.faults];
+  const linesOf = new Map(rows.map((r) => [r.slug, []]));
+  const unread = { new: [], older: [], readWithoutCause: [] };
+  for (const e of entries) {
+    const tags = [...e.raw.matchAll(CAUSE_TAG_RX)];
+    const plans = [...e.raw.matchAll(PLAN_POINTER_RX)].map((m) => m[1]);
+    for (const m of e.raw.matchAll(CAUSE_MENTION_RX)) {
+      if (linesOf.has(m[1]) && !tags.some((t) => t.index === m.index))
+        faults.push(`:${e.line} tag is not in the exact shape: \`${m[1]}\``);
+    }
+    if (tags.length) {
+      const [, slug, finding] = tags.at(-1);
+      if (linesOf.has(slug)) linesOf.get(slug).push({ finding, plans });
+      else faults.push(`:${e.line} tag names no row: \`${slug}\``);
+    } else if (!plans.length && e.date && readSoFar) {
+      const bucket =
+        e.date > readSoFar.to ? 'new' : e.date < readSoFar.from ? 'older' : 'readWithoutCause';
+      unread[bucket].push(e);
+    }
+  }
+  for (const bucket of Object.values(unread)) bucket.sort((a, b) => b.date.localeCompare(a.date));
+
+  const freeToRank = [];
+  const nothingToFix = [];
+  const seenAgain = [];
+  const setAside = [];
+  for (const { line, slug, title, seen, decision, found } of rows) {
+    const lines = linesOf.get(slug);
+    const waitSince = /^wait .*(\d{4}-\d{2}-\d{2})\)$/.exec(decision)?.[1];
+    const plan = /^plan (\d+)$/.exec(decision)?.[1];
+    if (waitSince) {
+      const observed = /^observed (.+)$/.exec(seen)?.[1];
+      if (observed > waitSince) seenAgain.push({ slug, title, seen, setAside: waitSince });
+      else setAside.push({ slug, title });
+      continue;
+    }
+    if (!lines.length) faults.push(`:${line} row has no standing line: \`${slug}\``);
+    else if (plan) {
+      if (!lines.some((l) => l.plans.includes(plan)))
+        faults.push(`:${line} no line of \`${slug}\` carries Plan: ${plan}`);
+    } else {
+      const free = lines.filter((l) => OPEN_FINDINGS.has(l.finding) && !l.plans.length).length;
+      if (free) freeToRank.push({ slug, title, seen, lines: free, found });
+      else if (lines.every((l) => !OPEN_FINDINGS.has(l.finding)))
+        nothingToFix.push({ slug, title });
+    }
+  }
+  if (!readSoFar) faults.push('no readable `Read so far:` line');
+  return {
+    causes: rows.length,
+    readSoFar,
+    unread: readSoFar ? unread : null,
+    freeToRank,
+    nothingToFix,
+    seenAgain,
+    setAside,
+    faults,
+  };
+}
+
+/** The report's `causeList` key: the analysis with the unread entries as counts. */
+function causeListSummary(parsed) {
+  const list = analyzeCauses(parsed);
+  const counts = list.unread && Object.entries(list.unread).map(([k, v]) => [k, v.length]);
+  return { ...list, unread: counts && Object.fromEntries(counts) };
+}
+
 /** Parse a ledger's text into its header facts and one record per top-level entry. */
 export function parseLedger(text) {
   const lines = text.split(/\r?\n/);
-  const { headerEnd, bodyStart } = splitHeader(lines);
+  const { headerEnd, bodyStart, causes } = splitHeader(lines);
   const headerText = lines.slice(0, headerEnd).join('\n');
   const entries = [];
   // A heading inside the body opens a new section (pipeline-debt.md's priority sections, plan
@@ -277,6 +422,9 @@ export function parseLedger(text) {
     lastSweep: parseLastSweep(headerText),
     physicalLines: lines.length,
     entries,
+    ...(causes && {
+      causes: parseCauses(lines.slice(causes.start, causes.end), causes.start + 1),
+    }),
   };
 }
 
@@ -429,6 +577,9 @@ export function buildReport(
     reasons.push(`${duplicateClusters.length} duplicate slug cluster(s)`);
   if (terminalMarkers.length)
     reasons.push(`${terminalMarkers.length} terminal-marker line(s) awaiting verify-delete`);
+  const causeList = parsed.causes ? causeListSummary(parsed) : null;
+  if (causeList?.faults.length)
+    reasons.push(`${causeList.faults.length} fault(s) in the cause list`);
 
   return {
     bytes: Buffer.byteLength(text, 'utf8'),
@@ -446,6 +597,7 @@ export function buildReport(
     malformed,
     duplicateClusters,
     terminalMarkers,
+    ...(causeList && { causeList }),
     sweepDue: reasons.length > 0,
     reasons,
   };
@@ -457,7 +609,20 @@ export function formatCheck(report, ledgerName) {
     `${(report.bytes / 1024).toFixed(0)} KiB, oldest ${report.oldestDate ?? 'n/a'}` +
     `${report.oldestAgeDays === null ? '' : ` (${report.oldestAgeDays}d)`}, ` +
     `last sweep ${report.lastSweep ?? 'never'})`;
-  return [head, ...report.reasons.map((r) => `  - ${r}`)].join('\n');
+  const out = [head];
+  const list = report.causeList;
+  if (list) {
+    const unread = list.unread ? `${list.unread.new} new, ${list.unread.older} older` : 'unknown';
+    out.push(
+      `  cause list: ${list.causes} cause(s), ${list.freeToRank.length} free to rank, ` +
+        `${list.seenAgain.length} seen again, unread: ${unread}`,
+    );
+  }
+  for (const r of report.reasons) {
+    out.push(`  - ${r}`);
+    if (r.endsWith('in the cause list')) out.push(...list.faults.map((f) => `      ${f}`));
+  }
+  return out.join('\n');
 }
 
 export function formatText(report, ledgerName) {
@@ -496,6 +661,29 @@ export function formatText(report, ledgerName) {
     report.duplicateClusters,
     (c) => `${c.kind}: ${c.entries.map((e) => `:${e.line} ${e.slug}`).join(' | ')}`,
   );
+  const list = report.causeList;
+  if (list) {
+    const name = (c) => `\`${c.slug}\` — ${c.title}`;
+    section(
+      'free to rank',
+      list.freeToRank,
+      (c) => `${name(c)} · seen: ${c.seen} · ${c.lines} line(s) · found: ${c.found}`,
+    );
+    section('nothing to fix today', list.nothingToFix, name);
+    section(
+      'seen again',
+      list.seenAgain,
+      (c) => `${name(c)} · seen: ${c.seen} · set aside ${c.setAside}`,
+    );
+    section('set aside', list.setAside, name);
+    const { unread, readSoFar } = list;
+    if (unread)
+      out.push(
+        '',
+        `not read yet: ${unread.new} new, ${unread.older} older, ` +
+          `${unread.readWithoutCause} read without a cause (read so far ${readSoFar.from} to ${readSoFar.to})`,
+      );
+  }
   return out.join('\n');
 }
 
@@ -507,12 +695,16 @@ export function parseArgs(argv) {
     check: false,
     maxSweepAgeDays: DEFAULT_MAX_SWEEP_AGE_DAYS,
     sweepDateOptional: false,
+    unread: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json') opts.json = true;
     else if (a === '--check') opts.check = true;
-    else if (a === '--no-sweep-date-ok') opts.sweepDateOptional = true;
+    else if (a === '--unread') {
+      opts.unread = argv[++i];
+      if (!['new', 'older'].includes(opts.unread)) throw new Error('--unread needs new or older');
+    } else if (a === '--no-sweep-date-ok') opts.sweepDateOptional = true;
     else if (a === '--help' || a === '-h') opts.help = true;
     else if (a === '--ledger') opts.ledger = resolve(REPO_ROOT, argv[++i] ?? '');
     else if (a === '--ref') {
@@ -525,11 +717,13 @@ export function parseArgs(argv) {
       opts.maxSweepAgeDays = n;
     } else throw new Error(`unknown argument: ${a}`);
   }
+  if (opts.unread && (opts.json || opts.check))
+    throw new Error('--unread prints lines only; drop --json and --check');
   return opts;
 }
 
 const USAGE =
-  'usage: node scripts/coord/infra-debt-report.mjs [--ledger <path>] [--ref <git-ref>] [--json | --check] [--max-sweep-age-days N] [--no-sweep-date-ok]\n';
+  'usage: node scripts/coord/infra-debt-report.mjs [--ledger <path>] [--ref <git-ref>] [--json | --check | --unread new|older] [--max-sweep-age-days N] [--no-sweep-date-ok]\n';
 
 /**
  * The ledger text: the working-tree file, or — with `--ref` — the committed blob at that ref, so a
@@ -578,6 +772,19 @@ export function main(
     return 2;
   }
   const name = basename(opts.ledger);
+  if (opts.unread) {
+    const parsed = parseLedger(text);
+    const unread = parsed.causes && analyzeCauses(parsed).unread;
+    if (!unread) {
+      const why = parsed.causes
+        ? `${name} has no readable \`Read so far:\` line`
+        : `--unread needs a \`## Causes\` section in ${name}`;
+      process.stderr.write(`infra-debt-report: ${why}\n`);
+      return 2;
+    }
+    for (const e of unread[opts.unread]) write(`${e.raw}\n`);
+    return 0;
+  }
   // PIPELINE.md is only read for a stage-numbered ledger (task 3) — an infra-debt.md/grammar-debt.md
   // run never touches it, so `git` (and any --ref lookup) is called exactly as before for those.
   const stageNumbered = isStageNumberedContract(parseLedger(text).allowedTags);

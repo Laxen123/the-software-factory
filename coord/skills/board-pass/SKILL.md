@@ -323,7 +323,11 @@ and the same command with `--ledger <path> --no-sweep-date-ok` for any other deb
 checkout holds. Each prints one `INFRA-DEBT: OK|SWEEP DUE (…)` line (entry count, size, oldest entry
 and its age, last-sweep date) and, when a sweep is due, the reasons: last sweep older than 21 days,
 off-contract or missing tags, newest-first inversions, undated lines, duplicate-slug clusters,
-terminal-marker lines still standing. Copy both lines into § 5's report. On `SWEEP DUE`, PROPOSE a
+terminal-marker lines still standing, faults in the cause list. A ledger with a `## Causes` section
+also prints a `cause list:` line under its headline (causes, free to rank, seen again, new and older
+unread lines). Copy both headlines into § 5's report, and the `cause list:` line when there is one.
+When that line counts a cause as seen again, run the report without `--check` to get its name: each
+cause under `seen again` is a decision for the operator. On `SWEEP DUE`, PROPOSE a
 sweep (a Phase-2 item, never executed in Phase 1): the full report (drop `--check`) names the lines,
 and the sweep procedure — report-only verifiers, verify-then-delete on an affirmative shipped verdict
 only, slugs an open plan owns left alone, small master-only commits — is the one plan 4199 ran (its
@@ -340,7 +344,8 @@ MASTER only, and a delete needs per-line evidence this report does not carry.
   `consolidate/references/fold-procedure.md` step 2 so Phase 2 can mint directly) · orchestrator-held residue
   · promotions made (blocker-landed / date / trip / pending-approval routes) · decision digest
   (`waiting-operator`, ranked) · grill-lane size + oldest age (with the ≥3-or-≥7-days nudge when it
-  trips) · the two debt-ledger lines from § 4b (plus the sweep proposal when either says
+  trips) · the two debt-ledger lines from § 4b, with each `cause list:` line and, as a decision for
+  the operator, each cause named under `seen again` (plus the sweep proposal when either says
   `SWEEP DUE`) · session decisions recorded this pass (plan/id + the fork resolved — DONE, not a proposal) ·
   session-owned closes (plan 4069, § 4 Waiting-lane audit above — refuted-premise/superseded/
   already-shipped archives, also listed as DONE, never as a proposal awaiting a go) · close candidates

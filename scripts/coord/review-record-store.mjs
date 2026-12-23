@@ -119,6 +119,13 @@ function explicitDisposition(finding) {
   return disposition?.type !== 'deferred-by-tag' ? disposition : null;
 }
 
+// plan 8478: an explicit answer and the trace of how it was given travel as ONE pair, always read
+// off the same finding, so a carried answer never picks up another finding's `closure`.
+function explicitAnswer(finding) {
+  const disposition = explicitDisposition(finding);
+  return disposition ? { disposition, closure: finding.closure } : null;
+}
+
 /** One same-key merge for runner and self-attested writes, called inside the CAS build.
  * Missing findings survive; explicit dispositions survive; advisory tags are re-derived.
  * A replay of an ancestor must not move the stored tip backwards.
@@ -137,16 +144,16 @@ export function mergeReviewRecord(draft, existing, { isAncestor = () => false } 
   }
   for (const f of existing.findings) {
     const lead = leadByCopyKey.get(f.key);
-    const disposition = explicitDisposition(f);
-    if (lead && disposition && !copyAnswers.has(lead)) copyAnswers.set(lead, disposition);
+    const answer = explicitAnswer(f);
+    if (lead && answer && !copyAnswers.has(lead)) copyAnswers.set(lead, answer);
   }
   const findings = draft.findings.map((f) => {
-    const disposition = f.copies?.length
-      ? (explicitDisposition(f) ?? explicitDisposition(prior.get(f.key)) ?? copyAnswers.get(f.key))
-      : explicitDisposition(prior.get(f.key));
+    const answer = f.copies?.length
+      ? (explicitAnswer(f) ?? explicitAnswer(prior.get(f.key)) ?? copyAnswers.get(f.key))
+      : explicitAnswer(prior.get(f.key));
     // plan 6584: a noise mark is the draft's own; a stored mark never survives a redraft that lacks
     // it (the latest marking call declined it, or failed, and unmarked parks as before).
-    return disposition ? { ...f, disposition } : f;
+    return answer ? { ...f, ...answer } : f;
   });
   for (const f of existing.findings) {
     if (!claimedKeys.has(f.key)) {
@@ -295,6 +302,12 @@ function buildFinding(raw, index, writerKind) {
     ...(writerKind === 'runner' && hasPlanDecision(raw) ? { planDecision: raw.planDecision } : {}),
     ...(writerKind === 'runner' && Object.hasOwn(raw, 'copies') ? { copies: raw.copies } : {}),
     disposition,
+    // plan 8478: how a must-fix finding was closed by hand (record-review builds it). Beside the
+    // answer, never inside it: an extra field in `disposition` makes the whole record invalid.
+    // Dropped when it describes another answer. Last, so applyDispositions writes the same bytes.
+    ...(isPlainObject(raw.closure) && raw.closure.answer === disposition?.type
+      ? { closure: raw.closure }
+      : {}),
   };
 }
 
@@ -528,9 +541,10 @@ export function validateReviewRecord(rec) {
 // ── pure edits ───────────────────────────────────────────────────────────────────────────────
 
 /**
- * Apply dispositions by finding key, all or nothing. `items` = [{ key, disposition }] where the
- * disposition is a normalized disposition or null (reopen). An unknown key throws UNKNOWN_KEY
- * naming the record's keys. Pure: returns a new record.
+ * Apply dispositions by finding key, all or nothing. `items` = [{ key, disposition, closure? }]
+ * where the disposition is a normalized disposition or null (reopen). The finding's old `closure`
+ * goes with its old answer; the item's takes its place, if it has one. An unknown key throws
+ * UNKNOWN_KEY naming the record's keys. Pure: returns a new record.
  */
 export function applyDispositions(record, items) {
   const findings = Array.isArray(record?.findings) ? record.findings : [];
@@ -546,18 +560,22 @@ export function applyDispositions(record, items) {
       { unknownKeys: unknown, knownKeys: [...known.keys()] },
     );
   const next = new Map();
-  for (const { key, disposition } of list) {
+  for (const { key, disposition, closure } of list) {
     const norm = disposition == null ? null : normalizeDisposition(disposition);
     if (disposition != null && !norm)
       throw storeError(
         'INVALID_DISPOSITION',
         `review-record: invalid disposition for ${key}: ${JSON.stringify(disposition)}`,
       );
-    next.set(known.get(key), norm);
+    next.set(known.get(key), { disposition: norm, ...(closure ? { closure } : {}) });
   }
   return {
     ...record,
-    findings: findings.map((f) => (next.has(f.key) ? { ...f, disposition: next.get(f.key) } : f)),
+    findings: findings.map((f) => {
+      if (!next.has(f.key)) return f;
+      const { closure, ...rest } = f;
+      return { ...rest, ...next.get(f.key) };
+    }),
   };
 }
 

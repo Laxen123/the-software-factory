@@ -650,6 +650,23 @@ test('ledger dedupes on plan and key across rounds, retaining the original point
   assert.equal(insertReviewLedger(first.text, { ...args, planId: '3968' }).newEntries.length, 1);
 });
 
+// plan 8475: a repeat folds onto a line that carries a cause tag, and the tag stays.
+test('a repeat folds onto a tagged line and keeps the tag', () => {
+  const args = { planId: '3967', round: 1, date: '2026-11-08', findings: [finding()] };
+  const first = insertReviewLedger(emptyLedger, args);
+  const { slug, date, line } = first.entries[0];
+  const tagged = `${line} Cause: \`some-cause\` (partly).`;
+  const again = insertReviewLedger(first.text.replace(line, tagged), {
+    ...args,
+    round: 2,
+    findings: [finding({ key: 'F2' })],
+    foldTargets: new Map([['F2', { slug, date, raw: tagged }]]),
+  });
+  assert.equal(again.newEntries.length, 0);
+  const folded = `${tagged} Seen again in round 2 as \`F2\`: a finding.`;
+  assert.ok(again.text.split('\n').includes(folded), again.text);
+});
+
 test('ledger retry recognizes a struck-through parked entry and preserves its pointer', () => {
   const args = { planId: '3967', round: 1, date: '2026-11-08', findings: [finding()] };
   const first = insertReviewLedger(emptyLedger, args);

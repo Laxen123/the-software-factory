@@ -699,3 +699,298 @@ test('parseNoiseFamilies: empty, missing or non-string text gives no families', 
   assert.deepEqual(parseNoiseFamilies(undefined), []);
   assert.deepEqual(parseNoiseFamilies('# Noise\n\n## Entries\n'), []);
 });
+
+// plan 8475: the optional `## Causes` section, its line tags and the outputs they drive.
+const ROW = (slug, { title = `Title of ${slug}`, seen = 'latent', decision = 'not ranked' } = {}) =>
+  `- \`${slug}\` — ${title} · examined 2026-09-10 · seen: ${seen} · decision: ${decision} · found: what ${slug} does.`;
+const tag = (slug, finding = 'still true') => `Cause: \`${slug}\` (${finding}).`;
+const line = (date, slug, tail = '') => `- ${date} [land] \`${slug}\` — body. ${tail}`.trimEnd();
+const READ = 'Read so far: lines dated 2026-09-10 to 2026-09-20 (ranking of 2026-09-21).';
+const WAIT = 'wait until it happens (operator 2026-09-15)';
+
+function causeLedger({ read = READ, rows = [], entries = [] }) {
+  return ledger({ entries }).replace(
+    '## Entries',
+    ['## Causes', '', read, '', ...rows, '', '## Entries'].join('\n'),
+  );
+}
+const causes = (parts) => buildReport(causeLedger(parts), { now: NOW }).causeList;
+const slugs = (list) => list.map((c) => c.slug);
+const run = (argv, text) => {
+  const out = [];
+  const err = [];
+  const write = process.stderr.write;
+  process.stderr.write = (s) => (err.push(s), true);
+  try {
+    const code = main([...argv, '--ref', 'x'], {
+      write: (s) => out.push(s),
+      now: NOW,
+      git: () => text,
+    });
+    return { code, out: out.join(''), err: err.join('') };
+  } finally {
+    process.stderr.write = write;
+  }
+};
+
+test('causes: the header ends at `## Causes`, so a row never widens the tags or dates the sweep', () => {
+  const text = causeLedger({
+    rows: [ROW('a-cause', { title: 'Lines tagged `[shared]` since the last sweep 2026-01-01' })],
+    entries: [line('2026-09-19', 'one', tag('a-cause'))],
+  }).replace(' Last sweep 2026-09-20.', '');
+  const r = buildReport(text, { now: NOW });
+  assert.deepEqual(r.allowedTags, ['pipeline', 'land', 'coord']);
+  assert.equal(r.lastSweep, null);
+  assert.equal(r.entries, 1, 'a row is never an entry');
+});
+
+const MIXED = {
+  rows: [
+    ROW('free-one', { seen: 'observed 2026-09-01' }),
+    ROW('nothing-one'),
+    ROW('planned-one', { decision: 'plan 1234' }),
+    ROW('aside-one', { decision: WAIT }),
+  ],
+  entries: [
+    line('2026-09-24', 'new-late'),
+    line('2026-09-23', 'new-owned', 'Plan: 77. Last passed: x.'),
+    line('2026-09-22', 'free-a', tag('free-one')),
+    line('2026-09-21', 'free-b', `${tag('free-one', 'partly')} Seen again in round 2 as \`k\`: x.`),
+    line('2026-09-20', 'free-c', tag('free-one', 'cannot tell')),
+    line('2026-09-19', 'free-fixed', tag('free-one', 'fixed')),
+    line('2026-09-18', 'free-owned', `Plan:55 ${tag('free-one')}`),
+    line('2026-09-17', 'nothing-a', tag('nothing-one', 'no effect')),
+    line('2026-09-16', 'nothing-b', tag('nothing-one', 'fixed')),
+    line('2026-09-15', 'planned-a', `Plan: 1234 ${tag('planned-one')}`),
+    line('2026-09-14', 'read-no-cause', 'Attribution: Cause: not found, Cause: `some-name`.'),
+    line('2026-09-09', 'old-one'),
+    line('2026-09-08', 'old-two'),
+  ],
+};
+
+test('causes: unread counts, free to rank, nothing to fix and set aside', () => {
+  const c = causes(MIXED);
+  assert.deepEqual(c.faults, []);
+  assert.equal(c.causes, 4);
+  assert.deepEqual(c.readSoFar, { from: '2026-09-10', to: '2026-09-20' });
+  assert.deepEqual(c.unread, { new: 1, older: 2, readWithoutCause: 1 });
+  assert.deepEqual(c.freeToRank, [
+    {
+      slug: 'free-one',
+      title: 'Title of free-one',
+      seen: 'observed 2026-09-01',
+      lines: 3,
+      found: 'what free-one does.',
+    },
+  ]);
+  assert.deepEqual(slugs(c.nothingToFix), ['nothing-one']);
+  assert.deepEqual(c.seenAgain, []);
+  assert.deepEqual(slugs(c.setAside), ['aside-one']);
+});
+
+test('causes: --check adds one line under the headline, the full report adds its sections', () => {
+  const check = run(['--check'], causeLedger(MIXED)).out.split('\n');
+  assert.match(check[0], /^INFRA-DEBT: /);
+  assert.equal(
+    check[1],
+    '  cause list: 4 cause(s), 1 free to rank, 0 seen again, unread: 1 new, 2 older',
+  );
+  const full = run([], causeLedger(MIXED)).out;
+  assert.match(
+    full,
+    /\nfree to rank \(1\):\n {2}`free-one` — Title of free-one · seen: observed 2026-09-01 · 3 line\(s\) · found: what free-one does\.\n/,
+  );
+  assert.match(full, /\nnothing to fix today \(1\):\n {2}`nothing-one` — Title of nothing-one\n/);
+  assert.match(full, /\nset aside \(1\):\n {2}`aside-one` — Title of aside-one\n/);
+  assert.match(
+    full,
+    /\nnot read yet: 1 new, 2 older, 1 read without a cause \(read so far 2026-09-10 to 2026-09-20\)\n$/,
+  );
+  assert.doesNotMatch(full, /seen again \(/);
+  const json = JSON.parse(run(['--json'], causeLedger(MIXED)).out);
+  assert.equal(json.causeList.freeToRank[0].slug, 'free-one');
+});
+
+test('causes: a set-aside cause returns only when `seen` is observed after the decision date', () => {
+  const at = (seen) =>
+    causes({
+      rows: [ROW('aside-one', { seen, decision: WAIT })],
+      entries: [
+        line('2026-09-22', 'new-report', tag('aside-one')),
+        line('2026-09-12', 'first', tag('aside-one')),
+      ],
+    });
+  for (const seen of ['latent', 'observed 2026-09-15', 'observed 2026-09-01']) {
+    const c = at(seen);
+    assert.deepEqual([c.freeToRank, c.seenAgain, slugs(c.setAside)], [[], [], ['aside-one']], seen);
+  }
+  const c = at('observed 2026-09-16');
+  assert.deepEqual([c.freeToRank, slugs(c.seenAgain), c.setAside], [[], ['aside-one'], []]);
+  const full = run(
+    [],
+    causeLedger({ rows: [ROW('aside-one', { seen: 'observed 2026-09-16', decision: WAIT })] }),
+  ).out;
+  assert.match(
+    full,
+    /\nseen again \(1\):\n {2}`aside-one` — Title of aside-one · seen: observed 2026-09-16 · set aside 2026-09-15\n/,
+  );
+});
+
+test('causes: of two tags on one line the last counts', () => {
+  const c = causes({
+    rows: [ROW('a-one'), ROW('b-two', { decision: WAIT })],
+    entries: [line('2026-09-19', 'x', `${tag('b-two')} ${tag('a-one', 'no effect')}`)],
+  });
+  assert.deepEqual(c.faults, []);
+  assert.deepEqual(slugs(c.nothingToFix), ['a-one']);
+});
+
+// Every fault is the one extra SWEEP DUE reason, is named by --check, and never fails the run.
+const faultsOf = (parts) => {
+  const r = buildReport(causeLedger(parts), { now: NOW });
+  const { faults } = r.causeList;
+  assert.equal(r.sweepDue, true);
+  assert.deepEqual(r.reasons, [`${faults.length} fault(s) in the cause list`]);
+  const res = run(['--check'], causeLedger(parts));
+  assert.equal(res.code, 0);
+  for (const f of faults) assert.ok(res.out.includes(`\n      ${f}`), res.out);
+  return faults;
+};
+const OK_LINE = line('2026-09-19', 'ok', tag('a-one'));
+
+test('causes fault 1: a tag that names no row', () => {
+  const faults = faultsOf({
+    rows: [ROW('a-one')],
+    entries: [line('2026-09-19', 'stray', tag('gone-one')), OK_LINE],
+  });
+  assert.equal(faults.length, 1);
+  assert.match(faults[0], /^:\d+ tag names no row: `gone-one`$/);
+});
+
+test('causes fault 2: `Cause:` plus the slug of a row, not in the exact tag shape', () => {
+  for (const bad of ['Cause: `a-one`.', 'Cause: `a-one` (maybe).', 'Cause:`a-one` (partly).']) {
+    const faults = faultsOf({
+      rows: [ROW('a-one')],
+      entries: [line('2026-09-19', 'bad', bad), OK_LINE],
+    });
+    assert.equal(faults.length, 1, bad);
+    assert.match(faults[0], /^:\d+ tag is not in the exact shape: `a-one`$/);
+  }
+});
+
+test('causes fault 3: a row that does not parse, or a slug that is there twice', () => {
+  const faults = faultsOf({
+    rows: [
+      ROW('a-one'),
+      ROW('a-one'),
+      '- `b-two` — only a title',
+      ROW('c-three', { title: 'two · fields' }),
+      ROW('d-four', { seen: 'often' }),
+      ROW('e-five', { decision: 'later' }),
+      ROW('f-six', { seen: 'observed 2026-99-99' }),
+    ],
+    entries: [OK_LINE],
+  });
+  assert.equal(faults.length, 6, faults.join('\n'));
+  assert.match(faults[0], /^:\d+ slug is there twice: `a-one`$/);
+  for (const f of faults.slice(1)) assert.match(f, /^:\d+ row does not parse: /);
+});
+
+test('causes fault 4: a row with no standing line, unless it waits until it happens', () => {
+  const faults = faultsOf({
+    rows: [ROW('a-one'), ROW('empty-one'), ROW('aside-one', { decision: WAIT })],
+    entries: [OK_LINE],
+  });
+  assert.equal(faults.length, 1);
+  assert.match(faults[0], /^:\d+ row has no standing line: `empty-one`$/);
+});
+
+test('causes fault 5: a planned row whose lines are there but none carries its plan', () => {
+  for (const pointer of ['Plan: 12345', 'Plan: 1234x']) {
+    const faults = faultsOf({
+      rows: [ROW('a-one', { decision: 'plan 1234' })],
+      entries: [line('2026-09-19', 'left', `${pointer} ${tag('a-one')}`)],
+    });
+    assert.equal(faults.length, 1, pointer);
+    assert.match(faults[0], /^:\d+ no line of `a-one` carries Plan: 1234$/);
+  }
+});
+
+test('causes fault 6: a missing or unreadable `Read so far:` line', () => {
+  for (const read of ['', 'Read so far: everything.', READ.replace('09-10', '13-40')]) {
+    const parts = { read, rows: [ROW('a-one')], entries: [OK_LINE] };
+    assert.deepEqual(faultsOf(parts), ['no readable `Read so far:` line'], read);
+    assert.equal(causes(parts).unread, null);
+    assert.match(run(['--check'], causeLedger(parts)).out, /, unread: unknown\n/);
+    const res = run(['--unread', 'new'], causeLedger(parts));
+    assert.equal(res.code, 2);
+    assert.match(res.err, /no readable `Read so far:` line/);
+  }
+});
+
+test('--unread prints the full unread lines, newest first', () => {
+  const text = causeLedger({
+    rows: [ROW('a-one')],
+    entries: [
+      line('2026-09-22', 'newer'),
+      line('2026-09-08', 'old-low'),
+      line('2026-09-23', 'newest'),
+      line('2026-09-09', 'old-high'),
+      OK_LINE,
+    ],
+  });
+  assert.deepEqual(run(['--unread', 'new'], text), {
+    code: 0,
+    out: `${line('2026-09-23', 'newest')}\n${line('2026-09-22', 'newer')}\n`,
+    err: '',
+  });
+  assert.equal(
+    run(['--unread', 'older'], text).out,
+    `${line('2026-09-09', 'old-high')}\n${line('2026-09-08', 'old-low')}\n`,
+  );
+  for (const argv of [
+    ['--unread', 'all'],
+    ['--unread'],
+    ['--unread', 'new', '--json'],
+    ['--unread', 'new', '--check'],
+  ])
+    assert.equal(run(argv, text).code, 2, argv.join(' '));
+  const none = run(['--unread', 'new'], ledger({ entries: CLEAN }));
+  assert.equal(none.code, 2);
+  assert.equal(none.out, '');
+  assert.match(none.err, /--unread needs a `## Causes` section in infra-debt\.md/);
+});
+
+test('a ledger with no cause section prints what it printed before, with no new keys', () => {
+  const text = ledger({
+    entries: [...CLEAN, '- 2026-09-22 [land] `tagged` — body. Cause: `a-one` (partly).'],
+  });
+  const head =
+    'INFRA-DEBT: OK (infra-debt.md: 4 entries, 0 KiB, oldest 2026-09-22 (3d), last sweep 2026-09-20)';
+  assert.equal(run(['--check'], text).out, `${head}\n`);
+  assert.equal(
+    run([], text).out,
+    `${head}\n\ntag contract: [pipeline] [land] [coord]\ntag histogram: [land] 2, [pipeline] 1, [coord] 1\n`,
+  );
+  assert.deepEqual(Object.keys(JSON.parse(run(['--json'], text).out)), [
+    'ledger',
+    'bytes',
+    'physicalLines',
+    'entries',
+    'oldestDate',
+    'oldestAgeDays',
+    'lastSweep',
+    'lastSweepAgeDays',
+    'allowedTags',
+    'tagHistogram',
+    'offContractTags',
+    'untagged',
+    'inversions',
+    'malformed',
+    'duplicateClusters',
+    'terminalMarkers',
+    'sweepDue',
+    'reasons',
+  ]);
+  assert.equal('causes' in parseLedger(text), false);
+});

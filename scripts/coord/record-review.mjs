@@ -56,6 +56,7 @@ import {
   REVIEW_FANOUT_METHODS,
   normalizeDisposition,
   isMustFixFinding,
+  pointsAtDebtList,
   planIdInTree,
   findingBlocksLand,
   sameCommitSha,
@@ -847,6 +848,8 @@ function parseDispositionItems(argv, { has, flagVal }) {
             `${at} (key ${key}): kind must be fixed | plan | wontfix | reopen, and plan/wontfix need a "value" (plan id / reason).`,
           ),
         };
+      if (!planAnswerIdOk(norm))
+        return { code: usageErr(`${at} (key ${key}): ${planIdRefusal(norm.planId)}`) };
       items.push({ key, norm });
     }
     return { items };
@@ -923,6 +926,7 @@ function parseDispositionItems(argv, { has, flagVal }) {
             : 'invalid disposition.',
       ),
     };
+  if (!planAnswerIdOk(norm)) return { code: usageErr(planIdRefusal(norm.planId)) };
   return { items: keys.map((key) => ({ key, norm })) };
 }
 
@@ -930,6 +934,13 @@ function usageErr(msg) {
   console.error(`record-review disposition: ${msg}`);
   return 2;
 }
+
+// plan 8478: `#5838` or `5838-Some-name` used to be stored as typed and then read as a plan that
+// does not exist, which stops the land. Checked here and not in the shared normalizeDisposition,
+// so no stored record changes meaning.
+const planAnswerIdOk = (norm) => norm.type !== 'plan' || /^\d{3,}$/.test(norm.planId);
+const planIdRefusal = (planId) =>
+  `a plan answer takes the bare plan id, three or more digits, e.g. 1300 (got ${JSON.stringify(planId)}).`;
 
 // One finding's disposition rendered for the log/commit subject. `short` drops the parenthetical
 // detail (a wontfix reason can be a paragraph) — a multi-finding subject names N of these, and a
@@ -977,6 +988,61 @@ function optionalFixedAtLaterRoundWarning(key, round) {
   );
 }
 
+// plan 8478: at most this many keys are named in one warning; the rest are counted (plan 2942
+// review [87257f]).
+const WARN_KEY_SAMPLE = 5;
+function nameKeys(keys) {
+  const shown = keys.slice(0, WARN_KEY_SAMPLE).join(', ');
+  return keys.length > WARN_KEY_SAMPLE
+    ? `${shown} (+${keys.length - WARN_KEY_SAMPLE} more, ${keys.length} total)`
+    : shown;
+}
+
+// plan 8478: has any of a finding's files changed between the reviewed commit and the working copy,
+// uncommitted edits included? true | false, or null when it cannot be read: no reviewed commit, a
+// commit this clone lacks, or none of the files in it. The existence check comes first because git
+// reports a path it does not know as unchanged. Memoized, so a lease retry repeats no git call.
+function makeFileChangedReader() {
+  const memo = new Map();
+  const quiet = { stdio: ['ignore', 'pipe', 'ignore'] };
+  const inCommit = (tip, file) => {
+    try {
+      git(['cat-file', '-e', `${tip}:${file}`], quiet);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const read = (tip, files) => {
+    const known = tip ? files.filter((file) => inCommit(tip, file)) : [];
+    if (!known.length) return null;
+    try {
+      // top: the command may run in a subfolder; literal: a path can hold square brackets.
+      const specs = known.map((file) => `:(top,literal)${file}`);
+      return git(['diff', '--name-only', tip, '--', ...specs], quiet).trim() !== '';
+    } catch {
+      return null;
+    }
+  };
+  return (tip, files) => {
+    const key = JSON.stringify([tip, files]);
+    if (!memo.has(key)) memo.set(key, read(tip, files));
+    return memo.get(key);
+  };
+}
+
+// plan 8478: the trace stored beside the answer of a must-fix finding closed by hand, or null for
+// every other finding and answer. It holds no time: the write's own commit carries it, and a value
+// that differs per run would make a repeated answer a new write.
+function closureFor(record, finding, disposition, { head, fileChanged }) {
+  const answer = disposition?.type;
+  if (!finding || !isMustFixFinding(finding) || !['fixed', 'wontfix'].includes(answer)) return null;
+  const closure = { answer, round: record.round, head };
+  if (answer === 'wontfix') return closure;
+  const files = [finding, ...(finding.copies ?? [])].map((f) => f.file);
+  return { ...closure, fileChanged: fileChanged(record.tip, [...new Set(files)]) };
+}
+
 function dispositionFindingsByKey(record) {
   const byKey = new Map();
   for (const finding of record.findings) {
@@ -988,18 +1054,21 @@ function dispositionFindingsByKey(record) {
 
 // The dispositions this invocation writes, resolved against `record` (the plan's review record as
 // read, or as the store hands it to the update on the tip it lands on).
-// Returns { items: [{ key, disposition }], unobservedKeys, optionalFixedKeys }.
+// Returns { items: [{ key, disposition, closure? }], unobservedKeys, optionalFixedKeys,
+// unchangedFixedKeys, debtListKeys }. `trace` = { head, fileChanged } feeds closureFor.
 //
 // plan 2942 review [674d53]: re-applying the SAME plan deferral without --observed must not erase
 // an evidence pointer already on record. An OMITTED pointer carries the prior forward, but only
 // while the plan id is UNCHANGED: re-pointing a finding at a different plan is a new deferral whose
 // old evidence may no longer apply, so it takes a fresh --observed (and warns without one).
-function resolveDispositions(record, items) {
+function resolveDispositions(record, items, trace) {
   const byKey = dispositionFindingsByKey(record);
   const leads = new Set();
   const resolved = [];
   const unobservedKeys = [];
   const optionalFixedKeys = [];
+  const unchangedFixedKeys = [];
+  const debtListKeys = [];
   for (const { key, norm } of items) {
     let effective = norm;
     const finding = byKey.get(key);
@@ -1021,9 +1090,18 @@ function resolveDispositions(record, items) {
     if (effective?.type === 'fixed' && Number(record?.round) >= 2 && finding) {
       if (!isMustFixFinding(finding)) optionalFixedKeys.push(key);
     }
-    resolved.push({ key, disposition: effective });
+    const closure = closureFor(record, finding, effective, trace);
+    if (closure?.fileChanged === false) unchangedFixedKeys.push(key);
+    if (closure && pointsAtDebtList(effective)) debtListKeys.push(key);
+    resolved.push({ key, disposition: effective, ...(closure ? { closure } : {}) });
   }
-  return { items: resolved, unobservedKeys, optionalFixedKeys };
+  return {
+    items: resolved,
+    unobservedKeys,
+    optionalFixedKeys,
+    unchangedFixedKeys,
+    debtListKeys,
+  };
 }
 
 function dispositionMain(argv) {
@@ -1054,15 +1132,8 @@ function dispositionMain(argv) {
   const warnOnce = makeWarnOnce();
   const warnUnobserved = (keys) => {
     if (!keys.length) return;
-    // plan 2942 review [87257f]: NAME a bounded sample, count the rest.
-    const WARN_KEY_SAMPLE = 5;
-    const shown = keys.slice(0, WARN_KEY_SAMPLE).join(', ');
-    const namedKeys =
-      keys.length > WARN_KEY_SAMPLE
-        ? `${shown} (+${keys.length - WARN_KEY_SAMPLE} more, ${keys.length} total)`
-        : shown;
     warnOnce(
-      `record-review disposition: WARNING — ${namedKeys} deferred to a plan with no OBSERVED evidence pointer. ` +
+      `record-review disposition: WARNING — ${nameKeys(keys)} deferred to a plan with no OBSERVED evidence pointer. ` +
         `The evidence floor (docs/coord/plan-lanes.md § The evidence floor) mints a plan only for wrongness that was OBSERVED ` +
         `(wave output, live site, measured corpus run, operator report); latent finding → line, not plan — a domain edge case → a ` +
         `line in the project's domain debt ledger, everything else → a docs/handoff/infra-debt.md line. Recording anyway (warn-only). ` +
@@ -1072,15 +1143,35 @@ function dispositionMain(argv) {
   const warnOptionalFixed = (keys, round) => {
     for (const key of keys) warnOnce(optionalFixedAtLaterRoundWarning(key, round));
   };
+  // plan 8478: both warn, neither denies.
+  const warnUnchangedFixed = (keys) => {
+    if (!keys.length) return;
+    warnOnce(
+      `record-review disposition: WARNING — ${nameKeys(keys)} marked --fixed, but the file the finding names is unchanged since the reviewed commit. ` +
+        `That is fine when the fix is in another file or was already in the reviewed commit. If you fix it after this, mark it --fixed again. ` +
+        `Recording anyway (warn-only).`,
+    );
+  };
+  const warnDebtList = (keys) => {
+    if (!keys.length) return;
+    warnOnce(
+      `record-review disposition: WARNING — ${nameKeys(keys)} closed --wontfix with a pointer to a debt list, but a must-fix finding counts as introduced by this change. ` +
+        `Check against the base branch that the change makes nothing worse than before, and say in the reason how you checked. ` +
+        `Recording anyway (warn-only).`,
+    );
+  };
   const warnAll = (r, record) => {
     warnUnobserved(r.unobservedKeys);
     warnOptionalFixed(r.optionalFixedKeys, record.round);
+    warnUnchangedFixed(r.unchangedFixedKeys);
+    warnDebtList(r.debtListKeys);
   };
 
   const dry = has('--dry');
   const t = resolveRecordTarget(argv, 'record-review disposition');
   if (t.code !== undefined) return t.code;
   const { slug, MAIN } = t;
+  const trace = { head: t.sha, fileChanged: makeFileChangedReader() };
   const planId = planIdForSlug('record-review disposition', slug);
   if (!planId) return 2;
 
@@ -1115,7 +1206,7 @@ function dispositionMain(argv) {
   }
   let preview;
   try {
-    preview = resolveDispositions(record, items);
+    preview = resolveDispositions(record, items, trace);
   } catch (e) {
     if (e?.code === 'DUPLICATE_FINDING') return usageErr(e.message);
     throw e;
@@ -1161,7 +1252,7 @@ function dispositionMain(argv) {
       planId,
       'review',
       (current) => {
-        const r = resolveDispositions(current, items);
+        const r = resolveDispositions(current, items, trace);
         warnAll(r, current);
         return applyDispositions(current, r.items);
       },

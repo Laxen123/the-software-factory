@@ -321,6 +321,8 @@ export async function evaluate(
         }
         return Boolean(String(id ?? '').trim()) && planIdInTree(listing, id);
       };
+      // Must-fix only, on purpose (plan 5818): a minor finding deferred to a just-filed plan must not
+      // owe a fix note when the plan lookup lags or fails. The land itself stops on a missing plan.
       if (
         recordReadError ||
         !previousRecord?.findings?.some(

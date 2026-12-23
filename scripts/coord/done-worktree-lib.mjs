@@ -1643,7 +1643,12 @@ export function seam(code, reason, payload = {}) {
   return { code, reason, payload };
 }
 
-import { classifyAndBlocks, findingWithCanonicalKey } from './review-markers.mjs';
+import {
+  classifyAndBlocks,
+  findingWithCanonicalKey,
+  isMustFixFinding,
+  pointsAtDebtList,
+} from './review-markers.mjs';
 
 // ── plan 3972: the coordination-only master delta ──────────────────────────────────────
 // Operator ruling 2026-09-12 (paraphrased in the plan body): a branch that merges cleanly must not
@@ -1844,6 +1849,33 @@ export function findingsGate(record, planExists = () => false) {
       malformed: malformed.map((f) => f.malformedIndex),
     },
   );
+}
+
+// plan 8478: the land's one line on must-fix findings closed by hand in the current review record,
+// or null when there are none. Information only: findingsGate alone decides whether a land stops.
+// A finding with no `closure`, or one that describes another answer, was closed by a checkout that
+// did not record it: it is counted, but never as unchanged.
+export function handClosedMustFixLine(record) {
+  const closed = (record?.findings ?? []).filter(isMustFixFinding);
+  const wontfix = closed.filter((f) => f.disposition?.type === 'wontfix');
+  const fixed = closed.filter((f) => f.disposition?.type === 'fixed');
+  const onDebtList = wontfix.filter((f) => pointsAtDebtList(f.disposition)).length;
+  const unchanged = fixed.filter(
+    (f) => f.closure?.answer === 'fixed' && f.closure.fileChanged === false,
+  ).length;
+  const parts = [];
+  if (wontfix.length)
+    parts.push(
+      `${wontfix.length} won't fix` + (onDebtList ? ` (${onDebtList} left on a debt list)` : ''),
+    );
+  if (fixed.length)
+    parts.push(
+      `${fixed.length} marked fixed` +
+        (unchanged ? ` (${unchanged} with its file unchanged since the review)` : ''),
+    );
+  return parts.length
+    ? `findings gate: must-fix findings closed by hand: ${parts.join(', ')}`
+    : null;
 }
 
 // plan 3961 T2.5: the STATUS_FLIP knowledge-of-record land gate (plan 1074/2043/2069) — CLOSED,
