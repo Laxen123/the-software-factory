@@ -100,18 +100,14 @@ export function checkStageFolderInvariant(io) {
   return 0;
 }
 
-// plan 6902: the seedFields lint reads the plan record.
-import { readPlanRecord, SEED_FIELD_NAME_RX } from './plan-record.mjs';
-
 // ── Files-this-plan-changes invariant (plan 4376) ──────────────────────────
-// The drain's overlap-in-flight check reads ONLY a ready/ plan's `## Files this plan changes`
-// list (queue-drain.mjs `buildOverlapContext`), dropping any invalid entry from the surface. A
-// malformed or empty list must therefore not silently shrink the surface, so a `ready/` plan
-// that HAS the section fails this lint on any invalid entry or when the list is present but
-// empty. A MISSING section is deliberately NOT linted: the spec-pass stamp guarantees the list
-// on every newly specced code-change plan (findFileListBlocker, plan-promotable-lib.mjs), and a
-// plan that slips through simply fails open (never deferred), the harmless direction. Validity
-// is plan-file-list.mjs's, the one definition the drain and the stamp share.
+// A ready/ plan's `## Files this plan changes` list is the files a helper may change, the
+// live-check choice and what the review's view of the other open plans sharing a code file reads
+// (epics-view.mjs `--files --plan <id>`); a malformed or empty list silently shrinks all of them.
+// So a `ready/` plan that HAS the section fails this lint on any invalid entry or when the list is
+// present but empty. A MISSING section is deliberately NOT linted: the spec-pass stamp guarantees
+// the list on every newly specced code-change plan (findFileListBlocker, plan-promotable-lib.mjs).
+// Validity is plan-file-list.mjs's, the one definition the view and the stamp share.
 // Pure core over entries = [{ path, content }], same shape as findStageFolderViolations.
 export const FILE_LIST_FOLDER_SCOPE = READY_FOLDER;
 
@@ -131,7 +127,7 @@ export function findFileListViolations(entries) {
     if (list.invalid.length === 0 && list.definite.length === 0) {
       violations.push(
         `  ${name}: \`## Files this plan changes\` is present but lists no file — an empty ` +
-          `list would silently exempt the plan from the overlap-in-flight check.`,
+          `list would hide the plan from the view of plans sharing a code file.`,
       );
     }
   }
@@ -151,68 +147,6 @@ export function checkFileListInvariant(io) {
     violations.forEach((v) => console.error(v));
     console.error('');
     return 1;
-  }
-  return 0;
-}
-
-// ── seedFields warning (plan 6902) ──────────────────────────────────────────
-// A plan's `seedFields:` names the top-level record fields it writes; the drain's overlap check
-// trusts it to free the plan from a shared record file. A name that is not a field name at all, or
-// is neither in the config's seedShardFields table nor a key the record schema source mentions, is
-// almost certainly a typo, and a typo silently frees a plan it should not. WARN only, never block:
-// a wrong list costs what a conflict costs today (the land halts), it cannot put wrong data on
-// master. The record-schema key source is a text probe of shared/src/schemas.ts (`<name>:` or
-// `<name>?:` anywhere), the one cheap source that needs no TypeScript build; a probe that cannot
-// read the file skips that half. Archived plans are history and are not checked.
-export function findSeedFieldsWarnings(entries, { table = null, schemaText = null } = {}) {
-  const inTable = (f) =>
-    Boolean(table) &&
-    (Object.hasOwn(table.bookkeeping ?? {}, f) ||
-      (table.groups ?? []).some((g) => g.fields.includes(f)));
-  const warnings = [];
-  for (const { path, content } of entries) {
-    const rel = path.slice(PLANS_PREFIX.length);
-    if (rel.split('/')[0] === 'archive') continue;
-    const fields = readPlanRecord(content, { basename: rel.split('/').pop() }).seedFields;
-    for (const f of fields ?? []) {
-      let why = null;
-      if (!SEED_FIELD_NAME_RX.test(f)) why = 'is not a field name';
-      else if (
-        !inTable(f) &&
-        schemaText !== null &&
-        !new RegExp(String.raw`\b${f}\??\s*:`).test(schemaText)
-      )
-        why = 'is in neither the seedShardFields table nor the record schema';
-      if (why) warnings.push(`  ${rel.split('/').pop()}: seedFields name "${f}" ${why}.`);
-    }
-  }
-  return warnings;
-}
-
-export function checkSeedFieldsWarnings(io, { schemaText } = {}) {
-  let text = schemaText;
-  if (text === undefined) {
-    try {
-      text = readFileSync(join(REPO_ROOT, 'shared/src/schemas.ts'), 'utf8');
-    } catch {
-      text = null;
-    }
-  }
-  let table = null;
-  try {
-    table = io.config()?.seedShardFields ?? null;
-  } catch {
-    table = null;
-  }
-  const warnings = findSeedFieldsWarnings(trackedPlanEntries(io), { table, schemaText: text });
-  if (warnings.length) {
-    console.error('');
-    console.error(
-      'lint-plan-index: WARN — seedFields names the record schema and the table do not know ' +
-        '(plan 6902; a typo frees a plan from a wait it needs, never blocks):',
-    );
-    warnings.forEach((w) => console.error(w));
-    console.error('');
   }
   return 0;
 }
@@ -358,7 +292,6 @@ export function main({ io = currentPlanIo(REPO_ROOT) } = {}) {
     [checkFileListInvariant, 'a ready/ plan carries a malformed file list'],
     [checkNestingInvariant, 'a plan is filed in an illegal category subfolder'],
     [checkDuplicateIdInvariant, 'two plan files share one id'],
-    [checkSeedFieldsWarnings, 'a plan names a seedFields field nothing knows'], // warns, returns 0
   ];
   for (const [run, what] of checks) {
     const code = run(io);

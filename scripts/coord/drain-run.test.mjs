@@ -1642,22 +1642,6 @@ test('runDrain: phase 2 with --workers 3 drains the whole queue (plan 518 semant
   assert.equal(r.state.plans_completed.length, 3); // serial would have stopped after 'a'
 });
 
-test('runDrain (plan 4340): phase-2 pool queue exhausted by all_overlap_in_flight after a completed plan -> phase2_paused_before_land', async () => {
-  let i = 0;
-  const r = await runDrain({
-    phase: 2,
-    workers: 2,
-    mainDir: NOWHERE,
-    oracle: () => (i++ === 0 ? { next: P('a') } : { reason: 'all_overlap_in_flight' }),
-    claim: () => {},
-    runner: ok(),
-    quarantine: () => {},
-    persist: () => {},
-  });
-  assert.equal(r.state.plans_completed.length, 1);
-  assert.equal(r.reason, 'phase2_paused_before_land');
-});
-
 for (const exhausted of [
   'all_not_cloud_eligible',
   'all_batch_held_none_runnable',

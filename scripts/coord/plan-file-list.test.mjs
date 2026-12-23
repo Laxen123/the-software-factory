@@ -7,7 +7,6 @@ import {
   parseFilesThisPlanChanges,
   FILES_THIS_PLAN_MAY_CHANGE_HEADING,
   FILES_THIS_PLAN_MAY_CHANGE_HEADING_RX,
-  REFRESH_COPIES_ONLY_ANNOTATION,
 } from './plan-file-list.mjs';
 
 test('validateFileListEntry: accepts files (existing or new) and deep folders', () => {
@@ -59,7 +58,6 @@ test('parseFilesThisPlanChanges: absent section', () => {
     invalid: [],
     definite: [],
     possible: [],
-    definiteEntries: [],
   };
   assert.deepEqual(parseFilesThisPlanChanges('# X\n\nprose with `scripts/a.mjs`\n'), empty);
   assert.deepEqual(parseFilesThisPlanChanges(undefined), empty);
@@ -420,7 +418,6 @@ test('8138: the possible heading constant and regex match the exact heading only
   assert.equal(FILES_THIS_PLAN_MAY_CHANGE_HEADING, 'Files this plan may change');
   assert.ok(FILES_THIS_PLAN_MAY_CHANGE_HEADING_RX.test(POS));
   assert.ok(!FILES_THIS_PLAN_MAY_CHANGE_HEADING_RX.test('## Files this plan may change today'));
-  assert.equal(REFRESH_COPIES_ONLY_ANNOTATION, 'refresh-copies only');
 });
 
 test('8138: a definite-only plan keeps its old fields; definite mirrors paths, possible is empty', () => {
@@ -430,10 +427,6 @@ test('8138: a definite-only plan keeps its old fields; definite mirrors paths, p
   assert.deepEqual(r.possible, []);
   assert.equal(r.possiblePresent, false);
   assert.deepEqual(r.invalid, []);
-  assert.deepEqual(r.definiteEntries, [
-    { path: 'scripts/a.mjs', refreshCopiesOnly: false },
-    { path: 'docs/x/y/', refreshCopiesOnly: false },
-  ]);
 });
 
 test('8138: both sections parse separately and paths is the union, definite first', () => {
@@ -564,73 +557,24 @@ test('8138: a section ends at the other kind heading; fenced examples do not cou
   assert.equal(fencedOnly.present, false);
 });
 
-test('8138: refresh-copies only sets refreshCopiesOnly on a definite file or folder entry, exactly', () => {
+// plan 8466: the `refresh-copies only` suffix lost its only reader; an old plan that carries it (or
+// any other text after a path) still reads and is valid, in either section.
+test('8466: text after a path, the retired annotation included, is allowed in both sections', () => {
   const r = parseFilesThisPlanChanges(
     body(
       DEF,
       '- `backend/data/page-sets/SE/item-1.json` refresh-copies only',
-      '- `backend/data/page-sets/SE/` refresh-copies only  ',
-      '- `backend/data/page-sets/NO/item-2.json`',
-      '- `backend/data/page-sets/NO/item-4.json` refresh-copies only, plus more',
-      '- `backend/data/page-sets/SE/item-1.json`',
+      '- `backend/data/page-sets/SE/item-2.json` refresh copies only',
+      POS,
+      '- `backend/data/page-sets/NO/item-9.json` refresh-copies only',
     ),
   );
-  assert.deepEqual(r.definiteEntries, [
-    { path: 'backend/data/page-sets/SE/item-1.json', refreshCopiesOnly: true },
-    { path: 'backend/data/page-sets/SE/', refreshCopiesOnly: true },
-    { path: 'backend/data/page-sets/NO/item-2.json', refreshCopiesOnly: false },
-    { path: 'backend/data/page-sets/NO/item-4.json', refreshCopiesOnly: false },
-    { path: 'backend/data/page-sets/SE/item-1.json', refreshCopiesOnly: false },
-  ]);
-  // entries are not deduplicated, `definite` is
-  assert.equal(new Set(r.definite).size, r.definite.length);
   assert.deepEqual(r.invalid, []);
-});
-
-test('8138: a near-miss spelling of the annotation is invalid, never silently unannotated', () => {
-  const misspelled = [
-    'refresh copies only',
-    'Refresh-copies only',
-    'refresh-copies-only',
-    'refresh-copies only.',
-    'refresh_copies only',
-    ': refresh-copies only',
-  ];
-  const r = parseFilesThisPlanChanges(
-    body(
-      DEF,
-      ...misspelled.map((text, i) => `- \`backend/data/page-sets/SE/item-${i}.json\` ${text}`),
-      '- `backend/data/page-sets/SE/item-90.json` refresh-copies only, plus more',
-      POS,
-      '- `backend/data/page-sets/SE/item-91.json` Refresh copies only',
-    ),
-  );
-  assert.equal(r.invalid.length, misspelled.length + 1);
-  for (const entry of r.invalid) {
-    assert.match(entry.reason, /^annotation-misspelled/);
-    assert.ok(entry.reason.includes('`refresh-copies only`'), entry.reason);
-  }
-  assert.equal(r.invalid.at(-1).section, 'possible');
-  assert.deepEqual(
-    r.definiteEntries.map((e) => e.refreshCopiesOnly),
-    [...misspelled.map(() => false), false],
-  );
-});
-
-test('8138: the annotation in the possible section is invalid, grants nothing, and the path stays', () => {
-  const r = parseFilesThisPlanChanges(
-    body(
-      DEF,
-      '- `scripts/a.mjs`',
-      POS,
-      '- `backend/data/page-sets/SE/item-9.json` refresh-copies only',
-    ),
-  );
-  assert.equal(r.invalid.length, 1);
-  assert.match(r.invalid[0].reason, /^annotation-in-possible-section/);
-  assert.equal(r.invalid[0].section, 'possible');
-  assert.deepEqual(r.possible, ['backend/data/page-sets/SE/item-9.json']);
-  assert.deepEqual(r.definiteEntries, [{ path: 'scripts/a.mjs', refreshCopiesOnly: false }]);
+  assert.deepEqual(r.definite, [
+    'backend/data/page-sets/SE/item-1.json',
+    'backend/data/page-sets/SE/item-2.json',
+  ]);
+  assert.deepEqual(r.possible, ['backend/data/page-sets/NO/item-9.json']);
 });
 
 test('8138: plan 8135 shape, six possible implementation files and two definite tests', () => {
@@ -662,7 +606,5 @@ test('8138: plan 8135 shape, six possible implementation files and two definite 
   assert.deepEqual(r.definite, tests);
   assert.deepEqual(r.possible, six);
   assert.deepEqual(r.paths, [...tests, ...six]);
-  assert.equal(r.definiteEntries.length, 2);
-  assert.ok(r.definiteEntries.every((e) => !e.refreshCopiesOnly));
   assert.deepEqual(r.invalid, []);
 });

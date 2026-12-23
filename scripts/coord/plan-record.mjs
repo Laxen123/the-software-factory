@@ -140,21 +140,6 @@ export function legalParentEpicLines(parentEpic) {
   return [`epic: ${epic}`, ...(stepOk ? [`epicStep: ${parentEpic.epicStep}`] : [])];
 }
 
-// plan 6902: the `seedFields:` key — the top-level record fields a plan will write, e.g.
-// `[prices, fees]`. The drain's overlap-in-flight check reads it to let a plan run beside one that
-// changes other fields of the same record files. Field names are camelCase identifiers, so the
-// list is split WITHOUT lowercasing (parseTokenList lowercases). Brackets and quotes tolerated,
-// order kept, deduped, bad names KEPT (and named in `problems`) so a typo is never silently
-// dropped into "declares nothing".
-export const SEED_FIELD_NAME_RX = /^[A-Za-z_][A-Za-z0-9_]*$/;
-export function seedFieldsTokens(raw) {
-  const tokens = String(raw ?? '')
-    .replace(/[[\]'"]/g, ' ')
-    .split(/[\s,]+/)
-    .filter(Boolean);
-  return [...new Set(tokens)];
-}
-
 // The raw token list of a `cloudExecRubric` value (frontmatter `[6-yes, 5]`, or a CLI
 // `--rubric "#6-yes,5"`): brackets and a leading `#` per token tolerated, order kept, deduped,
 // UNKNOWN TOKENS KEPT. The record reads this form, so a hand-typed `[6-yes, 6-acount]` is never
@@ -242,13 +227,6 @@ export function readPlanRecord(text, { basename = '', statusFolder = null } = {}
       : null,
   );
   lazy(record, 'cloudExecReason', () => readCloudExecFalseReason(body));
-  // plan 6902: null when the key is absent or lists nothing (= "writes every field", today's
-  // behaviour), else the frozen field-name list.
-  lazy(record, 'seedFields', () => {
-    if (!hasFrontmatterKey(body, 'seedFields')) return null;
-    const tokens = seedFieldsTokens(readFrontmatterScalar(body, 'seedFields'));
-    return tokens.length > 0 ? Object.freeze(tokens) : null;
-  });
   lazy(record, 'evidence', () => scalar(body, 'evidence'));
   lazy(record, 'priority', () => scalar(body, 'priority'));
   lazy(record, 'priorityBy', () => scalar(body, 'priorityBy'));
@@ -295,12 +273,6 @@ export function readPlanRecord(text, { basename = '', statusFolder = null } = {}
         problems.push({
           field: 'cloudExecRubric',
           detail: `unknown cloudExecRubric value "${t}" (known: ${VALID_CLOUD_EXEC_RUBRIC.join(', ')})`,
-        });
-    for (const f of record.seedFields ?? [])
-      if (!SEED_FIELD_NAME_RX.test(f))
-        problems.push({
-          field: 'seedFields',
-          detail: `seedFields name "${f}" is not a field name`,
         });
     for (const [field, list] of [
       ['spendClass', VALID_SPEND_CLASSES],

@@ -2,10 +2,15 @@
 // Plan 7197: a three-way merge driver for a JSON store whose entries are keyed, so two branches
 // that each add, change or close a different entry merge without a text conflict.
 //
-// Called by git as `%O %A %B <container> [<idField>]`:
+// Called by git as `%O %A %B <container> [<idField>] [--later <key.field>]`:
 // - `<container>` is the top-level key that holds the entries, or `.` for the whole document.
 // - With `<idField>` the container is a list of objects, each carrying a unique string id in that
 //   field; without it the container is an object map whose values are objects.
+// - `--later <key.field>` (plan 8466), for a timestamp that every write moves: when both sides
+//   carry `<key.field>` as `YYYY-MM-DDTHH:MM:SSZ` text, the later of the two is written into all
+//   three versions before the merge, so the date never conflicts and the rest of `<key>` merges
+//   as it would have. Any other form or a missing value takes the ordinary rule. An unknown or
+//   malformed option conflicts.
 //
 // Rules, per key or id: added on one side is kept; added on both sides with an equal value is one
 // entry; changed (or removed) on one side takes that side; changed differently on both sides, or
@@ -73,7 +78,38 @@ function entriesOf(container, idField) {
   return entries;
 }
 
-function mergeTexts(texts, containerKey, idField) {
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+
+// The arguments after the three paths: up to two positionals and the option.
+function parseSpec(args) {
+  const positional = [];
+  let later;
+  for (let i = 0; i < args.length; i += 1) {
+    if (!args[i].startsWith('--')) {
+      positional.push(args[i]);
+      continue;
+    }
+    const value = args[i] === '--later' && !later ? args[++i] : undefined;
+    const parts = value?.split('.') ?? [];
+    if (parts.length !== 2 || !parts.every(Boolean)) throw new Error('unknown or malformed option');
+    later = parts;
+  }
+  if (positional.length > 2) throw new Error('too many arguments');
+  const [containerKey, idField] = positional;
+  return { containerKey, idField, later };
+}
+
+// The base gets the later date too: written into the sides alone, it would turn a change that
+// only one side made elsewhere in the same key into a change on both.
+function levelDates(docs, [key, field]) {
+  const holder = (value) => (object(value) && object(value[key]) ? value[key] : undefined);
+  const dates = docs.slice(1).map((value) => holder(value)?.[field]);
+  if (!dates.every((date) => typeof date === 'string' && TIMESTAMP.test(date))) return;
+  const later = dates[0] > dates[1] ? dates[0] : dates[1];
+  for (const value of docs) if (holder(value)) holder(value)[field] = later;
+}
+
+function mergeTexts(texts, { containerKey, idField, later }) {
   if (!containerKey) throw new Error('expected a container argument');
   const whole = containerKey === '.';
   const emptyContainer = () => (idField ? [] : {});
@@ -83,6 +119,7 @@ function mergeTexts(texts, containerKey, idField) {
     if (!whole && !object(value)) throw new Error('expected a JSON object');
     return value;
   });
+  if (later) levelDates(docs, later);
   const containers = docs.map((value, index) => {
     if (whole) return value;
     if (Object.hasOwn(value, containerKey)) return value[containerKey];
@@ -133,12 +170,12 @@ function mergeTexts(texts, containerKey, idField) {
 }
 
 function main() {
-  const [basePath, oursPath, theirsPath, containerKey, idField] = process.argv.slice(2);
+  const [basePath, oursPath, theirsPath, ...args] = process.argv.slice(2);
   const { bytes, errors } = readInputs([basePath, oursPath, theirsPath]);
   try {
     if (errors.length) throw errors[0];
     const texts = bytes.map((buffer) => decodeStrict(buffer));
-    const output = mergeTexts(texts, containerKey, idField);
+    const output = mergeTexts(texts, parseSpec(args));
     if (output !== texts[1]) writeFileSync(oursPath, output);
   } catch (error) {
     console.error(`keyed-json-merge-driver: ${error?.message ?? error}`);

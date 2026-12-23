@@ -296,6 +296,128 @@ test('a changed _comment on one side wins; a different change on both sides conf
   conflict(resolve(base, causes({ x: cause('x') }, 'one'), causes({ x: cause('x') }, 'two'), MAP));
 });
 
+// Plan 8466: the shared lists, with the later date of `_meta.updatedAt` kept.
+const HOSTS = ['hosts', '--later', '_meta.updatedAt'];
+const T0 = '2026-12-01T10:00:00Z';
+const T1 = '2026-12-02T09:00:00Z';
+const T2 = '2026-12-03T08:00:00Z';
+const hosts = (map, updatedAt = T0, extra = {}) =>
+  doc({ _meta: { updatedAt, ...extra }, hosts: map });
+const ruling = (verdict) => ({ verdict });
+
+test('--later: different hosts join and two different dates keep the later one', () => {
+  const base = hosts({ 'a.example': ruling('keep') });
+  const ours = hosts({ 'a.example': ruling('keep'), 'b.example': ruling('keep') }, T2);
+  const theirs = hosts({ 'a.example': ruling('keep'), 'c.example': ruling('drop') }, T1);
+  const merged = JSON.parse(clean(base, ours, theirs, HOSTS));
+  assert.equal(merged._meta.updatedAt, T2);
+  assert.deepEqual(Object.keys(merged.hosts), ['a.example', 'b.example', 'c.example']);
+});
+
+test('--later: the same host ruled differently conflicts', () => {
+  const base = hosts({ 'a.example': ruling('keep') });
+  const ours = hosts({ 'a.example': ruling('drop') }, T1);
+  const theirs = hosts({ 'a.example': ruling('hold') }, T2);
+  const result = resolve(base, ours, theirs, HOSTS);
+  conflict(result);
+  assert.match(result.stderr, /entry a\.example changed differently/);
+  assert.equal(result.text, `<<<<<<< ours\n${ours}=======\n${theirs}>>>>>>> theirs\n`);
+});
+
+test('--later: a date moved on one side only never loses the other change to that key', () => {
+  const base = hosts({}, T0);
+  // One side moved the date and changed the rest of `_meta`; the other left it alone.
+  const changed = hosts({}, T1, { note: 'x' });
+  assert.deepEqual(JSON.parse(clean(base, changed, base, HOSTS))._meta, {
+    updatedAt: T1,
+    note: 'x',
+  });
+  // The rest changed on one side, only the date on the other: both are kept.
+  const noted = hosts({}, T1, { note: 'x' });
+  const merged = JSON.parse(clean(base, noted, hosts({}, T2), HOSTS));
+  assert.deepEqual(merged._meta, { updatedAt: T2, note: 'x' });
+  // A side that carries an earlier date than the base never wins over the later side.
+  assert.equal(
+    JSON.parse(clean(hosts({}, T2), hosts({}, T1), hosts({}, T2), HOSTS))._meta.updatedAt,
+    T2,
+  );
+});
+
+test('--later: the rest of the key still conflicts when both sides changed it', () => {
+  const base = hosts({}, T0, { note: 'old' });
+  conflict(
+    resolve(base, hosts({}, T1, { note: 'ours' }), hosts({}, T2, { note: 'theirs' }), HOSTS),
+  );
+});
+
+test('--later: both sides adding the key keeps the later date', () => {
+  const base = doc({ hosts: {} });
+  const merged = JSON.parse(clean(base, hosts({}, T1), hosts({}, T2), HOSTS));
+  assert.equal(merged._meta.updatedAt, T2);
+});
+
+test('--later: a date in another form, a missing date or a non-object parent conflicts', () => {
+  const base = hosts({}, T0);
+  for (const other of ['2026-12-03', '2026-12-03T08:00:00+00:00', '2026-12-03T08:00:00.000Z', 7])
+    conflict(resolve(base, hosts({}, T1), hosts({}, other), HOSTS));
+  conflict(resolve(base, hosts({}, T1), doc({ _meta: {}, hosts: {} }), HOSTS));
+  conflict(resolve(base, hosts({}, T1), doc({ _meta: 'text', hosts: {} }), HOSTS));
+  // Without the option two different dates conflict as before.
+  conflict(resolve(base, hosts({}, T1), hosts({}, T2), ['hosts']));
+});
+
+test('an unknown or malformed option conflicts and is never ignored', () => {
+  const base = hosts({ 'a.example': ruling('keep') });
+  const ours = hosts({ 'a.example': ruling('keep'), 'b.example': ruling('keep') });
+  for (const extra of [
+    ['--newer', '_meta.updatedAt'],
+    ['--later'],
+    ['--later', 'updatedAt'],
+    ['--later', '_meta.'],
+    ['--later', 'a.b.c'],
+    ['--later=_meta.updatedAt'],
+    ['--later', '_meta.updatedAt', '--later', '_meta.updatedAt'],
+    ['id', 'surplus'],
+  ]) {
+    const result = resolve(base, ours, base, ['hosts', ...extra]);
+    assert.equal(result.status, 1, extra.join(' '));
+    assert.match(result.text, /^<<<<<<< ours$/m);
+  }
+});
+
+// Plan 8466: a `rows id` list and a whole-document map, two branches each changing another entry.
+const registry = (rows) => doc({ _comment: 'ends', rows });
+const end = (id, note = 'old') => ({ id, note });
+
+test('a `rows id` list joins two changed rows in their old order, and one row changed twice conflicts', () => {
+  const rows = [end('gamma'), end('alpha'), end('beta')];
+  const base = registry(rows);
+  const ours = registry([end('gamma'), end('alpha', 'ours'), end('beta')]);
+  const theirs = registry([end('gamma'), end('alpha'), end('beta', 'theirs')]);
+  const merged = JSON.parse(clean(base, ours, theirs, ['rows', 'id']));
+  assert.deepEqual(merged.rows, [end('gamma'), end('alpha', 'ours'), end('beta', 'theirs')]);
+  conflict(
+    resolve(base, ours, registry([end('gamma'), end('alpha', 'theirs'), end('beta')]), [
+      'rows',
+      'id',
+    ]),
+  );
+});
+
+test('a `.` map joins two changed entries in their old order, and one entry changed twice conflicts', () => {
+  const map = (changes = {}) =>
+    doc({ 'item-9': { site: 'a' }, 'item-1': { site: 'b' }, 'item-5': { site: 'c' }, ...changes });
+  const ours = map({ 'item-1': { site: 'ours' } });
+  const theirs = map({ 'item-5': { site: 'theirs' } });
+  const merged = JSON.parse(clean(map(), ours, theirs, ['.']));
+  assert.deepEqual(Object.entries(merged), [
+    ['item-9', { site: 'a' }],
+    ['item-1', { site: 'ours' }],
+    ['item-5', { site: 'theirs' }],
+  ]);
+  conflict(resolve(map(), ours, map({ 'item-1': { site: 'theirs' } }), ['.']));
+});
+
 test('a real git merge through both registered drivers completes with no conflict', () => {
   const root = mkdtempSync(join(tmpdir(), 'keyed-json-merge-'));
   const git = gitIn(root);

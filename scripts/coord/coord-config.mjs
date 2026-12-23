@@ -179,19 +179,18 @@ const DEFAULT_LAND = Object.freeze({
     'docs/PLANS-INDEX.md',
   ]),
   // overlapIgnorePaths[] (plan 4376): paths (a trailing `/` = directory prefix; `**/<basename>` =
-  // every file with that exact basename at any depth, plan 4454) the drain's
-  // overlap-in-flight claim filter never counts as shared, ON TOP of coordinationOnlyPathPrefixes.
-  // A SEPARATE key on purpose: coordinationOnlyPathPrefixes also feeds the landing-queue overtake
-  // probe and the master-delta skip, and ignored-for-overlap documentation (vetapp: docs/ and wiki/;
-  // two plans editing the same doc is no reason to run them one after the other) is not a
-  // coordination file. CORE default EMPTY.
+  // every file with that exact basename at any depth, plan 4454) that are never read as a shared
+  // code file, ON TOP of coordinationOnlyPathPrefixes: the review's view of the other open plans
+  // and the list of files another land changed beside a branch leave them out
+  // (shared-code-files.mjs, plan 8466). A SEPARATE key on purpose: coordinationOnlyPathPrefixes
+  // also feeds the landing-queue overtake probe and the master-delta skip, and left-out
+  // documentation (vetapp: docs/ and wiki/) is not a coordination file. CORE default EMPTY.
   overlapIgnorePaths: Object.freeze([]),
   // overlapDataRoots[] (plan 8138): repo-relative directory prefixes (each ends in `/`) whose files
-  // the drain's overlap explanation counts as `data` rather than `code`, ON TOP of the seed,
-  // derived and job-output paths. Explanation only: it never changes which plans are blocked.
-  // CORE default EMPTY.
+  // shared-code-files.mjs counts as data rather than code, ON TOP of the seed, derived and
+  // job-output paths (plan 8466). No plan is held back by either class. CORE default EMPTY.
   overlapDataRoots: Object.freeze([]),
-  // copyRefresh (plan 8138): null = no copy-refresh merge driver and no overlap exemption. Shape
+  // copyRefresh (plan 8138): null = no copy-refresh merge driver. Shape
   // { driver, pathPattern, identity: { country, id }, rows, rowKey, evidence: [a, b] }
   // is validated by normalizeCopyRefresh below; the project's nouns live only in its config.
   copyRefresh: null,
@@ -895,12 +894,11 @@ function normalizeOperatorLaneJudge(value) {
 }
 
 // plan 6902: seedShardFields — the ONE table both the land's field-by-field merge of a record
-// shard (scripts/project/seed-shard-merge.mjs) and the drain's overlap-in-flight field rule read.
+// shard (scripts/project/seed-shard-merge.mjs) reads.
 // `bookkeeping` names fields many writers touch, merged INSIDE the value (never a conflict on their
 // own account); `groups` names fields tied to each other (derived, kept in step by a writer or a
 // schema rule), judged as one unit. A field in neither is an independent fact. CORE default null =
-// "no field-aware merge": the recovery returns null and the overlap rule counts every shared shard,
-// i.e. today's behaviour. Loud-fail on a malformed table, same posture as seedShardDir: a silently
+// "no field-aware merge": the recovery returns null. Loud-fail on a malformed table, same posture as seedShardDir: a silently
 // mis-read table would merge facts that are tied.
 export const SEED_SHARD_BOOKKEEPING_MERGES = Object.freeze(['entries', 'subkeys', 'latest']);
 const SEED_FIELD_RX = /^[A-Za-z_][A-Za-z0-9_]*$/;

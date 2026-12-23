@@ -34,6 +34,8 @@ function planBody({
   blockedBy,
   legacyNote,
   files,
+  mayChange,
+  note,
 }) {
   const fm = ['---', `summary: ${title}`];
   if (epic !== undefined) fm.push(`epic: ${epic}`);
@@ -45,7 +47,10 @@ function planBody({
   if (blockedBy) fm.push(`**Blocked-by:** ${blockedBy}`, '');
   // Keep the retired heading as fixture data.
   if (legacyNote) fm.push("## For the epic's " + 'orchestrator', '', legacyNote, '');
+  if (note) fm.push(note, '');
   if (files) fm.push('## Files this plan changes', '', ...files.map((f) => `- \`${f}\``), '');
+  if (mayChange)
+    fm.push('## Files this plan may change', '', ...mayChange.map((f) => `- \`${f}\``), '');
   return `${fm.join('\n')}\n`;
 }
 
@@ -766,5 +771,151 @@ test('on a fixture with a real plans ref the view reads the plans ref and the ep
     assert.equal(json.epics[0].counts.building, 1);
   } finally {
     repo.cleanup();
+  }
+});
+
+// --- one plan against the others (--files --plan, plan 8466) ------------------------------------
+
+const PLAN_CONFIG = {
+  seedShardDir: 'data/records',
+  shardIdPattern: 'r/(r-\\d+)\\.json',
+  land: { overlapIgnorePaths: ['ignored/', 'docs/'], overlapDataRoots: ['data/'] },
+};
+
+function fixtureOnePlan() {
+  const files = [
+    plan('ready', 7001, {
+      files: [
+        'lib/a.mjs',
+        'lib/deep/er/',
+        'docs/x.md',
+        'ignored/y.txt',
+        'data/records/r/r-1.json',
+        'data/records/r/r-1.sidecar',
+        'data/other/z.json',
+        'data/sets/uk/',
+      ],
+      mayChange: ['lib/maybe.mjs'],
+    }),
+    plan('in-progress', 7002, { files: ['lib/a.mjs'] }),
+    plan('ready', 7003, { files: ['lib/unrelated.mjs'], note: 'Reads `lib/a.mjs` first.' }),
+    plan('ready', 7004, { files: ['docs/x.md', 'ignored/y.txt'] }),
+    plan('waiting-blocked', 7005, {
+      files: [
+        'data/records/r/r-1.json',
+        'data/records/r/r-1.sidecar',
+        'data/other/z.json',
+        'data/sets/uk/',
+      ],
+    }),
+    plan('ready', 7006, {}),
+    plan('parked', 7007, { files: ['lib/deep/er/inside.mjs'] }),
+    plan('ready', 7008, { files: ['lib/own.mjs'], mayChange: ['lib/a.mjs'] }),
+    plan('ready', 7009, { files: ['lib/maybe.mjs'] }),
+    plan('archive', 7010, { files: ['lib/a.mjs'], status: SHIPPED }),
+  ];
+  return makeRepo({ config: PLAN_CONFIG, files });
+}
+
+// The lines from one heading to the next blank line.
+function sectionOf(out, heading) {
+  const lines = out.split('\n');
+  const at = lines.findIndex((l) => l.startsWith(heading));
+  assert.ok(at >= 0, `no "${heading}" in:\n${out}`);
+  const end = lines.indexOf('', at);
+  return lines.slice(at, end < 0 ? lines.length : end).join('\n');
+}
+
+test('--files --plan: lists the plans sharing a code file, not a mention, docs or an ignored path', () => {
+  const repo = fixtureOnePlan();
+  const r = run(repo, ['--files', '--plan', '7001']);
+  assert.equal(r.code, 0, r.err);
+  const code = sectionOf(r.out, 'SAME CODE FILES');
+  assert.match(code, /^SAME CODE FILES \(2\)/);
+  assert.match(code, /^ {2}7002 Fixture-task-7002 \| building\n {4}lib\/a\.mjs$/m);
+  assert.match(code, /^ {2}7007 Fixture-task-7007 \| parked\n {4}lib\/deep\/er\/inside\.mjs$/m);
+  assert.doesNotMatch(r.out, /7003|7004|7010|docs\/|ignored\//);
+  const maybe = sectionOf(r.out, 'ONLY THROUGH A "MAY CHANGE" LIST');
+  assert.match(maybe, /7008 Fixture-task-7008 \| ready\n {4}lib\/a\.mjs \(may change\)/);
+  assert.match(maybe, /7009 Fixture-task-7009 \| ready\n {4}lib\/maybe\.mjs \(may change\)/);
+});
+
+test('--files --plan: shared data prints as folder counts, never single files', () => {
+  const repo = fixtureOnePlan();
+  const r = run(repo, ['--files', '--plan', '7001']);
+  const data = sectionOf(r.out, 'SHARED DATA');
+  assert.match(data, /7005 Fixture-task-7005 \| waiting in waiting-blocked/);
+  assert.match(data, /^ {4}data\/records\/r\/: 2 files$/m);
+  assert.match(data, /^ {4}data\/other\/: 1 file$/m);
+  assert.match(data, /^ {4}data\/sets\/uk\/: the folder itself is listed by both$/m);
+  assert.doesNotMatch(r.out, /r-1|z\.json/);
+});
+
+test('--files --plan: says how many plans have no file list, and when there is nothing', () => {
+  const repo = fixtureOnePlan();
+  const r = run(repo, ['--files', '--plan', '7001']);
+  assert.match(r.out, /^Open plans with no file list or no readable entry: 1 of 9 \(7006\)$/m);
+  const none = run(repo, ['--files', '--plan', '7003']);
+  assert.match(none.out, /No other open plan shares a code file with it\./);
+  assert.match(none.out, /No shared data\./);
+  const bare = run(repo, ['--files', '--plan', '7006']);
+  assert.equal(bare.code, 0, bare.err);
+  assert.match(bare.out, /7006 has no file list or no readable entry/);
+  assert.doesNotMatch(bare.out, /No other open plan shares/);
+});
+
+test('--files --plan: a comma list and a basename; --json carries the same data', () => {
+  const repo = fixtureOnePlan();
+  const many = run(repo, ['--files', '--plan', '7001,7003']);
+  assert.equal(many.code, 0, many.err);
+  assert.match(many.out, /^PLAN 7001 /m);
+  assert.match(many.out, /^PLAN 7003 /m);
+  assert.equal(many.out.match(/Open plans with no file list/g).length, 1);
+  const one = runJson(repo, ['--files', '--plan', '7001-Fixture-task-7001.md']);
+  assert.equal(one.plan.id, '7001');
+  assert.ok(one.masterSha && one.plansSha);
+  assert.deepEqual(
+    one.sharedCode.map((p) => [p.id, p.possibleOnly]),
+    [
+      ['7002', false],
+      ['7007', false],
+      ['7008', true],
+      ['7009', true],
+    ],
+  );
+  assert.deepEqual(one.sharedData[0].folders[0], {
+    folder: 'data/other/',
+    class: 'data',
+    files: 1,
+    possibleFiles: 0,
+    folderEntry: false,
+  });
+  assert.deepEqual(one.noList, { count: 1, planIds: ['7006'] });
+  const two = runJson(repo, ['--files', '--plan', '7001,7003']);
+  assert.deepEqual(
+    two.plans.map((p) => p.plan.id),
+    ['7001', '7003'],
+  );
+});
+
+test('--files --plan: usage errors and an id that is not an open plan exit 2', () => {
+  const repo = fixtureOnePlan();
+  for (const argv of [
+    ['--plan', '7001'],
+    ['--files', '--plan'],
+    ['--files', '--plan', '--json'],
+    ['--files', '--plan', 'abc'],
+    ['--files', '--plan', '7001,'],
+    ['--files', '--plan', '7001', '--plan', '7002'],
+  ]) {
+    const r = run(repo, argv);
+    assert.equal(r.code, 2, argv.join(' '));
+    assert.match(r.err, /usage: epics-view/);
+  }
+  for (const argv of ['7010', '9999', '7001,9999', '7001-Other.md']) {
+    const r = run(repo, ['--files', '--plan', argv]);
+    assert.equal(r.code, 2, argv);
+    assert.match(r.err, /not an open plan/);
+    assert.equal(r.out, '');
   }
 });

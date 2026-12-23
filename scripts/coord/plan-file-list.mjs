@@ -2,8 +2,8 @@
 // `## Files this plan changes` list.
 //
 // WHY ONE MODULE. Three consumers must agree on what a valid entry is, or a plan can pass one
-// gate and be silently mis-read by another: the drain's overlap-in-flight check
-// (queue-drain.mjs `buildOverlapContext`), the spec-pass stamp blocker
+// gate and be silently mis-read by another: the review's view of the other open plans that share a
+// code file (epics-view.mjs `--files --plan <id>`), the spec-pass stamp blocker
 // (plan-promotable-lib.mjs `findFileListBlocker`), and the pre-push lint
 // (lint-plan-index.mjs `findFileListViolations`).
 //
@@ -17,7 +17,7 @@
 //   - `scripts/coord/queue-drain.mjs`            (a file, existing or to-be-created)
 //   - `docs/runbooks/cloud-routines/`        (a folder: trailing `/`, >= 3 path segments)
 //
-// ONE symmetric rule set (a dropped real entry under-counts the drain; a prose line wrongly
+// ONE symmetric rule set (a dropped real entry under-counts that view; a prose line wrongly
 // flagged blocks stamping and breaks the lint -- both are bad, so the rules are simple):
 //   R1 Section: from the heading to the next level-1/2 heading (or EOF), fence-aware. A deeper
 //      heading inside it does NOT end it: it is `invalid` (sub-heading-inside-list) and the
@@ -39,10 +39,8 @@
 // the SAME section scanner. Definite coverage wins: a possible path equal to, or under a definite
 // folder of, a definite entry is dropped from `possible`. `paths` stays the union (definite then
 // possible) so dispatch, cloud checks and acceptance keep counting every path. Using the possible
-// section without a nonempty definite section is `invalid` (possible-without-definite). The
-// suffix `refresh-copies only` after a definite bullet's first backtick sets refreshCopiesOnly;
-// on a possible bullet it is `invalid` and grants nothing. This parser never knows which paths
-// are page sets.
+// section without a nonempty definite section is `invalid` (possible-without-definite). Text after
+// a path is allowed (plan 8466), so a plan carrying a retired annotation still reads.
 
 import { HEADING_LEVEL_RX } from './build-index-lib.mjs';
 
@@ -53,12 +51,6 @@ export const FILES_THIS_PLAN_CHANGES_HEADING_RX = /^##[ \t]+Files this plan chan
 export const FILES_THIS_PLAN_MAY_CHANGE_HEADING = 'Files this plan may change';
 export const FILES_THIS_PLAN_MAY_CHANGE_HEADING_RX =
   /^##[ \t]+Files this plan may change[ \t\r]*$/i;
-// The one annotation a definite bullet may carry after its closing backtick (plan 8138).
-export const REFRESH_COPIES_ONLY_ANNOTATION = 'refresh-copies only';
-
-// Lowercase with every non-alphanumeric dropped: the shape a near-miss annotation spelling shares.
-const squashAnnotation = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
-
 const MIN_FOLDER_SEGMENTS = 3;
 const FORBIDDEN_CHARS_RX = /[*?{}]/;
 const LEVEL_1_2_HEADING_RX = /^#{1,2}(?:[ \t]|$)/;
@@ -97,10 +89,9 @@ export function validateFileListEntry(entry) {
 }
 
 // One scan of a body for ONE section kind. `headingRx` picks the section; `section` labels invalid
-// entries from the possible section. Returns { sections, paths, entries, invalid }.
+// entries from the possible section. Returns { sections, paths, invalid }.
 function scanSection(body, headingRx, { possible = false } = {}) {
   const lines = String(body ?? '').split('\n');
-  const entries = []; // one per valid bullet's first path (not deduplicated)
   const tag = (inv) => (possible ? { ...inv, section: 'possible' } : inv);
   const paths = [];
   const seen = new Set();
@@ -166,28 +157,6 @@ function scanSection(body, headingRx, { possible = false } = {}) {
       continue;
     }
     const first = m[1];
-    const trailing = line.slice(m[0].length).trim();
-    const annotated = trailing === REFRESH_COPIES_ONLY_ANNOTATION;
-    if (
-      !annotated &&
-      squashAnnotation(trailing) === squashAnnotation(REFRESH_COPIES_ONLY_ANNOTATION)
-    ) {
-      invalid.push(
-        tag({
-          line: line.trim(),
-          reason: `annotation-misspelled (the text after the path reads as the annotation but is not exactly \`${REFRESH_COPIES_ONLY_ANNOTATION}\`; write it exactly or remove it)`,
-        }),
-      );
-    }
-    if (annotated && possible) {
-      invalid.push(
-        tag({
-          line: line.trim(),
-          reason: `annotation-in-possible-section (\`${REFRESH_COPIES_ONLY_ANNOTATION}\` is only valid on a definite entry and grants nothing here)`,
-        }),
-      );
-    }
-    entries.push({ path: first, refreshCopiesOnly: annotated && !possible });
     const extraPaths = new Set();
     for (const [, entry] of line.slice(m[0].length).matchAll(/`([^`]*)`/g)) {
       if (
@@ -229,15 +198,14 @@ function scanSection(body, headingRx, { possible = false } = {}) {
       );
     }
   }
-  return { sections, paths, entries, invalid };
+  return { sections, paths, invalid };
 }
 
 /**
  * Parse a plan body's `## Files this plan changes` (definite) and optional
  * `## Files this plan may change` (possible) sections.
  *
- * Returns `{ present, paths, invalid, definitePresent, possiblePresent, definite, possible,
- * definiteEntries }`:
+ * Returns `{ present, paths, invalid, definitePresent, possiblePresent, definite, possible }`:
  *   - `present`: either heading exists (fence-aware), even when its list is empty;
  *   - `paths`: the deduplicated union of `definite` then `possible` (every path anyone may touch);
  *   - `invalid`: `[{ line, reason }]` for each malformed bullet, including bullets with several
@@ -245,12 +213,10 @@ function scanSection(body, headingRx, { possible = false } = {}) {
  *     (`not-a-top-level-bullet`), each deeper heading inside a section
  *     (`sub-heading-inside-list`), and a second or later section heading (`duplicate-section`).
  *     Entries from the possible section carry `section: 'possible'`. Plan 8138 adds
- *     `possible-without-definite` and `annotation-in-possible-section`;
+ *     `possible-without-definite`;
  *   - `definite`: valid definite declarations and recovered paths, in order, deduplicated;
  *   - `possible`: the same for the possible section, minus every path covered by a definite
- *     entry (exact match or a definite folder prefix);
- *   - `definiteEntries`: `[{ path, refreshCopiesOnly }]`, ONE per valid definite bullet's first
- *     path, NOT deduplicated, so a consumer can require every covering declaration to agree.
+ *     entry (exact match or a definite folder prefix).
  * A section runs from its heading to the NEXT level-1/2 heading, or EOF; fenced blocks are
  * skipped. Prose lines are ignored (see R1-R7 in the header). An absent body / section yields
  * `{ present: false, paths: [], invalid: [], ... }`. Pure.
@@ -281,6 +247,5 @@ export function parseFilesThisPlanChanges(body) {
     invalid,
     definite: def.paths,
     possible,
-    definiteEntries: def.entries,
   };
 }

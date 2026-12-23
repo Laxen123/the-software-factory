@@ -197,14 +197,16 @@ function findVerdictSectionBlocker(basename, content, { specReview } = {}) {
 
 /**
  * The plan 4376 blocker: a `spendClass: code-change` plan must carry ONE explicit
- * `## Files this plan changes` list, because the drain's overlap-in-flight check reads only
- * that list (queue-drain.mjs `buildOverlapContext`). Refuses when the section is absent, has no
- * valid bullet, or carries an invalid entry (each offending line named).
+ * `## Files this plan changes` list: it is the files a helper may change, the live-check choice and
+ * what the review's view of the other open plans sharing a code file reads
+ * (`node scripts/epics-view.mjs --files --plan <id>`, plan 8466). dangling-ok: the epic view command is a project script
+ * Refuses when the section is
+ * absent, has no valid bullet, or carries an invalid entry (each offending line named).
  *
  * Skipped for `--spec-review exempt-mechanical` (no judgment pass, so no list; same carve-out as
  * the verdict blocker). Any other spend class (or none) may omit the section, but a section that
  * IS present is still validated. Parsing and validity live in plan-file-list.mjs, the ONE
- * definition shared with the drain and the lint.
+ * definition shared with that view and the lint.
  */
 function findFileListBlocker(basename, content, { specReview } = {}) {
   if (specReview === 'exempt-mechanical') return null;
@@ -220,7 +222,9 @@ function findFileListBlocker(basename, content, { specReview } = {}) {
       kind: 'files-list-missing',
       detail:
         `${basename}: a \`spendClass: code-change\` plan has no \`## Files this plan changes\` ` +
-        `section. The overlap-in-flight check reads only that list. ${fix}`,
+        `section. That list is the files a helper may change, the live-check choice and what the ` +
+        `review's view of the other open plans sharing a code file reads ` +
+        `(node scripts/epics-view.mjs --files --plan <id>). ${fix}`, // dangling-ok: a project script
     };
   }
   if (list.invalid.length > 0) {

@@ -46,7 +46,7 @@ Other sessions unable to dispatch Opus xhigh take one stub inline under their ru
 ## SCOPE - DO NOT EXCEED
 1. Goal: run spec-pass steps 1 to 4 (coord/skills/spec-pass/SKILL.md) on plan <id>, and on no other plan.
 2. You may write: plan <id>'s body, only through `node scripts/edit-plan.mjs <id> --body <file> --base-sha <sha>`.
-   The frontmatter keys you may write inside it: `summary`, `spendClass`, `loop`, `epic`, `epicStep`, `liveData`, `runRecords`, `seedFields`.
+   The frontmatter keys you may write inside it: `summary`, `spendClass`, `loop`, `epic`, `epicStep`, `liveData`, `runRecords`.
    Keep `summary` true to the body you write: what the plan does, never what it waits on.
    Leave `evidence` as it is: propose a new class in your return, and the main session stamps it.
 3. You must not: stamp (no stamp-exec-model, stamp-cloud-exec or stamp-evidence), move any plan, touch the lock,

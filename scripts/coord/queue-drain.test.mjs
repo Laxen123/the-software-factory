@@ -195,7 +195,7 @@ test('local direct CLI reports the oracle failure prefix exactly once', () => {
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -227,18 +227,12 @@ import {
   branchProgressedSince,
   reapRowIfStale,
   reapStaleLandingRows,
-  buildOverlapContext,
-  overlapSeedConfig,
-  overlapIgnorePrefixes,
   boardViews,
-  overlapBlockerLine,
 } from './queue-drain.mjs';
 import { CLOUD_ENV_TIERS } from './cloud-env-rungs.mjs';
-import { buildBoard, renderReadyBoard } from './ready-board.mjs';
 // plan 4551: the claude lane's dispatch rule — the meta() fixture simulates parseDrainMeta's
 // output, so it carries the same verdict parseDrainMeta computes from the body.
 import { claudeLaneDispatch } from './claude-lane-dispatch.mjs';
-import { parseFilesThisPlanChanges } from './plan-file-list.mjs';
 import { canonicalPlanId } from './batch-paths.mjs';
 import { formatLandingHeldLine, parseLandingHeldLine } from './board-lib.mjs';
 import { readSeedMarker, MUTATION_BANNER_LABEL, ARCHIVE_FOLDER } from './build-index-lib.mjs';
@@ -261,7 +255,6 @@ import { VALID_CLOUD_REPOS } from './cloud-repos-lib.mjs';
 import { updatePlanStoreManifest } from './plan-store-ref.mjs'; // front-door-ok: plan 5518 prescribes flipping the retired-view manifest in fixtures.
 import { makeIsolatedRepo, seedPlanStore } from '../test-helpers/isolated-plan-repo.mjs';
 import { PLANS_REF } from './coord-refs.mjs';
-import { DEAD_SEED_MIN_AGE_MS } from './coord-git.mjs';
 // plan 3748: proves the split-banner gate behaviour THROUGH the existing,
 // byte-identical shouldPauseForCost — no second gate, no drain-run.mjs edit.
 import { shouldPauseForCost } from './drain-run.mjs';
@@ -5347,7 +5340,6 @@ test('planIdsFromRemoteHeads: extracts ids from BOTH execution-branch shapes, ig
       sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
       fresh: false,
       livenessUnknown: false,
-      gateBlocked: false,
       status: null,
     },
   ]);
@@ -5357,7 +5349,6 @@ test('planIdsFromRemoteHeads: extracts ids from BOTH execution-branch shapes, ig
       sha: 'cccccccccccccccccccccccccccccccccccccccc',
       fresh: false,
       livenessUnknown: false,
-      gateBlocked: false,
       status: null,
     },
   ]);
@@ -5409,8 +5400,8 @@ test('parseExecutionHeads: keeps shas, de-dupes branch names, and ignores junk',
 
 test('collapseSameShaBranches: a same-sha PAIR collapses to the worktree- name, the other as duplicate', () => {
   const list = [
-    { name: 'claude/drain-3652-X', sha: 'abc123', fresh: false, gateBlocked: false, status: null },
-    { name: 'worktree-3652-X', sha: 'abc123', fresh: false, gateBlocked: false, status: null },
+    { name: 'claude/drain-3652-X', sha: 'abc123', fresh: false, status: null },
+    { name: 'worktree-3652-X', sha: 'abc123', fresh: false, status: null },
   ];
   const { branches, duplicates } = collapseSameShaBranches(list);
   assert.deepEqual(branches, [list[1]], 'worktree- wins over claude/drain- among equal shas');
@@ -5440,8 +5431,8 @@ test('collapseSameShaBranches: DIFFERENT shas are left UNCHANGED, no duplicates'
 
 test("collapseSameShaBranches: a MISSING sha on ANY entry never collapses (today's behaviour, byte-for-byte)", () => {
   const list = [
-    { name: 'claude/drain-3073-X', fresh: false, gateBlocked: false, status: null },
-    { name: 'worktree-3073-X', fresh: false, gateBlocked: false, status: null },
+    { name: 'claude/drain-3073-X', fresh: false, status: null },
+    { name: 'worktree-3073-X', fresh: false, status: null },
   ];
   const r = collapseSameShaBranches(list);
   assert.deepEqual(r, { branches: list, duplicates: [] });
@@ -5489,10 +5480,9 @@ test('selectEligible (plan 3767, 5741 S26): a FRESH same-sha pair is never colla
           sha: 'abc123',
           fresh: true,
           livenessUnknown: false,
-          gateBlocked: false,
           status: null,
         },
-        { name: 'worktree-3652-X', sha: 'abc123', fresh: true, gateBlocked: false, status: null },
+        { name: 'worktree-3652-X', sha: 'abc123', fresh: true, status: null },
       ],
     ],
   ]);
@@ -5529,7 +5519,6 @@ test('planIdsFromRemoteHeads: equals a hand fold of parseExecutionHeads on mixed
       sha,
       fresh: false,
       livenessUnknown: false,
-      gateBlocked: false,
       status: null,
     };
     if (branches) branches.push(head);
@@ -5629,7 +5618,6 @@ test('originExecutedPlanIds (plan 2863): reads origin ONCE and parses the id-set
       sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       fresh: false,
       livenessUnknown: false,
-      gateBlocked: false,
       status: null,
     },
   ]);
@@ -5737,7 +5725,6 @@ test('originExecutedPlanIds: the default dead-seed verdict receives the injected
       sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       fresh: false,
       livenessUnknown: false,
-      gateBlocked: false,
       status: null,
     },
   ]);
@@ -5850,7 +5837,6 @@ for (const reason of ['carries-work', 'fresh', 'age-unknown', 'git-error']) {
         // plan 3767 r2: the "could not tell" axis, orthogonal to hands-off — `git-error` is
         // the one reason here that means the probe failed rather than that the head is done.
         livenessUnknown: UNKNOWN_LIVENESS_VERDICT_REASONS.has(reason),
-        gateBlocked: false,
         status: null,
       },
     ]);
@@ -5912,7 +5898,6 @@ test('originExecutedPlanIds + selectEligible: dead+real adopts the real branch w
       sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
       fresh: false,
       livenessUnknown: false,
-      gateBlocked: false,
       status: null,
     },
   ]);
@@ -6024,7 +6009,6 @@ test('planIdsFromRemoteHeads (plan 3111): TWO branches for one id are both carri
       sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       fresh: false,
       livenessUnknown: false,
-      gateBlocked: false,
       status: null,
     },
     {
@@ -6032,7 +6016,6 @@ test('planIdsFromRemoteHeads (plan 3111): TWO branches for one id are both carri
       sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
       fresh: false,
       livenessUnknown: false,
-      gateBlocked: false,
       status: null,
     },
   ]);
@@ -6049,7 +6032,6 @@ test('planIdsFromRemoteHeads (plan 3111): a repeated branch name is de-duped', (
       sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       fresh: false,
       livenessUnknown: false,
-      gateBlocked: false,
       status: null,
     },
   ]);
@@ -6120,10 +6102,9 @@ test('selectEligible (plan 3767): the 3652 fixture — a same-sha pair, stamped 
           sha: 'abc123',
           fresh: false,
           livenessUnknown: false,
-          gateBlocked: false,
           status: null,
         },
-        { name: 'worktree-3652-X', sha: 'abc123', fresh: false, gateBlocked: false, status: null },
+        { name: 'worktree-3652-X', sha: 'abc123', fresh: false, status: null },
       ],
     ],
   ]);
@@ -6146,10 +6127,9 @@ test('selectEligible (plan 3767): the 3652 fixture stamped on the RETIRED (claud
           sha: 'abc123',
           fresh: false,
           livenessUnknown: false,
-          gateBlocked: false,
           status: null,
         },
-        { name: 'worktree-3652-X', sha: 'abc123', fresh: false, gateBlocked: false, status: null },
+        { name: 'worktree-3652-X', sha: 'abc123', fresh: false, status: null },
       ],
     ],
   ]);
@@ -6175,10 +6155,9 @@ test('selectEligible (plan 3767, 5741 S26): the SAME 3652 fixture, UNSTAMPED, ad
           sha: 'abc123',
           fresh: false,
           livenessUnknown: false,
-          gateBlocked: false,
           status: null,
         },
-        { name: 'worktree-3652-X', sha: 'abc123', fresh: false, gateBlocked: false, status: null },
+        { name: 'worktree-3652-X', sha: 'abc123', fresh: false, status: null },
       ],
     ],
   ]);
@@ -6201,7 +6180,6 @@ test('selectEligible (plan 3767, 5741 S26): the 2855 fixture — DIVERGENT shas,
           sha: 'c3684afbf',
           fresh: false,
           livenessUnknown: false,
-          gateBlocked: false,
           status: null,
         },
         {
@@ -6209,7 +6187,6 @@ test('selectEligible (plan 3767, 5741 S26): the 2855 fixture — DIVERGENT shas,
           sha: '2a42e1435',
           fresh: false,
           livenessUnknown: false,
-          gateBlocked: false,
           status: null,
         },
       ],
@@ -6234,10 +6211,9 @@ test('selectEligible (plan 3767, 5741 S26 rule 2): DIFFERENT shas on an UNSTAMPE
           sha: 'aaa111',
           fresh: false,
           livenessUnknown: false,
-          gateBlocked: false,
           status: null,
         },
-        { name: 'worktree-2855-b', sha: 'bbb222', fresh: false, gateBlocked: false, status: null },
+        { name: 'worktree-2855-b', sha: 'bbb222', fresh: false, status: null },
       ],
     ],
   ]);
@@ -6625,8 +6601,8 @@ test('selectEligible: an all-sol LOCAL pool is fully eligible, not excluded at a
 // stake marker on origin was byte-identical to one belonging to a session that never started. The
 // oracle read it as `already-on-origin … hands off` and the dead-seed clock counted toward freeing
 // the plan for a SECOND drain to redo the work. Since plan 5741 R1 that drain holds the claim, so
-// the oracle no longer excludes on it; these tests pin the head reader's `gateBlocked` bit (the
-// overlap check still reads it) and that selection no longer special-cases it.
+// the oracle no longer excludes on it; these tests pin the head reader's `status-heartbeat`
+// verdict (hands-off) and that selection does not special-case it.
 
 const GATE_BLOCKED_STATUS = {
   slug: '3595-SOL-Infra-recurring-oneoff-archive-sweep',
@@ -6668,7 +6644,7 @@ test('originExecutedPlanIds (plan 3619): the status namespace rides the SAME sin
   ]);
 });
 
-test('originExecutedPlanIds (plan 3619): a fresh heartbeat reaches deadSeedVerdict and marks the head gate-blocked', () => {
+test('originExecutedPlanIds (plan 3619): a fresh heartbeat reaches deadSeedVerdict and marks the head hands-off', () => {
   const seen = [];
   const ids = originExecutedPlanIds('/repo', {
     _exec: () => statusLsRemote('3595', GATE_BLOCKED_STATUS.slug),
@@ -6682,8 +6658,7 @@ test('originExecutedPlanIds (plan 3619): a fresh heartbeat reaches deadSeedVerdi
   assert.deepEqual(seen, [GATE_BLOCKED_STATUS.heartbeatMs], 'the heartbeat is passed through');
   const branches = ids.get('3595');
   assert.equal(branches.length, 1);
-  assert.equal(branches[0].gateBlocked, true);
-  assert.equal(branches[0].fresh, true, 'gate-blocked is also hands-off');
+  assert.equal(branches[0].fresh, true, 'gate-blocked is hands-off');
   assert.equal(branches[0].status.blockedOn, 'scripts-battery');
 });
 
@@ -6707,8 +6682,8 @@ test('originExecutedPlanIds (plan 3619): the verdict memo is keyed by (sha, hear
     log: () => {},
   });
   assert.deepEqual(heartbeats, [GATE_BLOCKED_STATUS.heartbeatMs, null], 'both heads were judged');
-  assert.equal(ids.get('3595')[0].gateBlocked, true);
-  assert.equal(ids.get('3600')[0].gateBlocked, false, 'the other plan is NOT gate-blocked');
+  assert.equal(ids.get('3595')[0].status, GATE_BLOCKED_STATUS);
+  assert.equal(ids.get('3600')[0].status, null, 'the other plan has no status');
 });
 
 test('originExecutedPlanIds (plan 3619): an unreadable status channel degrades to the pre-3619 path', () => {
@@ -6724,7 +6699,6 @@ test('originExecutedPlanIds (plan 3619): an unreadable status channel degrades t
     },
     log: (m) => logged.push(m),
   });
-  assert.equal(ids.get('3595')[0].gateBlocked, false);
   assert.equal(ids.get('3595')[0].fresh, true);
   assert.match(logged.join('\n'), /drain statuses unreadable/);
 });
@@ -6742,7 +6716,6 @@ test('selectEligible (plan 3619, 5741 S26): a gate-blocked marker no longer excl
             name: GATE_BLOCKED_STATUS.branch,
             fresh: true,
             livenessUnknown: false,
-            gateBlocked: true,
             status: GATE_BLOCKED_STATUS,
           },
         ],
@@ -7003,691 +6976,6 @@ test('parseDrainMeta (plan 4255, review r4 c35d3b): a complete hand-off is never
   assert.equal(unbuilt.exclude, 'batch', 'an ordinary member is still held');
 });
 
-// ── plan 4340: overlap-in-flight — defer a claim whose declared surface overlaps an in-flight branch ──
-const OV_PREFIXES = [
-  'docs/handoff/',
-  'docs/superpowers/plans/',
-  'docs/superpowers/batches/',
-  '.drain-status/',
-  'docs/INDEX.md',
-  'wiki/log.md',
-];
-const OV_TRACKED = [
-  'docs/PIPELINE.md',
-  'docs/INDEX.md',
-  'backend/scripts/data-pipeline/lib_held_meaning.py',
-  'backend/scripts/data-pipeline/tag_rulebook.md',
-  'backend/scripts/apply-pipeline-output.py',
-  'backend/scripts/data-pipeline/4073-shaper-equivalence.json',
-  'backend/scripts/data-pipeline/tag_rulebook/extractor-qualifier-axes.frozen.txt',
-  'scripts/coord/queue-drain.mjs',
-  'docs/superpowers/plans/in-progress/4300-A.md',
-];
-const ov = (o = {}) => ({
-  prefixes: OV_PREFIXES,
-  inFlight: new Map(),
-  surfaceById: new Map(),
-  ...o,
-});
-
-// plan 4376: the ready side's surface is the body's `## Files this plan changes` list (fl() builds one).
-const fl = (...paths) =>
-  ['# X', '', '## Files this plan changes', '', ...paths.map((p) => '- `' + p + '`'), ''].join(
-    '\n',
-  );
-
-test('selectEligible (plan 4340): shared non-coordination path with an in-flight branch -> overlap-in-flight naming id + paths', () => {
-  const r = selectEligible([meta({ id: 4301 }), meta({ id: 4302 })], {
-    overlap: ov({
-      inFlight: new Map([
-        ['4300', { branch: 'worktree-4300-A', paths: ['docs/PIPELINE.md', 'x.py'] }],
-      ]),
-      surfaceById: new Map([
-        ['4301', ['docs/PIPELINE.md', 'a.py']],
-        ['4302', ['b.py']],
-      ]),
-    }),
-  });
-  assert.deepEqual(
-    r.eligible.map((e) => e.slug),
-    ['4302-X-test'],
-  );
-  assert.equal(r.excluded.length, 1);
-  assert.equal(r.excluded[0].exclude, 'overlap-in-flight');
-  assert.match(r.excluded[0].reason, /in-flight plan 4300/);
-  assert.match(r.excluded[0].reason, /docs\/PIPELINE\.md/);
-});
-
-test('selectEligible (plan 4340): coordination-only / unresolved / empty surfaces never defer', () => {
-  const inFlight = new Map([
-    ['4300', { branch: 'b', paths: ['docs/INDEX.md', 'docs/handoff/board.md', 'q.py'] }],
-  ]);
-  const r = selectEligible([meta({ id: 1 }), meta({ id: 2 }), meta({ id: 3 })], {
-    overlap: ov({
-      inFlight,
-      surfaceById: new Map([
-        ['1', ['docs/INDEX.md', 'docs/handoff/board.md']], // coordination-only intersection
-        ['2', []], // only unresolvable tokens -> empty surface
-        // 3: no entry at all
-      ]),
-    }),
-  });
-  assert.equal(r.excluded.length, 0);
-  assert.equal(r.eligible.length, 3);
-});
-
-test('selectEligible (plan 4340): directory-declared surface matches a changed file under it', () => {
-  const r = selectEligible([meta({ id: 9 })], {
-    overlap: ov({
-      inFlight: new Map([
-        ['4300', { branch: 'b', paths: ['backend/scripts/data-pipeline/lib_held_meaning.py'] }],
-      ]),
-      surfaceById: new Map([['9', ['backend/scripts/data-pipeline/']]]),
-    }),
-  });
-  assert.equal(r.excluded[0].exclude, 'overlap-in-flight');
-});
-
-test('selectEligible (plan 4340): batch members and land-only hand-offs are exempt; batches untouched', () => {
-  const held = heldMeta({ id: 11, slug: 'B1' });
-  const landOnly = { ...meta({ id: 12 }), landHandoff: true };
-  const overlap = ov({
-    inFlight: new Map([['4300', { branch: 'b', paths: ['a.py'] }]]),
-    surfaceById: new Map([
-      ['11', ['a.py']],
-      ['12', ['a.py']],
-    ]),
-  });
-  const withOv = selectEligible([held, landOnly], { overlap });
-  const without = selectEligible([held, landOnly], {});
-  assert.deepEqual(withOv, without, 'overlap changes nothing for a batch member / land-only plan');
-  assert.equal(withOv.excluded.find((e) => e.slug.startsWith('11-')).exclude, 'batch');
-});
-
-test('selectEligible (plan 4340): overlap null/empty is identical to the pre-plan result; a throwing overlap fails OPEN', () => {
-  const metas = [meta({ id: 21 }), meta({ id: 22 })];
-  const base = selectEligible(metas, {});
-  assert.deepEqual(selectEligible(metas, { overlap: null }), base);
-  assert.deepEqual(selectEligible(metas, { overlap: ov() }), base);
-  const hostile = {
-    prefixes: OV_PREFIXES,
-    inFlight: new Map([
-      [
-        '4300',
-        {
-          branch: 'b',
-          get paths() {
-            throw new Error('git blew up');
-          },
-        },
-      ],
-    ]),
-    surfaceById: new Map([['21', ['a.py']]]),
-  };
-  assert.deepEqual(selectEligible(metas, { overlap: hostile }), base);
-});
-
-test('selectEligible (plan 4340): 2026-09-28 replay — 7 candidates vs 1 in-flight -> 7 overlap-in-flight; archived -> all 7 eligible', () => {
-  const shared = [
-    'docs/PIPELINE.md',
-    'backend/scripts/data-pipeline/tag_rulebook.md',
-    'backend/scripts/apply-pipeline-output.py',
-    'backend/scripts/data-pipeline/4073-shaper-equivalence.json',
-    'backend/scripts/data-pipeline/tag_rulebook/extractor-qualifier-axes.frozen.txt',
-    'backend/scripts/data-pipeline/lib_held_meaning.py',
-  ];
-  const ids = [4300, 4301, 4302, 4306, 4308, 4309, 4314, 4321];
-  const surfaceById = new Map(
-    ids.map((id) => [String(id), parseFilesThisPlanChanges(fl(...shared)).paths]),
-  );
-  const inFlight = new Map([
-    ['4300', { branch: 'worktree-4300-A', paths: [...shared, 'docs/INDEX.md'] }],
-  ]);
-  const candidates = ids.slice(1).map((id) => meta({ id }));
-  const r = selectEligible(candidates, { overlap: ov({ inFlight, surfaceById }) });
-  assert.equal(r.excluded.length, 7);
-  for (const e of r.excluded) {
-    assert.equal(e.exclude, 'overlap-in-flight');
-    assert.match(e.reason, /in-flight plan 4300/);
-  }
-  // 4300 archived -> it leaves the in-flight set -> nothing defers
-  const after = selectEligible(candidates, { overlap: ov({ inFlight: new Map(), surfaceById }) });
-  assert.equal(after.eligible.length, 7);
-  assert.equal(after.excluded.length, 0);
-
-  // the /ready-plans board renders the exclusion with the in-flight plan id (footnote carries it)
-  const rendered = renderReadyBoard(buildBoard({ claude: r, stamps: {} }));
-  assert.match(rendered, /^⛔ overlap \(4301\) — blocked by in-flight plan 4300$/m);
-  if (process.env.SHOW_OVERLAP_BOARD) console.log(rendered);
-});
-
-// plan 4340 fix round 1: git-output helpers for the injected `_exec` (NUL-separated -z listings,
-// `cat-file --batch` framing).
-const nul = (list) => list.join('\0') + '\0';
-const catBatch = (bodies) =>
-  Buffer.from(
-    bodies
-      .map((b) =>
-        b === null ? 'x missing\n' : `${'a'.repeat(40)} blob ${Buffer.byteLength(b)}\n${b}\n`,
-      )
-      .join(''),
-    'utf8',
-  );
-function ovExec({
-  tracked = OV_TRACKED,
-  diffs = {},
-  bodies = [],
-  calls = [],
-  failBatchFetch = false,
-  tips = {}, // branch name -> committer unix seconds; unlisted -> OV_NOW (recent)
-  failTips = false,
-} = {}) {
-  return (cmd, args, opts) => {
-    calls.push({ args, opts });
-    const a = args.join(' ');
-    if (a.includes('for-each-ref')) {
-      if (failTips) throw new Error('for-each-ref failed');
-      return args
-        .filter((x) => x.startsWith('refs/remotes/origin/'))
-        .map((r) => r.slice('refs/remotes/origin/'.length))
-        .map((n) => `${n}\0${tips[n] ?? OV_NOW / 1000}\n`)
-        .join('');
-    }
-    if (a.includes('ls-tree')) return nul(tracked);
-    if (a.includes('cat-file')) return catBatch(bodies);
-    if (a.includes('fetch')) {
-      if (failBatchFetch && args.filter((x) => x.startsWith('+refs/')).length > 1)
-        throw new Error('batch fetch refused');
-      return '';
-    }
-    if (a.includes('diff')) {
-      const key = Object.keys(diffs).find((k) => a.includes(`origin/${k}`));
-      if (key === undefined) throw new Error('bad revision');
-      return nul(diffs[key]);
-    }
-    throw new Error('unexpected ' + a);
-  };
-}
-const OV_NOW = Date.parse('2026-09-29T12:00:00Z');
-const OV_HOUR = 60 * 60 * 1000;
-const OV_IN_PROGRESS_4300 = 'docs/superpowers/plans/in-progress/4300-A.md';
-
-test('buildOverlapContext (plan 4340): in-flight = in-progress ∩ on-origin; failures fail open', () => {
-  const tracked = [...OV_TRACKED, OV_IN_PROGRESS_4300];
-  const calls = [];
-  const exec = ovExec({
-    tracked,
-    diffs: { 'worktree-4300-A': ['docs/PIPELINE.md', 'zzz.py'] },
-    bodies: [fl('docs/PIPELINE.md')],
-    calls,
-  });
-  const onOriginIds = new Map([
-    ['4300', [{ name: 'worktree-4300-A', fresh: true }]],
-    ['4400', [{ name: 'worktree-4400-B', fresh: true }]], // not in in-progress/ on origin -> not in flight
-  ]);
-  const opts = { _exec: exec, log: () => {}, nowMs: OV_NOW };
-  const ctx = buildOverlapContext('/repo', [meta({ id: 4301 })], onOriginIds, OV_PREFIXES, opts);
-  assert.deepEqual([...ctx.inFlight.keys()], ['4300']);
-  assert.deepEqual([...ctx.inFlight.get('4300').paths].sort(), ['docs/PIPELINE.md', 'zzz.py']);
-  assert.deepEqual(ctx.surfaceById.get('4301'), ['docs/PIPELINE.md']);
-
-  // the in-flight diff throws -> it contributes no paths -> nothing to check -> null
-  const exec2 = (cmd, args) => {
-    if (args.join(' ').includes('ls-tree')) return nul(tracked);
-    throw new Error('offline');
-  };
-  const o2 = { _exec: exec2, log: () => {}, nowMs: OV_NOW };
-  assert.equal(
-    buildOverlapContext('/repo', [meta({ id: 4301 })], onOriginIds, OV_PREFIXES, o2),
-    null,
-  );
-  // a thrown ls-tree -> null (check off), never a throw
-  const o3 = {
-    _exec: () => {
-      throw new Error('git dead');
-    },
-    log: () => {},
-    nowMs: OV_NOW,
-  };
-  assert.equal(
-    buildOverlapContext('/repo', [meta({ id: 4301 })], onOriginIds, OV_PREFIXES, o3),
-    null,
-  );
-  // no onOriginIds (non-cloud) -> null without touching git
-  assert.equal(buildOverlapContext('/repo', [meta({ id: 4301 })], null, OV_PREFIXES, o3), null);
-});
-
-test('buildOverlapContext (plan 4340 fix 1/B): -z listings so a non-ASCII path resolves and overlaps', () => {
-  const uni = 'docs/Ärenden/åtgärd.md';
-  const calls = [];
-  const exec = ovExec({
-    tracked: [...OV_TRACKED, uni, OV_IN_PROGRESS_4300],
-    diffs: { 'worktree-4300-A': [uni] },
-    bodies: [fl(uni)],
-    calls,
-  });
-  const ctx = buildOverlapContext(
-    '/repo',
-    [meta({ id: 4301 })],
-    new Map([['4300', [{ name: 'worktree-4300-A', fresh: true }]]]),
-    OV_PREFIXES,
-    { _exec: exec, log: () => {}, nowMs: OV_NOW },
-  );
-  for (const verb of ['ls-tree', 'diff']) {
-    const c = calls.find((x) => x.args.includes(verb));
-    assert.ok(c.args.includes('-z'), `${verb} must pass -z`);
-  }
-  // review round 4 (183fdb): a rename's OLD path must count too, so rename detection is off
-  assert.ok(calls.find((x) => x.args.includes('diff')).args.includes('--no-renames'));
-  assert.deepEqual(ctx.inFlight.get('4300').paths, [uni]);
-  assert.deepEqual(ctx.surfaceById.get('4301'), [uni]);
-  const r = selectEligible([meta({ id: 4301 })], { overlap: ctx });
-  assert.equal(r.excluded[0].exclude, 'overlap-in-flight');
-});
-
-test('buildOverlapContext (plan 4340 fix 1/C): a date-slugged legacy in-progress file is not plan 2026', () => {
-  const exec = ovExec({
-    tracked: [...OV_TRACKED, 'docs/superpowers/plans/in-progress/2026-05-16-foo.md'],
-    diffs: { 'worktree-2026-x': ['docs/PIPELINE.md'] },
-    bodies: [fl('docs/PIPELINE.md')],
-  });
-  const ctx = buildOverlapContext(
-    '/repo',
-    [meta({ id: 4301 })],
-    new Map([['2026', [{ name: 'worktree-2026-x', fresh: true }]]]),
-    OV_PREFIXES,
-    { _exec: exec, log: () => {}, nowMs: OV_NOW },
-  );
-  assert.equal(ctx, null, 'id 2026 must not be treated as in flight');
-});
-
-test('buildOverlapContext (plan 4340 round 2): liveness = gateBlocked OR (liveness known AND tip younger than the 6h dead-seed clock)', () => {
-  // realistic originExecutedPlanIds head for a branch carrying its own commits
-  const CARRIES = { fresh: false, livenessUnknown: false, gateBlocked: false };
-  const mk = (head, tipAgeMs, extra = {}) => {
-    const exec = ovExec({
-      tracked: [...OV_TRACKED, OV_IN_PROGRESS_4300],
-      diffs: { 'worktree-4300-A': ['docs/PIPELINE.md'] },
-      bodies: [fl('docs/PIPELINE.md')],
-      tips: { 'worktree-4300-A': (OV_NOW - tipAgeMs) / 1000 },
-      ...extra,
-    });
-    return buildOverlapContext(
-      '/repo',
-      [meta({ id: 4301 })],
-      new Map([['4300', [{ name: 'worktree-4300-A', sha: 'abc', ...head }]]]),
-      OV_PREFIXES,
-      { _exec: exec, log: () => {}, nowMs: OV_NOW },
-    );
-  };
-  const decide = (ctx) => selectEligible([meta({ id: 4301 })], { overlap: ctx });
-  // carries-work + recent tip -> in flight -> candidate deferred
-  const recent = mk(CARRIES, OV_HOUR);
-  assert.equal(recent.inFlight.size, 1);
-  assert.equal(decide(recent).excluded[0].exclude, 'overlap-in-flight');
-  // carries-work + tip older than 6h -> stale in-flight branch stops deferring
-  const old = mk(CARRIES, DEAD_SEED_MIN_AGE_MS + OV_HOUR);
-  assert.equal(old, null);
-  assert.equal(decide(old).eligible.length, 1);
-  // exactly at the bound counts as dead (same >= as deadSeedVerdict)
-  assert.equal(mk(CARRIES, DEAD_SEED_MIN_AGE_MS), null);
-  // gate-blocked heartbeat keeps it in flight even with an old tip
-  const gb = mk({ ...CARRIES, gateBlocked: true }, DEAD_SEED_MIN_AGE_MS + 10 * OV_HOUR);
-  assert.equal(decide(gb).excluded[0].exclude, 'overlap-in-flight');
-  // liveness unknown (and not gate-blocked) -> contributes nothing even with a recent tip
-  const unk = mk({ ...CARRIES, livenessUnknown: true }, OV_HOUR);
-  assert.equal(unk, null);
-  assert.equal(decide(unk).eligible.length, 1);
-  // tip age unreadable -> fail open for a non-gate-blocked head, gate-blocked still counts
-  assert.equal(mk(CARRIES, OV_HOUR, { failTips: true }), null);
-  assert.equal(mk({ ...CARRIES, gateBlocked: true }, OV_HOUR, { failTips: true }).inFlight.size, 1);
-  // review round 3 (578774): a FUTURE-dated tip (clock error) is not "live forever" — fail open;
-  // a few minutes of ordinary clock skew still counts as live
-  assert.equal(mk(CARRIES, -10 * OV_HOUR), null);
-  assert.equal(mk(CARRIES, -60 * 1000).inFlight.size, 1);
-});
-
-test('buildOverlapContext (plan 4340 fix 1/E): ONE cat-file batch for all plan bodies, ONE fetch for all branches, per-branch fallback', () => {
-  const ids = new Map([
-    ['4300', [{ name: 'worktree-4300-A', fresh: true }]],
-    ['4302', [{ name: 'worktree-4302-B', fresh: true }]],
-  ]);
-  const tracked = [
-    ...OV_TRACKED,
-    OV_IN_PROGRESS_4300,
-    'docs/superpowers/plans/in-progress/4302-B.md',
-  ];
-  const diffs = { 'worktree-4300-A': ['a.py'], 'worktree-4302-B': ['b.py'] };
-  const metas = [meta({ id: 4301 }), meta({ id: 4303 }), meta({ id: 4304 })];
-  const bodies = [fl('docs/PIPELINE.md'), null, fl('docs/INDEX.md')];
-  const calls = [];
-  const ctx = buildOverlapContext('/repo', metas, ids, OV_PREFIXES, {
-    _exec: ovExec({ tracked, diffs, bodies, calls }),
-    log: () => {},
-    nowMs: OV_NOW,
-  });
-  const count = (verb) => calls.filter((c) => c.args.includes(verb)).length;
-  assert.equal(count('cat-file'), 1);
-  assert.equal(count('show'), 0);
-  assert.equal(count('fetch'), 1);
-  const f = calls.find((c) => c.args.includes('fetch'));
-  assert.ok(f.args.includes('+refs/heads/worktree-4300-A:refs/remotes/origin/worktree-4300-A'));
-  assert.ok(f.args.includes('+refs/heads/worktree-4302-B:refs/remotes/origin/worktree-4302-B'));
-  const cf = calls.find((c) => c.args.includes('cat-file'));
-  assert.match(cf.opts.input, /^origin\/master:docs\/superpowers\/plans\/ready\/4301-/m);
-  assert.deepEqual(ctx.surfaceById.get('4301'), ['docs/PIPELINE.md']);
-  assert.equal(ctx.surfaceById.has('4303'), false, 'missing blob -> empty surface');
-  assert.deepEqual(ctx.surfaceById.get('4304'), ['docs/INDEX.md']);
-
-  // batch fetch throws -> per-branch fetch, each still fail-open
-  const calls2 = [];
-  const ctx2 = buildOverlapContext('/repo', metas, ids, OV_PREFIXES, {
-    _exec: ovExec({ tracked, diffs, bodies, calls: calls2, failBatchFetch: true }),
-    log: () => {},
-    nowMs: OV_NOW,
-  });
-  assert.equal(calls2.filter((c) => c.args.includes('fetch')).length, 3);
-  assert.equal(ctx2.inFlight.size, 2);
-});
-
-test('selectEligible (plan 4340 fix 1/A): all-overlap pool -> all_overlap_in_flight; mixed with a stub -> all_fable_or_stub', () => {
-  const overlap = ov({
-    inFlight: new Map([['4300', { branch: 'b', paths: ['a.py'] }]]),
-    surfaceById: new Map([
-      ['31', ['a.py']],
-      ['32', ['a.py']],
-    ]),
-  });
-  const pure = selectEligible([meta({ id: 31 }), meta({ id: 32 })], { overlap });
-  assert.equal(pure.reason, 'all_overlap_in_flight');
-  const mixed = selectEligible([meta({ id: 31 }), meta({ id: 33, exclude: 'stub' })], { overlap });
-  assert.equal(mixed.reason, 'all_fable_or_stub');
-});
-
-// ── plan 6263: since the Phase 2 cutover master carries no plan files, so the overlap check reads
-// the in-progress listing and the ready bodies through the plan reader (`planIo`), not git paths.
-function fakePlanIo(files) {
-  return {
-    source: 'plans',
-    sha: 'f'.repeat(40),
-    list(dir) {
-      const prefix = `${dir.replace(/\/+$/, '')}/`;
-      return Object.keys(files).filter((p) => p.startsWith(prefix));
-    },
-    read(path) {
-      return Object.hasOwn(files, path) ? files[path] : null;
-    },
-  };
-}
-// an _exec that answers the branch fetch, the tip age and the branch diff, and throws on any
-// git read of a plan path (ls-tree / cat-file) — the plan store holds no plan-file paths.
-function ovExecNoPlanPaths(diffs) {
-  const inner = ovExec({ tracked: [], diffs });
-  return (cmd, args, opts) => {
-    const a = args.join(' ');
-    if (a.includes('ls-tree') || a.includes('cat-file'))
-      throw new Error('plan paths must come from the plan reader: ' + a);
-    return inner(cmd, args, opts);
-  };
-}
-
-test('buildOverlapContext (plan 6263): reads in-progress + ready bodies through planIo and defers the overlapping plan', () => {
-  const planIo = fakePlanIo({
-    [OV_IN_PROGRESS_4300]: '# A\n',
-    'docs/superpowers/plans/ready/4301-X-test.md': fl('scripts/coord/queue-drain.mjs'),
-  });
-  const logs = [];
-  const ctx = buildOverlapContext(
-    '/repo',
-    [meta({ id: 4301 })],
-    new Map([['4300', [{ name: 'worktree-4300-A', fresh: true }]]]),
-    OV_PREFIXES,
-    {
-      planIo,
-      _exec: ovExecNoPlanPaths({ 'worktree-4300-A': ['scripts/coord/queue-drain.mjs'] }),
-      log: (l) => logs.push(l),
-      nowMs: OV_NOW,
-    },
-  );
-  assert.deepEqual(logs, []);
-  assert.deepEqual([...ctx.inFlight.keys()], ['4300']);
-  assert.deepEqual(ctx.surfaceById.get('4301'), ['scripts/coord/queue-drain.mjs']);
-  const r = selectEligible([meta({ id: 4301 })], { overlap: ctx });
-  assert.equal(r.excluded[0]?.exclude, 'overlap-in-flight');
-});
-
-test('buildOverlapContext (plan 6263): an empty in-progress listing while branches are on origin warns the check is OFF', () => {
-  const logs = [];
-  const ctx = buildOverlapContext(
-    '/repo',
-    [meta({ id: 4301 })],
-    new Map([['4300', [{ name: 'worktree-4300-A', fresh: true }]]]),
-    OV_PREFIXES,
-    {
-      _exec: ovExec({ tracked: ['docs/superpowers/plans/FOG.md'] }),
-      log: (l) => logs.push(l),
-      nowMs: OV_NOW,
-    },
-  );
-  assert.equal(ctx, null);
-  assert.equal(logs.length, 1);
-  assert.match(logs[0], /overlap-in-flight check is OFF for this pass \(no plan in progress at /);
-});
-
-test('buildOverlapContext (plan 6263): an empty listing with no branch on origin returns null quietly', () => {
-  const logs = [];
-  const opts = {
-    planIo: fakePlanIo({}),
-    _exec: ovExecNoPlanPaths({}),
-    log: (l) => logs.push(l),
-    nowMs: OV_NOW,
-  };
-  assert.equal(
-    buildOverlapContext('/repo', [meta({ id: 4301 })], new Map(), OV_PREFIXES, opts),
-    null,
-  );
-  assert.deepEqual(logs, []);
-});
-
-test('buildOverlapContext (plan 6263 review): a ready body is read at the candidate exact path, never by a shared id', () => {
-  const planIo = fakePlanIo({
-    [OV_IN_PROGRESS_4300]: '# A\n',
-    'docs/superpowers/plans/ready/4301-X-test.md': fl('scripts/coord/queue-drain.mjs'),
-    // a second ready record carrying the same id, listed after the candidate's own file
-    'docs/superpowers/plans/ready/zz/4301-Other.md': fl('docs/PIPELINE.md'),
-  });
-  const ctx = buildOverlapContext(
-    '/repo',
-    [meta({ id: 4301 })],
-    new Map([['4300', [{ name: 'worktree-4300-A', fresh: true }]]]),
-    OV_PREFIXES,
-    {
-      planIo,
-      _exec: ovExecNoPlanPaths({ 'worktree-4300-A': ['scripts/coord/queue-drain.mjs'] }),
-      log: () => {},
-      nowMs: OV_NOW,
-    },
-  );
-  assert.deepEqual(ctx.surfaceById.get('4301'), ['scripts/coord/queue-drain.mjs']);
-});
-
-test('buildOverlapContext (plan 6263 review): the in-flight branch named is one whose diff contributed paths', () => {
-  const ctx = buildOverlapContext(
-    '/repo',
-    [meta({ id: 4301 })],
-    new Map([
-      [
-        '4300',
-        [
-          { name: 'worktree-4300-A', fresh: true },
-          { name: 'worktree-4300-B', fresh: true },
-        ],
-      ],
-    ]),
-    OV_PREFIXES,
-    {
-      _exec: ovExec({
-        tracked: [...OV_TRACKED, OV_IN_PROGRESS_4300],
-        diffs: { 'worktree-4300-A': [], 'worktree-4300-B': ['docs/PIPELINE.md'] },
-        bodies: [fl('docs/PIPELINE.md')],
-      }),
-      log: () => {},
-      nowMs: OV_NOW,
-    },
-  );
-  assert.equal(ctx.inFlight.get('4300').branch, 'worktree-4300-B');
-});
-
-// ── plan 4376: the ready side reads ONE explicit `## Files this plan changes` list ──────────────
-// Each case runs the real buildOverlapContext + selectEligible for candidate 4301 against a live
-// in-flight plan 4300 whose branch diff is `diff`. Returns the candidate's exclude reason (or null).
-function ovDecide(body, diff, prefixes = OV_PREFIXES) {
-  const ctx = buildOverlapContext(
-    '/repo',
-    [meta({ id: 4301 })],
-    new Map([['4300', [{ name: 'worktree-4300-A', fresh: true }]]]),
-    prefixes,
-    {
-      _exec: ovExec({
-        tracked: [...OV_TRACKED, OV_IN_PROGRESS_4300],
-        diffs: { 'worktree-4300-A': diff },
-        bodies: [body],
-      }),
-      log: () => {},
-      nowMs: OV_NOW,
-    },
-  );
-  const r = selectEligible([meta({ id: 4301 })], { overlap: ctx });
-  return r.excluded.length ? r.excluded[0].exclude : null;
-}
-
-test('overlap surface (plan 4376): do-not-touch folder in prose is not a surface', () => {
-  const body = fl('docs/PIPELINE.md') + '\n## Do not touch\n\nAnything under `backend/`.\n';
-  assert.equal(ovDecide(body, ['backend/scripts/apply-pipeline-output.py']), null);
-});
-
-test('overlap surface (plan 4376): a run-from folder in prose is not a surface', () => {
-  const body = fl('docs/PIPELINE.md') + '\nRun the build from `frontend/`.\n';
-  assert.equal(ovDecide(body, ['frontend/src/app/page.tsx']), null);
-});
-
-test('overlap surface (plan 4376): a tool mentioned in prose is not a surface', () => {
-  const body = fl('docs/PIPELINE.md') + '\nEdit the plan body with `scripts/edit-plan.mjs`.\n';
-  assert.equal(ovDecide(body, ['scripts/edit-plan.mjs']), null);
-});
-
-test('overlap surface (plan 4376): a shallow folder entry is invalid, dropped, never a surface', () => {
-  assert.equal(ovDecide(fl('backend/'), ['backend/scripts/apply-pipeline-output.py']), null);
-});
-
-test('overlap surface (plan 4376): a real listed file still defers against the in-flight branch', () => {
-  assert.equal(
-    ovDecide(fl('scripts/coord/queue-drain.mjs'), ['scripts/coord/queue-drain.mjs']),
-    'overlap-in-flight',
-  );
-});
-
-test('overlap surface (plan 7263): the second path on a legacy bullet participates in selection', () => {
-  const inFlight = ['scripts/coord/battery-test-map.json'];
-  const body = fl('backend/scripts/market-status-ends.mjs').trimEnd();
-  assert.equal(
-    ovDecide(body + ', `scripts/coord/battery-test-map.json`\n', inFlight),
-    'overlap-in-flight',
-  );
-  assert.equal(ovDecide(body + ', `scripts/project/market-status.test.mjs`\n', inFlight), null);
-});
-
-test('overlap surface (plan 4376): a NEW file in the list defers against a branch that creates it', () => {
-  assert.equal(
-    ovDecide(fl('scripts/coord/brand-new-module.mjs'), ['scripts/coord/brand-new-module.mjs']),
-    'overlap-in-flight',
-  );
-});
-
-test('overlap surface (plan 4376): no section -> empty surface -> never deferred', () => {
-  assert.equal(
-    ovDecide('# X\n\nTouches `scripts/coord/queue-drain.mjs`.\n', [
-      'scripts/coord/queue-drain.mjs',
-    ]),
-    null,
-  );
-});
-
-test('overlap surface (plan 4376): text outside the section is ignored even when the section exists', () => {
-  const body = fl('docs/PIPELINE.md') + '\n## Tasks\n\n1. Edit `scripts/coord/queue-drain.mjs`.\n';
-  assert.equal(ovDecide(body, ['scripts/coord/queue-drain.mjs']), null);
-});
-
-test('overlapIgnorePrefixes (plan 4376): coordination prefixes plus land.overlapIgnorePaths; absent key adds nothing', () => {
-  assert.deepEqual(
-    overlapIgnorePrefixes({
-      coordinationOnlyPathPrefixes: ['docs/handoff/'],
-      overlapIgnorePaths: ['docs/FEATURES.md'],
-    }),
-    ['docs/handoff/', 'docs/FEATURES.md'],
-  );
-  assert.deepEqual(overlapIgnorePrefixes({ coordinationOnlyPathPrefixes: ['docs/handoff/'] }), [
-    'docs/handoff/',
-  ]);
-});
-
-test('overlap surface (plan 4454): **/index.ts is ignored at any depth, near-misses are not', () => {
-  const ignoring = overlapIgnorePrefixes({
-    coordinationOnlyPathPrefixes: OV_PREFIXES,
-    overlapIgnorePaths: ['**/index.ts'],
-  });
-  for (const p of [
-    'shared/src/index.ts',
-    'frontend/src/lib/treatment-guides/index.ts',
-    'index.ts',
-  ]) {
-    assert.equal(ovDecide(fl(p), [p], ignoring), null, p);
-  }
-  for (const p of ['shared/src/index.tsx', 'shared/src/reindex.ts', 'shared/src/index.ts.bak']) {
-    assert.equal(ovDecide(fl(p), [p], ignoring), 'overlap-in-flight', p);
-  }
-});
-
-test('overlap surface (plan 4376): an overlap-ignored path alone never defers; with a real file it does, naming only the real file', () => {
-  const ignoring = overlapIgnorePrefixes({
-    coordinationOnlyPathPrefixes: OV_PREFIXES,
-    overlapIgnorePaths: ['docs/FEATURES.md'],
-  });
-  assert.equal(ovDecide(fl('docs/FEATURES.md'), ['docs/FEATURES.md'], ignoring), null);
-  // without the ignore list the same pair defers (the status quo the key changes)
-  assert.equal(ovDecide(fl('docs/FEATURES.md'), ['docs/FEATURES.md']), 'overlap-in-flight');
-  const ctx = buildOverlapContext(
-    '/repo',
-    [meta({ id: 4301 })],
-    new Map([['4300', [{ name: 'worktree-4300-A', fresh: true }]]]),
-    ignoring,
-    {
-      _exec: ovExec({
-        tracked: [...OV_TRACKED, OV_IN_PROGRESS_4300],
-        diffs: { 'worktree-4300-A': ['docs/FEATURES.md', 'scripts/coord/queue-drain.mjs'] },
-        bodies: [fl('docs/FEATURES.md', 'scripts/coord/queue-drain.mjs')],
-      }),
-      log: () => {},
-      nowMs: OV_NOW,
-    },
-  );
-  const r = selectEligible([meta({ id: 4301 })], { overlap: ctx });
-  assert.equal(r.excluded[0]?.exclude, 'overlap-in-flight');
-  assert.match(r.excluded[0].reason, /on 1 path\(s\) \(scripts\/coord\/queue-drain\.mjs\)/);
-  assert.doesNotMatch(r.excluded[0].reason, /FEATURES/);
-});
-
-test('overlap surface (plan 4376): a deep folder entry defers against a file under it', () => {
-  assert.equal(
-    ovDecide(fl('backend/scripts/data-pipeline/tag_rulebook/'), [
-      'backend/scripts/data-pipeline/tag_rulebook/extractor-qualifier-axes.frozen.txt',
-    ]),
-    'overlap-in-flight',
-  );
-});
-
-// plan 4398 C1: in a LOCAL view a bounced-out plan with a built branch is a land-only item that
-// says why; the cloud view keeps excluding it (plan 4374).
 test('plan 5282: a stale bounce count alone no longer makes a plan local land-only', () => {
   const content = landHandoffPlan({ cloud: 'true', carrier: false, note: false, bounces: 2 });
   const local = parseDrainMeta('4255-X-test.md', content, { requestedLane: 'fable' });
@@ -7934,10 +7222,10 @@ test('5529: exhausted batch member keeps the train local and names the cloud blo
   });
 });
 
-// --- plan 6316: one plan-store load per run, one --board run per board, the overlap diff cache ---
+// --- plan 6316: one plan-store load per run, one --board run per board ---
 
 // readReadyMetas hands its plan reader to onSnapshot and reuses one it is given, so a run's later
-// plan reads (the overlap check, the batch roster, the second --board view) load nothing again.
+// plan reads (the batch roster, the second --board view) load nothing again.
 test('readReadyMetas (plan 6316): a given planIo is read instead of a fresh store load, and onSnapshot hands the reader back', () => {
   const readyPath = 'docs/superpowers/plans/ready/7100-Infra-reuse.md';
   const reads = [];
@@ -8016,188 +7304,6 @@ test('queue-drain CLI --board (plan 6316): requires --cloud and refuses --env', 
   });
 });
 
-// The overlap diff cache. A fake git with real-ish state: remote tips, local objects (a fetch
-// brings a tip's object in), commit dates, one merge base, file lists per tip.
-const C_REF = 'f'.repeat(40);
-const C_MB = 'e'.repeat(40);
-const cSha = (c) => c.repeat(40);
-const C_IN_PROGRESS = [
-  'docs/superpowers/plans/in-progress/4300-A.md',
-  'docs/superpowers/plans/in-progress/4310-C.md',
-  'docs/superpowers/plans/in-progress/4320-D.md',
-];
-function cacheGit({
-  remote,
-  dates,
-  diffsBySha,
-  failDiff = new Set(),
-  present,
-  calls,
-  bodies,
-  lsRemoteFails = false,
-}) {
-  return (cmd, args, opts = {}) => {
-    const a = args.slice(2); // drop `-C <repo>`
-    calls.push(a);
-    const [verb] = a;
-    if (verb === 'ls-tree') return nul([...OV_TRACKED, ...C_IN_PROGRESS]);
-    if (verb === 'cat-file' && a[1] === '--batch-check')
-      return (
-        String(opts.input)
-          .split('\n')
-          .filter(Boolean)
-          .map((s) => (present.has(s) ? `${s} commit 200` : `${s} missing`))
-          .join('\n') + '\n'
-      );
-    if (verb === 'cat-file') return catBatch(bodies);
-    if (verb === 'merge-base') return `${C_MB}\n`;
-    if (verb === 'ls-remote') {
-      if (lsRemoteFails) throw new Error('ls-remote failed');
-      return a
-        .filter((x) => x.startsWith('refs/heads/'))
-        .map((r) => r.slice('refs/heads/'.length))
-        .filter((n) => remote[n])
-        .map((n) => `${remote[n]}\trefs/heads/${n}\n`)
-        .join('');
-    }
-    if (verb === 'log')
-      return (
-        a
-          .slice(3)
-          .map((s) => `${s}\0${dates[s]}`)
-          .join('\n') + '\n'
-      );
-    if (verb === 'fetch') {
-      for (const r of a.filter((x) => x.startsWith('+refs/heads/'))) {
-        const name = r.slice('+refs/heads/'.length).split(':')[0];
-        present.add(remote[name]);
-      }
-      return '';
-    }
-    if (verb === 'for-each-ref')
-      return a
-        .filter((x) => x.startsWith('refs/remotes/origin/'))
-        .map((r) => r.slice('refs/remotes/origin/'.length))
-        .map((n) => `${n}\0${dates[remote[n]]}\0${remote[n]}\n`)
-        .join('');
-    if (verb === 'diff') {
-      const tip = a[a.length - 1].split('...')[1];
-      if (failDiff.has(tip)) throw new Error('diff failed');
-      return nul(diffsBySha[tip]);
-    }
-    throw new Error('unexpected ' + a.join(' '));
-  };
-}
-function cacheScenario() {
-  const recent = OV_NOW / 1000 - 60;
-  const remote = {
-    'worktree-4300-A': cSha('1'),
-    'worktree-4310-C': cSha('2'),
-    'worktree-4320-D': cSha('3'), // dead: no commit for 7h
-  };
-  return {
-    remote,
-    dates: { [cSha('1')]: recent, [cSha('2')]: recent, [cSha('3')]: OV_NOW / 1000 - 7 * 3600 },
-    diffsBySha: {
-      [cSha('1')]: ['docs/PIPELINE.md'],
-      [cSha('2')]: ['backend/x.py'],
-      [cSha('3')]: ['docs/PIPELINE.md'],
-    },
-    present: new Set(),
-    bodies: [fl('docs/PIPELINE.md'), fl('backend/x.py')],
-  };
-}
-const cOrigin = (remote) =>
-  new Map([
-    ['4300', [{ name: 'worktree-4300-A', sha: remote['worktree-4300-A'] }]],
-    ['4310', [{ name: 'worktree-4310-C', sha: remote['worktree-4310-C'] }]],
-    ['4320', [{ name: 'worktree-4320-D', sha: remote['worktree-4320-D'] }]],
-  ]);
-const cMetas = () => [meta({ id: 4301 }), meta({ id: 4311 })];
-const cVerdicts = (ctx) =>
-  selectEligible(cMetas(), { overlap: ctx }).excluded.map((e) => [e.slug ?? e.id, e.exclude]);
-function cRun(state, cacheFile, extra = {}) {
-  const calls = [];
-  const ctx = buildOverlapContext('/repo', cMetas(), cOrigin(state.remote), OV_PREFIXES, {
-    ref: C_REF,
-    _exec: cacheGit({ ...state, calls, ...extra }),
-    log: () => {},
-    nowMs: OV_NOW,
-    cacheFile,
-  });
-  const count = (verb) => calls.filter((c) => c[0] === verb).length;
-  return { ctx, calls, count };
-}
-const cTmpCache = () => join(mkdtempSync(join(tmpdir(), 'qdrain-ovcache-')), 'cache.json');
-
-test('buildOverlapContext cache (plan 6316): a warm run with no tip changed fetches nothing and diffs nothing, same verdicts', () => {
-  const state = cacheScenario();
-  const file = cTmpCache();
-  const cold = cRun(state, file);
-  assert.equal(cold.count('fetch'), 1);
-  assert.equal(cold.count('diff'), 2, 'the two live branches are diffed; the dead one is not');
-  assert.ok(existsSync(file), 'the cache is written');
-  const warm = cRun(state, file);
-  assert.equal(warm.count('fetch'), 0, 'no in-flight branch fetch on a warm run');
-  assert.equal(warm.count('diff'), 0, 'no git diff --name-only on a warm run');
-  assert.equal(warm.count('merge-base'), 0, 'same master: the merge base comes from the memo');
-  assert.deepEqual([...warm.ctx.inFlight].sort(), [...cold.ctx.inFlight].sort());
-  assert.deepEqual([...warm.ctx.surfaceById].sort(), [...cold.ctx.surfaceById].sort());
-  assert.deepEqual(cVerdicts(warm.ctx), cVerdicts(cold.ctx));
-  assert.deepEqual([...cold.ctx.inFlight.keys()].sort(), ['4300', '4310']);
-  // the dead branch stays dead on the warm run: its age comes from the local commit object
-  assert.equal(warm.ctx.inFlight.has('4320'), false);
-});
-
-test('buildOverlapContext cache (plan 6316): with no cache file the run is today’s path exactly', () => {
-  const state = cacheScenario();
-  const off = cRun(state, null);
-  assert.equal(off.count('cat-file'), 1, 'only the candidate-body read; no --batch-check');
-  assert.equal(off.count('merge-base'), 0);
-  assert.equal(off.count('diff'), 2);
-  const again = cRun(state, null);
-  assert.equal(again.count('fetch'), 1);
-  assert.equal(again.count('diff'), 2);
-});
-
-test('buildOverlapContext cache (plan 6316): a failed diff is never cached and is retried next pass', () => {
-  const state = cacheScenario();
-  const file = cTmpCache();
-  const cold = cRun(state, file, { failDiff: new Set([cSha('2')]) });
-  assert.deepEqual(
-    [...cold.ctx.inFlight.keys()],
-    ['4300'],
-    'the failed branch contributes nothing',
-  );
-  const warm = cRun(state, file);
-  // its tip object is local since the cold fetch, so it is diffed again locally, not fetched
-  assert.equal(warm.count('fetch'), 0);
-  const diffs = warm.calls.filter((c) => c[0] === 'diff');
-  assert.equal(diffs.length, 1, 'only the uncached branch is diffed again');
-  assert.ok(diffs[0].at(-1).endsWith(cSha('2')));
-  assert.deepEqual([...warm.ctx.inFlight.keys()].sort(), ['4300', '4310']);
-});
-
-test('buildOverlapContext cache (plan 6316): a moved tip is a miss; an unreadable cache file is a miss, never a throw', () => {
-  const state = cacheScenario();
-  const file = cTmpCache();
-  cRun(state, file);
-  state.remote['worktree-4300-A'] = cSha('4');
-  state.dates[cSha('4')] = OV_NOW / 1000 - 30;
-  state.diffsBySha[cSha('4')] = ['docs/OTHER.md'];
-  const moved = cRun(state, file);
-  assert.equal(moved.count('diff'), 1, 'only the moved branch is diffed');
-  assert.deepEqual(moved.ctx.inFlight.get('4300').paths, ['docs/OTHER.md']);
-  // the cache keeps only what the pass used: the moved tip's old entry is gone, no size cap needed
-  const kept = readFileSync(file, 'utf8');
-  assert.equal(kept.includes(cSha('1')), false);
-  assert.ok(kept.includes(cSha('4')));
-  writeFileSync(file, '{not json');
-  const corrupt = cRun(state, file);
-  assert.equal(corrupt.count('diff'), 2);
-  assert.deepEqual([...corrupt.ctx.inFlight.keys()].sort(), ['4300', '4310']);
-});
-
 test('boardViews (plan 6316): a browser view that throws leaves browser null with its message; the full view still prints', () => {
   const full = { eligible: [], excluded: [], originSha: 'a' };
   assert.deepEqual(
@@ -8211,418 +7317,6 @@ test('boardViews (plan 6316): a browser view that throws leaves browser null wit
     boardViews(full, () => browser),
     { full, browser },
   );
-});
-
-// plan 6316 review round 4: a commit pushed after the pass's opening ls-remote must still be seen.
-test('buildOverlapContext cache (plan 6316): tips are read fresh, so a newer commit than the opening read is fetched and diffed, never judged at the stale local sha', () => {
-  const state = cacheScenario();
-  const file = cTmpCache();
-  cRun(state, file); // every tip object is now local
-  const stale = cOrigin(state.remote); // the opening ls-remote, taken before the push below
-  state.remote['worktree-4300-A'] = cSha('5');
-  state.dates[cSha('5')] = OV_NOW / 1000 - 10;
-  state.diffsBySha[cSha('5')] = ['docs/NEW.md'];
-  const calls = [];
-  const ctx = buildOverlapContext('/repo', cMetas(), stale, OV_PREFIXES, {
-    ref: C_REF,
-    _exec: cacheGit({ ...state, calls }),
-    log: () => {},
-    nowMs: OV_NOW,
-    cacheFile: file,
-  });
-  const fetch = calls.find((c) => c[0] === 'fetch');
-  assert.ok(
-    fetch?.some((x) => x.includes('worktree-4300-A')),
-    'the moved branch is fetched',
-  );
-  assert.deepEqual(ctx.inFlight.get('4300').paths, ['docs/NEW.md']);
-});
-
-test('buildOverlapContext cache (plan 6316): a failed fresh-tip read sends every branch down the fetch path', () => {
-  const state = cacheScenario();
-  const file = cTmpCache();
-  cRun(state, file);
-  const r = cRun(state, file, { lsRemoteFails: true });
-  assert.equal(r.count('fetch'), 1);
-  assert.equal(r.count('cat-file'), 1, 'no --batch-check: the local pass did not run');
-  assert.deepEqual([...r.ctx.inFlight.keys()].sort(), ['4300', '4310']);
-});
-
-// ── plan 6902: the overlap check counts a shared record file only when the fields overlap ────────
-// A candidate that declares `seedFields` is not deferred for a data shard (or its sidecar) the
-// in-flight branch changed only in OTHER fields. The in-flight side is MEASURED (merge-base blob vs
-// tip blob, one cat-file --batch); the table (bookkeeping + groups) is injected, never the repo's.
-const SD_DIR = 'backend/src/data/seed';
-const SD_JSON = `${SD_DIR}/records/NO/record-7.json`;
-const SD_SIDE = `${SD_DIR}/records/NO/record-7.sidecar`;
-const SD_TABLE = {
-  bookkeeping: {
-    verifications: { merge: 'entries', why: 'fixture' },
-    dataSource: { merge: 'subkeys', why: 'fixture' },
-    statusCheckedAt: { merge: 'latest', why: 'fixture' },
-  },
-  groups: [
-    { name: 'prices', fields: ['prices', 'fees'], why: 'fixture' },
-    { name: 'acute', fields: ['hours', 'akutAvailability'], why: 'fixture' },
-    // named by the table but carried by no fixture shard yet: still a KNOWN declared name
-    { name: 'hospital', fields: ['animalHospital'], why: 'fixture' },
-  ],
-};
-const SD_CFG = {
-  seedShardDir: SD_DIR,
-  shardIdPattern: 'records/[A-Z]{2}/(record-\\d+)\\.json',
-  seedShardFields: SD_TABLE,
-};
-const SD_BASE = {
-  name: 'A',
-  websiteUrl: 'http://a.example',
-  prices: [1],
-  fees: [],
-  verifications: [],
-  statusCheckedAt: '2026-01-01',
-};
-const SD_MB = 'c'.repeat(40);
-// Runs buildOverlapContext against a fake git whose in-flight branch 4300 changed `diff` paths and
-// whose blobs are `base` (merge-base) / `tip` (branch). A doc of `null` is a missing blob, a string a
-// raw (maybe malformed) body, an object is JSON-encoded.
-function sdContext({
-  tip,
-  base = SD_BASE,
-  diff = [SD_JSON, SD_SIDE],
-  surface = [SD_JSON, SD_SIDE],
-  seed = overlapSeedConfig(SD_CFG),
-  failBlobs = false,
-  calls = [],
-  copyRefresh = undefined,
-  log = () => {},
-} = {}) {
-  const text = (d) => (d === null || typeof d === 'string' ? d : JSON.stringify(d));
-  const inner = ovExec({ tracked: [], diffs: { 'worktree-4300-A': diff } });
-  const exec = (cmd, args, opts) => {
-    calls.push(args);
-    const a = args.join(' ');
-    if (a.includes('merge-base')) return `${SD_MB}\n`;
-    if (a.includes('cat-file')) {
-      if (failBlobs) throw new Error('cat-file failed');
-      return catBatch(
-        String(opts.input)
-          .split('\n')
-          .filter(Boolean)
-          .map((s) => {
-            const [rev, path] = [s.slice(0, s.indexOf(':')), s.slice(s.indexOf(':') + 1)];
-            return path === SD_JSON ? text(rev === SD_MB ? base : tip) : null;
-          }),
-      );
-    }
-    return inner(cmd, args, opts);
-  };
-  return buildOverlapContext(
-    '/repo',
-    [meta({ id: 4301 })],
-    new Map([['4300', [{ name: 'worktree-4300-A', fresh: true }]]]),
-    OV_PREFIXES,
-    {
-      planIo: fakePlanIo({
-        [OV_IN_PROGRESS_4300]: '# A\n',
-        'docs/superpowers/plans/ready/4301-X-test.md': fl(...surface),
-      }),
-      _exec: exec,
-      log,
-      nowMs: OV_NOW,
-      seed,
-      ...(copyRefresh === undefined ? {} : { copyRefresh }),
-    },
-  );
-}
-const sdVerdict = (ctx, seedFields) =>
-  selectEligible([{ ...meta({ id: 4301 }), seedFields }], { overlap: ctx }).excluded[0] ?? null;
-const sdTip = (patch) => ({ ...SD_BASE, ...patch });
-
-test('overlapSeedConfig (plan 6902): needs the dir, the pattern and the table; order.json is no shard', () => {
-  assert.equal(overlapSeedConfig({ ...SD_CFG, seedShardFields: null }), null);
-  assert.equal(overlapSeedConfig({ ...SD_CFG, seedShardDir: null }), null);
-  assert.equal(overlapSeedConfig(null), null);
-  const { shardRx, table } = overlapSeedConfig(SD_CFG);
-  assert.equal(table, SD_TABLE);
-  assert.ok(shardRx.test(SD_JSON));
-  assert.equal(shardRx.test(`${SD_DIR}/records/NO/order.json`), false);
-  assert.equal(shardRx.test(`${SD_DIR}/chains.json`), false);
-  assert.equal(shardRx.test(SD_SIDE), false, 'the sidecar is matched through its .json');
-});
-
-test('selectEligible (plan 6902): declared fields disjoint from the measured in-flight fields -> not deferred', () => {
-  const ctx = sdContext({
-    tip: sdTip({
-      websiteUrl: 'http://b.example',
-      verifications: [{ n: 1 }],
-      statusCheckedAt: '2026-02-02',
-    }),
-  });
-  assert.deepEqual(ctx.inFlight.get('4300').shardFields, {
-    [SD_JSON]: ['statusCheckedAt', 'verifications', 'websiteUrl'],
-  });
-  assert.equal(sdVerdict(ctx, ['prices']), null);
-  assert.equal(sdVerdict(ctx, ['prices', 'animalHospital']), null);
-});
-
-test('selectEligible (plan 6902): the same field, or a field of the same group, is deferred', () => {
-  const web = sdContext({ tip: sdTip({ websiteUrl: 'http://b.example' }) });
-  const hit = sdVerdict(web, ['prices', 'websiteUrl']);
-  assert.equal(hit.exclude, 'overlap-in-flight');
-  assert.match(hit.reason, /in-flight plan 4300/);
-  const fees = sdContext({ tip: sdTip({ fees: [{ x: 1 }] }) });
-  assert.equal(
-    sdVerdict(fees, ['prices']).exclude,
-    'overlap-in-flight',
-    'prices and fees are one group',
-  );
-  assert.equal(sdVerdict(fees, ['websiteUrl']), null);
-  // a field added or removed by the branch counts as changed
-  const added = sdContext({ tip: { ...SD_BASE, animalHospital: true } });
-  assert.equal(sdVerdict(added, ['animalHospital']).exclude, 'overlap-in-flight');
-  const { websiteUrl: _gone, ...noSite } = SD_BASE;
-  const removed = sdContext({ tip: noSite });
-  assert.equal(sdVerdict(removed, ['websiteUrl']).exclude, 'overlap-in-flight');
-});
-
-test('selectEligible (plan 6902): an unknown declared name (a typo) defers; a table-only name still frees', () => {
-  const ctx = sdContext({ tip: sdTip({ websiteUrl: 'http://b.example' }) });
-  assert.equal(sdVerdict(ctx, ['prices', 'webstieUrl']).exclude, 'overlap-in-flight');
-  assert.equal(sdVerdict(ctx, ['webstieUrl']).exclude, 'overlap-in-flight');
-  assert.equal(
-    sdVerdict(ctx, ['prices', 'animalHospital']),
-    null,
-    'in the table, no shard carries it',
-  );
-  assert.equal(sdVerdict(ctx, ['prices', 'verifications']), null, 'a bookkeeping name is known');
-  // a name only a shard carries (not in the table) is known too
-  const odd = sdContext({
-    base: { ...SD_BASE, oddKey: 1 },
-    tip: { ...SD_BASE, oddKey: 1, name: 'B' },
-  });
-  assert.equal(sdVerdict(odd, ['oddKey']), null);
-});
-
-test('buildOverlapContext (plan 7226): a verification entry names exact fields', () => {
-  const entry = { verifiedFields: ['websiteUrl', 'hours.periods[0]'], priorValues: { phone: 1 } };
-  const ctx = sdContext({ tip: sdTip({ verifications: [entry] }) });
-  assert.deepEqual(ctx.inFlight.get('4300').shardFields[SD_JSON], ['verifications']);
-  assert.deepEqual(ctx.inFlight.get('4300').shardNamed[SD_JSON], ['hours', 'phone', 'websiteUrl']);
-  assert.equal(sdVerdict(ctx, ['akutAvailability']), null);
-  assert.equal(sdVerdict(ctx, ['hours']).exclude, 'overlap-in-flight');
-  const valueChanged = sdContext({ tip: sdTip({ hours: { mon: '9-17' } }) });
-  assert.equal(sdVerdict(valueChanged, ['akutAvailability']).exclude, 'overlap-in-flight');
-  assert.equal(sdVerdict(ctx, ['websiteUrl']).exclude, 'overlap-in-flight');
-  assert.equal(sdVerdict(ctx, ['prices']), null);
-  // a removed entry and a replaced one count the same; an entry kept as is does not
-  const kept = { verifiedFields: ['name'] };
-  const removed = sdContext({
-    base: { ...SD_BASE, verifications: [kept, entry] },
-    tip: sdTip({ verifications: [kept] }),
-  });
-  assert.equal(sdVerdict(removed, ['websiteUrl']).exclude, 'overlap-in-flight');
-  const untouched = sdContext({
-    base: { ...SD_BASE, verifications: [kept] },
-    tip: sdTip({ verifications: [kept], websiteUrl: 'http://b.example' }),
-  });
-  assert.equal(sdVerdict(untouched, ['name']), null);
-  const replaced = sdContext({
-    base: { ...SD_BASE, verifications: [{ verifiedFields: ['fees'] }] },
-    tip: sdTip({ verifications: [{ verifiedFields: ['fees'], note: 'x' }] }),
-  });
-  assert.equal(sdVerdict(replaced, ['fees']).exclude, 'overlap-in-flight');
-  assert.equal(sdVerdict(replaced, ['prices']), null);
-});
-
-test('selectEligible (plan 6902): a plan with no seedFields gets the same code and reason text as without the rule', () => {
-  const tip = sdTip({ websiteUrl: 'http://b.example' });
-  const withRule = sdVerdict(sdContext({ tip }), null);
-  const without = sdVerdict(sdContext({ tip, seed: null }), ['prices']);
-  assert.equal(withRule.exclude, 'overlap-in-flight');
-  assert.equal(
-    without.exclude,
-    'overlap-in-flight',
-    'no table in the config: every shared shard counts',
-  );
-  assert.equal(withRule.reason, without.reason);
-  assert.equal(
-    sdVerdict(sdContext({ tip }), [])?.exclude,
-    'overlap-in-flight',
-    'an empty list declares nothing',
-  );
-});
-
-test('selectEligible (plan 6902): any other shared path defers regardless of seedFields, and the reason drops the freed shards', () => {
-  const ctx = sdContext({
-    tip: sdTip({ websiteUrl: 'http://b.example' }),
-    diff: [SD_JSON, SD_SIDE, 'scripts/coord/x.mjs'],
-    surface: [SD_JSON, SD_SIDE, 'scripts/coord/x.mjs'],
-  });
-  const hit = sdVerdict(ctx, ['prices']);
-  assert.equal(hit.exclude, 'overlap-in-flight');
-  assert.match(hit.reason, /on 1 path\(s\) \(scripts\/coord\/x\.mjs\)/);
-  assert.doesNotMatch(hit.reason, /record-7/);
-});
-
-test('selectEligible (plan 6902): bookkeeping-only changes never count, and a sidecar-only surface is judged through its shard', () => {
-  const ctx = sdContext({
-    tip: sdTip({ verifications: [{ n: 1 }], statusCheckedAt: '2026-02-02', dataSource: { a: 1 } }),
-    surface: [SD_SIDE],
-  });
-  assert.equal(sdVerdict(ctx, ['prices']), null);
-  assert.equal(
-    sdVerdict(ctx, ['verifications']),
-    null,
-    'a declared bookkeeping field never collides',
-  );
-});
-
-test('buildOverlapContext (plan 6902): an unreadable, malformed or both-missing blob fails open to deferral', () => {
-  const tip = sdTip({ websiteUrl: 'http://b.example' });
-  const failed = sdContext({ tip, failBlobs: true });
-  assert.deepEqual(
-    failed.inFlight.get('4300').paths,
-    [SD_JSON, SD_SIDE],
-    'the branch still contributes its paths',
-  );
-  assert.equal(failed.inFlight.get('4300').shardFields, undefined);
-  assert.equal(sdVerdict(failed, ['prices']).exclude, 'overlap-in-flight');
-  assert.equal(sdVerdict(sdContext({ tip: '{not json' }), ['prices']).exclude, 'overlap-in-flight');
-  assert.equal(
-    sdVerdict(sdContext({ tip: null, base: null }), ['prices']).exclude,
-    'overlap-in-flight',
-  );
-  assert.equal(sdVerdict(sdContext({ tip: '[1]' }), ['prices']).exclude, 'overlap-in-flight');
-});
-
-// plan 8296: a record file the picker could not measure is said out loud; who is skipped is unchanged.
-function sdUnmeasured(opts, reasonRx) {
-  const lines = [];
-  const ctx = sdContext({ ...opts, log: (line) => lines.push(line) });
-  assert.equal(lines.length, 1, 'one line per branch');
-  assert.match(
-    lines[0],
-    /^queue-drain: WARNING — worktree-4300-A: 1 of 1 record file\(s\) not measured \(.+\)\.$/,
-  );
-  assert.match(lines[0], reasonRx);
-  const hit = sdVerdict(ctx, ['prices']);
-  assert.equal(hit.exclude, 'overlap-in-flight');
-  assert.equal(hit.overlap[0].unmeasured, 1, 'the sidecar and its record file count once');
-  assert.match(overlapBlockerLine(hit.overlap[0]), /; 1 record file\(s\) not measured$/);
-  // a plan that declares no fields is not told: the read changes nothing for it
-  for (const none of [null, []]) {
-    const plain = sdVerdict(ctx, none);
-    assert.equal(plain.exclude, 'overlap-in-flight');
-    assert.equal(Object.hasOwn(plain.overlap[0], 'unmeasured'), false);
-    assert.doesNotMatch(overlapBlockerLine(plain.overlap[0]), /not measured/);
-  }
-}
-
-test('buildOverlapContext (plan 8296): a read that throws logs the branch, count and error, and the row carries the count', () => {
-  sdUnmeasured(
-    { tip: sdTip({ websiteUrl: 'http://b.example' }), failBlobs: true },
-    /\(cat-file failed\)/,
-  );
-});
-
-test('buildOverlapContext (plan 8296): a read that answers missing logs the branch, count and reason, and the row carries the count', () => {
-  sdUnmeasured({ tip: null, base: null }, /\(both blobs missing\)/);
-});
-
-test('buildOverlapContext (plan 8296): a measured file logs nothing and leaves the row and line as before', () => {
-  const lines = [];
-  const ctx = sdContext({
-    tip: sdTip({ websiteUrl: 'http://b.example' }),
-    log: (line) => lines.push(line),
-  });
-  const hit = sdVerdict(ctx, ['websiteUrl']);
-  assert.deepEqual(lines, []);
-  assert.equal(Object.hasOwn(hit.overlap[0], 'unmeasured'), false);
-  assert.doesNotMatch(overlapBlockerLine(hit.overlap[0]), /not measured/);
-});
-
-test('buildOverlapContext (plan 6902): a shard the branch added or deleted changes every field it has', () => {
-  const added = sdContext({ base: null, tip: sdTip({}) });
-  assert.equal(sdVerdict(added, ['prices']).exclude, 'overlap-in-flight');
-  const deleted = sdContext({ tip: null });
-  assert.equal(sdVerdict(deleted, ['websiteUrl']).exclude, 'overlap-in-flight');
-});
-
-test('buildOverlapContext (plan 6902): no seed option means no blob read at all (today path)', () => {
-  const calls = [];
-  const ctx = sdContext({ tip: sdTip({ websiteUrl: 'x' }), seed: null, calls });
-  assert.equal(calls.filter((c) => c.includes('cat-file')).length, 0);
-  assert.equal(calls.filter((c) => c.includes('merge-base')).length, 0);
-  assert.equal(ctx.seed, undefined);
-  assert.equal(ctx.inFlight.get('4300').shardFields, undefined);
-});
-
-test('buildOverlapContext cache (plan 6902): the measured fields ride the diff cache key; only a complete read is stored', () => {
-  const state = cacheScenario();
-  state.diffsBySha[cSha('1')] = [SD_JSON, SD_SIDE];
-  state.bodies = [fl(SD_JSON, SD_SIDE), fl('backend/x.py')];
-  const file = cTmpCache();
-  const run = (tip) => {
-    const calls = [];
-    const inner = cacheGit({ ...state, calls });
-    const map = {
-      [`${C_MB}:${SD_JSON}`]: JSON.stringify(SD_BASE),
-      [`${cSha('1')}:${SD_JSON}`]: typeof tip === 'string' ? tip : JSON.stringify(tip),
-    };
-    const exec = (cmd, args, opts = {}) => {
-      if (args[2] === 'cat-file' && args[3] === '--batch' && String(opts.input).includes(SD_DIR)) {
-        calls.push(['seed-blobs']);
-        return catBatch(
-          String(opts.input)
-            .split('\n')
-            .filter(Boolean)
-            .map((s) => (Object.hasOwn(map, s) ? map[s] : null)),
-        );
-      }
-      return inner(cmd, args, opts);
-    };
-    const ctx = buildOverlapContext('/repo', cMetas(), cOrigin(state.remote), OV_PREFIXES, {
-      ref: C_REF,
-      _exec: exec,
-      log: () => {},
-      nowMs: OV_NOW,
-      cacheFile: file,
-      seed: overlapSeedConfig(SD_CFG),
-    });
-    return { ctx, reads: calls.filter((c) => c[0] === 'seed-blobs').length };
-  };
-  // an unparseable tip blob is a failed read: not stored, retried next pass
-  const bad = run('{not json');
-  assert.equal(bad.reads, 1);
-  assert.equal(bad.ctx.inFlight.get('4300').shardFields, undefined);
-  assert.equal(run('{not json').reads, 1, 'a failed read is retried next pass');
-  const cold = run(sdTip({ websiteUrl: 'http://b.example' }));
-  assert.equal(cold.reads, 1);
-  assert.deepEqual(cold.ctx.inFlight.get('4300').shardFields, { [SD_JSON]: ['websiteUrl'] });
-  const warm = run('{not json'); // would fail if it were read again
-  assert.equal(warm.reads, 0, 'a complete measurement is served from the cache');
-  assert.deepEqual(warm.ctx.inFlight.get('4300').shardFields, { [SD_JSON]: ['websiteUrl'] });
-  // Each older cache shape is re-measured. The bad tip would be skipped on a cache hit.
-  for (const missing of ['keys', 'named']) {
-    const stored = JSON.parse(readFileSync(file, 'utf8'));
-    assert.ok(stored.shardFields.length > 0 && stored.shardFields.every((e) => e[missing]));
-    for (const entry of stored.shardFields) delete entry[missing];
-    writeFileSync(file, JSON.stringify(stored));
-    assert.equal(run('{not json').reads, 1, `an entry without ${missing} is re-measured`);
-    const refreshed = run(sdTip({ verifications: [{ verifiedFields: ['hours'] }] }));
-    assert.equal(refreshed.reads, 1);
-    const cached = run('{not json');
-    assert.equal(cached.reads, 0);
-    assert.deepEqual(cached.ctx.inFlight.get('4300').shardNamed, { [SD_JSON]: ['hours'] });
-  }
-});
-
-test('parseDrainMeta (plan 6902): seedFields reaches the meta; absent or empty is null', () => {
-  const body = (line) => `---\nstage: specced\n${line}---\n\n${plan({ seed: 'NO' })}`;
-  const m = parseDrainMeta('4301-X-test.md', body('seedFields: [prices, fees, animalHospital]\n'));
-  assert.deepEqual([...m.seedFields], ['prices', 'fees', 'animalHospital']);
-  assert.equal(parseDrainMeta('4301-X-test.md', body('')).seedFields, null);
-  assert.equal(parseDrainMeta('4301-X-test.md', body('seedFields: []\n')).seedFields, null);
 });
 
 // ── plan 6442: the drain's ported fold rule gives makeArchiveIsShipped's answer ─────────────
@@ -9124,7 +7818,7 @@ test('plan 8086: a populated store passes readReadyMetas, selectEligible and loc
 
 // plan 8086 A4: the real CLI against an isolated populated plan store whose MAIN carries NO plain
 // `ready/` files (the numbered-folder view), so only the store snapshot can supply the offer.
-function withStoreOnlyRepo(files, fn, { batchMembers = null } = {}) {
+function withStoreOnlyRepo(files, fn, { batchMembers = null, inProgress = {} } = {}) {
   const names = Object.keys(files);
   const repo = makeIsolatedRepo({
     prefix: 'qd8086',
@@ -9134,6 +7828,9 @@ function withStoreOnlyRepo(files, fn, { batchMembers = null } = {}) {
   try {
     for (const n of names.slice(1)) {
       writeFileSync(join(repo.dir, 'docs/superpowers/plans/ready', n), files[n]);
+    }
+    for (const [n, content] of Object.entries(inProgress)) {
+      writeFileSync(join(repo.dir, 'docs/superpowers/plans/in-progress', n), content);
     }
     if (batchMembers)
       writeBatchMdFixture(join(repo.dir, 'docs/superpowers/batches'), 'batch-8086', {
@@ -9172,6 +7869,46 @@ function runLocalCli(repo) {
   }
   return { code: r.status, json, stderr: r.stderr };
 }
+
+// plan 8466 A1: the real --cloud CLI, with a plan in progress whose pushed branch changed a code
+// file a ready plan lists. Sharing that file holds nothing; a Blocked-by line still does.
+test('plan 8466 CLI: --cloud offers a plan sharing a code file with a live branch; Blocked-by still holds', () => {
+  const body = (extra = '') =>
+    cliPlanBody({ cloud: 'true' }).replace(
+      'Body.',
+      `${extra}## Files this plan changes\n\n- \`scripts/shared.mjs\`\n`,
+    );
+  withStoreOnlyRepo(
+    {
+      '8101-Infra-shares.md': body(),
+      '8102-Infra-waits.md': body('**Blocked-by:** 4300: same rule\n\n'),
+    },
+    (repo) => {
+      repo.g('checkout', '-q', '-b', 'worktree-4300-Infra-building');
+      writeFileSync(join(repo.dir, 'scripts/shared.mjs'), 'export const shared = 1;\n');
+      repo.g('add', 'scripts/shared.mjs');
+      repo.g('commit', '-qm', 'work on the shared file');
+      repo.g('push', '-q', 'origin', 'worktree-4300-Infra-building');
+      repo.g('checkout', '-q', 'master');
+      const r = spawnSync(
+        process.execPath,
+        [repo.toolPath('queue-drain.mjs'), '--cloud', '--no-heal'],
+        { cwd: repo.dir, encoding: 'utf8', env: { ...process.env, COORD_MAIN_DIR: repo.dir } },
+      );
+      assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+      const json = JSON.parse(r.stdout);
+      assert.deepEqual(
+        json.eligible.map((e) => e.slug),
+        ['8101-Infra-shares'],
+      );
+      assert.deepEqual(
+        json.excluded.map((e) => [e.slug, e.exclude]),
+        [['8102-Infra-waits', 'blocked']],
+      );
+    },
+    { inProgress: { '4300-Infra-building.md': cliPlanBody({}) } },
+  );
+});
 
 test('plan 8086 CLI: --local offers store plans though MAIN has no plain ready files', () => {
   withStoreOnlyRepo(
@@ -9235,593 +7972,6 @@ test('plan 8086 CLI: --local returns a batch-only store fixture with the existin
   );
 });
 
-// ── plan 8138: the overlap check counts DEFINITE paths and frees a shared copy-refresh path only
-// when the refresh is proven safe on every contributing in-flight branch. The spec is injected in
-// the resolved `land.copyRefresh` shape, never the repo's; nouns are neutral fixtures.
-const CR_SPEC = Object.freeze({
-  driver: 'copy-refresh-fixture',
-  pathPattern: '^data/records/(?<country>[A-Z]{2})/(?<id>item-[0-9]+)\\.json$',
-  identity: { country: 'country', id: 'itemId' },
-  rows: 'pages',
-  rowKey: 'url',
-  evidence: ['textSha256', 'renderedAt'],
-});
-const CR_DRIVER_CMD = 'node scripts/coord/copy-refresh-merge-driver.mjs %O %A %B %P';
-const CR_MB = 'd'.repeat(40);
-const CR_TIPS = { 'worktree-4300-A': '1'.repeat(40), 'worktree-4300-B': '2'.repeat(40) };
-const CR_CODE = 'scripts/tools/x.mjs';
-const crPath = (n) => `data/records/SE/item-${String(n).padStart(3, '0')}.json`;
-const crText = (doc) => JSON.stringify(doc, null, 2) + '\n';
-const crDoc = (path, pages) => {
-  const m = /\/([A-Z]{2})\/(item-\d+)\.json$/.exec(path);
-  return { country: m[1], itemId: m[2], label: 'X', pages };
-};
-const crPages = (first = {}) => [
-  {
-    url: 'https://a.example/',
-    kind: 'start',
-    textSha256: 'a'.repeat(64),
-    renderedAt: '2026-01-01T00:00:00Z',
-    ...first,
-  },
-  { url: 'https://a.example/b', kind: 'info', textSha256: 'b'.repeat(64), renderedAt: null },
-];
-const crBase = (path) => crText(crDoc(path, crPages()));
-// a measured copy refresh: only the first row's evidence pair moved
-const crCopy = (path) =>
-  crText(crDoc(path, crPages({ textSha256: 'c'.repeat(64), renderedAt: '2026-02-01T00:00:00Z' })));
-// a change outside the evidence fields
-const crField = (path) => crText(crDoc(path, crPages({ kind: 'staff' })));
-const crLine = (path, annotated = false) =>
-  '- `' + path + '`' + (annotated ? ' refresh-copies only' : '');
-const crBody = (definite, possible = null) =>
-  [
-    '# X',
-    '',
-    '## Files this plan changes',
-    '',
-    ...definite,
-    '',
-    ...(possible ? ['## Files this plan may change', '', ...possible, ''] : []),
-  ].join('\n');
-
-// Runs buildOverlapContext against a fake git. `branches[name] = { diff, tip: { path: text } }`
-// (a tip path absent from `tip` reads as crCopy; `null` is a missing blob); `base` overrides the
-// merge-base blob per path (default crBase). `attrs` maps path -> merge attribute (default: the
-// configured driver); `driverCmd: null` is an unregistered driver.
-function crContext({
-  bodies = {},
-  branches = { 'worktree-4300-A': { diff: [crPath(1)] } },
-  base = {},
-  attrs = null,
-  driverCmd = CR_DRIVER_CMD,
-  failBlobs = new Set(),
-  failMergeBase = false,
-  copyRefresh = CR_SPEC,
-  cacheFile = null,
-  ref = 'origin/master',
-  calls = [],
-} = {}) {
-  const tipToName = Object.fromEntries(Object.entries(CR_TIPS).map(([n, t]) => [t, n]));
-  const blob = (rev, path) => {
-    if (rev === CR_MB) return Object.hasOwn(base, path) ? base[path] : crBase(path);
-    const tip = branches[tipToName[rev]]?.tip ?? {};
-    return Object.hasOwn(tip, path) ? tip[path] : crCopy(path);
-  };
-  const exec = (cmd, args, opts = {}) => {
-    const a = args.slice(2); // drop `-C <repo>`
-    calls.push(a);
-    const [verb] = a;
-    if (verb === 'merge-base') {
-      if (failMergeBase) throw new Error('merge-base failed');
-      return `${CR_MB}\n`;
-    }
-    if (verb === 'cat-file' && a[1] === '--batch-check')
-      return (
-        String(opts.input)
-          .split('\n')
-          .filter(Boolean)
-          .map((s) => `${s} commit 200`)
-          .join('\n') + '\n'
-      );
-    if (verb === 'cat-file') {
-      const specs = String(opts.input).split('\n').filter(Boolean);
-      const tips = new Set(specs.map((s) => s.slice(0, s.indexOf(':'))));
-      if ([...failBlobs].some((n) => tips.has(CR_TIPS[n]))) throw new Error('cat-file failed');
-      return catBatch(
-        specs.map((s) => blob(s.slice(0, s.indexOf(':')), s.slice(s.indexOf(':') + 1))),
-      );
-    }
-    if (verb === 'check-attr') {
-      const paths = String(opts.input).split('\0').filter(Boolean);
-      return paths
-        .map((p) => `${p}\0merge\0${attrs ? (attrs[p] ?? 'unspecified') : CR_SPEC.driver}\0`)
-        .join('');
-    }
-    if (verb === 'config') {
-      if (driverCmd === null) throw new Error('exit 1');
-      return `${driverCmd}\n`;
-    }
-    if (verb === 'ls-remote')
-      return Object.keys(branches)
-        .map((n) => `${CR_TIPS[n]}\trefs/heads/${n}\n`)
-        .join('');
-    if (verb === 'log')
-      return (
-        a
-          .slice(3)
-          .map((s) => `${s}\0${OV_NOW / 1000 - 60}`)
-          .join('\n') + '\n'
-      );
-    if (verb === 'fetch') return '';
-    if (verb === 'for-each-ref')
-      return a
-        .filter((x) => x.startsWith('refs/remotes/origin/'))
-        .map((r) => r.slice('refs/remotes/origin/'.length))
-        .map((n) => `${n}\0${OV_NOW / 1000 - 60}\0${CR_TIPS[n]}\n`)
-        .join('');
-    if (verb === 'diff') {
-      const tip = a[a.length - 1].split('...')[1];
-      return nul(branches[tipToName[tip]].diff);
-    }
-    throw new Error('unexpected ' + a.join(' '));
-  };
-  const files = { [OV_IN_PROGRESS_4300]: '# A\n' };
-  for (const [id, body] of Object.entries(bodies))
-    files[`docs/superpowers/plans/ready/${id}-X-test.md`] = body;
-  return buildOverlapContext(
-    '/repo',
-    Object.keys(bodies).map((id) => meta({ id: Number(id) })),
-    new Map([['4300', Object.keys(branches).map((name) => ({ name, fresh: true }))]]),
-    OV_PREFIXES,
-    {
-      ref,
-      planIo: fakePlanIo(files),
-      _exec: exec,
-      log: () => {},
-      nowMs: OV_NOW,
-      copyRefresh,
-      cacheFile,
-    },
-  );
-}
-const crVerdict = (ctx, id = 4301) =>
-  selectEligible([meta({ id })], { overlap: ctx }).excluded.find(
-    (e) => e.slug === `${id}-X-test`,
-  ) ?? null;
-const crWaits = (ctx, id) => crVerdict(ctx, id)?.exclude === 'overlap-in-flight';
-
-test('overlap (plan 8138): a declared copy refresh of a file or a folder is freed against a measured copy refresh', () => {
-  const file = crContext({ bodies: { 4301: crBody([crLine(crPath(1), true)]) } });
-  assert.deepEqual(file.inFlight.get('4300').copyRefresh, {
-    [crPath(1)]: [{ branch: 'worktree-4300-A', ok: true, changedRows: 1 }],
-  });
-  assert.equal(file.copyRefresh.driverRegistered, true);
-  assert.equal(file.copyRefresh.attrs[crPath(1)], CR_SPEC.driver);
-  assert.equal(crVerdict(file), null, 'a proven copy refresh is no clash');
-  const folder = crContext({ bodies: { 4301: crBody([crLine('data/records/SE/', true)]) } });
-  assert.equal(crVerdict(folder), null, 'a marked folder covers the file under it');
-  // non-vacuity: the same pair without the feature waits
-  const off = crContext({ bodies: { 4301: crBody([crLine(crPath(1), true)]) }, copyRefresh: null });
-  assert.equal(crWaits(off, 4301), true);
-  assert.equal(off.copyRefresh, undefined);
-});
-
-test('overlap (plan 8138): the feature off reads no blob, no attribute and no config, and keeps the reason text', () => {
-  const calls = [];
-  const body = crBody([crLine(crPath(1), true)]);
-  const off = crContext({ bodies: { 4301: body }, copyRefresh: null, calls });
-  for (const verb of ['cat-file', 'check-attr', 'config', 'merge-base'])
-    assert.equal(calls.filter((c) => c[0] === verb).length, 0, verb);
-  const unmarked = crContext({ bodies: { 4301: crBody([crLine(crPath(1))]) } });
-  assert.equal(crVerdict(off).reason, crVerdict(unmarked).reason);
-  assert.match(crVerdict(off).reason, /in-flight plan 4300 \(worktree-4300-A\) on 1 path\(s\)/);
-});
-
-test('overlap (plan 8138): uncertain candidate intent keeps the wait', () => {
-  const p = crPath(1);
-  const cases = {
-    'no annotation': crBody([crLine(p)]),
-    'file marked, covering folder not': crBody([crLine(p, true), crLine('data/records/SE/')]),
-    'folder marked, file not': crBody([crLine('data/records/SE/', true), crLine(p)]),
-    'annotation only in the possible section': crBody([crLine(p)], [crLine(p, true)]),
-    'a marked definite entry beside an annotation in the possible section': crBody(
-      [crLine(p, true)],
-      [crLine('data/records/SE/item-099.json', true)],
-    ),
-    'possible-without-definite': crBody([], [crLine(p, true)]),
-    'a duplicate definite section':
-      crBody([crLine(p, true)]) + '\n## Files this plan changes\n\n' + crLine(p, true) + '\n',
-    'a recovered path on a several-path bullet': crBody([
-      '- `data/records/SE/item-099.json` and `' + p + '`',
-    ]),
-  };
-  for (const [label, body] of Object.entries(cases)) {
-    const ctx = crContext({ bodies: { 4301: body } });
-    assert.equal(crWaits(ctx, 4301), true, label);
-    assert.match(crVerdict(ctx).reason, /item-001\.json/, label);
-  }
-});
-
-test('overlap (plan 8138): an unproven merge keeps the wait (attribute, driver registration)', () => {
-  const body = { 4301: crBody([crLine(crPath(1), true)]) };
-  assert.equal(crWaits(crContext({ bodies: body, attrs: {} }), 4301), true, 'attribute missing');
-  assert.equal(
-    crWaits(crContext({ bodies: body, attrs: { [crPath(1)]: 'json-keyed' } }), 4301),
-    true,
-    'another driver',
-  );
-  assert.equal(crWaits(crContext({ bodies: body, attrs: { [crPath(1)]: 'set' } }), 4301), true);
-  assert.equal(crWaits(crContext({ bodies: body, driverCmd: null }), 4301), true, 'unregistered');
-  assert.equal(
-    crWaits(crContext({ bodies: body, driverCmd: 'git merge-file %A %O %B' }), 4301),
-    true,
-    'a registration naming another program',
-  );
-  assert.equal(crWaits(crContext({ bodies: body }), 4301), false, 'the proven pair is freed');
-});
-
-test('overlap (plan 8138): an in-flight change that is not a measured copy refresh keeps the wait', () => {
-  const p = crPath(1);
-  const body = { 4301: crBody([crLine(p, true)]) };
-  const one = (tip, extra = {}) =>
-    crContext({ bodies: body, branches: { 'worktree-4300-A': { diff: [p], tip } }, ...extra });
-  const verdictOf = (ctx) => ctx.inFlight.get('4300').copyRefresh[p][0];
-  const field = one({ [p]: crField(p) });
-  assert.equal(crWaits(field, 4301), true, 'a non-evidence field');
-  assert.equal(verdictOf(field).ok, false);
-  assert.match(verdictOf(field).reason, /changed outside textSha256 and renderedAt/);
-  const added = one({}, { base: { [p]: null } });
-  assert.equal(crWaits(added, 4301), true, 'added');
-  assert.match(verdictOf(added).reason, /added/);
-  const deleted = one({ [p]: null });
-  assert.equal(crWaits(deleted, 4301), true, 'deleted');
-  assert.match(verdictOf(deleted).reason, /deleted/);
-  const malformed = one({ [p]: '{not json' });
-  assert.equal(crWaits(malformed, 4301), true, 'a malformed blob');
-  const unreadable = one({ [p]: null }, { base: { [p]: null } });
-  assert.equal(crWaits(unreadable, 4301), true, 'both blobs unreadable');
-  const readFails = one({}, { failBlobs: new Set(['worktree-4300-A']) });
-  assert.equal(crWaits(readFails, 4301), true, 'the blob read throws');
-  assert.match(verdictOf(readFails).reason, /unreadable/);
-  const throws = one({}, { failMergeBase: true });
-  assert.equal(crWaits(throws, 4301), true, 'the measurement throws');
-  assert.match(verdictOf(throws).reason, /measurement failed/);
-  assert.deepEqual(throws.inFlight.get('4300').paths, [p], 'the branch keeps its paths');
-});
-
-test('overlap (plan 8138): every branch of the in-flight plan that changed the path must be copy-only', () => {
-  const p = crPath(1);
-  const body = { 4301: crBody([crLine(p, true)]) };
-  const mixed = crContext({
-    bodies: body,
-    branches: {
-      'worktree-4300-A': { diff: [p] },
-      'worktree-4300-B': { diff: [p], tip: { [p]: crField(p) } },
-    },
-  });
-  assert.deepEqual(
-    mixed.inFlight.get('4300').copyRefresh[p].map((v) => [v.branch, v.ok]),
-    [
-      ['worktree-4300-A', true],
-      ['worktree-4300-B', false],
-    ],
-  );
-  assert.deepEqual(mixed.inFlight.get('4300').branches, ['worktree-4300-A', 'worktree-4300-B']);
-  assert.equal(crWaits(mixed, 4301), true, 'one branch is not copy-only');
-  const both = crContext({
-    bodies: body,
-    branches: { 'worktree-4300-A': { diff: [p] }, 'worktree-4300-B': { diff: [p] } },
-  });
-  assert.equal(crWaits(both, 4301), false, 'both branches copy-only');
-  // a second branch that never touched the path adds no verdict for it, but its own path counts
-  const other = crContext({
-    bodies: { 4301: crBody([crLine(p, true), crLine(CR_CODE)]) },
-    branches: { 'worktree-4300-A': { diff: [p] }, 'worktree-4300-B': { diff: [CR_CODE] } },
-  });
-  assert.equal(other.inFlight.get('4300').copyRefresh[p].length, 1);
-  assert.match(crVerdict(other).reason, /on 1 path\(s\) \(scripts\/tools\/x\.mjs\)/);
-});
-
-test('overlap (plan 8138): a cached diff reuses the stored verdicts and reaches the same verdict', () => {
-  const p = crPath(1);
-  const file = cTmpCache();
-  const run = (tip, copyRefresh = CR_SPEC) => {
-    const calls = [];
-    const ctx = crContext({
-      bodies: { 4301: crBody([crLine(p, true)]) },
-      branches: { 'worktree-4300-A': { diff: [p], tip } },
-      cacheFile: file,
-      ref: C_REF,
-      copyRefresh,
-      calls,
-    });
-    const reads = calls.filter((c) => c[0] === 'cat-file' && c[1] === '--batch').length;
-    const diffs = calls.filter((c) => c[0] === 'diff').length;
-    return { ctx, reads, diffs };
-  };
-  const cold = run({});
-  assert.equal(cold.reads, 1);
-  assert.equal(crWaits(cold.ctx, 4301), false);
-  const warm = run({ [p]: '{not json' }); // would keep the wait if it were read again
-  assert.equal(warm.reads, 0, 'the verdict is served from the cache');
-  assert.equal(warm.diffs, 0, 'the diff is served from the cache');
-  assert.equal(crWaits(warm.ctx, 4301), false);
-  assert.ok(JSON.parse(readFileSync(file, 'utf8')).copyVerdicts.length > 0);
-  // another spec is a miss: measured again, and the malformed tip now keeps the wait
-  const respec = run({ [p]: '{not json' }, { ...CR_SPEC, evidence: ['renderedAt', 'textSha256'] });
-  assert.equal(respec.reads, 1);
-  assert.equal(crWaits(respec.ctx, 4301), true);
-  // a read that failed is never stored: the next pass reads again
-  const failedFile = cTmpCache();
-  const failing = () =>
-    crContext({
-      bodies: { 4301: crBody([crLine(p, true)]) },
-      branches: { 'worktree-4300-A': { diff: [p], tip: { [p]: null } } },
-      cacheFile: failedFile,
-      ref: C_REF,
-    });
-  assert.equal(crWaits(failing(), 4301), true);
-  const stored = JSON.parse(readFileSync(failedFile, 'utf8'));
-  assert.deepEqual(stored.copyVerdicts, []);
-});
-
-test('overlap (plan 8138): a failed measurement on one path beside a definite code hit keeps the wait and names the code path', () => {
-  const [p1, p2] = [crPath(1), crPath(2)];
-  const ctx = crContext({
-    bodies: { 4301: crBody([crLine(p1, true), crLine(p2, true), crLine(CR_CODE)]) },
-    branches: { 'worktree-4300-A': { diff: [p1, p2, CR_CODE], tip: { [p2]: '{not json' } } },
-  });
-  const verdicts = ctx.inFlight.get('4300').copyRefresh;
-  assert.equal(verdicts[p1][0].ok, true, 'the other path is still measured');
-  assert.equal(verdicts[p2][0].ok, false);
-  const hit = crVerdict(ctx);
-  assert.equal(hit.exclude, 'overlap-in-flight');
-  assert.match(hit.reason, /on 2 path\(s\)/);
-  assert.match(hit.reason, /scripts\/tools\/x\.mjs/);
-  assert.match(hit.reason, /item-002\.json/);
-  assert.doesNotMatch(hit.reason, /item-001\.json/, 'the proven path is dropped from the reason');
-});
-
-test('overlap (plan 8138): possible-only overlap never defers; definite code overlap still does', () => {
-  const ctx = crContext({
-    bodies: {
-      4301: crBody([crLine('scripts/tools/other.mjs')], [crLine(CR_CODE)]),
-      4302: crBody([crLine(CR_CODE)]),
-      4303: crBody([crLine('scripts/tools/')], [crLine(CR_CODE)]),
-    },
-    branches: { 'worktree-4300-A': { diff: [CR_CODE] } },
-  });
-  assert.deepEqual(ctx.surfaceById.get('4301'), ['scripts/tools/other.mjs']);
-  const r = selectEligible([meta({ id: 4301 }), meta({ id: 4302 }), meta({ id: 4303 })], {
-    overlap: ctx,
-  });
-  assert.deepEqual(
-    r.eligible.map((e) => e.slug),
-    ['4301-X-test'],
-    'only the possible-only candidate is selectable',
-  );
-  assert.deepEqual(
-    r.excluded.map((e) => [e.slug, e.exclude]),
-    [
-      ['4302-X-test', 'overlap-in-flight'],
-      ['4303-X-test', 'overlap-in-flight'],
-    ],
-    'a definite folder covering the possible file wins',
-  );
-});
-
-test('overlap (plan 8138): a fixture shaped like plan 8116 still waits on its two reader paths', () => {
-  const records = Array.from({ length: 24 }, (_, i) => crPath(i + 1));
-  const readers = ['tools/reader/lib_reader.py', 'tools/reader/read_items.py'];
-  const ctx = crContext({
-    bodies: { 4301: crBody([crLine('data/records/SE/', true), ...readers.map((r) => crLine(r))]) },
-    branches: { 'worktree-4300-A': { diff: [...records, ...readers] } },
-  });
-  assert.equal(
-    Object.values(ctx.inFlight.get('4300').copyRefresh).every((v) => v[0].ok),
-    true,
-    'every record change is a measured copy refresh',
-  );
-  const hit = crVerdict(ctx);
-  assert.equal(hit.exclude, 'overlap-in-flight');
-  assert.match(
-    hit.reason,
-    /on 2 path\(s\) \(tools\/reader\/lib_reader\.py, tools\/reader\/read_items\.py\)/,
-  );
-  const blobReads = [];
-  crContext({
-    bodies: { 4301: crBody([crLine('data/records/SE/', true)]) },
-    branches: { 'worktree-4300-A': { diff: [...records, ...readers] } },
-    calls: blobReads,
-  });
-  assert.equal(
-    blobReads.filter((c) => c[0] === 'cat-file' && c[1] === '--batch').length,
-    1,
-    'ONE blob read per branch for all its matching paths',
-  );
-  assert.equal(
-    blobReads.filter((c) => c[0] === 'check-attr').length,
-    1,
-    'ONE attribute read per pass',
-  );
-});
-
-test('overlap (plan 8138): batch members and land hand-offs are untouched; a freed candidate orders as before', () => {
-  const ctx = crContext({
-    bodies: {
-      4301: crBody([crLine(crPath(1), true)]),
-      4302: crBody([crLine(crPath(1))]),
-      4303: crBody([crLine(crPath(1), true)]),
-    },
-  });
-  const r = selectEligible(
-    [meta({ id: 4301 }), meta({ id: 4302 }), meta({ id: 4303, exclude: 'batch' })],
-    { overlap: ctx },
-  );
-  assert.deepEqual(
-    r.eligible.map((e) => e.slug),
-    ['4301-X-test'],
-  );
-  assert.deepEqual(
-    r.excluded.map((e) => [e.slug, e.exclude]),
-    [
-      ['4302-X-test', 'overlap-in-flight'],
-      ['4303-X-test', 'batch'],
-    ],
-  );
-});
-
-// --- plan 8138 (task 5): the structured blockers on an excluded row ----------------------------
-
-const OV_CLASSIFY = { recordRx: /^seed\/(rec-\d+)\.json$/, dataRoots: ['seed/', 'store/'] };
-const ovStructured = (o = {}) => ov({ classify: OV_CLASSIFY, ...o });
-
-test('plan 8138: an excluded overlap row carries one structured entry per blocking plan, in plan-id order', () => {
-  const codeFiles = ['a1.py', 'a2.py', 'a3.py', 'a4.py', 'a5.py', 'a6.py', 'a7.py'];
-  const r = selectEligible([meta({ id: 4301 })], {
-    overlap: ovStructured({
-      inFlight: new Map([
-        [
-          '4310',
-          {
-            branch: 'br-b1',
-            branches: ['br-b1', 'br-b2'],
-            paths: ['b.py', 'unrelated.py'],
-            branchPaths: { 'br-b1': ['unrelated.py'], 'br-b2': ['b.py'] },
-          },
-        ],
-        [
-          '4300',
-          {
-            branch: 'br-a',
-            branches: ['br-a'],
-            paths: [...codeFiles, 'seed/rec-1.json', 'seed/rec-1.sidecar', 'store/x.json'],
-          },
-        ],
-      ]),
-      surfaceById: new Map([
-        ['4301', [...codeFiles, 'b.py', 'seed/rec-1.json', 'seed/rec-1.sidecar', 'store/x.json']],
-      ]),
-    }),
-  });
-  const row = r.excluded[0];
-  assert.deepEqual(row.overlap, [
-    {
-      planId: '4300',
-      branches: ['br-a'],
-      paths: { code: 7, record: 2, data: 1 },
-      codePaths: ['a1.py', 'a2.py', 'a3.py', 'a4.py', 'a5.py'],
-      codeMore: 2,
-    },
-    {
-      planId: '4310',
-      branches: ['br-b2'], // br-b1 changed nothing that is still shared
-      paths: { code: 1, record: 0, data: 0 },
-      codePaths: ['b.py'],
-      codeMore: 0,
-    },
-  ]);
-  // the legacy text is untouched and still names the first blocker
-  assert.equal(
-    row.reason,
-    'overlap-in-flight: declared file surface overlaps in-flight plan 4300 (br-a) on 10 path(s) ' +
-      '(a1.py, a2.py, a3.py, a4.py, a5.py, …) and 1 more in-flight plan(s) — deferred until ' +
-      'it lands, re-evaluated every pass',
-  );
-});
-
-test('plan 8138: two candidates with the same first blocker keep their own later blockers', () => {
-  const inFlight = new Map([
-    ['4300', { branch: 'br-a', paths: ['shared.py', 'x.py', 'y.py'] }],
-    ['4310', { branch: 'br-b', paths: ['x.py'] }],
-    ['4320', { branch: 'br-c', paths: ['y.py'] }],
-  ]);
-  const r = selectEligible([meta({ id: 4301 }), meta({ id: 4302 })], {
-    overlap: ovStructured({
-      inFlight,
-      surfaceById: new Map([
-        ['4301', ['shared.py', 'x.py']],
-        ['4302', ['shared.py', 'y.py']],
-      ]),
-    }),
-  });
-  const by = Object.fromEntries(r.excluded.map((e) => [e.slug.slice(0, 4), e.overlap]));
-  assert.deepEqual(
-    by['4301'].map((b) => [b.planId, b.paths.code]),
-    [
-      ['4300', 2],
-      ['4310', 1],
-    ],
-  );
-  assert.deepEqual(
-    by['4302'].map((b) => [b.planId, b.paths.code]),
-    [
-      ['4300', 2],
-      ['4320', 1],
-    ],
-  );
-});
-
-test('plan 8138: without per-branch paths every contributing branch is named; no classify config counts everything as code', () => {
-  const r = selectEligible([meta({ id: 4301 })], {
-    overlap: ov({
-      inFlight: new Map([['4300', { branch: 'b1', branches: ['b1', 'b2'], paths: ['a.py'] }]]),
-      surfaceById: new Map([['4301', ['a.py']]]),
-    }),
-  });
-  assert.deepEqual(r.excluded[0].overlap[0].branches, ['b1', 'b2']);
-  assert.deepEqual(r.excluded[0].overlap[0].paths, { code: 1, record: 0, data: 0 });
-});
-
-test('plan 8138: a row that is not an overlap exclusion has no overlap key (additive JSON)', () => {
-  const r = selectEligible([meta({ id: 1, exclude: 'blocked' })]);
-  assert.equal('overlap' in r.excluded[0], false);
-});
-
-test('plan 8138: the board prints one line per blocking plan and keeps rows with the same first blocker apart', () => {
-  const blockers = (...b) =>
-    b.map(([planId, code, extra = {}]) => ({
-      planId,
-      branches: [`br-${planId}`],
-      paths: { code, record: 0, data: 0 },
-      codePaths: Array.from({ length: Math.min(code, 5) }, (_, i) => `f${i}.py`),
-      codeMore: Math.max(0, code - 5),
-      ...extra,
-    }));
-  const excluded = [
-    {
-      slug: '4301-X-test',
-      exclude: 'overlap-in-flight',
-      reason: 'overlap-in-flight: legacy text one',
-      overlap: blockers(['4300', 7], ['4310', 1]),
-    },
-    {
-      slug: '4302-X-test',
-      exclude: 'overlap-in-flight',
-      reason: 'overlap-in-flight: legacy text one',
-      overlap: blockers(['4300', 2], ['4320', 3]),
-    },
-  ];
-  const out = renderReadyBoard(buildBoard({ claude: { eligible: [], excluded }, stamps: {} }));
-  const lines = out.split('\n').filter((l) => l.startsWith('⛔ overlap ('));
-  assert.equal(lines.length, 4);
-  assert.match(lines[0], /^⛔ overlap \(4301\) — blocked by in-flight plan 4300$/);
-  assert.match(lines[1], /^⛔ overlap \(4301\) — blocked by in-flight plan 4310$/);
-  assert.match(lines[2], /^⛔ overlap \(4302\) — blocked by in-flight plan 4300$/);
-  assert.match(lines[3], /^⛔ overlap \(4302\) — blocked by in-flight plan 4320$/);
-  assert.doesNotMatch(out, /legacy text one/);
-});
-
-test('plan 8138: an older input without the overlap key falls back to the legacy reason footnote', () => {
-  const excluded = [
-    { slug: '4301-X-test', exclude: 'overlap-in-flight', reason: 'overlap-in-flight: legacy text' },
-  ];
-  const out = renderReadyBoard(buildBoard({ claude: { eligible: [], excluded }, stamps: {} }));
-  assert.match(out, /⛔ overlap \(4301\) — overlap-in-flight: legacy text/);
-  assert.doesNotMatch(out, /blocked by in-flight plan/);
-});
-
 test('CLI (plan 8138): a run with nothing to take lists each excluded plan on stderr; stdout stays one JSON document and exit stays 1', () => {
   withPlansDirs(({ readyDir }) => {
     writeFileSync(
@@ -9860,142 +8010,9 @@ test('CLI (plan 8138): no empty-run warning when a single plan is eligible', () 
   });
 });
 
-// plan 8138: a configured data root decides which shared paths count as `data`; code and tests
-// outside every data root stay `code`.
-test('plan 8138: a path under a configured data root counts as data, the same path without it counts as code, a test file outside data roots is code', () => {
-  const shared = ['data/records/a.json', 'src/app.py', 'tests/test_app.py'];
-  const run = (classify) =>
-    selectEligible([meta({ id: 4301 })], {
-      overlap: ov({
-        classify,
-        inFlight: new Map([['4300', { branch: 'br-a', paths: shared }]]),
-        surfaceById: new Map([['4301', shared]]),
-      }),
-    }).excluded[0].overlap[0];
-  const withRoot = run({ recordRx: null, dataRoots: ['data/records/'] });
-  assert.deepEqual(withRoot.paths, { code: 2, record: 0, data: 1 });
-  assert.deepEqual(withRoot.codePaths, ['src/app.py', 'tests/test_app.py']);
-  assert.deepEqual(run({ recordRx: null, dataRoots: [] }).paths, { code: 3, record: 0, data: 0 });
-});
-
-test('overlap (plan 8138): a driver value that only mentions the script keeps the wait', () => {
-  for (const driverCmd of [
-    'true node scripts/coord/copy-refresh-merge-driver.mjs %O %A %B %P',
-    'node scripts/coord/copy-refresh-merge-driver.mjs %O %A %B',
-    'node scripts/coord/copy-refresh-merge-driver.mjs %O %A %B %P || true',
-    null,
-  ]) {
-    const ctx = crContext({
-      bodies: { 4301: crBody([crLine(crPath(1), true)]) },
-      driverCmd,
-    });
-    assert.equal(ctx.copyRefresh.driverRegistered, false, String(driverCmd));
-    assert.equal(crWaits(ctx, 4301), true, String(driverCmd));
-  }
-  const ok = crContext({ bodies: { 4301: crBody([crLine(crPath(1), true)]) } });
-  assert.equal(ok.copyRefresh.driverRegistered, true);
-});
-
-test('8138: copy-refresh on leaves declared-field, sidecar, order and priority behaviour unchanged', () => {
-  const pick = (r) => ({
-    eligible: r.eligible.map((e) => e.slug),
-    excluded: r.excluded.map((e) => [e.slug, e.exclude, e.reason]),
-  });
-  const variants = [undefined, CR_SPEC]; // feature off, then on
-  // (a) declared fields: a disjoint set is freed, a colliding one is deferred, on and off alike
-  const disjointTip = sdTip({ websiteUrl: 'http://b.example', statusCheckedAt: '2026-02-02' });
-  const hitTip = sdTip({ fees: [{ x: 1 }] });
-  const verdicts = variants.map((copyRefresh) => ({
-    freed: sdVerdict(sdContext({ tip: disjointTip, copyRefresh }), ['prices']),
-    deferred: sdVerdict(sdContext({ tip: hitTip, copyRefresh }), ['prices']),
-    // (c) a sidecar-only surface is judged through its shard; a non-shard path always defers
-    sidecar: sdVerdict(sdContext({ tip: disjointTip, surface: [SD_SIDE], copyRefresh }), [
-      'prices',
-    ]),
-    nonShard: sdVerdict(
-      sdContext({
-        tip: disjointTip,
-        diff: [SD_JSON, `${SD_DIR}/records/NO/order.json`],
-        surface: [SD_JSON, `${SD_DIR}/records/NO/order.json`],
-        copyRefresh,
-      }),
-      ['prices'],
-    ),
-  }));
-  assert.equal(verdicts[1].freed, null);
-  assert.equal(verdicts[1].sidecar, null);
-  assert.equal(verdicts[1].deferred.exclude, 'overlap-in-flight');
-  assert.equal(verdicts[1].nonShard.exclude, 'overlap-in-flight');
-  assert.deepEqual(verdicts[1], verdicts[0], 'on and off give the same verdicts and reasons');
-  // (b) priority first, then the existing sort; the freed candidate keeps its place
-  const cands = [
-    { ...meta({ id: 4301, cost: '$5' }), seedFields: ['prices'] },
-    { ...meta({ id: 4302, cost: '$1' }) },
-    { ...meta({ id: 4303, cost: '$9' }), priority: true, priorityTier: 'high' },
-  ];
-  const [off, on] = variants.map((copyRefresh) =>
-    pick(selectEligible(cands, { overlap: sdContext({ tip: disjointTip, copyRefresh }) })),
-  );
-  assert.equal(off.eligible[0], '4303-X-test', 'priority sorts first');
-  assert.ok(off.eligible.includes('4301-X-test'), 'the freed candidate is eligible');
-  assert.deepEqual(on, off);
-});
-
-// ── plan 8131: valid high priority waives ONLY the file-overlap stamp; mail-closeout is never selected ──
+// ── plan 8131: mail-closeout is never selected ──
 const fm8131 = (keys) => `---\n${keys.join('\n')}\n---\n\n` + plan({ seed: 'NO' });
 const HIGH_MAIL_REQUEST = ['priority: high', 'priorityBy: directive mail-request'];
-const ov8131 = () =>
-  ov({
-    inFlight: new Map([['4300', { branch: 'worktree-4300-A', paths: ['scripts/shared.mjs'] }]]),
-    surfaceById: new Map(
-      ['4301', '4302', '4303', '4304', '4305', '4306'].map((id) => [id, ['scripts/shared.mjs']]),
-    ),
-  });
-const decide8131 = (files, opts = {}) =>
-  selectEligible(
-    files.map(([name, content]) => parseDrainMeta(name, content, opts)),
-    { overlap: ov8131() },
-  );
-
-test('plan 8131: attributed high priority stays eligible past a file overlap and carries a waiver note', () => {
-  const r = decide8131([
-    ['4301-Mail-a.md', fm8131(HIGH_MAIL_REQUEST)],
-    ['4302-Other-b.md', fm8131(['priority: high', 'priorityBy: operator 2026-12-01'])],
-    ['4303-Other-c.md', fm8131(['priority: medium'])],
-    ['4304-Other-d.md', fm8131(['priority: high'])], // unattributed
-    ['4305-Other-e.md', fm8131(['priority: hgih', 'priorityBy: directive mail-request'])], // malformed
-    ['4306-Other-f.md', fm8131(['priority: low'])],
-  ]);
-  assert.deepEqual(r.eligible.map((e) => e.slug).sort(), ['4301-Mail-a', '4302-Other-b']);
-  for (const e of r.eligible) {
-    assert.equal(e.overlapWaived.inId, '4300');
-    assert.deepEqual(e.overlapWaived.shared, ['scripts/shared.mjs']);
-    assert.match(e.overlapWaivedReason, /overlap waived: valid high priority.*plan 4300/);
-  }
-  assert.deepEqual(r.excluded.map((e) => [e.slug, e.exclude]).sort(), [
-    ['4303-Other-c', 'overlap-in-flight'],
-    ['4304-Other-d', 'overlap-in-flight'],
-    ['4305-Other-e', 'overlap-in-flight'],
-    ['4306-Other-f', 'overlap-in-flight'],
-  ]);
-});
-
-test('plan 8131: the overlap waiver never lifts another exclusion', () => {
-  const r = decide8131([
-    [
-      '4301-Mail-a.md',
-      fm8131(HIGH_MAIL_REQUEST).replace(
-        '# Test plan',
-        '**Blocked-by:** plan 4300 (in flight)\n\n# Test plan',
-      ),
-    ],
-    ['4302-Mail-b.md', fm8131([...HIGH_MAIL_REQUEST, 'operatorGated: true'])],
-  ]);
-  assert.equal(r.eligible?.length ?? 0, 0);
-  assert.ok(r.excluded.every((e) => e.exclude !== 'overlap-in-flight'));
-  assert.ok(r.excluded.every((e) => e.exclude));
-});
-
 test('plan 8131: a mail-closeout plan is excluded in every view and wins over a land hand-off', () => {
   const closeout = fm8131([
     ...HIGH_MAIL_REQUEST,
@@ -10013,7 +8030,7 @@ test('plan 8131: a mail-closeout plan is excluded in every view and wins over a 
     const m = parseDrainMeta('4301-Mail-a.md', closeout, opts);
     assert.equal(m.exclude, 'mail-closeout', JSON.stringify(opts));
     assert.match(m.excludeReason, /^mail-closeout: delivered mail-request plan/);
-    const r = selectEligible([m], { overlap: ov8131() });
+    const r = selectEligible([m]);
     assert.equal(r.eligible?.length ?? 0, 0);
     assert.equal(r.excluded[0].exclude, 'mail-closeout');
   }

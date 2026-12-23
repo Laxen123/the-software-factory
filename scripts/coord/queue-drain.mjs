@@ -46,7 +46,7 @@ import { blockerIdsOfLine } from './blocker-ids.mjs';
 //   exit 0:  { next: {slug,path,seedWrite,cost}, eligible: [ … ], runnableBatches: [ … ] }
 //   exit 1:  { reason: empty|all_blocked|all_need_operator|all_fable_or_stub|
 //             all_not_cloud_eligible|all_cloud_handbacks|all_batch_held|
-//             all_batch_held_none_runnable|all_overlap_in_flight,
+//             all_batch_held_none_runnable,
 //             excluded: [ … ], runnableBatches: [ … ], skippedBatches: [ … ] }
 //             (no SINGLE plan runnable right now)
 //
@@ -204,13 +204,11 @@ import { blockerIdsOfLine } from './blocker-ids.mjs';
 
 // plan 4534: expose the canonical stamp reader to the land dependency container.
 export { readCloudExecStamp } from './build-index-lib.mjs';
-import { readFileSync, readdirSync, existsSync, mkdirSync } from 'node:fs';
-import { atomicWriteJsonSync } from './atomic-write.mjs';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findScriptsDir } from './scripts-anchor.mjs';
 import { execFileSync } from 'node:child_process';
-import { isDeepStrictEqual } from 'node:util';
 import {
   resolveMain,
   parseFlags,
@@ -235,8 +233,7 @@ import {
   HEADING_LEVEL_RX,
   FENCE_DELIM_RX,
   readPriorityTier,
-  // plan 8131: the attribution check behind the overlap waiver and the close-out phase test.
-  priorityStampProblem,
+  // plan 8131: the close-out phase test.
   isMailCloseoutPhase,
   MAIL_CLOSEOUT_PHASE,
   PRIORITY_SORT_WEIGHT,
@@ -290,15 +287,7 @@ import { landingRowReapVerdict, parseLandingHeldLine } from './board-lib.mjs';
 // `landing-queue.mjs steal --confirm-holder-gone`'s own default) — the reaper's queue-side
 // staleness input is computed through the SAME rule `steal`/`demote`/`reap` themselves use,
 // never a re-rolled copy.
-import { ageIsFresh, DEFAULT_STEAL_STALE_MIN, sharedChangedPaths } from './landing-queue-lib.mjs';
-import { parseFilesThisPlanChanges } from './plan-file-list.mjs';
-// plan 8138: the merge driver's own strict base-to-side check, so the drain proves a branch's
-// change is copy-only with exactly the reader the land's merge will use.
-import {
-  COPY_REFRESH_DRIVER_COMMAND,
-  copyOnlyChange,
-  matchCopyRefreshPath,
-} from './copy-refresh-merge-driver.mjs';
+import { ageIsFresh, DEFAULT_STEAL_STALE_MIN } from './landing-queue-lib.mjs';
 // resolveExecLane / EXEC_LANE_TABLE (plan 3341): the ONE fail-closed lane lookup —
 // claude/sol since plan 4551 ('' | null | undefined and the legacy `sonnet` / `fable` -> the
 // claude entry; `sol` -> its entry; anything else -> throws). Never re-implement the table
@@ -1125,10 +1114,6 @@ export function parseDrainMeta(
   // ⚡ marker / board row flag / done-worktree's queue-priority check again.
   const priorityTier = readPriorityTier(content);
   const priority = priorityTier === 'high';
-  // plan 8131: true only for a `high` tier whose `priorityBy:` stamp is valid (attributed). A
-  // malformed, absent, medium/low or unattributed value is never valid, so applyOverlapInFlight
-  // waives the file-overlap stamp for exactly the attributed-high case and nothing else.
-  const priorityValid = priority && priorityStampProblem(content) === null;
   const mailCloseout = isMailCloseoutPhase(content);
   // Same shared gate move-plan.mjs's assertSpecReviewOk uses (build-index-lib.mjs;
   // plan 1292 bugfix — this used to be an inline `stage === 'stub' && !specReview`
@@ -1419,9 +1404,6 @@ export function parseDrainMeta(
     blockedBy,
     cost,
     execModel,
-    // plan 6902: the record fields this plan declares it writes (null = undeclared = every field);
-    // read by applyOverlapInFlight to free a plan from a shared record file it never touches.
-    seedFields: record.seedFields,
     // plan 3461 round 2: the plan's OWN resolved lane ('claude' | 'sol' since plan 4551 — a
     // legacy `sonnet` / `fable` stamp resolves to 'claude'; `execModel` above keeps the raw
     // value), read straight off `execModel` via the one fail-closed resolver — never inferred
@@ -1447,7 +1429,6 @@ export function parseDrainMeta(
     localLandOnly, // plan 4398 C1
     priority,
     priorityTier,
-    priorityValid,
     operatorGatedStamp,
     browserWordsSilenced,
     exclude,
@@ -1557,12 +1538,6 @@ function toItem(m) {
   // plan 2328: only present when stamped — a driver/human reading the oracle JSON
   // sees WHY this plan jumped the cost/lane ordering.
   if (m.priority) item.priority = true;
-  // plan 8131: set by applyOverlapInFlight when a valid high-priority plan skipped the overlap
-  // stamp; the board prints the note from here and never re-decides.
-  if (m.overlapWaived) {
-    item.overlapWaived = m.overlapWaived;
-    item.overlapWaivedReason = m.overlapWaivedReason;
-  }
   // plan 2368: only present when stamped. A `false` stamp OVERRODE the operator-gate
   // text heuristics for this plan, so it must be visible next to the plan that drained
   // — a wrong stamp should be auditable, not silent (review finding).
@@ -1621,8 +1596,6 @@ function toExcluded(m) {
   };
   // plan 2446: surfaced for an excluded plan too — same rationale as toItem above.
   if (m.tailBlockedBySkipped) excluded.tailBlockedBySkipped = m.tailBlockedBySkipped;
-  // plan 8138: one record per blocking in-flight plan (additive; `reason` keeps its legacy text)
-  if (m.overlapDetail) excluded.overlap = m.overlapDetail;
   return excluded;
 }
 
@@ -1854,8 +1827,8 @@ function executionHeadsByPlanId(heads) {
     const { id, name } = head;
     // Strict `=== true` lets this fold serve both callers: `originExecutedPlanIds` attaches a real
     // verdict-derived `fresh`, while `planIdsFromRemoteHeads` has no `fresh` field and lands false.
-    // plan 3619: `gateBlocked`/`status` ride alongside `fresh` on the same strict-`=== true`
-    // terms — a caller with no status reader attaches neither, and the fold lands false/null.
+    // plan 3619: `status` rides alongside `fresh` — a caller with no status reader attaches
+    // neither, and the fold lands false/null.
     // plan 3767: `sha` rides along too — `parseExecutionHeads` always carries one for a real
     // `ls-remote` head, but a hand-built test list (or any future caller that never resolved a
     // sha) legitimately omits it, so this folds it through as `null` rather than requiring it.
@@ -1870,7 +1843,6 @@ function executionHeadsByPlanId(heads) {
       // head whose liveness probe threw — dropping it here would restore the exact ambiguity the
       // boolean `fresh` cannot express.
       livenessUnknown: head.livenessUnknown === true,
-      gateBlocked: head.gateBlocked === true,
       status: head.status ?? null,
     };
     const list = byId.get(id);
@@ -1953,7 +1925,7 @@ export function planIdsFromRemoteHeads(stdout) {
 //
 // plan 3619 adds `status-heartbeat`: an empty marker whose drain is publishing a FRESH heartbeat on
 // the gate-exempt status channel — the session actively saying it is alive and holding work it
-// cannot push. Its `gateBlocked` bit keeps the branch in flight for the overlap check (plan 4340).
+// cannot push.
 export const GATE_BLOCKED_VERDICT_REASON = 'status-heartbeat';
 export const HANDS_OFF_VERDICT_REASONS = new Set([
   'fresh',
@@ -2024,15 +1996,7 @@ function adoptTargetFor(stamped, branches) {
 // landing-mutex drop): an in-flight 🟥 land is the landing queue's business.
 export function selectEligible(
   metas,
-  {
-    seedLane = true,
-    batchRoster = null,
-    dissolvedBatches = null,
-    onOriginIds = null,
-    // plan 4340: `{ prefixes, inFlight: Map<id,{branch,paths}>, surfaceById: Map<id,string[]> }` from
-    // buildOverlapContext, or null (check off — the fail-open default).
-    overlap = null,
-  } = {},
+  { seedLane = true, batchRoster = null, dissolvedBatches = null, onOriginIds = null } = {},
 ) {
   if (metas.length === 0)
     return {
@@ -2108,10 +2072,8 @@ export function selectEligible(
       };
     return m;
   });
-  // plan 4340: AFTER the adopt derivation and land-only check, BEFORE the sort; single-plan candidates only.
-  const overlapChecked = applyOverlapInFlight(landChecked, overlap);
-  const excluded = overlapChecked.filter((m) => m.exclude);
-  const candidates = overlapChecked.filter((m) => !m.exclude);
+  const excluded = landChecked.filter((m) => m.exclude);
+  const candidates = landChecked.filter((m) => !m.exclude);
 
   // seedy(): treat a plan as seed-write only when the lane is active — a SORT key only.
   // seedLane off ⇒ nothing is seedy → the 🟩/🟥 split drops out of the sort.
@@ -2126,11 +2088,6 @@ export function selectEligible(
     // for a phantom upstream.
     else if (excluded.length > 0 && excluded.every((m) => m.exclude === 'cloud'))
       reason = 'all_not_cloud_eligible';
-    // plan 4340: a pool excluded purely by overlap-in-flight — the action is "wait for the in-flight
-    // plan to land" (re-evaluated every pass), neither adopt nor route; in a MIXED pool it joins the
-    // lifecycle set below.
-    else if (excluded.length > 0 && excluded.every((m) => m.exclude === 'overlap-in-flight'))
-      reason = 'all_overlap_in_flight';
     // plan 2459 Task 2: a pool excluded ONLY by the runnable-batch hold gets its OWN
     // reason, deliberately NOT folded into all_fable_or_stub below — "take the train"
     // is a different operator action than a lifecycle stub (route to /spec-pass or a
@@ -2160,7 +2117,6 @@ export function selectEligible(
           m.exclude === 'cloud' ||
           m.exclude === 'cloud-handbacks' ||
           m.exclude === 'sol' ||
-          m.exclude === 'overlap-in-flight' ||
           m.exclude === MAIL_CLOSEOUT_PHASE ||
           CLOUD_ENV_EXCLUDE_CODES.has(m.exclude) ||
           SOL_ENV_EXCLUDE_CODES.has(m.exclude),
@@ -2196,1156 +2152,6 @@ export function selectEligible(
     runnableBatches,
     skippedBatches,
   };
-}
-
-export function overlapIgnorePrefixes(land) {
-  return [...(land?.coordinationOnlyPathPrefixes ?? []), ...(land?.overlapIgnorePaths ?? [])];
-}
-
-const OVERLAP_IN_PROGRESS_PREFIX = 'docs/superpowers/plans/in-progress/';
-// A tip dated further in the future than ordinary clock skew (a machine clock error) has an
-// unknowable age — fail open rather than read a negative age as "live" until that date arrives.
-const OVERLAP_TIP_CLOCK_SKEW_MS = 10 * 60 * 1000;
-
-// The IO half, once per drain pass. `onOriginIds` is the map originExecutedPlanIds already built
-// (so no second ls-remote); in-flight = plans in `in-progress/` at `ref` that ALSO carry a branch
-// on origin. Returns `{ prefixes, inFlight: Map<id,{branch,paths}>, surfaceById: Map<id,string[]> }`
-// for selectEligible's `overlap` option, or `null` (check off) when there is nothing to compare or
-// anything at all goes wrong. A branch that cannot be fetched/diffed contributes no paths.
-// plan 6263: `planIo` (a plan reader from ./plan-reader-io.mjs, pinned to the plan-store snapshot
-// readReadyMetas read) supplies the in-progress listing and the ready bodies — since the Phase 2
-// cutover master carries no plan files, and the plan store holds records, not plan-file paths, so
-// neither can be read with `git` at a ref. `ref` then only bases the branch diff (branches are
-// cut from master). Without `planIo` (legacy pre-Phase-2 read, fixture mode) the git reads run.
-// plan 6316: the two halves are separate exports so `--board` builds the branch half (fetch, tip
-// ages, diffs) ONCE and applies it to each view's own candidates. This composition is unchanged.
-export function buildOverlapContext(repoRoot, metas, onOriginIds, prefixes, opts = {}) {
-  const branches = buildOverlapInFlight(repoRoot, onOriginIds, prefixes, opts);
-  return branches ? overlapSurfaces(branches, repoRoot, metas, opts) : null;
-}
-
-// plan 6316: the overlap diff cache. A three-dot diff `<master>...<tip>` is a function of the merge
-// base and the tip alone, so its file list is stored under `<merge-base> <tip>` and an unchanged tip
-// is neither fetched nor diffed again. Keyed on the merge base, not the master sha: master moves
-// many times a day and a master-keyed entry would never hit. `mergeBases` memoises
-// `<master sha> <tip>` -> merge base, so a run at the same master as an earlier one needs no
-// `git merge-base` either. Only a SUCCESSFUL diff is ever stored (a failed one contributes no
-// paths this pass, exactly as before, and stays uncached). Lives in MAIN's gitignored `.scratch/`
-// beside the plan store's own disk cache; any unreadable, unparsable or foreign file is a miss, and
-// a write is atomic and best-effort (two sessions racing lose at most one write's entries).
-// No size cap: a write keeps exactly the entries the pass used (the live in-flight tips), so the
-// file holds one pass's worth and an entry for a moved or landed tip simply drops out.
-const OVERLAP_DIFF_CACHE_VERSION = 1;
-const OVERLAP_SHA_RX = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
-const OVERLAP_PAIR_RX = /^[0-9a-f]{40}([0-9a-f]{24})? [0-9a-f]{40}([0-9a-f]{24})?$/;
-
-export function overlapDiffCachePath(repoRoot) {
-  return join(repoRoot, '.scratch', 'queue-drain', 'overlap-diff-cache.json');
-}
-
-function readOverlapDiffCache(file) {
-  const empty = () => ({
-    diffs: new Map(),
-    mergeBases: new Map(),
-    shardFields: new Map(),
-    copyVerdicts: new Map(),
-  });
-  if (!file) return empty();
-  try {
-    const value = JSON.parse(readFileSync(file, 'utf8'));
-    if (value?.version !== OVERLAP_DIFF_CACHE_VERSION) return empty();
-    // plan 6902: a sibling map, same `<merge-base> <tip>` key — the RAW changed top-level fields
-    // per record shard path (bookkeeping not yet dropped, so a changed table needs no flush). A
-    // cache written before this key existed simply has none and measures afresh.
-    // An entry also carries `keys` (every top-level key either blob has, per shard) so a typo'd
-    // declared field name can be told from a real one; an entry without them is a cache miss.
-    // Older measurements folded verification names into value changes. Measure them again.
-    const shardFields = new Map();
-    const isNameMap = (o) =>
-      o &&
-      typeof o === 'object' &&
-      !Array.isArray(o) &&
-      Object.values(o).every((f) => Array.isArray(f) && f.every((x) => typeof x === 'string'));
-    for (const e of Array.isArray(value.shardFields) ? value.shardFields : []) {
-      if (
-        OVERLAP_PAIR_RX.test(e?.key ?? '') &&
-        isNameMap(e.shards) &&
-        isNameMap(e.keys) &&
-        isNameMap(e.named)
-      )
-        shardFields.set(e.key, { fields: e.shards, keys: e.keys, named: e.named });
-    }
-    const diffs = new Map();
-    for (const e of Array.isArray(value.diffs) ? value.diffs : []) {
-      if (
-        OVERLAP_PAIR_RX.test(e?.key ?? '') &&
-        Array.isArray(e.paths) &&
-        e.paths.every((p) => typeof p === 'string')
-      )
-        diffs.set(e.key, e.paths);
-    }
-    const mergeBases = new Map();
-    for (const e of Array.isArray(value.mergeBases) ? value.mergeBases : []) {
-      if (OVERLAP_PAIR_RX.test(e?.key ?? '') && OVERLAP_SHA_RX.test(e?.base ?? ''))
-        mergeBases.set(e.key, e.base);
-    }
-    // plan 8138: a sibling map, same key — the copy-refresh verdict per matching path, with the
-    // spec it was judged under (another spec is a miss). A file without this key (an older
-    // writer) simply measures afresh; the version stays 1 so the other maps keep hitting.
-    const copyVerdicts = new Map();
-    for (const e of Array.isArray(value.copyVerdicts) ? value.copyVerdicts : []) {
-      if (
-        OVERLAP_PAIR_RX.test(e?.key ?? '') &&
-        typeof e.spec === 'string' &&
-        e.verdicts &&
-        typeof e.verdicts === 'object' &&
-        !Array.isArray(e.verdicts) &&
-        Object.values(e.verdicts).every(isCopyVerdict)
-      )
-        copyVerdicts.set(e.key, { spec: e.spec, verdicts: e.verdicts });
-    }
-    return { diffs, mergeBases, shardFields, copyVerdicts };
-  } catch {
-    return empty();
-  }
-}
-
-// plan 8138: one stored copy-refresh verdict: `{ ok: true, changedRows }` or `{ ok: false, reason }`.
-function isCopyVerdict(v) {
-  return (
-    !!v &&
-    typeof v === 'object' &&
-    ((v.ok === true && Number.isInteger(v.changedRows)) ||
-      (v.ok === false && typeof v.reason === 'string'))
-  );
-}
-
-// Keeps only the entries this pass used; nothing is written when the pass learned nothing new.
-function writeOverlapDiffCache(
-  file,
-  cache,
-  { usedDiffs, newDiffs, usedBases, newBases, usedShards, newShards, usedCopy, newCopy },
-) {
-  if (
-    !file ||
-    (newDiffs.size === 0 && newBases.size === 0 && newShards.size === 0 && newCopy.size === 0)
-  )
-    return;
-  const kept = (map, used) => [...used].filter((k) => map.has(k)).map((k) => [k, map.get(k)]);
-  try {
-    mkdirSync(dirname(file), { recursive: true });
-    atomicWriteJsonSync(file, {
-      version: OVERLAP_DIFF_CACHE_VERSION,
-      diffs: kept(cache.diffs, usedDiffs).map(([key, paths]) => ({ key, paths })),
-      mergeBases: kept(cache.mergeBases, usedBases).map(([key, base]) => ({ key, base })),
-      shardFields: kept(cache.shardFields, usedShards).map(([key, m]) => ({
-        key,
-        shards: m.fields,
-        keys: m.keys,
-        named: m.named,
-      })),
-      copyVerdicts: kept(cache.copyVerdicts, usedCopy).map(([key, m]) => ({
-        key,
-        spec: m.spec,
-        verdicts: m.verdicts,
-      })),
-    });
-  } catch {
-    // best effort: a lost write only means the next pass diffs that branch again
-  }
-}
-
-// plan 6902: the field-aware half of the overlap check. `overlapSeedConfig(cfg)` turns the project's
-// config (seedShardDir + shardIdPattern + the seedShardFields table, all project data) into
-// `{ shardRx, table }`, or null when any of the three is absent (= every shared shard counts, today's
-// behaviour). A record shard is a `.json` under the seed dir matching the pattern; its `.sidecar`
-// sibling counts as the same shard. order.json, chains.json and derived dirs never match.
-export function overlapSeedConfig(cfg) {
-  const dir = cfg?.seedShardDir;
-  const pattern = cfg?.shardIdPattern;
-  const table = cfg?.seedShardFields;
-  if (!dir || !pattern || !table) return null;
-  const escaped = String(dir)
-    .replace(/\/+$/, '')
-    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  try {
-    return { shardRx: new RegExp(`^${escaped}/${pattern}$`), table };
-  } catch {
-    return null;
-  }
-}
-
-// The record shard `.json` path a changed path belongs to (`.sidecar` -> its `.json`), or null.
-function seedShardJsonPath(path, seed) {
-  const json = path.endsWith('.sidecar') ? `${path.slice(0, -'.sidecar'.length)}.json` : path;
-  return seed.shardRx.test(json) ? json : null;
-}
-
-// Measure which top-level fields differ between the merge-base and branch-tip blob of each shard
-// path, in ONE `git cat-file --batch`. Returns `{ fields: Map<path, string[]>, complete }`: a path
-// whose blobs cannot be read or parsed is simply absent (unmeasured -> the check defers, fail open).
-// A shard added or removed by the branch changes every key it has. Key-by-key deep compare, so a
-// field present on only one side counts as changed. `error` is the first such path's error (null
-// when complete), for the caller's warning line. Also returns `keys`: every top-level key either
-// blob has, so a declared name no shard carries (a typo) can be told from a real field.
-// `named` tracks fields named by a changed verification entry without a value change.
-function measureShardFields(repoRoot, paths, baseSpec, tipSpec, _exec) {
-  const fields = new Map();
-  const keys = new Map();
-  const named = new Map();
-  if (paths.length === 0) return { fields, keys, named, complete: true, error: null };
-  const blobs = readBlobsBatched(
-    repoRoot,
-    [...paths.map((p) => `${baseSpec}:${p}`), ...paths.map((p) => `${tipSpec}:${p}`)],
-    { _exec },
-  );
-  let complete = true;
-  let error = null;
-  const parse = (text) => {
-    if (text === null) return {};
-    const v = JSON.parse(text);
-    if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('not an object');
-    return v;
-  };
-  paths.forEach((p, i) => {
-    try {
-      const [b, t] = [blobs[i], blobs[paths.length + i]];
-      if (b === null && t === null) throw new Error('both blobs missing');
-      const [base, tip] = [parse(b), parse(t)];
-      const allKeys = [...new Set([...Object.keys(base), ...Object.keys(tip)])];
-      const changed = new Set(allKeys.filter((k) => !isDeepStrictEqual(base[k], tip[k])));
-      const names = verificationNamesChanged(base[VERIFICATIONS], tip[VERIFICATIONS]);
-      named.set(p, [...new Set(names.filter((name) => !changed.has(name)))].sort());
-      fields.set(p, [...changed].sort());
-      keys.set(p, allKeys.sort());
-    } catch (e) {
-      complete = false;
-      error ??= e;
-    }
-  });
-  return { fields, keys, named, complete, error };
-}
-
-// plan 8138: the copy-refresh half of the overlap check. For each changed path matching
-// `land.copyRefresh`, read its merge-base and tip blobs in ONE `git cat-file --batch` (the same
-// pinned commits the branch diff named) and judge base -> tip with the merge driver's own
-// `copyOnlyChange`. Returns `{ verdicts: Map<path, verdict>, complete }`, one verdict per path:
-// `{ ok: true, changedRows }` or `{ ok: false, reason }`. A file the branch added or deleted, an
-// unreadable blob and any throw are a not-ok verdict for that path alone. `complete` is false when
-// any blob could not be read (a read failure is retried next pass, never cached).
-function measureCopyRefresh(repoRoot, paths, baseSpec, tipSpec, spec, _exec) {
-  const verdicts = new Map();
-  if (paths.length === 0) return { verdicts, complete: true };
-  let blobs;
-  try {
-    blobs = readBlobsBatched(
-      repoRoot,
-      [...paths.map((p) => `${baseSpec}:${p}`), ...paths.map((p) => `${tipSpec}:${p}`)],
-      { _exec },
-    );
-  } catch (e) {
-    for (const p of paths)
-      verdicts.set(p, { ok: false, reason: `blobs unreadable (${e.message})` });
-    return { verdicts, complete: false };
-  }
-  let complete = true;
-  paths.forEach((p, i) => {
-    try {
-      const [b, t] = [blobs[i] ?? null, blobs[paths.length + i] ?? null];
-      if (b === null || t === null) {
-        // `missing` and an unframed read both arrive as null, so neither is cached
-        complete = false;
-        verdicts.set(p, {
-          ok: false,
-          reason:
-            b === null && t === null
-              ? 'both blobs unreadable'
-              : b === null
-                ? 'added by the branch (or base blob unreadable)'
-                : 'deleted by the branch (or tip blob unreadable)',
-        });
-        return;
-      }
-      const v = copyOnlyChange(b, t, p, spec);
-      verdicts.set(
-        p,
-        v?.ok === true && Number.isInteger(v.changedRows)
-          ? { ok: true, changedRows: v.changedRows }
-          : { ok: false, reason: String(v?.reason ?? 'no verdict') },
-      );
-    } catch (e) {
-      complete = false;
-      verdicts.set(p, { ok: false, reason: `measurement failed (${e?.message ?? e})` });
-    }
-  });
-  return { verdicts, complete };
-}
-
-// plan 8138: the path matches `land.copyRefresh` (false on a null spec or a bad pattern).
-function isCopyRefreshPath(path, spec) {
-  if (!spec) return false;
-  try {
-    return matchCopyRefreshPath(path, spec) !== null;
-  } catch {
-    return false;
-  }
-}
-
-// plan 8138: the two once-per-pass proofs that a land's merge of a matching path really runs the
-// configured driver: the merge attribute of each path (`git check-attr --stdin -z merge`, ONE call)
-// and the driver's registration (`git config --get merge.<driver>.driver`, which must equal the
-// driver command; Git's default text merge is never proof). Any failure reads as unproven.
-// The exact command ensure-merge-drivers.mjs registers; a value that merely names the script (a
-// no-op wrapper, a missing argument) is not proof Git runs the driver.
-function copyRefreshMergeProof(git, paths, spec) {
-  const attrs = {};
-  if (paths.length > 0) {
-    try {
-      const out = String(
-        git(['check-attr', '--stdin', '-z', 'merge'], {
-          input: paths.join('\0') + '\0',
-          stdio: ['pipe', 'pipe', 'pipe'],
-        }),
-      ).split('\0');
-      // -z output: `<path> NUL <attribute> NUL <value> NUL` per path
-      for (let i = 0; i + 2 < out.length; i += 3) {
-        if (out[i + 1] === 'merge') attrs[out[i]] = out[i + 2];
-      }
-    } catch {
-      // no attributes read -> no path is proven
-    }
-  }
-  let driverRegistered = false;
-  try {
-    const cmd = String(git(['config', '--get', `merge.${spec.driver}.driver`])).trim();
-    driverRegistered = cmd === COPY_REFRESH_DRIVER_COMMAND;
-  } catch {
-    driverRegistered = false;
-  }
-  return { attrs, driverRegistered };
-}
-
-// plan 6902 S11: the shard's verification list is the one bookkeeping field whose entries are hand
-// locks and trust claims on the fields they name. Mirrors seed-shard-merge.mjs entryNames: the
-// strings of verifiedFields and retractedFields plus the keys of priorValues, each cut at the first
-// `.` or `[`. (scripts/coord imports no project code, so the rule is restated here.)
-const VERIFICATIONS = 'verifications';
-function verificationEntryNames(entry) {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
-  const names = [];
-  for (const list of [entry.verifiedFields, entry.retractedFields])
-    if (Array.isArray(list)) names.push(...list.filter((n) => typeof n === 'string'));
-  if (
-    entry.priorValues &&
-    typeof entry.priorValues === 'object' &&
-    !Array.isArray(entry.priorValues)
-  )
-    names.push(...Object.keys(entry.priorValues));
-  return names.map((n) => n.split(/[.[]/)[0]).filter(Boolean);
-}
-
-// Names of every entry present in only one of the two lists (multiset difference both ways).
-function verificationNamesChanged(baseList, tipList) {
-  const rest = Array.isArray(tipList) ? [...tipList] : [];
-  const oneSided = [];
-  for (const entry of Array.isArray(baseList) ? baseList : []) {
-    const at = rest.findIndex((e) => isDeepStrictEqual(e, entry));
-    if (at >= 0) rest.splice(at, 1);
-    else oneSided.push(entry);
-  }
-  oneSided.push(...rest);
-  return oneSided.flatMap(verificationEntryNames);
-}
-
-// A declared name is KNOWN when the table names it (a group member or a bookkeeping field) or a
-// measured shard blob of the in-flight branch carries it as a top-level key. An unknown name is
-// most likely a typo, and the drain must not free a shared shard on a name nothing can collide with.
-function seedFieldsKnown(declared, table, keySets) {
-  const known = new Set(Object.keys(table.bookkeeping ?? {}));
-  for (const g of table.groups ?? []) for (const f of g.fields) known.add(f);
-  for (const ks of keySets) for (const k of ks) known.add(k);
-  return declared.every((f) => known.has(f));
-}
-
-// The declared field a measured in-flight field collides with: the same field, or one of the same
-// group (S2: tied fields are one fact). Verification names collide only on the same field.
-// Bookkeeping fields never collide.
-function seedFieldsCollide(declared, measured, named, table) {
-  const groupOf = new Map();
-  for (const g of table.groups ?? []) for (const f of g.fields) groupOf.set(f, g.name);
-  const keyOf = (f) => (groupOf.has(f) ? `group:${groupOf.get(f)}` : `field:${f}`);
-  const live = (f) => !Object.hasOwn(table.bookkeeping ?? {}, f);
-  const mine = new Set(declared.filter(live).map(keyOf));
-  return (
-    measured.some((f) => live(f) && mine.has(keyOf(f))) ||
-    named.some((f) => live(f) && declared.includes(f))
-  );
-}
-
-// The branch half: which in-progress plans are in flight on origin, and the paths each one's live
-// branches change. Returns `{ prefixes, inFlight }`, or null when the check is off (nothing to
-// compare, or any error). `cacheFile` (plan 6316) defaults to the MAIN cache on a real run and to
-// none under an injected git, so fixture tests never touch the disk unless they ask to.
-export function buildOverlapInFlight(
-  repoRoot,
-  onOriginIds,
-  prefixes,
-  {
-    ref = 'origin/master',
-    planIo = null,
-    _exec = execFileSync,
-    log = console.error,
-    nowMs = Date.now(),
-    cacheFile = _exec === execFileSync && repoRoot ? overlapDiffCachePath(repoRoot) : null,
-    // plan 6902: `{ shardRx, table }` from overlapSeedConfig, or null = today's check (no fields)
-    seed = null,
-    // plan 8138: the resolved `land.copyRefresh` spec, or null = no copy-refresh exemption
-    copyRefresh = null,
-    // plan 8138: how the board counts a shared path, `{ recordRx, dataRoots }` (see
-    // overlapClassifyConfig); null = every path not matching the seed rule counts as code
-    classify = null,
-  } = {},
-) {
-  if (!repoRoot || !onOriginIds || onOriginIds.size === 0) return null;
-  try {
-    const git = (args, extra = {}) =>
-      _exec('git', ['-C', repoRoot, ...args], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 60000,
-        maxBuffer: 1e8,
-        ...extra,
-      });
-    // `-z`: paths come back NUL-separated and UNQUOTED — without it git C-quotes a non-ASCII
-    // path ("d\303\266/…") and the in-progress plan filenames below would never match.
-    const nulList = (out) => String(out).split('\0').filter(Boolean);
-    const tracked = planIo
-      ? planIo.list(OVERLAP_IN_PROGRESS_PREFIX.slice(0, -1), { recursive: true })
-      : nulList(git(['ls-tree', '-r', '-z', '--name-only', ref]));
-    const inProgressIds = new Set();
-    for (const p of tracked) {
-      if (!p.startsWith(OVERLAP_IN_PROGRESS_PREFIX)) continue;
-      // the module's ONE plan-filename id rule: a date-slugged legacy `2026-05-16-foo.md` has no id
-      const hit = PLAN_BASENAME_ID_RX.exec(p.slice(p.lastIndexOf('/') + 1));
-      if (hit) inProgressIds.add(canonicalPlanId(hit[1]));
-    }
-    // plan 6263: branches are on origin but nothing reads as in progress — a wrong source (master
-    // after the plan-store cutover) looked exactly like "nothing in flight"; say the check is off.
-    if (inProgressIds.size === 0) {
-      const at = planIo ? `${planIo.source ?? 'plans'} ${String(planIo.sha ?? '?')}` : `git ${ref}`;
-      log(
-        `queue-drain: WARNING — overlap-in-flight check is OFF for this pass (no plan in progress at ${at.slice(0, 60)}).`,
-      );
-      return null;
-    }
-    // LIVENESS BOUND: an in-flight branch defers others only while it is LIVE. `deadSeedVerdict`
-    // reports `carries-work` (`fresh: false`) for EVERY branch with commits of its own, so `fresh`
-    // cannot be the signal. Live = a fresh gate-blocked heartbeat (`gateBlocked`), OR (liveness
-    // known AND the branch TIP commit is younger than DEAD_SEED_MIN_AGE_MS, the dead-seed gate's own
-    // 6h clock). A stale in-flight branch (no commit for 6h, no fresh heartbeat), a
-    // `livenessUnknown` head, or a tip age that cannot be read contributes NO paths (fail open), so
-    // a dead in-flight plan stops deferring overlapping ready plans instead of starving them.
-    const candidateBranches = new Map();
-    for (const [id, branches] of onOriginIds) {
-      if (!inProgressIds.has(canonicalPlanId(id))) continue;
-      const cand = (branches ?? []).filter(
-        (b) => b.gateBlocked === true || b.livenessUnknown !== true,
-      );
-      if (cand.length > 0) candidateBranches.set(id, cand);
-    }
-    if (candidateBranches.size === 0) return null;
-    const allNames = [...new Set([...candidateBranches.values()].flat().map((b) => b.name))];
-
-    // plan 6316: the local pass (cache mode only). A branch whose ls-remote tip is already a local
-    // commit needs no fetch: its age is read from that commit object (the ls-remote sha IS the
-    // remote tip, so it is the date the fetched ref would carry) and its diff, if it is live, comes
-    // from the cache or runs locally against that sha. A dead tip is then judged without a fetch
-    // as well, so an unchanged board run fetches nothing. Any doubt in this pass (a git error, a
-    // missing date) leaves the branch to today's fetch path.
-    const cache = readOverlapDiffCache(cacheFile);
-    const refSha = OVERLAP_SHA_RX.test(String(ref)) ? String(ref) : null;
-    const used = {
-      usedDiffs: new Set(),
-      newDiffs: new Set(),
-      usedBases: new Set(),
-      newBases: new Set(),
-      usedShards: new Set(),
-      newShards: new Set(),
-      usedCopy: new Set(),
-      newCopy: new Set(),
-    };
-    const copySpecKey = copyRefresh ? JSON.stringify(copyRefresh) : null;
-    const mergeBaseOf = (tip) => {
-      const memoKey = refSha ? `${refSha} ${tip}` : null;
-      if (memoKey && cache.mergeBases.has(memoKey)) {
-        used.usedBases.add(memoKey);
-        return cache.mergeBases.get(memoKey);
-      }
-      const base = String(git(['merge-base', ref, tip])).trim();
-      if (!OVERLAP_SHA_RX.test(base)) throw new Error(`unreadable merge base for ${tip}`);
-      if (memoKey) {
-        cache.mergeBases.set(memoKey, base);
-        used.usedBases.add(memoKey);
-        used.newBases.add(memoKey);
-      }
-      return base;
-    };
-    const tipAgeMs = new Map();
-    const tipOf = new Map(); // branch name -> the exact commit its diff names
-    const local = new Set(); // names judged from a local tip object, never fetched
-    if (cacheFile) {
-      // plan 6316 review round 4: the tips are read FRESH here, in one ls-remote of exactly these
-      // branches, not taken from the pass's opening ls-remote. Before the cache this pass fetched,
-      // which saw any commit pushed since that opening read (the dead-seed pass sits in between and
-      // can take tens of seconds); judging the older sha would miss such a commit. A failed or
-      // partial read sends the unread branches to today's fetch path.
-      const tipByName = new Map();
-      try {
-        const out = git(['ls-remote', 'origin', ...allNames.map((n) => `refs/heads/${n}`)], {
-          timeout: 20000,
-        });
-        const wanted = new Set(allNames);
-        for (const line of String(out).split('\n')) {
-          const [sha, refname] = line.trim().split(/\s+/);
-          const name = refname?.startsWith('refs/heads/')
-            ? refname.slice('refs/heads/'.length)
-            : null;
-          if (name && wanted.has(name) && OVERLAP_SHA_RX.test(sha ?? '')) tipByName.set(name, sha);
-        }
-      } catch {
-        tipByName.clear(); // no fresh tips -> every branch takes the fetch path
-      }
-      if (tipByName.size > 0) {
-        try {
-          const present = new Set();
-          for (const line of String(
-            git(['cat-file', '--batch-check'], {
-              input: [...new Set(tipByName.values())].map((t) => `${t}\n`).join(''),
-              stdio: ['pipe', 'pipe', 'pipe'],
-            }),
-          ).split('\n')) {
-            const [sha, type] = line.trim().split(/\s+/);
-            if (type === 'commit') present.add(sha);
-          }
-          const presentTips = [...new Set([...tipByName.values()].filter((t) => present.has(t)))];
-          if (presentTips.length > 0) {
-            const dates = new Map();
-            for (const line of String(
-              git(['log', '--no-walk', '--format=%H%x00%ct', ...presentTips]),
-            ).split('\n')) {
-              const [sha, unix] = line.trim().split('\0');
-              const t = Number(unix);
-              if (sha && unix && Number.isFinite(t)) dates.set(sha, t);
-            }
-            for (const [name, tip] of tipByName) {
-              if (!present.has(tip) || !dates.has(tip)) continue;
-              local.add(name);
-              tipOf.set(name, tip);
-              tipAgeMs.set(name, nowMs - dates.get(tip) * 1000);
-            }
-          }
-        } catch {
-          for (const n of local) {
-            tipOf.delete(n);
-            tipAgeMs.delete(n);
-          }
-          local.clear(); // any doubt -> every branch takes today's fetch path
-        }
-      }
-    }
-
-    // ONE fetch for every in-flight branch the local pass did not answer (explicit refspecs); on
-    // failure fall back to the per-branch fetch, each still fail-open.
-    const fetchNames = allNames.filter((n) => !local.has(n));
-    const refspec = (n) => `+refs/heads/${n}:refs/remotes/origin/${n}`;
-    const fetched = new Set();
-    if (fetchNames.length > 0) {
-      try {
-        git(['fetch', '--quiet', 'origin', ...fetchNames.map(refspec)]);
-        for (const n of fetchNames) fetched.add(n);
-      } catch {
-        for (const n of fetchNames) {
-          try {
-            git(['fetch', '--quiet', 'origin', refspec(n)]);
-            fetched.add(n);
-          } catch {
-            // this branch contributes nothing (fail open)
-          }
-        }
-      }
-    }
-    // Tip ages (committer time of origin/<name>) in ONE call, after the fetch. A name missing from
-    // the output or a thrown read leaves the age unknown -> only a gate-blocked head still counts.
-    // plan 6316: the same call reports each fetched tip's sha, so the diff below names that exact
-    // commit (a concurrent fetch moving the ref in between can no longer mismatch the cache key).
-    const fetchedNames = fetchNames.filter((n) => fetched.has(n));
-    if (fetchedNames.length > 0) {
-      try {
-        const out = git([
-          'for-each-ref',
-          '--format=%(refname:strip=3)%00%(committerdate:unix)%00%(objectname)',
-          ...fetchedNames.map((n) => `refs/remotes/origin/${n}`),
-        ]);
-        for (const line of String(out).split('\n')) {
-          const [n, unix, tip] = line.split('\0');
-          const t = Number(unix);
-          if (n && unix && Number.isFinite(t)) tipAgeMs.set(n, nowMs - t * 1000);
-          if (n && OVERLAP_SHA_RX.test(String(tip ?? '').trim())) tipOf.set(n, String(tip).trim());
-        }
-      } catch {
-        // ages unreadable -> no non-gate-blocked head counts (fail open)
-      }
-    }
-    const known = (name) => fetched.has(name) || local.has(name);
-    const liveBranches = new Map();
-    for (const [id, branches] of candidateBranches) {
-      const live = branches.filter(
-        (b) =>
-          known(b.name) &&
-          (b.gateBlocked === true ||
-            (tipAgeMs.has(b.name) &&
-              tipAgeMs.get(b.name) >= -OVERLAP_TIP_CLOCK_SKEW_MS &&
-              tipAgeMs.get(b.name) < DEAD_SEED_MIN_AGE_MS)),
-      );
-      if (live.length > 0) liveBranches.set(id, live);
-    }
-    const inFlight = new Map();
-    for (const [id, branches] of liveBranches) {
-      const paths = new Set();
-      // plan 6902: path -> raw changed top-level fields, for the record shards this id's branches
-      // changed and could be measured; `unmeasured` holds a shard path any branch could not read.
-      const shardFields = new Map();
-      const shardNamed = new Map();
-      const shardKeys = new Map(); // path -> every top-level key either blob carries
-      const unmeasured = new Set();
-      // plan 8138: matching path -> one verdict per branch that changed it, `{ branch, ok, ... }`
-      const copyVerdicts = new Map();
-      const branchNames = []; // every branch whose diff contributed paths, in order
-      const branchPaths = {}; // plan 8138: branch -> the paths its own diff changed
-      let branchName = null;
-      for (const b of branches) {
-        if (!known(b.name)) continue;
-        try {
-          const tip = tipOf.get(b.name) ?? null;
-          // plan 6316: the cache key, when this run can name one (cache mode and a known tip)
-          let key = null;
-          if (cacheFile && tip) {
-            try {
-              key = `${mergeBaseOf(tip)} ${tip}`;
-            } catch {
-              key = null; // no merge base -> neither looked up nor stored
-            }
-          }
-          let changed;
-          if (key && cache.diffs.has(key)) {
-            changed = cache.diffs.get(key);
-            used.usedDiffs.add(key);
-          } else {
-            changed = nulList(
-              git([
-                'diff',
-                '-z',
-                '--no-renames',
-                '--name-only',
-                `${ref}...${tip ?? `origin/${b.name}`}`,
-              ]),
-            );
-            // plan 6316: store only a diff that succeeded, under the exact tip it named
-            if (key) {
-              cache.diffs.set(key, changed);
-              used.usedDiffs.add(key);
-              used.newDiffs.add(key);
-            }
-          }
-          for (const t of changed) paths.add(t);
-          if (seed) {
-            const shardPaths = [
-              ...new Set(changed.map((t) => seedShardJsonPath(t, seed)).filter(Boolean)),
-            ];
-            if (shardPaths.length > 0) {
-              // its own try: a measure failure must never drop the branch's paths (fail open to
-              // today's deferral for these shards only)
-              let measureError = null;
-              let measuredNow = null;
-              try {
-                const tipSpec = tip ?? `origin/${b.name}`;
-                let measured = key ? cache.shardFields.get(key) : null;
-                if (
-                  measured &&
-                  shardPaths.every(
-                    (p) => Object.hasOwn(measured.fields, p) && Object.hasOwn(measured.named, p),
-                  )
-                ) {
-                  used.usedShards.add(key);
-                } else {
-                  const base = tip
-                    ? mergeBaseOf(tip)
-                    : String(git(['merge-base', ref, tipSpec])).trim();
-                  if (!OVERLAP_SHA_RX.test(base)) throw new Error('unreadable merge base');
-                  const m = measureShardFields(repoRoot, shardPaths, base, tipSpec, _exec);
-                  measureError = m.error;
-                  measured = {
-                    fields: Object.fromEntries(m.fields),
-                    keys: Object.fromEntries(m.keys),
-                    named: Object.fromEntries(m.named),
-                  };
-                  // only a COMPLETE read is stored (a failed read is retried next pass)
-                  if (key && m.complete) {
-                    cache.shardFields.set(key, measured);
-                    used.usedShards.add(key);
-                    used.newShards.add(key);
-                  }
-                }
-                measuredNow = measured;
-                for (const p of shardPaths) {
-                  if (!Object.hasOwn(measured.fields, p)) unmeasured.add(p);
-                  else {
-                    shardFields.set(p, [
-                      ...new Set([...(shardFields.get(p) ?? []), ...measured.fields[p]]),
-                    ]);
-                    shardNamed.set(p, [
-                      ...new Set([...(shardNamed.get(p) ?? []), ...measured.named[p]]),
-                    ]);
-                    shardKeys.set(p, [
-                      ...new Set([...(shardKeys.get(p) ?? []), ...(measured.keys[p] ?? [])]),
-                    ]);
-                  }
-                }
-              } catch (e) {
-                measureError = e;
-                for (const p of shardPaths) unmeasured.add(p);
-              }
-              // plan 8296: say what could not be measured; the plan is deferred either way
-              const missed = shardPaths.filter(
-                (p) => !measuredNow || !Object.hasOwn(measuredNow.fields, p),
-              ).length;
-              if (missed > 0) {
-                const why = String(measureError?.message ?? measureError)
-                  .replace(/\s+/g, ' ')
-                  .trim();
-                log(
-                  `queue-drain: WARNING — ${b.name}: ${missed} of ${shardPaths.length} record ` +
-                    `file(s) not measured (${why}).`,
-                );
-              }
-            }
-          }
-          if (copyRefresh) {
-            const copyPaths = [
-              ...new Set(changed.filter((t) => isCopyRefreshPath(t, copyRefresh))),
-            ];
-            if (copyPaths.length > 0) {
-              // every branch that changed a path gets a verdict for it, failure included, so a
-              // branch can never go unmeasured; its own try keeps the branch's paths and the
-              // other measurements whatever happens here
-              const mine = new Map(
-                copyPaths.map((p) => [p, { ok: false, reason: 'not measured' }]),
-              );
-              try {
-                // the SAME pinned commits the diff named: an unpinned tip proves nothing
-                if (!tip) throw new Error('branch tip not pinned');
-                const cached = key ? cache.copyVerdicts.get(key) : null;
-                let verdicts;
-                if (
-                  cached &&
-                  cached.spec === copySpecKey &&
-                  copyPaths.every((p) => Object.hasOwn(cached.verdicts, p))
-                ) {
-                  used.usedCopy.add(key);
-                  verdicts = cached.verdicts;
-                } else {
-                  const base = mergeBaseOf(tip);
-                  const m = measureCopyRefresh(repoRoot, copyPaths, base, tip, copyRefresh, _exec);
-                  verdicts = Object.fromEntries(m.verdicts);
-                  // only a COMPLETE read is stored (a failed read is retried next pass)
-                  if (key && m.complete) {
-                    cache.copyVerdicts.set(key, { spec: copySpecKey, verdicts });
-                    used.usedCopy.add(key);
-                    used.newCopy.add(key);
-                  }
-                }
-                for (const p of copyPaths) if (isCopyVerdict(verdicts[p])) mine.set(p, verdicts[p]);
-              } catch (e) {
-                for (const p of copyPaths)
-                  mine.set(p, { ok: false, reason: `measurement failed (${e?.message ?? e})` });
-              }
-              for (const [p, v] of mine)
-                copyVerdicts.set(p, [...(copyVerdicts.get(p) ?? []), { branch: b.name, ...v }]);
-            }
-          }
-          if (changed.length > 0) {
-            branchNames.push(b.name);
-            branchPaths[b.name] = [...changed];
-          }
-          // plan 6263 review: name a branch only once its diff actually contributed paths
-          if (paths.size > 0) branchName ??= b.name;
-        } catch {
-          // this branch contributes nothing (fail open); another branch of the id may still
-        }
-      }
-      if (paths.size > 0) {
-        const entry = {
-          branch: branchName,
-          branches: branchNames,
-          paths: [...paths],
-          branchPaths,
-        };
-        if (copyVerdicts.size > 0) entry.copyRefresh = Object.fromEntries(copyVerdicts);
-        if (unmeasured.size > 0) entry.unmeasured = [...unmeasured];
-        for (const p of unmeasured) {
-          shardFields.delete(p);
-          shardKeys.delete(p);
-          shardNamed.delete(p);
-        }
-        if (shardFields.size > 0) {
-          entry.shardFields = Object.fromEntries(shardFields);
-          entry.shardKeys = Object.fromEntries(shardKeys);
-          entry.shardNamed = Object.fromEntries(shardNamed);
-        }
-        inFlight.set(canonicalPlanId(id), entry);
-      }
-    }
-    writeOverlapDiffCache(cacheFile, cache, used);
-    if (inFlight.size === 0) return null;
-    const result = seed ? { prefixes, inFlight, seed } : { prefixes, inFlight };
-    if (classify) result.classify = classify;
-    if (copyRefresh) {
-      // plan 8138: the attribute and driver proofs, once per pass, for every measured path
-      const measuredPaths = [
-        ...new Set([...inFlight.values()].flatMap((e) => Object.keys(e.copyRefresh ?? {}))),
-      ].sort();
-      result.copyRefresh = {
-        spec: copyRefresh,
-        ...(measuredPaths.length > 0
-          ? copyRefreshMergeProof(git, measuredPaths, copyRefresh)
-          : { attrs: {}, driverRegistered: false }),
-      };
-    }
-    return result;
-  } catch (e) {
-    log(`queue-drain: WARNING — overlap-in-flight check is OFF for this pass (${e.message}).`);
-    return null;
-  }
-}
-
-// plan 8138: a section-level declaration error. A plan carrying one gets no new exemption: its
-// whole union counts for overlap (possible paths included) and no copy-refresh path is freed.
-const OVERLAP_SECTION_ERRORS = [
-  'possible-without-definite',
-  'annotation-in-possible-section',
-  'duplicate-section',
-];
-// plan 8138: a bullet with several paths: its recovered extra paths are declarations whose
-// annotation cannot be read, so they never vouch for a copy refresh.
-const OVERLAP_SEVERAL_PATHS = 'several-paths-on-one-bullet';
-
-// plan 8138: one parsed file list -> the overlap surface (the DEFINITE paths; possible paths never
-// enter the overlap decision) and the copy-refresh intent `{ entries, granted }`: `entries` is one
-// `{ path, refreshCopiesOnly }` per definite declaration (recovered extra paths read as
-// unannotated), `granted` is false when an invalid declaration forbids any exemption.
-function overlapSurfaceOf(parsed) {
-  const invalid = Array.isArray(parsed.invalid) ? parsed.invalid : [];
-  const has = (prefix) => invalid.some((x) => String(x?.reason ?? '').startsWith(prefix));
-  const sectionError = OVERLAP_SECTION_ERRORS.some(has);
-  const definite = Array.isArray(parsed.definite) ? parsed.definite : parsed.paths;
-  const surface = sectionError ? parsed.paths : definite;
-  const entries = Array.isArray(parsed.definiteEntries) ? [...parsed.definiteEntries] : [];
-  const declared = new Set(entries.map((e) => e.path));
-  for (const p of definite)
-    if (!declared.has(p)) entries.push({ path: p, refreshCopiesOnly: false });
-  return { surface, intent: { entries, granted: !sectionError && !has(OVERLAP_SEVERAL_PATHS) } };
-}
-
-// plan 8138: why the candidate's own declarations do or do not vouch for a copy refresh of `path`:
-// null when every covering definite declaration (the exact file, or a folder it sits under) carries
-// the annotation, else the reason the wait stays.
-function copyIntentRefusal(intent, path) {
-  if (!intent) return 'no file list read for this plan';
-  if (!intent.granted) return 'an invalid file-list declaration grants no exemption';
-  const covering = intent.entries.filter(
-    (e) => e.path === path || (e.path.endsWith('/') && path.startsWith(e.path)),
-  );
-  if (covering.length === 0) return 'no definite declaration covers this path';
-  if (!covering.every((e) => e.refreshCopiesOnly === true))
-    return covering.some((e) => e.refreshCopiesOnly === true)
-      ? 'mixed intent: not every covering declaration is marked refresh-copies only'
-      : 'not declared refresh-copies only';
-  return null;
-}
-
-// The candidate half: each not-excluded candidate's declared file surface, read from its body, over
-// a branch half `buildOverlapInFlight` returned. Per view under `--board` (each view has its own
-// candidates); `buildOverlapContext` above composes the two for every other caller.
-export function overlapSurfaces(
-  branches,
-  repoRoot,
-  metas,
-  { ref = 'origin/master', planIo = null, _exec = execFileSync, log = console.error } = {},
-) {
-  if (!branches) return null;
-  try {
-    const surfaceById = new Map();
-    // ONE `git cat-file --batch` for every candidate body (a vanished blob -> null -> empty surface)
-    const cands = metas.filter((m) => !m.exclude);
-    let bodies = [];
-    try {
-      if (planIo) {
-        // plan 6263: read each candidate at its exact path in the plan-store snapshot (the same
-        // path the legacy read names), so two records sharing an id never swap bodies.
-        const paths = cands.map(readyPlanPath);
-        planIo.prefetch?.(paths);
-        bodies = paths.map((p) => planIo.read(p));
-      } else {
-        bodies = readBlobsBatched(
-          repoRoot,
-          cands.map((m) => `${ref}:${readyPlanPath(m)}`),
-          { _exec },
-        );
-      }
-    } catch {
-      // unreadable bodies -> empty surfaces -> never deferred
-    }
-    // plan 8138: the copy-refresh intent per candidate, only when the exemption is configured
-    const copyIntentById = branches.copyRefresh ? new Map() : null;
-    cands.forEach((m, i) => {
-      if (typeof bodies[i] !== 'string') return;
-      const { surface, intent } = overlapSurfaceOf(parseFilesThisPlanChanges(bodies[i]));
-      const id = canonicalPlanId(m.id);
-      if (surface.length > 0) surfaceById.set(id, surface);
-      if (copyIntentById && surface.length > 0) copyIntentById.set(id, intent);
-    });
-    return {
-      prefixes: branches.prefixes,
-      inFlight: branches.inFlight,
-      surfaceById,
-      ...(branches.seed ? { seed: branches.seed } : {}),
-      ...(branches.classify ? { classify: branches.classify } : {}),
-      ...(branches.copyRefresh ? { copyRefresh: branches.copyRefresh, copyIntentById } : {}),
-    };
-  } catch (e) {
-    log(`queue-drain: WARNING — overlap-in-flight check is OFF for this pass (${e.message}).`);
-    return null;
-  }
-}
-
-// plan 8138: the copy-refresh exemption for one candidate against one in-flight plan. A shared path
-// matching `land.copyRefresh` is EXEMPTED only when all hold: its merge attribute is the configured
-// driver, that driver is registered (naming the driver script), every covering definite declaration
-// of the candidate is marked `refresh-copies only` with no invalid declaration, and EVERY branch of
-// the in-flight plan that changed the path has a measured copy-only verdict for it. Anything else
-// keeps the path, with the first reason found. Returns `{ exempted, kept: [{ path, reason }] }`, or
-// null when no shared path matches.
-function copyRefreshVerdicts(shared, inf, overlap, intent) {
-  const { spec, attrs = {}, driverRegistered = false } = overlap.copyRefresh;
-  const exempted = [];
-  const kept = [];
-  for (const p of shared) {
-    if (!isCopyRefreshPath(p, spec)) continue;
-    const verdicts = inf.copyRefresh?.[p] ?? [];
-    const failed = verdicts.find((v) => v?.ok !== true);
-    let reason = copyIntentRefusal(intent, p);
-    if (reason) {
-      // the candidate's own declarations decide first
-    } else if (attrs[p] !== spec.driver)
-      reason = `merge attribute is ${attrs[p] ?? 'unknown'}, not ${spec.driver}`;
-    else if (!driverRegistered) reason = `merge driver ${spec.driver} is not registered`;
-    else if (verdicts.length === 0) reason = 'no measured branch change';
-    else if (failed) reason = `${failed.branch ?? 'a branch'}: ${failed.reason ?? 'not copy-only'}`;
-    if (reason) kept.push({ path: p, reason });
-    else exempted.push(p);
-  }
-  return exempted.length + kept.length > 0 ? { exempted, kept } : null;
-}
-
-// plan 8138: how a shared path is counted for the explanation. Config only, no project path in kit
-// code: a seed record is a `.json` under `seedShardDir` matching `shardIdPattern` (its `.sidecar`
-// sibling too); other data is anything under a configured data root; the rest counts as code.
-function overlapClassifyConfig(cfg) {
-  if (!cfg) return null;
-  const dataRoots = [
-    cfg.seedShardDir,
-    ...(cfg.derivedShardDirs ?? []),
-    ...(cfg.derivedGlobalFiles ?? []),
-    ...(cfg.jobOutputPrefixes ?? []),
-    ...(cfg.land?.overlapDataRoots ?? []),
-  ].filter((r) => typeof r === 'string' && r.length > 0);
-  let recordRx = null;
-  const dir = cfg.seedShardDir;
-  const pattern = cfg.shardIdPattern;
-  if (dir && pattern) {
-    const escaped = String(dir)
-      .replace(/\/+$/, '')
-      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    try {
-      recordRx = new RegExp(`^${escaped}/${pattern}$`);
-    } catch {
-      recordRx = null;
-    }
-  }
-  return { recordRx, dataRoots };
-}
-
-// 'record' | 'data' | 'code' for one shared path
-function classifyOverlapPath(path, overlap) {
-  const p = String(path).replaceAll('\\', '/');
-  const rx = overlap.classify?.recordRx ?? overlap.seed?.shardRx ?? null;
-  const json = p.endsWith('.sidecar') ? `${p.slice(0, -'.sidecar'.length)}.json` : p;
-  if (rx?.test(json)) return 'record';
-  for (const root of overlap.classify?.dataRoots ?? []) {
-    const r = root.replace(/\/+$/, '');
-    if (p === r || p.startsWith(`${r}/`)) return 'data';
-  }
-  const spec = overlap.copyRefresh?.spec;
-  if (spec) {
-    try {
-      if (matchCopyRefreshPath(p, spec)) return 'data';
-    } catch {
-      // a bad pattern classifies nothing
-    }
-  }
-  return 'code';
-}
-
-// plan 8138: one readable line for one blocking plan of an `overlap` row (the excluded-row key
-// `overlapDetailOf` builds). Only the stderr list of a run with nothing to take prints it; the
-// ready board names just the blocking plan (plan 8381).
-export function overlapBlockerLine(b) {
-  const n = b.paths ?? {};
-  const branches = b.branches?.length ? ` (${b.branches.join(', ')})` : '';
-  const code = b.codePaths?.length
-    ? `; code: ${b.codePaths.join(', ')}${b.codeMore > 0 ? ` +${b.codeMore} more` : ''}`
-    : '';
-  const unmeasured = b.unmeasured > 0 ? `; ${b.unmeasured} record file(s) not measured` : '';
-  return (
-    `blocked by in-flight plan ${b.planId}${branches}: ${n.code ?? 0} code, ` +
-    `${n.record ?? 0} record, ${n.data ?? 0} data${code}${unmeasured}`
-  );
-}
-
-// The structured explanation of one blocking in-flight plan (plan 8138): its contributing
-// branches, the counts per class and the first five code paths.
-function overlapDetailOf(hit, overlap) {
-  const counts = { code: 0, record: 0, data: 0 };
-  const codePaths = [];
-  for (const p of hit.shared) {
-    const cls = classifyOverlapPath(p, overlap);
-    counts[cls] += 1;
-    if (cls === 'code') codePaths.push(p);
-  }
-  return {
-    planId: hit.inId,
-    branches: hit.branches,
-    paths: counts,
-    codePaths: codePaths.slice(0, 5),
-    codeMore: Math.max(0, codePaths.length - 5),
-    ...(hit.unmeasured > 0 ? { unmeasured: hit.unmeasured } : {}),
-  };
-}
-
-// Stamp `overlap-in-flight` onto a COPY of each single-plan candidate whose declared surface shares
-// a non-coordination path with an in-flight plan's branch diff (selectEligible stays pure). Batch
-// members are already `exclude: 'batch'` and a land-only hand-off has nothing left to build, so
-// neither is touched. ANY throw returns the input unchanged — the pre-plan eligibility set.
-function applyOverlapInFlight(metas, overlap) {
-  if (!overlap || !overlap.inFlight || overlap.inFlight.size === 0 || !overlap.surfaceById)
-    return metas;
-  try {
-    const inFlight = [...overlap.inFlight].sort((a, b) => Number(a[0]) - Number(b[0]));
-    return metas.map((m) => {
-      if (m.exclude || m.landHandoff) return m;
-      const id = canonicalPlanId(m.id);
-      const surface = overlap.surfaceById.get(id);
-      if (!surface || surface.length === 0) return m;
-      const hits = [];
-      for (const [inId, inf] of inFlight) {
-        if (inId === id) continue;
-        let shared = sharedChangedPaths(surface, inf.paths, overlap.prefixes);
-        // plan 6902: a shared record shard (or its sidecar) the in-flight branch changed only in
-        // fields this plan never declared writing, nor shares a group with, is not a clash. A shard
-        // whose fields could not be measured, any other shared path, and a plan with no
-        // `seedFields` all keep today's verdict.
-        // A declared name nothing knows (not in the table, in no measured shard of that branch) is
-        // treated as no declaration at all for this pair: the land cannot vouch for a typo.
-        if (
-          shared.length > 0 &&
-          overlap.seed &&
-          m.seedFields?.length > 0 &&
-          seedFieldsKnown(m.seedFields, overlap.seed.table, Object.values(inf.shardKeys ?? {}))
-        )
-          shared = shared.filter((p) => {
-            const json = seedShardJsonPath(p, overlap.seed);
-            const measured = json ? inf.shardFields?.[json] : null;
-            const named = json ? inf.shardNamed?.[json] : null;
-            return !(
-              measured &&
-              !seedFieldsCollide(m.seedFields, measured, named ?? [], overlap.seed.table)
-            );
-          });
-        // plan 8138: then the copy-refresh gate (copyRefreshVerdicts above); every path it cannot
-        // prove keeps the wait, and the per-path decisions ride the hit for the board.
-        const hit = { inId, branch: inf.branch, branches: inf.branches ?? [inf.branch] };
-        if (shared.length > 0 && overlap.copyRefresh) {
-          const decided = copyRefreshVerdicts(
-            shared,
-            inf,
-            overlap,
-            overlap.copyIntentById?.get(id),
-          );
-          if (decided) {
-            shared = shared.filter((p) => !decided.exempted.includes(p));
-            hit.copyRefresh = decided;
-          }
-        }
-        if (shared.length > 0) {
-          // only the branches whose own diff changed a still-shared path are named
-          const set = new Set(shared);
-          const named = inf.branchPaths
-            ? hit.branches.filter((b) =>
-                (inf.branchPaths[b] ?? []).some((q) => set.has(String(q).replaceAll('\\', '/'))),
-              )
-            : hit.branches;
-          // plan 8296: only a declaring plan is told, since the read changes no other verdict
-          if (m.seedFields?.length > 0 && inf.unmeasured) {
-            const shards = new Set(shared.map((p) => seedShardJsonPath(p, overlap.seed)));
-            hit.unmeasured = inf.unmeasured.filter((p) => shards.has(p)).length;
-          }
-          hits.push({ ...hit, branches: named.length > 0 ? named : hit.branches, shared });
-        }
-      }
-      if (hits.length === 0) return m;
-      const [first, ...rest] = hits;
-      // plan 8131: an attributed high-priority plan starts despite shared files. ONLY this stamp
-      // is waived: every earlier gate (operator, batch, claim, dependency, seed, land) already ran
-      // and landing order is untouched. The note rides the item so the board can say why.
-      if (m.priorityValid) {
-        return {
-          ...m,
-          overlapWaived: { inId: first.inId, branch: first.branch ?? null, shared: first.shared },
-          overlapWaivedReason:
-            `overlap waived: valid high priority, shares ${first.shared.length} path(s) with ` +
-            `in-flight plan ${first.inId}${first.branch ? ` (${first.branch})` : ''} ` +
-            `(${first.shared.slice(0, 5).join(', ')}${first.shared.length > 5 ? ', …' : ''})` +
-            `${rest.length ? ` and ${rest.length} more in-flight plan(s)` : ''}`,
-        };
-      }
-      return {
-        ...m,
-        // plan 8138: the structured hits (in-flight id, contributing branches, shared paths and the
-        // copy-refresh decisions), kept for the explanation the board prints
-        overlapHits: hits,
-        overlapDetail: hits.map((h) => overlapDetailOf(h, overlap)),
-        exclude: 'overlap-in-flight',
-        excludeReason:
-          `overlap-in-flight: declared file surface overlaps in-flight plan ${first.inId}` +
-          `${first.branch ? ` (${first.branch})` : ''} on ${first.shared.length} path(s) ` +
-          `(${first.shared.slice(0, 5).join(', ')}${first.shared.length > 5 ? ', …' : ''})` +
-          `${rest.length ? ` and ${rest.length} more in-flight plan(s)` : ''} — deferred until ` +
-          'it lands, re-evaluated every pass',
-      };
-    });
-  } catch {
-    return metas;
-  }
 }
 
 // --- CLI: fs + board.mjs wiring ----------------------------------------------
@@ -3510,7 +2316,6 @@ export function originExecutedPlanIds(
           ...head,
           fresh: HANDS_OFF_VERDICT_REASONS.has(verdict?.reason),
           livenessUnknown: UNKNOWN_LIVENESS_VERDICT_REASONS.has(verdict?.reason),
-          gateBlocked: verdict?.reason === GATE_BLOCKED_VERDICT_REASON,
           status,
         });
       }
@@ -3518,8 +2323,8 @@ export function originExecutedPlanIds(
     return executionHeadsByPlanId(survivors);
   } catch (e) {
     log(
-      `queue-drain: WARNING — could not list origin heads (${e.message}). The adopt-target and ` +
-        `overlap gate is OFF for this firing: a plan whose work already exists on origin is handed ` +
+      `queue-drain: WARNING — could not list origin heads (${e.message}). The adopt-target gate ` +
+        `is OFF for this firing: a plan whose work already exists on origin is handed ` +
         `out with no branch to adopt. Check connectivity/credentials before trusting this selection.`,
     );
     return null;
@@ -4270,7 +3075,7 @@ export function readReadyMetas(
       planSource: authoritativeIo.source,
       fetchFailed: false,
       skippedUnreadable: 0,
-      // plan 6316: the reader itself, so the caller's later reads (the overlap check, the batch
+      // plan 6316: the reader itself, so the caller's later reads (the batch
       // roster's archive listing) use this same snapshot instead of loading the store again.
       io: authoritativeIo,
     });
@@ -4693,7 +3498,7 @@ function runQueueDrain(argv) {
   // consumer out of it.
   // `board` (plan 6316): ONE run evaluates both cloud env views the /ready-plans board shows
   // (`full` and `browser`) over the same inputs — one fetch, one plan-store load, one origin
-  // listing, one dead-seed pass, one overlap branch pass — and prints
+  // listing, one dead-seed pass — and prints
   // `{ full, browser, browserError? }`, each half the object `--env <that env>` prints. A failure
   // computing the browser half leaves `browser: null` with its message; the exit code is the full
   // half's. Requires `--cloud`; never combined with `--env`. No other invocation changes.
@@ -4768,7 +3573,7 @@ function runQueueDrain(argv) {
   let planSha = null;
   let planSource = null;
   // plan 6316: the plan reader readReadyMetas loaded, handed back through onSnapshot. Every later
-  // plan read of this run (the batch roster's archive listing, the overlap check, the second
+  // plan read of this run (the batch roster's archive listing, the second
   // `--board` view) uses it, so one run loads the plan store once.
   let planIo = null;
   let originFetchFailed = repoRoot ? false : null;
@@ -4827,37 +3632,15 @@ function runQueueDrain(argv) {
   // needs reporting — a runnable batch ALL of whose members have left ready/ — so that batch
   // appeared in neither runnableBatches nor skippedBatches and rotted with no trace.
   // plan 2863 / 5741 S26: the origin read, CLOUD path only — it gives each plan with branches on
-  // origin its adopt target and feeds the overlap and land-only checks; one network round trip per
+  // origin its adopt target and feeds the land-only check; one network round trip per
   // firing. `repoRoot` is null under `--ready` (the fixture/test mode), which leaves it off.
   const onOriginIds = cloudOnly && repoRoot ? originExecutedPlanIds(repoRoot) : null;
-  // plan 4340: one more read per pass, fail-open (null when off / nothing in flight / any git error).
-  // plan 6316: the branch half (fetch, tip ages, diffs) runs once; each view applies it to its own
-  // candidates — the same composition buildOverlapContext makes for a single view.
-  const overlapOpts = {
-    ref: originSha || 'origin/master',
-    // plan 6902: the field-aware record-shard rule; null (no table in the config) = today's check
-    seed: overlapSeedConfig(cfg),
-    // plan 8138: the copy-refresh exemption; null (feature off in the config) = every path counts
-    copyRefresh: cfg?.land?.copyRefresh ?? null,
-    // plan 8138: the board's path classes (seed records, other data roots), all from the config
-    classify: overlapClassifyConfig(cfg),
-    // plan 6263: the same plan-store snapshot readReadyMetas just read (never a fresh tip);
-    // plan 6316: the very reader it loaded, not a second load of that snapshot.
-    planIo: planSha
-      ? (planIo ?? currentPlanIo(repoRoot, { plansSha: planSha, fetch: false }))
-      : undefined,
-  };
-  const overlapBranches =
-    cfg && onOriginIds
-      ? buildOverlapInFlight(repoRoot, onOriginIds, overlapIgnorePrefixes(cfg.land), overlapOpts)
-      : null;
   const evaluate = (viewMetas) =>
     selectEligible(viewMetas, {
       seedLane,
       batchRoster: batchRoster.list(),
       dissolvedBatches: batchRoster.dissolved(),
       onOriginIds,
-      overlap: overlapSurfaces(overlapBranches, repoRoot, viewMetas, overlapOpts),
     });
   const result = evaluate(metas);
   const provenance = () => ({
@@ -4892,7 +3675,6 @@ function runQueueDrain(argv) {
       console.error(
         `queue-drain: excluded ${e.slug} [${e.exclude}] — ${e.reason ?? '(no reason)'}`,
       );
-      for (const b of e.overlap ?? []) console.error(`  ${overlapBlockerLine(b)}`);
     }
   }
   console.log(

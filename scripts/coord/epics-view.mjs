@@ -6,7 +6,7 @@
 // names an epic with `epic: <slug>` (and the step it delivers with `epicStep: <n>`). Nothing here
 // writes a plan, a claim or a file: the view only reads and prints, and warns about what looks off.
 //
-// Usage: node scripts/coord/epics-view.mjs [<slug> | --files] [--json]
+// Usage: node scripts/coord/epics-view.mjs [<slug> | --files [--plan <id>[,<id>...]]] [--json]
 //   (no argument)  one row per open epic (its tasks by state, the step the work is at, the
 //                  tasks waiting for the operator, whether an orchestrator holds it), one
 //                  line per epic that is not open, then the count of stand-alone plans
@@ -18,8 +18,17 @@
 //   --files        the shared-surface view: per surface from config `sharedSurfaces[]`, every
 //                  open plan whose `## Files this plan changes` names a file under it; then any
 //                  other file two or more open plans name; then how many open plans list no files
+//   --files --plan <id>
+//                  one plan against the other open plans, for the review before a build (plan 8466):
+//                  the plans whose file lists share a code file with its `## Files this plan changes`
+//                  (those reached only through a `may change` list apart and marked), then shared
+//                  data as folders with counts, then how many open plans list no files. Docs, the
+//                  config's ignored paths and paths only mentioned in a plan's text are left out.
+//                  A basename works for an id; a comma list gives one block each from one read
 //   --json         the same data as JSON (`{ masterSha, plansSha, epics, parkedEpics, standAlone,
-//                  noKey, warnings }`; `--files --json` prints the shared-surface data instead)
+//                  noKey, warnings }`; `--files --json` prints the shared-surface data instead;
+//                  with `--plan`, `{ masterSha, plansSha, plan, sharedCode, sharedData, noList,
+//                  openPlans }`, where a comma list puts the per-plan keys in a `plans` array)
 //
 // Where the data comes from: plans through the plan store reader (`currentPlanIo`, which fetches
 // the plans ref and master), epic files from master at the commit that read took its policy at
@@ -29,8 +38,9 @@
 // one batch, and only by the modes that count landed work (never by `--files`).
 //
 // "Open" for the plan counts and for `--files` means every lane except `archive/`, `parked/`
-// included. Exit codes: 0 whenever it printed (warnings included); 2 on a usage error; 1 only when
-// the plan store cannot be read at all (printed as the fault, never as a partial board).
+// included. Exit codes: 0 whenever it printed (warnings included); 2 on a usage error (a `--plan`
+// id that is not an open plan included); 1 only when the plan store cannot be read at all (printed
+// as the fault, never as a partial board).
 //
 // Generic coord-kit core: no project vocabulary (the shared surfaces come from config).
 
@@ -51,7 +61,12 @@ import {
 } from './build-index-lib.mjs';
 import { readPlanRecord, EPIC_NONE, EPIC_SLUG_RX } from './plan-record.mjs';
 import { isShippedArchiveContent } from './blocked-by-lib.mjs';
-import { readFoldTarget, overlapIgnorePrefixes } from './queue-drain.mjs';
+import { readFoldTarget } from './queue-drain.mjs';
+import {
+  overlapIgnorePrefixes,
+  overlapClassifyConfig,
+  classifyOverlapPath,
+} from './shared-code-files.mjs';
 import { sharedChangedPaths } from './landing-queue-lib.mjs';
 import { parseEpicFile, listEpicFiles, EPIC_FOLDER, EPIC_STATUSES } from './epic-file.mjs';
 import { readEpicHolders } from './epic-claim.mjs';
@@ -76,7 +91,7 @@ const COUNTED_STATES = TASK_STATES.filter((s) => s !== 'folded');
 const TITLE_WIDTH = 60;
 const LIST_LIMIT = 8;
 
-const USAGE = 'usage: epics-view.mjs [<slug> | --files] [--json]';
+const USAGE = 'usage: epics-view.mjs [<slug> | --files [--plan <id>[,<id>...]]] [--json]';
 
 // --- reading the board ------------------------------------------------------------------------
 
@@ -552,20 +567,21 @@ function buildFilesModel(board) {
       plans: [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id)).map(planSummary),
     }))
     .sort((a, b) => a.path.localeCompare(b.path));
-  const noList = open.filter(
-    (p) => !p.record.fileList.present || p.record.fileList.paths.length === 0,
-  );
   return {
     masterSha: board.masterSha,
     plansSha: board.plansSha,
     surfaces: surfaceRows,
     sharedFiles: shared,
-    noList: {
-      count: noList.length,
-      planIds: noList.map((p) => p.id).sort((a, b) => Number(a) - Number(b)),
-    },
+    noList: noListOf(open),
     openPlans: open.length,
   };
+}
+
+const hasFileList = (plan) => plan.record.fileList.paths.length > 0;
+
+function noListOf(plans) {
+  const ids = plans.filter((p) => !hasFileList(p)).map((p) => p.id);
+  return { count: ids.length, planIds: ids.sort((a, b) => Number(a) - Number(b)) };
 }
 
 function stateWord(s) {
@@ -618,18 +634,177 @@ function idListIds(ids, limit = 40) {
   );
 }
 
+// --- one plan against the others (plan 8466) --------------------------------------------------
+
+/**
+ * What `asked` shares with one other open plan, or null. A path is `possible` when only a
+ * `may change` list (either plan's) puts it in common.
+ */
+function sharedWithPlan(asked, other, rules) {
+  const a = asked.record.fileList;
+  const b = other.record.fileList;
+  const definite = new Set(sharedChangedPaths(a.definite, b.definite, []));
+  const code = [];
+  const folders = new Map();
+  for (const path of sharedChangedPaths(a.paths, b.paths, [])) {
+    const kind = classifyOverlapPath(path, rules);
+    if (kind === 'left-out') continue;
+    const possible = !definite.has(path);
+    if (kind === 'code') {
+      code.push({ path, possible });
+      continue;
+    }
+    // Data is counted per folder: a reviewer asks which stores two plans share, not which files.
+    const isFolder = path.endsWith('/');
+    const folder = isFolder ? path : path.slice(0, path.lastIndexOf('/') + 1) || './';
+    const row = folders.get(folder) ?? {
+      folder,
+      class: kind,
+      files: 0,
+      possibleFiles: 0,
+      folderEntry: false,
+    };
+    if (isFolder) row.folderEntry = true;
+    else {
+      row.files += 1;
+      if (possible) row.possibleFiles += 1;
+    }
+    folders.set(folder, row);
+  }
+  if (code.length === 0 && folders.size === 0) return null;
+  return {
+    code,
+    folders: [...folders.values()].sort((x, y) => x.folder.localeCompare(y.folder)),
+  };
+}
+
+function buildPlanBlock(asked, open, rules) {
+  const sharedCode = [];
+  const sharedData = [];
+  for (const other of open) {
+    if (other.id === asked.id) continue;
+    const shared = sharedWithPlan(asked, other, rules);
+    if (!shared) continue;
+    const summary = planSummary(other);
+    if (shared.code.length)
+      sharedCode.push({
+        ...summary,
+        possibleOnly: shared.code.every((c) => c.possible),
+        paths: shared.code,
+      });
+    if (shared.folders.length) sharedData.push({ ...summary, folders: shared.folders });
+  }
+  return {
+    plan: { ...planSummary(asked), hasFileList: hasFileList(asked) },
+    sharedCode,
+    sharedData,
+  };
+}
+
+/** The asked names as open plans, in the order given; the names that are none come back apart. */
+function findOpenPlans(open, names) {
+  const found = [];
+  const missing = [];
+  for (const name of names) {
+    const id = /^\d+/.exec(name)[0];
+    const plan = open.find(
+      (p) => p.id === id && (name === id || p.basename === `${name.replace(/\.md$/, '')}.md`),
+    );
+    if (!plan) missing.push(name);
+    else if (!found.includes(plan)) found.push(plan);
+  }
+  return { found, missing };
+}
+
+const planHead = (p) => `${p.id} ${clip(p.title, TITLE_WIDTH)} | ${stateWord(p)}`;
+
+function folderText(f) {
+  const parts = [];
+  if (f.files) {
+    const maybe = f.possibleFiles ? ` (${f.possibleFiles} through a may-change list)` : '';
+    parts.push(`${f.files} file${f.files === 1 ? '' : 's'}${maybe}`);
+  }
+  if (f.folderEntry) parts.push('the folder itself is listed by both');
+  return `${f.folder}: ${parts.join(', ')}`;
+}
+
+function renderPlanBlock({ plan, sharedCode, sharedData }) {
+  const lines = [`PLAN ${planHead(plan)}`];
+  if (!plan.hasFileList)
+    return [
+      ...lines,
+      `  ${plan.id} has no file list or no readable entry: nothing to compare, so what it shares is unknown.`,
+    ];
+  const codeRows = (rows) =>
+    rows.flatMap((p) => [
+      `  ${planHead(p)}`,
+      ...p.paths.map((c) => `    ${c.path}${c.possible ? ' (may change)' : ''}`),
+    ]);
+  const definite = sharedCode.filter((p) => !p.possibleOnly);
+  const possible = sharedCode.filter((p) => p.possibleOnly);
+  lines.push('', `SAME CODE FILES (${definite.length})`, ...codeRows(definite));
+  if (sharedCode.length === 0) lines.push('  No other open plan shares a code file with it.');
+  if (possible.length)
+    lines.push('', `ONLY THROUGH A "MAY CHANGE" LIST (${possible.length})`, ...codeRows(possible));
+  lines.push('', `SHARED DATA, by folder (${sharedData.length})`);
+  if (sharedData.length === 0) lines.push('  No shared data.');
+  for (const p of sharedData)
+    lines.push(`  ${planHead(p)}`, ...p.folders.map((f) => `    ${folderText(f)}`));
+  return lines;
+}
+
+/** The `--plan` mode: one block per asked plan, from the one store read. Returns the exit code. */
+function printPlans(board, opts, { head, out, err }) {
+  const open = board.plans.filter((p) => p.open).sort((a, b) => Number(a.id) - Number(b.id));
+  const { found, missing } = findOpenPlans(open, opts.plans);
+  if (missing.length) {
+    err(`epics-view: not an open plan: ${missing.join(', ')}`);
+    return 2;
+  }
+  const rules = overlapClassifyConfig(board.cfg);
+  const blocks = found.map((p) => buildPlanBlock(p, open, rules));
+  const noList = noListOf(open);
+  if (opts.json) {
+    const { masterSha, plansSha } = board;
+    // The shape follows what was typed, so a list that repeats one id stays a list.
+    const body = opts.plans.length > 1 ? { plans: blocks } : blocks[0];
+    out(JSON.stringify({ masterSha, plansSha, ...body, noList, openPlans: open.length }, null, 2));
+    return 0;
+  }
+  const count = noList.count ? ` (${idListIds(noList.planIds)})` : '';
+  [
+    head,
+    ...blocks.flatMap((b) => ['', ...renderPlanBlock(b)]),
+    '',
+    `Open plans with no file list or no readable entry: ${noList.count} of ${open.length}${count}`,
+  ].forEach((l) => out(l));
+  return 0;
+}
+
 // --- entry ------------------------------------------------------------------------------------
 
+// One `--plan` entry: an id, or a plan basename.
+const PLAN_NAME_RX = /^\d+(-[^/\\]+)?$/;
+
 function parseArgs(argv) {
-  const opts = { files: false, json: false, slug: null };
-  for (const arg of argv) {
+  const opts = { files: false, json: false, slug: null, plans: null };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === '--files') opts.files = true;
-    else if (arg === '--json') opts.json = true;
+    else if (arg === '--plan') {
+      if (opts.plans) return { error: '--plan can be given once (use a comma list)' };
+      const value = argv[++i];
+      if (value === undefined || value.startsWith('-')) return { error: '--plan needs a plan id' };
+      opts.plans = value.split(',');
+      const bad = opts.plans.find((p) => !PLAN_NAME_RX.test(p));
+      if (bad !== undefined) return { error: `"${bad}" is not a plan id` };
+    } else if (arg === '--json') opts.json = true;
     else if (arg.startsWith('-')) return { error: `unknown flag ${arg}` };
     else if (opts.slug !== null) return { error: 'only one slug can be given' };
     else opts.slug = arg;
   }
   if (opts.files && opts.slug !== null) return { error: '--files takes no slug' };
+  if (opts.plans && !opts.files) return { error: '--plan goes with --files' };
   if (opts.slug !== null && !EPIC_SLUG_RX.test(opts.slug))
     return { error: `"${opts.slug}" is not an epic slug (lowercase words joined by dashes)` };
   return { opts };
@@ -665,6 +840,8 @@ export function main(
     if (cfgOverlay) board.cfg = { ...board.cfg, ...cfgOverlay };
     const head = `master ${sha7(board.masterSha)} | plans ${sha7(board.plansSha)}`;
     const emit = (lines) => lines.forEach((l) => out(l));
+
+    if (opts.plans) return printPlans(board, opts, { head, out, err });
 
     if (opts.files) {
       const fm = buildFilesModel(board);

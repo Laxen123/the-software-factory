@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { findStageFolderViolations, findSeedFieldsWarnings } from './lint-plan-index.mjs';
+import { findStageFolderViolations } from './lint-plan-index.mjs';
 import { makeIsolatedRepo } from '../test-helpers/isolated-plan-repo.mjs';
 
 test('findStageFolderViolations: flags a specced plan resting in pending-approval/', () => {
@@ -269,18 +269,6 @@ test('CLI retains plan record, file list, nesting and duplicate-id validation', 
       /Files this plan may change.*possible-without-definite/,
     ],
     [
-      'annotation in the possible section (8138)',
-      'ready/901-Coord-files.md',
-      '# Files\n\n## Files this plan changes\n\n- `scripts/a.mjs`\n\n## Files this plan may change\n\n- `backend/data/page-sets/SE/item-1.json` refresh-copies only\n',
-      /Files this plan may change.*annotation-in-possible-section/,
-    ],
-    [
-      'misspelled refresh-copies annotation (8138)',
-      'ready/901-Coord-files.md',
-      '# Files\n\n## Files this plan changes\n\n- `backend/data/page-sets/SE/item-1.json` Refresh-copies only.\n',
-      /Files this plan changes.*annotation-misspelled/,
-    ],
-    [
       'malformed possible bullet (8138)',
       'ready/901-Coord-files.md',
       '# Files\n\n## Files this plan changes\n\n- `scripts/a.mjs`\n\n## Files this plan may change\n\n- `scripts/*.mjs`\n',
@@ -364,54 +352,19 @@ test('CLI tolerates inherited record drift until Phase 4 but rejects local recor
   }
 });
 
-// ── findSeedFieldsWarnings (plan 6902): a warning, never a violation ───────────────────────────────
-const SF_TABLE = {
-  bookkeeping: { verifications: { merge: 'entries', why: 'x' } },
-  groups: [{ name: 'prices', fields: ['prices', 'fees'], why: 'x' }],
-};
-const SF_SCHEMA =
-  'export const C = z.object({\n  websiteUrl: z.string(),\n  animalHospital: z.boolean().optional(),\n  phone?: x,\n});';
-const sfPlan = (folder, list) => ({
-  path: `docs/superpowers/plans/${folder}/500-Pipe-bite.md`,
-  content: `---\nstage: specced\nseedFields: ${list}\n---\n\n# X\n`,
-});
-
-test('findSeedFieldsWarnings: warns on a name the table and the schema source both lack, never on a known one', () => {
-  const w = findSeedFieldsWarnings(
-    [sfPlan('ready', '[prices, websiteUrl, animalHospital, phone, verifications, websiet]')],
-    { table: SF_TABLE, schemaText: SF_SCHEMA },
-  );
-  assert.equal(w.length, 1);
-  assert.match(w[0], /500-Pipe-bite\.md/);
-  assert.match(w[0], /"websiet"/);
-});
-
-test('findSeedFieldsWarnings: a malformed name warns; archive and undeclared plans and an unreadable schema source stay quiet', () => {
-  assert.equal(
-    findSeedFieldsWarnings([sfPlan('ready', '[9lives]')], { table: SF_TABLE }).length,
-    1,
-  );
-  assert.deepEqual(
-    findSeedFieldsWarnings([sfPlan('archive', '[nonsense]')], {
-      table: SF_TABLE,
-      schemaText: SF_SCHEMA,
-    }),
-    [],
-  );
-  assert.deepEqual(
-    findSeedFieldsWarnings(
-      [
-        {
-          path: 'docs/superpowers/plans/ready/501-Pipe-x.md',
-          content: '---\nstage: specced\n---\n',
-        },
-      ],
-      { table: SF_TABLE, schemaText: SF_SCHEMA },
-    ),
-    [],
-  );
-  assert.deepEqual(
-    findSeedFieldsWarnings([sfPlan('ready', '[anything]')], { table: SF_TABLE, schemaText: null }),
-    [],
-  );
+// plan 8466 S1: `seedFields` stays a legal key that nothing reads.
+test('CLI passes a ready plan that still carries seedFields, with no warning (plan 8466)', () => {
+  const repo = fixture();
+  try {
+    addPlan(
+      repo,
+      'docs/superpowers/plans/ready/903-Coord-old-key.md',
+      '---\nstage: specced\nseedFields: [prices, 9lives, websiet]\n---\n\n# X\n',
+    );
+    const result = lint(repo);
+    assert.equal(result.code, 0, result.stderr);
+    assert.doesNotMatch(result.stderr, /seedFields/);
+  } finally {
+    repo.cleanup();
+  }
 });

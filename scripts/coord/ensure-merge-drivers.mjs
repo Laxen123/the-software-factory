@@ -2,7 +2,8 @@
 // scripts/coord/ensure-merge-drivers.mjs (plans 1528 A2, 5594 S5, 5604, 7197)
 // Idempotently register the wiki-updated, render-store-meta, render-store-superseded,
 // render-store-current (plan 6236), render-store-refusals, render-store-remote-shot,
-// manual-edit-causes and manual-edit-open-lines (plan 7197) merge drivers for THIS repo, plus the
+// manual-edit-causes and manual-edit-open-lines (plan 7197), page-attribution, pricelist-scope,
+// ends-registry and non-adoption-state (plan 8466) merge drivers for THIS repo, plus the
 // copy-refresh driver (plan 8138) named by `land.copyRefresh` in coord.config.json, only when set. Merge
 // drivers aren't versionable (git ignores a committed .gitattributes driver without a
 // matching config entry, and config never travels with a clone), so registration rides
@@ -44,6 +45,16 @@ const DRIVERS = [
   ],
   ['manual-edit-causes', 'node scripts/coord/keyed-json-merge-driver.mjs %O %A %B causes'],
   ['manual-edit-open-lines', 'node scripts/coord/keyed-json-merge-driver.mjs %O %A %B . id'],
+  [
+    'page-attribution',
+    'node scripts/coord/keyed-json-merge-driver.mjs %O %A %B hosts --later _meta.updatedAt',
+  ],
+  [
+    'pricelist-scope',
+    'node scripts/coord/keyed-json-merge-driver.mjs %O %A %B urls --later _meta.updatedAt',
+  ],
+  ['ends-registry', 'node scripts/coord/keyed-json-merge-driver.mjs %O %A %B rows id'],
+  ['non-adoption-state', 'node scripts/coord/keyed-json-merge-driver.mjs %O %A %B .'],
 ];
 // The row the git-config template mirrors (a parity test reads it); registered under the
 // `land.copyRefresh.driver` name when that is configured, with this command.
@@ -131,7 +142,7 @@ try {
     writeFileSync(attrPath, `${existing}${sep}${ATTR_LINE}\n`);
   }
   console.log(
-    'ensure-merge-drivers: wiki-updated, render-store-meta, render-store-superseded, render-store-current, render-store-refusals, render-store-remote-shot, manual-edit-causes and manual-edit-open-lines merge drivers (plus the configured copy-refresh driver, plan 8138) registered (shared .git config, plans 1528/5594/5604/6236/7197)' +
+    'ensure-merge-drivers: wiki-updated, render-store-meta, render-store-superseded, render-store-current, render-store-refusals, render-store-remote-shot, manual-edit-causes, manual-edit-open-lines, page-attribution, pricelist-scope, ends-registry and non-adoption-state merge drivers (plus the configured copy-refresh driver, plan 8138) registered (shared .git config, plans 1528/5594/5604/6236/7197/8466)' +
       (failed.length ? `, except the ${failed.length} named above` : ''),
   );
 } catch (e) {

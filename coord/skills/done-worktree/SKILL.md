@@ -34,7 +34,13 @@ follow their own project handbook.
    `node scripts/done-worktree.mjs --correct-delivery <id> --report <path> --preview`, then without
    `--preview` (plan 8053, `docs/coord/land-spine.md` § Close-out).
    The land prints the advisory record and proceeds. Fix each unmet line, explain it in the session entry, or [carry it forward](references/carry-forwards.md).
-3. Landing rules (the project, `CLAUDE.md` § Plans, specs, landing). Once the acceptance criteria are met and
+3. Look at what landed beside this branch (plan 8466): `node scripts/coord/landed-beside.mjs <slug>`, after
+   a `git fetch origin`. It lists each code file this branch changed that another land also changed since the
+   branch was cut. For each one read that plan's change to the file, ask whether the two still agree, run the
+   tests that cover the file, and write one line in the session entry (a drain writes it in its run summary).
+   Nothing listed means nothing to do. The land prints the same list as information and never stops on it.
+   If the look leads to a code change, review that change like any other.
+4. Landing rules (the project, `CLAUDE.md` § Plans, specs, landing). Once the acceptance criteria are met and
    review is recorded, run the land yourself without asking. Finish every phase, settle every open
    proving or sanity report item with the operator first (fix or explicit disposition) and never split
    a plan to land. While phases remain, an instruction to "land it" selects the eventual route (local by

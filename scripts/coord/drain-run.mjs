@@ -2814,11 +2814,6 @@ export async function runDrain({
     'all_not_cloud_eligible',
     'all_cloud_handbacks', // plan 5529: twice handed-back plans also exhaust the cloud pool.
     'all_batch_held_none_runnable',
-    // plan 4340 review fix round 2: same family — every remaining plan is deferred behind an
-    // in-flight plan with overlapping files, so the queue is exhausted of RUNNABLE work; without
-    // this row a phase-2 pool that DID complete a plan would close on 'all_overlap_in_flight'
-    // instead of 'phase2_paused_before_land', hiding the land its completed worktree awaits.
-    'all_overlap_in_flight',
     // plan 2426: same family again — every remaining candidate was refused by the
     // write-time board gate, so the queue is exhausted of RUNNABLE work. Omitting it here
     // would make a phase-2 pool run that DID complete a plan close on 'all_gate_refused'

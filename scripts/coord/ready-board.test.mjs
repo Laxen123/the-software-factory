@@ -276,7 +276,6 @@ test('shortCode splits the cloud gate by WHY — unstamped needs a spec-pass, cl
   assert.equal(shortCode({ exclude: 'cloud', cloudExec: null }), 'unstamped');
   assert.equal(shortCode({ exclude: 'cloud', cloudExec: 'false' }), 'cloud-false');
   assert.equal(shortCode({ exclude: 'blocked' }), 'blocked-by');
-  assert.equal(shortCode({ exclude: 'overlap-in-flight' }), 'overlap');
   assert.equal(shortCode({ exclude: 'stub' }), 'unspecced');
   assert.equal(shortCode({ exclude: 'operator' }), 'operator-gated');
   assert.equal(
@@ -2404,34 +2403,20 @@ test('5529: header building guidance appears only with cloud hand-back rows', ()
   assert.ok(!renderLandOnly([]).includes(guidance));
 });
 
-// ── plan 8131: the board shows the drain's overlap waiver and its mail-closeout group, never re-decides ──
-test('plan 8131: board and drain agree on waived high priority and the mail-closeout group', async () => {
+// ── plan 8131: the board shows the drain's mail-closeout group, never re-decides ──
+test('plan 8131: board and drain agree on the mail-closeout group', async () => {
   const { parseDrainMeta, selectEligible } = await import('./queue-drain.mjs');
   const body = (keys) =>
     `---\n${keys.join('\n')}\n---\n\n> 🟩 **SEED-WRITE: NO** — test.\n\n# T\n\nx\n`;
   const files = [
     ['4301-Mail-mail-high.md', body(['priority: high', 'priorityBy: directive mail-request'])],
-    ['4302-Other-plain-high.md', body(['priority: high', 'priorityBy: operator 2026-12-01'])],
     ['4303-Other-medium.md', body(['priority: medium'])],
-    [
-      '4304-Other-malformed-high.md',
-      body(['priority: hgih', 'priorityBy: directive mail-request']),
-    ],
-    ['4306-Other-low.md', body(['priority: low'])],
     [
       '4305-Mail-closeout.md',
       body(['priority: high', 'priorityBy: directive mail-request', 'phase: mail-closeout']),
     ],
   ];
-  const overlap = {
-    prefixes: [],
-    inFlight: new Map([['4300', { branch: 'worktree-4300-A', paths: ['scripts/shared.mjs'] }]]),
-    surfaceById: new Map(files.map(([n]) => [String(idOf(n)), ['scripts/shared.mjs']])),
-  };
-  const drain = selectEligible(
-    files.map(([n, c]) => parseDrainMeta(n, c)),
-    { overlap },
-  );
+  const drain = selectEligible(files.map(([n, c]) => parseDrainMeta(n, c)));
   const stamps = Object.fromEntries(
     files.map(([n, c]) => [idOf(n), { ...readPlanStamps(c), execModel: 'claude' }]),
   );
@@ -2439,15 +2424,7 @@ test('plan 8131: board and drain agree on waived high priority and the mail-clos
   const row = (id) => board.rows.find((r) => r.id === id);
 
   // Same verdicts as the drain, row by row.
-  for (const id of ['4301', '4302']) {
-    assert.equal(row(id).eligible, true, id);
-    assert.match(row(id).overlapWaived, /overlap waived/, id);
-  }
-  for (const id of ['4303', '4304', '4306']) {
-    assert.equal(row(id).eligible, false, id);
-    assert.equal(row(id).code, 'overlap', id);
-    assert.equal(row(id).overlapWaived, null, id);
-  }
+  for (const id of ['4301', '4303']) assert.equal(row(id).eligible, true, id);
   assert.equal(row('4305').mailCloseout, true);
   assert.equal(row('4305').eligible, false);
   assert.equal(board.counts.mailCloseout, 1);
@@ -2458,14 +2435,5 @@ test('plan 8131: board and drain agree on waived high priority and the mail-clos
   const text = renderReadyBoard(board);
   assert.match(text, /Mail-request close-out \(delivered, continued locally, not buildable\)/);
   assert.match(text, /mail-closeout \(4305\) — mail-closeout: delivered mail-request plan/);
-  assert.match(text, /overlap waived \(4301\)/);
-  assert.match(text, /overlap waived \(4302\)/);
-  assert.doesNotMatch(text, /overlap waived \(430[3456]\)/);
-  for (const id of ['4303', '4304', '4306']) {
-    assert.match(
-      text,
-      new RegExp(`^⛔ overlap \\(${id}\\) — blocked by in-flight plan 4300$`, 'm'),
-    );
-  }
   assert.match(text, /1 more continue locally as mail-request close-outs \(not buildable\)/);
 });

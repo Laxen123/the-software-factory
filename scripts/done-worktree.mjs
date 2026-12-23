@@ -1365,6 +1365,7 @@ function coreSeamImpls() {
         } else {
           console.log('acceptance-check: missing');
         }
+        printLandedBeside(c.wtPath);
         return seamResult(null);
       },
     },
@@ -1380,6 +1381,26 @@ const LAND_REGISTRY_CACHE = new Map();
  */
 async function landRegistries(mainDir, wtPath = null) {
   return landRegistriesSync(mainDir, wtPath);
+}
+
+// plan 8466: information only, so a module that is absent or broken is caught here and costs the
+// land one line at the acceptance seam, never its boot.
+/** @type {any} the module, or `{ error }` when it did not load */
+const LANDED_BESIDE = await import('./coord/landed-beside.mjs').catch((error) => ({ error }));
+const LANDED_BESIDE_FILES = 10; // plan 8466: keeps the land log short; the CLI lists them all
+
+/** Print the code files another land changed since this branch was cut. Never stops the land. */
+function printLandedBeside(wtPath) {
+  try {
+    if (LANDED_BESIDE.error) throw LANDED_BESIDE.error;
+    const beside = LANDED_BESIDE.landedBeside({ dir: wtPath });
+    const shown = { limit: LANDED_BESIDE_FILES, quiet: true };
+    for (const line of LANDED_BESIDE.formatLandedBeside(beside, shown)) console.log(line);
+  } catch (error) {
+    console.log(
+      `landed-beside: not listed (${String(error?.message).replace(/\s+/g, ' ').trim()})`,
+    );
+  }
 }
 
 // plan 4096 T1: the project layer, loaded ONCE per process as an OPTIONAL plugin. The specifier is

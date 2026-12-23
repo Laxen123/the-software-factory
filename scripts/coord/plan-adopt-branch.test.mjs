@@ -315,7 +315,6 @@ const mapOfWithSha = (obj) =>
         name,
         sha,
         fresh: false,
-        gateBlocked: false,
         status: null,
       })),
     ]),

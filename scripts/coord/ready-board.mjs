@@ -348,8 +348,6 @@ export function shortCode(entry) {
   // + --provenance stamp, not the bare-stub "no spec-pass ran at all" fix).
   if (ex === 'provenance') return 'undeclared-provenance';
   if (ex === 'operator') return 'operator-gated';
-  // plan 8381: the board's shorter word; the drain's own code stays `overlap-in-flight`.
-  if (ex === 'overlap-in-flight') return 'overlap';
   return ex;
 }
 
@@ -586,19 +584,8 @@ export function buildBoard({
           const glyph = viaTrain ? '🚃' : '⛔';
           const label = viaTrain ? 'via-train' : code;
           const key = `${glyph}\0${label}\0${reason}`;
-          // plan 8138: an overlap row that carries its structured blockers is explained one line
-          // per blocking plan below the table, never grouped by its first reason; an older input
-          // without them keeps the grouped legacy footnote.
-          if (
-            e.exclude === 'overlap-in-flight' &&
-            Array.isArray(e.overlap) &&
-            e.overlap.length > 0
-          ) {
-            // explained per blocking plan after the table
-          } else {
-            if (!footnotes.has(key)) footnotes.set(key, { glyph, label, reason, ids: [] });
-            footnotes.get(key).ids.push(id);
-          }
+          if (!footnotes.has(key)) footnotes.set(key, { glyph, label, reason, ids: [] });
+          footnotes.get(key).ids.push(id);
         }
         rows.push({
           id,
@@ -645,19 +632,13 @@ export function buildBoard({
           cost: e.cost ?? null,
           eligible,
           code,
-          // plan 8131: the close-out group's reason, and the waiver note of an eligible
-          // high-priority plan whose file overlap the drain waived. Both are the drain's words.
+          // plan 8131: the close-out group's reason, in the drain's words.
           mailCloseout,
           closeoutReason: mailCloseout ? (e.reason ?? null) : null,
-          overlapWaived: eligible ? (e.overlapWaivedReason ?? null) : null,
           // note 5: the slug of the runnable train that holds this row, else null. Carries the
           // slug rather than a boolean so the cell/footnote could name the train later without
           // re-deriving it, and so a debugging reader can see WHICH train made the row takeable.
           viaTrain,
-          overlap:
-            e.exclude === 'overlap-in-flight' && Array.isArray(e.overlap) && e.overlap.length > 0
-              ? e.overlap
-              : null,
         });
       }
     }
@@ -879,11 +860,6 @@ export function renderReadyBoard(board) {
       if (r.closeoutReason) out.push(`📬 mail-closeout (${r.id}) — ${r.closeoutReason}`);
     }
   }
-  // plan 8131: an eligible plan whose file overlap the drain waived for a valid high priority.
-  for (const r of rows) {
-    if (r.overlapWaived) out.push(`⚡ overlap waived (${r.id}) — ${r.overlapWaived}`);
-  }
-
   // One block per DISTINCT CAUSE — the oracle's verbatim reason, with the plan ids that carry it.
   // Two plans blocked on two different upstreams get two blocks, each naming its own rows; plans
   // sharing one generic cause (cloudExec unset, a stub gate) still collapse to a single block.
@@ -892,14 +868,6 @@ export function renderReadyBoard(board) {
   // "take the whole train via `claim-plan.mjs batch`" instruction an operator needs to act on it.
   for (const { glyph, label, reason, ids } of footnotes.values()) {
     out.push(`${glyph} ${label} (${ids.join(', ')}) — ${reason}`);
-  }
-  // plan 8138: one line per (waiting plan, blocking plan), in board row order then blocking plan id.
-  // Only the blocking plan's number (plan 8381); counts and paths stay in the drain's output.
-  for (const r of rows) {
-    if (!r.overlap) continue;
-    const blockers = [...r.overlap].sort((a, b) => Number(a.planId) - Number(b.planId));
-    for (const b of blockers)
-      out.push(`⛔ overlap (${r.id}) — blocked by in-flight plan ${b.planId}`);
   }
   if (rows.some((r) => r.fullEnv)) {
     out.push('(full) = needs a Full-egress runner. Every live drain routine is one — not a block.');
@@ -1243,7 +1211,7 @@ export function originHeaderLine({
 //
 // plan 6316: ONE `queue-drain.mjs --cloud --board --no-heal` run replaces the two concurrent runs.
 // It evaluates both views over one fetch, one plan-store load, one origin listing, one dead-seed
-// pass and one overlap branch pass, so the two halves always describe the same snapshot. The
+// pass, so the two halves always describe the same snapshot. The
 // full half stays STRICT (no `full` object is a real oracle failure and throws); a browser half
 // that failed (`browser: null`) degrades exactly as the old failed second run did. `--no-heal`:
 // a read-only view never runs the landing-row reaper (its result feeds no selection).

@@ -574,22 +574,14 @@ test('review pdue38: a one-item grill park in the documented format matches the 
   );
 });
 
-// plan 6902: the seedFields key — the record fields a plan declares it writes.
-test('6902: readPlanRecord.seedFields reads a flow list with case kept; absent or empty is null; a bad name is a problem', () => {
-  const rec = readPlanRecord('---\nseedFields: [prices, fees, animalHospital]\n---\n\n# x\n');
-  assert.deepEqual([...rec.seedFields], ['prices', 'fees', 'animalHospital']);
-  assert.deepEqual(
-    [...readPlanRecord("---\nseedFields: 'websiteUrl, websiteUrl'\n---\n").seedFields],
-    ['websiteUrl'],
-  );
-  assert.equal(readPlanRecord('---\nstage: specced\n---\n').seedFields, null);
-  assert.equal(readPlanRecord('---\nseedFields: []\n---\n').seedFields, null);
+// plan 8466 S1: `seedFields` stays legal on a plan and the record no longer reads it.
+test('8466: a plan carrying seedFields has no record field and no problem for it', () => {
+  const rec = readPlanRecord('---\nseedFields: [prices, 9lives]\n---\n\n# x\n');
+  assert.equal('seedFields' in rec, false);
   assert.equal(
     rec.problems.some((p) => p.field === 'seedFields'),
     false,
   );
-  const bad = readPlanRecord('---\nseedFields: [prices, 9lives]\n---\n');
-  assert.ok(bad.problems.some((p) => p.field === 'seedFields' && /9lives/.test(p.detail)));
 });
 
 // plan 6197: the cloudExecRubric stamp on the record.

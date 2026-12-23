@@ -363,44 +363,33 @@ Four further questions ride the same pass:
   one section only, running to the next `#`/`##` heading; a deeper sub-heading inside it is invalid
   (one flat list); inside the section list markers are reserved for entries, so ANY other
   list-marker line (`+`, a bullet glyph, numbered, or indented) is invalid whatever it says, and
-  notes go in plain unmarked sentences, which are ignored. Paths in `coord.config.json`'s
-  `land.overlapIgnorePaths` never count as shared, on top of the coordination-only prefixes. An
+  notes go in plain unmarked sentences, which are ignored. The review reads the list to find the
+  other open plans that change the same code files (`node scripts/epics-view.mjs --files --plan <id>`, <!-- dangling-ok: the epic view command is a project script -->
+  plan 8466). A shared file never holds a plan back by itself: only a written `**Blocked-by:**` line
+  does. Paths in `coord.config.json`'s `land.overlapIgnorePaths` are left out of that view, on top of
+  the coordination-only prefixes, and paths under `land.overlapDataRoots` show as data. An
   entry is a folder (a trailing `/`), an exact file path, or `**/<basename>` (that file name at
   any depth). Typically it holds the whole documentation folder (two plans editing the same doc is
   no reason to run them one after the other) and any other file whose parallel edits git merges on
   its own, a generator rebuilds, or a land conflict costs little to settle; the project's runbook
-  names each such entry and how a land blocked on it is settled. The drain's overlap-in-flight check reads only this list, so a plan without one is never
-  deferred, and the same list doubles as a dispatch's "files you may modify" allowlist. The spec
+  names each such entry and how a land blocked on it is settled. The same list doubles as a
+  dispatch's "files you may modify" allowlist. The spec
   pass writes it and the `--spec-review` stamp refuses a `spendClass: code-change` plan without a
   valid one (`exempt-mechanical` excepted); the index lint fails a `ready/` plan whose list is
   malformed or empty. One parser and validator, `scripts/coord/plan-file-list.mjs`, serves all three.
-  Since 2026-12-02 (plan 7263), the drain also checks every other concrete slash-containing path on
+  Since 2026-12-02 (plan 7263), the parser also reads every other concrete slash-containing path on
   a bullet that names several (a child of a folder declared on that bullet is covered by the folder).
   The stamp and lint report such a bullet as malformed and ask for one backticked path per bullet,
   with code symbols and examples in plain prose.
-  **Possible paths and the copy-refresh annotation (plan 8138).** A plan may also carry an
+  **Possible paths (plan 8138).** A plan may also carry an
   optional `## Files this plan may change` section for files it will touch only if an
   investigation says so. It follows every rule above and needs a nonempty definite list beside
   it; a path covered by a definite entry (the same file, or a definite folder above it) is
-  dropped from it. Only the overlap decision tells the two apart. The overlap-in-flight check
-  reads the definite paths only, so a possible path never defers the plan. Dispatch, the cloud
+  dropped from it. The view of shared files marks a possible path as possible. Dispatch, the cloud
   capability check, acceptance and every file search read both sections (`paths` is their
   union). The executor promotes a possible path to the definite section through `edit-plan`
   before it edits that file, never after. If two investigations converge on one file, the second
   land may still need a merge: the plan was allowed to start, not promised a clean land.
-  A definite bullet may end with the exact suffix `refresh-copies only` after its closing
-  backtick. It marks a file the plan only refreshes copied evidence in. It counts on a definite
-  entry (a file or a folder) and nowhere else: in the possible section it is invalid and grants
-  nothing. The drain skips the wait on such a file only when the project configures a
-  copy-refresh file set (`land.copyRefresh`; null means no file set and no skip), every
-  covering definite declaration carries the suffix, the merge driver is registered, and each
-  live branch's change from its merge base to its tip is proved to be copy-only evidence on
-  existing rows. Every other case keeps the wait and stays a whole-file conflict at land:
-  mixed or unknown intent, a missing driver, an added or deleted file, an unreadable blob, a
-  failed measurement, or any change beyond the evidence fields. Two branches that refresh
-  different rows merge; two that write competing values for one row conflict. The project's
-  runbook names its file set.
-- **`seedFields:`** (plan 6902). An optional frontmatter key on a plan that writes data shards: the top-level record field names it writes, for example `[fees, visitFee, homeVisitCharges]` or `[websiteUrl]`. The spec pass reads them from the plan's writer, never guesses. With it, the overlap-in-flight check lets the plan run beside another shard-writing plan whose fields share none of its fields or groups (`coord.config.json` `seedShardFields`; `docs/runbooks/cloud-drain-autonomy.md`). Without it, today's wait applies. The lint warns on an unknown field name and never blocks.
 
 **Shapes that up-tier regardless of how mechanical they read**, because their failure mode is a
 silently wrong conclusion rather than a broken diff: (1) **world-claim items**, whose deliverable is
