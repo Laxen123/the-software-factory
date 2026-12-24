@@ -1699,6 +1699,50 @@ export function readH1(content) {
 export const HEADING_LEVEL_RX = /^(#{1,6})\s/;
 export const FENCE_DELIM_RX = /^```/;
 
+// A fenced code block's delimiter, either style, with its fence run and the REST of the line.
+// The RUN is captured, not just matched: a ``` line inside a ~~~ block is content, not a close,
+// and treating it as one ends the block early and skips every reference below it. The rest of
+// the line is captured WHOLE (`.*`, not an info-string character class) because a close must
+// carry nothing after it at all — an anchored prefix match would read `~~~ some prose` as a
+// bare close and end the block on a line that is really content.
+const FENCE_RE = /^\s*(```+|~~~+)(.*)$/;
+
+/**
+ * The ONE fenced-block scanner. Returns, per line, `{ fence, inFence, lang }` — whether the
+ * line IS a delimiter, whether it sits inside a block, and the open block's info string.
+ *
+ * Every caller (the waiver mask, the reference extractor, the plan-body reader) reads it, so they never
+ * disagree about where a block starts and ends — a split that had them tracking fence state
+ * separately would eventually let a waiver mask and a scan window drift apart on the same
+ * document.
+ *
+ * Two CommonMark rules that a boolean toggle gets wrong, both measured as review findings:
+ *   • the delimiter RUN matters — a ``` line inside a ~~~ block is content, and closing on it
+ *     ends the block early and skips every reference below it;
+ *   • a CLOSING delimiter carries NO info string — `~~~python` inside a `~~~bash` block opens
+ *     nothing and closes nothing, it is just text.
+ */
+export function scanFences(lines) {
+  let openRun = null;
+  return lines.map((line) => {
+    const m = line.match(FENCE_RE);
+    if (!m) return { fence: false, inFence: openRun !== null, lang: null };
+    const [, run, rest] = m;
+    const info = rest.trim().toLowerCase();
+    if (openRun === null) {
+      openRun = run;
+      // Only the FIRST word of the info string names the language (```bash --no-run).
+      return { fence: true, inFence: false, lang: info.split(/\s+/)[0], opening: true };
+    }
+    // A close matches the opener's character, is at least as long, and carries nothing after it.
+    if (run[0] === openRun[0] && run.length >= openRun.length && !info) {
+      openRun = null;
+      return { fence: true, inFence: false, lang: null, opening: false };
+    }
+    return { fence: false, inFence: true, lang: null }; // a delimiter-shaped CONTENT line
+  });
+}
+
 // Fence state is tracked from the START of `text` (index 0), never from
 // `fromIndex` — a fence opened before `fromIndex` can still be open AT
 // `fromIndex`, and scanning only the tail would lose that context. A caller
@@ -1919,7 +1963,11 @@ export function renderPlansBlock(plans) {
       (a, b) => planIdOf(a.basename) - planIdOf(b.basename) || a.basename.localeCompare(b.basename),
     );
     out.push(`**${status}/**`, '');
-    for (const p of group) out.push(renderBullet(p));
+    for (const p of group) {
+      out.push(renderBullet(p));
+      // plan 8627: a plan parked for the operator shows why, under its bullet.
+      if (p.why) out.push(`  Why it is yours: ${p.why}`);
+    }
     out.push('');
   }
   out.push(INDEX_PLANS_END);

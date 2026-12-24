@@ -68,6 +68,9 @@ import {
   stampLandBlockedResume,
   getUnblock,
   setUnblock,
+  writeWhySection,
+  shellArg,
+  whyShellArgs,
 } from './plan-body-state.mjs';
 // review round 2 (R2-9, key 79 efficiency): the canonical axis vocabulary + the `[axis: …]`
 // marker regex now live in the zero-import leaf module scripts/coord/axis-tags.mjs (move-plan.mjs
@@ -614,7 +617,7 @@ export function renderCarryForwardPlanBody(item, { parentSlug, date, parentEpic 
       .trim();
   const summary = oneLine(item.blurb || item.title) || 'auto-extracted drain carry-forward';
   const blurb = oneLine(item.blurb);
-  return [
+  const stub = [
     '---',
     `summary: ${summary}`,
     'unblock: decision',
@@ -649,6 +652,12 @@ export function renderCarryForwardPlanBody(item, { parentSlug, date, parentEpic 
       'this operator-gate line keeps it excluded even if a mint half-fails and strands it in ready/.',
     '',
   ].join('\n');
+  // plan 8627: written into the stub, so its park into the operator lane passes the gate.
+  return writeWhySection(stub, {
+    yours: `A follow-up an unattended run noted on ${date}; nobody has decided that it should be done.`,
+    youDo: `Say whether to do this follow-up: ${oneLine(item.title)}.`,
+    then: 'On a yes a session writes out the steps and puts it in the build queue; on a no it is closed.',
+  });
 }
 
 // Fix round 1 (finding F — REGRESSION, key b7f489): mintCarryForwardPlans below shells out to
@@ -1145,7 +1154,7 @@ function parkToWaitingOperator(
   mainDir,
   scriptsDir,
   plan,
-  { fromSubfolder, blockedBy, commitMsg, missingLabel, date, statusReason },
+  { fromSubfolder, blockedBy, commitMsg, missingLabel, date, statusReason, why },
   {
     readIo = currentPlanIo,
     movePlan = movePlanOnMaster,
@@ -1220,7 +1229,8 @@ function parkToWaitingOperator(
     // parked plan never reads its authoring-time 📋 READY (the 2026-06-15 audit's core
     // unreadability). Always stamped — unlike the seedLane-gated Blocked-by anchor above.
     body = stampWaitingOperatorStatus(body, { date, reason: statusReason || blockedBy });
-    return body;
+    // plan 8627: no lane gate runs on this direct write, so the three lines are written here.
+    return writeWhySection(body, why);
   };
   // PLAN 3371 task 5 — PAUSE BEFORE REPATH. These are two independent pushes and nothing can make
   // them one commit (the row lives in the board file, the plan in its own; `board.mjs set-state`
@@ -1287,7 +1297,7 @@ function parkToWaitingOperator(
     // repo-controlled (coord.config.json), so nothing untrusted reaches it — but a renamed lane
     // carrying a space would split into two argv entries and the pasted recovery command would
     // fail against the very plan it exists to rescue.
-    const moveCmd = `node scripts/move-plan.mjs ${plan.slug} "${WAITING_OPERATOR_FOLDER}" --blocked-by "${blockedBy}" --unblock ${unblockValue}`;
+    const moveCmd = `node scripts/move-plan.mjs ${plan.slug} "${WAITING_OPERATOR_FOLDER}" --blocked-by ${shellArg(blockedBy)} --unblock ${unblockValue} ${whyShellArgs(why)}`;
     let where;
     let recovery;
     if (atSource && atDest) {
@@ -1422,6 +1432,11 @@ function quarantinePlan(mainDir, scriptsDir, plan, dateStr) {
     missingLabel: 'quarantine',
     date: dateStr,
     statusReason: 'gate failure in drain — operator triage required',
+    why: {
+      yours: `An unattended run stopped on a failed check on ${dateStr} and nothing retries it on its own.`,
+      youDo: 'Open a session and ask it what failed and whether to try again.',
+      then: 'The session mends the plan and puts it back in the build queue.',
+    },
   });
 }
 
@@ -1941,6 +1956,14 @@ export function quarantineBlockedToOperator(mainDir, scriptsDir, plan, dateStr, 
     missingLabel: 'file (blocked)',
     date: dateStr,
     statusReason: "blocked at the plan's own operator checkpoint (drain can't grant it)",
+    why: {
+      yours:
+        'The plan stops at a step that needs your own yes, which an unattended run cannot give.',
+      youDo: 'Read the step it stopped at and say yes or no to it.',
+      then: shippedSha
+        ? 'The work is already built; on a yes a session puts it live in the main code.'
+        : 'Nothing is built yet; on a yes a session builds it.',
+    },
   });
 }
 
@@ -1977,6 +2000,18 @@ export function parkCostPausePlan(mainDir, scriptsDir, plan, dateStr, why, deps)
       missingLabel: 'cost-park',
       date: dateStr,
       statusReason: `cost-pause (${reason}) — operator approves the spend`,
+      // S9: a cost line nobody can read is a session's to mend, not a spend question.
+      why: plan.cost?.unknown
+        ? {
+            yours: 'Nothing here needs your decision: its cost line cannot be read.',
+            youDo: 'Nothing. A session mends it.',
+            then: 'Once it is mended a session puts it back in the build queue.',
+          }
+        : {
+            yours: `An unattended run may not spend this on its own, so it stopped before starting. What it found: ${reason.replace(/ — R2 .*$/, '')}.`,
+            youDo: 'Say yes or no to the spend.',
+            then: 'On a yes a session puts it back in the build queue.',
+          },
     },
     deps,
   );
@@ -1996,6 +2031,11 @@ export function parkLandSeamPlan(mainDir, scriptsDir, plan, dateStr, seam, reaso
     missingLabel: 'land-park',
     date: dateStr,
     statusReason: `unclassified land seam ${seam} — operator looks (worktree kept)`,
+    why: {
+      yours: `An unattended run built the work but could not merge it on ${dateStr}, and it stopped.`,
+      youDo: 'Open a session and ask it to finish merging the work; the built work is kept.',
+      then: 'Once it is merged the plan is closed.',
+    },
   });
 }
 

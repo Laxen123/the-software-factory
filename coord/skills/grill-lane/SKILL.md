@@ -64,9 +64,10 @@ re-route any that look wrong to a fresh reader:** a question whose `[axis: <tag>
 its content, or that is really a technical-design/scope call a session should have decided itself, gets
 answered on the spot — write the chosen option into `## Session decisions` (never into `## Operator
 rulings`, which is reserved for genuine operator answers) and skip it in the interview. Only the
-genuinely axis-correct remainder gets asked. This is a quality check on the parking sessions' tagging,
-not a re-litigation of their content — when in doubt whether a tag is wrong, ask rather than silently
-resolve it. The section itself is a NUMBERED LIST ONLY (plan 4069 session decision S1): if a re-route
+genuinely axis-correct remainder gets asked. A question that
+[the order](../../../docs/coord/plan-lanes.md#grill-at-spec-time) gives to the session is settled the same
+way during the walk, whatever its tag, and you say so (2026-12-24, plan 8627). Before an account or a key is
+asked for, say which others were tried. The section itself is a NUMBERED LIST ONLY (plan 4069 session decision S1): if a re-route
 edit needs to touch an item's own line, keep it opening with `N. ` immediately followed by its
 `[axis: <tag>]` marker, with any context indented underneath — never flatten it into a bullet or bare
 prose while editing.

@@ -28,6 +28,8 @@ import {
   readFrontmatterScalar,
   ARCHIVE_FOLDER,
   PARKED_FOLDER,
+  WAITING_OPERATOR_FOLDER,
+  WAITING_GRILL_FOLDER,
   renderSpecsBlock,
   spliceSpecsBlock,
   SPECS_PREFIX,
@@ -37,6 +39,7 @@ import {
   planRelFor,
 } from './build-index-lib.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
+import { whyFirstLine } from './plan-body-state.mjs';
 import { GIT_MAXBUFFER } from './coord-git.mjs';
 import { ioFromDir } from './tree-io.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
@@ -173,7 +176,19 @@ function collectPlansLegacy({
     if (!meta.hasFrontmatterSummary) {
       warnings.push(`${shown} — no \`summary:\` frontmatter (used H1 fallback)`);
     }
-    plans.push({ status, category, basename, marker: meta.marker, summary: meta.summary });
+    // plan 8627: only the two operator lanes show why a plan waits there.
+    const why =
+      status === WAITING_OPERATOR_FOLDER || status === WAITING_GRILL_FOLDER
+        ? whyFirstLine(content)
+        : null;
+    plans.push({
+      status,
+      category,
+      basename,
+      marker: meta.marker,
+      summary: meta.summary,
+      ...(why ? { why } : {}),
+    });
   }
   return { plans, warnings, errors };
 }

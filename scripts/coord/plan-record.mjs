@@ -59,6 +59,10 @@ import {
   grillQuestionsSection,
   getUnblock,
   readWaitingDate,
+  missingWhyLines,
+  shellArg,
+  whyShellArgs,
+  WHY_HEADING,
   VALID_UNBLOCK,
 } from './plan-body-state.mjs';
 import {
@@ -586,7 +590,12 @@ export function operatorYesBlocker(record, { from, to } = {}) {
     `move-plan: cannot promote ${record.basename} to ready/ — it is stamped cloudExec: false with ` +
       "cloudExecRubric [6-yes]: it waits only for the operator's yes, which is given in " +
       'waiting-operator/ (operator ruling 2026-11-23, plan 6580).\n' +
-      `Run: node scripts/move-plan.mjs ${id} waiting-operator --blocked-by "[axis: hold] waits for the operator's yes: <what>" --unblock decision`,
+      `Run: node scripts/move-plan.mjs ${id} waiting-operator --blocked-by "[axis: hold] waits for the operator's yes: <what>" --unblock decision ` +
+      whyShellArgs({
+        yours: "<why it needs the operator's own yes before it may start>",
+        youDo: 'Say yes or no to starting it.',
+        then: 'On a yes a session puts it in the build queue.',
+      }),
   );
 }
 
@@ -629,7 +638,16 @@ export function spendHoldBlocker(record, { from, to, spendCeilingUsd } = {}) {
   return blocker(
     'spend-hold',
     `move-plan: cannot promote ${record.basename} to ready/ — cloud forecast exceeds the $${ceilingUsd} spend ceiling (${hold.text}).\n` +
-      `Run: node scripts/move-plan.mjs ${id} waiting-operator --blocked-by "[axis: money] cloud-executable plan forecast over the $${ceilingUsd} spend ceiling (${hold.text}); operator go for the spend" --unblock decision`,
+      `Run: node scripts/move-plan.mjs ${id} waiting-operator --blocked-by ` +
+      shellArg(
+        `[axis: money] cloud-executable plan forecast over the $${ceilingUsd} spend ceiling (${hold.text}); operator go for the spend`,
+      ) +
+      ' --unblock decision ' +
+      whyShellArgs({
+        yours: `It may spend more than the $${ceilingUsd} a plan may spend without asking you (${hold.text}).`,
+        youDo: 'Say yes or no to that spend.',
+        then: 'On a yes a session puts it in the build queue.',
+      }),
   );
 }
 
@@ -710,6 +728,24 @@ export function grillAxisTagsBlocker(record, { to } = {}) {
       `from {${GRILL_AXIS_TAGS.join('|')}} — untagged/unrecognised: ${offenders.map((o) => `"${o}"`).join(', ')}. ` +
       'A question that fits no axis is a session decision — write it under "## Session decisions" ' +
       'with the chosen option and proceed, rather than parking it.',
+  );
+}
+
+// plan 8627: a park for the operator opens with the three lines of "## Why this waits for you".
+// They are checked for being there, never for their content (the lane-door judge reads the
+// question). Off unless the repo's switch (`requireWhySection`, coord.config.json) arrives through
+// the options object.
+export function whySectionBlocker(record, { to, requireWhySection = false } = {}) {
+  if (requireWhySection !== true || !OPERATOR_LANES.includes(to)) return null;
+  const missing = missingWhyLines(record.text);
+  if (!missing.length) return null;
+  return blocker(
+    'why-section',
+    `move-plan: refusing to move ${record.basename || 'this plan'} to ${to}/ — a plan parked for ` +
+      `the operator says why. Missing in "## ${WHY_HEADING}": ${missing.join(', ')}.\n` +
+      'Write them in plain words with the move (all three together):\n' +
+      '  --why-yours "<why it is the operator\'s>" --why-you-do "<the one question or act>" ' +
+      '--why-then "<what starts, and what the plan waits for next>"',
   );
 }
 
@@ -1005,6 +1041,7 @@ export const ADMISSION_GATES = Object.freeze(
     ['grill-structure', grillStructureBlocker],
     ['grill-axis-tags', grillAxisTagsBlocker],
     ['grill-not-stale', grillNotStaleBlocker],
+    ['why-section', whySectionBlocker],
     ['grill-duplicate', grillDuplicateBlocker, { onlyIfClean: true }],
     ['operator-lane-judge', operatorLaneJudgeBlocker, { onlyIfClean: true }],
     ['grill-exit', grillExitBlocker],

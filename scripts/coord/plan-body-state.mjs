@@ -37,6 +37,7 @@ import {
   SEED_BANNER_RX,
   H1_RX,
   FENCE_DELIM_RX,
+  scanFences,
   stripFencedBlocks,
   removeFrontmatterKey,
 } from './build-index-lib.mjs';
@@ -87,6 +88,152 @@ import {
 // literal stays exactly `BLOCKED_BY_LINE_RE.source + '\n?'` so the two cannot drift.
 const BLOCKED_RX =
   /^[ \t]*>?[ \t]*\*{0,2}Blocked-by(?:[ \t]*\([^)\n]*\))?(?:\*{1,2}:?|:\*{0,2})[ \t:]*(.*)$\n?/gim;
+
+// ── plan 8627: the "Why this waits for you" section ─────────────────────────────
+// A plan parked for the operator opens, right under its title, with three plain lines: why it is
+// the operator's, what they do and what happens then. One reader, writer and remover, shared by
+// the lane-entry gate, every tool that parks a plan and the views.
+
+export const WHY_HEADING = 'Why this waits for you';
+export const WHY_LINES = Object.freeze([
+  Object.freeze({ key: 'yours', label: 'Why it is yours', flag: 'why-yours' }),
+  Object.freeze({ key: 'youDo', label: 'What you do', flag: 'why-you-do' }),
+  Object.freeze({ key: 'then', label: 'What happens then', flag: 'why-then' }),
+]);
+
+/**
+ * A line counts as filled when text other than a placeholder follows its label. Only a whole
+ * `<…>` value is a placeholder: a real question may name a path such as `packs/<cc>.md`.
+ */
+export function isFilledWhyText(text) {
+  const t = String(text ?? '').trim();
+  return t !== '' && !/^(?:(?:TBD|TODO)\.?|…|\.{3}|<[^<>]*>)$/i.test(t);
+}
+
+/**
+ * The refusal text for `--why-yours` / `--why-you-do` / `--why-then` in parsed `flags`, or null:
+ * all three or none, each with real text, and only where they apply (a park for the operator).
+ */
+export function whyFlagsError(flags, { label, applies }) {
+  const given = WHY_LINES.filter((line) => flags[line.flag] !== undefined);
+  if (!given.length) return null;
+  const names = WHY_LINES.map((line) => `--${line.flag}`).join(', ');
+  if (!applies)
+    return `${label}: ${names} apply only to a waiting-operator/ or waiting-grill/ park`;
+  if (given.length !== WHY_LINES.length) return `${label}: give ${names}: all three or none`;
+  const empty = given.filter((line) => !isFilledWhyText(flags[line.flag]));
+  if (!empty.length) return null;
+  return `${label}: ${empty.map((line) => `--${line.flag}`).join(', ')} needs real text, not a placeholder`;
+}
+
+/** The three lines the flags carry, for `writeWhySection`; null when they were not given. */
+export function whyFromFlags(flags) {
+  if (flags[WHY_LINES[0].flag] === undefined) return null;
+  return Object.fromEntries(WHY_LINES.map((line) => [line.key, flags[line.flag]]));
+}
+
+/** One argument quoted for a POSIX shell, so a `$500` or an apostrophe in it survives a paste. */
+export function shellArg(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+/** The three flags as shell text, for a command a tool prints. */
+export function whyShellArgs(why) {
+  return WHY_LINES.map((line) => `--${line.flag} ${shellArg(why[line.key])}`).join(' ');
+}
+
+// [start, end) of the section in `lines` (split without their EOLs): the heading, then only blank
+// lines, the three labelled lines and their wrapped continuations. It ends at the first other
+// line, so the banners and the Status line that follow are never part of it.
+function whySpan(lines) {
+  const fenced = scanFences(lines).map((f) => f.fence || f.inFence);
+  for (let i = 0; i < lines.length; i++) {
+    if (fenced[i] || lines[i].trimEnd() !== `## ${WHY_HEADING}`) continue;
+    let end = i + 1;
+    let open = false;
+    const values = new Map();
+    let current = null;
+    for (let j = i + 1; j < lines.length; j++) {
+      const line = lines[j];
+      const label = WHY_LINES.find((w) => line.startsWith(`**${w.label}:**`));
+      if (label) {
+        current = label.key;
+        values.set(current, line.slice(label.label.length + 5).trim());
+        open = true;
+      } else if (line.trim() === '') {
+        open = false;
+        continue;
+      } else if (open && !/^(?:\*\*|>|#|<|```|~~~)/.test(line)) {
+        values.set(current, `${values.get(current)} ${line.trim()}`.trim());
+      } else break;
+      end = j + 1;
+    }
+    return { start: i, end, values };
+  }
+  return null;
+}
+
+/** `{ yours, youDo, then }`, each the line's text or null when missing or a placeholder. */
+export function readWhySection(content) {
+  const span = whySpan(splitFrontmatter(String(content ?? '')).body.split(/\r?\n/));
+  return Object.fromEntries(
+    WHY_LINES.map(({ key }) => {
+      const value = span?.values.get(key);
+      return [key, isFilledWhyText(value) ? value : null];
+    }),
+  );
+}
+
+/** The labels of the lines a park still lacks. */
+export function missingWhyLines(content) {
+  const read = readWhySection(content);
+  return WHY_LINES.filter(({ key }) => !read[key]).map(({ label }) => label);
+}
+
+/** The first line (why it is the operator's), for the views; null without one. */
+export function whyFirstLine(content) {
+  return readWhySection(content).yours;
+}
+
+/** The body without the section; a body that has none comes back unchanged. */
+export function removeWhySection(content) {
+  const { prefix, body } = splitFrontmatter(String(content ?? ''));
+  const eol = body.includes('\r\n') ? '\r\n' : '\n';
+  const lines = body.split(/\r?\n/);
+  const span = whySpan(lines);
+  if (!span) return content;
+  let end = span.end;
+  while (end < lines.length - 1 && lines[end].trim() === '') end++;
+  lines.splice(span.start, end - span.start);
+  return prefix + lines.join(eol);
+}
+
+/**
+ * Write the section right after the first level-1 heading (after the frontmatter when the body has
+ * none), replacing any section already there. Each value is collapsed to one line.
+ */
+export function writeWhySection(content, why) {
+  const clean = removeWhySection(content);
+  const eol = clean.includes('\r\n') ? '\r\n' : '\n';
+  const section = [
+    `## ${WHY_HEADING}`,
+    ...WHY_LINES.map(
+      ({ key, label }) =>
+        `**${label}:** ${String(why[key] ?? '')
+          .replace(/\s+/g, ' ')
+          .trim()}`,
+    ),
+  ].join(`${eol}${eol}`);
+  const { prefix, body } = splitFrontmatter(clean);
+  const lines = body.split(/\r?\n/);
+  const fenced = scanFences(lines).map((f) => f.fence || f.inFence);
+  const h1 = lines.findIndex((line, i) => !fenced[i] && /^# /.test(line));
+  if (h1 === -1) return insertAfterFrontmatterOrPrepend(clean, section);
+  let next = h1 + 1;
+  while (next < lines.length && lines[next].trim() === '') next++;
+  const rest = lines.slice(next).join(eol);
+  return prefix + [...lines.slice(0, h1 + 1), '', section, '', rest].join(eol);
+}
 
 // Recognized `unblock:` values for parsing/detection. NOTE: `cost` is RECOGNIZED but is
 // NOT a valid operator hold — cost is never a blocker (plan 1065). The allowed set for a

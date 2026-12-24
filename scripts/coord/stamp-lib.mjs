@@ -4,7 +4,9 @@ import {
   makeLaneVerdictMemo,
   judgeRunnerFromEnv,
   stampVerdict,
+  laneNote,
 } from './operator-lane-judge.mjs';
+import { writeWhySection, WHY_HEADING } from './plan-body-state.mjs';
 import { validationPlanIo } from './board-view.mjs';
 import { pauseClaimIfActive } from './ref-lease.mjs';
 import { planIdOf } from './claim-plan-lib.mjs';
@@ -628,6 +630,7 @@ function moveDryPreview(ctx, move, io, cfg) {
     lines.push(`[dry] rewrite body: set Blocked-by: "${move.blockedBy}"`);
     if (targetStatus === 'waiting-operator' && move.unblock !== undefined)
       lines.push(`[dry] rewrite body: set unblock: ${move.unblock}`);
+    if (move.why) lines.push(`[dry] rewrite body: write "## ${WHY_HEADING}"`);
   } else {
     lines.push(
       `[dry] rewrite body: Status → promotion stamp (${targetStatus}/), drop stale Blocked-by`,
@@ -741,6 +744,7 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
         // stamped `stage: specced`/`specReview:` in THIS SAME call is judged promotable
         // against the value it is about to carry, not the one it arrived with.
         for (const axis of axes) projected = axis.mutateBody(projected, ctx);
+        if (move.why) projected = writeWhySection(projected, move.why); // plan 8627
         const targetStatus = ctx.move.targetStatus;
         // plan 5728: the SAME lane-entry list move-plan runs (plan-record.mjs
         // admissionBlockers) — before this, this preflight replayed a hand-picked subset and
@@ -756,12 +760,14 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
           unblock: move.unblock,
           evidenceGated: cfg.planCategories.evidenceGated,
           requireEpicKey: cfg.requireEpicKey === true,
+          requireWhySection: cfg.requireWhySection === true,
           label: toolLabel,
           spendCeilingUsd: () => readOperatorSpendCeilingUsd(mainDir),
           previousParks: () => previousOperatorLaneParks(mainDir, ctx.oldRel, { rev: io.sha }),
           operatorLaneVerdict: (judgeMemo ??= makeLaneVerdictMemo({
             runner: judgeRunnerFromEnv(cfg.operatorLaneJudge),
             model: cfg.operatorLaneJudge?.model ?? null,
+            rules: cfg.operatorLaneJudge?.rules,
           })),
           operatorLaneJudgeMode: cfg.operatorLaneJudge?.mode ?? 'off',
         };
@@ -845,6 +851,7 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
     // touches a working tree, so there is nothing to snapshot or roll back.
     let body = oldBody;
     for (const axis of axes) body = axis.mutateBody(body, ctx);
+    if (move?.why) body = writeWhySection(body, move.why); // plan 8627
     const moved = renamed ? { [oldRel]: null, [newRel]: '' } : {};
     if (move)
       body = applyLaneMoveBody(
@@ -899,7 +906,15 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
     },
   });
   judgeMemo?.freeze();
-  if (dry) return computed.result;
+  // plan 8627: the judge may find the other operator lane fits better; a note, never a refusal.
+  const printLaneNote = () => {
+    const note = judgeMemo?.last ? laneNote(judgeMemo.last) : null;
+    if (note) console.log(note);
+  };
+  if (dry) {
+    printLaneNote();
+    return computed.result;
+  }
 
   // Pass 2: publish pass 1's change map under its subject; a newer tip recomputes.
   let published;
@@ -925,6 +940,7 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
       if (e?.code !== SUBJECT_MOVED || pass >= SUBJECT_TRIES) throw e;
     }
   }
+  printLaneNote();
   // plan 4249 (infra-debt stamp-exec-model-reports-pushed-after-lost-nonff-retry): coordWrite
   // proved origin carries the commit; also prove the plan file at that commit IS the body this
   // stamp computed, before reporting "pushed" (a no-op publish lands nothing new: the tip
@@ -987,7 +1003,7 @@ async function stampImpl({ mainDir, idOrName, dry, axes, move }) {
 // plan 3973 (T2): accepts a MULTI-axis form — `opts.axes = [{ tool, preflight,
 // postPush, mutateBody, commitSubject, dryPreview, regenIndex, healLabel }, …]` — applied
 // to the same plan inside ONE commit, plus an optional `opts.move = { target, blockedBy,
-// unblock }` that folds a lane move (ready/waiting-*) into that same commit (see stampImpl's
+// unblock, why }` (plan 8627: `why` = the three lines of "## Why this waits for you") that folds a lane move (ready/waiting-*) into that same commit (see stampImpl's
 // `move` handling above). `opts.idOrName`/`opts.dry` stay top-level regardless of shape.
 // (`regenIndex` and `healLabel` are accepted for compatibility and unused: plan lists render
 // on read, and there is no post-push heal commit.)

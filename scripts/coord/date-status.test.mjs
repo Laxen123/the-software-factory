@@ -24,6 +24,8 @@ const makeRepo = isolatedRepoFactory({
   // judges the key.
   coordConfig: {
     requireEpicKey: true,
+    // plan 8627: ON, so the park of 052 proves date promotion writes the three lines.
+    requireWhySection: true,
     operatorLaneJudge: { mode: 'refuse', model: 'sonnet', timeoutMs: 60000 },
   },
 });
@@ -129,6 +131,11 @@ test('--promote routes each due plan, leaves the rest, and a second run moves no
     assert.equal(folderOf(repo, '053-Infra-not-due.md'), 'waiting-date');
     assert.equal(folderOf(repo, '054-Infra-unreadable.md'), 'waiting-date');
     const gated = readFromOrigin(repo, 'waiting-operator', '052-Infra-due-gated.md');
+    // 8627: the park passed the three-lines gate and left all three filled.
+    assert.match(
+      gated,
+      /## Why this waits for you\n\n\*\*Why it is yours:\*\* .{10,}\n\n\*\*What you do:\*\* .{10,}\n\n\*\*What happens then:\*\* .{10,}/,
+    );
     assert.match(
       gated,
       /^\*\*Blocked-by:\*\* \[axis: manual\] .*Cost forecast banner.*\(date reached 2026-11-20\)/m,

@@ -14,6 +14,7 @@ import { repoRootFrom } from './scripts-anchor.mjs';
 import { readFrontmatterScalar } from './build-index-lib.mjs';
 import { approvalGateParkLine, approvalGateSections } from './plan-record.mjs';
 import { parseFlags } from './parse-flags.mjs';
+import { writeWhySection } from './plan-body-state.mjs';
 import { isCloudSession } from './session-env.mjs';
 import { readPlanSnapshot, readPlanSnapshotForWrite, resolvePlanBase } from './plan-store-ref.mjs';
 
@@ -769,10 +770,17 @@ async function parkGate(ctx, loaded, log) {
   ].join('\n');
   const start = plan.body.indexOf(`\n${heading}\n`);
   const next = start < 0 ? -1 : plan.body.indexOf('\n## ', start + heading.length + 2);
-  const body =
+  // plan 8627: the card park says why it waits, what to do and what happens then.
+  const body = writeWhySection(
     start < 0
       ? `${plan.body.trimEnd()}\n\n${section}`
-      : `${plan.body.slice(0, start)}\n${section}${next < 0 ? '' : plan.body.slice(next)}`;
+      : `${plan.body.slice(0, start)}\n${section}${next < 0 ? '' : plan.body.slice(next)}`,
+    {
+      yours: `Only you can sign off what this work proposes (${loaded.items.length} item(s)) before it is used.`,
+      youDo: `Open ${loaded.gate.dossier} and approve or hold each item.`,
+      then: 'Once your decisions are recorded the plan goes back to the build queue and the approved items are applied.',
+    },
+  );
   const temp = mkdtempSync(join(tmpdir(), 'approval-gate-park-'));
   try {
     const file = join(temp, 'body.md');

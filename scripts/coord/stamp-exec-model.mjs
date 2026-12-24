@@ -41,6 +41,8 @@ import { buildCloudExecAxis } from './stamp-cloud-exec.mjs';
 // body-dependent gate) — mirroring move-plan.mjs's own mainImpl, which runs it before
 // resolveMain() even.
 import { assertBlockedByOk } from './move-plan.mjs';
+import { JUDGED_LANES } from './operator-lane-judge.mjs';
+import { WHY_LINES, whyFlagsError, whyFromFlags } from './plan-body-state.mjs';
 import { KNOWN_EXEC_LANES } from './exec-model-default-lib.mjs';
 import { assertStampableStatus } from './exec-model-stamp.mjs';
 import { planIdOf } from './claim-plan-lib.mjs';
@@ -140,7 +142,8 @@ const USAGE =
   '[--cost-agent <agentId> | --codex-child <threadId> --codex-agent-path <path>]] ' +
   '[--cloud-exec true|false [--env trusted|full|webkit|browser] [--reason "..."] [--rubric <list>] ' +
   '[--claude-dir-ok "<why>"] [--husky-ok "<why>"]] ' +
-  '[--move ready|<waiting-state> [--blocked-by "<text>"] [--unblock <manual|decision>]] [--dry]';
+  '[--move ready|<waiting-state> [--blocked-by "<text>"] [--unblock <manual|decision>] ' +
+  '[--why-yours "<text>" --why-you-do "<text>" --why-then "<text>"]] [--dry]';
 
 // The shared grammar also backs the legacy argvUsageError export below.
 const CLI_SPEC = {
@@ -161,6 +164,8 @@ const CLI_SPEC = {
     'move',
     'blocked-by',
     'unblock',
+    // plan 8627: the three lines of a park for the operator (all three or none).
+    ...WHY_LINES.map((line) => line.flag),
     // plan 5896 S4: stamp-cloud-exec's gated-path waivers, forwarded to the folded cloud axis.
     'claude-dir-ok',
     'husky-ok',
@@ -182,6 +187,7 @@ const CLI_SPEC = {
       rubric: 'cloud-exec',
       'blocked-by': 'move',
       unblock: 'move',
+      ...Object.fromEntries(WHY_LINES.map((line) => [line.flag, 'move'])),
       'claude-dir-ok': 'cloud-exec',
       'husky-ok': 'cloud-exec',
       'lock-run': 'spec-review',
@@ -359,7 +365,15 @@ async function mainCore() {
       console.error(e.message);
       return 2;
     }
-    move = { target: moveTarget, blockedBy, unblock };
+    const whyError = whyFlagsError(flags, {
+      label: 'stamp-exec-model',
+      applies: JUDGED_LANES.includes(moveTarget.split('/')[0]),
+    });
+    if (whyError) {
+      console.error(whyError);
+      return 2;
+    }
+    move = { target: moveTarget, blockedBy, unblock, why: whyFromFlags(flags) };
   }
 
   // Plan 2973: captured inside `mutateBody` below (the incoming, pre-mutation body is what

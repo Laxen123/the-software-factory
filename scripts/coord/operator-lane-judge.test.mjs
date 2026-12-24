@@ -12,7 +12,9 @@ import {
   judgeInstructions,
   judgeRunnerFromEnv,
   isJudgedPark,
+  instructionsFingerprint,
   isStampCurrent,
+  laneNote,
   laneQuestions,
   makeLaneVerdictMemo,
   readVerdictStamp,
@@ -222,29 +224,26 @@ test('stampVerdict writes one section, replaces it on a re-park, and readVerdict
   );
   assert.match(once, /- Q2 \[axis: policy\] session — layout \(would pick: leaf\)/);
   assert.match(once, /## Later section\n\ntext/);
-  assert.deepEqual(
-    { ...readVerdictStamp(once), fingerprint: undefined },
-    {
-      status: 'judged',
-      questions: 2,
-      sessionCount: 1,
-      override: false,
-      fingerprint: undefined,
-    },
-  );
+  // The two fingerprints and the per-question items have tests of their own below.
+  const counts = (body) => {
+    const { status, questions, sessionCount, override } = readVerdictStamp(body);
+    return { status, questions, sessionCount, override };
+  };
+  assert.deepEqual(counts(once), {
+    status: 'judged',
+    questions: 2,
+    sessionCount: 1,
+    override: false,
+  });
   const unjudged = judgePark(record(), { to: 'waiting-grill', runner: null, now: NOW });
   const twice = stampVerdict(once, unjudged, { operatorPark: 'operator said so' });
   assert.equal(twice.match(/## Operator-lane judge/g).length, 1);
-  assert.deepEqual(
-    { ...readVerdictStamp(twice), fingerprint: undefined },
-    {
-      status: 'unjudged',
-      questions: 0,
-      sessionCount: 0,
-      override: true,
-      fingerprint: undefined,
-    },
-  );
+  assert.deepEqual(counts(twice), {
+    status: 'unjudged',
+    questions: 0,
+    sessionCount: 0,
+    override: true,
+  });
   assert.match(twice, /## Later section/);
   assert.equal(readVerdictStamp(BODY), null);
 });
@@ -480,4 +479,103 @@ test('judgeRunnerFromEnv: an expired login is stamped as a setup fault naming th
     assert.match(error, /^exit 1: rate limited/);
     assert.doesNotMatch(error, /setup fault/);
   });
+});
+
+// ── plan 8627: the instructions a verdict was made under, and which lane fits ──────────────────
+
+const OPERATOR_BOTH = [
+  { n: 1, verdict: 'operator', reason: 'a release' },
+  { n: 2, verdict: 'operator', reason: 'a hand edit' },
+];
+
+test('8627: the project rules follow the general instructions, and change their fingerprint', () => {
+  const general = judgeInstructions();
+  const withRules = judgeInstructions({ rules: ['The spend line is 7 crowns.', 'Second rule.'] });
+  assert.ok(withRules.startsWith(general.trimEnd()));
+  assert.match(withRules, /^- The spend line is 7 crowns\.$/m);
+  assert.match(withRules, /^- Second rule\.$/m);
+  assert.equal(judgeInstructions({ rules: [] }), general);
+  assert.match(instructionsFingerprint(general), /^[0-9a-f]{12}$/);
+  assert.notEqual(instructionsFingerprint(general), instructionsFingerprint(withRules));
+  // A checkout with Windows line ends holds the same instructions.
+  assert.equal(
+    instructionsFingerprint(general),
+    instructionsFingerprint(general.replace(/\n/g, '\r\n')),
+  );
+});
+
+test('8627: judgePark hands the judge the project rules and never the three lines of the park', () => {
+  let seen;
+  const rules = ['The spend line is 7 crowns.'];
+  const body = BODY.replace(
+    '# 9000-UI-emergency-rows\n',
+    '# 9000-UI-emergency-rows\n\n## Why this waits for you\n\n**Why it is yours:** SECRET-ARGUMENT\n',
+  );
+  judgePark(record(body), {
+    to: 'waiting-grill',
+    rules,
+    runner: (prompt, { systemPrompt }) => {
+      seen = { prompt, systemPrompt };
+      return { ok: true, text: JSON.stringify({ items: OPERATOR_BOTH }) };
+    },
+  });
+  assert.equal(seen.systemPrompt, judgeInstructions({ rules }));
+  assert.doesNotMatch(seen.prompt, /SECRET-ARGUMENT/);
+});
+
+test('8627: a stamp is current only under the instructions it was made under', () => {
+  const rules = ['The spend line is 7 crowns.'];
+  const v = judgePark(record(), {
+    to: 'waiting-grill',
+    rules,
+    runner: reply(OPERATOR_BOTH),
+    now: NOW,
+  });
+  const stamped = stampVerdict(BODY, v, { mode: 'refuse' });
+  assert.match(stamped, /^- Verdict: judged .*, instructions [0-9a-f]{12}$/m);
+  assert.equal(isStampCurrent(stamped, { to: 'waiting-grill', rules }), true);
+  assert.equal(isStampCurrent(stamped, { to: 'waiting-grill', rules: ['Another rule.'] }), false);
+  // A stamp from before this plan names no instructions: it counts as old.
+  const old = stamped.replace(/, instructions [0-9a-f]{12}$/m, '');
+  assert.equal(isStampCurrent(old, { to: 'waiting-grill', rules }), false);
+});
+
+test('8627: a stamp with an override stays current whatever changed since', () => {
+  const v = judgePark(record(), { to: 'waiting-grill', runner: reply(OPERATOR_BOTH), now: NOW });
+  const parked = stampVerdict(BODY, v, { mode: 'refuse', operatorPark: 'the operator said so' });
+  assert.equal(isStampCurrent(parked, { to: 'waiting-grill', rules: ['A new rule.'] }), true);
+  const edited = parked.replace('Which module holds the helper?', 'Which default applies?');
+  assert.equal(isStampCurrent(edited, { to: 'waiting-grill' }), true);
+  const unjudged = judgePark(record(), { to: 'waiting-grill', runner: null, now: NOW });
+  const kept = stampVerdict(BODY, unjudged, { operatorPark: 'the operator said so' });
+  assert.equal(isStampCurrent(kept, { to: 'waiting-grill' }), true);
+});
+
+test('8627: the lane answer is optional, and a note is given only when the other lane fits', () => {
+  const judged = (extra) =>
+    judgePark(record(), {
+      to: 'waiting-grill',
+      runner: () => ({ ok: true, text: JSON.stringify({ ...extra, items: OPERATOR_BOTH }) }),
+      now: NOW,
+    });
+  for (const extra of [{}, { lane: 'somewhere' }, { lane: null }]) {
+    const v = judged(extra);
+    assert.equal(v.status, 'judged');
+    assert.equal(v.fits, null);
+    assert.equal(laneNote(v), null);
+  }
+  assert.equal(laneNote(judged({ lane: 'waiting-grill' })), null);
+  assert.match(laneNote(judged({ lane: 'waiting-operator/' })), /waiting-operator\/ fits .*better/);
+  assert.equal(laneNote(null), null);
+});
+
+test('8627: the acts that keep the operator yes stand before the spend line and the rest', () => {
+  const text = judgeInstructions();
+  const at = (needle) => {
+    const i = text.indexOf(needle);
+    assert.ok(i >= 0, needle);
+    return i;
+  };
+  assert.ok(at('a hand edit of curated data') < at('it costs more than the spend line'));
+  assert.ok(at('it costs more than the spend line') < at('**Step 3.'));
 });

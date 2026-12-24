@@ -124,7 +124,8 @@ test('plan 4534: waiting-blocked cloud spend refusal names operator command', ()
   const body = '---\ncloudExec: true\n---\n> 💰 **Cost forecast:** Cash $0 · Claude $150\n';
   assert.throws(
     () => assertPromotionSpendOk('waiting-blocked', 'ready', body, '900-Coord-test.md', 100),
-    /move-plan.mjs 900 waiting-operator --blocked-by "\[axis: money\].*--unblock decision/,
+    // Single quotes: a shell would read the "$100" of a double-quoted text as "00".
+    /move-plan.mjs 900 waiting-operator --blocked-by '\[axis: money\].*\$100.*' --unblock decision --why-yours '.*\$100.*' --why-you-do '.+' --why-then '.+'/,
   );
   assert.doesNotThrow(() =>
     assertPromotionSpendOk('waiting-operator', 'ready', body, '900-Coord-test.md', 100),

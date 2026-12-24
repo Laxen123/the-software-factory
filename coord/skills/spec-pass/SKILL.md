@@ -64,7 +64,7 @@ Return, and then stop:
 - your verdict per check (C1 to C5), the litmus line and the exit-test line;
 - the stamps you propose: lane (with the default lane you read), cloudExec (+ env, + reason and rubric numbers if false), evidence, spendClass, loop;
 - the epic you wrote or propose: `epic:` (a slug, or `none`) and for a task `epicStep:`, with the Epic check line;
-- the route you propose (ready, or which waiting lane and the Blocked-by text);
+- the route you propose (ready, or which waiting lane and the Blocked-by text, with the three why lines for an operator lane);
 - any question that is the operator's, each with its [axis: <tag>] and your recommended answer;
 - every `## Session decisions` line you wrote that fixes what a visitor or a search engine is told;
 - any relation to another plan that this brief did not name;
@@ -81,7 +81,7 @@ Return, and then stop:
 **3. Collect results.** A helper returns and stops. Undo any stray writes outside its scope. A helper with an incomplete result or a failed start or run leaves its plan a stub.
 
 **4. Reconcile and apply.** Compare the returns and original relations side by side. Settle order and contradictions and propose folds under step 5. Ask the operator their questions when the operator is in the session and park them when not (step 3b).
-Read the actual `## Session decisions` before stamping: a decision fixing what a visitor or search engine is told, especially two numbers for one thing, goes to the operator as `[axis: product]` under trigger (b). Ask it before the stamp when the operator is in the session, and park it under step 3b when not.
+Read the actual `## Session decisions` before stamping. A decision fixing what a visitor or search engine is told, two numbers for one thing included, stays the session's unless [the order](../../../docs/coord/plan-lanes.md#grill-at-spec-time) asks it. One that it asks goes to the operator under trigger (b): before the stamp when the operator is in the session, parked under step 3b when not. (2026-12-24, plan 8627)
 Check the proposed evidence class, stored summary (again after any operator ruling), and today's lane toggle. Follow [applying the verdict](references/verdict.md) for evidence, provenance, cost and tool order.
 
 **5. Never thinner, only fewer.** A run holds at most 8 plans when they share one category and at most 4 when they span categories; `acquire` picks them, same-category plans first, and lists the rest as `deferred` for the next pass (operator 2026-12-07, plan 7587). Give each plan the run holds a whole helper. Plans whose helpers cannot start or hit usage limits stay stubs. Release locks on unchecked plans.
@@ -91,7 +91,7 @@ Check the proposed evidence class, stored summary (again after any operator ruli
 1. **Verify load-bearing claims against the repo.** Pin the verification SHA and follow [C1–C5 and the Epic check](references/helper.md#verify-the-plan).
 2. **Challenge the framing.** Check other explanations, structural fixes and existing decisions. See [framing](references/helper.md#challenge-the-framing).
 3. **Write acceptance criteria.** Follow [acceptance and the exit test](references/helper.md#acceptance-and-the-exit-test), including the read-only dry run or replay before claiming equal output.
-   3b. **Make the front-loadable calls NOW — the exit test (operator 2026-07-03).** Use the helper reference's [exit test and grill triggers](references/helper.md#acceptance-and-the-exit-test). The main session owns questions and parks. In an interactive standalone single-plan pass with the operator present, ask genuine operator questions before stamping, with recommended
+   3b. **Make the front-loadable calls NOW — the exit test (operator 2026-07-03).** Use the helper reference's [exit test and grill triggers](references/helper.md#acceptance-and-the-exit-test). What is the operator's question at all follows [the order](../../../docs/coord/plan-lanes.md#grill-at-spec-time). The main session owns questions and parks. In an interactive standalone single-plan pass with the operator present, ask genuine operator questions before stamping, with recommended
    answers. In an autonomous or batched pass, record and park them. See the routing table for multi-plan passes with the operator present.
 4. **Stamp the verdict.** Before each stamp re-check eligibility and renew the run's locks; use `--lock-run <run>` for a nondefault run. Write `## Spec-pass verdict` with C1–C5 tags, a litmus line and an exit-test line before stamping. `exempt-mechanical` skips the verdict. Apply the helper's proposed axes, including the [cloud rubric](references/cloud.md), after reconciliation.
    Keys, Files list and axes are in the [helper reference](references/helper.md#write-the-verdict-and-propose-stamps).

@@ -72,6 +72,8 @@ export const DEFAULT_OPERATOR_LANE_JUDGE = Object.freeze({
   // The Claude config folder the judge runs on when the caller has set no CLAUDE_CONFIG_DIR
   // (plan 8304). The core names none; a project names a folder one of its accounts keeps signed in.
   loginFolder: null,
+  // The project's own additions to the judge's general instructions, one sentence each (plan 8627).
+  rules: Object.freeze([]),
 });
 
 // mutationBanner.label — the plan-body banner text (🟥/🟩 **<label>:**) build-index-lib.mjs's
@@ -514,6 +516,8 @@ export const DEFAULTS = {
   // pending-approval/ or parked/ (or a --ready mint) for a plan with no legal `epic:` key. Off by
   // default: a repo that does not run epics is unaffected.
   requireEpicKey: false,
+  // plan 8627: a move into an operator lane needs the filled `Why this waits for you` section.
+  requireWhySection: false,
   operatorLaneJudge: DEFAULT_OPERATOR_LANE_JUDGE,
   // plan 6902: null = no field-aware shard merge (see normalizeSeedShardFields).
   seedShardFields: null,
@@ -890,7 +894,11 @@ function normalizeOperatorLaneJudge(value) {
     (v.loginFolder.startsWith('~/') || isAbsoluteLikePath(v.loginFolder))
       ? v.loginFolder
       : DEFAULT_OPERATOR_LANE_JUDGE.loginFolder;
-  return Object.freeze({ mode, model, timeoutMs, loginFolder });
+  const rules =
+    Array.isArray(v.rules) && v.rules.every((r) => typeof r === 'string' && r.trim())
+      ? Object.freeze(v.rules.map((r) => r.trim()))
+      : DEFAULT_OPERATOR_LANE_JUDGE.rules;
+  return Object.freeze({ mode, model, timeoutMs, loginFolder, rules });
 }
 
 // plan 6902: seedShardFields — the ONE table both the land's field-by-field merge of a record
@@ -1693,6 +1701,7 @@ export function normalizeConfig(raw) {
     scopeMaxKeys,
     operatorSpendCeilingUsd,
     requireEpicKey: merged.requireEpicKey === true,
+    requireWhySection: merged.requireWhySection === true,
     operatorLaneJudge,
     seedShardFields: normalizeSeedShardFields(merged.seedShardFields),
     mutationBanner,

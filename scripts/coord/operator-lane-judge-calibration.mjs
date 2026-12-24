@@ -19,11 +19,23 @@
 // Those rows are also SCORED by the label that report gave them (before any --labels override),
 // so a later change to this script's label rules cannot move the comparison either.
 //
+// Two modes of plan 8627 read no labels at all:
+// --cases <file.json>: judge a fixed list of parks, each named by plan id and plan store commit
+// (or written out in the file), --repeat times (default 2), and compare every answer with the
+// one the file expects. Exits 1 when any answer differs or a call failed.
+// --against-stamps [--from <date>] [--to <date>]: judge every park entered in the window that
+// carries a `judged` stamp, and list each question whose verdict changed from its stamp's.
+// --shard <i>/<n>: make only every n-th judge call, starting at the i-th (1 to n), and write no
+// report. Start the n shards at the same time, then run the same command without --shard: it
+// reads what the shards judged and writes the report.
+// Every mode judges under the instructions the lane door uses (the general file plus the project's
+// `operatorLaneJudge.rules`), and the verdict checkpoint is keyed by their fingerprint.
+//
 // Sources: origin/master plan files (docs/superpowers/plans/<folder>/<id>-*.md, moves are
 // delete+add) up to the 2026-10-28 cutover, then origin/coord/plans records/<key>.json.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
@@ -31,7 +43,14 @@ import { readPlanRecord } from './plan-record.mjs';
 import { blockedByText } from './blocked-by-lib.mjs';
 import { hasFrontmatterKey } from './build-index-lib.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
-import { judgePark, judgeRunnerFromEnv, laneQuestions } from './operator-lane-judge.mjs';
+import {
+  instructionsFingerprint,
+  judgeInstructions,
+  judgePark,
+  judgeRunnerFromEnv,
+  laneQuestions,
+  readVerdictStamp,
+} from './operator-lane-judge.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..', '..');
@@ -56,8 +75,36 @@ const LABELS = arg('--labels');
 const ROWS_FROM = arg('--rows-from');
 const LIMIT = Number(arg('--limit', '0')) || 0;
 const SCRATCH = join(ROOT, '.scratch');
-const CHECKPOINT = join(SCRATCH, 'operator-lane-judge-calibration-verdicts.json');
+const SHARD = parseShard(arg('--shard'));
+const CHECKPOINT_NAME = 'operator-lane-judge-calibration-verdicts';
+const CHECKPOINT = join(
+  SCRATCH,
+  SHARD ? `${CHECKPOINT_NAME}.${SHARD.i}-of-${SHARD.n}.json` : `${CHECKPOINT_NAME}.json`,
+);
 const FAIL_LOG = join(SCRATCH, 'operator-lane-judge-calibration-failures.json');
+
+/** `2/6` as `{ i: 2, n: 6 }`; null for no value; throws on anything else. */
+export function parseShard(value) {
+  if (value == null) return null;
+  const [, i, n] =
+    String(value)
+      .match(/^(\d+)\/(\d+)$/)
+      ?.map(Number) ?? [];
+  if (!(i >= 1 && i <= n))
+    throw new Error(`--shard must be <i>/<n> with 1 <= i <= n (got "${value}")`);
+  return { i, n };
+}
+
+/** This run's checkpoint, with what every shard has judged added. */
+function loadVerdicts() {
+  const store = loadJson(CHECKPOINT, { revisions: {} });
+  if (!existsSync(SCRATCH)) return store;
+  for (const f of readdirSync(SCRATCH))
+    if (f.startsWith(`${CHECKPOINT_NAME}.`) && f.includes('-of-'))
+      for (const [rev, verdicts] of Object.entries(loadJson(join(SCRATCH, f), {}).revisions ?? {}))
+        store.revisions[rev] = { ...verdicts, ...store.revisions[rev] };
+  return store;
+}
 
 function git(args, opts = {}) {
   return execFileSync('git', ['-C', ROOT, ...args], {
@@ -181,7 +228,17 @@ function masterStates() {
   return timeline;
 }
 
-function coordStates() {
+/**
+ * The touches a window needs: every one from `from` on, and each record's last one before it, which
+ * says whether the record already stood in the lane. Input and output are oldest first.
+ */
+export function touchesFrom(touches, from) {
+  const before = new Map();
+  for (const t of touches) if (t.date < from) before.set(t.key, t);
+  return touches.filter((t) => t.date >= from || before.get(t.key) === t);
+}
+
+function coordStates({ from } = {}) {
   const log = git([
     'log',
     REF_COORD,
@@ -192,7 +249,7 @@ function coordStates() {
     '--',
     'records',
   ]);
-  const touches = []; // {key, commit, date}
+  let touches = []; // {key, commit, date}
   let commit = null;
   let date = null;
   for (const line of log.split('\n')) {
@@ -202,9 +259,15 @@ function coordStates() {
       if (m) touches.push({ key: m[1], commit, date });
     }
   }
-  const texts = catBatch(touches.map((t) => `${t.commit}:records/${t.key}.json`));
+  if (from) touches = touchesFrom(touches, from);
   const timeline = new Map();
-  for (const t of touches) {
+  // Read in pieces, and only a state's own text is kept: the whole record history in memory is
+  // several GB, which stopped seven of eight parallel shards on a 15 GB box (2026-12-24, plan 8627).
+  const CHUNK = 400;
+  let texts = new Map();
+  for (const [k, t] of touches.entries()) {
+    if (k % CHUNK === 0)
+      texts = catBatch(touches.slice(k, k + CHUNK).map((x) => `${x.commit}:records/${x.key}.json`));
     const raw = texts.get(`${t.commit}:records/${t.key}.json`);
     if (!raw) continue;
     let rec;
@@ -422,7 +485,7 @@ const saveJson = (p, v) => {
   writeFileSync(p, JSON.stringify(v, null, 1));
 };
 
-const keyOf = (e) => `${e.id}|${e.commit}|${e.lane}`;
+const keyOf = (e) => e.key ?? `${e.id}|${e.commit}|${e.lane}`;
 
 function pickSample(entries, n) {
   const sorted = [...entries].sort(
@@ -443,18 +506,24 @@ function summarize(v) {
   return { text: `operator ${total - sess}/${total}`, kind: 'operator' };
 }
 
-// The checkpoint is keyed by prompt revision, so a rerun after a prompt change never reuses old
-// verdicts: { revisions: { <git hash-object of the prompt>: { <entry key>: verdict } } }.
+const laneRules = () => loadCoordConfig(ROOT).operatorLaneJudge.rules;
+const instructionsInForce = () =>
+  instructionsFingerprint(judgeInstructions({ rules: laneRules() }));
+
+// The checkpoint is keyed by the fingerprint of the full instructions, so a rerun after a change
+// to the prompt file or to the project's rules never reuses old verdicts:
+// { revisions: { <instructions fingerprint>: { <entry key>: verdict } } }.
 function runJudge(toJudge, rev) {
-  // The login the lane door itself uses (plan 8304); mode, model and timeout stay this run's own.
-  const { loginFolder } = loadCoordConfig(ROOT).operatorLaneJudge;
+  // The login and the project rules the lane door itself uses (plans 8304, 8627); mode, model and
+  // timeout stay this run's own.
+  const { loginFolder, rules } = loadCoordConfig(ROOT).operatorLaneJudge;
   const runner = judgeRunnerFromEnv({
     mode: 'stamp',
     model: 'sonnet',
     timeoutMs: 60000,
     loginFolder,
   });
-  const store = loadJson(CHECKPOINT, { revisions: {} });
+  const store = loadVerdicts();
   const verdicts = (store.revisions[rev] ??= {});
   const failStore = loadJson(FAIL_LOG, { revisions: {} });
   const failures = (failStore.revisions[rev] ??= {});
@@ -466,7 +535,8 @@ function runJudge(toJudge, rev) {
   let sinceSave = 0;
   const started = Date.now();
   const budgetMs = (Number(arg('--budget-sec', '0')) || 0) * 1000;
-  for (const e of toJudge) {
+  const mine = SHARD ? toJudge.filter((_, k) => k % SHARD.n === SHARD.i - 1) : toJudge;
+  for (const e of mine) {
     if (budgetMs && Date.now() - started > budgetMs) {
       save();
       console.error(`budget reached after ${calls} calls; rerun to resume`);
@@ -475,7 +545,13 @@ function runJudge(toJudge, rev) {
     const k = keyOf(e);
     if (verdicts[k] && verdicts[k].status === 'judged') continue;
     const rec = readPlanRecord(e.body, { basename: e.basename });
-    const v = judgePark(rec, { to: e.lane, blockedBy: e.blockedBy, runner, model: 'sonnet' });
+    const v = judgePark(rec, {
+      to: e.lane,
+      blockedBy: e.blockedBy,
+      runner,
+      model: 'sonnet',
+      rules,
+    });
     calls++;
     verdicts[k] = v;
     if (v.status !== 'judged') failures[k] = { id: e.id, lane: e.lane, error: v.error };
@@ -487,6 +563,12 @@ function runJudge(toJudge, rev) {
     }
   }
   save();
+  if (SHARD) {
+    console.error(
+      `shard ${SHARD.i}/${SHARD.n}: ${calls} calls, ${Object.keys(failures).length} failed`,
+    );
+    process.exit(0);
+  }
   return { store, failures, calls };
 }
 
@@ -568,7 +650,7 @@ function report(entries, store, rev, sampled, meta) {
     '',
     ...tableFor(rows),
     '',
-    `Prompt revision: \`${rev}\` (\`git hash-object scripts/coord/operator-lane-judge-prompt.md\`).`,
+    `Prompt revision: \`${rev}\` (the fingerprint of the full judge instructions, as a stamp prints it).`,
     '',
     'Label caveat: the history cannot see a go given in chat, so it cannot tell a wrong park from a genuine "operator go" hold that was answered verbally (the hold leaves the lane and no body text changes). A wrong row counts as a hold/"operator go" park when its first question carries the `[axis: hold]` tag or says "operator go" / "operator\'s go"; those rows are the likeliest label noise and are shown separately above.',
     '',
@@ -750,8 +832,146 @@ export function selectRows(entries, rows) {
   return { picked, labels, unmatched };
 }
 
+// ── Fixed cases and stamped verdicts (plan 8627) ──────────────────────────────────────────
+
+/**
+ * The parks a case file names, as judgeable rows. `readRecord(plan, commit)` returns the stored
+ * record `{ basename, statusFolder, text }` of that plan at that commit.
+ */
+export function caseRows(cases, readRecord) {
+  return cases.map((c) => {
+    const expect = Object.entries(c.expect ?? {}).map(([n, verdict]) => [Number(n), verdict]);
+    if (!expect.length) throw new Error(`case ${c.name ?? c.plan}: no expected answer`);
+    if (c.plan) {
+      const rec = readRecord(c.plan, c.commit);
+      return {
+        id: c.plan,
+        name: `${c.plan} \`${c.commit}\``,
+        key: `case|${c.plan}|${c.commit}`,
+        group: c.group,
+        why: c.why,
+        expect,
+        lane: rec.statusFolder,
+        basename: rec.basename,
+        body: rec.text,
+        blockedBy: blockedByText(rec.text),
+      };
+    }
+    const body = `---\nsummary: ${JSON.stringify(c.summary)}\n---\n\n# ${c.title}\n`;
+    return {
+      id: 'written',
+      name: c.name,
+      key: `case|${c.name}|${c.question}|${body}`,
+      group: c.group,
+      why: c.why,
+      expect,
+      lane: c.lane,
+      basename: '0000-Coord-written-case.md',
+      body,
+      blockedBy: c.question,
+    };
+  });
+}
+
+/** One line per case question: the expected answer, every answer given, and whether all agree. */
+export function scoreCases(rows, verdictsOf) {
+  return rows.flatMap((row) => {
+    const runs = verdictsOf(row);
+    return row.expect.map(([n, want]) => {
+      const items = runs.map((v) =>
+        v?.status === 'judged' ? v.items.find((i) => i.n === n) : undefined,
+      );
+      const got = items.map((i) => i?.verdict ?? 'unjudged');
+      return { row, n, want, got, items, ok: got.length > 0 && got.every((g) => g === want) };
+    });
+  });
+}
+
+/** The questions of one park whose new verdict differs from the one its stamp holds. */
+export function changedVerdicts(stamp, verdict) {
+  if (stamp?.status !== 'judged' || verdict?.status !== 'judged') return [];
+  return verdict.items
+    .map((now) => ({ n: now.n, was: stamp.items.find((i) => i.n === now.n) ?? null, now }))
+    .filter(({ was, now }) => was && was.verdict !== now.verdict);
+}
+
+const cell = (v) => norm(v ?? '').replaceAll('|', '\\|');
+
+function writeReport(lines) {
+  mkdirSync(dirname(OUT), { recursive: true });
+  writeFileSync(OUT, `${lines.join('\n')}\n`);
+  console.error(`report written to ${OUT}`);
+}
+
+function casesMain(file) {
+  const repeat = Number(arg('--repeat', '2'));
+  if (!Number.isInteger(repeat) || repeat < 1) throw new Error('--repeat must be 1 or more');
+  const rows = caseRows(JSON.parse(readFileSync(file, 'utf8')).cases, (plan, commit) =>
+    JSON.parse(git(['show', `${commit}:records/${plan}.json`])),
+  );
+  const runKey = (row, i) => `${row.key}|run ${i + 1}`;
+  const times = [...Array(repeat).keys()];
+  const rev = instructionsInForce();
+  const { store, calls } = runJudge(
+    rows.flatMap((row) => times.map((i) => ({ ...row, key: runKey(row, i) }))),
+    rev,
+  );
+  const verdicts = store.revisions[rev];
+  const scored = scoreCases(rows, (row) => times.map((i) => verdicts[runKey(row, i)]));
+  const wrong = scored.filter((s) => !s.ok);
+  writeReport([
+    `Instructions \`${rev}\`; ${rows.length} cases, ${scored.length} questions, each judged ${repeat} times; ${scored.length - wrong.length} agree every time.`,
+    '',
+    '| group | plan and store commit | question | must be | answers | agree | the judge, first run |',
+    '|---|---|---|---|---|---|---|',
+    ...scored.map(
+      ({ row, n, want, got, items, ok }) =>
+        `| ${row.group} | ${cell(row.name)} (${cell(row.why)}) | ${n} | ${want} | ${got.join(', ')} | ${ok ? 'yes' : '**no**'} | ${cell(items[0]?.reason)} |`,
+    ),
+  ]);
+  for (const s of wrong) console.error(`differs: ${s.row.name} Q${s.n}: ${s.got.join(', ')}`);
+  console.error(`${scored.length - wrong.length} of ${scored.length} agree; judge calls ${calls}`);
+  return wrong.length ? 1 : 0;
+}
+
+function againstStampsMain() {
+  // Stamps exist only since the plan store holds the plans, so master's history is not walked.
+  const entries = findEntries(coordStates({ from: FROM }))
+    .map((e) => ({ ...e, body: e.st.text ?? '', blockedBy: blockedByText(e.st.text ?? '') }))
+    .map((e) => ({ ...e, stamp: readVerdictStamp(e.body) }))
+    .filter((e) => e.stamp?.status === 'judged')
+    .sort((a, b) => a.date.localeCompare(b.date) || Number(a.id) - Number(b.id));
+  const rev = instructionsInForce();
+  const { store, calls } = runJudge(LIMIT ? entries.slice(0, LIMIT) : entries, rev);
+  const verdicts = store.revisions[rev];
+  const judged = entries.filter((e) => verdicts[keyOf(e)]?.status === 'judged');
+  const items = judged.flatMap((e) => verdicts[keyOf(e)].items);
+  const changed = judged.flatMap((e) =>
+    changedVerdicts(e.stamp, verdicts[keyOf(e)]).map((c) => ({ e, ...c })),
+  );
+  const count = (list, verdict) => list.filter((i) => i.verdict === verdict).length;
+  const stamped = judged.flatMap((e) => e.stamp.items);
+  writeReport([
+    `Instructions \`${rev}\`; parks with a \`judged\` stamp entered ${FROM} to ${TO}: ${entries.length}, judged now: ${judged.length}, questions: ${items.length}.`,
+    '',
+    `By their stamps ${count(stamped, 'operator')} are the operator's and ${count(stamped, 'session')} the session's. Under these instructions ${count(items, 'operator')} are the operator's and ${count(items, 'session')} the session's. ${changed.length} verdicts changed.`,
+    '',
+    '| plan | entered | lane | Q | axis | was | now | the judge now | the question |',
+    '|---|---|---|---|---|---|---|---|---|',
+    ...changed.map(
+      ({ e, n, was, now }) =>
+        `| ${e.id} \`${e.commit.slice(0, 11)}\` | ${e.date} | ${e.lane} | ${n} | ${now.axis ?? 'none'} | ${was.verdict} | ${now.verdict} | ${cell(now.reason)} | ${cell(now.question).slice(0, 400)} |`,
+    ),
+  ]);
+  console.error(`${changed.length} changed of ${items.length} questions; judge calls ${calls}`);
+  return judged.length === entries.length ? 0 : 1;
+}
+
 // ── Main ───────────────────────────────────────────────────────────────────────────────────
 function main() {
+  const cases = arg('--cases');
+  if (cases) process.exit(casesMain(cases));
+  if (process.argv.includes('--against-stamps')) process.exit(againstStampsMain());
   const t0 = Date.now();
   const ms = masterStates();
   console.error(`master states ${ms.size} ids (${Date.now() - t0} ms)`);
@@ -821,7 +1041,7 @@ function main() {
     }
   }
   const sampled = new Set(toJudge.map(keyOf));
-  const rev = git(['hash-object', 'scripts/coord/operator-lane-judge-prompt.md']).trim();
+  const rev = instructionsInForce();
   let store = loadJson(CHECKPOINT, { revisions: {} });
   let calls = 0;
   let failures = loadJson(FAIL_LOG, { revisions: {} }).revisions[rev] ?? {};
@@ -863,4 +1083,3 @@ function main() {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
-void existsSync;

@@ -55,15 +55,7 @@ Ask the exit test: “could a Sonnet session execute this without making a judgm
 
 ### Questions and grilling
 
-Decide technical design and scope yourself, including splitting, folding, lanes, models and follow-ups. Record the chosen option and one line of rationale under `## Session decisions`. Bundle session-decidable subquestions into the one genuine operator question and answer them yourself.
-
-Only genuine operator axes may park:
-
-- `product` for what users see.
-- `policy` for repeated default choices, taxonomy or legal/privacy posture.
-- `money` for cash above the spend ceiling.
-- `access` for credentials, accounts, dashboards or a physical operator action.
-- `data-ruling` for reserved seed edits or dossier approval.
+Take [the order](../../../../docs/coord/plan-lanes.md#grill-at-spec-time) first: it says what reaches the operator, what the session decides and which axes may park (2026-12-24, plan 8627). Decide technical design and scope yourself, including splitting, folding, lanes, models and follow-ups. Record the chosen option and one line of rationale under `## Session decisions`. Bundle session-decidable subquestions into the one genuine operator question and answer them yourself.
 
 Before parking a market policy question, apply [Sweden first](../../../../docs/runbooks/plans-spec-pass.md#grill-at-spec-time) and name the real difference if the Swedish rule cannot cover it. <!-- dangling-ok: the kit does not ship docs/runbooks -->
 
@@ -71,8 +63,8 @@ If an operator call needs a cheap read-only computation (impact count, corpus ta
 
 For a genuine in-session single-plan call, the main session asks before stamping and pins the answer in the execution notes. Group bounded calls into one set per plan, with recommended answers. Upgrade to full grilling, one recommended question at a time with each answer folded into the body, on any of these triggers:
 
-- **(a)** Verification refutes a load-bearing premise from the operator's own observation.
-- **(b)** The verdict fixes a user-facing claim (label, time span, suppression rule or other fact) and the plausible default cannot be verified.
+- **(a)** Verification refutes a load-bearing premise from the operator's own observation. Tell the operator what was found in one line. Ask only when [the order](../../../../docs/coord/plan-lanes.md#grill-at-spec-time) asks the question it raises.
+- **(b)** The verdict fixes a user-facing claim (label, time span, suppression rule or other fact), the plausible default cannot be verified and the order asks it. Otherwise it is a session decision.
 - **(c)** The operator asks to be grilled.
 
 In an autonomous or batched pass, the spec-pass rule parks without asking inline. In a single-plan interactive pass, park when the operator is absent or defers. A helper always returns the question to the main session.
@@ -81,8 +73,10 @@ In an autonomous or batched pass, the spec-pass rule parks without asking inline
 
 Use `ready/` for clear, unblocked work. Use the matching waiting lane for a live gate.
 
-- **Content needed in the body:** propose `waiting-grill/`. Write `## Grill questions` as only a numbered list, each item beginning with its `[axis: <tag>]`. Put context and the recommended answer indented under the item. The main session runs `node scripts/move-plan.mjs <id> waiting-grill --blocked-by "<the question in one line>"`. Grilling later records `## Operator rulings` and routes out.
-- **Go/no-go on an already specified action:** propose `waiting-operator/` with `node scripts/move-plan.mjs <id> waiting-operator --blocked-by "[axis: <tag>] <why>" --unblock <manual|decision>`. Use `hold` only for an operator hold. See [Grill at spec time](../../../../docs/coord/plan-lanes.md#grill-at-spec-time) for both-gate ordering and the distinct manual/access route.
+A move into `waiting-operator/` or `waiting-grill/` also takes `--why-yours "<why it is the operator's>"`, `--why-you-do "<what the operator does>"` and `--why-then "<what happens then>"`, all three or none. They write the three lines the item opens with ([lane door](../../../../docs/coord/plan-lanes.md#the-lane-door)).
+
+- **Content needed in the body:** propose `waiting-grill/`. Write `## Grill questions` as only a numbered list, each item beginning with its `[axis: <tag>]`. Put context and the recommended answer indented under the item. The main session runs `node scripts/move-plan.mjs <id> waiting-grill --blocked-by "<the question in one line>"` with the three `--why-*` flags. Grilling later records `## Operator rulings` and routes out.
+- **Go/no-go on an already specified action:** propose `waiting-operator/` with `node scripts/move-plan.mjs <id> waiting-operator --blocked-by "[axis: <tag>] <why>" --unblock <manual|decision>` and the three `--why-*` flags. Use `hold` only for an operator hold. See [Grill at spec time](../../../../docs/coord/plan-lanes.md#grill-at-spec-time) for both-gate ordering and the distinct manual/access route.
 - **Another plan must land first:** use `node scripts/move-plan.mjs <id> waiting-blocked --blocked-by "<blocking plan number>: <why>"`. If only a condition exists for this lane, the main session mints the blocking plan first. Release after its land requires no second go, subject to the automatic cloud spend hold on either axis.
 - **A date:** use `node scripts/move-plan.mjs <id> waiting-date --blocked-by "YYYY-MM-DD: <why>"` Or supply a line-start `**Trip-date:** YYYY-MM-DD` in the body and run `node scripts/move-plan.mjs <id> waiting-date --blocked-by "<why>"`.
 - **An external condition:** write `## Trip-condition` in the body and set `tripCheck:` as described in [waiting-trip](../../../../docs/coord/plan-lanes.md#waiting-trip). Then run `node scripts/move-plan.mjs <id> waiting-trip --blocked-by "<why>"`.

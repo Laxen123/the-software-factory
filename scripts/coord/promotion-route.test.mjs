@@ -67,6 +67,35 @@ test('a spend hold parks under the money axis and names the released note', () =
   );
 });
 
+// plan 8627: every park for the operator carries the three plain lines.
+test('8627: each waiting-operator answer says why, what to do and what happens then', () => {
+  const filled = (out) => {
+    assert.equal(out.to, 'waiting-operator');
+    for (const key of ['yours', 'youDo', 'then']) assert.ok(out.why[key].length > 10, key);
+    return out.why;
+  };
+  const banner = filled(route(body('', '> 🟩 **SEED-WRITE: NO** — test.\n\n')).out);
+  assert.match(banner.youDo, /^Nothing\. A session mends it\.$/);
+  const weak = filled(
+    route(body('evidence: latent\n'), { name: '710-DQ-latent.md', evidenceGated: ['DQ'] }).out,
+  );
+  assert.match(weak.youDo, /^Nothing\. A session mends it\.$/);
+  const spend = filled(
+    route(body('cloudExec: true\n'), { spend: { spendHold: { text: 'Cash $50' }, ceiling: 10 } })
+      .out,
+  );
+  assert.match(spend.yours, /\$10/);
+  assert.match(spend.youDo, /yes or no/);
+  const yes = filled(route(body('cloudExec: false\ncloudExecRubric: [6-yes]\n')).out);
+  assert.match(yes.youDo, /yes or no/);
+  const grill = filled(
+    route(body('', `${BANNER}## Grill questions\n\n1. [axis: policy] Which mailbox?\n\n`)).out,
+  );
+  assert.match(grill.youDo, /Which mailbox\?/);
+  for (const why of [banner, weak, spend, yes, grill])
+    assert.doesNotMatch(Object.values(why).join(' '), /\[axis|waiting-|ready\//);
+});
+
 test('a clean specced plan routes to ready', () => {
   const { out, warnings } = route(body(''));
   assert.deepEqual(out, { to: 'ready' });

@@ -88,7 +88,12 @@ import {
   grillExitBlocker,
   GRILL_ANSWERED_MARKERS,
 } from './plan-record.mjs';
-import { makeLaneVerdictMemo, judgeRunnerFromEnv, stampVerdict } from './operator-lane-judge.mjs';
+import {
+  makeLaneVerdictMemo,
+  judgeRunnerFromEnv,
+  stampVerdict,
+  laneNote,
+} from './operator-lane-judge.mjs';
 export { GRILL_ANSWERED_MARKERS };
 import { JUDGED_LANES as JUDGED_TARGETS } from './operator-lane-judge.mjs';
 import { fileURLToPath } from 'node:url';
@@ -186,6 +191,14 @@ import {
   // the duplicate-re-park refusal both need the text itself, not just hasGrillQuestions' bit.
   setUnblock,
   clearUnblock,
+  writeWhySection,
+  removeWhySection,
+  readWhySection,
+  missingWhyLines,
+  whyFlagsError,
+  whyFromFlags,
+  WHY_HEADING,
+  WHY_LINES,
   // plan 3975 (T2b): --respec rewrites the Status line to the stub form directly — it is
   // neither a promotion (stampPromotedStatus) nor an archive (stampArchivedStatus), so it
   // calls the shared line-setter itself rather than force-fitting one of those two shapes.
@@ -603,7 +616,8 @@ export function assertRespecOk(targetStatus, respecFlag) {
 // untouched — a respec changes review state, not blocking relationships, and dropping it
 // here would silently discard a genuine open dependency.
 function respecToPendingApproval(content, { fromStatus, date, reason }) {
-  let body = upsertFrontmatterKey(content, 'stage', 'stub');
+  // plan 8627: the three lines belong to the two operator lanes only.
+  let body = upsertFrontmatterKey(removeWhySection(content), 'stage', 'stub');
   body = removeFrontmatterKey(body, 'specReview');
   body = removeFrontmatterKey(body, 'specReviewBy');
   const line =
@@ -734,7 +748,8 @@ export function setStatus(
 ) {
   if (combined) assertCombinedMoveTarget(tool, rawTarget ?? to, to);
   const spend = stampOperatorExitSpendYes(content, { from, to, date, spendCeilingUsd });
-  let body = spend.content;
+  // plan 8627: the three lines belong to the two operator lanes; any other target drops them.
+  let body = JUDGED_TARGETS.includes(to) ? spend.content : removeWhySection(spend.content);
   if (isWaitingFolder(to)) {
     body = rewriteBlockedByHeader(body, to, blockedBy, { seedLane });
     // Plan 6923: `unblock:` belongs to waiting-operator only; any other target clears it.
@@ -746,6 +761,10 @@ export function setStatus(
   } else {
     body = clearUnblock(stampPromotedStatus(body, { target: to, fromStatus: from, date }));
   }
+  // plan 8627: a Blocked-by header written above can land between the title and the three lines;
+  // put the section back right under the title.
+  if (JUDGED_TARGETS.includes(to) && !missingWhyLines(body).length)
+    body = writeWhySection(body, readWhySection(body));
   const mirrored = syncBlockedByMirror(body, { folder: to, basename, planRels });
   return {
     ...spend,
@@ -1326,6 +1345,8 @@ const MOVE_SPEC = {
     'folded-into',
     'operator-park',
     'local-leg',
+    // plan 8627: the three lines of "## Why this waits for you" (all three or none).
+    ...WHY_LINES.map((line) => line.flag),
   ],
   // `timings` (plan 5476 T0): per-phase milliseconds on stderr, same as PLAN_STORE_TIMINGS=1.
   // `mail-closeout-verified` (plan 8131): passed only by the project mail close-out command
@@ -1353,6 +1374,7 @@ const MOVE_SPEC = {
         'folded-into',
         'operator-park',
         'local-leg',
+        ...WHY_LINES.map((line) => line.flag),
       ].map((name) => [name, { pattern: /^(?!--)/ }]),
     ),
   },
@@ -1369,6 +1391,12 @@ const ARCHIVE_OUTCOMES = [
     'passed only by the project mail close-out command',
   ],
 ];
+
+// The body with the flags' section written; unchanged when the flags were not given.
+function withWhyFlags(body, flags) {
+  const why = whyFromFlags(flags);
+  return why ? writeWhySection(body, why) : body;
+}
 
 /** The refusal text for an archive call that names no, two or an unexplained outcome, else null. */
 function archiveOutcomeError(flags) {
@@ -1525,6 +1553,7 @@ function parseAndValidateArgs(argv, { quiet = false } = {}) {
     if (!quiet) console.log(notice);
     target = READY_FOLDER;
     delete flags.unblock;
+    for (const line of WHY_LINES) delete flags[line.flag];
   }
   // plan 6032 D3: no default reason for waiting-grill/ any more (plan 2034 R3b retired) — a park
   // states its question, so assertBlockedByOk below requires --blocked-by for every waiting lane.
@@ -1532,6 +1561,14 @@ function parseAndValidateArgs(argv, { quiet = false } = {}) {
     console.error(
       'move-plan: --operator-park applies only to a waiting-operator/ or waiting-grill/ park',
     );
+    return { exitCode: 2 };
+  }
+  const whyError = whyFlagsError(flags, {
+    label: 'move-plan',
+    applies: !renameOnly && JUDGED_TARGETS.includes(target),
+  });
+  if (whyError) {
+    console.error(whyError);
     return { exitCode: 2 };
   }
   // Validate the move can COMPLETE before ANY filesystem mutation (plan 486): a
@@ -1629,7 +1666,11 @@ function contentEntryGates(
 ) {
   // plan 5728: the gate LIST lives in plan-record.mjs (admissionBlockers) — this composite only
   // supplies the transition payload and the config/history inputs, and raises the first refusal.
-  const record = readPlanRecord(body, { basename, statusFolder: fromStatus ?? null });
+  // plan 8627: the gates judge the body as it will be written, the flags' section included.
+  const record = readPlanRecord(withWhyFlags(body, flags), {
+    basename,
+    statusFolder: fromStatus ?? null,
+  });
   const opts = {
     from: fromStatus,
     to: target,
@@ -1646,6 +1687,8 @@ function contentEntryGates(
     operatorPark: flags['operator-park'],
     // plan 6860: the epic-key switch (coord.config.json requireEpicKey), judged by the gate.
     requireEpicKey: cfg.requireEpicKey === true,
+    // plan 8627: the three-lines switch (coord.config.json requireWhySection).
+    requireWhySection: cfg.requireWhySection === true,
     // plan 8131: the mail-request close-out archive door (plan-record mailCloseoutArchiveBlocker).
     mailCloseoutVerified: flags['mail-closeout-verified'] === true,
   };
@@ -1890,12 +1933,7 @@ export function archivePromotionChanges(mainDir, io, cfg, archiveChanges, { arch
     changes[move.dest] = body;
     dests.push(move.dest);
     const lane = move.dest.split('/').slice(-2)[0];
-    const why =
-      move.kind === 'operator'
-        ? ` — ${move.gateText}`
-        : move.kind === 'undelivered'
-          ? ` — blocker ${move.named} archived without proof of its promised work`
-          : '';
+    const why = move.kind === 'operator' ? ` — ${move.gateText}` : '';
     lines.push(
       `move-plan: released ${move.baseName} waiting-blocked/ → ${lane}/ (last plan-blocker ${archivedId} archived)${why}`,
     );
@@ -2099,6 +2137,7 @@ function mainImpl({
         judgeMemo ??= makeLaneVerdictMemo({
           runner: judgeRunnerFromEnv(cfg.operatorLaneJudge),
           model: cfg.operatorLaneJudge?.model ?? null,
+          rules: cfg.operatorLaneJudge?.rules,
         });
         assertContentEntryGatesOk(target, body, basename, cfg, flags, {
           previousParks: () => previousOperatorLaneParks(mainDir, oldRel, { rev: io.sha }),
@@ -2352,6 +2391,7 @@ function mainImpl({
           bodyDesc = `set Blocked-by: "${flags['blocked-by']}"`;
           if (target === WAITING_OPERATOR_FOLDER && flags.unblock)
             bodyDesc += ` + set unblock: ${flags.unblock}`;
+          if (flags[WHY_LINES[0].flag] !== undefined) bodyDesc += ` + write "## ${WHY_HEADING}"`;
           if (JUDGED_TARGETS.includes(target) && judgeMemo?.last)
             bodyDesc += ` + stamp the lane-door verdict (${judgeMemo.last.status})`;
         } else if (target === ARCHIVE_FOLDER) {
@@ -2480,6 +2520,7 @@ function mainImpl({
       // carried to newRel), not the producer's backfilled copy.
       let body = readRequired(io, oldRel);
       if (bodyTransform && !renameOnly) body = bodyTransform(body); // plan 6527: read 2 of 2
+      if (!renameOnly) body = withWhyFlags(body, flags); // plan 8627
       // Plan 6713: origin's execution heads for this plan, read at most once per producer run and
       // shared with the adopt stamp below. `undefined` = not read; `null` = origin unreadable.
       // Per run, never latched: a newer tip rebuilds the body (and the hand-back line) from scratch.
@@ -2764,6 +2805,9 @@ function mainImpl({
   // plan 8072: dependents released by a hand archive are reported only once the write published
   // (plan 8300: so are the ones still waiting).
   if (!result.dry) for (const line of result.releasedLines ?? []) console.log(line);
+  // plan 8627: the judge may find the other operator lane fits better; a note, never a refusal.
+  const note = judgeMemo?.last ? laneNote(judgeMemo.last) : null;
+  if (note) console.log(note);
   if (out) {
     out.result = result;
     out.body = computed.changes?.[result.newRel] ?? null;

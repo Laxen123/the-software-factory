@@ -9,13 +9,18 @@ import '../../done-worktree.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { trackedMkdtempSync } from '../../test-helpers/tracked-tmpdir.mjs';
 import { importPlanStore, readPlanSnapshot, planStoreWrite } from '../plan-store-ref.mjs';
 import { parseCorrectDeliveryArgs, runCorrectDelivery } from './correct-delivery.mjs';
-import { parseUndeliveredParkLine, undeliveredParkLine } from './close-out.mjs';
+import {
+  parseUndeliveredParkLine,
+  promoteWaitingBlocked,
+  undeliveredParkLine,
+} from './close-out.mjs';
+import { gitRepoIsolatedEnv } from '../child-env.mjs';
 import { readDeliveryCorrection, readDeliveryFact } from '../blocked-by-lib.mjs';
 
 const temp = trackedMkdtempSync();
@@ -521,3 +526,47 @@ for (const { label, tick, lane } of [
     }
   });
 }
+
+// plan 8627: the land leaves the waiter of an unproven blocker where it is, unchanged, and names
+// the command. The routing test above shows the correction releasing it from waiting-blocked/.
+test('8627: the land leaves a waiter of an unproven blocker in waiting-blocked/ and names the command', () => {
+  const root = temp(join(tmpdir(), 'land-unproven-'));
+  const git = (...args) =>
+    execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', env: gitRepoIsolatedEnv() });
+  const rel = `${P}/waiting-blocked/201-Pipe-reviewed.md`;
+  const body = waiting({ blocked: 'plan 101' });
+  const printed = [];
+  const stderr = process.stderr.write;
+  try {
+    git('init', '-q');
+    for (const [path, text] of [
+      [rel, body],
+      [
+        `${P}/archive/101-Pipe-target.md`,
+        '---\ndelivery: not-delivered\n---\n\n**Status:** ✅ COMPLETED — archived 2026-12-14 (done-worktree).\n',
+      ],
+    ]) {
+      mkdirSync(join(root, path, '..'), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    git('add', '.');
+    const state = { date: '2026-12-15', mergeSha: 'abc1234', promoted: [] };
+    process.stderr.write = (line) => (printed.push(String(line)), true);
+    let moved;
+    try {
+      moved = promoteWaitingBlocked(root, '101-Pipe-target.md', state, {
+        executedPlanIds: new Set(),
+      });
+    } finally {
+      process.stderr.write = stderr;
+    }
+    assert.deepEqual(moved, []);
+    assert.equal(readFileSync(join(root, rel), 'utf8'), body, 'unchanged');
+    assert.match(
+      printed.join(''),
+      /left 201-Pipe-reviewed\.md in waiting-blocked\/: blocker 101 .*--correct-delivery 101 --report/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

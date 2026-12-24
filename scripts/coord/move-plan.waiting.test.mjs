@@ -824,3 +824,101 @@ for (const [
       );
   });
 }
+
+// ── plan 8627: a park for the operator says why, what to do and what happens then ────────
+const WHY_ON = { requireWhySection: true, operatorLaneJudge: { mode: 'off' } };
+const WHY_FLAGS = [
+  '--why-yours',
+  'it may cost over $500',
+  '--why-you-do',
+  'say yes or no to the spend',
+  '--why-then',
+  'the work is built',
+];
+const WHY_SECTION =
+  /^# 050-Infra-foo\n\n## Why this waits for you\n\n\*\*Why it is yours:\*\* it may cost over \$500\n\n\*\*What you do:\*\* say yes or no to the spend\n\n\*\*What happens then:\*\* the work is built\n/m;
+const originTip = (repo) => (
+  repo.g('fetch', '-q', 'origin', 'master'),
+  repo.g('rev-parse', 'origin/master').trim()
+);
+
+test('8627: a park without the three lines stops; with the flags the section lands under the title; a move out removes it', () => {
+  const repo = makeIsolatedRepo({ coordConfig: WHY_ON });
+  try {
+    const before = originTip(repo);
+    const refused = parkOperator(repo, '[axis: money] the spend');
+    assert.equal(refused.code, 2, `${refused.stdout}\n${refused.stderr}`);
+    for (const text of ['Why it is yours', 'What you do', 'What happens then', '--why-you-do'])
+      assert.ok(refused.stderr.includes(text), refused.stderr);
+    assert.equal(originTip(repo), before, 'nothing written');
+
+    const dry = parkOperator(repo, '[axis: money] the spend', [...WHY_FLAGS, '--dry']);
+    assert.equal(dry.code, 0, `${dry.stdout}\n${dry.stderr}`);
+    assert.match(dry.stdout, /\[dry\] .*Why this waits for you/);
+    assert.equal(originTip(repo), before);
+
+    const ok = parkOperator(repo, '[axis: money] the spend', WHY_FLAGS);
+    assert.equal(ok.code, 0, `${ok.stdout}\n${ok.stderr}`);
+    originTip(repo);
+    assert.match(committedBody(repo, 'waiting-operator'), WHY_SECTION);
+
+    const out = runMovePlan(repo.dir, ['050', 'ready'], repo.movePlan);
+    assert.equal(out.code, 0, `${out.stdout}\n${out.stderr}`);
+    originTip(repo);
+    assert.doesNotMatch(committedBody(repo, 'ready'), /Why this waits for you|Why it is yours/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('8627: the three flags go together, take real text and fit only an operator-lane park', () => {
+  const repo = makeIsolatedRepo({ coordConfig: WHY_ON });
+  try {
+    const before = originTip(repo);
+    const two = parkOperator(repo, '[axis: money] the spend', WHY_FLAGS.slice(0, 4));
+    assert.equal(two.code, 2);
+    assert.match(two.stderr, /all three or none/);
+    const hole = parkOperator(repo, '[axis: money] the spend', [...WHY_FLAGS.slice(0, 5), 'TBD']);
+    assert.equal(hole.code, 2);
+    assert.match(hole.stderr, /--why-then/);
+    const elsewhere = runMovePlan(repo.dir, ['050', 'ready', ...WHY_FLAGS], repo.movePlan);
+    assert.equal(elsewhere.code, 2);
+    assert.match(elsewhere.stderr, /apply only to a waiting-operator\/ or waiting-grill\/ park/);
+    assert.equal(originTip(repo), before);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('8627: with the switch off a park without the lines goes through, adding no section', () => {
+  const repo = makeIsolatedRepo({ coordConfig: { operatorLaneJudge: { mode: 'off' } } });
+  try {
+    const res = parkOperator(repo, '[axis: money] the spend');
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
+    originTip(repo);
+    assert.doesNotMatch(committedBody(repo, 'waiting-operator'), /Why this waits for you/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('8627: a lane the judge finds better is noted and stops nothing', () => {
+  const repo = judgeRepo('refuse');
+  try {
+    withJudgeStub({ reply: { items: [OP(1)], lane: 'waiting-grill' } }, () => {
+      const dry = parkOperator(repo, '[axis: policy] which of the two', ['--dry']);
+      assert.equal(dry.code, 0, `${dry.stdout}\n${dry.stderr}`);
+      assert.match(`${dry.stdout}${dry.stderr}`, /note: the judge finds that waiting-grill\//);
+      const res = parkOperator(repo, '[axis: policy] which of the two');
+      assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
+      assert.equal(
+        `${res.stdout}${res.stderr}`.match(/note: the judge finds that waiting-grill\//g)?.length,
+        1,
+      );
+    });
+    originTip(repo);
+    assert.match(committedBody(repo, 'waiting-operator'), /## Operator-lane judge/);
+  } finally {
+    repo.cleanup();
+  }
+});

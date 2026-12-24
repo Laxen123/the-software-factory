@@ -33,7 +33,7 @@ import { READY_FOLDER } from './build-index-lib.mjs';
  * @param {string} [o.label]          evidence-floor label
  * @param {string} [o.fromLane]       lane the plan leaves, for the warning text
  * @param {string} [o.warnPrefix]
- * @returns {{to:'pending-approval'}|{to:'ready'}|{to:'waiting-operator',gateText:string,unblock:'manual'|'decision',spendHeld:boolean}}
+ * @returns {{to:'pending-approval'}|{to:'ready'}|{to:'waiting-operator',gateText:string,unblock:'manual'|'decision',spendHeld:boolean,why:{yours:string,youDo:string,then:string}}}
  */
 export function routeReleasedPlan(
   planRecord,
@@ -128,10 +128,61 @@ export function routeReleasedPlan(
     );
   const grillDecision = grillOpen && Boolean(firstOpenGrillItem(planRecord));
   const unblock = evidenceErr || spendHold || grillDecision || yesHold ? 'decision' : 'manual';
+  const mends = [];
+  if (bannerErr) mends.push('its cost line cannot be read');
+  if (evidenceErr) mends.push('the evidence behind it is too weak for the build queue');
+  const question = grillOpen
+    ? (firstOpenGrillItem(planRecord)?.question.slice(0, 200) ?? null)
+    : null;
+  if (grillOpen && !question) mends.push('its written questions and answers need tidying');
   return {
     to: 'waiting-operator',
     gateText: parkAxisTagged(gateParts.join(' AND '), unblock),
     unblock,
     spendHeld: Boolean(spendHold),
+    why: releasedParkWhy({
+      mends,
+      spend: spendHold ? { ceiling, text: spendHold.text } : null,
+      yes: yesHold ? (planRecord.cloudExecReason ?? '') : null,
+      question,
+    }),
+  };
+}
+
+// plan 8627: the three plain lines a park for the operator carries, from what holds the plan. A
+// cost line that cannot be read or weak evidence alone is a session's to mend (S9).
+function releasedParkWhy({ mends, spend, yes, question }) {
+  const reasons = [];
+  const acts = [];
+  if (yes !== null) {
+    reasons.push(`It waits for your own yes before it may start${yes ? `: ${yes}` : ''}.`);
+    acts.push('Say yes or no to starting it.');
+  }
+  if (spend) {
+    reasons.push(
+      `It may spend more than the $${spend.ceiling} a plan may spend without asking you ` +
+        `(${spend.text}).`,
+    );
+    acts.push('Say yes or no to that spend.');
+  }
+  if (question) {
+    reasons.push('It has a question for you that nobody has answered yet.');
+    acts.push(`Answer this: ${question}`);
+  }
+  if (!acts.length)
+    return {
+      yours:
+        `Nothing here needs your decision: ${mends.join(' and ')}, and only your list takes a ` +
+        'reviewed plan that needs mending.',
+      youDo: 'Nothing. A session mends it.',
+      then: 'Once it is mended a session puts it back in the build queue.',
+    };
+  if (mends.length) reasons.push(`A session also has to mend it: ${mends.join(' and ')}.`);
+  return {
+    yours: reasons.join(' '),
+    youDo: acts.join(' '),
+    then: mends.length
+      ? 'A session writes down your answer, mends the rest and then puts it in the build queue.'
+      : 'A session writes down your answer; on a yes it goes to the build queue.',
   };
 }

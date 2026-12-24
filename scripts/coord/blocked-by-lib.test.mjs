@@ -12,7 +12,7 @@ import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 import { gitRepoIsolatedEnv, scrubGitRepoSelectors } from './child-env.mjs';
 scrubGitRepoSelectors();
 import '../done-worktree.mjs';
-import { promoteWaitingBlocked, parseUndeliveredParkLine } from './land/close-out.mjs';
+import { promoteWaitingBlocked } from './land/close-out.mjs';
 import { heartbeatReleaseFor } from './heartbeat-release.mjs';
 import {
   blockedByText,
@@ -1379,7 +1379,7 @@ test('5712: mirror dates start/reset only for changed emitted sets and strip wit
 
 const heartbeatTemp = trackedMkdtempSync();
 for (const fact of ['not-delivered', 'unverified']) {
-  test(`5712 F3: promoter heartbeat parks waiter with ${fact} archive in waiting-operator`, () => {
+  test(`5712 F3: promoter heartbeat leaves the waiter of a ${fact} archive in waiting-blocked`, () => {
     const root = heartbeatTemp(join(tmpdir(), 'heartbeat-undelivered-'));
     const git = (...args) =>
       execFileSync('git', ['-C', root, ...args], {
@@ -1387,7 +1387,6 @@ for (const fact of ['not-delivered', 'unverified']) {
         env: gitRepoIsolatedEnv(),
       });
     const waiting = 'docs/superpowers/plans/waiting-blocked/5661-Coord-waiter.md';
-    const operator = 'docs/superpowers/plans/waiting-operator/5661-Coord-waiter.md';
     const state = { date: '2026-11-05', mergeSha: 'abc1234', promoted: [] };
     try {
       git('init', '-q');
@@ -1407,18 +1406,11 @@ for (const fact of ['not-delivered', 'unverified']) {
         heartbeat: true,
         executedPlanIds: new Set(),
       });
-      assert.deepEqual(moved, [operator]);
-      assert.equal(existsSync(join(root, waiting)), false);
-      const parked = readFileSync(join(root, operator), 'utf8');
-      assert.equal(readFrontmatterKey(parked, 'unblock'), 'decision');
-      assert.match(parked, /\[axis: hold\] blocker plan 4502 archived without proof/);
-      // Plan 6923: the park line names its blocker in a shape the one reader reads.
-      assert.deepEqual(
-        referencedBlockerIds(parked, (id) => id === '4502', '5661'),
-        ['4502'],
-      );
-      assert.doesNotMatch(parked, /^blocked(?:By|Reason|Since):/m);
-      assert.deepEqual(state.promotedToOperator, ['5661-Coord-waiter.md']);
+      // plan 8627: it stays where it is, unchanged.
+      assert.deepEqual(moved, []);
+      const held = readFileSync(join(root, waiting), 'utf8');
+      assert.match(held, /^\*\*Blocked-by:\*\* plans 1823 and 4502$/m);
+      assert.equal(state.promotedToOperator, undefined);
       assert.equal(state.deliveryFactFailed, undefined);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -2202,59 +2194,9 @@ test('8072 A1: an undelivered archive stays a hold even when every heartbeat tic
     landedTick: ticksOn({ 5909: '2026-12-13', 5911: '2026-12-13', 5912: '2026-12-13' }),
   });
   try {
-    assert.deepEqual(r.moved, [
-      'docs/superpowers/plans/waiting-operator/7840-Coord-first-deploy-read.md',
-    ]);
+    // plan 8627: held where it is.
+    assert.deepEqual(r.moved, []);
   } finally {
     rmSync(r.root, { recursive: true, force: true });
-  }
-});
-
-test('8072 review: a land with no readable merge sha never writes an unparseable park line', () => {
-  const sha = 'b'.repeat(40);
-  const files = {
-    ...FIVE_BLOCKERS,
-    'docs/superpowers/plans/archive/7823-Coord-parsed-seed-cache.md':
-      DELIVERY_ARCHIVE('not-delivered'),
-  };
-  for (const [label, archive, expect] of [
-    ['no land evidence: left in place', files, null],
-    [
-      "the undelivered blocker's own land is named",
-      {
-        ...files,
-        'docs/superpowers/plans/archive/7823-Coord-parsed-seed-cache.md': DELIVERY_ARCHIVE(
-          'not-delivered',
-        ).replace('---\n', `---\nmergedSha: "${sha}"\narchivedAt: 2026-12-09\n`),
-      },
-      `— plan 7823 landed 2026-12-09 (\`${sha}\`)`,
-    ],
-  ]) {
-    const root = hbTemp(join(tmpdir(), 'hb8072-null-'));
-    const waiting = 'docs/superpowers/plans/waiting-blocked/7840-Coord-first-deploy-read.md';
-    try {
-      gitIn(root, 'init', '-q');
-      for (const [rel, content] of [[waiting, WAITER_7840()], ...Object.entries(archive)]) {
-        mkdirSync(join(root, rel, '..'), { recursive: true });
-        writeFileSync(join(root, rel), content);
-      }
-      gitIn(root, 'add', '.');
-      const state = { date: '2026-12-17', mergeSha: null, promoted: [] };
-      const moved = promoteWaitingBlocked(root, '5910-Pipe-no-weekly.md', state, {
-        heartbeat: true,
-        executedPlanIds: new Set(),
-        landedTick: ticksOn({ 5909: '2026-12-13', 5911: '2026-12-13', 5912: '2026-12-13' }),
-      });
-      if (expect === null) assert.deepEqual(moved, [], label);
-      else {
-        const dest = 'docs/superpowers/plans/waiting-operator/7840-Coord-first-deploy-read.md';
-        assert.deepEqual(moved, [dest], label);
-        const line = readFileSync(join(root, dest), 'utf8').match(/^\*\*Blocked-by:\*\*.*$/m)[0];
-        assert.ok(line.endsWith(expect), line);
-        assert.ok(parseUndeliveredParkLine(line), 'the correction parser reads it');
-      }
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
   }
 });

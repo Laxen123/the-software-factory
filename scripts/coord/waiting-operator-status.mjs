@@ -35,7 +35,7 @@ import { fileURLToPath } from 'node:url';
 // ONE shared `unblock:` reader (plan-body-state.getUnblock) so this view and the
 // move-plan / lint-stale-blocked guards can never disagree about what is `unblock: cost`
 // — incl. tolerating a trailing YAML inline comment (code-review wmct563vc).
-import { getUnblock } from './plan-body-state.mjs';
+import { getUnblock, whyFirstLine } from './plan-body-state.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 
@@ -66,11 +66,15 @@ const files = io.list(DIR, { recursive: true }).filter((p) => p.endsWith('.md'))
 
 const buckets = { manual: [], decision: [], cost: [], unknown: [] };
 for (const f of files) {
-  const val = getUnblock(readPlanText(io, f));
+  const content = readPlanText(io, f);
+  const val = getUnblock(content);
   const { id, rest } = planLabel(f);
-  (val && buckets[val] ? buckets[val] : buckets.unknown).push({ id, rest, raw: val });
+  // plan 8627: the first line of "## Why this waits for you", when the plan has one.
+  const why = whyFirstLine(content);
+  (val && buckets[val] ? buckets[val] : buckets.unknown).push({ id, rest, raw: val, why });
 }
 
+const whyNote = (it) => (it.why ? `\n         Why it is yours: ${it.why}` : '');
 const byId = (a, b) => a.id.localeCompare(b.id, undefined, { numeric: true });
 const out = ['', `Waiting-operator plans — by what unblocks them   (${files.length} total)`];
 
@@ -78,7 +82,7 @@ for (const cat of ORDER) {
   const items = buckets[cat].sort(byId);
   out.push('', `${CATEGORIES[cat].emoji} ${CATEGORIES[cat].label} (${items.length})`);
   if (!items.length) out.push('   —');
-  for (const it of items) out.push(`   ${it.id}   ${it.rest}`);
+  for (const it of items) out.push(`   ${it.id}   ${it.rest}${whyNote(it)}`);
 }
 
 if (buckets.cost.length) {
@@ -87,7 +91,7 @@ if (buckets.cost.length) {
     `⚠️  MISFILED — \`unblock: cost\` (${buckets.cost.length}). Cost is never an operator hold ` +
       `(plan 1065); the drain gates spend. Move to ready/:  node scripts/move-plan.mjs <id> ready`,
   );
-  for (const it of buckets.cost.sort(byId)) out.push(`   ${it.id}   ${it.rest}`);
+  for (const it of buckets.cost.sort(byId)) out.push(`   ${it.id}   ${it.rest}${whyNote(it)}`);
 }
 
 if (buckets.unknown.length) {
@@ -96,7 +100,7 @@ if (buckets.unknown.length) {
     `❓ No \`unblock:\` marker (${buckets.unknown.length}) — add \`unblock: manual|decision\` to frontmatter:`,
   );
   for (const it of buckets.unknown.sort(byId)) {
-    out.push(`   ${it.id}   ${it.rest}${it.raw ? `   (saw: "${it.raw}")` : ''}`);
+    out.push(`   ${it.id}   ${it.rest}${it.raw ? `   (saw: "${it.raw}")` : ''}${whyNote(it)}`);
   }
 }
 

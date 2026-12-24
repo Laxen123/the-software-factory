@@ -71,7 +71,13 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { publishPlanMove } from './drain-run.mjs';
 import { BoardInvariantError, assertBoardInvariantsForPending } from './board-write-gate.mjs';
-import { claimPlan, parkCostPausePlan, quarantineBlockedToOperator } from './drain-run.mjs';
+import {
+  claimPlan,
+  parkCostPausePlan,
+  parkLandSeamPlan,
+  quarantineBlockedToOperator,
+} from './drain-run.mjs';
+import { missingWhyLines, readWhySection } from './plan-body-state.mjs';
 
 import {
   sw,
@@ -4131,4 +4137,123 @@ test('F4: publishPlanMove skips projection-only metadata rows', () => {
   } finally {
     s.cleanup();
   }
+});
+
+// plan 8627: the drain's own parks write the three lines, though no lane gate runs on them.
+test('8627: each drain park into waiting-operator/ leaves three filled lines', () => {
+  const body = sw("---\nsummary: 'x'\n---\n\n> 🟩 **SEED-WRITE: NO** — test.\n\n# 2358\n");
+  const slug = '2358-Coord-x';
+  for (const [source, park] of [
+    [
+      'in-progress',
+      (s) =>
+        quarantineBlockedToOperator(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-07-26', 'abc1234'),
+    ],
+    [
+      'ready',
+      (s) =>
+        parkCostPausePlan(
+          s.dir,
+          SCRIPTS_DIR_FOR_TEST,
+          { slug },
+          '2026-07-26',
+          'no parseable cost forecast',
+        ),
+    ],
+    [
+      'ready',
+      (s) =>
+        parkCostPausePlan(
+          s.dir,
+          SCRIPTS_DIR_FOR_TEST,
+          { slug },
+          '2026-07-26',
+          'declares $900, over the $500 ceiling',
+        ),
+    ],
+    [
+      'in-progress',
+      (s) =>
+        parkLandSeamPlan(s.dir, SCRIPTS_DIR_FOR_TEST, { slug }, '2026-07-26', 'UNKNOWN', 'halted'),
+    ],
+  ]) {
+    const s = makeCoordRepo({ [`docs/superpowers/plans/${source}/${slug}.md`]: body });
+    try {
+      park(s);
+      s.g('fetch', '-q', 'origin', 'master');
+      const parked = s.g(
+        'show',
+        `origin/master:docs/superpowers/plans/waiting-operator/${slug}.md`,
+      );
+      assert.deepEqual(missingWhyLines(parked), [], parked);
+      assert.match(parked, /^# 2358\n\n## Why this waits for you$/m);
+    } finally {
+      s.cleanup();
+    }
+  }
+});
+
+test('8627: the recovery command of a failed park keeps its dollar amounts in a shell', () => {
+  const lines = [];
+  const original = console.error;
+  console.error = (line) => lines.push(line);
+  try {
+    assert.throws(() =>
+      parkCostPausePlan(
+        '/fixture',
+        '/scripts',
+        { slug: '999-Other-x' },
+        '2026-10-28',
+        "declares $900, over the operator's $500 ceiling",
+        {
+          readIo: () => ({ source: 'plans', exists: (rel) => /\/ready\//.test(rel) }),
+          movePlan: () => {
+            throw new Error('move failed');
+          },
+        },
+      ),
+    );
+  } finally {
+    console.error = original;
+  }
+  const command = lines.join('\n').match(/node scripts\/move-plan\.mjs .*--why-then '[^']*'/)?.[0];
+  assert.ok(command, lines.join('\n'));
+  const argv = execFileSync(
+    'bash',
+    ['-c', command.replace('node scripts/move-plan.mjs', "printf '%s\\n'")],
+    { encoding: 'utf8' },
+  ).split('\n');
+  const value = (flag) => argv[argv.indexOf(flag) + 1];
+  assert.match(value('--blocked-by'), /declares \$900, over the operator's \$500 ceiling/);
+  assert.match(value('--why-yours'), /declares \$900, over the operator's \$500 ceiling/);
+});
+
+test('8627: only a cost line that cannot be read is a session to mend, whatever the reason says', () => {
+  const yours = (cost, reason) => {
+    let body;
+    const slug = '999-Other-x';
+    const s = makeCoordRepo({
+      [`docs/superpowers/plans/ready/${slug}.md`]: sw(
+        "---\nsummary: 'x'\n---\n\n> 🟩 **SEED-WRITE: NO** — test.\n\n# X\n",
+      ),
+    });
+    try {
+      parkCostPausePlan(s.dir, SCRIPTS_DIR_FOR_TEST, { slug, cost }, '2026-07-26', reason);
+      s.g('fetch', '-q', 'origin', 'master');
+      body = s.g('show', `origin/master:docs/superpowers/plans/waiting-operator/${slug}.md`);
+    } finally {
+      s.cleanup();
+    }
+    return readWhySection(body).youDo;
+  };
+  assert.match(yours({ unknown: true }, 'any new wording'), /A session mends it/);
+  assert.match(yours({ usd: 900, unknown: false }, 'no parseable cost'), /yes or no to the spend/);
+});
+
+test('8627: the carry-forward stub is born with the three lines, so its park passes the gate', () => {
+  const stub = renderCarryForwardPlanBody(
+    { kind: 'open-new-plan', title: 'Pin TZ', blurb: 'x', seed_write: 'no' },
+    { parentSlug: '372-Other-foo', date: '2026-06-06' },
+  );
+  assert.deepEqual(missingWhyLines(stub), []);
 });

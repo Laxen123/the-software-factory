@@ -1,6 +1,7 @@
 // scripts/build-index-lib.test.mjs
 import { test } from 'node:test';
 import { readCloudExecStamp, UNSET, NO_FRONTMATTER } from './build-index-lib.mjs';
+import { collectPlans } from './build-index.mjs';
 
 test('cloudExec stamp reader uses complete frontmatter, including long summaries and CRLF', () => {
   for (const eol of ['\n', '\r\n']) {
@@ -2451,4 +2452,36 @@ test('priorityStampProblem (plan 8131): an unknown directive is refused, and a b
   assert.equal(isValidPriorityByValue('directive made-up'), false);
   const bare = ['---', 'priority: high', '---', '# P'].join('\n');
   assert.equal(priorityStampProblem(bare), 'unbacked-high');
+});
+
+// ── plan 8627: the views show why a parked plan waits ────────────────────────────────
+test('8627: a parked plan bullet carries its first line under it; other bullets are as before', () => {
+  const plan = (basename) => ({ status: 'waiting-operator', basename, marker: '🟩', summary: 'S' });
+  const block = renderPlansBlock([
+    { ...plan('100-Other-a.md'), why: 'it may cost over $500' },
+    plan('101-Other-b.md'),
+  ]);
+  assert.ok(
+    block.includes(
+      `${renderBullet(plan('100-Other-a.md'))}\n  Why it is yours: it may cost over $500\n${renderBullet(plan('101-Other-b.md'))}`,
+    ),
+    block,
+  );
+});
+
+test('8627: collectPlans reads the first line for the two operator lanes only', () => {
+  const body =
+    '---\nsummary: S\n---\n\n# T\n\n## Why this waits for you\n\n**Why it is yours:** a legal risk\n**What you do:** say yes\n**What happens then:** built\n';
+  const rels = ['waiting-operator', 'waiting-grill', 'ready'].map(
+    (lane, i) => `docs/superpowers/plans/${lane}/10${i}-Other-x.md`,
+  );
+  const { plans } = collectPlans({
+    lsFiles: () => rels,
+    readFile: () => body,
+    loadConfig: () => ({ seedLane: false }),
+  });
+  assert.deepEqual(
+    plans.map((p) => p.why ?? null),
+    ['a legal risk', 'a legal risk', null],
+  );
 });

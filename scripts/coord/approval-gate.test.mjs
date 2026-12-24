@@ -14,7 +14,9 @@ import {
   sha256,
   validateRecord,
 } from './approval-gate.mjs';
-import { approvalGateParkLine } from './plan-record.mjs';
+import { admissionBlockers, approvalGateParkLine } from './plan-record.mjs';
+// front-door-ok: plan 8627 reads the parked body with the reader the lane gate itself uses
+import { missingWhyLines } from './plan-body-state.mjs';
 import { readPlanStamps } from './read-plan-stamps.mjs';
 // front-door-ok: the plan prescribes the plan-store import fixture route used by plan-store-ref.test.mjs.
 import {
@@ -895,6 +897,15 @@ test('park publishes before edit, then moves, then releases; captures the read m
   assert.match(events[1].body, /## Approval gate probe/);
   assert.match(events[1].body, /^Branch: worktree-1000-approval$/m);
   assert.match(events[1].body, /Example Alpha \(alpha\): approve/);
+  // 8627: the card park writes the three lines, so it passes the lane gate with the switch on.
+  assert.deepEqual(missingWhyLines(events[1].body), []);
+  assert.match(events[1].body, /\*\*What you do:\*\* .*dossier\.html/);
+  assert.deepEqual(
+    admissionBlockers(events[1].body, { to: 'waiting-operator', requireWhySection: true }).filter(
+      (b) => b.code === 'why-section',
+    ),
+    [],
+  );
   assert.ok(
     events[2].argv.includes(
       '[axis: data-ruling] Review approval gate probe on worktree-1000-approval; record the decisions.',

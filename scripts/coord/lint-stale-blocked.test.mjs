@@ -13,6 +13,7 @@ import { gitRepoIsolatedEnv, scrubGitRepoSelectors } from './child-env.mjs';
 scrubGitRepoSelectors();
 import {
   findStaleBlocked,
+  findUnprovenBlockers,
   findCostMisfiledOperator,
   findStrikethroughBlocked,
   findBlockedByInActiveFolder,
@@ -820,4 +821,26 @@ test('8072 A3: blocker sets agree — lint ids equal promoter ids, and the viewe
     ticks: { ...TICKS8072, 5910: '2026-12-10' },
   });
   assert.deepEqual(p13.moves, []);
+});
+
+// plan 8627: a plan whose only open blockers archived without proof stays in waiting-blocked/; the
+// lint lists it with the command, so it is not forgotten there.
+test('8627: findUnprovenBlockers lists the waiter and the command, and nothing else', () => {
+  const entries = [
+    { basename: '201-Se-held.md', content: '**Blocked-by:** plan 101\n' },
+    { basename: '202-Se-open.md', content: '**Blocked-by:** plans 101 and 150\n' },
+    { basename: '203-Se-done.md', content: '**Blocked-by:** plan 102\n' },
+  ];
+  const statusOf = (id) => ({ 101: 'archive', 102: 'archive', 150: 'ready' })[id] ?? null;
+  const found = findUnprovenBlockers(
+    entries,
+    statusOf,
+    (id) => id === '102',
+    (id) => id === '101',
+  );
+  assert.deepEqual(
+    found.map((f) => [f.basename, f.blockers]),
+    [['201-Se-held.md', ['101']]],
+  );
+  assert.match(found[0].why, /--correct-delivery 101 --report/);
 });

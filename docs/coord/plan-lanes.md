@@ -606,18 +606,42 @@ without a _technical_ judgment call. Its twin asks whether a session can execute
 human mid-run** — and for a technical-design or plan-scope fork (split or fold, which lane, which
 model, whether to file a follow-up) the answer is always yes. The session picks its recommended
 option, writes it into the item body as a `## Session decisions` entry — the option chosen plus a
-one-line why, in the session's own decision voice — and proceeds. A human sees a design choice only
-when it changes what users see or costs money. `## Session decisions` is inert by construction: no
-tool requires it, none blocks on its absence, and it never counts as an open question.
+one-line why, in the session's own decision voice — and proceeds. `## Session decisions` is inert by
+construction: no tool requires it, none blocks on its absence, and it never counts as an open
+question.
 
-Only a question that genuinely needs one of a fixed set of **human-only axes** may park:
+**What reaches the human, in this order.** Stop at the first step that fits. The lane-door judge
+reads the same order (`scripts/coord/operator-lane-judge-prompt.md`), and every skill that asks or
+parks points here.
+
+1. **An act that keeps the human's own yes** is asked, however cheap, clear or easy to undo it is
+   and whatever is recommended: putting something live outside the releases already approved, mail to
+   an outside address, a new step that can stop a push, a land or a deploy, landing with something
+   still unproved, an act that destroys something or is hard to undo, a hand edit of curated data, a
+   sign-off of right answers in a signed key, a pause the human set, and the human's own go to start
+   building.
+2. **A cost over the spend line, a legal risk, a login, an ID check or a payment, or a choice that
+   clearly changes what the product is and has no clear best answer** is asked. Before an account or
+   a key is asked for, say which others were tried.
+3. **Everything else is the session's,** whatever axis it would fit: wording in any language, the
+   instructions a model reads, layout, a display default, a technical or scope choice, a pick between
+   written options with a clear best one. It goes under `## Session decisions`, and the human is told
+   afterwards in one line.
+
+An older rule that sends wording or a smaller choice to the human is overruled by this order. Unsure
+whether step 1 or 2 applies: ask. Unsure about wording or a technical choice: decide. A project adds
+its own sentences (its spend line, its approved releases, its standing holds) in `coord.config.json`
+`operatorLaneJudge.rules`; the judge reads them after the general order.
+
+Only a question that passes step 1 or 2 may park, and it names one of a fixed set of **human-only
+axes**:
 
 | Axis          | What it covers                                                                                 |
 | ------------- | ---------------------------------------------------------------------------------------------- |
-| `product`     | What users see — wording, layout, taste, a display default                                     |
-| `policy`      | A rule or default for a repeated ambiguity, a taxonomy boundary, a legal or privacy posture    |
+| `product`     | A choice that clearly changes what the product is and has no clear best answer                 |
+| `policy`      | A legal or privacy posture, a new stop, or a rule that changes what the product is             |
 | `money`       | Real money above the standing spend ceiling                                                    |
-| `access`      | Credentials, accounts, dashboards, a physical action only the human can take                   |
+| `access`      | A login, an ID check, a payment or another act only the human can take in person               |
 | `data-ruling` | A hand edit of authoritative data that policy reserves for a human, or a sign-off on a dataset |
 | `hold`        | A blanket hold the human imposed (operator lane only)                                          |
 | `manual`      | An out-of-band action (operator lane only)                                                     |
@@ -724,7 +748,15 @@ or its oldest is a week old.
 A park is only useful when it carries a question a human must answer. A move into
 `waiting-operator/` or `waiting-grill/` (by `move-plan.mjs`, or the combined
 `stamp-exec-model … --move` form) therefore passes three checks the parking session cannot write
-its way past:
+its way past, and, where the project asks for it, one that makes the park readable:
+
+- **The item says why it is there.** With `requireWhySection: true` in `coord.config.json` (off in
+  the core), a move into either lane needs the section `## Why this waits for you` right under the
+  title, with three filled lines: `**Why it is yours:**`, `**What you do:**` and
+  `**What happens then:**`. `--why-yours`, `--why-you-do` and `--why-then` (all three or none) write
+  it in the same move. A refusal names the missing lines. The check reads that the lines are there,
+  not whether they are right. A move out of both lanes removes the section. Tools that park an item
+  write their own three lines.
 
 - **A plain wait on another item is refused.** A Blocked-by line or grill item that only names
   another item and says it must land first (no choice, no question) is a dependency, not a
@@ -738,7 +770,11 @@ its way past:
   item's title and summary, to a fresh no-tool model call (`scripts/coord/operator-lane-judge.mjs`;
   its instructions are the reviewable `scripts/coord/operator-lane-judge-prompt.md`) that did not
   write it, and gets back `operator` or `session` per question with a one-line reason. The verdict
-  is stamped in the item body as a `## Operator-lane judge` section in the same commit as the move.
+  is stamped in the item body as a `## Operator-lane judge` section in the same commit as the move,
+  with a fingerprint of the questions and one of the full instructions. A stamp made under other
+  instructions counts as not judged, so the backstop judges that item again; a stamp with an
+  `--operator-park` override keeps counting. The judge also says which of the two lanes fits, and the
+  move prints a note when the item went to the other one; it never refuses for that.
   The call runs on the caller's own `CLAUDE_CONFIG_DIR`, or, when none is set, on
   `operatorLaneJudge.loginFolder` if that folder exists (the core default names none). A login that
   cannot be used is stamped `unjudged` with `setup fault` and the folder's name.

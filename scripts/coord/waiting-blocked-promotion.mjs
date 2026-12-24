@@ -19,7 +19,7 @@
 // `delivery:` fact and its `foldedInto:` chain (blocked-by-lib.mjs). Archive prose is never read.
 
 import { PLAN_PATH_RX, READY_FOLDER, WAITING_BLOCKED_FOLDER } from './build-index-lib.mjs';
-import { cloudExecUnstampedWarning, readFrontmatterScalar } from './build-index-lib.mjs';
+import { cloudExecUnstampedWarning } from './build-index-lib.mjs';
 import {
   classifyBlocked,
   makeArchiveIsShipped,
@@ -34,21 +34,19 @@ import {
   setUnblock,
   stampPromotedStatus,
   stampWaitingOperatorStatus,
+  writeWhySection,
 } from './plan-body-state.mjs';
 import { ensureExecModelForExemptMechanical } from './exec-model-stamp.mjs';
 import { readPlanRecord } from './plan-record.mjs';
 import { routeReleasedPlan } from './promotion-route.mjs';
 
 export const PLANS_ROOT = 'docs/superpowers/plans';
-const SHA40 = /^[0-9a-f]{40}$/;
-const SHA_RX = /^[0-9a-f]{7,64}$/;
-const DATE_RX = /^\d{4}-\d{2}-\d{2}$/;
 
-// plan 4502 S1 / plan 8053: the ONE generator of the system park line for a dependent whose every
-// open blocker archived without proof of its promised work, and its exact parser. The parser is
-// what lets `--correct-delivery` tell this system park from a hand-written hold (it accepts only
-// these bytes; anything else is left for the operator). `event` names what released the pass:
-// `landed` for a land, `delivery corrected` for a correction.
+// plan 4502 S1 / plan 8053: the generator of the system park line that dependents of an unproven
+// blocker were parked with until plan 8627, and its exact parser. The parser is what lets
+// `--correct-delivery` tell such an old system park in waiting-operator/ from a hand-written hold
+// (it accepts only these bytes; anything else is left for the operator). `event` names what
+// released the pass: `landed` for a land, `delivery corrected` for a correction.
 export function undeliveredParkLine({ named, archivedId, event = 'landed', date, mergeSha }) {
   return (
     `**Blocked-by:** [axis: hold] blocker plan ${named.join(', ')} archived without proof of ` +
@@ -83,21 +81,19 @@ export function planIndex(rels) {
   return { statusMap, relById, statusOf: (id) => statusMap.get(id) ?? null };
 }
 
-// The land that left an undelivered blocker, read from its own archive stamps: a hand archive has
-// no merge of its own, so a dependent parked for an undelivered blocker names THAT blocker's land
-// (the land the correction's receipt check reads), never an invented one. null without proof.
-function undeliveredLandEvidence(ids, read, relById) {
-  if (ids.length !== 1) return null;
-  try {
-    const content = read(relById.get(ids[0]));
-    const mergeSha = String(readFrontmatterScalar(content, 'mergedSha') ?? '').trim();
-    const date = String(readFrontmatterScalar(content, 'archivedAt') ?? '').trim();
-    return SHA40.test(mergeSha) && DATE_RX.test(date)
-      ? { archivedId: ids[0], event: 'landed', date, mergeSha }
-      : null;
-  } catch {
-    return null;
-  }
+/**
+ * plan 8627: what to do about a plan held only by blockers that archived without proof of their
+ * promised work. The one wording the land, the hand archive and the stale-blocked lint print.
+ */
+export function unprovenBlockerWhy(ids) {
+  return (
+    `blocker ${ids.join(', ')} archived without proof of its promised work. Read the report of ` +
+    'that blocker, then run ' +
+    ids
+      .map((id) => `node scripts/done-worktree.mjs --correct-delivery ${id} --report <its report>`)
+      .join(' and ') +
+    ' (it releases this plan), or reopen the blocker'
+  );
 }
 
 // The provenance fragment a moved body names: the event's sha, or nothing for a hand archive.
@@ -181,69 +177,16 @@ export function computeWaitingBlockedPromotions({
     // A heartbeat tick examines only the waiters THIS tick releases (plan 5712).
     if (heartbeat && !isReleased(archivedId)) continue;
 
-    // plan 4502 S1: every still-open blocker is an archive whose land did NOT deliver its
-    // promised work → waiting-operator/ under the `hold` axis, never ready/ or pending-approval/.
-    // A released heartbeat never counts as open, and never overrides an undelivered archive.
-    const undeliveredIds =
+    // plan 4502 S1, plan 8627: every still-open blocker is an archive whose land did NOT deliver
+    // its promised work. The plan stays where it is, unchanged, never ready/ or pending-approval/:
+    // whether the work is there is a session's to check, and the correction releases it. A
+    // released heartbeat never counts as open, and never overrides an undelivered archive.
+    if (
       c.kind === 'blocked' &&
       c.openIds.length > 0 &&
       c.openIds.every((id) => statusOf(id) === 'archive' && isUndelivered(id))
-        ? c.openIds
-        : null;
-    if (undeliveredIds) {
-      // A land or correction with a readable sha names itself. A hand archive (no merge of its
-      // own), or a resumed land whose merge sha is gone, names the undelivered blocker's own land
-      // instead, so the line always carries a sha the correction's parser reads (plan 8072).
-      let park = null;
-      try {
-        park =
-          event !== 'archived' && SHA_RX.test(String(evidence ?? ''))
-            ? { archivedId, event, date, mergeSha: String(evidence) }
-            : undeliveredLandEvidence(undeliveredIds, readRel, relById);
-      } catch {
-        park = null;
-      }
-      if (!park) {
-        // No land evidence for the undelivered blocker: never invent a receipt. The plan stays
-        // where it is for the operator's decision.
-        out.left.push({
-          baseName,
-          why: `blocker ${undeliveredIds.join(', ')} archived without proof of its promised work, and no land evidence names it`,
-        });
-        continue;
-      }
-      const named = undeliveredIds.join(', ');
-      try {
-        const newBody = stripBlockedByMirror(
-          setUnblock(
-            stampWaitingOperatorStatus(
-              rewriteFirstBlockedByLine(body, () =>
-                undeliveredParkLine({ named: undeliveredIds, ...park }),
-              ),
-              { date, reason: `blocker ${named} archived without proof of its promised work` },
-            ),
-            'decision',
-          ),
-        );
-        out.moves.push({
-          ids: c.ids,
-          kind: 'undelivered',
-          rel,
-          dest: `${PLANS_ROOT}/waiting-operator/${baseName}`,
-          baseName,
-          body: newBody,
-          named,
-        });
-      } catch (e) {
-        out.moves.push({
-          ids: c.ids,
-          kind: 'error',
-          rel,
-          baseName,
-          step: `park ${baseName} in waiting-operator (undelivered blocker)`,
-          error: e,
-        });
-      }
+    ) {
+      out.left.push({ baseName, why: unprovenBlockerWhy(c.openIds) });
       continue;
     }
     // plan 3975: "unblocked" is kind 'review' OR 'promotable'; where it goes depends on the router.
@@ -301,9 +244,9 @@ export function computeWaitingBlockedPromotions({
     if (route.to === 'waiting-operator') {
       // plan 3975: a ready/ gate failing on a SPECCED plan parks it for the operator, naming the
       // failed gate in its Blocked-by line and stamping `unblock:` in the same write.
-      const { gateText, unblock, spendHeld } = route;
+      const { gateText, unblock, spendHeld, why } = route;
       try {
-        const newBody = stripBlockedByMirror(
+        const parked = stripBlockedByMirror(
           setUnblock(
             stampWaitingOperatorStatus(
               rewriteFirstBlockedByLine(body, () =>
@@ -316,6 +259,8 @@ export function computeWaitingBlockedPromotions({
             unblock,
           ),
         );
+        // plan 8627: this path runs no lane gate, so it writes the three lines itself.
+        const newBody = writeWhySection(parked, why);
         out.moves.push({
           ids: c.ids,
           kind: 'operator',

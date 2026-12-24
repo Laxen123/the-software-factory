@@ -29,6 +29,12 @@ import {
   setUnblock,
   clearUnblock,
   VALID_UNBLOCK,
+  readWhySection,
+  missingWhyLines,
+  isFilledWhyText,
+  whyFirstLine,
+  writeWhySection,
+  removeWhySection,
 } from './plan-body-state.mjs';
 import { isShippedArchiveContent } from './blocked-by-lib.mjs';
 
@@ -1295,5 +1301,99 @@ test('readWaitingDate agrees with stampHeartbeatRun: the date it reads is the da
       sessionN: '1',
     });
     assert.equal(readWaitingDate(out)?.date, '2026-07-18');
+  }
+});
+
+// ── plan 8627: the "Why this waits for you" section ──────────────────────────
+const WHY = { yours: 'it may cost over $500', youDo: 'say yes or no', then: 'it is built' };
+const WHY_DOC = [
+  '---',
+  'summary: x',
+  '---',
+  '',
+  '# Title',
+  '',
+  BANNER,
+  COST,
+  '',
+  '**Status:** 📋 READY — opened 2026-06-01.',
+  '**Blocked-by:** operator decision',
+  '',
+  'Body.',
+  '',
+].join('\n');
+
+test('8627: writeWhySection puts the three lines right under the title, and they read back', () => {
+  const out = writeWhySection(WHY_DOC, WHY);
+  assert.match(
+    out,
+    /^# Title\n\n## Why this waits for you\n\n\*\*Why it is yours:\*\* it may cost over \$500\n\n\*\*What you do:\*\* say yes or no\n\n\*\*What happens then:\*\* it is built\n\n> /m,
+  );
+  assert.deepEqual(readWhySection(out), WHY);
+  assert.deepEqual(missingWhyLines(out), []);
+  assert.equal(whyFirstLine(out), WHY.yours);
+});
+
+test('8627: writeWhySection replaces an existing section, and removeWhySection restores the body', () => {
+  const once = writeWhySection(WHY_DOC, WHY);
+  const twice = writeWhySection(once, { ...WHY, yours: 'a legal risk' });
+  assert.equal(twice.match(/## Why this waits for you/g).length, 1);
+  assert.equal(whyFirstLine(twice), 'a legal risk');
+  assert.equal(removeWhySection(twice), WHY_DOC);
+  assert.equal(removeWhySection(WHY_DOC), WHY_DOC);
+});
+
+test('8627: CRLF bodies round-trip', () => {
+  const crlf = WHY_DOC.replace(/\n/g, '\r\n');
+  const out = writeWhySection(crlf, WHY);
+  assert.doesNotMatch(out, /[^\r]\n/);
+  assert.deepEqual(readWhySection(out), WHY);
+  assert.equal(removeWhySection(out), crlf);
+});
+
+test('8627: a missing line or a placeholder is not filled', () => {
+  assert.deepEqual(missingWhyLines(WHY_DOC), [
+    'Why it is yours',
+    'What you do',
+    'What happens then',
+  ]);
+  for (const hole of ['', 'TBD', '…', '...', '<the act>', 'tbd.']) {
+    const body = `# T\n\n## Why this waits for you\n\n**Why it is yours:** legal risk\n**What you do:** ${hole}\n**What happens then:** built\n`;
+    assert.deepEqual(missingWhyLines(body), ['What you do'], JSON.stringify(hole));
+  }
+  assert.equal(whyFirstLine(WHY_DOC), null);
+  // A real question may hold angle brackets; only a whole value in them is a placeholder.
+  assert.equal(isFilledWhyText('Answer this: may packs/<cc>.md hold it?'), true);
+});
+
+test('8627: a hand-wrapped line reads whole and leaves with the section; fenced text never counts', () => {
+  const wrapped = [
+    '# T',
+    '',
+    '## Why this waits for you',
+    '',
+    '**Why it is yours:** legal',
+    '  risk of a letter',
+    '**What you do:** answer',
+    '**What happens then:** built',
+    '',
+    '**Status:** x',
+    '',
+  ].join('\n');
+  assert.equal(readWhySection(wrapped).yours, 'legal risk of a letter');
+  assert.equal(removeWhySection(wrapped), '# T\n\n**Status:** x\n');
+  const inner = ['## Why this waits for you', '**Why it is yours:** x'];
+  for (const fence of [
+    ['```', ...inner, '```'],
+    ['~~~', ...inner, '~~~'],
+    // An unclosed fence shields everything after it.
+    ['```', ...inner],
+    // Neither the other mark nor a shorter one inside a fence closes it.
+    ['````', '```', ...inner, '````'],
+    ['~~~', '```', ...inner, '~~~'],
+  ]) {
+    const fenced = ['# T', '', ...fence, ''].join('\n');
+    assert.equal(whyFirstLine(fenced), null, fenced);
+    assert.equal(removeWhySection(fenced), fenced);
   }
 });

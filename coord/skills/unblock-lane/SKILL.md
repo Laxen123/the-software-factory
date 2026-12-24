@@ -38,7 +38,8 @@ Before triage, read each plan's `## Operator-lane judge` stamp (written by `move
 `readVerdictStamp` in `scripts/coord/operator-lane-judge.mjs`). A plan whose every question the judge read
 as `session` is not an interview: propose sending it back to its working lane with the judge's pick written
 under `## Session decisions`, and ask the operator only to confirm the batch of those. An `--operator-park`
-override is shown with its reason. A missing or `unjudged` stamp gets the usual triage below. Detail:
+override is shown with its reason. A missing or `unjudged` stamp, or one made under other instructions, gets
+the usual triage below. Detail:
 `docs/coord/plan-lanes.md` § The lane door.
 
 ## D1 — Who runs this, and on what model
@@ -58,21 +59,24 @@ model should not be trusted with.
 | **SPEC-blocked**     | `stage: stub` waiting on a spec-pass, not on the operator at all                                                                                                       | Hand to `spec-pass` (standalone invocation or flag it for the next `board-pass` spec sweep). **Do not interview the operator** — no answer they give moves a stub forward; it needs the exit-test review  |
 
 **A parked plan whose Blocked-by reads `blocker plan <id> archived without proof of its promised
-work`** is the land's own park (plan 4502). If the blocker's work was in fact done, or rightly not
-needed, do not release the dependent by hand: correct the blocker with
+work`** is an old park: since 2026-12-24 (plan 8627) such a plan stays in `waiting-blocked/`. If the
+blocker's work was in fact done, or rightly not needed, do not release the dependent by hand: correct the
+blocker with
 `node scripts/done-worktree.mjs --correct-delivery <id> --report <path> --preview`, then without
 `--preview` (plan 8053). The correction restores and routes every such park it can prove.
 
 Read the plan body far enough to tell which bucket it's actually in — the `unblock:` marker text alone
 can look like a question ("which approach?") when the real blocker is that a stub was never spec-passed,
-or look actionable when it's really an open fork only the operator can resolve. When genuinely unsure,
-treat it as DECISION and ask — a wasted question costs less than a silently-stuck plan.
+or look actionable when it's really an open fork only the operator can resolve. Whose a question is
+follows [the order](../../../docs/coord/plan-lanes.md#grill-at-spec-time). One it gives to the session is
+settled under `## Session decisions` during the walk, and you say so.
 
 **A ZEROTH check, before any bucket (plan 4069, operator ruling 2026-09-20): is this row a session
 decision, a session-owned close, or a genuine ask?** Sessions decide tech-design/plan-scope forks
 themselves now — a `--blocked-by` naming a design/scope call with no `[axis: product|policy|money|
-access|data-ruling|hold]` marker is answered on the spot (write the chosen option to `## Session
-decisions`, `move-plan <id> ready` or the applicable lane) and never enters the DECISION bucket at all.
+access|data-ruling|hold]` marker, or any question the order gives to the session whatever it is tagged, is
+answered on the spot (write the chosen option to `## Session decisions`, `move-plan <id> ready` or the
+applicable lane) and never enters the DECISION bucket at all.
 Separately, a plan whose premise is refuted, that is superseded, or whose work already shipped elsewhere
 is a **session-owned close** — hand-archive it with `move-plan <id> archive`, one outcome switch and a
 one-line `--archive-note`: work that another plan took over or shipped is `--folded-into <that plan>`; a
@@ -97,6 +101,9 @@ Hobby handbook's local `http.server` fallback. Review the branch blob, not a wor
 it prints with the one from triage: a different value means the plan changed, so sort it into its bucket
 again (D2) first. Read the plan once more before you write the answer (D4). If `baseSha` moved while the
 operator was answering, tell them what changed, and ask again when the answer no longer fits.
+
+Before an account or a key is asked for, say which others were tried
+([the order](../../../docs/coord/plan-lanes.md#grill-at-spec-time)).
 
 One `AskUserQuestion` per plan:
 

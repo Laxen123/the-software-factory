@@ -99,6 +99,9 @@ import {
 // Flags, scoping, grandfather reading, reporting, exit codes — everything both doc-freshness
 // lints do identically, so neither can grow a flag the other lacks.
 import { parseArgs, readGrandfatherFile, runLint } from './doc-lint-cli.mjs';
+import { scanFences } from './build-index-lib.mjs';
+// The scanner's older readers import it from here.
+export { scanFences };
 
 const REPO_ROOT = resolve(join(dirname(fileURLToPath(import.meta.url)), '..', '..'));
 
@@ -215,14 +218,6 @@ const HEADING_RE = /^#{1,6}\s/;
 // waiver running past the passage it was written for, hiding live findings. `-` requires a
 // non-blank line above, which is what separates a setext heading from a thematic break.
 const SETEXT_UNDERLINE_RE = /^\s*(?:=+|-+)\s*$/;
-// A fenced code block's delimiter, either style, with its fence run and the REST of the line.
-// The RUN is captured, not just matched: a ``` line inside a ~~~ block is content, not a close,
-// and treating it as one ends the block early and skips every reference below it. The rest of
-// the line is captured WHOLE (`.*`, not an info-string character class) because a close must
-// carry nothing after it at all — an anchored prefix match would read `~~~ some prose` as a
-// bare close and end the block on a line that is really content.
-const FENCE_RE = /^\s*(```+|~~~+)(.*)$/;
-
 /**
  * The fenced blocks whose bare words are scanned as path references: COMMAND blocks, plus the
  * unlabelled ones (86 of the corpus's fences carry no info string and are overwhelmingly
@@ -364,42 +359,6 @@ export function waivedLines(text) {
   }
 
   return waived;
-}
-
-/**
- * The ONE fenced-block scanner. Returns, per line, `{ fence, inFence, lang }` — whether the
- * line IS a delimiter, whether it sits inside a block, and the open block's info string.
- *
- * Both callers (the waiver mask and the reference extractor) read it, so they can never
- * disagree about where a block starts and ends — a split that had them tracking fence state
- * separately would eventually let a waiver mask and a scan window drift apart on the same
- * document.
- *
- * Two CommonMark rules that a boolean toggle gets wrong, both measured as review findings:
- *   • the delimiter RUN matters — a ``` line inside a ~~~ block is content, and closing on it
- *     ends the block early and skips every reference below it;
- *   • a CLOSING delimiter carries NO info string — `~~~python` inside a `~~~bash` block opens
- *     nothing and closes nothing, it is just text.
- */
-export function scanFences(lines) {
-  let openRun = null;
-  return lines.map((line) => {
-    const m = line.match(FENCE_RE);
-    if (!m) return { fence: false, inFence: openRun !== null, lang: null };
-    const [, run, rest] = m;
-    const info = rest.trim().toLowerCase();
-    if (openRun === null) {
-      openRun = run;
-      // Only the FIRST word of the info string names the language (```bash --no-run).
-      return { fence: true, inFence: false, lang: info.split(/\s+/)[0], opening: true };
-    }
-    // A close matches the opener's character, is at least as long, and carries nothing after it.
-    if (run[0] === openRun[0] && run.length >= openRun.length && !info) {
-      openRun = null;
-      return { fence: true, inFence: false, lang: null, opening: false };
-    }
-    return { fence: false, inFence: true, lang: null }; // a delimiter-shaped CONTENT line
-  });
 }
 
 /**

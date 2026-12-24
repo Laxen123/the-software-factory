@@ -32,7 +32,9 @@ import {
   blockedByLines,
   tailOnlyBlockedByLines,
   CLEARED_DECLARATION_RX,
+  makeArchiveIsUndelivered,
 } from './blocked-by-lib.mjs';
+import { unprovenBlockerWhy } from './waiting-blocked-promotion.mjs';
 import { heartbeatReleaseFor, gitLandedTick } from './heartbeat-release.mjs';
 import { getUnblock } from './plan-body-state.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
@@ -70,6 +72,26 @@ export function findStaleBlocked(entries, statusOf, isShipped, options = {}) {
     if (c.kind === 'promotable' || c.kind === 'review') {
       out.push({ basename: e.basename, id: selfId, kind: c.kind, ids: c.ids, gate: c.gate });
     }
+  }
+  return out;
+}
+
+// plan 8627: waiting-blocked plans whose every open blocker archived without proof of its promised
+// work. Nothing promotes them, so they are listed with the command until a session corrects the
+// blocker's delivery or reopens it. Printed only, never part of --check's exit code.
+export function findUnprovenBlockers(entries, statusOf, isShipped, isUndelivered, options = {}) {
+  const releaseFor = heartbeatReleaseFor(options);
+  const out = [];
+  for (const e of entries) {
+    const selfId = (e.basename.match(/^(\d{3,})/) || [])[1] || null;
+    const c = classifyBlocked(e.content, statusOf, selfId, isShipped, releaseFor(e.content));
+    const open = c.openIds || [];
+    if (
+      c.kind === 'blocked' &&
+      open.length &&
+      open.every((id) => statusOf(id) === 'archive' && isUndelivered(id))
+    )
+      out.push({ basename: e.basename, id: selfId, blockers: open, why: unprovenBlockerWhy(open) });
   }
   return out;
 }
@@ -338,6 +360,7 @@ export function loadCorpus({
     // blocker is judged by its fold target.
     isShipped: makeArchiveIsShipped(relById, (rel) => readPlanText(io, rel), { walkFold }),
     walkFold,
+    isUndelivered: makeArchiveIsUndelivered(relById, (rel) => readPlanText(io, rel)),
     basenameOf: (id) => {
       const rel = relById.get(id);
       return rel ? basename(rel) : null;
@@ -380,8 +403,16 @@ export function main() {
     corpus.readBlockerContent,
     corpus,
   );
+  const unproven = findUnprovenBlockers(
+    corpus.entries,
+    corpus.statusOf,
+    corpus.isShipped,
+    corpus.isUndelivered,
+    corpus,
+  );
   if (
     findings.length === 0 &&
+    unproven.length === 0 &&
     foldFindings.length === 0 &&
     costMisfiled.length === 0 &&
     strikethroughFindings.length === 0 &&
@@ -413,6 +444,13 @@ export function main() {
     console.error(
       '  These are unblocked. Re-file a PROMOTE one with:  node scripts/move-plan.mjs <id> ready',
     );
+  }
+  if (unproven.length) {
+    console.error('');
+    console.error(
+      'lint-stale-blocked: waiting-blocked/ plan(s) held by a blocker archived without proof of its promised work (plan 8627) — a session checks it:',
+    );
+    for (const f of unproven) console.error(`  - ${f.basename}  ${f.why}`);
   }
   if (costMisfiled.length) {
     console.error('');

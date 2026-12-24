@@ -1446,16 +1446,6 @@ export function promoteWaitingBlocked(
       });
       continue;
     }
-    if (move.kind === 'undelivered') {
-      parkMove(move, `park ${baseName} in waiting-operator (undelivered blocker)`, () => {
-        (state.promotedToOperator ||= []).push(baseName);
-        process.stderr.write(
-          `done-worktree: WARNING — moved ${baseName} from waiting-blocked/ to waiting-operator/ ` +
-            `instead of promoting it: blocker ${move.named} archived without proof of its promised work.\n`,
-        );
-      });
-      continue;
-    }
     if (move.kind === 'pending-approval') {
       parkMove(move, `park ${baseName} in pending-approval`, () => {
         (state.promotedToPending ||= []).push(baseName);

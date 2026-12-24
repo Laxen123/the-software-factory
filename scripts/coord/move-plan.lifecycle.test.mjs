@@ -6,6 +6,8 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 // front-door-ok: the plan 8072 A4 gate table runs the hand-archive promoter in process, one case per gate without an isolated repo each; the CLI path is covered by the A2 tests.
 import { archivePromotionChanges } from './move-plan.mjs';
+// front-door-ok: plan 8627 reads the parked body with the reader the lane gate itself uses
+import { missingWhyLines } from './plan-body-state.mjs';
 import { isolatedRepoFactory, runTool } from '../test-helpers/isolated-plan-repo.mjs';
 import {
   DEFAULT_PLAN_BODY,
@@ -128,6 +130,31 @@ test('move-plan: a bannerless promotion into ready/ is refused AND leaves a clea
 // spec-pass — withdraws stage: specced + specReview + specReviewBy and rewrites the
 // Status line to the stub form, in ONE write/commit. Without --respec, the existing
 // plan-1371 D7 refusal (a specced plan may not rest in pending-approval/) still stands.
+
+test('8627: a respec out of waiting-operator/ drops the three lines of the park', () => {
+  const body = SPECCED_BODY.replace(
+    /^# .+$/m,
+    (h1) =>
+      `${h1}\n\n## Why this waits for you\n\n**Why it is yours:** a\n\n**What you do:** b\n\n**What happens then:** c`,
+  );
+  const repo = makeIsolatedRepo({ startFolder: 'waiting-operator', body });
+  try {
+    const res = runMovePlan(
+      repo.dir,
+      ['050', 'pending-approval', '--respec', 'a fresh look'],
+      repo.movePlan,
+    );
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const after = repo.g(
+      'show',
+      `origin/master:docs/superpowers/plans/pending-approval/${repo.basename}`,
+    );
+    assert.doesNotMatch(after, /Why this waits for you|What happens then/);
+  } finally {
+    repo.cleanup();
+  }
+});
 
 test('move-plan: pending-approval --respec withdraws stage: specced + specReview + specReviewBy and stamps the stub Status line, in one write', () => {
   const repo = makeIsolatedRepo({ startFolder: 'ready', body: SPECCED_BODY });
@@ -1054,20 +1081,15 @@ for (const { label, base = '7432-Infra-nl-14.md', body, lane, check, extra } of 
     check: (text) => assert.match(text, /\[axis: money\]/),
   },
   {
-    label: 'a solely undelivered blocker parks with that blocker’s own land',
+    label: '8627: a solely undelivered blocker leaves the waiter where it is',
     body: A4_WAITER({ line: 'plans 7431 and 7420' }),
     extra: {
       [`${A4P}/archive/7420-Infra-nl-10.md`]: `---\nmergedSha: "${'a'.repeat(40)}"\narchivedAt: 2026-12-04\ndelivery: not-delivered\n---\n\n**Status:** ✅ COMPLETED — archived 2026-12-04 (done-worktree).\n`,
     },
-    lane: 'waiting-operator',
-    check: (text) =>
-      assert.match(
-        text,
-        new RegExp(`— plan 7420 landed 2026-12-04 \\(\`${'a'.repeat(40)}\`\\)$`, 'm'),
-      ),
+    lane: 'waiting-blocked',
   },
   {
-    label: 'an undelivered blocker with no land evidence stays for the operator',
+    label: 'an undelivered blocker with no land evidence stays too',
     body: A4_WAITER({ line: 'plans 7431 and 7420' }),
     extra: {
       [`${A4P}/archive/7420-Infra-nl-10.md`]:
@@ -1083,8 +1105,18 @@ for (const { label, base = '7432-Infra-nl-14.md', body, lane, check, extra } of 
       assert.equal(r.changes[`${A4P}/waiting-blocked/${base}`], null, 'the old path leaves');
       assert.equal(r.lines.filter((l) => /released/.test(l)).length, 1);
     } else {
+      // 8627: nothing is written, and the plan is named with the command that releases it.
       assert.deepEqual(r.changes, {});
+      assert.ok(
+        r.warnings.some((w) =>
+          w.includes('node scripts/done-worktree.mjs --correct-delivery 7420 --report'),
+        ),
+        r.warnings.join('\n'),
+      );
     }
+    // 8627: every park for the operator carries the three lines.
+    if (lane === 'waiting-operator')
+      assert.deepEqual(missingWhyLines(r.changes[`${A4P}/${lane}/${base}`]), []);
     if (check) check(r.changes[`${A4P}/${lane}/${base}`]);
   });
 }

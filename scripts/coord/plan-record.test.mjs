@@ -26,6 +26,7 @@ import {
   epicKeyProblem,
 } from './plan-record.mjs';
 import { currentPlanIo, planEntries } from './plan-reader-io.mjs';
+import { isFilledWhyText } from './plan-body-state.mjs';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const BASENAME = '9999-Coord-record-fixture.md';
@@ -788,6 +789,11 @@ test('plan 6580: the operator-yes gate refuses every road into ready/ but in-pro
     (b) => b.code === 'operator-yes',
   ).message;
   assert.match(msg, /move-plan\.mjs 900 waiting-operator --blocked-by "\[axis: hold\]/);
+  for (const flag of ['--why-yours ', '--why-you-do ', '--why-then '])
+    assert.ok(msg.includes(flag));
+  // The one line only a person can fill is a whole placeholder, so the gate refuses it unfilled.
+  const yours = msg.match(/--why-yours '(.*?)' --why-you-do/)[1].replaceAll("'\\''", "'");
+  assert.equal(isFilledWhyText(yours), false);
   assert.deepEqual(
     admissionBlockers(record, {
       to: 'waiting-operator',
@@ -882,4 +888,56 @@ test('plan 8131: admissionBlockers refuses archiving a mail-closeout plan unless
     ['phase', 'mergeReceipt'],
   );
   assert.match(LIFECYCLE_STAMP_OWNERS.phase, /^node scripts\/done-worktree\.mjs/);
+});
+
+// ── plan 8627: a park for the operator carries the three lines ──────────────────────────
+const WHY_BLOCK =
+  '## Why this waits for you\n\n**Why it is yours:** legal risk\n\n**What you do:** say yes\n\n**What happens then:** it is built\n';
+const whyPlan = (section = '') => plan({ body: `${section}\nBody.\n` });
+const whyRefusal = (text, opts) =>
+  admissionBlockers(text, { basename: BASENAME, requireWhySection: true, ...opts }).find(
+    (b) => b.code === 'why-section',
+  )?.message ?? null;
+
+test('8627: both operator lanes refuse a plan without the lines, naming each and the flags', () => {
+  for (const to of ['waiting-operator', 'waiting-grill']) {
+    const msg = whyRefusal(whyPlan(), { to });
+    for (const text of [
+      'Why it is yours',
+      'What you do',
+      'What happens then',
+      '--why-yours',
+      '--why-you-do',
+      '--why-then',
+    ])
+      assert.ok(msg.includes(text), `${to}: ${text}: ${msg}`);
+    assert.equal(whyRefusal(whyPlan(WHY_BLOCK), { to }), null);
+  }
+  const partial = whyRefusal(whyPlan(WHY_BLOCK.replace('say yes', 'TBD')), {
+    to: 'waiting-operator',
+  });
+  assert.match(partial, /Missing[^\n]*: What you do\./);
+});
+
+test('8627: the lines are asked only for the operator lanes, and only with the switch on', () => {
+  for (const to of ['ready', 'waiting-blocked', 'waiting-date'])
+    assert.equal(whyRefusal(whyPlan(), { to }), null, to);
+  for (const requireWhySection of [false, undefined, 'true'])
+    assert.equal(whyRefusal(whyPlan(), { to: 'waiting-operator', requireWhySection }), null);
+  assert.ok(
+    ADMISSION_GATE_ORDER.indexOf('why-section') < ADMISSION_GATE_ORDER.indexOf('grill-duplicate'),
+  );
+  // A park missing the lines costs no history walk and no judge call.
+  let asked = 0;
+  admissionBlockers(whyPlan(), {
+    basename: BASENAME,
+    to: 'waiting-operator',
+    requireWhySection: true,
+    previousParks: () => (asked++, []),
+    operatorLaneVerdict: () => (asked++, null),
+    operatorLaneJudgeMode: 'refuse',
+    unblock: 'decision',
+    blockedBy: '[axis: policy] which one',
+  });
+  assert.equal(asked, 0);
 });

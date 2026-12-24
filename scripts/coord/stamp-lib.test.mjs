@@ -570,3 +570,38 @@ test('plan 6765: --move waiting-blocked prints the waits with lanes and a NOTE f
     repo.cleanup();
   }
 });
+
+// ── plan 8627: the combined stamp+move asks for the three lines too ──────────────────────
+test('8627: stamp+move refuses an operator park without the lines and writes them with move.why', () => {
+  const repo = makeIsolatedRepo({
+    coordConfig: {
+      requireWhySection: true,
+      operatorLaneJudge: { mode: 'off' },
+      // the combined move anchors the Blocked-by header on this banner
+      mutationBanner: { label: 'SEED-WRITE', flag: '--seed-write' },
+    },
+  });
+  try {
+    const before = repo.g('rev-parse', 'origin/master').trim();
+    const park = (why) =>
+      runRefusedMove(
+        repo,
+        `{ target: 'waiting-operator', blockedBy: '[axis: policy] which one', unblock: 'decision'${why} }`,
+      );
+    const refused = park('');
+    assert.notEqual(refused.res.code, 0);
+    assert.match(refused.res.stderr, /Why it is yours[\s\S]*--why-yours/);
+    assert.equal(refused.landed, false);
+    assert.equal(repo.g('rev-parse', 'origin/master').trim(), before);
+    const ok = park(", why: { yours: 'a legal risk', youDo: 'say yes', then: 'it is built' }");
+    assert.equal(ok.landed, true, ok.res.stderr);
+    repo.g('fetch', '-q', 'origin', 'master');
+    const body = repo.g(
+      'show',
+      'origin/master:docs/superpowers/plans/waiting-operator/1000-Other-foo.md',
+    );
+    assert.match(body, /## Why this waits for you\n\n\*\*Why it is yours:\*\* a legal risk/);
+  } finally {
+    repo.cleanup();
+  }
+});

@@ -47,9 +47,26 @@ export const STAMP_HEADING = '## Operator-lane judge';
 
 const PROMPT_PATH = join(dirname(fileURLToPath(import.meta.url)), 'operator-lane-judge-prompt.md');
 
-/** The judge's instructions (the reviewable prompt file beside this module). */
-export function judgeInstructions() {
-  return readFileSync(PROMPT_PATH, 'utf8');
+const PROJECT_RULES_HEADING =
+  "This project's own rules. They say what the steps above mean here, and they count as part of them:";
+
+/**
+ * The judge's full instructions: the reviewable prompt file beside this module, then the
+ * project's own rules (coord config `operatorLaneJudge.rules`, plan 8627).
+ */
+export function judgeInstructions({ rules } = {}) {
+  const general = readFileSync(PROMPT_PATH, 'utf8');
+  if (!rules?.length) return general;
+  const list = rules.map((r) => `- ${r}`);
+  return [general.trimEnd(), '', PROJECT_RULES_HEADING, '', ...list, ''].join('\n');
+}
+
+/** A short fingerprint of the full instructions, so a stamp can tell what it was judged under. */
+export function instructionsFingerprint(instructions) {
+  return createHash('sha1')
+    .update(String(instructions).replace(/\r\n/g, '\n'))
+    .digest('hex')
+    .slice(0, 12);
 }
 
 const LEADING_AXIS_RX = new RegExp(`^\\s*${AXIS_TAG_RX.source}`, AXIS_TAG_RX.flags);
@@ -132,17 +149,20 @@ export function buildJudgePrompt(record, questions, { to } = {}) {
   return lines.join('\n');
 }
 
-/** Parse the judge's reply into one item per question, or throw. */
+/** Parse the judge's reply into `{ fits, items }`, one item per question, or throw. */
 export function parseJudgeReply(text, questions) {
   const body = String(text ?? '');
   const start = body.indexOf('{');
   const end = body.lastIndexOf('}');
   if (start < 0 || end < start) throw new Error('no JSON object in the reply');
   const parsed = JSON.parse(body.slice(start, end + 1));
-  const items = Array.isArray(parsed?.items) ? parsed.items : null;
-  if (!items) throw new Error('reply has no items array');
-  return questions.map((q) => {
-    const it = items.find((x) => Number(x?.n) === q.n);
+  const replied = Array.isArray(parsed?.items) ? parsed.items : null;
+  if (!replied) throw new Error('reply has no items array');
+  // Which of the two lanes fits is a side answer: missing or unknown, it is ignored (plan 8627).
+  const lane = String(parsed.lane ?? '').replace(/\/$/, '');
+  const fits = JUDGED_LANES.includes(lane) ? lane : null;
+  const items = questions.map((q) => {
+    const it = replied.find((x) => Number(x?.n) === q.n);
     if (!it) throw new Error(`reply has no verdict for question ${q.n}`);
     const verdict = String(it.verdict ?? '').toLowerCase();
     if (verdict !== VERDICT_OPERATOR && verdict !== VERDICT_SESSION)
@@ -156,6 +176,7 @@ export function parseJudgeReply(text, questions) {
       option: verdict === VERDICT_SESSION ? oneLine(it.option) || null : null,
     };
   });
+  return { fits, items };
 }
 
 function oneLine(v) {
@@ -166,19 +187,28 @@ function oneLine(v) {
  * Judge one park. `runner(prompt, { systemPrompt })` returns `{ ok, text }` or `{ ok:false, error }`
  * (headless-claude.mjs's shape); null/absent means no runner. Never throws.
  */
-export function judgePark(record, { to, blockedBy, runner, model = null, now = new Date() } = {}) {
+export function judgePark(
+  record,
+  { to, blockedBy, runner, model = null, rules, now = new Date() } = {},
+) {
   const date = now.toISOString().slice(0, 10);
   const questions = laneQuestions(record, { to, blockedBy });
-  const base = { model, date, lane: to, fingerprint: questionsFingerprint(questions) };
+  const systemPrompt = judgeInstructions({ rules });
+  const base = {
+    model,
+    date,
+    lane: to,
+    fingerprint: questionsFingerprint(questions),
+    instructions: instructionsFingerprint(systemPrompt),
+    fits: null,
+  };
   if (!questions.length)
     return { ...base, status: STATUS_UNJUDGED, error: 'no question to judge', items: [] };
   if (typeof runner !== 'function')
     return { ...base, status: STATUS_UNJUDGED, error: 'no judge runner', items: [] };
   let reply;
   try {
-    reply = runner(buildJudgePrompt(record, questions, { to }), {
-      systemPrompt: judgeInstructions(),
-    });
+    reply = runner(buildJudgePrompt(record, questions, { to }), { systemPrompt });
   } catch (e) {
     reply = { ok: false, error: e.message };
   }
@@ -190,7 +220,7 @@ export function judgePark(record, { to, blockedBy, runner, model = null, now = n
       items: [],
     };
   try {
-    return { ...base, status: STATUS_JUDGED, items: parseJudgeReply(reply.text, questions) };
+    return { ...base, status: STATUS_JUDGED, ...parseJudgeReply(reply.text, questions) };
   } catch (e) {
     return {
       ...base,
@@ -206,13 +236,23 @@ export function sessionItems(verdict) {
   return (verdict?.items ?? []).filter((i) => i.verdict === VERDICT_SESSION);
 }
 
+/** One line for the mover when the judge finds that the other operator lane fits, else null. */
+export function laneNote(verdict) {
+  if (!verdict?.fits || verdict.fits === verdict.lane) return null;
+  return (
+    `note: the judge finds that ${verdict.fits}/ fits this plan better than ${verdict.lane}/ ` +
+    '(waiting-operator/: one yes or no, one pick or one act; waiting-grill/: the operator must ' +
+    'first say what they want). Nothing was stopped.'
+  );
+}
+
 /**
  * A memo the caller hands the gate as its `operatorLaneVerdict` thunk: it calls the judge at most
  * once per question set, and after `freeze()` (the caller's read pass is done) it never calls the
  * runner again — a recompute on a newer tip inside the store write reuses the verdict, or reads
  * `unjudged` if the questions changed under it. `.last` is the verdict to stamp.
  */
-export function makeLaneVerdictMemo({ runner, model, now } = {}) {
+export function makeLaneVerdictMemo({ runner, model, rules, now } = {}) {
   const cache = new Map();
   let frozen = false;
   const memo = (record, { to, blockedBy } = {}) => {
@@ -224,9 +264,7 @@ export function makeLaneVerdictMemo({ runner, model, now } = {}) {
     if (!cache.has(key))
       cache.set(
         key,
-        frozen
-          ? judgePark(record, { to, blockedBy, runner: null, model, now })
-          : judgePark(record, { to, blockedBy, runner, model, now }),
+        judgePark(record, { to, blockedBy, runner: frozen ? null : runner, model, rules, now }),
       );
     memo.last = cache.get(key);
     return memo.last;
@@ -300,6 +338,7 @@ export function renderVerdictStamp(verdict, { mode, operatorPark } = {}) {
     mode && `mode ${mode}`,
     `lane ${verdict.lane}/`,
     verdict.fingerprint && `questions ${verdict.fingerprint}`,
+    verdict.instructions && `instructions ${verdict.instructions}`,
   ]
     .filter(Boolean)
     .join(', ');
@@ -324,7 +363,8 @@ export function stampVerdict(body, verdict, opts = {}) {
 }
 
 /**
- * Read a body's verdict stamp: `{ status, sessionCount, override }`, or null when the plan was
+ * Read a body's verdict stamp: `{ status, items, sessionCount, override, fingerprint,
+ * instructions }` (the last two null when the stamp names none), or null when the plan was
  * never judged (a park from before plan 6032, or a mode-`off` repo). For board-pass, /unblock-lane
  * and the spec-sweep backstop.
  */
@@ -335,24 +375,32 @@ export function readVerdictStamp(body) {
   const next = text.indexOf('\n## ', start + STAMP_HEADING.length + 2);
   const section = text.slice(start, next < 0 ? undefined : next);
   const status = section.match(/^- Verdict: (judged|unjudged)\b/m)?.[1] ?? null;
-  const items = [...section.matchAll(/^- Q(\d+) \[axis: [^\]]*\] (operator|session) — /gm)];
+  const items = [
+    ...section.matchAll(/^- Q(\d+) \[axis: ([^\]]*)\] (operator|session) — (.*)$/gm),
+  ].map(([, n, axis, verdict, reason]) => ({ n: Number(n), axis, verdict, reason }));
   return {
     status,
     questions: items.length,
-    sessionCount: items.filter((m) => m[2] === VERDICT_SESSION).length,
+    items,
+    sessionCount: items.filter((i) => i.verdict === VERDICT_SESSION).length,
     override: /^- Override: /m.test(section),
     fingerprint: section.match(/^- Verdict: .*\bquestions ([0-9a-f]{12})\b/m)?.[1] ?? null,
+    instructions: section.match(/^- Verdict: .*\binstructions ([0-9a-f]{12})\b/m)?.[1] ?? null,
   };
 }
 
 /**
- * Whether a body carries a `judged` stamp for the questions it parks NOW (review 6bcee8/1531b0):
- * a question edited in place after the park leaves a stamp whose fingerprint no longer matches,
- * which reads as not judged.
+ * Whether a body carries a `judged` stamp for the questions it parks NOW (review 6bcee8/1531b0),
+ * made under the instructions in force NOW (plan 8627): a question edited in place after the park,
+ * or changed instructions, leave a stamp whose fingerprint no longer matches, which reads as not
+ * judged. An `--operator-park` override always counts: a new verdict would drop its line, and the
+ * operator said to park the plan.
  */
-export function isStampCurrent(body, { to } = {}) {
+export function isStampCurrent(body, { to, rules } = {}) {
   const stamp = readVerdictStamp(body);
+  if (stamp?.override) return true;
   if (stamp?.status !== STATUS_JUDGED || !stamp.fingerprint) return false;
+  if (stamp.instructions !== instructionsFingerprint(judgeInstructions({ rules }))) return false;
   const record = readPlanRecordLeaf(body);
   return stamp.fingerprint === questionsFingerprint(laneQuestions(record, { to }));
 }
@@ -362,7 +410,8 @@ export function isStampCurrent(body, { to } = {}) {
 //   node scripts/coord/operator-lane-judge.mjs backstop [--limit <n>] [--out <dir>]
 //
 // The spec-sweep routine's pass over the operator lanes: every resident of waiting-operator/ or
-// waiting-grill/ whose stamp is missing or `unjudged` is judged now (the same judge, the same
+// waiting-grill/ whose stamp is missing, `unjudged` or made under other instructions is judged
+// now, and one with an `--operator-park` override never is (the same judge, the same
 // prompt — one judge, two callers). For each, the stamped body is written to <out>/<id>.md and
 // the `edit-plan.mjs … --body … --base-sha …` command that applies it is printed, so the write
 // goes through the plan store's owning tool. The JSON report on stdout lists every plan whose
@@ -404,11 +453,16 @@ export async function backstop(argv, { root = process.cwd(), env = process.env }
     }))
     // Approval-gate card parks are filtered BEFORE the limit (review c342e2), so they never use quota.
     .filter(({ plan, record }) => isJudgedPark(record, plan.statusFolder))
-    .filter(({ plan, text }) => !isStampCurrent(text, { to: plan.statusFolder }));
+    .filter(({ plan, text }) => !isStampCurrent(text, { to: plan.statusFolder, rules: cfg.rules }));
   mkdirSync(out, { recursive: true });
   const report = { mode: cfg.mode, residentsUnjudged: residents.length, judged: [] };
   for (const { plan, text, record } of residents.slice(0, limit)) {
-    const verdict = judgePark(record, { to: plan.statusFolder, runner, model: cfg.model });
+    const verdict = judgePark(record, {
+      to: plan.statusFolder,
+      runner,
+      model: cfg.model,
+      rules: cfg.rules,
+    });
     const id = plan.basename.match(/^\d+/)?.[0] ?? plan.key;
     // An unjudged verdict is not written back: the plan stays "never judged" for the next sweep.
     let apply = null;

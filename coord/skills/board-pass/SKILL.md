@@ -115,13 +115,14 @@ per plan, including a one-stub pass. Each Astra helper may delegate read-only re
 eligible non-Astra subagents. The orchestrator owns the locks, reconciliation and writes (plan 7939).
 
 **Operator in-session → ask mid-sweep, never defer the question.** Sweep momentum is not a reason to
-skip spec-pass step 3b: when a plan's front-loadable call needs OPERATOR judgment and the operator is
+skip spec-pass step 3b: when a plan's front-loadable call needs OPERATOR judgment
+([the order](../../../docs/coord/plan-lanes.md#grill-at-spec-time) says which calls do) and the operator is
 present, pause the sweep and ask (one grouped question set per plan, recommended answers attached)
 before stamping or routing — do not silently park it to `waiting-operator/` and do not fold the question
 into the end report. The report's decision digest covers the operator-ABSENT case; it is not a
 substitute for asking someone who is sitting right there. When a stub trips spec-pass's
 **grill-escalation triggers** (step 3b: a refuted operator-observation premise, user-facing claim
-semantics with an unverifiable default, or an explicit "grill me") run the full /grilling interview
+semantics with an unverifiable default, or an explicit "grill me", each as that step bounds it) run the full /grilling interview
 mid-pass — one question at a time, answers folded into the plan body — instead of the one-shot
 grouped set (added 2026-07-16, seventeenth pass: plan 1905's frame reversed at question 3).
 
@@ -278,9 +279,10 @@ value cached in the roster doc, which would drift). Sol members carry 🔶 and c
   deferring costs. Rank by (age × relevance to currently-active work). **First re-triage every row
   against the axis list (plan 4069, operator ruling 2026-09-20):** a row whose `--blocked-by` is a
   technical-design or plan-scope call with no `[axis: product|policy|money|access|data-ruling|hold]`
-  marker is a session decision, not a digest line — a Phase-2 item drafts the `## Session decisions`
-  entry and routes the plan itself (§ 5), it is never presented to the operator. Only axis-carrying rows
-  make the digest. Plans that look superseded or stale get flagged as **close candidates** with a
+  marker is a session decision, not a digest line. So is any question
+  [the order](../../../docs/coord/plan-lanes.md#grill-at-spec-time) gives to the session, whatever it is
+  tagged. A Phase-2 item drafts the `## Session decisions` entry and routes the plan itself (§ 5), and it is
+  never presented to the operator. Only rows the order asks make the digest. Plans that look superseded or stale get flagged as **close candidates** with a
   one-line "not doing this because…" draft — propose, never close unilaterally, UNLESS the premise is
   refuted or the work already shipped elsewhere, in which case the session-owned close above applies and
   the row is reported as a DONE close, not a proposal. (Phase 2 CAN execute an approved `waiting-operator`
@@ -288,12 +290,12 @@ value cached in the roster doc, which would drift). Sol members carry 🔶 and c
 - **Lane-door stamps (plan 6032), both operator lanes.** Read each resident's `## Operator-lane judge` stamp
   (`readVerdictStamp`, `scripts/coord/operator-lane-judge.mjs`) in the waiting-lane audit: a plan whose every
   question was judged `session` is listed as a route-out proposal with the judge's pick; an `--operator-park`
-  override is listed with its reason; a missing or `unjudged` stamp means no independent reader has seen the
-  question yet (the spec-sweep backstop judges those). See `docs/coord/plan-lanes.md` § The lane door.
+  override is listed with its reason; a missing or `unjudged` stamp, or one made under other instructions,
+  means no independent reader has judged the question as things stand (the spec-sweep backstop judges those). See `docs/coord/plan-lanes.md` § The lane door.
 - `waiting-grill/` (plan 2034): **NO moves and NO interview in Phase 1** — the lane belongs to
   `/grill-lane`, and asking a grill question here is exactly the inline-blocking this whole taxonomy
   exists to prevent. Same re-triage as `waiting-operator/` above: a plan whose `## Grill questions`
-  entries are all tech-design/scope forks with no genuine operator axis is a session-decidable plan, not
+  entries are all the session's under the same order is a session-decidable plan, not
   a grill-lane wait — resolve it into `## Session decisions` and route out in Phase 2 rather than
   leaving it for a sitting that has nothing real to ask. Since plan 4069 session decision S1, `##
 Grill questions` is a NUMBERED LIST ONLY — an item that survives re-triage still needs its own `N. `

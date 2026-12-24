@@ -74,6 +74,7 @@ test('stamp-exec-model: strict grammar refuses malformed argv before writes', ()
     [['1000', 'sol', '--reason', 'reason'], 'requires --cloud-exec'],
     [['1000', 'sol', '--blocked-by', 'plan 1'], 'requires --move'],
     [['1000', 'sol', '--unblock', 'manual'], 'requires --move'],
+    [['1000', 'sol', '--why-yours', 'a legal risk'], 'requires --move'],
     [['1000', 'sol', '--spec-review', 'sha', '--provenance', 'model/typo'], 'invalid --provenance'],
     [['1000', 'sol', '--spec-review'], 'missing its value'],
     [['1000', 'sol', '--cloud-exec', '--dry'], 'flag-shaped'],
@@ -98,7 +99,11 @@ test('stamp-exec-model: strict grammar refuses malformed argv before writes', ()
 });
 
 // --- plan 5896: the plan tools tell the truth -----------------------------------------------
-import { rmSync as rmFixtureFile } from 'node:fs';
+import {
+  readFileSync as readFixtureFile,
+  rmSync as rmFixtureFile,
+  writeFileSync as writeFixtureFile,
+} from 'node:fs';
 import { join as joinFixture } from 'node:path';
 import {
   stubProseBody,
@@ -141,6 +146,45 @@ test('stamp-exec-model: a stub in waiting-operator/ is spec-stamped and moved to
     assert.match(after, /^stage: specced$/m);
     assert.match(after, /^\*\*Status:\*\* 📋 READY/m);
     assert.doesNotMatch(after, /STUB/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+// plan 8627: the combined form writes the three lines a park for the operator needs.
+test('8627: the combined --move into waiting-operator/ takes the three --why flags', () => {
+  const repo = withVetappMutationBanner(makeIsolatedRepo({ body: DEFAULT_BODY }));
+  try {
+    const configPath = joinFixture(repo.dir, 'coord.config.json');
+    const config = JSON.parse(readFixtureFile(configPath, 'utf8'));
+    writeFixtureFile(configPath, JSON.stringify({ ...config, requireWhySection: true }));
+    repo.g('commit', '-aqm', 'plan 8627 test fixture: requireWhySection');
+    repo.g('push', '-q', 'origin', 'master');
+    const park = (...why) =>
+      runTool(
+        repo.dir,
+        [
+          ...['1000', 'claude', '--move', 'waiting-operator'],
+          ...['--blocked-by', '[axis: policy] which one'],
+          ...['--unblock', 'decision', ...why],
+        ],
+        repo.toolPath('stamp-exec-model.mjs'),
+      );
+    const without = park();
+    assert.notEqual(without.code, 0, without.stdout);
+    assert.match(without.stderr, /Why it is yours[\s\S]*--why-yours/);
+    const partial = park('--why-yours', 'a legal risk');
+    assert.equal(partial.code, 2, partial.stderr);
+    assert.match(partial.stderr, /all three or none/);
+    const ok = park(
+      ...['--why-yours', 'a legal risk', '--why-you-do', 'say yes', '--why-then', 'it is built'],
+    );
+    assert.equal(ok.code, 0, ok.stderr);
+    repo.g('fetch', '-q', 'origin', 'master');
+    assert.match(
+      repo.g('show', 'origin/master:docs/superpowers/plans/waiting-operator/1000-Other-foo.md'),
+      /## Why this waits for you\n\n\*\*Why it is yours:\*\* a legal risk/,
+    );
   } finally {
     repo.cleanup();
   }

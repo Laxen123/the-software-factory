@@ -31,7 +31,7 @@ import { fileURLToPath } from 'node:url';
 import { currentPlanIo, planDirEntries, readPlanText } from './plan-reader-io.mjs';
 import { isCalendarDate } from './exec-model-default-lib.mjs';
 import { walkPlanStatusDir, readCloudExecStamp } from './build-index-lib.mjs';
-import { readWaitingDate } from './plan-body-state.mjs';
+import { readWaitingDate, WHY_LINES } from './plan-body-state.mjs';
 import { readPlanRecord } from './plan-record.mjs';
 import { promotionSpendHold } from './plan-cost-banner.mjs';
 import { routeReleasedPlan } from './promotion-route.mjs';
@@ -161,6 +161,8 @@ export function routeRow(row, body, { repoRoot = REPO_ROOT, warn = () => {} } = 
         `${route.gateText} (date reached ${row.date})`,
         '--unblock',
         route.unblock,
+        // plan 8627: the lane gate asks for the three lines.
+        ...WHY_LINES.flatMap((line) => [`--${line.flag}`, route.why[line.key]]),
       ],
       reason: route.gateText,
     };
