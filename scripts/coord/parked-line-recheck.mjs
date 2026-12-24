@@ -11,14 +11,23 @@
 // It also owns the fold (computeFoldTargets): a repeat needs the same summary and a precise
 // location match to a single earlier standing line of the same subject.
 //
+// THE MONTHLY CHECK (plan 8664, `--all`, recheckAllLines) goes over every review line of the ledger:
+// a free git step picks the lines whose named code line itself changed, the reader gets at most
+// `--max-reads` of them, and a line that stays gets a mark, so it is read again only when its code
+// changes.
+//
 // NEVER A STOP. recheckParkedLines never throws; every failure is one line in `errors` and the
 // ledger stays as it was. It is called at a review round end and as a best-effort land close-out
 // extra; neither can fail because of it.
 //
 // Kit module: generic words only, imports `scripts/coord/**` and `node:` built-ins.
 
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { availableParallelism } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { gitExec } from './child-env.mjs';
+import { readBlobsBatched } from './batch-paths.mjs';
+import { GIT_MAXBUFFER, gitExec, gitRepoIsolatedEnv } from './child-env.mjs';
 import { commitAvailable, publishToMaster, resolveMain } from './coord-git.mjs';
 import { runNoToolClaudeSync } from './headless-claude.mjs';
 import { parseLedger } from './infra-debt-report.mjs';
@@ -50,12 +59,55 @@ export const STEP_BUDGET_MS = 90_000;
 // A quote shorter than this proves nothing (a lone brace is in every file).
 const MIN_QUOTE_CHARS = 8;
 
+// The monthly check (plan 8664). One run reads at most this many lines: the operator asked for a
+// narrow check (2026-12-24, that plan's S3). `--max-reads` overrides it.
+export const DEFAULT_MAX_READS = 200;
+// No new read starts this long after the call began: the ten-minute limit of one command here, less
+// one read already started (READ_TIMEOUT_MS) and 60 seconds for the publish (plan 8664).
+export const ALL_BUDGET_MS = 480_000;
+// The mark's fingerprint covers the named line and this many lines either side. Source: plan 8664
+// § Measured, 2026-12-24: for 32 of 35 lines dropped on 2026-12-23 and 2026-12-24 something had
+// changed within three lines of the named one.
+export const MARK_LINES = 3;
+// One cite check holds this many slugs. They go on the command line, and all of them at once would not
+// fit on Windows, which stops at 32,767 characters; the longest slug is 160. Source: plan 8664 § Execution
+// notes, Reading, measured 2026-12-24: 1.4 seconds for 50 slugs, 46 for all 1,850.
+const CITE_CHUNK = 50;
+// This many failed reads in a row end the call: a failed login must not cost a run (plan 8664 A4).
+const MAX_FAILED_IN_A_ROW = 3;
+
 // ── pure helpers ─────────────────────────────────────────────────────────────────────────────
 
 const LINE_RX = /^- (\d{4}-\d{2}-\d{2}) \[[^\]]+\] `([^`]+)` — `([^`]+?):(\d+|\?)`:/;
 const ORIGIN_RX = /Origin: plan (\S+) round-(\d+) finding `([^`]+)`/;
 const SUMMARY_RX =
   /^ ([^`]+) \([^;`]+; kind [^)`]+\)\. Fix-now failed on clause \(b\): parked at review round end /;
+
+// The exact shape of a cause tag, as `infra-debt-report.mjs` reads it (its own pattern is private).
+const CAUSE_TAG_RX =
+  /\bCause: `[a-z0-9]+(?:-[a-z0-9]+)*` \((?:still true|partly|fixed|cannot tell|no effect)\)/;
+const MARK_RX =
+  / ?Re-read \d{4}-\d{2}-\d{2}, code `([0-9a-f]{12})`: (?:still there|cannot tell)\./g;
+
+/** The fingerprint in a ledger line's mark, or null. */
+export const markOf = (raw) => [...raw.matchAll(MARK_RX)].at(-1)?.[1] ?? null;
+
+/** The line without its mark. */
+export const stripMark = (raw) => raw.replace(MARK_RX, '');
+
+/** The line with one mark at its end; an earlier mark is replaced. */
+export const withMark = (raw, { date, code, verdict }) =>
+  `${stripMark(raw)} Re-read ${date}, code \`${code}\`: ${verdict}.`;
+
+/** Twelve characters that stand for the code at `line`, MARK_LINES either side included. */
+export function codeFingerprint(text, line) {
+  const code = text
+    .split('\n')
+    .slice(Math.max(0, line - 1 - MARK_LINES), line + MARK_LINES)
+    .map((row) => row.trim())
+    .join('\n');
+  return createHash('sha256').update(code).digest('hex').slice(0, 12);
+}
 
 export const normalizeReviewLedgerText = (value) =>
   String(value ?? '')
@@ -231,7 +283,8 @@ export const READER_SYSTEM_PROMPT =
 
 /** The user prompt for one read; `then`/`now` are `{ rev, path, text, from, to }`. */
 export function buildReaderPrompt(line, then, now, { moved = false, renamedFrom = null } = {}) {
-  const parts = [`Finding (ledger line):\n${line.raw}`, ''];
+  // An earlier check's mark would steer the reader (plan 8664).
+  const parts = [`Finding (ledger line):\n${stripMark(line.raw)}`, ''];
   parts.push(
     `Code then (${then.path} at ${then.rev.slice(0, 12)}, lines ${then.from}-${then.to}):`,
     then.text,
@@ -250,6 +303,23 @@ export function buildReaderPrompt(line, then, now, { moved = false, renamedFrom 
 // ── git and model seams (defaults) ───────────────────────────────────────────────────────────
 
 const gitText = (mainDir, args) => String(gitExec(mainDir, args));
+
+// One stored review record as `{ round, tip, fixedKeys }`, or null when it is not JSON.
+function reviewVersionOf(text) {
+  let rec;
+  try {
+    rec = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return {
+    round: rec.round ?? null,
+    tip: rec.tip ?? null,
+    fixedKeys: (rec.findings ?? [])
+      .filter((f) => f?.disposition?.type === 'fixed')
+      .map((f) => f.key),
+  };
+}
 
 function defaultSeams(mainDir) {
   const revExists = new Map(); // asked several times per line, and in a partial clone each is a fetch
@@ -292,19 +362,14 @@ function defaultSeams(mainDir) {
         .filter(Boolean);
       const versions = [];
       for (const commit of commits) {
-        let rec;
+        let text;
         try {
-          rec = JSON.parse(gitText(mainDir, ['show', `${commit}:${path}`]));
+          text = gitText(mainDir, ['show', `${commit}:${path}`]);
         } catch {
           continue;
         }
-        versions.push({
-          round: rec.round ?? null,
-          tip: rec.tip ?? null,
-          fixedKeys: (rec.findings ?? [])
-            .filter((f) => f?.disposition?.type === 'fixed')
-            .map((f) => f.key),
-        });
+        const version = reviewVersionOf(text);
+        if (version) versions.push(version);
       }
       return versions;
     },
@@ -526,6 +591,41 @@ export function computeFoldTargets({
   return targets;
 }
 
+// One read of one line: the code then and now, the prompt, the reader and the quote check. Shared by
+// the step and the monthly check. Null when the code cannot be shown.
+function readOneLine(seams, { line, anchor, at, where, now }) {
+  const thenText = seams.showFn(anchor, line.file);
+  const nowText = seams.showFn(at, where.path);
+  if (thenText === null || nowText === null) return null;
+  const then = { rev: anchor, path: line.file, text: '', ...excerptOf(thenText, line.line) };
+  const nowEx = {
+    rev: at,
+    path: where.path,
+    ...excerptOf(nowText, where.status === 'unchanged' ? line.line : (where.mapped ?? null)),
+  };
+  const prompt = buildReaderPrompt(line, then, nowEx, {
+    moved: where.exact === false,
+    renamedFrom: where.renamedFrom ?? null,
+  });
+  const t0 = now();
+  const reply = seams.readerFn(prompt);
+  const answer = reply?.ok ? parseReaderAnswer(reply.text) : { verdict: 'CANNOT_TELL', quote: '' };
+  let verdict = answer.verdict;
+  if (verdict === 'FIXED' && !quoteFound(answer.quote, nowEx.text, thenText))
+    verdict = 'CANNOT_TELL';
+  const record = {
+    slug: line.slug,
+    round: line.round,
+    file: line.file,
+    line: line.line,
+    verdict,
+    quote: answer.quote,
+    ms: now() - t0,
+    costUsd: Number(reply?.costUsd) || 0,
+  };
+  return { reply, nowText, record };
+}
+
 // ── the step ─────────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -626,44 +726,18 @@ export function recheckParkedLines(
         result.left.push({ slug: line.slug, reason: 'not-reached' });
         continue;
       }
-      const thenText = seams.showFn(anchor, line.file);
-      const nowText = seams.showFn(at, where.path);
-      if (thenText === null || nowText === null) {
+      const got = readOneLine(seams, { line, anchor, at, where, now });
+      if (!got) {
         result.left.push({ slug: line.slug, reason: 'code-missing' });
         continue;
       }
-      const then = { rev: anchor, path: line.file, text: '', ...excerptOf(thenText, line.line) };
-      const nowEx = {
-        rev: at,
-        path: where.path,
-        ...excerptOf(nowText, where.status === 'unchanged' ? line.line : (where.mapped ?? null)),
-      };
-      const prompt = buildReaderPrompt(line, then, nowEx, {
-        moved: where.exact === false,
-        renamedFrom: where.renamedFrom ?? null,
-      });
-      const t0 = now();
-      const reply = seams.readerFn(prompt);
+      const { reply, record } = got;
+      const { verdict } = record;
       result.read++;
-      result.costUsd += Number(reply?.costUsd) || 0;
-      const answer = reply?.ok
-        ? parseReaderAnswer(reply.text)
-        : { verdict: 'CANNOT_TELL', quote: '' };
+      result.costUsd += record.costUsd;
       if (!reply?.ok) fail(`read of ${line.slug}`, reply?.error ?? 'no reply');
-      let verdict = answer.verdict;
-      if (verdict === 'FIXED' && !quoteFound(answer.quote, nowEx.text, thenText))
-        verdict = 'CANNOT_TELL';
-      result.reads.push({
-        slug: line.slug,
-        round: line.round,
-        file: line.file,
-        line: line.line,
-        verdict,
-        quote: answer.quote,
-        ms: now() - t0,
-        costUsd: Number(reply?.costUsd) || 0,
-      });
-      if (verdict === 'FIXED') verdicts.push({ line, quote: answer.quote.trim() });
+      result.reads.push(record);
+      if (verdict === 'FIXED') verdicts.push({ line, quote: record.quote.trim() });
       else result.left.push({ slug: line.slug, reason: verdict.toLowerCase() });
     }
 
@@ -732,10 +806,526 @@ function finish(result, subject, log, error) {
   return result;
 }
 
+// ── the monthly check over every review line (plan 8664) ─────────────────────────────────────
+
+const LEFT_ALONE = [
+  ['plan-pointer', 'left alone: carries a `Plan:` pointer'],
+  ['cause-tag', 'left alone: carries a `Cause:` tag'],
+  ['folded-repeat', 'left alone: carries a `Seen again` fold'],
+  ['plan-not-landed', 'left alone: no record that its plan has landed (a batch has none)'],
+  ['commit-not-here', 'left alone: the commit it was written at is not on this box'],
+  ['no-line-number', 'left alone: names no line number'],
+  ['file-gone', 'left alone: the named file is gone or was renamed'],
+  ['unchanged', 'left alone: the named code line did not change'],
+  ['read-before', 'left alone: read before, and its code is the same since'],
+];
+const JUDGED = [
+  ['cited', 'left alone: an open plan or a doc cites it'],
+  ['fixed', 'no longer true'],
+  ['still-there', 'still true'],
+  ['cannot-tell', 'the reader cannot tell'],
+  ['read-failed', 'the read failed'],
+  ['code-missing', 'its code could not be shown'],
+  ['git-error', 'git could not compare its code'],
+  ['edited-meanwhile', 'edited by someone during the run, left as it is'],
+  ['publish-failed', 'judged, but the ledger could not be published'],
+];
+
+// One git read per argument list, a few at a time; each answer is the text or the Error. The picking
+// step needs some three thousand. Four at a time is the measured case: 145 seconds one after another,
+// 56 with four, on a box with four cores (2026-12-24, plan 8664 § Results, B2).
+async function gitMany(mainDir, argLists) {
+  const answers = [];
+  let next = 0;
+  const one = (args) =>
+    new Promise((done) => {
+      const env = gitRepoIsolatedEnv();
+      // coord-git-repo-selector-waiver: env is gitRepoIsolatedEnv(), already isolated.
+      execFile(
+        'git',
+        ['-C', mainDir, ...args],
+        { encoding: 'utf8', env, maxBuffer: GIT_MAXBUFFER, windowsHide: true },
+        (e, stdout) => done(e ?? stdout),
+      );
+    });
+  const worker = async () => {
+    while (next < argLists.length) {
+      const i = next++;
+      answers[i] = await one(argLists[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, availableParallelism()) }, worker));
+  return answers;
+}
+
+// Git reads for the whole ledger at once. A cloud box is a partial clone: git fetches every blob it
+// lacks one by one, about 0.4 seconds each (measured 2026-12-24, plan 8664), and a run needs
+// thousands. So nothing here asks git for a blob before `localId` says it is on the box, and the
+// blobs that are not come in one fetch. A missing COMMIT is never fetched.
+function bulkSeams(mainDir) {
+  let index = null; // every local object id, sorted, one per fixed-width row
+  const fetched = new Set();
+  const objects = () => {
+    if (!index) {
+      const args = ['cat-file', '--batch-all-objects', '--batch-check=%(objectname)'];
+      const rows = Buffer.from(gitText(mainDir, args), 'latin1');
+      index = { rows, width: rows.indexOf(10) + 1 };
+    }
+    return index;
+  };
+  /** The one local object `prefix` names, in full, or null. */
+  const localId = (prefix) => {
+    const { rows, width } = objects();
+    if (!width) return null;
+    const at = (i) => rows.toString('latin1', i * width, (i + 1) * width - 1);
+    const count = rows.length / width;
+    let lo = 0;
+    let hi = count;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (at(mid) < prefix) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo >= count || !at(lo).startsWith(prefix)) return null;
+    return lo + 1 < count && at(lo + 1).startsWith(prefix) ? null : at(lo);
+  };
+  const ensureBlobs = (ids) => {
+    const missing = [...new Set(ids)].filter((id) => !fetched.has(id) && !localId(id));
+    if (!missing.length) return;
+    gitExec(
+      mainDir,
+      [
+        '-c',
+        'fetch.negotiationAlgorithm=noop',
+        'fetch',
+        '--quiet',
+        '--no-filter',
+        '--no-tags',
+        '--no-write-fetch-head',
+        '--recurse-submodules=no',
+        '--stdin',
+        'origin',
+      ],
+      { input: `${missing.join('\n')}\n`, stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    for (const id of missing) fetched.add(id);
+  };
+  /** Each blob's text, by id, through one `cat-file --batch`. */
+  const readBlobs = (ids) => {
+    const wanted = [...new Set(ids)];
+    const out = new Map();
+    if (!wanted.length) return out;
+    ensureBlobs(wanted);
+    readBlobsBatched(mainDir, wanted).forEach((text, i) => {
+      if (text === null) throw new Error(`git could not read ${wanted[i]}`);
+      out.set(wanted[i], text);
+    });
+    return out;
+  };
+  /** Map of path to blob id under `paths` (the whole tree when none is given). */
+  const treeOf = (rev, ...paths) => {
+    const map = new Map();
+    const text = gitText(mainDir, ['ls-tree', '-r', '-z', '--full-tree', rev, '--', ...paths]);
+    for (const row of text.split('\0').filter(Boolean)) {
+      const tab = row.indexOf('\t');
+      const [, type, id] = row.slice(0, tab).split(' ');
+      if (type === 'blob') map.set(row.slice(tab + 1), id);
+    }
+    return map;
+  };
+  return {
+    resolveAtFn: () => gitText(mainDir, ['rev-parse', '--verify', 'origin/master^{commit}']).trim(),
+    /** Map of each commit name, short or full, to its full id, or null when it is not on the box. */
+    commitsFn: (revs) => new Map([...new Set(revs)].map((rev) => [rev, localId(rev)])),
+    /** The subjects whose plan record says archived with a merge. */
+    landedFn(subjects) {
+      const tree = treeOf(PLANS_TRACKING, 'records/');
+      ensureBlobs(tree.values()); // the cite check searches the whole tree
+      const idOf = new Map();
+      for (const subject of subjects) {
+        const id = tree.get(`records/${subject}.json`);
+        if (id) idOf.set(subject, id);
+      }
+      const texts = readBlobs(idOf.values());
+      const landed = new Set();
+      for (const [subject, id] of idOf) {
+        const rec = JSON.parse(texts.get(id));
+        if (rec.statusFolder === 'archive' && rec.metadata?.mergedSha) landed.add(subject);
+      }
+      return landed;
+    },
+    /** `readHistoryFn` for many subjects in one pass: Map of subject to versions, newest first. */
+    historiesFn(subjects) {
+      const wanted = new Set(subjects);
+      const rows = [];
+      const history = gitText(mainDir, [
+        'log',
+        '--raw',
+        '--no-abbrev',
+        '--no-renames',
+        '--format=',
+        REVIEWS_TRACKING,
+        '--',
+        'records/*/review.json',
+      ]);
+      const ROW_RX = /^:\d+ \d+ [0-9a-f]+ ([0-9a-f]+) [AMT]\trecords\/([^/\n]+)\/review\.json$/gm;
+      for (const m of history.matchAll(ROW_RX))
+        if (wanted.has(m[2])) rows.push({ id: m[1], subject: m[2] });
+      const versions = new Map();
+      for (const [id, text] of readBlobs(rows.map((r) => r.id)))
+        versions.set(id, reviewVersionOf(text));
+      const out = new Map();
+      for (const { id, subject } of rows) {
+        if (!versions.get(id)) continue;
+        if (!out.has(subject)) out.set(subject, []);
+        out.get(subject).push(versions.get(id));
+      }
+      return out;
+    },
+    /**
+     * What happened to each named file between its starting commit and `at`. `filesByAnchor` maps a
+     * commit to its files; the answer maps `commit\0file` to `'gone'`, a hunk list or an Error.
+     */
+    async changesFn(filesByAnchor, at) {
+      const nowTree = treeOf(at);
+      const out = new Map();
+      const put = (anchor, files, value) => {
+        for (const f of files) out.set(`${anchor}\0${f}`, value);
+      };
+      const asked = [];
+      for (const [anchor, files] of filesByAnchor) {
+        const here = files.filter((f) => nowTree.has(f));
+        put(anchor, files, 'gone');
+        put(anchor, here, []);
+        if (here.length) asked.push([anchor, here]);
+      }
+      const lists = await gitMany(
+        mainDir,
+        asked.map(([anchor, files]) => [
+          '--literal-pathspecs',
+          'diff-tree',
+          '-r',
+          '-z',
+          '--no-renames',
+          anchor,
+          at,
+          '--',
+          ...files,
+        ]),
+      );
+      const changed = [];
+      const blobs = [];
+      asked.forEach(([anchor, files], n) => {
+        if (lists[n] instanceof Error) return put(anchor, files, lists[n]);
+        const fields = lists[n].split('\0');
+        const touched = [];
+        for (let i = 0; i + 1 < fields.length; i += 2) {
+          const [, , oldId, newId, status] = fields[i].split(' ');
+          if (status === 'A' || !files.includes(fields[i + 1])) continue;
+          blobs.push(oldId, newId);
+          touched.push(fields[i + 1]);
+        }
+        if (touched.length) changed.push([anchor, touched]);
+      });
+      ensureBlobs(blobs);
+      const diffs = await gitMany(
+        mainDir,
+        changed.map(([anchor, files]) => [
+          '-c',
+          'core.quotePath=false',
+          '--literal-pathspecs',
+          'diff',
+          '-U0',
+          '--no-renames',
+          '--no-relative',
+          '--text',
+          '--no-ext-diff',
+          '--no-textconv',
+          '--no-color',
+          '--src-prefix=a/',
+          '--dst-prefix=b/',
+          anchor,
+          at,
+          '--',
+          ...files,
+        ]),
+      );
+      changed.forEach(([anchor, files], n) => {
+        if (diffs[n] instanceof Error) return put(anchor, files, diffs[n]);
+        const sections = diffs[n].split(/^diff --git /m);
+        const byHead = new Map(sections.map((s) => [s.slice(0, s.indexOf('\n')), s]));
+        for (const f of files) {
+          const section = byHead.get(`a/${f} b/${f}`);
+          put(anchor, [f], section ? parseHunks(section) : new Error(`no diff of ${f}`));
+        }
+      });
+      return out;
+    },
+  };
+}
+
+/**
+ * The free selecting step, no model: every standing review line gets one outcome (`reason`). A line
+ * worth a read gets none, but its starting commit and its place in the code now.
+ */
+async function selectLines(ledgerText, at, seams, note) {
+  const lines = parseLedger(ledgerText)
+    .entries.filter((e) => !e.terminal)
+    .map((e) => parseParkedLine(e.raw))
+    .filter(Boolean)
+    .map((line) => ({ line, reason: null }));
+  const open = () => lines.filter((l) => !l.reason);
+  const openSubjects = () => [...new Set(open().map((l) => l.line.subject))];
+  for (const l of lines) {
+    if (l.line.hasPlanPointer) l.reason = 'plan-pointer';
+    else if (CAUSE_TAG_RX.test(l.line.raw)) l.reason = 'cause-tag';
+    else if (l.line.folded) l.reason = 'folded-repeat';
+  }
+  const landed = seams.landedFn(openSubjects());
+  for (const l of open()) if (!landed.has(l.line.subject)) l.reason = 'plan-not-landed';
+
+  const histories = seams.historiesFn(openSubjects());
+  const historyOf = (line) => histories.get(line.subject) ?? [];
+  const commits = seams.commitsFn(
+    open()
+      .flatMap(({ line }) => [line.reviewedAt, ...historyOf(line).map((v) => v.tip)])
+      .filter(Boolean),
+  );
+  const revExistsFn = (rev) => Boolean(commits.get(rev));
+  const filesByAnchor = new Map();
+  for (const l of open()) {
+    l.anchor = commits.get(anchorTipOf(l.line, historyOf(l.line), { revExistsFn })) ?? null;
+    if (!l.anchor) l.reason = 'commit-not-here';
+    else if (!l.line.line) l.reason = 'no-line-number';
+    else filesByAnchor.set(l.anchor, [...(filesByAnchor.get(l.anchor) ?? []), l.line.file]);
+  }
+  for (const [anchor, files] of filesByAnchor) filesByAnchor.set(anchor, [...new Set(files)]);
+  const changes = await seams.changesFn(filesByAnchor, at);
+  for (const l of open()) {
+    const change = changes.get(`${l.anchor}\0${l.line.file}`);
+    if (change === 'gone') l.reason = 'file-gone';
+    else if (!Array.isArray(change)) {
+      l.reason = 'git-error';
+      note(`git test of ${l.line.slug}`, change);
+    } else {
+      // Only a hunk that changed or removed the named line itself counts (plan 8664 S7).
+      const { line: mapped, exact } = mapLine(change, l.line.line);
+      if (exact) l.reason = 'unchanged';
+      else l.where = { status: 'changed', path: l.line.file, mapped, exact };
+    }
+  }
+  for (const l of open()) {
+    const mark = markOf(l.line.raw);
+    const nowText = mark && seams.showFn(at, l.line.file);
+    if (nowText && codeFingerprint(nowText, l.where.mapped) === mark) l.reason = 'read-before';
+  }
+  for (const l of open())
+    l.markedFixed = historyOf(l.line).some((v) => v.fixedKeys.includes(l.line.key));
+  return lines;
+}
+
+/** The lines a later review record marked fixed and the others in turn, each oldest first. */
+function inReadingOrder(candidates) {
+  const key = ({ line }) => `${line.date} ${line.slug}`;
+  const sorted = [...candidates].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+  const sure = sorted.filter((c) => c.markedFixed);
+  const others = sorted.filter((c) => !c.markedFixed);
+  const out = [];
+  for (let i = 0; i < Math.max(sure.length, others.length); i++)
+    out.push(...sure.slice(i, i + 1), ...others.slice(i, i + 1));
+  return out;
+}
+
+/**
+ * The monthly check: a standing review line of a landed plan is worth a read when its named code
+ * line was changed or removed; at most `maxReads` are read. A line the reader proves fixed is taken
+ * out, any other line it read gets a mark. One publish, after all reads. Never throws. Returns
+ * `{ ok, read, counts, waiting, deleted, marked, errors, costUsd, reads }`.
+ */
+export async function recheckAllLines({
+  at = null,
+  maxReads = DEFAULT_MAX_READS,
+  dry = false,
+  mainDir = null,
+  budgetMs = ALL_BUDGET_MS,
+  now = Date.now,
+  today = new Date().toISOString().slice(0, 10),
+  log = console.log,
+  error = console.error,
+  ...overrides
+} = {}) {
+  const result = {
+    ok: true,
+    read: 0,
+    counts: {},
+    waiting: 0,
+    deleted: [],
+    marked: [],
+    errors: [],
+    costUsd: 0,
+    reads: [],
+  };
+  const note = (what, e) => {
+    const msg = `${what}: ${String(e?.message ?? e).split('\n')[0]}`;
+    result.errors.push(msg);
+    error(`debt ledger check: ${msg}`);
+  };
+  const fail = (what, e) => {
+    result.ok = false;
+    note(what, e);
+  };
+  const started = now();
+  const outOfTime = () => now() - started >= budgetMs;
+  let lines;
+  let seams;
+  try {
+    const dir = mainDir ?? resolveMain();
+    seams = { ...defaultSeams(dir), ...bulkSeams(dir), ...overrides };
+    // Many lines name one file: its code now is read once.
+    const { showFn } = seams;
+    const nowTexts = new Map();
+    seams.showFn = (rev, path) => {
+      if (rev !== at) return showFn(rev, path);
+      if (!nowTexts.has(path)) nowTexts.set(path, showFn(rev, path));
+      return nowTexts.get(path);
+    };
+    seams.fetchFn();
+    at ??= seams.resolveAtFn();
+    lines = await selectLines(seams.readLedgerFn(), at, seams, note);
+  } catch (e) {
+    fail('picking the lines', e);
+    return result;
+  }
+
+  const queue = inReadingOrder(lines.filter((l) => !l.reason));
+  try {
+    let failedInARow = 0;
+    let cited = new Set();
+    for (let i = 0; i < queue.length && result.read < maxReads && !outOfTime(); i++) {
+      if (i % CITE_CHUNK === 0) {
+        cited = seams.citeFn(queue.slice(i, i + CITE_CHUNK).map((l) => l.line.slug));
+        if (outOfTime()) break;
+      }
+      const l = queue[i];
+      if (cited.has(l.line.slug)) {
+        l.reason = 'cited';
+        continue;
+      }
+      const got = readOneLine(seams, { ...l, at, now });
+      if (!got) {
+        l.reason = 'code-missing';
+        continue;
+      }
+      const { record } = got;
+      result.read++;
+      result.costUsd += record.costUsd;
+      result.reads.push(record);
+      if (!got.reply?.ok) {
+        l.reason = 'read-failed';
+        note(`read of ${record.slug}`, got.reply?.error ?? 'no reply');
+        if (++failedInARow < MAX_FAILED_IN_A_ROW) continue;
+        fail('stopped', `${MAX_FAILED_IN_A_ROW} reads failed in a row`);
+        break;
+      }
+      failedInARow = 0;
+      l.reason = { FIXED: 'fixed', STILL_THERE: 'still-there' }[record.verdict] ?? 'cannot-tell';
+      l.quote = record.quote.trim();
+      l.code = codeFingerprint(got.nowText, l.where.mapped);
+      log(
+        `read ${record.slug} (${record.file}:${record.line} at ${l.anchor.slice(0, 12)}) -> ` +
+          `${l.reason}${l.reason === 'fixed' ? `: ${l.quote}` : ''}`,
+      );
+    }
+  } catch (e) {
+    fail('reading', e); // what was read before still gets published
+  }
+
+  const judged = lines.filter((l) => l.code);
+  if (judged.length && !dry) publishJudged(judged, { seams, today, fail });
+  for (const l of judged) {
+    if (l.reason === 'fixed') result.deleted.push(l.line.slug);
+    else if (!dry && VERDICT_WORDS[l.reason]) result.marked.push(l.line.slug);
+  }
+  for (const l of lines) {
+    if (l.reason) result.counts[l.reason] = (result.counts[l.reason] ?? 0) + 1;
+    else result.waiting++;
+  }
+  printCheck(result, { total: lines.length, maxReads, dry, log });
+  return result;
+}
+
+const VERDICT_WORDS = { 'still-there': 'still there', 'cannot-tell': 'cannot tell' };
+
+// One write: the proven lines out, a mark on the others. `mutate` runs again on a lost race, so it
+// works from the exact text each line had when it was judged; a line edited since stays as it is.
+function publishJudged(judged, { seams, today, fail }) {
+  const fixed = judged.filter((l) => l.reason === 'fixed');
+  const replacement = new Map(
+    judged.map((l) => [
+      l.line.raw,
+      l.reason === 'fixed'
+        ? null
+        : withMark(l.line.raw, { date: today, code: l.code, verdict: VERDICT_WORDS[l.reason] }),
+    ]),
+  );
+  let present = new Set();
+  try {
+    const published = seams.publishFn({
+      mutate(reader) {
+        const rows = reader.read(LEDGER_PATH).split('\n');
+        present = new Set(rows.filter((row) => replacement.has(row)));
+        if (!present.size) return {};
+        const next = rows.map((row) => (replacement.has(row) ? replacement.get(row) : row));
+        return { [LEDGER_PATH]: next.filter((row) => row !== null).join('\n') };
+      },
+      message:
+        `docs(infra-debt): monthly check read ${judged.length} review line(s), ${fixed.length} no longer true\n\n` +
+        fixed
+          .map(
+            (l) => `- ${l.line.slug} (plan ${l.line.subject}, finding ${l.line.key}): ${l.quote}`,
+          )
+          .join('\n'),
+      tool: 'parked-line-recheck',
+    });
+    if (published && published.ok === false)
+      throw new Error(`ledger publish failed: ${JSON.stringify(published)}`);
+    for (const l of judged) if (!present.has(l.line.raw)) l.reason = 'edited-meanwhile';
+  } catch (e) {
+    fail('publishing the ledger', e);
+    for (const l of judged) l.reason = 'publish-failed';
+  }
+}
+
+function printCheck({ counts, read, waiting, costUsd }, { total, maxReads, dry, log }) {
+  const n = (reason) => counts[reason] ?? 0;
+  const row = (count, words) => log(`  ${String(count).padStart(5)}  ${words}`);
+  log(`Review lines that stand in the debt ledger: ${total}`);
+  for (const [reason, words] of LEFT_ALONE) row(n(reason), words);
+  for (const [reason, words] of JUDGED) if (n(reason)) row(n(reason), words);
+  row(waiting, 'worth a read, waiting');
+  log(
+    `Read ${read} line(s): ${n('fixed')} ${dry ? 'would be ' : ''}taken out, ` +
+      `${n('still-there')} still true, ${n('cannot-tell')} cannot tell. ` +
+      `${waiting} wait for a read. The reads cost $${costUsd.toFixed(2)}.`,
+  );
+  const rest = maxReads - read;
+  if (!waiting) log('Nothing is left to read.');
+  else if (rest > 0)
+    log(
+      `For the rest, run: node scripts/coord/parked-line-recheck.mjs --all --max-reads ${rest}` +
+        (dry ? ' --dry (a dry run leaves no mark, so it starts over)' : ''),
+    );
+  else
+    log(
+      `Nothing is left of the ${maxReads} read(s) of this run; the waiting lines are for a later one.`,
+    );
+}
+
 // ── CLI ──────────────────────────────────────────────────────────────────────────────────────
 
 const USAGE =
-  'usage: node scripts/coord/parked-line-recheck.mjs <slug-or-subject> [--at <sha>] [--before-round <R>] [--dry] [--repo <path>]';
+  'usage: node scripts/coord/parked-line-recheck.mjs <slug-or-subject> [--at <sha>] [--before-round <R>] [--dry] [--repo <path>]\n' +
+  '       node scripts/coord/parked-line-recheck.mjs --all [--max-reads <N>] [--dry] [--repo <path>]';
 
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const log = deps.log ?? console.log;
@@ -745,10 +1335,13 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   let beforeRound = null;
   let repo = null;
   let dry = false;
+  let all = false;
+  let maxReads = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry') dry = true;
-    else if (a === '--at' || a === '--before-round' || a === '--repo') {
+    else if (a === '--all') all = true;
+    else if (['--at', '--before-round', '--repo', '--max-reads'].includes(a)) {
       const v = argv[++i];
       if (!v || v.startsWith('--')) {
         error(USAGE);
@@ -756,12 +1349,29 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       }
       if (a === '--at') at = v;
       else if (a === '--repo') repo = v;
+      else if (a === '--max-reads') maxReads = v;
       else beforeRound = Number(v);
     } else if (!a.startsWith('--') && !subject) subject = a;
     else {
       error(USAGE);
       return 2;
     }
+  }
+  if (all || maxReads !== null) {
+    maxReads ??= String(DEFAULT_MAX_READS);
+    if (!all || subject || at || beforeRound !== null || !/^\d+$/.test(maxReads)) {
+      error(USAGE);
+      return 2;
+    }
+    const result = await recheckAllLines({
+      maxReads: Number(maxReads),
+      dry,
+      mainDir: repo ?? resolveMain(),
+      log,
+      error,
+      ...(deps.seams ?? {}),
+    });
+    return result.ok ? 0 : 1;
   }
   const id = reviewSubjectId(subject);
   if (!id || (beforeRound !== null && !Number.isInteger(beforeRound))) {

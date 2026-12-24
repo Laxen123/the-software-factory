@@ -18,6 +18,7 @@ import {
   parseParkedLine,
   parseReaderAnswer,
   quoteFound,
+  recheckAllLines,
   recheckParkedLines,
 } from './parked-line-recheck.mjs';
 
@@ -601,4 +602,488 @@ test('the fetch step also fetches the plans ref, so a newer open plan that cites
   });
   assert.deepEqual(out.deleted, [], 'the open plan cites the slug, so the line stays');
   assert.deepEqual(out.left, [{ slug: 'fixed-thing', reason: 'cited' }]);
+});
+
+// ── plan 8664: the monthly check over every review line (`--all`) ───────────────────────────
+
+const LEDGER = 'docs/handoff/infra-debt.md';
+const codeWith = (changes = {}) =>
+  NOW_CODE.split('\n')
+    .map((row, i) => changes[i + 1] ?? row)
+    .join('\n');
+
+// `harness` plus fakes for the four whole-ledger seams. The ledger is live: a publish changes what
+// the next run reads. Every file's lines 8-12 changed since ANCHOR1, unless `changes` says otherwise.
+function allHarness(ledgerText, over = {}) {
+  const state = {
+    ledger: ledgerText,
+    code: NOW_CODE,
+    messages: [],
+    logs: [],
+    errors: [],
+    cites: [],
+  };
+  const { seams, calls } = harness(ledgerText);
+  const { changes = {}, landed = () => true, histories = {}, commits = () => true, ...rest } = over;
+  Object.assign(seams, {
+    resolveAtFn: () => CURRENT,
+    readLedgerFn: () => state.ledger,
+    landedFn: (subjects) => new Set(subjects.filter(landed)),
+    historiesFn: (subjects) =>
+      new Map(
+        subjects.map((s) => [
+          s,
+          histories[s] ?? [
+            { round: 1, tip: ANCHOR1, fixedKeys: [] },
+            { round: 2, tip: ANCHOR1, fixedKeys: [] },
+          ],
+        ]),
+      ),
+    commitsFn: (revs) => new Map(revs.map((r) => [r, commits(r) ? r.padEnd(40, '0') : null])),
+    changesFn: (filesByAnchor) =>
+      new Map(
+        [...filesByAnchor].flatMap(([anchor, files]) =>
+          files.map((f) => [`${anchor}\0${f}`, changes[f] ?? [{ a: 8, b: 5, c: 8, d: 5 }]]),
+        ),
+      ),
+    showFn: (rev) => (rev === CURRENT ? state.code : THEN_CODE),
+    citeFn: (slugs) => {
+      state.cites.push(slugs);
+      return new Set();
+    },
+    publishFn: (opts) => {
+      calls.publish++;
+      state.messages.push(opts.message);
+      state.ledger = opts.mutate({ read: () => state.ledger })[LEDGER] ?? state.ledger;
+      return { ok: true };
+    },
+    ...rest,
+  });
+  return { seams, calls, state };
+}
+
+const runAll = (h, opts = {}) =>
+  recheckAllLines({
+    mainDir: '/nowhere',
+    today: '2027-01-05',
+    log: (m) => h.state.logs.push(m),
+    error: (m) => h.state.errors.push(m),
+    ...h.seams,
+    ...opts,
+  });
+
+const answers = (verdict, quote = '') => ({
+  ok: true,
+  text: JSON.stringify({ verdict, quote }),
+  costUsd: 0.005,
+});
+const numbered = (n, opts = {}) =>
+  Array.from({ length: n }, (_, i) =>
+    ledgerLine(`line-${String(i).padStart(3, '0')}`, 1, 'f.mjs', 10, { key: `key${i}`, ...opts }),
+  );
+
+test('8664 each review line gets one counted outcome; what is left alone is never read and stays byte for byte', async () => {
+  const alone = {
+    'plan-pointer': ledgerLine('pointer', 1, 'f.mjs', 10, { extra: ' Plan: 7000.' }),
+    'cause-tag': ledgerLine('caused', 1, 'f.mjs', 10, { extra: ' Cause: `a-cause` (still true).' }),
+    'folded-repeat': ledgerLine('folded', 1, 'f.mjs', 10, {
+      extra: ' Seen again in round 2 as `k9`: the same.',
+    }),
+    'plan-not-landed': ledgerLine('unlanded', 1, 'f.mjs', 10, { subject: '7777' }),
+    'commit-not-here': ledgerLine('no-commit', 3, 'f.mjs', 10),
+    'no-line-number': ledgerLine('no-number', 1, 'f.mjs', '?'),
+    'file-gone': ledgerLine('gone', 1, 'gone.mjs', 10),
+    unchanged: ledgerLine('beside', 1, 'f.mjs', 7),
+    cited: ledgerLine('cited', 1, 'f.mjs', 10),
+  };
+  const others = [
+    '- 2026-11-20 [coord] `by-hand` — a line somebody wrote by hand.',
+    `- ~~${ledgerLine('struck', 1, 'f.mjs', 10).slice(2)}~~`,
+  ];
+  const ledger = ledgerOf(...Object.values(alone), ...others, ledgerLine('goes', 1, 'f.mjs', 10));
+  const h = allHarness(ledger, {
+    landed: (s) => s !== '7777',
+    changes: { 'gone.mjs': 'gone' },
+    citeFn: (slugs) => new Set(slugs.filter((s) => s === 'cited')),
+  });
+
+  const count = await runAll(h, { maxReads: 0 });
+  assert.equal(h.calls.reader + h.calls.publish, 0);
+  const { cited, ...picked } = Object.fromEntries(Object.keys(alone).map((k) => [k, 1]));
+  assert.equal(cited, 1);
+  assert.deepEqual(count.counts, picked);
+  assert.equal(count.waiting, 2, 'the cited line is only looked up just before its read');
+  assert.match(h.state.logs.join('\n'), /stand in the debt ledger: 10\n/);
+  assert.match(h.state.logs.join('\n'), / 1 {2}left alone: no record that its plan has landed/);
+  const printed = h.state.logs.filter((m) => /^ +\d+ {2}/.test(m)).map((m) => parseInt(m, 10));
+  assert.equal(
+    printed.reduce((a, b) => a + b, 0),
+    10,
+    'the printed counts add up',
+  );
+
+  const out = await runAll(h);
+  assert.deepEqual(out.deleted, ['goes']);
+  assert.deepEqual(out.counts, { ...picked, cited: 1, fixed: 1 });
+  assert.equal(h.calls.reader, 1);
+  assert.equal(h.state.ledger, ledgerOf(...Object.values(alone), ...others));
+  assert.match(
+    h.state.messages[0],
+    /^docs\(infra-debt\): .*1 no longer true\n\n- goes .*now line 10/,
+  );
+});
+
+test('8664 only a hunk that changed or removed the named line itself counts', async () => {
+  const hunksOf = {
+    'removed.mjs': [{ a: 10, b: 1, c: 9, d: 0 }],
+    'added-beside.mjs': [{ a: 10, b: 0, c: 11, d: 4 }],
+    'next-line.mjs': [{ a: 11, b: 1, c: 11, d: 1 }],
+    'same.mjs': [],
+  };
+  const h = allHarness(
+    ledgerOf(...Object.keys(hunksOf).map((f) => ledgerLine(f.slice(0, -4), 1, f, 10))),
+    { changes: hunksOf },
+  );
+  const out = await runAll(h, { dry: true });
+  assert.deepEqual(
+    out.reads.map((r) => r.slug),
+    ['removed'],
+  );
+  assert.equal(out.counts.unchanged, 3);
+});
+
+test('8664 a file git could not compare leaves its line and does not stop the others', async () => {
+  const h = allHarness(
+    ledgerOf(ledgerLine('bad', 1, 'bad.mjs', 10), ledgerLine('good', 1, 'f.mjs', 10)),
+    { changes: { 'bad.mjs': new Error('bad object') } },
+  );
+  const out = await runAll(h);
+  assert.deepEqual([out.deleted, out.counts['git-error']], [['good'], 1]);
+  assert.match(h.state.errors.join('\n'), /git test of bad: bad object/);
+});
+
+test('8664 a run never reads more than --max-reads and prints the command for the rest', async () => {
+  const h = allHarness(ledgerOf(...numbered(7)), { readerFn: () => answers('STILL_THERE') });
+  let clock = 0;
+  const readerFn = () => {
+    clock += 100_000;
+    return answers('STILL_THERE');
+  };
+  // 480 seconds: reads start at 0, 100, 200, 300 and 400, none at 500.
+  const first = await runAll(h, { maxReads: 6, now: () => clock, readerFn });
+  assert.deepEqual([first.read, first.waiting], [5, 2]);
+  assert.match(h.state.logs.at(-1), /--all --max-reads 1$/);
+  const second = await runAll(h, { maxReads: 1 });
+  assert.deepEqual([second.read, second.waiting], [1, 1]);
+  assert.doesNotMatch(h.state.logs.at(-1), /--all/);
+  assert.match(h.state.logs.at(-1), /Nothing is left of the 1 read/);
+  const third = await runAll(h, { maxReads: 5 });
+  assert.deepEqual([third.read, third.waiting, third.counts['read-before']], [1, 0, 6]);
+  assert.equal(h.state.logs.at(-1), 'Nothing is left to read.');
+});
+
+test('8664 the time the picking took counts too: no read starts after eight minutes', async () => {
+  const h = allHarness(ledgerOf(...numbered(2)));
+  let clock = 0;
+  const out = await runAll(h, { now: () => clock, fetchFn: () => (clock += 480_000) });
+  assert.deepEqual([out.read, out.waiting, h.calls.publish], [0, 2, 0]);
+  assert.match(h.state.logs.at(-1), /--all --max-reads 200$/);
+});
+
+test('8664 still there and cannot tell each leave one mark, and the same code is not read again', async () => {
+  const h = allHarness(
+    ledgerOf(ledgerLine('stays', 1, 'f.mjs', 10), ledgerLine('unsure', 1, 'f.mjs', 11)),
+    { readerFn: (p) => answers(p.includes('`stays`') ? 'STILL_THERE' : 'CANNOT_TELL') },
+  );
+  const first = await runAll(h);
+  assert.deepEqual(first.marked.sort(), ['stays', 'unsure']);
+  const rows = h.state.ledger.split('\n').filter((r) => r.startsWith('- '));
+  assert.match(
+    rows[0],
+    /`stays`.*parked by the review runner\. Re-read 2027-01-05, code `[0-9a-f]{12}`: still there\.$/,
+  );
+  assert.match(rows[1], /Re-read 2027-01-05, code `[0-9a-f]{12}`: cannot tell\.$/);
+
+  let shown = 0;
+  const showFn = () => {
+    shown++;
+    return NOW_CODE;
+  };
+  const again = await runAll(h, { showFn });
+  assert.deepEqual([again.read, again.counts['read-before'], h.calls.publish], [0, 2, 1]);
+  assert.equal(shown, 1, 'two marked lines of one file read it once');
+});
+
+test('8664 a change to the named line or three lines either side makes a marked line read again', async () => {
+  const start = ledgerOf(ledgerLine('x', 1, 'f.mjs', 10));
+  const readerFn = () => answers('STILL_THERE');
+  for (const [line, reads] of [
+    [6, 0],
+    [7, 1],
+    [10, 1],
+    [13, 1],
+    [14, 0],
+  ]) {
+    const h = allHarness(start, { readerFn });
+    await runAll(h);
+    h.state.code = codeWith({ [line]: 'other code' });
+    const out = await runAll(h, { today: '2027-02-01' });
+    assert.equal(out.read, reads, `line ${line}`);
+    assert.equal(h.state.ledger.match(/Re-read /g).length, 1, 'a new mark replaces the old one');
+    assert.equal(h.state.ledger.includes('Re-read 2027-02-01'), reads === 1);
+  }
+  const h = allHarness(start, { readerFn });
+  await runAll(h);
+  h.state.code = codeWith({ 10: '    now line 10  ' });
+  assert.equal((await runAll(h)).read, 0, 'indentation alone is not a change');
+});
+
+test('8664 a failed read leaves no mark; three in a row end the call and what was read is published', async () => {
+  let n = 0;
+  const failing = (ok) => () => {
+    n++;
+    return ok.includes(n) ? answers('STILL_THERE') : { ok: false, error: 'exit 1: not logged in' };
+  };
+  const h = allHarness(ledgerOf(...numbered(8)), { readerFn: failing([1, 4]) });
+  const out = await runAll(h);
+  // read 1 ok, 2 and 3 failed, 4 ok, 5 to 7 failed: the call ends, line 8 is never tried
+  assert.deepEqual([out.ok, out.read, out.waiting, out.counts['read-failed']], [false, 7, 1, 5]);
+  assert.equal(h.calls.publish, 1);
+  assert.equal(h.state.ledger.match(/Re-read /g).length, 2);
+  assert.match(h.state.errors.join('\n'), /3 reads failed in a row/);
+});
+
+test('8664 a cite check that fails mid-run ends the reads and still publishes the earlier ones', async () => {
+  const h = allHarness(ledgerOf(...numbered(60)), { readerFn: () => answers('STILL_THERE') });
+  const sizes = [];
+  const out = await runAll(h, {
+    citeFn: (slugs) => {
+      sizes.push(slugs.length);
+      if (sizes.length === 2) throw new Error('grep refused');
+      return new Set();
+    },
+  });
+  assert.deepEqual(sizes, [50, 10], 'fifty slugs at a time');
+  assert.deepEqual([out.ok, out.read, out.marked.length, out.waiting], [false, 50, 50, 10]);
+});
+
+test('8664 the reader never sees a mark, and a line without one gives the prompt it always gave', async () => {
+  const plain = ledgerLine('x', 1, 'f.mjs', 10);
+  const h = allHarness(ledgerOf(plain), { readerFn: () => answers('CANNOT_TELL') });
+  const prompts = [];
+  const readerFn = (p) => {
+    prompts.push(p);
+    return answers('CANNOT_TELL');
+  };
+  await runAll(h, { readerFn });
+  assert.match(h.state.ledger, /Re-read /);
+  h.state.code = codeWith({ 9: 'other code' });
+  await runAll(h, { readerFn });
+  assert.equal(prompts.length, 2);
+  assert.doesNotMatch(prompts[1], /Re-read/);
+  for (const p of prompts) assert.equal(p.split('\n')[1], plain);
+  assert.match(prompts[0], /the named line itself was changed or removed/);
+  // the two other callers share the prompt
+  const own = harness(h.state.ledger);
+  run(own);
+  assert.equal(own.calls.prompts[0].split('\n')[1], plain);
+});
+
+test('8664 lines a later review marked fixed and the others take turns, oldest first', async () => {
+  const dated = (slug, date, key) =>
+    ledgerLine(slug, 1, 'f.mjs', 10, { key }).replace('2026-11-20', date);
+  const h = allHarness(
+    ledgerOf(
+      dated('other-new', '2026-12-03', 'o3'),
+      dated('sure-new', '2026-12-02', 's2'),
+      dated('other-b', '2026-11-01', 'o2'),
+      dated('other-a', '2026-11-01', 'o1'),
+      dated('sure-old', '2026-10-01', 's1'),
+    ),
+    { histories: { 6868: [{ round: 1, tip: ANCHOR1, fixedKeys: ['s1', 's2'] }] } },
+  );
+  const out = await runAll(h, { dry: true });
+  assert.deepEqual(
+    out.reads.map((r) => r.slug),
+    ['sure-old', 'other-a', 'sure-new', 'other-b', 'other-new'],
+  );
+  assert.equal(h.calls.publish, 0, 'a dry run publishes nothing');
+  assert.doesNotMatch(h.state.ledger, /Re-read/);
+});
+
+test('8664 a judged line somebody edited meanwhile stays as it is, also when the write is retried', async () => {
+  const [a, b, c] = numbered(3);
+  const h = allHarness(ledgerOf(a, b, c), {
+    readerFn: (p) =>
+      p.includes('`line-002`') ? answers('STILL_THERE') : answers('FIXED', 'now line 10'),
+  });
+  const edited = `${a} Plan: 9000.`;
+  let after = null;
+  const out = await runAll(h, {
+    publishFn: ({ mutate }) => {
+      mutate({ read: () => ledgerOf(a, b, c) }); // the attempt that lost the race
+      after = mutate({ read: () => ledgerOf(edited, b, c) })[LEDGER];
+      return { ok: true };
+    },
+  });
+  assert.deepEqual([out.deleted, out.marked], [['line-001'], ['line-002']]);
+  assert.equal(out.counts['edited-meanwhile'], 1);
+  assert.ok(after.includes(`${edited}\n`) && !after.includes('`line-001`'));
+  const failed = await runAll(h, { publishFn: () => ({ ok: false }) });
+  assert.deepEqual([failed.ok, failed.deleted, failed.marked], [false, [], []]);
+  assert.equal(failed.counts['publish-failed'], 3);
+});
+
+test('8664 a failure while picking never throws and reads nothing', async () => {
+  const h = allHarness(ledgerOf(...numbered(1)), {
+    landedFn: () => {
+      throw new Error('no plans ref');
+    },
+  });
+  const out = await runAll(h);
+  assert.deepEqual([out.ok, out.read, h.calls.publish], [false, 0, 0]);
+  assert.match(h.state.errors.join('\n'), /no plans ref/);
+});
+
+test('8664 main: --all takes no plan, --max-reads needs --all and a whole number', async () => {
+  const quiet = { log: () => {}, error: () => {} };
+  for (const argv of [
+    ['--all', '6868'],
+    ['6868', '--max-reads', '5'],
+    ['--max-reads', '5'],
+    ['--all', '--max-reads', 'ten'],
+    ['--all', '--max-reads'],
+    ['--all', '--at', CURRENT],
+    ['--all', '--before-round', '2'],
+  ])
+    assert.equal(await main(argv, quiet), 2, argv.join(' '));
+  const h = allHarness(ledgerOf(...numbered(3)));
+  const argv = ['--all', '--dry', '--max-reads', '2', '--repo', '/nowhere'];
+  assert.equal(await main(argv, { ...quiet, seams: h.seams }), 0);
+  assert.deepEqual([h.calls.reader, h.calls.publish], [2, 0]);
+});
+
+test('8664 the real git reads pick the right lines in a partial clone and fetch no commit', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { dirname, join } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+  const root = mkdtempSync(join(tmpdir(), 'plr-all-'));
+  const [origin, seed, clone] = ['origin.git', 'seed', 'clone'].map((d) => join(root, d));
+  const git = (dir, ...a) =>
+    execFileSync(
+      'git',
+      ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', ...a],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    ).trim();
+  const put = (files) => {
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(seed, path)), { recursive: true });
+      writeFileSync(join(seed, path), text);
+    }
+    git(seed, 'add', '-A');
+    git(seed, 'commit', '-qm', 'x');
+    return git(seed, 'rev-parse', 'HEAD');
+  };
+  try {
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'master', origin]);
+    git(origin, 'config', 'uploadpack.allowFilter', 'true');
+    git(origin, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+    execFileSync('git', ['init', '-q', '-b', 'master', seed]);
+    git(seed, 'remote', 'add', 'origin', origin);
+    const anchor = put({
+      'a.mjs': THEN_CODE,
+      'dir/å b.mjs': THEN_CODE,
+      'quiet.mjs': THEN_CODE,
+      'gone.mjs': THEN_CODE,
+    });
+    git(seed, 'checkout', '-qb', 'side');
+    const lost = put({ 'a.mjs': 'on origin, not in the clone' });
+    git(seed, 'push', '-q', 'origin', 'side');
+    git(seed, 'checkout', '-q', 'master');
+    const named = { extra: ` reviewed at \`${anchor.slice(0, 12)}\`.` };
+    const by = (subject, more = {}) => ({ subject, ...more });
+    const ledger = ledgerOf(
+      ledgerLine('by-record', 1, 'a.mjs', 10, by('7001', { key: 'done' })),
+      ledgerLine('by-name', 1, 'dir/å b.mjs', 10, by('7001', { key: 'k2', ...named })),
+      ledgerLine('far', 1, 'a.mjs', 50, by('7001', { key: 'k3' })),
+      ledgerLine('quiet', 1, 'quiet.mjs', 10, by('7001', { key: 'k4' })),
+      ledgerLine('gone', 1, 'gone.mjs', 10, by('7001', { key: 'k5' })),
+      ledgerLine('lost', 2, 'a.mjs', 10, by('7001', { key: 'k6' })),
+      ledgerLine('open', 1, 'a.mjs', 10, by('7002', named)),
+      ledgerLine('no-land', 1, 'a.mjs', 10, by('7003', named)),
+      ledgerLine('batch', 1, 'a.mjs', 10, by('batch-x-7001', named)),
+    );
+    const changedCode = THEN_CODE.replace('then line 10\n', 'now line 10 å\nadded\n');
+    git(seed, 'rm', '-q', 'gone.mjs');
+    put({ 'a.mjs': changedCode, 'dir/å b.mjs': changedCode, [LEDGER]: ledger });
+    git(seed, 'push', '-q', 'origin', 'master');
+
+    git(seed, 'checkout', '-q', '--orphan', 'plans');
+    git(seed, 'rm', '-rqf', '.');
+    const plan = (statusFolder, mergedSha) =>
+      JSON.stringify({ statusFolder, text: 'å', metadata: { mergedSha } });
+    put({
+      'records/7001.json': plan('archive', anchor),
+      'records/7002.json': plan('ready'),
+      'records/7003.json': plan('archive'),
+    });
+    git(seed, 'push', '-q', 'origin', 'plans:refs/heads/coord/plans');
+
+    git(seed, 'checkout', '-q', '--orphan', 'reviews');
+    git(seed, 'rm', '-rqf', '.');
+    const review = (round, tip, fixed) =>
+      JSON.stringify({
+        round,
+        tip,
+        findings: fixed.map((key) => ({ key, summary: 'å', disposition: { type: 'fixed' } })),
+      });
+    put({ 'records/7001/review.json': review(1, anchor, []) });
+    put({ 'records/7001/review.json': review(2, lost, ['done']) });
+    git(seed, 'push', '-q', 'origin', 'reviews:refs/heads/coord/reviews');
+
+    const url = pathToFileURL(origin).href;
+    const args = [
+      'clone',
+      '-q',
+      '--filter=blob:none',
+      '--no-checkout',
+      '--single-branch',
+      url,
+      clone,
+    ];
+    execFileSync('git', args, { stdio: 'ignore' });
+
+    const logs = [];
+    const prompts = [];
+    const published = [];
+    const out = await recheckAllLines({
+      mainDir: clone,
+      log: (m) => logs.push(m),
+      error: (m) => logs.push(m),
+      readerFn: (p) => {
+        prompts.push(p);
+        return answers('FIXED', 'now line 10 å');
+      },
+      publishFn: ({ mutate }) => {
+        published.push(mutate({ read: () => ledger })[LEDGER]);
+        return { ok: true };
+      },
+    });
+    assert.equal(out.ok, true, logs.join('\n'));
+    assert.deepEqual(out.deleted.sort(), ['by-name', 'by-record']);
+    assert.equal(out.reads[0].slug, 'by-record', 'the record says it is fixed, so it goes first');
+    assert.deepEqual(out.counts, {
+      'plan-not-landed': 3,
+      'commit-not-here': 1,
+      'file-gone': 1,
+      unchanged: 2,
+      fixed: 2,
+    });
+    assert.match(prompts[0], /10: then line 10[\s\S]*10: now line 10 å\n11: added/);
+    assert.equal(published[0].split('\n').filter((r) => r.startsWith('- ')).length, 7);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
