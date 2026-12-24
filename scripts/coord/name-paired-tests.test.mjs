@@ -562,6 +562,12 @@ test("THIS repo's pushTests block runs the tests that pin a pushed emergency, wa
       `${pp}thin/test_thin_shown_price_fix.py`,
       [`${pp}thin/prompts/shape.md`, `${pp}thin/prompts/judge_objection.md`],
     ],
+    // Plan 8665: split off the script's own name-paired test, whose helpers it imports.
+    [
+      py,
+      `${pp}thin/test_prove_prompt_change_bench.py`,
+      [`${pp}thin/prove-prompt-change.py`, `${pp}thin/test_prove_prompt_change.py`],
+    ],
     // Plan 8077: the credits test pins the scanned JSON inputs, region borders and drawings, map
     // manifests and generated copy; the methodology test pins app content, the quarterly data and
     // loader, the methodology page and the exception source.
