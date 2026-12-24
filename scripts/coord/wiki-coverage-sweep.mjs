@@ -371,7 +371,7 @@ export function analyze(pages, dateOf) {
 // exists to prevent — so precision wins over recall here.
 export const PENDING_WORDING_RX =
   /\b(not yet landed|not landed|unlanded|still-unlanded|branch-state|pending-approval|awaiting (?:its|the) land)\b/i;
-export const PLAN_ID_RX = /\bplan[- ](\d{3,4})\b/gi;
+export const PLAN_ID_RX = /\bplan[- ](\d{3,})\b/gi;
 const HISTORY_RX =
   /\b(was|were|deleted|removed|retired|renamed|moved|archived|tombstoned|no longer|gone|superseded)\b/i;
 const CITED_PATH_RX =

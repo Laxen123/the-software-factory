@@ -609,8 +609,8 @@ export function statusAlreadyCompleted(txt) {
 // (which is exactly what tripped the archive-consistency lint on every re-file before
 // this plan). Returns the positive integer day count, or null when the key is absent /
 // non-positive / unparseable → the normal archive close-out path. Pure.
-// plan 8072: the definition moved to heartbeat-release.mjs (the shared heartbeat resolver reads
-// it, and that module must not import this one); re-exported so every existing importer keeps it.
+// The definition lives in build-index-lib.mjs (plan 8642); re-exported through the shared heartbeat
+// resolver (plan 8072) so every existing importer keeps it.
 export { readHeartbeatDays } from './heartbeat-release.mjs';
 
 // runDate (`YYYY-MM-DD`) + days → the next trip date (`YYYY-MM-DD`). Computed in UTC so

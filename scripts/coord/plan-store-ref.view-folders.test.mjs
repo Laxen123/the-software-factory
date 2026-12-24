@@ -493,3 +493,179 @@ test('plan 7000: numbered projection is fenced on publish and named by the drift
     f.cleanup();
   }
 });
+
+// plan 8642: in the generated view, a plan directly in waiting-date/ with a valid `heartbeat:` and
+// no `heartbeatUntil:` sits in waiting-date/recurring/; the plan store keeps its flat path.
+const dateText = (keys = '') =>
+  `---\n${keys}stage: specced\n---\n# T\n\n**Trip-date:** 2027-01-05\n`;
+const RECURRING = 'heartbeat: 7\n';
+const viewedIn = (f, folder, name) => existsSync(onDisk(f, `${PLANS_DIR}/${folder}/${name}`));
+const RECUR = P(301, 'Recurring');
+const ONCE = P(302, 'Once');
+function recurringFixture() {
+  const f = fixture();
+  imported(f);
+  addPlans(f, [
+    [storePath('waiting-date', RECUR), dateText(RECURRING)],
+    [storePath('waiting-date', ONCE), dateText()],
+  ]);
+  return f;
+}
+
+test('plan 8642: only a recurring waiting-date plan is viewed under recurring/, the store stays flat', () => {
+  const f = recurringFixture();
+  try {
+    const flat = {
+      [P(303, 'Until')]: `${RECURRING}heartbeatUntil: "the site is open"\n`,
+      [P(304, 'Invalid')]: 'heartbeat: weekly\n',
+      [P(305, 'Epic')]: 'epic: alpha\n',
+    };
+    const grouped = {
+      [P(306, 'Recurring-epic')]: `epic: alpha\n${RECURRING}`,
+      [P(307, 'Blank-until')]: `${RECURRING}heartbeatUntil: ""\n`,
+    };
+    const category = P(308, 'Category');
+    const ready = P(309, 'Ready');
+    addPlans(f, [
+      ...Object.entries({ ...flat, ...grouped }).map(([name, keys]) => [
+        storePath('waiting-date', name),
+        dateText(keys),
+      ]),
+      [storePath('waiting-date/country-x', category), dateText(RECURRING)],
+      [storePath('ready', ready), dateText(RECURRING)],
+    ]);
+    const tipBefore = f.g('ls-remote', 'origin', PLANS_REF).trim();
+    refreshPlanView(f.dir);
+    for (const name of [RECUR, ...Object.keys(grouped)]) {
+      assert.ok(viewedIn(f, 'waiting-date/recurring', name), name);
+      assert.equal(viewedIn(f, 'waiting-date', name), false, name);
+    }
+    for (const name of [ONCE, ...Object.keys(flat)]) {
+      assert.ok(viewedIn(f, 'waiting-date', name), name);
+      assert.equal(viewedIn(f, 'waiting-date/recurring', name), false, name);
+    }
+    assert.equal(existsSync(onDisk(f, `${PLANS_DIR}/waiting-date/alpha`)), false);
+    assert.ok(viewedIn(f, 'waiting-date/country-x', category));
+    assert.ok(viewedIn(f, 'ready', ready));
+    const stored = readPlanSnapshot(f.dir).listPlans({ status: 'waiting-date' });
+    assert.ok(stored.some((record) => record.path === storePath('waiting-date', RECUR)));
+    assert.ok(stored.every((record) => !record.path.includes('/recurring/')));
+    assert.equal(refreshPlanView(f.dir).written, 0);
+    assert.equal(f.g('ls-remote', 'origin', PLANS_REF).trim(), tipBefore);
+  } finally {
+    f.cleanup();
+  }
+});
+
+for (const mode of ['incremental', 'full']) {
+  test(`plan 8642: a changed cadence key and a lane move relocate the viewed file and drop the emptied folder (${mode})`, () => {
+    const f = recurringFixture();
+    try {
+      refreshPlanView(f.dir);
+      const flat = storePath('waiting-date', RECUR);
+      const step = (mutate) => {
+        const r = planStoreWrite(f.dir, {
+          message: 'step',
+          tool: 'fixture',
+          ...(mode === 'full' ? { refresh: false } : {}),
+          mutate,
+        });
+        if (mode === 'full') refreshPlanView(f.dir);
+        else assert.equal(r.refresh.incremental, true);
+      };
+      const rekey = (from, to) => step((r) => ({ [flat]: r.read(flat).replace(from, to) }));
+      const only = (folder) => {
+        for (const at of ['waiting-date', 'waiting-date/recurring', 'ready'])
+          assert.equal(viewedIn(f, at, RECUR), at === folder, `${at} while in ${folder}`);
+        assert.equal(
+          existsSync(onDisk(f, `${PLANS_DIR}/waiting-date/recurring`)),
+          folder === 'waiting-date/recurring',
+        );
+        assert.ok(viewedIn(f, 'waiting-date', ONCE));
+      };
+      only('waiting-date/recurring');
+      rekey(RECURRING, '');
+      only('waiting-date');
+      rekey('stage:', `${RECURRING}stage:`);
+      only('waiting-date/recurring');
+      rekey(RECURRING, `${RECURRING}heartbeatUntil: "it opens"\n`);
+      only('waiting-date');
+      rekey('heartbeatUntil: "it opens"\n', '');
+      only('waiting-date/recurring');
+      step((r) => ({ [flat]: null, [storePath('ready', RECUR)]: r.read(flat) }));
+      only('ready');
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  test(`plan 8642: a flat view from before the change moves to recurring/ on the next refresh (${mode})`, () => {
+    const f = recurringFixture();
+    try {
+      refreshPlanView(f.dir);
+      // Put the view back as the code before this plan left it: a flat file, flat provenance.
+      const flat = storePath('waiting-date', RECUR);
+      const grouped = storePath('waiting-date/recurring', RECUR);
+      const provenance = join(f.dir, '.git', 'plan-view.json');
+      const record = JSON.parse(readFileSync(provenance, 'utf8'));
+      renameSync(onDisk(f, grouped), onDisk(f, flat));
+      record.paths[flat] = record.paths[grouped];
+      delete record.paths[grouped];
+      writeFileSync(provenance, JSON.stringify(record));
+      if (mode === 'full') refreshPlanView(f.dir);
+      else {
+        const r = planStoreWrite(f.dir, {
+          message: 'unrelated',
+          tool: 'fixture',
+          mutate: (rd) => ({ [PLAN]: `${rd.read(PLAN)}x\n` }),
+        });
+        assert.equal(r.refresh.incremental, true);
+      }
+      assert.ok(existsSync(onDisk(f, grouped)));
+      assert.equal(existsSync(onDisk(f, flat)), false, 'no flat copy is left');
+    } finally {
+      f.cleanup();
+    }
+  });
+}
+
+for (const kind of ['local', 'staged']) {
+  test(`plan 8642: a ${kind} edit of a recurring/ file stops a refresh that would move it`, () => {
+    const f = recurringFixture();
+    try {
+      refreshPlanView(f.dir);
+      const flat = storePath('waiting-date', RECUR);
+      const viewed = onDisk(f, storePath('waiting-date/recurring', RECUR));
+      writeFileSync(viewed, 'Local edit\n');
+      if (kind === 'staged') f.g('add', '-f', viewed);
+      planStoreWrite(f.dir, {
+        message: 'no cadence',
+        tool: 'fixture',
+        refresh: false,
+        mutate: (r) => ({ [flat]: r.read(flat).replace(RECURRING, '') }),
+      });
+      assert.throws(
+        () => refreshPlanView(f.dir),
+        (e) => e.code === 'view-conflict' && e.message.includes(`waiting-date/recurring/${RECUR}`),
+      );
+      assert.equal(readFileSync(viewed, 'utf8'), 'Local edit\n');
+      assert.equal(existsSync(onDisk(f, flat)), false, 'nothing is written');
+    } finally {
+      f.cleanup();
+    }
+  });
+}
+
+test('plan 8642: the numbered layout views a recurring plan in 8.waiting-date/recurring/', () => {
+  const f = recurringFixture();
+  try {
+    setViewFolders(f, NUMBERED_LANES);
+    refreshPlanView(f.dir);
+    assert.ok(viewedIn(f, '8.waiting-date/recurring', RECUR));
+    assert.ok(viewedIn(f, '8.waiting-date', ONCE));
+    assert.equal(viewedIn(f, '8.waiting-date', RECUR), false);
+    assert.equal(existsSync(onDisk(f, `${PLANS_DIR}/waiting-date`)), false);
+  } finally {
+    f.cleanup();
+  }
+});

@@ -38,7 +38,7 @@ import {
 import { readPlanRecord, EPIC_NONE, EPIC_SLUG_RX } from './plan-record.mjs';
 export { frozenProjectionFilter, isPlanStorePath } from './plan-store-paths.mjs';
 import { claimedIdOfBasename } from './plan-id-index.mjs';
-import { readFrontmatterScalar } from './build-index-lib.mjs';
+import { readFrontmatterScalar, readHeartbeatDays } from './build-index-lib.mjs';
 import { parseArchiveNote } from './index-archive-row.mjs';
 import { atomicWriteTextSync } from './atomic-write.mjs';
 import { parseFlags } from './parse-flags.mjs';
@@ -1694,13 +1694,23 @@ function laneViewPath(storePath, { plansRoot, viewFolders }) {
   return `${plansRoot}/${parts.join('/')}`;
 }
 
-// Plan 6903: epic grouping applies only to records directly in ready or in-progress.
+// Plan 8642: the browsed subfolder of waiting-date for plans that come back on a cadence and never
+// finish. A `heartbeatUntil:` plan repeats only until something happens, so it stays outside.
+const RECURRING_FOLDER = 'recurring';
+const isRecurring = (text) =>
+  readHeartbeatDays(text) !== null && !readFrontmatterScalar(text, 'heartbeatUntil').trim();
+
+// The view groups only records directly in their lane folder: by epic in ready and in-progress
+// (plan 6903), under recurring/ in waiting-date (plan 8642).
 function planViewPath(storePath, text, layout) {
-  const { plansRoot, groupedLanes } = layout;
+  const { plansRoot, epicLanes, recurringLane } = layout;
   const lanePath = laneViewPath(storePath, layout);
   if (typeof text !== 'string' || !storePath.startsWith(`${plansRoot}/`)) return lanePath;
   const parts = storePath.slice(plansRoot.length + 1).split('/');
-  if (parts.length !== 2 || !groupedLanes.has(parts[0])) return lanePath;
+  if (parts.length !== 2) return lanePath;
+  if (parts[0] === recurringLane && isRecurring(text))
+    return `${dirname(lanePath)}/${RECURRING_FOLDER}/${parts[1]}`;
+  if (!epicLanes.has(parts[0])) return lanePath;
   const epic = readPlanRecord(text).epic;
   if (!epic || epic === EPIC_NONE || !EPIC_SLUG_RX.test(epic)) return lanePath;
   return `${dirname(lanePath)}/${epic}/${parts[1]}`;
@@ -1850,12 +1860,14 @@ export function refreshPlanView(repoDir, opts = {}) {
       old.lanesKey === lanesKey &&
       !old.pending &&
       Boolean(old.paths);
-    // Plan 6903: ready/ and in-progress/ files sit under their epic's folder, so an incremental
-    // refresh renders every record of those two lanes and re-derives the whole grouped region.
+    // Plans 6903 and 8642: ready/ and in-progress/ files sit under their epic's folder and
+    // recurring waiting-date/ files under recurring/, so an incremental refresh renders every
+    // record of those three lanes and re-derives the whole grouped region.
     const plansRoot = snapshot.manifest.plansRoot;
-    const groupedLanes = new Set([lanes.ready, lanes.inProgress]);
+    const epicLanes = new Set([lanes.ready, lanes.inProgress]);
+    const groupedLanes = new Set([...epicLanes, lanes.waitingDate]);
     const groupedFolders = new Set([...groupedLanes].map((lane) => viewFolders[lane]));
-    const layout = { plansRoot, groupedLanes, viewFolders };
+    const layout = { plansRoot, epicLanes, recurringLane: lanes.waitingDate, viewFolders };
     if (opts.snapshot)
       validateTrackedViewFolders(
         repoDir,
@@ -1885,8 +1897,8 @@ export function refreshPlanView(repoDir, opts = {}) {
           text,
           planViewPath(p, text, layout),
         ]);
-        // Plan 6903 S8: ungrouped records and the board claim their view paths first; an epic
-        // task that would land on a claimed path keeps its ungrouped view path.
+        // Plan 6903 S8: ungrouped records and the board claim their view paths first; a grouped
+        // record that would land on a claimed path keeps its ungrouped view path.
         const claimed = new Set(mapped.filter(([p, , to]) => to === p).map(([p]) => p));
         claimed.add(boardPath);
         const out = {};

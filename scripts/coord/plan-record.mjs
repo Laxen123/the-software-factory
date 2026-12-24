@@ -49,6 +49,7 @@ import {
   hasFrontmatterKey,
   readCloudExecStamp,
   readFrontmatterScalar,
+  readHeartbeatDays,
   specReviewGateError,
 } from './build-index-lib.mjs';
 import {
@@ -474,9 +475,7 @@ export function waitingDateBlocker(record, { to, blockedBy } = {}) {
         `(node scripts/edit-plan.mjs <id> --find … --replace …), or pass a --blocked-by with the same date.`,
     );
   }
-  const hb = String(readFrontmatterScalar(record.text, 'heartbeat') || '').trim();
-  const heartbeat = /^\d+$/.test(hb) && Number.parseInt(hb, 10) > 0;
-  if (!heartbeat) {
+  if (readHeartbeatDays(record.text) === null) {
     if (hasBlockedBy ? readWaitingDate(`**Blocked-by:** ${blockedBy.trim()}\n`) : own) return null;
   }
   return blocker(

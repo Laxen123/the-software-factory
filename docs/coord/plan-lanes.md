@@ -122,7 +122,9 @@ cadence declares `heartbeat: <days>` in its frontmatter. On land, the landing sp
 status line, instead of archiving it. Without the key a recurring item archives and is then re-filed
 by hand, and the archive-consistency lint fires on every push in between. A heartbeat plan's date is
 the line-start `**Trip-date:**` line (the one `node scripts/coord/date-status.mjs` reads and `--promote`
-keeps when it releases the plan).
+keeps when it releases the plan). The browsed view shows these items in a `recurring/` subfolder of
+the lane, except one that names its end in `heartbeatUntil: "<what ends it>"`; the store path and the
+lane name `move-plan` takes stay `waiting-date`.
 
 ## waiting-trip
 

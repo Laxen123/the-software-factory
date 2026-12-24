@@ -577,6 +577,12 @@ test('findStaleStatusClaims: pending wording beside an ARCHIVED plan id is flagg
   );
 });
 
+test('findStaleStatusClaims: a five-digit plan id is read whole (plan 8644)', () => {
+  const pages = [{ name: 'a', base: 'a', text: 'Fixed on plan 10000, not yet landed.\n' }];
+  const r = findStaleStatusClaims(pages, (id) => (id === '10000' ? 'archive' : null));
+  assert.deepEqual(r, [{ page: 'a', line: 1, ids: ['10000'] }]);
+});
+
 test('findDeadCitedPaths: a backticked repo path that does not exist is flagged unless the sentence says it was removed', () => {
   const pages = [
     {

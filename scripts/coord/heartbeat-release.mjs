@@ -18,29 +18,21 @@
 // computed per waiter, because two waiters can carry different wait dates.
 //
 // This module imports no land container and nothing from done-worktree-lib.mjs (which
-// re-exports blocked-by-lib, so importing it here would make a cycle); readHeartbeatDays lives
-// here and done-worktree-lib.mjs re-exports it.
+// re-exports blocked-by-lib, so importing it here would make a cycle). readHeartbeatDays lives in
+// build-index-lib.mjs, where the plan-store view can read it too (plan 8642); it is re-exported here
+// and by done-worktree-lib.mjs.
 
 import { execFileSync } from 'node:child_process';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readFrontmatterScalar } from './build-index-lib.mjs';
+import { readHeartbeatDays } from './build-index-lib.mjs';
 import { readBlockedSince } from './blocked-by-lib.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 
-const REPO_ROOT = repoRootFrom(dirname(fileURLToPath(import.meta.url)));
+export { readHeartbeatDays };
 
-// plan 1329: a recurring calendar "heartbeat" plan declares `heartbeat: <days>` in frontmatter.
-// Returns the positive integer day count, or null when the key is absent / non-positive /
-// unparseable. Validates the WHOLE value is a bare positive integer — Number.parseInt would
-// silently accept `7d` / `7,0` as 7. Pure.
-export function readHeartbeatDays(content) {
-  const raw = readFrontmatterScalar(content, 'heartbeat');
-  if (!/^\d+$/.test(String(raw || '').trim())) return null;
-  const n = Number.parseInt(raw, 10);
-  return n > 0 ? n : null;
-}
+const REPO_ROOT = repoRootFrom(dirname(fileURLToPath(import.meta.url)));
 
 const utcDateOfEpoch = (epoch) =>
   epoch && Number.isFinite(Number(epoch))

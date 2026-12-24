@@ -74,6 +74,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   readFrontmatterScalar,
+  readHeartbeatDays,
   readPriorityTier,
   walkPlanTree,
   PRIORITY_BY_DIRECTIVES,
@@ -281,8 +282,8 @@ export function readHeartbeatRunAnchor(
       .filter((p) => p.split('/').pop().startsWith(`${id}-`) && p.endsWith('.md'));
     if (paths.length !== 1) return { heartbeat, windowStart: null };
     const content = readPlanText(io, paths[0]);
-    const raw = readFrontmatterScalar(content, 'heartbeat');
-    heartbeat = /^\d+$/.test(String(raw || '').trim()) && Number.parseInt(raw, 10) > 0;
+    const days = readHeartbeatDays(content);
+    heartbeat = days !== null;
     if (!heartbeat) return { heartbeat, windowStart: null };
     const status = content.match(/^\*\*Status:\*\*[^\r\n]*$/m)?.[0];
     const parseDate = (date) => {
@@ -298,7 +299,7 @@ export function readHeartbeatRunAnchor(
       const tripDate = content.match(/^\*\*Trip-date:\*\*\s*(\d{4}-\d{2}-\d{2})/m)?.[1];
       instant = parseDate(tripDate);
       if (!instant) return { heartbeat, windowStart: null };
-      instant.setUTCDate(instant.getUTCDate() - Number.parseInt(raw, 10));
+      instant.setUTCDate(instant.getUTCDate() - days);
     }
     instant.setUTCDate(instant.getUTCDate() + 1);
     if (!Number.isFinite(instant.getTime()) || instant.getTime() > now) {

@@ -1020,6 +1020,17 @@ export function readFrontmatterScalar(content, key) {
   );
 }
 
+// plan 1329: a recurring calendar "heartbeat" plan declares `heartbeat: <days>` in frontmatter.
+// Returns the positive integer day count, or null when the key is absent / non-positive /
+// unparseable. Validates the WHOLE value is a bare positive integer — Number.parseInt would
+// silently accept `7d` / `7,0` as 7. Pure.
+export function readHeartbeatDays(content) {
+  const raw = readFrontmatterScalar(content, 'heartbeat');
+  if (!/^\d+$/.test(String(raw || '').trim())) return null;
+  const n = Number.parseInt(raw, 10);
+  return n > 0 ? n : null;
+}
+
 // Read `execModel:` and normalise it — readFrontmatterScalar (build-index-lib.mjs)
 // already strips a trailing YAML inline comment the same way plan-body-state.mjs's
 // getUnblock does for `unblock:` (some hand-stamped fable plans carry an

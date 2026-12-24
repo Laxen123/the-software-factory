@@ -25,6 +25,7 @@ import { IN_PROGRESS_STATE, LANDING_STATE, PAUSED_STATE } from './board-lib.mjs'
 import {
   upsertFrontmatterKey,
   readFrontmatterScalar,
+  readHeartbeatDays,
   sectionBounds,
   splitFrontmatter,
   insertAfterFrontmatterOrPrepend,
@@ -379,8 +380,7 @@ function readLeadingDate(body, label) {
 }
 export function readWaitingDate(content) {
   const { body } = splitFrontmatter(content);
-  const hb = String(readFrontmatterScalar(content, 'heartbeat') || '').trim();
-  const heartbeat = /^\d+$/.test(hb) && Number.parseInt(hb, 10) > 0;
+  const heartbeat = readHeartbeatDays(content) !== null;
   const labels = heartbeat ? ['Trip-date'] : ['Trip-date', 'Blocked-by'];
   for (const label of labels) {
     const date = readLeadingDate(body, label);

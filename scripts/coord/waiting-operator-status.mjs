@@ -71,7 +71,7 @@ for (const f of files) {
   (val && buckets[val] ? buckets[val] : buckets.unknown).push({ id, rest, raw: val });
 }
 
-const byId = (a, b) => a.id.localeCompare(b.id);
+const byId = (a, b) => a.id.localeCompare(b.id, undefined, { numeric: true });
 const out = ['', `Waiting-operator plans — by what unblocks them   (${files.length} total)`];
 
 for (const cat of ORDER) {
