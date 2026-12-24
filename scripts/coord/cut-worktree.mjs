@@ -76,6 +76,7 @@ import {
   resolveMain,
   lsRemoteTimed,
   tipsOnMasterSet,
+  commitAvailable,
   parseFlags,
   ensurePlanSparseCheckout,
   widenPlanWorktree,
@@ -732,11 +733,8 @@ export function cutWorktree(
             const remote = String(lsRemoteTimed(mainDir, `refs/heads/${branch}`) ?? '').trim();
             const remoteHead = remote.split(/\s+/)[0];
             if (remoteHead) {
-              try {
-                exec(['cat-file', '-e', `${remoteHead}^{commit}`]);
-              } catch {
+              if (!commitAvailable(mainDir, remoteHead))
                 exec(['fetch', 'origin', `refs/heads/${branch}`]);
-              }
               if (!isCovered(remoteHead))
                 failures.push(
                   `origin/${branch} at ${remoteHead.slice(0, 10)} not in ${coveredBy.join(' or ')}`,

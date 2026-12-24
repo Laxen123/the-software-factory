@@ -97,6 +97,7 @@ import {
   git,
   errText,
   assertOneOf,
+  commitAvailable,
   // plan 4136 E4: the lock-free preflight's ONE bounded git primitive — never a raw `git()`
   // call against the shared MAIN checkout outside the lock (a wedged fetch/show would hang
   // the preflight forever otherwise). See runLockFreePreflight's header.
@@ -1719,7 +1720,9 @@ function readOriginExecutionHeads(mainDir, basename) {
 }
 
 // Plan 6713: the git reader of the progress proof, over MAIN's object store and its
-// already-fetched origin/master tracking ref (no fetch). Every check answers false on any error.
+// already-fetched origin/master tracking ref. In a partial clone the two commits it looks at are
+// fetched by id first (`commitAvailable`, plan 8561); any other clone fetches nothing. Every check
+// answers false on any error.
 function handbackProgressGit(mainDir) {
   const ok = (args) => {
     try {
@@ -1729,9 +1732,10 @@ function handbackProgressGit(mainDir) {
       return false;
     }
   };
+  const hasCommit = (id) => commitAvailable(mainDir, id, { _git: boundedGit });
   return {
-    hasCommit: (tip) => ok(['cat-file', '-e', `${tip}^{commit}`]),
-    isAncestor: (prior, tip) => ok(['merge-base', '--is-ancestor', prior, tip]),
+    hasCommit,
+    isAncestor: (prior, tip) => hasCommit(prior) && ok(['merge-base', '--is-ancestor', prior, tip]),
     ownChange: (tip, prior) => {
       try {
         const args = [

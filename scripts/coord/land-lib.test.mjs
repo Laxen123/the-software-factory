@@ -16,6 +16,7 @@ import {
 } from 'node:fs';
 import { join, isAbsolute } from 'node:path';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { existsSync } from 'node:fs';
 import {
   landBranchViaEphemeral,
@@ -911,6 +912,56 @@ test('retries the whole merge on a non-ff race (origin moved mid-land)', () => {
   assert.equal(s.g(s.main, ['show', 'origin/master:c.txt']), 'y');
   assert.equal(s.g(s.main, ['show', 'origin/master:sibling.txt']), 'sib');
 });
+
+// plan 8561: a push that does not name the master commit it was built on makes git look up master's
+// new tip to word its refusal, and in a partial clone that lookup downloads the whole history.
+for (const [label, land] of [
+  ['landBranchViaEphemeral', landBranchViaEphemeral],
+  ['landBranchViaCheckout', landBranchViaCheckout],
+]) {
+  test(`plan 8561: ${label} downloads no history in a partial clone when its push loses a race`, () => {
+    const s = sandbox();
+    for (let i = 1; i <= 40; i++) {
+      writeFileSync(join(s.main, 'a.txt'), `base ${i}\n`);
+      s.g(s.main, ['commit', '-q', '-am', `history ${i}`]);
+    }
+    s.g(s.main, ['push', '-q', 'origin', 'master']);
+    pushFeatureBranch(s, 'worktree-partial', 'partial.txt');
+    s.g(s.origin, ['config', 'uploadpack.allowFilter', 'true']);
+    s.g(s.origin, ['config', 'uploadpack.allowAnySHA1InWant', 'true']);
+    const box = join(s.root, 'box');
+    // `file://`, or git ignores the filter
+    s.g(s.root, ['clone', '-q', '--filter=blob:none', pathToFileURL(s.origin).href, box]);
+    for (const [key, value] of [
+      ['user.email', 't@t'],
+      ['user.name', 't'],
+      ['gc.auto', '0'],
+    ])
+      s.g(box, ['config', key, value]);
+    const objects = () => {
+      const out = s.g(box, ['count-objects', '-v']);
+      return Number(/^count: (\d+)/m.exec(out)[1]) + Number(/^in-pack: (\d+)/m.exec(out)[1]);
+    };
+
+    const before = objects();
+    let races = 0;
+    const sha = land(box, 'worktree-partial', 'done partial', {
+      _injectRaceOnce: () => {
+        races++;
+        s.g(s.main, ['checkout', '-q', 'master']);
+        writeFileSync(join(s.main, 'sibling.txt'), 'sib\n');
+        s.g(s.main, ['add', 'sibling.txt']);
+        s.g(s.main, ['commit', '-q', '-m', 'sibling land']);
+        s.g(s.main, ['push', '-q', 'origin', 'master']);
+      },
+    });
+    assert.equal(races, 1);
+    assert.equal(s.g(s.origin, ['rev-parse', 'master']), sha, 'landed on the second try');
+    assert.match(s.g(s.origin, ['log', '--oneline', 'master']), /sibling land/);
+    const gained = objects() - before;
+    assert.ok(gained < 40, `gained ${gained} objects; the history alone holds 40 commits`);
+  });
+}
 
 test('classifyPushFailure retries ff-abort wording and preserves failed-to-push breadth', () => {
   assert.equal(

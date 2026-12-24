@@ -639,14 +639,15 @@ export function isRelayedAgentTurn(text) {
 
 // --- Headless guard for turn-REOPENING Stop hooks (plan 2785) ----------------
 //
-// A Stop hook's only context channel is `decision:"block"`, which REOPENS the turn
-// and makes the model produce one MORE message. That is coherent only for an
+// A Stop hook's context channel here is `decision:"block"`, which REOPENS the turn
+// and makes the model produce one MORE message. (`hookSpecificOutput.additionalContext`
+// exists since and also continues the turn.) That is coherent only for an
 // interactive session, where the reopened turn is just extra conversation.
 //
 // In a headless `claude -p` run the final assistant message IS the envelope's
 // `result` — the whole point of the call. A reopen therefore REPLACES the caller's
-// structured payload with whatever the reopened turn says (for the wiki stop-loader,
-// its one-line "📎 reconciled — no corrections" epilogue), while the envelope still
+// structured payload with whatever the reopened turn says (the wiki stop-loader then
+// asked for a one-line epilogue, and that line was what came back), while the envelope still
 // reports `subtype:"success"`, `is_error:false`. The caller is billed for a full run
 // and gets nothing back. Measured 2026-08-03 from `scripts/gpt-review.mjs`'s Sonnet
 // arm: 34 turns, $1.78, `result` = the epilogue alone. Re-measured 2026-08-04 as a

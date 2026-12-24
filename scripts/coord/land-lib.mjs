@@ -1014,7 +1014,17 @@ export function landBranchViaCheckout(MAIN, branch, summary, opts = {}) {
         // and the branch's own worktree-branch push already ran the FULL hook on
         // identical content. Re-running it here is therefore both broken and
         // redundant — --no-verify makes the code match that design.
-        tryRun(tmp, ['push', '--no-verify', 'origin', 'HEAD:master']);
+        // The lease (plan 8561) names the master commit this merge was built on, so git refuses a
+        // lost race without looking up master's new tip: in a partial clone that lookup downloads
+        // the whole history. It refuses the same pushes as before, since the merge has that commit
+        // as its parent.
+        tryRun(tmp, [
+          'push',
+          '--no-verify',
+          `--force-with-lease=refs/heads/master:${mergeBase}`,
+          'origin',
+          'HEAD:refs/heads/master',
+        ]);
         const sha = run(tmp, ['rev-parse', 'HEAD']);
         run(MAIN, ['fetch', 'origin', 'master']); // refresh MAIN's origin/master ref only
         return sha;
@@ -1249,8 +1259,14 @@ export function landBranchViaEphemeral(MAIN, branch, summary, opts = {}) {
     try {
       // --no-verify for the same plan-768 reason the checkout path documents: the branch's own
       // push already ran the FULL hook on identical content, and re-running it here is both
-      // redundant and (historically) broken.
-      tryRun(MAIN, ['push', '--no-verify', 'origin', `${sha}:master`]);
+      // redundant and (historically) broken. The lease is the checkout path's too (plan 8561).
+      tryRun(MAIN, [
+        'push',
+        '--no-verify',
+        `--force-with-lease=refs/heads/master:${base}`,
+        'origin',
+        `${sha}:refs/heads/master`,
+      ]);
       run(MAIN, ['fetch', 'origin', 'master']); // refresh MAIN's origin/master ref only
       return sha;
     } catch (e) {

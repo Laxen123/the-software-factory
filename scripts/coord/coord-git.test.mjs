@@ -19,6 +19,7 @@ import {
 } from 'node:fs';
 import { tmpdir, hostname } from 'node:os';
 import { join, dirname, basename, relative } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   parseArgs,
   parseFlags,
@@ -80,6 +81,7 @@ import {
   DEAD_SEED_MIN_AGE_MS,
   deadSeedVerdict,
   tipsOnMasterSet,
+  commitAvailable,
   acquirePublishTurn,
   PUBLISH_TURN_STALE_MS,
   boundedGitWithLockRetry,
@@ -251,19 +253,16 @@ test('deadSeedVerdict: a tipsOnMasterSet answer equals the per-tip path (on, off
   }
 });
 
-test('tipsOnMasterSet: two git calls whatever the tip count, ids on stdin, none for no tips', () => {
+test('tipsOnMasterSet: one git call whatever the tip count, naming no tip, none for no tips', () => {
   const calls = [];
   const tips = Array.from({ length: 60 }, (_, i) => i.toString(16).padStart(40, '0'));
   const set = tipsOnMasterSet('/repo', tips, {
-    _git: (_dir, args, opts) => {
+    _git: (_dir, args) => {
       calls.push(args);
-      if (args[0] === 'cat-file') return tips.map((t) => `${t} commit`).join('\n');
-      assert.deepEqual(args, ['rev-list', '--stdin', '^origin/master']);
-      assert.equal(opts.input.trim().split('\n').length, 60);
-      return tips.slice(1).join('\n'); // all but the first carry work
+      return `${'e'.repeat(40)}\n${tips[0]}\n`; // master holds the first tip and a commit of its own
     },
   });
-  assert.equal(calls.length, 2);
+  assert.deepEqual(calls, [['rev-list', 'origin/master']]);
   assert.deepEqual([...set], [tips[0]]);
   assert.equal(tipsOnMasterSet('/repo', [], { _git: () => assert.fail('no git') }).size, 0);
 });
@@ -271,12 +270,115 @@ test('tipsOnMasterSet: two git calls whatever the tip count, ids on stdin, none 
 test('tipsOnMasterSet: a failing rev-list throws, so the caller falls back, never calls dead', () => {
   assert.throws(() =>
     tipsOnMasterSet('/repo', ['a'.repeat(40)], {
-      _git: (_dir, args) => {
-        if (args[0] === 'cat-file') return `${'a'.repeat(40)} commit\n`;
+      _git: () => {
         throw new Error('fatal: bad revision origin/master');
       },
     }),
   );
+});
+
+// ── plan 8561: a partial clone downloads a commit it lacks as soon as git is asked about it ──
+
+// `count` one-file commits on `ref`, from the ref's own tip or from `from`. One spawn for them all.
+function importCommits(repo, ref, count, { from = null } = {}) {
+  let stream = '';
+  for (let i = 1; i <= count; i++) {
+    const text = `${ref} ${i}\n`;
+    stream += `commit ${ref}\ncommitter t <t@t> ${1577836800 + i} +0000\ndata ${text.length}\n${text}`;
+    if (i === 1 && from) stream += `from ${from}\n`;
+    stream += `M 100644 inline f.txt\ndata ${text.length}\n${text}\n`;
+  }
+  execFileSync('git', ['-C', repo, 'fast-import', '--quiet'], { input: stream });
+}
+
+// An origin with 40 commits, so a history download stands out, and a clone of it. The `file://`
+// address matters: git ignores `--filter` on a plain path.
+function historyRig({ partial }) {
+  const root = mkdtempSync(join(tmpdir(), 'missing-commit-8561-'));
+  const origin = join(root, 'origin.git');
+  const clone = join(root, 'clone');
+  const run = (dir, ...args) =>
+    execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'master', origin]);
+  run(origin, 'config', 'uploadpack.allowFilter', 'true');
+  run(origin, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+  importCommits(origin, 'refs/heads/master', 40);
+  const filter = partial ? ['--filter=blob:none'] : [];
+  execFileSync('git', ['clone', '-q', ...filter, pathToFileURL(origin).href, clone], {
+    stdio: 'ignore',
+  });
+  run(clone, 'config', 'gc.auto', '0');
+  const stored = () => {
+    const n = Object.fromEntries(
+      run(clone, 'count-objects', '-v')
+        .split('\n')
+        .map((line) => line.split(': ')),
+    );
+    return { packs: Number(n.packs), objects: Number(n.count) + Number(n['in-pack']) };
+  };
+  return { root, origin, clone, run, stored };
+}
+
+test('tipsOnMasterSet (plan 8561): in a partial clone a tip pushed later is left out and nothing is downloaded', () => {
+  const rig = historyRig({ partial: true });
+  try {
+    const tips = ['one', 'two', 'three'].map((name) => {
+      importCommits(rig.origin, `refs/heads/${name}`, 1, { from: 'refs/heads/master^0' });
+      return rig.run(rig.origin, 'rev-parse', name);
+    });
+    const onMaster = rig.run(rig.clone, 'rev-parse', 'origin/master~5');
+    const before = rig.stored();
+    assert.deepEqual([...tipsOnMasterSet(rig.clone, [...tips, onMaster])], [onMaster]);
+    assert.deepEqual(rig.stored(), before);
+  } finally {
+    rmSync(rig.root, { recursive: true, force: true });
+  }
+});
+
+test('commitAvailable (plan 8561): a partial clone brings the one missing commit, never the history', () => {
+  const rig = historyRig({ partial: true });
+  try {
+    importCommits(rig.origin, 'refs/heads/work', 3, { from: 'refs/heads/master^0' });
+    const inside = rig.run(rig.origin, 'rev-parse', 'work~1'); // no branch tip
+    const before = rig.stored().objects;
+    assert.equal(commitAvailable(rig.clone, inside), true);
+    const gained = rig.stored().objects - before;
+    assert.ok(gained > 0 && gained < 10, `gained ${gained} objects`);
+    assert.equal(rig.run(rig.clone, 'cat-file', '-t', inside), 'commit');
+    assert.equal(commitAvailable(rig.clone, 'f'.repeat(40)), false);
+  } finally {
+    rmSync(rig.root, { recursive: true, force: true });
+  }
+});
+
+test('commitAvailable (plan 8561): a partial clone still finds a commit it holds when origin is out of reach', () => {
+  const rig = historyRig({ partial: true });
+  try {
+    importCommits(rig.origin, 'refs/heads/work', 1, { from: 'refs/heads/master^0' });
+    const missing = rig.run(rig.origin, 'rev-parse', 'work');
+    const held = rig.run(rig.clone, 'rev-parse', 'origin/master~5');
+    rig.run(rig.clone, 'remote', 'set-url', 'origin', pathToFileURL(join(rig.root, 'gone')).href);
+    assert.equal(commitAvailable(rig.clone, held), true);
+    assert.equal(commitAvailable(rig.clone, missing), false);
+  } finally {
+    rmSync(rig.root, { recursive: true, force: true });
+  }
+});
+
+test('commitAvailable (plan 8561): a full clone looks and never fetches', () => {
+  const rig = historyRig({ partial: false });
+  try {
+    importCommits(rig.origin, 'refs/heads/work', 1, { from: 'refs/heads/master^0' });
+    const missing = rig.run(rig.origin, 'rev-parse', 'work');
+    const held = rig.run(rig.clone, 'rev-parse', 'origin/master~5');
+    const before = rig.stored();
+    assert.equal(commitAvailable(rig.clone, missing), false);
+    assert.equal(commitAvailable(rig.clone, held), true);
+    assert.equal(commitAvailable(rig.clone, held.slice(0, 12)), true, 'a shortened id');
+    assert.deepEqual(rig.stored(), before);
+  } finally {
+    rmSync(rig.root, { recursive: true, force: true });
+  }
 });
 
 test('deadSeedVerdict: handles an ancestry path larger than the V8 argument limit', () => {

@@ -240,7 +240,9 @@ export function normalizeHookPayload(payload, deps = {}) {
     transcriptPath,
     ownTranscriptPath,
     // Guard 22: a Stop reopen that cannot dedupe would reopen forever, so no context id -> none.
-    reopenAllowed: Boolean(contextId),
+    // One reopen per turn (plan 8632): the harness marks every stop that follows a reopen, and the
+    // repeated reply names every subject again.
+    reopenAllowed: Boolean(contextId) && !(p.stop_hook_active ?? p.stopHookActive),
   };
 }
 
@@ -867,7 +869,7 @@ export function render(selection, opts = {}) {
 // oversized first line offered not demanded, the first page always demanded), the short header
 // (plan 5589), `Read <abs path> with limit N` pointers, optional pointers offered once per context,
 // inline banners in full. The reason carries NO tag lines (it is shown to the operator). Returns null
-// when there is nothing to demand and nothing new to offer, else
+// when there is nothing to demand (optional pages alone never reopen, plan 8632), else
 // { reason, systemMessage, demanded, optional, roster, heads, offered, pointers: [] }.
 export function renderStop(selection, opts = {}) {
   const { budget = PROMPT_SEND_BUDGET, repoRoot = '.', rosterGuard = ROSTER_GUARD } = opts;
@@ -908,7 +910,7 @@ export function renderStop(selection, opts = {}) {
   }
   const optional = offeredFiles.filter((e) => !e.previouslyOffered);
   const demanded = [...demandedFiles, ...inline];
-  if (demanded.length === 0 && optional.length === 0) return null;
+  if (demanded.length === 0) return null; // optional pages alone never reopen (plan 8632)
 
   const abs = (e) => resolve(repoRoot, e.pagePath);
   const header =
@@ -917,8 +919,8 @@ export function renderStop(selection, opts = {}) {
       ? ` Read ${demandedFiles.length > 1 ? 'each page' : 'the page'} head below (limit shown).`
       : '') +
     (roster ? ` Many subjects named: pointers below are optional.` : '') +
-    ` Fix your reply only if it conflicts; durable learnings go to page + wiki/log.md.` +
-    ` Else reply only "📎 reconciled — no corrections".` +
+    ` End with your whole last reply again, fixed only where it conflicts; never mention this check.` +
+    ` Durable learnings: page + wiki/log.md.` +
     (overflow > 0 ? ` (${overflow} more matched but were capped.)` : '') +
     '\n';
   const pointerLines = demandedFiles
@@ -938,7 +940,7 @@ export function renderStop(selection, opts = {}) {
     header + pointerLines + optionalLines + (pointerLines && blocks ? '\n' : '') + blocks;
   const labels = demanded.map((e) => e.label).join(', ');
   const more = optional.length > 0 ? ` (+${optional.length} optional)` : '';
-  const systemMessage = `📎 wiki stop-loader: loaded ${labels || 'pointers'}${more}${overflow > 0 ? ` (+${overflow} more)` : ''}`;
+  const systemMessage = `📎 wiki stop-loader: loaded ${labels}${more}${overflow > 0 ? ` (+${overflow} more)` : ''}`;
 
   const heads = demanded.map((e) => {
     if (!e.pagePath)

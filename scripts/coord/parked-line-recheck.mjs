@@ -19,7 +19,7 @@
 
 import { pathToFileURL } from 'node:url';
 import { gitExec } from './child-env.mjs';
-import { publishToMaster, resolveMain } from './coord-git.mjs';
+import { commitAvailable, publishToMaster, resolveMain } from './coord-git.mjs';
 import { runNoToolClaudeSync } from './headless-claude.mjs';
 import { parseLedger } from './infra-debt-report.mjs';
 import {
@@ -252,6 +252,7 @@ export function buildReaderPrompt(line, then, now, { moved = false, renamedFrom 
 const gitText = (mainDir, args) => String(gitExec(mainDir, args));
 
 function defaultSeams(mainDir) {
+  const revExists = new Map(); // asked several times per line, and in a partial clone each is a fetch
   return {
     fetchFn() {
       gitText(mainDir, [
@@ -356,12 +357,8 @@ function defaultSeams(mainDir) {
       }
     },
     revExistsFn(rev) {
-      try {
-        gitText(mainDir, ['cat-file', '-e', `${rev}^{commit}`]);
-        return true;
-      } catch {
-        return false;
-      }
+      if (!revExists.has(rev)) revExists.set(rev, commitAvailable(mainDir, rev));
+      return revExists.get(rev);
     },
     readerFn: (prompt) =>
       runNoToolClaudeSync(prompt, {

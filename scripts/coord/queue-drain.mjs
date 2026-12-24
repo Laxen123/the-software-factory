@@ -2190,8 +2190,8 @@ export function originExecutedPlanIds(
     // positional-optional so every existing caller and test that injects a one-arg stub is
     // unaffected — an injected stub that ignores it simply behaves as it did before.
     // plan 6155: left null, the default verdict below runs, and it first answers "is this tip on
-    // master" for every judged head with two git calls (`tipsOnMasterSet`) instead of one
-    // `merge-base` per head. An injected stub skips that batch entirely.
+    // master" for every judged head with one git call (`tipsOnMasterSet`) instead of one
+    // `merge-base` per head. An injected stub skips that call entirely.
     _deadSeed = null,
     // plan 6155: the git runner of the DEFAULT verdict path (the batch and the per-tip verdicts), so
     // a test can count the spawns. Unused when `_deadSeed` is injected.
@@ -2255,9 +2255,10 @@ export function originExecutedPlanIds(
     const heads = parseExecutionHeads(out).filter((head) => only === null || head.id === only);
     let deadSeed = _deadSeed;
     if (!deadSeed) {
-      // plan 6155: one batched answer for the heads about to be judged (onlyPlanId respected). Any
-      // failure leaves `onMasterTips` null, which is the old one-call-per-tip path for this run —
-      // never "dead": calling a branch dead frees its plan for a second drain to redo the work.
+      // plan 6155: one batched answer for the heads about to be judged (onlyPlanId respected). On a
+      // failure every head counts as carrying work for this run, never as "dead": calling a branch
+      // dead frees its plan for a second drain to redo the work. It never asks per head instead,
+      // because a cloud box downloads the whole history for each head it lacks (plan 8561).
       let onMasterTips = null;
       if (heads.length > 0) {
         try {
@@ -2267,9 +2268,10 @@ export function originExecutedPlanIds(
             { _git },
           );
         } catch (e) {
+          onMasterTips = new Set();
           log(
             `queue-drain: WARNING — batched ancestry check failed (${String(e.message).split('\n')[0]}); ` +
-              'checking each branch on its own.',
+              'every branch counts as carrying work this time.',
           );
         }
       }

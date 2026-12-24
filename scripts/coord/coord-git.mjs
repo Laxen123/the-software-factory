@@ -2254,8 +2254,9 @@ export const DEAD_SEED_MIN_AGE_MS = 6 * 60 * 60 * 1000; // 6h
 // origin/master, computed for many tips at once by `tipsOnMasterSet` below. When it is given, it
 // replaces the one `merge-base --is-ancestor` call per tip (about a second each on a crowded object
 // store, 60 tips per drain check on 2026-11-14); a tip missing from the set is "carries-work", the
-// same answer the per-tip call gives for an off-master or missing tip. Absent, this function
-// behaves exactly as before, which is what its one-tip-at-a-time callers rely on.
+// same answer the per-tip call gives for an off-master or missing tip. Absent, the per-tip call
+// runs, and in a partial clone that call downloads a commit the box lacks: a caller without a set
+// may only pass commits the box holds (plan 8561).
 export function deadSeedVerdict(
   dir,
   tipSha,
@@ -2308,50 +2309,51 @@ export function deadSeedVerdict(
   }
 }
 
-// plan 6155: answer "is this tip already on origin/master?" for many tips with two git calls
-// instead of one `merge-base --is-ancestor` each. Returns the Set (lower-case ids) of the tips that
-// ARE on origin/master, for `deadSeedVerdict`'s `onMasterTips` option.
+// plans 6155, 8561: answer "is this tip already on origin/master?" for many tips with one git call.
+// Returns the Set (lower-case ids) of the tips that ARE on origin/master, for `deadSeedVerdict`'s
+// `onMasterTips` option.
 //
-//   1. `cat-file --batch-check` keeps only tips whose commit is on this machine. A missing tip would
-//      make step 2 fail for every tip, and a missing tip is "carries work" anyway.
-//   2. `rev-list --stdin ^origin/master` prints every commit reachable from the present tips that
-//      master lacks; a present tip absent from that output is on master.
+// It reads master's own commit list and never hands git a wanted id. In a partial clone (every
+// cloud box after the checkout preflight) git fetches a commit it is asked about and lacks, and
+// that fetch brings the whole history: one to two minutes for each branch pushed since the last
+// fetch. A tip the box lacks is simply not in the list, so it reads "carries work".
 //
-// Tip ids go on stdin, not the command line: a few hundred would overflow a Windows command line.
-// Like `deadSeedVerdict`, it never fetches. It THROWS on any git failure (including a missing
-// origin/master), and the caller must then fall back to the per-tip path, never to "dead".
+// It never fetches. It THROWS on any git failure (including a missing origin/master), and the
+// caller must then treat every tip as carrying work, never as "dead".
 export function tipsOnMasterSet(dir, tipShas, { _git = git, env } = {}) {
-  const wanted = [
-    ...new Set(
-      [...tipShas]
-        .map((s) => String(s ?? '').toLowerCase())
-        .filter((s) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(s)),
-    ),
-  ];
-  const onMaster = new Set();
-  if (wanted.length === 0) return onMaster;
-  const check = _git(dir, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], {
-    env,
-    input: `${wanted.join('\n')}\n`,
-  });
-  const present = [];
-  for (const rawLine of String(check).split('\n')) {
-    const [id, type] = rawLine.trim().split(/\s+/u);
-    if (type === 'commit' && wanted.includes(id)) present.push(id);
-  }
-  if (present.length === 0) return onMaster;
-  const out = _git(dir, ['rev-list', '--stdin', '^origin/master'], {
-    env,
-    input: `${present.join('\n')}\n`,
-  });
-  const offMaster = new Set(
-    String(out)
-      .split('\n')
-      .map((l) => l.trim().toLowerCase())
-      .filter(Boolean),
+  const wanted = new Set(
+    [...tipShas]
+      .map((s) => String(s ?? '').toLowerCase())
+      .filter((s) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(s)),
   );
-  for (const id of present) if (!offMaster.has(id)) onMaster.add(id);
-  return onMaster;
+  if (wanted.size === 0) return new Set();
+  const out = String(_git(dir, ['rev-list', 'origin/master'], { env }));
+  return new Set(out.split('\n').filter((id) => wanted.has(id)));
+}
+
+// plan 8561: can this checkout read commit `id`? Use it wherever ONE commit the box may lack has
+// to be looked at. In a partial clone a plain lookup makes git download the whole history, so the
+// commit is fetched by its id first: a named fetch tells the server what the box has, and only the
+// missing part comes (nothing, for a commit already here). Every other clone gets the plain lookup,
+// which never fetches, and so does a shortened id, which no server can be asked for.
+// Returns true or false and never throws.
+export function commitAvailable(dir, id, { _git = git, env } = {}) {
+  const opts = { env, stdio: ['ignore', 'pipe', 'ignore'] };
+  const ask = (args) => {
+    try {
+      return String(_git(dir, args, opts) ?? '').trim();
+    } catch {
+      return null;
+    }
+  };
+  if (
+    /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(id) &&
+    ask(['config', '--get', 'remote.origin.promisor']) === 'true'
+  ) {
+    const fetchById = ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', id];
+    return ask(fetchById) !== null;
+  }
+  return ask(['cat-file', '-e', `${id}^{commit}`]) !== null;
 }
 
 // plan 1663 (review): THE one resolution of the linked-worktree ADMIN root

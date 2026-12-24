@@ -5732,17 +5732,16 @@ test('originExecutedPlanIds: the default dead-seed verdict receives the injected
 
 // plan 6155: 60 open heads cost two batched ancestry calls plus one age call per tip that IS on
 // master, never one `merge-base` per head (47.6 s of 60 sequential calls on 2026-11-14).
-test('originExecutedPlanIds (plan 6155): 60 heads take two batched ancestry calls, not 60', () => {
+test('originExecutedPlanIds (plans 6155, 8561): 60 heads take one ancestry call that names no head', () => {
   const shas = Array.from({ length: 60 }, (_, i) => (i + 1).toString(16).padStart(40, '0'));
   const onMaster = new Set(shas.slice(0, 4)); // 4 of 60 dead seeds, as measured
   const calls = [];
   const oldCt = Math.floor((Date.parse('2026-11-14T00:00:00Z') - 7 * 3600 * 1000) / 1000);
-  const _git = (_dir, args, opts) => {
+  const _git = (_dir, args) => {
     calls.push(args[0]);
-    if (args[0] === 'cat-file') return shas.map((s) => `${s} commit`).join('\n');
     if (args[0] === 'rev-list') {
-      assert.equal(opts.input.trim().split('\n').length, 60, 'ids go on stdin');
-      return shas.filter((s) => !onMaster.has(s)).join('\n');
+      assert.deepEqual(args, ['rev-list', 'origin/master']);
+      return [...onMaster].join('\n');
     }
     if (args[0] === 'log') return `${oldCt}\n`;
     throw new Error(`unexpected git ${args.join(' ')}`);
@@ -5755,31 +5754,30 @@ test('originExecutedPlanIds (plan 6155): 60 heads take two batched ancestry call
     now: () => Date.parse('2026-11-14T00:00:00Z'),
     log: (l) => logs.push(l),
   });
-  assert.equal(calls.filter((c) => c === 'merge-base').length, 0);
-  assert.equal(calls.filter((c) => c === 'cat-file' || c === 'rev-list').length, 2);
+  assert.equal(calls.filter((c) => c === 'merge-base' || c === 'cat-file').length, 0);
+  assert.equal(calls.filter((c) => c === 'rev-list').length, 1);
   assert.equal(calls.filter((c) => c === 'log').length, 4, 'one age call per on-master tip');
   assert.equal(ids.size, 56);
   assert.equal(logs.filter((l) => /DEAD SEED/.test(l)).length, 4);
 });
 
-test('originExecutedPlanIds (plan 6155): a failed batch falls back to per-tip, never to dead', () => {
-  const sha = 'a'.repeat(40);
+test('originExecutedPlanIds (plan 8561): a failed check keeps every head and asks about none of them', () => {
+  const shas = ['a'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)];
   const calls = [];
   const logs = [];
   const ids = originExecutedPlanIds('/repo', {
-    _exec: () => `${sha}\trefs/heads/worktree-4100-Infra-x\n`,
+    _exec: () => shas.map((s, i) => `${s}\trefs/heads/worktree-${4100 + i}-Infra-x`).join('\n'),
     _readStatuses: () => new Map(),
     _git: (_dir, args) => {
       calls.push(args[0]);
-      if (args[0] === 'cat-file') throw new Error('cat-file died');
-      if (args[0] === 'merge-base') throw new Error('exit 1'); // carries work
-      throw new Error(`unexpected git ${args.join(' ')}`);
+      throw new Error(`${args[0]} died`);
     },
     log: (l) => logs.push(l),
   });
-  assert.deepEqual(calls, ['cat-file', 'merge-base']);
-  assert.equal(ids.get('4100')[0].name, 'worktree-4100-Infra-x', 'the head survives');
-  assert.match(logs[0], /batched ancestry check failed/);
+  assert.deepEqual(calls, ['rev-list'], 'no call per head');
+  assert.deepEqual([...ids.keys()].sort(), ['4100', '4101', '4102'], 'every head survives');
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /batched ancestry check failed .*every branch counts as carrying work/);
 });
 
 test('originExecutedPlanIds: drops a dead seed and logs its exact cleanup line once', () => {

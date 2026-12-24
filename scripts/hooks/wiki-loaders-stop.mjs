@@ -17,15 +17,18 @@
 //     SINGLE `decision:"block"` reopen (one turn-reopen, not one per subject or per source), under
 //     ONE compact header.
 //   - POINTERS, not bodies (plan 1330): a block reason renders VISIBLY in the chat (Stop hooks
-//     have no hidden additionalContext channel), so file-backed pages are one-line "Read <path>"
+//     had no hidden additionalContext channel then; `hookSpecificOutput.additionalContext` exists
+//     since and also continues the turn), so file-backed pages are one-line "Read <path>"
 //     pointers; only the path-less special-subject banners stay inline. HEAD-ONLY (plan 4403): a
 //     pointer carries the page's fold line as a Read `limit`. Six or more file-backed subjects
-//     (ROSTER_GUARD) become optional pointers, and each optional pointer is offered once per
-//     context. SHORT HEADER (plan 5589). The reason carries no tag lines (plan 6111): what a Stop
+//     (ROSTER_GUARD) become optional pointers. Optional pointers never reopen a turn by themselves
+//     (plan 8632): they are listed, once per context, only beside a demanded page or an inline
+//     banner. SHORT HEADER (plan 5589). The reason carries no tag lines (plan 6111): what a Stop
 //     demanded or offered is recorded in the index's marker store only.
-//   - LOOP-SAFE: a demanded page is recorded as it is demanded, so the reopened turn's
-//     continuation cannot re-trigger it; only a genuinely new fresh subject reopens again — a
-//     finite, bounded set per context.
+//   - LOOP-SAFE: one reopen per turn (plan 8632). The stop that follows a reopen says
+//     `stop_hook_active`, and it loads and records nothing, so the repeated reply the header asks
+//     for is not shown again. A demanded page is also recorded as it is demanded, so a later turn
+//     does not demand it twice.
 //   - FAIL-SAFE on no session id: without a context id we cannot dedupe, and a stop-block that
 //     can't dedupe would reopen the turn every time → an infinite loop. So with no context id we
 //     do NOTHING (the prompt side fails OPEN by injecting every time, which is safe; the Stop side
