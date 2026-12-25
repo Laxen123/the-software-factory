@@ -32,6 +32,37 @@ command); the unattended Claude-lane drain requires the stamp. A live local sess
 resource: spend it on the plans ONLY it can run, and leave every unattended-eligible plan to the
 scheduled drains.
 
+## The chat name
+
+The operator tells sessions apart by their chat name, so this session names its own chat after the
+plans it holds. This applies under all three modifications. The command, and when to skip it, are in
+`coord/skills/rename-session-step.md`. <!-- dangling-ok: the adopting project owns its rename step --> A project without that page skips this section.
+
+**The name.** `Drain: <id>+<id>`, for example `Drain: 8543+3123`: the ids of the plans whose claim
+THIS session holds, in the order claimed. It is `Drain` alone when the session holds none. A batch
+gives each member's id, never the batch slug. A plan that waits for a long run or for a fresh helper
+stays in the name, because its claim is still held.
+
+**When to rename:**
+
+1. As the first action, before Step 0: `Drain`, or the plans it still holds when a run is resumed.
+2. Right after a claim succeeds, for a single plan or a batch: add the id or ids.
+3. Right after a plan lands, is parked or has its claim released: take its id out. A derailed batch
+   member leaves the name at once. The others stay until the batch lands.
+
+**Rules:**
+
+- **Build the name from this session's own claims.** After a context summary or a resume, go through
+  the journal's `in_flight[]` and keep the plans for which
+  `node scripts/claim-plan.mjs status <id>` prints `youAreHolder: true`. Another session can use the
+  same journal, so an entry there is not enough.
+- **Only this session renames.** Its helpers never do.
+- **A failed rename never stops or delays the drain.** Go on, and try again at the next change. Use
+  the page's clipboard fallback at most once, at the start: later nobody may be watching, and it
+  would overwrite the operator's clipboard.
+- **The operator's own name wins.** Look at the current name before each rename, as the page says.
+  When the operator has named the chat during the run, stop renaming for the rest of the run.
+
 ## Modification 1 — Step 2 (pick) runs the local-only filter
 
 At EVERY Step-2 iteration, instead of the bare `node scripts/queue-drain.mjs`, run:
