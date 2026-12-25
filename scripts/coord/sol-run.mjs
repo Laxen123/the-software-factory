@@ -57,7 +57,7 @@ export const INTERNAL_ERROR = 5;
 function usage(message) {
   if (message) process.stderr.write(`sol-run: ${message}\n`);
   process.stderr.write(
-    'Usage: node scripts/sol-run.mjs --model <model> (--sandbox <mode> | --cloud) --cwd <dir> ' +
+    'Usage: node scripts/sol-run.mjs --model <model> [--effort <level>] (--sandbox <mode> | --cloud) --cwd <dir> ' +
       '--prompt-file <file> --log <file> [--quiet-min 10] [--max-resumes 3]\n' +
       'Exit codes: child status, 3 stalled, 4 kill confirmation failed, 5 internal/startup error.\n',
   );
@@ -76,6 +76,7 @@ export function parseArgs(argv, env = process.env) {
   };
   const valueFlags = new Map([
     ['--model', 'model'],
+    ['--effort', 'effort'],
     ['--sandbox', 'sandbox'],
     ['--cwd', 'cwd'],
     ['--prompt-file', 'promptFile'],
@@ -86,17 +87,17 @@ export function parseArgs(argv, env = process.env) {
     ['--poll-ms', 'pollMs'],
     ['--max-resumes', 'maxResumes'],
   ]);
-  // Sanctioned cloud writer shape (plan 4456): always danger-full-access, and only the four
+  // Sanctioned cloud writer shape (plan 4456): always danger-full-access, and only the
   // per-dispatch flags, so the allow-listed `--cloud` prefix cannot be stretched to pick a
   // sandbox, the test hook, or a different stall watch.
   const cloud = argv.includes('--cloud');
-  const cloudFlags = new Set(['--model', '--cwd', '--prompt-file', '--log']);
+  const cloudFlags = new Set(['--model', '--effort', '--cwd', '--prompt-file', '--log']);
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     if (flag === '--cloud') continue;
     if (cloud && !cloudFlags.has(flag)) {
       throw new Error(
-        `--cloud refuses ${flag} (it forces danger-full-access and takes only --model, --cwd, --prompt-file, --log)`,
+        `--cloud refuses ${flag} (it forces danger-full-access and takes only --model, --effort, --cwd, --prompt-file, --log)`,
       );
     }
     if (flag === '--quiet-min') {
@@ -108,6 +109,8 @@ export function parseArgs(argv, env = process.env) {
     out[key] = key.endsWith('Ms') || key === 'maxResumes' ? Number(argv[++i]) : argv[++i];
   }
   if (cloud) out.sandbox = 'danger-full-access';
+  if (out.effort != null && !/^(low|medium|high|xhigh|max)$/.test(out.effort))
+    throw new Error(`--effort must be low, medium, high, xhigh or max, not ${out.effort}`);
   for (const key of ['model', 'sandbox', 'cwd', 'promptFile', 'logFile']) {
     if (!out[key])
       throw new Error(`missing --${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`);
@@ -205,6 +208,8 @@ export function childCommand(options, resume, sessionId) {
   const resumeTarget = sessionId ?? '--last';
   // plan 5588: empty unless CODEX_ACCOUNT picked an account (then the file-store pin).
   const accountArgs = options.codexAccount?.args ?? [];
+  // Without --effort the codex config default applies. A resume needs the pin again.
+  const effortArgs = options.effort ? ['-c', `model_reasoning_effort="${options.effort}"`] : [];
   const args = resume
     ? [
         'exec',
@@ -215,6 +220,7 @@ export function childCommand(options, resume, sessionId) {
         '--json',
         '--model',
         options.model,
+        ...effortArgs,
         '-c',
         `sandbox_mode=${JSON.stringify(options.sandbox)}`,
       ]
@@ -225,6 +231,7 @@ export function childCommand(options, resume, sessionId) {
         '--json',
         '--model',
         options.model,
+        ...effortArgs,
         '--sandbox',
         options.sandbox,
         '--cd',

@@ -605,6 +605,22 @@ test('an unknown CODEX_ACCOUNT stops the wrapper before any child starts (exit 5
   }
 });
 
+test('--effort reaches both a start and a resume, and an unknown level is refused', () => {
+  const f = fixture('');
+  try {
+    const options = parseArgs([...REAL_ARGS(f), '--effort', 'xhigh'], {});
+    for (const resume of [false, true])
+      assert.ok(
+        childCommand(options, resume, 'owned-session-id').args.includes(
+          'model_reasoning_effort="xhigh"',
+        ),
+      );
+    assert.throws(() => parseArgs([...REAL_ARGS(f), '--effort', 'huge'], {}), /--effort must be/);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
 test('cloud start and resume both reuse the mandatory hook-trust arguments', () => {
   const f = fixture('');
   // plan 3958 review (key 10k7z8u): codexHookTrustArgs' own default now resolves the codex-auth

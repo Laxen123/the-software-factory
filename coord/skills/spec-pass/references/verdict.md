@@ -20,6 +20,7 @@ Use the SHA verified by the pass. The stamp writes `stage: specced`, `specReview
 
 - **Claude helper:** set `--provenance "<resolved-model>/xhigh"` with the `claude-` prefix stripped and `--cost-agent <agentId>`. Check `message.model` in the helper's transcript for the model the Opus pin actually resolved to. Cost comes from that helper, not the main session.
 - **Native Codex:** the orchestrator uses `--provenance "<actual-model>/<actual-effort>" --codex-child <thread id> --codex-agent-path <path>` for the one plan helper's completed review, as in the [Codex runtime](../../codex-runtime.md#spec-pass-helpers). The default example is `--provenance "gpt-6.3-astra/xhigh"`. Use the same reviewer's identity and own usage after any research or relay. Use no `--cost-agent`. An incomplete review or unverifiable reviewer identity leaves a stub.
+- **Astra from Claude:** `--provenance "gpt-6.3-astra/xhigh" --codex-run <thread id>`, as in [the Astra reviewer](astra.md). Use no `--cost-agent`.
 - **Claude inline:** self-report this session's model and effort (`low|medium|high|xhigh|max`). Look up `effortLevel` in `$CLAUDE_CONFIG_DIR/settings.json` before stamping. For a possible mid-session override, ask the operator who sees the statusline. Omit the flag only if the lookup genuinely fails or the effort remains uncertain. The cloud sweep uses its own
   [role lookup](../../../../docs/runbooks/cloud-routines/spec-sweep.md#what-you-run). <!-- dangling-ok: the kit does not ship docs/runbooks -->
 

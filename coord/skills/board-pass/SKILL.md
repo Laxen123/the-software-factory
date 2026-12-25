@@ -104,7 +104,8 @@ execute immediately in Phase 1 (a stamp is a verdict, not a mutation the operato
 **Sweep mechanics — one helper per plan (plan 6486).** The stubs of a board pass go through the
 spec-pass skill's own rule: `coord/skills/spec-pass/SKILL.md` § Before step 1. On Claude, with two or more
 stubs the main session relates them first, gives every plan its own helper (Opus, xhigh effort,
-both pinned on the dispatch; operator ruling 2026-11-21), and reconciles the returns before it
+both pinned on the dispatch; operator ruling 2026-11-21; or an Astra reviewer when the skill's
+switch or the request says so, plan 8815), and reconciles the returns before it
 stamps and routes. The helper judges each plan and the main session reconciles them, so the older
 rule here (one read-only Sonnet verifier per stub at four or more, with the heavy model making
 every verdict itself) is retired; there is one fan-out rule and it lives in the spec-pass skill.

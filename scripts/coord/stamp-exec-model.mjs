@@ -8,6 +8,8 @@
 //        [--spec-review <sha|exempt-mechanical> [--cost-agent <agentId>] [--lock-run <run>]] [--dry]
 //   A native Codex spec-pass helper (plan 6822) replaces --cost-agent with
 //        --provenance "gpt-6.3-astra/xhigh" --codex-child <thread id> --codex-agent-path <path>
+//   A Codex review started from Claude with `codex exec` (plan 8815) uses
+//        --provenance "gpt-6.3-astra/xhigh" --codex-run <thread id>
 //   e.g.  node scripts/stamp-exec-model.mjs 1209 claude
 //         node scripts/stamp-exec-model.mjs 1209-FABLE-Other-foo.md claude
 //         node scripts/stamp-exec-model.mjs 1298 claude --spec-review a1b2c3d
@@ -15,6 +17,7 @@
 //
 // The shared stamp spine handles commit, push, rollback and optional status moves.
 
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // parseFlags comes from the ADOPTED module, NOT coord-git: this file is byte-synced to
 // siblings whose coord-git.mjs is a slim local shim without it (plan 1777).
@@ -139,7 +142,7 @@ export function specSpeccedBody(content, { status = PENDING_APPROVAL_FOLDER, mov
 const USAGE =
   'usage: stamp-exec-model.mjs <id|basename> <claude|sol> ' +
   '[--spec-review <sha|exempt-mechanical> [--provenance "<model>/<effort>"] ' +
-  '[--cost-agent <agentId> | --codex-child <threadId> --codex-agent-path <path>]] ' +
+  '[--cost-agent <agentId> | --codex-child <threadId> --codex-agent-path <path> | --codex-run <threadId>]] ' +
   '[--cloud-exec true|false [--env trusted|full|webkit|browser] [--reason "..."] [--rubric <list>] ' +
   '[--claude-dir-ok "<why>"] [--husky-ok "<why>"]] ' +
   '[--move ready|<waiting-state> [--blocked-by "<text>"] [--unblock <manual|decision>] ' +
@@ -156,6 +159,8 @@ const CLI_SPEC = {
     // plan 6822: a native Codex helper's thread id and the agent path its spawn returned.
     'codex-child',
     'codex-agent-path',
+    // plan 8815: the thread id of a top-level `codex exec` review started from Claude.
+    'codex-run',
     'cloud-exec',
     'env',
     'reason',
@@ -182,6 +187,7 @@ const CLI_SPEC = {
       'cost-agent': 'spec-review',
       'codex-child': ['spec-review', 'provenance', 'codex-agent-path'],
       'codex-agent-path': 'codex-child',
+      'codex-run': ['spec-review', 'provenance'],
       env: 'cloud-exec',
       reason: 'cloud-exec',
       rubric: 'cloud-exec',
@@ -196,12 +202,13 @@ const CLI_SPEC = {
       provenance: { pattern: /^[A-Za-z0-9._-]+\/(low|medium|high|xhigh|max)$/ },
       'cost-agent': { pattern: /^[A-Za-z0-9_-]+$/ },
       'codex-child': { pattern: /^[A-Za-z0-9_-]+$/ },
+      'codex-run': { pattern: /^[A-Za-z0-9_-]+$/ },
       'codex-agent-path': { pattern: /^\/[A-Za-z0-9_./-]+$/ },
       // review round 1: one token, never a value that could carry a line into frontmatter.
       'spec-review': { pattern: /^\S+$/ },
     },
     // plan 6822: the provider is chosen explicitly, one helper kind per stamp.
-    exclusive: [['cost-agent', 'codex-child']],
+    exclusive: [['cost-agent', 'codex-child', 'codex-run']],
     usage: USAGE.replace(/^usage: /, ''),
   },
 };
@@ -300,6 +307,7 @@ async function mainCore() {
   const provenance = flags.provenance;
   const costAgent = flags['cost-agent'];
   const codexChild = flags['codex-child'];
+  const codexRun = flags['codex-run'];
   // plan 3973 (T2): the combined form's own flags — undefined when not given, same
   // "absent means don't touch this axis" contract every other optional flag here uses.
   const cloudExec = flags['cloud-exec'];
@@ -408,13 +416,13 @@ async function mainCore() {
   if (specReview && specReview !== 'exempt-mechanical') {
     // Review round 1: a Codex review is never stamped without its child. A GPT provenance needs
     // --codex-child; a pass whose helper could not start leaves the plan a stub instead.
-    if (codexChild === undefined && /^gpt-/i.test(provenance ?? '')) {
+    if (codexChild === undefined && codexRun === undefined && /^gpt-/i.test(provenance ?? '')) {
       console.error(
-        'stamp-exec-model: a Codex spec-pass stamp needs --codex-child <thread id> --codex-agent-path <path> (the helper that reviewed this plan); nothing stamped, the plan stays a stub',
+        'stamp-exec-model: a Codex spec-pass stamp needs --codex-child <thread id> --codex-agent-path <path>, or --codex-run <thread id> (the helper that reviewed this plan); nothing stamped, the plan stays a stub',
       );
       return 2;
     }
-    if (codexChild !== undefined) {
+    if (codexChild !== undefined || codexRun !== undefined) {
       // Review round 1: the child is bound to THIS plan by its agent name, `plan_<id>`.
       let planIdArg = null;
       try {
@@ -423,16 +431,25 @@ async function mainCore() {
         // not a plan id or basename: refused just below
       }
       const agentPath = flags['codex-agent-path'];
-      if (!planIdArg || !agentPath.endsWith(`/plan_${planIdArg}`)) {
+      if (!planIdArg || (codexRun === undefined && !agentPath.endsWith(`/plan_${planIdArg}`))) {
         console.error(
-          `stamp-exec-model: Codex helper ${codexChild} has agent path ${agentPath}, which does not name plan_${planIdArg ?? '?'}; nothing stamped, the plan stays a stub`,
+          `stamp-exec-model: Codex helper ${codexRun ?? codexChild} has agent path ${agentPath}, which does not name plan_${planIdArg ?? '?'}; nothing stamped, the plan stays a stub`,
         );
         return 2;
       }
       const slash = provenance.lastIndexOf('/');
+      // plan 8815: sol-run writes the log under the account CODEX_ACCOUNT picks; read it there.
+      let runSessions = {};
+      if (codexRun !== undefined) {
+        const { codexHomeFor, resolveCodexAccount } = await import('./codex-transport.mjs');
+        const home = codexHomeFor(resolveCodexAccount({ env: process.env }));
+        runSessions = { sessionsDir: join(process.env.CODEX_HOME || home, 'sessions') };
+      }
       const review = resolveCodexSpecPassReview({
-        childId: codexChild,
+        ...runSessions,
+        childId: codexRun ?? codexChild,
         agentPath,
+        runPlanId: codexRun !== undefined ? planIdArg : null,
         model: provenance.slice(0, slash),
         effort: provenance.slice(slash + 1),
       });

@@ -417,6 +417,30 @@ function codexRolloutIdentity(records, { childId, parentId, agentPath, model, ef
   const path = spawn.agent_path ?? meta.payload.agent_path ?? null;
   if (path !== agentPath)
     return `child ${childId} has agent path ${JSON.stringify(path)}, not ${JSON.stringify(agentPath)}`;
+  return codexTurnsError(records, { childId, model, effort });
+}
+
+// plan 8815: a review a Claude session started with `codex exec` is a top-level run, so it has no
+// parent thread or agent path. It is bound to its plan by its own brief instead: one prompt must hold
+// the spec-pass goal, and every `Plan:` line and `on plan <id>` goal in ANY prompt must name this plan.
+function codexRunBindingError(records, { runId, planId }) {
+  const meta = records.find((r) => r.type === 'session_meta' && r.payload?.id === runId);
+  if (!meta) return `no session_meta for run ${runId}`;
+  if (meta.payload.source !== 'exec') return `run ${runId} is not a top-level codex exec run`;
+  const prompts = records
+    .filter((r) => r.type === 'response_item' && r.payload?.role === 'user')
+    .map((r) => (r.payload.content ?? []).map((c) => c?.text ?? '').join('\n'))
+    .join('\n');
+  if (!/run spec-pass steps 1 to 4/i.test(prompts)) return `run ${runId} holds no spec-pass brief`;
+  const planLines = [...prompts.matchAll(/^\s*Plan:\s*(\d+)/gim)].map((m) => m[1]);
+  if (planLines.length === 0) return `run ${runId} names no plan in its brief`;
+  const goals = [...prompts.matchAll(/run spec-pass steps 1 to 4[^\n]*? on plan (\d+)/gi)];
+  const other = [...planLines, ...goals.map((m) => m[1])].find((n) => Number(n) !== Number(planId));
+  if (other) return `run ${runId} reviewed plan ${other}, not ${planId}`;
+  return null;
+}
+
+function codexTurnsError(records, { childId, model, effort }) {
   const turns = records.filter((r) => r.type === 'turn_context');
   if (turns.length === 0) return `child ${childId} has no turn_context record`;
   for (const t of turns) {
@@ -458,6 +482,7 @@ export function resolveCodexSpecPassReview({
   childId,
   parentId = process.env.CODEX_THREAD_ID,
   agentPath,
+  runPlanId = null, // plan 8815: set for a top-level `codex exec` review of this plan
   model,
   effort,
   sessionsDir = codexSessionsDir(),
@@ -467,9 +492,9 @@ export function resolveCodexSpecPassReview({
 } = {}) {
   if (!childId || !AGENT_ID_RX.test(String(childId)))
     return { verified: false, reason: `child id ${JSON.stringify(childId)} is not a thread id` };
-  if (!parentId)
+  if (!runPlanId && !parentId)
     return { verified: false, reason: 'CODEX_THREAD_ID (the parent thread) is not set' };
-  if (!agentPath) return { verified: false, reason: 'no agent path given' };
+  if (!runPlanId && !agentPath) return { verified: false, reason: 'no agent path given' };
   let found;
   try {
     found = findRollout(sessionsDir, childId);
@@ -502,7 +527,10 @@ export function resolveCodexSpecPassReview({
     };
   if (partialTail)
     return { verified: false, transient: true, reason: 'last rollout line still being written' };
-  const idWhy = codexRolloutIdentity(records, { childId, parentId, agentPath, model, effort });
+  const idWhy = runPlanId
+    ? (codexRunBindingError(records, { runId: childId, planId: runPlanId }) ??
+      codexTurnsError(records, { childId, model, effort }))
+    : codexRolloutIdentity(records, { childId, parentId, agentPath, model, effort });
   if (idWhy) return { verified: false, reason: idWhy };
   const doneWhy = codexCompletion(records, childId);
   if (doneWhy) return { verified: false, reason: doneWhy };
@@ -510,7 +538,12 @@ export function resolveCodexSpecPassReview({
     const u = codexLastUsage(records);
     return {
       verified: true,
-      usage: { ...u, model, sessionId: parentId, agentId: String(childId) },
+      usage: {
+        ...u,
+        model,
+        sessionId: runPlanId ? String(childId) : parentId,
+        agentId: String(childId),
+      },
     };
   } catch (e) {
     warn(
