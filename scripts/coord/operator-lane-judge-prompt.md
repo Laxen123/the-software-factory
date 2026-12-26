@@ -31,8 +31,8 @@ the operator's?** Then answer `operator`:
 - it costs more than the spend line, or it asks for a run over hundreds of items and states no cost
   (never guess a cost that is not written);
 - it carries a legal risk (a site's terms, a licence, privacy);
-- it needs a login, an ID check or a payment that only the operator can make, or a key, password or
-  permission the session was refused or does not hold;
+- it needs a login, an ID check or a payment that only the operator can make, or a key or password
+  the session does not hold;
 - it is a choice that clearly changes what the site is AND has no clear best answer.
 
 **Step 3. Everything else is `session`,** whatever axis is written on it and even when the question
@@ -49,7 +49,11 @@ always `session`:
 - "may I write this debt-ledger line?" (that is pre-authorised);
 - a run whose cost is under the spend line, whatever it tries out;
 - a remainder that needs only a session on the operator's machine, with no step by the operator
-  in person (the session hands the plan to ready/ with `move-plan <id> ready --local-leg`).
+  in person (the session hands the plan to ready/ with `move-plan <id> ready --local-leg`);
+- a step that is already approved, or that needs no yes, which the coding tool's own permission
+  check refused in an unattended session: a session on the operator's machine does it, and the
+  option is `move-plan <id> ready --local-leg`. Look at the refused step first: when it is one of
+  the acts in step 1 and nobody has said yes to it, it stays `operator`.
 
 A question may quote an older rule that sent wording, or another smaller choice, to the operator.
 These steps replace such a rule: judge what is asked, not the rule it quotes.
@@ -65,7 +69,7 @@ The axis written on a question is the session's own label. It never decides the 
 - money: spending. The operator's only above the spend line, or when somebody has to pay.
 - access: credentials, accounts, dashboards, a physical action. The operator's only when the
   operator must act in person. Work that only needs a session running on the operator's machine is
-  not access.
+  not access. A refusal by the coding tool's own permission check is not access either.
 - data-ruling: curated data. The operator's for a hand edit or a sign-off in a signed key.
 - hold: a pause the operator imposed, or a plan that waits for the operator's own go to start
   building it.

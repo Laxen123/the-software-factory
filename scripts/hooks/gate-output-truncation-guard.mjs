@@ -24,7 +24,7 @@ function nodeEntryScript(args) {
     }
     if (arg.startsWith('-')) continue;
     if (
-      /(?:^|\/)scripts\/(?:[^/]+\/)*(?:done-worktree|cloud-land|push-preview|queued-run|run-land-tests)\.mjs$/.test(
+      /(?:^|\/)scripts\/(?:[^/]+\/)*(?:done-worktree|run-land|cloud-land|push-preview|queued-run|run-land-tests)\.mjs$/.test(
         arg.replaceAll('\\', '/'),
       )
     ) {
@@ -38,22 +38,31 @@ function nodeEntryScript(args) {
 
 // The land (done-worktree) may be piped into `tail`: it logs itself and prints its log path last
 // (plan 6925). It stays refused into `head`, which closes the pipe while the land still writes.
-export const TAIL_OK_GATES = new Set(['node scripts/done-worktree.mjs']);
+// run-land (plan 8838) starts done-worktree and passes its output on, so the same holds for it.
+export const TAIL_OK_GATES = new Set([
+  'node scripts/done-worktree.mjs',
+  'node scripts/project/run-land.mjs',
+]);
 
 // Match the executable stage, never prose or another command's arguments.
 export const GATE_COMMANDS = [
   { name: 'git push', matches: isPushSegment },
-  ...['done-worktree', 'cloud-land', 'push-preview', 'queued-run', 'run-land-tests'].map(
-    (script) => ({
-      name: `node scripts/${script}.mjs`,
-      matches: (p) =>
-        /^node(?:\.exe)?$/.test(p.argv0Base) &&
-        nodeEntryScript(p.args)
-          ?.replaceAll('\\', '/')
-          .match(new RegExp(`(?:^|/)scripts/(?:[^/]+/)*${script}\\.mjs$`)) &&
-        (script !== 'push-preview' || p.args.includes('--run')),
-    }),
-  ),
+  ...[
+    'done-worktree',
+    'project/run-land',
+    'cloud-land',
+    'push-preview',
+    'queued-run',
+    'run-land-tests',
+  ].map((script) => ({
+    name: `node scripts/${script}.mjs`,
+    matches: (p) =>
+      /^node(?:\.exe)?$/.test(p.argv0Base) &&
+      nodeEntryScript(p.args)
+        ?.replaceAll('\\', '/')
+        .match(new RegExp(`(?:^|/)scripts/(?:[^/]+/)*${script}\\.mjs$`)) &&
+      (script !== 'push-preview' || p.args.includes('--run')),
+  })),
   {
     name: 'pnpm test:queued',
     matches: (p) => {

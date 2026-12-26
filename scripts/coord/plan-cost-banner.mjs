@@ -17,10 +17,13 @@
 // won't pause this plan for cost.unknown" and "the lint won't block a push over it."
 
 import {
+  hasFrontmatterKey,
   readFrontmatterScalar,
+  removeFrontmatterKey,
   stripFrontmatter,
   upsertFrontmatterKey,
 } from './build-index-lib.mjs';
+import { isCalendarDate } from './exec-model-default-lib.mjs';
 
 // --- pure: cost forecast ------------------------------------------------------
 
@@ -326,6 +329,40 @@ export function readSpendYes(content) {
     claude: figure(SPEND_YES_KEYS.claude),
     on: readFrontmatterScalar(content, 'spendYesOn') ?? null,
   };
+}
+
+// Plan 8838: the operator's yes for a plan's paid runs, one amount per currency for all its paid
+// runs together from that day on. Its own fields, because `spendYes*` answers another question (may
+// this plan be released?) and is also written by a move out of the operator's lane. Only
+// stamp-spend-yes.mjs writes these.
+const PAID_RUN_YES = { usd: 'paidRunYesUsd', sek: 'paidRunYesSek', on: 'paidRunYesOn' };
+export const PAID_RUN_YES_KEYS = Object.freeze(Object.values(PAID_RUN_YES));
+
+/**
+ * A plain decimal amount above zero, else null: no sign, no exponent, no unit, no thousands mark, and
+ * at most two decimals, because a cent and an öre are the smallest amounts there are.
+ */
+export function readPlainAmount(raw) {
+  if (typeof raw !== 'string' || !/^\d+(\.\d{1,2})?$/.test(raw)) return null;
+  const amount = Number(raw);
+  return Number.isFinite(amount) && amount > 0 ? amount : null;
+}
+
+/** `{ usd, sek, on }`; a currency with no valid amount is null, and without a valid day all are. */
+export function readPaidRunYes(content) {
+  const on = readFrontmatterScalar(content, PAID_RUN_YES.on);
+  if (!isCalendarDate(on)) return { usd: null, sek: null, on: null };
+  const amount = (key) => readPlainAmount(readFrontmatterScalar(content, key));
+  return { usd: amount(PAID_RUN_YES.usd), sek: amount(PAID_RUN_YES.sek), on };
+}
+
+/** The plan with this yes and no other: a new yes replaces the old one whole. */
+export function withPaidRunYes(content, { usd, sek, on }) {
+  for (const key of PAID_RUN_YES_KEYS)
+    while (hasFrontmatterKey(content, key)) content = removeFrontmatterKey(content, key);
+  for (const [name, value] of Object.entries({ usd, sek, on }))
+    if (value !== undefined) content = upsertFrontmatterKey(content, PAID_RUN_YES[name], value);
+  return content;
 }
 
 function spendYesCovers(approved, figure) {

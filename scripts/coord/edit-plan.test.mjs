@@ -1679,6 +1679,64 @@ for (const [key, before, after] of [
   });
 }
 
+// plan 8838: no flag waives the operator's yes for paid runs.
+for (const [key, before, after] of [
+  ['paidRunYesUsd', '45', '450'],
+  ['paidRunYesSek', '400', '4000'],
+  ['paidRunYesOn', '2026-12-20', '2026-12-26'],
+]) {
+  test(`edit-plan refuses to add, change or remove ${key}, with and without --allow-regress`, () => {
+    const stamped = (value) =>
+      READY_BODY.replace('stage: specced', `stage: specced\n${key}: ${value}`);
+    const fenceless = READY_BODY.replace(/^---\n[\s\S]*?\n---\n/, '');
+    for (const [original, edits] of [
+      [
+        READY_BODY,
+        [
+          ['--set', `${key}=${after}`],
+          ['--find', 'summary: Test', '--replace', `${key}: ${after}\nsummary: Test`],
+          ['--body', stamped(after)],
+        ],
+      ],
+      [
+        stamped(before),
+        [
+          ['--set', `${key}=${after}`],
+          ['--unset', key],
+          ['--find', `${key}: ${before}`, '--replace', `${key}: ${after}`],
+          ['--body', stamped(after)],
+          ['--body', READY_BODY],
+          ['--body', fenceless, '--allow-frontmatter-drop'],
+        ],
+      ],
+    ]) {
+      const repo = makeIsolatedRepo({ body: original });
+      try {
+        const baseSha = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
+        for (const edit of edits) {
+          const args = [...edit];
+          if (args[0] === '--body') {
+            const bodyFile = join(repo.dir, '.scratch-body.md');
+            writeFileSync(bodyFile, args[1]);
+            args.splice(1, 1, bodyFile, '--base-sha', baseSha);
+          }
+          const what = `${edit[0]} ${edit[1].slice(0, 40)}`;
+          const plain = runEdit(repo, args);
+          assert.notEqual(plain.status, 0, `${what}: ${plain.stdout}`);
+          const waived = runEdit(repo, [...args, '--allow-regress', 'operator said so']);
+          assert.notEqual(waived.status, 0, `${what}: ${waived.stdout}`);
+          assert.match(waived.stderr, /owned by node scripts\/stamp-spend-yes\.mjs/, what);
+          assert.doesNotMatch(waived.stderr, /Override with/, what);
+        }
+        repo.g('fetch', '-q', 'origin', 'master');
+        assert.equal(repo.g('show', `origin/master:${repo.srcRel}`), original);
+      } finally {
+        repo.cleanup();
+      }
+    }
+  });
+}
+
 test('edit-plan refuses --set spendYesClaude', () => {
   const repo = makeIsolatedRepo({ body: READY_BODY });
   try {

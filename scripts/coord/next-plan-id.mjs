@@ -52,6 +52,7 @@ import { formatContents } from './format-transform.mjs';
 import {
   parsePlanMeta,
   readFrontmatterSummary,
+  hasFrontmatterKey,
   upsertFrontmatterKey,
   escapeRegex,
   PLAN_FILENAME_RX,
@@ -78,6 +79,7 @@ import {
   ADMISSION_GATE_ORDER,
   epicKeyProblem,
 } from './plan-record.mjs';
+import { PAID_RUN_YES_KEYS } from './plan-cost-banner.mjs';
 import { EPIC_STATUSES, listEpicFiles, parseEpicFile } from './epic-file.mjs';
 // Review fix round (4071 T2, one config snapshot per claim): a thin counting-testable seam
 // over loadCoordConfig(mainDir) — buildClaimOps resolves the ONE config load a claim needs
@@ -1144,6 +1146,15 @@ export async function doClaim(
     throw new Error(
       `next-plan-id: refusing to mint with specReview: ${specReview} — it must be a commit id ` +
         `(7 to 40 hex characters) or exempt-mechanical. Remove the line if no review was run.`,
+    );
+  }
+  // plan 8838: a new plan never brings its own yes for paid runs; only the stamp tool records one.
+  const paidRunYes = PAID_RUN_YES_KEYS.filter((key) => hasFrontmatterKey(ops.planBody, key));
+  if (paidRunYes.length) {
+    throw new Error(
+      `next-plan-id: refusing to mint with ${paidRunYes.join(', ')} — only ` +
+        `node scripts/stamp-spend-yes.mjs records the operator's yes for paid runs. Remove the ` +
+        `line, file the plan, then run that tool.`,
     );
   }
   // plan 1260: gate the banner ONLY on a genuine FRESH mint into ready/ — AFTER the

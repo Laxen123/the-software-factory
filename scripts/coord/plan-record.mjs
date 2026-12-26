@@ -1126,6 +1126,9 @@ export const LIFECYCLE_STAMP_OWNERS = Object.freeze({
   spendYesCash: 'node scripts/stamp-spend-yes.mjs',
   spendYesClaude: 'node scripts/stamp-spend-yes.mjs',
   spendYesOn: 'node scripts/stamp-spend-yes.mjs',
+  paidRunYesUsd: 'node scripts/stamp-spend-yes.mjs',
+  paidRunYesSek: 'node scripts/stamp-spend-yes.mjs',
+  paidRunYesOn: 'node scripts/stamp-spend-yes.mjs',
   lane: 'node scripts/stamp-lane.mjs',
   seedWrite: 'node scripts/stamp-plan-seedwrite.mjs',
   // plan 8053: the land records the delivery fact; only the proof-checked correction changes it.

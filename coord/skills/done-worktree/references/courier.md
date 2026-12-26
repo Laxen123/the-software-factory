@@ -8,6 +8,8 @@ The courier reports results and the orchestrator decides how to resolve seams.
 Run the Claude Workflow review in the top-level session before dispatch. A subagent has no Workflow tool and its Claude-lane review would be substitute-tier.
 A subagent can run the CLI-based GPT review as a separate assignment.
 
+In the project a cloud run types `node scripts/project/run-land.mjs <slug>` in place of the landing command below. <!-- dangling-ok: the kit does not ship scripts/project -->
+
 **Courier prompt (tested form — keep this shape):**
 
 ```

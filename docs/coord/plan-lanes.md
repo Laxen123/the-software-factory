@@ -722,7 +722,9 @@ arrives a day late and turns out to be the hand-off's own recommendation. So:
   only a session on the human's machine (no step by the human in person), hand the item back with
   `node scripts/move-plan.mjs <id> ready --local-leg "<what is left for the local session>"`: one commit moves it to `ready/`
   with `cloudExec: false` and a `cloudExecRestore` marker, and the weekly re-file
-  (`resetCloudLandState`) restores `cloudExec: true` for the next cycle (plan 6244).
+  (`resetCloudLandState`) restores `cloudExec: true` for the next cycle (plan 6244). The same goes for
+  a step that is already approved, or needs no yes, which Claude Code's permission check refused in an
+  unattended run: no other form is tried, and the item goes back this way, never to the human (plan 8838).
 - **Self-move out of `in-progress/`.** Write the decision into a `## Grill questions` section first
   (numbered list, each item opening with its axis marker, context indented), naming the exact
   decision and the recommended answer, then run `node scripts/move-plan.mjs <id> waiting-grill --blocked-by "<the question in one line>"`

@@ -13,6 +13,8 @@ import {
   readyCostBannerError,
   readCostForecast,
   COST_BANNER_EXAMPLES,
+  readPaidRunYes,
+  withPaidRunYes,
 } from './plan-cost-banner.mjs';
 
 const withCost = (line) =>
@@ -103,6 +105,42 @@ for (const [forecast, stamp, held] of [
     assert.equal(promotionSpendHold('6893-test.md', body, 100)?.text ?? null, held);
   });
 }
+
+// plan 8838: the yes for paid runs is its own three fields and nothing else.
+const NO_YES = { usd: null, sek: null, on: null };
+const BAD_AMOUNTS = ['0', '0.0', '-5', '+5', 'NaN', 'Infinity', '33abc', '1e9', '60+', '1,000', ''];
+for (const [stamp, expected] of [
+  ['paidRunYesUsd: 60\npaidRunYesSek: 400\npaidRunYesOn: 2026-12-26', { usd: 60, sek: 400 }],
+  ["paidRunYesUsd: '45.39'\npaidRunYesOn: 2026-12-26 # in chat", { usd: 45.39, sek: null }],
+  ['paidRunYesUsd: 60', NO_YES],
+  ['paidRunYesUsd: 60\npaidRunYesOn: 2026-02-30', NO_YES],
+  ['paidRunYesUsd: 60\npaidRunYesOn: yesterday', NO_YES],
+  ['spendYesClaude: 600\nspendYesOn: 2026-12-26', NO_YES],
+  ['summary: only a forecast', NO_YES],
+  ...BAD_AMOUNTS.map((bad) => [
+    `paidRunYesUsd: ${bad}\npaidRunYesSek: 5\npaidRunYesOn: 2026-12-26`,
+    { usd: null, sek: 5 },
+  ]),
+]) {
+  test(`readPaidRunYes: ${JSON.stringify(stamp)}`, () => {
+    const yes = readPaidRunYes(withYes('Cash $300 · Claude $400', stamp));
+    assert.deepEqual(yes, { on: '2026-12-26', ...expected });
+  });
+}
+
+test('withPaidRunYes replaces the old yes whole and touches nothing else', () => {
+  const start = withYes('Cash $0 · Claude $150', 'spendYesClaude: 120\nspendYesOn: 2026-11-29');
+  const first = withPaidRunYes(start, { usd: '60', sek: '400', on: '2026-12-01' });
+  assert.deepEqual(readPaidRunYes(first), { usd: 60, sek: 400, on: '2026-12-01' });
+  const second = withPaidRunYes(first, { usd: '900', on: '2026-12-26' });
+  assert.deepEqual(readPaidRunYes(second), { usd: 900, sek: null, on: '2026-12-26' });
+  assert.equal(second.replace(/^paidRunYes(Usd|On).*\n/gm, ''), start);
+  assert.equal(
+    promotionSpendHold('1-x.md', second, 100)?.text,
+    'Claude $150',
+    'a yes for paid runs does not release a plan',
+  );
+});
 
 test('withSpendYes records only uncovered axes and preserves a larger yes', async () => {
   const { withSpendYes } = await import('./plan-cost-banner.mjs');

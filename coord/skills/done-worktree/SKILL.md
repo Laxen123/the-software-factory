@@ -95,12 +95,12 @@ teardown warning. Keep the full log and the real process outcome. Do not pipe th
 Use the prescribed tool settings. The land arms its own local deadline. Never prefix the
 command with `timeout`.
 
-| Where you are           | Invocation                                                                             |
-| ----------------------- | -------------------------------------------------------------------------------------- |
-| LOCAL top-level session | Foreground, bare call.                                                                 |
-| LOCAL `--wait`          | Foreground, attended TTY only, for a short queue. The local deadline can end the wait. |
-| CLOUD drain sandbox     | Foreground with a 600000 ms tool timeout.                                              |
-| Dispatched subagent     | Foreground with at least 600000 ms tool timeout. Backgrounds nothing.                  |
+| Where you are           | Invocation                                                                                                                                                                                          |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| LOCAL top-level session | Foreground, bare call.                                                                                                                                                                              |
+| LOCAL `--wait`          | Foreground, attended TTY only, for a short queue. The local deadline can end the wait.                                                                                                              |
+| CLOUD drain sandbox     | Foreground with a 600000 ms tool timeout. In the project type `node scripts/project/run-land.mjs <slug>`, with ` --wait-chunk` for the wait. <!-- dangling-ok: the kit does not ship scripts/project --> |
+| Dispatched subagent     | Foreground with at least 600000 ms tool timeout. Backgrounds nothing.                                                                                                                               |
 
 On the shared local checkout, a top-level branch push runs in the background with an inner `timeout 1800` prefix (CLAUDE.md, Push retry discipline), and a land takes neither.
 

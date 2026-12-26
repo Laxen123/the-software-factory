@@ -305,7 +305,8 @@ const TIMEOUT_VALUE_FLAGS = new Set(['-k', '--kill-after', '-s', '--signal']);
 export const NODE_BASENAMES = new Set(['node', 'node.exe']);
 export const GIT_BASENAMES = new Set(['git', 'git.exe']);
 
-const LAND_SCRIPT_RX = /(^|\/)done-worktree\.mjs$/;
+// run-land.mjs (plan 8838) starts done-worktree.mjs with the same words, so it is a landing too.
+const LAND_SCRIPT_RX = /(^|\/)(?:done-worktree|run-land)\.mjs$/;
 
 function basenameOf(token) {
   const t = String(token ?? '').replace(/\\/g, '/');

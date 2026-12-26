@@ -1321,6 +1321,38 @@ test('claim CLI: refuses to mint specReview: pending, uses no id, and a re-file 
   }
 });
 
+test('claim CLI: refuses a new plan that carries a yes for paid runs, and uses no id (plan 8838)', () => {
+  const r = makeCheckout();
+  try {
+    const bodyFile = join(r.seed, 'body.md');
+    const write = (line) =>
+      writeFileSync(
+        bodyFile,
+        sw(`---\nsummary: 'x'\n${line}---\n\n> 🟩 SEED-WRITE: NO\n\n# T\n\nbody\n`),
+      );
+    const rest = ['--category', 'Other', '--slug', 'brings-its-own-yes-x', '--body', bodyFile];
+    for (const [key, value] of [
+      ['paidRunYesUsd', '45'],
+      ['paidRunYesSek', '400'],
+      ['paidRunYesOn', '2026-12-26'],
+      ['paidRunYesUsd', ''],
+    ]) {
+      write(`${key}: ${value}\n`);
+      assert.throws(
+        () => claimVia(r.seed, [], rest),
+        (e) => {
+          const msg = `${e.stderr || ''}${e.message || ''}`;
+          return msg.includes(`refusing to mint with ${key}`) && /stamp-spend-yes/.test(msg);
+        },
+      );
+    }
+    write('');
+    assert.equal(claimVia(r.seed, [], rest).trim(), '230', 'the refused mints used up no number');
+  } finally {
+    r.cleanup();
+  }
+});
+
 test('claim CLI: refuses to mint a --body carrying priority: normal (plan 6874)', () => {
   const r = makeCheckout();
   try {
