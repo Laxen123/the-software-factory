@@ -669,3 +669,261 @@ test('plan 8642: the numbered layout views a recurring plan in 8.waiting-date/re
     f.cleanup();
   }
 });
+
+// plan 8969: in the generated view, a landed mail-request plan (`phase: mail-closeout`) directly in
+// ready/ or waiting-operator/ sits in waiting-operator/mail-reply/; the plan store keeps its flat path.
+const mailText = (keys = '') =>
+  `---\n${keys}mailRequests: m1\nstage: specced\n---\n# T\n\n**Blocked-by:** the reply\n`;
+const CLOSEOUT = 'phase: mail-closeout\n';
+const MAIL_REPLY = 'waiting-operator/mail-reply';
+const LANDED = P(401, 'Landed');
+const DRAFTED = P(402, 'Drafted');
+const UNLANDED = P(403, 'Unlanded');
+const PARKED = P(404, 'Parked');
+function mailFixture() {
+  const f = fixture();
+  imported(f);
+  addPlans(f, [
+    [storePath('ready', LANDED), mailText(CLOSEOUT)],
+    [storePath('waiting-operator', DRAFTED), mailText(CLOSEOUT)],
+    [storePath('ready', UNLANDED), mailText()],
+    [storePath('waiting-operator', PARKED), epicText('alpha')],
+  ]);
+  return f;
+}
+const tip = (f) => f.g('ls-remote', 'origin', PLANS_REF).trim();
+const storedPaths = (f) =>
+  readPlanSnapshot(f.dir)
+    .listPlans({ includeText: false })
+    .map((record) => record.path)
+    .sort();
+const viewedAt = (f, name, folders) => folders.filter((folder) => viewedIn(f, folder, name));
+
+test('plan 8969: a landed mail plan in either lane is viewed in mail-reply/, the store stays flat', () => {
+  const f = mailFixture();
+  try {
+    const withEpic = P(405, 'Landed-epic');
+    const nested = P(406, 'Nested');
+    const working = P(407, 'Working');
+    const blocked = P(408, 'Blocked');
+    addPlans(f, [
+      [storePath('ready', withEpic), mailText(`epic: alpha\n${CLOSEOUT}`)],
+      [storePath('ready/country-x', nested), mailText(CLOSEOUT)],
+      [storePath('in-progress', working), mailText(CLOSEOUT)],
+      [storePath('waiting-blocked', blocked), mailText(CLOSEOUT)],
+    ]);
+    const tipBefore = tip(f);
+    const pathsBefore = storedPaths(f);
+    refreshPlanView(f.dir);
+    const folders = [
+      'ready',
+      'ready/alpha',
+      'ready/country-x',
+      'ready/mail-reply',
+      'waiting-operator',
+      'waiting-operator/alpha',
+      MAIL_REPLY,
+      'in-progress',
+      'waiting-blocked',
+    ];
+    for (const [name, folder] of [
+      [LANDED, MAIL_REPLY],
+      [DRAFTED, MAIL_REPLY],
+      [withEpic, MAIL_REPLY],
+      [UNLANDED, 'ready'],
+      [PARKED, 'waiting-operator'],
+      [nested, 'ready/country-x'],
+      [working, 'in-progress'],
+      [blocked, 'waiting-blocked'],
+    ])
+      assert.deepEqual(viewedAt(f, name, folders), [folder], name);
+    const writes = [];
+    const second = refreshPlanView(f.dir, {
+      writeText: (p, t) => (writes.push(p), atomicWriteTextSync(p, t)),
+    });
+    assert.equal(second.written, 0);
+    assert.deepEqual(writes, []);
+    assert.equal(tip(f), tipBefore);
+    assert.deepEqual(storedPaths(f), pathsBefore);
+    assert.ok(pathsBefore.includes(storePath('ready', LANDED)));
+    assert.ok(pathsBefore.every((path) => !path.includes('/mail-reply/')));
+  } finally {
+    f.cleanup();
+  }
+});
+
+for (const mode of ['incremental', 'full']) {
+  test(`plan 8969: the phase, a lane move and the archive relocate the viewed file and drop the emptied folder (${mode})`, () => {
+    const f = mailFixture();
+    try {
+      refreshPlanView(f.dir);
+      const step = (mutate) => {
+        const r = planStoreWrite(f.dir, {
+          message: 'step',
+          tool: 'fixture',
+          ...(mode === 'full' ? { refresh: false } : {}),
+          mutate,
+        });
+        if (mode === 'full') refreshPlanView(f.dir);
+        else assert.equal(r.refresh.incremental, true);
+      };
+      const only = (name, folder) =>
+        assert.deepEqual(
+          viewedAt(f, name, ['ready', 'waiting-operator', MAIL_REPLY, 'archive']),
+          [folder],
+          `${name} in ${folder}`,
+        );
+      const inReady = storePath('ready', LANDED);
+      const inOperator = storePath('waiting-operator', LANDED);
+      // Leave this plan alone in the folder, so that losing it empties the folder.
+      const drafted = storePath('waiting-operator', DRAFTED);
+      step((r) => ({ [drafted]: r.read(drafted).replace(CLOSEOUT, '') }));
+      only(DRAFTED, 'waiting-operator');
+      only(LANDED, MAIL_REPLY);
+      step((r) => ({ [inReady]: r.read(inReady).replace(CLOSEOUT, '') }));
+      only(LANDED, 'ready');
+      assert.equal(existsSync(onDisk(f, `${PLANS_DIR}/${MAIL_REPLY}`)), false);
+      step((r) => ({ [inReady]: r.read(inReady).replace('stage:', `${CLOSEOUT}stage:`) }));
+      only(LANDED, MAIL_REPLY);
+      step((r) => ({ [inReady]: null, [inOperator]: r.read(inReady) }));
+      only(LANDED, MAIL_REPLY);
+      step((r) => ({ [inOperator]: null, [inReady]: r.read(inOperator) }));
+      only(LANDED, MAIL_REPLY);
+      step((r) => ({ [inReady]: null, [storePath('archive', LANDED)]: r.read(inReady) }));
+      only(LANDED, 'archive');
+      assert.equal(existsSync(onDisk(f, `${PLANS_DIR}/${MAIL_REPLY}`)), false);
+      assert.ok(viewedIn(f, 'waiting-operator', PARKED) && viewedIn(f, 'ready', UNLANDED));
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  test(`plan 8969: a view from before the change moves to mail-reply/ on the next refresh (${mode})`, () => {
+    const f = mailFixture();
+    try {
+      const withEpic = P(405, 'Landed-epic');
+      addPlans(f, [[storePath('ready', withEpic), mailText(`epic: alpha\n${CLOSEOUT}`)]]);
+      refreshPlanView(f.dir);
+      // Put the view back as the code before this plan left it: flat and epic paths.
+      const provenance = join(f.dir, '.git', 'plan-view.json');
+      const record = JSON.parse(readFileSync(provenance, 'utf8'));
+      const before = [
+        ['ready', LANDED],
+        ['waiting-operator', DRAFTED],
+        ['ready/alpha', withEpic],
+      ].map(([folder, name]) => [storePath(folder, name), storePath(MAIL_REPLY, name)]);
+      f.put(storePath('ready/alpha', 'notes.txt'), 'mine\n');
+      for (const [was, now] of before) {
+        renameSync(onDisk(f, now), onDisk(f, was));
+        record.paths[was] = record.paths[now];
+        delete record.paths[now];
+      }
+      writeFileSync(provenance, JSON.stringify(record));
+      if (mode === 'full') refreshPlanView(f.dir);
+      else {
+        const r = planStoreWrite(f.dir, {
+          message: 'unrelated',
+          tool: 'fixture',
+          mutate: (rd) => ({ [PLAN]: `${rd.read(PLAN)}x\n` }),
+        });
+        assert.equal(r.refresh.incremental, true);
+      }
+      for (const [was, now] of before) {
+        assert.ok(existsSync(onDisk(f, now)), now);
+        assert.equal(existsSync(onDisk(f, was)), false, was);
+      }
+      assert.ok(existsSync(onDisk(f, storePath('ready/alpha', 'notes.txt'))), 'foreign file stays');
+    } finally {
+      f.cleanup();
+    }
+  });
+}
+
+for (const kind of ['local', 'staged']) {
+  test(`plan 8969: a ${kind} edit of a mail-reply/ file stops a refresh that would move it`, () => {
+    const f = mailFixture();
+    try {
+      refreshPlanView(f.dir);
+      const flat = storePath('ready', LANDED);
+      const viewed = onDisk(f, storePath(MAIL_REPLY, LANDED));
+      writeFileSync(viewed, 'Local edit\n');
+      if (kind === 'staged') f.g('add', '-f', viewed);
+      planStoreWrite(f.dir, {
+        message: 'no phase',
+        tool: 'fixture',
+        refresh: false,
+        mutate: (r) => ({ [flat]: r.read(flat).replace(CLOSEOUT, '') }),
+      });
+      assert.throws(
+        () => refreshPlanView(f.dir),
+        (e) => e.code === 'view-conflict' && e.message.includes(`${MAIL_REPLY}/${LANDED}`),
+      );
+      assert.equal(readFileSync(viewed, 'utf8'), 'Local edit\n');
+      assert.equal(existsSync(onDisk(f, flat)), false, 'nothing is written');
+    } finally {
+      f.cleanup();
+    }
+  });
+}
+
+test('plan 8969: a mail-reply/ path another record already claims keeps its content', () => {
+  // Two records share a file name only when both were imported before ids had to be unique.
+  const f = fixture({
+    [storePath('ready', LANDED)]: mailText(CLOSEOUT),
+    [storePath(MAIL_REPLY, LANDED)]: `${epicText(undefined)}\nstored here\n`,
+  });
+  try {
+    imported(f);
+    refreshPlanView(f.dir);
+    assert.match(readFileSync(onDisk(f, storePath(MAIL_REPLY, LANDED)), 'utf8'), /stored here/);
+    assert.ok(viewedIn(f, 'ready', LANDED), 'the other record uses its flat path');
+    assert.equal(refreshPlanView(f.dir).written, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plan 8969: the numbered layout views both lanes in 6.waiting-operator/mail-reply/, and incremental moves follow', () => {
+  const f = mailFixture();
+  try {
+    setViewFolders(f, NUMBERED_LANES);
+    refreshPlanView(f.dir);
+    const folders = ['4.ready', '4.ready/mail-reply', '6.waiting-operator', `6.${MAIL_REPLY}`];
+    assert.deepEqual(viewedAt(f, LANDED, folders), [`6.${MAIL_REPLY}`]);
+    assert.deepEqual(viewedAt(f, DRAFTED, folders), [`6.${MAIL_REPLY}`]);
+    assert.deepEqual(viewedAt(f, UNLANDED, folders), ['4.ready']);
+    assert.deepEqual(viewedAt(f, PARKED, folders), ['6.waiting-operator']);
+    for (const lane of ['ready', 'waiting-operator'])
+      assert.equal(existsSync(onDisk(f, `${PLANS_DIR}/${lane}`)), false, lane);
+    const inReady = storePath('ready', LANDED);
+    const inOperator = storePath('waiting-operator', LANDED);
+    const step = (mutate, name, folder) => {
+      const r = planStoreWrite(f.dir, { message: 'step', tool: 'fixture', mutate });
+      assert.equal(r.refresh.incremental, true);
+      assert.deepEqual(viewedAt(f, name, [...folders, '10.archive']), [folder], name);
+      assert.ok(storedPaths(f).every((path) => !path.includes('/mail-reply/')));
+      const before = tip(f);
+      assert.equal(refreshPlanView(f.dir).written, 0, 'a full refresh agrees');
+      assert.equal(tip(f), before);
+    };
+    const drafted = storePath('waiting-operator', DRAFTED);
+    const strip = (path) => (r) => ({ [path]: r.read(path).replace(CLOSEOUT, '') });
+    step(strip(drafted), DRAFTED, '6.waiting-operator');
+    step(strip(inReady), LANDED, '4.ready');
+    assert.equal(existsSync(onDisk(f, `${PLANS_DIR}/6.${MAIL_REPLY}`)), false);
+    step(
+      (r) => ({ [inReady]: r.read(inReady).replace('stage:', `${CLOSEOUT}stage:`) }),
+      LANDED,
+      `6.${MAIL_REPLY}`,
+    );
+    step((r) => ({ [inReady]: null, [inOperator]: r.read(inReady) }), LANDED, `6.${MAIL_REPLY}`);
+    step(
+      (r) => ({ [inOperator]: null, [storePath('archive', LANDED)]: r.read(inOperator) }),
+      LANDED,
+      '10.archive',
+    );
+    assert.equal(existsSync(onDisk(f, `${PLANS_DIR}/6.${MAIL_REPLY}`)), false);
+  } finally {
+    f.cleanup();
+  }
+});

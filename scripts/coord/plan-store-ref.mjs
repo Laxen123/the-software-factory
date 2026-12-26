@@ -38,7 +38,11 @@ import {
 import { readPlanRecord, EPIC_NONE, EPIC_SLUG_RX } from './plan-record.mjs';
 export { frozenProjectionFilter, isPlanStorePath } from './plan-store-paths.mjs';
 import { claimedIdOfBasename } from './plan-id-index.mjs';
-import { readFrontmatterScalar, readHeartbeatDays } from './build-index-lib.mjs';
+import {
+  isMailCloseoutPhase,
+  readFrontmatterScalar,
+  readHeartbeatDays,
+} from './build-index-lib.mjs';
 import { parseArchiveNote } from './index-archive-row.mjs';
 import { atomicWriteTextSync } from './atomic-write.mjs';
 import { parseFlags } from './parse-flags.mjs';
@@ -1700,16 +1704,23 @@ const RECURRING_FOLDER = 'recurring';
 const isRecurring = (text) =>
   readHeartbeatDays(text) !== null && !readFrontmatterScalar(text, 'heartbeatUntil').trim();
 
-// The view groups only records directly in their lane folder: by epic in ready and in-progress
-// (plan 6903), under recurring/ in waiting-date (plan 8642).
+// Plan 8969: the browsed subfolder of waiting-operator for landed mail-request plans whose last
+// steps up to the reply are left. It takes them from ready too, so the reply list is in one place.
+const MAIL_REPLY_FOLDER = 'mail-reply';
+
+// The view groups only records directly in their lane folder: landed mail-request plans of ready
+// and waiting-operator under mail-reply/ (plan 8969), then by epic in ready and in-progress
+// (plan 6903), and under recurring/ in waiting-date (plan 8642).
 function planViewPath(storePath, text, layout) {
-  const { plansRoot, epicLanes, recurringLane } = layout;
+  const { plansRoot, epicLanes, recurringLane, mailReplyLanes, mailReplyRoot } = layout;
   const lanePath = laneViewPath(storePath, layout);
   if (typeof text !== 'string' || !storePath.startsWith(`${plansRoot}/`)) return lanePath;
   const parts = storePath.slice(plansRoot.length + 1).split('/');
   if (parts.length !== 2) return lanePath;
   if (parts[0] === recurringLane && isRecurring(text))
     return `${dirname(lanePath)}/${RECURRING_FOLDER}/${parts[1]}`;
+  if (mailReplyLanes.has(parts[0]) && isMailCloseoutPhase(text))
+    return `${mailReplyRoot}/${MAIL_REPLY_FOLDER}/${parts[1]}`;
   if (!epicLanes.has(parts[0])) return lanePath;
   const epic = readPlanRecord(text).epic;
   if (!epic || epic === EPIC_NONE || !EPIC_SLUG_RX.test(epic)) return lanePath;
@@ -1860,14 +1871,22 @@ export function refreshPlanView(repoDir, opts = {}) {
       old.lanesKey === lanesKey &&
       !old.pending &&
       Boolean(old.paths);
-    // Plans 6903 and 8642: ready/ and in-progress/ files sit under their epic's folder and
-    // recurring waiting-date/ files under recurring/, so an incremental refresh renders every
-    // record of those three lanes and re-derives the whole grouped region.
+    // Plans 6903, 8642 and 8969: ready/ and in-progress/ files sit under their epic's folder,
+    // recurring waiting-date/ files under recurring/ and landed mail plans under
+    // waiting-operator's mail-reply/, so an incremental refresh renders every record of those
+    // four lanes and re-derives the whole grouped region.
     const plansRoot = snapshot.manifest.plansRoot;
     const epicLanes = new Set([lanes.ready, lanes.inProgress]);
-    const groupedLanes = new Set([...epicLanes, lanes.waitingDate]);
+    const groupedLanes = new Set([...epicLanes, lanes.waitingDate, lanes.waitingOperator]);
     const groupedFolders = new Set([...groupedLanes].map((lane) => viewFolders[lane]));
-    const layout = { plansRoot, epicLanes, recurringLane: lanes.waitingDate, viewFolders };
+    const layout = {
+      plansRoot,
+      epicLanes,
+      recurringLane: lanes.waitingDate,
+      mailReplyLanes: new Set([lanes.ready, lanes.waitingOperator]),
+      mailReplyRoot: `${plansRoot}/${viewFolders[lanes.waitingOperator]}`,
+      viewFolders,
+    };
     if (opts.snapshot)
       validateTrackedViewFolders(
         repoDir,

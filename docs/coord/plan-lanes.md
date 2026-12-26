@@ -40,7 +40,8 @@ store. A failed refresh does not undo a successful authoritative publication.
 A move (`move-plan`) or body edit (`edit-plan`) is one record write: one store snapshot per run,
 one read of the claims and the landing queue, and a publish that rebuilds on a moved tip and
 retries for up to five minutes instead of failing when another session wrote first. The refresh
-after it touches only the changed paths, the board and the in-progress plans when the view shows
+after it touches only the changed paths, the board and the four lanes the browsed view groups into
+subfolders (`ready/`, `in-progress/`, `waiting-operator/` and `waiting-date/`) when the view shows
 the tip the write built on. Every lane-door gate still runs on that snapshot, unchanged (plan
 6083).
 
