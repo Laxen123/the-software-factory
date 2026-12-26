@@ -81,7 +81,8 @@ Return, and then stop:
 
 **3. Collect results.** A helper returns and stops. Undo any stray writes outside its scope. A helper with an incomplete result or a failed start or run leaves its plan a stub.
 
-**4. Reconcile and apply.** Compare the returns and original relations side by side. Settle order and contradictions and propose folds under step 5. Ask the operator their questions when the operator is in the session and park them when not (step 3b).
+**4. Reconcile and apply.** Compare the returns and original relations side by side. Settle order and contradictions and propose folds under step 5. **Check every start question yourself before you ask it, forward it, park the plan for it or accept `6-yes`**, whether it came from a helper or is your own: a confirmed goal, or a [standing approval for a routine repair](references/helper.md#epic-keys-and-routing) whose five facts hold, is already the go. Then drop the question, record the evidence and the rule under `## Session decisions` and route the plan on. This holds in an interactive pass, a board pass and an unattended pass alike.
+Ask the operator the questions that remain when the operator is in the session and park them when not (step 3b).
 Read the actual `## Session decisions` before stamping. A decision fixing what a visitor or search engine is told, two numbers for one thing included, stays the session's unless [the order](../../../docs/coord/plan-lanes.md#grill-at-spec-time) asks it. One that it asks goes to the operator under trigger (b): before the stamp when the operator is in the session, parked under step 3b when not. (2026-12-24, plan 8627)
 Check the proposed evidence class, stored summary (again after any operator ruling), and today's lane toggle. Follow [applying the verdict](references/verdict.md) for evidence, provenance, cost and tool order.
 

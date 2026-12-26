@@ -23,8 +23,11 @@ the thing is to undo, or of a recommended answer.
 - the operator's own go to start building, when the operator has not confirmed the plan's goal (a
   session never gives itself that go). When the question, title or summary says that the operator
   has confirmed the goal or commissioned the plan, that is the go: a build yes that is still
-  "missing" is then not an act of this step. Read on, because another act in this list, or
-  step 2, can still make the question the operator's.
+  "missing" is then not an act of this step. The same holds when this project's own rules (at the
+  end, if it has any) give standing approval for this kind of work AND the question, title or
+  summary states the facts those rules ask for. With no such rule, or with a fact missing, the go
+  is still the operator's. Read on in both cases, because another act in this list, or step 2, can
+  still make the question the operator's.
 
 Look at the act itself, not at the word "yes" in the question. "Waits for the operator's yes" names
 no act: read on to see what the yes is for.
@@ -52,7 +55,8 @@ always `session`:
 - "land now or wait?" on a plan that is already reviewed and gated;
 - "may I write this debt-ledger line?" (that is pre-authorised);
 - "may the build start?" on a plan whose goal the operator has confirmed, when nothing in step 1 or
-  step 2 applies to starting it (the option is `move-plan <id> ready`);
+  step 2 applies to starting it (the option is `move-plan <id> ready`), and the same question on
+  work that this project's own rules give standing approval for;
 - a run whose cost is under the spend line, whatever it tries out;
 - a remainder that needs only a session on the operator's machine, with no step by the operator
   in person (the session hands the plan to ready/ with `move-plan <id> ready --local-leg`);
@@ -78,7 +82,7 @@ The axis written on a question is the session's own label. It never decides the 
   not access. A refusal by the coding tool's own permission check is not access either.
 - data-ruling: curated data. The operator's for a hand edit or a sign-off in a signed key.
 - hold: a pause the operator imposed, or a plan that waits for the operator's own go to start
-  building it because its goal is not confirmed yet.
+  building it because its goal is not confirmed yet and no standing approval covers it.
 - manual: an out-of-band action only the operator can perform.
 
 For each question give one short line of reason that names what decided it (the act in step 1, the

@@ -40,7 +40,17 @@ Honor a hold the operator set in the epic or plan: propose `waiting-operator/` w
 - starting it needs none of the acts and choices that keep the operator's own yes ([Grill at spec time](../../../../docs/coord/plan-lanes.md#grill-at-spec-time), steps 1 and 2);
 - the operator has not asked to hold it.
 
-Such an act or choice later in the plan is a stop at that point, not a reason to hold the start. A design choice the session made on the way to the confirmed goal goes under `## Session decisions`. When the body records no confirmation of the goal, propose `waiting-operator/` with `[axis: hold]`, and let the question ask for the goal and the go together, so one answer settles both. A session's own note, or a paraphrase the operator has not answered, is not a confirmation.
+Such an act or choice later in the plan is a stop at that point, not a reason to hold the start. A design choice the session made on the way to the confirmed goal goes under `## Session decisions`. When the body records no confirmation of the goal, check the standing approval below. If it does not cover the plan, propose `waiting-operator/` with `[axis: hold]`, and let the question ask for the goal and the go together, so one answer settles both. A session's own note, or a paraphrase the operator has not answered, is not a confirmation.
+
+**Standing approval for a routine repair** (operator 2026-12-26). It exists only where the project's own rules grant it: read `operatorLaneJudge.rules` in `coord.config.json` and the handbook's approvals section. Check it before you propose a start question, an operator lane or `6-yes`, also on an old draft that says nothing about it. The plan then takes the same route as a confirmed goal, under the same three conditions above, when you have verified each of these yourself:
+
+- the fault was observed (a run's output, the live site, a measurement, a report), and you can name where;
+- an existing source settles the right result: a written rule, the page the value comes from, an earlier decision;
+- the plan changes that fault and nothing else;
+- the repair can be undone, and you can say how;
+- the whole forecast is under the spend line: all model runs and instruction trials of the plan added up at API prices, with cash counted on its own axis.
+
+Recover a missing fact from its source instead of asking for it. Write the evidence, the source and the project rule under `## Session decisions`, and never write that the operator confirmed a goal they did not confirm. The word "repair" or "fix" in a title proves nothing: a new feature, an unsettled product choice, a fault nobody observed or a result no source settles still needs a confirmed goal. In a project that grants no such approval, the confirmation is still required.
 
 If the plan being routed carries an old `## For the epic's orchestrator` section, incorporate still-valid notes and remove the section in the same body write. Ignore any old reservation of the check for the orchestrator. Do not create that section.
 For a stand-alone plan sharing an unfinished goal with other open plans, propose an epic in the report with a slug and member plans. The operator starts it by telling a session to run it.
@@ -77,6 +87,8 @@ For a genuine in-session single-plan call, the main session asks before stamping
 
 In an autonomous or batched pass, the spec-pass rule parks without asking inline. In a single-plan interactive pass, park when the operator is absent or defers. A helper always returns the question to the main session.
 
+A question that remains carries its own evidence. The lane-door judge reads the title, the summary, the lane and the question, and nothing under `## Session decisions`. Put the facts that decide it (what was observed, the source, how to undo it, the whole cost, any act that keeps the operator's yes) in the Blocked-by line, or in the indented context of the grill item.
+
 ## Choose the route
 
 Use `ready/` for clear, unblocked work. Use the matching waiting lane for a live gate.
@@ -84,7 +96,7 @@ Use `ready/` for clear, unblocked work. Use the matching waiting lane for a live
 A move into `waiting-operator/` or `waiting-grill/` also takes `--why-yours "<why it is the operator's>"`, `--why-you-do "<what the operator does>"` and `--why-then "<what happens then>"`, all three or none. They write the three lines the item opens with ([lane door](../../../../docs/coord/plan-lanes.md#the-lane-door)).
 
 - **Content needed in the body:** propose `waiting-grill/`. Write `## Grill questions` as only a numbered list, each item beginning with its `[axis: <tag>]`. Put context and the recommended answer indented under the item. The main session runs `node scripts/move-plan.mjs <id> waiting-grill --blocked-by "<the question in one line>"` with the three `--why-*` flags. Grilling later records `## Operator rulings` and routes out.
-- **Go/no-go on an already specified action:** propose `waiting-operator/` with `node scripts/move-plan.mjs <id> waiting-operator --blocked-by "[axis: <tag>] <why>" --unblock <manual|decision>` and the three `--why-*` flags. Use `hold` only for an operator hold. See [Grill at spec time](../../../../docs/coord/plan-lanes.md#grill-at-spec-time) for both-gate ordering and the distinct manual/access route.
+- **Go/no-go on an already specified action:** propose `waiting-operator/` with `node scripts/move-plan.mjs <id> waiting-operator --blocked-by "[axis: <tag>] <why>" --unblock <manual|decision>` and the three `--why-*` flags. Use `hold` only for a pause the operator set, for a goal that is neither confirmed nor covered by standing approval, or for another yes that must come before the first step ([the cloud recipe](cloud.md)). See [Grill at spec time](../../../../docs/coord/plan-lanes.md#grill-at-spec-time) for both-gate ordering and the distinct manual/access route.
 - **Another plan must land first:** use `node scripts/move-plan.mjs <id> waiting-blocked --blocked-by "<blocking plan number>: <why>"`. If only a condition exists for this lane, the main session mints the blocking plan first. Release after its land requires no second go, subject to the automatic cloud spend hold on either axis.
 - **A date:** use `node scripts/move-plan.mjs <id> waiting-date --blocked-by "YYYY-MM-DD: <why>"` Or supply a line-start `**Trip-date:** YYYY-MM-DD` in the body and run `node scripts/move-plan.mjs <id> waiting-date --blocked-by "<why>"`.
 - **An external condition:** write `## Trip-condition` in the body and set `tripCheck:` as described in [waiting-trip](../../../../docs/coord/plan-lanes.md#waiting-trip). Then run `node scripts/move-plan.mjs <id> waiting-trip --blocked-by "<why>"`.

@@ -623,7 +623,10 @@ parks points here.
    still unproved, an act that destroys something or is hard to undo, a hand edit of curated data, a
    sign-off of right answers in a signed key, a pause the human set, and the human's own go to start
    building an item whose goal they have not confirmed. A confirmed goal is that go: the item then
-   waits only for another act in this step, or for step 2.
+   waits only for another act in this step, or for step 2. A project can also give standing approval
+   for a routine repair (an observed fault, a right result that an existing source settles, a repair
+   that can be undone, a whole cost under the spend line). Where its rules do, such a repair has the
+   go without an individual confirmation. Where they do not, the confirmation is still needed.
 2. **A cost over the spend line, a legal risk, a login, an ID check or a payment, or a choice that
    clearly changes what the product is and has no clear best answer** is asked. Before an account or
    a key is asked for, say which others were tried.
@@ -637,6 +640,9 @@ whether step 1 or 2 applies: ask. Unsure about wording or a technical choice: de
 its own sentences (its spend line, its approved releases, its standing holds) in `coord.config.json`
 `operatorLaneJudge.rules`; the judge reads them after the general order.
 
+The question carries the facts that decide it. The judge sees the title, the summary, the lane and the
+question (for a grill item with its indented context), never `## Session decisions`.
+
 Only a question that passes step 1 or 2 may park, and it names one of a fixed set of **human-only
 axes**:
 
@@ -647,7 +653,7 @@ axes**:
 | `money`       | Real money above the standing spend ceiling                                                    |
 | `access`      | A login, an ID check, a payment or another act only the human can take in person               |
 | `data-ruling` | A hand edit of authoritative data that policy reserves for a human, or a sign-off on a dataset |
-| `hold`        | A blanket hold the human imposed (operator lane only)                                          |
+| `hold`        | A pause the human set, or a goal neither confirmed nor under standing approval (operator lane) |
 | `manual`      | An out-of-band action (operator lane only)                                                     |
 
 A project may keep its own standing rules for this step, for example how a rule already settled for one market applies to another. The source project keeps them in `docs/runbooks/plans-spec-pass.md` § Grill at spec time, and a session reads them there before it parks a `policy` question. <!-- dangling-ok: the source project's spec-pass runbook, not shipped in the kit -->
