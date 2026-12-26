@@ -9,7 +9,7 @@ Use this when the pass runs with `astra` ([who reviews](../SKILL.md#before-step-
    node scripts/sol-run.mjs --model gpt-6.3-astra --effort xhigh --sandbox read-only --cwd <checkout> --prompt-file <brief> --log <log>
    ```
 
-   A cloud session with full internet access uses `node scripts/sol-run.mjs --cloud --model gpt-6.3-astra --effort xhigh` with the same last three options and no `--sandbox`. That run can write, so check afterwards that it changed no file. A `trusted` cloud environment cannot reach Codex. The scheduled spec sweep runs in one, so it uses Opus whatever the switch says. Wait for every run before the turn ends.
+   In a cloud session add `--cloud` right after `sol-run.mjs` and keep every other option, `--sandbox read-only` included. The committed allow rule covers that start, and the sandbox refuses every write. A box whose network does not allow Codex cannot start a review: use step 5. Wait for every run before the turn ends.
 
 3. **Collect.** In the log, `thread.started` holds the thread id and the last `agent_message` holds the review. Write the proposed body yourself.
 4. **Stamp** with the usual [stamp command](verdict.md#tool-order), `--spec-review <sha>` included, plus `--provenance "gpt-6.3-astra/xhigh" --codex-run <thread id>` and no `--cost-agent`. If you set `CODEX_ACCOUNT` for the start, set it for the stamp too. The stamp checks the model, the effort, the clean finish and that the brief named this plan.

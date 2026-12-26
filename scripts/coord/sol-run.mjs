@@ -57,7 +57,7 @@ export const INTERNAL_ERROR = 5;
 function usage(message) {
   if (message) process.stderr.write(`sol-run: ${message}\n`);
   process.stderr.write(
-    'Usage: node scripts/sol-run.mjs --model <model> [--effort <level>] (--sandbox <mode> | --cloud) --cwd <dir> ' +
+    'Usage: node scripts/sol-run.mjs --model <model> [--effort <level>] (--sandbox <mode> | --cloud [--sandbox read-only]) --cwd <dir> ' +
       '--prompt-file <file> --log <file> [--quiet-min 10] [--max-resumes 3]\n' +
       'Exit codes: child status, 3 stalled, 4 kill confirmation failed, 5 internal/startup error.\n',
   );
@@ -87,17 +87,19 @@ export function parseArgs(argv, env = process.env) {
     ['--poll-ms', 'pollMs'],
     ['--max-resumes', 'maxResumes'],
   ]);
-  // Sanctioned cloud writer shape (plan 4456): always danger-full-access, and only the
-  // per-dispatch flags, so the allow-listed `--cloud` prefix cannot be stretched to pick a
-  // sandbox, the test hook, or a different stall watch.
+  // Sanctioned cloud shape (plan 4456): danger-full-access for a writer, and only the
+  // per-dispatch flags, so the allow-listed `--cloud` prefix cannot be stretched to pick the
+  // test hook or a different stall watch. The one sandbox it takes is `read-only`, which only
+  // narrows the run: a cloud review starts that way (plan 8822).
   const cloud = argv.includes('--cloud');
   const cloudFlags = new Set(['--model', '--effort', '--cwd', '--prompt-file', '--log']);
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     if (flag === '--cloud') continue;
-    if (cloud && !cloudFlags.has(flag)) {
+    const readOnlySandbox = flag === '--sandbox' && argv[i + 1] === 'read-only';
+    if (cloud && !cloudFlags.has(flag) && !readOnlySandbox) {
       throw new Error(
-        `--cloud refuses ${flag} (it forces danger-full-access and takes only --model, --effort, --cwd, --prompt-file, --log)`,
+        `--cloud refuses ${flag} (it takes only --model, --effort, --cwd, --prompt-file, --log and --sandbox read-only; without a sandbox it runs danger-full-access)`,
       );
     }
     if (flag === '--quiet-min') {
@@ -108,7 +110,7 @@ export function parseArgs(argv, env = process.env) {
     if (!key || argv[i + 1] == null) throw new Error(`unknown or incomplete option ${flag}`);
     out[key] = key.endsWith('Ms') || key === 'maxResumes' ? Number(argv[++i]) : argv[++i];
   }
-  if (cloud) out.sandbox = 'danger-full-access';
+  if (cloud) out.sandbox ??= 'danger-full-access';
   if (out.effort != null && !/^(low|medium|high|xhigh|max)$/.test(out.effort))
     throw new Error(`--effort must be low, medium, high, xhigh or max, not ${out.effort}`);
   for (const key of ['model', 'sandbox', 'cwd', 'promptFile', 'logFile']) {

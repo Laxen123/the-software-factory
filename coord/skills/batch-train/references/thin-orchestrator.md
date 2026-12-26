@@ -114,7 +114,7 @@ dispatch rule.)
    `sol` plan. A `sol` plan's cheap workers are `codex exec` dispatches, not Task/Agent subagents, so
    zero Sonnet-subagent dispatches is the EXPECTED steady state on that lane — admitting `sol` here
    would fire the tripwire on every `sol` plan that ran exactly as intended. That lane's escape valve
-   is the rework cap (rule 4's carve-out above), not this hook. In a cloud drain, start a Sol writer with exactly `node scripts/sol-run.mjs --cloud --model <SOL_EXECUTOR_MODEL> --cwd <worktree> --prompt-file <abs path> --log <abs path>`, as its OWN Bash call with nothing chained before or after (no `cd … &&`, no `;`, no pipe, no leading env assignment); `--cloud` forces `danger-full-access` and refuses every other flag (`--sandbox` and `--fake-child` included), and that prefix is allow-listed in `.claude/settings.json` (plan 4456), so it skips the auto-mode classifier that refuses a hand-typed `codex exec` writer. Never hand-type a `codex exec` writer in the cloud.
+   is the rework cap (rule 4's carve-out above), not this hook. In a cloud drain, start a Sol writer with exactly `node scripts/sol-run.mjs --cloud --model <SOL_EXECUTOR_MODEL> --cwd <worktree> --prompt-file <abs path> --log <abs path>`, as its OWN Bash call with nothing chained before or after (no `cd … &&`, no `;`, no pipe, no leading env assignment); `--cloud` runs `danger-full-access` and refuses `--fake-child` and every sandbox except `read-only`, which a writer never passes, and that prefix is allow-listed in `.claude/settings.json` (plan 4456), so it skips the auto-mode classifier that refuses a hand-typed `codex exec` writer. Never hand-type a `codex exec` writer in the cloud.
 
 ## Worker sizing & checkpoint commits (operator ruling 2026-08-01, plan 2683)
 

@@ -990,18 +990,24 @@ test('late handler logging is a no-op after the log stream is ended or destroyed
   }
 });
 
-test('--cloud forces danger-full-access and refuses --sandbox and --fake-child in either order', () => {
+test('--cloud defaults to danger-full-access, takes only the read-only sandbox, and refuses --fake-child in either order', () => {
   const base = ['--model', 'm', '--cwd', 'c', '--prompt-file', 'p', '--log', 'l'];
   assert.equal(parseArgs(['--cloud', ...base]).sandbox, 'danger-full-access');
   assert.equal(parseArgs([...base, '--cloud']).sandbox, 'danger-full-access');
-  assert.throws(
-    () => parseArgs(['--cloud', '--sandbox', 'read-only', ...base]),
-    /--cloud refuses --sandbox/,
-  );
-  assert.throws(
-    () => parseArgs(['--sandbox', 'read-only', '--cloud', ...base]),
-    /--cloud refuses --sandbox/,
-  );
+  // plan 8822: a cloud review runs read-only; a writer passes no sandbox at all.
+  assert.equal(parseArgs(['--cloud', '--sandbox', 'read-only', ...base]).sandbox, 'read-only');
+  assert.equal(parseArgs(['--sandbox', 'read-only', '--cloud', ...base]).sandbox, 'read-only');
+  assert.equal(parseArgs([...base, '--sandbox', 'read-only', '--cloud']).sandbox, 'read-only');
+  for (const mode of ['workspace-write', 'danger-full-access', '', 'READ-ONLY']) {
+    for (const argv of [
+      ['--cloud', '--sandbox', mode, ...base],
+      ['--sandbox', mode, '--cloud', ...base],
+      // A second --sandbox cannot widen an accepted one.
+      ['--cloud', '--sandbox', 'read-only', ...base, '--sandbox', mode],
+    ]) {
+      assert.throws(() => parseArgs(argv), /--cloud refuses --sandbox/, argv.join(' '));
+    }
+  }
   assert.throws(
     () => parseArgs(['--cloud', '--fake-child', 'x', ...base]),
     /--cloud refuses --fake-child/,
@@ -1032,6 +1038,28 @@ test('--cloud forces danger-full-access and refuses --sandbox and --fake-child i
     parseArgs(['--sandbox', 'danger-full-access', ...base]).sandbox,
     'danger-full-access',
   );
+});
+
+test('a read-only cloud run carries read-only on the start and on every resume', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sol-run-cloud-'));
+  const promptFile = join(dir, 'prompt.txt');
+  writeFileSync(promptFile, 'review this');
+  const options = parseArgs(
+    ['--cloud', '--sandbox', 'read-only', '--model', 'm', '--cwd', dir].concat([
+      '--prompt-file',
+      promptFile,
+      '--log',
+      join(dir, 'run.log'),
+    ]),
+    {},
+  );
+  const start = childCommand(options, false, null).args;
+  assert.equal(start[start.indexOf('--sandbox') + 1], 'read-only');
+  const resume = childCommand(options, true, 'owned-session-id').args;
+  assert.ok(resume.includes('sandbox_mode="read-only"'), resume.join(' '));
+  for (const args of [start, resume]) {
+    assert.ok(!args.some((arg) => arg.includes('danger-full-access')), args.join(' '));
+  }
 });
 
 test('the spawned child cannot see parent API keys', async () => {
