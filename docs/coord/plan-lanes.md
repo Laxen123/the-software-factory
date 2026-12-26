@@ -622,7 +622,8 @@ parks points here.
    an outside address, a new step that can stop a push, a land or a deploy, landing with something
    still unproved, an act that destroys something or is hard to undo, a hand edit of curated data, a
    sign-off of right answers in a signed key, a pause the human set, and the human's own go to start
-   building.
+   building an item whose goal they have not confirmed. A confirmed goal is that go: the item then
+   waits only for another act in this step, or for step 2.
 2. **A cost over the spend line, a legal risk, a login, an ID check or a payment, or a choice that
    clearly changes what the product is and has no clear best answer** is asked. Before an account or
    a key is asked for, say which others were tried.

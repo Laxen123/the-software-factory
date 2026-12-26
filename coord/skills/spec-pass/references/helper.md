@@ -32,7 +32,15 @@ When membership itself is unclear and the plan has no epic key, use `epic: none`
 Write missing keys in the body edit. The [epic admission rule](../../../../docs/coord/plan-lanes.md#epics-and-tasks) owns when a ready move needs them. The stamp and move leave the keys alone.
 
 Report each epic task's keys and lane and any uncertainty. The orchestrator can re-key it later with `edit-plan.mjs --set` in any lane. The spec pass leaves the epic file, goal, proof, steps and legal keys alone and reports needed changes.
-Honor a hold or requirement for the operator's go in the epic or plan. If the body does not quote the operator's go for that task, propose `waiting-operator/` with one axis (use `[axis: hold]` for a hold) and `--unblock decision`.
+Honor a hold the operator set in the epic or plan: propose `waiting-operator/` with `[axis: hold]` and `--unblock decision`.
+
+**A confirmed goal is the go to build** (operator 2026-12-26). When the body records that the operator confirmed the plan's goal, or commissioned the plan, do not park it for a missing "build it". Route it to `ready/` (or the lane its real blocker names) when all three hold:
+
+- its forecast is under the project's spend line on both axes;
+- starting it needs none of the acts and choices that keep the operator's own yes ([Grill at spec time](../../../../docs/coord/plan-lanes.md#grill-at-spec-time), steps 1 and 2);
+- the operator has not asked to hold it.
+
+Such an act or choice later in the plan is a stop at that point, not a reason to hold the start. A design choice the session made on the way to the confirmed goal goes under `## Session decisions`. When the body records no confirmation of the goal, propose `waiting-operator/` with `[axis: hold]`, and let the question ask for the goal and the go together, so one answer settles both. A session's own note, or a paraphrase the operator has not answered, is not a confirmation.
 
 If the plan being routed carries an old `## For the epic's orchestrator` section, incorporate still-valid notes and remove the section in the same body write. Ignore any old reservation of the check for the orchestrator. Do not create that section.
 For a stand-alone plan sharing an unfinished goal with other open plans, propose an epic in the report with a slug and member plans. The operator starts it by telling a session to run it.
