@@ -490,9 +490,12 @@ A few mechanical details decide whether the banners actually parse:
 
 - **One line, fixed grammar.** The cost banner names both axes on one line —
   `> 💰 **Cost forecast:** Cash $0 · Claude ~$12 — <what the spend is for>` — because the parser
-  reads to end of line. A missing, prose-only, "to be decided" or half-written banner (one axis label
-  present, or a label with no figure) parses as _unknown_. A legacy single-figure banner stays valid
-  and is read as the real-money axis.
+  reads to end of line. Put the whole model-spend forecast right after `Claude` and close it with a
+  full stop, a colon or a bracket: the reader takes its high end. When the words after the amount do
+  not close it, the largest figure in that part counts, and the real-money part is always read that
+  way. A missing, prose-only, "to be decided" or half-written banner (one axis label present, or a
+  label with no figure) parses as _unknown_. A legacy single-figure banner stays valid and is read as
+  the real-money axis.
 - **A missing mutation banner reads as "yes".** The drain oracle treats an absent or unreadable
   mutation banner as the conservative answer for both sorting and serialization.
 - **The ceiling, and when a real-money question is worth asking.** The standing per-item ceiling is

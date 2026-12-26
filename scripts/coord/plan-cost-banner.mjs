@@ -57,31 +57,52 @@ const COST_LABEL_TAIL_SRC = 'Cost forecast[:*\\s]*\\s*(.+?)\\s*$';
 const ANCHORED_COST_BANNER_RX = new RegExp(`^.*💰.*${COST_LABEL_TAIL_SRC}`, 'imu');
 const LOOSE_COST_BANNER_RX = new RegExp(COST_LABEL_TAIL_SRC, 'im');
 
-// Scan `text` for dollar/ceiling figures and return the DOMINANT (max-valued)
-// one as { usd, over }, or null when the text carries no figure at all.
-// Shared by the split-banner Cash/Claude slices (parseCost below) and the
-// legacy whole-line scan, so the two paths can never diverge on what counts
-// as a figure.
+// One amount: `12`, `0.40`, `1,875`. A comma counts only in front of three digits.
+const AMOUNT_SRC = String.raw`(?:[1-9]\d{0,2}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?`;
+// A dollar amount or range: `$3`, `$6–18`, `$8–$10`, `$25 to 35`.
+const RANGE_END_SRC = String.raw`(?:\s*(?:[–—-]|to\b)\s*\$?\s*(${AMOUNT_SRC}))?`;
+const DOLLAR_SRC = String.raw`\$\s*(${AMOUNT_SRC})${RANGE_END_SRC}`;
+const DOLLAR_RX = new RegExp(DOLLAR_SRC, 'g');
+// The `$` is optional in a ceiling figure: `> $5`, `≥ 15`.
+const CEIL_RX = new RegExp(String.raw`[>≥]\s*\$?\s*(${AMOUNT_SRC})`, 'g');
+const LEADING_FORECAST_RX = new RegExp(
+  String.raw`^claude(?:\/\w+)?\s*:?\s*(?:about\s+)?[~≈]?\s*(?:[>≥]\s*)?${DOLLAR_SRC}`,
+  'i',
+);
+const CLOSED_FORECAST_RX = /^(?:\s+at\s+(?:\w+\s+){1,2}prices)?\s*(?:[,·]|$)/i;
+
+const toUsd = (digits) => Number(digits.replaceAll(',', ''));
+
+// The largest dollar or ceiling figure in `text` as { usd, over }, or null when it has none.
+// `over`: that figure came from a ceiling match.
 function extractDominantFigure(text) {
-  // Collect every figure, tagged by whether it is a ceiling bound. Two scans:
-  const figures = []; // { usd:number, over:boolean }
-  //  1. dollar figures, incl. BOTH ends of a "$X–Y" / "$X–$Y" range
-  //     ("$3", "$0.40", "$6–18", "$8–$10").
-  const DOLLAR_RX = /\$\s*(\d+(?:\.\d+)?)(?:\s*[–—-]\s*\$?\s*(\d+(?:\.\d+)?))?/g;
-  for (let m; (m = DOLLAR_RX.exec(text)); ) {
-    figures.push({ usd: Number(m[1]), over: false });
-    if (m[2] != null) figures.push({ usd: Number(m[2]), over: false });
+  const figures = [];
+  for (const [, low, high] of text.matchAll(DOLLAR_RX)) {
+    figures.push({ usd: toUsd(low), over: false });
+    if (high != null) figures.push({ usd: toUsd(high), over: false });
   }
-  //  2. ceiling figures ("> $5", "≥ 15") — the $ is optional in this form.
-  const CEIL_RX = /[>≥]\s*\$?\s*(\d+(?:\.\d+)?)/g;
-  for (let m; (m = CEIL_RX.exec(text)); ) {
-    figures.push({ usd: Number(m[1]), over: true });
-  }
+  for (const [, bound] of text.matchAll(CEIL_RX)) figures.push({ usd: toUsd(bound), over: true });
   if (figures.length === 0) return null;
   const usd = Math.max(...figures.map((f) => f.usd));
-  // `over` iff the dominant (max-valued) figure came from a ceiling match.
-  const over = figures.some((f) => f.usd === usd && f.over);
-  return { usd, over };
+  return { usd, over: figures.some((f) => f.usd === usd && f.over) };
+}
+
+// The forecast that opens a Claude slice (its high end), or null when the words after it do not
+// close it. Closed: a full stop, a colon, a closed bracket, a comma or the end follows, with
+// or without "at … prices" between, and the same clause names no second amount outside brackets.
+// Every other wording ("for the build", "per item", ", plus $3 per item") prices a part of the
+// work, so the caller falls back to the largest figure: too high is the safe side (plan 340).
+function leadingForecast(claudePart) {
+  const lead = claudePart.match(LEADING_FORECAST_RX);
+  if (!lead) return null;
+  let clause = claudePart.slice(lead[0].length);
+  for (let before = null; before !== clause; ) {
+    before = clause;
+    clause = clause.replace(/\([^()]*\)|\[[^[\]]*\]/g, '');
+  }
+  [clause] = clause.split(/[.:](?=\s|$)/);
+  if (clause.includes('$') || !CLOSED_FORECAST_RX.test(clause)) return null;
+  return extractDominantFigure(lead[0]);
 }
 
 // Parse the text following a "Cost forecast:" line into a spend signal the
@@ -103,8 +124,10 @@ function extractDominantFigure(text) {
 //   unknown  — no Cash-axis figure at all and no "no LLM" phrase (TBD /
 //              prose-only / absent), OR a malformed split (see `split` below)
 //   split    — true iff the banner used the `Cash … · Claude …` grammar
-//   claude   — `{ usd, over }` for the Claude axis on a split banner
-//              (informational only — never gates), else `null`
+//   claude   — `{ usd, over }` for the Claude axis on a split banner: the closed
+//              forecast right after the label, else the largest figure in the
+//              Claude part. It never pauses the drain; `promotionSpendHold`
+//              reads it (plan 4534). `null` on an unsplit banner
 export function parseCost(text) {
   if (text == null) {
     return { raw: null, usd: null, over: false, unknown: true, split: false, claude: null };
@@ -134,8 +157,10 @@ export function parseCost(text) {
   // lint-plan-cost-forecast block every session's next push. Only the lone
   // case consults this: once BOTH labels are present the ` · ` grammar is
   // unambiguous, and a label there with no figure is malformed by design.
-  const LONE_LABEL_FIGURE_RX =
-    /^[a-z]+\s*(?:[~>≥]\s*)?\$?\s*\d+(?:\.\d+)?(?:\s*[–—-]\s*\$?\s*\d+(?:\.\d+)?)?\s*$/i;
+  const LONE_LABEL_FIGURE_RX = new RegExp(
+    String.raw`^[a-z]+\s*(?:[~>≥]\s*)?\$?\s*${AMOUNT_SRC}${RANGE_END_SRC}\s*$`,
+    'i',
+  );
   const hasCash = CASH_LABEL_RX.test(raw);
   let claudeIdx = -1;
   if (CLAUDE_LABEL_RX.test(raw)) {
@@ -165,6 +190,7 @@ export function parseCost(text) {
     const cashFigure = extractDominantFigure(cashPart);
     // plan 4534: subscription/no-spend prose supplies zero only on the Claude axis.
     const claudeFigure =
+      leadingForecast(claudePart) ??
       extractDominantFigure(claudePart) ??
       (/^claude(?:\/model)?\b\s*:?\s*(?:not billed|subscription|no (?:claude|llm|model) spend)\b/i.test(
         claudePart,
@@ -273,6 +299,8 @@ export function costBannerHelp() {
     '',
     '  Cash is the axis the drain gates on (real money out); Claude (model spend) is',
     '  informational only and never pauses the drain. Both grammars above are parseable.',
+    '  Put the whole forecast right after Claude and close it with a full stop, a colon or a bracket.',
+    '  If the line does not close it there, the largest figure in the Claude part counts.',
     '',
     '  Without it the drain PAUSES on this plan (cost.unknown) until it is fixed. See',
     '  docs/coord/plan-lanes.md § The two mandatory banners.',
@@ -338,7 +366,7 @@ export function promotionSpendHold(basename, content, ceilingUsd) {
 export function readParkedSpendFigures(text) {
   const figures = {};
   for (const [, axis, segment] of text.matchAll(
-    /\b(Cash|Claude)\b((?:(?!\b(?:Cash|Claude)\b)[^,;·)\n])*)/g,
+    /\b(Cash|Claude)\b((?:(?!\b(?:Cash|Claude)\b)(?:[^,;·)\n]|,(?=\d{3}(?!\d))))*)/g,
   )) {
     const figure = extractDominantFigure(segment);
     if (figure) figures[axis.toLowerCase()] ??= figure;

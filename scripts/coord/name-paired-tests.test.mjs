@@ -399,6 +399,7 @@ test("THIS repo's pushTests block pairs site text, the on-call fixture and a sna
     guidance,
     'frontend/src/lib/__tests__/foreign-copy-swedish-facts.test.ts', // project-word-ok: real copy test in pushTests
     'frontend/src/lib/__tests__/foreign-copy-uk-facts.test.ts', // project-word-ok: real copy test in pushTests (plan 8245)
+    'frontend/src/lib/__tests__/foreign-copy-dutch-words.test.ts', // project-word-ok: real copy test in pushTests (plan 8556)
     'frontend/src/components/clinic-profile/__tests__/JustNuCard.test.tsx', // project-word-ok: real copy test in pushTests
     'frontend/src/lib/__tests__/build-city-anchor-sentence.test.ts', // project-word-ok: real copy test in pushTests
     'frontend/src/app/_components/Landing/__tests__/index.copy.test.tsx', // project-word-ok: real copy test in pushTests (plan 7220)

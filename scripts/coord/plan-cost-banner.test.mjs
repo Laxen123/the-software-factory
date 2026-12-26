@@ -11,6 +11,7 @@ import {
   figureOverCeiling,
   costBannerHelp,
   readyCostBannerError,
+  readCostForecast,
   COST_BANNER_EXAMPLES,
 } from './plan-cost-banner.mjs';
 
@@ -170,7 +171,11 @@ for (const [text, expected] of [
   ['Cash (~$150)', { cash: { usd: 150, over: false } }],
   ['Claude ~$150', { claude: { usd: 150, over: false } }],
   ['Claude ≥ $150', { claude: { usd: 150, over: true } }],
-  ['Claude $1,200', { claude: { usd: 1, over: false } }],
+  ['Claude $1,200', { claude: { usd: 1200, over: false } }],
+  [
+    'Cash $1,200,Claude > $2,000',
+    { cash: { usd: 1200, over: false }, claude: { usd: 2000, over: true } },
+  ],
   ['[axis: money] approval', {}],
 ]) {
   test(`readParkedSpendFigures parses "${text}"`, async () => {
@@ -178,3 +183,77 @@ for (const [text, expected] of [
     assert.deepEqual(readParkedSpendFigures(text), expected);
   });
 }
+
+// plan 8824: the Claude axis reads the forecast that opens it, when the line closes it there.
+const readClaude = (line) => readCostForecast('900-x.md', withCost(line)).claude;
+const TWO_PRICES = 'plus $1–3 per item at API prices; a week over $500 waits for a yes';
+for (const [shape, claude, usd] of [
+  // The forecast is closed: past costs, limits and worst cases behind it are not the forecast.
+  [
+    '7877',
+    '~$130 to $260 at API prices, all on subscriptions (estimate): trials about $30. Under $500.',
+    260,
+  ],
+  [
+    '8771',
+    '~$60 to $120 at API prices, all on subscriptions (worst case $46): one test. A shared one is $136.',
+    120,
+  ],
+  [
+    '8704',
+    '~$15 to $30 at API prices. The read is $5 to $10 of it: another plan paid $683.89 for 465.',
+    30,
+  ],
+  [
+    '8737',
+    '~$30 to $175. Measured before: $0.40 an item ($491 for 1,235) and $736.74 for 482.',
+    175,
+  ],
+  ['8711', '~$60. It was $45. The sum goes from $577 to about $592, under the $1,000 allowed.', 60],
+  [
+    '8180',
+    '~$1,875 (about $1,850 of reads, plus about $25 of steering), all on the subscription. Bill $2,460.',
+    1875,
+  ],
+  ['8675', '~$25 to 35 (estimate): one rule and its tests.', 35],
+  ['nested brackets', '~$20 (a (b $90) c $80): one change.', 20],
+  ['square bracket', '~$20 [estimate, was $90]: one change. A past run was $700.', 20],
+  // Not closed: a price per unit, a part of the work, or a second amount. The largest figure stays.
+  ['5909', '$1–3 per item at API prices, plus small overhead. The exemption is $500 or less.', 500],
+  ['7670', '~$3–10 a tick (the session). Each tick stays under the $500 line.', 500],
+  ['5716', '~$5–10/tick, varying. Another run is $40.', 40],
+  ['8189', `~$1–2 for a cycle with an empty roster, ${TWO_PRICES}`, 500],
+  ['8745', '~$3 to $5 for the reading (20 questions), and ~$6 to $9 more only if it is built.', 9],
+  ['7302', '~$80 for the build and its review. The reads are about $1,806 at API prices.', 1806],
+  ['8256', '~$25-45 · other models ~$17–93 at API prices', 93],
+  ['amount after a bracket', '~$30 (the build), plus $900 for the reads.', 900],
+  ['amount after a square bracket', '~$30 [the build], plus $900 for the reads.', 900],
+  ['unclosed bracket', '~$20 (estimate, $90 more for the reads', 90],
+  ['unclosed square bracket', '~$20 [estimate, $90 more for the reads', 90],
+]) {
+  test(`plan 8824: Claude forecast, shape of ${shape}, reads ${usd}`, () => {
+    assert.deepEqual(readClaude(`Cash $0 · Claude ${claude}`), { usd, over: false });
+  });
+}
+
+test('plan 8824: a leading ceiling keeps its "more than"', () => {
+  assert.deepEqual(readClaude('Cash $0 · Claude > $1,000 at API prices. Was $20.'), {
+    usd: 1000,
+    over: true,
+  });
+});
+
+for (const [line, usd] of [
+  ['Cash ~$2 (up to ~$10 if a second seat is added) · Claude ~$20 — Cash: the proof.', 10], // 5511
+  ['Cash $1,200 (was $900) · Claude $0', 1200],
+  ['Cash ~$2 to 4 (a proof run) · Claude $0', 4],
+  ['~$2,516 of model calls. Approved so far ~$409.', 2516],
+]) {
+  test(`plan 8824: Cash and one-part lines keep the largest figure: ${line}`, () => {
+    assert.equal(readCostForecast('900-x.md', withCost(line)).usd, usd);
+  });
+}
+
+test('plan 8824: a lone label with a grouped amount is still a half-written split', () => {
+  assert.equal(hasParseableCostBanner('900-x.md', withCost('Claude $1,200')), false);
+});
