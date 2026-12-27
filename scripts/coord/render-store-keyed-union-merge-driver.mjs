@@ -8,10 +8,13 @@
 // what the project's Python index codec (lib_render_index_codec.py) writes for the same rows
 // (pinned from both sides on one shared fixture pair). The codec half of this file mirrors
 // that module rule for rule; its rule table is frozen.
+//
+// Plan 9106: two registered commands name a refusal ledger, and a disputed row there follows
+// that ledger's own rule (LEDGER_RULES below). Every other map is merged as before.
 import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
-import { fileURLToPath } from 'node:url';
+import { domainToASCII, fileURLToPath } from 'node:url';
 import { parseRenderStoreTimestamp as timestamp } from './render-store-timestamp.mjs';
 import { unionSightings } from './render-store-sightings.mjs';
 const object = (value) =>
@@ -231,8 +234,168 @@ const withoutSightings = (row) => {
   return { ...row, meta: { ...row.meta, capture_coverage: coverage } };
 };
 
+// ---- the refusal ledgers (plan 9106) ----
+// Every registered engine, and whether it is a browser: each may write an accepted visit.
+// Mirrors ENGINE_DESCRIPTORS in lib_render_engines.py (a test reads both).
+export const LEDGER_ENGINES = new Map([
+  ['firecrawl', false],
+  ['playwright', true],
+  ['chrome-devtools-mcp', false],
+  ['webkit', true],
+  ['chrome', true],
+  ['section-crop', false],
+  ['bare-http', false],
+]);
+// The fields lib_artefacts._put_render_integrity_record and _put_scope_record write.
+const INTEGRITY_FIELDS = [
+  'url',
+  'source_url',
+  'final_url',
+  'verdict',
+  'reason',
+  'rendered_at',
+  'engine',
+  'http_status',
+  'classification',
+  'redesignation_candidate_url',
+  'recorded_at',
+];
+const SCOPE_FIELDS = ['url', 'at', 'code', 'section', 'reason'];
+
+const need = (ok, why) => {
+  if (!ok) throw new Error(why);
+};
+const needFields = (row, fields, side) =>
+  need(
+    Object.keys(row).length === fields.length && fields.every((key) => Object.hasOwn(row, key)),
+    `the ${side} row does not hold exactly the writer's fields`,
+  );
+const needTime = (row, field, side) => {
+  const at = timestamp(row[field]);
+  need(Number.isFinite(at), `the ${side} row's ${field} is not a time`);
+  return at;
+};
+const isText = (value) => typeof value === 'string' && value !== '';
+
+// _render_integrity.norm_page_url for an address with a scheme: no scheme, port, user, www or
+// fragment, IDNA host, lower case, no trailing slash, query kept. Anything else is null.
+export function ledgerPageKey(url) {
+  if (typeof url !== 'string') return null;
+  const parts = /^[a-z][a-z\d+.-]*:\/\/([^/?#[\]]*)([^?#]*)(?:\?([^#]*))?(?:#.*)?$/i.exec(
+    url.trim(),
+  );
+  if (!parts) return null;
+  const [, authority, path, query] = parts;
+  let host = authority
+    .slice(authority.lastIndexOf('@') + 1)
+    .replace(/:\d*$/, '')
+    .toLowerCase()
+    .replace(/^\.+|\.+$/g, '')
+    .replace(/^www\./, '');
+  if (/[^\0-\x7f]/.test(host)) host = domainToASCII(host);
+  if (!host) return null;
+  return host + path.replace(/\/+$/, '').toLowerCase() + (query ? `?${query.toLowerCase()}` : '');
+}
+
+// What one integrity row proves, or an error naming why it proves nothing.
+function integrityEvidence(key, row, side) {
+  needFields(row, INTEGRITY_FIELDS, side);
+  need(
+    row.url === key && ledgerPageKey(row.source_url) === key,
+    `the ${side} row is for another address`,
+  );
+  need(LEDGER_ENGINES.has(row.engine), `the ${side} row's engine is unknown`);
+  const at = needTime(row, 'rendered_at', side);
+  need(needTime(row, 'recorded_at', side) >= at, `the ${side} row was recorded before its visit`);
+  const empty = (...fields) =>
+    need(
+      fields.every((field) => row[field] === null),
+      `the ${side} row holds ${fields.join(', ')} that its verdict does not`,
+    );
+  if (row.verdict === null) {
+    need(row.reason === 'render accepted', `the ${side} row is no accepted visit`);
+    empty('final_url', 'http_status', 'classification', 'redesignation_candidate_url');
+  } else {
+    need(row.verdict === 'challenge_page', `the ${side} row is a refusal: ${compact(row.verdict)}`);
+    empty('classification', 'redesignation_candidate_url');
+    need(
+      isText(row.reason) &&
+        (row.final_url === null || isText(row.final_url)) &&
+        (row.http_status === null ||
+          (JSON.isRawJSON(row.http_status) && /^[1-5]\d\d$/.test(row.http_status.rawJSON))),
+      `the ${side} row is no complete challenge`,
+    );
+  }
+  return { row, at, accepted: row.verdict === null, browser: LEDGER_ENGINES.get(row.engine) };
+}
+
+// The later of two rows that are both at least as new as their base; a tie is no order.
+function laterRow(base, a, b, field) {
+  need(!base || (a.at >= base.at && b.at >= base.at), `a side's ${field} is older than its base`);
+  need(a.at !== b.at, `the two sides' ${field} cannot be told apart`);
+  return a.at > b.at ? [a, b] : [b, a];
+}
+
+// Two engines saw one page. The later row wins whole when nothing the earlier one proves is
+// lost: both visits were accepted, or a browser met a challenge after a browser's accepted
+// visit. No accepted visit clears another engine's refusal here, because a relay (Firecrawl)
+// echoes the requested address and cannot see a redirect. One engine on both sides is left to
+// the ordinary time order.
+function integrityLedgerRow(key, base, a, b) {
+  if (isDeepStrictEqual(a.engine, b.engine)) return undefined;
+  need(base, 'the two sides have no common earlier row');
+  const from = integrityEvidence(key, base, 'base');
+  const [later, earlier] = laterRow(
+    from,
+    integrityEvidence(key, a, 'ours'),
+    integrityEvidence(key, b, 'theirs'),
+    'rendered_at',
+  );
+  need(from.accepted, `the base row is a refusal: ${from.row.verdict}`);
+  need(
+    earlier.accepted,
+    `a ${later.row.engine} visit cannot replace the ${earlier.row.engine} ${earlier.row.verdict}`,
+  );
+  need(
+    later.accepted || (later.browser && earlier.browser),
+    `a ${later.row.engine} ${later.row.verdict} cannot replace the ${earlier.row.engine} visit`,
+  );
+  return later.row;
+}
+
+// Two observations of one boundary decision: the later one, and only when the decision is the
+// same. Time alone could hide a changed decision. The key is lib_pricelist_scope.norm_url's.
+function scopeLedgerRow(key, base, a, b) {
+  need(
+    /^[a-z][a-z\d+.-]*:\/\/[^/?#\s]+(?:[^?#\s]*[^/?#\s])?(?:\?[^#\s]+)?$/.test(key),
+    'not a page key',
+  );
+  const read = (row, side) => {
+    needFields(row, SCOPE_FIELDS, side);
+    need(row.url === key, `the ${side} row is for another address`);
+    return { row, at: needTime(row, 'at', side) };
+  };
+  const from = base && read(base, 'base');
+  const [ours, theirs] = [read(a, 'ours'), read(b, 'theirs')];
+  need(
+    isDeepStrictEqual({ ...a, at: null }, { ...b, at: null }),
+    'the two sides hold different decisions',
+  );
+  return laterRow(from, ours, theirs, 'at')[0].row;
+}
+
+// Keyed by the map and fields of the registered command. The integrity command is the one
+// registered since plan 5604, so a shared .git/config written by an older checkout still
+// selects the rule. `scope:at` names no field on purpose: a driver from before this rule
+// finds no time there and stops instead of ordering two decisions by time alone.
+const LEDGER_RULES = {
+  '. rendered_at,recorded_at': integrityLedgerRow,
+  '. scope:at': scopeLedgerRow,
+};
+
 function main() {
   const [basePath, oursPath, theirsPath, mapPath, timestampField] = process.argv.slice(2);
+  const ledgerRule = LEDGER_RULES[`${mapPath} ${timestampField}`];
   let inputsReadable = false;
   let texts;
   try {
@@ -270,13 +433,15 @@ function main() {
       return { ...winner, meta: { ...winner.meta, capture_coverage: { ...coverage, sightings } } };
     };
     const get = (obj, key) => (Object.hasOwn(obj, key) ? obj[key] : absent);
-    const merge = (o, a, b, row = false) => {
+    const merge = (o, a, b, row = false, key = '') => {
       if (isDeepStrictEqual(a, b)) return a;
       if (isDeepStrictEqual(a, o)) return b;
       if (isDeepStrictEqual(b, o)) return a;
       if (!row) throw new Error('conflicting top-level field');
       if (a === absent) return b;
       if (b === absent) return a;
+      const settled = ledgerRule?.(key, o === absent ? null : o, a, b);
+      if (settled) return settled;
       if (
         object(a) &&
         object(b) &&
@@ -312,9 +477,21 @@ function main() {
     });
     const keys = new Set(maps.flatMap(Object.keys));
     const resultMap = Object.create(null);
+    const refused = [];
     for (const key of [...keys].sort()) {
-      const value = merge(...maps.map((map) => get(map, key)), true);
+      let value;
+      try {
+        value = merge(...maps.map((map) => get(map, key)), true, key);
+      } catch (error) {
+        if (!ledgerRule) throw error;
+        refused.push(`${key}: ${error.message}`);
+        continue;
+      }
       if (value !== absent) resultMap[key] = value;
+    }
+    if (refused.length) {
+      for (const line of refused) console.error(`refusal ledger not merged, ${line}`);
+      throw new Error('conflicting ledger rows');
     }
     const result = Object.create(null);
     if (mapPath === '.') Object.assign(result, resultMap);

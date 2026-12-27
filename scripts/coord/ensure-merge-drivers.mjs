@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // scripts/coord/ensure-merge-drivers.mjs (plans 1528 A2, 5594 S5, 5604, 7197)
 // Idempotently register the wiki-updated, render-store-meta, render-store-superseded,
-// render-store-current (plan 6236), render-store-refusals, render-store-remote-shot,
+// render-store-current (plan 6236), render-store-refusals, render-store-scope (plan 9106),
+// render-store-remote-shot,
 // manual-edit-causes and manual-edit-open-lines (plan 7197), page-attribution, pricelist-scope,
 // ends-registry and non-adoption-state (plan 8466) merge drivers for THIS repo, plus the
 // copy-refresh driver (plan 8138) named by `land.copyRefresh` in coord.config.json, only when set. Merge
@@ -38,6 +39,11 @@ const DRIVERS = [
   [
     'render-store-refusals',
     'node scripts/coord/render-store-keyed-union-merge-driver.mjs %O %A %B . rendered_at,recorded_at',
+  ],
+  // Plan 9106: `scope:at` is no row field, so a driver from before that plan refuses it.
+  [
+    'render-store-scope',
+    'node scripts/coord/render-store-keyed-union-merge-driver.mjs %O %A %B . scope:at',
   ],
   [
     'render-store-remote-shot',
@@ -142,7 +148,7 @@ try {
     writeFileSync(attrPath, `${existing}${sep}${ATTR_LINE}\n`);
   }
   console.log(
-    'ensure-merge-drivers: wiki-updated, render-store-meta, render-store-superseded, render-store-current, render-store-refusals, render-store-remote-shot, manual-edit-causes, manual-edit-open-lines, page-attribution, pricelist-scope, ends-registry and non-adoption-state merge drivers (plus the configured copy-refresh driver, plan 8138) registered (shared .git config, plans 1528/5594/5604/6236/7197/8466)' +
+    'ensure-merge-drivers: wiki-updated, render-store-meta, render-store-superseded, render-store-current, render-store-refusals, render-store-scope, render-store-remote-shot, manual-edit-causes, manual-edit-open-lines, page-attribution, pricelist-scope, ends-registry and non-adoption-state merge drivers (plus the configured copy-refresh driver, plan 8138) registered (shared .git config, plans 1528/5594/5604/6236/7197/8466/9106)' +
       (failed.length ? `, except the ${failed.length} named above` : ''),
   );
 } catch (e) {
