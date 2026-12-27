@@ -18,7 +18,10 @@ the thing is to undo, or of a recommended answer.
 - an act that destroys something, or that is hard to undo;
 - a hand edit of curated data (somebody writes a stored value directly, instead of a tool saving
   what it read);
-- a sign-off of right answers in a signed key;
+- a sign-off of right answers in a signed key. This act and the hand edit above have one way out: this
+  project's own rules (at the end, if it has any) name that very kind of edit or answer as the
+  session's. Only such a named exception counts, and only as far as it reaches. With no such rule both
+  are the operator's;
 - the use of a paid AI key: a key to a model vendor (Anthropic, OpenAI or another) that is billed
   for each use. A yes to an amount, a cost forecast or an approved plan is not a yes to the key. The
   same work on a subscription is not this act, whatever it is priced at: read on;
@@ -84,7 +87,8 @@ The axis written on a question is the session's own label. It never decides the 
   operator must act in person, or when the question is about a paid AI key. Work that only needs a
   session running on the operator's machine is not access. A refusal by the coding tool's own
   permission check is not access either.
-- data-ruling: curated data. The operator's for a hand edit or a sign-off in a signed key.
+- data-ruling: curated data. The operator's for a hand edit or a sign-off in a signed key, unless
+  this project's own rules name that very kind as the session's.
 - hold: a pause the operator imposed, or a plan that waits for the operator's own go to start
   building it because its goal is not confirmed yet and no standing approval covers it.
 - manual: an out-of-band action only the operator can perform.

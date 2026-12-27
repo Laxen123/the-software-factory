@@ -39,7 +39,18 @@ Before triage, read each plan's `## Operator-lane judge` stamp (written by `move
 as `session` is not an interview: propose sending it back to its working lane with the judge's pick written
 under `## Session decisions`, and ask the operator only to confirm the batch of those. An `--operator-park`
 override is shown with its reason. A missing or `unjudged` stamp, or one made under other instructions, gets
-the usual triage below. Detail:
+the usual triage below.
+
+**Then look up what can be looked up, before the batch is confirmed and before any question.** A question
+about correcting stored data is checked first against the project's own rule for such corrections and
+against the source itself: open the live page now, and read what is stored about it (an earlier ruling,
+its reason and its quoted line). When the rule gives the correction to the session and the source plainly
+shows the value, write the source line and the decision under `## Session decisions` and take that
+question out of the batch. When the source is silent or unclear, or an earlier ruling records why the
+source itself is wrong and its line is unchanged, the question stays. Settle only the question the
+evidence covers: any other approval in the same plan is still asked. Never write an answer or an approval
+card for the operator. In the project the rule is `docs/runbooks/pipeline/stage-6-dossier-and-proof.md` <!-- dangling-ok: the source project's price runbook, not shipped in the kit -->
+§ 6.9.4 (what the record's own page plainly prints, plan 8998). Detail:
 `docs/coord/plan-lanes.md` § The lane door.
 
 ## D1 — Who runs this, and on what model
@@ -83,7 +94,8 @@ one-line `--archive-note`: work that another plan took over or shipped is `--fol
 refuted, superseded or dropped plan is `--not-built`; work done with no land is `--delivered`, and the note
 says where (§ D4's "Drop it" confirm-round is for an operator CHOOSING to drop something mid-interview;
 this is the session recognising the plan is already dead before asking anything) and report it as DONE,
-not a proposal awaiting a nod. Only a row
+not a proposal awaiting a nod. The same check covers a data correction
+that D0's look-up settled: its question is closed, and only what is left of the plan is triaged. Only a row
 that survives both checks — a real, axis-tagged, still-alive question — reaches D2's three-bucket triage.
 
 ## D3 — Interview protocol (DECISION bucket only)

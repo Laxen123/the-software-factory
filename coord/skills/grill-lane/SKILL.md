@@ -86,6 +86,14 @@ them, narrowed to the items the check could not settle). A plan body saying a qu
 operator "whatever the search returns" does not override this: run the check anyway. Misfire: plan
 4609's record-2016 website question was put to the operator, and a two-minute CVR lookup then settled it.
 
+**A correction of stored data the source plainly shows is settled here too, an earlier ruling of the
+operator included,** when the project's rules give it to the session (in the project
+`docs/runbooks/pipeline/stage-6-dossier-and-proof.md` § 6.9.4, plan 8998). <!-- dangling-ok: the source project's price runbook, not shipped in the kit --> Read the live page and the
+stored evidence first: the earlier ruling, its reason and its quoted line. Write the source line and the
+decision under `## Session decisions`. It stays a question when the page is silent or unclear, or when the
+earlier ruling records why the page is wrong and that line is unchanged. In a question that asks for more
+than one act, settle only the part the page covers and ask the rest. Never write it as an operator's answer.
+
 **Before you settle a question because an earlier ruling seems to cover it, test your answer on the
 ruling's own words.** Take each case the question names and write down what your answer does there. If it
 gives any of them the result the ruling rejected, ask the operator. A question a helper parks after a

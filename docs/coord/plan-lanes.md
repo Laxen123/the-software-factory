@@ -630,6 +630,11 @@ parks points here.
    for a routine repair (an observed fault, a right result that an existing source settles, a repair
    that can be undone, a whole cost under the spend line). Where its rules do, such a repair has the
    go without an individual confirmation. Where they do not, the confirmation is still needed.
+   In the same way a project's rules can name one kind of data correction as the session's, for
+   example a value that an agreed source plainly shows. The hand edit and the signed key then give way
+   for that kind only, and every other act in the same question keeps its own yes. A question that
+   leaves out what the source shows goes back to the session to look it up, which is no permission to
+   enter the value.
 2. **A cost over the spend line, a legal risk, a login, an ID check or a payment, or a choice that
    clearly changes what the product is and has no clear best answer** is asked. Before an account or
    a key is asked for, say which others were tried.
