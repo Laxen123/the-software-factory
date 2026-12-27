@@ -28,8 +28,12 @@ import {
 } from './push-tests-runner.mjs';
 import { summarizeTelemetry } from './gate-rerun-report.mjs';
 
-test('resolveWall: CLI wins, a no-wall env var of exactly `true` means 0, else the config number', () => {
-  assert.equal(resolveWall({ cliWall: 5, wallSeconds: 1200 }), 5);
+test('resolveWall preserves CLI and configured limits outside Codex Cloud', () => {
+  assert.equal(resolveWall({ cliWall: 5, wallSeconds: 1200, env: {} }), 5);
+  const options = { wallSeconds: 1200, noWallEnv: ['CLAUDE_CODE_REMOTE'] };
+  const claudeCloud = { CLAUDE_CODE_REMOTE: 'true' };
+  assert.equal(resolveWall({ ...options, cliWall: 5, env: claudeCloud }), 5);
+  assert.equal(resolveWall({ ...options, env: claudeCloud }), 0);
   assert.equal(
     resolveWall({ wallSeconds: 1200, noWallEnv: ['REMOTE'], env: { REMOTE: 'true' } }),
     0,
@@ -44,7 +48,13 @@ test('resolveWall: CLI wins, a no-wall env var of exactly `true` means 0, else t
     resolveWall({ wallSeconds: 1200, noWallEnv: ['REMOTE'], env: { REMOTE: '' } }),
     1200,
   );
-  assert.equal(resolveWall({ wallSeconds: 0 }), 0);
+  assert.equal(resolveWall({ wallSeconds: 0, env: {} }), 0);
+});
+
+test('resolveWall disables the timeout in Codex Cloud even with an explicit CLI value', () => {
+  const env = { VETAPP_CODEX_CLOUD: 'vetapp-v2' };
+  assert.equal(resolveWall({ wallSeconds: 1200, env }), 0);
+  assert.equal(resolveWall({ cliWall: 5, wallSeconds: 1200, env }), 0);
 });
 
 test('expandRun spreads the files at the placeholder', () => {

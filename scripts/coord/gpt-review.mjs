@@ -3406,8 +3406,7 @@ export function reviewDetachDecision({ detachFlag, noDetachFlag, remote }) {
   if (remote && detachFlag)
     return {
       action: 'error',
-      message:
-        '--detach is forbidden when CLAUDE_CODE_REMOTE is set; cloud review children must run foreground-only',
+      message: '--detach is forbidden in cloud sessions. Review children must run foreground-only',
     };
   if (remote || noDetachFlag) return { action: 'foreground' };
   return { action: 'detach' };

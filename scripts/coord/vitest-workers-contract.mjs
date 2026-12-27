@@ -1,5 +1,5 @@
 // The vitest worker-count CONTRACT between the scripts-tier launchers and the two package
-// vitest configs (plan 5310 S3). Zero imports on purpose: plan 5310's generator copies this file
+// vitest configs (plan 5310 S3). Only import generated siblings. The generator copies this file
 // byte-for-byte to shared/src/node/, which is what `backend/vitest.config.ts` and
 // `frontend/vitest.config.ts` import, so neither config pulls the coord core into its load.
 //
@@ -9,6 +9,8 @@
 // `vitest run` outside any launcher (pnpm test, watch mode) has no slot, so it falls back to half
 // the box's threads under VETAPP_CPU_CAP_PERCENT — what an unqueued run got before — with the
 // remote min(4, cpu) ceiling and the VITEST_WORKERS tune-down applied on top.
+
+import { isCloudSession } from './session-env.mjs';
 
 export const VITEST_SLOT_WORKERS_ENV = 'VITEST_SLOT_WORKERS';
 
@@ -33,7 +35,7 @@ export function bareVitestWorkers(cpu, env = process.env) {
     rawCap === undefined || rawCap === '' ? DEFAULT_CPU_CAP_PERCENT : Number(rawCap);
   const cap = Number.isFinite(parsedCap) && parsedCap > 0 && parsedCap <= 100 ? parsedCap : 100;
   let workers = Math.max(1, Math.floor((threads * cap) / 100 / 2));
-  if (env?.CLAUDE_CODE_REMOTE === 'true') workers = Math.min(workers, Math.min(4, threads));
+  if (isCloudSession(env)) workers = Math.min(workers, Math.min(4, threads));
   const override = positiveInt(env?.VITEST_WORKERS);
   return override !== null && override < workers ? override : workers;
 }

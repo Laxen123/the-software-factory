@@ -100,6 +100,9 @@ test('remote worker count is min(4, cpu) when the memory axis does not bind', ()
   // plan 4398: the remote ceiling now reads live free memory too, so these CPU-shape pins disable
   // the memory axis rather than depend on this machine's free memory at the moment they run.
   assert.equal(pytestWorkerCount(20, { CLAUDE_CODE_REMOTE: 'true' }, CPU_ONLY), 4);
+  const codex = { VETAPP_CODEX_CLOUD: 'vetapp-v2' };
+  assert.equal(pytestWorkerCount(20, codex, CPU_ONLY), 4);
+  assert.equal(vitestMaxWorkers(20, codex), 4);
   assert.equal(pytestWorkerCount(2, { CLAUDE_CODE_REMOTE: 'true' }, CPU_ONLY), 2);
 });
 

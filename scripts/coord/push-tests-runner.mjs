@@ -10,9 +10,10 @@
 //   2. Runs every configured suite at the same time. `node-test` and `pytest` suites run one child
 //      per test file in a pool sized by scripts/coord/pytest-workers.mjs; a vitest suite runs one
 //      child whose streamed per-file lines say which files finished.
-//   3. One wall: `--wall`, else coord.config.json `pushTests.wallSeconds` (0 = no wall; any env
-//      var named in `pushTests.noWallEnv` being set also means no wall). At the wall every child
-//      tree is killed and each file without a result is printed "not run, assumed green".
+//   3. Codex Cloud has no wall. Else use `--wall` if given, 0 if any env var
+//      named in `pushTests.noWallEnv` is exactly `true`, or config `pushTests.wallSeconds`.
+//      A wall of 0 disables the timeout. At the wall every child tree is killed and each
+//      file without a result is printed "not run, assumed green".
 //   4. Prints each red as: the test file, its failing test names, then the two choices.
 //   5. Appends one telemetry row per suite to <git common dir>/gate-outcome-telemetry.log in the
 //      pre-push hook's row format, so gate-rerun-report.mjs keeps reading it.
@@ -29,6 +30,7 @@ import { scrubBatteryEnv } from './land/battery-env-scrub.mjs';
 import { loadPushTestsConfig, pairedTestsFor, readFileList } from './name-paired-tests.mjs';
 import { batteryWorkerCount, pytestWorkerCount, withVitestSlotWorkers } from './pytest-workers.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
+import { isCodexCloudSession } from './session-env.mjs';
 
 export const PASS = 'pass';
 export const FAIL = 'fail';
@@ -39,10 +41,10 @@ const OUTPUT_TAIL = 40;
 
 // ── pure helpers ────────────────────────────────────────────────────────────────────────────
 
-/** The wall in seconds: CLI value, else 0 when a no-wall env var is `true`, else the config.
- *  `true` exactly, the same predicate as isCloudLand (done-worktree-lib.mjs) and pytest-workers.mjs:
- *  a local shell that exports CLAUDE_CODE_REMOTE=0 / false / 1 keeps its wall. */
+/** Codex Cloud always gets 0. Otherwise the CLI value takes
+ *  precedence over the configured no-wall environment and timeout. */
 export function resolveWall({ cliWall, wallSeconds = 0, noWallEnv = [], env = process.env } = {}) {
+  if (isCodexCloudSession(env)) return 0;
   if (cliWall !== undefined && cliWall !== null) return cliWall;
   if (noWallEnv.some((name) => env[name] === 'true')) return 0;
   return wallSeconds;
