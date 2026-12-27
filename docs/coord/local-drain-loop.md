@@ -224,7 +224,12 @@ A coordination-spine plan never goes to a Sonnet helper (the plan-1704 gate). On
    run is going, and go on with other plans. A `session_step` is neither a yield nor a fix attempt,
    and a waiting run does not count among the helpers in flight.
 
-5. **Fold each return** per `/orchestrate` Step 4. This session answers `needs_decision`, triages the
+5. **Fold each return** per `/orchestrate` Step 4. Apply the project's ownership and approval rules
+   before forwarding a question. Resolve clear cases yourself, including repeated cases covered by
+   an earlier decision. Verify what the supported tools can do. When the outcome is clear but the
+   tool cannot apply it, record the technical blocker and continue. Keep actual operator choices
+   and missing approvals for the Step 7 report unless a delay would cause harm or loss of work.
+   This session answers `needs_decision`, triages the
    findings, checks the diff against its scope and sends the independent verifier for a data-writing
    plan. A red gate or a must-fix finding goes to a fresh helper, never fixed here, within that
    step's two tries per cluster. So does a land conflict, with the seam's documented recovery in the
