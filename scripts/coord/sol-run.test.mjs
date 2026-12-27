@@ -1068,7 +1068,7 @@ test('the spawned child cannot see parent API keys', async () => {
     writeSync(1, JSON.stringify({
       codex: process.env.CODEX_API_KEY ?? null,
       openai: process.env.OPENAI_API_KEY ?? null,
-      batch: process.env.OPENAI_BATCH_API_KEY,
+      batch: process.env.OPENAI_BATCH_API_KEY ?? null,
     }) + '\\n');
   `);
   try {
@@ -1084,7 +1084,7 @@ test('the spawned child cannot see parent API keys', async () => {
         JSON.stringify({
           codex: null,
           openai: null,
-          batch: 'fake-batch-key',
+          batch: null,
         }),
       ),
       log,

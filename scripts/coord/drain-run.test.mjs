@@ -16,6 +16,8 @@ import {
   nextState,
   shouldHalt,
   makeClaudeRunner,
+  PaidWorkerKey,
+  workerEnv,
   buildClaudeArgs,
   dryRunner,
   blockedHasShippedWork,
@@ -68,6 +70,7 @@ import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { inspect } from 'node:util';
 import { join, dirname } from 'node:path';
 import { publishPlanMove } from './drain-run.mjs';
 import { BoardInvariantError, assertBoardInvariantsForPending } from './board-write-gate.mjs';
@@ -174,6 +177,96 @@ test('makeClaudeRunner: refuses to spawn without explicit allowDangerous opt-in'
   const runner = makeClaudeRunner(); // allowDangerous defaults false
   assert.throws(() => runner(plan, {}), /gated|allow-dangerous|DRAIN_ALLOW_DANGEROUS/);
 });
+
+// --- a paid key for a worker (plan 8995) -------------------------------------
+
+const AMBIENT = Object.freeze({
+  PATH: 'x',
+  ANTHROPIC_API_KEY: 'ambient-key',
+  ANTHROPIC_API_KEY_HOME: 'ambient-key',
+  OPENAI_API_KEY: 'ambient-key',
+  MUSE_API_KEY: 'ambient-key',
+  CLAUDE_CODE_OAUTH_TOKEN: 'ambient-key',
+  VETAPP_PAID_AI_KEY_TOKEN: 'run-token',
+  VETAPP_PAID_AI_KEY_RUN: '1/1-a',
+});
+const paidKeyFor = (check, readKey = () => 'test-key') =>
+  new PaidWorkerKey({
+    plan: '8995',
+    run: 'run-1',
+    keys: 'anthropic:ANTHROPIC_API_KEY_HOME',
+    token: 'run-token',
+    readKey,
+    check,
+  });
+
+test('workerEnv: a drain worker carries no AI key and no run token', () => {
+  assert.deepEqual(workerEnv({}, AMBIENT), { PATH: 'x' });
+  assert.deepEqual(workerEnv({ account: 'c' }, AMBIENT), { PATH: 'x', CLAUDE_CONFIG_DIR: 'c' });
+});
+
+test('workerEnv: only a checked paid key gets in, never a raw one', () => {
+  for (const paidKey of ['test-key', { read: () => 'test-key' }, () => 'test-key'])
+    assert.throws(
+      () => workerEnv({ paidKey }, AMBIENT),
+      (e) =>
+        /only through a run that was allowed/.test(e.message) && !e.message.includes('test-key'),
+    );
+  assert.deepEqual(workerEnv({ apiKey: 'test-key' }, AMBIENT), { PATH: 'x' });
+
+  const asked = [];
+  const paidKey = paidKeyFor((...args) => asked.push(args));
+  assert.deepEqual(workerEnv({ paidKey }, AMBIENT), { PATH: 'x', ANTHROPIC_API_KEY: 'test-key' });
+  workerEnv({ paidKey }, AMBIENT);
+  const one = [
+    { plan: '8995', run: 'run-1', keys: 'anthropic:ANTHROPIC_API_KEY_HOME' },
+    { token: 'run-token' },
+  ];
+  assert.deepEqual(asked, [one, one], 'every read asks again');
+  assert.doesNotMatch(JSON.stringify(paidKey) + inspect(paidKey), /test-key|run-token/);
+});
+
+test('makeClaudeRunner: a refused paid key is never read and starts no worker', () => {
+  const paidKey = paidKeyFor(
+    () => {
+      throw new Error('the approval was taken back');
+    },
+    () => assert.fail('the key was read'),
+  );
+  const runner = makeClaudeRunner({ allowDangerous: true, paidKey });
+  assert.throws(() => runner(plan, {}), /taken back/);
+});
+
+test(
+  'makeClaudeRunner: the worker gets the key in its environment and never as an argument',
+  { skip: process.platform === 'win32' && 'the stand-in worker is a POSIX script' },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'drain-paid-key-'));
+    const saved = { ...process.env };
+    try {
+      writeFileSync(
+        join(dir, 'claude'),
+        `#!${process.execPath}\n` +
+          `const seen = JSON.stringify({ args: process.argv.slice(2), env: process.env });\n` +
+          `require('node:fs').writeFileSync(${JSON.stringify(join(dir, 'seen.json'))}, seen);\n` +
+          `console.log(JSON.stringify({ total_cost_usd: 1, result: '{"status":"completed"}' }));\n`,
+        { mode: 0o755 },
+      );
+      const { PATH: _, ...ambient } = AMBIENT;
+      Object.assign(process.env, ambient, { PATH: `${dir}:${saved.PATH}` });
+      const runner = makeClaudeRunner({ allowDangerous: true, paidKey: paidKeyFor(() => {}) });
+      assert.equal((await runner(plan, {})).spendUsd, 1);
+      const seen = JSON.parse(_readFileSync(join(dir, 'seen.json'), 'utf8'));
+      assert.equal(seen.env.ANTHROPIC_API_KEY, 'test-key');
+      assert.doesNotMatch(JSON.stringify(seen), /ambient-key|run-token/);
+      assert.ok(!seen.args.join(' ').includes('test-key'));
+    } finally {
+      for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
+      Object.assign(process.env, saved);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 // --- buildClaudeArgs (plan 1427 Gate 3 — point-escalation) -------------------
 

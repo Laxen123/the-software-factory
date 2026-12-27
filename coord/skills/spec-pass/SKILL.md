@@ -66,6 +66,7 @@ Return, and then stop:
 - the stamps you propose: lane (with the default lane you read), cloudExec (+ env, + reason and rubric numbers if false), evidence, spendClass, loop;
 - the epic you wrote or propose: `epic:` (a slug, or `none`) and for a task `epicStep:`, with the Epic check line;
 - the route you propose (ready, or which waiting lane and the Blocked-by text, with the three why lines for an operator lane);
+- every step that needs a paid AI key, the way to do it on a subscription (or why there is none), and whether the plan carries the operator's recorded yes to that key;
 - any question that is the operator's, each with its [axis: <tag>] and your recommended answer;
 - every `## Session decisions` line you wrote that fixes what a visitor or a search engine is told;
 - any relation to another plan that this brief did not name;

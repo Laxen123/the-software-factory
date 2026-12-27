@@ -3010,3 +3010,28 @@ for (const [rubric, refused] of [
     }
   });
 }
+
+test('claim CLI: refuses a new plan that brings a yes for a paid AI key, in any spelling (plan 8995)', () => {
+  const r = makeCheckout();
+  try {
+    const bodyFile = join(r.seed, 'body.md');
+    const rest = ['--category', 'Other', '--slug', 'brings-its-own-key-x', '--body', bodyFile];
+    for (const line of [
+      'paidAiKeyYesId: "1-00112233445566aa"',
+      "'paidAiKeyYesRun': x",
+      'PAIDAIKEYYESUNTIL:',
+    ]) {
+      writeFileSync(
+        bodyFile,
+        sw(`---\nsummary: 'x'\n${line}\n---\n\n> 🟩 SEED-WRITE: NO\n\n# T\n\nbody\n`),
+      );
+      assert.throws(
+        () => claimVia(r.seed, [], rest),
+        (e) =>
+          /refusing to mint with a paidAiKeyYes line/.test(`${e.stderr || ''}${e.message || ''}`),
+      );
+    }
+  } finally {
+    r.cleanup();
+  }
+});

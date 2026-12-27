@@ -17,12 +17,14 @@
 // won't pause this plan for cost.unknown" and "the lint won't block a push over it."
 
 import {
+  frontmatterEnd,
   hasFrontmatterKey,
   readFrontmatterScalar,
   removeFrontmatterKey,
   stripFrontmatter,
   upsertFrontmatterKey,
 } from './build-index-lib.mjs';
+import { isAiKeyOf } from './claude-env.mjs';
 import { isCalendarDate } from './exec-model-default-lib.mjs';
 
 // --- pure: cost forecast ------------------------------------------------------
@@ -363,6 +365,154 @@ export function withPaidRunYes(content, { usd, sek, on }) {
   for (const [name, value] of Object.entries({ usd, sek, on }))
     if (value !== undefined) content = upsertFrontmatterKey(content, PAID_RUN_YES[name], value);
   return content;
+}
+
+// Plan 8995: the operator's yes for a paid AI key. A separate question from both yeses above: an amount
+// never allows a key, and a key never raises an amount. Only stamp-spend-yes.mjs writes these, and
+// paid-ai-key.mjs decides with them. The lines are read strictly: a duplicate, an unknown field, a
+// comment or another spelling makes the whole approval unreadable, and unreadable means no.
+const PAID_AI_KEY_YES = {
+  id: 'paidAiKeyYesId',
+  on: 'paidAiKeyYesOn',
+  names: 'paidAiKeyYesNames',
+  tool: 'paidAiKeyYesTool',
+  source: 'paidAiKeyYesSource',
+  run: 'paidAiKeyYesRun',
+  until: 'paidAiKeyYesUntil',
+};
+export const PAID_AI_KEY_YES_KEYS = Object.freeze(Object.values(PAID_AI_KEY_YES));
+export const PAID_AI_KEY_SCOPE_RX = /^args:[0-9a-f]{32}$/;
+const PAID_AI_KEY_LINE_RX = /^\s*["']?paidAiKeyYes/i;
+const PAID_AI_KEY_FORM_RX = /^(paidAiKeyYes[A-Z][a-z]+): "([^"\\]*)"$/;
+const UTC_SECOND_RX = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
+const UNTIL_RX = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\[([A-Za-z0-9_+/-]+)\]$/;
+
+const isUtcSecond = (text) =>
+  UTC_SECOND_RX.test(text) &&
+  !Number.isNaN(Date.parse(text)) &&
+  new Date(text).toISOString() === text.replace('Z', '.000Z');
+
+/** `vendor:ENV_NAME,…` as a sorted list, or null when any part is malformed, unknown or repeated. */
+export function parsePaidAiKeyNames(text) {
+  const names = String(text ?? '').split(/\s*,\s*/);
+  const whole = names.every((name) => {
+    const [vendor, envName, ...rest] = name.split(':');
+    return rest.length === 0 && isAiKeyOf(vendor, envName ?? '');
+  });
+  return whole && new Set(names).size === names.length ? names.sort() : null;
+}
+
+/** A tool as its path in the repository, and its subcommand when it has one. */
+export function isPaidAiKeyTool(tool) {
+  return (
+    typeof tool === 'string' &&
+    /^[A-Za-z0-9_][A-Za-z0-9_.-]*(\/[A-Za-z0-9_][A-Za-z0-9_.-]*)+\.(mjs|ts|py)( [a-z][a-z0-9-]*)?$/.test(
+      tool,
+    )
+  );
+}
+
+const paidAiKeyLineNumbers = (lines) => {
+  const end = frontmatterEnd(lines);
+  return end === -1
+    ? []
+    : lines.flatMap((line, i) => (i > 0 && i < end && PAID_AI_KEY_LINE_RX.test(line) ? [i] : []));
+};
+
+/** Every frontmatter line of the approval as written, so a writer can refuse any change to them. */
+export function paidAiKeyLines(content) {
+  const lines = String(content ?? '').split(/\r?\n/);
+  return paidAiKeyLineNumbers(lines)
+    .map((i) => lines[i])
+    .join('\n');
+}
+
+/**
+ * `{ grant, problem }`: no approval gives both null, one that cannot be read gives the problem.
+ * `grant` is `{ id, on, names, tool, source, run, until }`, with `until` as `{ text, utc, zone }`, and
+ * exactly one of `run` and `until` set.
+ */
+export function readPaidAiKeyYes(content) {
+  const text = paidAiKeyLines(content);
+  if (!text) return { grant: null, problem: null };
+  const bad = (problem) => ({ grant: null, problem });
+  const found = {};
+  for (const line of text.split('\n')) {
+    const [, key, value] = PAID_AI_KEY_FORM_RX.exec(line) ?? [];
+    const field = Object.keys(PAID_AI_KEY_YES).find((name) => PAID_AI_KEY_YES[name] === key);
+    if (!field) return bad('a line of it is malformed');
+    if (field in found) return bad(`${key} is there twice`);
+    found[field] = value;
+  }
+  for (const field of ['id', 'on', 'names', 'tool', 'source'])
+    if (!found[field]) return bad(`${PAID_AI_KEY_YES[field]} is missing`);
+  if (!/^[1-9]\d*-[0-9a-f]{16}$/.test(found.id)) return bad('its id is malformed');
+  if (!isUtcSecond(found.on)) return bad('its time is malformed');
+  const names = parsePaidAiKeyNames(found.names);
+  if (!names) return bad('its key names are malformed');
+  if (!isPaidAiKeyTool(found.tool)) return bad('its tool is malformed');
+  if ('run' in found === 'until' in found)
+    return bad('it needs one run or one end time, and not both');
+  let until = null;
+  if ('until' in found) {
+    const [, utc, zone] = UNTIL_RX.exec(found.until) ?? [];
+    if (!utc || !isUtcSecond(utc)) return bad('its end time is malformed');
+    until = { text: found.until, utc, zone };
+  } else if (!PAID_AI_KEY_SCOPE_RX.test(found.run)) return bad('its run is malformed');
+  const { id, on, tool, source, run = null } = found;
+  return { grant: { id, on, names, tool, source, run, until }, problem: null };
+}
+
+/** The plan with this approval and no other; with null, the plan without any. */
+export function withPaidAiKeyYes(content, grant) {
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  const lines = content.split(/\r?\n/);
+  for (const i of paidAiKeyLineNumbers(lines).reverse()) lines.splice(i, 1);
+  const bare = lines.join(eol);
+  if (!grant) return bare;
+  const values = { ...grant, names: grant.names.join(', '), until: grant.until?.text };
+  const added = Object.entries(PAID_AI_KEY_YES)
+    .filter(([field]) => values[field] != null)
+    .map(([field, key]) => `${key}: "${values[field]}"`);
+  const end = frontmatterEnd(lines);
+  if (end === -1) throw new Error('the plan has no frontmatter to record the approval in');
+  lines.splice(end, 0, ...added);
+  return lines.join(eol);
+}
+
+/**
+ * A named end time as `{ text, utc, zone }`: `2026-12-28T18:00[Europe/Stockholm]` becomes the UTC
+ * second it names, and the run must be before it. Throws on a missing part, an unknown zone, and a
+ * local time that the zone skips or has twice, because none of those names one moment.
+ */
+export function parsePaidAiKeyUntil(text) {
+  const [, local, zone] =
+    /^(\d{4}-\d\d-\d\dT\d\d:\d\d)\[([A-Za-z0-9_+/-]+)\]$/.exec(text ?? '') ?? [];
+  if (!local)
+    throw new Error('write the end time as 2026-12-28T18:00[Europe/Stockholm], zone included');
+  let format;
+  try {
+    format = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: zone,
+      dateStyle: 'short',
+      timeStyle: 'medium',
+    });
+  } catch {
+    throw new Error(`${zone} is not a time zone`);
+  }
+  const wall = Date.parse(`${local}:00Z`);
+  if (Number.isNaN(wall) || new Date(wall).toISOString().slice(0, 16) !== local)
+    throw new Error(`${local} is not a real date and time`);
+  // Every zone is within a day of UTC on a quarter of an hour, so all candidates are looked at.
+  const hits = [];
+  for (let quarters = -96; quarters <= 96; quarters++) {
+    const at = wall + quarters * 15 * 60 * 1000;
+    if (format.format(at).replace(' ', 'T') === `${local}:00`) hits.push(at);
+  }
+  if (hits.length !== 1)
+    throw new Error(`${local} in ${zone} ${hits.length ? 'happens twice' : 'does not exist'}`);
+  const utc = new Date(hits[0]).toISOString().replace('.000Z', 'Z');
+  return { text: `${utc}[${zone}]`, utc, zone };
 }
 
 function spendYesCovers(approved, figure) {

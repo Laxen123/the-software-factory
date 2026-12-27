@@ -109,7 +109,8 @@ import {
 // plan 5730: either mode refuses an edit that changes a lifecycle stamp (plan-record's
 // LIFECYCLE_STAMP_OWNERS: stage, specReview, execModel, cloudExec, evidence, lane, …) and names
 // the stamp tool that owns it; --allow-regress "<reason>" waives that too, except for the
-// operator's yes for paid runs (paidRunYesUsd, paidRunYesSek, paidRunYesOn), which no flag waives.
+// operator's yes for paid runs (paidRunYesUsd, paidRunYesSek, paidRunYesOn) and for a paid AI key
+// (paidAiKeyYes*, plan 8995), which no flag waives.
 //
 // Usage:
 //   node scripts/edit-plan.mjs <id|basename> --body .scratch/533-body.md --base-sha <sha>
@@ -170,6 +171,7 @@ import { planStatus } from './claim-plan.mjs';
 import { assertBoardInvariants } from './board-write-gate.mjs';
 import { PAID_RUN_YES_KEYS } from './plan-cost-banner.mjs';
 import {
+  isPaidAiKeyField,
   lifecycleFieldChanges,
   lifecycleFieldRefusal,
   epicKeyProblem,
@@ -1305,12 +1307,13 @@ export async function main() {
     const also = p.also.map((a, i) => finalize(a.rel, alsoFresh[i], alsoAfter[i]));
 
     // plan 8838: no flag waives the operator's yes for paid runs, so a run cannot raise its own limit.
-    const paidRunYes = [
+    // plan 8995: nor the yes for a paid AI key, so a run cannot allow itself one.
+    const operatorYes = [
       ...lifecycleFieldChanges(fresh, after),
       ...p.also.flatMap((a, i) => lifecycleFieldChanges(alsoFresh[i], alsoAfter[i])),
-    ].filter((change) => PAID_RUN_YES_KEYS.includes(change.key));
-    if (paidRunYes.length)
-      throw new Error(lifecycleFieldRefusal('edit-plan', paidRunYes, { override: false }));
+    ].filter(({ key }) => PAID_RUN_YES_KEYS.includes(key) || isPaidAiKeyField(key));
+    if (operatorYes.length)
+      throw new Error(lifecycleFieldRefusal('edit-plan', operatorYes, { override: false }));
 
     // plan 5730: a lifecycle stamp belongs to its stamp tool, not to a prose edit. Judged on the
     // authored candidate (before the Blocked-by mirror sync below, which is edit-plan's own

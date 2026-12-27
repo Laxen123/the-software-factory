@@ -79,7 +79,7 @@ import {
   ADMISSION_GATE_ORDER,
   epicKeyProblem,
 } from './plan-record.mjs';
-import { PAID_RUN_YES_KEYS } from './plan-cost-banner.mjs';
+import { PAID_RUN_YES_KEYS, paidAiKeyLines } from './plan-cost-banner.mjs';
 import { EPIC_STATUSES, listEpicFiles, parseEpicFile } from './epic-file.mjs';
 // Review fix round (4071 T2, one config snapshot per claim): a thin counting-testable seam
 // over loadCoordConfig(mainDir) — buildClaimOps resolves the ONE config load a claim needs
@@ -1155,6 +1155,14 @@ export async function doClaim(
       `next-plan-id: refusing to mint with ${paidRunYes.join(', ')} — only ` +
         `node scripts/stamp-spend-yes.mjs records the operator's yes for paid runs. Remove the ` +
         `line, file the plan, then run that tool.`,
+    );
+  }
+  // plan 8995: the same for the yes for a paid AI key, in any spelling.
+  if (paidAiKeyLines(ops.planBody)) {
+    throw new Error(
+      `next-plan-id: refusing to mint with a paidAiKeyYes line — only ` +
+        `node scripts/stamp-spend-yes.mjs --paid-key records the operator's yes for a paid AI key. ` +
+        `Remove the line, file the plan, then run that tool.`,
     );
   }
   // plan 1260: gate the banner ONLY on a genuine FRESH mint into ready/ — AFTER the

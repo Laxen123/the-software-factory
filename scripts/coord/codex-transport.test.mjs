@@ -858,37 +858,44 @@ test('runCodex: a bad switch is returned as an error, never thrown and never spa
   }
 });
 
-test('Codex environments strip only API billing keys, with an explicit opt-in and no input mutation', () => {
+test('Codex environments never carry an AI key, no option brings one back, and the input stays as it was', () => {
   const f = accountFixture();
   try {
+    const keys = Object.fromEntries(
+      [
+        'ANTHROPIC_API_KEY',
+        'ANTHROPIC_API_KEY_HOME',
+        'OPENAI_API_KEY',
+        'OPENAI_API_KEY_WORK',
+        'OPENAI_BATCH_API_KEY',
+        'CODEX_API_KEY',
+        'MUSE_API_KEY',
+        'VETAPP_PAID_AI_KEY_TOKEN',
+        'VETAPP_PAID_AI_KEY_RUN',
+      ].map((name) => [name, 'test-key']),
+    );
     for (const selection of [{}, { CODEX_HOME: '/explicit/home' }, { CODEX_ACCOUNT: 'work' }]) {
       const env = Object.freeze({
         PATH: process.env.PATH,
-        CODEX_API_KEY: 'fake-codex-key',
-        OPENAI_API_KEY: 'fake-openai-key',
-        OPENAI_BATCH_API_KEY: 'fake-batch-key',
+        ...keys,
         ...selection,
       });
       const options = { env, fileEnv: {}, registryPath: f.registryPath };
       const resolved = transport.resolveCodexAccount(options);
-      for (const child of [resolved.env, transport.stripApiKeys(env)]) {
-        assert.equal(Object.hasOwn(child, 'CODEX_API_KEY'), false);
-        assert.equal(Object.hasOwn(child, 'OPENAI_API_KEY'), false);
-        assert.equal(child.OPENAI_BATCH_API_KEY, 'fake-batch-key');
+      for (const child of [
+        resolved.env,
+        transport.stripApiKeys(env),
+        // The option of earlier versions does nothing now.
+        transport.resolveCodexAccount({ ...options, allowApiKey: true }).env,
+        transport.stripApiKeys(env, { allowApiKey: true }),
+      ]) {
+        assert.ok(!Object.values(child).includes('test-key'), Object.keys(child).join());
+        assert.equal(child.PATH, env.PATH);
         assert.notEqual(child, env);
       }
       if (selection.CODEX_ACCOUNT) assert.equal(resolved.env.CODEX_HOME, f.folders.work);
       if (selection.CODEX_HOME) assert.equal(resolved.env.CODEX_HOME, selection.CODEX_HOME);
-      for (const child of [
-        transport.resolveCodexAccount({ ...options, allowApiKey: true }).env,
-        transport.stripApiKeys(env, { allowApiKey: true }),
-      ]) {
-        assert.equal(child.CODEX_API_KEY, 'fake-codex-key');
-        assert.equal(child.OPENAI_API_KEY, 'fake-openai-key');
-        assert.notEqual(child, env);
-      }
-      assert.equal(env.CODEX_API_KEY, 'fake-codex-key');
-      assert.equal(env.OPENAI_API_KEY, 'fake-openai-key');
+      for (const name of Object.keys(keys)) assert.equal(env[name], 'test-key');
     }
   } finally {
     f.cleanup();

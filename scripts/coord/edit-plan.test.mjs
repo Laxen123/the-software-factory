@@ -1747,3 +1747,66 @@ test('edit-plan refuses --set spendYesClaude', () => {
     repo.cleanup();
   }
 });
+
+// plan 8995: no flag waives the yes for a paid AI key, and a second line cannot hide behind the first.
+test('edit-plan refuses every change to a paid AI key yes, with and without --allow-regress', () => {
+  const lines =
+    'paidAiKeyYesId: "533-00112233445566aa"\npaidAiKeyYesOn: "2026-12-26T09:00:00Z"\n' +
+    'paidAiKeyYesNames: "anthropic:ANTHROPIC_API_KEY_HOME"\npaidAiKeyYesTool: "backend/scripts/x.py"\n' +
+    'paidAiKeyYesSource: "the operator"\npaidAiKeyYesUntil: "2026-12-28T17:00:00Z[UTC]"\n';
+  const stamped = READY_BODY.replace('stage: specced\n', `stage: specced\n${lines}`);
+  for (const [original, edits] of [
+    [
+      READY_BODY,
+      [
+        ['--find', 'summary: Test', '--replace', `${lines}summary: Test`],
+        ['--body', stamped],
+      ],
+    ],
+    [
+      stamped,
+      [
+        ['--set', 'paidAiKeyYesTool=backend/scripts/y.py'],
+        ['--unset', 'paidAiKeyYesUntil'],
+        ['--find', '2026-12-28T17', '--replace', '2027-12-28T17'],
+        [
+          '--find',
+          'summary: Test',
+          '--replace',
+          'paidAiKeyYesTool: "backend/scripts/y.py"\nsummary: Test',
+        ],
+        [
+          '--find',
+          'summary: Test',
+          '--replace',
+          'PaidAIKeyYesTool: "backend/scripts/y.py"\nsummary: Test',
+        ],
+        ['--body', READY_BODY],
+        ['--body', READY_BODY.replace(/^---\n[\s\S]*?\n---\n/, ''), '--allow-frontmatter-drop'],
+      ],
+    ],
+  ]) {
+    const repo = makeIsolatedRepo({ body: original });
+    try {
+      const baseSha = repo.g('rev-parse', `HEAD:${repo.srcRel}`).trim();
+      for (const edit of edits) {
+        const args = [...edit];
+        if (args[0] === '--body') {
+          const bodyFile = join(repo.dir, '.scratch-body.md');
+          writeFileSync(bodyFile, args[1]);
+          args.splice(1, 1, bodyFile, '--base-sha', baseSha);
+        }
+        const what = `${edit[0]} ${edit.at(-1).slice(0, 60)}`;
+        assert.notEqual(runEdit(repo, args).status, 0, what);
+        const waived = runEdit(repo, [...args, '--allow-regress', 'operator said so']);
+        assert.notEqual(waived.status, 0, what);
+        assert.match(waived.stderr, /stamp-spend-yes\.mjs --paid-key/, what);
+        assert.doesNotMatch(waived.stderr, /Override with/, what);
+      }
+      repo.g('fetch', '-q', 'origin', 'master');
+      assert.equal(repo.g('show', `origin/master:${repo.srcRel}`), original);
+    } finally {
+      repo.cleanup();
+    }
+  }
+});

@@ -2,7 +2,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { isolatedRepoFactory, runTool } from '../test-helpers/isolated-plan-repo.mjs';
+import { readPaidAiKeyYes } from './plan-cost-banner.mjs';
 
 const body =
   '---\nsummary: Spend fixture\nblockedBy: [500]\nblockedReason: plan 500 landing\n---\n\n' +
@@ -134,7 +137,7 @@ for (const [folder, args, error] of [
   test(`stamp-spend-yes refuses ${folder} with ${args.join(' ') || 'no date'}`, () => {
     const repo = makeRepo({ startFolder: folder });
     try {
-      const res = runTool(repo.dir, ['1000', ...args], repo.stampSpendYes);
+      const res = runIn(repo, '', args); // local, wherever the test itself runs
       assert.notEqual(res.code, 0);
       assert.match(res.stderr, error);
     } finally {
@@ -142,3 +145,115 @@ for (const [folder, args, error] of [
     }
   });
 }
+
+// plan 8995: the yes for a paid AI key.
+const KEY = 'anthropic:ANTHROPIC_API_KEY_HOME';
+const TOOL = 'backend/scripts/bill-check/score.ts bills';
+const RUN = `args:${'0a'.repeat(16)}`;
+const SAID = 'use the home key for this run';
+const keyArgs = ['--paid-key', KEY, '--tool', TOOL];
+const oneRun = [...keyArgs, '--run', RUN, '--said', SAID];
+/** Runs the tool as a session the operator opened, whose transcript holds what they typed. */
+const runLocal = (repo, args, extra = {}) => {
+  const env = {
+    ...process.env,
+    CLAUDE_CODE_ENTRYPOINT: 'cli',
+    CLAUDE_CODE_SESSION_ID: 'session-1',
+  };
+  for (const name of ['CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CI', 'CODESPACES'])
+    delete env[name];
+  env.CLAUDE_CONFIG_DIR = join(repo.origin, 'claude');
+  const dir = join(env.CLAUDE_CONFIG_DIR, 'projects', 'p');
+  mkdirSync(dir, { recursive: true });
+  const row = {
+    type: 'user',
+    promptSource: 'typed',
+    sessionId: 'session-1',
+    isSidechain: false,
+    entrypoint: 'cli',
+    timestamp: '2026-12-26T10:00:00.000Z',
+    uuid: 'abcdef12',
+    message: { content: `Yes, ${SAID}` },
+  };
+  writeFileSync(join(dir, 'session-1.jsonl'), JSON.stringify(row));
+  const r = spawnSync(process.execPath, [repo.stampSpendYes, '1000', ...args], {
+    cwd: repo.dir,
+    encoding: 'utf8',
+    env: { ...env, ...extra },
+  });
+  return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+};
+const withoutKeyYes = (text) => text.replace(/^paidAiKeyYes.*\n/gm, '');
+
+test('a paid AI key yes: previewed, recorded with its source, replaced whole and revoked', () => {
+  const repo = makeRepo({ startFolder: 'ready' });
+  try {
+    const dry = runLocal(repo, [...oneRun, '--dry']);
+    assert.equal(dry.code, 0, dry.stderr);
+    assert.match(dry.stdout, /ANTHROPIC_API_KEY_HOME in backend/);
+    assert.equal(planOn(repo), body);
+
+    assert.equal(runLocal(repo, oneRun).code, 0);
+    const first = readPaidAiKeyYes(planOn(repo)).grant;
+    assert.match(first.id, /^1000-[0-9a-f]{16}$/);
+    assert.deepEqual([first.names, first.tool, first.run, first.until], [[KEY], TOOL, RUN, null]);
+    assert.match(first.source, /message abcdef12: use the home key/);
+    assert.equal(withoutKeyYes(planOn(repo)), body, 'no amount and no other field is written');
+
+    const until = '2199-01-01T00:00[Europe/Stockholm]';
+    assert.equal(runLocal(repo, [...keyArgs, '--until', until, '--said', SAID]).code, 0);
+    const second = readPaidAiKeyYes(planOn(repo)).grant;
+    assert.notEqual(second.id, first.id);
+    assert.deepEqual([second.run, second.until.utc], [null, '2198-12-31T23:00:00Z']);
+
+    const revoked = runLocal(repo, ['--revoke-paid-key'], { CLAUDE_CODE_REMOTE: 'true' });
+    assert.equal(revoked.code, 0, revoked.stderr);
+    assert.equal(planOn(repo), body);
+    assert.equal(runLocal(repo, ['--revoke-paid-key']).code, 1);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('a plan in progress takes no paid AI key yes, and gives one up', () => {
+  const stamped = body.replace('summary:', 'paidAiKeyYesId: "damaged"\nsummary:');
+  const repo = makeRepo({ startFolder: 'in-progress', body: stamped });
+  try {
+    const res = runLocal(repo, oneRun);
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /in-progress/);
+    assert.equal(runLocal(repo, ['--revoke-paid-key']).code, 0);
+    assert.equal(planOn(repo), body);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('a paid AI key yes that is unclear, unproved or mixed with an amount writes nothing', () => {
+  const repo = makeRepo({ startFolder: 'ready' });
+  try {
+    for (const [args, pattern, extra] of [
+      [oneRun, /never in a cloud/, { CLAUDE_CODE_REMOTE: 'true' }],
+      [oneRun, /nothing shows/, { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }],
+      [[...keyArgs, '--run', RUN], /nothing here shows/],
+      [[...keyArgs, '--run', RUN, '--said', 'use any key'], /no message/],
+      [[...keyArgs, '--said', SAID], /--run or --until/],
+      [[...oneRun, '--until', '2199-01-01T00:00[UTC]'], /--run or --until/],
+      [[...keyArgs, '--run', 'pilot', '--said', SAID], /args:/],
+      [[...keyArgs, '--until', '2199-01-01', '--said', SAID], /zone included/],
+      [[...keyArgs, '--until', '2020-01-01T00:00[UTC]', '--said', SAID], /already passed/],
+      [['--paid-key', 'home', '--tool', TOOL, '--run', RUN, '--said', SAID], /vendor:ENV_NAME/],
+      [['--paid-key', KEY, '--tool', '/etc/x', '--run', RUN, '--said', SAID], /path of the tool/],
+      [[...oneRun, '--on', '2026-12-26'], /two separate commands/],
+      [[...oneRun, '--paid-run-usd', '5'], /two separate commands/],
+      [['--revoke-paid-key', '--said', SAID], /takes only --dry/],
+    ]) {
+      const res = runLocal(repo, args, extra);
+      assert.equal(res.code, 2, `${args.join(' ')}: ${res.stdout}`);
+      assert.match(res.stderr, pattern);
+    }
+    assert.equal(planOn(repo), body);
+  } finally {
+    repo.cleanup();
+  }
+});

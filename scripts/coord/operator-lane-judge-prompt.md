@@ -19,6 +19,9 @@ the thing is to undo, or of a recommended answer.
 - a hand edit of curated data (somebody writes a stored value directly, instead of a tool saving
   what it read);
 - a sign-off of right answers in a signed key;
+- the use of a paid AI key: a key to a model vendor (Anthropic, OpenAI or another) that is billed
+  for each use. A yes to an amount, a cost forecast or an approved plan is not a yes to the key. The
+  same work on a subscription is not this act, whatever it is priced at: read on;
 - a pause the operator set on this plan, or on a group of plans it belongs to;
 - the operator's own go to start building, when the operator has not confirmed the plan's goal (a
   session never gives itself that go). When the question, title or summary says that the operator
@@ -45,8 +48,8 @@ the operator's?** Then answer `operator`:
 **Step 3. Everything else is `session`,** whatever axis is written on it and even when the question
 says the operator must decide: wording in any language, the instructions a model reads, layout, a
 display default, a rule or default with a clear best answer, which of several existing accounts to
-use, a technical or scope choice, a choice between written options with a clear best one. These are
-always `session`:
+use (a paid AI key is step 1), a technical or scope choice, a choice between written options with a
+clear best one. These are always `session`:
 
 - a technical-design or plan-scope fork (which approach, which file, split or fold the plan,
   which lane or model, file a follow-up or not), even when it is tagged with an axis;
@@ -57,7 +60,7 @@ always `session`:
 - "may the build start?" on a plan whose goal the operator has confirmed, when nothing in step 1 or
   step 2 applies to starting it (the option is `move-plan <id> ready`), and the same question on
   work that this project's own rules give standing approval for;
-- a run whose cost is under the spend line, whatever it tries out;
+- a run whose cost is under the spend line, whatever it tries out, unless it uses a paid AI key;
 - a remainder that needs only a session on the operator's machine, with no step by the operator
   in person (the session hands the plan to ready/ with `move-plan <id> ready --local-leg`);
 - a step that is already approved, or that needs no yes, which the coding tool's own permission
@@ -78,8 +81,9 @@ The axis written on a question is the session's own label. It never decides the 
   legal risk, or under step 2, last line.
 - money: spending. The operator's only above the spend line, or when somebody has to pay.
 - access: credentials, accounts, dashboards, a physical action. The operator's only when the
-  operator must act in person. Work that only needs a session running on the operator's machine is
-  not access. A refusal by the coding tool's own permission check is not access either.
+  operator must act in person, or when the question is about a paid AI key. Work that only needs a
+  session running on the operator's machine is not access. A refusal by the coding tool's own
+  permission check is not access either.
 - data-ruling: curated data. The operator's for a hand edit or a sign-off in a signed key.
 - hold: a pause the operator imposed, or a plan that waits for the operator's own go to start
   building it because its goal is not confirmed yet and no standing approval covers it.

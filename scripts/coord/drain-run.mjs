@@ -120,7 +120,8 @@ import {
 import { worktreePathFor } from './cut-worktree.mjs';
 import { findScriptsDir } from './scripts-anchor.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
-import { cleanClaudeEnv } from './claude-env.mjs';
+import { cleanClaudeEnv, withoutPaidKeys } from './claude-env.mjs';
+import { checkRun } from './paid-ai-key.mjs';
 
 // plan 4096 T2: anchored on the `scripts/` directory NAME (scripts-anchor.mjs), not on this file's
 // own depth — every spawn target below (board.mjs, done-worktree.mjs, queue-drain.mjs, …) is a
@@ -935,16 +936,44 @@ export function runOracle(scriptsDir = SCRIPTS_DIR) {
 // without importing this module. Re-exported here so existing callers and tests are unchanged.
 export { buildClaudeArgs };
 
+/**
+ * The paid key of a run the operator allowed (plan 8995). `read()` asks the decision again and only
+ * then reads the key, so a caller cannot hand a worker a key that it merely has. The run's token and
+ * the key stay out of anything that prints this object.
+ */
+export class PaidWorkerKey {
+  #run;
+  #token;
+  #readKey;
+  #check;
+  constructor({ plan, run, keys, token, readKey, check = checkRun }) {
+    this.#run = { plan, run, keys };
+    this.#token = token;
+    this.#readKey = readKey;
+    this.#check = check;
+  }
+  read() {
+    this.#check({ ...this.#run }, { token: this.#token });
+    return this.#readKey();
+  }
+}
+
 // The worker's environment: the account-override vars stripped (plan 5364 Finding 8), so the worker
-// bills the CLAUDE_CONFIG_DIR account, never a foreign token an imported dotenv load dragged in.
+// bills the CLAUDE_CONFIG_DIR account, never a foreign token an imported dotenv load dragged in, and
+// every other AI key and paid-run permission with them (plan 8995).
 // `account` points claude at a per-account config dir (round-robin, off unless --accounts).
-// `apiKey` is the ONE sanctioned way to bill a worker to an Anthropic API account instead
-// (plan 6984, `scripts/project/pickup-plan-api.mjs`): it is set after the strip, on purpose, by a
-// caller the operator ran naming the account. The drain itself never passes it.
-export function workerEnv({ account, apiKey } = {}, sourceEnv = process.env) {
-  const env = cleanClaudeEnv(sourceEnv);
+// `paidKey` (a PaidWorkerKey) is the ONE way to bill a worker to an Anthropic API account instead
+// (plan 6984, `scripts/project/pickup-plan-api.mjs`). The drain itself never passes it.
+export function workerEnv({ account, paidKey } = {}, sourceEnv = process.env) {
+  const env = withoutPaidKeys(cleanClaudeEnv(sourceEnv));
   if (account) env.CLAUDE_CONFIG_DIR = account;
-  if (apiKey) env.ANTHROPIC_API_KEY = apiKey;
+  if (paidKey != null) {
+    if (!(paidKey instanceof PaidWorkerKey))
+      throw new Error(
+        'drain-run: a worker gets a paid AI key only through a run that was allowed one',
+      );
+    env.ANTHROPIC_API_KEY = paidKey.read();
+  }
   return env;
 }
 
@@ -952,7 +981,7 @@ export function workerEnv({ account, apiKey } = {}, sourceEnv = process.env) {
 export function makeClaudeRunner({
   extraArgs = [],
   allowDangerous = false,
-  apiKey = null,
+  paidKey = null,
   cwd = undefined,
   advisor = undefined,
 } = {}) {
@@ -970,7 +999,7 @@ export function makeClaudeRunner({
     const prompt = promptOverride ?? buildPlanPrompt(plan);
     const args = buildClaudeArgs(prompt, { extraArgs, advisor });
     // Round-robin auth mapping is environment-specific; documented in the `drain` skill.
-    const env = workerEnv({ account, apiKey });
+    const env = workerEnv({ account, paidKey });
     // Async spawn (promisified execFile) so the dispatcher pool can run up to
     // --workers of these concurrently; the no-opt-in throw above stays
     // synchronous (fires at call time, before any child process exists).

@@ -502,7 +502,8 @@ A few mechanical details decide whether the banners actually parse:
 - **The ceiling, and when a real-money question is worth asking.** The standing per-item ceiling is
   project config (`operatorSpendCeilingUsd` in `coord.config.json`). Inside an approved item, a
   session spends real money up to that ceiling without asking — under it, a figure is a fact in the
-  banner, not a question for a human. A **data-pass item** (a bulk re-run of an existing process over
+  banner, not a question for a human. The ceiling never allows a paid AI key: that is an act of its
+  own (§ Grill at spec time, step 1). A **data-pass item** (a bulk re-run of an existing process over
   many records, with no code change behind it) always asks before it spends, whatever its forecast;
   a **code-change item** gets the full ceiling, including the re-run it needs to prove its own fix.
   The durable form of that line is a `spendClass: code-change | data-pass` frontmatter key stamped at
@@ -622,7 +623,8 @@ parks points here.
    and whatever is recommended: putting something live outside the releases already approved, mail to
    an outside address, a new step that can stop a push, a land or a deploy, landing with something
    still unproved, an act that destroys something or is hard to undo, a hand edit of curated data, a
-   sign-off of right answers in a signed key, a pause the human set, and the human's own go to start
+   sign-off of right answers in a signed key, the use of a paid AI key (one billed per use; the same
+   work on a subscription is not this act), a pause the human set, and the human's own go to start
    building an item whose goal they have not confirmed. A confirmed goal is that go: the item then
    waits only for another act in this step, or for step 2. A project can also give standing approval
    for a routine repair (an observed fault, a right result that an existing source settles, a repair
@@ -652,7 +654,7 @@ axes**:
 | `product`     | A choice that clearly changes what the product is and has no clear best answer                 |
 | `policy`      | A legal or privacy posture, a new stop, or a rule that changes what the product is             |
 | `money`       | Real money above the standing spend ceiling                                                    |
-| `access`      | A login, an ID check, a payment or another act only the human can take in person               |
+| `access`      | The use of a paid AI key, or a login, an ID check, a payment or another act in person          |
 | `data-ruling` | A hand edit of authoritative data that policy reserves for a human, or a sign-off on a dataset |
 | `hold`        | A pause the human set, or a goal neither confirmed nor under standing approval (operator lane) |
 | `manual`      | An out-of-band action (operator lane only)                                                     |

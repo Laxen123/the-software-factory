@@ -70,6 +70,8 @@ import {
   promotionSpendHold,
   readCostForecast,
   readSpendYes,
+  PAID_AI_KEY_YES_KEYS,
+  paidAiKeyLines,
 } from './plan-cost-banner.mjs';
 import {
   BLOCKED_BY_KEY,
@@ -1129,6 +1131,10 @@ export const LIFECYCLE_STAMP_OWNERS = Object.freeze({
   paidRunYesUsd: 'node scripts/stamp-spend-yes.mjs',
   paidRunYesSek: 'node scripts/stamp-spend-yes.mjs',
   paidRunYesOn: 'node scripts/stamp-spend-yes.mjs',
+  // plan 8995: the operator's yes for a paid AI key (plan-cost-banner.mjs PAID_AI_KEY_YES_KEYS).
+  ...Object.fromEntries(
+    PAID_AI_KEY_YES_KEYS.map((key) => [key, 'node scripts/stamp-spend-yes.mjs --paid-key']),
+  ),
   lane: 'node scripts/stamp-lane.mjs',
   seedWrite: 'node scripts/stamp-plan-seedwrite.mjs',
   // plan 8053: the land records the delivery fact; only the proof-checked correction changes it.
@@ -1139,6 +1145,9 @@ export const LIFECYCLE_STAMP_OWNERS = Object.freeze({
   phase: 'node scripts/done-worktree.mjs <slug> (the mail-request close-out re-file)',
   mergeReceipt: 'node scripts/done-worktree.mjs <slug> (the mail-request close-out re-file)',
 });
+
+/** Is this one of the fields of the operator's yes for a paid AI key? No flag waives those. */
+export const isPaidAiKeyField = (key) => key.startsWith('paidAiKeyYes');
 
 // The stamp's effective value (trailing `# comment` stripped, as every reader sees it), so a
 // comment-only edit of a stamp line is not a lifecycle change (plan 5730 review). Absent → null;
@@ -1162,6 +1171,17 @@ export function lifecycleFieldChanges(before, after) {
     const now = rawStamp(b, key);
     if (was !== now) out.push({ key, before: was, after: now, owner });
   }
+  // plan 8995: a scalar reader sees one line per key, so a second line, a comment or another spelling
+  // of the paid key approval is caught on the lines themselves.
+  const wasLines = paidAiKeyLines(a);
+  const nowLines = paidAiKeyLines(b);
+  if (wasLines !== nowLines && !out.some(({ key }) => isPaidAiKeyField(key)))
+    out.push({
+      key: 'paidAiKeyYes',
+      before: wasLines || null,
+      after: nowLines || null,
+      owner: LIFECYCLE_STAMP_OWNERS.paidAiKeyYesId,
+    });
   return out;
 }
 

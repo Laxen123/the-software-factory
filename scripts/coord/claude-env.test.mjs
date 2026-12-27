@@ -10,6 +10,8 @@ import {
   DISABLE_HOOKS_ARGS,
   WORKER_ISOLATION_ARGS,
   cleanClaudeEnv,
+  isAiKeyOf,
+  withoutPaidKeys,
 } from './claude-env.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 
@@ -31,6 +33,66 @@ test('cleanClaudeEnv does not mutate the source object', () => {
   const source = { CLAUDE_CODE_OAUTH_TOKEN: 'foreign-token' };
   cleanClaudeEnv(source);
   assert.equal(source.CLAUDE_CODE_OAUTH_TOKEN, 'foreign-token');
+});
+
+test('withoutPaidKeys drops every AI key and what allows one, and nothing else', () => {
+  const kept = {
+    PATH: 'x',
+    CLAUDE_CONFIG_DIR: 'c',
+    CODEX_HOME: 'h',
+    PLACES_API_KEY: 'places',
+    META_KEY: 'm',
+  };
+  const dropped = [
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_API_KEY_HOME',
+    'anthropic_api_key_z',
+    'OPENAI_API_KEY',
+    'OPENAI_API_KEY_2',
+    'OPENAI_BATCH_API_KEY',
+    'CODEX_API_KEY',
+    'MUSE_API_KEY',
+    'META_API_KEY',
+    'ANTHROPIC_AUTH_TOKEN',
+    'OPENAI_API_TOKEN_WORK',
+    'GROK_ACCESS_KEY',
+    'OPENAI_SECRET_KEY',
+    'ANTHROPIC_SECRET',
+    'MISTRAL_API_KEY',
+    'OPENROUTER_API_KEY',
+    'VETAPP_PAID_AI_KEY_TOKEN',
+    'VETAPP_PAID_AI_KEY_RUN',
+  ];
+  const source = Object.freeze({
+    ...kept,
+    ...Object.fromEntries(dropped.map((name) => [name, 'test-key'])),
+  });
+  assert.deepEqual(withoutPaidKeys(source), kept);
+});
+
+test('a key name belongs to its own vendor, and every name an approval takes is one that is stripped', () => {
+  for (const [vendor, name] of [
+    ['anthropic', 'ANTHROPIC_API_KEY_Z_PROD'],
+    ['openai', 'OPENAI_BATCH_API_KEY'],
+    ['openai', 'CODEX_API_KEY'],
+    ['meta', 'MUSE_API_KEY'],
+    ['google', 'GEMINI_API_KEY'],
+    ['xai', 'XAI_API_KEY'],
+    ['mistral', 'MISTRAL_API_KEY'],
+    ['openrouter', 'OPENROUTER_API_KEY'],
+  ]) {
+    assert.ok(isAiKeyOf(vendor, name), name);
+    assert.deepEqual(withoutPaidKeys({ [name]: 'test-key' }), {}, name);
+  }
+  for (const [vendor, name] of [
+    ['openai', 'ANTHROPIC_API_KEY'],
+    ['anthropic', 'ANTHROPIC_KEY'],
+    ['anthropic', 'anthropic_api_key'],
+    ['acme', 'ACME_API_KEY'],
+    ['constructor', 'ANTHROPIC_API_KEY'],
+    ['google', 'GOOGLE_PLACES_API_KEY'],
+  ])
+    assert.ok(!isAiKeyOf(vendor, name), `${vendor} ${name}`);
 });
 
 // plan 5383: the account-scrub list exists twice, here and in the Python helper every

@@ -15,6 +15,11 @@ import {
   COST_BANNER_EXAMPLES,
   readPaidRunYes,
   withPaidRunYes,
+  paidAiKeyLines,
+  parsePaidAiKeyNames,
+  parsePaidAiKeyUntil,
+  readPaidAiKeyYes,
+  withPaidAiKeyYes,
 } from './plan-cost-banner.mjs';
 
 const withCost = (line) =>
@@ -294,4 +299,80 @@ for (const [line, usd] of [
 
 test('plan 8824: a lone label with a grouped amount is still a half-written split', () => {
   assert.equal(hasParseableCostBanner('900-x.md', withCost('Claude $1,200')), false);
+});
+
+// plan 8995: the yes for a paid AI key is read strictly; whatever cannot be read allows nothing.
+const KEY_GRANT = Object.freeze({
+  id: '1-00112233445566aa',
+  on: '2026-12-26T09:00:00Z',
+  names: ['anthropic:ANTHROPIC_API_KEY_HOME', 'openai:OPENAI_API_KEY'],
+  tool: 'backend/scripts/bill-check/score.ts bills',
+  source: 'the operator, typed in a terminal',
+  run: `args:${'0a'.repeat(16)}`,
+  until: null,
+});
+const PLAN_BODY =
+  '---\nsummary: x\npaidRunYesUsd: 60\n---\n\npaidAiKeyYesId: prose is not a field\n';
+const KEY_PLAN = withPaidAiKeyYes(PLAN_BODY, KEY_GRANT);
+
+test('a paid AI key yes is written whole, read back, replaced and taken away', () => {
+  assert.deepEqual(readPaidAiKeyYes(KEY_PLAN), { grant: KEY_GRANT, problem: null });
+  const until = parsePaidAiKeyUntil('2026-12-28T18:00[Europe/Stockholm]');
+  const replaced = withPaidAiKeyYes(KEY_PLAN, { ...KEY_GRANT, run: null, until });
+  assert.deepEqual(readPaidAiKeyYes(replaced).grant, { ...KEY_GRANT, run: null, until });
+  assert.equal(withPaidAiKeyYes(replaced, null), PLAN_BODY, 'nothing else on the plan changes');
+  const crlf = PLAN_BODY.replace(/\n/g, '\r\n');
+  assert.equal(withPaidAiKeyYes(withPaidAiKeyYes(crlf, KEY_GRANT), null), crlf);
+  assert.deepEqual(readPaidAiKeyYes(PLAN_BODY), { grant: null, problem: null });
+  assert.deepEqual(readPaidRunYes(KEY_PLAN).usd, readPaidRunYes(PLAN_BODY).usd);
+});
+
+for (const [what, from, to] of [
+  ['a repeated field', 'paidAiKeyYesTool:', 'paidAiKeyYesTool: "a/b.py"\npaidAiKeyYesTool:'],
+  ['an unknown field', 'paidAiKeyYesTool:', 'paidAiKeyYesNote: "x"\npaidAiKeyYesTool:'],
+  ['another spelling', 'paidAiKeyYesTool:', 'PaidAIKeyYesTool: "x"\npaidAiKeyYesTool:'],
+  ['an indented line', 'paidAiKeyYesTool:', '  paidAiKeyYesTool:'],
+  ['a comment', '"the operator, typed in a terminal"', '"x" # said so'],
+  ['no quotes', '"the operator, typed in a terminal"', 'the operator'],
+  ['a missing source', /paidAiKeyYesSource.*\n/, ''],
+  ['an empty source', '"the operator, typed in a terminal"', '""'],
+  ['no run and no end time', /paidAiKeyYesRun.*\n/, ''],
+  [
+    'both a run and an end time',
+    'paidAiKeyYesRun:',
+    'paidAiKeyYesUntil: "2026-12-28T17:00:00Z[UTC]"\npaidAiKeyYesRun:',
+  ],
+  ['a day that does not exist', '2026-12-26T09', '2026-02-30T09'],
+  ['a malformed id', '1-00112233445566aa', '1-xyz'],
+  ['a tool that climbs out', 'backend/scripts/bill-check', '../scripts/bill-check'],
+  ['an unknown vendor', 'openai:', 'acme:'],
+  ['a repeated key name', 'openai:OPENAI_API_KEY', 'anthropic:ANTHROPIC_API_KEY_HOME'],
+])
+  test(`a paid AI key yes with ${what} is unreadable`, () => {
+    const text = KEY_PLAN.replace(from, to);
+    assert.notEqual(text, KEY_PLAN);
+    const { grant, problem } = readPaidAiKeyYes(text);
+    assert.equal(grant, null);
+    assert.ok(problem);
+    assert.notEqual(paidAiKeyLines(text), paidAiKeyLines(KEY_PLAN), 'a writer sees the change');
+  });
+
+test('a named end time is one moment, with its zone kept', () => {
+  assert.deepEqual(parsePaidAiKeyUntil('2026-12-28T00:00[Europe/Stockholm]'), {
+    text: '2026-12-27T23:00:00Z[Europe/Stockholm]',
+    utc: '2026-12-27T23:00:00Z',
+    zone: 'Europe/Stockholm',
+  });
+  assert.equal(parsePaidAiKeyUntil('2026-07-01T12:00[Asia/Kathmandu]').utc, '2026-07-01T06:15:00Z');
+  for (const [text, pattern] of [
+    ['2026-12-28', /zone included/],
+    ['2026-12-28T00:00', /zone included/],
+    ['2026-12-28T00:00[Mars/Base]', /not a time zone/],
+    ['2026-02-30T00:00[Europe/Stockholm]', /not a real/],
+    ['2026-03-29T02:30[Europe/Stockholm]', /does not exist/],
+    ['2026-10-25T02:30[Europe/Stockholm]', /happens twice/],
+    [undefined, /zone included/],
+  ])
+    assert.throws(() => parsePaidAiKeyUntil(text), pattern, String(text));
+  assert.equal(parsePaidAiKeyNames('anthropic:sk-ant-secret'), null);
 });

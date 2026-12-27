@@ -23,6 +23,7 @@ import { dirname, isAbsolute, join, posix, resolve as resolvePath, win32 } from 
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { withoutPaidKeys } from './claude-env.mjs';
 import { parseEnvFile } from './env-file.mjs';
 import { repoRootFrom } from './scripts-anchor.mjs';
 import { spawnWithTreeKill, killProcessTree, waitForExit } from './kill-tree.mjs';
@@ -208,20 +209,15 @@ function namedAccount(env, fileEnv) {
   return { name: '', source: 'unset' };
 }
 
-/** Copy a child environment, excluding API billing credentials by default. */
-export function stripApiKeys(env, { allowApiKey = false } = {}) {
-  const childEnv = { ...env };
-  if (!allowApiKey) {
-    delete childEnv.CODEX_API_KEY;
-    delete childEnv.OPENAI_API_KEY;
-  }
-  return childEnv;
+/** Copy a child environment without any AI key: Codex runs on the subscription, with no way around it. */
+export function stripApiKeys(env) {
+  return withoutPaidKeys(env);
 }
 
 /**
  * Resolve which Codex account a spawn uses (precedence above). Returns
  *   { account, home, source, env, args, ignoredAccount? }
- * where `env` is a copy of the child environment with API keys stripped by default,
+ * where `env` is a copy of the child environment with every AI key stripped,
  * and `args` the extra codex arguments (empty unless an account was selected).
  * `source` is 'codex-home' | 'process-env' | 'env-file' | 'unset'. Throws CodexAccountError.
  * Only the presence of `<home>/auth.json` is checked; its credentials are never read.
@@ -230,7 +226,6 @@ export function resolveCodexAccount({
   env = process.env,
   fileEnv,
   registryPath = codexAccountRegistryPath(),
-  allowApiKey = false,
   readFile = (path) => readFileSync(path, 'utf8'),
   exists = existsSync,
 } = {}) {
@@ -246,7 +241,7 @@ export function resolveCodexAccount({
       account: null,
       home: explicitHome,
       source: 'codex-home',
-      env: stripApiKeys(env, { allowApiKey }),
+      env: stripApiKeys(env),
       args: [],
       ...(picked.name ? { ignoredAccount: picked.name } : {}),
     };
@@ -256,7 +251,7 @@ export function resolveCodexAccount({
       account: null,
       home: null,
       source: 'unset',
-      env: stripApiKeys(env, { allowApiKey }),
+      env: stripApiKeys(env),
       args: [],
     };
 
@@ -275,7 +270,7 @@ export function resolveCodexAccount({
     account,
     home,
     source: picked.source,
-    env: stripApiKeys({ ...env, CODEX_HOME: home }, { allowApiKey }),
+    env: stripApiKeys({ ...env, CODEX_HOME: home }),
     args: [...CODEX_FILE_STORE_ARGS],
   };
 }
