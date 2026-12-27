@@ -12,9 +12,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import net from 'node:net';
+import { main as preflightMain, OPT_IN_FLAG } from './cloud-checkout-preflight.mjs';
 import {
-  main as preflightMain,
-  OPT_IN_FLAG,
   CLOUD_SIGNAL_ENV,
   UNSHALLOW_TIMEOUT_ENV,
   DEEPEN_START,
@@ -23,7 +22,7 @@ import {
   FULL_FETCH_TIMEOUT_MS,
   clearStaleShallowLock,
   gitProcessAlive,
-} from './cloud-checkout-preflight.mjs';
+} from './cloud-history.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
 import { PLANS_REF } from './coord-refs.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
@@ -863,7 +862,7 @@ test('plan 4221: a leftover boundary unreachable from origin/master is accepted 
     assert.equal(s.work.g('rev-list', '--count', 'origin/master').trim(), '6');
     assert.match(
       joined,
-      /shallow-clone REPAIRED for origin\/master \(1 boundary line\(s\) remain on other refs, none reachable from origin\/master\)/,
+      /shallow-clone REPAIRED for origin\/master \(one full fetch, [\d.]+s; 1 boundary line\(s\) remain on other refs, none reachable from origin\/master\)/,
       `the partial-shallow acceptance must be logged; got: ${joined}`,
     );
     const mb = s.work.g('merge-base', 'old-branch', 'origin/master').trim();
@@ -873,9 +872,9 @@ test('plan 4221: a leftover boundary unreachable from origin/master is accepted 
   }
 });
 
-// The completion check must tell `--is-ancestor`'s clean "no" (exit 1) apart from a git
-// error: a boundary sha git cannot resolve is an error, never "not reachable".
-test('plan 4221: a git error in the origin/master completeness check aborts instead of reading as "not ancestor"', () => {
+// The completion check walks origin/master to its root (plan 9066), so a boundary sha that names
+// nothing of master's cannot stand in for the parents that are missing.
+test('plan 4221: rounds that report success without the history abort, whatever .git/shallow says', () => {
   const s = makeShallowRepo();
   const shallowPath = join(s.work.dir, '.git', 'shallow');
   try {
@@ -887,7 +886,11 @@ test('plan 4221: a git error in the origin/master completeness check aborts inst
     );
     const joined = errLines.join('\n');
     assert.equal(code, 1, `a git error must abort; got: ${joined}`);
-    assert.match(joined, /cannot re-verify shallow-clone state/, `got: ${joined}`);
+    assert.match(
+      joined,
+      /still shallow after the repair.*Failed to traverse parents/,
+      `got: ${joined}`,
+    );
   } finally {
     s.cleanup();
   }
@@ -966,22 +969,17 @@ test('injected fake: rounds make progress until the injected clock passes the to
   const shallowPath = join(s.work.dir, '.git', 'shallow');
   try {
     let call = 0;
+    let clock = 0;
     const fakeDeepenFetch = () => {
       call++;
+      // Two rounds of 300 s pass the 540 s default total budget.
+      clock += 300_000;
       // Every round "completes" and moves the boundary (distinct content each time), so
       // rounds keep counting as progress right up until the budget runs out.
       writeFileSync(shallowPath, `deadbeef${call.toString().padStart(32, '0')}\n`);
     };
-    // Advances by 200_000ms on every call â€” three calls exceed the 540_000ms default
-    // total budget after two rounds have completed.
-    let t = 0;
-    const fakeNow = () => {
-      const v = t;
-      t += 200_000;
-      return v;
-    };
     const [code, errLines] = captureErr(() =>
-      run(s, { deepenFetch: fakeDeepenFetch, now: fakeNow }),
+      run(s, { deepenFetch: fakeDeepenFetch, now: () => clock }),
     );
     assert.equal(code, 1, 'a budget exhaustion must still be a non-zero exit');
     const joined = errLines.join('\n');
@@ -1008,16 +1006,15 @@ test('closer path: progress banked, then a no-progress round leaves no budget â†
   const shallowPath = join(s.work.dir, '.git', 'shallow');
   try {
     let call = 0;
+    let clock = 0;
     const fakeDeepenFetch = () => {
       call++;
+      clock += 300_000;
       // Round 1 moves the boundary; round 2 completes without moving it.
       if (call === 1) writeFileSync(shallowPath, `deadbeef${'1'.padStart(32, '0')}\n`);
     };
-    // 0 (start), 0 (round 1 budget), 300_000 (round 2 budget), 600_000 (closer budget).
-    const ticks = [0, 0, 300_000, 600_000];
-    const fakeNow = () => ticks.shift() ?? 600_000;
     const [code, errLines] = captureErr(() =>
-      run(s, { deepenFetch: fakeDeepenFetch, now: fakeNow }),
+      run(s, { deepenFetch: fakeDeepenFetch, now: () => clock }),
     );
     assert.equal(code, 1);
     const joined = errLines.join('\n');

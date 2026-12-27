@@ -19,9 +19,11 @@
 //        spawning, never by spawning and failing on `view-busy`;
 //     3. otherwise start the worker detached and exit.
 //
-//   worker mode (`--worker --repo <MAIN> --token <t>`). Runs the existing refresh CLI, the one
-//   view writer (`refreshPlanView`), unchanged; writes the outcome to the status file; clears
-//   its own marker.
+//   worker mode (`--worker --repo <MAIN> --token <t>`). On a cloud box it first completes
+//   master's history with old file contents on demand (plan 9066: `fetch-origin.mjs
+//   --cloud-history`, which waits for a foreground preparation instead of downloading twice).
+//   Then it runs the existing refresh CLI, the one view writer (`refreshPlanView`), unchanged,
+//   whatever the history step said; writes the outcome to the status file; clears its own marker.
 //
 // State lives under the git common dir, next to `plan-view.json`:
 //   plan-view-refresh.inflight.json  {pid, token, startedAt}  (pid = the detached shim on win32,
@@ -56,16 +58,20 @@ const SELF = fileURLToPath(import.meta.url);
 // Sibling of this file's own scripts/ dir, so a test tree that copies the hooks beside a fake
 // plan-store-ref.mjs exercises this file unchanged.
 const PLAN_STORE_CLI = join(HERE, '..', 'plan-store-ref.mjs');
+const FETCH_ORIGIN_CLI = join(HERE, '..', 'coord', 'fetch-origin.mjs');
 
 // The worker's own cap on one refresh. Source: the one timed no-op refresh took 74.9 s
 // (2026-11-09, plan 5944 § Evidence); 15 min is ~12x that, so only a wedged refresh reaches it.
 const WORKER_TIMEOUT_MS = 15 * 60 * 1000;
+// The history step ends by itself within 590 s (CALL_BUDGET_MS in fetch-origin.mjs); this only
+// catches one that does not.
+const HISTORY_TIMEOUT_MS = 10 * 60 * 1000;
 // A marker or view lock older than this is stale even when its pid answers: Windows recycles
 // pids and processStartTime has no win32 source, so age is the only identity check there. Derived
-// from WORKER_TIMEOUT_MS plus a 5 min margin for the shim and the status write (both took under
+// from the two step limits plus a 5 min margin for the shim and the status write (both took under
 // 1 s in the plan 5944 test starts, 2026-11-10, plan 5944 § Execution notes), so a live worker
 // is never judged stale. The same span bounds how long a refusing view lock stays quiet.
-const MARKER_MAX_AGE_MS = WORKER_TIMEOUT_MS + 5 * 60 * 1000;
+const MARKER_MAX_AGE_MS = HISTORY_TIMEOUT_MS + WORKER_TIMEOUT_MS + 5 * 60 * 1000;
 // Bound on the diagnostic carried into session context (plan 5944: a notice, not a log dump).
 const DIAGNOSTIC_MAX_CHARS = 4000;
 
@@ -242,12 +248,18 @@ export function recordLostWorker(paths, now = Date.now()) {
   removeMarkerIf(paths.inflight, (text) => text === judged);
 }
 
+// 'history-failed': the plan view itself refreshed, only the history step before it failed.
+const REPORTED_OUTCOMES = ['failed', 'history-failed'];
+// The hook script leads with this text instead of its plan-view line when a notice starts with it.
+const HISTORY_LEAD =
+  'Cloud history preparation failed at the last session start, so old commits and deleted files may not be readable. Run node scripts/coord/fetch-origin.mjs --cloud-history in the foreground before reading them.';
+
 // The previous background refresh, if it failed and nobody has said so yet. Its output was kept
 // in `failedLog` when it failed (the live log is truncated by the next worker). Marking it
 // reported is a whole-file rewrite; two sessions starting together may both print it, harmless.
 export function takeUnreportedFailure(paths) {
   const last = readJson(paths.last);
-  if (!last || last.outcome !== 'failed' || last.reported) return null;
+  if (!last || !REPORTED_OUTCOMES.includes(last.outcome) || last.reported) return null;
   writeStatus(paths, { ...last, reported: true });
   const when = last.finishedAt
     ? ` (background refresh finished ${last.finishedAt}`
@@ -256,7 +268,8 @@ export function takeUnreportedFailure(paths) {
   const text = String(last.diagnostic || 'plan-store-ref refresh failed without diagnostic output');
   // Name the kept log only when this run's output is in it (`log` is set by the writer that kept it).
   const where = last.log ? `; log: ${last.log}` : '';
-  return `${text.trim()}\n${when}${exit}${where})`;
+  const lead = last.outcome === 'history-failed' ? `${HISTORY_LEAD}\n` : '';
+  return `${lead}${text.trim()}\n${when}${exit}${where})`;
 }
 
 function startWorker(mainDir, paths, token) {
@@ -311,6 +324,27 @@ export function hookMain(repo) {
   return notice;
 }
 
+// Complete master's history before the refresh's own first fetch (plan 9066). Cloud boxes only:
+// anywhere else the signal is absent and nothing runs. Returns null when there is nothing to
+// report, else the failure text. The step's own output goes to the worker's log.
+function prepareCloudHistory(repo) {
+  if (!String(process.env.CLAUDE_CODE_ACCOUNT_UUID || '').trim()) return null;
+  const run = spawnSync(process.execPath, [FETCH_ORIGIN_CLI, '--cloud-history'], {
+    cwd: repo,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: HISTORY_TIMEOUT_MS,
+    env: gitRepoIsolatedEnv(),
+  });
+  process.stdout.write(run.stdout || '');
+  process.stderr.write(run.stderr || '');
+  // 2 is its refusal of a machine that is not a cloud box (a listed operator machine): no failure.
+  if (run.status === 0 || run.status === 2) return null;
+  if (run.error)
+    return `history preparation did not finish: ${run.error.code || run.error.message}`;
+  return (run.stderr || run.stdout || `history preparation exited ${run.status}`).trim();
+}
+
 export function workerMain(repo, token) {
   const common = gitCommonDir(repo);
   const paths = statePaths(common);
@@ -319,6 +353,7 @@ export function workerMain(repo, token) {
   let output = '';
   let status;
   try {
+    const historyFailure = prepareCloudHistory(repo);
     const run = spawnSync(process.execPath, [PLAN_STORE_CLI, 'refresh', '--main', '--repo', repo], {
       cwd: repo,
       encoding: 'utf8',
@@ -332,7 +367,7 @@ export function workerMain(repo, token) {
     const stderr = run.stderr || '';
     process.stdout.write(stdout);
     process.stderr.write(stderr);
-    output = stdout + stderr;
+    output = [historyFailure, stdout + stderr].filter(Boolean).join('\n');
     let outcome = run.status === 0 ? 'ok' : 'failed';
     let diagnostic = null;
     if (outcome === 'failed') {
@@ -353,6 +388,10 @@ export function workerMain(repo, token) {
             `the MAIN view lock has refused every background refresh since ${busySince}; ` +
             `check .git/plan-view.lock and .git/plan-view.lock.recovery.\n${diagnostic}`;
       }
+    }
+    if (historyFailure) {
+      if (outcome !== 'failed') outcome = 'history-failed';
+      diagnostic = [diagnostic, historyFailure].filter(Boolean).join('\n');
     }
     status = {
       token,
@@ -379,7 +418,7 @@ export function workerMain(repo, token) {
   }
   // Only a result that will be reported replaces the kept log, so a notice never points at the
   // output of a different run. Best effort: the status below still carries the diagnostic.
-  if (status.outcome === 'failed')
+  if (REPORTED_OUTCOMES.includes(status.outcome))
     try {
       atomicWriteTextSync(paths.failedLog, output);
       status.log = paths.failedLog;
@@ -390,7 +429,7 @@ export function workerMain(repo, token) {
   // stays, its owner dies, and the next start reports a lost worker instead of starting silently.
   writeStatus(paths, status);
   clearInflight(paths, token);
-  return status.outcome === 'failed' ? 1 : 0;
+  return REPORTED_OUTCOMES.includes(status.outcome) ? 1 : 0;
 }
 
 function parseArgs(argv) {
