@@ -5,6 +5,7 @@ import { readPlanSnapshot } from './plan-store-ref.mjs';
 import { test } from 'node:test';
 import { isolatedRepoFactory, runTool } from '../test-helpers/isolated-plan-repo.mjs';
 import {
+  claimRef,
   DEFAULT_PLAN_BODY,
   DEFAULT_LANE,
   LATENT_PIPE_BODY,
@@ -636,4 +637,98 @@ test('move-plan (plan 5476 T3): `<id> ready` stamps adoptBranch from a pushed wo
   } finally {
     repo.cleanup();
   }
+});
+
+const questions = '  - Color?\n  * None\n    of these names?';
+const openDiscussion = '## Still open with the operator\n' + questions + '\n';
+const draftBody = DEFAULT_PLAN_BODY.replace('📋 READY', '📋 STUB')
+  .replace('summary:', 'stage: stub\nsummary:')
+  .replace('Body.', '**Blocked-by:** plan 051 before launch.');
+
+test('draft moves keep a blocker, refuse open choices and release the settled plan for review', (t) => {
+  const repo = makeIsolatedRepo({
+    startFolder: 'pending-approval',
+    body: draftBody + '\n' + openDiscussion,
+  });
+  t.after(() => repo.cleanup());
+  const previous = process.env.COORD_MAIN_DIR;
+  process.env.COORD_MAIN_DIR = repo.dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.COORD_MAIN_DIR;
+    else process.env.COORD_MAIN_DIR = previous;
+  });
+  seedPlanStore(repo.dir);
+  const run = (tool, ...args) => runTool(repo.dir, args, repo.toolPath(tool + '.mjs'));
+  const move = (lane, ...args) => run('move-plan', '050', lane, ...args);
+  const lock = (...args) => run('spec-sweep-lock', 'acquire', ...args, '--run', 'other');
+  const ok = (r) => {
+    assert.equal(r.code, 0, r.stderr);
+    return r.stdout;
+  };
+  assert.deepEqual(JSON.parse(ok(lock('--plans', '050'))).taken, ['50']);
+  assert.match(move('drafts').stderr, /spec-pass lock/);
+  ok(run('spec-sweep-lock', 'release', '--plans', '050', '--run', 'other'));
+  ok(move('drafts'));
+  const draft = readPlanSnapshot(repo.dir).readPlan('050');
+  assert.equal(draft.statusFolder, 'drafts');
+  assert.match(draft.text, /\*\*Blocked-by:\*\* plan 051 before launch\./);
+  for (const lane of [
+    'ready',
+    'in-progress',
+    'waiting-blocked',
+    'waiting-operator',
+    'waiting-grill',
+    'waiting-date',
+    'waiting-trip',
+  ]) {
+    const refused = move(
+      lane,
+      ...(lane.startsWith('waiting-') ? ['--blocked-by', 'plan 051'] : []),
+    );
+    assert.notEqual(refused.code, 0, lane);
+    assert.match(refused.stderr, /still being discussed/, lane + ' ' + refused.stderr);
+  }
+  const refusal = move('pending-approval');
+  assert.notEqual(refusal.code, 0);
+  assert.match(refusal.stderr, /Color\?[\s\S]*None of these names\?/);
+  const claim = run(
+    'claim-plan',
+    'acquire',
+    '050',
+    '--slug',
+    '050-Infra-foo',
+    '--seed-write',
+    'no',
+  );
+  assert.notEqual(claim.code, 0);
+  assert.match(claim.stderr, /still being discussed/);
+  const edit = run('edit-plan', '050', '--find', questions, '--replace', '  - none');
+  assert.match(ok(edit), /move-plan.mjs 050 pending-approval/);
+  ok(move('pending-approval'));
+  const plan = readPlanSnapshot(repo.dir).readPlan('050');
+  assert.equal(plan.statusFolder, 'pending-approval');
+  assert.doesNotMatch(plan.text, /Still open/);
+  assert.match(plan.text, /\*\*Blocked-by:\*\* plan 051 before launch\./);
+  assert.match(move('drafts').stderr, /one bullet/);
+  assert.deepEqual(JSON.parse(ok(lock('--pending'))).taken, ['50']);
+});
+
+test('draft moves refuse a foreign claim and a reviewed plan', (t) => {
+  const repo = makeIsolatedRepo({
+    startFolder: 'pending-approval',
+    body: draftBody + '\n' + openDiscussion,
+  });
+  t.after(() => repo.cleanup());
+  repo.g('push', '-q', 'origin', 'HEAD:' + claimRef('050'));
+  const claimed = runMovePlan(repo.dir, ['050', 'drafts'], repo.movePlan);
+  assert.notEqual(claimed.code, 0);
+  assert.match(claimed.stderr, /claim record|held by/);
+  const reviewed = makeIsolatedRepo({
+    startFolder: 'parked',
+    body: draftBody.replace('stage: stub', 'stage: specced') + '\n' + openDiscussion,
+  });
+  t.after(() => reviewed.cleanup());
+  const stamped = runMovePlan(reviewed.dir, ['050', 'drafts'], reviewed.movePlan);
+  assert.notEqual(stamped.code, 0);
+  assert.match(stamped.stderr, /already reviewed/);
 });

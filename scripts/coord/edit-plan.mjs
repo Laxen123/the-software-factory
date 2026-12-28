@@ -180,6 +180,9 @@ import {
   EPIC_NONE,
 } from './plan-record.mjs';
 import {
+  STATUS_ORDER,
+  DRAFTS_FOLDER,
+  PENDING_APPROVAL_FOLDER,
   ARCHIVE_FOLDER,
   stripFencedBlocks,
   SPEC_VERDICT_MARKER_RX,
@@ -1500,6 +1503,20 @@ export async function main() {
           `${noopHashes(computed)}).`
       : `edit-plan: ${pin.basename}${alsoNote} — committed + pushed${renameNote}.`,
   );
+  for (const { finalRel, tip } of computed.compared) {
+    const folder = statusOf(finalRel);
+    if (folder !== DRAFTS_FOLDER && folder !== PENDING_APPROVAL_FOLDER) continue;
+    const open = readPlanRecord(computed.changes[finalRel] ?? tip).openChoices.length;
+    const id = finalRel.split('/').pop().split('-')[0];
+    if (folder === DRAFTS_FOLDER && !open)
+      console.log(
+        'No choices remain. Run node scripts/move-plan.mjs ' + id + ' ' + PENDING_APPROVAL_FOLDER,
+      );
+    if (folder === PENDING_APPROVAL_FOLDER && open && STATUS_ORDER.includes(DRAFTS_FOLDER))
+      console.log(
+        'Still being discussed. Run node scripts/move-plan.mjs ' + id + ' ' + DRAFTS_FOLDER,
+      );
+  }
   // plan 4395 F6: the queue promote runs AFTER the durable publish, never inside `mutate`
   // (which the primitive may replay on a lease rejection).
   timedPhase('queuePromote', () =>

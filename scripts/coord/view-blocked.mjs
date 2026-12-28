@@ -28,6 +28,7 @@ const TITLE_MAX = 52;
 const LANE_LABEL = new Map([
   ['in-progress', 'in progress'],
   ['ready', 'ready, not started'],
+  ['drafts', 'still being discussed'],
   ['pending-approval', 'pending approval'],
   ['waiting-operator', 'waiting on the operator'],
   ['waiting-grill', 'waiting on a grill sitting'],

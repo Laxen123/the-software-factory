@@ -1810,3 +1810,22 @@ test('edit-plan refuses every change to a paid AI key yes, with and without --al
     }
   }
 });
+
+test('draft advice leaves the newly discussed plan in pending until moved explicitly', (t) => {
+  const repo = makeIsolatedRepo({ startFolder: 'pending-approval', body: DEFAULT_EDIT_BODY });
+  t.after(() => repo.cleanup());
+  const result = execFileSync(
+    process.execPath,
+    [
+      repo.editPlan,
+      '060',
+      '--find',
+      'Body.',
+      '--replace',
+      '## Still open with the operator\n- Name?',
+    ],
+    { cwd: repo.dir, encoding: 'utf8' },
+  );
+  assert.match(result, /move-plan.mjs 060 drafts/);
+  assert.match(repo.g('show', 'origin/master:' + repo.srcRel), /Name\?/);
+});

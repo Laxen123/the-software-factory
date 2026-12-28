@@ -152,10 +152,11 @@ test('coord-init: DEFAULT_COORD_CONFIG does not override mutationBanner — the 
   assert.deepEqual(cfg.mutationBanner, { label: 'DATA-WRITE', flag: '--data-write' });
 });
 
-test('coord-init: laneFolders derives the 10 lanes from normalizeConfig(DEFAULT_COORD_CONFIG)', () => {
+test('coord-init: laneFolders derives the 11 lanes from normalizeConfig(DEFAULT_COORD_CONFIG)', () => {
   assert.deepEqual(laneFolders(), [
     'in-progress',
     'ready',
+    'drafts',
     'pending-approval',
     'waiting-blocked',
     'waiting-operator',

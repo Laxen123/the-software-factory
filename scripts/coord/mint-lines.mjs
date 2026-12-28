@@ -20,5 +20,5 @@ export const CLAIMED_LINE = (id, attempts) =>
 // `drafting/` to `pending-approval/` — the wording still says "NOT
 // auto-drainable" (still true: the ready/-queue drain reads ready/ only) but
 // no longer implies the minting session must route it same-session (D4).
-export const MINT_BANNER_LINE = (id) =>
-  `next-plan-id: plan ${id} minted into ${PENDING_APPROVAL_FOLDER}/ — NOT auto-drainable.`;
+export const MINT_BANNER_LINE = (id, folder = PENDING_APPROVAL_FOLDER) =>
+  `next-plan-id: plan ${id} minted into ${folder}/ — NOT auto-drainable.`;

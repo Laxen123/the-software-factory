@@ -834,6 +834,31 @@ async function runCli(argv, opts) {
       requested = [...new Set(ids)];
     }
 
+    const drafts = [];
+    if (plans) {
+      const { DRAFTS_FOLDER } = await import('./build-index-lib.mjs');
+      try {
+        snapshot = await readSnapshot();
+      } catch (error) {
+        err(
+          'spec-sweep-lock: WARN could not check for drafts (' + error.message + '). Continuing.',
+        );
+      }
+      if (snapshot) {
+        const ids = new Set(
+          snapshot
+            .listPlans({ status: DRAFTS_FOLDER, includeText: false })
+            .filter((r) => r.statusFolder === DRAFTS_FOLDER)
+            .map((r) => canonicalPlanId(r.id)),
+        );
+        requested = requested.filter((id) => {
+          if (!ids.has(id)) return true;
+          drafts.push(id);
+          err('spec-sweep-lock: plan ' + id + ' is still being discussed. Skipping it.');
+          return false;
+        });
+      }
+    }
     let subjects = [...requested, ...(flags.upkeep ? [SPEC_LOCK_UPKEEP] : [])];
     const heldByOthers = new Map();
     const planAcquire = Boolean(flags.pending || plans);
@@ -855,14 +880,15 @@ async function runCli(argv, opts) {
       const candidates = requested.filter((id) => !held.has(id) && !heldByOthers.has(id));
       let take = candidates;
       if (held.size + candidates.length > SPEC_PASS_MIXED_CAP) {
-        snapshot ??= await readSnapshot();
+        // An unreadable store leaves categories unknown, so apply the mixed cap.
         const { planCategoryOf } = await import('./build-index-lib.mjs');
         const { loadCoordConfig } = await import('./coord-config.mjs');
         const { allowlist } = loadCoordConfig(mainDir).planCategories;
         const basenames = new Map(
-          snapshot
-            .listPlans({ includeText: false })
-            .map((record) => [canonicalPlanId(record.id), record.basename]),
+          (snapshot?.listPlans({ includeText: false }) ?? []).map((record) => [
+            canonicalPlanId(record.id),
+            record.basename,
+          ]),
         );
         const classify = (id) => {
           const category = planCategoryOf(basenames.get(id));
@@ -899,6 +925,7 @@ async function runCli(argv, opts) {
     }
     for (const h of r.heldByOthers) heldByOthers.set(h.id, h);
     shown.heldByOthers = [...heldByOthers.values()].sort((a, b) => bySubject(a.id, b.id));
+    if (plans) shown.drafts = drafts;
     if (planAcquire) shown.deferred = deferred;
     for (const h of shown.heldByOthers) {
       err(

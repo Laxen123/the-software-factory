@@ -919,7 +919,7 @@ export function stripBlockedByMirror(content) {
  * Plan 6765: the PRINT-ONLY writer note for a `waiting-blocked/` plan. Returns the lines a writer
  * (move-plan, edit-plan, the combined stamp move) prints to stderr: the waits the land step reads
  * from the plan's Blocked-by line, each with its lane, plus a NOTE for a blocker that rests in
- * `waiting-date`, `waiting-trip` or `parked` (it reaches a land only when that lane lets it go) and
+ * `drafts`, `waiting-date`, `waiting-trip` or `parked` (it reaches a land only when that lane lets it go) and
  * for a `waiting-blocked` blocker whose own line names THIS plan back. The set is exactly the one
  * the mirror emits (`idsFromLines` over `liveBlockedByLines`, grounded by the plan files, minus the
  * plan's own id). Never refuses, never throws: every error is caught and the lines built so far
@@ -963,7 +963,12 @@ export function blockerSetNotes(content, { tool, basename, planRels, statusOf, r
       `${tool}: ${file} waits on ${found.map((f) => `${f.id} (${f.lane})`).join(', ')}; these are the ids the land step reads from its Blocked-by line.`,
     );
     for (const f of found) {
-      if (f.lane === 'waiting-date' || f.lane === 'waiting-trip' || f.lane === 'parked') {
+      if (
+        f.lane === 'drafts' ||
+        f.lane === 'waiting-date' ||
+        f.lane === 'waiting-trip' ||
+        f.lane === 'parked'
+      ) {
         lines.push(
           `${tool}: NOTE: blocker ${f.id} rests in ${f.lane}/, so it reaches a land only when that lane lets it go. If ${f.id} is named only for context, take it out of the Blocked-by line.`,
         );

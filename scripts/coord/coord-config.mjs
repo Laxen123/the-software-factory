@@ -95,6 +95,7 @@ const DEFAULT_MUTATION_BANNER = Object.freeze({ label: 'DATA-WRITE', flag: '--da
 const DEFAULT_LANES = Object.freeze({
   inProgress: 'in-progress',
   ready: 'ready',
+  drafts: 'drafts',
   pendingApproval: 'pending-approval',
   waitingBlocked: 'waiting-blocked',
   waitingOperator: 'waiting-operator',
@@ -106,6 +107,7 @@ const DEFAULT_LANES = Object.freeze({
   order: Object.freeze([
     'inProgress',
     'ready',
+    'drafts',
     'pendingApproval',
     'waitingBlocked',
     'waitingOperator',

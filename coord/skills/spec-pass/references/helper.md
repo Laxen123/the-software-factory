@@ -1,5 +1,7 @@
 # Spec-pass helper
 
+Leave `drafts/` alone. If a plan moved there, report that to the parent and end its review. Resolve technical questions yourself. Never route a plan to drafts.
+
 Check the one plan in your brief at the verified `origin/master` SHA. The main session owns the locks, operator questions, stamps and routes. A native Codex plan helper is read-only and returns proposed edits. Use the brief's scope on every host.
 
 An Astra plan helper on Codex can work alone or assign bounded questions to non-Astra subagents under the [Codex runtime](../../codex-runtime.md#optional-research-by-subagents). Choose the questions, models and efforts as the review develops. Check the cited sources yourself at the pinned revision and resolve conflicting claims. A research result is evidence for your review. You own C1 through C5, the Epic check when applicable, acceptance, litmus, the exit test and the final recommendation. If a necessary claim cannot be verified, report the gap and return the review as incomplete.

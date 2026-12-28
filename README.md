@@ -71,7 +71,7 @@ that project from time to time, and only when every safety check on the copy pas
 
 ## What it gives you
 
-- Plan lanes under `docs/superpowers/plans/` (`pending-approval → ready → in-progress →
+- Plan lanes under `docs/superpowers/plans/` (`drafts/` while discussing choices, then `pending-approval → ready → in-progress →
   archive`, plus `waiting-*` parking lanes) instead of an ad-hoc TODO list.
 - `claim-plan` — a ref-CAS claim so two parallel sessions never grab the same plan.
 - `cut-worktree` / `done-worktree` — an isolated git worktree per plan, merged back through a
@@ -247,4 +247,4 @@ MIT — see `LICENSE`.
 
 ---
 
-extracted from the project at ef30b21b9f7bd56e6c01b910991c9fcab5ec0501 on 2026-12-28
+extracted from the project at d7a6213d0cf70fb4e1f0f5e45804e2c5c94a2d9b on 2026-12-28

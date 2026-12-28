@@ -2200,3 +2200,11 @@ test('8072 A1: an undelivered archive stays a hold even when every heartbeat tic
     rmSync(r.root, { recursive: true, force: true });
   }
 });
+
+test('blockerSetNotes explains why a draft cannot land', () => {
+  const notes = blockerSetNotes(
+    '**Blocked-by:** plan 7777\n',
+    noteOpts({ planRels: ['docs/superpowers/plans/drafts/7777-D-open.md'] }),
+  );
+  assert.match(notes.join('\n'), /7777 rests in drafts\//);
+});

@@ -3035,3 +3035,73 @@ test('claim CLI: refuses a new plan that brings a yes for a paid AI key, in any 
     r.cleanup();
   }
 });
+
+test('draft filing follows open choices and refuses incompatible flags before allocation', (t) => {
+  const r = makeCheckout();
+  t.after(() => r.cleanup());
+  const body = join(r.seed, 'body.md');
+  function file(slug, flags = [], open = true, stage = 'stub') {
+    writeFileSync(
+      body,
+      sw(
+        '---\nstage: ' +
+          stage +
+          '\nsummary: Plan to discuss\n---\n\n> 🟩 **SEED-WRITE: NO**\n\n# Discussion\n' +
+          (open
+            ? '## Still open with the operator\n  - Nothing\n    on the front page?'
+            : 'Routine repair, not confirmed.'),
+      ),
+    );
+    return spawnSync(
+      process.execPath,
+      [CLI, 'claim', '--category', 'Other', '--slug', slug, '--body', body, ...flags],
+      { cwd: r.seed, encoding: 'utf8', env: { ...process.env, COORD_MAIN_DIR: r.seed } },
+    );
+  }
+  const tip = () => r.g('rev-parse', 'origin/master');
+  const before = tip();
+  for (const [args, msg] of [
+    [[['--ready', '--draft']], /--ready/],
+    [[['--ready']], /still being discussed/],
+    [[['--draft'], false], /one bullet/],
+    [[['--draft'], true, 'specced'], /reviewed/],
+  ]) {
+    const result = file('invalid', ...args);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, msg);
+    assert.equal(tip(), before);
+  }
+  for (const [slug, flags, open, folder] of [
+    ['explicit', ['--draft'], true, 'drafts'],
+    ['implicit', [], true, 'drafts'],
+    ['ordinary', [], false, 'pending-approval'],
+  ]) {
+    const result = file(slug, flags, open);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.stderr.includes('minted into ' + folder + '/'), result.stderr);
+    r.g('fetch', '-q', 'origin', 'master');
+    assert.match(
+      r.g(
+        'show',
+        'origin/master:docs/superpowers/plans/' +
+          folder +
+          '/' +
+          result.stdout.trim() +
+          '-Other-' +
+          slug +
+          '.md',
+      ),
+      /# Discussion/,
+    );
+  }
+  writeFileSync(
+    join(r.seed, 'coord.config.json'),
+    JSON.stringify({ lanes: { order: ['ready', 'pendingApproval'] } }),
+  );
+  const disabled = file('disabled', ['--draft']);
+  assert.notEqual(disabled.status, 0);
+  assert.match(disabled.stderr, /lanes.order/);
+  const plain = file('ordinary-open');
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stderr, /minted into pending-approval/);
+});

@@ -43,6 +43,7 @@ export const SANDBOX_SEED_SHARD_DIR = 'backend/src/data/seed';
 export const SANDBOX_PLAN_LANES = Object.freeze([
   'in-progress',
   'ready',
+  'drafts',
   'pending-approval',
   'waiting-blocked',
   'waiting-operator',

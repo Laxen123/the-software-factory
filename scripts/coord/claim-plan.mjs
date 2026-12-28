@@ -47,6 +47,8 @@ import { formatContents } from './format-transform.mjs';
 import { loadCoordConfig, loadCoordConfigAtOrigin, configDirCandidates } from './coord-config.mjs';
 import {
   STATUS_ORDER,
+  DRAFTS_FOLDER,
+  PENDING_APPROVAL_FOLDER,
   IN_PROGRESS_FOLDER,
   ARCHIVE_FOLDER,
   readSeedMarker,
@@ -621,15 +623,18 @@ export { isNonFastForward }; // re-export for downstream CAS callers
 
 // Plan-status folders a plan can be CLAIMED from: ready/ + pending-approval/ (the
 // default mint target since plan 1371) + the waiting-* gates, derived from the canonical
-// STATUS_ORDER minus in-progress/ (already claimed). archive/ is absent from STATUS_ORDER —
+// STATUS_ORDER minus in-progress/ (already claimed) and drafts/ (still under discussion).
+// archive/ is absent from STATUS_ORDER —
 // and so is parked/ (plan 1426): a parked plan is a deliberate long-term freeze, NEVER
 // claimable, so it must never be added to STATUS_ORDER (this filter would otherwise pick
 // it up automatically). ready/ is first ⇒ it wins precedence if a plan id somehow appears
 // in two folders (it should not).
-const CLAIMABLE_FOLDERS = STATUS_ORDER.filter((s) => s !== IN_PROGRESS_FOLDER);
+const CLAIMABLE_FOLDERS = STATUS_ORDER.filter(
+  (s) => s !== IN_PROGRESS_FOLDER && s !== DRAFTS_FOLDER,
+);
 
 // Resolve a plan's current path from `git ls-files`, searching ready/ first then each
-// waiting-*/ gate (NOT in-progress/, archive/, or parked/ — plan 1426); returns the
+// waiting-*/ gate (NOT drafts/, in-progress/, archive/, or parked/ — plan 1426); returns the
 // first hit. This lets the full `acquire` RESUME a plan parked in waiting-*/ (an
 // operator override) — not only
 // claim a fresh ready/ plan — removing the `--lock-only` no-projection workaround that
@@ -677,6 +682,8 @@ export function activePathFor(dirOrIo, planId, { includeInProgress = false } = {
     const first = listFolder(folder).find((rel) => idRx.test(rel.split('/').pop()));
     if (first) return first;
   }
+  if (listFolder(DRAFTS_FOLDER).some((rel) => idRx.test(rel.split('/').pop())))
+    throw draftClaimError(planId);
   throw noClaimableFileError(planId, includeInProgress);
 }
 
@@ -685,6 +692,20 @@ export function activePathFor(dirOrIo, planId, { includeInProgress = false } = {
 // on which folders are searched or in what order.
 function claimableSearchFolders(includeInProgress) {
   return includeInProgress ? [...CLAIMABLE_FOLDERS, IN_PROGRESS_FOLDER] : CLAIMABLE_FOLDERS;
+}
+function draftClaimError(planId) {
+  const error = new Error(
+    'claim-plan: plan ' +
+      planId +
+      ' is still being discussed. Once the choices are settled run node scripts/move-plan.mjs ' +
+      planId +
+      ' ' +
+      PENDING_APPROVAL_FOLDER,
+  );
+  // The pre-lock eligibility gate lets an unresolved path through. A known draft
+  // must stop there even when --lock-only skips the later projection entirely.
+  error.code = 'PLAN_DRAFT';
+  return error;
 }
 function noClaimableFileError(planId, includeInProgress, { onOrigin = false } = {}) {
   return new Error(
@@ -786,7 +807,17 @@ function resolvePlanAtOrigin(mainDir, planId, { includeInProgress = false } = {}
   const sha = git(mainDir, ['rev-parse', 'origin/master']).trim();
   const match = findPlanPathAtSha(mainDir, sha, planId, includeInProgress);
   if (match) return { path: match, sha, snapshot };
+  assertNotDraft(snapshot, planId);
   throw noClaimableFileError(planId, includeInProgress, { onOrigin: true });
+}
+
+function assertNotDraft(snapshot, planId) {
+  if (
+    snapshot
+      .listPlans({ status: DRAFTS_FOLDER, includeText: false })
+      .some((r) => claimedIdOfBasename(r.basename) === String(planId))
+  )
+    throw draftClaimError(planId);
 }
 
 // The path-only view of resolvePlanAtOrigin, for the slug-hint call site (which never needs
@@ -2290,11 +2321,13 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
         ? (() => {
             try {
               return activePathFor(planSnapshot.io, id);
-            } catch {
+            } catch (error) {
+              if (error.code === 'PLAN_DRAFT') throw error;
               return null;
             }
           })()
         : resolveMemberPathAtOriginSha(mainDir, originSha, id, memberListing);
+    if (!resolvedPath && planSnapshot.source !== 'plans') assertNotDraft(planSnapshot, id);
     // sonnet-review finding (2026-07-27): readAtOrigin (git show) can throw for a reason
     // unrelated to genuine unresolution (a transient git I/O hiccup) even after ls-tree found
     // a matching path — mirror doAcquire's single-plan Gate 2 (line ~1222-1229), which wraps

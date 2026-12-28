@@ -53,6 +53,7 @@ import {
   ARCHIVE_FOLDER,
   IN_PROGRESS_FOLDER,
   PARKED_FOLDER,
+  DRAFTS_FOLDER,
   PENDING_APPROVAL_FOLDER,
   READY_FOLDER,
   WAITING_GRILL_FOLDER,
@@ -79,12 +80,13 @@ const TASK_STATES = Object.freeze([
   'ready',
   'waiting',
   'unreviewed',
+  'drafting',
   'parked',
   'closed',
   'folded',
 ]);
 // A task in one of these states is open work: it keeps its step from counting as landed.
-const OPEN_STATES = new Set(['building', 'ready', 'waiting', 'unreviewed']);
+const OPEN_STATES = new Set(['building', 'ready', 'waiting', 'unreviewed', 'drafting']);
 // Counted in an epic row's task total (a folded task's work lands with another plan).
 const COUNTED_STATES = TASK_STATES.filter((s) => s !== 'folded');
 
@@ -103,6 +105,7 @@ function stateOf(folder, content) {
   }
   if (folder === IN_PROGRESS_FOLDER) return { state: 'building' };
   if (folder === READY_FOLDER) return { state: 'ready' };
+  if (folder === DRAFTS_FOLDER) return { state: 'drafting' };
   if (folder === PENDING_APPROVAL_FOLDER) return { state: 'unreviewed' };
   if (folder === PARKED_FOLDER) return { state: 'parked' };
   return { state: 'waiting' };
@@ -163,6 +166,7 @@ const idList = (plans, limit = LIST_LIMIT) =>
     .join(', ') + (plans.length > limit ? `, and ${plans.length - limit} more` : '');
 
 function stateLabel(plan) {
+  if (plan.state === 'drafting') return 'still being discussed';
   if (plan.state === 'waiting') {
     const why = plan.record.blockedBy.text;
     return `waiting in ${plan.folder}${why ? `: ${clip(why.replace(/\s+/g, ' '), 50)}` : ''}`;

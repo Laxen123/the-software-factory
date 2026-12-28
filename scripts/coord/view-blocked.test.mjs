@@ -352,3 +352,13 @@ test('rendered output passes the glyph check', () => {
     assertRenderableGlyphs(render(COMBINED, opts).join('\n'));
   }
 });
+
+test('a draft blocker is still being discussed', () => {
+  assert.match(
+    render({
+      'drafts/201-Se-start.md': live(),
+      'waiting-blocked/202-Se-end.md': waiting('plan 201'),
+    }).join('\n'),
+    /still being discussed/,
+  );
+});

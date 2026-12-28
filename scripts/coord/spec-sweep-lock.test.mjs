@@ -157,7 +157,7 @@ async function cli(m, argv, { env = {}, nowMs = T0, mainDir = configDir, readPla
     mainDir,
     gitImpl: m.gitImpl,
     nowMs,
-    readPlanSnapshot,
+    readPlanSnapshot: readPlanSnapshot ?? categorySnapshot([]),
     out: (s) => out.push(s),
     err: (s) => err.push(s),
   });
@@ -262,6 +262,7 @@ test('Done when 1: disjoint sets never wait; an overlapping set takes the rest',
     taken: ['101', '102'],
     reacquired: [],
     heldByOthers: [],
+    drafts: [],
     deferred: [],
   });
   assert.equal(m.pushes.length, 1, 'one push for both');
@@ -394,7 +395,7 @@ test('plan 7587 S8: legacy stubs sharing a slug prefix get the mixed cap', async
   assert.deepEqual(result.json.deferred, ['7005']);
 });
 
-test('plan 7587 A5: named plans are capped unless folding, and a single plan needs no snapshot', async () => {
+test('plan 7587 A5: named plans are capped unless folding, and a failed draft lookup warns and continues', async () => {
   const plans = [
     ...categoryPlans(101, 3, 'DQ'),
     ...categoryPlans(104, 2, 'UI'),
@@ -414,7 +415,7 @@ test('plan 7587 A5: named plans are capped unless folding, and a single plan nee
   assert.match(full.err, /holds 4.*2 deferred/);
 
   const noSnapshot = () => assert.fail('unexpected plan snapshot');
-  const fold = await cli(memRemote(), [...argv, '--fold'], { readPlanSnapshot: noSnapshot });
+  const fold = await cli(memRemote(), [...argv, '--fold'], { readPlanSnapshot });
   assert.equal(fold.code, 0);
   assert.deepEqual(
     fold.json.taken,
@@ -427,8 +428,11 @@ test('plan 7587 A5: named plans are capped unless folding, and a single plan nee
   assert.equal(invalid.code, 2);
 
   const single = await cli(memRemote(), ['acquire', '--plans', '101'], {
-    readPlanSnapshot: noSnapshot,
+    readPlanSnapshot: () => {
+      throw new Error('store unavailable');
+    },
   });
+  assert.match(single.err, /store unavailable/);
   assert.equal(single.code, 0);
   assert.deepEqual(single.json.taken, ['101']);
   assert.deepEqual(single.json.deferred, []);
@@ -581,6 +585,7 @@ test('Done when 5: the session id makes a second acquire a reacquire; no identit
     taken: [],
     reacquired: ['301'],
     heldByOthers: [],
+    drafts: [],
     deferred: [],
   });
   assert.equal(m.pushes.length, pushes, 'a reacquire leaves the lock as it is');
@@ -603,6 +608,7 @@ test('Done when 5 (review 020761): an in-shape or off-shape session id reacquire
       taken: [],
       reacquired: ['311'],
       heldByOthers: [],
+      drafts: [],
       deferred: [],
     });
     assert.equal(runOf(m, '311'), resolveRunId({ env, random: false }).run, 'the stamp names it');
@@ -951,5 +957,32 @@ test('real git: acquire, status, renew and release on a temp bare origin', async
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(origin, { recursive: true, force: true });
+  }
+});
+
+test('drafts are skipped for pending, named and fold locks', async () => {
+  const rows = [
+    { id: '100', statusFolder: 'drafts' },
+    { id: '101', statusFolder: 'pending-approval', metadata: { stage: 'stub' } },
+  ];
+  const readPlanSnapshot = () => ({
+    listPlans: ({ status }) => rows.filter((r) => !status || r.statusFolder === status),
+  });
+  for (const flags of [
+    ['--pending'],
+    ['--plans', '100,101'],
+    ['--plans', '100,101', '--fold'],
+    ['--plans', '100'],
+  ]) {
+    const m = memRemote();
+    const r = await cli(m, ['acquire', ...flags, '--run', 'R1'], { readPlanSnapshot });
+    const alone = flags[1] === '100';
+    assert.equal(r.code, alone ? 3 : 0, r.err);
+    assert.deepEqual(r.json.taken, alone ? [] : ['101']);
+    assert.equal(runOf(m, '100'), null);
+    if (flags[0] === '--plans') {
+      assert.deepEqual(r.json.drafts, ['100']);
+      assert.match(r.err, /100.*still being discussed/);
+    }
   }
 });

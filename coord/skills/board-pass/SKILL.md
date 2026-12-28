@@ -39,6 +39,8 @@ The moment this skill fires, before `git fetch`, the spec-sweep lock probe (the 
 
 ## Phase 1 — Sweep + Propose
 
+Run `node scripts/coord/drafts-status.mjs` and include the drafts, ages and open choices in the report. Leave `drafts/` alone throughout both phases. Never review, fold or route a draft.
+
 The product is unchanged from the single-phase skill: a ranked decision report. Pre-authorized stamps
 and objectively-met promotions execute inline during the sweep (no gate needed — they're facts, not
 judgment calls); everything else is a **proposal** that Phase 2 will not touch until the operator says go.

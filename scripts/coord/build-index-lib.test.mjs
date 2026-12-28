@@ -232,6 +232,7 @@ test('ALL_PLAN_FOLDERS includes every frozen + active folder exactly once', () =
   const expected = [
     'in-progress',
     'ready',
+    'drafts',
     'pending-approval',
     'waiting-blocked',
     'waiting-operator',

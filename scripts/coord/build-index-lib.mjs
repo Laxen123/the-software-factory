@@ -65,6 +65,7 @@ import { parseArchiveNote } from './index-archive-row.mjs';
 const FALLBACK_STATUS_ORDER = Object.freeze([
   'in-progress',
   'ready',
+  'drafts',
   'pending-approval',
   'waiting-blocked',
   'waiting-operator',
@@ -82,6 +83,7 @@ const FALLBACK_PARKED = 'parked';
 const FALLBACK_LANES_BY_KEY = Object.freeze({
   inProgress: 'in-progress',
   ready: 'ready',
+  drafts: 'drafts',
   pendingApproval: 'pending-approval',
   waitingBlocked: 'waiting-blocked',
   waitingOperator: 'waiting-operator',
@@ -428,7 +430,7 @@ export function stripFencedBlocks(text) {
 // Members, in today's default order (see coord-config.mjs's `lanes.*` DEFAULTS for the
 // per-lane rationale — pending-approval's minted-but-unreviewed resting spot, plan 1371;
 // waiting-grill's batched operator-grilling lane, plan 2034; the rest self-describing):
-// in-progress, ready, pending-approval, waiting-blocked, waiting-operator, waiting-grill,
+// in-progress, ready, drafts, pending-approval, waiting-blocked, waiting-operator, waiting-grill,
 // waiting-date, waiting-trip.
 export const STATUS_ORDER = LANE_CONFIG.statusOrder;
 
@@ -488,6 +490,7 @@ export const PLAN_FOLDER_ALT = ALL_PLAN_FOLDERS.map(escapeRegex).join('|');
 // STATUS_ORDER — a config that reorders `lanes.order` still names the SAME lane by role.
 export const IN_PROGRESS_FOLDER = LANE_CONFIG.byKey.inProgress;
 export const READY_FOLDER = LANE_CONFIG.byKey.ready;
+export const DRAFTS_FOLDER = LANE_CONFIG.byKey.drafts;
 export const PENDING_APPROVAL_FOLDER = LANE_CONFIG.byKey.pendingApproval;
 export const WAITING_BLOCKED_FOLDER = LANE_CONFIG.byKey.waitingBlocked;
 export const WAITING_OPERATOR_FOLDER = LANE_CONFIG.byKey.waitingOperator;

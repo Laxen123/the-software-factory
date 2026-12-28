@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ALL_PLAN_FOLDERS } from './build-index-lib.mjs';
 import {
+  readOpenChoices,
+  removeEmptyChoices,
   setStatusLine,
   preserveStoredStatus,
   renderStatusLine,
@@ -1396,4 +1398,63 @@ test('8627: a hand-wrapped line reads whole and leaves with the section; fenced 
     assert.equal(whyFirstLine(fenced), null, fenced);
     assert.equal(removeWhySection(fenced), fenced);
   }
+});
+
+test('draft choices are top-level bullets outside examples, at any heading level', () => {
+  const head = '### STILL open with the operator';
+  const text = [
+    '~~~',
+    head,
+    '- hidden',
+    '~~~',
+    head,
+    '- First?',
+    '  * nested',
+    '1) Second?',
+    '2. NONE.',
+    '* Nothing',
+    '~~~',
+    '- example',
+    '~~~',
+    '* Third?',
+    '### Next',
+    '- other',
+  ].join('\r\n');
+  assert.deepEqual(readOpenChoices(text), ['First?', 'Second?', 'Third?']);
+  assert.equal(removeEmptyChoices(text), text);
+  assert.equal(removeEmptyChoices('Intro\n' + head + '\n- none\n### Next\n'), 'Intro\n### Next\n');
+  assert.equal(removeEmptyChoices(head + '\nKeep these notes.'), head + '\nKeep these notes.');
+});
+
+test('draft choices keep indented and wrapped questions but omit nested options', () => {
+  const head = '## Still open with the operator';
+  for (const indent of [' ', '  ', '   ']) {
+    const body = [
+      '- Nothing',
+      '  on the front page?',
+      '  * nested option',
+      '    with details',
+      '1) None',
+      'of these names?',
+      '   - another option',
+      '* Which',
+      '  color?',
+      '* None.',
+      '### Notes',
+      'Background only.',
+    ].map((line) => indent + line);
+    const text = [indent + head, ...body, indent + '## Next', '- Outside'].join('\n');
+    assert.deepEqual(readOpenChoices(text), [
+      'Nothing on the front page?',
+      'None of these names?',
+      'Which color?',
+    ]);
+    assert.equal(removeEmptyChoices(text), text);
+  }
+  assert.deepEqual(readOpenChoices(head + '\n- Nothing\n  until launch?'), [
+    'Nothing until launch?',
+  ]);
+  const settled = head + '\n  - Nothing.\n  - None\n';
+  assert.deepEqual(readOpenChoices(settled), []);
+  assert.equal(removeEmptyChoices(settled + '## Next\n'), '## Next\n');
 });

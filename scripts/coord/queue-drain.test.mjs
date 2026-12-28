@@ -3940,12 +3940,14 @@ test('CLI --cloud --env browser --lane fable: the legacy alias composes with the
 // to it by construction. This pins that: a plans tree holding one ready/ plan and one
 // waiting-grill/ plan yields exactly the ready/ meta, so the grill lane can never be
 // auto-drained with its questions unanswered.
-test('readReadyMetas: a waiting-grill/ plan is invisible to the drain (plan 2034)', () => {
+test('readReadyMetas: drafts and waiting-grill plans are invisible to the drain', () => {
   const root = mkdtempSync(join(tmpdir(), 'qd-grill-'));
   try {
     const readyDir = join(root, 'ready');
     mkdirSync(readyDir, { recursive: true });
     mkdirSync(join(root, 'waiting-grill'), { recursive: true });
+    mkdirSync(join(root, 'drafts'));
+    writeFileSync(join(root, 'drafts', '902-Other-open.md'), plan());
     writeFileSync(
       join(readyDir, '900-Other-ok.md'),
       plan({ extra: '**Blocked-by:** none\n\n> 💰 **Cost forecast:** $0' }),
@@ -8041,4 +8043,16 @@ test('plan 8131: a mail-closeout plan is excluded in every view and wins over a 
   assert.equal(sel.runnableBatches?.length ?? 0, 0);
   // A plain plan with another phase value is untouched.
   assert.equal(parseDrainMeta('4306-Other-f.md', fm8131(['phase: build'])).exclude, null);
+});
+
+test('drafts never own a failing test', async () => {
+  const { matchPlans } = await import('./open-plans-for-tests.mjs');
+  const plans = ['ready', 'drafts'].map((lane, i) => ({
+    path: 'docs/superpowers/plans/' + lane + '/' + (800 + i) + '-Other-red.md',
+    body: '<!-- owns-red: scripts/example.test.mjs -->',
+  }));
+  assert.deepEqual(
+    matchPlans(plans, ['scripts/example.test.mjs']).map((x) => x.id),
+    ['800'],
+  );
 });

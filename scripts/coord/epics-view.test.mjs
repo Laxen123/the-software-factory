@@ -239,6 +239,7 @@ test('overview: one row for the open epic, one line for the parked epic, then th
     ready: 1,
     waiting: 3,
     unreviewed: 1,
+    drafting: 0,
     parked: 1,
     closed: 1,
     folded: 1,
@@ -268,8 +269,18 @@ test('moving one plan between two lanes changes exactly those two counts', () =>
   const after = countsOf(runJson(repo).epics[0]);
   assert.deepEqual(
     Object.keys(before),
-    ['landed', 'building', 'ready', 'waiting', 'unreviewed', 'parked', 'closed', 'folded'],
-    'the view reports these eight task states, in this order',
+    [
+      'landed',
+      'building',
+      'ready',
+      'waiting',
+      'unreviewed',
+      'drafting',
+      'parked',
+      'closed',
+      'folded',
+    ],
+    'the view reports these nine task states, in this order',
   );
   const changed = Object.keys(before).filter((s) => before[s] !== after[s]);
   assert.deepEqual(changed.sort(), ['building', 'ready']);
@@ -918,4 +929,19 @@ test('--files --plan: usage errors and an id that is not an open plan exit 2', (
     assert.match(r.err, /not an open plan/);
     assert.equal(r.out, '');
   }
+});
+
+test('a draft keeps an epic step open even after another task lands', () => {
+  const repo = makeRepo({
+    config: CONFIG,
+    files: [
+      { path: EPICS + '/mu.md', text: epicText({ slug: 'mu', steps: ['1 | only | -'] }) },
+      plan('archive', 6601, { epic: 'mu', epicStep: 1 }),
+      plan('drafts', 6602, { epic: 'mu', epicStep: 1 }),
+    ],
+  });
+  const epic = runJson(repo).epics[0];
+  assert.equal(epic.counts.drafting, 1);
+  assert.equal(epic.steps[0].landed, false);
+  assert.match(run(repo, ['mu']).out, /6602 .*\[still being discussed\]/);
 });

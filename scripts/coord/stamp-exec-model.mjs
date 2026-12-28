@@ -25,6 +25,7 @@ import { parseFlags } from './parse-flags.mjs';
 import {
   upsertFrontmatterKey,
   cloudExecUnstampedWarning,
+  DRAFTS_FOLDER,
   PENDING_APPROVAL_FOLDER,
 } from './build-index-lib.mjs';
 import {
@@ -525,6 +526,15 @@ async function mainCore() {
     // execModel re-stamp changes no stage and must not start refusing the older,
     // non-canonical bodies it has always been able to re-route.
     preflight: (body, ctx) => {
+      if (specReview && ctx.status === DRAFTS_FOLDER)
+        throw Object.assign(
+          new Error(
+            'This plan is still being discussed. Move it to ' +
+              PENDING_APPROVAL_FOLDER +
+              '/ once the open choices are settled before reviewing it.',
+          ),
+          { fatal: true },
+        );
       if (specReview) {
         // Judge the body AS IT WILL BE WRITTEN: the stage flip plus the Status-token
         // completion below. Judging the raw body would report the very STUB token this

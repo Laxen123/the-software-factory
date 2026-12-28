@@ -204,6 +204,16 @@
             "command": "node \"$CLAUDE_PROJECT_DIR/scripts/hooks/apply-session-cpu-class.mjs\""
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "shell": "bash",
+            "timeout": 10,
+            "command": "node \"$CLAUDE_PROJECT_DIR/scripts/hooks/drafts-status-on-start.mjs\""
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [

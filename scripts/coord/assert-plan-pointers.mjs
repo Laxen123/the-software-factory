@@ -173,7 +173,7 @@ export const PENDING_PATTERNS = [
     // the filename are the CATEGORY form `move-plan` emits (`parked/denmark/588-….md`, plan
     // 2678); without them a categorised plan's stale pointer is invisible to both lints, since
     // the dead-pointer sibling skips every `plans/` path by design.
-    re: /docs\/superpowers\/plans\/(?:ready|pending-approval|in-progress|parked|waiting-[a-z-]+)\/(?:[A-Za-z0-9._-]+\/)*0*(\d+)[-.]/g,
+    re: /docs\/superpowers\/plans\/(?:ready|drafts|pending-approval|in-progress|parked|waiting-[a-z-]+)\/(?:[A-Za-z0-9._-]+\/)*0*(\d+)[-.]/g,
   },
 ];
 

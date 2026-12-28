@@ -941,3 +941,32 @@ test('8627: the lines are asked only for the operator lanes, and only with the s
   });
   assert.equal(asked, 0);
 });
+
+test('draft gates run first, including parked choices and reviewed entries', () => {
+  const text = '## Still open with the operator\n- Color?\n* Name?';
+  assert.deepEqual(readPlanRecord(text).openChoices, ['Color?', 'Name?']);
+  const gate = (from, to, body = text) => admissionBlockers(body, { from, to })[0]?.code;
+  for (const lane of [
+    'ready',
+    'in-progress',
+    'waiting-blocked',
+    'waiting-operator',
+    'waiting-grill',
+    'waiting-date',
+    'waiting-trip',
+  ]) {
+    assert.equal(gate('drafts', lane), 'draft-exit');
+    assert.equal(gate(lane, 'drafts'), 'draft-entry');
+  }
+  for (const from of ['drafts', 'parked']) {
+    assert.equal(gate(from, 'pending-approval'), 'draft-exit');
+    assert.equal(gate(from, 'pending-approval', ''), undefined);
+  }
+  for (const from of [null, 'pending-approval', 'parked']) {
+    assert.equal(gate(from, 'drafts'), undefined);
+    assert.equal(gate(from, 'drafts', ''), 'draft-entry');
+    assert.equal(gate(from, 'drafts', '---\nstage: specced\n---\n' + text), 'draft-entry');
+  }
+  assert.equal(gate('drafts', 'parked'), undefined);
+  assert.equal(gate('drafts', 'archive'), undefined);
+});

@@ -12,7 +12,8 @@ import {
 } from './plan-store-ref.mjs';
 import { validationPlanIo, forgetBoardSources } from './board-view.mjs';
 import { pauseClaimIfActive } from './ref-lease.mjs';
-import { preserveStoredStatus } from './plan-body-state.mjs';
+import { planLockView, resolveRunId } from './spec-sweep-lock.mjs';
+import { preserveStoredStatus, removeEmptyChoices } from './plan-body-state.mjs';
 // scripts/move-plan.mjs  (plan 249, Task 4)
 // ONE-GO re-file of a plan between status subfolders. Replaces the multi-step
 // ritual (git mv → hand-edit Blocked-by header → hand-edit INDEX → commit →
@@ -151,6 +152,7 @@ import {
   readFrontmatterScalar,
   IN_PROGRESS_FOLDER,
   READY_FOLDER,
+  DRAFTS_FOLDER,
   PENDING_APPROVAL_FOLDER,
   WAITING_BLOCKED_FOLDER,
   WAITING_OPERATOR_FOLDER,
@@ -1989,6 +1991,7 @@ function mainImpl({
   // plan 2082: the claim-holder guard runs at most once per invocation (see its
   // comment in the producer below) — a newer tip re-runs the producer.
   let claimGuardChecked = false;
+  let draftLockChecked = false;
   // plan 6032: the lane-door judge's verdict memo (built in the producer, frozen after pass 1).
   let judgeMemo = null;
   // plan 2719: the rename claim gate's own latch. Separate from claimGuardChecked because
@@ -2174,6 +2177,35 @@ function mainImpl({
       // producer already fetches via ffMasterFromOrigin, so dry was never
       // network-free) but reports a would-refuse as a loud preview line instead of a
       // fatal throw — a preview must neither refuse nor false-clean (review r5/r10).
+      if (target === DRAFTS_FOLDER && !renameOnly && !draftLockChecked) {
+        draftLockChecked = true;
+        const id = claimedIdOfBasename(basename);
+        if (id) {
+          let lock;
+          try {
+            lock = planLockView(mainDir, id);
+          } catch (error) {
+            console.error(
+              'move-plan: WARN could not read spec-pass lock for ' +
+                id +
+                ' (' +
+                error.message +
+                '). Continuing.',
+            );
+          }
+          if (
+            lock?.state === 'live' &&
+            (!lock.run || lock.run !== resolveRunId({ random: false }).run)
+          )
+            throw fatal(
+              'Another run holds the spec-pass lock for ' +
+                id +
+                '. Wait until it is released before moving to ' +
+                DRAFTS_FOLDER +
+                '/.',
+            );
+        }
+      }
       if (!force && !claimGuardChecked) {
         // plan 3973 review fix (round 2, R1): the read half now lives in the shared
         // readClaimHolderStatus (see its header) — this block keeps only what was always
@@ -2400,6 +2432,14 @@ function mainImpl({
           if (flags['archive-note'] !== undefined) bodyDesc += ' + archiveNote';
           if (flags['folded-into'] !== undefined)
             bodyDesc += ` + foldedInto ${flags['folded-into']}`;
+        } else if (
+          target === DRAFTS_FOLDER ||
+          (fromStatus === DRAFTS_FOLDER && target === PENDING_APPROVAL_FOLDER)
+        ) {
+          bodyDesc =
+            target === DRAFTS_FOLDER
+              ? 'body untouched (still being discussed)'
+              : 'remove the empty choices section, keep the rest of the body';
         } else if (target === PARKED_FOLDER) {
           bodyDesc = 'body untouched (plain move — parked/ is a freeze, not a stamp)';
         } else if (target === PENDING_APPROVAL_FOLDER && respecRequested) {
@@ -2594,7 +2634,9 @@ function mainImpl({
           });
       } else if (target === ARCHIVE_FOLDER) {
         body = archivedBodyFor(body);
-      } else if (target === PARKED_FOLDER) {
+      } else if (fromStatus === DRAFTS_FOLDER && target === PENDING_APPROVAL_FOLDER) {
+        body = removeEmptyChoices(body);
+      } else if (target === DRAFTS_FOLDER || target === PARKED_FOLDER) {
         // plain move (plan 1426): parked/ is a deliberate long-term freeze, not a
         // promotion/demotion — never adopt archive's ✅-COMPLETED stamp or any other
         // terminal treatment. Body is carried over byte-identical.

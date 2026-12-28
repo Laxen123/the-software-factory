@@ -927,3 +927,23 @@ test('plan 8969: the numbered layout views both lanes in 6.waiting-operator/mail
     f.cleanup();
   }
 });
+
+test('a draft appears in 3.drafts until it moves to 3.pending-approval', (t) => {
+  const f = epicFixture();
+  t.after(() => f.cleanup());
+  setViewFolders(f, { ...NUMBERED_LANES, drafts: '3.drafts' });
+  const name = '225-Other-open.md';
+  const draft = storePath('drafts', name);
+  const pending = storePath('pending-approval', name);
+  addPlans(f, [[draft, '---\nstage: stub\n---\n# Open\n']]);
+  refreshPlanView(f.dir);
+  const visible = (lane) => existsSync(onDisk(f, storePath(lane, name)));
+  assert.ok(visible('3.drafts'));
+  planStoreWrite(f.dir, {
+    message: 'settled',
+    tool: 'fixture',
+    mutate: (reader) => ({ [draft]: null, [pending]: reader.read(draft) }),
+  });
+  assert.equal(visible('3.drafts'), false);
+  assert.ok(visible('3.pending-approval'));
+});

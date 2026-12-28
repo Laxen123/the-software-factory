@@ -67,6 +67,7 @@ import {
   readPriorityBy,
   readPriorityTier,
   READY_FOLDER,
+  DRAFTS_FOLDER,
   PENDING_APPROVAL_FOLDER,
 } from './build-index-lib.mjs';
 // plan 2587: the ONE stage→Status-token mapping, shared with the promotion writer
@@ -724,15 +725,6 @@ export function buildClaimOps(mainDir, flags, config) {
     });
   }
   if (!existsSync(body)) throw new Error(`claim: --body file not found: ${body}`);
-  // plan 1371 (D1/D2): mint into pending-approval/ by DEFAULT (not auto-drainable, and
-  // deliberately NOT requiring same-session routing — pending-approval/ IS the sanctioned
-  // resting spot, D4), or ready/ when the caller passes --ready (the explicit "orchestrator,
-  // take this" opt-in). The autonomous drain (queue-drain.mjs) reads ready/ ONLY, so a default
-  // mint is safe from being grabbed by the orchestrator before its minter claims it (the
-  // 2026-06-23 plan-1013 race). 'pending-approval' is in STATUS_ORDER so the bullet renders +
-  // the plan is pickup-claimable from pending-approval/ exactly like ready/. (Formerly
-  // `drafting/` — retired whole from the taxonomy by plan 1371 D5.)
-  const mintFolder = flags.mintFolder === READY_FOLDER ? READY_FOLDER : PENDING_APPROVAL_FOLDER;
   const date = flags.date || new Date().toISOString().slice(0, 10);
   // Auto-heal the body at mint time with a `**Status:**` line (ref-CAS, plan 371).
   // LF-normalize the authored body FIRST (plan 1650): a Windows-authored `.scratch` body
@@ -746,6 +738,14 @@ export function buildClaimOps(mainDir, flags, config) {
     readFileSync(body, 'utf8').replace(/\r\n/g, '\n'),
     date,
   );
+  const draftsEnabled = resolvedConfig.lanes.statusOrder.includes(DRAFTS_FOLDER);
+  const wantsReady = flags.ready || flags.mintFolder === READY_FOLDER;
+  const open = readPlanRecord(bodyWithStatus).openChoices.length > 0;
+  const mintFolder = wantsReady
+    ? READY_FOLDER
+    : flags.draft || (draftsEnabled && open)
+      ? DRAFTS_FOLDER
+      : PENDING_APPROVAL_FOLDER;
   // plan 990: the INDEX bullet summary is the plan body's `summary:` frontmatter — the
   // SAME single source `build-index` regenerates from. `--blurb` only BACK-FILLS that
   // frontmatter when the body lacks its own `summary:` (plan 959); when the body already
@@ -1047,6 +1047,8 @@ export function buildClaimOps(mainDir, flags, config) {
     // R5: exposed so doClaim can run the evidence-floor gate itself, AFTER the idempotent
     // re-claim short-circuit — see the R5 comment above this function's evidence-flag handling.
     mintFolder,
+    draftsEnabled,
+    open,
     placeholderBasename,
     // Round 3 fix: exposes onPick's own `current.filename` (the REAL minted basename, already
     // carrying any FABLE- segment onPick applied) so a post-allocation caller can name the
@@ -1093,6 +1095,19 @@ export async function doClaim(
     planBody: ops.planBody,
   });
   if (existing) return { id: existing.id, attempts: 0, idempotent: true };
+  if (flags.draft && ops.mintFolder === READY_FOLDER)
+    throw new Error('Cannot combine --draft and --ready.');
+  if (flags.draft && !ops.draftsEnabled)
+    throw new Error('Cannot use --draft because lanes.order omits drafts.');
+  if (ops.open && ops.mintFolder === READY_FOLDER)
+    throw new Error('Cannot file with --ready while the plan is still being discussed.');
+  if (ops.mintFolder === DRAFTS_FOLDER) {
+    const [reason] = admissionBlockers(ops.planBody, {
+      to: DRAFTS_FOLDER,
+      basename: ops.placeholderBasename,
+    });
+    if (reason) throw new Error(reason.message);
+  }
   // plan 3999 review fix round 1 (key 8116d5): refuse a mint whose FINAL planBody carries a
   // broken `priority:`/`priorityBy:` pairing — run AFTER the idempotent-re-claim short-circuit
   // just above, exactly like the evidence-floor gate below, and for the SAME reason: this used
@@ -1174,7 +1189,7 @@ export async function doClaim(
   // as a push-blocking lint failure for the next unrelated pusher. Default pending-approval/
   // is exempt — the drain never reads pending-approval/; a stub is fleshed out (or bounced
   // back by spec-pass, D9) before it is released.
-  if (flags.mintFolder === READY_FOLDER) {
+  if (ops.mintFolder === READY_FOLDER) {
     // Review fix round (2943+2944, R5): the evidence-floor refusal — moved here from
     // buildClaimOps so it runs AFTER the idempotent-re-claim short-circuit just above (an
     // already-filed `evidence: latent` plan re-claims as a clean no-op, exactly like every other
@@ -1232,12 +1247,12 @@ export async function doClaim(
   const result = await allocatePlanId(ops);
   // plan 6860: a fresh mint into pending-approval/ with the switch on and no legal `epic:` key
   // still succeeds; one warning names the open epics so the author can pick. WARN only.
-  if (ops.requireEpicKey && flags.mintFolder !== READY_FOLDER) {
+  if (ops.requireEpicKey && ops.mintFolder !== READY_FOLDER) {
     const epic = readPlanRecord(ops.planBody).epic;
     if (epic === null || epicKeyProblem(epic))
       console.error(epicKeyMintWarning(result.id, epic, readOpenEpics, mainDir));
   }
-  if (flags.mintFolder === READY_FOLDER) {
+  if (ops.mintFolder === READY_FOLDER) {
     // Plan 2973 fix round 2 (review): a `--ready` mint writes DIRECTLY into ready/ — a FOURTH
     // ready/-entry point the cloudExecUnstampedWarning composer's three original call sites
     // (move-plan.mjs's promote path, done-worktree.mjs's 6b close-out promoter,
@@ -1270,7 +1285,7 @@ export async function doClaim(
       if (cloudExecWarn) console.error(`next-plan-id: WARN — ${cloudExecWarn}`);
     }
   }
-  return result;
+  return { ...result, mintFolder: ops.mintFolder };
 }
 
 // plan 6860: the open epics as named on origin/master, read through plan 6858's own parser.
@@ -1323,6 +1338,16 @@ export function epicKeyMintWarning(id, epic, readOpenEpics, mainDir) {
 // instead of finishing the draft for you.
 export function mintBanner(id, mintFolder) {
   const bar = '='.repeat(74);
+  if (mintFolder === DRAFTS_FOLDER)
+    return [
+      bar,
+      MINT_BANNER_LINE(id, mintFolder),
+      'The plan has open choices. Once the operator settles the last choice, record the decisions and run node scripts/move-plan.mjs ' +
+        id +
+        ' ' +
+        PENDING_APPROVAL_FOLDER,
+      bar,
+    ].join('\n');
   if (mintFolder === READY_FOLDER) {
     return [
       '',
@@ -1383,7 +1408,7 @@ async function run(argv) {
   // set FROM these two lists — never a hand-copied name list that a future built-in flag
   // addition could silently fall out of sync with.
   const FIXED_VALUE_FLAGS = ['category', 'slug', 'body', 'blurb', 'seed-write', 'date', 'evidence'];
-  const FIXED_BOOLEAN_FLAGS = ['ready'];
+  const FIXED_BOOLEAN_FLAGS = ['ready', 'draft'];
   // Review round 3 (4071, key 11ac94): a project config whose mutationBanner.flag names one of
   // this CLI's OWN fixed flags (e.g. `--ready`) used to reach parseFlags() below with that name
   // pushed into the value list while it was ALSO declared boolean — parseFlags throws "declared
@@ -1410,7 +1435,6 @@ async function run(argv) {
     valueFlags.push(mutationBannerFlagKey);
   }
   const { cmd, flags } = parseFlags(argv, claimSpec(config, valueFlags, FIXED_BOOLEAN_FLAGS));
-  flags.mintFolder = flags.ready === true ? READY_FOLDER : PENDING_APPROVAL_FOLDER;
   const sub = cmd || 'peek';
 
   if (sub === 'peek') {
@@ -1418,7 +1442,7 @@ async function run(argv) {
     return 0;
   }
   if (sub === 'claim') {
-    const { id, attempts, idempotent } = await doClaim(mainDir, flags, config);
+    const { id, attempts, idempotent, mintFolder } = await doClaim(mainDir, flags, config);
     if (idempotent) {
       console.error(
         `next-plan-id: plan ${flags.category}-${flags.slug} already exists as ${id} — ` +
@@ -1427,16 +1451,16 @@ async function run(argv) {
       // plan 1022: a re-claim does NOT move an existing plan, so `--ready` on an
       // already-minted draft is a silent no-op (the release valve is move-plan, not
       // re-claim). Say so loudly rather than let the operator believe the draft was released.
-      if (flags.mintFolder === READY_FOLDER)
+      if (flags.ready)
         console.error(
           `next-plan-id: WARN --ready had NO effect — plan ${id} already exists and was not moved. ` +
-            `To release an existing draft to the orchestrator, run: node scripts/move-plan.mjs ${id} ready`,
+            `Use node scripts/move-plan.mjs ${id} pending-approval after settling any open discussion. Otherwise follow the current lane rules.`,
         );
     } else {
       // Shared template (mint-lines.mjs) — see mint-lines.mjs header for why
       // this line is centralized there instead of inlined here.
       console.error(CLAIMED_LINE(id, attempts));
-      console.error(mintBanner(id, flags.mintFolder));
+      console.error(mintBanner(id, mintFolder));
     }
     console.log(id);
     return 0;

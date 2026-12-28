@@ -660,6 +660,99 @@ export function grillQuestionsSection(content) {
   return String(content).slice(bounds.start, bounds.end);
 }
 
+// Mask examples without shifting offsets. sectionBounds alone knows only plain
+// backtick fences, while scanFences also understands tildes and longer fences.
+function* choiceSections(text) {
+  const lines = text.split('\n');
+  const fences = scanFences(lines.map((line) => line.trimEnd()));
+  const masked = lines
+    .map((line, i) => {
+      if (fences[i].fence || fences[i].inFence) return ' '.repeat(line.length);
+      // sectionBounds recognizes headings at column zero. Keep offsets intact.
+      if (/^ {1,3}#{1,6}\s/.test(line)) return line.trimStart().padEnd(line.length);
+      return line;
+    })
+    .join('\n');
+  const heading = /^#{1,6}\s+Still open with the operator(?:\s+#+)?\s*$/i;
+  let offset = 0;
+  while (offset < text.length) {
+    const bounds = sectionBounds(masked.slice(offset), heading);
+    if (!bounds) return;
+    const start = offset + bounds.start;
+    const end = offset + bounds.end;
+    yield {
+      headingStart: text.lastIndexOf('\n', start - 1) + 1,
+      start,
+      end,
+      visible: masked.slice(start, end),
+    };
+    offset = end;
+  }
+}
+
+const EMPTY_CHOICE = /^(?:none|nothing)\.?$/i;
+const CHOICE_ITEM = /^( *)(?:[-*]|\d+[.)])(?:[ \t]+|$)(.*)$/;
+
+export function readOpenChoices(text) {
+  const choices = [];
+  for (const { visible } of choiceSections(text)) {
+    let item;
+    function finish() {
+      if (item?.text && !EMPTY_CHOICE.test(item.text)) choices.push(item.text);
+      item = null;
+    }
+    for (const line of visible.split(/\r?\n/)) {
+      if (/^ {0,3}#{1,6}(?:\s|$)/.test(line)) {
+        finish();
+        continue;
+      }
+      const marker = CHOICE_ITEM.exec(line);
+      if (marker) {
+        const indent = marker[1].length;
+        // A child marker starts at or beyond the parent's content column.
+        // Top-level markers can have up to three leading spaces.
+        if (item && indent >= item.column) {
+          item.nested = true;
+          continue;
+        }
+        finish();
+        if (indent <= 3) {
+          const column = line.length - marker[2].length;
+          item = { text: marker[2].trim(), column };
+        }
+      } else if (item) {
+        const part = line.trim();
+        if (!part) item.blank = true;
+        else if (item.blank && line.search(/\S/) < item.column) finish();
+        else if (!item.nested) {
+          item.text = (item.text + ' ' + part).trim();
+          item.blank = false;
+        }
+      }
+    }
+    finish();
+  }
+  return choices;
+}
+
+export function removeEmptyChoices(text) {
+  for (const { headingStart, start, end } of [...choiceSections(text)].reverse()) {
+    // Preserve any notes or examples the author has not moved out.
+    if (
+      text
+        .slice(start, end)
+        .split(/\r?\n/)
+        .every(
+          (line) =>
+            !line.trim() || EMPTY_CHOICE.test(CHOICE_ITEM.exec(line)?.[2].trim() ?? line.trim()),
+        )
+    ) {
+      text = text.slice(0, headingStart) + text.slice(end);
+    }
+  }
+  return text;
+}
+
 // True when the body carries a non-empty `## Session decisions` section (plan 4069) — where a
 // session records a tech-design or plan-scope fork it decided ITSELF rather than parking it (the
 // operator ruling this plan implements: sessions decide, they don't ask, except on the fixed

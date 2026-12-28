@@ -4,6 +4,8 @@ Read this when a plan is outside the ordinary ready lane or its name or projecti
 
 ## Lane decisions
 
+- Leave `drafts/` alone. No pickup or resume can take a draft.
+
 - Root or `ready/` is available for ordinary pickup.
 - `pending-approval/` is the fresh-mint resting lane. Spec-pass or board-pass normally stamps
   and routes it. A direct pickup requires operator direction.

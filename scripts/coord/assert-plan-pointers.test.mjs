@@ -323,3 +323,10 @@ test('readGrandfather normalises zero-padded ids', () => {
 test('an unknown flag is a caller bug (exit 2), never a silent clean pass', () => {
   assert.equal(main(['--nope'], { root: '/nowhere', files: [], folders: FOLDERS }), 2);
 });
+
+test('drafts paths are open folder pointers', () => {
+  assert.equal(
+    lint('See docs/superpowers/plans/drafts/2631-Infra-x.md.')[0]?.pattern,
+    'open-folder',
+  );
+});

@@ -32,6 +32,7 @@
 
 import {
   READY_FOLDER,
+  DRAFTS_FOLDER,
   PENDING_APPROVAL_FOLDER,
   PARKED_FOLDER,
   IN_PROGRESS_FOLDER,
@@ -57,6 +58,7 @@ import {
   hasGrillQuestions,
   hasOperatorRulings,
   grillQuestionsSection,
+  readOpenChoices,
   getUnblock,
   readWaitingDate,
   missingWhyLines,
@@ -257,6 +259,7 @@ export function readPlanRecord(text, { basename = '', statusFolder = null } = {}
   lazy(record, 'spendYes', () => readSpendYes(body));
   lazy(record, 'cost', () => readCostForecast(basename, body));
   lazy(record, 'tripCondition', () => hasTripCondition(body));
+  lazy(record, 'openChoices', () => Object.freeze(readOpenChoices(body)));
   lazy(record, 'grill', () => {
     const { items, offenders } = grillQuestionEntries(body);
     return {
@@ -667,6 +670,58 @@ export function evidenceFloorBlocker(record, { to, evidenceGated = [], label = '
   }
 }
 
+function draftExitBlocker(record, { from, to }) {
+  if (
+    from === DRAFTS_FOLDER &&
+    ![PENDING_APPROVAL_FOLDER, PARKED_FOLDER, ARCHIVE_FOLDER].includes(to)
+  )
+    return blocker(
+      'draft-exit',
+      'This plan is still being discussed. Settle the open choices and move it to ' +
+        PENDING_APPROVAL_FOLDER +
+        '/ first, or park or archive it.',
+    );
+  if (
+    (from === DRAFTS_FOLDER || from === PARKED_FOLDER) &&
+    to === PENDING_APPROVAL_FOLDER &&
+    record.openChoices.length
+  )
+    return blocker(
+      'draft-exit',
+      'This plan is still being discussed. Settle these choices first:\n- ' +
+        record.openChoices.join('\n- '),
+    );
+  return null;
+}
+
+function draftEntryBlocker(record, { from, to }) {
+  if (to !== DRAFTS_FOLDER) return null;
+  if (from != null && ![PENDING_APPROVAL_FOLDER, PARKED_FOLDER].includes(from))
+    return blocker(
+      'draft-entry',
+      'Only a new plan or a plan in ' +
+        PENDING_APPROVAL_FOLDER +
+        '/ or ' +
+        PARKED_FOLDER +
+        '/ can enter ' +
+        DRAFTS_FOLDER +
+        '/.',
+    );
+  if ((record.stage && record.stage !== 'stub') || record.specReview)
+    return blocker(
+      'draft-entry',
+      'This plan is already reviewed. Move it to ' +
+        PENDING_APPROVAL_FOLDER +
+        ' with --respec first.',
+    );
+  if (!record.openChoices.length)
+    return blocker(
+      'draft-entry',
+      'Write one bullet per choice under "## Still open with the operator" or file without --draft.',
+    );
+  return null;
+}
+
 // plan 6860: a plan leaving pending-approval/ or parked/ for ready/ (or minted straight into it)
 // names its epic or says `none`. Never judged on a move from in-progress/ or a waiting lane, so a
 // reaper, a hand-back or a date promotion is never stopped by a missing key. Off unless the
@@ -1027,6 +1082,8 @@ export function mailCloseoutTargetBlocker(record, { to } = {}) {
 // always had inside the throwing composite, so a plan already refused never pays for the walk.
 export const ADMISSION_GATES = Object.freeze(
   [
+    ['draft-exit', draftExitBlocker],
+    ['draft-entry', draftEntryBlocker],
     ['blocked-by-names-plan', blockedByNamesPlanBlocker],
     ['trip-condition', tripConditionBlocker],
     ['waiting-date-readable', waitingDateBlocker],

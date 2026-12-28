@@ -228,3 +228,15 @@ test('stamp-exec-model: the combined --cloud-exec form forwards --claude-dir-ok 
     repo.cleanup();
   }
 });
+
+test('drafts cannot receive a review stamp even for a mechanical exemption', (t) => {
+  const repo = makeIsolatedRepo({ startFolder: 'drafts', body: stubProseBody() });
+  t.after(() => repo.cleanup());
+  const run = (...flags) =>
+    runTool(repo.dir, ['1000', 'sol', ...flags], repo.toolPath('stamp-exec-model.mjs'));
+  const refused = run('--spec-review', 'exempt-mechanical');
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.stderr, /still being discussed/);
+  const ordinary = run('--dry');
+  assert.equal(ordinary.code, 0, ordinary.stderr);
+});

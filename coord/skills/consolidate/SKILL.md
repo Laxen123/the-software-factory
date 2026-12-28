@@ -5,6 +5,8 @@ description: Use for a COLD quick-fold — merging two or more open plans into o
 
 # consolidate — cold quick-fold entry (fold mechanics live in `references/fold-procedure.md`)
 
+Leave `drafts/` alone. Exclude drafts as both sources and targets of a fold, including any named in the lock result's `drafts` list.
+
 **Current plan reads:** use `node scripts/plan-store-ref.mjs list --repo <checkout>`
 (or `read <id-or-exact-path> --repo <checkout>`) and the read-only renderers below.
 The returned snapshot owns current lifecycle/body and board state; the familiar

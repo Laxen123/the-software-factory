@@ -44,6 +44,7 @@ import { splitBoard } from './board-lib.mjs';
 import { releaseClaim } from './release-claim.mjs';
 import { ioFromDir } from './tree-io.mjs';
 import { git } from './coord-git.mjs';
+import { seedPlanStore } from '../test-helpers/isolated-plan-repo.mjs';
 
 import {
   mkdtempSync,
@@ -2431,3 +2432,44 @@ test('8457: claimCloudNotice speaks in three cases on the operator machine and n
   ])
     assert.equal(claimCloudNotice('900', body, local), null);
 });
+
+test('drafts cannot be claimed even for a resume', (t) => {
+  const { dir, cleanup } = makeBareOrigin();
+  t.after(cleanup);
+  seedPlan(dir, 'drafts', '453-x.md');
+  for (const includeInProgress of [false, true])
+    assert.throws(() => activePathFor(ioFromDir(dir), '453', { includeInProgress }), {
+      code: 'PLAN_DRAFT',
+      message: /still being discussed.*pending-approval/,
+    });
+});
+
+for (const mode of ['normal', 'lock-only', 'batch']) {
+  test('draft claim refuses ' + mode + ' before acquiring a lock or allocating a session', (t) => {
+    const repo = makeRepoWithPlans([
+      { basename: '452-Infra-ready.md' },
+      { basename: '453-Infra-draft.md', folder: 'drafts', stage: 'stub' },
+    ]);
+    t.after(() => repo.cleanup());
+    const previous = process.env.COORD_MAIN_DIR;
+    process.env.COORD_MAIN_DIR = repo.dir;
+    t.after(() => {
+      if (previous === undefined) delete process.env.COORD_MAIN_DIR;
+      else process.env.COORD_MAIN_DIR = previous;
+    });
+    if (mode !== 'normal') seedPlanStore(repo.dir);
+    const acquire = () =>
+      mode === 'batch'
+        ? doAcquireBatch(repo.dir, ['452', '453'], { slug: 'batch-discussion' })
+        : doAcquire(repo.dir, '453', {
+            slug: '453-Infra-draft',
+            'lock-only': mode === 'lock-only',
+          });
+    assert.throws(acquire, {
+      code: 'PLAN_DRAFT',
+      message: /453 is still being discussed.*move-plan\.mjs 453 pending-approval/,
+    });
+    assert.equal(repo.lsClaims().trim(), '');
+    assert.equal(git(repo.dir, ['ls-remote', 'origin', coordRef('session-counter')]).trim(), '');
+  });
+}
