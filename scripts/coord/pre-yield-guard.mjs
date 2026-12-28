@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { git, resolveMain } from './coord-git.mjs';
+import { chunkPaths } from './git-blob-batch.mjs';
 import { coordRef } from './coord-refs.mjs';
 import { isMainCheckout } from './check-coordination-branch.mjs';
 import { frozenProjectionFilter } from './plan-store-paths.mjs';
@@ -25,22 +26,44 @@ export function isDirty(porcelain) {
  * the default `normal` mode), so on MAIN it walked the whole tree: 18.4 s median, 23.5 s max,
  * n=7, against 1.0 s for `normal` (2026-11-29, core.fsmonitor + feature.manyfiles). The two
  * modes differ in one way only: `normal` folds a directory holding untracked files into one
- * `dir/` record. So `normal` runs first, and the `all` listing runs only when a record ends
- * in `/`; otherwise the two listings are the same records in the same order.
+ * `dir/` record. Plan 9224 expands just those folders in place, keeping Git's order and
+ * avoiding an uncached walk of the whole tree. A nested repository stays a single record.
  */
 export function statusRecords(mainDir) {
-  const read = (mode) =>
+  const read = (mode, folders = []) =>
     String(
       git(
         mainDir,
-        ['status', '--porcelain=v1', '-z', '--no-renames', `--untracked-files=${mode}`],
-        { env: { GIT_OPTIONAL_LOCKS: '0' } },
+        [
+          'status',
+          '--porcelain=v1',
+          '-z',
+          '--no-renames',
+          `--untracked-files=${mode}`,
+          ...(folders.length ? ['--', ...folders] : []),
+        ],
+        { env: { GIT_OPTIONAL_LOCKS: '0', GIT_LITERAL_PATHSPECS: '1' } },
       ) ?? '',
     )
       .split('\0')
       .filter(Boolean);
   const records = read('normal');
-  return records.some((r) => r.endsWith('/')) ? read('all') : records;
+  const folders = records.filter((r) => r.endsWith('/')).map((r) => r.slice(3));
+  if (!folders.length) return records;
+  const contents = new Map(folders.map((folder) => [folder, []]));
+  for (const chunk of chunkPaths(folders)) {
+    for (const record of read('all', chunk)) {
+      // Folded folders are disjoint. Look up each prefix once, even with many siblings.
+      for (let i = record.indexOf('/', 3); i >= 0; i = record.indexOf('/', i + 1)) {
+        const group = contents.get(record.slice(3, i + 1));
+        if (group) {
+          group.push(record);
+          break;
+        }
+      }
+    }
+  }
+  return records.flatMap((record) => contents.get(record.slice(3)) ?? record);
 }
 export function guard(
   mainDir,
@@ -81,11 +104,18 @@ export function guard(
   if (!snapshot) return { protected: false, dirty: true, mode: 'report', paths };
   const temp = mkdtempSync(join(tmpdir(), 'coord-snapshot-'));
   try {
-    const env = { GIT_INDEX_FILE: join(temp, 'index'), GIT_OPTIONAL_LOCKS: '0' };
-    const run = (args) => String(git(mainDir, args, { env }) ?? '').trim();
+    const env = {
+      GIT_INDEX_FILE: join(temp, 'index'),
+      GIT_OPTIONAL_LOCKS: '0',
+      GIT_LITERAL_PATHSPECS: '1',
+    };
+    const run = (args, options = {}) =>
+      String(git(mainDir, args, { ...options, env }) ?? '').trim();
     const head = run(['rev-parse', 'HEAD']);
     run(['read-tree', head]);
-    run(['add', '-A', '--', ...paths]);
+    run(['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], {
+      input: paths.join('\0'),
+    });
     const tree = run(['write-tree']);
     const sha = run(['commit-tree', tree, '-p', head, '-m', `MAIN dirt snapshot ${slug}`]);
     const session = String(slug).replace(/[^a-zA-Z0-9_-]/g, '-') || 'session';
