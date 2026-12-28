@@ -10,7 +10,8 @@
 // that module rule for rule; its rule table is frozen.
 //
 // Plan 9106: two registered commands name a refusal ledger, and a disputed row there follows
-// that ledger's own rule (LEDGER_RULES below). Every other map is merged as before.
+// that ledger's own rule (LEDGER_RULES below). Every other map is merged as before. Plan 9205
+// adds one case there: two browsers' first accepted visits to a page the base does not hold.
 import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
@@ -341,9 +342,23 @@ function laterRow(base, a, b, field) {
 // visit. No accepted visit clears another engine's refusal here, because a relay (Firecrawl)
 // echoes the requested address and cannot see a redirect. One engine on both sides is left to
 // the ordinary time order.
-function integrityLedgerRow(key, base, a, b) {
+//
+// Plan 9205: the base ledger may not hold the page at all, and then it says nothing about it.
+// When both sides hold a browser's accepted visit, neither carries a live warning that the
+// later one could hide, so the later one wins. `absentInBase` says that a ledger was there and
+// did not hold the page; a blank one proves nothing about it.
+function integrityLedgerRow(key, base, a, b, absentInBase) {
   if (isDeepStrictEqual(a.engine, b.engine)) return undefined;
-  need(base, 'the two sides have no common earlier row');
+  if (!base) {
+    need(absentInBase, 'the two sides have no common earlier row');
+    const sides = [integrityEvidence(key, a, 'ours'), integrityEvidence(key, b, 'theirs')];
+    need(
+      sides.every((side) => side.accepted && side.browser),
+      "a page new to the ledger needs two browsers' accepted visits",
+    );
+    need(a.source_url === b.source_url, 'the two sides visited different addresses');
+    return laterRow(null, ...sides, 'rendered_at')[0].row;
+  }
   const from = integrityEvidence(key, base, 'base');
   const [later, earlier] = laterRow(
     from,
@@ -440,7 +455,13 @@ function main() {
       if (!row) throw new Error('conflicting top-level field');
       if (a === absent) return b;
       if (b === absent) return a;
-      const settled = ledgerRule?.(key, o === absent ? null : o, a, b);
+      const settled = ledgerRule?.(
+        key,
+        o === absent ? null : o,
+        a,
+        b,
+        o === absent && texts[0].trim() !== '',
+      );
       if (settled) return settled;
       if (
         object(a) &&
