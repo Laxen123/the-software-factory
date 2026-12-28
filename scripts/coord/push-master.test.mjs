@@ -748,3 +748,425 @@ test('7369: a fixture with no publish row publishes exactly as before', () => {
   assert.equal(r.outcome, 'published', JSON.stringify(r));
   assert.ok(!logs.some((l) => /FINDING|NOT published|publish: /.test(l)), logs.join('|'));
 });
+
+// ── append-only ledgers: two sessions that each add an entry both keep it ─────────────────────
+
+const LEDGER = 'docs/handoff/ledger.md';
+const entry = (slug, body = `body of ${slug}`, day = '2026-01-02') =>
+  `- ${day} [tag] \`${slug}\` — ${body}`;
+
+// Three layouts: rows under a causes heading and an entries heading, a lone H1 with an intro and
+// entries that run over several lines, and entries grouped at two heading levels.
+const LAYOUTS = {
+  'causes and entries': (add = []) =>
+    [
+      '# Ledger',
+      '',
+      'Intro text.',
+      '',
+      '## Causes',
+      '',
+      'Read so far: all.',
+      '',
+      '- `a-cause` — why · seen: latent',
+      '',
+      '## Entries',
+      ...add,
+      entry('old-one'),
+      entry('old-two'),
+      '',
+    ].join('\n'),
+  'one heading': (add = []) =>
+    [
+      '# Ledger',
+      '',
+      'Intro text',
+      'on two lines.',
+      '',
+      ...add,
+      '- 2026-01-01 `old-one` — starts here',
+      '  and goes on here.',
+      '- **An old note with no slug.** Text.',
+      '',
+      '  A second paragraph of it.',
+      '',
+    ].join('\n'),
+  'two levels': (add = []) =>
+    [
+      '# Ledger',
+      '',
+      '## Entries',
+      entry('unfiled'),
+      '',
+      '### 1. First group',
+      '',
+      ...add,
+      entry('old-one'),
+      '### 2. Second group',
+      '',
+      entry('old-two'),
+      '',
+      '## Low priority',
+      '',
+      entry('old-three'),
+      '',
+    ].join('\n'),
+};
+const layout = LAYOUTS['causes and entries'];
+
+function ledgerFixture(text = layout(), { listed = true } = {}) {
+  const f = fixture();
+  mkdirSync(join(f.main, 'docs', 'handoff'), { recursive: true });
+  writeFileSync(join(f.main, '.prettierignore'), 'docs/handoff/\n');
+  writeFileSync(
+    join(f.main, 'coord.config.json'),
+    JSON.stringify(listed ? { appendOnlyLedgers: [LEDGER] } : {}),
+  );
+  writeFileSync(join(f.main, LEDGER), text);
+  git(f.main, 'add', '.');
+  git(f.main, 'commit', '-qm', 'seed ledger');
+  git(f.main, 'push', '-q', 'origin', 'master');
+  git(f.sibling, 'pull', '-q', 'origin', 'master');
+  const siblingWrites = (body) => {
+    writeFileSync(join(f.sibling, LEDGER), body);
+    git(f.sibling, 'commit', '-qam', 'sibling ledger');
+    git(f.sibling, 'push', '-q', 'origin', 'master');
+    return git(f.sibling, 'rev-parse', 'HEAD');
+  };
+  const write = (body) => writeFileSync(join(f.main, LEDGER), body);
+  const disk = () => readFileSync(join(f.main, LEDGER), 'utf8');
+  const origin = () => treeReaderAt(f.bare, 'master').read(LEDGER);
+  const publish = (options = {}) => {
+    const logs = [];
+    const r = publishPaths({
+      mainDir: f.main,
+      paths: [LEDGER],
+      message: 'docs: ledger',
+      log: (m) => logs.push(m),
+      ...options,
+    });
+    return { r, logs, last: logs.at(-1) };
+  };
+  return { ...f, siblingWrites, write, disk, origin, publish };
+}
+
+for (const [name, build] of Object.entries(LAYOUTS)) {
+  for (const [first, second] of [
+    ['mine-a', 'mine-b'],
+    ['mine-b', 'mine-a'],
+  ]) {
+    test(`ledger with ${name}: ${second} joins ${first} at the same place`, () => {
+      const f = ledgerFixture(build());
+      const lines = (slug) => [entry(slug), '  with a second line.'];
+      f.siblingWrites(build(lines(first)));
+      f.write(build(lines(second)));
+      const { r, last } = f.publish();
+      assert.equal(r.outcome, 'published', JSON.stringify(r));
+      assert.deepEqual(r.recovered, [LEDGER]);
+      assert.equal(f.origin(), build([...lines(second), ...lines(first)]));
+      assert.equal(f.disk(), f.origin(), 'the joined text is back on disk');
+      assert.equal(git(f.main, 'status', '--porcelain'), '');
+      assert.match(last, new RegExp(`\\+2 -0 lines.*added ${second}`));
+    });
+  }
+}
+
+test('ledger: an entry origin deleted at the same place stays deleted', () => {
+  const f = ledgerFixture();
+  f.siblingWrites(layout([entry('theirs')]).replace(`${entry('old-one')}\n`, ''));
+  f.write(layout([entry('mine')]));
+  const { r } = f.publish();
+  assert.equal(r.outcome, 'published', JSON.stringify(r));
+  assert.equal(
+    f.origin(),
+    layout([entry('mine'), entry('theirs')]).replace(`${entry('old-one')}\n`, ''),
+  );
+});
+
+test('ledger: an entry both sides carry appears once', () => {
+  const f = ledgerFixture();
+  f.siblingWrites(layout([entry('theirs'), entry('shared')]));
+  f.write(layout([entry('mine'), entry('shared'), entry('mine')]));
+  const { r } = f.publish();
+  assert.equal(r.outcome, 'published', JSON.stringify(r));
+  assert.equal(f.origin(), layout([entry('mine'), entry('theirs'), entry('shared')]));
+});
+
+test('ledger: an addition below a surviving neighbour lands below it', () => {
+  const f = ledgerFixture();
+  const bottom = (add) =>
+    layout().replace(`${entry('old-two')}\n`, `${[entry('old-two'), ...add].join('\n')}\n`);
+  f.siblingWrites(bottom([entry('theirs')]));
+  f.write(bottom([entry('mine')]));
+  const { r } = f.publish();
+  assert.equal(r.outcome, 'published', JSON.stringify(r));
+  assert.equal(f.origin(), bottom([entry('mine'), entry('theirs')]));
+});
+
+test('ledger: whole entries without a slug are placed; a changed one stays a conflict', () => {
+  const build = LAYOUTS['one heading'];
+  const f = ledgerFixture(build());
+  const shared = '- 2026-01-02 [test] the same daily line from both';
+  const myLines = ['- 2026-01-02 (plan 1) **my remark** text', '  and its second line.'];
+  const theirLine = '- 2026-01-02 **their remark** text';
+  f.siblingWrites(build([theirLine, shared]));
+  f.write(build([...myLines, shared]));
+  const added = f.publish();
+  assert.equal(added.r.outcome, 'published', JSON.stringify(added.r));
+  assert.deepEqual(added.r.recovered, [LEDGER]);
+  const both = build([...myLines, theirLine, shared]);
+  assert.equal(f.origin(), both);
+  assert.equal(f.disk(), both);
+  assert.match(added.last, /entries: 1 more/);
+  assert.doesNotMatch(added.logs.join('\n'), /remark|daily line/);
+
+  // The same repo: origin takes one more entry while this session rewrites a slugless one.
+  git(f.sibling, 'pull', '-q', 'origin', 'master');
+  const tip = f.siblingWrites(build(['- 2026-01-03 newer remark', ...myLines, theirLine, shared]));
+  // Each edit clashes with origin's new top entry and rewrites a slugless one besides.
+  const mine = '- 2026-01-03 my newer remark';
+  for (const changed of [
+    both.replace(myLines[0], `${myLines[0]}, rewritten`),
+    build([mine, ...myLines, `${theirLine}, rewritten`, shared]),
+    build([mine, myLines[0], '  and another second line.', theirLine, shared]),
+  ]) {
+    f.write(changed);
+    const { r } = f.publish();
+    assert.equal(r.outcome, 'conflict', JSON.stringify(r));
+    assert.equal(git(f.bare, 'rev-parse', 'master'), tip, 'origin untouched');
+    assert.equal(f.disk(), changed, 'the disk is untouched');
+  }
+});
+
+const theirs = () => layout([entry('theirs')]);
+for (const [name, theirText, myText, options] of [
+  ['a modified entry', theirs(), layout([entry('mine')]).replace('body of old-one', 'changed')],
+  ['a deleted entry', theirs(), layout([entry('mine')]).replace(`${entry('old-one')}\n`, '')],
+  [
+    'a moved entry',
+    theirs(),
+    layout([entry('mine'), entry('old-two')]).replace(
+      `${entry('old-one')}\n${entry('old-two')}\n`,
+      `${entry('old-one')}\n`,
+    ),
+  ],
+  ['other text beside the entry', theirs(), layout([entry('mine'), '', 'A loose remark.', ''])],
+  [
+    'two texts for one slug',
+    layout([entry('same', 'their text')]),
+    layout([entry('same', 'my text')]),
+  ],
+  ['a second text for a slug the base has', theirs(), layout([entry('old-two', 'a newer text')])],
+  ['a renamed section', theirs().replace('## Entries', '## Open entries'), layout([entry('mine')])],
+  [
+    'a heading origin put at the same place',
+    layout(['### New group', entry('theirs')]),
+    layout([entry('mine')]),
+  ],
+  [
+    'an anchor origin now has twice',
+    theirs().replace('## Entries', '## Entries\n\n## Entries'),
+    layout([entry('mine')]),
+  ],
+  ['a file that is not listed', theirs(), layout([entry('mine')]), { listed: false }],
+]) {
+  test(`ledger: ${name} stays an ordinary conflict`, () => {
+    const f = ledgerFixture(layout(), options);
+    const tip = f.siblingWrites(theirText);
+    f.write(myText);
+    const { r, last } = f.publish();
+    assert.equal(r.code, 1, JSON.stringify(r));
+    assert.equal(r.outcome, 'conflict');
+    assert.deepEqual(r.paths, [LEDGER]);
+    assert.equal(git(f.bare, 'rev-parse', 'master'), tip, 'origin untouched');
+    assert.equal(f.disk(), myText, 'the disk is untouched');
+    assert.match(last, /NOT published/);
+    assert.match(last, /Do not write a whole copy of origin's file over the one on disk/);
+  });
+}
+
+test('ledger: the additions are placed again when origin moves during the recovery', () => {
+  const f = ledgerFixture();
+  f.siblingWrites(theirs());
+  f.write(layout([entry('mine')]));
+  let calls = 0;
+  let raced = false;
+  const _publish = (o) => {
+    calls++;
+    if (!o.mutate) return publishToMaster(o);
+    const mutate = (reader) => {
+      const next = o.mutate(reader);
+      if (!raced) {
+        raced = true;
+        f.siblingWrites(layout([entry('later'), entry('theirs')]));
+      }
+      return next;
+    };
+    return publishToMaster({ ...o, mutate });
+  };
+  const { r } = f.publish({ _publish });
+  assert.equal(r.outcome, 'published', JSON.stringify(r));
+  assert.equal(calls, 2, 'the ordinary merge ran first');
+  assert.equal(f.origin(), layout([entry('mine'), entry('later'), entry('theirs')]));
+});
+
+test('ledger: a clash that appears during the recovery is a conflict and pushes nothing', () => {
+  const f = ledgerFixture();
+  f.siblingWrites(theirs());
+  f.write(layout([entry('mine')]));
+  let tip;
+  const _publish = (o) => {
+    if (o.mutate) tip = f.siblingWrites(layout([entry('mine', 'their text')]));
+    return publishToMaster(o);
+  };
+  const { r } = f.publish({ _publish });
+  assert.equal(r.outcome, 'conflict', JSON.stringify(r));
+  assert.deepEqual(r.paths, [LEDGER]);
+  assert.equal(git(f.bare, 'rev-parse', 'master'), tip);
+});
+
+test('ledger: an edit made after the read survives the recovery and is named', () => {
+  const f = ledgerFixture();
+  f.siblingWrites(theirs());
+  f.write(layout([entry('mine')]));
+  const later = layout([entry('another-session'), entry('mine')]);
+  const _publish = (o) => {
+    f.write(later);
+    return publishToMaster(o);
+  };
+  const { r, last } = f.publish({ _publish });
+  assert.equal(r.outcome, 'published', JSON.stringify(r));
+  assert.equal(f.disk(), later);
+  assert.deepEqual(r.wroteBack, []);
+  assert.deepEqual(r.changedSinceRead, [LEDGER]);
+  assert.match(last, /changed on disk after it was read/);
+});
+
+// ── the last line says what happened to the edit ──────────────────────────────────────────────
+
+test('outcome: a displaced edit is not called published; the line names what the file held', () => {
+  const f = ledgerFixture();
+  // Session A wrote its entry; session B then wrote its own whole file over it and published.
+  f.write(layout([entry('session-a')]));
+  f.siblingWrites(layout([entry('session-b', 'PRIVATE WORDS')]));
+  f.write(layout([entry('session-b', 'PRIVATE WORDS')]));
+  const { r, logs, last } = f.publish();
+  assert.equal(r.code, 0);
+  assert.equal(r.outcome, 'nothing-to-publish');
+  assert.equal(r.noopReason, 'already-present');
+  assert.deepEqual(r.captured, { added: 1, removed: 0 });
+  assert.match(last, /nothing to publish.*already carries.*\+1 -0 lines.*added session-b/);
+  assert.match(last, /Check that your own/);
+  assert.doesNotMatch(logs.join('\n'), /session-a|PRIVATE WORDS/);
+});
+
+test('outcome: a file with no edit in it says so', () => {
+  const f = ledgerFixture();
+  const { r, last } = f.publish();
+  assert.equal(r.code, 0);
+  assert.equal(r.noopReason, 'unchanged');
+  assert.match(last, /nothing to publish.*held no edit when it was read/);
+});
+
+test('outcome: a removal made on a newer copy is unclear without its base', () => {
+  const f = ledgerFixture();
+  const newer = f.siblingWrites(theirs());
+  const head = git(f.main, 'rev-parse', 'HEAD');
+  f.write(layout()); // origin's newer text with `theirs` removed: the same bytes as HEAD
+  const { r, last } = f.publish();
+  assert.equal(r.code, 0);
+  assert.equal(r.outcome, 'nothing-to-publish');
+  assert.equal(r.noopReason, 'ambiguous-base');
+  assert.ok(last.includes(head.slice(0, 9)), last);
+  assert.ok(last.includes(`--base ${newer}`), last);
+  assert.equal(f.origin(), theirs());
+});
+
+test('outcome: a removal made on a newer copy publishes with its base', () => {
+  const f = ledgerFixture();
+  const base = f.siblingWrites(theirs());
+  git(f.main, 'fetch', '-q', 'origin');
+  f.write(layout());
+  const { r, last } = f.publish({ base });
+  assert.equal(r.outcome, 'published', JSON.stringify(r));
+  assert.equal(f.origin(), layout());
+  assert.deepEqual(r.captured, { added: 0, removed: 1 });
+  assert.deepEqual(r.published, { added: 0, removed: 1 });
+  assert.match(last, /\+0 -1 lines.*removed theirs/);
+});
+
+test('outcome: a merge that adds nothing to a newer origin is unclear, not a success', () => {
+  const f = ledgerFixture();
+  f.siblingWrites(layout([entry('mine')]).replace(entry('old-two'), entry('old-two', 'closed')));
+  f.write(layout([entry('mine')]));
+  const { r } = f.publish();
+  assert.equal(r.outcome, 'nothing-to-publish', JSON.stringify(r));
+  assert.equal(r.noopReason, 'ambiguous-base');
+});
+
+test('outcome: an explicit base must be a commit id origin/master contains', () => {
+  const f = ledgerFixture();
+  f.write(layout([entry('mine')]));
+  const tip = git(f.bare, 'rev-parse', 'master');
+  const stray = git(f.main, 'commit-tree', 'HEAD^{tree}', '-m', 'never pushed');
+  for (const base of ['', 'origin/master', 'HEAD', 'abc', '0'.repeat(40), stray]) {
+    const { r } = f.publish({ base });
+    assert.equal(r.code, 2, base);
+    assert.equal(r.outcome, 'refused-usage', base);
+  }
+  assert.equal(git(f.bare, 'rev-parse', 'master'), tip);
+});
+
+test('outcome: a 4,370-line removal is counted exactly and names at most five entries', () => {
+  const many = Array.from({ length: 4370 }, (_, i) => entry(`gone-${i}`));
+  const f = ledgerFixture(layout(many));
+  f.write(layout());
+  const { r, logs, last } = f.publish();
+  assert.equal(r.outcome, 'published', JSON.stringify(r));
+  assert.deepEqual(r.captured, { added: 0, removed: 4370 });
+  assert.deepEqual(r.published, { added: 0, removed: 4370 });
+  assert.match(last, /\+0 -4370 lines/);
+  assert.match(last, /4365 more/);
+  assert.equal(logs.join('\n').match(/gone-\d+/g).length, 5);
+});
+
+test('outcome: the last line follows the mirror status and counts against the real parent', () => {
+  const f = pathFixture();
+  f.siblingEdit(RB, 'SIBLING-ONE\ntwo\nthree\nfour\nfive\n');
+  const parent = git(f.bare, 'rev-parse', 'master');
+  writeFileSync(join(f.main, RB), 'one\ntwo\nthree\nfour\nfive\nsix\n');
+  const logs = [];
+  const r = publishFixturePaths(f, [RB], { log: (m) => logs.push(m) });
+  assert.equal(r.outcome, 'published', JSON.stringify(r));
+  assert.deepEqual(r.published, { added: 1, removed: 0 });
+  assert.match(logs.at(-2), /MAIN fast-forwarded/);
+  assert.ok(logs.at(-1).includes(`published ${RB} as ${r.sha.slice(0, 9)}`), logs.at(-1));
+  assert.ok(logs.at(-1).includes(parent.slice(0, 9)), logs.at(-1));
+});
+
+test('the CLI exits 3 for a completed no-op and keeps 1 and 2 for a conflict and a refusal', () => {
+  const f = ledgerFixture();
+  const cli = fileURLToPath(new URL('../push-master.mjs', import.meta.url));
+  const run = (...extra) =>
+    spawnSync(process.execPath, [cli, LEDGER, '-m', 'docs: cli', ...extra], {
+      cwd: f.main,
+      encoding: 'utf8',
+      env: { ...process.env, HUSKY: '' },
+    });
+  const noop = run();
+  assert.equal(noop.status, 3, noop.stderr);
+  assert.match(noop.stderr.trim().split('\n').at(-1), /nothing to publish/);
+  assert.equal(run('--base', 'nope').status, 2);
+  f.siblingWrites(layout([entry('same', 'theirs')]));
+  f.write(layout([entry('same', 'mine')]));
+  const conflict = run();
+  assert.equal(conflict.status, 1, conflict.stderr);
+  assert.match(conflict.stderr.trim().split('\n').at(-1), /NOT published/);
+});
+
+test('parsePushMasterArgs reads an explicit base', () => {
+  const want = { paths: ['a.md'], message: 'm', base: 'abc1234' };
+  assert.deepEqual(parsePushMasterArgs(['a.md', '-m', 'm', '--base', 'abc1234']), want);
+  assert.deepEqual(parsePushMasterArgs(['a.md', '-m', 'm', '--base=abc1234']), want);
+  assert.equal(parsePushMasterArgs(['a.md', '-m', 'm', '--base']).base, '');
+});

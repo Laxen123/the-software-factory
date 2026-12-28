@@ -8,7 +8,7 @@ Take the per-plan lock before reading a body or dispatching, including when doin
 
 - Exit 0: check only the IDs in `taken` or `reacquired`. Report `heldByOthers` and the count of `deferred` left for the next pass.
 - Exit 2: correct the per-plan command shape the tool prints.
-- Exit 3: check nothing. A non-empty `deferred` means the run already holds a full set (spec-pass step 5). Report the deferred count or holders when present.
+- Exit 3: check nothing. Report the deferred count or holders when present. A `--pending` answer also gives `holds`, the run's live plan locks without upkeep. With a non-empty `deferred` and `holds` 0, other passes took every pick, although the command already picked again up to its round limit: run the same command once more, and only once, then report the picks as lost. A `holds` above 0 does not by itself mean a full set. With `--plans`, a non-empty `deferred` and an empty `heldByOthers` mean the run already holds a full set (spec-pass step 5).
 - Exit 4: report that locking is unavailable and proceed unlocked where allowed. A plan in `taken`, `reacquired` or `rollbackFailed` still uses `Lock: run=<run>`. Leave plans in `lost` or `heldByOthers` to their holders and report them. Use `Lock: unlocked` only for plans absent from all outcome lists, including `deferred` and `drafts`.
 
 Re-run acquire with the same run if its answer was hidden or lost. It is idempotent. Never wait for another pass or assume an unseen result means a sibling holds the lock. Read the other pass's verdict from `origin/master` when it appears and re-challenge only on concrete grounds such as a wrong file, shipped task or weakened decision.

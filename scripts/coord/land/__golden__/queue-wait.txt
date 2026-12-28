@@ -6,7 +6,7 @@ DRY node scripts/landing-queue.mjs enqueue demo-slug --lane free --host <host> -
 HANDOFF:QUEUE_WAIT
 {
   "code": "QUEUE_WAIT",
-  "reason": "queued at position 3/5 behind head undefined — ETA ~16 min. The queue slot is RETAINED (enqueue is idempotent; re-invoking keeps the position). CANONICAL WAIT: launch `node scripts/landing-queue-watch.mjs demo-slug` via Bash run_in_background:true and END THE TURN — it polls at zero token cost, self-arms queue heartbeats near the head so a long wait stays demote-fresh (plan 2085), and exits the moment demo-slug reaches head, which re-invokes the session; then run a bare done-worktree demo-slug. Pair with a ~1200s ScheduleWakeup dead-man fallback. Alternatives: re-invoke done-worktree manually when nearer the head, or --wait to poll in-process every ~260 s (foreground TTY only). UNATTENDED sessions (cloud — no wake-on-event, plan 1902) use `--wait-chunk` instead. Re-invoke in THIS SAME TURN (unattended sessions must keep the turn alive — plan 1902; give the Bash call a 600000ms timeout, foreground): `node scripts/done-worktree.mjs demo-slug --wait-chunk` — each call blocks in-process up to ~480 s at zero model-token cost (plan 2170).",
+  "reason": "queued at position 3/5 behind head undefined — ETA ~16 min. The queue slot is RETAINED (enqueue is idempotent; re-invoking keeps the position). CANONICAL WAIT: launch `node scripts/landing-queue-watch.mjs demo-slug` via Bash run_in_background:true and END THE TURN — it polls at zero token cost, refreshes the queue heartbeat at every position so a long wait stays demote-fresh (plan 2085), and exits the moment demo-slug reaches head, which re-invokes the session; then run a bare done-worktree demo-slug. Pair with a ~1200s ScheduleWakeup dead-man fallback. Alternatives: re-invoke done-worktree manually when nearer the head, or --wait to poll in-process every ~260 s (foreground TTY only). UNATTENDED sessions (cloud — no wake-on-event, plan 1902) use `--wait-chunk` instead. Re-invoke in THIS SAME TURN (unattended sessions must keep the turn alive — plan 1902; give the Bash call a 600000ms timeout, foreground): `node scripts/done-worktree.mjs demo-slug --wait-chunk` — each call blocks in-process up to ~480 s at zero model-token cost (plan 2170).",
   "state": {
     "slug": "demo-slug",
     "branch": "worktree-demo-slug",
@@ -56,6 +56,7 @@ refs/heads/master
 --- coord files ---
 coord.config.json
 docs/superpowers/plans/archive/.gitkeep
+docs/superpowers/plans/drafts/.gitkeep
 docs/superpowers/plans/in-progress/.gitkeep
 docs/superpowers/plans/parked/.gitkeep
 docs/superpowers/plans/pending-approval/.gitkeep

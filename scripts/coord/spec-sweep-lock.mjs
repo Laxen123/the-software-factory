@@ -37,6 +37,9 @@
 // sandbox without the configured PAT, a permission denial) is CLI exit 4: the caller proceeds
 // UNLOCKED and says so in its summary. A missing lock must never wedge a pass.
 //
+// A LOST PICK (`acquire --pending`): when a rival takes part or all of the capped pick before the
+// push, the call picks again from the deferred plans, up to ACQUIRE_ROUNDS rounds in all.
+//
 // Usage (`node scripts/spec-sweep-lock.mjs …`; `--plans` takes digits, comma-separated, no
 // spaces, canonicalised once at parse, so 7, 007 and 0007 name one lock):
 //   acquire (--plans <id,…> | --pending) [--fold] [--upkeep] [--run <id>] [--ttl-minutes <n>] [--account <a>]
@@ -46,6 +49,7 @@
 //     --fold requires --plans and bypasses the cap for a fold.
 //     stdout { run, taken, reacquired, heldByOthers: [{ id, run, account, started }], upkeep? }
 //     Plan acquires also report `deferred`, the requested plans left waiting by the cap.
+//     --pending also reports `holds`, the run's live plan locks after the call (upkeep not counted).
 //     exit 0 = at least one subject taken or reacquired (upkeep counts); 3 = nothing taken;
 //     4 = locking unavailable (proceed unlocked); the call releases what it took itself and
 //         lists it in `rolledBack` (`rollbackFailed` when that release failed too). A plan in
@@ -495,31 +499,37 @@ export function acquireLocks(
     // for both. A win another run took over before the roll-back is `lost` (its release answered
     // notHolder; review 7009 e488c1): this run holds no lock on it. The answer always carries
     // `run`, `reacquired`, `rollbackFailed` and `lost`.
-    const rolledBack = [];
-    const rollbackFailed = [];
-    const lost = [];
-    if (taken.length) {
-      let rb;
-      try {
-        rb = releaseLocks(mainDir, { run, subjects: taken, host, gitImpl });
-      } catch {
-        rb = { released: [] };
-      }
-      const freed = new Set([...(rb.released ?? []), ...(rb.absent ?? [])]);
-      const others = new Set((rb.notHolder ?? []).map((h) => h.id));
-      for (const s of taken) {
-        (freed.has(s) ? rolledBack : others.has(s) ? lost : rollbackFailed).push(s);
-      }
-    }
-    result.taken = [];
-    result.tookOver = [];
-    if (result.upkeep?.taken && !result.upkeep.reacquired) result.upkeep = { taken: false };
-    result.rolledBack = rolledBack.sort(bySubject);
-    result.rollbackFailed = rollbackFailed.sort(bySubject);
-    result.lost = lost.sort(bySubject);
+    releaseOwnTakes(mainDir, result, taken, { run, host, gitImpl });
     Object.assign(result, { unavailable: true, stderr: unavailable });
   }
   return result;
+}
+
+// The exit-4 roll-back: release the takes of this call (`taken`, 'upkeep' included) and file each
+// under rolledBack, lost or rollbackFailed beside whatever `result` already lists there.
+function releaseOwnTakes(mainDir, result, taken, { run, host, gitImpl }) {
+  const rolledBack = [...(result.rolledBack ?? [])];
+  const rollbackFailed = [...(result.rollbackFailed ?? [])];
+  const lost = [...(result.lost ?? [])];
+  if (taken.length) {
+    let rb;
+    try {
+      rb = releaseLocks(mainDir, { run, subjects: taken, host, gitImpl });
+    } catch {
+      rb = { released: [] };
+    }
+    const freed = new Set([...(rb.released ?? []), ...(rb.absent ?? [])]);
+    const others = new Set((rb.notHolder ?? []).map((h) => h.id));
+    for (const s of taken) {
+      (freed.has(s) ? rolledBack : others.has(s) ? lost : rollbackFailed).push(s);
+    }
+  }
+  result.taken = [];
+  result.tookOver = [];
+  if (result.upkeep?.taken && !result.upkeep.reacquired) result.upkeep = { taken: false };
+  result.rolledBack = rolledBack.sort(bySubject);
+  result.rollbackFailed = rollbackFailed.sort(bySubject);
+  result.lost = lost.sort(bySubject);
 }
 
 // --- renew -----------------------------------------------------------------------
@@ -738,6 +748,94 @@ export function pickSpecPassSet(candidates, held) {
   return { take: ordered.slice(0, Math.max(0, SPEC_PASS_MIXED_CAP - held.length)) };
 }
 
+// The live plan locks, split into `run`'s own ids and the other runs' holders. Upkeep is no plan.
+function livePlanLocks(mainDir, { run, nowMs, gitImpl }) {
+  const own = new Set();
+  const others = new Map();
+  const { runs } = lockStatus(mainDir, { nowMs, gitImpl });
+  for (const [holderRun, locks] of Object.entries(runs)) {
+    for (const lock of locks) {
+      if (lock.stale || lock.id === SPEC_LOCK_UPKEEP) continue;
+      if (holderRun === run) own.add(lock.id);
+      else others.set(lock.id, holderBrief(lock.id, { ...lock, run: holderRun }));
+    }
+  }
+  return { own, others };
+}
+
+// The candidates that fit beside the run's live locks `own`, by the category cap.
+async function pickWithinCap(mainDir, candidates, own, snapshot) {
+  if (own.size + candidates.length <= SPEC_PASS_MIXED_CAP) return candidates;
+  // An unreadable store leaves categories unknown, so apply the mixed cap.
+  const { planCategoryOf } = await import('./build-index-lib.mjs');
+  const { loadCoordConfig } = await import('./coord-config.mjs');
+  const { allowlist } = loadCoordConfig(mainDir).planCategories;
+  const basenames = new Map(
+    (snapshot?.listPlans({ includeText: false }) ?? []).map((record) => [
+      canonicalPlanId(record.id),
+      record.basename,
+    ]),
+  );
+  const classify = (id) => {
+    const category = planCategoryOf(basenames.get(id));
+    return { id, category: allowlist.length && !allowlist.includes(category) ? null : category };
+  };
+  return pickSpecPassSet(candidates.map(classify), [...own].map(classify)).take;
+}
+
+// `--pending` only. When a rival took part or all of the pick between the pick and the push, pick
+// again from the plans the cap left waiting, ACQUIRE_ROUNDS rounds in all. Each round re-reads the
+// pending plans and the live locks. A failed read ends the refill and is thrown when the call
+// holds nothing. -> { result, deferred, own }: `result` as acquireLocks answers, over all rounds.
+async function refillLostPick(mainDir, state) {
+  const { picked, readPending, lockArgs, err } = state;
+  let { result, deferred, own } = state;
+  let held = new Set([...own, ...result.taken, ...result.reacquired]);
+  let lastPick = picked;
+  let lastLost = result.heldByOthers;
+  for (let round = 1; round < ACQUIRE_ROUNDS && !result.unavailable && deferred.length; round++) {
+    if (!lastLost.some((h) => lastPick.includes(h.id))) break;
+    let next;
+    try {
+      const { snapshot, requested } = await readPending();
+      const live = livePlanLocks(mainDir, lockArgs);
+      held = live.own;
+      const gone = deferred.filter((id) => live.others.has(id)).map((id) => live.others.get(id));
+      result = { ...result, heldByOthers: [...result.heldByOthers, ...gone] };
+      deferred = deferred.filter(
+        (id) => requested.includes(id) && !held.has(id) && !live.others.has(id),
+      );
+      lastPick = await pickWithinCap(mainDir, deferred, held, snapshot);
+      if (lastPick.length === 0) break;
+      next = acquireLocks(mainDir, { ...lockArgs, subjects: lastPick });
+    } catch (error) {
+      const holds = held.size + result.taken.length + result.reacquired.length;
+      if (holds === 0 && !result.upkeep?.taken) throw error;
+      err(`spec-sweep-lock: WARN stopped refilling the pick (${error.message}).`);
+      break;
+    }
+    lastLost = next.heldByOthers;
+    deferred = deferred.filter((id) => !lastPick.includes(id));
+    held = new Set([...held, ...next.taken, ...next.reacquired]);
+    const before = result;
+    const union = (a, b) => [...new Set([...a, ...b])].sort(bySubject);
+    result = {
+      ...before,
+      taken: union(before.taken, next.taken),
+      reacquired: union(before.reacquired, next.reacquired),
+      heldByOthers: [...before.heldByOthers, ...next.heldByOthers],
+      tookOver: [...before.tookOver, ...next.tookOver],
+    };
+    if (next.unavailable) {
+      const { rolledBack, rollbackFailed, lost, stderr } = next;
+      Object.assign(result, { rolledBack, rollbackFailed, lost, stderr, unavailable: true });
+      const upkeep = before.upkeep?.taken && !before.upkeep.reacquired ? [SPEC_LOCK_UPKEEP] : [];
+      releaseOwnTakes(mainDir, result, [...before.taken, ...upkeep], lockArgs);
+    }
+  }
+  return { result, deferred, own: held };
+}
+
 // plan 7009 S9: the pending-approval plans a spec pass is owed, from the plan store, imported
 // lazily. Owed = the board's spec-review gate answers non-null
 // (build-index-lib specReviewGateCode: 'stub' or 'provenance'; plan 7009 review round 3).
@@ -825,14 +923,15 @@ async function runCli(argv, opts) {
       const read = opts.readPlanSnapshot ?? (await import('./plan-store-ref.mjs')).readPlanSnapshot;
       return read(mainDir);
     };
+    const readPending = async () => {
+      const current = await readSnapshot();
+      const stubs = await listPendingStubs(mainDir, { readSnapshot: () => current });
+      const ids = stubs.map((x) => canonicalPlanId(x)).filter((x) => x && x !== '0');
+      return { snapshot: current, requested: [...new Set(ids)] };
+    };
     let snapshot;
     let requested = plans ?? [];
-    if (flags.pending) {
-      snapshot = await readSnapshot();
-      const stubs = await listPendingStubs(mainDir, { readSnapshot: () => snapshot });
-      const ids = stubs.map((x) => canonicalPlanId(x)).filter((x) => x && x !== '0');
-      requested = [...new Set(ids)];
-    }
+    if (flags.pending) ({ snapshot, requested } = await readPending());
 
     const drafts = [];
     if (plans) {
@@ -863,62 +962,40 @@ async function runCli(argv, opts) {
     const heldByOthers = new Map();
     const planAcquire = Boolean(flags.pending || plans);
     let deferred = [];
+    let own = new Set();
+    let picked = [];
     if (planAcquire && !flags.fold) {
       const wanted = new Set(requested);
-      const held = new Set();
-      const { runs } = lockStatus(mainDir, { nowMs, gitImpl });
-      for (const [holderRun, locks] of Object.entries(runs)) {
-        for (const lock of locks) {
-          if (lock.stale || lock.id === SPEC_LOCK_UPKEEP) continue;
-          if (holderRun === run) held.add(lock.id);
-          else if (wanted.has(lock.id)) {
-            heldByOthers.set(lock.id, holderBrief(lock.id, { ...lock, run: holderRun }));
-          }
-        }
-      }
+      const live = livePlanLocks(mainDir, { run, nowMs, gitImpl });
+      own = live.own;
+      for (const [id, brief] of live.others) if (wanted.has(id)) heldByOthers.set(id, brief);
 
-      const candidates = requested.filter((id) => !held.has(id) && !heldByOthers.has(id));
-      let take = candidates;
-      if (held.size + candidates.length > SPEC_PASS_MIXED_CAP) {
-        // An unreadable store leaves categories unknown, so apply the mixed cap.
-        const { planCategoryOf } = await import('./build-index-lib.mjs');
-        const { loadCoordConfig } = await import('./coord-config.mjs');
-        const { allowlist } = loadCoordConfig(mainDir).planCategories;
-        const basenames = new Map(
-          (snapshot?.listPlans({ includeText: false }) ?? []).map((record) => [
-            canonicalPlanId(record.id),
-            record.basename,
-          ]),
-        );
-        const classify = (id) => {
-          const category = planCategoryOf(basenames.get(id));
-          return {
-            id,
-            category: allowlist.length && !allowlist.includes(category) ? null : category,
-          };
-        };
-        ({ take } = pickSpecPassSet(candidates.map(classify), [...held].map(classify)));
-      }
-      const picked = new Set(take);
-      deferred = candidates.filter((id) => !picked.has(id)).sort(bySubject);
+      const candidates = requested.filter((id) => !own.has(id) && !heldByOthers.has(id));
+      const take = await pickWithinCap(mainDir, candidates, own, snapshot);
+      picked = take;
+      deferred = candidates.filter((id) => !take.includes(id)).sort(bySubject);
       if (deferred.length && take.length === 0) {
-        err(`spec-sweep-lock: run ${run} holds ${held.size} plans; ${deferred.length} deferred`);
+        err(`spec-sweep-lock: run ${run} holds ${own.size} plans; ${deferred.length} deferred`);
       }
-      subjects = [...take, ...requested.filter((id) => held.has(id))];
+      subjects = [...take, ...requested.filter((id) => own.has(id))];
       if (flags.upkeep) subjects.push(SPEC_LOCK_UPKEEP);
     }
     if (requested.length === 0 && !flags.upkeep) {
       err('spec-sweep-lock: nothing to acquire (no pending-approval stub)');
     }
-    const r = acquireLocks(mainDir, {
-      subjects,
+    const lockArgs = {
       run,
       account: flags.account || env.COORD_ACCOUNT || hostname(),
       ttlMinutes: ttlMinutes ?? DEFAULT_TTL_MINUTES,
       nowMs,
-      wholePrefix: false,
+      host: hostname(),
       gitImpl,
-    });
+    };
+    let r = acquireLocks(mainDir, { ...lockArgs, subjects });
+    if (flags.pending) {
+      const state = { result: r, picked, deferred, own, readPending, lockArgs, err };
+      ({ result: r, deferred, own } = await refillLostPick(mainDir, state));
+    }
     const { stderr, unavailable, tookOver, ...shown } = r;
     if (tookOver.length) {
       err(`spec-sweep-lock: took over stale lock(s) ${tookOver.map((x) => x.id).join(',')}`);
@@ -927,6 +1004,11 @@ async function runCli(argv, opts) {
     shown.heldByOthers = [...heldByOthers.values()].sort((a, b) => bySubject(a.id, b.id));
     if (plans) shown.drafts = drafts;
     if (planAcquire) shown.deferred = deferred;
+    if (flags.pending) {
+      const dropped = new Set([...(r.rolledBack ?? []), ...(r.lost ?? []), SPEC_LOCK_UPKEEP]);
+      const live = [...own, ...r.taken, ...r.reacquired, ...(r.rollbackFailed ?? [])];
+      shown.holds = new Set(live.filter((id) => !dropped.has(id))).size;
+    }
     for (const h of shown.heldByOthers) {
       err(
         `spec-sweep-lock: plan ${h.id} is held by run ${h.run} (${h.account}, since ${h.started})`,

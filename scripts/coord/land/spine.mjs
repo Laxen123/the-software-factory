@@ -53,7 +53,14 @@ import { phaseLaneMerge, landPlanIdForSlug } from './lane-merge.mjs';
 import { runContextExtras, runStepRegistry } from './registry.mjs';
 import { armLandDeadline, isLandTimeout } from './deadline.mjs';
 import { isSeamExit } from './seam-exit.mjs';
-import { resolveBatchLandingRow, recoverBatchStateFromPriorSidecar } from './close-out.mjs';
+import { CLOSE_OUT_PHASE } from './close-out-io.mjs';
+import {
+  haltArchiveUnresolved,
+  missingPlanToFile,
+  resolveBatchLandingRow,
+  recoverBatchStateFromPriorSidecar,
+} from './close-out.mjs';
+import { treeReaderAt } from '../coord-git.mjs';
 
 // plan 4066 task 2a: the member-level container-read manifest for this module — every
 // `D.<group>.<member>` / `landDeps().<group>.<member>` read this file makes, grouped and sorted.
@@ -66,6 +73,7 @@ export const CONTAINER_READS = Object.freeze({
     'FREE_LANE',
     'SEAM',
     'SPINE_REEXEC_ENV',
+    'afterMergeFailureNote',
     'ambiguousDetachedWorktreeMessage',
     'buildPlanIdIndex',
     'crashResultMergeSha',
@@ -554,6 +562,7 @@ export async function runGuardedPhases(D, ctx, { deadline, phases }) {
         code: e && e.closeOutUnverified ? 'CLOSEOUT_UNVERIFIED' : 'CRASH',
         exitCode: 1,
       });
+      if (state.mergeSha) process.stderr.write(D.L.afterMergeFailureNote(state));
       throw e;
     }
   } finally {
@@ -721,7 +730,7 @@ export function mergeTestFetchFailedReason(branch, slug, err) {
 // waits in the queue for a merge that cannot happen. Returns the master tip the test ran against.
 // DRY: DW_FAKE_MERGE_TEST=conflict (+ DW_FAKE_MERGE_TEST_FILES, comma-separated) fakes a conflict;
 // anything else prints the clean verdict. Honoured ONLY under --dry-run.
-export function preQueueMergeTest(state, MAIN, branch, slug) {
+export function preQueueMergeTest(state, MAIN, branch, slug, opts = {}) {
   const D = landDeps();
   const { masterTip, branchSha } = state.snapshot;
   D.spine.stepLog(state, 'merge test: merging the pushed tip onto origin/master');
@@ -754,7 +763,43 @@ export function preQueueMergeTest(state, MAIN, branch, slug) {
     `done-worktree: merge test clean — ${branch} merges onto origin/master` +
       `${verdict.masterTip ? ` ${String(verdict.masterTip).slice(0, 9)}` : ''} with no conflict.\n`,
   );
+  preQueuePlanCheck(state, MAIN, slug, opts);
   return verdict.masterTip || null;
+}
+
+// The sealing pass at the queue head halts ARCHIVE_UNRESOLVED when the plan it must file exists
+// nowhere. This asks the same question of the same listing before the land takes a queue slot, so
+// nobody waits in line for that halt. Only a certain answer halts here: a read that fails or comes
+// back empty decides nothing, and the check at the head still stands. Paths the plan store does not
+// own (all of them when there is no store) come from the merged tree, so either side of the merge
+// counts. --dry-run has no plans.
+function preQueuePlanCheck(state, MAIN, slug, { readSnapshot = readPlanSnapshot } = {}) {
+  const D = landDeps();
+  if (D.env.DRY) return;
+  let missing;
+  try {
+    const store = readSnapshot(MAIN);
+    const plansIn = (reader) => reader.list('docs/superpowers/plans', { recursive: true });
+    const merged = [state.snapshot.masterTip, state.snapshot.branchSha].flatMap((sha) => {
+      if (!sha) throw new Error('no pinned tip to read');
+      return plansIn(treeReaderAt(MAIN, sha));
+    });
+    const listed =
+      store.source === 'plans'
+        ? [...plansIn(store.reader), ...merged.filter((p) => !store.ownsPath(p))]
+        : merged;
+    if (!listed.length) return;
+    missing = missingPlanToFile(listed.join('\n'), state);
+  } catch {
+    return;
+  }
+  if (!missing) return;
+  try {
+    D.spawn.node('landing-queue.mjs', 'dequeue', slug);
+  } catch {
+    /* best-effort — no slot to release is the normal case */
+  }
+  haltArchiveUnresolved(MAIN, state, missing, CLOSE_OUT_PHASE.CANDIDATE);
 }
 
 // plan 5741 task 2 (S6): the plans whose claim this land releases after the merge — the batch

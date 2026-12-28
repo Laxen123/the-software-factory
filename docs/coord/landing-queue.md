@@ -108,9 +108,10 @@ waits on work that was not ready when it took the slot. Queue position is not re
   restarts from the top.
 - **No test runs at the head, or anywhere in the land.** The head visit is a merge and a push; the
   branch's tests ran once, at its author's push (`land-spine.md`).
-- **A long quiet wait does not go stale.** The watcher refreshes the heartbeat at every queue
-  position, not only near the head, so an item that waited a long time at a deep position is not
-  demoted just as it arrives.
+- **A long quiet wait does not go stale.** The watcher, `--wait` and `--wait-chunk` all refresh the
+  heartbeat at every queue position, not only near the head, so an item that waited a long time at a
+  deep position is not demoted just as it arrives. The stamp says the session is alive; it never
+  counts as progress.
 - **For a batch slot, "done" means the whole batch is done** — every riding member green under the
   one review, any derailed member already dropped from the batch — never a batch with a member still
   running.

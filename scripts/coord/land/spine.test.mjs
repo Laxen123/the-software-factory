@@ -17,12 +17,20 @@
 //   5. the land timeout is ONE number, 1800, everywhere it is spelled.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripJsCommentsAndStrings } from '../write-lint-common.mjs';
-import { SEAM } from '../done-worktree-lib.mjs';
+import * as L from '../done-worktree-lib.mjs';
+import * as boardLib from '../board-lib.mjs';
+import * as batchPaths from '../batch-paths.mjs';
+import * as blockedByLib from '../blocked-by-lib.mjs';
+import * as buildIndexLib from '../build-index-lib.mjs';
+import { importPlanStore } from '../plan-store-ref.mjs';
+import { makeCloseOutVerifyRepo } from '../../test-helpers/done-worktree-fixtures.mjs';
+import { archiveBatchMembers, closeOut, sealCloseOutMergeTree } from './close-out.mjs';
+import { SeamExit, isSeamExit } from './seam-exit.mjs';
 import { DEFAULTS, loadCoordConfig } from '../coord-config.mjs';
 import { LAND_TIMEOUT_CEILING_MS } from '../heavy-work.mjs';
 import { judgeLandRefusals } from '../cloud-land-lib.mjs';
@@ -38,6 +46,7 @@ import {
   settleMainBeforeReexec,
 } from './spine.mjs';
 
+const { SEAM, EXIT, seamShortReason } = L;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPTS = resolve(HERE, '../..');
 const REPO = resolve(SCRIPTS, '..');
@@ -283,6 +292,8 @@ const h = {
   gitMain: () => '',
   settle: () => ({}),
   mergeTest: () => ({ clean: true }),
+  node: () => '',
+  emitSeam: () => assert.fail('unexpected halt'),
 };
 {
   const groups = Object.fromEntries(LAND_DEPS_GROUPS.map((name) => [name, {}]));
@@ -291,9 +302,19 @@ const h = {
       return h.dry;
     },
   };
-  groups.L = { planIdInTree, SPINE_REEXEC_ENV: 'DW_SPINE_REEXEC_TEST_6939' };
-  groups.spine = { recoverMergeTree, stepLog: () => {} };
-  groups.spawn = { gitMain: (...a) => h.gitMain(...a) };
+  groups.L = { ...L, planIdInTree, SPINE_REEXEC_ENV: 'DW_SPINE_REEXEC_TEST_6939' };
+  Object.assign(groups, { boardLib, batchPaths, blockedByLib, buildIndexLib });
+  groups.dry = { mergeTestVerdict: () => ({ clean: true }) };
+  groups.spine = {
+    recoverMergeTree,
+    stepLog: () => {},
+    emitSeam: (...a) => h.emitSeam(...a),
+    resolvePlanRelForSlug: (ls, slug, opts) => {
+      const id = (slug.match(/^(\d{3,})-(?![0-9])/) || [])[1];
+      return id ? L.resolvePlanRelById(ls, id, opts) : L.resolvePlanRel(ls, `${slug}.md`, opts);
+    },
+  };
+  groups.spawn = { gitMain: (...a) => h.gitMain(...a), node: (...a) => h.node(...a) };
   groups.landLib = { mergeTestOntoMaster: (...a) => h.mergeTest(...a) };
   groups.coordGit = { settleMainMirror: (...a) => h.settle(...a) };
   bindLandDeps(groups);
@@ -500,4 +521,212 @@ test('plan 8300: a batch with no manifest has no member to warn about', () => {
     batchMemberAdvisories({ members: undefined, readPlanText: never, advise: never }),
     [],
   );
+});
+
+// ── ARCHIVE_UNRESOLVED: before the queue, while the merge is sealed, after it is delivered ─────
+// Real git over a temporary origin with a real plan store; only the seam and the queue tool are fakes.
+const LIVE = '1508-test-plan';
+const GONE = '9999-Coord-gone';
+const PLANS = 'docs/superpowers/plans';
+
+// Plans on every side of the question: live, parked, archived, and one legacy date-named file.
+function filingRepo({ store = true } = {}) {
+  const f = makeCloseOutVerifyRepo();
+  const git = (...args) =>
+    execFileSync('git', ['-C', f.main, ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+  for (const rel of [
+    'waiting-operator/1509-Coord-parked.md',
+    'archive/1510-Infra-Filed.md',
+    'archive/2026-05-17-old-style.md',
+  ]) {
+    mkdirSync(dirname(join(f.main, PLANS, rel)), { recursive: true });
+    writeFileSync(join(f.main, PLANS, rel), '---\nsummary: x\n---\n**Status:** x\n# x\n');
+  }
+  git('add', '-A');
+  git('commit', '-qm', 'plans');
+  git('push', '-q', 'origin', 'master');
+  const head = git('rev-parse', 'HEAD');
+  if (store) importPlanStore(f.main, { ready: true, codeLandSha: head, owner: 'fixture' });
+  return { ...f, git, head };
+}
+
+// Runs `fn` with a recording seam and queue tool; returns the halt (or null) and the queue calls.
+function recordHalt(fn) {
+  const nodeCalls = [];
+  let halt = null;
+  const realWrite = process.stdout.write;
+  h.node = (...args) => void nodeCalls.push(args.join(' '));
+  h.emitSeam = (code, reason, state) => {
+    halt = { code, exit: EXIT[code], reason, state: structuredClone(state) };
+    halt.banner = seamShortReason(code, state);
+    throw new SeamExit(code, EXIT[code]);
+  };
+  process.stdout.write = () => true;
+  try {
+    fn();
+  } catch (e) {
+    if (!isSeamExit(e)) throw e;
+  } finally {
+    process.stdout.write = realWrite;
+    h.node = () => '';
+    h.emitSeam = () => assert.fail('unexpected halt');
+  }
+  return { halt, nodeCalls };
+}
+
+const landState = (slug, repo, { pins, ...extra } = {}) =>
+  Object.defineProperty(
+    { slug, date: '2026-12-28', promoted: [], newPlans: [], mergeSha: null, batch: null, ...extra },
+    'snapshot',
+    { value: pins ?? { branchSha: repo.head, masterTip: repo.head } },
+  );
+const batchOf = (...members) => ({ manifest: { slug: 'batch-x', members } });
+
+function preQueue(slug, repo, { batch = null, pins, ...opts } = {}) {
+  h.mergeTest = () => ({ clean: true, masterTip: repo.head });
+  const state = landState(slug, repo, { batch, pins });
+  return recordHalt(() => preQueueMergeTest(state, repo.main, `worktree-${slug}`, slug, opts));
+}
+
+test('plan 9127 A10: a plan or batch member that exists nowhere halts 24 at the pre-queue merge check, slot released', () => {
+  const repo = filingRepo();
+  try {
+    for (const [slug, batch, named] of [
+      [GONE, null, /plan file for id 9999 /],
+      ['2026-05-18-never-was', null, /plan file for slug 2026-05-18-never-was /],
+      ['batch-x', batchOf('1508', '9999'), /^batch batch-x: .*member id 9999 /],
+    ]) {
+      const { halt, nodeCalls } = preQueue(slug, repo, { batch });
+      assert.equal(halt?.code, 'ARCHIVE_UNRESOLVED', slug);
+      assert.equal(halt.exit, 24);
+      assert.match(halt.reason, named);
+      assert.match(halt.reason, /Nothing was pushed/);
+      assert.doesNotMatch(halt.reason, /already landed|is on origin\/master/);
+      assert.ok(halt.reason.includes(`\`node scripts/done-worktree.mjs ${slug}\``));
+      assert.equal(halt.state.mergeSha, null);
+      assert.match(halt.banner, /nothing was pushed/);
+      assert.deepEqual(nodeCalls, [`landing-queue.mjs dequeue ${slug}`], 'released, not enqueued');
+    }
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('plan 9127 A10: a resolvable plan and every uncertain read pass the pre-queue check', () => {
+  const repo = filingRepo();
+  const passes = (label, slug, opts) => {
+    const { halt, nodeCalls } = preQueue(slug, repo, opts);
+    assert.equal(halt, null, `${label}: ${halt?.reason}`);
+    assert.deepEqual(nodeCalls, [], label);
+  };
+  try {
+    passes('live', LIVE);
+    passes('parked', '1509-Coord-parked');
+    passes('archived, other letter case', '1510-infra-filed');
+    passes('legacy date name', '2026-05-17-old-style');
+    passes('batch: live, parked and archived', 'batch-x', { batch: batchOf('1508', 1509, '1510') });
+    passes('batch with no member list', 'batch-x', { batch: { manifest: null } });
+    passes('store unreadable', GONE, {
+      readSnapshot: () => {
+        throw new Error('plans ref fetch failed');
+      },
+    });
+    passes('empty listing', GONE, {
+      readSnapshot: () => ({ source: 'plans', reader: { list: () => [] }, ownsPath: () => true }),
+    });
+    h.dry = true;
+    passes('--dry-run', GONE);
+  } finally {
+    h.dry = false;
+    repo.cleanup();
+  }
+});
+
+test('plan 9127 A10: without a plan store, a plan that only the branch carries passes; a tip that is not pinned decides nothing', () => {
+  const repo = filingRepo({ store: false });
+  try {
+    writeFileSync(join(repo.main, PLANS, 'in-progress', `${GONE}.md`), '# x\n');
+    repo.git('add', '-A');
+    repo.git('commit', '-qm', 'the branch adds its own plan');
+    const pins = { masterTip: repo.head, branchSha: repo.git('rev-parse', 'HEAD') };
+    assert.equal(preQueue(GONE, repo, { pins }).halt, null);
+    assert.equal(preQueue(GONE, repo, { pins: { masterTip: repo.head } }).halt, null);
+    assert.equal(preQueue(GONE, repo).halt?.code, 'ARCHIVE_UNRESOLVED');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('plan 9127 A10: a candidate halt reports no push and records no merge sha, single and batch, with and without a store', () => {
+  for (const store of [true, false]) {
+    const repo = filingRepo({ store });
+    try {
+      for (const [slug, batch] of [
+        [GONE, null],
+        ['batch-x', batchOf('9999')],
+      ]) {
+        const state = landState(slug, repo, { batch });
+        const tree = repo.git('rev-parse', 'HEAD^{tree}');
+        const { halt } = recordHalt(() =>
+          sealCloseOutMergeTree({ MAIN: repo.main, tree, base: repo.head, head: repo.head }, state),
+        );
+        assert.equal(halt?.code, 'ARCHIVE_UNRESOLVED');
+        assert.match(halt.reason, /Nothing was pushed/);
+        assert.equal(halt.state.mergeSha, null, 'the provisional sha is never reported as a merge');
+        assert.equal(state.mergeSha, null);
+        assert.notEqual(state.closeOutSealed, true);
+        assert.equal(repo.git('ls-remote', 'origin', 'master').split('\t')[0], repo.head);
+      }
+    } finally {
+      repo.cleanup();
+    }
+  }
+});
+
+test('plan 9127 A10: after a verified merge the halt says merged, filing unfinished, and names both', () => {
+  const repo = filingRepo();
+  try {
+    for (const [slug, batch] of [
+      [GONE, null],
+      ['batch-x', batchOf('1510', '9999')],
+    ]) {
+      const state = landState(slug, repo, { batch, mergeSha: repo.head, closeOutSealed: true });
+      const { halt } = recordHalt(() => closeOut(repo.main, state, []));
+      assert.equal(halt?.code, 'ARCHIVE_UNRESOLVED');
+      assert.ok(halt.reason.includes(`The merge is on origin/master (${repo.head.slice(0, 12)})`));
+      assert.match(halt.reason, /only the filing of the plan is unfinished/);
+      assert.doesNotMatch(halt.reason, /Nothing was pushed/);
+      assert.equal(/--finish-close-out/.test(halt.reason), !batch, 'that mode refuses a batch');
+      assert.equal(halt.state.mergeSha, repo.head);
+      assert.match(halt.banner, /merged, only the filing is left/);
+      assert.notEqual(state.closedOut, true);
+    }
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('plan 9127 A10: a recovery pass claims a merge only when origin/master holds it', () => {
+  const repo = filingRepo({ store: false });
+  try {
+    const unpushed = repo.git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'never pushed');
+    for (const [mergeSha, said] of [
+      [repo.head, /The merge is on origin\/master/],
+      [unpushed, /could not be confirmed that origin\/master holds the merge/],
+      [null, /could not be confirmed that origin\/master holds the merge/],
+    ]) {
+      const state = landState('batch-x', repo, { batch: batchOf('9999'), mergeSha });
+      const { halt } = recordHalt(() => archiveBatchMembers(repo.main, state, ''));
+      assert.match(halt.reason, said);
+      assert.doesNotMatch(halt.reason, /Nothing was pushed/);
+    }
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('plan 9127 A10: a merged batch whose claims are released goes to its filing without the pre-queue check', () => {
+  const { status, out } = dryLand('batch-9127-released', { DW_FAKE_ALREADY_LANDED: '1' });
+  assert.equal(status, 0, out);
+  assert.doesNotMatch(out, /merge test clean|ARCHIVE_UNRESOLVED|landing-queue\.mjs enqueue/);
 });

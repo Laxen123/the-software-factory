@@ -226,6 +226,9 @@ export const DEFAULT_EXTERNAL_TREE_PREFIXES = Object.freeze([]);
 // and the clean guard admit them). Project vocabulary stays out of the coord layer (Rule 3): the
 // CALLER loads this and passes it to classifyAllowlist/splitByClass. Default EMPTY.
 export const DEFAULT_MAIN_CHECKOUT_CONFIG_PATHS = Object.freeze([]);
+// appendOnlyLedgers[]: exact repo-relative Markdown FILES whose new entries push-master may place on
+// origin's newer version when the ordinary merge clashes. Default EMPTY: no file gets that recovery.
+export const DEFAULT_APPEND_ONLY_LEDGERS = Object.freeze([]);
 export const DEFAULT_DATA_DEPENDENCY_MAP = Object.freeze({});
 
 // gitPatEnvVar / codexAuthEnvVar (plan 3958): the env var NAMES two coord tools read a secret
@@ -501,6 +504,7 @@ export const DEFAULTS = {
   derivedGlobalFiles: [],
   jobOutputPrefixes: DEFAULT_JOB_OUTPUT_PREFIXES,
   mainCheckoutConfigPaths: DEFAULT_MAIN_CHECKOUT_CONFIG_PATHS,
+  appendOnlyLedgers: DEFAULT_APPEND_ONLY_LEDGERS,
   externalTreePrefixes: DEFAULT_EXTERNAL_TREE_PREFIXES,
   dataDependencyMap: DEFAULT_DATA_DEPENDENCY_MAP,
   cloudRepos: DEFAULT_CLOUD_REPOS,
@@ -1620,6 +1624,7 @@ export function normalizeConfig(raw) {
   const jobOutputPrefixes = normList('jobOutputPrefixes', false);
   const externalTreePrefixes = normList('externalTreePrefixes', false);
   const mainCheckoutConfigPaths = normList('mainCheckoutConfigPaths', false);
+  const appendOnlyLedgers = normList('appendOnlyLedgers', false);
   const dataDependencyMap = normalizeDataDependencyMap(merged.dataDependencyMap);
   const paths = derivePaths(merged.handoffDir);
   const deployServices = normalizeDeployServices(merged.deployServices);
@@ -1692,6 +1697,7 @@ export function normalizeConfig(raw) {
     derivedGlobalFiles,
     jobOutputPrefixes,
     mainCheckoutConfigPaths,
+    appendOnlyLedgers,
     externalTreePrefixes,
     dataDependencyMap,
     cloudRepos,

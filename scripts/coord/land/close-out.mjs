@@ -35,6 +35,7 @@ import {
   syncCloseOutAdopt,
   withCloseOutTree,
   closeOutChanges,
+  CLOSE_OUT_PHASE,
 } from './close-out-io.mjs';
 import { git, coordWrite } from '../coord-git.mjs';
 import { currentPlanIo, readPlanSnapshot, planStoreWrite } from '../plan-store-ref.mjs';
@@ -51,9 +52,11 @@ import { dequeueQueueIfHeld } from './queue.mjs';
 // regenerate with the same scanner on a real change to this file's container reads.
 export const CONTAINER_READS = Object.freeze({
   L: Object.freeze([
+    'ARCHIVE_DELIVERY',
     'SEAM',
     'ambiguousCarryForwardMints',
     'archivePlanAction',
+    'archiveUnresolvedReason',
     'buildPlanIdIndex',
     'carryForwardAlreadyFiled',
     'carryForwardMints',
@@ -87,6 +90,64 @@ export const CONTAINER_READS = Object.freeze({
   spawn: Object.freeze(['node']),
   spine: Object.freeze(['emitSeam', 'landDeliveryFact', 'resolvePlanRelForSlug', 'tryStep']),
 });
+
+function archiveDelivery(MAIN, state, phase) {
+  const { ARCHIVE_DELIVERY } = landDeps().L;
+  if (phase === CLOSE_OUT_PHASE.CANDIDATE) return ARCHIVE_DELIVERY.NOT_PUSHED;
+  if (phase === CLOSE_OUT_PHASE.DELIVERED) return ARCHIVE_DELIVERY.MERGED;
+  try {
+    if (!state.mergeSha) return ARCHIVE_DELIVERY.UNCONFIRMED;
+    git(MAIN, ['merge-base', '--is-ancestor', state.mergeSha, 'refs/remotes/origin/master']);
+    return ARCHIVE_DELIVERY.MERGED;
+  } catch {
+    return ARCHIVE_DELIVERY.UNCONFIRMED;
+  }
+}
+
+// The one ARCHIVE_UNRESOLVED halt: the pre-queue check and both close-outs use it, so the code, the
+// slot release and the wording cannot differ. A merge that is not pushed records no merge sha.
+export function haltArchiveUnresolved(MAIN, state, missing, phase = pendingCloseOut()?.phase) {
+  const D = landDeps();
+  const delivery = archiveDelivery(MAIN, state, phase);
+  if (delivery === D.L.ARCHIVE_DELIVERY.NOT_PUSHED) state.mergeSha = null;
+  state.archiveDelivery = delivery;
+  D.spine.emitSeam(
+    D.L.SEAM.ARCHIVE_UNRESOLVED,
+    D.L.archiveUnresolvedReason({
+      slug: state.slug,
+      missing,
+      delivery,
+      mergeSha: state.mergeSha,
+      batch: Boolean(state.batch),
+    }),
+    state,
+  );
+}
+
+const planIdLabel = (slug) => {
+  const planId = (String(slug).match(/^(\d{3,})-(?![0-9])/) || [])[1];
+  return planId ? `id ${planId}` : `slug ${slug}`;
+};
+
+// The first plan this land would have to file that `lsPlans` holds neither live nor archived, as
+// the label haltArchiveUnresolved prints, or null. Same resolvers as the close-outs below: the
+// slug resolver for one plan (legacy names included), the exact id index for batch members.
+export function missingPlanToFile(lsPlans, state) {
+  const D = landDeps();
+  if (state.batch) {
+    const members = state.batch.manifest?.members || [];
+    const index = D.L.buildPlanIdIndex(lsPlans, members);
+    const gone = members.find((id) => {
+      const rec = index.get(String(id));
+      return !rec?.live && !rec?.archived;
+    });
+    return gone === undefined ? null : `member id ${gone}`;
+  }
+  const found =
+    D.spine.resolvePlanRelForSlug(lsPlans, state.slug) ||
+    D.spine.resolvePlanRelForSlug(lsPlans, state.slug, { archived: true });
+  return found ? null : planIdLabel(state.slug);
+}
 
 function boardRemoveIdempotentRows(state, rowSlugs, label) {
   const D = landDeps();
@@ -262,10 +323,11 @@ function closeOutBody(MAIN, state, carryForwards) {
           recovered.mergeSha = state.mergeSha;
           delete recovered.deliveryCandidateSha;
           before = structuredClone(recovered);
-          const changes = closeOutChanges(MAIN, reader, () => {
+          const mutate = () => {
             if (recovered.batch) closeOutBatch(MAIN, recovered);
             else closeOutSingle(MAIN, recovered);
-          });
+          };
+          const changes = closeOutChanges(MAIN, reader, mutate, CLOSE_OUT_PHASE.DELIVERED);
           return Object.fromEntries(
             Object.entries(changes).filter(([path]) => snapshot.ownsPath(path)),
           );
@@ -448,17 +510,11 @@ function closeOutSingle(MAIN, state) {
   // Bug C (plan 822): src is null in TWO cases — (a) already in archive/ (a partial-crash
   // re-run → idempotent no-op, the normal path) and (b) the plan file is genuinely missing
   // from every status folder. Only (b) is broken; falling through would `git add` a
-  // non-existent archive path AFTER the merge landed (the opaque crash this plan fixes).
+  // non-existent archive path (an opaque crash).
   // `archivedRel` distinguishes them; seam cleanly on (b) — never crash. Covers BOTH modern
   // and legacy slugs (the seam is NOT gated on planId — the crash class is identical).
   if (!D.env.DRY && !src && !archivedRel) {
-    D.spine.emitSeam(
-      D.L.SEAM.ARCHIVE_UNRESOLVED,
-      `cannot resolve plan file for ${planId ? `id ${planId}` : `slug ${state.slug}`} under ` +
-        `docs/superpowers/plans/ — not in any live status folder nor archive/. The merge ` +
-        `already landed; locate/restore the plan file, then re-invoke done-worktree.`,
-      state,
-    );
+    haltArchiveUnresolved(MAIN, state, planIdLabel(state.slug));
   }
   // Derive base/arch from the REAL tracked basename (case-preserving): from src (normal
   // land), else the already-archived file (idempotent re-run). The slug fallback is reached
@@ -841,13 +897,7 @@ export function archiveBatchMembers(MAIN, state, lsPlans, planIndex) {
       dispositions.push({ id, disposition: 'already-archived', path: archivedRel });
       continue;
     }
-    D.spine.emitSeam(
-      D.L.SEAM.ARCHIVE_UNRESOLVED,
-      `batch ${state.slug}: cannot resolve plan file for member id ${id} under ` +
-        `docs/superpowers/plans/ — not in any live status folder nor archive/. The merge already ` +
-        `landed; locate/restore the plan file, then re-invoke done-worktree.`,
-      state,
-    );
+    haltArchiveUnresolved(MAIN, state, `member id ${id}`);
   }
 
   return { dispositions, archivedBases, archivedSrcs, promotedMoves, factPaths };
@@ -1542,9 +1592,13 @@ export function sealCloseOutMergeTree(
       if (attempt.batch) closeOutBatch(MAIN, attempt);
       else closeOutSingle(MAIN, attempt);
     },
-    externalPlans
-      ? { reader: snapshot.reader, includePath: (path) => !snapshot.ownsPath(path) }
-      : {},
+    {
+      phase: CLOSE_OUT_PHASE.CANDIDATE,
+      ...(externalPlans && {
+        reader: snapshot.reader,
+        includePath: (path) => !snapshot.ownsPath(path),
+      }),
+    },
   );
   delete attempt.deliveryCandidateSha;
   delete attempt.mergeSha;

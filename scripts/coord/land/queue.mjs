@@ -23,7 +23,6 @@ export const CONTAINER_READS = Object.freeze({
   L: Object.freeze([
     'EXCLUSIVE_LANE',
     'LAND_EVENT_KINDS',
-    'NEAR_HEAD_POS',
     'REQUEUE_MAX',
     'SEAM',
     'buildPlanIdIndex',
@@ -690,6 +689,9 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
   let waited = false;
   let reenqueues = 0;
   const recoveryAttempted = new Set();
+  // One liveness stamp per poll turn: set by the stamp, cleared by the sleep, so a turn that
+  // re-polls at once (after a promote or a recovery action) does not write a second one.
+  let stampedThisTurn = false;
   for (;;) {
     const st = fake
       ? JSON.parse(fake)
@@ -718,18 +720,9 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
     // can never spin a chunk call past its bound; each continue gets one more poll, then
     // the deadline seams out.
     if (chunk && Date.now() >= chunkDeadlineMs) {
-      // plan 2529: a farewell heartbeat — the process is alive at this seam by
-      // definition, so stamping here (once per chunk, not per poll) restarts the
-      // demote budget clock at the chunk boundary instead of leaving the entry
-      // heartbeat-frozen for the whole inter-chunk re-arm gap. Gated on the SAME
-      // near-head window as the in-loop self-arm below (line ~2066/2141 —
-      // duplicated inline here because this branch's emitSeam halts (throws) before
-      // that later computation runs): only a near/at-head entry's own heartbeat is
-      // ever judged by the demote/steal/reap ladder, so a deep-position stamp buys
-      // no protection and would just be an extra coordWrite against the shared
-      // queue doc every ~10-min chunk (review finding, plan 2529).
-      const nearHeadOnChunkExit = st.position > 1 && st.position <= D.L.NEAR_HEAD_POS;
-      if (nearHeadOnChunkExit) queueHeartbeat(state);
+      // A last liveness stamp, so the demote clock restarts at the chunk boundary and not at the
+      // last poll. Skipped when this turn already stamped, or when the slot is gone (position 0).
+      if (st.position > 1 && !stampedThisTurn) queueHeartbeat(state);
       state.queuePosition = st.position;
       D.spine.emitSeam(D.L.SEAM.QUEUE_WAIT, D.L.queueWaitChunkReason(st, chunkSec), state, {
         keepQueue: true,
@@ -747,6 +740,15 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
       }
       enq();
       continue;
+    }
+    // An attended waiter stamps liveness at EVERY position above the head: a landing that waited
+    // deep in the line and then moves up between two polls reaches the head with a fresh stamp,
+    // and only the head's stamp is judged. Before the promote and recovery steps, because both
+    // re-poll without reaching the sleep. Liveness only (no pid, no progress): waiting is not land
+    // progress. A flagless probe never writes; its stale note below names the way to stay fresh.
+    if ((wait || chunk) && !fake && !stampedThisTurn) {
+      queueHeartbeat(state);
+      stampedThisTurn = true;
     }
     // plan 4395 F5: a plain waiter re-reads its plan's stamp and self-promotes when it was raised
     // mid-flight. Position >= 2 here by construction (position 1 broke out above, position 0
@@ -772,22 +774,15 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
       }
     }
     if (recovered) continue;
-    // plan 2085 review [6]: the near-head window, computed ONCE per iteration — the heartbeat
-    // self-arm and the sleep clamp below share it. Keyed on the spine's own near-head constant
-    // (NEAR_HEAD_POS), not the watcher's NEAR_POSITION_THRESHOLD — importing across would invert
-    // the module direction, and a drift between the two only shifts where the protection window
-    // starts (the sleep clamp keeps the cadence itself demote-safe regardless).
     // plan 5282: nothing else runs while a land waits — no prep dispatch, no pre-convergence rebase.
-    const nearHead = st.position > 1 && st.position <= D.L.NEAR_HEAD_POS;
     if (!wait && !chunk) {
       state.queuePosition = st.position; // plan 692: the 🔴 banner shows the FIFO position
       // plan 2517: the flagless probe's own entry can go stale with NO visible signal —
       // exit 18 looks identical whether the entry is fresh or about to be demoted, because
-      // only the (wait || chunk) near-head self-arm below ever refreshes a heartbeat (plan
-      // 2085), and it is UNREACHABLE for this branch. When the status read (the idempotent
-      // re-enqueue this invocation just did) already shows THIS entry's own heartbeat older
-      // than HALF the plan-1682 demote threshold, say so loudly and name the fix — a string
-      // change composed from data already fetched, no new coordWrite on the flagless path.
+      // only an attended (wait || chunk) turn refreshes a heartbeat. When the status read (the
+      // idempotent re-enqueue this invocation just did) already shows THIS entry's own heartbeat
+      // older than HALF the plan-1682 demote threshold, say so loudly and name the fix — composed
+      // from data already fetched, no new coordWrite on the flagless path.
       let staleNote = '';
       // ageMinutes (excl-lock.mjs) is the ONE heartbeat-age computation — NaN guard,
       // negative-delta clamp, one rounding mode — shared with every other lock/queue consumer.
@@ -796,10 +791,10 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
         staleNote =
           `\n\n⚠ STALE HEARTBEAT (plan 2517): this entry's OWN heartbeat is ~${ageMin} min ` +
           `old — over half the ${D.landingQueueLib.DEFAULT_DEMOTE_STALE_MIN}-min demote threshold. A flagless ` +
-          `poll loop like this one never refreshes it (only the --wait/--wait-chunk near-head ` +
-          `self-arm does, plan 2085), so this entry can be demoted to the tail while alive. ` +
+          `poll loop like this one never refreshes it (--wait and --wait-chunk do, at every ` +
+          `position), so this entry can be demoted to the tail while alive. ` +
           'Switch to `node scripts/done-worktree.mjs <slug> --wait-chunk`' +
-          ` — it self-arms the heartbeat near the head and blocks in-process at zero ` +
+          ` — it refreshes the heartbeat for as long as it waits and blocks in-process at zero ` +
           `model-token cost (plan 2170).`;
       }
       D.spine.emitSeam(
@@ -811,28 +806,12 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
         { keepQueue: true },
       );
     }
-    // plan 2085: self-arm the own entry's heartbeat NEAR the head in the attended --wait
-    // loop — closing the gap for the (wait || chunk) in-process waiters: nothing refreshed
-    // a waiter's heartbeat during a long wait, so it reached head > DEFAULT_DEMOTE_STALE_MIN
-    // stale and the plan-1682 waiter sentinels demoted it before this loop's own at-head
-    // stamp (below) could run. This self-arm is UNREACHABLE for the flagless (!wait &&
-    // !chunk) branch above — that gap is closed there only as a VISIBILITY fix (the
-    // staleNote composed above, plan 2517), never a heartbeat refresh: a bare poll loop
-    // still writes no heartbeat between invocations. Deep positions stay write-free (only a
-    // HEAD's heartbeat is ever judged, and near-head is where the stale-arrival window opens).
-    if ((wait || chunk) && !fake && nearHead) {
-      queueHeartbeat(state);
-    }
-    // plan 2085 review [1] + r2 [6]: near head the sleep is CLAMPED so the heartbeat
-    // cadence can never exceed the plan-1682 demote threshold — the self-arm above fires
-    // once per iteration, so its real cadence IS the sleep length, and an env override
-    // like DW_QUEUE_POLL_SEC=1000 would otherwise silently reopen the exact stale-arrival
-    // window this plan closes. Derived from the threshold itself (3x margin, = 300 s
-    // today) so a future re-tune of DEFAULT_DEMOTE_STALE_MIN moves this clamp with it;
-    // the 260 s default pollSec sits under the cap, so default behavior is unchanged.
-    let sleepSec = nearHead
-      ? Math.min(pollSec, Math.floor((D.landingQueueLib.DEFAULT_DEMOTE_STALE_MIN * 60) / 3))
-      : pollSec;
+    // The stamp fires once per turn, so its cadence IS the sleep: clamp it to a third of the demote
+    // threshold, or a long DW_QUEUE_POLL_SEC would let the entry go stale between two polls.
+    let sleepSec = Math.min(
+      pollSec,
+      Math.floor((D.landingQueueLib.DEFAULT_DEMOTE_STALE_MIN * 60) / 3),
+    );
     // plan 2170: never sleep past the chunk deadline — the leftover is spent on one more
     // poll iteration, whose deadline check above then seams out.
     if (chunk) {
@@ -844,6 +823,7 @@ export function queueEnqueueAndGate(state, wait, resume, chunkSec = 0) {
     );
     waited = true;
     D.coordGit.sleepSync(sleepSec * 1000);
+    stampedThisTurn = false;
     if (fake && !chunk) break; // test hook: one iteration only (a chunk exits via its deadline seam)
   }
   D.spine.stepLog(state, 'landing queue: at head of queue, proceeding');

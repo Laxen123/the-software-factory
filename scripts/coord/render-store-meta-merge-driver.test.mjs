@@ -441,3 +441,175 @@ test('impossible calendar rendered_at cannot select a re-render winner', () => {
   ])
     assertConflict(resolve(...[capture, a, b].map(JSON.stringify)), '100', '200');
 });
+
+const sighting = (renderedAt, extra = {}) => ({ renderedAt, ...extra });
+const seen = [sighting(dates[0]), sighting(dates[1]), sighting(dates[2])];
+// The stored text of one visit record; the coverage numbers keep their float spelling.
+const visit = (last_seen, sightings, coverage = '"photographedShare":1.0') =>
+  `{"priceHash":"same","rendered_at":"${dates[0]}","last_seen":"${last_seen}",` +
+  `"capture_coverage":{${coverage},"sightings":${JSON.stringify(sightings)}}}`;
+
+test('two visits to one unchanged render join their sightings, in either direction', () => {
+  const base = visit(dates[0], [seen[0]]);
+  const ours = visit(dates[1], [seen[0], seen[1]]);
+  const theirs = visit(dates[2], [seen[0], seen[2]]);
+  for (const ancestor of [base, '']) {
+    for (const [a, b] of [
+      [ours, theirs],
+      [theirs, ours],
+    ]) {
+      const result = resolve(ancestor, a, b);
+      assert.equal(result.status, 0, result.text);
+      const merged = JSON.parse(result.text);
+      assert.deepEqual(merged.capture_coverage.sightings, seen);
+      assert.equal(merged.last_seen, dates[2]);
+      assert.match(result.text, /"photographedShare": 1\.0,/);
+    }
+  }
+});
+
+test('a visit join stops on differing coverage, broken history or a rewritten past', () => {
+  const base = visit(dates[0], [seen[0]]);
+  const ours = visit(dates[1], [seen[0], seen[1]]);
+  const theirs = visit(dates[2], [seen[0], seen[2]]);
+  const bad = {
+    'other coverage field': visit(dates[2], [seen[0], seen[2]], '"photographedShare":0.5'),
+    'other number text': visit(dates[2], [seen[0], seen[2]], '"photographedShare":1'),
+    'list is not a list': visit(dates[2], 'none'),
+    'entry is not an object': visit(dates[2], [seen[0], 7]),
+    'unreadable visit time': visit(dates[2], [seen[0], sighting('bad')]),
+    'base visit removed': visit(dates[2], [seen[2]]),
+    'base visit rewritten': visit(dates[2], [sighting(dates[0], { settleMs: 1 }), seen[2]]),
+    'list removed': theirs.replace(/,"sightings":.*\]\}\}$/, '}}'),
+    'coverage removed': theirs.replace(/,"capture_coverage":.*$/, '}'),
+    'other render instant': theirs.replace(`"rendered_at":"${dates[0]}"`, '"rendered_at":"bad"'),
+  };
+  for (const [name, side] of Object.entries(bad)) {
+    for (const [a, b] of [
+      [ours, side],
+      [side, ours],
+    ]) {
+      const result = resolve(base, a, b);
+      assert.equal(result.status, 1, name);
+      assert.match(result.text, /<<<<<<< ours/, name);
+    }
+  }
+  // Without a readable render instant on both sides there is no proof of one render.
+  const unstamped = (text) => text.replace(`"rendered_at":"${dates[0]}",`, '');
+  assert.equal(resolve(...[base, ours, theirs].map(unstamped)).status, 1);
+});
+
+// A full history, as the writers keep it: they append and drop the oldest.
+const at = (day) => sighting(`2026-11-${String(day).padStart(2, '0')}T12:00:00Z`);
+const full = Array.from({ length: 10 }, (_, i) => at(i + 1));
+const appended = (list, ...added) => [...list, ...added].slice(-list.length);
+
+function joined(base, ours, theirs) {
+  const result = resolve(base, ours, theirs);
+  assert.equal(result.status, 0, result.text);
+  return JSON.parse(result.text).capture_coverage.sightings;
+}
+
+test('visits join when each side dropped the oldest of a full history', () => {
+  const base = visit(dates[0], full);
+  for (const [added, others, expected] of [
+    [[at(11)], [at(12)], [...full.slice(1), at(11), at(12)]],
+    // The side that added one still holds the second oldest.
+    [[at(11), at(13)], [at(12)], [...full.slice(1), at(11), at(12), at(13)]],
+    [
+      [at(11), at(13)],
+      [at(12), at(14)],
+      [...full.slice(2), at(11), at(12), at(13), at(14)],
+    ],
+  ]) {
+    const ours = visit(dates[1], appended(full, ...added));
+    const theirs = visit(dates[2], appended(full, ...others));
+    for (const [a, b] of [
+      [ours, theirs],
+      [theirs, ours],
+    ])
+      assert.deepEqual(joined(base, a, b), expected.slice(-full.length));
+  }
+});
+
+test('a joined full history stays joinable at the next pair of visits', () => {
+  const pair = (base, x, y) => [appended(base, at(x)), appended(base, at(y))];
+  let base = full;
+  for (const [x, y] of [
+    [11, 12],
+    [13, 14],
+  ]) {
+    const [a, b] = pair(base, x, y);
+    base = joined(visit(dates[0], base), visit(dates[1], a), visit(dates[2], b));
+    assert.equal(base.length, full.length);
+    assert.deepEqual(base.slice(-2), [at(x), at(y)]);
+  }
+});
+
+test('a full join drops the visit written first, timed or not', () => {
+  const untimed = sighting(null, { structuralHash: 'untimed' });
+  const full10 = [at(1), untimed, ...full.slice(1, 9)];
+  const base = visit(dates[0], full10);
+  const ours = visit(dates[1], appended(full10, at(20)));
+  const theirs = visit(dates[2], appended(full10, at(21)));
+  for (const [a, b] of [
+    [ours, theirs],
+    [theirs, ours],
+  ])
+    assert.deepEqual(joined(base, a, b), [...full.slice(1, 9), at(20), at(21)]);
+});
+
+test('more added visits than the list holds join by time, and stop when one has no time', () => {
+  const base = visit(dates[0], full);
+  const six = (from) => Array.from({ length: 6 }, (_, i) => at(from + i));
+  const theirs = visit(dates[2], appended(full, ...six(21)));
+  const timed = visit(dates[1], appended(full, ...six(11)));
+  const untimed = visit(dates[1], appended(full, sighting(null), ...six(12).slice(1)));
+  assert.deepEqual(joined(base, timed, theirs), [...six(11).slice(2), ...six(21)]);
+  for (const [a, b] of [
+    [untimed, theirs],
+    [theirs, untimed],
+  ])
+    assert.equal(resolve(base, a, b).status, 1);
+});
+
+test('a visit join stops on any loss but the oldest of a list kept at its length', () => {
+  const base = visit(dates[0], full);
+  const ours = visit(dates[1], appended(full, at(11)));
+  const bad = {
+    'middle sighting lost': [...full.slice(0, 4), ...full.slice(5), at(12)],
+    'oldest lost, list shorter': full.slice(1),
+    'two oldest lost, list shorter': [...full.slice(2), at(12)],
+    'newest sighting lost': [...full.slice(0, 9), at(12)],
+    'whole history replaced': full.map((_, i) => at(i + 15)),
+  };
+  for (const [name, list] of Object.entries(bad)) {
+    const side = visit(dates[2], list);
+    for (const [a, b] of [
+      [ours, side],
+      [side, ours],
+    ])
+      assert.equal(resolve(base, a, b).status, 1, name);
+  }
+});
+
+test('sightings with a null render time join once each and sort last', () => {
+  const untimed = (structuralHash) => sighting(null, { structuralHash });
+  const base = visit(dates[0], [seen[0], untimed('base')]);
+  const ours = visit(dates[1], [seen[0], untimed('base'), untimed('ours')]);
+  const theirs = visit(dates[2], [seen[0], untimed('base'), seen[2]]);
+  for (const ancestor of [base, '']) {
+    assert.deepEqual(joined(ancestor, ours, theirs), [
+      seen[0],
+      seen[2],
+      untimed('base'),
+      untimed('ours'),
+    ]);
+    assert.deepEqual(joined(ancestor, theirs, ours), [
+      seen[0],
+      seen[2],
+      untimed('base'),
+      untimed('ours'),
+    ]);
+  }
+});

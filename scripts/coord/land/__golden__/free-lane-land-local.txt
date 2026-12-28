@@ -35,6 +35,7 @@ refs/heads/master
 --- coord files ---
 coord.config.json
 docs/superpowers/plans/archive/.gitkeep
+docs/superpowers/plans/drafts/.gitkeep
 docs/superpowers/plans/in-progress/.gitkeep
 docs/superpowers/plans/parked/.gitkeep
 docs/superpowers/plans/pending-approval/.gitkeep

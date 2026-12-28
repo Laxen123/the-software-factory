@@ -694,9 +694,9 @@ export const SEAM = {
   COORD_CONTENTION: 'COORD_CONTENTION',
   // plan 822: closeOut cannot resolve the plan file to archive — it is in NO live status
   // folder AND not already in archive/ (a genuinely missing plan, not the slug/filename
-  // case mismatch the ID-keyed resolution now handles). Fires POST-merge; a clean seam
-  // instead of letting a `git add archive/<missing>.md` throw an opaque stack trace after
-  // the merge already landed. A human must locate/restore the file, then re-invoke (bare).
+  // case mismatch the ID-keyed resolution now handles). Fires before the queue, while the merge is
+  // being prepared, or after a delivered merge; archiveUnresolvedReason says which. A human must
+  // locate/restore the file, then re-invoke (bare).
   ARCHIVE_UNRESOLVED: 'ARCHIVE_UNRESOLVED',
   // plan 1074: pre-merge knowledge-of-record gates (the read/reasoning-layer twin of
   // the data-layer plan-706 `status` Zod guard).
@@ -1070,9 +1070,8 @@ export function prettierArgChunks(files, { win = false, max = 6000 } = {}) {
 // takes the branch as it stands). Regression-pinned in done-worktree-lib.test.mjs (both seam texts).
 //
 // Do not "fix" this by appending `--heartbeat-every` either (the plan-2085 rule, unchanged): the
-// watcher self-arms queue heartbeats near the head and once at head-exit, so a wait longer than
-// the plan-1682 demote threshold no longer reaches head demote-stale. Whole-wait heartbeating is
-// commit noise the default intentionally avoids.
+// watcher refreshes the queue heartbeat at every position by default, and once at head-exit, so a
+// wait longer than the demote threshold does not reach the head demote-stale.
 export const WATCH_RECIPE = 'node scripts/landing-queue-watch.mjs <slug>';
 
 // plan 2655: the same template, interpolated with the WAITER's own slug so the printed
@@ -1114,7 +1113,7 @@ function canonicalWaitBlock(slug, reinvoke) {
   const s = slug || '<slug>';
   return (
     `CANONICAL WAIT: launch \`${watchRecipeFor(s)}\` via Bash run_in_background:true ` +
-    `and END THE TURN — it polls at zero token cost, self-arms queue heartbeats near the head so a long ` +
+    `and END THE TURN — it polls at zero token cost, refreshes the queue heartbeat at every position so a long ` +
     `wait stays demote-fresh (plan 2085), and exits the moment ${s} reaches head, which ` +
     `re-invokes the session; ${reinvoke}. Pair with a ~1200s ScheduleWakeup ` +
     `dead-man fallback. Alternatives: re-invoke done-worktree manually when nearer the head, or --wait to ` +
@@ -1177,14 +1176,9 @@ export function queueWaitAtHeadReason() {
   );
 }
 
-// ── plan 1805: queue-waiter pre-convergence (resolve stale conflicts at position ≤2) ──
-// While enqueued NEAR the head, done-worktree probes the branch against fresh
-// origin/master with a non-mutating `git merge-tree --write-tree` dry-run. The probe is
-// an advisory TRIGGER only (its conflict report can differ from a real rebase on renames
-// / per-commit replay); the mutating pre-convergence is a real rebase, attempted only in
-// the ATTENDED --wait loop (TTY-gated by plan 665 G4.3) and only when the probe reports
-// conflicts. Probe-only paths (the non-wait QUEUE_WAIT seam) just carry the note below.
-export const NEAR_HEAD_POS = 2; // the near-head heartbeat window: 1 < position ≤ this
+// ── the stale-while-queued conflict probe ──
+// While a branch waits in the queue it is probed against fresh origin/master with a non-mutating
+// `git merge-tree --write-tree` dry-run. Advisory only.
 
 // Parse `git merge-tree --write-tree --name-only <a> <b>` conflict output: line 1 is the
 // written tree OID, then one conflicted path per line until a blank line separates the
@@ -2654,6 +2648,10 @@ export function seamShortReason(code, state = {}) {
     case SEAM.COORD_CONTENTION:
       return 'Coordination contention';
     case SEAM.ARCHIVE_UNRESOLVED:
+      if (state.archiveDelivery === ARCHIVE_DELIVERY.NOT_PUSHED)
+        return 'Plan file not found — nothing was pushed';
+      if (state.archiveDelivery === ARCHIVE_DELIVERY.MERGED)
+        return 'Plan file not found — merged, only the filing is left';
       return 'Plan file not found — cannot archive';
     case SEAM.LAND_TIMEOUT:
       return 'Land deadline reached — re-invoke';
@@ -2662,6 +2660,57 @@ export function seamShortReason(code, state = {}) {
     default:
       return code || 'Paused';
   }
+}
+
+// Where the merge stands when a land cannot find the plan file it must file. MERGED is said only
+// when origin/master is proven to hold the merge.
+export const ARCHIVE_DELIVERY = Object.freeze({
+  NOT_PUSHED: 'not-pushed',
+  MERGED: 'merged',
+  UNCONFIRMED: 'unconfirmed',
+});
+
+// The ARCHIVE_UNRESOLVED halt text: what is missing, whether anything landed, and the way on.
+// `missing` names it ("id 811", "member id 812"); `batch` drops the single-plan recovery flag. Pure.
+export function archiveUnresolvedReason({
+  slug,
+  missing,
+  delivery,
+  mergeSha = null,
+  batch = false,
+}) {
+  const rerun = `\`node scripts/done-worktree.mjs ${slug}\``;
+  const what =
+    `${batch ? `batch ${slug}: ` : ''}cannot resolve plan file for ${missing} under ` +
+    `docs/superpowers/plans/ — not in any live status folder nor archive/. `;
+  if (delivery === ARCHIVE_DELIVERY.NOT_PUSHED)
+    return (
+      `${what}Nothing was pushed: this land has not merged and origin/master is unchanged by it. ` +
+      `Locate/restore the plan file, then run ${rerun} again; it joins the landing queue at the tail.`
+    );
+  if (delivery === ARCHIVE_DELIVERY.MERGED)
+    return (
+      `${what}The merge is on origin/master (${String(mergeSha).slice(0, 12)}); only the filing of ` +
+      `the plan is unfinished. Do not merge it again. Locate/restore the plan file, then re-invoke ` +
+      `${rerun} to finish the filing` +
+      `${batch ? '' : ' (add --finish-close-out if its worktree is gone)'}.`
+    );
+  return (
+    `${what}It could not be confirmed that origin/master holds the merge. Look first: ` +
+    `\`git fetch origin master\`, then \`git log origin/master --fixed-strings ` +
+    `--grep="Merge worktree-${slug}: "\`. Locate/restore the plan file, then re-invoke ${rerun}: it ` +
+    `finishes the filing of a merge that landed, and lands one that did not.`
+  );
+}
+
+// What to do when a step after a merge that reached origin fails (the filing of the plan is one).
+// Pure.
+export function afterMergeFailureNote({ slug, mergeSha }) {
+  return (
+    `done-worktree: the merge is on origin/master (${String(mergeSha).slice(0, 12)}), but a ` +
+    `step after it failed. Do not merge it again. Run \`node scripts/done-worktree.mjs ${slug}\` ` +
+    `again: it finishes what is left, the filing of the plan included.\n`
+  );
 }
 
 // 🟢 the clean-land banner (exit 0). A teardown that left residue is STILL safe to

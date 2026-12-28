@@ -24,15 +24,43 @@ function repoGit(repoDir) {
     });
 }
 
-function runWorker(mode, payload) {
-  return JSON.parse(
-    execFileSync(process.execPath, [fileURLToPath(import.meta.url), mode], {
-      input: JSON.stringify(payload),
-      encoding: 'utf8',
-      maxBuffer: MAX_BUFFER,
-      env: gitRepoIsolatedEnv(),
-    }),
-  );
+// The stderr of a failed worker as one bounded printable line.
+const safeStderr = (text) =>
+  String(text ?? '')
+    .replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ')
+    .trim()
+    .slice(0, 2000);
+
+// Runs the worker process. A failure is logged with its facts, never the payload or the command.
+// A started worker that dies without a word is run once more; a second such death throws those
+// facts. Every other failure throws as the process call raised it.
+export function runWorker(mode, payload, { exec = execFileSync, log = console.error } = {}) {
+  const input = JSON.stringify(payload);
+  for (let attempt = 1; ; attempt++) {
+    let output;
+    try {
+      output = exec(process.execPath, [fileURLToPath(import.meta.url), mode], {
+        input,
+        encoding: 'utf8',
+        maxBuffer: MAX_BUFFER,
+        env: gitRepoIsolatedEnv(),
+      });
+    } catch (error) {
+      const stderr = safeStderr(error.stderr);
+      // The worker's own report of a file it could not format is already complete.
+      if (error.status === 1 && stderr.startsWith('format-transform: ')) throw error;
+      const facts =
+        `mode=${mode} status=${error.status ?? 'none'} signal=${error.signal ?? 'none'} ` +
+        `code=${error.code ?? 'none'} files=${(payload.blobs ?? payload.paths).length} ` +
+        `payloadBytes=${Buffer.byteLength(input)}`;
+      log(`format-transform: worker failed: ${facts} stderr=${stderr}`);
+      const silent = !error.code && !stderr && (error.signal || error.status > 0);
+      if (!silent) throw error;
+      if (attempt === 1) continue;
+      throw new Error(`format-transform: worker died twice without a word: ${facts}`);
+    }
+    return JSON.parse(output);
+  }
 }
 
 // Both entrypoints use the same committed settings and worker. The callback keeps

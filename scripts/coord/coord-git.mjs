@@ -3867,6 +3867,12 @@ function commitContains(repoDir, tip, sha, { env, _git }) {
   }
 }
 
+// A push that certainly lost a race: another writer moved the ref between our read and our push.
+// Narrower than what the publish loop retries, which also covers rejections with unclear reasons.
+function isLostRace(e) {
+  return isStaleInfo(e) || /non-fast-forward|fetch first/i.test(errText(e));
+}
+
 function isMissingRemoteRef(e) {
   return /couldn't find remote ref/i.test(errText(e));
 }
@@ -4236,6 +4242,11 @@ export function publishToRef({
   _phase = (_name, fn) => fn(),
   // Plan 6315: take this machine's publish turn for each attempt (see acquirePublishTurn).
   turn = false,
+  // An advisory turn between machines, supplied by the caller (plan-store-ref's plansTurn). It
+  // only times the tries below; the push lease alone decides what is published. Its methods never
+  // throw: `refspecs` ride the fetch of the tip, `ask` hears each lost race, `asked` says a rival
+  // wants to go first, `wait` lets it (never while the local turn is held), `close` ends it.
+  waitingTurn = null,
 }) {
   if (!repoDir) throw new Error('publishToRef: repoDir required');
   if (!ref) throw new Error('publishToRef: ref required');
@@ -4254,12 +4265,23 @@ export function publishToRef({
   const trackingRef = `refs/remotes/origin/${ref}`;
   // Origin's tip right now; null when the ref does not exist there yet.
   const fetchTip = () => {
-    try {
+    const fetchWith = (flags, extra) =>
       gitWithLockRetry(
         repoDir,
-        ['fetch', '--quiet', 'origin', `+refs/heads/${ref}:${trackingRef}`],
+        ['fetch', '--quiet', ...flags, 'origin', `+refs/heads/${ref}:${trackingRef}`, ...extra],
         { env, _git },
       );
+    try {
+      if (waitingTurn) {
+        try {
+          fetchWith(['--prune'], waitingTurn.refspecs);
+        } catch (e) {
+          if (isMissingRemoteRef(e)) throw e;
+          fetchWith([], []); // the optional ref never decides whether the tip can be read
+        }
+      } else {
+        fetchWith([], []);
+      }
       return String(
         _git(repoDir, ['rev-parse', '--verify', `${trackingRef}^{commit}`], { env }),
       ).trim();
@@ -4316,7 +4338,16 @@ export function publishToRef({
       // wait, never a failure while origin still accepts pushes.
       const more = (attempt) =>
         attempt <= attempts || (deadlineMs > 0 && _now() - startedAt < deadlineMs);
-      for (let attempt = 1; more(attempt); attempt++) {
+      const leftMs = () => (deadlineMs > 0 ? deadlineMs - (_now() - startedAt) : Infinity);
+      let lostRaces = 0; // in a row
+      let yielding = false; // a rival goes first: this try waits, then starts over
+      let tipKnown = knownTip;
+      for (let attempt = 1; yielding || more(attempt); attempt++) {
+        if (yielding) {
+          _phase('publish.wait', () => waitingTurn.wait({ leftMs: leftMs() }));
+          yielding = false;
+          tipKnown = null;
+        }
         lastAttempt = attempt;
         if (lastWasFailed) {
           // stderr, never stdout: some callers print JSON there
@@ -4326,6 +4357,9 @@ export function publishToRef({
           );
         }
         if (attempt > 1) _sleep(backoffMs(attempt - 2));
+        if (waitingTurn && lostRaces) {
+          _phase('publish.ask', () => waitingTurn.ask({ losses: lostRaces, leftMs }));
+        }
         const releaseTurn = turn
           ? _phase('publish.turn', () => acquirePublishTurn(repoDir, ref, { env, _git, _now }))
           : null;
@@ -4336,10 +4370,10 @@ export function publishToRef({
           let tip = null;
           if (
             attempt === 1 &&
-            knownTip &&
-            (!turn || trackingAt(repoDir, trackingRef, env, _git) === knownTip)
+            tipKnown &&
+            (!turn || trackingAt(repoDir, trackingRef, env, _git) === tipKnown)
           ) {
-            tip = knownTip;
+            tip = tipKnown;
           } else {
             tip = _phase('publish.fetch', fetchTip);
           }
@@ -4347,6 +4381,11 @@ export function publishToRef({
           // whose push was answered "failed"?
           const arrived = arrivedIn(tip);
           if (arrived) return arrivedResult(arrived);
+          if (waitingTurn?.asked()) {
+            yielding = true;
+            attempt -= 1; // nothing was tried
+            continue;
+          }
           // 2. strict CAS: content valid on one tip only
           if (expectedTip !== undefined && tip !== expectedTip) {
             close('error', { errorClass: 'expected-tip' });
@@ -4520,6 +4559,7 @@ export function publishToRef({
             // 7. a bare "failed" and a lease / non-ff rejection rebuild from the fetch; a permanent
             // refusal surfaces at once, and so does anything else
             lastWasFailed = isBareRemoteFailure(e);
+            lostRaces = !lastWasFailed && isLostRace(e) ? lostRaces + 1 : 0;
             if (lastWasFailed) {
               failed.push({ sha, merged, formatted });
               lastErr = e;
@@ -4607,6 +4647,8 @@ export function publishToRef({
             : 'other';
     close('error', { errorClass });
     throw err;
+  } finally {
+    waitingTurn?.close();
   }
 }
 

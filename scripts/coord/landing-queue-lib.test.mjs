@@ -1,6 +1,7 @@
 // scripts/landing-queue-lib.test.mjs (plan 504)
 // Pure queue math: parse/render round-trip, FIFO enqueue/dequeue, heartbeat,
-// position, steal-staleness verdict + audit line. No fs, no git.
+// position, steal-staleness verdict + audit line. No fs, no git, except the last section, which
+// runs the real wait loop over a temporary origin.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -75,6 +76,17 @@ import {
   decorateWithHeartbeatRefs,
 } from './landing-queue-lib.mjs';
 import { claimState } from './claim-plan-lib.mjs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import * as queueLib from './landing-queue-lib.mjs';
+import * as doneLib from './done-worktree-lib.mjs';
+import { isHighPriorityTier } from './build-index-lib.mjs';
+// front-door-ok: LAND_DEPS_GROUPS is the documented contract for binding a fake land container (deps.mjs header; seam-exit.test.mjs binds the same way).
+import { bindLandDeps, LAND_DEPS_GROUPS } from './land/deps.mjs';
+import { queueEnqueueAndGate } from './land/queue.mjs';
+import { cleanGitEnv } from '../test-helpers/clean-git-env.mjs';
 
 const T0 = '2026-06-10T08:00:00.000Z';
 const T1 = '2026-06-10T08:05:00.000Z';
@@ -2286,4 +2298,133 @@ test('plan 4395 F4: promoteAuditLine names the slug, the new position and the ca
     promoteAuditLine('2026-09-30T00:00:00.000Z', 'x', 3, 'sess-1'),
     '- 2026-09-30T00:00:00.000Z — promote: x → position 3 by sess-1',
   );
+});
+
+// ── a waiting landing keeps its place at every depth ─────────────────────────────────────────
+// The real wait loop over an in-memory queue, judged by the real demoteVerdict. Only the loop's
+// own sleep moves the clock; the line in front shrinks on a fixed schedule.
+const waitH = { node: () => '', sleep: () => {} };
+bindLandDeps({
+  ...Object.fromEntries(LAND_DEPS_GROUPS.map((name) => [name, {}])),
+  L: doneLib,
+  landingQueueLib: queueLib,
+  buildIndexLib: { isHighPriorityTier },
+  coordGit: { sleepSync: (ms) => waitH.sleep(ms) },
+  dry: { queuePos: () => undefined },
+  spawn: { node: (...args) => waitH.node(...args), run: () => '' },
+  spine: {
+    stepLog: () => {},
+    nowIso: () => new Date(Date.now()).toISOString(),
+    resolvePlanRelForSlug: (ls, _slug, opts) => doneLib.resolvePlanRelById(ls, '9127', opts),
+    emitSeam: (code) => assert.fail(`unexpected halt ${code}`),
+  },
+});
+
+const WAITER = '9127-Coord-waiter';
+const W0 = Date.parse('2026-12-24T12:00:00Z');
+const at = (min) => new Date(W0 + min * 60_000).toISOString();
+// Eight landings ahead of the waiter and a rival behind it.
+function lineOfTen() {
+  const fresh = { enqueuedIso: at(0), heartbeatIso: at(0) };
+  const slugs = [...Array.from({ length: 8 }, (_, i) => `ahead-${i + 1}`), WAITER, 'rival'];
+  return slugs.reduce((q, slug) => enqueueEntry(q, entry(slug, 'free', fresh)), []);
+}
+// Position 9 at the start, 3 from minute 50, head at minute 57 (between two 260 s polls).
+const LEAVES = [10, 20, 30, 40, 45, 50, 57, 57].map((min, i) => [min, `ahead-${i + 1}`]);
+const lineAt = (entries, min) =>
+  LEAVES.reduce((q, [m, slug]) => (m <= min ? dequeueEntry(q, slug) : q), entries);
+const judge = (entries, min, extra = {}) =>
+  demoteVerdict({ entries, demoter: 'rival', nowMs: W0 + min * 60_000, ...extra });
+
+// Runs queueEnqueueAndGate until the waiter becomes head; returns the queue as a rival saw it five
+// seconds after that, before the waiter's own next poll.
+function activeWait() {
+  const root = mkdtempSync(join(tmpdir(), 'queue-line-'));
+  const git = (...args) =>
+    execFileSync('git', ['-C', root, ...args], { env: cleanGitEnv(), encoding: 'utf8' });
+  const rel = `docs/superpowers/plans/in-progress/${WAITER}.md`;
+  const realNow = Date.now;
+  let clock = W0;
+  let entries = lineOfTen();
+  let seen = null;
+  const positions = [];
+  const min = () => (clock - W0) / 60_000;
+  waitH.sleep = (ms) => {
+    clock += ms;
+    if (seen === null && min() >= 57) seen = lineAt(entries, 57);
+    entries = lineAt(entries, min());
+  };
+  waitH.node = (_script, verb, slug, ...flags) => {
+    if (['demote', 'steal', 'reap'].includes(verb)) throw new Error('refused');
+    if (verb === 'heartbeat')
+      entries = heartbeatEntry(
+        entries,
+        slug,
+        new Date(clock).toISOString(),
+        undefined,
+        flags.includes('--progress'),
+      );
+    if (verb !== 'status') return '';
+    if (slug === '--json') return '{"entries":[]}';
+    const position = positionOf(entries, slug);
+    positions.push(position);
+    return JSON.stringify({ position, total: entries.length, head: headOf(entries).slug });
+  };
+  try {
+    mkdirSync(dirname(join(root, rel)), { recursive: true });
+    writeFileSync(join(root, rel), '---\nsummary: x\npriority: high\n---\n# x\n');
+    git('init', '-q', '-b', 'master');
+    git('config', 'user.name', 'Fixture');
+    git('config', 'user.email', 'fixture@example.test');
+    git('add', 'docs');
+    git('commit', '-qm', 'fixture');
+    git('init', '-q', '--bare', join(root, 'origin.git'));
+    git('remote', 'add', 'origin', join(root, 'origin.git'));
+    git('push', '-q', 'origin', 'master');
+    Date.now = () => clock;
+    queueEnqueueAndGate({ slug: WAITER, main: root, lane: 'free' }, true, null);
+  } finally {
+    Date.now = realNow;
+    delete process.env.LANDING_QUEUE_HEAD;
+    rmSync(root, { recursive: true, force: true });
+  }
+  return { seen, positions };
+}
+
+test('an active waiter that spends 57 minutes in positions 9 to 3 keeps its turn; a silent one is moved', () => {
+  const { seen, positions } = activeWait();
+  assert.equal(positions[0], 9);
+  assert.equal(positions.at(-2), 3, 'the last poll before the head saw position 3');
+  assert.equal(positions.at(-1), 1);
+  assert.equal(headOf(seen).slug, WAITER, 'it became head between two polls');
+  const kept = judge(seen, 57 + 5 / 60);
+  assert.equal(kept.ok, false, kept.reason);
+  assert.match(kept.reason, /heartbeat/);
+  assert.equal(headOf(seen).progressIso ?? null, null, 'waiting never marks land progress');
+
+  const silent = lineAt(lineOfTen(), 57);
+  assert.equal(headOf(silent).slug, WAITER);
+  const moved = judge(silent, 57 + 5 / 60);
+  assert.equal(moved.ok, true, moved.reason);
+  assert.equal(moved.ageMin, 57);
+
+  // The other demotion rules still decide on their own terms.
+  const now = 57 + 5 / 60;
+  const stalledProgress = seen.map((e) =>
+    e.slug === WAITER ? { ...e, progressIso: at(57 - DEFAULT_CONVERGE_STALE_MIN - 1) } : e,
+  );
+  const converge = judge(stalledProgress, now);
+  assert.equal(converge.ok, true, 'a fresh liveness stamp does not hide stalled land progress');
+  assert.equal(converge.staleAxis, CONVERGE_AXIS);
+  const landing = setEntryState(silent, WAITER, IN_LAND_STATE).map((e) =>
+    e.slug === WAITER ? { ...e, heartbeatIso: at(37) } : e,
+  );
+  assert.equal(judge(landing, now, { holderPidAlive: true }).ok, false, 'a live landing head');
+  const audit = [10, 30].map(
+    (m) => applyDemote(silent, 'rival', at(m), 20, DEFAULT_DEMOTE_STALE_MIN).auditLine,
+  );
+  assert.equal(judge(silent, now, { auditLines: audit.slice(0, 1) }).ok, true);
+  const capped = judge(silent, now, { auditLines: audit });
+  assert.equal(capped.ok, false);
+  assert.match(capped.reason, /starvation cap/);
 });

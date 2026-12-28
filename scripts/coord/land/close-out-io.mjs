@@ -10,6 +10,14 @@ import { resolveSessionEntry } from '../review-markers.mjs';
 import { applyAdoptBranchStamp, resolveAdoptBranchNames } from '../plan-adopt-branch.mjs';
 import { landDeps } from './deps.mjs';
 
+// Which pass a close-out scope belongs to. Its caller states it: the sha on the land state proves
+// nothing, because the sealing pass carries a provisional one. A scope without a phase is a recovery
+// pass, whose merge is checked against origin/master when a halt has to name it.
+export const CLOSE_OUT_PHASE = Object.freeze({
+  CANDIDATE: 'candidate', // sealing the overlay into a merge that is not pushed yet
+  DELIVERED: 'delivered', // filing a merge already proven to be on origin/master
+});
+
 const scope = new AsyncLocalStorage();
 export const pendingCloseOut = () => scope.getStore();
 const rel = (p) => relative(pendingCloseOut().root, p).replace(/\\/g, '/');
@@ -118,13 +126,14 @@ export function syncCloseOutAdopt(root, dest, options) {
   return result;
 }
 
-export function closeOutChanges(root, reader, mutate) {
+export function closeOutChanges(root, reader, mutate, phase = null) {
   const base = reader.io ?? ioFromReader(reader);
   const changes = {};
   const s = {
     root,
     base,
     changes,
+    phase,
     io: () => Object.assign(overlayIo(base, changes), { boardView: base.boardView }),
   };
   scope.run(s, mutate);
@@ -135,9 +144,9 @@ export function withCloseOutTree(
   root,
   tree,
   mutate,
-  { reader = null, includePath = () => true } = {},
+  { reader = null, includePath = () => true, phase = null } = {},
 ) {
-  const changes = closeOutChanges(root, reader || treeReaderAt(root, tree), mutate);
+  const changes = closeOutChanges(root, reader || treeReaderAt(root, tree), mutate, phase);
   const temp = fs.mkdtempSync(join(tmpdir(), 'sealed-closeout-'));
   const env = { HUSKY: '0', GIT_INDEX_FILE: join(temp, 'index') };
   try {

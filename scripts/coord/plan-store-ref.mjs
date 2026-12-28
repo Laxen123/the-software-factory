@@ -1,6 +1,6 @@
 // Plan 5448: authoritative records, pinned virtual legacy paths, import and safe MAIN view.
 // Source Markdown is stored verbatim. Policy and session/support documents remain on master.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import {
@@ -25,8 +25,13 @@ import {
   coordWrite,
   lsRemoteTimed,
   errText,
+  errSummary,
+  boundedGit,
+  boundedGitWithLockRetry,
+  PUBLISH_TURN_WAIT_MS,
 } from './coord-git.mjs';
-import { PLANS_REF } from './coord-refs.mjs';
+import { PLANS_REF, coordRef } from './coord-refs.mjs';
+import { acquireRefLease, releaseRefLease } from './ref-lease.mjs';
 import { ioFromReader } from './tree-io.mjs';
 import {
   fault,
@@ -51,6 +56,7 @@ import { boardSessionMetadata } from './board-lib.mjs';
 import { coordinationSessionId } from './coord-session-id.mjs';
 import { renderStoredStatus } from './plan-body-state.mjs';
 import { isPidAlive } from './kill-tree.mjs';
+import { sleepSync } from './sync-sleep.mjs';
 
 export { PLANS_REF } from './coord-refs.mjs';
 const MANIFEST = 'manifest.json';
@@ -994,6 +1000,7 @@ function fetchBothOnce(repoDir, opts) {
   )
     return opts;
   const ref = opts.ref || PLANS_REF;
+  const turn = fullRef(ref) === fullRef(PLANS_REF) ? [PLANS_TURN_REFSPEC] : [];
   // A writer's board sources (claims and queue) ride the same fetch when it asks for them.
   const board = opts.boardSources && !opts.boardSources.prefetched ? boardSourceRefspecs() : [];
   try {
@@ -1005,11 +1012,12 @@ function fetchBothOnce(repoDir, opts) {
           [
             'fetch',
             '--quiet',
-            ...(board.length ? ['--prune'] : []),
+            ...(board.length || turn.length ? ['--prune'] : []),
             'origin',
             '+refs/heads/master:refs/remotes/origin/master',
             `+${fullRef(ref)}:${tracking(ref)}`,
             ...board,
+            ...turn,
           ],
           opts._git || git,
           board.length ? 'master+plans+board' : 'master+plans',
@@ -1121,9 +1129,175 @@ export function readPlanSnapshotForWrite(repoDir, opts = {}) {
   return snapshot;
 }
 
+// The plans turn: how a writer that keeps losing races to writers on OTHER machines gets to finish.
+// It writes a request on a small ref beside the store; a writer that sees a fresh one from someone
+// else lets it go first, once. It is timing only: the push lease and the receipt decide every
+// write, so a request that is lost, late, ignored or superseded costs at most a retry.
+const PLANS_TURN_REF = coordRef('plans-waiting');
+// A pattern, so that a fetch carrying it succeeds while the ref does not exist.
+const PLANS_TURN_REFSPEC = `+${PLANS_TURN_REF}*:${tracking(PLANS_TURN_REF)}*`;
+// Five writers on one store all get in within three tries; past that, a writer is being starved.
+const PLANS_TURN_LOSSES = 3;
+// One try of a slow writer took about 30 s; a request covers three, then nobody heeds it.
+const PLANS_TURN_TRY_MS = 30_000;
+const PLANS_TURN_TTL_MS = 3 * PLANS_TURN_TRY_MS;
+// A look is one fetch, about 2 s; every 5 s keeps a waiting writer mostly idle.
+const PLANS_TURN_POLL_MS = 5_000;
+// What this process wrote itself or has already waited for: neither delays it (again).
+const settledTurns = new Set();
+const plansTurnNotePath = (repoDir) =>
+  join(resolve(repoDir), '.scratch', 'plan-store', 'ignored-plans-turn');
+function plansTurn(repoDir, { _git = git, _now = Date.now, _sleep = sleepSync, log } = {}) {
+  const say = typeof log === 'function' ? log : console.error;
+  const token = randomUUID();
+  let tip = null; // the request ref as last read
+  let mine = null; // our own request's commit
+  let off = false; // given up on for this write
+  let waited = false;
+  const giveUp = (why) => {
+    if (!off)
+      say(`plan-store: the request for the next turn is ignored (${why}); writing without it.`);
+    off = true;
+  };
+  // One line per odd request and clone, not per write: it stays on the ref until it is superseded.
+  const oddOnce = (sha, why) => {
+    const path = plansTurnNotePath(repoDir);
+    try {
+      if (readFileSync(path, 'utf8') === sha) return;
+    } catch {
+      // nothing noted yet
+    }
+    say(`plan-store: another writer's request for the next turn is ignored (${why}).`);
+    try {
+      mkdirSync(dirname(path), { recursive: true });
+      atomicWriteTextSync(path, sha);
+    } catch {
+      // the line is only printed again
+    }
+  };
+  const bounded = (timeoutMs) => (dir, args, opts) =>
+    boundedGit(dir, args, { ...opts, _git, timeoutMs });
+  // The request as the last fetch left it, no network. `fresh`: someone may be relying on it.
+  const read = () => {
+    const out = String(
+      _git(repoDir, [
+        'for-each-ref',
+        '--format=%(objectname) %(committerdate:unix) %(contents)',
+        tracking(PLANS_TURN_REF),
+      ]),
+    ).trim();
+    if (!out) return { sha: null, fresh: false };
+    const [, sha, committed, body] = /^(\S+) (\d+) ([^]*)$/.exec(out) || [];
+    if (!sha) throw new Error('unexpected answer');
+    let hint = null;
+    try {
+      hint = JSON.parse(body);
+    } catch {
+      // judged below
+    }
+    if (hint?.state === 'released') return { sha, fresh: false };
+    const age = _now() - hint?.at;
+    if (hint?.state !== 'waiting' || !hint.token || typeof hint.at !== 'number') {
+      oddOnce(sha, 'malformed');
+      // It could still be a live request of another version: nobody waits for it or replaces it
+      // before it would have expired.
+      return { sha, fresh: _now() - committed * 1000 <= PLANS_TURN_TTL_MS, odd: true };
+    }
+    if (age > PLANS_TURN_TTL_MS) oddOnce(sha, 'expired');
+    else if (age < -PLANS_TURN_TTL_MS) oddOnce(sha, 'its time lies far ahead');
+    else return { sha, fresh: true, token: hint.token };
+    return { sha, fresh: false };
+  };
+  // A turn that cannot be read or written never stops the write.
+  const guarded = (fn, otherwise) => {
+    if (off) return otherwise;
+    try {
+      return fn();
+    } catch (e) {
+      giveUp(errSummary(e));
+      return otherwise;
+    }
+  };
+  const heeds = (hint) => hint.fresh && !hint.odd && !settledTurns.has(hint.token);
+  return {
+    refspecs: [PLANS_TURN_REFSPEC],
+    asked: () =>
+      guarded(() => {
+        if (waited) return false;
+        tip = read();
+        return heeds(tip);
+      }, false),
+    wait: ({ leftMs }) =>
+      guarded(() => {
+        waited = true;
+        const until = _now() + Math.min(PUBLISH_TURN_WAIT_MS, leftMs);
+        const left = () => until - _now();
+        if (left() <= 0) return;
+        say('plan-store: another writer asked for the next turn; waiting for it, at most 60 s.');
+        while (left() > 0 && heeds(tip)) {
+          boundedGitWithLockRetry(
+            repoDir,
+            ['fetch', '--quiet', '--prune', 'origin', PLANS_TURN_REFSPEC],
+            { _git, timeoutMs: Math.min(PLANS_TURN_TRY_MS, left()) },
+          );
+          const { token: held } = tip;
+          tip = read();
+          if (!heeds(tip)) return;
+          if (left() > 0) _sleep(Math.min(PLANS_TURN_POLL_MS, left()));
+          if (left() <= 0) settledTurns.add(held);
+        }
+      }),
+    ask: ({ losses, leftMs }) =>
+      guarded(() => {
+        if (mine || losses < PLANS_TURN_LOSSES) return;
+        const { sha, fresh } = read();
+        const timeoutMs = Math.min(PLANS_TURN_TRY_MS, leftMs());
+        if (fresh || timeoutMs <= 0) return;
+        settledTurns.add(token);
+        const got = acquireRefLease(repoDir, {
+          ref: PLANS_TURN_REF,
+          expectTip: sha,
+          message: json({ v: 1, state: 'waiting', token, at: _now(), host: hostname() }),
+          gitImpl: bounded(timeoutMs),
+        });
+        if (got.won) {
+          mine = got.sha;
+          say(
+            `plan-store: ${losses} tries lost to other writers; asked them to let this one go first.`,
+          );
+        } else if (got.error) giveUp(errSummary({ stderr: got.stderr }));
+      }),
+    close: () => {
+      if (!mine) return;
+      const sha = mine;
+      mine = null;
+      try {
+        // Only over our own commit: a writer that took over an expired request keeps it.
+        const done = timedPhase('publish.release', () =>
+          releaseRefLease(repoDir, {
+            ref: PLANS_TURN_REF,
+            expectedSha: sha,
+            message: json({ v: 1, state: 'released' }),
+            gitImpl: bounded(PLANS_TURN_TRY_MS),
+          }),
+        );
+        if (done.error) giveUp(`not released: ${errSummary({ stderr: done.stderr })}`);
+      } catch (e) {
+        giveUp(`not released: ${errSummary(e)}`);
+      }
+    },
+  };
+}
+let writing = 0; // store writes under way in this process, one inside another's `mutate`
+
 /** One CAS mutation of virtual plan paths plus complete board; mixed authority writes refuse. */
 export function planStoreWrite(repoDir, options = {}) {
-  return timedPhase('planStoreWrite', () => planStoreWriteOnce(repoDir, options));
+  writing += 1;
+  try {
+    return timedPhase('planStoreWrite', () => planStoreWriteOnce(repoDir, options));
+  } finally {
+    writing -= 1;
+  }
 }
 // Plan 6083: how long one store write keeps rebuilding on a moving tip before it gives up. A
 // rejected push means another session published first, so the write re-reads the tip and tries
@@ -1188,6 +1362,12 @@ function planStoreWriteOnce(repoDir, options) {
       _phase: timedPhase,
       // Plan 6315: writers on this machine take turns rather than race (coord-git acquirePublishTurn).
       turn: true,
+      // No part for a nested write (the write around it holds the local turn), nor for one valid on
+      // a single tip only (it cannot let another go first).
+      waitingTurn:
+        writing === 1 && opts.expectedTip === undefined && fullRef(opts.ref) === fullRef(PLANS_REF)
+          ? plansTurn(repoDir, opts)
+          : null,
       mutate(reader) {
         // Plan 5476 T2: the tip this attempt reads is usually the very commit the initial snapshot
         // loaded and validated a moment ago; the same commit is the same tree, so its store is

@@ -199,6 +199,26 @@ test('plan 5736: a SeamExit through the phases catch writes no CRASH sidecar', a
   assert.deepEqual(calls.sidecars, [], 'the seam owns its sidecar; the crash path never runs');
 });
 
+test('a step that fails after a proven merge names the rerun; one before the merge does not', async (t) => {
+  const failing = () => {
+    throw Object.assign(new Error('push still rejected; re-run.'), { publishExhausted: true });
+  };
+  const said = async (state) => {
+    const write = t.mock.method(process.stderr, 'write', () => true);
+    await assert.rejects(
+      runGuardedPhases(D, ctxFor(state), { deadline: null, phases: [failing] }),
+      /still rejected/,
+    );
+    const text = write.mock.calls.map((c) => c.arguments[0]).join('');
+    write.mock.restore();
+    return text;
+  };
+  const merged = await said({ ...queuedState(), slug: '811-Price-x', mergeSha: 'a'.repeat(40) });
+  assert.match(merged, /merge is on origin\/master \(aaaaaaaaaaaa\), but a step after it failed/);
+  assert.match(merged, /`node scripts\/done-worktree\.mjs 811-Price-x`/);
+  assert.doesNotMatch(await said(queuedState()), /merge is on origin/);
+});
+
 // ── 4. best-effort registry entries ────────────────────────────────────────────────────────────────
 test('plan 5736: runStepRegistry bestEffort records a failing step but lets a seam halt through', async () => {
   const ran = await runStepRegistry(

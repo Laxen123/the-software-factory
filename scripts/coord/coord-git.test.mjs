@@ -5772,3 +5772,179 @@ test('6577: the Windows probe asks for a base64 command line and decodes it', ()
   );
   assert.equal(win.live, true);
 });
+
+// ── publishToRef's `waitingTurn` seam: what the publish loop asks of an advisory turn ───────────
+// A side ref on a real origin; `waitingTurn` is a recorder that stands in for the caller's turn.
+function turnRig() {
+  const r = makeBareOrigin();
+  const ref = 'notes';
+  const seed = publishToRef({
+    repoDir: r.dir,
+    ref,
+    message: 'seed',
+    tool: 't',
+    mutate: () => ({ 'a.txt': '0\n' }),
+  });
+  const events = [];
+  const localTurn = join(r.dir, '.git', 'coord-publish-turn-notes');
+  const calls = { asked: () => false, wait: () => {} };
+  const waitingTurn = {
+    refspecs: ['+refs/heads/notes-waiting*:refs/remotes/origin/notes-waiting*'],
+    ask: ({ losses }) => events.push(`ask ${losses}`),
+    asked: () => calls.asked(),
+    wait: (arg) => {
+      events.push(existsSync(localTurn) ? 'wait holding the local turn' : 'wait');
+      calls.wait(arg);
+    },
+    close: () => events.push(existsSync(localTurn) ? 'close holding the local turn' : 'close'),
+  };
+  const refuse = (stderr) => Object.assign(new Error('push rejected'), { stderr });
+  // `refusals`: the stderr of each refused push in turn; null lets that push through.
+  const publish = (refusals = [], extra = {}) => {
+    let pushes = 0;
+    return publishToRef({
+      repoDir: r.dir,
+      ref,
+      message: 'turn',
+      tool: 't',
+      turn: true,
+      waitingTurn,
+      _sleep: () => {},
+      _git: (dir, args, opts) => {
+        if (args[0] === 'push') {
+          const stderr = refusals[pushes++];
+          if (stderr) throw refuse(stderr);
+        }
+        return git(dir, args, opts);
+      },
+      mutate: (reader) => ({ 'a.txt': `${reader.read('a.txt')}x\n` }),
+      ...extra,
+    });
+  };
+  const show = (path) =>
+    execFileSync('git', ['--git-dir', r.origin, 'show', `${ref}:${path}`], { encoding: 'utf8' });
+  return { ...r, ref, seed, events, calls, publish, show };
+}
+const STALE = ' ! [rejected]        x -> notes (stale info)\n';
+const NON_FF = ' ! [rejected]        x -> notes (non-fast-forward)\n';
+const BARE = ' ! [remote rejected] x -> notes (failed)\n';
+const DECLINED = ' ! [remote rejected] x -> notes (pre-receive hook declined)\n';
+
+test('publishToRef waitingTurn: only consecutive definite lost races are counted', () => {
+  const f = turnRig();
+  try {
+    assert.equal(f.publish([STALE, NON_FF, BARE, STALE, NON_FF, STALE]).attempts, 7);
+    assert.deepEqual(f.events, ['ask 1', 'ask 2', 'ask 1', 'ask 2', 'ask 3', 'close']);
+    f.events.length = 0;
+    assert.equal(f.publish().attempts, 1);
+    assert.deepEqual(f.events, ['close'], 'a write nobody races asks for nothing');
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('publishToRef waitingTurn: a rival waits outside the local turn, then builds on the tip origin has now', () => {
+  const f = turnRig();
+  try {
+    let asked = true;
+    f.calls.asked = () => asked;
+    f.calls.wait = ({ leftMs }) => {
+      assert.equal(leftMs, 1000);
+      asked = false;
+      publishToRef({
+        repoDir: f.dir,
+        ref: f.ref,
+        message: 'rival',
+        tool: 't',
+        mutate: () => ({ 'b.txt': 'rival\n' }),
+      });
+      // The local tracking ref still names the tip the caller knew.
+      execFileSync('git', ['-C', f.dir, 'update-ref', 'refs/remotes/origin/notes', f.seed.sha]);
+    };
+    const r = f.publish([], { knownTip: f.seed.sha, deadlineMs: 1000, _now: () => 5 });
+    assert.equal(r.attempts, 1, 'one push: built past the rival, and the wait is no attempt');
+    assert.deepEqual(f.events, ['wait', 'close']);
+    assert.deepEqual([f.show('a.txt'), f.show('b.txt')], ['0\nx\n', 'rival\n']);
+
+    // Past the attempt floor, a wait that uses up the deadline still leaves the try it delayed.
+    f.events.length = 0;
+    let clock = 0;
+    let looks = 0;
+    f.calls.asked = () => ++looks === 2;
+    f.calls.wait = () => (clock += 5000);
+    const late = f.publish([STALE], { attempts: 1, deadlineMs: 1000, _now: () => clock });
+    assert.equal(late.attempts, 2);
+    assert.deepEqual(f.events, ['ask 1', 'wait', 'ask 1', 'close']);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('publishToRef waitingTurn: every exit closes the turn once, and a real error stays the error', () => {
+  const f = turnRig();
+  try {
+    const exits = {
+      declined: () => assert.throws(() => f.publish([DECLINED]), /origin refused the push/),
+      exhausted: () =>
+        assert.throws(() => f.publish([STALE, STALE], { attempts: 2 }), /2 attempts/),
+      mutate: () =>
+        assert.throws(
+          () =>
+            f.publish([], {
+              mutate: () => {
+                throw new Error('bad change');
+              },
+            }),
+          /bad change/,
+        ),
+      offline: () =>
+        assert.throws(
+          () =>
+            f.publish([], {
+              _git: (dir, args, opts) => {
+                if (args[0] === 'fetch') throw new Error('unable to access origin');
+                return git(dir, args, opts);
+              },
+            }),
+          /unable to access origin/,
+        ),
+      tip: () =>
+        assert.equal(f.publish([], { expectedTip: 'c'.repeat(40) }).refused, 'expected-tip'),
+      noop: () => assert.equal(f.publish([], { mutate: () => ({}) }).noop, true),
+    };
+    for (const [name, run] of Object.entries(exits)) {
+      f.events.length = 0;
+      run();
+      assert.deepEqual(
+        f.events.filter((e) => !e.startsWith('ask')),
+        ['close'],
+        name,
+      );
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('publishToRef waitingTurn: its refspec rides the one fetch, and a fetch it breaks is made again without it', () => {
+  const f = turnRig();
+  try {
+    const fetches = [];
+    const watch = (broken) => (dir, args, opts) => {
+      if (args[0] === 'fetch') {
+        fetches.push(args.some((a) => a.includes('notes-waiting')));
+        if (broken && fetches.at(-1)) throw new Error('cannot update the optional ref');
+      }
+      return git(dir, args, opts);
+    };
+    assert.equal(f.publish([], { _git: watch(false) }).ok, true);
+    assert.deepEqual(fetches.splice(0), [true]);
+    assert.equal(f.publish([], { _git: watch(true) }).ok, true);
+    assert.deepEqual(fetches.splice(0), [true, false]);
+    // Without the seam nothing rides along.
+    assert.equal(f.publish([], { waitingTurn: undefined, _git: watch(false) }).ok, true);
+    assert.deepEqual(fetches, [false]);
+  } finally {
+    f.cleanup();
+  }
+});

@@ -40,22 +40,15 @@
 //   4  TIMEOUT — still not head after --timeout → relaunch the watcher, or escalate
 //   5  ERROR   — bad args, or repeated status failures (e.g. the queue doc is corrupt)
 //
-// --heartbeat-every (whole-wait heartbeating) is OFF by default: `stealVerdict` /
-// `demoteVerdict` (landing-queue-lib.mjs) only ever check the HEAD's heartbeat, so a
-// DEEP-tail waiter's heartbeat age is irrelevant — default-off keeps the long tail of
-// the wait pure-read (no origin/master commit noise from 5-7 parallel waiters).
+// Heartbeats are ON at every position by default (DEFAULT_HEARTBEAT_SEC, a third of the demote
+// threshold). Only the HEAD's heartbeat is ever judged, but a waiter can move from deep in the
+// line to the head between two polls, so it must already be fresh when it arrives. A plain
+// heartbeat is a small ref of its own per slug (queue-heartbeat-ref.mjs), not a write to the
+// shared queue doc. The in-process waits (`done-worktree --wait` / `--wait-chunk`) do the same.
 //
-// plan 2085: NEAR the head the watcher SELF-ARMS heartbeating — position <=
-// NEAR_POSITION_THRESHOLD bumps every SELF_ARM_HEARTBEAT_SEC (effectiveHeartbeatSec),
-// plus one refresh at head-exit. Before 2085 the flag was the ONLY way to heartbeat and
-// the canonical QUEUE_WAIT seam text handed out the flagless command — so any land
-// waiting past DEFAULT_DEMOTE_STALE_MIN reached head with a stale entry and was demoted
-// by the plan-1682 sentinels inside done-worktree's ~26 s pre-queue preflight, re-
-// enqueued at the tail, and livelocked (4 consecutive head-demotes observed 2026-07-19,
-// plan 1999). The knob documented the exact hole it existed to plug; it is now armed by
-// default precisely in the window where the demote math looks. --heartbeat-every remains
-// for whole-wait heartbeating (a value faster than the self-arm cadence also speeds up
-// the near-head bumps).
+// Near the head (position <= NEAR_POSITION_THRESHOLD) the first poll that sees it stamps at once,
+// a slower --heartbeat-every is tightened to SELF_ARM_HEARTBEAT_SEC, and head-exit refreshes once
+// more. --heartbeat-every overrides the default cadence.
 //
 // plan 1682: the watcher is ALSO the demote sentinel. When the SAME head has been
 // observed continuously for ≥ the demote threshold while we wait behind it, fire one
@@ -278,7 +271,7 @@ export function selectPollIntervalSec({
 
 // plan 2085: pure heartbeat-cadence selection — the self-arm twin of
 // selectPollIntervalSec. Deep positions (or an unknown position after a failed status
-// read) keep the flag's value verbatim: 0 (the default) stays pure-read, an explicit
+// read) keep the given value verbatim: 0 stays pure-read, an explicit
 // --heartbeat-every keeps its whole-wait meaning. At position <= threshold the watcher
 // self-arms: heartbeating turns ON at SELF_ARM_HEARTBEAT_SEC even flagless, and an
 // explicit slower flag is tightened to the self-arm cadence (min) — near head the

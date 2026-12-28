@@ -1345,7 +1345,7 @@ test('plan 6083: a store write rebuilds past its attempt floor until its deadlin
     let fetches = 0;
     const rejecting = (rejections) => (dir, args, opts) => {
       if (args[0] === 'fetch' && args.some((a) => a.includes('coord/plans'))) fetches += 1;
-      if (args[0] === 'push' && args.some((a) => a.includes('refs/heads/coord/plans'))) {
+      if (args[0] === 'push' && args.some((a) => a.endsWith(':refs/heads/coord/plans'))) {
         pushes += 1;
         if (pushes <= rejections) throw staleInfo();
       }
@@ -1453,6 +1453,477 @@ test('a stale plan view lock or recovery marker recovers itself after 20 minutes
     });
     owner(osHostname(), Number(dead.stdout));
     assert.equal(refreshPlanView(f.dir).ok, true);
+  } finally {
+    f.cleanup();
+  }
+});
+
+// ── the plans turn: a bounded, advisory request to go next on the plan store ──────────────────
+const TURN = 'refs/heads/coord/plans-waiting';
+const isPushTo = (args, ref) => args[0] === 'push' && args.some((a) => a.endsWith(`:${ref}`));
+const isPlansPush = (args) => isPushTo(args, 'refs/heads/coord/plans');
+const isTurnPush = (args) => isPushTo(args, TURN);
+const START = 1_000_000;
+const lostRace = () =>
+  Object.assign(new Error('push rejected'), {
+    stderr: ' ! [rejected]        x -> coord/plans (stale info)\n',
+  });
+const askedBy = (token, at) => JSON.stringify({ v: 1, state: 'waiting', token, at });
+const RELEASED = JSON.stringify({ v: 1, state: 'released' });
+const readTurn = (f) => {
+  const out = execFileSync(
+    'git',
+    ['--git-dir', f.origin, 'for-each-ref', '--format=%(objectname)|%(parent)|%(contents)', TURN],
+    { encoding: 'utf8' },
+  ).trim();
+  if (!out) return null;
+  const [sha, parent, body] = out.split('|');
+  return { sha, parent, body };
+};
+// A writer elsewhere moves the turn: `body` becomes the message of a commit on the current tip.
+function putTurn(f, body) {
+  const tip = readTurn(f)?.sha;
+  if (tip) f.g('fetch', '-q', 'origin', TURN);
+  const tree = execFileSync('git', ['-C', f.dir, 'mktree'], { input: '', encoding: 'utf8' }).trim();
+  const sha = f.g('commit-tree', tree, ...(tip ? ['-p', tip] : []), '-m', body).trim();
+  f.g('push', '-q', 'origin', `${sha}:${TURN}`);
+  return sha;
+}
+// One writer on a fake clock. Its first `losses` plan pushes are refused as lost races; `on` runs
+// before each git call and may throw, or return the answer itself.
+function turnWriter(f, { losses = 0, on, onSleep } = {}) {
+  const w = { clock: START, slept: [], log: [], pushes: 0, transports: {} };
+  const localTurn = join(f.dir, '.git', 'coord-publish-turn-coord_plans');
+  const opts = {
+    message: 'turn',
+    tool: 'fixture',
+    refresh: false,
+    log: (line) => w.log.push(line),
+    _now: () => w.clock,
+    _sleep: (ms) => {
+      assert.equal(existsSync(localTurn), false, 'never sleeps while holding the local turn');
+      w.slept.push(ms);
+      w.clock += ms;
+      onSleep?.(w);
+    },
+    _git: (dir, args, o) => {
+      if (['fetch', 'push', 'ls-remote'].includes(args[0]))
+        w.transports[args[0]] = (w.transports[args[0]] || 0) + 1;
+      if (isPlansPush(args) && ++w.pushes <= losses) {
+        on?.(args, w);
+        throw lostRace();
+      }
+      return on?.(args, w) ?? git(dir, args, o);
+    },
+  };
+  w.write = (line, extra = {}) =>
+    planStoreWrite(f.dir, {
+      ...opts,
+      mutate: (reader) => ({ [PLAN]: `${reader.read(PLAN)}${line}\n` }),
+      ...extra,
+    });
+  // Retry back-off sleeps are at most 2 s; everything longer is waiting for a rival.
+  w.waited = () => w.slept.filter((ms) => ms > 2000).reduce((a, b) => a + b, 0);
+  return w;
+}
+const planText = (f) => readPlanSnapshot(f.dir).readPlan('001').text;
+
+test('plans turn: a write nobody races makes the same four transports and never creates the ref', () => {
+  const f = fixture();
+  try {
+    imported(f);
+    const w = turnWriter(f);
+    assert.equal(w.write('Quiet').attempts, 1);
+    assert.deepEqual(w.transports, { fetch: 2, push: 1, 'ls-remote': 1 });
+    assert.deepEqual([w.log, w.slept, readTurn(f)], [[], [], null]);
+    // Two lost races are ordinary contention: still no request.
+    const twice = turnWriter(f, { losses: 2 });
+    assert.equal(twice.write('Two lost').attempts, 3);
+    assert.deepEqual(twice.transports, { fetch: 4, push: 3, 'ls-remote': 1 });
+    assert.equal(readTurn(f), null);
+    // A request that vanished from origin leaves nothing behind that could delay a write.
+    putTurn(f, askedBy('gone', START));
+    f.g('fetch', '-q', 'origin', `+${TURN}:refs/remotes/origin/coord/plans-waiting`);
+    execFileSync('git', ['--git-dir', f.origin, 'update-ref', '-d', TURN]);
+    const after = turnWriter(f);
+    after.write('Gone');
+    assert.deepEqual([after.slept, after.log], [[], []]);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plans turn: three lost races ask for it, and every exit releases its own request', () => {
+  const f = fixture();
+  try {
+    imported(f);
+    let held;
+    const w = turnWriter(f, {
+      losses: 3,
+      on: (args, me) => {
+        if (isPlansPush(args) && me.pushes === 4) held = readTurn(f);
+      },
+    });
+    assert.equal(w.write('Asked').attempts, 4);
+    assert.equal(JSON.parse(held.body).state, 'waiting');
+    assert.equal(held.parent, '', 'the first request creates the ref');
+    let now = readTurn(f);
+    assert.equal(now.parent, held.sha, 'the release marker sits on our own request');
+    assert.equal(JSON.parse(now.body).state, 'released');
+    assert.equal(w.log.length, 1);
+
+    // A refusal no retry can change stays an error, and the request is still released.
+    const refused = turnWriter(f, {
+      losses: 3,
+      on: (args, me) => {
+        if (isPlansPush(args) && me.pushes > 3)
+          throw Object.assign(new Error('push failed'), {
+            stderr: ' ! [remote rejected] x -> coord/plans (pre-receive hook declined)\n',
+          });
+      },
+    });
+    assert.throws(() => refused.write('Refused'), /origin refused the push/);
+    assert.notEqual(readTurn(f).sha, now.sha);
+    assert.equal(JSON.parse(readTurn(f).body).state, 'released');
+
+    // A killed push that did land is a success, found by the check, and the request is released.
+    now = readTurn(f);
+    const killed = turnWriter(f, {
+      losses: 3,
+      on: (args, me) => {
+        if (!isPlansPush(args) || me.pushes <= 3) return;
+        git(f.dir, args);
+        throw Object.assign(new Error('spawnSync git ETIMEDOUT'), { code: 'ETIMEDOUT' });
+      },
+    });
+    assert.equal(killed.write('Landed though killed').ok, true);
+    assert.notEqual(readTurn(f).sha, now.sha);
+    assert.equal(JSON.parse(readTurn(f).body).state, 'released');
+    assert.equal(planText(f), `${TEXT}Asked\nLanded though killed\n`);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plans turn: a fresh foreign request delays a writer once, at most 60 s, and is never cleared', () => {
+  const f = fixture();
+  try {
+    imported(f);
+    // Its owner died: nobody releases it.
+    const tip = putTurn(f, askedBy('elsewhere', START));
+    const w = turnWriter(f);
+    assert.equal(w.write('After the wait').attempts, 1, 'the wait is no attempt');
+    assert.ok(w.clock - START <= 60_000 && w.waited() >= 55_000, String(w.slept));
+    assert.equal(w.write('Not again').attempts, 1);
+    assert.ok(w.clock - START <= 60_000, 'one request delays this process once');
+    assert.equal(readTurn(f).sha, tip);
+
+    // Released while we wait, with the store moved meanwhile: both contents, on a fresh tip.
+    putTurn(f, askedBy('second', START));
+    const other = 'docs/superpowers/plans/ready/002-Two.md';
+    let done;
+    const early = turnWriter(f, {
+      onSleep: () => {
+        if (done) return;
+        done = planStoreWrite(f.dir, {
+          message: 'holder',
+          tool: 'fixture',
+          refresh: false,
+          mutate: () => ({ [other]: '# Two\n' }),
+        });
+        putTurn(f, RELEASED);
+      },
+    });
+    const initialSnapshot = readPlanSnapshot(f.dir);
+    assert.equal(early.write('Beside the holder', { initialSnapshot }).attempts, 1);
+    assert.equal(early.slept.length, 1);
+    assert.equal(early.pushes, 1, 'built on the moved tip, not on the snapshot it came with');
+    assert.equal(readPlanSnapshot(f.dir).io.read(other), '# Two\n');
+    assert.match(planText(f), /Beside the holder\n$/);
+
+    // The wait stays inside the writer's own deadline.
+    putTurn(f, askedBy('third', START));
+    const short = turnWriter(f);
+    assert.equal(short.write('Short deadline', { deadlineMs: 20_000 }).attempts, 1);
+    assert.ok(short.waited() > 0 && short.waited() <= 20_000, String(short.slept));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plans turn: an expired, malformed, far-ahead or unreadable request is ignored with one line', () => {
+  const f = fixture();
+  try {
+    imported(f);
+    for (const [name, body] of [
+      ['expired', askedBy('old', START - 91_000)],
+      ['malformed', 'not a request'],
+      ['no time', JSON.stringify({ v: 1, state: 'waiting', token: 'x' })],
+      ['far ahead', askedBy('ahead', START + 10 * 60_000)],
+    ]) {
+      const tip = putTurn(f, body);
+      const w = turnWriter(f);
+      assert.equal(w.write(name).attempts, 1, name);
+      assert.deepEqual(w.slept, [], name);
+      assert.equal(w.log.length, 1, `${name}: ${w.log}`);
+      assert.match(w.log[0], /ignored/, name);
+      assert.equal(readTurn(f).sha, tip, `${name}: left in place`);
+      const next = turnWriter(f);
+      next.write(`${name} again`);
+      assert.deepEqual(next.log, [], `${name}: one line per request, not per write`);
+    }
+    putTurn(f, RELEASED);
+    const free = turnWriter(f);
+    free.write('Released');
+    assert.deepEqual([free.log, free.slept], [[], []]);
+
+    // The local read of the request fails: one line, no wait, the write lands.
+    putTurn(f, askedBy('unread', START));
+    const unread = turnWriter(f, {
+      on: (args) => {
+        if (args[0] === 'for-each-ref' && args.some((a) => a.includes('plans-waiting')))
+          throw new Error('missing object');
+      },
+    });
+    assert.equal(unread.write('Unreadable').attempts, 1);
+    assert.deepEqual([unread.slept, unread.log.length], [[], 1]);
+
+    // Origin stops answering about the request while we wait: one line, and the write lands.
+    const cut = turnWriter(f, {
+      on: (args) => {
+        const specs = args.filter((a) => a.startsWith('+refs/'));
+        if (args[0] === 'fetch' && specs.length && specs.every((a) => a.includes('plans-waiting')))
+          throw new Error('unable to access');
+      },
+    });
+    assert.equal(cut.write('Cut off').attempts, 1);
+    assert.equal(cut.waited(), 0);
+    assert.equal(cut.log.filter((l) => /ignored/.test(l)).length, 1);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plans turn: a contender never takes a fresh request, takes an expired one over its exact tip, and drops a failing one', () => {
+  const f = fixture();
+  try {
+    imported(f);
+    // The other contender asked first: we yield to it, and ask only once its request has expired.
+    const first = putTurn(f, askedBy('rival', START));
+    let askedAt;
+    const w = turnWriter(f, {
+      losses: 12,
+      on: (args, me) => {
+        if (isPlansPush(args)) me.clock += 5_000;
+        if (isTurnPush(args) && !askedAt) {
+          askedAt = me.clock;
+          assert.equal(readTurn(f).sha, first, 'nobody touched the fresh request');
+        }
+      },
+    });
+    assert.equal(w.write('Second contender').ok, true);
+    assert.ok(w.waited() <= 60_000);
+    assert.ok(askedAt - START > 90_000, `asked ${askedAt - START} ms in`);
+    f.g('fetch', '-q', 'origin', TURN);
+    assert.equal(f.g('rev-parse', `${readTurn(f).sha}~2`).trim(), first, 'on the exact tip');
+
+    // Taken over once ours expired: ours is no longer the tip, so nothing of theirs is cleared.
+    let taker;
+    const late = turnWriter(f, {
+      losses: 3,
+      on: (args, me) => {
+        if (isPlansPush(args) && me.pushes === 4) {
+          me.clock += 91_000;
+          taker = putTurn(f, askedBy('taker', me.clock));
+        }
+      },
+    });
+    assert.equal(late.write('Lost the turn').ok, true);
+    assert.equal(readTurn(f).sha, taker);
+
+    // Origin refuses the request: one line, no second try, and the write still lands.
+    putTurn(f, RELEASED);
+    let asks = 0;
+    const denied = turnWriter(f, {
+      losses: 5,
+      on: (args) => {
+        if (!isTurnPush(args)) return;
+        asks += 1;
+        throw new Error('remote: permission denied');
+      },
+    });
+    assert.equal(denied.write('Denied the turn').attempts, 6);
+    assert.deepEqual([asks, denied.log.length], [1, 1]);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plans turn: a write nested in another never waits, whoever holds the request', () => {
+  const f = fixture();
+  try {
+    imported(f);
+    const other = 'docs/superpowers/plans/ready/002-Two.md';
+    for (const holder of ['ours', 'foreign']) {
+      let nested = null;
+      const inner = turnWriter(f);
+      const w = turnWriter(f, { losses: holder === 'ours' ? 3 : 0 });
+      w.write('', {
+        mutate: (reader) => {
+          if (!nested && (holder === 'foreign' || w.pushes === 3)) {
+            if (holder === 'foreign') putTurn(f, askedBy('foreign', START));
+            nested = inner.write('', { mutate: () => ({ [other]: `# Two ${holder}\n` }) });
+          }
+          return { [PLAN]: `${reader.read(PLAN)}Outer ${holder}\n` };
+        },
+      });
+      assert.equal(nested.ok, true, holder);
+      assert.deepEqual(inner.slept, [], holder);
+      assert.equal(readPlanSnapshot(f.dir).io.read(other), `# Two ${holder}\n`);
+    }
+    assert.equal(planText(f), `${TEXT}Outer ours\nOuter foreign\n`);
+  } finally {
+    f.cleanup();
+  }
+});
+
+// Two clones on one virtual clock. Each writer is a worker thread; a git transport or a sleep
+// costs virtual time, and exactly one worker runs at a time (the one whose next event is first),
+// so the interleaving is the same every run and nothing really waits.
+const CLOCKED_WRITER = `
+  const { workerData: d, parentPort } = require('node:worker_threads');
+  const wake = new Float64Array(d.wake);
+  const flags = new Int32Array(d.flags); // [who runs, the slow writer is done]
+  Math.random = () => 0.5;
+  const hand = () => {
+    const next = wake.indexOf(Math.min(...wake));
+    if (next === d.me) return;
+    Atomics.store(flags, 0, next);
+    Atomics.notify(flags, 0);
+  };
+  const rest = () => {
+    for (let t; (t = Atomics.load(flags, 0)) !== d.me; ) Atomics.wait(flags, 0, t);
+  };
+  const pass = (ms) => { wake[d.me] += ms; hand(); rest(); };
+  (async () => {
+    const { git } = await import(d.coordGit);
+    const { planStoreWrite } = await import(d.store);
+    parentPort.postMessage('ready');
+    rest();
+    const writes = [];
+    let log = [];
+    const _git = (dir, args, opts) => {
+      const plans = args.some((a) => /coord\\/plans(:|$)/.test(a));
+      const turn = !plans && args.some((a) => a.includes('plans-waiting'));
+      const cost = turn || plans ? d.cost[args[0]] || 0 : 0;
+      if (cost) log.push([args[0], plans ? 'plans' : 'turn', wake[d.me]]);
+      if (args[0] === 'push') pass(cost);
+      try {
+        return git(dir, args, opts);
+      } finally {
+        if (args[0] !== 'push' && cost) pass(cost);
+      }
+    };
+    try {
+      for (let n = 1; n <= d.max && (d.slow || !Atomics.load(flags, 1)); n++) {
+        log = [];
+        const at = wake[d.me];
+        const r = planStoreWrite(d.dir, {
+          message: 'write ' + n, tool: 'fixture', refresh: false, log: () => {},
+          _git, _now: () => wake[d.me], _sleep: pass,
+          ...(d.slow ? { receipt: { key: 'land:slow', value: { sha: 'a' } } } : {}),
+          mutate: (reader) => ({ [d.path]: reader.read(d.path) + 'write ' + n + '\\n' }),
+        });
+        writes.push({ attempts: r.attempts, ms: wake[d.me] - at, log });
+      }
+      parentPort.postMessage({ writes });
+    } catch (e) {
+      parentPort.postMessage({ writes, error: e.message });
+    } finally {
+      if (d.slow) Atomics.store(flags, 1, 1);
+      wake[d.me] = Infinity;
+      hand();
+    }
+  })();`;
+
+test('plans turn: a 30-second writer in another clone lands within two tries of asking while a 7-second writer never stops', async (t) => {
+  const { Worker } = await import('node:worker_threads');
+  const TWO = 'docs/superpowers/plans/ready/002-Two.md';
+  const f = fixture({ [TWO]: '# Two\n' });
+  try {
+    imported(f);
+    const cloud = join(f.root, 'cloud');
+    execFileSync('git', ['clone', '-q', f.origin, cloud], { stdio: 'pipe' });
+    for (const [k, v] of [
+      ['user.name', 'Cloud'],
+      ['user.email', 'cloud@example.invalid'],
+    ])
+      execFileSync('git', ['-C', cloud, 'config', k, v]);
+    const shared = {
+      wake: new SharedArrayBuffer(16),
+      flags: new SharedArrayBuffer(8),
+      coordGit: new URL('./coord-git.mjs', import.meta.url).href,
+      store: new URL('./plan-store-ref.mjs', import.meta.url).href,
+    };
+    new Float64Array(shared.wake).fill(START);
+    const flags = new Int32Array(shared.flags);
+    flags[0] = -1; // nobody runs until both workers are loaded
+    const start = (own) => {
+      const worker = new Worker(CLOCKED_WRITER, { eval: true, workerData: { ...shared, ...own } });
+      let answer;
+      let ready;
+      const loaded = new Promise((r) => (ready = r));
+      const finished = new Promise((ok, bad) => {
+        worker.on('message', (m) => (m === 'ready' ? ready() : (answer = m)));
+        worker.on('error', bad);
+        worker.on('exit', () => ok(answer));
+      });
+      return { loaded, finished };
+    };
+    const slowRun = start({
+      me: 0,
+      slow: true,
+      max: 1,
+      dir: cloud,
+      path: PLAN,
+      cost: { fetch: 14_000, push: 14_000, 'ls-remote': 2_000 },
+    });
+    const fastRun = start({
+      me: 1,
+      slow: false,
+      max: 80,
+      dir: f.dir,
+      path: TWO,
+      cost: { fetch: 3_000, push: 3_000, 'ls-remote': 1_000 },
+    });
+    await Promise.all([slowRun.loaded, fastRun.loaded]);
+    Atomics.store(flags, 0, 0);
+    Atomics.notify(flags, 0);
+    const [slow, fast] = await Promise.all([slowRun.finished, fastRun.finished]);
+    assert.equal(slow.error, undefined);
+    assert.equal(fast.error, undefined);
+    const [write] = slow.writes;
+    const asked = write.log.findIndex(([verb, ref]) => verb === 'push' && ref === 'turn');
+    const tries = write.log.slice(asked).filter(([v, ref]) => v === 'push' && ref === 'plans');
+    const count = (ref) => write.log.filter((e) => e[1] === ref).length;
+    t.diagnostic(
+      `slow: ${write.attempts} attempts, ${write.ms} ms, ${tries.length} tries after asking, ` +
+        `${count('plans')} plan and ${count('turn')} turn transports; ` +
+        `fast: ${fast.writes.length} writes, longest ${Math.max(...fast.writes.map((w) => w.ms))} ms`,
+    );
+    assert.equal(write.attempts - tries.length, 3, 'asked after the third lost race');
+    assert.ok(tries.length <= 2, `${tries.length} tries after asking`);
+    // Both writers' contents, and one receipt.
+    const snap = readPlanSnapshot(f.dir);
+    assert.equal(snap.readPlan('001').text, `${TEXT}write 1\n`);
+    assert.equal(
+      snap.io.read(TWO),
+      `# Two\n${fast.writes.map((_, i) => `write ${i + 1}\n`).join('')}`,
+    );
+    assert.deepEqual(snap.manifest.receipts, { 'land:slow': { sha: 'a' } });
+    // The other writer was held up once, by at most the 60 s wait on top of its own work.
+    assert.equal(fast.writes.filter((w) => w.ms > 20_000).length, 1);
+    assert.ok(fast.writes.every((w) => w.ms <= 60_000 + 15_000));
   } finally {
     f.cleanup();
   }

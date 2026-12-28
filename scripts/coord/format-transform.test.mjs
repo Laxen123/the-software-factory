@@ -22,7 +22,7 @@ function sandbox() {
   g(root, ['commit', '--allow-empty', '-qm', 'base']);
   return { root, main: root, g };
 }
-import { formatTree, formatContents } from './format-transform.mjs';
+import { formatTree, formatContents, runWorker } from './format-transform.mjs';
 import { rangePatchId, commitPatchIds } from './land-lib.mjs';
 
 test('relative repository paths format successfully through direct and review patch-ID callers', () => {
@@ -438,4 +438,99 @@ test('plan 5689: copied formatter worker resolves prettier through the scaffold'
   } finally {
     repo.cleanup();
   }
+});
+
+// ── a worker that fails says why ────────────────────────────────────────────────────────────
+
+const PRIVATE = 'const secretSourceText=1;';
+const payloads = {
+  '--worker': { repoDir: '/r', root: '/t', blobs: [{ path: 'a.js', content: PRIVATE }] },
+  '--worker-filter': { repoDir: '/r', root: '/t', paths: ['a.js', 'b.js'] },
+};
+
+// Runs the worker call with a real child that runs `script` in place of the worker, one script
+// per attempt. → { result | error, attempts, logs }
+function runFailing(mode, scripts) {
+  const logs = [];
+  let attempts = 0;
+  const exec = (command, _args, options) => {
+    const script = scripts[Math.min(attempts++, scripts.length - 1)];
+    return execFileSync(command, ['-e', script], options);
+  };
+  try {
+    const result = runWorker(mode, payloads[mode], { exec, log: (line) => logs.push(line) });
+    return { result, attempts, logs };
+  } catch (error) {
+    return { error, attempts, logs };
+  }
+}
+const killed = "process.kill(process.pid,'SIGKILL')";
+const silent = 'process.exit(7)';
+const answers = 'process.stdout.write("[]")';
+
+test('a worker that dies without a word is run once more, in both modes', () => {
+  for (const [mode, count] of [
+    ['--worker', 1],
+    ['--worker-filter', 2],
+  ]) {
+    const bytes = Buffer.byteLength(JSON.stringify(payloads[mode]));
+    for (const [script, how] of [
+      [killed, 'status=none signal=SIGKILL'],
+      [silent, 'status=7 signal=none'],
+    ]) {
+      const once = runFailing(mode, [script, answers]);
+      assert.deepEqual([once.result, once.attempts, once.logs.length], [[], 2, 1]);
+      const twice = runFailing(mode, [script]);
+      assert.equal(twice.attempts, 2);
+      assert.equal(twice.logs.length, 2);
+      const facts = `mode=${mode} ${how} code=none files=${count} payloadBytes=${bytes}`;
+      for (const text of [twice.error.message, ...twice.logs]) {
+        assert.ok(text.includes(facts), text);
+        assert.ok(!text.includes('secretSourceText'), text);
+        assert.ok(!text.includes(process.execPath), 'no command line');
+      }
+    }
+  }
+});
+
+test('a named formatter error, a spawn error and a malformed answer are not run again', () => {
+  const named = runFailing('--worker', [
+    'process.stderr.write("format-transform: a.js: bad token\\n");process.exit(1)',
+  ]);
+  assert.equal(named.attempts, 1);
+  assert.equal(named.error.status, 1);
+  assert.match(named.error.message, /format-transform: a\.js: bad token/);
+  assert.deepEqual(named.logs, []);
+
+  const malformed = runFailing('--worker', ['process.stdout.write("{")']);
+  assert.equal(malformed.attempts, 1);
+  assert.ok(malformed.error instanceof SyntaxError);
+  assert.deepEqual(malformed.logs, []);
+
+  let spawns = 0;
+  const logs = [];
+  const spawnError = Object.assign(new Error('spawnSync node ENOENT'), { code: 'ENOENT' });
+  const exec = () => {
+    spawns++;
+    throw spawnError;
+  };
+  assert.throws(
+    () => runWorker('--worker', payloads['--worker'], { exec, log: (l) => logs.push(l) }),
+    (error) => error === spawnError,
+  );
+  assert.equal(spawns, 1);
+  assert.match(logs[0], /code=ENOENT/);
+});
+
+test('a worker that fails with words keeps its error; the log bounds and cleans them', () => {
+  const noisy = runFailing('--worker-filter', [
+    'process.stderr.write("\\x1b[31mFATAL " + "x".repeat(5000));process.exit(134)',
+  ]);
+  assert.equal(noisy.attempts, 1);
+  assert.equal(noisy.error.status, 134);
+  assert.equal(noisy.logs.length, 1);
+  const said = noisy.logs[0].slice(noisy.logs[0].indexOf('stderr=') + 'stderr='.length);
+  assert.ok(said.includes('FATAL'));
+  assert.ok(said.length <= 2000, String(said.length));
+  assert.doesNotMatch(noisy.logs[0], /\x1b|\n/);
 });

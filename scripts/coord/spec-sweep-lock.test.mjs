@@ -25,6 +25,8 @@ import {
   planLockView,
   listPendingStubs,
   pickSpecPassSet,
+  ACQUIRE_ROUNDS,
+  SPEC_PASS_MIXED_CAP,
   main,
 } from './spec-sweep-lock.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
@@ -984,5 +986,180 @@ test('drafts are skipped for pending, named and fold locks', async () => {
       assert.deepEqual(r.json.drafts, ['100']);
       assert.match(r.err, /100.*still being discussed/);
     }
+  }
+});
+
+// ── a lost pick is refilled (acquire --pending only) ────────────────────────────────────────
+
+const ids = (from, count) => Array.from({ length: count }, (_, i) => String(from + i));
+const steal = (api, stolen) => {
+  for (const id of stolen) api.set(REF(id), lockMsg(id, 'RIVAL'));
+};
+const denied = () => {
+  const e = new Error('remote: Permission to origin denied.\nfatal: unable to access: 403');
+  e.stderr = e.message;
+  throw e;
+};
+const pending = (m, plans, argv = [], opts = {}) =>
+  cli(m, ['acquire', '--pending', '--run', 'R1', ...argv], {
+    readPlanSnapshot: categorySnapshot(plans),
+    ...opts,
+  });
+
+test('a wholly or partly stolen pick is refilled from the deferred plans, within the cap', async () => {
+  for (const [stolen, taken] of [
+    [ids(101, 8), ids(109, 2)],
+    [ids(101, 2), ids(103, 8)],
+  ]) {
+    const m = memRemote({
+      beforePush: (api) => {
+        if (api.pushes.length === 1) steal(api, stolen);
+      },
+    });
+    const r = await pending(m, categoryPlans(101, 10, 'DQ'));
+    assert.equal(r.code, 0, r.err);
+    assert.deepEqual(r.json.taken, taken);
+    assert.equal(r.json.holds, taken.length);
+    assert.deepEqual(r.json.deferred, []);
+    assert.deepEqual(
+      r.json.heldByOthers.map((h) => h.id),
+      stolen,
+    );
+  }
+});
+
+test('a refill picks by category from what is left, counting the live locks of the run', async () => {
+  const plans = [
+    ...categoryPlans(101, 8, 'DQ'),
+    ...categoryPlans(109, 3, 'UI'),
+    ...categoryPlans(112, 3, 'Pipe'),
+  ];
+  const m = memRemote({
+    beforePush: (api) => {
+      if (api.pushes.length === 1) steal(api, ids(101, 8));
+    },
+  });
+  const r = await pending(m, plans);
+  assert.deepEqual(r.json.taken, ids(109, 4), 'two categories fall under the mixed cap');
+  assert.deepEqual(r.json.deferred, ['113', '114']);
+  assert.equal(r.json.holds, 4);
+
+  // Two locks held before the call, one of them on a plan that is no longer pending.
+  const m2 = memRemote();
+  m2.set(REF('900'), lockMsg('900', 'R1'));
+  m2.set(REF('101'), lockMsg('101', 'R1'));
+  m2.set(REF('upkeep'), lockMsg('upkeep', 'R1'));
+  m2.beforePush = (api) => {
+    if (api.pushes.length === 1) steal(api, ['109', '110']);
+  };
+  const mixed = [...categoryPlans(101, 6, 'DQ'), ...categoryPlans(109, 6, 'UI')];
+  const r2 = await pending(m2, mixed, ['--upkeep']);
+  assert.equal(r2.code, 0, r2.err);
+  assert.deepEqual(r2.json.reacquired, ['101']);
+  assert.deepEqual(r2.json.taken, ['102', '103'], 'DQ is now the larger group');
+  assert.deepEqual(r2.json.deferred, [...ids(104, 3), ...ids(111, 4)]);
+  assert.equal(r2.json.holds, SPEC_PASS_MIXED_CAP, '900, 101 and two takes; no upkeep');
+});
+
+test('refills stop after ACQUIRE_ROUNDS rounds and report nothing held', async () => {
+  let picked = [];
+  const m = memRemote({
+    beforePush: (api) => {
+      const next = api.pushes.at(-1).specs.map(([, ref]) => ref.split('/').at(-1));
+      picked = picked.concat(next);
+      steal(api, next);
+    },
+  });
+  const r = await pending(m, categoryPlans(101, 30, 'DQ'));
+  assert.equal(r.code, 3);
+  assert.equal(m.pushes.length, ACQUIRE_ROUNDS);
+  assert.equal(r.json.holds, 0);
+  assert.deepEqual(r.json.taken, []);
+  assert.deepEqual(r.json.deferred, ids(125, 6));
+  assert.deepEqual(
+    r.json.heldByOthers.map((h) => h.id),
+    picked,
+  );
+});
+
+test('a refill takes only plans that are still pending', async () => {
+  let reads = 0;
+  const readPlanSnapshot = () => categorySnapshot(categoryPlans(101, reads++ ? 9 : 10, 'DQ'))();
+  const m = memRemote({
+    beforePush: (api) => {
+      if (api.pushes.length === 1) steal(api, ids(101, 8));
+    },
+  });
+  const r = await cli(m, ['acquire', '--pending', '--run', 'R1'], { readPlanSnapshot });
+  assert.deepEqual(r.json.taken, ['109']);
+  assert.deepEqual(r.json.deferred, []);
+});
+
+test('exit 4 in a refill releases the takes of every round and keeps older locks', async () => {
+  const m = memRemote();
+  m.set(REF('100'), lockMsg('100', 'R1'));
+  m.beforePush = (api) => {
+    if (api.pushes.length === 1) steal(api, ['101']);
+    // Push 1 is refused, push 2 takes the rest, push 3 is the refill; a rival takes 102 first.
+    if (api.pushes.length === 3) {
+      steal(api, ['102']);
+      denied();
+    }
+  };
+  const r = await pending(m, categoryPlans(100, 12, 'DQ'), ['--upkeep']);
+  assert.equal(r.code, 4, r.err);
+  assert.deepEqual(r.json.taken, []);
+  assert.deepEqual(r.json.reacquired, ['100']);
+  assert.deepEqual(r.json.lost, ['102']);
+  assert.deepEqual(r.json.rolledBack, [...ids(103, 5), 'upkeep']);
+  assert.deepEqual(r.json.rollbackFailed, []);
+  assert.deepEqual(r.json.upkeep, { taken: false });
+  assert.deepEqual(
+    r.json.heldByOthers.map((h) => h.id),
+    ['101'],
+  );
+  assert.equal(r.json.holds, 1);
+  assert.equal(runOf(m, '100'), 'R1');
+  assert.equal(isLockReleaseMessage(m.msg(REF('103'))), true);
+});
+
+test('a failed read in a refill is never read as contention', async () => {
+  for (const stolen of [ids(101, 2), ids(101, 8)]) {
+    const m = memRemote({
+      beforePush: (api) => {
+        if (api.pushes.length === 1) steal(api, stolen);
+      },
+    });
+    let reads = 0;
+    const readPlanSnapshot = () => {
+      if (reads++) throw new Error('store unreachable');
+      return categorySnapshot(categoryPlans(101, 10, 'DQ'))();
+    };
+    const r = await cli(m, ['acquire', '--pending', '--run', 'R1'], { readPlanSnapshot });
+    assert.match(r.err, /store unreachable/);
+    if (stolen.length === 8) {
+      assert.equal(r.code, 2, 'nothing held: the failure is the answer');
+    } else {
+      assert.equal(r.code, 0);
+      assert.deepEqual(r.json.taken, ids(103, 6));
+      assert.equal(r.json.holds, 6);
+    }
+  }
+});
+
+test('named requests are not refilled and carry no holds count', async () => {
+  for (const fold of [[], ['--fold']]) {
+    const m = memRemote({
+      beforePush: (api) => {
+        if (api.pushes.length === 1) steal(api, ids(101, 8));
+      },
+    });
+    const argv = ['acquire', '--plans', ids(101, 10).join(','), '--run', 'R1', ...fold];
+    const r = await cli(m, argv, {
+      readPlanSnapshot: categorySnapshot(categoryPlans(101, 10, 'DQ')),
+    });
+    assert.deepEqual(r.json.taken, fold.length ? ['109', '110'] : []);
+    assert.equal(m.pushes.length, fold.length ? 2 : 1);
+    assert.equal('holds' in r.json, false);
   }
 });
