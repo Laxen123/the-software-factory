@@ -98,8 +98,12 @@ export function heartbeatRefFor(slug) {
   return `${HEARTBEAT_REF_PREFIX}${slug}`;
 }
 
+// HUSKY=0: a ref push carries no branch diff, so there is nothing for the pre-push hook to check
+// (ref-lease.mjs and landing-queue-ref.mjs do the same). Its time came out of the ping's own.
+const HUSKY0 = { HUSKY: '0' };
+
 function git(mainDir, args, input = undefined) {
-  return gitExec(mainDir, args, { input });
+  return gitExec(mainDir, args, { input, env: HUSKY0 });
 }
 
 // The stamp rides the commit SUBJECT as compact JSON rather than the committer date:
@@ -153,6 +157,8 @@ export function readLocalHeartbeatRef(mainDir, slug) {
 // progress stamp back to null. On the doc this was free: heartbeatEntry only spread
 // progressIso when `progress` was true, leaving the existing cell alone. A ref carries the
 // WHOLE payload every time, so the same "leave it alone" has to be done explicitly here.
+// The carried value can come from an earlier stay of a reused slug; the reader
+// (decorateWithHeartbeatRefs) drops it, because only the reader knows the entry's enqueuedIso.
 export function writeHeartbeatRef(mainDir, slug, { ts, progressIso = null }) {
   const ref = heartbeatRefFor(slug);
   if (progressIso == null) progressIso = readLocalHeartbeatRef(mainDir, slug)?.progressIso ?? null;
@@ -168,9 +174,10 @@ export function writeHeartbeatRef(mainDir, slug, { ts, progressIso = null }) {
 }
 
 // Best-effort removal, for the paths that retire an entry (dequeue, and the steal/reap
-// removals). A leftover ref is not a correctness problem — readers ignore any stamp older
-// than the entry's enqueuedIso, and a ref with no queue entry at all — but left forever it
-// would grow the namespace without bound.
+// removals). A leftover ref is not a correctness problem — readers ignore a stamp, and the
+// progress a later ping carries out of it, when it is no newer than the entry's enqueuedIso
+// (plan 9304), and a ref with no queue entry at all — but left forever it would grow the
+// namespace without bound.
 export function deleteHeartbeatRef(mainDir, slug) {
   const ref = tryHeartbeatRefFor(slug);
   if (!ref) return false;

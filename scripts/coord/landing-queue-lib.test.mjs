@@ -1868,6 +1868,78 @@ test('decorateWithHeartbeatRefs: progressIso folds by the identical max rule as 
   );
 });
 
+// plan 9304: a weekly plan reuses its slug, and writeHeartbeatRef carries the LAST stay's
+// progressIso into this stay's first plain ping. The ping is fresh, its progress is not.
+test('plan 9304: a ref progress stamp at or before this stay contributes nothing and cannot demote', () => {
+  const at = (min) => new Date(Date.parse('2026-12-28T16:37:20.000Z') + min * 60_000).toISOString();
+  const waiter = entry('w', '🟩', { enqueuedIso: at(1), heartbeatIso: at(86), session: 'other' });
+  const stay = (over = {}) =>
+    entry('6824', '🟥', { enqueuedIso: at(0), heartbeatIso: at(0), progressIso: null, ...over });
+  const judge = (head, progressIso, min = 87) => {
+    const entries = decorateWithHeartbeatRefs([head, waiter], {
+      6824: { ts: at(min - 1), progressIso },
+    });
+    const v = demoteVerdict({ entries, demoter: 'w', nowMs: Date.parse(at(min)), auditLines: [] });
+    return { progressIso: entries[0].progressIso, heartbeatIso: entries[0].heartbeatIso, ok: v.ok };
+  };
+  const LAST_WEEK = '2026-12-21T08:09:52.011Z';
+  for (const old of [LAST_WEEK, at(-1), at(0)]) {
+    assert.deepEqual(
+      judge(stay(), old),
+      { progressIso: null, heartbeatIso: at(86), ok: false },
+      `progress ${old} belongs to an earlier stay: the ping still counts, the progress does not`,
+    );
+  }
+  // requeueEntry starts a new stay: progress stamped before it is an earlier stay's too.
+  const requeued = requeueEntry([stay({ progressIso: at(10) })], '6824', at(20)).entry;
+  assert.deepEqual(judge(requeued, at(10)), {
+    progressIso: null,
+    heartbeatIso: at(86),
+    ok: false,
+  });
+});
+
+test('plan 9304: progress from THIS stay keeps every existing rule', () => {
+  const at = (min) => new Date(Date.parse(T0) + min * 60_000).toISOString();
+  const waiter = entry('w', '🟩', { enqueuedIso: at(1), heartbeatIso: at(60), session: 'other' });
+  const fold = (over, stamp) =>
+    decorateWithHeartbeatRefs(
+      [entry('h', '🟥', { enqueuedIso: at(0), heartbeatIso: at(0), ...over }), waiter],
+      { h: stamp },
+    );
+  const verdict = (entries, min) =>
+    demoteVerdict({ entries, demoter: 'w', nowMs: Date.parse(at(min)), auditLines: [] });
+  // the doc's own newer progress survives an old ref one, and two in-stay stamps merge by max
+  assert.equal(
+    fold({ progressIso: at(5) }, { ts: at(9), progressIso: at(-9) })[0].progressIso,
+    at(5),
+  );
+  assert.equal(
+    fold({ progressIso: at(5) }, { ts: at(9), progressIso: at(8) })[0].progressIso,
+    at(8),
+  );
+  assert.equal(
+    fold({ progressIso: at(8) }, { ts: at(9), progressIso: at(5) })[0].progressIso,
+    at(8),
+  );
+  // unparseable dates: a bad progress stamp is dropped, a bad enqueuedIso filters nothing
+  assert.equal(
+    fold({ progressIso: at(5) }, { ts: at(9), progressIso: 'nope' })[0].progressIso,
+    at(5),
+  );
+  assert.equal(
+    fold({ enqueuedIso: 'nope', progressIso: null }, { ts: at(9), progressIso: at(-9) })[0]
+      .progressIso,
+    at(-9),
+  );
+  // valid in-stay progress still moves a head that stopped converging (47 min > 45)
+  const stuck = fold({}, { ts: at(48), progressIso: at(1) });
+  assert.equal(verdict(stuck, 48).ok, true, '47-minute in-stay progress still permits a move');
+  assert.equal(verdict(stuck, 45).ok, false, '44 minutes does not');
+  // and liveness is judged on its own: no progress at all, last ping 16 minutes old
+  assert.equal(verdict(fold({}, { ts: at(20), progressIso: at(-9) }), 36).ok, true);
+});
+
 test('decorateWithHeartbeatRefs: reapArmedIso is VOIDED when the effective heartbeat is newer than the arm', () => {
   const armedAt = T0;
   const base = entry('a', '🟥', {

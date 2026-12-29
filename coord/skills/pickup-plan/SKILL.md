@@ -19,7 +19,8 @@ Follow [the rename step](../rename-session-step.md) before Git commands or readi
 
 ### 1. Identify the plan
 
-Use `node scripts/plan-store-ref.mjs list --repo <checkout>` for active plans and their lanes, and
+Use `node scripts/plan-store-ref.mjs list --repo <checkout>` to find plans and their lanes (file names and folders,
+archived plans included, no plan text), and
 `node scripts/plan-store-ref.mjs read <id-or-exact-path> --repo <checkout>` for the authoritative body.
 Match a named plan across active lanes. Start with the most recent partial match and ask if several are plausible.
 If unnamed, show active plans with their lanes so the operator can pick.

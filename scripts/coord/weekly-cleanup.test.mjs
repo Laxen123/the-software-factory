@@ -3,17 +3,25 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
+  closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   rmdirSync,
   rmSync,
+  statSync,
+  symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { scrubGitRepoSelectors } from './child-env.mjs';
 import { reapCloudLandedWorktrees } from './reap-cloud-landed-worktrees.mjs';
@@ -501,4 +509,157 @@ test('passes --cwd to the reaper and ignores the detached child positionals', (t
   };
   assert.equal(f.cli(['weekly-cleanup', f.MAIN, '--cwd', dir]), 0);
   assert.deepEqual(cwds, [dir]);
+});
+
+// Plan 9313: large saved copies of the plan list are reported and left in place.
+const LIMIT = 100_000_000;
+const listHeader = (space = 2) =>
+  JSON.stringify(
+    { source: 'plans', sha: 'a'.repeat(40), policySha: 'b'.repeat(40), plans: [{ key: '001' }] },
+    null,
+    space,
+  );
+
+// A file under .scratch that begins with `head` and is `size` bytes long, sparse where it can be.
+function saved(f, name, head, size = LIMIT + 1) {
+  const file = join(f.MAIN, '.scratch', name);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, head);
+  truncateSync(file, size);
+  return file;
+}
+const savedLines = (f) =>
+  readFileSync(join(f.options.stateDir, `${date}.md`), 'utf8')
+    .split('\n')
+    .filter((line) => /saved plan list|^WARNING:/i.test(line));
+
+for (const dry of [false, true])
+  test(`reports large saved plan lists and leaves them in place${dry ? ' on a dry run' : ''}`, (t) => {
+    const f = fixture(t);
+    f.options.dry = dry;
+    const utf16 = (text) => Buffer.from(`\ufeff${text}`, 'utf16le');
+    const matches = new Map([
+      ['list.json', saved(f, 'list.json', listHeader(), LIMIT + 5)],
+      ['a/b/compact.json', saved(f, 'a/b/compact.json', listHeader(0))],
+      ['a/windows.txt', saved(f, 'a/windows.txt', utf16(listHeader().replaceAll('\n', '\r\n')))],
+      ['a/bom.json', saved(f, 'a/bom.json', `\ufeff${listHeader()}`)],
+    ]);
+    // Windows allows no line break in a file name.
+    if (process.platform !== 'win32')
+      matches.set('a/new\nline.json', saved(f, 'a/new\nline.json', listHeader()));
+    const read = JSON.stringify({ source: 'plans', sha: 'a', policySha: 'b', plan: { key: '1' } });
+    saved(f, 'at-the-limit.json', listHeader(), LIMIT);
+    saved(f, 'small.json', listHeader(), 5000);
+    saved(f, 'unrelated.bin', 'video');
+    saved(f, 'one-plan.json', read);
+    saved(f, 'nested.json', `{"note":${listHeader()}}`);
+    saved(f, 'quoted.json', `{"source":"plans","sha":"x","note":"\\"plans\\": [","rows":[]}`);
+    saved(f, 'words.md', `Run it and read ${listHeader()}`);
+    const outside = join(f.MAIN, 'outside');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'list.json'), listHeader());
+    truncateSync(join(outside, 'list.json'), LIMIT + 1);
+    symlinkSync(outside, join(f.MAIN, '.scratch', 'linked-folder'), 'junction');
+    if (process.platform !== 'win32')
+      symlinkSync(join(outside, 'list.json'), join(f.MAIN, '.scratch', 'linked.json'));
+    let bytesRead = 0;
+    f.options.deps.readBytes = (...args) => {
+      const n = readSync(...args);
+      bytesRead += n;
+      return n;
+    };
+
+    assert.equal(f.run(), 0, f.errors.join('\n'));
+    const total = matches.size * (LIMIT + 1) + 4;
+    assert.deepEqual(savedLines(f), [
+      ...[...matches.keys()]
+        .sort()
+        .map(
+          (name) =>
+            `- Saved plan list left in place: ${JSON.stringify(name)} (${name === 'list.json' ? LIMIT + 5 : LIMIT + 1} bytes)`,
+        ),
+      `- Saved plan lists over ${LIMIT} bytes: ${matches.size}, ${total} bytes in all`,
+    ]);
+    assert.doesNotMatch(f.report(), /policySha/);
+    assert.equal(f.logs[0].file, join(f.stateDir, `${date}.md`));
+    assert.equal(f.logs[0].outcome, dry ? 'dry-run' : 'clean');
+    // Ten files over the limit were looked at, 4,096 bytes each at most.
+    assert.ok(bytesRead > 0 && bytesRead <= 10 * 4096, String(bytesRead));
+    for (const [name, file] of [...matches, ['outside', join(outside, 'list.json')]]) {
+      assert.equal(statSync(file).size, name === 'list.json' ? LIMIT + 5 : LIMIT + 1, name);
+      const head = Buffer.alloc(100);
+      const fd = openSync(file, 'r');
+      readSync(fd, head, 0, 100, 0);
+      closeSync(fd);
+      assert.ok(head.toString('latin1').replaceAll('\0', '').includes('source'), name);
+    }
+  });
+
+test('says zero when a complete scan finds no saved plan list, and when there is no scratch folder', (t) => {
+  const f = fixture(t);
+  const zero = [`- Saved plan lists over ${LIMIT} bytes: 0, 0 bytes in all`];
+  // The report folder itself lives under .scratch, so keep it elsewhere for the first run.
+  f.options.stateDir = join(f.MAIN, 'reports');
+  assert.equal(existsSync(join(f.MAIN, '.scratch')), false);
+  assert.equal(f.run(), 0);
+  assert.deepEqual(savedLines(f), zero);
+  saved(f, 'notes/unrelated.bin', 'video');
+  assert.equal(f.run(), 0);
+  assert.deepEqual(savedLines(f), zero);
+});
+
+test('a linked scratch folder is not followed', (t) => {
+  const f = fixture(t);
+  f.options.stateDir = join(f.MAIN, 'reports');
+  const outside = join(f.MAIN, 'outside');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'list.json'), listHeader());
+  truncateSync(join(outside, 'list.json'), LIMIT + 1);
+  symlinkSync(outside, join(f.MAIN, '.scratch'), 'junction');
+  assert.equal(f.run(), 0);
+  assert.deepEqual(savedLines(f), [
+    `- Saved plan lists over ${LIMIT} bytes: 0 found in an incomplete scan, 0 bytes in all`,
+    'WARNING: The saved plan list scan skipped ".scratch". [link or junction]',
+  ]);
+});
+
+test('an unreadable, vanished or swapped entry is a warning, and the scan goes on', (t) => {
+  const f = fixture(t);
+  saved(f, 'blocked/list.json', listHeader());
+  saved(f, 'gone.json', listHeader());
+  saved(f, 'locked.json', listHeader());
+  saved(f, 'swapped.json', listHeader());
+  saved(f, 'z.json', listHeader());
+  const other = saved(f, 'other.bin', 'video');
+  const failWith = (code) => {
+    throw Object.assign(new Error(`fixture ${code}`), { code });
+  };
+  let fds = 0;
+  Object.assign(f.options.deps, {
+    listFolder: (dir) => (dir.endsWith('blocked') ? failWith('EACCES') : readdirSync(dir)),
+    lstat: (path, options) =>
+      path.endsWith('gone.json') ? failWith('ENOENT') : lstatSync(path, options),
+    openFile: (path, flags) => {
+      if (path.endsWith('locked.json')) failWith('EBUSY');
+      const fd = openSync(path.endsWith('swapped.json') ? other : path, flags);
+      fds++;
+      return fd;
+    },
+    closeFile: (fd) => {
+      fds--;
+      closeSync(fd);
+    },
+  });
+  assert.equal(f.run(), 0);
+  assert.deepEqual(savedLines(f), [
+    `- Saved plan list left in place: "z.json" (${LIMIT + 1} bytes)`,
+    `- Saved plan lists over ${LIMIT} bytes: 1 found in an incomplete scan, ${LIMIT + 1} bytes in all`,
+    'WARNING: The saved plan list scan skipped "blocked". [EACCES]',
+    'WARNING: The saved plan list scan skipped "gone.json". [ENOENT]',
+    'WARNING: The saved plan list scan skipped "locked.json". [EBUSY]',
+    'WARNING: The saved plan list scan skipped "swapped.json". [changed during the scan]',
+  ]);
+  assert.equal(fds, 0, 'every opened file was closed');
+  // A warning is no alarm: the outcome stays what the cleanup itself gave.
+  assert.equal(f.logs[0].outcome, 'clean');
 });

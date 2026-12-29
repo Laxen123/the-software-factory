@@ -410,7 +410,10 @@ export function heartbeatEntry(entries, slug, nowIso, pid = undefined, progress 
 //   2. a stamp at or before the entry's enqueuedIso is IGNORED — otherwise a leftover ref
 //      from a previous residency of the same slug would make a freshly-enqueued entry look
 //      alive. An unparseable enqueuedIso keeps the stamp (that direction only ever refuses
-//      a destructive verb).
+//      a destructive verb). The stamp's progressIso is held to the same boundary on its own
+//      (plan 9304): a plain ping carries the last progress forward, so a fresh `ts` can hold
+//      progress from an earlier stay. That part is dropped, and with no progress from this stay
+//      the convergence axis abstains.
 //   3. reapArmedIso is voided by a newer effective heartbeat — reproducing, reader-side,
 //      the unconditional arm-clear that heartbeatEntry did while pings still wrote the doc.
 //      Without it a ref-pinged head that LATER went genuinely stale would be reaped with no
@@ -432,7 +435,8 @@ export function decorateWithHeartbeatRefs(entries, refMap) {
     if (Number.isNaN(st)) return e;
     if (!Number.isNaN(enq) && st <= enq) return e;
     const heartbeatIso = newer(e.heartbeatIso, stamp.ts);
-    const progressIso = newer(e.progressIso, stamp.progressIso);
+    const progressIsOld = !Number.isNaN(enq) && Date.parse(stamp.progressIso ?? '') <= enq;
+    const progressIso = newer(e.progressIso, progressIsOld ? null : stamp.progressIso);
     const armVoided =
       e.reapArmedIso != null && newer(e.reapArmedIso, heartbeatIso) === heartbeatIso;
     return {

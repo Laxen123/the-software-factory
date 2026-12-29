@@ -548,6 +548,8 @@ function recordsFromLegacy(policy) {
 export const RECORD_INDEX = 'metadata/record-index.json';
 const RECORD_INDEX_VERSION = 1;
 const INDEX_FIELDS = new Set(['key', 'id', 'originalPath', 'path', 'basename', 'statusFolder']);
+// What `list` prints per plan without --full. All five are index fields, so no body opens.
+const LIST_FIELDS = ['key', 'id', 'basename', 'path', 'statusFolder'];
 // How many archived records a store opens one at a time before it opens the rest of the archive
 // in one batch. A one-plan read or write touches a handful (the archived blockers a Blocked-by
 // line names); a caller that walks the archive (build-index, an archive search) would otherwise
@@ -2318,7 +2320,15 @@ export function main(argv = process.argv.slice(2)) {
       usage:
         'plan-store-ref list|read <id/path>|status|import|reconcile|ready|finalize|refresh|restore-view [flags]',
       subcommands: {
-        list: { max: 0, value: [...readValues, 'status'], boolean: ['no-fetch'] },
+        list: {
+          max: 0,
+          value: [...readValues, 'status'],
+          boolean: ['no-fetch', 'full'],
+          list: ['status'],
+          // `--status --full` or a second --status would read other folders than the caller meant.
+          refuseFlagValues: true,
+          refuseRepeats: true,
+        },
         read: { min: 1, max: 1, value: readValues, boolean: ['no-fetch', 'raw'] },
         status: { max: 0, value: policyValues, boolean: ['no-fetch'] },
         import: {
@@ -2359,6 +2369,8 @@ export function main(argv = process.argv.slice(2)) {
           ),
         )
       : requestedRepo;
+  if (command === 'list' && opts.status?.length === 0)
+    throw fault('usage', '--status names no folder');
   enablePlanStoreTimings(`plan-store-ref ${command}`);
   if (opts.noFetch) opts.fetch = false;
   if (typeof opts.evidence === 'string') opts.evidence = parse(opts.evidence, '--evidence');
@@ -2376,15 +2388,25 @@ export function main(argv = process.argv.slice(2)) {
     });
   else {
     const snapshot = readPlanSnapshot(repoDir, opts);
-    const view =
-      opts.historicalRef || snapshot.source !== 'plans' || !snapshot.manifest.phase2Complete
-        ? snapshot.io
-        : boardViewIo(repoDir, snapshot, opts);
-    const rendered = (r) => r && { ...r, text: view.read(r.path) };
+    const renderer = () => {
+      const view =
+        opts.historicalRef || snapshot.source !== 'plans' || !snapshot.manifest.phase2Complete
+          ? snapshot.io
+          : boardViewIo(repoDir, snapshot, opts);
+      return (r) => r && { ...r, text: view.read(r.path) };
+    };
     const base = { source: snapshot.source, sha: snapshot.sha, policySha: snapshot.policySha };
-    if (command === 'list')
-      result = { ...base, plans: snapshot.listPlans({ status: opts.status }).map(rendered) };
-    else if (command === 'read') {
+    if (command === 'list') {
+      const folders = opts.status && new Set(opts.status);
+      const listed = snapshot
+        .listPlans({ includeText: opts.full === true })
+        .filter((r) => !folders || folders.has(r.statusFolder));
+      // Copy the five fields by name: a spread or JSON.stringify of a listed record opens its body.
+      const row = opts.full
+        ? renderer()
+        : (r) => Object.fromEntries(LIST_FIELDS.map((field) => [field, r[field]]));
+      result = { ...base, plans: listed.map((r) => row(r)) };
+    } else if (command === 'read') {
       const plan = snapshot.readPlan(positional[0]);
       const resolved = plan && resolvePlanBase(repoDir, positional[0], { snapshot });
       if (opts.raw) {
@@ -2393,7 +2415,7 @@ export function main(argv = process.argv.slice(2)) {
         console.error(`baseSha ${resolved.baseSha}`);
         return 0;
       }
-      result = { ...base, baseSha: resolved?.baseSha, plan: rendered(plan) };
+      result = { ...base, baseSha: resolved?.baseSha, plan: renderer()(plan) };
     } else
       throw fault(
         'usage',

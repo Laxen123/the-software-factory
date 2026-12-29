@@ -9,6 +9,7 @@
 // S8: Verify that a folder is gone before reporting it as deleted.
 // S11: Detach through the shared worktree spawner and preserve the starter's cwd.
 // S13: Return 0 for a written report or started child, and 2 on failure to do either.
+// Plan 9313: Report large saved copies of the plan list under .scratch and delete none.
 //
 // runWeeklyCleanup takes MAIN, a Date (now), caller cwd, dry flag, env and optional
 // stateDir. deps overrides the named tool seams in defaults. It returns the exit code
@@ -18,13 +19,17 @@ import { execFileSync } from 'node:child_process';
 import {
   appendFileSync,
   closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
+  readSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 import { listAllProcessRows } from './coord-child-probe.mjs';
@@ -57,6 +62,11 @@ const defaults = {
   readQueue: readQueueDoc,
   remove: removeWorktreeDirLadder,
   exists: existsSync,
+  lstat: lstatSync,
+  listFolder: readdirSync,
+  openFile: openSync,
+  readBytes: readSync,
+  closeFile: closeSync,
 };
 
 const message = (error) =>
@@ -82,6 +92,79 @@ function worktreeFolders(MAIN) {
     if (error.code === 'ENOENT') return new Map();
     throw error;
   }
+}
+
+// The saved plan lists of 2026-12-28 were about 220 MB each and filled the disk (plan 9313).
+const SAVED_LIST_BYTES = 100_000_000;
+// The fields that identify a plan list take about 200 characters at the start of the file.
+const SAVED_LIST_HEAD_BYTES = 4096;
+// `plan-store-ref.mjs list` as it starts: the source, the snapshot's pins, then the plans.
+const SAVED_LIST_HEAD =
+  /^[ \t\r\n]*\{[ \t\r\n]*"source"[ \t\r\n]*:[ \t\r\n]*"plans"(?:[ \t\r\n]*,[ \t\r\n]*"(?:sha|policySha)"[ \t\r\n]*:[ \t\r\n]*(?:"[^"\\]*"|null))+[ \t\r\n]*,[ \t\r\n]*"plans"[ \t\r\n]*:[ \t\r\n]*\[/;
+
+// A file name as one printable word, whatever characters it holds.
+const quoted = (name) =>
+  JSON.stringify(name).replace(
+    /[\p{C}\p{Zl}\p{Zp}]/gu,
+    (c) => `\\u{${c.codePointAt(0).toString(16)}}`,
+  );
+
+function decodeHead(bytes) {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return bytes.subarray(2).toString('utf16le');
+  return bytes.toString('utf8').replace(/^\ufeff/, '');
+}
+
+// Read-only: the large saved plan lists under MAIN's .scratch, and what could not be checked.
+// Nothing here reaches a removal. Links and junctions are never followed.
+function findSavedPlanLists(MAIN, deps) {
+  const root = join(MAIN, '.scratch');
+  const lists = [];
+  const skipped = [];
+  const skip = (path, why) =>
+    skipped.push({ name: relative(root, path).replaceAll(sep, '/') || '.scratch', why });
+  // The size of a plan list, or null for any other file. The opened file must be the one listed.
+  function savedListSize(path, listed) {
+    const fd = deps.openFile(
+      path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (!opened.isFile() || opened.ino !== listed.ino || opened.size <= SAVED_LIST_BYTES)
+        throw Object.assign(new Error('changed'), { code: 'changed during the scan' });
+      const head = Buffer.alloc(SAVED_LIST_HEAD_BYTES);
+      let length = 0;
+      while (length < head.length) {
+        const n = deps.readBytes(fd, head, length, head.length - length, length);
+        if (!n) break;
+        length += n;
+      }
+      return SAVED_LIST_HEAD.test(decodeHead(head.subarray(0, length)))
+        ? Number(opened.size)
+        : null;
+    } finally {
+      deps.closeFile(fd);
+    }
+  }
+  const pending = [root];
+  while (pending.length) {
+    const path = pending.pop();
+    try {
+      const info = deps.lstat(path, { bigint: true });
+      if (info.isSymbolicLink()) {
+        if (path === root) skip(path, 'link or junction');
+      } else if (info.isDirectory()) {
+        for (const name of deps.listFolder(path)) pending.push(join(path, name));
+      } else if (info.isFile() && info.size > SAVED_LIST_BYTES) {
+        const bytes = savedListSize(path, info);
+        if (bytes !== null) lists.push({ name: relative(root, path).replaceAll(sep, '/'), bytes });
+      }
+    } catch (error) {
+      if (path !== root || error.code !== 'ENOENT') skip(path, error.code ?? 'unreadable');
+    }
+  }
+  const byName = (a, b) => (a.name < b.name ? -1 : 1);
+  return { lists: lists.sort(byName), skipped: skipped.sort(byName) };
 }
 
 const explanations = {
@@ -229,6 +312,7 @@ export function runWeeklyCleanup(
 
   const afterBytes = freeSpace('Reading free space after cleanup');
   const after = step('Listing folders after cleanup', () => worktreeFolders(MAIN));
+  const saved = step('Looking for saved plan lists', () => findSavedPlanLists(MAIN, deps));
   const byDir = (rows = []) => new Map(rows.map((row) => [pathKey(row.dir), row]));
   const candidates = byDir(reap?.rows);
   const reaped = byDir(reap?.removed);
@@ -326,7 +410,19 @@ export function runWeeklyCleanup(
     marker?.claimed
       ? '- Sweep marker: was free and was claimed'
       : `- The deferred sweep was skipped: ${marker ? 'another cleanup sweep held the sweep marker' : 'the sweep marker could not be checked'}`,
+    ...(saved?.lists ?? []).map(
+      ({ name, bytes }) => `- Saved plan list left in place: ${quoted(name)} (${bytes} bytes)`,
+    ),
+    `- Saved plan lists over ${SAVED_LIST_BYTES} bytes: ${
+      saved
+        ? `${saved.lists.length}${saved.skipped.length ? ' found in an incomplete scan' : ''}, ` +
+          `${saved.lists.reduce((sum, { bytes }) => sum + bytes, 0)} bytes in all`
+        : 'unknown'
+    }`,
     '',
+    ...(saved?.skipped ?? []).map(
+      ({ name, why }) => `WARNING: The saved plan list scan skipped ${quoted(name)}. [${why}]`,
+    ),
     ...[...alarms].map((alarm) => `ALARM: ${alarm}`),
     '',
   ].join('\n');

@@ -5,8 +5,11 @@ description: Use when the operator asks to grill the lane, empty `waiting-grill/
 
 # /grill-lane — batched grilling of the parked-questions lane
 
-**Current plan reads:** use `node scripts/plan-store-ref.mjs list --repo <checkout>`
-(or `read <id-or-exact-path> --repo <checkout>`) and the read-only renderers below.
+**Current plan reads:** `node scripts/plan-store-ref.mjs list --repo <checkout>` finds plans.
+It prints each plan's key, id, file name, path and lifecycle folder, archived plans included, and no
+plan text (`--status <folder>` narrows it).
+The questions and their evidence come from `read <id-or-exact-path> --repo <checkout>`,
+and the read-only renderers below.
 The returned snapshot owns current lifecycle/body and board state; the familiar
 plan folders and board file are rendered views. Never substitute their tracked or
 on-disk copies after an authority fault. Explicit historical Git/source evidence

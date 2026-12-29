@@ -6,9 +6,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   watchVerdict,
   parseWatchArgs,
@@ -32,6 +33,7 @@ import {
   reapSentinelStep,
   fakeStatusFor,
   setMergeRecovery,
+  createHeartbeatSender,
 } from './landing-queue-watch.mjs';
 // plan 3274 (review round, F3 review fix): PREP_EXIT — the shared home (done-worktree-lib.mjs,
 // beside EXIT/SEAM) both done-worktree.mjs and this watcher's own PREP_EXITS table now key their
@@ -42,6 +44,17 @@ import {
   DEFAULT_STEAL_STALE_MIN,
   DEFAULT_REAP_STALE_MIN,
 } from './landing-queue-lib.mjs';
+
+import {
+  makeOriginAndClones,
+  lq,
+  lqJson,
+  queueDocOnOrigin,
+} from '../test-helpers/landing-queue-test-helpers.mjs';
+import { HEARTBEAT_REF_PREFIX } from './queue-heartbeat-ref.mjs';
+import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
+
+const mkdtempSync = trackedMkdtempSync();
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), 'landing-queue-watch.mjs');
 
@@ -1050,4 +1063,166 @@ test('plan 2738: fakeStatusFor — a payload ARRAY is a per-poll script, last en
   // past the end the queue simply stops moving — never an out-of-range crash mid-trace
   assert.equal(JSON.parse(fakeStatusFor(script, 9)).position, 1);
   assert.throws(() => fakeStatusFor('[]', 0), /empty poll script/);
+});
+
+// ── plan 9304: the 60 s limit ends the watcher's WAIT, never the ping itself ─────────────────
+// The old call killed the ping at the limit, whatever it was doing: a slow push, a slow local ref
+// step or the fallback write was cut off and nothing reached the queue. `fakeCli` is a stand-in
+// for `landing-queue.mjs heartbeat <slug>`: it appends to `log` when it starts, "publishes" (a
+// marker file) and prints the real success line after `sendMs`, and exits after `sweepMs` more.
+function fakeCli({ sendMs = 0, sweepMs = 0, fail = false }) {
+  const dir = mkdtempSync(join(tmpdir(), 'queue-ping-'));
+  const cli = join(dir, 'cli.mjs');
+  const log = join(dir, 'starts');
+  const published = join(dir, 'published');
+  writeFileSync(
+    cli,
+    `import { appendFileSync, writeFileSync } from 'node:fs';
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+appendFileSync(${JSON.stringify(log)}, 'x');
+await wait(${sendMs});
+if (${fail}) process.exit(5);
+writeFileSync(${JSON.stringify(published)}, '');
+console.log(\`heartbeat \${process.argv[3]} (ref)\`);
+await wait(${sweepMs});
+`,
+  );
+  return {
+    cli,
+    starts: () => (existsSync(log) ? readFileSync(log, 'utf8').length : 0),
+    published: () => existsSync(published),
+  };
+}
+async function until(cond, ms = 15_000) {
+  const end = Date.now() + ms;
+  while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+  return cond();
+}
+
+test('plan 9304: a ping slower than the wake bound still reaches the queue, and only one runs at a time', async () => {
+  const f = fakeCli({ sendMs: 1500 });
+  const lines = [];
+  const sender = createHeartbeatSender({ cli: f.cli, wakeBoundMs: 500, log: (l) => lines.push(l) });
+  const t0 = Date.now();
+  assert.equal(await sender.ping('s'), 'running');
+  assert.ok(Date.now() - t0 < 1400, 'the watcher stops waiting at the bound');
+  assert.equal(sender.lastSentMs, null, 'not counted as sent before it is');
+  assert.equal(await sender.ping('s'), 'running', 'the next poll does not start a second ping');
+  assert.equal(f.starts(), 1);
+  assert.ok(await until(() => sender.lastSentMs != null), 'the ping finished after the bound');
+  assert.equal(f.published(), true);
+  assert.ok(sender.lastSentMs - t0 < 500, 'recorded at its START, the time its stamp carries');
+  assert.ok(lines.some((l) => /not confirmed/.test(l)));
+});
+
+test('plan 9304: a ping that was published before its sweep overran counts as sent, not as failed', async () => {
+  const f = fakeCli({ sweepMs: 1500 });
+  const lines = [];
+  const sender = createHeartbeatSender({ cli: f.cli, wakeBoundMs: 700, log: (l) => lines.push(l) });
+  assert.equal(await sender.ping('s'), 'sent');
+  assert.notEqual(sender.lastSentMs, null);
+  const t0 = Date.now();
+  assert.equal(await sender.ping('s', { join: true }), 'sent');
+  assert.ok(Date.now() - t0 < 300, 'at the head, a ping already sent is not waited for');
+  assert.deepEqual(
+    lines.filter((l) => /failed|not confirmed/.test(l)),
+    [],
+  );
+});
+
+test('plan 9304: a failed ping is reported and the next one starts afresh; a hung one is given up', async () => {
+  const lines = [];
+  const bad = fakeCli({ fail: true });
+  const s1 = createHeartbeatSender({
+    cli: bad.cli,
+    wakeBoundMs: 10_000,
+    log: (l) => lines.push(l),
+  });
+  assert.equal(await s1.ping('s'), 'failed');
+  assert.equal(s1.lastSentMs, null);
+  assert.ok(lines.some((l) => /heartbeat failed \(non-fatal\)/.test(l)));
+  assert.equal(await s1.ping('s'), 'failed');
+  assert.equal(bad.starts(), 2);
+
+  const hung = fakeCli({ sendMs: 60_000 });
+  const s2 = createHeartbeatSender({
+    cli: hung.cli,
+    wakeBoundMs: 100,
+    giveUpMs: 700,
+    log: (l) => lines.push(l),
+  });
+  assert.equal(await s2.ping('s'), 'running');
+  assert.ok(
+    await until(() => lines.some((l) => /gave up/.test(l))),
+    'a hung ping cannot block the rest',
+  );
+  assert.ok(await until(() => hung.starts() === 1));
+  assert.equal(hung.published(), false);
+});
+
+test('plan 9304: an unsent ping dies with its watcher, so it cannot stamp an entry that has left', async () => {
+  const f = fakeCli({ sendMs: 900 });
+  const r = spawnSync(
+    'node',
+    [
+      '--input-type=module',
+      '-e',
+      `const { createHeartbeatSender } = await import(${JSON.stringify(pathToFileURL(CLI).href)});
+      const s = createHeartbeatSender({ cli: ${JSON.stringify(f.cli)}, wakeBoundMs: 400 });
+      process.exit((await s.ping('s')) === 'running' ? 0 : 1);`,
+    ],
+    { encoding: 'utf8', timeout: 15_000 },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(f.starts(), 1);
+  await new Promise((done) => setTimeout(done, 1000));
+  assert.equal(f.published(), false);
+});
+
+// The real CLI against a real origin whose pre-receive hook holds the ping's push past the bound.
+test('plan 9304: real ping — a slow push, a slow refused push with its fallback, and the sweep all complete', async () => {
+  const s = makeOriginAndClones();
+  const hook = (verdict) =>
+    writeFileSync(
+      join(s.origin, 'hooks', 'pre-receive'),
+      `#!/bin/sh\nwhile read -r _ _ ref; do case "$ref" in *queue-heartbeat*) sleep 2; exit ${verdict};; esac; done\n`,
+      { mode: 0o755 },
+    );
+  const cli = join(dirname(CLI), 'landing-queue.mjs');
+  const before = process.cwd();
+  try {
+    const quiet = { LQ_NO_MUTATE_SWEEP: '1' };
+    lq(s.B, ['enqueue', 'head', '--lane', 'free', '--session', 'h'], quiet);
+    lq(s.A, ['enqueue', 'me', '--lane', 'free', '--session', 'm'], quiet);
+    const row = () =>
+      queueDocOnOrigin(s.A)
+        .split('\n')
+        .find((l) => l.startsWith('| me |'));
+    const rowBefore = row();
+    const ref = () =>
+      execFileSync('git', ['ls-remote', s.origin, `${HEARTBEAT_REF_PREFIX}me`], {
+        encoding: 'utf8',
+      });
+    process.chdir(s.A); // the CLI resolves its queue from the working directory, as in a real wait
+
+    hook(0);
+    const slow = createHeartbeatSender({ cli, wakeBoundMs: 1000, log: () => {} });
+    assert.equal(await slow.ping('me'), 'running');
+    assert.equal(ref(), '', 'not on origin yet when the watcher moves on');
+    assert.ok(await until(() => slow.lastSentMs != null));
+    assert.notEqual(ref(), '', 'the slow push arrived');
+    const stamp = join(s.A, '.git', 'landing-queue-sweep.json');
+    assert.ok(await until(() => existsSync(stamp)), 'the throttled sweep behind it still ran');
+    assert.equal(row(), rowBefore, 'no fallback write was needed');
+
+    hook(1);
+    const refused = createHeartbeatSender({ cli, wakeBoundMs: 1000, log: () => {} });
+    assert.equal(await refused.ping('me'), 'running');
+    assert.ok(await until(() => refused.lastSentMs != null));
+    assert.notEqual(row(), rowBefore, 'the fallback wrote the queue document');
+    assert.equal(lqJson(s.B, ['status', 'me'], quiet).position, 2);
+  } finally {
+    process.chdir(before);
+    s.cleanup();
+  }
 });

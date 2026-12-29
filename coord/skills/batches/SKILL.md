@@ -5,8 +5,11 @@ description: Use when the operator asks for the batch roster, "/batches", "show 
 
 # /batches — read-only view of the proposed batch roster
 
-**Current plan reads:** use `node scripts/plan-store-ref.mjs list --repo <checkout>`
-(or `read <id-or-exact-path> --repo <checkout>`) and the read-only renderers below.
+**Current plan reads:** `node scripts/plan-store-ref.mjs list --repo <checkout>` finds plans.
+It prints each plan's key, id, file name, path and lifecycle folder, archived plans included, and no
+plan text (`--status <folder>` narrows it).
+The batches view below supplies the roster and its details, and
+`read <id-or-exact-path> --repo <checkout>` gives one plan's text.
 The shared board-view seam pins plan records, claim tips and queue observations;
 release tombstones are unclaimed, and a queue head alone is not LANDING. Batch
 members and the ready roster reuse one plan IO snapshot for this invocation.

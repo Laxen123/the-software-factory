@@ -5,8 +5,11 @@ description: 'Use for /board-pass or a review of open plans. Use Fable or Opus o
 
 # board-pass — the periodic heavy-model pass over the whole plan board
 
-**Current plan reads:** use `node scripts/plan-store-ref.mjs list --repo <checkout>`
-(or `read <id-or-exact-path> --repo <checkout>`) and the read-only renderers below.
+**Current plan reads:** `node scripts/plan-store-ref.mjs list --repo <checkout>` finds plans.
+It prints each plan's key, id, file name, path and lifecycle folder, archived plans included, and no
+plan text (`--status <folder>` narrows it).
+A plan's frontmatter, blocker line and evidence come from `read <id-or-exact-path> --repo <checkout>`,
+from `list --status <folder> --full` when a whole folder is judged, or from the read-only renderers below.
 The returned snapshot owns current lifecycle/body and board state; the familiar
 plan folders and board file are rendered views. Never substitute their tracked or
 on-disk copies after an authority fault. Explicit historical Git/source evidence

@@ -13,11 +13,16 @@ import {
   readPlanSnapshot,
   planStoreWrite,
   resolvePlanBase,
+  updatePlanStoreManifest,
   RECORD_INDEX,
 } from './plan-store-ref.mjs';
+import { boardViewIo } from './board-view.mjs';
+import { buildClaimMessage } from './claim-plan-lib.mjs';
+import { claimRef } from './coord-refs.mjs';
 import {
   temp,
   PLAN,
+  BOARD,
   fixture,
   imported,
   ARCHIVE,
@@ -391,6 +396,194 @@ test('plan 6315: five writers each landing three one-plan writes all get in with
     const snap = readPlanSnapshot(f.dir);
     for (const p of plans) assert.match(snap.io.read(p), /write 1\nwrite 2\nwrite 3\n$/);
     assert.ok(Math.max(...attempts.flat()) <= 3, JSON.stringify(attempts));
+  } finally {
+    f.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Plan 9313: `list` prints five fields per plan; `list --full` prints the whole records.
+// ---------------------------------------------------------------------------------------------
+
+const CLI = fileURLToPath(new URL('../plan-store-ref.mjs', import.meta.url));
+const SHORT_FIELDS = ['key', 'id', 'basename', 'path', 'statusFolder'];
+const IN_PROGRESS = 'docs/superpowers/plans/in-progress/003-Three.md';
+const EMPTY_BOARD =
+  '<!-- BOARD-START -->\n| Worktree | Branch tip | State | Plan / claim | Last touched | Resume |\n' +
+  '|---|---|---|---|---|---|\n<!-- BOARD-END -->\n';
+const planText = (name) => `---\nstage: specced\n---\n# ${name}\n\n**Status:** old words.\n`;
+
+// The public command. `opened` and `rebuilt` count the phases that open record bodies.
+function cli(f, ...args) {
+  const r = spawnSync(process.execPath, [CLI, ...args, '--repo', f.dir], {
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, HUSKY: '0', PLAN_STORE_TIMINGS: '1' },
+  });
+  const phases = (name) =>
+    r.stderr.split('\n').filter((l) => l.startsWith(`[timings] phase=${name} `)).length;
+  return { ...r, opened: phases('openRecords'), rebuilt: phases('indexRebuild') };
+}
+function cliJson(f, ...args) {
+  const r = cli(f, ...args);
+  assert.equal(r.status, 0, r.stderr);
+  return { ...r, result: JSON.parse(r.stdout) };
+}
+const shortOf = (r) => Object.fromEntries(SHORT_FIELDS.map((k) => [k, r[k]]));
+
+// One ready, one archived, one in-progress (with a live claim) and one parked plan, with the
+// board derived from the claims, as on the live store.
+function listFixture() {
+  const f = fixture({
+    [`${ARCHIVE}/002-Two.md`]: planText('Two'),
+    [IN_PROGRESS]: planText('Three'),
+    'docs/superpowers/plans/parked/004-Four.md': planText('Four'),
+    [BOARD]: EMPTY_BOARD,
+  });
+  imported(f);
+  updatePlanStoreManifest(f.dir, {
+    ready: true,
+    phase2Complete: true,
+    evidence: { fixture: true },
+  });
+  const message = buildClaimMessage({
+    planId: '003',
+    sessionUuid: 'fixture-owner',
+    host: 'host-a',
+    iso: '2026-12-28T00:00:00Z',
+  });
+  const sha = f.g('commit-tree', `${f.source}^{tree}`, '-m', message).trim();
+  f.g('push', '-q', 'origin', `${sha}:${claimRef('003')}`);
+  edit(f, PLAN, 'Index saved.');
+  return f;
+}
+
+test('plan 9313: list prints five fields for every plan and opens no plan body', () => {
+  const f = listFixture();
+  try {
+    // A null id and a second plan under an id already used, as the archive holds.
+    const extra = [archivedRecord(1), archivedRecord(2)];
+    extra[0].id = null;
+    extra[1].id = '002';
+    rawPlansCommit(
+      f,
+      Object.fromEntries(extra.map((r) => [`records/${r.key}.json`, recordJson(r)])),
+      (m) => ({ ...m, recordKeys: [...m.recordKeys, ...extra.map((r) => r.key)].sort() }),
+    );
+    // The two raw records have no index entry yet: the load rebuilds those and opens no other.
+    const repaired = cliJson(f, 'list');
+    assert.equal(repaired.rebuilt, 1);
+    assert.equal(repaired.opened, 0);
+    edit(f, PLAN, 'Index repaired.');
+
+    const full = cliJson(f, 'list', '--full');
+    assert.ok(full.opened > 0, 'the control: a full list opens the bodies');
+    const short = cliJson(f, 'list');
+    assert.equal(short.opened, 0);
+    assert.equal(short.rebuilt, 0);
+    assert.deepEqual(Object.keys(short.result), ['source', 'sha', 'policySha', 'plans']);
+    assert.equal(short.stdout, `${JSON.stringify(short.result, null, 2)}\n`);
+    for (const row of short.result.plans) assert.deepEqual(Object.keys(row), SHORT_FIELDS);
+    assert.deepEqual(short.result, { ...full.result, plans: full.result.plans.map(shortOf) });
+    assert.deepEqual(
+      short.result.plans.map((r) => [r.key, r.id, r.statusFolder]),
+      [
+        ['001', '001', 'ready'],
+        ['002', '002', 'archive'],
+        ['003', '003', 'in-progress'],
+        ['004', '004', 'parked'],
+        ['9001', null, 'archive'],
+        ['9002', '002', 'archive'],
+      ],
+    );
+    assert.deepEqual(repaired.result.plans, short.result.plans);
+    // A folder selection opens nothing either.
+    const some = cliJson(f, 'list', '--status', 'ready,archive');
+    assert.equal(some.opened + some.rebuilt, 0);
+    assert.equal(some.result.plans.length, 4);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plan 9313: list --full prints what list printed before, for current and historical reads', () => {
+  const f = listFixture();
+  try {
+    // The command's own expression before this plan, over the same pins, claims and queue.
+    const before = (opts = {}, status) => {
+      const snapshot = readPlanSnapshot(f.dir, opts);
+      const view = opts.historicalRef ? snapshot.io : boardViewIo(f.dir, snapshot, opts);
+      return {
+        source: snapshot.source,
+        sha: snapshot.sha,
+        policySha: snapshot.policySha,
+        plans: snapshot.listPlans({ status }).map((r) => ({ ...r, text: view.read(r.path) })),
+      };
+    };
+    const printed = (result) => `${JSON.stringify(result, null, 2)}\n`;
+    const pins = readPlanSnapshot(f.dir);
+    const opts = { plansSha: pins.sha, policyRef: pins.policySha, fetch: false };
+    const flags = ['--plans-sha', pins.sha, '--policy-ref', pins.policySha, '--no-fetch'];
+    const full = cliJson(f, 'list', '--full', ...flags);
+    assert.equal(full.stdout, printed(before(opts)));
+    const text = (key) => full.result.plans.find((r) => r.key === key).text;
+    assert.doesNotMatch(text('003'), /old words/, 'the Status comes from the live claim');
+    assert.doesNotMatch(text('001'), /old words/);
+    assert.equal(
+      cliJson(f, 'list', '--status', 'archive', '--full', ...flags).stdout,
+      printed(before(opts, 'archive')),
+    );
+
+    const past = cliJson(f, 'list', '--full', '--historical-ref', f.source);
+    assert.equal(past.stdout, printed(before({ historicalRef: f.source })));
+    assert.match(past.result.plans.find((r) => r.id === '003').text, /old words/);
+    assert.deepEqual(
+      cliJson(f, 'list', '--historical-ref', f.source).result.plans,
+      past.result.plans.map(shortOf),
+    );
+
+    // One plan, as JSON and raw, reads as before.
+    const one = cliJson(f, 'read', '003', ...flags).result;
+    assert.deepEqual(
+      one.plan,
+      full.result.plans.find((r) => r.key === '003'),
+    );
+    const raw = cli(f, 'read', '003', '--raw', ...flags);
+    assert.equal(raw.stdout, planText('Three'));
+    assert.match(raw.stderr, new RegExp(`^baseSha ${one.baseSha}$`, 'm'));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plan 9313: --status takes one folder or a comma-separated selection, in both forms', () => {
+  const f = listFixture();
+  try {
+    const keys = (...args) => cliJson(f, 'list', ...args).result.plans.map((r) => r.key);
+    for (const form of [[], ['--full']]) {
+      assert.deepEqual(keys('--status', 'ready', ...form), ['001']);
+      // Store order, whatever order the folders are named in, and no row twice.
+      assert.deepEqual(keys('--status', 'in-progress,ready', ...form), ['001', '003']);
+      assert.deepEqual(keys('--status', 'ready, ready,in-progress', ...form), ['001', '003']);
+      assert.deepEqual(keys('--status', 'no-such-folder', ...form), []);
+    }
+    const texts = cliJson(f, 'list', '--status', 'ready,in-progress', '--full').result.plans;
+    assert.ok(texts.every((r) => r.text.includes('# ')));
+    for (const [flag, ...args] of [
+      ['status', 'list', '--status'],
+      ['status', 'list', '--status', ''],
+      ['status', 'list', '--status', ','],
+      ['status', 'list', '--status', '--full'],
+      ['status', 'list', '--status', 'ready', '--status', 'in-progress'],
+      ['full', 'read', '001', '--full'],
+      ['full', 'status', '--full'],
+    ]) {
+      // No --repo here: a bare trailing --status must not take it as its value.
+      const r = spawnSync(process.execPath, [CLI, ...args], { cwd: f.dir, encoding: 'utf8' });
+      assert.equal(r.status, 1, args.join(' '));
+      assert.equal(r.stdout, '', args.join(' '));
+      assert.ok(JSON.parse(r.stderr).error.includes(`--${flag}`), r.stderr);
+    }
   } finally {
     f.cleanup();
   }

@@ -194,6 +194,23 @@ test('deleteHeartbeatRef removes the ref from origin (a FRESH second clone no lo
   }
 });
 
+test('plan 9304: a ping and its removal skip the pre-push hook, like every other coordination push', () => {
+  const s = makeOriginAndClones();
+  try {
+    // husky's own shim: HUSKY=0 leaves before the hook body, which here would refuse the push.
+    writeFileSync(
+      join(s.A, '.git', 'hooks', 'pre-push'),
+      '#!/bin/sh\n[ "${HUSKY-}" = "0" ] && exit 0\necho "hook body ran" >&2\nexit 1\n',
+      { mode: 0o755 },
+    );
+    writeHeartbeatRef(s.A, 'hooked', { ts: '2026-12-28T18:03:00.000Z' });
+    assert.ok(readHeartbeatRefs(s.B).map.hooked, 'the ping reached origin');
+    assert.equal(deleteHeartbeatRef(s.A, 'hooked'), true);
+  } finally {
+    s.cleanup();
+  }
+});
+
 test('deleteHeartbeatRef returns without throwing when the ref does not exist', () => {
   const s = makeOriginAndClones();
   try {

@@ -1438,6 +1438,61 @@ test("THE CENTRAL BEHAVIOUR: a flagless ref-only heartbeat from the head keeps a
   }
 });
 
+test('plan 9304: a reused slug keeps its head slot although its first ping carries last week’s progress', () => {
+  const s = makeOriginAndClones();
+  try {
+    const at = (iso) => ({ LQ_FAKE_NOW: iso, LQ_NO_MUTATE_SWEEP: '1' });
+    const ref = `${HEARTBEAT_REF_PREFIX}weekly`;
+    const git = (...args) => execFileSync('git', ['-C', s.A, ...args], { encoding: 'utf8' }).trim();
+    const LAST_WEEK = '2026-12-21T08:09:52.011Z';
+    lq(
+      s.A,
+      ['enqueue', 'weekly', '--lane', 'free', '--session', 'a'],
+      at('2026-12-21T08:00:00.000Z'),
+    );
+    lq(s.A, ['heartbeat', 'weekly', '--progress'], at(LAST_WEEK));
+    const leftover = git('rev-parse', ref);
+    lq(s.A, ['dequeue', 'weekly'], at('2026-12-21T08:10:00.000Z'));
+    // The delete is best-effort; the case under test is the one where the local copy survived it.
+    git('update-ref', ref, leftover);
+
+    lq(
+      s.A,
+      ['enqueue', 'weekly', '--lane', 'free', '--session', 'a'],
+      at('2026-12-28T16:37:00.000Z'),
+    );
+    lq(
+      s.B,
+      ['enqueue', 'waiter', '--lane', 'free', '--session', 'b'],
+      at('2026-12-28T16:38:00.000Z'),
+    );
+    lq(s.A, ['heartbeat', 'weekly'], at('2026-12-28T18:03:00.000Z'));
+    const carried = execFileSync('git', ['-C', s.origin, 'log', '-1', '--format=%s', ref], {
+      encoding: 'utf8',
+    });
+    assert.match(
+      carried,
+      new RegExp(LAST_WEEK),
+      'precondition: the plain ping carried the old stamp',
+    );
+
+    const T = at('2026-12-28T18:04:00.000Z');
+    const st = lqJson(s.B, ['status', 'waiter'], T);
+    assert.equal(st.headProgressIso, null, 'status reports no progress for this stay');
+    assert.equal(lqJson(s.B, ['sweep'], T).action, 'none');
+    assert.equal(lqJson(s.B, ['status'], T).head, 'weekly', 'a live, freshly pinged head stays');
+
+    // An explicit progress stamp in THIS stay counts, and 47 quiet minutes after it still move.
+    lq(s.A, ['heartbeat', 'weekly', '--progress'], at('2026-12-28T18:05:00.000Z'));
+    lq(s.A, ['heartbeat', 'weekly'], at('2026-12-28T18:51:00.000Z'));
+    const T2 = at('2026-12-28T18:52:00.000Z');
+    assert.equal(lqJson(s.B, ['status', 'waiter'], T2).headProgressIso, '2026-12-28T18:05:00.000Z');
+    assert.equal(lqJson(s.B, ['sweep'], T2).action, 'demoted');
+  } finally {
+    s.cleanup();
+  }
+});
+
 test("dequeue removes the slug's heartbeat ref from origin", () => {
   const s = makeOriginAndClones();
   try {

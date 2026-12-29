@@ -49,6 +49,8 @@
 // Near the head (position <= NEAR_POSITION_THRESHOLD) the first poll that sees it stamps at once,
 // a slower --heartbeat-every is tightened to SELF_ARM_HEARTBEAT_SEC, and head-exit refreshes once
 // more. --heartbeat-every overrides the default cadence.
+// A ping that takes longer than HEARTBEAT_WAKE_BOUND_MS stops holding the watcher up but keeps
+// running, one at a time, until it is sent (plan 9304).
 //
 // plan 1682: the watcher is ALSO the demote sentinel. When the SAME head has been
 // observed continuously for ≥ the demote threshold while we wait behind it, fire one
@@ -97,6 +99,7 @@ import { pidAlive } from './worktree-lock.mjs';
 import { attributeConflict, formatConflictCulprits } from './land-lib.mjs';
 import { scriptsFileFrom } from './scripts-anchor.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
+import { killProcessTree, spawnWithTreeKill, waitForExit } from './kill-tree.mjs';
 // plan 3422 D5 (gpt-review 7d8839 / 7fa184): the repo's ONE best-effort desktop toast-notification
 // helper is reused rather than re-typed. plan 4096 T1 (S3): it is FLEET-side (wake-stalls.mjs,
 // whose graph reaches the account registry and the cloud-routine specs), and this watcher is core
@@ -173,6 +176,14 @@ export const DEFAULT_HEARTBEAT_SEC = SELF_ARM_HEARTBEAT_SEC;
 // heartbeat within the last minute — the entry is already demote-fresh, so a second
 // back-to-back coordWrite buys zero freshness.
 export const HEAD_EXIT_REFRESH_MIN_AGE_MS = 60_000;
+// plan 2085 review [2]: the longest one ping may hold the watcher up. A heartbeat is a
+// best-effort liveness stamp, and on the head-exit path it sits between "your turn" and the exit
+// that re-invokes the waiting session.
+export const HEARTBEAT_WAKE_BOUND_MS = 60_000;
+// plan 9304: when a ping still running is given up, so a hung one cannot block the next. One ping
+// interval, by when a newer one is due. Coordination git work measured p95 ~26 s over 20 hours
+// (2026-09-22, plan 4087 T0/S8), so this is more than ten times a slow one.
+export const HEARTBEAT_GIVE_UP_MS = SELF_ARM_HEARTBEAT_SEC * 1000;
 // plan 1682: minimum gap between demote ATTEMPTS against one long-held head — a refusal
 // (head actively mid-land past the threshold, e.g. a slow merge-step battery) must not
 // re-fetch on every 120s poll.
@@ -589,13 +600,100 @@ function raiseDeadLandAlarm(headSlug, verdict) {
   }
 }
 
-function heartbeat(slug) {
-  if (process.env.LQW_FAKE_STATUS_JSON !== undefined) return; // dry trace: never write
-  // plan 2085 review [2]: timeboxed — a heartbeat is a best-effort liveness stamp, and
-  // on the head-exit path it sits between "your turn" and the watcher's exit (which is
-  // what re-invokes the waiting session). Under heavy shared-.git contention the
-  // coordWrite could otherwise stall the wake indefinitely; 60 s bounds it.
-  execFileSync('node', [LQ_CLI, 'heartbeat', slug], { encoding: 'utf8', timeout: 60_000 });
+// plan 9304: the ping. HEARTBEAT_WAKE_BOUND_MS bounds the WAIT only. It used to kill the ping too
+// (execFileSync's `timeout`), so a slow ref push, a slow local ref step or a fallback write that
+// began late was cut off and nothing reached the queue: a live waiter read as dead. Now a slow
+// ping keeps running while the watcher polls on, one at a time, up to HEARTBEAT_GIVE_UP_MS. It
+// ends with the watcher (spawnWithTreeKill): a ping that outlived it could stamp an entry that
+// has already left the queue.
+//
+// `lastSentMs` is the START of the newest ping known to have been sent, because that is the time
+// its stamp carries. "Sent" is the CLI's own success line, printed only after the ref push or the
+// fallback write returned; the queue sweep that can follow it (plan 3450) is not part of it.
+// Exported with its limits as parameters so the tests can run it in seconds.
+export function createHeartbeatSender({
+  cli = LQ_CLI,
+  wakeBoundMs = HEARTBEAT_WAKE_BOUND_MS,
+  giveUpMs = HEARTBEAT_GIVE_UP_MS,
+  log = (line) => console.error(`landing-queue-watch: ${line}`),
+} = {}) {
+  let running = null;
+  let lastSentMs = null;
+
+  function start(slug) {
+    const ping = { sent: false, gaveUp: false, done: null };
+    const startedMs = Date.now();
+    const child = spawnWithTreeKill('node', [cli, 'heartbeat', slug], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    let out = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      out += chunk;
+      if (ping.sent || !out.split('\n').some((l) => `${l} `.startsWith(`heartbeat ${slug} `)))
+        return;
+      ping.sent = true;
+      lastSentMs = startedMs;
+    });
+    const giveUp = setTimeout(() => {
+      ping.gaveUp = true;
+      log(
+        `heartbeat: gave up on a ping after ${Math.round(giveUpMs / 1000)}s ` +
+          `(${ping.sent ? 'sent, its queue sweep had not finished' : 'not sent'})`,
+      );
+      killProcessTree(child);
+    }, giveUpMs);
+    ping.done = waitForExit(child).then(({ code, error }) => {
+      clearTimeout(giveUp);
+      running = null;
+      if (!ping.sent && !ping.gaveUp) {
+        log(`heartbeat failed (non-fatal) — ${error?.message ?? `exit ${code}`}`);
+      }
+    });
+    running = ping;
+  }
+
+  return {
+    get lastSentMs() {
+      return lastSentMs;
+    },
+    // Resolves 'sent', 'failed', or 'running' (still not sent at the bound, and left to finish).
+    // While one ping is running a new call starts nothing: it returns at once, or with `join`
+    // waits within the bound for one that is not sent yet.
+    async ping(slug, { join: joinRunning = false } = {}) {
+      if (running?.sent) return 'sent';
+      if (running && !joinRunning) return 'running';
+      if (!running) start(slug);
+      const ping = running;
+      let timer;
+      const bound = new Promise((resolve) => {
+        timer = setTimeout(resolve, wakeBoundMs, 'bound');
+      });
+      const ended = await Promise.race([ping.done, bound]);
+      clearTimeout(timer);
+      if (ping.sent) return 'sent';
+      if (ended !== 'bound') return 'failed';
+      log(
+        `heartbeat not confirmed after ${Math.round(wakeBoundMs / 1000)}s — leaving it to finish ` +
+          'while the wait goes on (plan 9304)',
+      );
+      return 'running';
+    },
+  };
+}
+
+// The dry trace (LQW_FAKE_STATUS_JSON) never writes: every ping counts as sent at once.
+function dryHeartbeatSender() {
+  let lastSentMs = null;
+  return {
+    get lastSentMs() {
+      return lastSentMs;
+    },
+    async ping() {
+      lastSentMs = Date.now();
+      return 'sent';
+    },
+  };
 }
 
 function tryQueueVerb(verb, slug) {
@@ -723,12 +821,13 @@ export async function main(argv) {
   // The heartbeat clock (plan 2085 r2 [10]: ONE mutable timestamp, two anchors).
   // cadenceSeedMs (immutable) anchors the FIRST scheduled bump: the launching session
   // just enqueued/heartbeated via done-worktree, so the entry is fresh at t=0 and the
-  // flag's "every Ns" contract counts from launch, not from the first poll. lastWriteMs
-  // records when THIS watcher last ACTUALLY wrote (null = never) — the only value any
-  // write site updates. The head-exit refresh gates on lastWriteMs alone, never the
-  // seed (a mid-wait relaunch breaks the seed's freshness assumption).
+  // flag's "every Ns" contract counts from launch, not from the first poll.
+  // `heartbeats.lastSentMs` records when THIS watcher last ACTUALLY wrote (null = never). The
+  // head-exit refresh gates on it alone, never the seed (a mid-wait relaunch breaks the seed's
+  // freshness assumption).
   const cadenceSeedMs = Date.now();
-  let lastWriteMs = null;
+  const heartbeats =
+    process.env.LQW_FAKE_STATUS_JSON !== undefined ? dryHeartbeatSender() : createHeartbeatSender();
   // plan 3422 D3: the position the PREVIOUS poll observed, so shouldHeartbeatNow can arm on the
   // transition into near-head. Infinity (not null) before the first poll — isNearHead(null) is
   // false too, but Infinity says "definitely not near head yet" without leaning on that, so a
@@ -786,18 +885,13 @@ export async function main(argv) {
           // Gate on a write THIS watcher actually made (never the start-time seed — after
           // a mid-wait relaunch the seed is an assumption, and skipping on it could leave
           // a genuinely stale entry unrefreshed at head).
-          const ageMs = lastWriteMs == null ? Infinity : Date.now() - lastWriteMs;
+          const { lastSentMs } = heartbeats;
+          const ageMs = lastSentMs == null ? Infinity : Date.now() - lastSentMs;
           if (ageMs >= HEAD_EXIT_REFRESH_MIN_AGE_MS) {
             console.error(
               'landing-queue-watch: head reached — refreshing queue heartbeat before exit (plan 2085)',
             );
-            try {
-              heartbeat(slug);
-            } catch (e) {
-              console.error(
-                `landing-queue-watch: head heartbeat failed (non-fatal) — ${e.message}`,
-              );
-            }
+            await heartbeats.ping(slug, { join: true });
           } else {
             console.error(
               `landing-queue-watch: head reached — own heartbeat write is ${Math.round(ageMs / 1000)}s ` +
@@ -936,23 +1030,18 @@ export async function main(argv) {
         position: st.position,
         prevPosition: prevHeartbeatPosition,
         hbSec,
-        lastWriteMs,
+        lastWriteMs: heartbeats.lastSentMs,
         cadenceSeedMs,
         nowMs: Date.now(),
       });
       prevHeartbeatPosition = st.position;
       if (hbDecision.write) {
-        try {
-          heartbeat(slug);
-          lastWriteMs = Date.now();
-          if (hbDecision.reason === 'near-head-transition') {
-            console.error(
-              `landing-queue-watch: reached position ${st.position} — heartbeat armed on the ` +
-                'near-head transition (plan 3422 D3)',
-            );
-          }
-        } catch (e) {
-          console.error(`landing-queue-watch: heartbeat failed (non-fatal) — ${e.message}`);
+        const sent = (await heartbeats.ping(slug)) === 'sent';
+        if (sent && hbDecision.reason === 'near-head-transition') {
+          console.error(
+            `landing-queue-watch: reached position ${st.position} — heartbeat armed on the ` +
+              'near-head transition (plan 3422 D3)',
+          );
         }
       }
       // plan 2274 review fix: ONE originTip() per poll for the stale-probe below (it and keep-hot

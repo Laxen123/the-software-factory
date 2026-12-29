@@ -13,9 +13,10 @@ follow their own project handbook.
 ## Before landing
 
 1. Identify the slug and worktree from the request and `git worktree list`. Confirm you are on
-   the host with the worktree and its claim exists. Read plan state from
-   `node scripts/plan-store-ref.mjs list --repo <checkout>` or
-   `read <id-or-exact-path> --repo <checkout>` via the same tool. Use the owning writer commands.
+   the host with the worktree and its claim exists. Find the plan and its lifecycle folder with
+   `node scripts/plan-store-ref.mjs list --repo <checkout>`, which prints no plan text. Read its body,
+   Status and completion evidence with `read <id-or-exact-path> --repo <checkout>` via the same tool.
+   Use the owning writer commands.
    Keep support docs, specs, the frozen plan index and session history tracked. Never stage
    generated plan or board views or substitute them after an authority fault. Read explicitly
    historical evidence at its specified commit.

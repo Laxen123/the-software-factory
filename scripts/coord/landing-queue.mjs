@@ -1286,7 +1286,7 @@ export function dequeueSlug(MAIN, slug, { selfHeal = true } = {}) {
   );
   // plan 2603: retire this slug's heartbeat ref with its entry. Purely hygiene for the
   // shared namespace — correctness does not depend on it, because the read-side fold
-  // ignores any stamp at or before a (re-)enqueue — and it is best-effort by design:
+  // ignores any ping or progress at or before a (re-)enqueue — and it is best-effort by design:
   // dequeue is documented as idempotent and always-exit-0, so a failed ref delete must
   // never turn a successful dequeue into an error.
   deleteHeartbeatRef(MAIN, slug);

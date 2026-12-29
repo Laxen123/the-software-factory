@@ -21,8 +21,26 @@ sessions and batch support documents retain their existing master destination. A
 import, malformed store, failed fetch or missing individual record never falls back to a legacy
 file. The ref constant is owned by `scripts/coord/coord-refs.mjs`.
 
-Use `node scripts/plan-store-ref.mjs list [--status <folder>]`, `read <id/key/path>` and `status`
-for current JSON reads. Results report the source, snapshot SHA and separately pinned policy SHA.
+Use `node scripts/plan-store-ref.mjs list`, `read <id/key/path>` and `status` for current JSON
+reads. Results report the source, snapshot SHA and separately pinned policy SHA.
+
+- `list` finds plans. It prints `key`, `id`, `basename`, `path` and `statusFolder` for every plan in
+  every folder, archive included, and opens no plan body while the record index is current. An id can be
+  null or belong to several archived plans, so tell plans apart by `key` or `path`.
+- `list --status <folder>[,<folder>]` keeps those folders only, all read at one snapshot.
+- `list --status <folder>[,<folder>] --full` prints the whole records of those folders, `text` and
+  `metadata` included.
+- `read <id/key/path>` prints one whole plan. Summaries, frontmatter, markers, acceptance lines and
+  close-outs are plan text, so take them from `read` or `--full`, never from the short list.
+- The current Status is rendered into the text that `read` and `--full` print. The short list carries
+  the lifecycle folder and no Status.
+- `list --full` with no `--status` prints every plan ever written, over 200 MB in a store of 9,000
+  plans. Do not save it to a file. Pipe it to the program that needs it, or narrow it by folder.
+
+**Taking a newer kit (plan 9313, 2026-12-29).** `list` used to print whole records. A program that reads
+`text`, `metadata`, `originalPath` or any other field besides the five above from `list` now needs
+`--full`. `read` and the JavaScript `readPlanSnapshot` API are unchanged.
+
 API readers pin `readPlanSnapshot` and use its `readPlan` / `listPlans` or virtual legacy-path IO;
 explicit historical commits (`--historical-ref <sha>`) keep their historical meaning. IDs retain
 leading zeros; ambiguous historical IDs require an exact key or original path. Support documents

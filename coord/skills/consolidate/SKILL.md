@@ -7,8 +7,11 @@ description: Use for a COLD quick-fold — merging two or more open plans into o
 
 Leave `drafts/` alone. Exclude drafts as both sources and targets of a fold, including any named in the lock result's `drafts` list.
 
-**Current plan reads:** use `node scripts/plan-store-ref.mjs list --repo <checkout>`
-(or `read <id-or-exact-path> --repo <checkout>`) and the read-only renderers below.
+**Current plan reads:** `node scripts/plan-store-ref.mjs list --repo <checkout>` finds plans.
+It prints each plan's key, id, file name, path and lifecycle folder, archived plans included, and no
+plan text (`--status <folder>` narrows it).
+Whether two plans overlap is judged from their texts: `read <id-or-exact-path> --repo <checkout>`
+for each candidate, and the read-only renderers below.
 The returned snapshot owns current lifecycle/body and board state; the familiar
 plan folders and board file are rendered views. Never substitute their tracked or
 on-disk copies after an authority fault. Explicit historical Git/source evidence

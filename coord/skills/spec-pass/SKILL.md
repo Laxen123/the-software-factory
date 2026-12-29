@@ -7,7 +7,7 @@ description: Review a plan stub against the repo, settle its framing and accepta
 
 Leave `drafts/` alone even when named. Skip every ID in the lock result's `drafts` list. Settle technical questions in the pass itself. Never send a plan to drafts.
 
-Use `node scripts/plan-store-ref.mjs list --repo <checkout>` and `read <id-or-exact-path> --repo <checkout>` for current plan and board state. Use the owning writers for changes. On an authority fault, stop using projected copies. Historical evidence keeps its stated Git pin.
+Find plans with `node scripts/plan-store-ref.mjs list --repo <checkout>` (id, file name, path and lifecycle folder, no plan text). Read a stub's text, frontmatter, summary and file list, and its board state, with `read <id-or-exact-path> --repo <checkout>`. Use the owning writers for changes. On an authority fault, stop using projected copies. Historical evidence keeps its stated Git pin.
 
 Verify the design against the repo. Step 4 is the shared verdict authority, including board-pass Phase 2 re-verdicts. A newly specced plan exits `pending-approval/` in the same pass, normally to `ready/` or the applicable waiting lane.
 
