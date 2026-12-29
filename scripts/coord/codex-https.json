@@ -1,0 +1,17 @@
+{
+  "about": "Plan 9334: the per-call Codex settings that use plain HTTPS instead of a WebSocket on a cloud box. Read by codex-transport.mjs beside this file and by the project's Python transport. Each entry of settings is one -c value.",
+  "providerId": "oai-https",
+  "cloudMarkers": {
+    "CLAUDE_CODE_REMOTE": "true",
+    "VETAPP_CODEX_CLOUD": "vetapp-v2"
+  },
+  "defaultLoginVariable": "CODEX_LOGIN_B64",
+  "settings": [
+    "model_provider=\"oai-https\"",
+    "model_providers.oai-https.name=\"OpenAI\"",
+    "model_providers.oai-https.base_url=\"https://chatgpt.com/backend-api/codex\"",
+    "model_providers.oai-https.wire_api=\"responses\"",
+    "model_providers.oai-https.requires_openai_auth=true",
+    "model_providers.oai-https.supports_websockets=false"
+  ]
+}

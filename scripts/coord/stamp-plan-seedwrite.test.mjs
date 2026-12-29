@@ -28,10 +28,13 @@ test('ACTIVE_STATUSES now INCLUDES pending-approval (plan 1447 decision)', () =>
 test('ACTIVE_STATUSES excludes ONLY the two frozen folders (archive, parked)', () => {
   assert.equal(ACTIVE_STATUSES.includes('archive'), false);
   assert.equal(ACTIVE_STATUSES.includes('parked'), false);
-  for (const s of [
+  const expected = [
     'in-progress',
     'ready',
     'pending-approval',
+    // plan 9197 D5: a draft is alive, so its seedWrite mirror stays in sync too. Claims,
+    // the spec pass and the drains leave the folder out on their own.
+    'drafts',
     'waiting-blocked',
     'waiting-operator',
     // plan 2034: the batched operator-grilling lane is an ACTIVE status — a plan parked
@@ -40,10 +43,12 @@ test('ACTIVE_STATUSES excludes ONLY the two frozen folders (archive, parked)', (
     'waiting-grill',
     'waiting-date',
     'waiting-trip',
-  ]) {
+  ];
+  for (const s of expected) {
     assert.ok(ACTIVE_STATUSES.includes(s), `missing ${s}`);
   }
-  assert.equal(ACTIVE_STATUSES.length, 8);
+  assert.deepEqual([...ACTIVE_STATUSES].sort(), [...expected].sort());
+  assert.equal(ACTIVE_STATUSES.length, 9);
 });
 
 test('a pending-approval plan mirror re-syncs: its git ls-files glob is present (plan 1447)', () => {
@@ -52,6 +57,10 @@ test('a pending-approval plan mirror re-syncs: its git ls-files glob is present 
   // drifted/missing check) when its glob is actually in the scanned set. Proves the wiring
   // end-to-end without needing a real git checkout for the impure git ls-files call.
   assert.ok(ACTIVE_GLOBS.includes('docs/superpowers/plans/pending-approval/*.md'));
+});
+
+test('a drafts plan mirror re-syncs: its git ls-files glob is present (plan 9197 D5)', () => {
+  assert.ok(ACTIVE_GLOBS.includes('docs/superpowers/plans/drafts/*.md'));
 });
 
 test('seedWriteBool — explicit SEED-WRITE: YES banner → true', () => {

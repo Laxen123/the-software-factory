@@ -14,7 +14,16 @@
 // resolver's "default account, do not read the file" value; `CODEX_HOME` and
 // `CODEX_ACCOUNT_ENV_FILE` are dropped. A test that wants any of them sets it explicitly (in the env
 // it passes, or in process.env inside its own try/finally).
+//
+// The cloud login goes too (plan 9334): with it, a test run on a cloud box would put the plain-HTTPS
+// and hook-trust arguments into every fake spawn, and the same test would differ per machine.
+import { fileURLToPath } from 'node:url';
+import { loadCoordConfig } from '../coord/coord-config.mjs';
+
+const REPO = fileURLToPath(new URL('../..', import.meta.url));
+
 export function isolateCodexAccount(env = process.env) {
+  delete env[loadCoordConfig(REPO).codexAuthEnvVar];
   env.CODEX_ACCOUNT = '';
   delete env.CODEX_HOME;
   delete env.CODEX_ACCOUNT_ENV_FILE;

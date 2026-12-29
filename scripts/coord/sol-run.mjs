@@ -26,7 +26,9 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import {
   CodexAccountError,
+  codexHomeFor,
   codexHookTrustArgs,
+  codexHttpsArgs,
   describeCodexAccount,
   ensureCodexBootstrap,
   resolveCodexAccount,
@@ -210,12 +212,18 @@ export function childCommand(options, resume, sessionId) {
   const resumeTarget = sessionId ?? '--last';
   // plan 5588: empty unless CODEX_ACCOUNT picked an account (then the file-store pin).
   const accountArgs = options.codexAccount?.args ?? [];
+  // plan 9334: plain HTTPS on a cloud box. A resume is a new process and needs it again.
+  const httpsArgs = codexHttpsArgs({
+    repoRoot: options.cwd,
+    home: codexHomeFor(options.codexAccount),
+  });
   // Without --effort the codex config default applies. A resume needs the pin again.
   const effortArgs = options.effort ? ['-c', `model_reasoning_effort="${options.effort}"`] : [];
   const args = resume
     ? [
         'exec',
         ...accountArgs,
+        ...httpsArgs,
         ...trustArgs,
         'resume',
         resumeTarget,
@@ -229,6 +237,7 @@ export function childCommand(options, resume, sessionId) {
     : [
         'exec',
         ...accountArgs,
+        ...httpsArgs,
         ...trustArgs,
         '--json',
         '--model',

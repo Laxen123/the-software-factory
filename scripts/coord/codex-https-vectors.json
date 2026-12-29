@@ -1,0 +1,182 @@
+{
+  "about": "Plan 9334: the cases both readers of codex-https.json agree on (codexHttpsDecision in codex-transport.mjs, codex_https_decision in the project's Python transport). home and project are config.toml texts, null for no file; callerConfig holds -c values; env changes a cloud session that has the login (LOGIN stands for the configured variable, null removes one); reason null means the settings apply, otherwise a part of the printed reason.",
+  "cases": [
+    { "name": "a fresh home", "home": null, "reason": null },
+    { "name": "an empty config", "home": "", "reason": null },
+    {
+      "name": "the project table the bootstrap writes",
+      "home": "# Added by the bootstrap\n[projects.\"/home/user/repo\"]\ntrust_level = \"trusted\"\n",
+      "reason": null
+    },
+    {
+      "name": "unrelated settings of every value kind",
+      "home": "model = \"m\" # model_provider = \"x\"\nn = 1_000\nd = 2026-12-29 10:00:00Z\non = true\nlist = [\n  \"a\", # profile = 1\n  'b',\n]\ntable = { a = 1, \"b c\" = [2, 3] }\ntext = \"\"\"\nmodel_provider = \"inside a text\"\n\"\"\"\nraw = '''\nprofile = 'also text'\n'''\n[[hooks]]\nname = \"h\"\n",
+      "reason": null
+    },
+    {
+      "name": "the word inside another table is not the root key",
+      "home": "[projects.\"/x\"]\ntrust_level = \"trusted\"\nmodel_provider = \"swallowed\"\n",
+      "reason": null
+    },
+    {
+      "name": "an unselected provider and profile leave the default in place",
+      "home": "[model_providers.mine]\nname = \"Mine\"\n[profiles.work]\nmodel_provider = \"mine\"\n",
+      "reason": null
+    },
+    {
+      "name": "an explicit provider",
+      "home": "model_provider = \"mine\"\n",
+      "reason": "sets model_provider"
+    },
+    {
+      "name": "a basic-quoted key",
+      "home": "\"model_provider\" = \"mine\"\n",
+      "reason": "sets model_provider"
+    },
+    {
+      "name": "a literal-quoted key with Windows line ends",
+      "home": "model = \"m\"\r\n'profile' = \"work\"\r\n",
+      "reason": "sets profile"
+    },
+    {
+      "name": "a key written with long and short escapes",
+      "home": "\"model_\\U00000070rovider\" = \"mine\"\n",
+      "reason": "sets model_provider"
+    },
+    {
+      "name": "a key with an escape TOML does not have",
+      "home": "\"model\\q\" = 1\n",
+      "reason": "could not be read"
+    },
+    {
+      "name": "a key with half a character",
+      "home": "\"\\uD800\" = 1\n",
+      "reason": "could not be read"
+    },
+    {
+      "name": "a line join in an ordinary string",
+      "home": "text = \"one \\\n two\"\n",
+      "reason": "could not be read"
+    },
+    {
+      "name": "an unknown escape in a long text",
+      "home": "text = \"\"\"\na \\q b\n\"\"\"\n",
+      "reason": "could not be read"
+    },
+    {
+      "name": "a long text with a joined line and an escaped backslash at a line end",
+      "home": "text = \"\"\"\\\n  one \\  \n  two \\\\\nthree\"\"\"\n",
+      "reason": null
+    },
+    {
+      "name": "every escape in a value",
+      "home": "model = \"\\U0001F408 \\u00e5 \\t \\\\ \\\"\"\n",
+      "reason": null
+    },
+    {
+      "name": "an explicit endpoint",
+      "home": "openai_base_url = \"https://example.test/v1\"\n",
+      "reason": "sets openai_base_url"
+    },
+    {
+      "name": "an explicit ChatGPT endpoint",
+      "home": "chatgpt_base_url = \"https://example.test\"\n",
+      "reason": "sets chatgpt_base_url"
+    },
+    {
+      "name": "a table that defines the same provider name",
+      "home": "[model_providers.oai-https]\nname = \"Other\"\n",
+      "reason": "sets model_providers.oai-https"
+    },
+    {
+      "name": "a quoted table that defines the same provider name",
+      "home": "[ model_providers . \"oai-https\" ]\nname = \"Other\"\n",
+      "reason": "sets model_providers.oai-https"
+    },
+    {
+      "name": "a dotted definition of the default provider",
+      "home": "model_providers.openai.base_url = \"https://example.test\"\n",
+      "reason": "sets model_providers.openai"
+    },
+    {
+      "name": "an inline definition of the same provider name",
+      "home": "model_providers = { \"oai-https\" = { name = \"Other\" } }\n",
+      "reason": "sets model_providers.oai-https"
+    },
+    { "name": "an unclosed string", "home": "model = \"m\n", "reason": "could not be read" },
+    { "name": "a key with no value", "home": "model\n", "reason": "could not be read" },
+    { "name": "an unclosed table", "home": "[projects\n", "reason": "could not be read" },
+    {
+      "name": "a project setting",
+      "home": null,
+      "project": "model_provider = \"mine\"\n",
+      "reason": "sets model_provider"
+    },
+    {
+      "name": "an unreadable project setting",
+      "home": "",
+      "project": "= 1\n",
+      "reason": "could not be read"
+    },
+    {
+      "name": "ordinary caller settings",
+      "callerConfig": ["tools.web_search=true", "model_reasoning_effort=high"],
+      "reason": null
+    },
+    {
+      "name": "a caller's provider",
+      "callerConfig": ["tools.web_search=true", "model_provider=mine"],
+      "reason": "the caller sets model_provider"
+    },
+    {
+      "name": "a caller's quoted provider definition",
+      "callerConfig": ["model_providers.\"oai-https\".base_url=\"https://example.test\""],
+      "reason": "the caller sets model_providers.oai-https"
+    },
+    {
+      "name": "a caller's whole provider table",
+      "callerConfig": ["model_providers={ mine = { name = \"Mine\" } }"],
+      "reason": "the caller sets model_providers"
+    },
+    {
+      "name": "a caller's profile",
+      "callerConfig": ["profile=\"work\""],
+      "reason": "the caller sets profile"
+    },
+    {
+      "name": "a caller's setting nobody can read",
+      "callerConfig": ["\"broken=1"],
+      "reason": "could not be read"
+    },
+    {
+      "name": "an endpoint in the environment",
+      "env": { "OPENAI_BASE_URL": "https://example.test/v1" },
+      "reason": "OPENAI_BASE_URL"
+    },
+    {
+      "name": "the private cloud marker counts as a cloud session",
+      "env": { "CLAUDE_CODE_REMOTE": null, "VETAPP_CODEX_CLOUD": "vetapp-v2" },
+      "reason": null
+    },
+    {
+      "name": "a local computer, even with the login",
+      "env": { "CLAUDE_CODE_REMOTE": null },
+      "reason": "not a cloud session"
+    },
+    {
+      "name": "a marker with another value",
+      "env": { "CLAUDE_CODE_REMOTE": "1" },
+      "reason": "not a cloud session"
+    },
+    {
+      "name": "a cloud session without the login",
+      "env": { "LOGIN": null },
+      "reason": " is not set"
+    },
+    {
+      "name": "a cloud session with an empty login",
+      "env": { "LOGIN": "" },
+      "reason": " is not set"
+    }
+  ]
+}

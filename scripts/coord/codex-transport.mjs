@@ -31,6 +31,7 @@ import { atomicWriteTextSync } from './atomic-write.mjs';
 import { resolveCommonDirPath } from './lock-path.mjs';
 import { loadCoordConfig, DEFAULT_CODEX_AUTH_ENV_VAR } from './coord-config.mjs';
 import { decodeAuthB64, codexFailureClass, authPayloadReason } from './codex-auth-lib.mjs';
+import { isCloudSession } from './session-env.mjs';
 
 export const EFFORT = 'high'; // shared by codex (-c model_reasoning_effort) and the claude -p arm (--effort)
 // Derived from homedir() rather than a hardcoded profile path — npm's global-install location
@@ -576,6 +577,275 @@ export function codexHookTrustArgs(
     : [];
 }
 
+// ─── plan 9334 — plain HTTPS for every Codex call on a cloud box ─────────────
+// `codex exec` opens a WebSocket by default. A cloud box's managed proxy lists WebSocket
+// upgrades among the things it does not carry, and a socket that does open can still lose a
+// long answer, so on a cloud session every call selects a provider with WebSockets off. Same
+// subscription, same endpoint, same proxy: only the transport changes.
+//
+// Per call, never written to config.toml: `model_provider` is a ROOT key, and a home that
+// already ends in a `[projects…]` table would swallow an appended one.
+//
+// The settings live in codex-https.json, which the Python transport (`codex_https_decision`) reads
+// too. Both run the cases in codex-https-vectors.json; keep the two in step. Read on use, never at
+// import: a tool that copies only this module's import closure has no such file, and must still run.
+//
+// An explicit provider choice always wins, and an unreadable configuration counts as one: a
+// `-c` value beats every file, so adding ours would silently replace somebody's decision.
+const CODEX_HTTPS_URL = new URL('./codex-https.json', import.meta.url);
+// Root keys that choose a provider, a profile (which can carry a provider) or an endpoint.
+const PROVIDER_CHOICE_KEYS = ['model_provider', 'profile', 'openai_base_url', 'chatgpt_base_url'];
+const SYSTEM_CODEX_CONFIG = '/etc/codex/config.toml';
+const TOML_ESCAPES = { b: '\b', t: '\t', n: '\n', f: '\f', r: '\r', '"': '"', '\\': '\\' };
+
+/**
+ * Every key path a TOML text sets, as arrays of key parts, table headers included. Throws a
+ * SyntaxError on text it cannot follow. It reads keys, not values: strings, arrays and inline
+ * tables are walked only so that a key-like word inside a value is never taken for a key.
+ */
+function tomlKeyPaths(text) {
+  const s = String(text);
+  const paths = [];
+  let i = 0;
+  const fail = (what) => {
+    throw new SyntaxError(`${what} at line ${s.slice(0, i).split('\n').length}`);
+  };
+  const blanks = () => {
+    while (s[i] === ' ' || s[i] === '\t') i++;
+  };
+  const comment = () => {
+    if (s[i] === '#') while (i < s.length && s[i] !== '\n') i++;
+  };
+  const gap = () => {
+    for (;;) {
+      const from = i;
+      while (/[ \t\r\n]/.test(s[i] ?? '')) i++;
+      comment();
+      if (i === from) return;
+    }
+  };
+  const endOfLine = () => {
+    blanks();
+    comment();
+    if (s[i] === '\r') i++;
+    if (i < s.length && s[i] !== '\n') fail('unexpected text');
+  };
+  // TOML's basic-string escapes, and the line join of a multiline string. An escape TOML does not
+  // have, or half a character, is an error, as in TOML.
+  const unescaped = (inner) =>
+    inner.replace(
+      /\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|([ \t]*\r?\n\s*)|([\s\S]))/g,
+      (_, short, long, join, one) => {
+        if (join !== undefined) return '';
+        if (one !== undefined) return TOML_ESCAPES[one] ?? fail('unknown escape');
+        const code = parseInt(short ?? long, 16);
+        if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) fail('unknown escape');
+        return String.fromCodePoint(code);
+      },
+    );
+  // One quoted string from its opening quote; the text of a single-line one.
+  const quoted = () => {
+    const q = s[i];
+    const from = i++;
+    while (i < s.length && s[i] !== q && s[i] !== '\n') i += q === '"' && s[i] === '\\' ? 2 : 1;
+    if (s[i] !== q) fail('unclosed string');
+    i++;
+    const inner = s.slice(from + 1, i - 1);
+    if (inner.includes('\n')) fail('unclosed string');
+    return q === "'" ? inner : unescaped(inner);
+  };
+  const multiline = (run) => {
+    const from = (i += 3);
+    while (i < s.length && !s.startsWith(run, i)) i += run[0] === '"' && s[i] === '\\' ? 2 : 1;
+    if (i >= s.length) fail('unclosed string');
+    if (run[0] === '"') unescaped(s.slice(from, i));
+    i += 3;
+    // Up to two quotes before the closing three belong to the text.
+    for (let extra = 0; extra < 2 && s[i] === run[0]; extra++) i++;
+  };
+  const key = () => {
+    const parts = [];
+    for (;;) {
+      blanks();
+      if (s[i] === '"' || s[i] === "'") parts.push(quoted());
+      else {
+        const from = i;
+        while (/[A-Za-z0-9_-]/.test(s[i] ?? '')) i++;
+        if (i === from) fail('expected a key');
+        parts.push(s.slice(from, i));
+      }
+      blanks();
+      if (s[i] !== '.') return parts;
+      i++;
+    }
+  };
+  // The items of an array or inline table, from its opening bracket.
+  const items = (close, readItem) => {
+    i++;
+    for (gap(); s[i] !== close; gap()) {
+      readItem();
+      gap();
+      if (s[i] === ',') i++;
+      else if (s[i] !== close) fail(`expected "${close}"`);
+    }
+    i++;
+  };
+  const value = (path) => {
+    if (s.startsWith('"""', i) || s.startsWith("'''", i)) multiline(s.slice(i, i + 3));
+    else if (s[i] === '"' || s[i] === "'") quoted();
+    else if (s[i] === '[') items(']', () => value(path));
+    else if (s[i] === '{') items('}', () => pair(path));
+    else {
+      const from = i;
+      while (/[A-Za-z0-9_+:.-]/.test(s[i] ?? '')) i++;
+      if (i === from) fail('expected a value');
+      // A date and a time may stand with one space between them.
+      if (/^ \d\d:/.test(s.slice(i, i + 4))) for (i++; /[0-9:.+Zz-]/.test(s[i] ?? ''); ) i++;
+    }
+  };
+  const pair = (base) => {
+    const path = [...base, ...key()];
+    if (s[i] !== '=') fail('expected "="');
+    i++;
+    blanks();
+    paths.push(path);
+    value(path);
+  };
+  let table = [];
+  for (gap(); i < s.length; gap()) {
+    if (s[i] === '[') {
+      const close = s[i + 1] === '[' ? ']]' : ']';
+      i += close.length;
+      table = key();
+      if (!s.startsWith(close, i)) fail('unclosed table header');
+      i += close.length;
+      paths.push(table);
+    } else pair(table);
+    endOfLine();
+  }
+  return paths;
+}
+
+// `providerId` is our own provider's: a definition of it would be merged with ours. `openai` is
+// the default we replace.
+function providerChoice(paths, providerId) {
+  const hit = paths.find(
+    (p) =>
+      (p.length === 1 && PROVIDER_CHOICE_KEYS.includes(p[0])) ||
+      (p[0] === 'model_providers' && [providerId, 'openai'].includes(p[1])),
+  );
+  return hit ? hit.slice(0, 2).join('.') : null;
+}
+
+// The provider choice already on a caller's command line, or null.
+function callerChoice(args, providerId) {
+  for (let n = 0; n < args.length; n++) {
+    const arg = String(args[n]);
+    if (/^(-p|--profile(=|$))/.test(arg)) return '--profile';
+    if (/^--(oss$|local-provider(=|$))/.test(arg)) return arg.split('=')[0];
+    let setting = null;
+    if (arg === '-c' || arg === '--config') setting = String(args[++n] ?? '');
+    else if (arg.startsWith('--config=')) setting = arg.slice('--config='.length);
+    else if (/^-c./.test(arg)) setting = arg.slice(2);
+    if (setting === null) continue;
+    let choice;
+    try {
+      // The key alone: a bare word is a valid `-c` value and not valid TOML.
+      const paths = tomlKeyPaths(`${setting.split('=')[0]}=0`);
+      if (paths[0].join('.') === 'model_providers') return 'model_providers';
+      choice = providerChoice(paths, providerId);
+    } catch {
+      return 'a -c key that could not be read';
+    }
+    if (choice) return choice;
+  }
+  return null;
+}
+
+// The config files Codex could layer for this call: the box's own, the selected home's, and the
+// project ones from `cwd` upwards. Every parent is looked at, trusted or not: reading one file
+// too many can only leave a call as it was before this plan.
+function codexConfigFiles(home, cwd) {
+  const files = [SYSTEM_CODEX_CONFIG, join(home, 'config.toml')];
+  for (let dir = resolvePath(cwd); ; dir = dirname(dir)) {
+    files.push(join(dir, '.codex', 'config.toml'));
+    if (dirname(dir) === dir) return [...new Set(files)];
+  }
+}
+
+// The names the login secret can have: the repo the call runs for, and this checkout.
+function loginVariables(repoRoot) {
+  return [
+    ...new Set([repoRoot, OWN_REPO_ROOT].map((root) => loadCoordConfig(root).codexAuthEnvVar)),
+  ];
+}
+
+/**
+ * Whether one Codex call gets the HTTPS settings: `{ applied, args, reason }`. Reads the config
+ * files and writes nothing. `home` is the Codex home the call runs under, `cwd` its folder and
+ * `callerArgs` the Codex arguments its caller chose.
+ */
+function codexHttpsDecision({
+  env = process.env,
+  repoRoot = process.cwd(),
+  cwd = repoRoot,
+  home = codexHomeFor(null),
+  callerArgs = [],
+  authEnvVars,
+  readFile = (path) => readFileSync(path, 'utf8'),
+  settingsPath = CODEX_HTTPS_URL,
+} = {}) {
+  const no = (reason) => ({ applied: false, args: [], reason });
+  if (!isCloudSession(env)) return no('not a cloud session');
+  let names = authEnvVars;
+  try {
+    names ??= loginVariables(repoRoot);
+  } catch (e) {
+    return no(`the login variable's name could not be read (${e.message})`);
+  }
+  if (!names.some((name) => env[name])) return no(`${names.join(' or ')} is not set`);
+  let shared;
+  try {
+    shared = JSON.parse(readFileSync(settingsPath, 'utf8'));
+  } catch (e) {
+    return no(`the shared settings could not be read (${e.code ?? e.message})`);
+  }
+  const asked = callerChoice(callerArgs, shared.providerId);
+  if (asked) return no(`the caller sets ${asked}`);
+  if (env.OPENAI_BASE_URL) return no('the environment sets OPENAI_BASE_URL');
+  for (const path of codexConfigFiles(home, cwd)) {
+    let choice;
+    try {
+      choice = providerChoice(tomlKeyPaths(readFile(path)), shared.providerId);
+    } catch (e) {
+      if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') continue;
+      return no(`${path} could not be read (${e?.code ?? e?.message})`);
+    }
+    if (choice) return no(`${path} sets ${choice}`);
+  }
+  return {
+    applied: true,
+    args: shared.settings.flatMap((setting) => ['-c', setting]),
+    reason: 'cloud session with the login secret',
+  };
+}
+
+const httpsLinesPrinted = new Set();
+// Once per process and line: a review makes a hundred calls that all decide alike.
+function printHttpsLine(line) {
+  if (httpsLinesPrinted.has(line)) return;
+  httpsLinesPrinted.add(line);
+  process.stderr.write(`${line}\n`);
+}
+
+/** The extra Codex arguments of one call (none when HTTPS is not chosen), and one stderr line
+ *  saying which and why. Options: `codexHttpsDecision`. */
+export function codexHttpsArgs({ printFn = printHttpsLine, ...options } = {}) {
+  const { applied, args, reason } = codexHttpsDecision(options);
+  printFn(`codex https: ${applied ? 'on' : 'off'} (${reason})`);
+  return args;
+}
+
 function npmGlobalBinOnPath(globalBin, env, platform) {
   const path = platform === 'win32' ? win32 : posix;
   const normalize = (entry) => {
@@ -1074,6 +1344,7 @@ export async function runCodex({
   const args = [
     'exec',
     ...account.args,
+    ...codexHttpsArgs({ repoRoot: cwd, home: codexHomeFor(account) }),
     '-m',
     model,
     '-s',

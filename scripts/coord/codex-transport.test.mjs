@@ -14,6 +14,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -24,7 +25,8 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { makeNoRepoRoot } from '../test-helpers/no-repo-root.mjs';
 import * as transport from './codex-transport.mjs';
-import { loadCoordConfig } from './coord-config.mjs';
+import { loadCoordConfig, DEFAULT_CODEX_AUTH_ENV_VAR } from './coord-config.mjs';
+import { isCloudSession } from './session-env.mjs';
 import * as gptReview from './gpt-review.mjs';
 
 const EXPORTED_FUNCTIONS = [
@@ -907,4 +909,197 @@ test('ensureCodexBootstrap: the log names the platform package the probe reporte
   const { logs } = bootstrapWithProbe([{ ok: false, text: arm }]);
   assert.ok(logs.some((m) => m.includes('@openai/codex-linux-arm64') && m.includes('missing')));
   assert.ok(!logs.some((m) => m.includes('@openai/codex-linux-x64')));
+});
+
+// ─── plan 9334: plain HTTPS for every Codex call on a cloud box ─────────────
+
+const HTTPS_ARGS = [
+  ['-c', 'model_provider="oai-https"'],
+  ['-c', 'model_providers.oai-https.name="OpenAI"'],
+  ['-c', 'model_providers.oai-https.base_url="https://chatgpt.com/backend-api/codex"'],
+  ['-c', 'model_providers.oai-https.wire_api="responses"'],
+  ['-c', 'model_providers.oai-https.requires_openai_auth=true'],
+  ['-c', 'model_providers.oai-https.supports_websockets=false'],
+].flat();
+const readJson = (name) =>
+  JSON.parse(readFileSync(fileURLToPath(new URL(`./${name}`, import.meta.url)), 'utf8'));
+const missing = () => Object.assign(new Error('absent'), { code: 'ENOENT' });
+// One launcher's question, asked through the front door: its arguments and its printed line.
+const askHttps = (options) => {
+  const lines = [];
+  const args = transport.codexHttpsArgs({
+    authEnvVars: ['LOGIN'],
+    readFile: () => {
+      throw missing();
+    },
+    ...options,
+    printFn: (line) => lines.push(line),
+  });
+  assert.equal(lines.length, 1);
+  return { args, line: lines[0], applied: lines[0].startsWith('codex https: on ') };
+};
+
+test('codexHttpsArgs: every shared case (the Python twin runs the same file)', () => {
+  const { cases } = readJson('codex-https-vectors.json');
+  assert.ok(cases.length >= 30, 'non-vacuity: the vector file carries its cases');
+  const [home, cwd] = [resolve('/box/home'), resolve('/box/work/repo')];
+  for (const c of cases) {
+    const env = { CLAUDE_CODE_REMOTE: 'true', LOGIN: 'secret-login' };
+    for (const [k, v] of Object.entries(c.env ?? {})) {
+      if (v === null) delete env[k];
+      else env[k] = v;
+    }
+    const files = {
+      [join(home, 'config.toml')]: c.home,
+      [join(cwd, '.codex', 'config.toml')]: c.project,
+    };
+    const got = askHttps({
+      env,
+      home,
+      cwd,
+      callerArgs: (c.callerConfig ?? []).flatMap((setting) => ['-c', setting]),
+      readFile: (path) => {
+        if (files[path] == null) throw missing();
+        return files[path];
+      },
+    });
+    assert.equal(got.applied, c.reason === null, `${c.name}: ${got.line}`);
+    assert.deepEqual(got.args, c.reason === null ? HTTPS_ARGS : [], c.name);
+    if (c.reason !== null) assert.ok(got.line.includes(c.reason), `${c.name}: ${got.line}`);
+  }
+});
+
+test('codexHttpsArgs: a caller that names a provider or profile by flag is left alone', () => {
+  const decide = (callerArgs) =>
+    askHttps({
+      env: { CLAUDE_CODE_REMOTE: 'true', LOGIN: 'x' },
+      callerArgs,
+    });
+  for (const args of [
+    ['-p', 'work'],
+    ['--profile=work'],
+    ['--oss'],
+    ['--local-provider', 'ollama'],
+    ['--config', 'model_provider="mine"'],
+    ['--config=model_provider="mine"'],
+    ['-cmodel_provider="mine"'],
+  ])
+    assert.equal(decide(args).applied, false, args.join(' '));
+  assert.equal(decide(['-m', 'model', '-c', 'approval_policy="never"', '-']).applied, true);
+});
+
+test('codexHttpsArgs: a config that exists and cannot be read leaves the call alone', () => {
+  const got = askHttps({
+    env: { CLAUDE_CODE_REMOTE: 'true', LOGIN: 'x' },
+    readFile: () => {
+      throw Object.assign(new Error('no'), { code: 'EACCES' });
+    },
+  });
+  assert.equal(got.applied, false);
+  assert.match(got.line, /could not be read \(EACCES\)/);
+});
+
+test('codexHttpsArgs: a copy of the module without its settings file still runs, without HTTPS', () => {
+  const got = askHttps({
+    env: { CLAUDE_CODE_REMOTE: 'true', LOGIN: 'x' },
+    settingsPath: join(tmpdir(), 'no-such-codex-settings'),
+  });
+  assert.equal(got.applied, false);
+  assert.match(got.line, /shared settings could not be read \(ENOENT\)/);
+});
+
+test('codex-https.json: the cloud markers the Python twin reads are the ones isCloudSession knows', () => {
+  const { cloudMarkers, defaultLoginVariable } = readJson('codex-https.json');
+  assert.equal(defaultLoginVariable, DEFAULT_CODEX_AUTH_ENV_VAR);
+  assert.deepEqual(Object.keys(cloudMarkers).sort(), ['CLAUDE_CODE_REMOTE', 'VETAPP_CODEX_CLOUD']);
+  for (const [name, value] of Object.entries(cloudMarkers)) {
+    assert.equal(isCloudSession({ [name]: value }), true, name);
+    assert.equal(isCloudSession({ [name]: 'other' }), false, name);
+  }
+});
+
+test('codexHttpsArgs: one line says on or off and why, and never carries a value', () => {
+  const env = { CLAUDE_CODE_REMOTE: 'true', LOGIN: 'secret-login' };
+  const callerArgs = ['-c', 'openai_base_url="https://secret-host"'];
+  assert.deepEqual(
+    [askHttps({ env }), askHttps({ env: { LOGIN: 'x' } }), askHttps({ env, callerArgs })].map(
+      ({ line }) => line,
+    ),
+    [
+      'codex https: on (cloud session with the login secret)',
+      'codex https: off (not a cloud session)',
+      'codex https: off (the caller sets openai_base_url)',
+    ],
+  );
+});
+
+// Runs `fn` with these process variables, async, and puts the old ones back.
+async function withCloudEnv(vars, fn) {
+  const saved = {};
+  for (const [k, v] of Object.entries(vars)) {
+    saved[k] = process.env[k];
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+test('runCodex: every home of a cloud box gets the settings once, and no call writes a config', async () => {
+  const dir = fakeCodexEcho();
+  writeFileSync(join(dir, 'coord.config.json'), JSON.stringify({ codexAuthEnvVar: AUTH_VAR }));
+  try {
+    const trusted = '[projects."/somewhere"]\ntrust_level = "trusted"\n';
+    const homes = {
+      fresh: { source: 'unset', args: [] },
+      table: { source: 'codex-home', args: [], config: trusted },
+      named: { source: 'process-env', args: ['-c', 'cli_auth_credentials_store="file"'] },
+      own: { source: 'codex-home', args: [], config: 'model_provider = "mine"\n' },
+    };
+    const call = (name) =>
+      transport.runCodex({
+        codexBin: process.execPath,
+        model: 'fake-model',
+        prompt: 'probe',
+        schemaPath: join(dir, 'schema.json'),
+        outFile: join(dir, `${name}.json`),
+        cwd: dir,
+        liveness: false,
+        codexAccount: {
+          account: name === 'named' ? 'work' : null,
+          home: join(dir, name),
+          source: homes[name].source,
+          env: process.env,
+          args: homes[name].args,
+        },
+      });
+    for (const [name, { config }] of Object.entries(homes)) {
+      mkdirSync(join(dir, name));
+      if (config) writeFileSync(join(dir, name, 'config.toml'), config);
+    }
+    await withCloudEnv({ CLAUDE_CODE_REMOTE: 'true', [AUTH_VAR]: 'fake-login' }, async () => {
+      for (const name of ['fresh', 'fresh', 'table', 'named', 'own']) {
+        const { data, error } = await call(name);
+        assert.equal(error, undefined, String(error));
+        const lead = homes[name].args.length;
+        assert.deepEqual(data.args.slice(0, lead), homes[name].args, `${name}: account first`);
+        const wanted = name === 'own' ? [] : HTTPS_ARGS;
+        assert.deepEqual(data.args.slice(lead, data.args.indexOf('-m')), wanted, name);
+        assert.ok(data.args.includes('--dangerously-bypass-hook-trust'), 'hook policy unchanged');
+        assert.equal(data.args[data.args.indexOf('-s') + 1], 'read-only');
+      }
+    });
+    for (const [name, { config }] of Object.entries(homes)) {
+      assert.deepEqual(readdirSync(join(dir, name)), config ? ['config.toml'] : []);
+      if (config) assert.equal(readFileSync(join(dir, name, 'config.toml'), 'utf8'), config);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

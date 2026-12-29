@@ -1123,3 +1123,53 @@ test('the writer carries its parent session as COORD_SESSION_ID', async () => {
     }
   }
 });
+
+test('a cloud start and resume both carry the plain-HTTPS settings, and a local one does not (plan 9334)', () => {
+  const f = fixture('');
+  const authVar = 'FIXTURE_CODEX_AUTH';
+  writeFileSync(join(f.cwd, 'coord.config.json'), JSON.stringify({ codexAuthEnvVar: authVar }));
+  const prior = { [authVar]: process.env[authVar], remote: process.env.CLAUDE_CODE_REMOTE };
+  const options = {
+    model: 'fake-sol',
+    sandbox: 'danger-full-access',
+    cwd: f.cwd,
+    promptFile: f.prompt,
+    codexAccount: { home: join(f.dir, 'home'), args: ['-c', 'cli_auth_credentials_store="file"'] },
+  };
+  const providers = (args) => args.filter((a) => a === 'model_provider="oai-https"').length;
+  try {
+    process.env[authVar] = 'test-auth';
+    process.env.CLAUDE_CODE_REMOTE = 'true';
+    const start = childCommand(options, false, null).args;
+    const resume = childCommand(options, true, 'owned-session-id').args;
+    for (const args of [start, resume]) {
+      assert.deepEqual(args.slice(0, 5), [
+        'exec',
+        '-c',
+        'cli_auth_credentials_store="file"',
+        '-c',
+        'model_provider="oai-https"',
+      ]);
+      assert.equal(providers(args), 1);
+      assert.ok(args.includes('model_providers.oai-https.supports_websockets=false'));
+      assert.ok(args.includes('--dangerously-bypass-hook-trust'));
+    }
+    // `codex exec resume` takes the parent command's settings only before the word itself.
+    assert.ok(
+      resume.indexOf('model_providers.oai-https.supports_websockets=false') <
+        resume.indexOf('resume'),
+    );
+    assert.equal(start[start.indexOf('--sandbox') + 1], 'danger-full-access');
+    assert.ok(resume.includes('sandbox_mode="danger-full-access"'));
+
+    delete process.env.CLAUDE_CODE_REMOTE;
+    for (const resumed of [false, true])
+      assert.equal(providers(childCommand(options, resumed, 'owned-session-id').args), 0);
+  } finally {
+    if (prior[authVar] == null) delete process.env[authVar];
+    else process.env[authVar] = prior[authVar];
+    if (prior.remote == null) delete process.env.CLAUDE_CODE_REMOTE;
+    else process.env.CLAUDE_CODE_REMOTE = prior.remote;
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
