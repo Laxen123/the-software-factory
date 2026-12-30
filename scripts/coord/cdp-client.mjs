@@ -12,7 +12,9 @@
 //
 // Endpoint: http://127.0.0.1:$CDP_PORT (9333 by default — deliberately NOT 9222, see cdp-chrome.mjs).
 
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 // The generic page transport (plan 4491): ONE copy, in the public coord core. Re-exported below so
 // every existing importer of this module keeps its import line unchanged.
 import {
@@ -64,6 +66,185 @@ export const getVersion = () => cdpJson('/json/version');
 /** Open page targets (type === 'page') on this client's ENDPOINT; [] when the browser is down. */
 export function pageTargets() {
   return corePageTargets({ endpoint: ENDPOINT });
+}
+
+// Per account. On 2026-12-29 the busiest account was opened 10 times and the next two 6 times each
+// (output/reports/9344-automation-window-openers.md), so five spares, filled up again whenever the
+// account comes to the front, leave at most one raised window a day for the busiest one.
+export const SPARE_TABS = 5;
+
+// One step: Chrome tells and makes tabs, a spare tab takes a page, or a launched tab shows up. The
+// callers of cdp-chrome.mjs (wake-stalls.mjs, refresh-cloud-envs.mjs) stop it after 20 s: a browser
+// start may take 15 of those and one step follows, or three steps follow each other. The slowest tab
+// measured showed up 0.6 s after chrome.exe was started, on a heavily loaded computer (2026-12-30,
+// same report).
+const STEP_TIMEOUT_MS = 4000;
+
+// Windows ignores case in a path, other systems do not.
+const folderMark = (folder) =>
+  encodeURIComponent(process.platform === 'win32' ? folder.toLowerCase() : folder);
+const SPARE_PAGE = `${ENDPOINT}/json/version?spare-tab=`;
+
+/** The address of a spare tab: a small page of the browser itself, holding the profile folder the
+ *  tab was made in. Only this file and cdp-chrome.mjs make such tabs, and a tab cannot change
+ *  profile. `code` tells one launch from another. */
+export const spareTabUrl = (folder, code = 'filled') =>
+  `${SPARE_PAGE}${code}:${folderMark(folder)}`;
+
+const isSpareOf = (folder) => (tab) =>
+  tab.url.startsWith(SPARE_PAGE) && tab.url.endsWith(`:${folderMark(folder)}`);
+
+/** Take a spare tab for this process alone: a function that gives it back, or null when another
+ *  process has it. Making a folder either works or fails, for two processes at the same moment too.
+ *  Marks of tabs that are gone are cleared on the way. */
+function claimTab(targetId, openIds, root = join(tmpdir(), `cdp-spare-tabs-${PORT}`)) {
+  const forget = (id) => rmSync(join(root, id), { recursive: true, force: true });
+  try {
+    mkdirSync(root, { recursive: true });
+    for (const old of readdirSync(root)) if (!openIds.has(old)) forget(old);
+    mkdirSync(join(root, targetId));
+    return () => forget(targetId);
+  } catch {
+    return null;
+  }
+}
+
+/** The browser's page tabs, and the context id of the profile in front. */
+async function readTabs(send) {
+  const { targetInfos } = await send('Target.getTargets');
+  const { defaultBrowserContextId: front } = await send('Target.getBrowserContexts');
+  return { tabs: (targetInfos ?? []).filter((t) => t.type === 'page'), front };
+}
+
+/** A background tab in the front profile: the one profile Chrome makes tabs in on request. */
+const makeTab = async (send, browserContextId, url) =>
+  (await send('Target.createTarget', { url, browserContextId, background: true })).targetId ?? null;
+
+async function fillSpares(send, contextId, folder, have) {
+  for (let i = have; i < SPARE_TABS; i++) await makeTab(send, contextId, spareTabUrl(folder));
+}
+
+/** Load `url` in one tab. True once the order is given: a slow page is still an opened page. */
+async function loadIn(targetId, url, { withPageFn, pageTargetsFn }) {
+  const page = (await pageTargetsFn()).find((t) => t.id === targetId);
+  if (!page?.webSocketDebuggerUrl) return false;
+  let ordered = false;
+  await withPageFn(
+    page.webSocketDebuggerUrl,
+    async ({ send }) => {
+      const answer = send('Page.navigate', { url });
+      ordered = true;
+      await answer;
+    },
+    { timeoutMs: STEP_TIMEOUT_MS },
+  );
+  return ordered;
+}
+
+/**
+ * Open `url` in a profile's window without raising that window (plan 9344).
+ *
+ * Raising an automation window pulls the operator's screen to the Automation desktop. Chrome raises
+ * a window for every tab that is opened in a profile other than the one last in front: by starting
+ * chrome.exe, by `window.open`, by a Ctrl+click. Two things stay quiet, and this uses only those:
+ * making a background tab in the front profile (`Target.createTarget` answers "Failed to find
+ * browser context" for any other one), and loading a page in a tab that already exists. The second
+ * is what the spare tabs are for.
+ *
+ * Which profile a tab is in is never guessed from which window was in front, only read from the
+ * spare tabs, see `spareTabUrl`. No step waits for a page to answer: on a loaded computer a
+ * background page took more than 9 s.
+ *
+ * `profilePath` null means whichever profile is in front, which is where Chrome itself would open a
+ * page when no profile is named. `url` null opens nothing.
+ *
+ * Resolves `{ status, targetId? }`: `opened`, `ready` (no url, and the profile has a window), or
+ * `no-quiet-tab`, which means nothing was opened.
+ */
+export async function openTabInProfile(
+  profilePath,
+  url,
+  {
+    getVersionFn = getVersion,
+    withPageFn = withPage,
+    pageTargetsFn = pageTargets,
+    claimFn = claimTab,
+  } = {},
+) {
+  const none = { status: 'no-quiet-tab' };
+  const browserWs = (await getVersionFn())?.webSocketDebuggerUrl;
+  if (!browserWs) return none;
+  // Both kept outside the connection's own result, so filling up the spares slowly cannot turn an
+  // opened page into "nothing was opened", which would open it a second time.
+  let opened = null;
+  let taken = null;
+  const result = await withPageFn(
+    browserWs,
+    async ({ send }) => {
+      const { tabs, front } = await readTabs(send);
+      if (!front) return none;
+      if (!profilePath) {
+        if (url) opened = await makeTab(send, front, url);
+        return url ? none : { status: 'ready' };
+      }
+      const spares = tabs.filter(isSpareOf(profilePath));
+      if (!spares.length) return none;
+      const inFront = spares.filter((t) => t.browserContextId === front);
+      if (url && inFront.length) opened = await makeTab(send, front, url);
+      const openIds = new Set(tabs.map((t) => t.targetId));
+      for (const { targetId } of url && !opened ? spares : []) {
+        const giveBack = claimFn(targetId, openIds);
+        if (giveBack) taken = { targetId, giveBack };
+        if (taken) break;
+      }
+      if (inFront.length) await fillSpares(send, front, profilePath, inFront.length);
+      return url ? none : { status: 'ready' };
+    },
+    { timeoutMs: STEP_TIMEOUT_MS, fallback: none },
+  );
+  // Only now, with the search over: the caller starts chrome.exe when this says nothing was opened, so
+  // no order may still be on its way by then. For the same reason only one spare is tried.
+  if (taken) {
+    if (await loadIn(taken.targetId, url, { withPageFn, pageTargetsFn })) opened = taken.targetId;
+    else taken.giveBack();
+  }
+  return opened ? { status: 'opened', targetId: opened } : result;
+}
+
+/**
+ * After chrome.exe was started for `profilePath` with a `spareTabUrl` holding `code`: wait for that
+ * tab, which confirms the launch, and make the profile's other spare tabs next to it. Resolves true
+ * when the tab was seen. One that comes later is still a spare for the next call.
+ */
+export async function adoptLaunchedProfile(
+  profilePath,
+  code,
+  { getVersionFn = getVersion, withPageFn = withPage, pollFn = pollFor } = {},
+) {
+  const browserWs = (await getVersionFn())?.webSocketDebuggerUrl;
+  if (!browserWs) return false;
+  let seen = false;
+  await withPageFn(
+    browserWs,
+    async ({ send }) => {
+      let state = null;
+      const launched = await pollFn(
+        async () => {
+          state = await readTabs(send);
+          return state.tabs.find((t) => t.url === spareTabUrl(profilePath, code));
+        },
+        // Asking Chrome for its tabs is cheap; this only sets how soon a launch is noticed.
+        { timeoutMs: STEP_TIMEOUT_MS, intervalMs: 100 },
+      );
+      if (!launched) return;
+      seen = true;
+      if (launched.browserContextId !== state.front) return;
+      const have = state.tabs.filter(isSpareOf(profilePath)).length;
+      await fillSpares(send, state.front, profilePath, have);
+    },
+    { timeoutMs: STEP_TIMEOUT_MS },
+  );
+  return seen;
 }
 
 /** Collapse ONLY the reshapings a ProseMirror `contenteditable` is known to introduce (an NBSP

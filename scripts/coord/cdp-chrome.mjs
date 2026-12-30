@@ -27,12 +27,13 @@
 //   node scripts/coord/cdp-chrome.mjs whoami          # READ-ONLY: print the logged-in account per open claude.ai tab
 //   node scripts/coord/cdp-chrome.mjs profiles        # READ-ONLY: print each profile DIR + the accounts signed into it
 //                                               #   (both registries, side by side; exits 3 on a duplicate account)
-//   node scripts/coord/cdp-chrome.mjs --profile "Profile 3"                         # open that account's window
+//   node scripts/coord/cdp-chrome.mjs --profile "Profile 3"                         # open that account's window, if it has none
 //   node scripts/coord/cdp-chrome.mjs --profile "Profile 3" https://claude.ai/code/routines
 //
 // Env overrides: CDP_PORT (9333), CDP_USER_DATA_DIR (chrome-cdp under the home directory), CHROME_EXE.
 
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -45,9 +46,12 @@ import {
   PORT,
   accountEmail,
   findChrome,
+  adoptLaunchedProfile,
   getVersion,
+  openTabInProfile,
   pageTargets,
   pollFor,
+  spareTabUrl,
 } from './cdp-client.mjs';
 
 const USER_DATA_DIR = process.env.CDP_USER_DATA_DIR || join(homedir(), 'chrome-cdp');
@@ -336,7 +340,7 @@ export function resolveProfile(name, listing, userDataDir = USER_DATA_DIR) {
 
 const waitVersion = (timeoutMs = 15000) => pollFor(getVersion, { timeoutMs, intervalMs: 500 });
 
-function launchChrome(profile, url) {
+function launchChrome(profile, urls) {
   const args = [
     `--remote-debugging-port=${PORT}`,
     `--user-data-dir=${USER_DATA_DIR}`,
@@ -344,24 +348,55 @@ function launchChrome(profile, url) {
     '--no-default-browser-check',
   ];
   if (profile) args.push(`--profile-directory=${profile}`);
-  if (url) args.push(url);
+  args.push(...urls);
   // Detach so the browser outlives this node process.
   const child = spawn(findChrome(), args, { detached: true, stdio: 'ignore' });
   child.unref();
 }
 
-// Wait until the just-opened window shows up: a target whose url matches `url`, or — for a
-// profile-only open — any net-new page target. Returns true if confirmed, false on timeout.
-// (A profile-only open of an already-open profile may just refocus the window with no new target,
-//  so a false here means "unconfirmed", not "failed" — main() surfaces that, never hangs.)
-const waitForNewTarget = (url, beforeCount, timeoutMs = 8000) =>
-  pollFor(
-    async () => {
-      const pages = await pageTargets();
-      return url ? pages.some((p) => p.url.startsWith(url)) : pages.length > beforeCount;
-    },
-    { timeoutMs, intervalMs: 300 },
+/** Start chrome.exe for a profile and leave spare tabs in its window, so the next calls need no
+ *  launch. False means the launch was not seen in time, not that it failed. */
+export async function launchProfile(
+  { profile, url },
+  { launch = launchChrome, ready = async () => true, adopt = adoptLaunchedProfile } = {},
+) {
+  const code = randomUUID();
+  const folder = profile && join(USER_DATA_DIR, profile);
+  // Without a named profile there is no spare to leave: Chrome picks the one it used last.
+  // The first address is the tab in view, so a spare tab never comes first. Chrome drops a
+  // chrome://newtab address given this way.
+  launch(
+    profile,
+    folder ? [url ?? 'about:blank', spareTabUrl(folder, code)] : [url].filter(Boolean),
   );
+  if (!(await ready())) return false;
+  return folder ? adopt(folder, code) : true;
+}
+
+/** Open a page in the RUNNING browser. A quiet tab first; chrome.exe is started only when the profile
+ *  has none, because that raises its window and pulls the operator's screen along (plan 9344).
+ *  `deps` is replaced in tests. */
+export async function openInRunning(
+  { profile, url },
+  { openTab = openTabInProfile, launchFor = launchProfile, log = console.log } = {},
+) {
+  const name = profile ? `"${profile}"` : 'the profile in front';
+  const { status, targetId } = await openTab(profile && join(USER_DATA_DIR, profile), url);
+  if (status === 'opened') {
+    log(`Opened a background tab in ${name} (tab ${targetId}).`);
+    return;
+  }
+  if (status === 'ready') {
+    log(`${name} already has a window open. Nothing was opened.`);
+    return;
+  }
+  log(`No quiet tab in ${name}: asking Chrome to open it.`);
+  if (!(await launchFor({ profile, url })))
+    log(
+      '(could not confirm the launch in time: check the target list below, or run `whoami` to ' +
+        'verify the account)',
+    );
+}
 
 async function printTargets() {
   const pages = await pageTargets();
@@ -502,23 +537,16 @@ export async function main() {
   let version = existing;
   if (!existing) {
     console.log(`Launching CDP Chrome on :${PORT} (data dir ${USER_DATA_DIR})…`);
-    launchChrome(profile, url || 'https://claude.ai');
-    version = await waitVersion();
+    await launchProfile(
+      { profile, url: url || 'https://claude.ai' },
+      { ready: async () => (version = await waitVersion()) },
+    );
     if (!version) {
       console.error(`ERROR: CDP endpoint ${ENDPOINT} did not come up within 15s.`);
       process.exit(1);
     }
   } else if (profile || url) {
-    // Already running — open the requested window in the SAME process (same debug port).
-    const before = (await pageTargets()).length;
-    launchChrome(profile, url);
-    const opened = await waitForNewTarget(url, before);
-    if (!opened) {
-      console.log(
-        '(could not confirm a new window within 8s — Chrome may have refocused an already-open ' +
-          'profile window; check the target list below, or run `whoami` to verify the account)',
-      );
-    }
+    await openInRunning({ profile, url });
   }
 
   console.log(`CDP up: ${version.Browser || '?'} @ ${ENDPOINT}`);

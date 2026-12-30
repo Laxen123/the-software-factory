@@ -23,7 +23,10 @@ import {
   readChromeSignins,
   isSigninMismatch,
   findDuplicateAccounts,
+  launchProfile,
+  openInRunning,
 } from './cdp-chrome.mjs';
+import { spareTabUrl } from './cdp-client.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
 const mkdtempSync = trackedMkdtempSync();
@@ -650,4 +653,89 @@ test('the profiles CLI flags a MISSING Local State only when profiles already ex
     rmSync(withProfiles, { recursive: true, force: true });
     rmSync(firstRun, { recursive: true, force: true });
   }
+});
+
+// --- opening a page in the running browser (plan 9344) ---------------------------------------------
+
+const PAGE = 'https://example.com/';
+
+async function runOpen(request, status, launched = true) {
+  const calls = { launched: [], asked: [], lines: [] };
+  await openInRunning(request, {
+    openTab: async (...args) => {
+      calls.asked.push(args);
+      return { status, targetId: 't1' };
+    },
+    launchFor: async (what) => {
+      calls.launched.push(what);
+      return launched;
+    },
+    log: (line) => calls.lines.push(line),
+  });
+  return calls;
+}
+
+test('openInRunning: a profile with a quiet tab never starts chrome.exe', async () => {
+  for (const [status, url] of [
+    ['opened', PAGE],
+    ['ready', null],
+  ]) {
+    const calls = await runOpen({ profile: 'Profile 3', url }, status);
+    assert.deepEqual(calls.launched, [], status);
+    assert.match(calls.asked[0][0], /Profile 3$/);
+  }
+});
+
+test('openInRunning: no named profile means the one in front', async () => {
+  const calls = await runOpen({ profile: null, url: PAGE }, 'opened');
+  assert.deepEqual(calls.asked, [[null, PAGE]]);
+  assert.deepEqual(calls.launched, []);
+});
+
+test('openInRunning: without a quiet tab Chrome opens the profile by name', async () => {
+  const request = { profile: 'Profile 3', url: PAGE };
+  const calls = await runOpen(request, 'no-quiet-tab');
+  assert.deepEqual(calls.launched, [request]);
+  assert.equal(calls.lines.length, 1);
+  const late = await runOpen(request, 'no-quiet-tab', false);
+  assert.match(late.lines.at(-1), /could not confirm/);
+});
+
+test('launchProfile: the launch carries a one-time code, and only that code confirms it', async () => {
+  const launches = [];
+  const adopted = [];
+  const deps = {
+    launch: (...args) => launches.push(args),
+    adopt: async (folder, code) => {
+      adopted.push([folder, code]);
+      return false;
+    },
+  };
+  for (let i = 0; i < 2; i++)
+    assert.equal(await launchProfile({ profile: 'Profile 3', url: PAGE }, deps), false);
+  assert.match(adopted[0][0], /Profile 3$/);
+  assert.notEqual(adopted[0][1], adopted[1][1]);
+  assert.deepEqual(launches[0], ['Profile 3', [PAGE, spareTabUrl(...adopted[0])]]);
+});
+
+test('launchProfile: without an address the tab in view is a blank page, not the spare', async () => {
+  const launches = [];
+  const deps = { launch: (...args) => launches.push(args), adopt: async () => true };
+  assert.equal(await launchProfile({ profile: 'Profile 3', url: null }, deps), true);
+  assert.equal(await launchProfile({ profile: null, url: null }, deps), true);
+  assert.equal(launches[0][1][0], 'about:blank');
+  assert.equal(launches[0][1].length, 2);
+  assert.deepEqual(launches[1], [null, []]);
+});
+
+test('launchProfile: no named profile, or a browser that never came up, adopts nothing', async () => {
+  const launches = [];
+  const deps = {
+    launch: (...args) => launches.push(args),
+    adopt: async () => assert.fail('nothing to adopt'),
+  };
+  assert.equal(await launchProfile({ profile: null, url: PAGE }, deps), true);
+  assert.deepEqual(launches, [[null, [PAGE]]]);
+  const down = { ...deps, ready: async () => null };
+  assert.equal(await launchProfile({ profile: 'Profile 3', url: PAGE }, down), false);
 });

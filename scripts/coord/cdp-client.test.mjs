@@ -8,11 +8,19 @@
 // its constructor reproduces exactly that path without a live CDP endpoint.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
+  adoptLaunchedProfile,
   composerOuterTimeoutMs,
   fetchSessionEvents,
   findSendControl,
+  openTabInProfile,
+  PORT,
   sendComposerText,
+  SPARE_TABS,
+  spareTabUrl,
   sendControlEnabled,
   sessionIdFromUrl,
   withPage,
@@ -2619,4 +2627,228 @@ test('sendControlEnabled: disabled, aria-disabled and data-disabled presence all
   assert.equal(sendControlEnabled(fakeNode('button', { 'aria-disabled': 'true' })), false);
   assert.equal(sendControlEnabled(fakeNode('button', { 'aria-disabled': 'false' })), true);
   assert.equal(sendControlEnabled(fakeNode('button', { 'data-disabled': '' })), false);
+});
+
+// --- openTabInProfile (plan 9344) ------------------------------------------------------------------
+
+const ROOT = join('C:', 'chrome');
+const SITE = 'https://x.example/';
+const USER = 'https://user.example/';
+
+// A browser with the rules measured on Chrome 159: a tab can be made only in the profile that is in
+// front. `profiles` maps a context id to its folder, `spares` lists contexts holding a spare tab.
+// No page ever answers a question here, because on a loaded computer none did.
+function fakeBrowser(profiles, { front, spares = [] } = {}) {
+  const tabs = new Map();
+  const made = [];
+  const claimed = new Set();
+  let n = 0;
+  const add = (browserContextId, url) => {
+    const id = `t${++n}`;
+    tabs.set(id, { browserContextId, url });
+    return id;
+  };
+  for (const c of Object.keys(profiles)) add(c, USER);
+  for (const c of spares) add(c, spareTabUrl(profiles[c]));
+  const browser = async (method, params = {}) => {
+    if (method === 'Target.getTargets')
+      return { targetInfos: [...tabs].map(([targetId, t]) => ({ targetId, type: 'page', ...t })) };
+    if (method === 'Target.getBrowserContexts')
+      return { browserContextIds: [], defaultBrowserContextId: front };
+    if (method !== 'Target.createTarget' || params.browserContextId !== front) return {};
+    made.push(params);
+    return { targetId: add(front, params.url) };
+  };
+  const page = (tab) => (method, params) => {
+    assert.equal(method, 'Page.navigate');
+    tab.url = params.url;
+    return Promise.resolve({});
+  };
+  return {
+    made,
+    add,
+    claimed,
+    urls: (context) =>
+      [...tabs.values()]
+        .filter((t) => t.browserContextId === context)
+        .map((t) => (/[?]spare-tab=/.test(t.url) ? 'spare' : t.url)),
+    deps: {
+      getVersionFn: async () => ({ webSocketDebuggerUrl: 'browser' }),
+      withPageFn: (ws, fn) => fn({ send: ws === 'browser' ? browser : page(tabs.get(ws)) }),
+      pageTargetsFn: async () => [...tabs.keys()].map((id) => ({ id, webSocketDebuggerUrl: id })),
+      claimFn: (id) => (claimed.has(id) ? null : claimed.add(id) && (() => claimed.delete(id))),
+    },
+  };
+}
+const A = join(ROOT, 'Default');
+const B = join(ROOT, 'Profile 3');
+const FULL = Array(SPARE_TABS).fill('spare');
+
+test('openTabInProfile: the front profile gets a background tab, and its spares back', async () => {
+  const b = fakeBrowser({ A, B }, { front: 'B', spares: ['B'] });
+  assert.equal((await openTabInProfile(B, SITE, b.deps)).status, 'opened');
+  assert.deepEqual(b.urls('B').sort(), [USER, SITE, ...FULL].sort());
+  assert.deepEqual(b.urls('A'), [USER]);
+  assert.ok(b.made.every((t) => t.background === true));
+});
+
+test('openTabInProfile: any other profile uses its own spare, never an open page', async () => {
+  const b = fakeBrowser({ A, B }, { front: 'A', spares: ['A', 'B', 'B'] });
+  assert.equal((await openTabInProfile(B, SITE, b.deps)).status, 'opened');
+  assert.deepEqual(b.urls('B'), [USER, SITE, 'spare']);
+  assert.deepEqual(b.urls('A'), [USER, 'spare']);
+});
+
+test('openTabInProfile: two callers at once get a tab each', async () => {
+  const b = fakeBrowser({ A, B }, { front: 'A', spares: ['B', 'B'] });
+  const both = await Promise.all([
+    openTabInProfile(B, `${SITE}1`, b.deps),
+    openTabInProfile(B, `${SITE}2`, b.deps),
+  ]);
+  assert.deepEqual(
+    both.map((r) => r.status),
+    ['opened', 'opened'],
+  );
+  assert.deepEqual(b.urls('B').sort(), [USER, `${SITE}1`, `${SITE}2`]);
+});
+
+test('openTabInProfile: the claim on disk is given once and forgotten with the tab', async (t) => {
+  const b = fakeBrowser({ A, B }, { front: 'A', spares: ['B'] });
+  const { claimFn: _fake, ...deps } = b.deps;
+  // Ids no other browser on this computer uses; the folder is the real one of this port.
+  const id = `test-${process.pid}-${Date.now()}`;
+  const root = join(tmpdir(), `cdp-spare-tabs-${PORT}`);
+  t.after(() => rmSync(join(root, id), { recursive: true, force: true }));
+  const targets = {
+    targetInfos: [{ targetId: id, type: 'page', browserContextId: 'B', url: spareTabUrl(B) }],
+  };
+  const loads = [];
+  deps.pageTargetsFn = async () => [{ id, webSocketDebuggerUrl: id }];
+  deps.withPageFn = (ws, fn) =>
+    fn({
+      send: async (method, params) => {
+        if (method === 'Target.getTargets') return targets;
+        if (method === 'Target.getBrowserContexts')
+          return { browserContextIds: [], defaultBrowserContextId: 'A' };
+        if (method === 'Page.navigate') loads.push(params.url);
+        return {};
+      },
+    });
+  assert.equal((await openTabInProfile(B, SITE, deps)).status, 'opened');
+  assert.equal((await openTabInProfile(B, `${SITE}2`, deps)).status, 'no-quiet-tab');
+  assert.deepEqual(loads, [SITE]);
+});
+
+test('openTabInProfile: without a quiet tab nothing is opened anywhere', async () => {
+  const taken = fakeBrowser({ A, B }, { front: 'A', spares: ['B'] });
+  taken.deps.claimFn = () => null;
+  for (const b of [
+    fakeBrowser({ A, B }, { front: 'A' }),
+    fakeBrowser({ A, B }, { front: 'B' }),
+    taken,
+  ]) {
+    assert.deepEqual(await openTabInProfile(B, SITE, b.deps), { status: 'no-quiet-tab' });
+    assert.deepEqual(b.made, []);
+    assert.ok(![...b.urls('A'), ...b.urls('B')].includes(SITE));
+  }
+});
+
+test("openTabInProfile: another profile's spare is never used, nor a page that only looks like one", async () => {
+  const b = fakeBrowser({ A, B }, { front: 'A', spares: ['A'] });
+  b.add('B', `${SITE}?spare-tab=filled:${encodeURIComponent(B)}`);
+  b.add('B', `${spareTabUrl(B)}0`);
+  b.add('B', spareTabUrl('%'));
+  assert.deepEqual(await openTabInProfile(B, SITE, b.deps), { status: 'no-quiet-tab' });
+  assert.ok(![...b.urls('A'), ...b.urls('B')].includes(SITE));
+});
+
+test('openTabInProfile: a spare that took no order is given back, and no second one is tried', async () => {
+  const b = fakeBrowser({ A, B }, { front: 'A', spares: ['B', 'B'] });
+  const { withPageFn } = b.deps;
+  // The tab's own connection never opens in time; the browser's does.
+  let tries = 0;
+  b.deps.withPageFn = async (ws, fn, opts) =>
+    ws === 'browser' ? withPageFn(ws, fn, opts) : void tries++;
+  assert.deepEqual(await openTabInProfile(B, SITE, b.deps), { status: 'no-quiet-tab' });
+  assert.deepEqual([tries, b.claimed.size], [1, 0]);
+  b.deps.withPageFn = withPageFn;
+  assert.equal((await openTabInProfile(B, SITE, b.deps)).status, 'opened');
+  assert.equal(b.claimed.size, 1);
+});
+
+test('openTabInProfile: the page is ordered after the search is over, and all steps fit in 20 s', async () => {
+  const steps = [];
+  const b = fakeBrowser({ A, B }, { front: 'A', spares: ['B'] });
+  const { withPageFn } = b.deps;
+  let busy = 0;
+  b.deps.withPageFn = async (ws, fn, opts) => {
+    assert.equal(busy++, 0, 'one connection at a time');
+    steps.push(opts.timeoutMs);
+    const answer = await withPageFn(ws, fn, opts);
+    busy--;
+    return answer;
+  };
+  assert.equal((await openTabInProfile(B, SITE, b.deps)).status, 'opened');
+  b.add('B', spareTabUrl(B, 'code'));
+  await adoptLaunchedProfile(B, 'code', b.deps);
+  assert.equal(steps.length, 3);
+  assert.ok(steps[0] + steps[1] + steps[2] < 20_000);
+  assert.ok(15_000 + steps[2] < 20_000, 'a cold start may use 15 s before this');
+});
+
+test('openTabInProfile: no named profile opens in the front one', async () => {
+  const b = fakeBrowser({ A, B }, { front: 'B' });
+  assert.equal((await openTabInProfile(null, SITE, b.deps)).status, 'opened');
+  assert.deepEqual([b.urls('A'), b.urls('B')], [[USER], [USER, SITE]]);
+});
+
+test('openTabInProfile: without an address nothing is opened', async () => {
+  const b = fakeBrowser({ A, B }, { front: 'A', spares: ['A', 'B'] });
+  for (const profile of [A, B, null])
+    assert.deepEqual(await openTabInProfile(profile, null, b.deps), { status: 'ready' });
+  assert.deepEqual(
+    [b.urls('A'), b.urls('B')],
+    [
+      [USER, ...FULL],
+      [USER, 'spare'],
+    ],
+  );
+});
+
+test('openTabInProfile: no browser means nothing opened, not an error', async () => {
+  assert.deepEqual(await openTabInProfile(A, SITE, { getVersionFn: async () => null }), {
+    status: 'no-quiet-tab',
+  });
+});
+
+test('adoptLaunchedProfile: the code tab tells the profile and becomes its first spare', async () => {
+  const b = fakeBrowser({ A, B }, { front: 'B' });
+  b.add('B', spareTabUrl(B, 'code'));
+  assert.equal(await adoptLaunchedProfile(B, 'code', b.deps), true);
+  assert.deepEqual(b.urls('B'), [USER, ...FULL]);
+  assert.deepEqual(b.urls('A'), [USER]);
+  // The next call for the profile is quiet, also when another one is in front.
+  assert.equal((await openTabInProfile(B, SITE, b.deps)).status, 'opened');
+});
+
+test('adoptLaunchedProfile: another profile that came in front meanwhile gets no spares', async () => {
+  const b = fakeBrowser({ A, B }, { front: 'A' });
+  b.add('B', spareTabUrl(B, 'code'));
+  assert.equal(await adoptLaunchedProfile(B, 'code', b.deps), true);
+  assert.deepEqual([b.urls('A'), b.urls('B')], [[USER], [USER, 'spare']]);
+});
+
+test("adoptLaunchedProfile: another launch's code confirms nothing", async () => {
+  const b = fakeBrowser({ A, B }, { front: 'B' });
+  b.add('A', spareTabUrl(A, 'somebody-else'));
+  const deps = { ...b.deps, pollFn: (check) => check() };
+  assert.equal(await adoptLaunchedProfile(B, 'code', deps), false);
+  assert.deepEqual(b.made, []);
+});
+
+test('openTabInProfile: a code tab that came too late for its launch is used by the next call', async () => {
+  const b = fakeBrowser({ A, B }, { front: 'A' });
+  b.add('B', spareTabUrl(B, 'late'));
+  assert.equal((await openTabInProfile(B, SITE, b.deps)).status, 'opened');
+  assert.deepEqual([b.urls('A'), b.urls('B')], [[USER], [USER, SITE]]);
 });
