@@ -67,6 +67,7 @@ function fixture(t) {
     err: (line) => errors.push(line),
     deps: {
       reap: () => reapResult(),
+      retire: () => ({ eligible: 0, deleted: 0, kept: 0, retry: [] }),
       sweep: sweepResult,
       sweepMarkerDir: () => markerDir,
       claimMarker: () => ({ claimed: true, token: 'fixture-token' }),
@@ -509,6 +510,20 @@ test('passes --cwd to the reaper and ignores the detached child positionals', (t
   };
   assert.equal(f.cli(['weekly-cleanup', f.MAIN, '--cwd', dir]), 0);
   assert.deepEqual(cwds, [dir]);
+});
+test('weekly WIP retry respects dry run and reports a refused delete', (t) => {
+  const f = fixture(t);
+  const seen = [];
+  f.options.deps.retire = (_, opts) => {
+    seen.push(opts.dry);
+    return { eligible: 1, deleted: 0, kept: 0, retry: ['a'.repeat(40)] };
+  };
+  f.options.dry = true;
+  f.run();
+  f.options.dry = false;
+  f.run();
+  assert.deepEqual(seen, [true, false]);
+  assert.match(f.report(), /a{40}/);
 });
 
 // Plan 9313: large saved copies of the plan list are reported and left in place.

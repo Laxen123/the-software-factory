@@ -75,6 +75,8 @@ Apply the Claude-lane doctrine with `codex exec` workers. See [the Sol recipe](r
 
 Execute the plan's steps. If it calls for subagent execution, follow the project's executor rules (the project: `CLAUDE.md` § Plans, specs, landing and § Ownership and approvals) and the plan's own `## Execution notes` section where present. Push after every commit on the worktree branch with `git push origin worktree-<slug>`.
 
+Inspect restored HEAD and staged and unstaged files. Push and review normally. For uncertain recovery, keep both histories and report it. Optional cloud backups never replace pushes or blocked-run reports.
+
 ### 10. Write the COMPLETION update on master
 
 Update the existing session entry using [the completion procedure](references/session-entry.md), or follow the drain's hand-back instructions.

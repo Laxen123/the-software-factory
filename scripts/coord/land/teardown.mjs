@@ -2,6 +2,7 @@
 // Archive recovery delegates to the same overlay builder used by normal sealed merges.
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { retireCloudWork } from '../cloud-work-backup.mjs';
 import { landDeps } from './deps.mjs';
 import { isSeamExit } from './seam-exit.mjs';
 import { currentPlanIo } from '../plan-store-ref.mjs';
@@ -44,7 +45,13 @@ export const CONTAINER_READS = Object.freeze({
 // The cross-PC mutex is already released by the close-out push, so anything
 // failing here cannot block another session — record and move on.
 // `disarm` is the plan 6579 test seam for the link guard (see step 3).
-export function teardown(MAIN, wtPath, branch, state, { disarm = disarmWorktreeLinks } = {}) {
+export function teardown(
+  MAIN,
+  wtPath,
+  branch,
+  state,
+  { disarm = disarmWorktreeLinks, retire = retireCloudWork } = {},
+) {
   const D = landDeps();
   const isWin = process.platform === 'win32';
   // `git worktree list --porcelain` emits FORWARD slashes on Windows
@@ -304,6 +311,12 @@ export function teardown(MAIN, wtPath, branch, state, { disarm = disarmWorktreeL
         : ['-C', MAIN, 'push', 'origin', '--delete', branch],
     ),
   );
+  if (landedTip && !D.env.DRY)
+    D.spine.tryStep(state, 'recovery-retirement', () => {
+      const { retry } = retire(MAIN, { branch, dry: false });
+      if (retry.length)
+        throw new Error('Weekly cleanup will retry recovery tips ' + retry.join(', '));
+    });
 }
 
 // ── plan 3375: --finish-close-out — resume a DEAD land's close-out from a FRESH session ──────

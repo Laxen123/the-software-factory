@@ -561,3 +561,6 @@ test('buildReport: end-to-end fixture — exactly the four kill items, none of t
     cleanup();
   }
 });
+test('recovery branches are outside worktree reconciliation', () => {
+  assert.equal(planIdFromBranch('wip/9206-Infra-one/generation'), null);
+});

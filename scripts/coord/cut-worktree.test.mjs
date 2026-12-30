@@ -4767,3 +4767,19 @@ test('plan 7255: native dirty-overwrite refusal preserves the edit', (t) => {
   assert.ok(!existsSync(join(g('rev-parse', '--absolute-git-dir').trim(), 'MERGE_HEAD')));
   assert.equal(readFileSync(file, 'utf8'), 'uncommitted\n');
 });
+test('recovery follows a fresh cut and its last ordinary push without republishing', () => {
+  const order = [];
+  const r = cutWorktree('/main', '9206-test', {
+    installDeps: false,
+    run: (args) => {
+      order.push(args[0]);
+      return '';
+    },
+    recover: () => {
+      order.push('recover');
+      return { status: 'restored', head: 'a'.repeat(40) };
+    },
+  });
+  assert.deepEqual(order.slice(-2), ['push', 'recover']);
+  assert.equal(r.recovery.status, 'restored');
+});

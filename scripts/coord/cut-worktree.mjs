@@ -94,6 +94,7 @@ import {
 // repo root by the time it reaches cutWorktree/widenWorktree/narrowWorktree below): each resolves
 // `loadCoordConfig(mainDir).planWorktreeExcludedPaths` once and passes it down as `excludes`.
 import { loadCoordConfig, loadCoordConfigAtOrigin } from './coord-config.mjs';
+import { recoverCloudWork } from './cloud-work-backup.mjs';
 import { readPlanSnapshot } from './plan-store-ref.mjs';
 import { parseWorktreePorcelain } from './worktree-porcelain.mjs';
 // /gpt-review round-2 key 49589c: the byte formatter is disk-headroom.mjs's exported one, not a
@@ -517,6 +518,7 @@ export function cutWorktree(
   {
     run,
     reap = runReapAndReport,
+    recover = run ? null : recoverCloudWork,
     push = true,
     installDeps = true,
     runInstall,
@@ -1353,6 +1355,15 @@ export function cutWorktree(
     // plan 3767: absent for a plain --adopt (no retirement attempted) or when `push` was
     // off; otherwise true/false per the retirement outcome above.
     if (sourceRetired !== undefined) result.sourceRetired = sourceRetired;
+  }
+  // After normal publication and install. Recovery cannot publish, install
+  // dependencies, or execute code from the restored files.
+  if (recover && (claims.length || run) && !pushError) {
+    const recovery = recover(absWt, { env: ownerEnv, source: srcBranch });
+    if (recovery.status !== 'absent') {
+      result.recovery = recovery;
+      process.stderr.write('cut-worktree: recovery ' + JSON.stringify(recovery) + '\n');
+    }
   }
   // plan 6099: the cloud-landed reaper starts only now, after the claim, the cut, the publish
   // and the install, as one detached sweep (runReapAndReport never throws and returns at once).

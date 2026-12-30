@@ -52,8 +52,8 @@
 //   node scripts/drain-status.mjs clear <slug>       # delete the status branch (drain finished)
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { withPrivateIndex } from './private-index.mjs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { git, errSummary, lsRemoteTimed, parseFlags } from './coord-git.mjs';
@@ -237,35 +237,6 @@ function resolveStatusBase(mainDir, slug, _git) {
   return _git(mainDir, ['rev-parse', 'origin/master']).trim();
 }
 
-// The whole "nothing in the caller's working tree is touched" guarantee rests on ONE thing: the git
-// seam actually passing `opts.env` through, so `GIT_INDEX_FILE` redirects the index work to a temp
-// file. `coord-git.mjs`'s `git()`/`gitRaw()` do (env is composed by `spawnEnv` and handed to
-// execFileSync), but this module takes an INJECTABLE `_git`, and a seam that silently drops env
-// would run `read-tree`/`update-index` against the caller's REAL index — staging a stray
-// `.drain-status/*.json` into the very commit a drain is about to push. That is exactly the
-// pollution this design avoided by keeping status off the work marker, so it is checked rather than
-// assumed, BEFORE anything is mutated. `git var` reads and writes nothing, so the probe itself is
-// harmless whichever way it comes out.
-const ENV_PROBE_NAME = 'drain-status-env-probe';
-
-function assertGitSeamHonoursEnv(mainDir, _git) {
-  let out = '';
-  try {
-    out = _git(mainDir, ['var', 'GIT_AUTHOR_IDENT'], {
-      env: { GIT_AUTHOR_NAME: ENV_PROBE_NAME, GIT_AUTHOR_EMAIL: 'probe@drain-status.invalid' },
-    });
-  } catch {
-    out = '';
-  }
-  if (!String(out).includes(ENV_PROBE_NAME)) {
-    throw new Error(
-      'drain-status: the injected git seam does not pass `opts.env` through, so GIT_INDEX_FILE ' +
-        "would not redirect the index and the status file would be staged into the caller's REAL " +
-        'index. Refusing to write. Pass a seam that forwards env (coord-git.mjs `git()` does).',
-    );
-  }
-}
-
 export function writeDrainStatus(
   mainDir,
   slug,
@@ -274,27 +245,15 @@ export function writeDrainStatus(
 ) {
   const payload = buildStatusPayload({ slug, ...fields });
   const path = statusPathFor(slug);
-  assertGitSeamHonoursEnv(mainDir, _git);
-  Object.assign(payload, readGateWalls(mainDir, fields.branch, telemetryLogPath, _git));
-  const scratch = mkdtempSync(join(tmpdir(), 'drain-status-'));
-  try {
-    const base = resolveStatusBase(mainDir, slug, _git);
-    const indexFile = join(scratch, 'index');
-    const env = { GIT_INDEX_FILE: indexFile, HUSKY: '0' };
+
+  const getBase = () => resolveStatusBase(mainDir, slug, _git);
+  return withPrivateIndex(mainDir, _git, getBase, ({ env, scratch, base }) => {
+    Object.assign(payload, readGateWalls(mainDir, fields.branch, telemetryLogPath, _git));
     // hash-object from a FILE, never stdin: the shared git() seam spreads its options into
     // execFileSync but this module must not depend on that surface carrying `input`.
     const blobFile = join(scratch, 'status.json');
     writeFileSync(blobFile, `${JSON.stringify(payload, null, 2)}\n`);
     const blob = _git(mainDir, ['hash-object', '-w', blobFile]).trim();
-    _git(mainDir, ['read-tree', base], { env });
-    // Belt-and-braces on the probe above: `read-tree` CREATES the index it writes, so if the temp
-    // file is absent afterwards the redirect did not take and the real index was written instead.
-    if (!existsSync(indexFile)) {
-      throw new Error(
-        `drain-status: GIT_INDEX_FILE was not honoured (${indexFile} was never created) — aborting ` +
-          "before write-tree rather than committing a tree built from the caller's real index.",
-      );
-    }
     _git(mainDir, ['update-index', '--add', '--cacheinfo', `100644,${blob},${path}`], { env });
     const tree = _git(mainDir, ['write-tree'], { env }).trim();
     const subject = `chore(drain-status): ${slug}${payload.blockedOn ? ` — blocked on ${payload.blockedOn}` : ''}`;
@@ -303,9 +262,7 @@ export function writeDrainStatus(
       timeout: REMOTE_TIMEOUT_MS,
     });
     return { branch: statusBranchFor(slug), commit, path, payload };
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  });
 }
 
 // Clearing is BEST-EFFORT by necessity: the sandbox proxy hard-403s ref/branch DELETES, and the

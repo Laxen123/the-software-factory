@@ -526,3 +526,13 @@ test('plan 6991: main joins once on a worktree push, never on a master push, and
     /join-first/,
   );
 });
+test('a recovery branch name alone skips no guard and selects no tests', (t) => {
+  const f = fixture(t);
+  f.config([f.row('guard')]);
+  const r = f.run(f.refs('wip/9206-Infra-one/generation'));
+  assert.equal(r.status, 0, r.text);
+  assert.equal(r.calls, 'guard\n');
+  assert.match(r.text, /no tests this push/);
+  f.config([f.row('guard', 1)]);
+  assert.equal(f.run(f.refs('wip/9206-Infra-one/generation')).status, 1);
+});

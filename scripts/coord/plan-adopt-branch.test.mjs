@@ -812,3 +812,18 @@ test('plan 5485: repair CLI reports READ_FAILED and returns failure without stam
     console.error = originalError;
   }
 });
+test('recovery history alone never supplies an adoption stamp', async () => {
+  const { planIdsFromRemoteHeads } = await import('./queue-drain.mjs');
+  const t = makeTree();
+  try {
+    t.write(BODY());
+    syncAdoptBranchStamp(t.root, t.rel, {
+      lsRemote: () =>
+        planIdsFromRemoteHeads('a'.repeat(40) + '\trefs/heads/wip/3073-App-one/generation'),
+      log: () => {},
+    });
+    assert.equal(readFrontmatterScalar(t.read(), ADOPT_BRANCH_KEY), '');
+  } finally {
+    t.cleanup();
+  }
+});

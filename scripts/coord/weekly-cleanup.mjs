@@ -32,6 +32,7 @@ import {
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
+import { retireCloudWork } from './cloud-work-backup.mjs';
 import { listAllProcessRows } from './coord-child-probe.mjs';
 import { checkFreeBytes, formatBytes } from './disk-headroom.mjs';
 import { removeWorktreeDirLadder } from './land/teardown.mjs';
@@ -48,6 +49,7 @@ import {
 
 const routine = 'weekly-cleanup';
 const defaults = {
+  retire: retireCloudWork,
   reap: reapCloudLandedWorktrees,
   sweep: sweepDeferredWorktrees,
   claimMarker: claimReapInflight,
@@ -392,6 +394,13 @@ export function runWeeklyCleanup(
   if (reap?.fetchFailed) alarms.add('Git could not fetch origin.');
   if (reap?.planReadFailed) alarms.add('The plan store could not be read.');
 
+  const copies = step('Inspecting recovery copies', () => deps.retire(MAIN, { dry }));
+  if (copies) {
+    lines.push(
+      `- Recovery copies eligible ${copies.eligible}, deleted ${copies.deleted}, retained ${copies.kept}`,
+    );
+    if (copies.retry.length) lines.push('- Retry recovery tips ' + copies.retry.join(', '));
+  }
   const report = [
     `# Weekly cleanup ${dateOf(now)}${dry ? ' (dry run)' : ''}`,
     '',

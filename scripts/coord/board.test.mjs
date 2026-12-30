@@ -501,3 +501,7 @@ test('claim state: CLI claim, update and set-state route session states to the c
     f.cleanup();
   }
 });
+test('a recovery branch names no board plan', async () => {
+  const { planIdsForSlug } = await import('./board.mjs');
+  assert.deepEqual(planIdsForSlug('.', 'wip/9206-Infra-one/generation'), []);
+});

@@ -8056,3 +8056,8 @@ test('drafts never own a failing test', async () => {
     ['800'],
   );
 });
+test('a recovery ref cannot provide a branch, a stale-work clock or a queue entry', () => {
+  const row = 'a'.repeat(40) + '\trefs/heads/wip/9206-Infra-one/generation';
+  assert.deepEqual(parseExecutionHeads(row), []);
+  assert.equal(planIdsFromRemoteHeads(row).size, 0);
+});

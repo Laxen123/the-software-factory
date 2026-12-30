@@ -144,6 +144,18 @@ export async function main(
       /* Unproven content must run the guards. */
     }
   }
+  // Plan 9206: an automatic copy of a cloud run's unfinished work. It never lands, and the work
+  // itself meets every guard on its ordinary push. The copy's content proves what it is.
+  if (
+    refs.length &&
+    refs.every((r) => /^refs\/heads\/wip\/[^/]+\/[0-9a-f]{64}$/.test(r.remoteRef))
+  ) {
+    const { isRecoveryCopy } = await import('./cloud-work-backup.mjs');
+    if (refs.every((r) => isRecoveryCopy(root, r.remoteRef, r.localSha))) {
+      console.log('pre-push: recovery-copy push (plan 9206) — skipped by content');
+      return 0;
+    }
+  }
   if (env.SWEEP_CHECKPOINT_PUSH === '1') {
     try {
       const cfg = loadCoordConfig(root);

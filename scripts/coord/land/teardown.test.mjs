@@ -203,3 +203,16 @@ test('6939: an unreadable acquire time refuses, with or without a key', () => {
     /acquire time is unreadable/,
   );
 });
+test('a refused recovery deletion is recorded without failing teardown', () => {
+  const { base, wt } = fixture();
+  handler = () => '';
+  const state = { slug: '9206-test', snapshot: { branchSha: 'a'.repeat(40) } };
+  try {
+    teardown(base, wt, 'worktree-9206-test', state, {
+      retire: () => ({ retry: ['b'.repeat(40)] }),
+    });
+    assert.ok(state.teardownErrors.some((line) => line.includes('b'.repeat(40))));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
