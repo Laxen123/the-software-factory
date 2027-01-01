@@ -26,7 +26,7 @@ import {
   launchProfile,
   openInRunning,
 } from './cdp-chrome.mjs';
-import { spareTabUrl } from './cdp-client.mjs';
+import { SPARE_TABS, spareTabUrl } from './cdp-client.mjs';
 import { trackedMkdtempSync } from '../test-helpers/tracked-tmpdir.mjs';
 
 const mkdtempSync = trackedMkdtempSync();
@@ -703,36 +703,40 @@ test('openInRunning: without a quiet tab Chrome opens the profile by name', asyn
 
 test('launchProfile: the launch carries a one-time code, and only that code confirms it', async () => {
   const launches = [];
-  const adopted = [];
+  const asked = [];
   const deps = {
     launch: (...args) => launches.push(args),
-    adopt: async (folder, code) => {
-      adopted.push([folder, code]);
+    seen: async (folder, code) => {
+      asked.push([folder, code]);
       return false;
     },
   };
   for (let i = 0; i < 2; i++)
     assert.equal(await launchProfile({ profile: 'Profile 3', url: PAGE }, deps), false);
-  assert.match(adopted[0][0], /Profile 3$/);
-  assert.notEqual(adopted[0][1], adopted[1][1]);
-  assert.deepEqual(launches[0], ['Profile 3', [PAGE, spareTabUrl(...adopted[0])]]);
+  assert.match(asked[0][0], /Profile 3$/);
+  assert.notEqual(asked[0][1], asked[1][1]);
+  // All the spares come with the launch: the account stays behind the one in front, and Chrome makes
+  // tabs afterwards for the front account only.
+  const [name, [page, first, ...rest]] = launches[0];
+  assert.deepEqual([name, page, first], ['Profile 3', PAGE, spareTabUrl(...asked[0])]);
+  assert.deepEqual(rest, Array(SPARE_TABS - 1).fill(spareTabUrl(asked[0][0])));
 });
 
 test('launchProfile: without an address the tab in view is a blank page, not the spare', async () => {
   const launches = [];
-  const deps = { launch: (...args) => launches.push(args), adopt: async () => true };
+  const deps = { launch: (...args) => launches.push(args), seen: async () => true };
   assert.equal(await launchProfile({ profile: 'Profile 3', url: null }, deps), true);
   assert.equal(await launchProfile({ profile: null, url: null }, deps), true);
   assert.equal(launches[0][1][0], 'about:blank');
-  assert.equal(launches[0][1].length, 2);
+  assert.equal(launches[0][1].length, 1 + SPARE_TABS);
   assert.deepEqual(launches[1], [null, []]);
 });
 
-test('launchProfile: no named profile, or a browser that never came up, adopts nothing', async () => {
+test('launchProfile: no named profile, or a browser that never came up, waits for no tab', async () => {
   const launches = [];
   const deps = {
     launch: (...args) => launches.push(args),
-    adopt: async () => assert.fail('nothing to adopt'),
+    seen: async () => assert.fail('nothing to wait for'),
   };
   assert.equal(await launchProfile({ profile: null, url: PAGE }, deps), true);
   assert.deepEqual(launches, [[null, [PAGE]]]);

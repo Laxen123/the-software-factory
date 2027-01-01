@@ -44,13 +44,14 @@ import { pathToFileURL } from 'node:url';
 import {
   ENDPOINT,
   PORT,
+  SPARE_TABS,
   accountEmail,
   findChrome,
-  adoptLaunchedProfile,
   getVersion,
   openTabInProfile,
   pageTargets,
   pollFor,
+  sawLaunchedTab,
   spareTabUrl,
 } from './cdp-client.mjs';
 
@@ -358,7 +359,7 @@ function launchChrome(profile, urls) {
  *  launch. False means the launch was not seen in time, not that it failed. */
 export async function launchProfile(
   { profile, url },
-  { launch = launchChrome, ready = async () => true, adopt = adoptLaunchedProfile } = {},
+  { launch = launchChrome, ready = async () => true, seen = sawLaunchedTab } = {},
 ) {
   const code = randomUUID();
   const folder = profile && join(USER_DATA_DIR, profile);
@@ -367,10 +368,16 @@ export async function launchProfile(
   // chrome://newtab address given this way.
   launch(
     profile,
-    folder ? [url ?? 'about:blank', spareTabUrl(folder, code)] : [url].filter(Boolean),
+    folder
+      ? [
+          url ?? 'about:blank',
+          spareTabUrl(folder, code),
+          ...Array(SPARE_TABS - 1).fill(spareTabUrl(folder)),
+        ]
+      : [url].filter(Boolean),
   );
   if (!(await ready())) return false;
-  return folder ? adopt(folder, code) : true;
+  return folder ? seen(folder, code) : true;
 }
 
 /** Open a page in the RUNNING browser. A quiet tab first; chrome.exe is started only when the profile

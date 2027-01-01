@@ -12,12 +12,12 @@ import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  adoptLaunchedProfile,
   composerOuterTimeoutMs,
   fetchSessionEvents,
   findSendControl,
   openTabInProfile,
   PORT,
+  sawLaunchedTab,
   sendComposerText,
   SPARE_TABS,
   spareTabUrl,
@@ -2790,7 +2790,7 @@ test('openTabInProfile: the page is ordered after the search is over, and all st
   };
   assert.equal((await openTabInProfile(B, SITE, b.deps)).status, 'opened');
   b.add('B', spareTabUrl(B, 'code'));
-  await adoptLaunchedProfile(B, 'code', b.deps);
+  await sawLaunchedTab(B, 'code', b.deps);
   assert.equal(steps.length, 3);
   assert.ok(steps[0] + steps[1] + steps[2] < 20_000);
   assert.ok(15_000 + steps[2] < 20_000, 'a cold start may use 15 s before this');
@@ -2821,28 +2821,21 @@ test('openTabInProfile: no browser means nothing opened, not an error', async ()
   });
 });
 
-test('adoptLaunchedProfile: the code tab tells the profile and becomes its first spare', async () => {
-  const b = fakeBrowser({ A, B }, { front: 'B' });
-  b.add('B', spareTabUrl(B, 'code'));
-  assert.equal(await adoptLaunchedProfile(B, 'code', b.deps), true);
-  assert.deepEqual(b.urls('B'), [USER, ...FULL]);
-  assert.deepEqual(b.urls('A'), [USER]);
-  // The next call for the profile is quiet, also when another one is in front.
-  assert.equal((await openTabInProfile(B, SITE, b.deps)).status, 'opened');
-});
-
-test('adoptLaunchedProfile: another profile that came in front meanwhile gets no spares', async () => {
+test('sawLaunchedTab: the code tab confirms the launch and serves the next call', async () => {
   const b = fakeBrowser({ A, B }, { front: 'A' });
   b.add('B', spareTabUrl(B, 'code'));
-  assert.equal(await adoptLaunchedProfile(B, 'code', b.deps), true);
-  assert.deepEqual([b.urls('A'), b.urls('B')], [[USER], [USER, 'spare']]);
+  assert.equal(await sawLaunchedTab(B, 'code', b.deps), true);
+  assert.deepEqual(b.made, []);
+  // The next call for the profile is quiet, although another one is in front.
+  assert.equal((await openTabInProfile(B, SITE, b.deps)).status, 'opened');
+  assert.deepEqual([b.urls('A'), b.urls('B')], [[USER], [USER, SITE]]);
 });
 
-test("adoptLaunchedProfile: another launch's code confirms nothing", async () => {
+test("sawLaunchedTab: another launch's code confirms nothing", async () => {
   const b = fakeBrowser({ A, B }, { front: 'B' });
   b.add('A', spareTabUrl(A, 'somebody-else'));
   const deps = { ...b.deps, pollFn: (check) => check() };
-  assert.equal(await adoptLaunchedProfile(B, 'code', deps), false);
+  assert.equal(await sawLaunchedTab(B, 'code', deps), false);
   assert.deepEqual(b.made, []);
 });
 

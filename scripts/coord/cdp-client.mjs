@@ -69,8 +69,9 @@ export function pageTargets() {
 }
 
 // Per account. On 2026-12-29 the busiest account was opened 10 times and the next two 6 times each
-// (output/reports/9344-automation-window-openers.md), so five spares, filled up again whenever the
-// account comes to the front, leave at most one raised window a day for the busiest one.
+// (output/reports/9344-automation-window-openers.md), so five spares. They come with the launch
+// of chrome.exe itself: the automation browser starts minimized, so a launched account no longer comes
+// to the front, and only the front account can be given tabs afterwards.
 export const SPARE_TABS = 5;
 
 // One step: Chrome tells and makes tabs, a spare tab takes a page, or a launched tab shows up. The
@@ -213,38 +214,28 @@ export async function openTabInProfile(
 
 /**
  * After chrome.exe was started for `profilePath` with a `spareTabUrl` holding `code`: wait for that
- * tab, which confirms the launch, and make the profile's other spare tabs next to it. Resolves true
- * when the tab was seen. One that comes later is still a spare for the next call.
+ * tab, which confirms the launch. Resolves true when it was seen. One that comes later is still a
+ * spare for the next call.
  */
-export async function adoptLaunchedProfile(
+export async function sawLaunchedTab(
   profilePath,
   code,
   { getVersionFn = getVersion, withPageFn = withPage, pollFn = pollFor } = {},
 ) {
   const browserWs = (await getVersionFn())?.webSocketDebuggerUrl;
   if (!browserWs) return false;
-  let seen = false;
-  await withPageFn(
+  const launched = await withPageFn(
     browserWs,
-    async ({ send }) => {
-      let state = null;
-      const launched = await pollFn(
-        async () => {
-          state = await readTabs(send);
-          return state.tabs.find((t) => t.url === spareTabUrl(profilePath, code));
-        },
+    ({ send }) =>
+      pollFn(
+        async () =>
+          (await readTabs(send)).tabs.find((t) => t.url === spareTabUrl(profilePath, code)),
         // Asking Chrome for its tabs is cheap; this only sets how soon a launch is noticed.
         { timeoutMs: STEP_TIMEOUT_MS, intervalMs: 100 },
-      );
-      if (!launched) return;
-      seen = true;
-      if (launched.browserContextId !== state.front) return;
-      const have = state.tabs.filter(isSpareOf(profilePath)).length;
-      await fillSpares(send, state.front, profilePath, have);
-    },
+      ),
     { timeoutMs: STEP_TIMEOUT_MS },
   );
-  return seen;
+  return Boolean(launched);
 }
 
 /** Collapse ONLY the reshapings a ProseMirror `contenteditable` is known to introduce (an NBSP
