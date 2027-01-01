@@ -20,6 +20,7 @@ import {
   quoteFound,
   recheckAllLines,
   recheckParkedLines,
+  takeOutNotFiled,
 } from './parked-line-recheck.mjs';
 
 const ANCHOR1 = 'a'.repeat(40);
@@ -30,10 +31,10 @@ function ledgerLine(
   round,
   file,
   line,
-  { key = `k${round}${slug.length}`, subject = '6868', extra = '' } = {},
+  { key = `k${round}${slug.length}`, subject = '6868', kind = 'correctness', extra = '' } = {},
 ) {
   return (
-    `- 2026-11-20 [coord] \`${slug}\` — \`${file}:${line}\`: a summary of ${slug} (CONFIRMED; kind correctness). ` +
+    `- 2026-11-20 [coord] \`${slug}\` — \`${file}:${line}\`: a summary of ${slug} (CONFIRMED; kind ${kind}). ` +
     `Fix-now failed on clause (b): parked at review round end of plan ${subject}, round ${round}; ` +
     `the owning land merges without it. Origin: plan ${subject} round-${round} finding \`${key}\`, ` +
     `parked by the review runner.${extra}`
@@ -1083,6 +1084,233 @@ test('8664 the real git reads pick the right lines in a partial clone and fetch 
     });
     assert.match(prompts[0], /10: then line 10[\s\S]*10: now line 10 å\n11: added/);
     assert.equal(published[0].split('\n').filter((r) => r.startsWith('- ')).length, 7);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ── plan 9443: the standing lines about tidying or test cost (`--not-filed`) ─────────────────
+
+// One stored review version: per finding key the kind that gets no line, or null where a line is due.
+const stored = (kinds) => ({
+  round: 1,
+  tip: ANCHOR1,
+  fixedKeys: [],
+  kindsWithoutLine: new Map(Object.entries(kinds)),
+});
+const tidy = (slug, opts = {}) =>
+  ledgerLine(slug, 1, 'f.mjs', 10, { kind: 'cleanup', key: slug, ...opts });
+const runNotFiled = (h, opts = {}) =>
+  takeOutNotFiled({
+    mainDir: '/nowhere',
+    log: (m) => h.state.logs.push(m),
+    error: (m) => h.state.errors.push(m),
+    ...h.seams,
+    ...opts,
+  });
+
+test('9443 --not-filed takes out tidying and test cost; every other line stays byte for byte under its own count', async () => {
+  const alone = {
+    'plan-pointer': tidy('pointer', { extra: ' Plan: 7000.' }),
+    'cause-tag': tidy('caused', { extra: ' Cause: `a-cause` (still true).' }),
+    'folded-repeat': tidy('folded', { extra: ' Seen again in round 2 as `k9`: the same.' }),
+    'no-stored-finding': tidy('unknown'),
+    'wrong-behaviour': tidy('tagged-wrong'),
+    'plan-open': tidy('open', { subject: '7777' }),
+    cited: tidy('cited'),
+  };
+  const others = [
+    ledgerLine('real-fault', 1, 'f.mjs', 10),
+    '- 2026-11-20 [coord] `by-hand` — tidying a person wrote down (CONFIRMED; kind cleanup).',
+    `- ~~${tidy('struck').slice(2)}~~`,
+  ];
+  const goes = [
+    tidy('goes'),
+    tidy('goes-marked', { extra: ' Re-read 2026-12-25, code `a1b2c3d4e5f6`: still there.' }),
+    tidy('slow-test', { kind: 'test-cost' }),
+    tidy('of-a-batch', { subject: 'batch-x-7001' }),
+  ];
+  const ledger = ledgerOf(...Object.values(alone), ...others, ...goes);
+  const tidying = ['pointer', 'caused', 'folded', 'cited', 'goes', 'goes-marked', 'tagged-wrong'];
+  const own = Object.fromEntries(tidying.map((key) => [key, 'tidying']));
+  const h = allHarness(ledger, {
+    histories: {
+      // The newest version says tidying, an older one says wrong behaviour: the line stays.
+      6868: [stored({ ...own, 'slow-test': 'test cost' }), stored({ 'tagged-wrong': null })],
+      7777: [stored({ open: 'tidying' })],
+      'batch-x-7001': [stored({ 'of-a-batch': 'tidying' })],
+    },
+    openFn: (subjects) => new Set(subjects.filter((s) => s === '7777')),
+    citeFn: (slugs) => new Set(slugs.filter((s) => s === 'cited')),
+  });
+
+  const left = Object.fromEntries(Object.keys(alone).map((k) => [k, 1]));
+  const dry = await runNotFiled(h, { dry: true });
+  assert.deepEqual([dry.ok, dry.total], [true, 11]);
+  assert.deepEqual(dry.counts, { ...left, tidying: 3, 'test cost': 1 });
+  assert.equal(h.calls.publish, 0, 'a dry run writes nothing');
+  assert.equal(h.state.ledger, ledger);
+  const printed = h.state.logs.filter((m) => /^ +\d+ {2}/.test(m)).map((m) => parseInt(m, 10));
+  assert.equal(
+    printed.reduce((a, b) => a + b, 0),
+    11,
+    'the printed counts add up',
+  );
+
+  const out = await runNotFiled(h);
+  assert.deepEqual(out.deleted, ['goes', 'goes-marked', 'slow-test', 'of-a-batch']);
+  assert.equal(h.state.ledger, ledgerOf(...Object.values(alone), ...others));
+  assert.equal(h.calls.publish, 1);
+  assert.match(h.state.messages[0], /^docs\(infra-debt\): .*4 .*\n[\s\S]*tidying 3, test cost 1/);
+  assert.doesNotMatch(h.state.messages[0], /goes|monthly check read/, 'counts only, no slugs');
+
+  const again = await runNotFiled(h);
+  assert.deepEqual([again.ok, again.deleted, h.calls.publish], [true, [], 1]);
+  assert.equal(h.calls.reader, 0, 'no reader in this mode');
+});
+
+test('9443 --not-filed: a line edited during a lost race stays; a failed check or publish takes out nothing', async () => {
+  const [a, b] = [tidy('one'), tidy('two')];
+  const histories = { 6868: [stored({ one: 'tidying', two: 'tidying' })] };
+  const h = allHarness(ledgerOf(a, b), { histories, openFn: () => new Set() });
+  const edited = `${a} Plan: 9000.`;
+  let after = null;
+  const out = await runNotFiled(h, {
+    publishFn: ({ mutate }) => {
+      mutate({ read: () => ledgerOf(a, b) }); // the attempt that lost the race
+      after = mutate({ read: () => ledgerOf(edited, b) })[LEDGER];
+      return { ok: true };
+    },
+  });
+  assert.deepEqual([out.deleted, out.editedMeanwhile], [['two'], ['one']]);
+  assert.equal(after, ledgerOf(edited));
+
+  const boom = () => {
+    throw new Error('boom');
+  };
+  for (const broken of [
+    { publishFn: () => ({ ok: false }) },
+    { citeFn: boom },
+    { openFn: boom },
+    { historiesFn: boom },
+  ]) {
+    const failed = await runNotFiled(h, broken);
+    assert.deepEqual([failed.ok, failed.deleted], [false, []], Object.keys(broken)[0]);
+  }
+  assert.equal(h.state.ledger, ledgerOf(a, b));
+});
+
+test('9443 --not-filed asks for the citations 50 slugs at a time', async () => {
+  const keys = Array.from({ length: 120 }, (_, i) => `n${i}`);
+  const h = allHarness(ledgerOf(...keys.map((key) => tidy(key))), {
+    histories: { 6868: [stored(Object.fromEntries(keys.map((key) => [key, 'tidying'])))] },
+    openFn: () => new Set(),
+  });
+  const out = await runNotFiled(h);
+  assert.deepEqual(
+    h.state.cites.map((c) => c.length),
+    [50, 50, 20],
+  );
+  assert.equal(out.deleted.length, 120);
+});
+
+test('9443 main: --not-filed stands alone', async () => {
+  const quiet = { log: () => {}, error: () => {} };
+  for (const extra of [
+    ['6868'],
+    ['--all'],
+    ['--at', CURRENT],
+    ['--before-round', '2'],
+    ['--max-reads', '5'],
+  ])
+    assert.equal(await main(['--not-filed', ...extra], quiet), 2, extra.join(' '));
+  const h = allHarness(ledgerOf(tidy('one')), {
+    histories: { 6868: [stored({ one: 'tidying' })] },
+    openFn: () => new Set(),
+  });
+  const argv = ['--not-filed', '--dry', '--repo', '/nowhere'];
+  assert.equal(await main(argv, { ...quiet, seams: h.seams }), 0);
+  assert.equal(h.calls.publish, 0);
+});
+
+test('9443 the real git reads: the stored finding, an open or unknown plan and a citation in a sister ledger decide', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { dirname, join } = await import('node:path');
+  const root = mkdtempSync(join(tmpdir(), 'plr-not-filed-'));
+  const [origin, seed] = ['origin.git', 'seed'].map((d) => join(root, d));
+  const git = (...a) =>
+    execFileSync('git', ['-C', seed, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+  const put = (branch, ref, files) => {
+    git('checkout', '-q', '--orphan', branch);
+    git('rm', '-rqf', '--ignore-unmatch', '.');
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(seed, path)), { recursive: true });
+      writeFileSync(join(seed, path), text);
+    }
+    git('add', '-A');
+    git('commit', '-qm', 'x');
+    git('push', '-q', 'origin', `${branch}:refs/heads/${ref}`);
+  };
+  try {
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'master', origin]);
+    execFileSync('git', ['init', '-q', '-b', 'start', seed]);
+    git('remote', 'add', 'origin', origin);
+    const of7001 = ['goes', 'tagged', 'joined', 'unjudged', 'pipeline-cites', 'grammar-cites'];
+    const ledger = ledgerOf(
+      ...of7001.map((slug) => tidy(slug, { subject: '7001' })),
+      tidy('still-open', { subject: '7002' }),
+      tidy('no-record', { subject: '7003' }),
+      tidy('of-a-batch', { subject: 'batch-x-7001' }),
+    );
+    put('master', 'master', {
+      [LEDGER]: ledger,
+      'docs/handoff/pipeline-debt.md': 'see `pipeline-cites`\n',
+      'docs/handoff/grammar-debt.md': 'see `grammar-cites`\n',
+    });
+    const plan = (statusFolder) => JSON.stringify({ statusFolder, text: '' });
+    put('plans', 'coord/plans', {
+      'records/7001.json': plan('archive'),
+      'records/7002.json': plan('in-progress'),
+    });
+    const f = (key, over = {}) => ({
+      key,
+      kind: 'cleanup',
+      verdict: 'PLAUSIBLE',
+      blocksLand: false,
+      ...over,
+    });
+    const review = (...findings) => JSON.stringify({ round: 1, findings });
+    put('reviews', 'coord/reviews', {
+      'records/7001/review.json': review(
+        f('goes', { copies: [{ angle: 'reuse' }] }),
+        f('tagged', { blocksLand: true }),
+        f('joined', { copies: [{ angle: 'guard-fires' }] }),
+        f('unjudged', { verdict: 'UNVERIFIED' }), // must-fix, whatever its tags say
+        f('pipeline-cites'),
+        f('grammar-cites'),
+      ),
+      'records/7002/review.json': review(f('still-open')),
+      'records/7003/review.json': review(f('no-record')),
+      'records/batch-x-7001/review.json': review(f('of-a-batch')),
+    });
+    const logs = [];
+    const published = [];
+    const out = await takeOutNotFiled({
+      mainDir: seed,
+      log: (m) => logs.push(m),
+      error: (m) => logs.push(m),
+      publishFn: ({ mutate }) => {
+        published.push(mutate({ read: () => ledger })[LEDGER]);
+        return { ok: true };
+      },
+    });
+    assert.deepEqual([out.ok, out.deleted], [true, ['goes', 'of-a-batch']], logs.join('\n'));
+    assert.deepEqual(out.counts, { 'wrong-behaviour': 3, 'plan-open': 2, cited: 2, tidying: 2 });
+    assert.equal(published.length, 1);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

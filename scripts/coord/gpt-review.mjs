@@ -3791,8 +3791,9 @@ export function buildPastCapStatsField(pastCapReason) {
 }
 
 // ─── plan 6584 — the noise mark on leftover findings ────────────────────────
-// At round end the parking step files every leftover finding that is not a must-fix as one line
-// in docs/handoff/infra-debt.md. The operator lists the kinds of review finding they have named
+// At round end the parking step files the leftover findings that are not must-fix as lines in
+// docs/handoff/infra-debt.md, except those about tidying or test cost (plan 9443,
+// kindWithoutLedgerLine). The operator lists the kinds of review finding they have named
 // noise in docs/handoff/noise.md under the area `[review findings]`. One extra call, after
 // verification and adjudication and before anything is written, reads those lines and the round's
 // leftovers and marks each leftover that is exactly one of those kinds; the parking step leaves a

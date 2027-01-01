@@ -609,7 +609,7 @@ test('miner reads verdict, counts and dispositions from coord/reviews before leg
   }
 });
 
-test('miner keeps legacy marker and sidecar fallback when no review record exists', () => {
+test('9443 miner: an old review line with no stored record keeps its verdict, gets no finding counts and is counted', () => {
   const o = makeBareOrigin();
   try {
     mkdirSync(join(o.dir, 'docs/superpowers/plans/archive'), { recursive: true });
@@ -621,19 +621,22 @@ test('miner keeps legacy marker and sidecar fallback when no review record exist
       '**Plan:** `docs/superpowers/plans/archive/5800-x.md`\n' +
         '**Status:** ✅ COMPLETED — closed via done-worktree\nReview: NITS:sonnet-review f=9 v=1 adj=0 @ abc1234\n',
     );
+    // A finished session with no review line at all is not one of them.
     writeFileSync(
-      join(sessions, name.replace('.md', '.findings.json')),
-      JSON.stringify({ findings: [{ disposition: { type: 'fixed' } }, { disposition: null }] }),
+      join(sessions, '2026-11-08-session-5801.md'),
+      '**Plan:** `docs/superpowers/plans/archive/5801-y.md`\n' +
+        '**Status:** ✅ COMPLETED — closed via done-worktree\n',
     );
     const out = [];
     mineTelemetry({ repoDir: o.dir, json: true, log: (s) => out.push(s) });
-    const rec = JSON.parse(out[0]).records[0];
+    const { summary, records } = JSON.parse(out[0]);
+    const rec = records[0];
     assert.equal(rec.reviewVerdict, 'NITS');
     assert.equal(rec.reviewMethod, 'sonnet-review');
     assert.equal(rec.finders, 9);
-    assert.equal(rec.findingsTotal, 2);
-    assert.equal(rec.findingsFixed, 1);
-    assert.equal(rec.findingsOpen, 1);
+    assert.deepEqual([rec.findingsTotal, rec.findingsFixed, rec.findingsOpen], [null, null, null]);
+    assert.equal(summary.reviewsWithoutStoredFindings.sessions, 1);
+    assert.match(summary.reviewsWithoutStoredFindings.note, /git history/);
   } finally {
     o.cleanup();
   }

@@ -16,6 +16,9 @@
 // `--max-reads` of them, and a line that stays gets a mark, so it is read again only when its code
 // changes.
 //
+// NOT FILED (plan 9443, `--not-filed`, takeOutNotFiled) takes out the standing lines about tidying or
+// test cost, the kinds the parking step no longer files. No model, and no look at the code.
+//
 // NEVER A STOP. recheckParkedLines never throws; every failure is one line in `errors` and the
 // ledger stays as it was. It is called at a review round end and as a best-effort land close-out
 // extra; neither can fail because of it.
@@ -31,6 +34,7 @@ import { GIT_MAXBUFFER, gitExec, gitRepoIsolatedEnv } from './child-env.mjs';
 import { commitAvailable, publishToMaster, resolveMain } from './coord-git.mjs';
 import { runNoToolClaudeSync } from './headless-claude.mjs';
 import { parseLedger } from './infra-debt-report.mjs';
+import { kindWithoutLedgerLine, KINDS_WITHOUT_A_LINE } from './review-markers.mjs';
 import {
   readReviewRecord,
   reviewSubjectId,
@@ -73,6 +77,15 @@ export const MARK_LINES = 3;
 // fit on Windows, which stops at 32,767 characters; the longest slug is 160. Source: plan 8664 § Execution
 // notes, Reading, measured 2026-12-24: 1.4 seconds for 50 slugs, 46 for all 1,850.
 const CITE_CHUNK = 50;
+// Where on master a cited slug keeps its line, beside the open plans.
+const CITING_PATHS = [
+  'docs/runbooks/',
+  'docs/PIPELINE.md', // dangling-ok: the source project's pipeline spec, searched only where it exists
+  'docs/handoff/pipeline-debt.md', // dangling-ok: the source project's sister ledger, same
+  'docs/handoff/grammar-debt.md', // dangling-ok: the source project's sister ledger, same
+  'wiki/',
+  'CLAUDE.md',
+];
 // This many failed reads in a row end the call: a failed login must not cost a run (plan 8664 A4).
 const MAX_FAILED_IN_A_ROW = 3;
 
@@ -88,6 +101,9 @@ const CAUSE_TAG_RX =
   /\bCause: `[a-z0-9]+(?:-[a-z0-9]+)*` \((?:still true|partly|fixed|cannot tell|no effect)\)/;
 const MARK_RX =
   / ?Re-read \d{4}-\d{2}-\d{2}, code `([0-9a-f]{12})`: (?:still there|cannot tell)\./g;
+
+// The finder's label, in the sentence the parking step writes after the summary.
+const KIND_RX = /; kind ([^)`;]+)\)\. Fix-now failed on clause \(b\): parked at review round end /;
 
 /** The fingerprint in a ledger line's mark, or null. */
 export const markOf = (raw) => [...raw.matchAll(MARK_RX)].at(-1)?.[1] ?? null;
@@ -129,6 +145,7 @@ export function parseParkedLine(raw) {
     subject: origin[1],
     round: Number(origin[2]),
     key: origin[3],
+    kind: KIND_RX.exec(raw)?.[1] ?? null,
     hasPlanPointer: /\bPlan:/.test(raw),
     // A defect found again was folded into this line; a folded finding's wontfix pointer names it.
     folded: /Seen again in round \d+ as `/.test(raw),
@@ -304,7 +321,8 @@ export function buildReaderPrompt(line, then, now, { moved = false, renamedFrom 
 
 const gitText = (mainDir, args) => String(gitExec(mainDir, args));
 
-// One stored review record as `{ round, tip, fixedKeys }`, or null when it is not JSON.
+// One stored review record as `{ round, tip, fixedKeys, kindsWithoutLine }`, or null when it is not
+// JSON. `kindsWithoutLine` maps each finding key to the kind that gets no ledger line, or to null.
 function reviewVersionOf(text) {
   let rec;
   try {
@@ -318,6 +336,9 @@ function reviewVersionOf(text) {
     fixedKeys: (rec.findings ?? [])
       .filter((f) => f?.disposition?.type === 'fixed')
       .map((f) => f.key),
+    kindsWithoutLine: new Map(
+      (rec.findings ?? []).filter((f) => f?.key).map((f) => [f.key, kindWithoutLedgerLine(f)]),
+    ),
   };
 }
 
@@ -431,8 +452,8 @@ function defaultSeams(mainDir) {
         model: 'haiku',
         timeoutMs: READ_TIMEOUT_MS,
       }),
-    // S5: the slugs cited by an open plan's body (plans ref) or by the runbooks, pipeline doc, wiki
-    // and project handbook on master. Returns a Set of the slugs found.
+    // S5: the slugs cited by an open plan's body (plans ref) or by the runbooks, pipeline doc, wiki,
+    // project handbook and the two sister ledgers on master. Returns a Set of the slugs found.
     citeFn(slugs) {
       const cited = new Set();
       if (!slugs.length) return cited;
@@ -463,10 +484,7 @@ function defaultSeams(mainDir) {
           cited.add(hit.slug); // cannot tell whether the plan is open: leave the line
         }
       }
-      for (const hit of hits(
-        grep('origin/master', ['docs/runbooks/', 'docs/PIPELINE.md', 'wiki/', 'CLAUDE.md']), // dangling-ok: the source project's pipeline spec, searched only where it exists
-        'origin/master',
-      ))
+      for (const hit of hits(grep('origin/master', CITING_PATHS), 'origin/master'))
         cited.add(hit.slug);
       return cited;
     },
@@ -933,26 +951,40 @@ function bulkSeams(mainDir) {
     }
     return map;
   };
+  /** The plan records of these subjects: Map of subject to record. A batch has none. */
+  const planRecords = (subjects) => {
+    const tree = treeOf(PLANS_TRACKING, 'records/');
+    ensureBlobs(tree.values()); // the cite check searches the whole tree
+    const idOf = new Map();
+    for (const subject of subjects) {
+      const id = tree.get(`records/${subject}.json`);
+      if (id) idOf.set(subject, id);
+    }
+    const texts = readBlobs(idOf.values());
+    return new Map([...idOf].map(([subject, id]) => [subject, JSON.parse(texts.get(id))]));
+  };
   return {
     resolveAtFn: () => gitText(mainDir, ['rev-parse', '--verify', 'origin/master^{commit}']).trim(),
     /** Map of each commit name, short or full, to its full id, or null when it is not on the box. */
     commitsFn: (revs) => new Map([...new Set(revs)].map((rev) => [rev, localId(rev)])),
     /** The subjects whose plan record says archived with a merge. */
     landedFn(subjects) {
-      const tree = treeOf(PLANS_TRACKING, 'records/');
-      ensureBlobs(tree.values()); // the cite check searches the whole tree
-      const idOf = new Map();
-      for (const subject of subjects) {
-        const id = tree.get(`records/${subject}.json`);
-        if (id) idOf.set(subject, id);
-      }
-      const texts = readBlobs(idOf.values());
-      const landed = new Set();
-      for (const [subject, id] of idOf) {
-        const rec = JSON.parse(texts.get(id));
-        if (rec.statusFolder === 'archive' && rec.metadata?.mergedSha) landed.add(subject);
-      }
-      return landed;
+      const records = planRecords(subjects);
+      const landed = (rec) => rec?.statusFolder === 'archive' && rec.metadata?.mergedSha;
+      return new Set(subjects.filter((subject) => landed(records.get(subject))));
+    },
+    /**
+     * The subjects whose plan is not archived (plan 9443). A plan with no record counts as open,
+     * since nothing says it is closed; a batch never has one and does not.
+     */
+    openFn(subjects) {
+      const records = planRecords(subjects);
+      return new Set(
+        subjects.filter(
+          (subject) =>
+            !subject.startsWith('batch-') && records.get(subject)?.statusFolder !== 'archive',
+        ),
+      );
     },
     /** `readHistoryFn` for many subjects in one pass: Map of subject to versions, newest first. */
     historiesFn(subjects) {
@@ -1064,23 +1096,28 @@ function bulkSeams(mainDir) {
   };
 }
 
+/** The standing review lines of the ledger, parsed, in ledger order. */
+const standingLines = (ledgerText) =>
+  parseLedger(ledgerText)
+    .entries.filter((e) => !e.terminal)
+    .map((e) => parseParkedLine(e.raw))
+    .filter(Boolean);
+
+/** Why a line is left alone by what it carries itself, or null. */
+function carriedReason(line) {
+  if (line.hasPlanPointer) return 'plan-pointer';
+  if (CAUSE_TAG_RX.test(line.raw)) return 'cause-tag';
+  return line.folded ? 'folded-repeat' : null;
+}
+
 /**
  * The free selecting step, no model: every standing review line gets one outcome (`reason`). A line
  * worth a read gets none, but its starting commit and its place in the code now.
  */
 async function selectLines(ledgerText, at, seams, note) {
-  const lines = parseLedger(ledgerText)
-    .entries.filter((e) => !e.terminal)
-    .map((e) => parseParkedLine(e.raw))
-    .filter(Boolean)
-    .map((line) => ({ line, reason: null }));
+  const lines = standingLines(ledgerText).map((line) => ({ line, reason: carriedReason(line) }));
   const open = () => lines.filter((l) => !l.reason);
   const openSubjects = () => [...new Set(open().map((l) => l.line.subject))];
-  for (const l of lines) {
-    if (l.line.hasPlanPointer) l.reason = 'plan-pointer';
-    else if (CAUSE_TAG_RX.test(l.line.raw)) l.reason = 'cause-tag';
-    else if (l.line.folded) l.reason = 'folded-repeat';
-  }
   const landed = seams.landedFn(openSubjects());
   for (const l of open()) if (!landed.has(l.line.subject)) l.reason = 'plan-not-landed';
 
@@ -1321,11 +1358,112 @@ function printCheck({ counts, read, waiting, costUsd }, { total, maxReads, dry, 
     );
 }
 
+// ── the standing lines about tidying or test cost (plan 9443) ───────────────────────────────
+
+const NOT_FILED_LEFT = [
+  ...LEFT_ALONE.slice(0, 3),
+  ['no-stored-finding', 'left alone: its finding is in no stored review record'],
+  ['wrong-behaviour', 'left alone: about wrong behaviour, by its tag or a second finder'],
+  ['plan-open', 'left alone: its plan is still open, or has no record'],
+  JUDGED[0], // cited
+];
+const NOT_FILED_KINDS = [...KINDS_WITHOUT_A_LINE.values()];
+
+/**
+ * Takes out the standing review lines the parking step would not file today (`kindWithoutLedgerLine`,
+ * read from every stored version of the finding). Each labelled line gets one outcome; the counts are
+ * printed before the one publish. Never throws, and a failed check takes out nothing. Returns
+ * `{ ok, total, counts, deleted, editedMeanwhile, errors }`.
+ */
+export async function takeOutNotFiled({
+  dry = false,
+  mainDir = null,
+  log = console.log,
+  error = console.error,
+  ...overrides
+} = {}) {
+  const result = { ok: true, total: 0, counts: {}, deleted: [], editedMeanwhile: [], errors: [] };
+  try {
+    const dir = mainDir ?? resolveMain();
+    const seams = { ...defaultSeams(dir), ...bulkSeams(dir), ...overrides };
+    seams.fetchFn();
+    const lines = standingLines(seams.readLedgerFn())
+      .filter((line) => KINDS_WITHOUT_A_LINE.has(line.kind))
+      .map((line) => ({ line, reason: carriedReason(line), goes: null }));
+    const open = () => lines.filter((l) => !l.reason);
+    const openSubjects = () => [...new Set(open().map((l) => l.line.subject))];
+
+    const histories = seams.historiesFn(openSubjects());
+    for (const l of open()) {
+      const kinds = (histories.get(l.line.subject) ?? [])
+        .filter((v) => v.kindsWithoutLine?.has(l.line.key))
+        .map((v) => v.kindsWithoutLine.get(l.line.key));
+      if (!kinds.length) l.reason = 'no-stored-finding';
+      else if (!kinds.every(Boolean)) l.reason = 'wrong-behaviour';
+      else l.goes = kinds[0];
+    }
+    const openPlans = seams.openFn(openSubjects());
+    for (const l of open()) if (openPlans.has(l.line.subject)) l.reason = 'plan-open';
+    const uncited = open();
+    for (let i = 0; i < uncited.length; i += CITE_CHUNK) {
+      const chunk = uncited.slice(i, i + CITE_CHUNK);
+      const cited = seams.citeFn(chunk.map((l) => l.line.slug));
+      for (const l of chunk) if (cited.has(l.line.slug)) l.reason = 'cited';
+    }
+
+    const going = open();
+    result.total = lines.length;
+    for (const l of lines) {
+      const outcome = l.reason ?? l.goes;
+      result.counts[outcome] = (result.counts[outcome] ?? 0) + 1;
+    }
+    const n = (outcome) => result.counts[outcome] ?? 0;
+    const row = (outcome, words) => log(`  ${String(n(outcome)).padStart(5)}  ${words}`);
+    log(`Review lines labelled tidying or test cost in the debt ledger: ${lines.length}`);
+    for (const [reason, words] of NOT_FILED_LEFT) row(reason, words);
+    for (const kind of NOT_FILED_KINDS) row(kind, `${dry ? 'would be ' : ''}taken out: ${kind}`);
+    if (dry || !going.length) return result;
+
+    const raws = going.map((l) => l.line.raw);
+    let gone = new Set();
+    const published = seams.publishFn({
+      // Runs again after a lost race, so it goes by the exact text of each line.
+      mutate(reader) {
+        const out = dropLines(reader.read(LEDGER_PATH), raws);
+        gone = new Set(out.removed);
+        return out.removed.length ? { [LEDGER_PATH]: out.text } : {};
+      },
+      message:
+        `docs(infra-debt): take out ${going.length} review line(s) about tidying or test cost\n\n` +
+        `${NOT_FILED_KINDS.map((kind) => `${kind} ${n(kind)}`).join(', ')}. Their findings stay in the ` +
+        'review records (docs/coord/review.md, Round-end parking).',
+      tool: 'parked-line-recheck',
+    });
+    if (published && published.ok === false)
+      throw new Error(`ledger publish failed: ${JSON.stringify(published)}`);
+    for (const { line } of going)
+      (gone.has(line.raw) ? result.deleted : result.editedMeanwhile).push(line.slug);
+    log(
+      `Taken out: ${result.deleted.length} line(s).` +
+        (result.editedMeanwhile.length
+          ? ` ${result.editedMeanwhile.length} edited by someone during the run, left as they are.`
+          : ''),
+    );
+  } catch (e) {
+    const msg = String(e?.message ?? e).split('\n')[0];
+    result.ok = false;
+    result.errors.push(msg);
+    error(`debt ledger, lines not filed any more: ${msg}; nothing was taken out`);
+  }
+  return result;
+}
+
 // ── CLI ──────────────────────────────────────────────────────────────────────────────────────
 
 const USAGE =
   'usage: node scripts/coord/parked-line-recheck.mjs <slug-or-subject> [--at <sha>] [--before-round <R>] [--dry] [--repo <path>]\n' +
-  '       node scripts/coord/parked-line-recheck.mjs --all [--max-reads <N>] [--dry] [--repo <path>]';
+  '       node scripts/coord/parked-line-recheck.mjs --all [--max-reads <N>] [--dry] [--repo <path>]\n' +
+  '       node scripts/coord/parked-line-recheck.mjs --not-filed [--dry] [--repo <path>]';
 
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const log = deps.log ?? console.log;
@@ -1336,11 +1474,13 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   let repo = null;
   let dry = false;
   let all = false;
+  let notFiled = false;
   let maxReads = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry') dry = true;
     else if (a === '--all') all = true;
+    else if (a === '--not-filed') notFiled = true;
     else if (['--at', '--before-round', '--repo', '--max-reads'].includes(a)) {
       const v = argv[++i];
       if (!v || v.startsWith('--')) {
@@ -1356,6 +1496,15 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
       error(USAGE);
       return 2;
     }
+  }
+  if (notFiled) {
+    if (all || subject || at || beforeRound !== null || maxReads !== null) {
+      error(USAGE);
+      return 2;
+    }
+    const mainDir = repo ?? resolveMain();
+    const result = await takeOutNotFiled({ dry, mainDir, log, error, ...(deps.seams ?? {}) });
+    return result.ok ? 0 : 1;
   }
   if (all || maxReads !== null) {
     maxReads ??= String(DEFAULT_MAX_READS);

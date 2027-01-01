@@ -1724,7 +1724,6 @@ export {
   findingBlocksLand,
   normalizeDisposition,
   parseFindingsRecord,
-  findingsSidecarPath,
   planIdInTree,
 } from './review-markers.mjs';
 
@@ -1776,7 +1775,7 @@ export function reviewSeam(changedFiles, recordedVerdict, { stale = null } = {})
 // reviewable-path patch-id; a branch that changes after review changes the key and halts there.
 
 // plan 3959 T2: the findings-sidecar/disposition machinery moved to scripts/coord/review-markers.mjs.
-// plan 3959 T2: findingsSidecarPath + planIdInTree moved to scripts/coord/review-markers.mjs.
+// plan 3959 T2: planIdInTree moved to scripts/coord/review-markers.mjs.
 
 // The findings-as-data land gate (plan 1205). Returns a FINDINGS_OPEN seam when the land
 // must halt, else null. Inputs (plan 5742 B1):

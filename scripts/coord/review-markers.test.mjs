@@ -32,7 +32,6 @@ import {
   isMustFixFinding,
   classifyFinding,
   planIdInTree,
-  findingsSidecarPath,
   isArchiveSessionPath,
   isSessionEntryPath,
   sessionEntryPathspec,
@@ -41,7 +40,6 @@ import {
   rankSessionFiles,
   pickSessionFile,
   resolveSessionEntry,
-  markerLineOf,
   resolveSessionChainOverRefs,
   originFirstCandidates,
   isGitPathAbsentError,
@@ -285,13 +283,6 @@ test('planIdInTree: basename-prefix match, ignores partial-id collisions', () =>
   assert.equal(planIdInTree(tree, '9999'), false);
   assert.equal(planIdInTree('', '1205'), false);
   assert.equal(planIdInTree(tree, ''), false);
-});
-
-test('findingsSidecarPath: derives the .findings.json sibling of the session entry', () => {
-  assert.equal(
-    findingsSidecarPath('docs/handoff/sessions/2026-06-30-session-1.md'),
-    'docs/handoff/sessions/2026-06-30-session-1.findings.json',
-  );
 });
 
 test('classifyFinding: ok / open / dangling', () => {

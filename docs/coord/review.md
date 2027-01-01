@@ -544,9 +544,7 @@ preserve the pages, reason, refuter detail or judge/recipes/evidence text in `de
 writers are `record-wiki.mjs`, `record-conclusion.mjs` and `record-live-check.mjs`, with
 `writer.kind: self-attested`. Review alone computes its verdict from findings. Wiki and
 conclusion keep the WIKI_CHECKPOINT and CONCLUSION_REVIEW gates; live check stays advisory.
-Legacy session lines are read only by the one-time, idempotent importer:
-`node scripts/import-legacy-review-records.mjs --family wiki|conclusion|liveCheck` (default
-`review`). There is no session-entry fallback and no repin step.
+There is no session-entry fallback and no repin step.
 
 **Acceptance (plan 7531).** `node scripts/coord/acceptance-check.mjs <slug>` compares the whole
 branch with the plan. A batch slug reads every member plan. The runner uses one fresh Opus at
@@ -587,6 +585,11 @@ omits both features.
 re-checks the subject's own earlier lines. A changed line goes to a one-shot reader. Deletion
 requires a fixed verdict with a quote found word for word in the code shown. The step can never
 fail the round. See the project's disposition policy for plan-decision tags.
+A leftover about tidying (`kind: cleanup`) or test cost (`kind: test-cost`) stays in its review
+record and gets no ledger line: its `wontfix` reads `no ledger line: tidying, kept in the review
+record` (or `test cost`). It is about wrong behaviour all the same, and gets a line, when it is tagged
+`blocksLand: true` (a missing tag counts as true) or when a copy joined to it came from a finder that
+looks for wrong behaviour (`kindWithoutLedgerLine` in `scripts/coord/review-markers.mjs`, plan 9443).
 Other tagged advisory or fastlane non-must-fix findings get a ledger pointer in
 `docs/handoff/infra-debt.md` unless the runner marked them as one of the operator's noise kinds (the `[review findings]` lines of
 `docs/handoff/noise.md`, read from `origin/master`): a marked finding gets no ledger line and its
@@ -624,7 +627,7 @@ Evidence basis: `output/reports/gpt56terra-finder-bakeoff-2026-07-30/verdict.md`
 
 **Angle roster.** Read `FINDERS` and `FINDER_ANGLE_MODELS` in the [review runner](../../scripts/coord/gpt-review.mjs) (`MODEL_LUNA`, `MODEL_SOL`, `FINDERS`, `FINDER_ANGLE_MODELS`, `DEFAULT_CONCURRENCY`). Shared correctness, cleanup and data-grounding prompts retain their independent review mandates.
 
-Test-cost findings are advisory and never block a land. The angle flags expensive tests and recommends DROP, FOLD, SPEED UP or NO NEW TEST. It cites measured runtime facts when available. Verifiers judge whether the cheaper form tests the same behavior. The runner forces `blocksLand: false` after adjudication. CONFIRMED and PLAUSIBLE findings initially clear as `deferred-by-tag`; round end publishes them as lines in `docs/handoff/infra-debt.md` and records their `wontfix` ledger pointers. UNVERIFIED test-cost findings appear only in the summary, outside `findings.json`. The summary has a separate test-cost section. Stats carry `testCost: { findings, secondsFlagged, unverified }`. Disposition an acted-on finding as `--fixed` so later rounds do not re-flag the deletion.
+Test-cost findings are advisory and never block a land. The angle flags expensive tests and recommends DROP, FOLD, SPEED UP or NO NEW TEST. It cites measured runtime facts when available. Verifiers judge whether the cheaper form tests the same behavior. The runner forces `blocksLand: false` after adjudication. CONFIRMED and PLAUSIBLE findings initially clear as `deferred-by-tag`; round end keeps them in the review record with no ledger line, unless a finder that looks for wrong behaviour reported the same thing. UNVERIFIED test-cost findings appear only in the summary, outside `findings.json`. The summary has a separate test-cost section. Stats carry `testCost: { findings, secondsFlagged, unverified }`. Disposition an acted-on finding as `--fixed` so later rounds do not re-flag the deletion.
 
 When reducing test run time, preserve coverage for silent, costly failures such as bad data writes, lost work and wrong values on the site. Tests for failures that are obvious and cheap to spot may use thinner coverage (operator decision 2026-09-29, plan 4391).
 

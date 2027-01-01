@@ -164,7 +164,7 @@ import {
   recordFindingsFrom,
   NOISE_MARK_SCHEMA,
 } from './gpt-review.mjs';
-import { findingKey, isMustFixFinding } from './review-markers.mjs';
+import { findingKey, isMustFixFinding, TIDYING_ANGLES } from './review-markers.mjs';
 // plan 5742 B1: the review record the runner writes and the prior-dispositions reader reads.
 import {
   buildReviewRecord,
@@ -1056,6 +1056,15 @@ test('extractDispositionedFindings: cap counts joined copies and keeps whole gro
 });
 
 // ─── plan 4391 — the advisory test-cost angle (pure string/function checks, no spawns) ──────
+test('9443 TIDYING_ANGLES names exactly the finders whose kind is not correctness', () => {
+  assert.deepEqual(
+    [...TIDYING_ANGLES].sort(),
+    FINDERS.filter((f) => f.kind !== 'correctness')
+      .map((f) => f.label)
+      .sort(),
+  );
+});
+
 test('test-cost (plan 4391): FINDERS carries exactly one test-cost finder, last, in the one wave', () => {
   assert.equal(FINDERS.length, 13);
   const tc = FINDERS.filter((f) => f.kind === 'test-cost');

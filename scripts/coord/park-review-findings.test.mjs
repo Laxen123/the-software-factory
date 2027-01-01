@@ -958,6 +958,74 @@ test('noise: a round whose leftovers are all marked publishes no ledger commit; 
   assert.equal(retry.disposition.calls.length, 0);
 });
 
+// ─────────────── plan 9443 — leftovers about tidying or test cost get no ledger line ───────────────
+
+const KEPT = (kind) =>
+  `no ledger line: ${kind}, kept in the review record (docs/coord/review.md, Round-end parking)`;
+
+test('9443 park(): tidying and test cost get no ledger line, wrong behaviour does, a must-fix stays open', async () => {
+  const small = { blocksLand: false };
+  const copyFrom = (angle) => ({ copies: [{ key: 'c', angle }] });
+  // Each case: what it changes on a PLAUSIBLE, blocksLand: true finding, and what becomes of it.
+  const cases = {
+    wrongConfirmed: [{ verdict: 'CONFIRMED', preExisting: true }, 'line'],
+    wrongPlausible: [{}, 'line'],
+    tidyConfirmed: [{ kind: 'cleanup', verdict: 'CONFIRMED', ...small }, 'tidying'],
+    tidyPlausible: [{ kind: 'cleanup', ...small }, 'tidying'],
+    costConfirmed: [{ kind: 'test-cost', verdict: 'CONFIRMED', ...small }, 'test cost'],
+    costPlausible: [{ kind: 'test-cost', ...small }, 'test cost'],
+    tidyTaggedWrong: [{ kind: 'cleanup' }, 'line'],
+    tidyNoTag: [{ kind: 'cleanup', blocksLand: undefined }, 'line'],
+    tidyOldFault: [{ kind: 'cleanup', verdict: 'CONFIRMED', preExisting: true }, 'line'],
+    tidySeenByWrongFinder: [{ kind: 'cleanup', ...small, ...copyFrom('guard-fires') }, 'line'],
+    tidySeenByTidyFinder: [{ kind: 'cleanup', ...small, ...copyFrom('reuse') }, 'tidying'],
+    noKind: [{ kind: undefined, ...small }, 'line'],
+    unknownKind: [{ kind: 'style', ...small }, 'line'],
+    mustFix: [{ kind: 'cleanup', verdict: 'CONFIRMED' }, 'open'],
+    noisyCost: [{ kind: 'test-cost', ...small, noise: 'test-could-be-faster-or-folded' }, 'noise'],
+  };
+  const { result, ledger, disposition, logs } = await parkNoise(
+    Object.entries(cases).map(([key, [over]]) =>
+      finding({ key, summary: `about ${key}`, ...over }),
+    ),
+  );
+  assert.equal(result.code, 0);
+  assert.deepEqual(
+    ledger.calls.map((c) => c.findings.map((f) => f.key)),
+    [Object.keys(cases).filter((key) => cases[key][1] === 'line')],
+  );
+  const answers = new Map(disposition.calls[0].batch.map((b) => [b.key, b]));
+  assert.equal(answers.has('mustFix'), false, 'a must-fix finding gets no answer');
+  assert.equal(answers.size, Object.keys(cases).length - 1, 'every leftover gets one');
+  for (const [key, { kind, value }] of answers) {
+    const want = cases[key][1];
+    assert.equal(kind, 'wontfix', key);
+    if (want === 'line') assert.match(value, /^sub-floor → infra-debt\.md /, key);
+    else if (want === 'noise') assert.match(value, /^noise\.md 2026-11-23 /, key);
+    else assert.equal(value, KEPT(want), key);
+  }
+  assert.match(
+    logs,
+    /8 to infra-debt\.md, 1 left out as noise .*, 5 kept in the review record \(tidying 3, test cost 2\)/,
+  );
+});
+
+test('9443 park(): a round where no leftover gets a line publishes no ledger commit; a dry run says what is kept', async () => {
+  const only = [finding({ key: 'T1', kind: 'cleanup', blocksLand: false })];
+  const { result, ledger, disposition } = await parkNoise(only);
+  assert.equal(result.code, 0);
+  assert.equal(ledger.calls.length, 0);
+  assert.deepEqual(disposition.calls[0].batch, [
+    { key: 'T1', kind: 'wontfix', value: KEPT('tidying') },
+  ]);
+  const dry = await parkNoise(only, { dry: true });
+  assert.equal(dry.ledger.calls.length + dry.disposition.calls.length, 0);
+  assert.match(
+    dry.logs,
+    /\[dry\] 0 to infra-debt\.md.*, 1 kept in the review record \(tidying 1\)/,
+  );
+});
+
 test('noise: after parking the marked finding classifies ok and the verdict and must-fix count hold', async () => {
   const findings = [
     finding({ key: 'M1', verdict: 'CONFIRMED', summary: 'must fix' }),

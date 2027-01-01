@@ -41,7 +41,7 @@ import {
 import { currentPlanIo } from './plan-reader-io.mjs';
 import { lsPlans, resolvePlanRel } from './move-plan.mjs';
 import { readReviewRecord, reviewSubjectId, upsertReviewRecord } from './review-record-store.mjs';
-import { hasPlanDecision } from './review-markers.mjs';
+import { hasPlanDecision, kindWithoutLedgerLine, KINDS_WITHOUT_A_LINE } from './review-markers.mjs';
 import {
   classifyFinding,
   findingBlocksLand,
@@ -1419,9 +1419,17 @@ export async function parkReviewFindings(
     }
   }
   const split = splitNoiseLeftovers(otherLeftovers, families);
+  // plan 9443: a leftover about tidying or test cost stays in its review record and gets no line.
+  const toLedger = [];
+  const kept = [];
+  for (const finding of split.ledger) {
+    const kind = kindWithoutLedgerLine(finding);
+    if (kind) kept.push({ finding, kind });
+    else toLedger.push(finding);
+  }
   // The publisher also prepares dry previews from master; it must never publish with dry=true.
   let ledger = { entries: [], newEntries: [] };
-  if (split.ledger.length) {
+  if (toLedger.length) {
     // Prove identity using the reviewed code, then revalidate the target against the publish blob.
     let foldTargets = new Map();
     try {
@@ -1431,7 +1439,7 @@ export async function parkReviewFindings(
           subject: reviewSubjectId(slug) ?? String(planId),
           round,
           tip: record.tip,
-          findings: split.ledger,
+          findings: toLedger,
         })) ?? new Map();
     } catch (e) {
       error(`park-review-findings: fold check skipped: ${String(e?.message ?? e).split('\n')[0]}`);
@@ -1441,7 +1449,7 @@ export async function parkReviewFindings(
         mainDir,
         planId,
         round,
-        findings: split.ledger,
+        findings: toLedger,
         date,
         dry,
         tip: record.tip,
@@ -1463,6 +1471,11 @@ export async function parkReviewFindings(
       kind: 'wontfix',
       value: `noise.md ${family.date} ${family.slug}`,
     })),
+    ...kept.map(({ finding, kind }) => ({
+      key: finding.key,
+      kind: 'wontfix',
+      value: `no ledger line: ${kind}, kept in the review record (docs/coord/review.md, Round-end parking)`,
+    })),
     ...planDecisions.map(({ key, planDecision: { planId, section, quote } }) => ({
       key,
       kind: 'wontfix',
@@ -1472,9 +1485,14 @@ export async function parkReviewFindings(
   const perFamily = new Map();
   for (const { family } of split.noise)
     perFamily.set(family.slug, (perFamily.get(family.slug) ?? 0) + 1);
+  const keptOf = (kind) => kept.filter((k) => k.kind === kind).length;
+  const keptKinds = [...KINDS_WITHOUT_A_LINE.values()]
+    .filter(keptOf)
+    .map((kind) => `${kind} ${keptOf(kind)}`);
   const splitNote =
-    `${split.ledger.length} to infra-debt.md, ${split.noise.length} left out as noise` +
+    `${toLedger.length} to infra-debt.md, ${split.noise.length} left out as noise` +
     (perFamily.size ? ` (${[...perFamily].map(([s, n]) => `${s} ${n}`).join(', ')})` : '') +
+    (kept.length ? `, ${kept.length} kept in the review record (${keptKinds.join(', ')})` : '') +
     (planDecisions.length ? `, ${planDecisions.length} left out by plan decision` : '');
   if (dry) {
     log(`[dry] ${splitNote}`);

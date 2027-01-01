@@ -1,5 +1,4 @@
 // Shared session ownership, findings and verdict vocabularies.
-// Marker-line parsing remains only for the one-time legacy import.
 import { errText } from './coord-git.mjs';
 
 const SESSION_ENTRY_BASENAME_SHAPE = String.raw`\d{4}-\d{2}-\d{2}`;
@@ -384,13 +383,6 @@ export function originFirstCandidates(showOrigin, readTree, { strict = false, pr
     if (strict && !isFsPathAbsentError(e, probeTree)) throw e;
   }
   return out;
-}
-
-export function markerLineOf(family, content) {
-  const rx = new RegExp(markerRegExp(family).source, 'i');
-  let last = null;
-  for (const line of String(content || '').split(/\r?\n/)) if (rx.test(line)) last = line;
-  return last;
 }
 
 const MARKER_TRAILING_TOKEN_RX =
@@ -835,6 +827,33 @@ export function deferredByTagDisposition(finding) {
   };
 }
 
+/** The finder angles that look for tidying or test cost, never for wrong behaviour. */
+export const TIDYING_ANGLES = new Set([
+  'reuse',
+  'simplification',
+  'efficiency',
+  'altitude',
+  'conventions',
+  'test-cost',
+]);
+/** The finder labels that may get no debt-ledger line, and the word each goes by. */
+export const KINDS_WITHOUT_A_LINE = new Map([
+  ['cleanup', 'tidying'],
+  ['test-cost', 'test cost'],
+]);
+
+/**
+ * 'tidying' or 'test cost' when a leftover gets no debt-ledger line, else null (plan 9443). The
+ * label `kind` only names the finder, so wrong behaviour is read from the tags: `blocksLand` (a
+ * missing tag counts as true), or a joined copy from a finder that looks for wrong behaviour. A
+ * must-fix finding is no leftover: null, whatever its tags say.
+ */
+export function kindWithoutLedgerLine(finding) {
+  const kind = KINDS_WITHOUT_A_LINE.get(finding?.kind) ?? null;
+  if (!kind || isMustFixFinding(finding) || normalizeFindingTags(finding).blocksLand) return null;
+  return (finding.copies ?? []).every((copy) => TIDYING_ANGLES.has(copy?.angle)) ? kind : null;
+}
+
 // plan 5742 S9: an advisory finding (not must-fix) with no disposition yet gets the
 // `deferred-by-tag` disposition at write time. Moved here from record-review.mjs so the runner,
 // record-review and the review-record store share ONE copy. Pure (returns a new record).
@@ -960,13 +979,6 @@ export function parseFindingsRecord(text) {
     rounds: normalizeRounds(r.rounds),
     findings: r.findings.map(findingWithCanonicalKey),
   };
-}
-
-// The findings sidecar lives beside the session entry — same dir, `.findings.json` in place of
-// `.md`. ONE convention shared by the writer (record-review.mjs) and the reader (done-worktree.mjs
-// recordedFindings) so they can never drift.
-export function findingsSidecarPath(sessionFile) {
-  return String(sessionFile).replace(/\.md$/i, '.findings.json');
 }
 
 // Pure: does a `git ls-tree -r --name-only … docs/superpowers/plans/` listing contain a plan file

@@ -5,7 +5,7 @@
 // Both arms already run in production: cloud sonnet-lane drains (sonnet-drain/sonnet-full) execute
 // plans directly as claude-sonnet-5, while /orchestrate and /local-drain dispatch sonnet-lane plans
 // to OPUS workers. This script builds arm labels from committed telemetry (session docs, plan
-// frontmatter, findings sidecars, the landing-queue AUDIT log) and reports per-arm review/rework
+// frontmatter, stored review records, the landing-queue AUDIT log) and reports per-arm review/rework
 // metrics, WITHOUT any new spend — pure repo mining.
 //
 // Plan 4551 (2026-10-06) merged the sonnet and fable lanes into one `claude` lane. This miner's
@@ -16,7 +16,7 @@
 //
 // Usage: node scripts/coord/mine-sonnet-lane-executor-telemetry.mjs [--since YYYY-MM-DD] [--json]
 
-import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseAuditRegion } from './landing-queue-lib.mjs';
@@ -168,22 +168,6 @@ function parseReviewMarker(text) {
     adjudicated: m[5] ? Number(m[5]) : null,
     sha: m[6],
   };
-}
-
-function findingsSidecarPath(sessionFileName, sessionsDir) {
-  const base = sessionFileName.replace(/\.md$/, '');
-  return path.join(sessionsDir, `${base}.findings.json`);
-}
-
-function parseFindingsSidecar(sessionFileName, sessionsDir) {
-  const p = findingsSidecarPath(sessionFileName, sessionsDir);
-  if (!existsSync(p)) return null;
-  try {
-    const data = JSON.parse(readFileSync(p, 'utf8'));
-    return summarizeFindings(data.findings);
-  } catch {
-    return null;
-  }
 }
 
 function summarizeFindings(findings) {
@@ -565,6 +549,7 @@ export function main({ repoDir = REPO_ROOT, json = jsonOut, log = console.log } 
   const records = [];
   let droppedNoPlanId = 0;
   let droppedNotCompleted = 0;
+  let reviewsWithoutStoredFindings = 0;
   let cloudExecFalseFromCloudHost = 0;
   let cloudExecTrueFromLocalHost = 0;
 
@@ -589,7 +574,7 @@ export function main({ repoDir = REPO_ROOT, json = jsonOut, log = console.log } 
     const branch = text.match(/^\*\*Branch:\*\*\s*`(?:worktree-)?([^`]+)`/m)?.[1];
     const batchSubject = branch?.startsWith('batch-') ? reviewSubjectId(branch) : null;
     const legacyReview = parseReviewMarker(text);
-    const legacyFindings = parseFindingsSidecar(fname, sessionsDir);
+    let withoutStoredFindings = false;
 
     for (const id of planIds) {
       // Offline mining reads the fetched store through its API. A store fault remains a fault,
@@ -611,7 +596,8 @@ export function main({ repoDir = REPO_ROOT, json = jsonOut, log = console.log } 
             adjudicated: counts?.adj ?? null,
           }
         : legacyReview;
-      const findings = record ? summarizeFindings(record.findings) : legacyFindings;
+      const findings = record ? summarizeFindings(record.findings) : null;
+      if (legacyReview && !record) withoutStoredFindings = true;
       if (!perPlanSessions.has(id)) perPlanSessions.set(id, []);
       perPlanSessions.get(id).push({ sessionFile: fname, date });
 
@@ -652,6 +638,7 @@ export function main({ repoDir = REPO_ROOT, json = jsonOut, log = console.log } 
         queueContentionEvents: contention,
       });
     }
+    if (withoutStoredFindings) reviewsWithoutStoredFindings++;
   }
 
   // Redo proxy: plans touched by >1 distinct COMPLETED session doc (re-picked-up after a park/fail)
@@ -729,6 +716,10 @@ export function main({ repoDir = REPO_ROOT, json = jsonOut, log = console.log } 
       note: 'cloudExec is a SELECTION-TIME eligibility flag, not executor provenance — see classifyArm comment. These counts show it does not gate /orchestrate.',
       cloudExecTrueFromLocalHost,
       cloudExecFalseFromCloudHost,
+    },
+    reviewsWithoutStoredFindings: {
+      note: 'Finished sessions with an old review line and no stored review record. Their findings are in git history only, so no findings count or average here includes them.',
+      sessions: reviewsWithoutStoredFindings,
     },
     totalPlanSessionRecords: records.length,
     distinctPlanIds: perPlanSessions.size,

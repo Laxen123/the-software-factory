@@ -28,7 +28,6 @@
       "Bash(node scripts/git-maintenance-guard.mjs:*)",
       "Bash(node scripts/gpt-review.mjs:*)",
       "Bash(node scripts/heavy-test-files.mjs:*)",
-      "Bash(node scripts/import-legacy-review-records.mjs:*)",
       "Bash(node scripts/index.mjs:*)",
       "Bash(node scripts/install-main.mjs:*)",
       "Bash(node scripts/landing-queue.mjs:*)",
