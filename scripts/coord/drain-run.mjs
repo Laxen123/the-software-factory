@@ -121,7 +121,7 @@ import { worktreePathFor } from './cut-worktree.mjs';
 import { findScriptsDir } from './scripts-anchor.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 import { cleanClaudeEnv, withoutPaidKeys } from './claude-env.mjs';
-import { checkRun } from './paid-ai-key.mjs';
+import { checkRun, DRAIN_WORKER_ENV } from './paid-ai-key.mjs';
 
 // plan 4096 T2: anchored on the `scripts/` directory NAME (scripts-anchor.mjs), not on this file's
 // own depth — every spawn target below (board.mjs, done-worktree.mjs, queue-drain.mjs, …) is a
@@ -999,7 +999,9 @@ export function makeClaudeRunner({
     const prompt = promptOverride ?? buildPlanPrompt(plan);
     const args = buildClaudeArgs(prompt, { extraArgs, advisor });
     // Round-robin auth mapping is environment-specific; documented in the `drain` skill.
-    const env = workerEnv({ account, paidKey });
+    // The mark keeps the worker, and every tool it starts, from starting a small job on a paid AI key
+    // that it loads from the key file itself (plan 9583).
+    const env = { ...workerEnv({ account, paidKey }), [DRAIN_WORKER_ENV]: '1' };
     // Async spawn (promisified execFile) so the dispatcher pool can run up to
     // --workers of these concurrently; the no-opt-in throw above stays
     // synchronous (fires at call time, before any child process exists).

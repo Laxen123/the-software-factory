@@ -105,6 +105,13 @@ export function spawnEnv(...layers) {
 // coord git wrapper's own env seam; `scripts/assert-lock-free-git-polls.mjs` accepts it.
 export const LOCK_FREE_READ_ENV = Object.freeze({ GIT_OPTIONAL_LOCKS: '0' });
 
+// A read that must not download. GIT_NO_LAZY_FETCH is in Ubuntu's Git 2.43 as an environment
+// variable only (`--no-lazy-fetch` is refused there, plan 9066); an empty protocol list refuses
+// every transport on any version, so an older git fails instead of downloading.
+// It stands here and not in cloud-history.mjs: the daily routine may reach no script that changes
+// the history depth, and it reaches the readers of this constant (plan 9590).
+export const OFFLINE = Object.freeze({ GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' });
+
 export function gitIsolatedEnv(settings = {}) {
   return Object.assign(childEnv(process.env, { prefixes: GIT_ENV_PREFIXES }), settings);
 }

@@ -260,10 +260,21 @@ const NUMBERED_LANES = {
   archive: '10.archive',
   parked: '11.parked',
 };
-function setViewFolders(f, viewFolders, extra = []) {
+// plan 9516: the layout with mail-reply in a top-level folder of its own (NUMBERED_LANES stays the
+// layout to move from).
+const MAIL_FOLDER = '6.mail-reply';
+const MAIL_LANES = {
+  ...NUMBERED_LANES,
+  parked: '7.parked',
+  waitingBlocked: '8.waiting-blocked',
+  waitingDate: '9.waiting-date',
+};
+const setMailLayout = (f) => setViewFolders(f, MAIL_LANES, [], { mailReplyFolder: MAIL_FOLDER });
+function setViewFolders(f, viewFolders, extra = [], settings = {}) {
   const path = 'coord.config.json';
   const config = JSON.parse(readFileSync(onDisk(f, path), 'utf8'));
-  f.put(path, JSON.stringify({ ...config, planStore: { ...config.planStore, viewFolders } }));
+  const planStore = { ...config.planStore, viewFolders, ...settings };
+  f.put(path, JSON.stringify({ ...config, planStore }));
   f.g('add', path, ...extra);
   f.g('commit', '-qm', 'configure the view folders');
   f.g('push', '-q', 'origin', 'master');
@@ -923,6 +934,220 @@ test('plan 8969: the numbered layout views both lanes in 6.waiting-operator/mail
       '10.archive',
     );
     assert.equal(existsSync(onDisk(f, `${PLANS_DIR}/6.${MAIL_REPLY}`)), false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+const MAIL_FOLDERS = [
+  '4.ready',
+  '4.ready/alpha',
+  '4.ready/mail-reply',
+  '6.waiting-operator',
+  '6.waiting-operator/mail-reply',
+  MAIL_FOLDER,
+  '10.archive',
+];
+const onlyIn = (f, name, folder) =>
+  assert.deepEqual(viewedAt(f, name, MAIL_FOLDERS), [folder], `${name} in ${folder}`);
+
+for (const mode of ['incremental', 'full']) {
+  test(`plan 9516: landed mail plans are viewed in 6.mail-reply/ only and every move follows (${mode})`, () => {
+    const f = mailFixture();
+    try {
+      const withEpic = P(405, 'Landed-epic');
+      addPlans(f, [[storePath('ready', withEpic), mailText(`epic: alpha\n${CLOSEOUT}`)]]);
+      setMailLayout(f);
+      refreshPlanView(f.dir);
+      for (const name of [LANDED, DRAFTED, withEpic]) onlyIn(f, name, MAIL_FOLDER);
+      onlyIn(f, UNLANDED, '4.ready');
+      onlyIn(f, PARKED, '6.waiting-operator');
+      assert.equal(refreshPlanView(f.dir).written, 0);
+      const step = (mutate, name, folder) => {
+        const r = planStoreWrite(f.dir, {
+          message: 'step',
+          tool: 'fixture',
+          ...(mode === 'full' ? { refresh: false } : {}),
+          mutate,
+        });
+        if (mode === 'full') refreshPlanView(f.dir);
+        else assert.equal(r.refresh.incremental, true);
+        onlyIn(f, name, folder);
+        assert.ok(storedPaths(f).every((path) => !/mail-reply|\/\d+\./.test(path)));
+        assert.equal(refreshPlanView(f.dir).written, 0, 'a full refresh agrees');
+      };
+      const inReady = storePath('ready', LANDED);
+      const inOperator = storePath('waiting-operator', LANDED);
+      const strip = (path) => (r) => ({ [path]: r.read(path).replace(CLOSEOUT, '') });
+      const move = (from, to) => (r) => ({ [from]: null, [to]: r.read(from) });
+      step(strip(storePath('waiting-operator', DRAFTED)), DRAFTED, '6.waiting-operator');
+      step(strip(storePath('ready', withEpic)), withEpic, '4.ready/alpha');
+      step(move(inReady, inOperator), LANDED, MAIL_FOLDER);
+      step(move(inOperator, inReady), LANDED, MAIL_FOLDER);
+      step(strip(inReady), LANDED, '4.ready');
+      assert.ok(existsSync(onDisk(f, `${PLANS_DIR}/${MAIL_FOLDER}`)), 'the emptied folder stays');
+      step(
+        (r) => ({ [inReady]: r.read(inReady).replace('stage:', `${CLOSEOUT}stage:`) }),
+        LANDED,
+        MAIL_FOLDER,
+      );
+      step(move(inReady, storePath('archive', LANDED)), LANDED, '10.archive');
+      assert.ok(existsSync(onDisk(f, `${PLANS_DIR}/${MAIL_FOLDER}`)), 'the emptied folder stays');
+    } finally {
+      f.cleanup();
+    }
+  });
+}
+
+test('plan 9516: a view in the old numbered layout moves over with no copy left behind', () => {
+  const f = mailFixture();
+  try {
+    const moved = [
+      ['parked', P(411, 'Frozen'), '11.parked', '7.parked'],
+      ['waiting-blocked', P(412, 'Blocked'), '7.waiting-blocked', '8.waiting-blocked'],
+      ['waiting-date', P(413, 'Dated'), '8.waiting-date', '9.waiting-date'],
+    ];
+    addPlans(
+      f,
+      moved.map(([lane, name]) => [storePath(lane, name), epicText('none')]),
+    );
+    setViewFolders(f, NUMBERED_LANES);
+    const { sha } = refreshPlanView(f.dir);
+    onlyIn(f, LANDED, '6.waiting-operator/mail-reply');
+    for (const [, name, was] of moved) assert.ok(viewedIn(f, was, name), was);
+    const pathsBefore = storedPaths(f);
+
+    setMailLayout(f);
+    const migrated = refreshPlanView(f.dir, { baseSha: sha, changedPaths: [] });
+    assert.equal(migrated.incremental, undefined, 'a changed layout redraws the whole view');
+    onlyIn(f, LANDED, MAIL_FOLDER);
+    onlyIn(f, DRAFTED, MAIL_FOLDER);
+    for (const [, name, was, now] of moved) {
+      assert.ok(viewedIn(f, now, name), now);
+      assert.equal(viewedIn(f, was, name), false, was);
+      assert.equal(existsSync(onDisk(f, `${PLANS_DIR}/${was}`)), false, was);
+    }
+    assert.equal(existsSync(onDisk(f, `${PLANS_DIR}/6.waiting-operator/mail-reply`)), false);
+    assert.equal(refreshPlanView(f.dir).written, 0);
+    assert.deepEqual(storedPaths(f), pathsBefore);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('plan 9516: a change of the mail reply name alone forces a full refresh', () => {
+  const f = mailFixture();
+  try {
+    setViewFolders(f, MAIL_LANES);
+    const { sha } = refreshPlanView(f.dir);
+    onlyIn(f, LANDED, '6.waiting-operator/mail-reply');
+    setMailLayout(f);
+    const moved = refreshPlanView(f.dir, { baseSha: sha, changedPaths: [] });
+    assert.equal(moved.incremental, undefined);
+    onlyIn(f, LANDED, MAIL_FOLDER);
+  } finally {
+    f.cleanup();
+  }
+});
+
+for (const kind of ['local', 'staged']) {
+  test(`plan 9516: a ${kind} edit in 6.mail-reply/ stops the refresh before anything is written`, () => {
+    const f = mailFixture();
+    try {
+      setMailLayout(f);
+      refreshPlanView(f.dir);
+      const flat = storePath('ready', LANDED);
+      const viewed = onDisk(f, storePath(MAIL_FOLDER, LANDED));
+      writeFileSync(viewed, 'Local edit\n');
+      if (kind === 'staged') f.g('add', '-f', viewed);
+      planStoreWrite(f.dir, {
+        message: 'no phase',
+        tool: 'fixture',
+        refresh: false,
+        mutate: (r) => ({ [flat]: r.read(flat).replace(CLOSEOUT, '') }),
+      });
+      assert.throws(
+        () => refreshPlanView(f.dir),
+        (e) => e.code === 'view-conflict' && e.message.includes(`${MAIL_FOLDER}/${LANDED}`),
+      );
+      assert.equal(readFileSync(viewed, 'utf8'), 'Local edit\n');
+      assert.equal(viewedIn(f, '4.ready', LANDED), false, 'nothing is written');
+    } finally {
+      f.cleanup();
+    }
+  });
+}
+
+test('plan 9516: a staged stray file in 6.mail-reply/ stops the refresh', () => {
+  const f = mailFixture();
+  try {
+    setMailLayout(f);
+    refreshPlanView(f.dir);
+    const stray = storePath(MAIL_FOLDER, '9999-Coord-stray.md');
+    f.put(stray, 'stray\n');
+    f.g('add', '-f', stray);
+    assert.throws(
+      () => refreshPlanView(f.dir),
+      (e) => e.code === 'view-conflict' && e.conflicts.includes(stray),
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
+for (const [name, viewFolders] of [
+  ['a/b', MAIL_LANES],
+  ['..', MAIL_LANES],
+  ['x.', MAIL_LANES],
+  ['', MAIL_LANES],
+  [6, MAIL_LANES],
+  [null, MAIL_LANES],
+  ['4.ready', MAIL_LANES],
+  ['ready', MAIL_LANES],
+  ['1.epics', MAIL_LANES],
+  // A tracked folder is refused without any numbered lane too.
+  ['1.epics', undefined],
+]) {
+  test(`plan 9516: view-config refuses mailReplyFolder=${JSON.stringify(name)}${viewFolders ? '' : ' without viewFolders'}`, () => {
+    const f = fixture({ [`${PLANS_DIR}/1.epics/alpha.md`]: '# Epic\n' });
+    try {
+      imported(f);
+      setViewFolders(f, viewFolders, [], { mailReplyFolder: name });
+      assert.throws(
+        () => refreshPlanView(f.dir),
+        (err) => err.code === 'view-config' && err.message.includes('mailReplyFolder'),
+      );
+      assert.equal(existsSync(onDisk(f, '.git/plan-view.json')), false);
+    } finally {
+      f.cleanup();
+    }
+  });
+}
+
+test('plan 9516: a file in 6.mail-reply/ is fenced on publish and named by the drift check', () => {
+  const f = fixture();
+  const path = storePath(MAIL_FOLDER, '9999-Coord-x.md');
+  try {
+    imported(f);
+    setViewFolders(f, MAIL_LANES, [], {
+      mailReplyFolder: MAIL_FOLDER,
+      authority: 'coord/plans',
+    });
+    const fence = frozenProjectionFilter({
+      exists: () => false,
+      read: (p) => (p === 'coord.config.json' ? readFileSync(onDisk(f, p), 'utf8') : null),
+    });
+    assert.equal(fence(path), true);
+    assert.equal(fence(storePath('1.epics', 'alpha.md')), false);
+    readPlanSnapshot(f.dir);
+    f.put(path, '# Stray projection\n');
+    f.g('add', '-f', path);
+    f.g('commit', '-qm', 'track a mail reply projection');
+    f.g('push', '-q', 'origin', 'master');
+    assert.throws(
+      () => readPlanSnapshot(f.dir),
+      (err) => err.code === 'legacy-authority-drift' && err.changedPaths.includes(path),
+    );
   } finally {
     f.cleanup();
   }

@@ -58,6 +58,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { git, errSummary, lsRemoteTimed, parseFlags } from './coord-git.mjs';
 import { coordinationSessionId } from './coord-session-id.mjs';
+import { OFFLINE } from './child-env.mjs';
 
 // Every network call in this module is capped. It runs on a gate-blocked drain's critical path and
 // inside the oracle's per-firing selection, so a hung origin has to degrade to "no status" rather
@@ -69,6 +70,12 @@ export const DRAIN_STATUS_BRANCH_PREFIX = 'claude/status/';
 // The ONE ls-remote pattern for the namespace, so `queue-drain.mjs` and any future consumer add it
 // to their existing single ls-remote call rather than each spelling the glob themselves.
 export const DRAIN_STATUS_REF_GLOB = `refs/heads/${DRAIN_STATUS_BRANCH_PREFIX}*`;
+// The ONE fetch refspec for the namespace, shared by `readDrainStatuses` and the board's combined
+// fetch (plan 9479, board-view.mjs § boardSourceRefspecs). `+` forces the local tracking refs to
+// match origin. Heartbeats are always fast-forwards, so this should never bite — but a namespace
+// that CAN go non-ff (a slug reused after a clear, say) would otherwise fail the whole fetch and
+// blind the read for every plan.
+export const DRAIN_STATUS_FETCH_REFSPEC = `+${DRAIN_STATUS_REF_GLOB}:refs/remotes/origin/${DRAIN_STATUS_BRANCH_PREFIX}*`;
 
 // Same id grammar the execution-branch regexes use (queue-drain.mjs ORIGIN_EXECUTED_BRANCH_RXS):
 // a 3+ digit plan id, terminated by end-of-string or a `-` followed by a letter, so a slug like
@@ -291,27 +298,43 @@ export function clearDrainStatus(mainDir, slug, { _git = git, log = console.erro
 
 // ── Read ────────────────────────────────────────────────────────────────────
 
+// Is every head's commit in the local store? Asked offline: in a partial clone git would otherwise
+// download a commit it is asked about and lacks. Any doubt is "no".
+function commitsHeldLocally(mainDir, heads, _git) {
+  try {
+    const out = _git(mainDir, ['cat-file', '--batch-check=%(objecttype)'], {
+      env: OFFLINE,
+      input: heads.map((h) => `${h.sha}\n`).join(''),
+    });
+    const types = String(out).trim().split('\n');
+    return types.length === heads.length && types.every((type) => type === 'commit');
+  } catch {
+    return false;
+  }
+}
+
 // Bring the whole namespace local in ONE fetch, then read every tip's payload from local objects.
 // Per-slug fetching would put a network round trip on each candidate; the namespace is normally
 // empty and never large, and each commit is a one-file delta against a master commit the client
 // already has.
-export function readDrainStatuses(mainDir, heads, { _git = git, log = console.error } = {}) {
+//
+// `prefetched` (plan 9479): the caller's own fetch has just carried this namespace, so the fetch
+// here is skipped when every listed commit is held locally. One that is not (published between that
+// fetch and the listing) brings the ordinary fetch back.
+export function readDrainStatuses(
+  mainDir,
+  heads,
+  { _git = git, log = console.error, prefetched = false } = {},
+) {
   const byPlanId = new Map();
   if (!heads || heads.length === 0) return byPlanId;
   try {
-    _git(
-      mainDir,
-      [
-        'fetch',
-        '--quiet',
-        'origin',
-        // `+` forces the local tracking refs to match origin. Heartbeats are always fast-forwards,
-        // so this should never bite — but a namespace that CAN go non-ff (a slug reused after a
-        // clear, say) would otherwise fail the whole fetch and blind the read for every plan.
-        `+${DRAIN_STATUS_REF_GLOB}:refs/remotes/origin/${DRAIN_STATUS_BRANCH_PREFIX}*`,
-      ],
-      { env: { HUSKY: '0' }, timeout: REMOTE_TIMEOUT_MS },
-    );
+    if (!prefetched || !commitsHeldLocally(mainDir, heads, _git)) {
+      _git(mainDir, ['fetch', '--quiet', 'origin', DRAIN_STATUS_FETCH_REFSPEC], {
+        env: { HUSKY: '0' },
+        timeout: REMOTE_TIMEOUT_MS,
+      });
+    }
   } catch (e) {
     // Fail OPEN, loudly: an unreadable status namespace must degrade to the pre-3619 behaviour
     // (no status ⇒ the ordinary dead-seed age test), never to a silent suspension of that clock.

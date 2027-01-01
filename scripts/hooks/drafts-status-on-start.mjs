@@ -1,13 +1,22 @@
 #!/usr/bin/env node
 // Local interactive sessions share one daily reminder per draft across worktrees.
+//
+// Which drafts are due comes from the plan store's index (plan 9531): two git calls. The plan store
+// itself, and the text of a draft, are loaded only for a draft nobody has been shown today.
 import { readFileSync, openSync, closeSync, unlinkSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicWriteJsonSync } from '../coord/atomic-write.mjs';
+import { loadCoordConfig } from '../coord/coord-config.mjs';
+import { PLANS_REF } from '../coord/coord-refs.mjs';
 import { resolveCommonDirPath } from '../coord/lock-path.mjs';
+import { plansRootOf, readObjects, unchangedSince } from '../coord/plan-record-index.mjs';
 import { isCloudSession } from '../coord/session-env.mjs';
 import { isHeadlessInvocation } from './lib/loader-common.mjs';
-import { listDrafts, formatDraft } from '../coord/drafts-status.mjs';
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const STALE_MS = 48 * 60 * 60 * 1000;
+const REF = PLANS_REF.replace('refs/heads/', 'refs/remotes/origin/');
 
 function due(rows, file, date) {
   let lock = file + '.' + date + '.lock';
@@ -47,18 +56,37 @@ function due(rows, file, date) {
   }
 }
 
+// One due draft as the operator is shown it. A draft whose text cannot be read is still named.
+function describe(row, text, status) {
+  const age = 'over 2 days ago';
+  try {
+    return status.formatDraft({ ...status.draftOf(JSON.parse(text)), age });
+  } catch {
+    return (
+      `${row.basename} (last changed ${age})\n` +
+      '  Its text could not be read. Run node scripts/coord/drafts-status.mjs.'
+    );
+  }
+}
+
 export async function onStart({
   dir = process.cwd(),
   env = process.env,
   now = Date.now(),
   out = console.log,
   file,
-  read,
-  log,
+  git,
 } = {}) {
   if (isCloudSession(env) || isHeadlessInvocation(env)) return 0;
   try {
-    const rows = await listDrafts(dir, { fetch: false, staleOnly: true, now, read, log });
+    const source = JSON.parse(readFileSync(join(REPO_ROOT, 'coord.config.json'), 'utf8'));
+    const rows = unchangedSince(dir, {
+      ref: REF,
+      folder: loadCoordConfig(REPO_ROOT).lanes.drafts,
+      plansRoot: plansRootOf(source),
+      before: now - STALE_MS,
+      git,
+    }).map((row) => ({ ...row, id: row.id ?? row.key }));
     if (!rows.length) return 0;
     let fresh = rows;
     try {
@@ -67,13 +95,22 @@ export async function onStart({
     } catch {
       /* Unavailable shared state must not hide a draft. */
     }
-    if (fresh.length)
-      out(
-        [
-          'In your first reply, show the operator these drafts and their open choices. Never decide or move one on your own.',
-          ...fresh.map(formatDraft),
-        ].join('\n'),
-      );
+    if (!fresh.length) return 0;
+    let texts = [];
+    let status = null;
+    try {
+      const names = fresh.map((row) => `${REF}:records/${row.key}.json`);
+      texts = readObjects(dir, names, { git });
+      status = await import('../coord/drafts-status.mjs');
+    } catch {
+      /* The drafts are named without their text. */
+    }
+    out(
+      [
+        'In your first reply, show the operator these drafts and their open choices. Never decide or move one on your own.',
+        ...fresh.map((row, i) => describe(row, texts[i], status)),
+      ].join('\n'),
+    );
   } catch {
     /* Missing or unreadable local plan history never blocks a session. */
   }

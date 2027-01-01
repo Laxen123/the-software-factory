@@ -23,13 +23,17 @@ import {
   mutateBoardMetadata,
   validationPlanIo,
   forgetBoardSources,
+  boardSourceRefspecs,
+  boardSourcesFromListing,
+  listedBoardTips,
 } from './board-view.mjs';
+import { DRAIN_STATUS_FETCH_REFSPEC } from './drain-status.mjs';
 import { planEntries } from './plan-reader-io.mjs';
 import { isShippedArchiveContent } from './blocked-by-lib.mjs';
 import { assertBoardInvariants } from './board-write-gate.mjs';
 import { annotateBatch } from './batches-view.mjs';
 import { buildClaimMessage, buildClaimEventMessage, parseClaimMessage } from './claim-plan-lib.mjs';
-import { claimRef } from './coord-refs.mjs';
+import { claimRef, CLAIM_GLOB } from './coord-refs.mjs';
 import { initialQueueDoc, enqueueEntry, renderQueue } from './landing-queue-lib.mjs';
 import { publishToRef, git as gitRun } from './coord-git.mjs';
 import { QUEUE_REF, QUEUE_DOC_NAME } from './landing-queue-ref.mjs';
@@ -1104,3 +1108,144 @@ for (const [label, reference] of [
     }
   });
 }
+
+// ── plan 9479: the process that draws the ready board reads the refs the checker fetched ──
+
+const listedNow = (f) =>
+  listedBoardTips(f.g('ls-remote', 'origin', CLAIM_GLOB, QUEUE_REF, 'refs/heads/master'));
+const withoutNetwork = (dir, args, opts) => {
+  if (['fetch', 'ls-remote'].includes(args[0])) assert.fail(`network: git ${args.join(' ')}`);
+  return gitRun(dir, args, opts);
+};
+// What the checker's combined fetch leaves behind.
+const prefetch = (f) =>
+  f.g('fetch', '-q', '--prune', 'origin', ...boardSourceRefspecs({ statuses: true }));
+
+test('boardSourceRefspecs (plan 9479): the statuses ride only when asked for', () => {
+  assert.equal(boardSourceRefspecs().length, 2);
+  assert.ok(!boardSourceRefspecs().includes(DRAIN_STATUS_FETCH_REFSPEC));
+  assert.deepEqual(boardSourceRefspecs({ statuses: true }), [
+    ...boardSourceRefspecs(),
+    DRAIN_STATUS_FETCH_REFSPEC,
+  ]);
+});
+
+test('boardSourcesFromListing (plan 9479): refs that hold the listed tips give the same board with no network', () => {
+  const f = fixture();
+  try {
+    f.claim('001');
+    f.state('001', 'PAUSED'); // an event: the tip is not the claim's own commit
+    f.claim('002', { released: true });
+    f.claim('005');
+    f.queue(initialQueueDoc());
+    prefetch(f);
+    const listed = listedNow(f);
+    assert.deepEqual(Object.keys(listed.claims).sort(), ['1', '2', '5'], 'parsed ids');
+    assert.match(listed.queue, /^[0-9a-f]{40}$/);
+    const holder = boardSourcesFromListing(f.dir, listed, { _git: withoutNetwork });
+    assert.equal(holder.claims.get('001').tip, listed.claims['1']);
+    assert.notEqual(holder.claims.get('001').sha, listed.claims['1'], 'sha names the claim');
+    assert.equal(holder.claims.get('002').released, true, 'a release is a listed tip too');
+    const snapshot = readPlanSnapshot(f.dir);
+    const view = readBoardView(f.dir, { snapshot, boardSources: holder, _git: withoutNetwork });
+    assert.equal(view.content, readBoardView(f.dir, { snapshot }).content);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('boardSourcesFromListing (plan 9479): a claim event, a release or a claim taken after the fetch sends the claims, and only them, back to a fresh read', () => {
+  const f = fixture();
+  try {
+    f.claim('001');
+    f.queue(initialQueueDoc());
+    for (const [change, status] of [
+      [() => f.state('001', 'PAUSED'), /001-Test-One \| pending \| ⏸ PAUSED/],
+      [() => f.claim('001', { released: true }), /001-Test-One \| pending \| ⚠ UNCLAIMED/],
+      [() => f.claim('002'), /002-Test-One \| pending \| 🔄 ACTIVE/],
+    ]) {
+      prefetch(f);
+      const unchanged = boardSourcesFromListing(f.dir, listedNow(f), { _git: withoutNetwork });
+      assert.ok(unchanged.claims, 'the control');
+      change();
+      const holder = boardSourcesFromListing(f.dir, listedNow(f), { _git: withoutNetwork });
+      assert.equal(holder.claims, undefined);
+      assert.ok(holder.queue, 'the queue did not move');
+      const fetched = [];
+      const view = readBoardView(f.dir, {
+        snapshot: readPlanSnapshot(f.dir),
+        boardSources: holder,
+        _git: (dir, args, opts) => {
+          if (args[0] === 'fetch') fetched.push(args.at(-1));
+          return gitRun(dir, args, opts);
+        },
+      });
+      assert.equal(fetched.length, 1);
+      assert.match(fetched[0], /claim-snapshot/);
+      assert.match(view.content, status);
+      assert.ok(holder.claims, 'the fresh read is handed on');
+    }
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('boardSourcesFromListing (plan 9479): a claim origin no longer lists, or a claim record nobody can read, is not reused', () => {
+  const f = fixture();
+  try {
+    f.claim('001');
+    f.claim('005');
+    f.queue(initialQueueDoc());
+    prefetch(f);
+    const listed = listedNow(f);
+    assert.ok(boardSourcesFromListing(f.dir, listed).claims, 'the control');
+    const { 5: _gone, ...fewer } = listed.claims;
+    assert.equal(boardSourcesFromListing(f.dir, { ...listed, claims: fewer }).claims, undefined);
+    const bad = f.g('commit-tree', f.g('mktree').trim(), '-m', 'not a claim').trim();
+    f.g('update-ref', 'refs/remotes/claim-snapshot/005', bad);
+    const claims = { ...listed.claims, 5: bad };
+    assert.equal(boardSourcesFromListing(f.dir, { claims, queue: null }).claims, undefined);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('boardSourcesFromListing (plan 9479): a moved, absent or malformed queue keeps its ordinary read and its fault', () => {
+  const f = fixture();
+  try {
+    f.claim('001');
+
+    assert.equal(listedNow(f).queue, null, 'no queue yet');
+    f.g('fetch', '-q', 'origin', '+refs/heads/coord/claims/*:refs/remotes/claim-snapshot/*');
+    const absent = boardSourcesFromListing(f.dir, listedNow(f));
+    assert.ok(absent.claims);
+    assert.equal(absent.queue, undefined);
+
+    f.queue(initialQueueDoc());
+    prefetch(f);
+    const before = f.g('rev-parse', 'refs/remotes/origin/coord/landing-queue').trim();
+    f.queue(renderQueue(initialQueueDoc(), [], ['moved']));
+    const listed = listedNow(f);
+    f.g('update-ref', 'refs/remotes/origin/coord/landing-queue', before);
+    assert.notEqual(listed.queue, before);
+    assert.equal(boardSourcesFromListing(f.dir, listed).queue, undefined, 'the queue moved');
+
+    f.queue('no table here');
+    prefetch(f);
+    const holder = boardSourcesFromListing(f.dir, listedNow(f));
+    assert.ok(holder.claims);
+    assert.equal(holder.queue, undefined, 'a queue that does not parse is a fault, not a source');
+    assert.throws(
+      () => readBoardView(f.dir, { snapshot: readPlanSnapshot(f.dir), boardSources: holder }),
+      { code: 'BOARD_AUTHORITY_UNAVAILABLE' },
+    );
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('boardSourcesFromListing (plan 9479): no listing leaves both sources to their readers and asks git nothing', () => {
+  const _git = () => assert.fail('no git');
+  for (const listed of [null, undefined, {}])
+    assert.deepEqual(boardSourcesFromListing('/repo', listed, { _git }), {});
+});

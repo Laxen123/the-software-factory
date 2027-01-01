@@ -40,7 +40,7 @@ test('draft list fetches for the board and reports every age, including recent c
   assert.match(formatDraft(rows[1]), /101.*1 hour ago/);
 });
 
-test('a subfolder sees the same draft ages and only reminds at 48 hours', async () => {
+test('a subfolder sees the same draft ages', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'draft-history-'));
   const nested = join(dir, 'scripts', 'coord');
   mkdirSync(nested, { recursive: true });
@@ -72,11 +72,6 @@ test('a subfolder sees the same draft ages and only reminds at 48 hours', async 
     read: () => ({ sha: 'HEAD', listPlans: () => [row('100'), row('101')] }),
   };
   for (const cwd of [dir, nested]) {
-    const due = await listDrafts(cwd, { ...opts, staleOnly: true });
-    assert.deepEqual(
-      due.map(({ id, age }) => [id, age]),
-      [['100', '48 hours ago']],
-    );
     const all = await listDrafts(cwd, opts);
     assert.deepEqual(
       all.map(({ age }) => age),
@@ -85,7 +80,7 @@ test('a subfolder sees the same draft ages and only reminds at 48 hours', async 
   }
 });
 
-test('no history scan without drafts, unknown ages never guess at a reminder', async () => {
+test('no history scan without drafts, and an unknown age is said to be unknown', async () => {
   let scans = 0;
   const log = () => {
     scans++;
@@ -95,5 +90,4 @@ test('no history scan without drafts, unknown ages never guess at a reminder', a
   assert.equal(scans, 0);
   const rows = await listDrafts('.', { read, log, now });
   assert.match(formatDraft(rows[0]), /age unknown/);
-  await assert.rejects(listDrafts('.', { read, log, now, staleOnly: true }), /timeout/);
 });

@@ -258,6 +258,7 @@ test(
       assert.equal((await runner(plan, {})).spendUsd, 1);
       const seen = JSON.parse(_readFileSync(join(dir, 'seen.json'), 'utf8'));
       assert.equal(seen.env.ANTHROPIC_API_KEY, 'test-key');
+      assert.equal(seen.env.VETAPP_DRAIN_WORKER, '1', 'it starts no small job on a paid key');
       assert.doesNotMatch(JSON.stringify(seen), /ambient-key|run-token/);
       assert.ok(!seen.args.join(' ').includes('test-key'));
     } finally {

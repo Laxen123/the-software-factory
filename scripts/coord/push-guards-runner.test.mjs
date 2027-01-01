@@ -297,6 +297,69 @@ test('worktree pushes run paired tests once and never refuse on a red; master ru
   assert.equal(readFileSync(join(f.root, 'test-runs'), 'utf8'), 'once\n');
 });
 
+// Plan 9532: a finding printed far up in a long push was passed over, so the push ends by naming it.
+const lastLine = (r) => r.stdout.trimEnd().split('\n').at(-1);
+const found = /print checks? found something/;
+
+test('plan 9532: the last line of a push names every print check that found something', (t) => {
+  const f = fixture(t);
+  const print = { mode: 'print' };
+  f.config([
+    f.row('lint-a', 1, print),
+    f.row('lint-ok', 0, print),
+    f.row('guard'),
+    f.row('lint-b', 2, print),
+  ]);
+  let r = f.run();
+  assert.equal(r.status, 0, r.text);
+  assert.match(lastLine(r), /2 print checks found something: lint-a, lint-b\./);
+  assert.equal(r.text.match(/reported a problem \(print-only/g).length, 2);
+  f.config([f.row('lint-a', 1, print)]);
+  r = f.run(f.refs('master'));
+  assert.equal(r.status, 0, r.text);
+  assert.match(lastLine(r), /1 print check found something: lint-a\./);
+});
+
+test('plan 9532: the line comes after the push tests', (t) => {
+  const f = fixture(t);
+  f.setTip(f.commit('app/example.mjs'));
+  f.write('app/example.test.mjs', "import { test } from 'node:test'; test('ok', () => {});");
+  f.config([f.row('lint-a', 1, { mode: 'print' })], {
+    pushTests: {
+      wallSeconds: 0,
+      suites: [
+        {
+          name: 'fixture',
+          family: 'node-test',
+          roots: ['app/'],
+          testPattern: '\\.test\\.mjs$',
+          run: [process.execPath, '--test', '{files}'],
+        },
+      ],
+    },
+  });
+  const r = f.run();
+  assert.equal(r.status, 0, r.text);
+  assert.match(r.text, /push tests: /);
+  assert.match(lastLine(r), found);
+});
+
+test('plan 9532: no such line on a clean push, a check that could not start, or a refused push', (t) => {
+  const f = fixture(t);
+  f.config([f.row('lint-ok', 0, { mode: 'print' }), f.row('guard')]);
+  let r = f.run();
+  assert.equal(r.status, 0, r.text);
+  assert.doesNotMatch(r.text, found);
+  f.config([f.row('gone', 0, { mode: 'print', argv: ['no-such-program-9532'] })]);
+  r = f.run();
+  assert.equal(r.status, 0, r.text);
+  assert.doesNotMatch(r.text, found);
+  f.config([f.row('lint-a', 1, { mode: 'print' }), f.row('guard', 1)]);
+  r = f.run();
+  assert.equal(r.status, 1, r.text);
+  assert.doesNotMatch(r.text, found);
+});
+
 test('failed pushed-range computation uses the shared merge-base fallback for guards and selects no tests', (t) => {
   const f = fixture(t);
   f.config([

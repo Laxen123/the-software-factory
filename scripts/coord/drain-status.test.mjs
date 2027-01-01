@@ -19,6 +19,7 @@ import { makeNoRepoRoot } from '../test-helpers/no-repo-root.mjs';
 import { DRAIN_STATUS_PATH_RX } from './compute-push-diff.mjs';
 import {
   DRAIN_STATUS_REF_GLOB,
+  DRAIN_STATUS_FETCH_REFSPEC,
   main,
   buildStatusPayload,
   clearDrainStatus,
@@ -545,4 +546,78 @@ test('review 13e031 accepts zero and positive held commits before checking write
   for (const value of ['0', '4']) {
     assert.throws(() => main(['write', '--held-commits', value]), /write needs a <slug>/);
   }
+});
+
+// ── plan 9479: the board's combined fetch already carried the namespace ──────
+
+const twoHeads = parseStatusHeads(
+  [
+    `${SHA_COMMIT}\trefs/heads/claude/status/${SLUG}`,
+    `${SHA_PREV}\trefs/heads/claude/status/3600-Coord-other`,
+  ].join('\n'),
+);
+// `held` answers the local check; `calls` keeps every command with its options.
+function prefetchedGit(held) {
+  const calls = [];
+  const _git = (_dir, args, opts) => {
+    calls.push({ args, opts });
+    if (args[0] === 'cat-file') return held();
+    if (args[0] === 'fetch') return '';
+    return JSON.stringify(buildStatusPayload({ slug: SLUG, nowMs: 1_700_000_000_000 }));
+  };
+  return { calls, _git, commands: () => calls.map((c) => c.args[0]) };
+}
+
+test('readDrainStatuses (plan 9479): prefetched and every listed commit held locally means no fetch', () => {
+  const g = prefetchedGit(() => 'commit\ncommit\n');
+  const statuses = readDrainStatuses('/repo', twoHeads, { ...g, prefetched: true });
+  assert.deepEqual(g.commands(), ['cat-file', 'show', 'show']);
+  assert.ok(statuses.has('3595'));
+  const [check] = g.calls;
+  assert.equal(check.opts.input, `${SHA_COMMIT}\n${SHA_PREV}\n`, 'the listed commits, on stdin');
+  assert.equal(check.opts.env.GIT_NO_LAZY_FETCH, '1', 'the check itself downloads nothing');
+  assert.equal(check.opts.env.GIT_ALLOW_PROTOCOL, '');
+});
+
+for (const [label, held] of [
+  ['one listed commit is missing', () => `commit\n${SHA_PREV} missing\n`],
+  ['an answer is short', () => 'commit\n'],
+  ['a listed id is no commit', () => 'commit\nblob\n'],
+  [
+    'the check fails',
+    () => {
+      throw new Error('cat-file died');
+    },
+  ],
+]) {
+  test(`readDrainStatuses (plan 9479): prefetched, but ${label}: the ordinary fetch runs`, () => {
+    const g = prefetchedGit(held);
+    const statuses = readDrainStatuses('/repo', twoHeads, { ...g, prefetched: true });
+    assert.deepEqual(g.commands(), ['cat-file', 'fetch', 'show', 'show']);
+    assert.deepEqual(g.calls[1].args, ['fetch', '--quiet', 'origin', DRAIN_STATUS_FETCH_REFSPEC]);
+    assert.ok(statuses.has('3595'));
+  });
+}
+
+test('readDrainStatuses (plan 9479): not prefetched keeps the plain fetch and asks nothing first', () => {
+  const g = prefetchedGit(() => assert.fail('no local check'));
+  readDrainStatuses('/repo', twoHeads, g);
+  assert.deepEqual(g.commands(), ['fetch', 'show', 'show']);
+  assert.deepEqual(g.calls[0].opts, { env: { HUSKY: '0' }, timeout: 5000 });
+});
+
+test('readDrainStatuses (plan 9479): an unreadable payload on the prefetched path still warns and loses only itself', () => {
+  const logged = [];
+  const statuses = readDrainStatuses('/repo', twoHeads, {
+    prefetched: true,
+    log: (m) => logged.push(m),
+    _git: (_dir, args) => {
+      if (args[0] === 'cat-file') return 'commit\ncommit\n';
+      if (args[1].includes('3600')) throw new Error('object missing');
+      return JSON.stringify(buildStatusPayload({ slug: SLUG, nowMs: 1_700_000_000_000 }));
+    },
+  });
+  assert.deepEqual([...statuses.keys()], ['3595']);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /unreadable status for 3600-Coord-other/);
 });

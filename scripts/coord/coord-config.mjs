@@ -76,6 +76,11 @@ export const DEFAULT_OPERATOR_LANE_JUDGE = Object.freeze({
   rules: Object.freeze([]),
 });
 
+// paidAiKey — the operator's line for a paid AI key (operator, 2027-01-01, plan 9583): a job that costs
+// at most `askAboveUsd` in all needs no question, except on the `websiteKeys` the live sites run on.
+// Read by paid-ai-key.mjs. The default is no such line, so every use of a key needs a recorded yes.
+const DEFAULT_PAID_AI_KEY = Object.freeze({ askAboveUsd: 0, websiteKeys: Object.freeze([]) });
+
 // mutationBanner.label — the plan-body banner text (🟥/🟩 **<label>:**) build-index-lib.mjs's
 // SEED_BANNER_ANCHOR_RX anchors on, and every other banner reader looks for. mutationBanner.flag
 // (plan 3961 T3.1a) — the done-worktree carry-forward minter's `next-plan-id.mjs claim` CLI flag
@@ -525,6 +530,7 @@ export const DEFAULTS = {
   // plan 8627: a move into an operator lane needs the filled `Why this waits for you` section.
   requireWhySection: false,
   operatorLaneJudge: DEFAULT_OPERATOR_LANE_JUDGE,
+  paidAiKey: DEFAULT_PAID_AI_KEY,
   // plan 6902: null = no field-aware shard merge (see normalizeSeedShardFields).
   seedShardFields: null,
   mutationBanner: DEFAULT_MUTATION_BANNER,
@@ -905,6 +911,20 @@ function normalizeOperatorLaneJudge(value) {
       ? Object.freeze(v.rules.map((r) => r.trim()))
       : DEFAULT_OPERATOR_LANE_JUDGE.rules;
   return Object.freeze({ mode, model, timeoutMs, loginFolder, rules });
+}
+
+// A money safeguard: anything malformed in it gives the whole default, which closes the small-job route.
+function normalizePaidAiKey(value) {
+  const { askAboveUsd, websiteKeys } = value ?? {};
+  const whole =
+    typeof askAboveUsd === 'number' &&
+    Number.isFinite(askAboveUsd) &&
+    askAboveUsd > 0 &&
+    Array.isArray(websiteKeys) &&
+    websiteKeys.every((name) => typeof name === 'string' && /^[A-Z][A-Z0-9_]*$/.test(name));
+  return whole
+    ? Object.freeze({ askAboveUsd, websiteKeys: Object.freeze([...websiteKeys]) })
+    : DEFAULT_PAID_AI_KEY;
 }
 
 // plan 6902: seedShardFields — the ONE table both the land's field-by-field merge of a record
@@ -1635,6 +1655,7 @@ export function normalizeConfig(raw) {
   const scopeMaxKeys = normalizeScopeMaxKeys(merged.scopeMaxKeys);
   const operatorSpendCeilingUsd = normalizeOperatorSpendCeilingUsd(merged.operatorSpendCeilingUsd);
   const operatorLaneJudge = normalizeOperatorLaneJudge(merged.operatorLaneJudge);
+  const paidAiKey = normalizePaidAiKey(merged.paidAiKey);
   const mutationBanner = normalizeMutationBanner(merged.mutationBanner);
   const lanes = normalizeLanes(merged.lanes);
   const land = normalizeLand(merged.land);
@@ -1711,6 +1732,7 @@ export function normalizeConfig(raw) {
     requireEpicKey: merged.requireEpicKey === true,
     requireWhySection: merged.requireWhySection === true,
     operatorLaneJudge,
+    paidAiKey,
     seedShardFields: normalizeSeedShardFields(merged.seedShardFields),
     mutationBanner,
     lanes,

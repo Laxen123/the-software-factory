@@ -5,14 +5,29 @@
 // classification rules that were hand-patched three times in production are now pinned here.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cleanGitEnv } from '../test-helpers/clean-git-env.mjs';
+import { makeIsolatedRepo, seedPlanStore } from '../test-helpers/isolated-plan-repo.mjs';
 import { dispWidth } from './box-table.mjs';
 import { scrubGitRepoSelectors } from './child-env.mjs';
 import { readPlanStamps } from './read-plan-stamps.mjs';
+import { publishToRef } from './coord-git.mjs';
+import { buildClaimMessage } from './claim-plan-lib.mjs';
+import { writeDrainStatus } from './drain-status.mjs';
+import { initialQueueDoc } from './landing-queue-lib.mjs';
+import { QUEUE_DOC_NAME, QUEUE_REF } from './landing-queue-ref.mjs';
+import { planIoOf, readPlanSnapshot, updatePlanStoreManifest } from './plan-store-ref.mjs'; // front-door-ok: plan 5518 prescribes flipping the retired-view manifest in fixtures.
 import {
   idOf,
   titleOf,
@@ -1311,7 +1326,7 @@ test('7062: loadBoardInputs reads epic keys in the stamp walk', () => {
       prefetch: () => {},
     }),
   });
-  assert.deepEqual(Object.keys(inputs), ['stamps', 'snapshot', 'epics']);
+  assert.deepEqual(Object.keys(inputs), ['stamps', 'snapshot', 'epics', 'claims']);
   assert.deepEqual(reads.sort(), [...bodies.keys()].sort());
   assert.deepEqual(inputs.epics, {
     7001: { epic: 'a-epic', epicStep: 2 },
@@ -2436,4 +2451,270 @@ test('plan 8131: board and drain agree on the mail-closeout group', async () => 
   assert.match(text, /Mail-request close-out \(delivered, continued locally, not buildable\)/);
   assert.match(text, /mail-closeout \(4305\) — mail-closeout: delivered mail-request plan/);
   assert.match(text, /1 more continue locally as mail-request close-outs \(not buildable\)/);
+});
+
+// ── plan 9479: one fetch, one listing ─────────────────────────────────────────────────────────
+
+test('plan 9479: the listed tips travel from the checker to the inputs, and the claims read there to readClaims', async () => {
+  const boardTips = { claims: { 2468: 'a'.repeat(40) }, queue: 'b'.repeat(40) };
+  const gathered = await gatherOracleRuns({
+    runOracle: async () => ({ full: {}, browser: {}, boardTips }),
+  });
+  assert.deepEqual(gathered.boardTips, boardTips);
+  assert.equal(
+    'boardTips' in (await gatherOracleRuns({ runOracle: async () => ({ full: {}, browser: {} }) })),
+    false,
+  );
+  const claims = new Map([
+    ['2468', { released: false }],
+    ['2469', { released: true }],
+  ]);
+  const seen = {};
+  const snapshot = { manifest: { phase2Complete: true } };
+  const code = await main({
+    gather: async () => gathered,
+    findMain: () => tmpdir(),
+    loadInputs: (opts) => {
+      seen.boardTips = opts.boardTips;
+      return { stamps: {}, snapshot, epics: {}, claims };
+    },
+    getClaims: (opts) => {
+      seen.claims = opts.claims;
+      return new Set();
+    },
+    print: () => {},
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(seen, { boardTips, claims });
+  const heldClaims = () => assert.fail('the claims were read already');
+  assert.deepEqual([...readClaims({ snapshot, claims, heldClaims })], ['2468'], 'released is free');
+});
+
+test('plan 9479: loadBoardInputs hands one holder to the plan reader and returns the claims it ends up with', () => {
+  const io = { exists: () => true, list: () => [], read: () => null, prefetch: () => {} };
+  const load = ({ phase2Complete = true, sourcesOf, ioOf }) =>
+    loadBoardInputs({
+      repoRoot: 'C:/fake',
+      boardTips: 'tips',
+      readSnapshot: () => ({ manifest: { phase2Complete } }),
+      sourcesOf,
+      ioOf,
+    });
+  const ready = new Map([['1', {}]]);
+  let asked = null;
+  const reused = load({
+    sourcesOf: (...args) => {
+      asked = args;
+      return { claims: ready };
+    },
+    ioOf: (_root, _snapshot, { boardSources }) => {
+      assert.equal(boardSources.claims, ready);
+      return io;
+    },
+  });
+  assert.deepEqual(asked, ['C:/fake', 'tips']);
+  assert.equal(reused.claims, ready);
+  // Nothing could be reused, and the plan reader had to read the claims itself.
+  const read = load({
+    sourcesOf: () => ({}),
+    ioOf: (_root, _snapshot, { boardSources }) => {
+      boardSources.claims = ready;
+      return io;
+    },
+  });
+  assert.equal(read.claims, ready);
+  // Nobody read them: readClaims does.
+  assert.equal(load({ sourcesOf: () => ({}), ioOf: () => io }).claims, null);
+  // A legacy store keeps its best-effort read and never looks at the tips.
+  const legacy = load({
+    phase2Complete: false,
+    sourcesOf: () => assert.fail('no tips on a legacy store'),
+    ioOf: () => io,
+  });
+  assert.equal(legacy.claims, null);
+});
+
+// The real command against a throwaway repo and origin. Git's own trace counts what ran.
+function boardRepo() {
+  const plan = (id, extra = [], epic = ['epic: none']) =>
+    [
+      '---',
+      'summary: board test',
+      ...epic,
+      'stage: specced',
+      'specReview: abc1234',
+      'execModel: claude',
+      'cloudExec: true',
+      ...extra,
+      '---',
+      '',
+      '> 🟩 **SEED-WRITE: NO** — test.',
+      '> 💰 **Cost forecast:** $0 — no LLM.',
+      '',
+      `# Plan ${id}`,
+      '',
+    ].join('\n');
+  const repo = makeIsolatedRepo({
+    prefix: 'board9479',
+    basename: '7401-Infra-free.md',
+    body: plan(7401),
+  });
+  const put = (rel, text) => writeFileSync(join(repo.dir, 'docs/superpowers/plans', rel), text);
+  put('ready/7402-Infra-claimed.md', plan(7402));
+  put('ready/7403-Infra-released.md', plan(7403, ['cloudEnv: browser']));
+  put('ready/7404-Infra-branch.md', plan(7404, [], ['epic: board-epic', 'epicStep: 2']));
+  put('in-progress/7405-Infra-busy.md', plan(7405));
+  repo.g('add', '-A');
+  repo.g('commit', '-qm', 'more plans');
+  repo.g('push', '-q', 'origin', 'master');
+  seedPlanStore(repo.dir);
+  updatePlanStoreManifest(repo.dir, { phase2Complete: true, evidence: { fixture: true } });
+  repo.g('rm', '-q', '-r', '--', 'docs/superpowers/plans');
+  repo.g('commit', '-qm', 'no tracked plan files');
+  repo.g('push', '-q', 'origin', 'master');
+
+  const tree = execFileSync('git', ['-C', repo.dir, 'mktree'], { input: '', encoding: 'utf8' });
+  const claim = (id, { released = false } = {}) => {
+    const message = buildClaimMessage({
+      planId: String(id),
+      sessionUuid: 'other-session',
+      host: 'host-a',
+      iso: '2026-12-30T00:00:00Z',
+    });
+    const sha = repo
+      .g(
+        'commit-tree',
+        tree.trim(),
+        '-m',
+        released ? message.replace('claim plan=', 'claim RELEASED plan=') : message,
+      )
+      .trim();
+    repo.g('push', '-q', '--force', 'origin', `${sha}:refs/heads/coord/claims/${id}`);
+  };
+  claim(7402);
+  claim(7403, { released: true });
+  claim(7405);
+  publishToRef({
+    repoDir: repo.dir,
+    ref: QUEUE_REF.slice('refs/heads/'.length),
+    message: 'queue',
+    tool: 'fixture',
+    preserveFormatting: true,
+    mutate: () => ({ [QUEUE_DOC_NAME]: initialQueueDoc() }),
+  });
+  repo.g('push', '-q', 'origin', 'HEAD~1:refs/heads/worktree-7404-Infra-branch');
+  writeDrainStatus(repo.dir, '7404-Infra-branch', { blockedOn: 'a-guard' });
+  const traceDir = mkdtempSync(join(tmpdir(), 'board9479-trace-'));
+  let runs = 0;
+  const board = () => {
+    const trace = join(traceDir, `${++runs}.json`);
+    const r = spawnSync(process.execPath, [repo.toolPath('ready-board.mjs')], {
+      cwd: repo.dir,
+      encoding: 'utf8',
+      env: { ...process.env, COORD_MAIN_DIR: repo.dir, GIT_TRACE2_EVENT: trace },
+    });
+    // Only the commands our own processes started: a nested one has its parent's id before a slash.
+    const git = readFileSync(trace, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((e) => e.event === 'start' && !e.sid.includes('/'))
+      .map((e) =>
+        e.argv
+          .slice(1)
+          .join(' ')
+          .replace(/^(-C \S+ )+/, ''),
+      );
+    return { code: r.status, out: r.stdout, err: r.stderr, git };
+  };
+  return {
+    repo,
+    claim,
+    board,
+    cleanup: () => {
+      repo.cleanup();
+      rmSync(traceDir, { recursive: true, force: true });
+    },
+  };
+}
+const startingWith = (git, word) => git.filter((c) => c.startsWith(`${word} `));
+const rowOf = (out, id) => out.split('\n').find((l) => l.includes(`│ ${id} │`)) ?? '';
+
+test('plan 9479: a populated board makes one fetch, one listing and one history read, keeps its stamps and epics, and a claim taken later still shows', () => {
+  const f = boardRepo();
+  try {
+    const first = f.board();
+    assert.equal(first.code, 0, first.err);
+    const fetches = startingWith(first.git, 'fetch');
+    assert.equal(fetches.length, 1, fetches.join('\n'));
+    for (const ref of ['master', 'coord/plans', 'coord/claims/*', 'coord/landing-queue'])
+      assert.equal(fetches[0].split(`+refs/heads/${ref}:`).length, 2, `${ref} once`);
+    assert.match(fetches[0], /claude\/status\/\*/);
+    assert.equal(startingWith(first.git, 'ls-remote').length, 1);
+    assert.equal(startingWith(first.git, 'rev-list').length, 1);
+    assert.deepEqual(startingWith(first.git, 'log'), [], 'no history read per branch');
+    // One store load in the checker, one in the board: each lists the store's records once.
+    const loads = startingWith(first.git, 'ls-tree').filter((c) => c.endsWith(' records/'));
+    assert.equal(loads.length, 2, loads.join('\n'));
+
+    assert.match(rowOf(first.out, 7401), /ELIGIBLE/);
+    assert.match(rowOf(first.out, 7402), /claimed/i);
+    assert.match(rowOf(first.out, 7403), /ELIGIBLE \(browser\)/, 'a released claim is free');
+
+    // The stamps and epics come from the plan store through the real reader, and are the ones a
+    // reader that lists every folder afresh gives.
+    assert.match(rowOf(first.out, 7404), /board-epic · 2/);
+    const root = f.repo.dir;
+    const cached = loadBoardInputs({ repoRoot: root });
+    let listed = 0;
+    const afresh = loadBoardInputs({
+      repoRoot: root,
+      ioOf: (dir, snapshot, opts) => ({
+        ...planIoOf(dir, snapshot, opts),
+        list: (...args) => {
+          listed++;
+          const pins = { plansSha: snapshot.sha, policyRef: snapshot.policySha };
+          return planIoOf(dir, readPlanSnapshot(dir, pins), opts).list(...args);
+        },
+      }),
+    });
+    assert.ok(listed > 0);
+    assert.deepEqual(cached.stamps, afresh.stamps);
+    assert.deepEqual(cached.epics, afresh.epics);
+    const none = { epic: null, epicStep: null };
+    assert.deepEqual(cached.epics, {
+      7401: none,
+      7402: none,
+      7403: none,
+      7404: { epic: 'board-epic', epicStep: 2 },
+      7405: none,
+    });
+    assert.deepEqual(
+      Object.entries(cached.stamps).map(([id, s]) => [id, s.folder, s.stage, s.cloudEnv]),
+      [
+        ['7401', 'ready', 'specced', null],
+        ['7402', 'ready', 'specced', null],
+        ['7403', 'ready', 'specced', 'browser'],
+        ['7404', 'ready', 'specced', null],
+        ['7405', 'in-progress', 'specced', null],
+      ],
+    );
+
+    // The next run sees a claim taken and one released in between.
+    f.claim(7401);
+    f.claim(7402, { released: true });
+    const second = f.board();
+    assert.match(rowOf(second.out, 7401), /claimed/i);
+    assert.match(rowOf(second.out, 7402), /ELIGIBLE/);
+    assert.equal(startingWith(second.git, 'fetch').length, 1);
+
+    // A combined fetch that cannot succeed (no queue on origin) falls back to the separate reads.
+    f.repo.g('push', '-q', 'origin', `:${QUEUE_REF}`);
+    const third = f.board();
+    assert.equal(third.code, 0, third.err);
+    assert.equal(third.out, second.out, 'the same board');
+    assert.ok(startingWith(third.git, 'fetch').length > 1);
+  } finally {
+    f.cleanup();
+  }
 });

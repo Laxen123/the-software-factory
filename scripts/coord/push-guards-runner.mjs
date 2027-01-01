@@ -207,6 +207,7 @@ export async function main(
       );
     }
   };
+  const found = []; // the print checks that found something, for the last line (plan 9532)
   const temp = mkdtempSync(join(tmpdir(), 'push-guards-'));
   try {
     const refsFile = join(temp, 'refs');
@@ -277,10 +278,12 @@ export async function main(
       const failed = row.mode === 'block' ? refuses : rc !== 0;
       outcome(row.name, failed ? 'fail' : 'pass', clock() - start);
       if (row.mode === 'block' && refuses) return blocked(row.name);
-      if (row.mode === 'print' && failed)
+      if (row.mode === 'print' && failed) {
+        found.push(row.name);
         console.log(
           `pre-push: ${row.name} reported a problem (print-only; the push goes on). Fix it now, or file a plan: node scripts/next-plan-id.mjs claim …`,
         );
+      }
     }
     plan();
     if (worktree && changed.length) {
@@ -306,6 +309,10 @@ export async function main(
     } else
       console.log(
         'pre-push: no tests this push (tests run only for a worktree-* branch push with changed files)',
+      );
+    if (found.length)
+      console.log(
+        `pre-push: ${found.length} print check${found.length === 1 ? '' : 's'} found something: ${found.join(', ')}. The details stand above. Fix a fault in a file of this push before the land.`,
       );
     return 0;
   } finally {

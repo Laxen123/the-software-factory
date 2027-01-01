@@ -32,7 +32,7 @@ import {
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gitRepoIsolatedEnv } from './child-env.mjs';
+import { gitRepoIsolatedEnv, OFFLINE } from './child-env.mjs';
 import { PLANS_REF } from './coord-refs.mjs';
 import {
   readExclusive,
@@ -45,13 +45,11 @@ import { fetchRetryingRefClash, isFetchClash } from './git-fetch-retry.mjs';
 import { isPidAlive, processStartTime } from './kill-tree.mjs';
 import { sleepSync } from './sync-sleep.mjs';
 
+export { OFFLINE };
+
 // The clash classifiers match English git text, so every fetch they judge runs under the C locale.
 export const C_LOCALE = { LC_ALL: 'C', LANG: 'C' };
 const CLASH_CAUSE = 'a fetch lost a ref-lock clash with another fetch in this box';
-// A read that must not download. GIT_NO_LAZY_FETCH is in Ubuntu's Git 2.43 as an environment
-// variable only (`--no-lazy-fetch` is refused there, plan 9066); an empty protocol list refuses
-// every transport on any version, so an older git fails instead of downloading.
-export const OFFLINE = Object.freeze({ GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' });
 
 // Present in every cloud sandbox env (usage-broadcast.mjs already keys each firing off it), absent
 // in a plain local shell and in a Codex box.

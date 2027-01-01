@@ -8,12 +8,15 @@
 // and the session waited ~11 s for nothing. Plan 5448's intent stands: every session start
 // still STARTS a refresh. Only the waiting goes.
 //
-// Two modes, one file:
+// Three modes, one file:
 //
-//   hook mode (`--repo <dir>`, what recover-parked-stashes-on-start.sh runs). Fast and never
-//   waits on the refresh:
+//   session-start mode (`--session-start --repo <dir>`, what recover-parked-stashes-on-start.sh
+//   runs, plan 9531). The whole start step in this one process and one git call: hook mode below,
+//   the parked MAIN changes and the note on a short cloud history, printed as the hook's JSON.
+//
+//   hook mode (`--repo <dir>`). Fast and never waits on the refresh:
 //     1. report the previous background refresh if it failed and nobody has reported it yet
-//        (stdout: the diagnostic; the hook wraps it in the existing failure notice);
+//        (stdout: the diagnostic; session-start mode wraps it in the failure notice);
 //     2. single flight: skip when a background refresh (our in-flight marker) or any other
 //        refresh (the `plan-view.lock` that `refreshPlanView` takes) is alive, decided BEFORE
 //        spawning, never by spawning and failing on `view-busy`;
@@ -121,6 +124,34 @@ function gitCommonDir(repo) {
   if (out.status !== 0)
     throw new Error((out.stderr || 'git rev-parse --git-common-dir failed').trim());
   return resolve(out.stdout.trim());
+}
+
+const PARKED_REFS = 'refs/heads/coord/parked/';
+
+// Everything the session start asks of git, in one call (plan 9531): the shared git folder, whether
+// the history is short, then the commit ids of the parked changes and their names in the same order.
+function askRepository(repo) {
+  const git = (...args) =>
+    spawnSync('git', ['-C', repo, ...args], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: gitRepoIsolatedEnv(),
+    });
+  const glob = `--glob=${PARKED_REFS}*`;
+  // prettier-ignore
+  const out = git('rev-parse', '--path-format=absolute', '--git-common-dir', '--is-shallow-repository', glob, '--symbolic-full-name', glob);
+  if (out.status !== 0) throw new Error((out.stderr || 'git rev-parse failed').trim());
+  const [common, shallow, ...rest] = out.stdout.trim().split(/\r?\n/);
+  const half = rest.length / 2;
+  let parked;
+  if (Number.isInteger(half)) {
+    parked = rest.slice(half).map((name, i) => `${name} ${rest[i]}`);
+  } else {
+    // A change was parked between the two lists: ask for both columns at once.
+    const listed = git('for-each-ref', '--format=%(refname) %(objectname)', PARKED_REFS);
+    parked = (listed.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+  }
+  return { common: resolve(common), shallow: shallow === 'true', parked };
 }
 
 // Young enough to trust. An unreadable time is never trusted (it would otherwise read as live
@@ -250,7 +281,7 @@ export function recordLostWorker(paths, now = Date.now()) {
 
 // 'history-failed': the plan view itself refreshed, only the history step before it failed.
 const REPORTED_OUTCOMES = ['failed', 'history-failed'];
-// The hook script leads with this text instead of its plan-view line when a notice starts with it.
+// A notice that starts with this text gets no plan-view line before it (`sessionStartContext`).
 const HISTORY_LEAD =
   'Cloud history preparation failed at the last session start, so old commits and deleted files may not be readable. Run node scripts/coord/fetch-origin.mjs --cloud-history in the foreground before reading them.';
 
@@ -310,8 +341,7 @@ function startWorker(mainDir, paths, token) {
   }
 }
 
-export function hookMain(repo) {
-  const common = gitCommonDir(repo);
+export function hookMain(repo, common = gitCommonDir(repo)) {
   const mainDir = dirname(common);
   const paths = statePaths(common);
   const now = Date.now();
@@ -324,11 +354,39 @@ export function hookMain(repo) {
   return notice;
 }
 
+const HISTORY_NOTE =
+  "This cloud checkout started with a short history. The rest of master's history is being fetched in the background. Before you read an old commit or a deleted file, run node scripts/coord/cloud-history.mjs ready in the foreground: it waits for that fetch and proves the history is here.";
+const REFRESH_LEAD =
+  'MAIN plan view refresh failed; authoritative writes may already have succeeded. Preserve local/staged edits and retry plan-store-ref refresh --main.\n';
+
+const isCloudBox = () => Boolean(String(process.env.CLAUDE_CODE_ACCOUNT_UUID || '').trim());
+
+// What the session is told at its start, or '' for nothing. An error becomes the failure text: it
+// never stops a start, and what git did answer is still told.
+export function sessionStartContext(repo) {
+  let asked = null;
+  let failure;
+  try {
+    asked = askRepository(repo);
+    failure = hookMain(repo, asked.common);
+  } catch (e) {
+    failure = `refresh-plan-view-in-background: ${e?.message || e}`;
+  }
+  const messages = [];
+  if (asked?.shallow && isCloudBox()) messages.push(HISTORY_NOTE);
+  if (failure) messages.push((failure.startsWith(HISTORY_LEAD) ? '' : REFRESH_LEAD) + failure);
+  if (asked?.parked.length)
+    messages.push(
+      'Local MAIN dirt snapshots (inspect with git show <ref>):\n' + asked.parked.join('\n'),
+    );
+  return messages.join('\n\n');
+}
+
 // Complete master's history before the refresh's own first fetch (plan 9066). Cloud boxes only:
 // anywhere else the signal is absent and nothing runs. Returns null when there is nothing to
 // report, else the failure text. The step's own output goes to the worker's log.
 function prepareCloudHistory(repo) {
-  if (!String(process.env.CLAUDE_CODE_ACCOUNT_UUID || '').trim()) return null;
+  if (!isCloudBox()) return null;
   const run = spawnSync(process.execPath, [FETCH_ORIGIN_CLI, '--cloud-history'], {
     cwd: repo,
     encoding: 'utf8',
@@ -433,10 +491,11 @@ export function workerMain(repo, token) {
 }
 
 function parseArgs(argv) {
-  const out = { worker: false, repo: null, token: null };
+  const out = { worker: false, sessionStart: false, repo: null, token: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--worker') out.worker = true;
+    else if (a === '--session-start') out.sessionStart = true;
     else if (a === '--repo') out.repo = argv[++i];
     else if (a === '--token') out.token = argv[++i];
     else throw new Error(`refresh-plan-view-in-background: unknown argument ${a}`);
@@ -452,7 +511,15 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(SELF)) {
   try {
     const args = parseArgs(process.argv.slice(2));
     if (args.worker) process.exitCode = workerMain(resolve(args.repo), args.token);
-    else {
+    else if (args.sessionStart) {
+      const additionalContext = sessionStartContext(resolve(args.repo));
+      if (additionalContext)
+        process.stdout.write(
+          JSON.stringify({
+            hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext },
+          }),
+        );
+    } else {
       const notice = hookMain(resolve(args.repo));
       if (notice) process.stdout.write(notice);
     }

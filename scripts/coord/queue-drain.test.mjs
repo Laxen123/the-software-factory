@@ -8061,3 +8061,226 @@ test('a recovery ref cannot provide a branch, a stale-work clock or a queue entr
   assert.deepEqual(parseExecutionHeads(row), []);
   assert.equal(planIdsFromRemoteHeads(row).size, 0);
 });
+
+// --- plan 9479: one listing, one history read ---
+
+const HOUR_MS = 60 * 60 * 1000;
+
+test('originExecutedPlanIds (plan 9479): the board run lists claims and queue in the same call and passes the prefetch on', () => {
+  const claimTip = 'c'.repeat(40);
+  const queueTip = 'd'.repeat(40);
+  const calls = [];
+  const statusOpts = [];
+  const run = (boardSources) =>
+    originExecutedPlanIds('/repo', {
+      boardSources,
+      _exec: (_cmd, args) => {
+        calls.push(args.slice(5));
+        return (
+          `${'a'.repeat(40)}\trefs/heads/worktree-4001-Infra-x\n` +
+          `${claimTip}\trefs/heads/coord/claims/4001\n${queueTip}\trefs/heads/coord/landing-queue\n`
+        );
+      },
+      _readStatuses: (_dir, _heads, opts) => {
+        statusOpts.push(opts.prefetched);
+        return new Map();
+      },
+      _deadSeed: () => ({ dead: false, ageMs: null, reason: 'carries-work' }),
+      log: () => {},
+    });
+  const base = ['refs/heads/claude/drain-*', 'refs/heads/worktree-*', 'refs/heads/claude/status/*'];
+  const holder = { statuses: true, prefetched: true };
+  assert.deepEqual([...run(holder).keys()], ['4001'], 'a claim ref is no execution branch');
+  assert.deepEqual(holder.listed, { claims: { 4001: claimTip }, queue: queueTip });
+  run({ statuses: true }); // its fetch failed
+  run({ prefetched: true }); // it never asked for the statuses
+  run(null);
+  assert.deepEqual(calls, [
+    [...base, 'refs/heads/coord/claims/*', 'refs/heads/coord/landing-queue'],
+    [...base, 'refs/heads/coord/claims/*', 'refs/heads/coord/landing-queue'],
+    [...base, 'refs/heads/coord/claims/*', 'refs/heads/coord/landing-queue'],
+    base,
+  ]);
+  assert.deepEqual(statusOpts, [true, false, false, false]);
+});
+
+test('originExecutedPlanIds (plan 9479): a failed board listing keeps its null and its warning and lists nothing', () => {
+  const holder = { statuses: true, prefetched: true };
+  const logs = [];
+  const ids = originExecutedPlanIds('/repo', {
+    boardSources: holder,
+    _exec: () => {
+      throw new Error('network is down');
+    },
+    log: (l) => logs.push(l),
+  });
+  assert.equal(ids, null);
+  assert.equal(holder.listed, undefined);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /could not list origin heads \(network is down\)/);
+});
+
+test('originExecutedPlanIds (plan 9479): with a pinned master 60 heads take one history read and no other git call', () => {
+  const now = Date.parse('2026-11-14T00:00:00Z');
+  const shas = Array.from({ length: 60 }, (_, i) => (i + 1).toString(16).padStart(40, '0'));
+  const master = 'e'.repeat(40);
+  const at = (hours) => Math.floor((now - hours * HOUR_MS) / 1000);
+  // master ← 3 (7 h ago) ← 2 ← 1; the 5-hour-old master commit is what follows tip 3
+  const history = [
+    `${at(5)} ${master} ${shas[2]}`,
+    `${at(7)} ${shas[2]} ${shas[1]}`,
+    `${at(8)} ${shas[1]} ${shas[0]}`,
+    `${at(9)} ${shas[0]}`,
+  ].join('\n');
+  const calls = [];
+  const logs = [];
+  const opts = {
+    masterSha: master,
+    _exec: () => shas.map((s, i) => `${s}\trefs/heads/worktree-${4000 + i}-Infra-x`).join('\n'),
+    _readStatuses: () => new Map(),
+    _git: (_dir, args, gitOpts) => {
+      calls.push([args, gitOpts.env]);
+      return history;
+    },
+    now: () => now,
+    log: (l) => logs.push(l),
+  };
+  const ids = originExecutedPlanIds('/repo', opts);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0][0], ['rev-list', '--timestamp', '--parents', master]);
+  assert.equal(calls[0][1].GIT_NO_LAZY_FETCH, '1', 'the read may not download');
+  assert.deepEqual(
+    logs.map((l) => /DEAD SEED (\S+) .*≥(\d+)h/.exec(l)?.slice(1)),
+    [
+      ['worktree-4000-Infra-x', '8'],
+      ['worktree-4001-Infra-x', '7'],
+    ],
+    'the third tip is followed only by a commit of 5 hours ago',
+  );
+  assert.equal(ids.size, 58);
+  assert.equal(ids.get('4002')[0].fresh, true);
+  // one plan's heads: the same answer for it
+  assert.deepEqual(
+    [...originExecutedPlanIds('/repo', { ...opts, onlyPlanId: '4002' })],
+    [['4002', ids.get('4002')]],
+  );
+  // an injected verdict still decides alone
+  calls.length = 0;
+  originExecutedPlanIds('/repo', {
+    ...opts,
+    _deadSeed: () => ({ dead: false, ageMs: null, reason: 'carries-work' }),
+  });
+  assert.deepEqual(calls, []);
+});
+
+for (const [label, history] of [
+  [
+    'fails',
+    () => {
+      throw new Error('rev-list died');
+    },
+  ],
+  ['is malformed', () => 'garbage\n'],
+  ['is cut short', () => `100 ${'e'.repeat(40)} ${'a'.repeat(40)}\n`],
+]) {
+  test(`originExecutedPlanIds (plan 9479): a history read that ${label} keeps every head, warns once and asks about none of them`, () => {
+    const shas = ['a'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)];
+    const calls = [];
+    const logs = [];
+    const ids = originExecutedPlanIds('/repo', {
+      masterSha: 'e'.repeat(40),
+      _exec: () => shas.map((s, i) => `${s}\trefs/heads/worktree-${4100 + i}-Infra-x`).join('\n'),
+      _readStatuses: () => new Map(),
+      _git: (_dir, args) => {
+        calls.push(args[0]);
+        return history();
+      },
+      log: (l) => logs.push(l),
+    });
+    assert.deepEqual(calls, ['rev-list']);
+    assert.deepEqual([...ids.keys()].sort(), ['4100', '4101', '4102']);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /batched ancestry check failed .*every branch counts as carrying work/);
+  });
+}
+
+test('originExecutedPlanIds (plan 9479): in a partial clone a branch pushed since the fetch is kept and not downloaded', () => {
+  const root = mkdtempSync(join(tmpdir(), 'qdrain-9479-partial-'));
+  const git = (dir, ...args) =>
+    execFileSync('git', ['-C', dir, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  try {
+    const origin = join(root, 'origin');
+    const clone = join(root, 'clone');
+    execFileSync('git', ['init', '-q', '-b', 'master', origin]);
+    for (const [k, v] of [
+      ['user.name', 't'],
+      ['user.email', 't@t'],
+      ['uploadpack.allowFilter', 'true'],
+      ['uploadpack.allowAnySHA1InWant', 'true'],
+    ])
+      git(origin, 'config', k, v);
+    for (const n of [1, 2, 3]) git(origin, 'commit', '-q', '--allow-empty', '-m', `m${n}`);
+    execFileSync('git', ['clone', '-q', '--filter=blob:none', pathToFileURL(origin).href, clone], {
+      stdio: 'ignore',
+    });
+    git(origin, 'branch', 'worktree-4201-Infra-on-master', 'HEAD~1');
+    git(origin, 'checkout', '-q', '-b', 'worktree-4202-Infra-later');
+    git(origin, 'commit', '-q', '--allow-empty', '-m', 'own work');
+    const masterSha = git(clone, 'rev-parse', 'origin/master');
+    const stored = () => git(clone, 'count-objects', '-v');
+    const before = stored();
+    const logs = [];
+    const ids = originExecutedPlanIds(clone, { masterSha, log: (l) => logs.push(l) });
+    assert.equal(ids.get('4202')[0].fresh, false, 'it carries work');
+    assert.equal(ids.get('4201')[0].fresh, true, 'on master, a moment old');
+    assert.deepEqual(logs, []);
+    assert.equal(stored(), before);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('queue-drain CLI (plan 9479): --board prints the listed tips beside two unchanged halves, and no other call prints them', () => {
+  withStoreOnlyRepo(
+    {
+      '7301-Infra-plain.md': boardPlanBody(),
+      '7302-Infra-browser.md': boardPlanBody({ browser: true }),
+    },
+    (repo) => {
+      const tree = execFileSync('git', ['-C', repo.dir, 'mktree'], { input: '', encoding: 'utf8' });
+      const push = (ref, message) => {
+        const sha = repo.g('commit-tree', tree.trim(), '-m', message).trim();
+        repo.g('push', '-q', 'origin', `${sha}:${ref}`);
+        return sha;
+      };
+      const claim = push('refs/heads/coord/claims/7301', 'claim plan=7301');
+      const cli = (...args) => {
+        const r = spawnSync(process.execPath, [repo.toolPath('queue-drain.mjs'), ...args], {
+          cwd: repo.dir,
+          encoding: 'utf8',
+          env: { ...process.env, COORD_MAIN_DIR: repo.dir },
+        });
+        assert.notEqual(r.stdout, '', r.stderr);
+        return JSON.parse(r.stdout);
+      };
+      // Without a queue on origin the combined fetch fails: the separate reads run, no tips.
+      const without = cli('--cloud', '--board', '--no-heal');
+      assert.equal('boardTips' in without, false);
+      const queue = push('refs/heads/coord/landing-queue', 'queue');
+      const board = cli('--cloud', '--board', '--no-heal');
+      assert.deepEqual(board.boardTips, { claims: { 7301: claim }, queue });
+      for (const half of ['full', 'browser']) {
+        const alone = cli('--cloud', '--env', half, '--no-heal');
+        assert.deepEqual(board[half], alone, half);
+        assert.deepEqual(without[half], alone, `${half}, after a failed combined fetch`);
+        assert.equal('boardTips' in alone, false);
+      }
+      assert.equal(board.full.eligible.length, 1);
+      assert.equal(board.browser.eligible.length, 2);
+      assert.equal('boardTips' in cli('--local', '--no-heal'), false);
+    },
+  );
+});

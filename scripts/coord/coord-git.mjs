@@ -2257,10 +2257,22 @@ export const DEAD_SEED_MIN_AGE_MS = 6 * 60 * 60 * 1000; // 6h
 // same answer the per-tip call gives for an off-master or missing tip. Absent, the per-tip call
 // runs, and in a partial clone that call downloads a commit the box lacks: a caller without a set
 // may only pass commits the box holds (plan 8561).
+//
+// `descendantTimes` (plan 9479) is an optional Map from `oldestDescendantTimes` below. It answers
+// both questions, membership and age, so no git call runs for the tip at all. A tip missing from the
+// Map is "carries-work"; `Infinity` (nothing on master descends from it) is "age-unknown", and any
+// value that is not a number is "git-error".
 export function deadSeedVerdict(
   dir,
   tipSha,
-  { nowMs = Date.now(), _git = git, env, statusHeartbeatMs = null, onMasterTips = null } = {},
+  {
+    nowMs = Date.now(),
+    _git = git,
+    env,
+    statusHeartbeatMs = null,
+    onMasterTips = null,
+    descendantTimes = null,
+  } = {},
 ) {
   try {
     if (Number.isFinite(statusHeartbeatMs)) {
@@ -2268,6 +2280,15 @@ export function deadSeedVerdict(
       if (heartbeatAgeMs >= 0 && heartbeatAgeMs < DEAD_SEED_MIN_AGE_MS) {
         return { dead: false, ageMs: heartbeatAgeMs, reason: 'status-heartbeat' };
       }
+    }
+    if (descendantTimes instanceof Map) {
+      const id = String(tipSha).toLowerCase();
+      if (!descendantTimes.has(id)) return { dead: false, ageMs: null, reason: 'carries-work' };
+      const oldest = descendantTimes.get(id);
+      if (typeof oldest !== 'number' || Number.isNaN(oldest)) {
+        return { dead: false, ageMs: null, reason: 'git-error' };
+      }
+      return ageVerdict(oldest, nowMs);
     }
     if (onMasterTips instanceof Set) {
       if (!onMasterTips.has(String(tipSha).toLowerCase())) {
@@ -2299,14 +2320,19 @@ export function deadSeedVerdict(
       const ct = Number(line);
       if (Number.isFinite(ct) && ct < minCt) minCt = ct;
     }
-    if (!Number.isFinite(minCt)) return { dead: false, ageMs: null, reason: 'age-unknown' };
-
-    const ageMs = nowMs - minCt * 1000;
-    if (ageMs >= DEAD_SEED_MIN_AGE_MS) return { dead: true, ageMs, reason: 'dead' };
-    return { dead: false, ageMs, reason: 'fresh' };
+    return ageVerdict(minCt, nowMs);
   } catch {
     return { dead: false, ageMs: null, reason: 'git-error' };
   }
+}
+
+// The age half of `deadSeedVerdict`: `minCt` is the oldest committer time (epoch seconds) among the
+// commits on master that descend from the tip, `Infinity` when there is none.
+function ageVerdict(minCt, nowMs) {
+  if (!Number.isFinite(minCt)) return { dead: false, ageMs: null, reason: 'age-unknown' };
+  const ageMs = nowMs - minCt * 1000;
+  if (ageMs >= DEAD_SEED_MIN_AGE_MS) return { dead: true, ageMs, reason: 'dead' };
+  return { dead: false, ageMs, reason: 'fresh' };
 }
 
 // plans 6155, 8561: answer "is this tip already on origin/master?" for many tips with one git call.
@@ -2321,14 +2347,82 @@ export function deadSeedVerdict(
 // It never fetches. It THROWS on any git failure (including a missing origin/master), and the
 // caller must then treat every tip as carrying work, never as "dead".
 export function tipsOnMasterSet(dir, tipShas, { _git = git, env } = {}) {
-  const wanted = new Set(
-    [...tipShas]
-      .map((s) => String(s ?? '').toLowerCase())
-      .filter((s) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(s)),
-  );
+  const wanted = fullCommitIds(tipShas);
   if (wanted.size === 0) return new Set();
   const out = String(_git(dir, ['rev-list', 'origin/master'], { env }));
   return new Set(out.split('\n').filter((id) => wanted.has(id)));
+}
+
+const fullCommitIds = (shas) =>
+  new Set(
+    [...shas]
+      .map((s) => String(s ?? '').toLowerCase())
+      .filter((s) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(s)),
+  );
+
+// plan 9479: for many tips at once, "is it on master, and how old is the oldest commit on master
+// that descends from it?", from ONE read of master's history. Returns a Map (lower-case ids) of the
+// tips that are in `masterSha`'s history to that oldest committer time in epoch seconds, `Infinity`
+// when nothing descends from the tip (master's own tip). It is the minimum of what
+// `git log --ancestry-path --format=%ct <tip>..<masterSha>` prints, which cost one log per tip
+// (18 s for 13 tips on the operator's machine, 2026-12-30).
+//
+// The order is worked out here, children before parents. Git is not asked for one (a full
+// `--topo-order` read took over a minute there), and commit dates never decide it: they can run
+// backwards. Every parent of a merge gets its child's answer, so exactly the strict descendants
+// count.
+//
+// Like `tipsOnMasterSet` it never names a wanted tip to git and never fetches; a caller on a
+// partial clone passes an offline `env` too. It THROWS on a git failure and on a graph that is not
+// complete, and the caller must then treat every tip as carrying work.
+export function oldestDescendantTimes(dir, masterSha, tipShas, { _git = git, env } = {}) {
+  const wanted = fullCommitIds(tipShas);
+  if (wanted.size === 0) return new Map();
+  const out = String(_git(dir, ['rev-list', '--timestamp', '--parents', masterSha], { env }));
+  const indexOf = new Map(); // commit id -> its place in the three lists below
+  const times = [];
+  const parentsOf = [];
+  for (const line of out.split('\n')) {
+    if (!line) continue;
+    const [time, id, ...parents] = line.split(' ');
+    if (!/^-?\d+$/.test(time) || !id || indexOf.has(id)) {
+      throw new Error(`unreadable history line: ${line.slice(0, 120)}`);
+    }
+    indexOf.set(id, times.length);
+    times.push(Number(time));
+    parentsOf.push(parents);
+  }
+  const master = indexOf.get(String(masterSha).toLowerCase());
+  if (master === undefined) throw new Error(`the history of ${masterSha} does not hold it`);
+
+  const childrenLeft = new Uint32Array(times.length);
+  for (const parents of parentsOf) {
+    for (let i = 0; i < parents.length; i++) {
+      const parent = indexOf.get(parents[i]);
+      if (parent === undefined) throw new Error(`the history lacks the parent ${parents[i]}`);
+      parents[i] = parent;
+      childrenLeft[parent]++;
+    }
+  }
+  // Everything git listed is reachable from master, so master is the only commit with no child.
+  const oldest = new Float64Array(times.length).fill(Infinity);
+  const ready = [master];
+  let done = 0;
+  while (ready.length) {
+    const at = ready.pop();
+    done++;
+    const answer = Math.min(times[at], oldest[at]);
+    for (const parent of parentsOf[at]) {
+      if (answer < oldest[parent]) oldest[parent] = answer;
+      if (--childrenLeft[parent] === 0) ready.push(parent);
+    }
+  }
+  if (done !== times.length) {
+    throw new Error(`the history is not one graph: ${done} of ${times.length} commits reached`);
+  }
+  const answers = new Map();
+  for (const id of wanted) if (indexOf.has(id)) answers.set(id, oldest[indexOf.get(id)]);
+  return answers;
 }
 
 // plan 8561: can this checkout read commit `id`? Use it wherever ONE commit the box may lack has
@@ -4025,15 +4119,34 @@ export function treeReaderAt(repoDir, commitSha, { _git = git, env = { HUSKY: '0
       }
     }
   }
+  const listingKey = (d, recursive) => `${d}\0${recursive ? 1 : 0}`;
+  // plan 9479: the files of `d` out of a recursive listing this reader already made of `d` or of a
+  // folder above it, in the same order; null when there is none. One `ls-tree` took about 0.4 s on
+  // the operator's machine (2026-12-30), and the board's stamp walk asked for 19 folders of a tree
+  // it had already listed whole.
+  function listedUnder(d, recursive) {
+    for (let up = d; ; up = up.slice(0, Math.max(0, up.lastIndexOf('/')))) {
+      const whole = listings.get(listingKey(up, true));
+      if (whole) {
+        const prefix = d ? `${d}/` : '';
+        return whole.filter(
+          (p) => p.startsWith(prefix) && (recursive || !p.includes('/', prefix.length)),
+        );
+      }
+      if (!up) return null;
+    }
+  }
   function list(dirPath = '', { recursive = false } = {}) {
     if (!sha) return [];
     const d = norm(dirPath);
-    const key = `${d}\0${recursive ? 1 : 0}`;
+    const key = listingKey(d, recursive);
     if (listings.has(key)) return [...listings.get(key)];
     const args = [...(recursive ? ['-r'] : []), sha, ...(d ? ['--', `${d}/`] : [])];
-    const paths = lsTree(args)
-      .filter(([, e]) => e.type === 'blob')
-      .map(([p]) => p);
+    const paths =
+      listedUnder(d, recursive) ??
+      lsTree(args)
+        .filter(([, e]) => e.type === 'blob')
+        .map(([p]) => p);
     listings.set(key, paths);
     // Plan 6315: a listing records every entry of the directory (and, recursive, of every
     // directory under it), so a later prefetch there names blobs by id without listing again.

@@ -403,15 +403,19 @@ test("THIS repo's pushTests block pairs site text, the on-call fixture and a sna
     'frontend/src/lib/__tests__/foreign-copy-france-words.test.ts', // project-word-ok: real copy test in pushTests (plan 8577)
     'frontend/src/lib/__tests__/foreign-copy-de.test.ts', // project-word-ok: real copy test in pushTests (plan 9052)
     'frontend/src/lib/__tests__/foreign-copy-cafr.test.ts', // project-word-ok: real copy test in pushTests (plan 8984)
+    'frontend/src/lib/__tests__/befr-copy.test.ts', // project-word-ok: real copy test in pushTests (plan 9590)
+    'frontend/src/lib/__tests__/foreign-copy-canada.test.ts', // project-word-ok: real copy test in pushTests (plan 9590)
     'frontend/src/components/clinic-profile/__tests__/JustNuCard.test.tsx', // project-word-ok: real copy test in pushTests
     'frontend/src/lib/__tests__/build-city-anchor-sentence.test.ts', // project-word-ok: real copy test in pushTests
     'frontend/src/app/_components/Landing/__tests__/index.copy.test.tsx', // project-word-ok: real copy test in pushTests (plan 7220)
     'frontend/src/lib/__tests__/data-credits.test.ts', // project-word-ok: real app-content reader in pushTests (plan 8077)
     'frontend/src/lib/__tests__/metodik-page-constants.test.ts', // project-word-ok: real app-content reader in pushTests (plan 8077)
+    'frontend/src/lib/__tests__/visitor-text-dashes.test.ts', // project-word-ok: real copy test in pushTests (plan 9264)
   ].sort();
+  const siteGuide = 'backend/tests/price-question-site-guide.owner-copy.test.ts'; // project-word-ok: real copy test in pushTests (plan 8421)
   const opts = { suites, repoRoot };
   assert.deepEqual(pairedTestsFor([textFile], opts), {
-    'vitest-backend-direct': [dossier],
+    'vitest-backend-direct': [dossier, siteGuide],
     'vitest-frontend-direct': frontendCopyTests,
     'pytest-backend-scripts': [availability],
     'scripts-battery': [],
@@ -449,6 +453,7 @@ test("THIS repo's pushTests block runs the tests that read a pushed data, prompt
   const seatFlags = 'backend/scripts/price-pipeline/thin/test_thin_flags_every_key_stray_is_a.py'; // project-word-ok: real reader of the four flag-naming prompts in pushTests
   const fe = 'vitest-frontend-direct';
   const py = 'pytest-backend-scripts';
+  const thinSchema = 'backend/scripts/price-pipeline/thin/lib_thin_schema.py'; // project-word-ok: real schema of the shaper's answer
 
   const proofStrip = 'frontend/src/app/_components/Landing/ProofStrip.tsx'; // project-word-ok: real landing component
   const hembesok = 'frontend/src/lib/price/hembesok.ts'; // project-word-ok: real home-visit price module
@@ -496,6 +501,8 @@ test("THIS repo's pushTests block runs the tests that read a pushed data, prompt
     'a prompt it does not read does not select the flags test',
   );
   assert.ok(picks(vocabulary, py).includes(leanJudge));
+  // Every new shaper field changes the lean step's stored answers (plan 9500).
+  assert.ok(picks(thinSchema, py).includes(leanJudge), `${thinSchema} selects ${leanJudge}`);
 
   // A tested deploy gains nothing: with the rows off, no probe selects any of these tests.
   const paired = [landingCopy, homeVisitDk, breakdown, rulings, shape, leanJudge, seatFlags];
@@ -507,6 +514,7 @@ test("THIS repo's pushTests block runs the tests that read a pushed data, prompt
     gbPack,
     vocabulary,
     benchKey,
+    thinSchema,
   ];
   const deploy = Object.values(pairedTestsFor(probes, { ...opts, folderTests: false })).flat();
   for (const file of paired) {
@@ -634,6 +642,26 @@ test("THIS repo's pushTests block runs the tests that pin a pushed emergency, wa
   const deploy = Object.values(pairedTestsFor(all, { ...opts, folderTests: false })).flat();
   for (const [, pinned] of rows)
     assert.ok(!deploy.includes(pinned), `a tested deploy does not select ${pinned}`);
+});
+
+test("THIS repo's pushTests block runs the tests that hold two languages' constants or saved lists together (plan 9532)", (t) => {
+  const repoRoot = repoRootFrom(import.meta.dirname);
+  const { suites } = loadPushTestsConfig(repoRoot);
+  if (!suites.length) {
+    t.skip('this checkout configures no pushTests suites');
+    return;
+  }
+  const picks = (file, suite) => pairedTestsFor([file], { suites, repoRoot })[suite] ?? [];
+  const evidence = 'backend/tests/clinic-messages-evidence.test.ts'; // project-word-ok: real reader of the finder's constants in pushTests
+  const germanImport = 'backend/scripts/__tests__/test_import_merge_de.py'; // project-word-ok: real reader of the directory list in pushTests
+  for (const file of [
+    'backend/scripts/find-clinic-emails.py', // project-word-ok: real holder of the audit version
+    'backend/scripts/_clinic_email.py', // project-word-ok: real holder of the rule label
+  ]) {
+    assert.ok(picks(file, 'vitest-backend-direct').includes(evidence), `${file} selects it`);
+  }
+  const vocabulary = 'backend/scripts/_market_vocab.py'; // project-word-ok: real directory lists
+  assert.ok(picks(vocabulary, 'pytest-backend-scripts').includes(germanImport));
 });
 
 // ── folderTests (plans 6217 and 7149) ──

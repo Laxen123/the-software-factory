@@ -214,10 +214,15 @@ import {
   parseFlags,
   deadSeedVerdict,
   tipsOnMasterSet,
+  oldestDescendantTimes,
   git as coordGit,
   DEAD_SEED_MIN_AGE_MS,
 } from './coord-git.mjs';
 import { DRAIN_STATUS_REF_GLOB, parseStatusHeads, readDrainStatuses } from './drain-status.mjs';
+import { listedBoardTips } from './board-view.mjs';
+import { CLAIM_GLOB } from './coord-refs.mjs';
+import { QUEUE_REF } from './landing-queue-ref.mjs';
+import { OFFLINE } from './child-env.mjs';
 import { loadCoordConfig } from './coord-config.mjs';
 import { parseCost, costFromBody } from './plan-cost-banner.mjs';
 import { readPlanRecord } from './plan-record.mjs';
@@ -2197,6 +2202,13 @@ export function originExecutedPlanIds(
     // a test can count the spawns. Unused when `_deadSeed` is injected.
     _git = coordGit,
     _readStatuses = readDrainStatuses,
+    // plan 9479: the master commit this run pinned. With it, the default verdict takes membership
+    // and age for every judged head from one read of master's history (`oldestDescendantTimes`).
+    // Null keeps `tipsOnMasterSet` plus one ancestry log per head that is on master.
+    masterSha = null,
+    // plan 9479: the `--board` run's holder. The claim and queue refs then ride this same listing,
+    // and the tips origin listed are left on the holder as `listed`.
+    boardSources = null,
     // plan 6083: a caller that needs ONE plan's branches (move-plan's adopt stamp) names it, and
     // the per-head liveness verdicts (one git call each, ~60 open heads on 2026-11-13) run only
     // for that plan's heads. The result for that id is the same as from the full scan.
@@ -2225,6 +2237,7 @@ export function originExecutedPlanIds(
         // namespace deliberately does not match `claude/drain-*`, so no execution-branch parser can
         // mistake a status branch for work.
         DRAIN_STATUS_REF_GLOB,
+        ...(boardSources ? [CLAIM_GLOB, QUEUE_REF] : []),
       ],
       {
         encoding: 'utf8',
@@ -2233,6 +2246,7 @@ export function originExecutedPlanIds(
         maxBuffer: 1e8,
       },
     );
+    if (boardSources) boardSources.listed = listedBoardTips(out);
     // Read the published statuses ONCE per firing, keyed by plan id. Normally this map is empty
     // (nobody is gate-blocked) and the reader short-circuits without touching the network at all.
     let statusesByPlanId = new Map();
@@ -2243,7 +2257,8 @@ export function originExecutedPlanIds(
       const statusHeads = parseStatusHeads(out).filter(
         (h) => only === null || (h.planId != null && canonicalPlanId(String(h.planId)) === only),
       );
-      const raw = _readStatuses(repoRoot, statusHeads, { log }) ?? new Map();
+      const prefetched = boardSources?.prefetched === true && boardSources.statuses === true;
+      const raw = _readStatuses(repoRoot, statusHeads, { log, prefetched }) ?? new Map();
       for (const [planId, status] of raw) statusesByPlanId.set(canonicalPlanId(planId), status);
     } catch (e) {
       // Fail OPEN in the SAME direction as the enclosing gate: an unreadable status channel must
@@ -2260,13 +2275,16 @@ export function originExecutedPlanIds(
       // dead frees its plan for a second drain to redo the work. It never asks per head instead,
       // because a cloud box downloads the whole history for each head it lacks (plan 8561).
       let onMasterTips = null;
+      let descendantTimes = null;
       if (heads.length > 0) {
+        const tips = heads.map((h) => h.sha);
         try {
-          onMasterTips = tipsOnMasterSet(
-            repoRoot,
-            heads.map((h) => h.sha),
-            { _git },
-          );
+          if (masterSha) {
+            const opts = { _git, env: OFFLINE };
+            descendantTimes = oldestDescendantTimes(repoRoot, masterSha, tips, opts);
+          } else {
+            onMasterTips = tipsOnMasterSet(repoRoot, tips, { _git });
+          }
         } catch (e) {
           onMasterTips = new Set();
           log(
@@ -2276,7 +2294,13 @@ export function originExecutedPlanIds(
         }
       }
       deadSeed = (sha, statusHeartbeatMs = null) =>
-        deadSeedVerdict(repoRoot, sha, { nowMs: now(), statusHeartbeatMs, onMasterTips, _git });
+        deadSeedVerdict(repoRoot, sha, {
+          nowMs: now(),
+          statusHeartbeatMs,
+          onMasterTips,
+          descendantTimes,
+          _git,
+        });
     }
     const survivors = [];
     const verdictsBySha = new Map();
@@ -3049,6 +3073,9 @@ export function readReadyMetas(
     // onSnapshot). The origin read then reuses it instead of loading the whole plan store again;
     // `--board` reads its second view this way. Null keeps the one fresh load per call.
     planIo = null,
+    // plan 9479: the `--board` run's holder, so that the one fetch of this read also carries the
+    // claims, the queue and the drain statuses (plan-store-ref.mjs § fetchBothOnce).
+    boardSources = null,
   } = {},
 ) {
   let entries;
@@ -3059,7 +3086,7 @@ export function readReadyMetas(
   let authoritativeIo = null;
   if (source === 'origin' && _exec === execFileSync) {
     if (!repoRoot) throw new Error('readReadyMetas: current origin read requires repoRoot');
-    authoritativeIo = planIo ?? currentPlanIo(repoRoot);
+    authoritativeIo = planIo ?? currentPlanIo(repoRoot, boardSources ? { boardSources } : {});
     snapshotSha = authoritativeIo.policySha;
     const rows = planEntries(authoritativeIo, 'docs/superpowers/plans/ready');
     entries = rows.map(({ path: p }) => {
@@ -3504,6 +3531,8 @@ function runQueueDrain(argv) {
   // `{ full, browser, browserError? }`, each half the object `--env <that env>` prints. A failure
   // computing the browser half leaves `browser: null` with its message; the exit code is the full
   // half's. Requires `--cloud`; never combined with `--env`. No other invocation changes.
+  // `boardTips` (plan 9479) rides beside the two halves: the claim and queue tips origin listed
+  // after the fetch that brought them in. It is absent when the fetch or the listing failed.
   // Preserve the existing case-insensitive, whitespace-trimmed lane spellings.
   const laneArgv = argv.map((token, i) =>
     argv[i - 1] === '--lane'
@@ -3593,6 +3622,9 @@ function runQueueDrain(argv) {
   // (see the import comment near the top of this file for why). `[]` in `--ready` test mode,
   // matching seedLane's fallback right above.
   const validCloudRepoKeys = cfg ? cfg.cloudRepos.map((r) => r.key) : [];
+  // plan 9479: the claims and queue the board's own process needs, and the drain statuses this run
+  // reads anyway, come in with the one fetch of the plan-store read.
+  const boardSources = flags.board && repoRoot ? { statuses: true } : null;
   const readView = (viewLane) =>
     readReadyMetas(readyDir, {
       cloudOnly,
@@ -3602,6 +3634,7 @@ function runQueueDrain(argv) {
       repoRoot,
       source: repoRoot ? undefined : 'tree',
       planIo,
+      boardSources,
       onSnapshot: repoRoot
         ? ({
             originSha: sha,
@@ -3636,7 +3669,10 @@ function runQueueDrain(argv) {
   // plan 2863 / 5741 S26: the origin read, CLOUD path only — it gives each plan with branches on
   // origin its adopt target and feeds the land-only check; one network round trip per
   // firing. `repoRoot` is null under `--ready` (the fixture/test mode), which leaves it off.
-  const onOriginIds = cloudOnly && repoRoot ? originExecutedPlanIds(repoRoot) : null;
+  const onOriginIds =
+    cloudOnly && repoRoot
+      ? originExecutedPlanIds(repoRoot, { masterSha: originSha, boardSources })
+      : null;
   const evaluate = (viewMetas) =>
     selectEligible(viewMetas, {
       seedLane,
@@ -3657,6 +3693,9 @@ function runQueueDrain(argv) {
       ...evaluate(readView('browser')),
       ...provenance(),
     }));
+    // plan 9479: only a fetch that carried the board's refs, and a listing to check them against,
+    // let the board's process use those refs without fetching them again.
+    if (boardSources?.prefetched && boardSources.listed) out.boardTips = boardSources.listed;
     console.log(JSON.stringify(out, null, 2));
     return result.reason ? 1 : 0;
   }

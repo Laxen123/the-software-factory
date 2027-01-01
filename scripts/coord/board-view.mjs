@@ -3,7 +3,9 @@
 import { extractPlanRefs } from './board-lib.mjs';
 import { git } from './coord-git.mjs';
 import { heldClaimsMap, claimState, CLAIM_SNAPSHOT_REFSPEC } from './ref-lease.mjs';
-import { readQueueDoc, QUEUE_FETCH_REFSPEC } from './landing-queue-ref.mjs';
+import { readQueueDoc, QUEUE_REF, QUEUE_FETCH_REFSPEC } from './landing-queue-ref.mjs';
+import { parseClaimLsRemote, planIdFromClaimRef } from './coord-refs.mjs';
+import { DRAIN_STATUS_FETCH_REFSPEC } from './drain-status.mjs';
 import { claimedIdOfBasename } from './plan-id-index.mjs';
 import { IN_LAND_STATE, firstHostLabel } from './landing-queue-lib.mjs';
 import {
@@ -68,8 +70,51 @@ export function readBoardClaims(
 // holder `prefetched`. The board then reads claims and queue from the refs just fetched.
 // A function, not a constant: these modules import each other, and a module-level read of the
 // two refspecs fails when ref-lease.mjs is the first module a process loads.
-export function boardSourceRefspecs() {
-  return [QUEUE_FETCH_REFSPEC, CLAIM_SNAPSHOT_REFSPEC];
+// Plan 9479: the ready board's checker reads the drain statuses too and asks for them with
+// `statuses: true` on its holder. No writer reads them, so no writer fetches them.
+export function boardSourceRefspecs({ statuses = false } = {}) {
+  return [
+    QUEUE_FETCH_REFSPEC,
+    CLAIM_SNAPSHOT_REFSPEC,
+    ...(statuses ? [DRAIN_STATUS_FETCH_REFSPEC] : []),
+  ];
+}
+
+/** Plan 9479: the claim and queue tips in one `git ls-remote` output, as
+ * `{ claims: { <plan id>: <tip> }, queue: <tip> | null }`. A released claim is listed too: its ref
+ * still stands. */
+export function listedBoardTips(lsRemoteOutput) {
+  const queue = String(lsRemoteOutput ?? '')
+    .split('\n')
+    .map((line) => line.trim().split('\t'))
+    .find(([, ref]) => ref === QUEUE_REF);
+  return { claims: parseClaimLsRemote(lsRemoteOutput), queue: queue?.[0] ?? null };
+}
+
+/** Plan 9479: a `boardSources` holder for the process that draws the ready board, filled from the
+ * refs the checker's combined fetch brought in. `listed` is what origin listed right after that
+ * fetch. Claims and queue are each taken only when the local refs hold exactly the listed tips.
+ * Otherwise (no listing, a claim taken, changed or released in between, an unreadable record) that
+ * source stays out of the holder, and whoever needs it fetches it as before. */
+export function boardSourcesFromListing(repoDir, listed, { _git = git } = {}) {
+  const holder = {};
+  if (listed?.claims) {
+    try {
+      const claims = readBoardClaims(repoDir, { _git, fetch: false });
+      if (
+        claims.size === Object.keys(listed.claims).length &&
+        [...claims.values()].every((c) => c.tip === listed.claims[planIdFromClaimRef(c.ref)])
+      )
+        holder.claims = claims;
+    } catch {
+      // The ordinary read reports what is wrong.
+    }
+  }
+  if (listed?.queue) {
+    const queue = readQueueDoc(repoDir, { fetch: false, gitImpl: _git });
+    if (!queue.fault && queue.sha === listed.queue) holder.queue = { ...queue, fetched: true };
+  }
+  return holder;
 }
 
 /** Plan 6083: drop a run's claims and queue, so the next board build reads them again. A writer

@@ -81,6 +81,7 @@ import {
   DEAD_SEED_MIN_AGE_MS,
   deadSeedVerdict,
   tipsOnMasterSet,
+  oldestDescendantTimes,
   commitAvailable,
   acquirePublishTurn,
   PUBLISH_TURN_STALE_MS,
@@ -5946,5 +5947,298 @@ test('publishToRef waitingTurn: its refspec rides the one fetch, and a fetch it 
     assert.deepEqual(fetches, [false]);
   } finally {
     f.cleanup();
+  }
+});
+
+// ── plan 9479: membership and age for many tips from one read of master's history ──
+
+// A small history with every shape the calculation has to get right. `m*` are on master:
+//
+//   root ── m1 ── m2 ──────── m4 ── m5 ── m6 (master)
+//             ├── s1 ── s2 ──┘     │
+//             └── o1 (side history merged by m5) ┘        x1 hangs off m2, never merged
+//
+// Dates run backwards on purpose: m5 is older than everything it follows, s2 is the newest commit.
+function mergedHistory() {
+  const root = mkdtempSync(join(tmpdir(), 'oldest-descendant-9479-'));
+  const run = (args, env = {}) =>
+    execFileSync('git', ['-C', root, ...args], {
+      encoding: 'utf8',
+      env: { ...process.env, ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    }).trim();
+  run(['init', '-q']);
+  const tree = run(['mktree']);
+  const commit = (name, day, ...parents) => {
+    const date = `2026-0${1 + Math.floor(day / 28)}-${String((day % 28) + 1).padStart(2, '0')}T00:00:00Z`;
+    return run(['commit-tree', tree, ...parents.flatMap((p) => ['-p', p]), '-m', name], {
+      GIT_AUTHOR_NAME: 't',
+      GIT_AUTHOR_EMAIL: 't@t',
+      GIT_COMMITTER_NAME: 't',
+      GIT_COMMITTER_EMAIL: 't@t',
+      GIT_AUTHOR_DATE: date,
+      GIT_COMMITTER_DATE: date,
+    });
+  };
+  const c = { root: commit('root', 40) };
+  c.m1 = commit('m1', 50, c.root);
+  c.m2 = commit('m2', 60, c.m1);
+  c.s1 = commit('s1', 55, c.m1);
+  c.s2 = commit('s2', 200, c.s1);
+  c.m4 = commit('m4', 90, c.m2, c.s2);
+  c.o1 = commit('o1', 58, c.m1);
+  c.m5 = commit('m5', 5, c.m4, c.o1);
+  c.m6 = commit('m6', 120, c.m5);
+  c.x1 = commit('x1', 130, c.m2);
+  run(['update-ref', 'refs/remotes/origin/master', c.m6]);
+  run(['update-ref', 'refs/heads/side', c.x1]);
+  return { root, run, c, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+const onlyRevList = (dir, args, opts) => {
+  assert.equal(args[0], 'rev-list', `no other git call: ${args.join(' ')}`);
+  return git(dir, args, opts);
+};
+
+test('oldestDescendantTimes (plan 9479): the complete verdict equals the per-tip one on merges, a side history, skewed dates, master itself, off-master and missing tips', () => {
+  const rig = mergedHistory();
+  try {
+    const { c } = rig;
+    const missing = 'f'.repeat(40);
+    // duplicates and upper case are asked for on purpose
+    const tips = [...Object.values(c), c.m1, c.s1.toUpperCase(), missing];
+    const descendantTimes = oldestDescendantTimes(rig.root, c.m6, tips, { _git: onlyRevList });
+    assert.deepEqual(
+      [...descendantTimes.keys()].sort(),
+      Object.values(c)
+        .filter((sha) => sha !== c.x1)
+        .sort(),
+      'every tip on master, and neither the off-master nor the missing one',
+    );
+    assert.equal(descendantTimes.get(c.m6), Infinity, 'nothing on master descends from its tip');
+    const day5 = Date.parse('2026-01-06T00:00:00Z') / 1000;
+    for (const name of ['root', 'm1', 'm2', 's1', 's2', 'm4', 'o1'])
+      assert.equal(descendantTimes.get(c[name]), day5, `${name}: m5 is the oldest descendant`);
+    // The per-tip side asks git the same two questions at every clock and heartbeat: once is enough.
+    const answers = new Map();
+    const _git = (dir, args, opts) => {
+      const key = args.join(' ');
+      if (!answers.has(key)) {
+        try {
+          answers.set(key, { out: git(dir, args, opts) });
+        } catch (error) {
+          answers.set(key, { error });
+        }
+      }
+      const { out, error } = answers.get(key);
+      if (error) throw error;
+      return out;
+    };
+    const heartbeats = [null, 0, -60_000, DEAD_SEED_MIN_AGE_MS - 1, DEAD_SEED_MIN_AGE_MS];
+    // Exactly six hours after m5, one millisecond before that, and long after.
+    for (const nowMs of [
+      day5 * 1000 + DEAD_SEED_MIN_AGE_MS,
+      day5 * 1000 + DEAD_SEED_MIN_AGE_MS - 1,
+      Date.parse('2026-12-30T00:00:00Z'),
+    ])
+      for (const ageMs of heartbeats)
+        for (const tip of tips.filter((t) => t !== missing)) {
+          const opts = { nowMs, statusHeartbeatMs: ageMs === null ? null : nowMs - ageMs };
+          const noGit = () => assert.fail('the batched verdict asks git nothing');
+          assert.deepEqual(
+            deadSeedVerdict(rig.root, tip, { ...opts, descendantTimes, _git: noGit }),
+            deadSeedVerdict(rig.root, tip, { ...opts, _git }),
+            `${tip} at ${nowMs}, heartbeat ${ageMs}`,
+          );
+        }
+    assert.equal(deadSeedVerdict(rig.root, missing, { descendantTimes }).reason, 'carries-work');
+  } finally {
+    rig.cleanup();
+  }
+});
+
+test('oldestDescendantTimes (plan 9479): a shallow clone gives the per-tip answers of that clone', () => {
+  const rig = mergedHistory();
+  const clone = mkdtempSync(join(tmpdir(), 'oldest-descendant-shallow-'));
+  try {
+    rig.run(['branch', 'master', rig.c.m6]);
+    execFileSync(
+      'git',
+      ['clone', '-q', '--depth=3', '--branch=master', pathToFileURL(rig.root).href, clone],
+      { stdio: 'ignore' },
+    );
+    const held = git(clone, ['rev-list', 'origin/master']).trim().split('\n');
+    assert.ok(held.length < 9, 'the clone really is short');
+    const descendantTimes = oldestDescendantTimes(clone, rig.c.m6, held, { _git: onlyRevList });
+    const nowMs = Date.parse('2026-12-30T00:00:00Z');
+    for (const tip of held)
+      assert.deepEqual(
+        deadSeedVerdict(clone, tip, { nowMs, descendantTimes }),
+        deadSeedVerdict(clone, tip, { nowMs }),
+        tip,
+      );
+  } finally {
+    rig.cleanup();
+    rmSync(clone, { recursive: true, force: true });
+  }
+});
+
+test('oldestDescendantTimes (plan 9479): one git call whatever the tip count, naming only master, none for no tips', () => {
+  const master = 'e'.repeat(40);
+  const tips = Array.from({ length: 60 }, (_, i) => i.toString(16).padStart(40, '0'));
+  const calls = [];
+  const times = oldestDescendantTimes('/repo', master, tips, {
+    env: { X: '1' },
+    _git: (_dir, args, opts) => {
+      calls.push([args, opts]);
+      return `200 ${master} ${tips[0]}\n100 ${tips[0]}\n`;
+    },
+  });
+  assert.deepEqual(calls, [
+    [['rev-list', '--timestamp', '--parents', master], { env: { X: '1' } }],
+  ]);
+  assert.deepEqual([...times], [[tips[0], 200]]);
+  const none = oldestDescendantTimes('/repo', master, ['', null, 'abc'], {
+    _git: () => assert.fail('no git'),
+  });
+  assert.equal(none.size, 0);
+});
+
+test('oldestDescendantTimes (plan 9479): a failed, malformed or incomplete history throws', () => {
+  const [m, a, b, z] = ['e', 'a', 'b', 'c'].map((ch) => ch.repeat(40));
+  const read = (out) => () => oldestDescendantTimes('/repo', m, [a], { _git: () => out });
+  assert.throws(
+    () =>
+      oldestDescendantTimes('/repo', m, [a], {
+        _git: () => {
+          throw new Error('fatal: missing object');
+        },
+      }),
+    /missing object/,
+  );
+  assert.throws(read(''), /does not hold it/);
+  assert.throws(read(`100 ${a}\n`), /does not hold it/, 'a list without master');
+  assert.throws(read(`200 ${m} ${a}\n`), /lacks the parent/, 'cut off before the parent');
+  assert.throws(read(`${m} ${a}\n100 ${a}\n`), /unreadable history line/, 'no timestamp');
+  assert.throws(read(`200 ${m} ${a}\n100 ${a}\n100 ${a}\n`), /unreadable history line/, 'twice');
+  assert.throws(read(`200 ${m}\n100 ${a}\n`), /not one graph/, 'a commit nothing leads to');
+  assert.throws(
+    read(`200 ${m} ${a}\n100 ${a} ${b}\n90 ${b} ${z}\n80 ${z} ${b}\n`),
+    /not one graph/,
+    'a circle',
+  );
+});
+
+test('oldestDescendantTimes (plan 9479): a commit dated before 1970 counts, as it does per tip', () => {
+  const [m, a, b] = ['e', 'a', 'b'].map((ch) => ch.repeat(40));
+  const times = oldestDescendantTimes('/repo', m, [a, b], {
+    _git: () => `200 ${m} ${a}\n-50 ${a} ${b}\n100 ${b}\n`,
+  });
+  assert.deepEqual(Object.fromEntries(times), { [a]: 200, [b]: -50 });
+  const opts = { nowMs: DEAD_SEED_NOW_MS };
+  assert.deepEqual(
+    deadSeedVerdict('/repo', b, { ...opts, descendantTimes: times }),
+    deadSeedVerdict('/repo', b, {
+      ...opts,
+      _git: (_dir, args) => (args[0] === 'log' ? '200\n-50\n' : ''),
+    }),
+  );
+});
+
+test('deadSeedVerdict (plan 9479): an age that is not a number is git-error, never dead', () => {
+  const tip = 'a'.repeat(40);
+  for (const value of [NaN, null, undefined, '1'])
+    assert.deepEqual(deadSeedVerdict('/repo', tip, { descendantTimes: new Map([[tip, value]]) }), {
+      dead: false,
+      ageMs: null,
+      reason: 'git-error',
+    });
+});
+
+test('oldestDescendantTimes (plan 9479): in a partial clone a tip pushed later is left out and nothing is downloaded', () => {
+  const rig = historyRig({ partial: true });
+  try {
+    importCommits(rig.origin, 'refs/heads/later', 1, { from: 'refs/heads/master^0' });
+    const later = rig.run(rig.origin, 'rev-parse', 'later');
+    const onMaster = rig.run(rig.clone, 'rev-parse', 'origin/master~5');
+    const master = rig.run(rig.clone, 'rev-parse', 'origin/master');
+    const before = rig.stored();
+    const times = oldestDescendantTimes(rig.clone, master, [later, onMaster]);
+    assert.deepEqual([...times], [[onMaster, 1577836800 + 36]]);
+    assert.deepEqual(rig.stored(), before);
+  } finally {
+    rmSync(rig.root, { recursive: true, force: true });
+  }
+});
+
+test('plan 9479: treeReaderAt answers a folder from the recursive listing above it, exactly as git would', () => {
+  const { dir, cleanup } = makeBareOrigin();
+  try {
+    const sha = commitFiles(dir, {
+      'docs/plans/a.md': 'a\n',
+      'docs/plans/ready/b.md': 'b\n',
+      'docs/plans/ready/x/c.md': 'c\n',
+      'docs/plans/ready-old/d.md': 'd\n',
+      'docs/plans/ready.md': 'e\n',
+      'docs/plans/x/ready/f.md': 'f\n',
+    });
+    const calls = [];
+    const counting = (d, args, opts) => {
+      calls.push(args[0]);
+      return git(d, args, opts);
+    };
+    const asked = [
+      'docs/plans',
+      'docs/plans/ready',
+      'docs/plans/ready/x',
+      'docs/plans/read',
+      'docs/plans/ready.md',
+      'docs/plans/absent',
+      'docs/plans/x',
+    ].flatMap((d) => [
+      [d, false],
+      [d, true],
+    ]);
+    // the answer git itself gives, each from a reader that has listed nothing yet
+    const expected = asked.map(([d, recursive]) => treeReaderAt(dir, sha).list(d, { recursive }));
+    assert.deepEqual(expected[2], ['docs/plans/ready/b.md'], 'the fixture tells flat from deep');
+    for (const root of ['docs/plans', 'docs', '']) {
+      calls.length = 0;
+      const r = treeReaderAt(dir, sha, { _git: counting });
+      r.list(root, { recursive: true });
+      asked.forEach(([d, recursive], i) =>
+        assert.deepEqual(r.list(d, { recursive }), expected[i], `${root}: ${d} ${recursive}`),
+      );
+      assert.deepEqual(calls, ['ls-tree'], `one listing of "${root}" serves them all`);
+      // callers get copies
+      r.list('docs/plans/ready').push('mine');
+      assert.deepEqual(r.list('docs/plans/ready'), ['docs/plans/ready/b.md']);
+      // a prefetch in such a folder still names blobs by object id and knows what is absent
+      const inputs = [];
+      const r2 = treeReaderAt(dir, sha, {
+        _git: (d, args, opts) => {
+          inputs.push([args[0], opts?.input ? String(opts.input) : '']);
+          return git(d, args, opts);
+        },
+      });
+      r2.list(root, { recursive: true });
+      r2.list('docs/plans/ready');
+      r2.prefetch(['docs/plans/ready/b.md', 'docs/plans/ready/none.md']);
+      assert.deepEqual(
+        inputs.map(([command]) => command),
+        ['ls-tree', 'cat-file'],
+      );
+      assert.match(inputs[1][1], /^[0-9a-f]{40}\n$/);
+      assert.equal(r2.read('docs/plans/ready/b.md'), 'b\n');
+      assert.equal(r2.read('docs/plans/ready/none.md'), null);
+    }
+    // a direct-only listing above is not enough: it says nothing about the folders below it
+    calls.length = 0;
+    const flat = treeReaderAt(dir, sha, { _git: counting });
+    flat.list('docs/plans');
+    assert.deepEqual(flat.list('docs/plans/ready'), ['docs/plans/ready/b.md']);
+    assert.deepEqual(calls, ['ls-tree', 'ls-tree']);
+  } finally {
+    cleanup();
   }
 });

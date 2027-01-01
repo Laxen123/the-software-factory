@@ -34,10 +34,18 @@ import { PLANS_REF, coordRef } from './coord-refs.mjs';
 import { acquireRefLease, releaseRefLease } from './ref-lease.mjs';
 import { ioFromReader } from './tree-io.mjs';
 import {
+  RECORD_INDEX,
+  RECORD_INDEX_VERSION,
+  folderOf,
+  parseRecordIndex,
+  plansRootOf,
+} from './plan-record-index.mjs';
+import {
   fault,
   parse,
   isPlanStorePath,
   isPlanProjectionPath,
+  mailReplyFolderFrom,
   viewFoldersFrom,
 } from './plan-store-paths.mjs';
 import { readPlanRecord, EPIC_NONE, EPIC_SLUG_RX } from './plan-record.mjs';
@@ -59,6 +67,7 @@ import { isPidAlive } from './kill-tree.mjs';
 import { sleepSync } from './sync-sleep.mjs';
 
 export { PLANS_REF } from './coord-refs.mjs';
+export { RECORD_INDEX } from './plan-record-index.mjs';
 const MANIFEST = 'manifest.json';
 const BOARD = 'metadata/board.md';
 const SESSIONS = 'metadata/board-sessions.json';
@@ -190,14 +199,16 @@ function policySnapshot(repoDir, opts) {
   // Read the raw planStore extension beside the normalized coordination policy.
   const raw = reader.read('coord.config.json');
   const sourceConfig = raw === null ? {} : parse(raw, 'coord.config.json');
-  const plansRoot = norm(
-    opts.plansRoot || sourceConfig.planStore?.plansRoot || 'docs/superpowers/plans',
-  );
+  const plansRoot = plansRootOf(sourceConfig, opts.plansRoot);
   const boardPath = norm(opts.boardPath || cfg.paths.boardFile);
   const configuredViewFolders = sourceConfig.planStore?.viewFolders;
   const viewFolders = viewFoldersFrom(sourceConfig.planStore, cfg.lanes);
+  const mailReplyFolder = mailReplyFolderFrom(sourceConfig.planStore, cfg.lanes);
   if (opts.forView)
-    validateTrackedViewFolders(repoDir, _git, sha, plansRoot, configuredViewFolders);
+    validateTrackedViewFolders(repoDir, _git, sha, plansRoot, {
+      configuredViewFolders,
+      mailReplyFolder,
+    });
   return {
     sha,
     reader,
@@ -210,6 +221,7 @@ function policySnapshot(repoDir, opts) {
     authority: sourceConfig.planStore?.authority ?? null,
     configuredViewFolders,
     viewFolders,
+    mailReplyFolder,
   };
 }
 function remoteTip(repoDir, ref, opts) {
@@ -256,10 +268,11 @@ function remoteTip(repoDir, ref, opts) {
   }
 }
 function planPaths(policy, classify = isPlanProjectionPath) {
-  const { cfg: config, plansRoot, boardPath, viewFolders } = policy;
+  const { cfg: config, plansRoot, boardPath, viewFolders, mailReplyFolder } = policy;
+  const layout = { config, plansRoot, boardPath, viewFolders, mailReplyFolder };
   return policy.reader
     .list(plansRoot, { recursive: true })
-    .filter((p) => p !== boardPath && classify(p, { config, plansRoot, boardPath, viewFolders }))
+    .filter((p) => p !== boardPath && classify(p, layout))
     .sort(order);
 }
 // Plan 5476 T2: the frozen legacy tree is hashed once per process, not once per snapshot. The
@@ -295,7 +308,11 @@ function legacyTreeKey(policy) {
     );
   }
   const lanes = [
-    ...new Set([...Object.keys(policy.viewFolders), ...Object.values(policy.viewFolders)]),
+    ...new Set([
+      ...Object.keys(policy.viewFolders),
+      ...Object.values(policy.viewFolders),
+      ...(policy.mailReplyFolder ? [policy.mailReplyFolder] : []),
+    ]),
   ].sort(order);
   return `${legacyOidsByCommit.get(at)}\0${policy.plansRoot}\0${policy.boardPath}\0${lanes.join('\0')}`;
 }
@@ -544,9 +561,8 @@ function recordsFromLegacy(policy) {
 // (an older writer changed that record and left the index alone) is rebuilt by opening that one
 // record. Every write by this code saves the repaired index. Deleting the file loses nothing:
 // the next load rebuilds every entry (one full open, as before this plan) and the next write
-// saves it again.
-export const RECORD_INDEX = 'metadata/record-index.json';
-const RECORD_INDEX_VERSION = 1;
+// saves it again. Its name, version and parser live in plan-record-index.mjs, which a session-start
+// hook reads without loading this file (plan 9531).
 const INDEX_FIELDS = new Set(['key', 'id', 'originalPath', 'path', 'basename', 'statusFolder']);
 // What `list` prints per plan without --full. All five are index fields, so no body opens.
 const LIST_FIELDS = ['key', 'id', 'basename', 'path', 'statusFolder'];
@@ -561,7 +577,6 @@ const LIST_FIELDS = ['key', 'id', 'basename', 'path', 'statusFolder'];
 // single opens; a one-plan stamp opened no archived record at all. Eight stays far below the
 // break-even while covering the few blockers a Blocked-by line names.
 export const ARCHIVE_SINGLE_OPENS = 8;
-const folderOf = (path, plansRoot) => path.slice(plansRoot.length + 1).split('/')[0];
 // The git object id of a blob with exactly these bytes (what `git hash-object` gives when no
 // filter changes them). Plan records are JSON.stringify output: no raw CR, so the repository's
 // `text=auto eol=lf` attribute leaves them unchanged. `oidLength` 64 is a SHA-256 repository.
@@ -595,31 +610,6 @@ function serializeRecordIndex(index, plansRoot) {
     return `  ${JSON.stringify(key)}: ${JSON.stringify(c)}`;
   });
   return `{\n "version": ${RECORD_INDEX_VERSION},\n "records": {\n${lines.join(',\n')}\n }\n}\n`;
-}
-// A missing, unparsable or foreign index is an empty one: every entry is then rebuilt.
-function parseRecordIndex(text, plansRoot) {
-  const index = new Map();
-  if (text == null) return index;
-  let value;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return index;
-  }
-  if (value?.version !== RECORD_INDEX_VERSION || typeof value.records !== 'object') return index;
-  for (const [key, c] of Object.entries(value.records || {})) {
-    if (typeof c?.b !== 'string' || typeof c.p !== 'string') continue;
-    index.set(key, {
-      blob: c.b,
-      key,
-      id: c.i ?? null,
-      originalPath: typeof c.o === 'string' ? c.o : c.p,
-      path: c.p,
-      basename: typeof c.n === 'string' ? c.n : c.p.split('/').pop(),
-      statusFolder: typeof c.s === 'string' ? c.s : folderOf(c.p, plansRoot),
-    });
-  }
-  return index;
 }
 function checkRecordPath(path, plansRoot, where) {
   if (
@@ -965,6 +955,7 @@ function snapshotOf(policy, sha, store = null) {
     ownsPath: owned,
     configuredViewFolders: policy.configuredViewFolders,
     viewFolders: policy.viewFolders,
+    mailReplyFolder: policy.mailReplyFolder,
     boardSessions: store?.boardSessions ?? null,
     // Plan 6315: a listed store record is a lazy copy; its body opens only when read.
     listPlans: ({ status, includeText = true } = {}) =>
@@ -1004,7 +995,11 @@ function fetchBothOnce(repoDir, opts) {
   const ref = opts.ref || PLANS_REF;
   const turn = fullRef(ref) === fullRef(PLANS_REF) ? [PLANS_TURN_REFSPEC] : [];
   // A writer's board sources (claims and queue) ride the same fetch when it asks for them.
-  const board = opts.boardSources && !opts.boardSources.prefetched ? boardSourceRefspecs() : [];
+  // The ready board's checker asks for the drain statuses with them (plan 9479).
+  const board =
+    opts.boardSources && !opts.boardSources.prefetched
+      ? boardSourceRefspecs({ statuses: opts.boardSources.statuses === true })
+      : [];
   try {
     timedPhase(
       'fetch',
@@ -1859,16 +1854,27 @@ function viewPath(repoDir, path) {
   return absolute;
 }
 
-function validateTrackedViewFolders(repoDir, _git, policySha, plansRoot, configuredViewFolders) {
-  if (!configuredViewFolders || Object.keys(configuredViewFolders).length === 0) return;
+function validateTrackedViewFolders(
+  repoDir,
+  _git,
+  policySha,
+  plansRoot,
+  { configuredViewFolders, mailReplyFolder },
+) {
+  const named = Object.entries(configuredViewFolders ?? {}).map(([key, name]) => [
+    `viewFolders.${key}`,
+    name,
+  ]);
+  if (mailReplyFolder) named.push(['mailReplyFolder', mailReplyFolder]);
+  if (named.length === 0) return;
   const tracked = new Set(
     String(_git(repoDir, ['ls-tree', '-z', '--name-only', policySha, '--', `${plansRoot}/`])).split(
       '\0',
     ),
   );
-  for (const [key, name] of Object.entries(configuredViewFolders)) {
+  for (const [setting, name] of named) {
     if (tracked.has(`${plansRoot}/${name}`))
-      throw fault('view-config', `viewFolders.${key} names a tracked entry: ${name}`);
+      throw fault('view-config', `${setting} names a tracked entry: ${name}`);
   }
 }
 
@@ -1886,13 +1892,15 @@ const RECURRING_FOLDER = 'recurring';
 const isRecurring = (text) =>
   readHeartbeatDays(text) !== null && !readFrontmatterScalar(text, 'heartbeatUntil').trim();
 
-// Plan 8969: the browsed subfolder of waiting-operator for landed mail-request plans whose last
-// steps up to the reply are left. It takes them from ready too, so the reply list is in one place.
+// Plan 8969: the browsed folder for landed mail-request plans whose last steps up to the reply are
+// left. It takes them from ready too, so the reply list is in one place. A repository that
+// configures `mailReplyFolder` gives it a top-level folder (plan 9516); otherwise it is this
+// subfolder of waiting-operator.
 const MAIL_REPLY_FOLDER = 'mail-reply';
 
 // The view groups only records directly in their lane folder: landed mail-request plans of ready
-// and waiting-operator under mail-reply/ (plan 8969), then by epic in ready and in-progress
-// (plan 6903), and under recurring/ in waiting-date (plan 8642).
+// and waiting-operator in the mail reply folder (plans 8969, 9516), then by epic in ready and
+// in-progress (plan 6903), and under recurring/ in waiting-date (plan 8642).
 function planViewPath(storePath, text, layout) {
   const { plansRoot, epicLanes, recurringLane, mailReplyLanes, mailReplyRoot } = layout;
   const lanePath = laneViewPath(storePath, layout);
@@ -1902,7 +1910,7 @@ function planViewPath(storePath, text, layout) {
   if (parts[0] === recurringLane && isRecurring(text))
     return `${dirname(lanePath)}/${RECURRING_FOLDER}/${parts[1]}`;
   if (mailReplyLanes.has(parts[0]) && isMailCloseoutPhase(text))
-    return `${mailReplyRoot}/${MAIL_REPLY_FOLDER}/${parts[1]}`;
+    return `${mailReplyRoot}/${parts[1]}`;
   if (!epicLanes.has(parts[0])) return lanePath;
   const epic = readPlanRecord(text).epic;
   if (!epic || epic === EPIC_NONE || !EPIC_SLUG_RX.test(epic)) return lanePath;
@@ -2044,8 +2052,10 @@ export function refreshPlanView(repoDir, opts = {}) {
     // path for every other case.
     const config = snapshot.io.config();
     const { lanes } = config;
-    const { configuredViewFolders, viewFolders } = snapshot;
-    const lanesKey = hash(json(configuredViewFolders === undefined ? lanes : [lanes, viewFolders]));
+    const { configuredViewFolders, viewFolders, mailReplyFolder } = snapshot;
+    // An unset name leaves the key as it was, so older and newer code share the view (plan 9516).
+    const laneSettings = configuredViewFolders === undefined ? lanes : [lanes, viewFolders];
+    const lanesKey = hash(json(mailReplyFolder ? { laneSettings, mailReplyFolder } : laneSettings));
     const incremental =
       Array.isArray(opts.changedPaths) &&
       Boolean(opts.baseSha) &&
@@ -2054,29 +2064,27 @@ export function refreshPlanView(repoDir, opts = {}) {
       !old.pending &&
       Boolean(old.paths);
     // Plans 6903, 8642 and 8969: ready/ and in-progress/ files sit under their epic's folder,
-    // recurring waiting-date/ files under recurring/ and landed mail plans under
-    // waiting-operator's mail-reply/, so an incremental refresh renders every record of those
-    // four lanes and re-derives the whole grouped region.
+    // recurring waiting-date/ files under recurring/ and landed mail plans in the mail reply
+    // folder, so an incremental refresh renders every record of those four lanes and re-derives
+    // the whole grouped region.
     const plansRoot = snapshot.manifest.plansRoot;
     const epicLanes = new Set([lanes.ready, lanes.inProgress]);
     const groupedLanes = new Set([...epicLanes, lanes.waitingDate, lanes.waitingOperator]);
     const groupedFolders = new Set([...groupedLanes].map((lane) => viewFolders[lane]));
+    if (mailReplyFolder) groupedFolders.add(mailReplyFolder);
     const layout = {
       plansRoot,
       epicLanes,
       recurringLane: lanes.waitingDate,
       mailReplyLanes: new Set([lanes.ready, lanes.waitingOperator]),
-      mailReplyRoot: `${plansRoot}/${viewFolders[lanes.waitingOperator]}`,
+      mailReplyRoot: `${plansRoot}/${mailReplyFolder ?? `${viewFolders[lanes.waitingOperator]}/${MAIL_REPLY_FOLDER}`}`,
       viewFolders,
     };
     if (opts.snapshot)
-      validateTrackedViewFolders(
-        repoDir,
-        _git,
-        snapshot.policySha,
-        plansRoot,
+      validateTrackedViewFolders(repoDir, _git, snapshot.policySha, plansRoot, {
         configuredViewFolders,
-      );
+        mailReplyFolder,
+      });
     const scope = incremental
       ? new Set([
           ...opts.changedPaths.map(norm),
@@ -2135,7 +2143,7 @@ export function refreshPlanView(repoDir, opts = {}) {
     const stagedProjections = [...staged].filter(
       (p) =>
         snapshot.ownsPath(p) ||
-        isPlanProjectionPath(p, { config, plansRoot, boardPath, viewFolders }),
+        isPlanProjectionPath(p, { config, plansRoot, boardPath, viewFolders, mailReplyFolder }),
     );
     const paths = [
       ...new Set(
@@ -2229,7 +2237,11 @@ export function refreshPlanView(repoDir, opts = {}) {
       },
       `files=${paths.length - unchanged.size}`,
     );
-    const laneRoots = new Set(Object.values(viewFolders).map((name) => `${plansRoot}/${name}`));
+    const rootFolders = [
+      ...Object.values(viewFolders),
+      ...(mailReplyFolder ? [mailReplyFolder] : []),
+    ];
+    const laneRoots = new Set(rootFolders.map((name) => `${plansRoot}/${name}`));
     for (let folder of emptied) {
       while (folder.startsWith(`${plansRoot}/`) && !laneRoots.has(folder)) {
         try {

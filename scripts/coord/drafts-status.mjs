@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Board pass lists all drafts. SessionStart asks only about unchanged drafts,
-// using the same snapshot for the text and the history of every record.
+// Board pass lists all drafts with their exact age, using the same snapshot for the text and the
+// history of every record. The session-start reminder asks the store's index which drafts are due
+// (hooks/drafts-status-on-start.mjs, plan 9531) and takes only the wording from here.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -10,7 +11,6 @@ import { readPlanRecord } from './plan-record.mjs';
 import { gitIsolatedEnv } from './child-env.mjs';
 
 const HOUR = 3600000;
-const STALE_HOURS = 48;
 const exec = promisify(execFile);
 async function history(dir, args) {
   // Both the record paths and --name-only output must be root-relative,
@@ -30,13 +30,7 @@ async function history(dir, args) {
 
 export async function listDrafts(
   dir,
-  {
-    fetch = true,
-    staleOnly = false,
-    now = Date.now(),
-    read = readPlanSnapshot,
-    log = history,
-  } = {},
+  { fetch = true, now = Date.now(), read = readPlanSnapshot, log = history } = {},
 ) {
   // With no local tracking ref readPlanSnapshot normally asks the remote about
   // its existence even with fetch:false. Pin it explicitly to stay offline.
@@ -47,24 +41,9 @@ export async function listDrafts(
       : { fetch, plansSha: PLANS_REF.replace('refs/heads/', 'refs/remotes/origin/') },
   );
   const pathOf = (r) => 'records/' + r.key + '.json';
-  let drafts = snapshot.listPlans({ status: DRAFTS_FOLDER });
-  if (staleOnly && drafts.length) {
-    // Git stores whole seconds. A change exactly 48 hours ago is due.
-    const since = Math.floor((now - STALE_HOURS * HOUR) / 1000) + 1;
-    const recent = await log(dir, [
-      '--since=@' + since,
-      '--name-only',
-      '--format=',
-      snapshot.sha,
-      '--',
-      ...drafts.map(pathOf),
-    ]);
-    const changed = new Set(recent.split(/\r?\n/));
-    drafts = drafts.filter((r) => !changed.has(pathOf(r)));
-  }
   return Promise.all(
-    drafts.map(async (r) => {
-      let age = staleOnly ? 'over 2 days' : 'age unknown';
+    snapshot.listPlans({ status: DRAFTS_FOLDER }).map(async (r) => {
+      let age = 'age unknown';
       try {
         const stamp = await log(dir, ['-1', '--format=%ct', snapshot.sha, '--', pathOf(r)]);
         if (/^\d+$/.test(stamp)) {
@@ -72,13 +51,17 @@ export async function listDrafts(
           age = hours + ' hour' + (hours === 1 ? '' : 's') + ' ago';
         }
       } catch {
-        /* The grouped history read has already established staleness. */
+        /* The draft is listed all the same. */
       }
-      const title =
-        r.text.match(/^#[ \t]+(.+)$/m)?.[1].trim() || r.basename.replace(/^\d+-|\.md$/g, '');
-      return { id: r.id, title, age, openChoices: readPlanRecord(r.text).openChoices };
+      return { ...draftOf(r), age };
     }),
   );
+}
+
+// What a reader is shown of one stored draft, beside its age.
+export function draftOf({ id, text, basename }) {
+  const title = text.match(/^#[ \t]+(.+)$/m)?.[1].trim() || basename.replace(/^\d+-|\.md$/g, '');
+  return { id, title, openChoices: readPlanRecord(text).openChoices };
 }
 
 export function formatDraft({ id, title, age, openChoices }) {

@@ -14,6 +14,8 @@ export function parse(text, where) {
     throw fault('malformed-store', where, { cause });
   }
 }
+const isFolderName = (name) =>
+  typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.endsWith('.');
 /** Translate configured lane keys into a complete store-folder to view-folder map. */
 export function viewFoldersFrom(rawPlanStore, lanes) {
   const configured = rawPlanStore?.viewFolders;
@@ -26,11 +28,7 @@ export function viewFoldersFrom(rawPlanStore, lanes) {
     const storeFolders = new Set(laneKeys.values());
     for (const [key, name] of Object.entries(configured)) {
       if (!laneKeys.has(key)) throw fault('view-config', `viewFolders.${key} is not a lane key`);
-      if (
-        typeof name !== 'string' ||
-        !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) ||
-        name.endsWith('.')
-      )
+      if (!isFolderName(name))
         throw fault('view-config', `viewFolders.${key} must be one valid folder name`);
       if (seen.has(name))
         throw fault(
@@ -51,6 +49,24 @@ export function viewFoldersFrom(rawPlanStore, lanes) {
       Object.hasOwn(configured ?? {}, key) ? configured[key] : lane,
     ]),
   );
+}
+/**
+ * The top-level view folder for landed mail-request plans, or null when none is configured. It is a
+ * setting beside `viewFolders`, never a key in it: a checkout from before the setting stops every
+ * plan-store read on a view folder key that is not one of its lanes.
+ */
+export function mailReplyFolderFrom(rawPlanStore, lanes) {
+  const name = rawPlanStore?.mailReplyFolder;
+  if (name === undefined) return null;
+  if (!isFolderName(name))
+    throw fault('view-config', 'mailReplyFolder must be one valid folder name');
+  for (const [lane, viewFolder] of Object.entries(viewFoldersFrom(rawPlanStore, lanes))) {
+    if (name === viewFolder)
+      throw fault('view-config', `mailReplyFolder reuses a view folder: ${name}`);
+    if (name === lane)
+      throw fault('view-config', `mailReplyFolder reuses a lane's store folder: ${name}`);
+  }
+  return name;
 }
 
 /** Authority classifier used to split mixed publications before either destination is written. */
@@ -76,15 +92,27 @@ export function isPlanStorePath(path, { config, snapshot, plansRoot, boardPath }
       (!lanes || lanes.has(parts[0])))
   );
 }
-/** Generated Markdown in either the store or the browsed layout, plus the board. */
-export function isPlanProjectionPath(path, { config, plansRoot, boardPath, viewFolders } = {}) {
+/**
+ * Generated Markdown in either the store or the browsed layout, plus the board. Normalized settings
+ * carry no `planStore`, so a caller that passes `viewFolders` passes `mailReplyFolder` too.
+ */
+export function isPlanProjectionPath(
+  path,
+  { config, plansRoot, boardPath, viewFolders, mailReplyFolder } = {},
+) {
   if (isPlanStorePath(path, { config, plansRoot, boardPath })) return true;
   const p = norm(path);
   const root = norm(plansRoot || config?.planStore?.plansRoot || 'docs/superpowers/plans');
   if (!p.startsWith(`${root}/`) || !p.endsWith('.md')) return false;
   const parts = p.slice(root.length + 1).split('/');
   const folders = viewFolders ?? viewFoldersFrom(config?.planStore, config?.lanes ?? {});
-  return parts.length >= 2 && Object.values(folders).includes(parts[0]);
+  const mailFolder =
+    mailReplyFolder === undefined
+      ? mailReplyFolderFrom(config?.planStore, config?.lanes ?? {})
+      : mailReplyFolder;
+  return (
+    parts.length >= 2 && (parts[0] === mailFolder || Object.values(folders).includes(parts[0]))
+  );
 }
 /** Frozen master projection policy, normalized from the publication tip at call time. */
 export function frozenProjectionFilter(reader) {
@@ -96,7 +124,9 @@ export function frozenProjectionFilter(reader) {
     const plansRoot = norm(raw.planStore?.plansRoot || 'docs/superpowers/plans');
     const boardPath = norm(cfg.paths.boardFile);
     const viewFolders = viewFoldersFrom(raw.planStore, cfg.lanes);
-    return (path) => isPlanProjectionPath(path, { config: cfg, plansRoot, boardPath, viewFolders });
+    const mailReplyFolder = mailReplyFolderFrom(raw.planStore, cfg.lanes);
+    const layout = { config: cfg, plansRoot, boardPath, viewFolders, mailReplyFolder };
+    return (path) => isPlanProjectionPath(path, layout);
   } catch {
     // An unrelated invalid config field must never disable the projection fence.
     const plansRoot = norm(raw.planStore?.plansRoot || 'docs/superpowers/plans');

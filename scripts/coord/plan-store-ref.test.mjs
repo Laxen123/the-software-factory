@@ -1928,3 +1928,76 @@ test('plans turn: a 30-second writer in another clone lands within two tries of 
     f.cleanup();
   }
 });
+
+// Plan 9479: the ready board's checker asks for the drain statuses with the board's sources.
+test('plan 9479: a holder decides what the one combined fetch carries, and is marked only once it succeeded', () => {
+  const f = fixture();
+  try {
+    imported(f);
+    const tree = f.g('mktree').trim();
+    const push = (ref) => {
+      const sha = f.g('commit-tree', tree, '-m', ref).trim();
+      f.g('push', '-q', 'origin', `${sha}:${ref}`);
+    };
+    const status = '+refs/heads/claude/status/*:refs/remotes/origin/claude/status/*';
+    const claims = '+refs/heads/coord/claims/*:refs/remotes/claim-snapshot/*';
+    const read = (boardSources, { fail = 0, ...opts } = {}) => {
+      const fetches = [];
+      const snapshot = readPlanSnapshot(f.dir, {
+        ...opts,
+        ...(boardSources && { boardSources }),
+        _git: (dir, args, gitOpts) => {
+          if (args[0] === 'fetch') {
+            fetches.push(args);
+            if (fetches.length <= fail) {
+              const message =
+                'error: fetching ref refs/remotes/claim-snapshot/1 failed: incorrect old value provided';
+              throw Object.assign(new Error(message), { stderr: message });
+            }
+          }
+          return git(dir, args, gitOpts);
+        },
+      });
+      assert.equal(snapshot.readPlan('001').text, TEXT);
+      return fetches;
+    };
+
+    // No queue on origin: the combined fetch fails, the two separate ones answer, nothing is marked.
+    const failed = { statuses: true };
+    assert.equal(read(failed).length, 3);
+    assert.deepEqual(failed, { statuses: true });
+
+    push('refs/heads/coord/landing-queue');
+    push('refs/heads/claude/status/9479-Coord-x');
+    const board = { statuses: true };
+    const [fetch, ...more] = read(board);
+    assert.deepEqual(more, []);
+    assert.equal(board.prefetched, true);
+    for (const spec of [status, claims, '--prune']) assert.ok(fetch.includes(spec), spec);
+    assert.match(
+      f.g('for-each-ref', '--format=%(refname)', 'refs/remotes/origin/claude/status/'),
+      /9479-Coord-x/,
+    );
+
+    // A writer's holder: claims and queue, as before, and no statuses.
+    const writer = {};
+    const [writerFetch] = read(writer);
+    assert.ok(writerFetch.includes(claims));
+    assert.ok(!writerFetch.includes(status));
+    assert.equal(writer.prefetched, true);
+    assert.ok(!read(null)[0].includes(claims), 'no holder, no board sources');
+
+    // A lost ref race is tried again, and only the try that succeeds marks the holder.
+    const raced = { statuses: true };
+    assert.equal(read(raced, { fail: 1 }).length, 2);
+    assert.equal(raced.prefetched, true);
+
+    // A pinned read fetches nothing and marks nothing.
+    const pinned = { statuses: true };
+    const plansSha = f.g('rev-parse', 'refs/remotes/origin/coord/plans').trim();
+    assert.deepEqual(read(pinned, { plansSha, fetch: false }), []);
+    assert.equal(pinned.prefetched, undefined);
+  } finally {
+    f.cleanup();
+  }
+});

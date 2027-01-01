@@ -14,6 +14,7 @@ import {
   COORDINATION_RX,
   coordinationRx,
   projectionFilter,
+  projectionPathspecs,
   WIKI_RX,
 } from './check-coordination-branch.mjs';
 import { derivePaths } from './coord-config.mjs';
@@ -222,6 +223,23 @@ test('projection boundary follows configured lanes, plans root and board path', 
   ]) {
     assert.equal(shouldBlock('master', [path], {}, COORDINATION_RX, opts), false, path);
   }
+});
+
+test('plan 9516: a staged file in the configured mail reply folder is a refused projection', () => {
+  const planStore = { viewFolders: { ready: '4.ready' }, mailReplyFolder: '6.mail-reply' };
+  const config = { paths: derivePaths('docs/handoff'), planStore, lanes: { ready: 'ready' } };
+  const opts = { isProjection: projectionFilter(config) };
+  const path = 'docs/superpowers/plans/6.mail-reply/9999-Coord-x.md';
+  for (const branch of ['master', 'worktree-9516-x'])
+    assert.deepEqual(classifyBlock(branch, [path], {}, COORDINATION_RX, opts), {
+      mode: 'projection',
+      hits: [path],
+    });
+  assert.ok(projectionPathspecs(config).includes('docs/superpowers/plans/6.mail-reply'));
+
+  const unset = { ...config, planStore: { viewFolders: planStore.viewFolders } };
+  const without = { isProjection: projectionFilter(unset) };
+  assert.equal(shouldBlock('master', [path], {}, COORDINATION_RX, without), false);
 });
 
 test('backslash-normalised staged paths still match (Windows porcelain)', () => {

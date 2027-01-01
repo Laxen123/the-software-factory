@@ -37,7 +37,7 @@ import { GIT_MAXBUFFER } from './coord-git.mjs';
 import { gitExec, gitRepoIsolatedEnv } from './child-env.mjs';
 import { loadCoordConfig, normalizeConfig, LEGACY_PATHS, DEFAULTS } from './coord-config.mjs';
 import { escapeRegex } from './build-index-lib.mjs';
-import { isPlanProjectionPath, viewFoldersFrom } from './plan-store-paths.mjs';
+import { isPlanProjectionPath, mailReplyFolderFrom, viewFoldersFrom } from './plan-store-paths.mjs';
 
 const REPO_ROOT = repoRootFrom(dirname(fileURLToPath(import.meta.url)));
 
@@ -73,18 +73,24 @@ function projectionLayout(config, raw = config) {
   return {
     plansRoot: raw.planStore?.plansRoot || 'docs/superpowers/plans',
     viewFolders: viewFoldersFrom(raw.planStore, config.lanes),
+    mailReplyFolder: mailReplyFolderFrom(raw.planStore, config.lanes),
   };
 }
 
 // Bound ignored-file discovery to projection roots, never ignored dependency stores.
 export function projectionPathspecs(config, repoRoot) {
-  const { plansRoot, viewFolders } = projectionLayout(config, readWorkingConfig(repoRoot));
+  const { plansRoot, viewFolders, mailReplyFolder } = projectionLayout(
+    config,
+    readWorkingConfig(repoRoot),
+  );
   return [
     config.paths.boardFile,
     ...new Set(
-      [...Object.keys(viewFolders), ...Object.values(viewFolders)].map(
-        (lane) => `${plansRoot}/${lane}`,
-      ),
+      [
+        ...Object.keys(viewFolders),
+        ...Object.values(viewFolders),
+        ...(mailReplyFolder ? [mailReplyFolder] : []),
+      ].map((folder) => `${plansRoot}/${folder}`),
     ),
   ];
 }

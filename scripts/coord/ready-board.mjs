@@ -4,7 +4,7 @@ import {
   readCloudHandbacks,
   lastCloudHandbackReason,
 } from './cloud-land-lib.mjs';
-import { readBoardClaims } from './board-view.mjs';
+import { boardSourcesFromListing, readBoardClaims } from './board-view.mjs';
 import { readPlanSnapshot, planIoOf } from './plan-store-ref.mjs';
 // scripts/ready-board.mjs (plan 2524) — the /ready-plans board.
 //
@@ -927,9 +927,11 @@ export async function runOracle(args, { exec = execFileAsync } = {}) {
   }
 }
 
-export function readClaims({ heldClaims = heldClaimsMap, snapshot } = {}) {
+// `claims` (plan 9479): the claims `loadBoardInputs` already read for the plan-store board, released
+// ones included. Null reads them here, with their own fetch.
+export function readClaims({ heldClaims = heldClaimsMap, snapshot, claims: read = null } = {}) {
   if (snapshot?.manifest?.phase2Complete) {
-    const claims = readBoardClaims(REPO_ROOT, { heldClaims });
+    const claims = read ?? readBoardClaims(REPO_ROOT, { heldClaims });
     return new Set([...claims].filter(([, c]) => !c.released).map(([id]) => id));
   }
   const claimed = new Set();
@@ -1077,12 +1079,19 @@ function stampsUnreadable(e) {
 // collectPlanStampsAtRef) and the claims' `manifest.phase2Complete` (a second readPlanSnapshot)
 // each loaded the whole store at the same pinned shas. Both now come from one snapshot, read at the
 // plans sha and master sha the checker printed. A failed load fails as loudly as loadStamps does.
+//
+// plan 9479: `boardTips` is what the checker printed about the claims and the queue its own fetch
+// brought in. Refs that still hold those tips are read as they are, by the in-progress plans' status
+// (planIoOf's board view) and by readClaims; anything else is fetched by whichever needs it first,
+// and `claims` hands that read on. Null when nothing has read them yet.
 export function loadBoardInputs({
   sha = null,
   planSha = null,
+  boardTips = null,
   repoRoot = null,
   readSnapshot = readPlanSnapshot,
   ioOf = planIoOf,
+  sourcesOf = boardSourcesFromListing,
 } = {}) {
   const root = repoRoot ?? resolveMain({ assertMaster: false });
   let snapshot;
@@ -1094,11 +1103,12 @@ export function loadBoardInputs({
   } catch (e) {
     throw stampsUnreadable(e);
   }
+  const boardSources = snapshot?.manifest?.phase2Complete ? sourcesOf(root, boardTips) : {};
   const bodies = new Map();
   const stamps = loadStamps({
     sha,
     planSha,
-    io: ioOf(root, snapshot),
+    io: ioOf(root, snapshot, { boardSources }),
     readHook: (path, body) => bodies.set(path, body),
   });
   const epics = {};
@@ -1109,7 +1119,7 @@ export function loadBoardInputs({
       epicStep,
     };
   }
-  return { stamps, snapshot, epics };
+  return { stamps, snapshot, epics, claims: boardSources.claims ?? null };
 }
 
 // plan 3816 fix round (review Fix 3): honest per-run snapshot provenance. Each oracle call
@@ -1230,6 +1240,7 @@ export async function gatherOracleRuns({ runOracle: run = runOracle } = {}) {
     claudeBrowser: browserOk ? out.browser : undefined,
     browserTierStatus: browserOk ? 'ok' : 'failed',
     ...(!browserOk && typeof out.browserError === 'string' && { browserError: out.browserError }),
+    ...(out.boardTips && { boardTips: out.boardTips }),
   };
 }
 
@@ -1436,17 +1447,18 @@ export async function main({
     // header's own rule); the `--env browser` view is the superset every live drain slot's
     // generated body runs today, fused into the full payload by fuseBrowserTier, and TOLERANT
     // (finding #1) — `gatherOracleRuns` never lets a failed browser view take the board down.
-    const { claude, claudeBrowser, browserTierStatus, browserError } = await gather();
+    const { claude, claudeBrowser, browserTierStatus, browserError, boardTips } = await gather();
     // plan 5291 review round 1: stamps are read AFTER the oracle, at the FULL run's `originSha`
     // (the one the `source:` line names; a differing browser sha is flagged there), so stamps and
     // rows describe one commit even though queue-drain fetched between a pre-read and its own.
     const mainRoot = findMain({ assertMaster: false });
-    const { stamps, snapshot, epics } = loadInputs({
+    const { stamps, snapshot, epics, claims } = loadInputs({
       sha: claude?.originSha ?? null,
       planSha: claude?.planSha ?? null,
+      boardTips: boardTips ?? null,
       repoRoot: mainRoot,
     });
-    const claimed = getClaims({ snapshot });
+    const claimed = getClaims({ snapshot, claims });
     // plan 3816 fix round (review Fix 3): names WHICH origin/master snapshot each oracle call's
     // rows actually came from. Never let this fail the board: originHeaderLine is pure and
     // degrades to '(unknown)' on its own, but the wrap is defense-in-depth.
