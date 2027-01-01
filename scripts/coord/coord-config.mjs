@@ -76,10 +76,13 @@ export const DEFAULT_OPERATOR_LANE_JUDGE = Object.freeze({
   rules: Object.freeze([]),
 });
 
-// paidAiKey — the operator's line for a paid AI key (operator, 2027-01-01, plan 9583): a job that costs
-// at most `askAboveUsd` in all needs no question, except on the `websiteKeys` the live sites run on.
-// Read by paid-ai-key.mjs. The default is no such line, so every use of a key needs a recorded yes.
-const DEFAULT_PAID_AI_KEY = Object.freeze({ askAboveUsd: 0, websiteKeys: Object.freeze([]) });
+// Only smallJobTools may use a paid key without approval up to askAboveUsd for the whole
+// job. The live sites' websiteKeys always need approval (plans 9583 and 9611).
+const DEFAULT_PAID_AI_KEY = Object.freeze({
+  askAboveUsd: 0,
+  websiteKeys: Object.freeze([]),
+  smallJobTools: Object.freeze([]),
+});
 
 // mutationBanner.label — the plan-body banner text (🟥/🟩 **<label>:**) build-index-lib.mjs's
 // SEED_BANNER_ANCHOR_RX anchors on, and every other banner reader looks for. mutationBanner.flag
@@ -915,15 +918,21 @@ function normalizeOperatorLaneJudge(value) {
 
 // A money safeguard: anything malformed in it gives the whole default, which closes the small-job route.
 function normalizePaidAiKey(value) {
-  const { askAboveUsd, websiteKeys } = value ?? {};
+  const { askAboveUsd, websiteKeys, smallJobTools } = value ?? {};
   const whole =
     typeof askAboveUsd === 'number' &&
     Number.isFinite(askAboveUsd) &&
     askAboveUsd > 0 &&
     Array.isArray(websiteKeys) &&
-    websiteKeys.every((name) => typeof name === 'string' && /^[A-Z][A-Z0-9_]*$/.test(name));
+    websiteKeys.every((name) => typeof name === 'string' && /^[A-Z][A-Z0-9_]*$/.test(name)) &&
+    Array.isArray(smallJobTools) &&
+    smallJobTools.every((tool) => typeof tool === 'string' && tool.trim().length > 0);
   return whole
-    ? Object.freeze({ askAboveUsd, websiteKeys: Object.freeze([...websiteKeys]) })
+    ? Object.freeze({
+        askAboveUsd,
+        websiteKeys: Object.freeze([...websiteKeys]),
+        smallJobTools: Object.freeze([...smallJobTools]),
+      })
     : DEFAULT_PAID_AI_KEY;
 }
 

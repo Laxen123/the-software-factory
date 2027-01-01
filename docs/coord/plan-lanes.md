@@ -525,7 +525,7 @@ A few mechanical details decide whether the banners actually parse:
   project config (`operatorSpendCeilingUsd` in `coord.config.json`). Inside an approved item, a
   session spends real money up to that ceiling without asking — under it, a figure is a fact in the
   banner, not a question for a human. The ceiling never allows a paid AI key: a key has the
-  project's small-job line, and above it its own yes (§ Grill at spec time, step 1). A **data-pass item** (a bulk re-run of an existing process over
+  project's small jobs (a stated kind of work up to a stated cost) and for everything else its own yes (§ Grill at spec time, step 1). A **data-pass item** (a bulk re-run of an existing process over
   many records, with no code change behind it) always asks before it spends, whatever its forecast;
   a **code-change item** gets the full ceiling, including the re-run it needs to prove its own fix.
   The durable form of that line is a `spendClass: code-change | data-pass` frontmatter key stamped at
@@ -646,7 +646,7 @@ parks points here.
    an outside address, a new step that can stop a push, a land or a deploy, landing with something
    still unproved, an act that destroys something or is hard to undo, a hand edit of curated data, a
    sign-off of right answers in a signed key, a paid AI key (one billed per use; the same work
-   on a subscription is not this act) for a job above the project's small-job line, a pause the human set, and the human's own go to start
+   on a subscription is not this act) for anything but one of the project's small jobs, a pause the human set, and the human's own go to start
    building an item whose goal they have not confirmed. A confirmed goal is that go: the item then
    waits only for another act in this step, or for step 2. A project can also give standing approval
    for a routine repair (an observed fault, a right result that an existing source settles, a repair
@@ -676,15 +676,15 @@ question (for a grill item with its indented context), never `## Session decisio
 Only a question that passes step 1 or 2 may park, and it names one of a fixed set of **human-only
 axes**:
 
-| Axis          | What it covers                                                                                 |
-| ------------- | ---------------------------------------------------------------------------------------------- |
-| `product`     | A choice that clearly changes what the product is and has no clear best answer                 |
-| `policy`      | A legal or privacy posture, a new stop, or a rule that changes what the product is             |
-| `money`       | Real money above the standing spend ceiling                                                    |
-| `access`      | A paid AI key above the small-job line, or a login, an ID check, a payment, an act in person   |
-| `data-ruling` | A hand edit of authoritative data that policy reserves for a human, or a sign-off on a dataset |
-| `hold`        | A pause the human set, or a goal neither confirmed nor under standing approval (operator lane) |
-| `manual`      | An out-of-band action (operator lane only)                                                     |
+| Axis          | What it covers                                                                                                       |
+| ------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `product`     | A choice that clearly changes what the product is and has no clear best answer                                       |
+| `policy`      | A legal or privacy posture, a new stop, or a rule that changes what the product is                                   |
+| `money`       | Real money above the standing spend ceiling                                                                          |
+| `access`      | A paid AI key for anything but one of the project's small jobs, or a login, an ID check, a payment, an act in person |
+| `data-ruling` | A hand edit of authoritative data that policy reserves for a human, or a sign-off on a dataset                       |
+| `hold`        | A pause the human set, or a goal neither confirmed nor under standing approval (operator lane)                       |
+| `manual`      | An out-of-band action (operator lane only)                                                                           |
 
 A project may keep its own standing rules for this step, for example how a rule already settled for one market applies to another. The source project keeps them in `docs/runbooks/plans-spec-pass.md` § Grill at spec time, and a session reads them there before it parks a `policy` question. <!-- dangling-ok: the source project's spec-pass runbook, not shipped in the kit -->
 

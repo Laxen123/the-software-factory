@@ -26,9 +26,10 @@ the thing is to undo, or of a recommended answer.
   for each use. A yes to an amount, a cost forecast or an approved plan is not a yes to the key. The
   same work on a subscription is not this act, whatever it is priced at: read on. This act has one
   way out: this project's own rules (at the end, if it has any) name a cost for the whole job up to
-  which the key is the session's, and the question states a cost for the whole job at or under it.
-  Add up runs that are parts of one job. With no such rule, or no such cost in the question, the key
-  is the operator's;
+  which the key is the session's, for every job or for one kind of work only, and the question is
+  about that kind of work and states a cost for the whole job at or under it. Add up runs that are
+  parts of one job. With no such rule, with another kind of work, or with no such cost in the
+  question, the key is the operator's;
 - a pause the operator set on this plan, or on a group of plans it belongs to;
 - the operator's own go to start building, when the operator has not confirmed the plan's goal (a
   session never gives itself that go). When the question, title or summary says that the operator

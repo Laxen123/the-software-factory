@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // scripts/coord/paid-ai-key.mjs — may this run use a paid AI key? The one decision (plan 8995).
 //
-// The rule (CLAUDE.md § Ownership and approvals): a job that costs at most the project's small-job line
-// in all (`paidAiKey.askAboveUsd` in coord.config.json) may use a paid AI key without a question. Above
-// it a key needs the operator's yes, for that run or for a time they named. `stamp-spend-yes.mjs
+// Only paidAiKey.smallJobTools may use a key without approval for jobs costing at most
+// paidAiKey.askAboveUsd in all (coord.config.json). Every other use needs the operator's yes
+// for that run or for a time they named. `stamp-spend-yes.mjs
 // --paid-key` records that yes on the plan (the `paidAiKeyYes*` fields, read and written in
 // plan-cost-banner.mjs). This module reads it fresh from origin and answers. It never sees a key: a
 // request names the vendor and the environment variable, and no answer, receipt or refusal carries a
@@ -170,19 +170,24 @@ function countRuns(receipts, planId) {
 /** The project's line, in cents, and the keys it does not open. What cannot be read closes it. */
 function readRules(deps, mainDir) {
   try {
-    const { askAboveUsd, websiteKeys } = deps.rules(mainDir);
-    return { line: Math.round(askAboveUsd * 100) || 0, websiteKeys };
+    const { askAboveUsd, websiteKeys, smallJobTools = [] } = deps.rules(mainDir);
+    return { line: Math.round(askAboveUsd * 100) || 0, websiteKeys, smallJobTools };
   } catch {
-    return { line: 0, websiteKeys: [] };
+    return { line: 0, websiteKeys: [], smallJobTools: [] };
   }
 }
 const requireLine = ({ line }) => {
   if (!(line > 0)) no('this project has no small-job line');
 };
 
+const requireSmallJobTool = ({ smallJobTools }, tool) => {
+  if (!smallJobTools.includes(tool)) no(`this project has no small jobs for ${tool}`);
+};
+
 /** May this start be a small job? Returns what goes into its receipt. */
-function judgeSmallJob({ planId, names, maxUsd }, receipts, rules, env) {
+function judgeSmallJob({ planId, tool, names, maxUsd }, receipts, rules, env) {
   requireLine(rules);
+  requireSmallJobTool(rules, tool);
   const stated = statedCents(maxUsd);
   if (!stated) no('the stated cost is not a plain dollar amount above zero');
   if (isCloudSession(env)) no('a cloud session starts no small job: leave the step to a local one');
@@ -311,7 +316,7 @@ export function startRun(asked, { token, ...overrides } = {}) {
   const rules = grant ? null : readRules(deps, mainDir);
   const smallJob = (judged) => {
     try {
-      return judgeSmallJob({ planId, names, maxUsd: asked.maxUsd }, judged, rules, deps.env);
+      return judgeSmallJob({ planId, tool, names, maxUsd: asked.maxUsd }, judged, rules, deps.env);
     } catch (e) {
       if (!e?.refusal) throw e;
       return no(`${notGranted}, and it is not a small job: ${e.message}`);
@@ -422,6 +427,7 @@ export function checkRun(asked, { token, ...overrides } = {}) {
     readGrant(plan, planId);
     const rules = readRules(deps, mainDir);
     requireLine(rules);
+    requireSmallJobTool(rules, record.tool);
     const { cents } = countRuns(receipts, planId);
     if (cents > rules.line)
       no(`plan ${planId} has used ${dollars(cents)}, above the line of ${dollars(rules.line)}`);

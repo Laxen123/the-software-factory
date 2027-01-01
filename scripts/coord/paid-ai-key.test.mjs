@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadCoordConfig } from './coord-config.mjs';
+import { repoRootFrom } from './scripts-anchor.mjs';
 import { scrubGitRepoSelectors } from './child-env.mjs';
 import { fixture, imported } from '../test-helpers/plan-store-ref-fixtures.mjs';
 import {
@@ -367,7 +369,11 @@ test('two machines start at once on a real remote: exactly one gets the approval
 
 // --- Small jobs (plan 9583) ---------------------------------------------------------------------
 
-const RULES = Object.freeze({ askAboveUsd: 10, websiteKeys: ['ANTHROPIC_API_KEY_SITES'] });
+const RULES = Object.freeze({
+  askAboveUsd: 10,
+  websiteKeys: ['ANTHROPIC_API_KEY_SITES'],
+  smallJobTools: [TOOL, 'backend/scripts/x.py'],
+});
 const SITES = 'anthropic:ANTHROPIC_API_KEY_SITES';
 /** A plan with no approval. The environment is the test's own: a cloud box sets CLAUDE_CODE_REMOTE. */
 function smallJobs({ text = PLAIN, env = {}, rules = RULES } = {}) {
@@ -380,6 +386,58 @@ const finish = (m, run, more = {}, t = token('a')) =>
   finishRun({ plan: '7001', run, ...more }, { token: t, ...m.deps });
 const cost = (m, run, usd) => costOfRun({ plan: '7001', run, usd }, { ...m.deps });
 const startsOf = (m) => Object.keys(m.state.receipts).filter((k) => k.startsWith('paid-ai-key:'));
+
+const projectRules = loadCoordConfig(repoRootFrom(fileURLToPath(import.meta.url))).paidAiKey;
+const allowedTool = 'backend/scripts/price-question-model-test.mjs';
+test('the project allows the listed tool at $5 but refuses it at $10.01', () => {
+  const m = smallJobs({ rules: projectRules });
+  refuses(() => small(m, { tool: allowedTool, maxUsd: '10.01' }), /\$10\.01 stated .*\$10\.00/);
+  assert.equal(m.state.publishes, 0);
+  assert.equal(small(m, { tool: allowedTool }).maxUsd, 5);
+});
+
+const pipelineDir = 'backend/scripts/price-pipeline'; // project-word-ok: these names must match the tools' exact paid-key requests
+const claimsDir = 'backend/scripts/clinic-claims'; // project-word-ok: the decision compares the full script path and subcommand
+for (const tool of [
+  'backend/scripts/page-reader/read-clinic-batch.py', // project-word-ok: the exact name sent by the batch reader
+  `${pipelineDir}/listing-reader.py`,
+  `${pipelineDir}/run-pass.py start`,
+  `${pipelineDir}/run-pass.py rerun`,
+  `${pipelineDir}/thin/prove-prompt-change.py`,
+  `${pipelineDir}/thin/repeat-extract.py`,
+  `${pipelineDir}/thin/run-thin.py`,
+  'backend/scripts/triage-google-ratings.py',
+  TOOL,
+  'backend/scripts/bill-check/score.ts lines',
+  `${claimsDir}/closed-place-test.ts`,
+  `${claimsDir}/picture-check-test.ts`,
+  `${claimsDir}/polish-test.ts run`,
+  `${claimsDir}/polish-test.ts check`,
+  'scripts/project/pickup-plan-api.mjs',
+]) {
+  test(`the project requires a recorded yes for ${tool} even at $5`, () => {
+    const m = smallJobs({ rules: projectRules });
+    assert.throws(
+      () => small(m, { tool }),
+      (e) => e.refusal && e.message.endsWith(`this project has no small jobs for ${tool}`),
+    );
+    assert.deepEqual([m.state.publishes, m.state.receipts], [0, {}]);
+    m.state.text = withGrant({ ...GRANT, tool });
+    assert.equal(small(m, { tool }).grant, GRANT.id);
+  });
+}
+
+test('removing a tool closes its next check and an empty list closes new starts', () => {
+  const m = smallJobs({ rules: projectRules });
+  const { run } = small(m, { tool: allowedTool });
+  m.deps.rules = () => ({ ...projectRules, smallJobTools: [TOOL] });
+  refuses(() => check(m, run), /no small jobs for backend\/scripts\/price-question-model-test/);
+  for (const smallJobTools of [[], undefined]) {
+    const closed = smallJobs({ rules: { ...projectRules, smallJobTools } });
+    refuses(() => small(closed, { tool: allowedTool }), /no small jobs for/);
+    assert.equal(closed.state.publishes, 0);
+  }
+});
 
 test('a job within the line starts without a yes, and its receipt says what it may cost', () => {
   for (const maxUsd of ['10', '10.00', '0.01', '5']) {
