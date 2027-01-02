@@ -8,19 +8,23 @@ import { boardSourcesFromListing, readBoardClaims } from './board-view.mjs';
 import { readPlanSnapshot, planIoOf } from './plan-store-ref.mjs';
 // scripts/ready-board.mjs (plan 2524) — the /ready-plans board.
 //
-// Read-only. Renders EVERY plan in `docs/superpowers/plans/ready/` in one boxed table with its
-// epic, execution lane (claude / sol), operator priority class, and whether a cloud drain can
-// take it right now — with the oracle's own blocked reasons as footnotes.
+// Read-only. Renders the plans in `docs/superpowers/plans/ready/` in one boxed table with who builds
+// each one (sonnet / opus / sol), operator priority class, epic, whether a cloud drain can take it
+// right now, and its cost, with the reason for every NO in a line under the table. A delivered mail
+// close-out is left out: it is no plan to build. What each column means: docs/coord/ready-board.md.
 //
-//   Ready plans: 3 (claude 2 · sol 1) — 2 takeable by a cloud drain now.
-//   ┌──────┬───────────────────────────────────┬───────────┬──────┬──────────────────┬────────────────┬───────────┐
-//   │ Plan │               Title               │   Lane    │ Prio │       Epic       │     Cloud      │   Cost    │
-//   ├──────┼───────────────────────────────────┼───────────┼──────┼──────────────────┼────────────────┼───────────┤
-//   │ 2383 │ Infra-review-source-page-coverage │ 🟣 claude │      │ source-pages · 2 │ ✅ ELIGIBLE    │ Claude $5 │
-//   │ 2486 │ Infra-offline-pytest-gate         │ 🟣 claude │  ⚡  │                  │ ⛔ cloud-false │ >$2       │
-//   │ 3341 │ Infra-update-executor-lane-docs   │ 🔶 sol    │      │                  │ ✅ ELIGIBLE    │           │
-//   └──────┴───────────────────────────────────┴───────────┴──────┴──────────────────┴────────────────┴───────────┘
-//   ⛔ cloud-false (2486) — cloudExec: false — route to a local drain
+//   Ready plans: 4 (sonnet 1 · opus 2 · sol 1), 2 can be taken by a cloud drain now.
+//   ┌──────┬───────────────────────────────────┬────────┬──────┬───────────┬───────────┬────────────────┐
+//   │ Plan │               Title               │  Lane  │ Prio │   Epic    │   Cloud   │      Cost      │
+//   ├──────┼───────────────────────────────────┼────────┼──────┼───────────┼───────────┼────────────────┤
+//   │ 2383 │ Infra-review-source-page-coverage │ sonnet │      │ sourc · 2 │ ✅ YES    │ $5             │
+//   │ 2486 │ Infra-offline-pytest-gate         │ opus   │  ⚡  │           │ ❌ NO     │ $78 + $0.5 API │
+//   │ 2490 │ Infra-vendor-sign-in              │ opus   │      │           │ ❌ NO CHB │ >$2 ?          │
+//   │ 3341 │ Infra-update-executor-lane-docs   │ sol    │      │           │ ✅ YES    │                │
+//   └──────┴───────────────────────────────────┴────────┴──────┴───────────┴───────────┴────────────────┘
+//   ❌ NO · cloud-false (2486) — cloudExec: false — route to a local drain
+//   ❌ NO CHB · local-leg (2490) — the cloud part is done, left for the operator's computer: the sign-in at the vendor
+//   ? = the cost line of 2490 does not say how much of it is API cost.
 //
 // Prio column (plan 2582): the full three-tier `priority` stamp (`high`/`medium`/`low`, plan
 // 2520's ruled vocabulary), not a high/blank boolean — `high` → ⚡, `medium` → blank (medium is
@@ -55,8 +59,7 @@ import { readPlanSnapshot, planIoOf } from './plan-store-ref.mjs';
 //    trusted-env view and excludes every `cloudEnv: full` plan as `exclude: 'full-env'`. Since
 //    the 2026-07-19 trusted-lane retirement, the scheduled fleet runs `--env full` (or above) on
 //    every account. So the base run passes `--env full`, a
-//    strict superset of the trusted floor, and `cloudEnv: full` rows carry a `(full)` tag from
-//    their frontmatter so the operator can still see which need a Full-egress runner. Running
+//    strict superset of the trusted floor. Running
 //    plain `--cloud` misreported drainable `cloudEnv: full` plans (2131) as BLOCKED on
 //    2026-07-20. A `full-env` exclude should never appear here unless someone re-provisions a
 //    trusted drain.
@@ -72,9 +75,7 @@ import { readPlanSnapshot, planIoOf } from './plan-store-ref.mjs';
 //    full-env run excluded purely on the env axis (`browser-env` — the one exclude code `--env
 //    full` can produce on this ladder, since `full`/`webkit`/`trusted` are already admitted
 //    there): every other verdict the `--env full` run already settled — eligible, blocked,
-//    operator-gated, batch, whatever — is untouched. A promoted row renders `✅ ELIGIBLE (browser)`; the tag is sourced
-//    from the plan's own `cloudEnv` stamp exactly the way `(full)` is (see `cloudCell`), never
-//    from which run happened to report the row.
+//    operator-gated, batch, whatever — is untouched. A promoted row renders `✅ YES` like any other.
 //
 //    Whether a given drain routine is currently ENABLED to run its browser body is separate,
 //    LIVE state — read the routine live,
@@ -94,14 +95,16 @@ import { readPlanSnapshot, planIoOf } from './plan-store-ref.mjs';
 //    in two places (plans 2396 and 2423).
 //
 // 5. A BATCH HOLD IS NOT A CLOUD BLOCK (plan 2643, operator catch 2026-07-30). Everywhere else
-//    on this board ⛔ answers "a cloud drain cannot take this" — but a member of a RUNNABLE train
+//    on this board NO answers "a cloud drain cannot take this" — but a member of a RUNNABLE train
 //    IS cloud-takeable: every drain routine's batch check MUST take a runnable train, ahead of
 //    `.next`. Only the SOLO claim is blocked (the plan-2459 hold, which is also why a batch-held
-//    member is deliberately absent from the oracle's `eligible[]`). Rendering that as ⛔ misreports
-//    the board's central question, so those rows render `🚃 via-train` and COUNT as takeable.
+//    member is deliberately absent from the oracle's `eligible[]`). Rendering that as NO misreports
+//    the board's central question, so those rows render `✅ YES`, COUNT as takeable, and a
+//    `🚃 via-train` line under the table says that the train is taken whole. The one exception
+//    (plan 9608): with the two cloud builders apart, no drain takes a train that spans both.
 //
 //    A hold whose train is NOT runnable in this run (blocked-under-hold, held-by-another-batch,
-//    a withheld train) keeps ⛔ batch — there the hold really is a block.
+//    a withheld train) is a `❌ NO · batch` — there the hold really is a block.
 //
 //    Runnability is read from the SAME run's `runnableBatches` (the oracle applies every gate to
 //    every member, all-or-nothing), never from the exclude reason: `batchHoldReason` says "member
@@ -137,7 +140,12 @@ import {
 } from './read-plan-stamps.mjs';
 import { originExecutedPlanIds } from './queue-drain.mjs';
 import { resolveMain } from './coord-git.mjs';
-import { EPIC_NONE, epicKeyProblem, readPlanRecord } from './plan-record.mjs';
+import {
+  EPIC_NONE,
+  epicKeyProblem,
+  readCloudExecFalseReason,
+  readPlanRecord,
+} from './plan-record.mjs';
 import { gitRepoIsolatedEnv } from './child-env.mjs';
 import { resolveGitCommonDir } from './git-metadata-heal.mjs';
 import {
@@ -158,6 +166,10 @@ import {
 // never a re-rolled `execModel === 'fable' ? … : 'sonnet'` binary. See laneOf below for
 // why this board still catches its throw rather than propagating it.
 import { resolveExecLane, EXEC_LANE_TABLE } from './claim-plan-lib.mjs';
+import { CLOUD_BUILDERS, execLaneEntry } from './exec-lanes.mjs';
+// plan 9633: who builds a LOCAL plan, and the mark of a plan whose cloud part is done.
+import { claudeLaneDispatch } from './claude-lane-dispatch.mjs';
+import { CLOUD_EXEC_RESTORE_KEY } from './cloud-exec-banner.mjs';
 // The single (lane, marker, detector) table for a filename's lane segment (plan 3341) — used
 // by stripTitle below to strip a `SOL-` marker exactly like a `FABLE-` one, mirroring
 // batches-view.mjs's parsePlanBasename precedent (review finding B) rather than typing a
@@ -172,6 +184,9 @@ import { canonicalPlanId } from './batch-paths.mjs';
 // plan 4398 C2: the land-only predicate, never re-rolled here.
 import { cloudWontLand } from './cloud-land-lib.mjs';
 import { readFileSync } from 'node:fs';
+
+// plan 9608: the builder's display name and the one text about a train that spans both builders.
+import { builderTitle, mixedTrainAction } from './cloud-builder.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = repoRootFrom(HERE);
@@ -194,35 +209,53 @@ if (NATIVE_RUN_LANES.length !== 1) {
 }
 export const BOARD_RUN_LANE = NATIVE_RUN_LANES[0];
 
-// plan 3341: `sol` added alongside — laneOf can now return it, and an unlabelled lane would
-// render as its bare id-less string (laneLabelFor(r.lane) below), which is the honest
-// degrade but a worse read than a proper icon for the common `sol` case.
-//
-// plan 3341 review (finding C, key ba580c): the glyphs used to be typed here as a second,
-// independent literal (sonnet 🔵) that disagreed with batches-view.mjs's own local map
-// (sonnet 🟢) for the SAME lane — the same plan could show a different colour depending on
-// which board you looked at. Derived from EXEC_LANE_TABLE's `icon` field (claim-plan-lib.mjs)
-// instead, the one canonical source both boards now read; EXEC_LANE_TABLE's values are
-// claude 🟣 / sol 🔶 since plan 4551.
-export const LANE_LABEL = Object.fromEntries(
-  Object.entries(EXEC_LANE_TABLE).map(([lane, { icon }]) => [lane, `${icon} ${lane}`]),
-);
+// Every name a Lane cell can hold (plan 9633), in the order the first line counts them: the builders
+// of the lane an orchestrator dispatches from (`dispatchVerdict`), then each lane that is its own
+// builder. Read from the two canonical tables, so a new lane or builder needs no edit here.
+const LANE_NAMES = [
+  ...[...CLOUD_BUILDERS].reverse(),
+  ...Object.values(EXEC_LANE_TABLE)
+    .filter((entry) => !entry.dispatchVerdict)
+    .map((entry) => entry.lane),
+];
 
-// plan 3341 delta-review follow-up (key 1d63e3): `LANE_LABEL[r.lane]` used to be a bare
-// index into a plain object literal (LANE_LABEL is built by Object.fromEntries, which
-// always returns an Object.prototype-having object) — the exact class of bug
-// resolveExecLane (claim-plan-lib.mjs) already closed one layer up, reopened here one
-// layer down. A plan mis-stamped `execModel: constructor` made `LANE_LABEL['constructor']`
-// resolve through Object.prototype to the Object constructor function instead of `undefined`,
-// so the Lane column printed the function's own source text
-// (`function Object() { [native code] }`) instead of falling through to the `?? r.lane`
-// fallback. laneLabelFor is the own-property-safe accessor: any lane string that isn't a
-// real LANE_LABEL key (a resolver bug, not merely an absent stamp — laneOf's catch path is
-// the only way a row gets here with an unrecognized lane) renders as a clearly-marked
-// unknown lane instead of silently reading Object.prototype.
-export function laneLabelFor(lane) {
-  if (Object.prototype.hasOwnProperty.call(LANE_LABEL, lane)) return LANE_LABEL[lane];
-  return `❓ unknown lane (${lane})`;
+// The Lane cell: who builds the plan, one plain word (plan 9633). A lane stamp that cannot be read
+// renders as a clearly marked unknown, whatever its text: a retired `sonnet` stamp is not the Sonnet
+// builder, and `constructor` must not resolve through Object.prototype (plan 3341, key 1d63e3;
+// `execLaneEntry` is the own-property lookup). With no builder known the lane's own name stands.
+export function laneLabelFor(lane, builtBy) {
+  if (!execLaneEntry(lane)) return `❓ unknown lane (${lane})`;
+  return builtBy ?? lane;
+}
+
+// Who builds a row, or null when nobody said (never a guess). One source per plan: the queue's own
+// answer for a plan the cloud builds, the local dispatch rule for one it does not. The shared cloud
+// rule alone would name Opus for a local plan the local drain hands to Sonnet. Where the project does
+// not route by builder (no policy) no drain follows the cloud rule, so the dispatch rule answers for
+// every plan.
+function builtByOf(lane, e, facts, policy) {
+  const entry = execLaneEntry(lane);
+  if (!entry) return null;
+  if (!entry.dispatchVerdict) return entry.lane;
+  const byCloudRule = policy?.configured && !LOCAL_BUILD_CODES.has(e.exclude);
+  return (byCloudRule ? e.cloudBuilder?.builder : facts?.localBuilder) ?? null;
+}
+
+// What the board needs from a plan's own text (plan 9633), read once in `loadBoardInputs`:
+//   localBuilder  who builds it when the cloud does not
+//   localLeg      what the cloud left for the operator's computer, or null. Known by the restore
+//                 mark (plan 6244) and quoted from the banner `stampLocalLeg` writes with it, after
+//                 the banner's own opening words. Never from the hand-back section: a plan with only
+//                 the section may be open to the cloud again, and its last line can be older.
+export function planFacts(body) {
+  const { mode } = claudeLaneDispatch({ body });
+  const [, ...left] = (readCloudExecFalseReason(body) ?? '').split(' — ');
+  return {
+    localBuilder: mode === 'whole-plan-worker' ? 'sonnet' : 'opus',
+    localLeg: readFrontmatterScalar(body, CLOUD_EXEC_RESTORE_KEY)
+      ? left.join(' — ') || 'its hand-back names nothing'
+      : null,
+  };
 }
 
 // Max visual width of the Title column. Long enough to disambiguate, short enough that the box
@@ -260,6 +293,79 @@ export function stripTitle(slug) {
 export function titleOf(slug) {
   const stripped = stripTitle(slug);
   return stripped.length > TITLE_MAX ? stripped.slice(0, TITLE_MAX - 1) + '…' : stripped;
+}
+
+// ─── The cloud builder (plan 9608) ───────────────────────────────────────────
+//
+// Which cloud drain takes a row: the oracle's own `cloudBuilder` answer, never re-derived here. The
+// lines under the table show only where the project routes by builder (`cloudBuilderPolicy.configured`).
+
+// The oracle codes of a plan the cloud does not build: no cloud builder, the local rule names who does.
+const LOCAL_BUILD_CODES = new Set(['cloud', 'cloud-handbacks', 'land-local-only']);
+
+// The plans each builder could take this instant, by builder name.
+export function plansByBuilder(board) {
+  const out = {};
+  for (const r of board.rows) {
+    if (!r.builder || r.mixedTrain || r.cloud !== 'yes') continue;
+    (out[r.builder.builder] ??= []).push(r.id);
+  }
+  return out;
+}
+
+// What the operator must know beside the table. `availability` is the project's answer per builder
+// (scripts/project/drain-availability.mjs in this repo), or null when nobody asked. A state that was
+// not read is said to be unknown, never guessed.
+export function renderBuilderLines(board, availability = null) {
+  const { policy, mixedTrains = [] } = board;
+  if (!policy?.configured) return [];
+  const waiting = plansByBuilder(board);
+  const lines = [];
+  if (policy.split) {
+    lines.push('Cloud builders: apart. Each cloud drain takes only the plans of its own builder.');
+  } else {
+    const n = waiting.sonnet?.length ?? 0;
+    lines.push(
+      'Cloud builders: together (cloudBuilderSplit is off). The Opus drains take every cloud plan' +
+        (n ? `, ${n} marked Sonnet among them.` : '.'),
+    );
+  }
+  for (const t of mixedTrains) lines.push(`⚠ ${mixedTrainAction(t.slug, t.members)}`);
+  const idsOf = (code) => board.rows.filter((r) => r.builder?.code === code).map((r) => r.id);
+  const returned = idsOf('returned');
+  if (returned.length)
+    lines.push(
+      `↩ Handed back by a Sonnet drain, so Opus builds it this cycle: ${returned.join(', ')}.`,
+    );
+  const built = idsOf('land-only');
+  if (built.length) lines.push(`Built already, only the land is left: ${built.join(', ')}.`);
+  if (!policy.split) return lines;
+  for (const [builder, ids] of Object.entries(waiting)) {
+    const name = builderTitle(builder);
+    const plans = `${ids.length === 1 ? 'plan' : 'plans'} ${ids.join(', ')}`;
+    const { state = 'unknown', slots = [] } = availability?.[builder] ?? {};
+    const names = (wanted) => slots.filter((s) => s.state === wanted).map((s) => s.alias);
+    if (state === 'enabled') {
+      lines.push(`${name} drains: on schedule at ${names('enabled').join(', ')}, for ${plans}.`);
+    } else if (state === 'no-slot') {
+      lines.push(
+        `⚠ No ${name} drain is registered, so nothing takes ${plans}. Provision one, or turn ` +
+          'cloudBuilderSplit off so the Opus drains take every plan again.',
+      );
+    } else if (state === 'paused') {
+      lines.push(
+        `⚠ Every ${name} drain is paused (${names('paused').join(', ')}), so no schedule takes ` +
+          `${plans}. Enable one, or run one once by hand (RemoteTrigger run), which works while it is paused.`,
+      );
+    } else {
+      const why = [...new Set(slots.map((s) => s.why).filter(Boolean))].join('; ');
+      lines.push(
+        `⚠ Whether any ${name} drain is on could not be read${why ? ` (${why})` : ''}. It may be ` +
+          `paused or on: read the routine live before relying on it for ${plans}.`,
+      );
+    }
+  }
+  return lines;
 }
 
 // Lane comes from the PLAN FILE's execModel (note 1). `fallback` is the run the row came from,
@@ -315,9 +421,9 @@ export function batchSlugByMember(res) {
   return byMember;
 }
 
-// Oracle exclude code → the short code shown in the table. The oracle's `reason` strings run
-// 80–140 characters; putting them inline makes the box wrap, so the cell carries a code and the
-// verbatim reason goes to a footnote (operator ruling 2026-07-26).
+// Oracle exclude code → the short code that opens its reason line. The oracle's `reason` strings run
+// 80–140 characters; putting them inline makes the box wrap, so the verbatim reason goes to a line
+// under the table (operator ruling 2026-07-26), and since plan 9633 the code goes with it.
 //
 // `cloud` splits on WHY: an unstamped plan needs a spec-pass to adjudicate it, an explicitly
 // `cloudExec: false` plan has already been adjudicated as local-only. Those are different
@@ -325,7 +431,7 @@ export function batchSlugByMember(res) {
 //
 // An UNKNOWN code is passed through as itself rather than collapsed to a generic label: a new
 // oracle gate must not silently render as a familiar one, and its reason still reaches the
-// footnotes. Returning the raw code makes a vocabulary drift visible on the board.
+// lines under the table. Returning the raw code makes a vocabulary drift visible on the board.
 //
 // The sol lane's cloud-env ladder uses `sol-env-trusted` / `sol-env-full-unproven`,
 // mirroring `full-env` / `webkit-env` above. `sol-env-trusted` is a permanent refusal
@@ -366,7 +472,7 @@ export function shortCode(entry) {
 // `stamps[id].priority`; that normalizer maps anything outside {high, medium, low} — absent OR
 // malformed — to PRIORITY_DEFAULT (with a warn), so `row.priority` is always one of the three
 // real tiers by the time it reaches this file. `execModel`, by contrast, reaches
-// `laneOf`/`LANE_LABEL` UN-normalized (a plain lower-cased scalar via read-plan-stamps.mjs's
+// `laneOf`/`laneLabelFor` UN-normalized (a plain lower-cased scalar via read-plan-stamps.mjs's
 // generic STAMP_KEYS loop), which is exactly why THAT path is genuinely reachable and had to be
 // fixed. `priorityWeightFor`'s own-property guard below is kept anyway, as defense-in-depth —
 // one cheap line, and "the upstream normaliser will never change or be bypassed" is not a
@@ -380,7 +486,7 @@ export function priorityWeightFor(priority) {
 
 // Same shape again for `laneRank` (declared fresh per buildBoard call, right before its one
 // call site) — `lane` reaches the sort as whatever laneOf's catch path handed back for a
-// genuinely unresolvable execModel, so it is exactly as reachable as the LANE_LABEL case above.
+// genuinely unresolvable execModel, so it is exactly as reachable as the laneLabelFor case above.
 // Takes the table as a parameter (rather than closing over the local `laneRank`) so this is
 // directly unit-testable without reaching into buildBoard's internals.
 export function laneRankFor(table, lane) {
@@ -388,10 +494,8 @@ export function laneRankFor(table, lane) {
 }
 
 // note 2 (post-3823 revision): fuses the `--env browser` oracle payload into the `--env full`
-// payload BEFORE `ingest()` ever sees either — so `ingest`, footnote grouping, and the
-// batch/via-train logic (note 5) all stay completely unmodified; this is the SAME "(full)"-style
-// mirroring the fusion is meant to produce, just applied at the admission layer instead of only
-// the render layer.
+// payload BEFORE `ingest()` ever sees either — so `ingest`, the reason lines and the
+// batch/via-train logic (note 5) all stay completely unmodified.
 //
 // Only an `excluded[]` entry whose exclude code is EXACTLY `browser-env` — the one code the env
 // axis can produce under `--env full` today (a `full`/`webkit`/`trusted` plan is already
@@ -412,7 +516,7 @@ export function laneRankFor(table, lane) {
 //                                                    "excluded for a different reason" now
 //                                                    includes `batch` — see the `runnableBatches`
 //                                                    merge below for why that specific code still
-//                                                    renders correctly as 🚃 via-train, not ⛔).
+//                                                    renders correctly as a train, not a NO).
 //                                                    (Until plan 4551 a cross-lane code was the
 //                                                    one exception; with one pool there is none.)
 //   - reported in NEITHER of the browser run's two buckets (a snapshot/timing gap between the two
@@ -420,11 +524,7 @@ export function laneRankFor(table, lane) {
 //     information exists, so the row keeps its ORIGINAL full-env verdict, unchanged. This is the
 //     one case still genuinely "untouched", and it is a degrade-to-safe, never a promotion.
 // A real block the browser run finds is NEVER promoted to eligible — only an explicit
-// `eligible[]` hit ever is. `(browser)` still renders on every one of these rows
-// regardless of outcome: it is a stamp-derived provenance fact (`stamps[id].cloudEnv==='browser'`
-// — see `browserEnv` on the row shape below), not a claim about which gate currently blocks the
-// row, exactly the way `(full)` already renders next to an unrelated `⛔ blocked-by` row elsewhere on
-// this board. "Never a flip of the two `--env full` runs" (the file header) means their verdict
+// `eligible[]` hit ever is. "Never a flip of the two `--env full` runs" (the file header) means their verdict
 // on every OTHER row (not a `browser-env` candidate) is reproduced byte-for-byte — not that a
 // `browser-env` candidate is frozen at a code the pipeline never actually got to test.
 //
@@ -470,10 +570,14 @@ export function fuseBrowserTier(fullRes, browserRes) {
     if (browserEligibleIds.has(id)) {
       // Re-shaped to an `eligible[]` entry — that bucket only ever needs `{ slug }` (see
       // `ingest`'s `eligible` loop, which never reads any other field off an eligible entry).
-      // plan 3955: carry `cost` through too, or a browser-promoted (`cloudEnv: browser`) plan
-      // renders a blank Cost cell for no reason — `e` here is the FULL run's own excluded entry,
+      // plan 3955: carry `cost` through too, and `cloudBuilder` (plan 9608), or a browser-promoted
+      // (`cloudEnv: browser`) plan renders a blank Cost cell and no builder for no reason — `e` here is the FULL run's own excluded entry,
       // which already carries its own cost-forecast banner regardless of promotion.
-      promoted.push({ slug: e.slug, cost: e.cost });
+      promoted.push({
+        slug: e.slug,
+        cost: e.cost,
+        ...(e.cloudBuilder && { cloudBuilder: e.cloudBuilder }),
+      });
     } else if (browserExcludedById.has(id)) {
       const browserEntry = browserExcludedById.get(id);
       excluded.push(browserEntry);
@@ -496,7 +600,7 @@ export function fuseBrowserTier(fullRes, browserRes) {
   // An adopted `exclude: 'batch'` entry needs the matching `runnableBatches` row too, or
   // `ingest`'s via-train check (note 5) — which reads `runnableBatches` off THIS SAME fused
   // object — has no way to know a train is runnable only under `--env browser`, and the row
-  // would render a plain ⛔ batch instead of the correct 🚃 via-train. finding C (review round 2):
+  // would render a plain NO instead of the correct YES with its 🚃 line. finding C (review round 2):
   // merged as a pure union (full-env entries first, matching the "first match wins" convention
   // `ingest`'s own `viaTrainOf` already relies on), but ONLY the batches `adoptedBatchSlugs`
   // actually backs — no longer unconditional on "the browser run reports any runnableBatches at
@@ -517,14 +621,16 @@ export function fuseBrowserTier(fullRes, browserRes) {
 //   claudeBrowser   : the SAME pool's oracle result at `--env browser` (note 2) — optional;
 //                     omitted/undefined degrades to the `--env full` verdict only, via
 //                     fuseBrowserTier above
-//   stamps          : id → { execModel, cloudEnv, priority, … } from read-plan-stamps
+//   stamps          : id → { execModel, priority, … } from read-plan-stamps
 //   claimed         : Set of plan ids holding a live refs/claims/<id>
+//   facts           : id → planFacts(body)
 export function buildBoard({
   claude,
   claudeBrowser,
   stamps = {},
   claimed = new Set(),
   epics = {},
+  facts = {},
 }) {
   const seen = new Set();
   const rows = [];
@@ -536,8 +642,27 @@ export function buildBoard({
   // is not misreporting. Each row also records its id so attribution is explicit even when two
   // causes share a code (sonnet-review finding, 2026-07-26).
   const footnotes = new Map();
+  // The head (glyph, verdict, code) joins the key: two rows sharing a reason but not the verdict
+  // must stay two lines. The separator is the ESCAPE `\0`, never a literal NUL byte in the source: a
+  // literal one makes grep call this file binary and reads as a space (plan 2643).
+  const note = (head, reason, id) => {
+    const key = `${head}\0${reason}`;
+    if (!footnotes.has(key)) footnotes.set(key, { head, reason, ids: [] });
+    footnotes.get(key).ids.push(id);
+  };
+  // plan 9608: the switch as the oracle read it, and every runnable train that spans both builders.
+  const policy = claude?.cloudBuilderPolicy ?? null;
+  const mixedTrains = [];
 
   const ingest = (res, runLane) => {
+    for (const b of policy?.configured ? (res?.runnableBatches ?? []) : []) {
+      if (b.cloudBuilder !== 'mixed') continue;
+      mixedTrains.push({
+        slug: b.slug,
+        members: b.members.map((m, i) => ({ id: m, builder: b.memberCloudBuilders[i].builder })),
+      });
+    }
+    const mixedSlugs = new Set(mixedTrains.map((t) => t.slug));
     // note 5: which of THIS run's batch holds are holds on a train the run reports as RUNNABLE.
     // Built by `batchSlugByMember` (above), which is also what
     // `fuseBrowserTier` uses on the browser run's batches — see that helper for the first-match
@@ -551,6 +676,9 @@ export function buildBoard({
       for (const e of entries) {
         const id = idOf(e.slug);
         if (!id) continue;
+        // plan 8131: the drain's own verdict on a delivered mail close-out. No plan to build, so
+        // the board neither prints nor counts it (plan 9633).
+        if (e.exclude === 'mail-closeout') continue;
         // note 1: the lane comes from the plan file's stamp, never from the run. Every lane the
         // board can see rides this one run (plan 4551), so there is no cross-run dedupe to do.
         const lane = laneOf(id, stamps, runLane);
@@ -558,51 +686,50 @@ export function buildBoard({
         seen.add(id);
 
         const code = eligible ? null : shortCode(e);
-        // plan 8131: the drain's own `mail-closeout` verdict (a delivered mail-request plan in its
-        // close-out-only phase). Read from the oracle entry, never re-derived from the plan file.
-        const mailCloseout = !eligible && e.exclude === 'mail-closeout';
         // Scoped to the `batch` code specifically, NOT to "any excluded row that appears in a
         // runnable batch": a member excluded by a gate ABOVE the batch gate (cloud, lane, env,
         // stub) withholds its whole train and so can never appear in `runnableBatches` — but
-        // pinning the code here means a future oracle change cannot quietly turn some OTHER ⛔
+        // pinning the code here means a future oracle change cannot quietly turn some OTHER NO
         // into a 🚃.
         const viaTrain = code === 'batch' ? (viaTrainOf.get(canonicalPlanId(id)) ?? null) : null;
-        if (code && !mailCloseout) {
-          const reason = e.reason ?? '(no reason given)';
-          // The GLYPH joins the footnote key (NUL-separated, so no component boundary can be
-          // forged): two rows sharing a code AND a reason but differing in runnability must stay
-          // two blocks. In practice the reason embeds the batch slug so they already differ —
-          // keying on the glyph makes that a property of this code rather than of the oracle's
-          // current reason wording.
-          //
-          // The separator is written as the ESCAPE `\0`, never a literal NUL byte in the source
-          // (it was one until plan 2643). A literal NUL makes grep call this file "binary" and
-          // renders as a space in most readers — during 2643's own review three independent
-          // agents AND the authoring session each mis-read it as a space and filed a
-          // comment-contradicts-code finding that byte inspection refuted. Same bytes at runtime,
-          // legible in source. Do not re-introduce the literal.
-          const glyph = viaTrain ? '🚃' : '⛔';
-          const label = viaTrain ? 'via-train' : code;
-          const key = `${glyph}\0${label}\0${reason}`;
-          if (!footnotes.has(key)) footnotes.set(key, { glyph, label, reason, ids: [] });
-          footnotes.get(key).ids.push(id);
-        }
+        const mixedTrain = viaTrain !== null && mixedSlugs.has(viaTrain);
+        // plan 9633: ONE value decides the Cloud cell, the count and the reason line.
+        //   yes  a cloud drain can take it now, alone or with its runnable train (note 5)
+        //   chb  it cannot, because the cloud handed it back for the operator's own computer
+        //   no   it cannot, for any other reason; a live claim is one and wins over a hand-back,
+        //        and so is a train that spans both builders while they are apart (plan 9608)
+        // `cloud-false` is the only code the restore mark explains: the local leg's own commit
+        // stamps the two together (plan 6244), and the oracle calls it plain `cloud`.
+        const held = claimed.has(id);
+        const localLeg = code === 'cloud-false' ? (facts[id]?.localLeg ?? null) : null;
+        const cloud =
+          !held && (eligible || viaTrain) && !(policy?.split && mixedTrain)
+            ? 'yes'
+            : !held && (localLeg || code === 'cloud-handbacks' || code === 'land-local-only')
+              ? 'chb'
+              : 'no';
+        const given = e.reason ?? '(no reason given)';
+        if (held) note(`${CLOUD_CELL.no} · claimed`, 'a live session holds it', id);
+        else if (viaTrain) {
+          // A train no drain takes has its own line already, `mixedTrainAction`.
+          if (cloud === 'yes') note('🚃 via-train', given, id);
+        } else if (localLeg) {
+          note(
+            `${CLOUD_CELL.chb} · local-leg`,
+            `the cloud part is done, left for the operator's computer: ${localLeg}`,
+            id,
+          );
+        } else if (cloud !== 'yes') note(`${CLOUD_CELL[cloud]} · ${code}`, given, id);
         rows.push({
           id,
           slug: e.slug,
           lane,
+          builtBy: builtByOf(lane, e, facts[id], policy),
           // The full tier string, not the boolean `=== 'high'` predicate — plan 2582. The
           // ⚡-for-high render below still agrees with the INDEX bullet's `isHighPriority`
           // predicate (build-index-lib.mjs), so the board and the INDEX bullet cannot disagree
           // about which plans are flagged; the board additionally distinguishes medium from low.
           priority: stamps[id]?.priority ?? PRIORITY_DEFAULT,
-          fullEnv: stamps[id]?.cloudEnv === 'full',
-          // note 2 (post-3823 revision): sourced from the plan's own stamp, exactly like
-          // `fullEnv` above — never from which run (full-env or browser-env) actually reported
-          // this row. A row can carry this tag while still excluded for a non-env reason (the
-          // (full) tag already does the same), so it is set unconditionally here, not only on
-          // a promoted row.
-          browserEnv: stamps[id]?.cloudEnv === 'browser',
           // Plan 6988 hides the F9 evidence and plan 5250 approvalGates columns in the render.
           evidence: stamps[id]?.evidence ?? null,
           approvalGates: stamps[id]?.approvalGates ?? null,
@@ -618,12 +745,6 @@ export function buildBoard({
           // read-plan-stamps.mjs's LANE_FAST header comment for the two axes sharing one English
           // word).
           fastLane: stamps[id]?.lane === LANE_FAST,
-          // plan 2577: which extra repos a drain must clone for this plan. Without it the board
-          // shows a `cloudRepos` plan as an ordinary cloud-eligible row, so an operator asking
-          // why such plans keep getting skipped (a drain with no credential for the repo passes
-          // over them by design) gets no signal here at all.
-          repos: stamps[id]?.cloudRepos || null,
-          claimed: claimed.has(id),
           // plan 3955: the plan's own cost-forecast banner (Cash/Claude split, or the legacy
           // single figure) — a property of the PLAN, not of its takeable-ness, so it rides every
           // row (eligible, excluded, claimed, blocked) exactly like `evidence` above. `e.cost` is
@@ -632,12 +753,17 @@ export function buildBoard({
           cost: e.cost ?? null,
           eligible,
           code,
-          // plan 8131: the close-out group's reason, in the drain's words.
-          mailCloseout,
-          closeoutReason: mailCloseout ? (e.reason ?? null) : null,
+          cloud,
+          // The cloud's own builder, for the lines under the table. Blank for a local plan, which
+          // those lines must not count.
+          builder:
+            policy?.configured && e.cloudBuilder && !LOCAL_BUILD_CODES.has(e.exclude)
+              ? e.cloudBuilder
+              : null,
+          mixedTrain,
           // note 5: the slug of the runnable train that holds this row, else null. Carries the
-          // slug rather than a boolean so the cell/footnote could name the train later without
-          // re-deriving it, and so a debugging reader can see WHICH train made the row takeable.
+          // slug rather than a boolean so a debugging reader can see WHICH train made the row
+          // takeable.
           viaTrain,
         });
       }
@@ -665,54 +791,25 @@ export function buildBoard({
       Number(a.id) - Number(b.id),
   );
 
-  // plan 3341 review round 2 (finding D, key 17f5cf): a row's `.lane` can be a raw,
-  // genuinely-unresolvable execModel string (laneOf's own catch path — see its comment
-  // above) that is none of the recognised lanes. That row still RENDERS (laneLabelFor
-  // degrades it to "❓ unknown lane (…)"), but before this fix it was counted in NONE of the
-  // named buckets, so `counts.total` could exceed their sum — the header
-  // line then read e.g. "Ready plans: 1 (claude 0 · sol 0) — 0 takeable…", which
-  // contradicts itself (1 total, 0 in the breakdown) and hides the malformed row from the
-  // summary even though it sits right there in the table body. `other` closes the gap so
-  // the breakdown always sums to `total`.
-  // Derived from EXEC_LANE_TABLE (claim-plan-lib.mjs), the one canonical lane vocabulary,
-  // never a fourth hand-typed copy of it (review keys 952c40/b41e2b/3f9b6d/7caff3). A
-  // hardcoded set meant a newly-added RECOGNISED lane would render its proper label in the
-  // Lane column while being counted under `other` in the header — a lane breakdown that
-  // contradicts the rows above it, and a second edit needed for every new lane.
-  const KNOWN_LANES = new Set(Object.keys(EXEC_LANE_TABLE));
-  // Review round 5 (keys 4f7633/29607a/5f00ae/db39ea/322bfb/983f43): deriving KNOWN_LANES from
-  // EXEC_LANE_TABLE while leaving the count BUCKETS hardcoded was a half-fix that made things
-  // worse, not better — a newly-added recognised lane was now excluded from `other` (because it
-  // IS known) while having no bucket of its own, so its rows vanished from EVERY bucket and the
-  // breakdown no longer summed to `total`. Before the KNOWN_LANES change such a row at least
-  // landed in `other`. So the buckets are derived from the same table: one per recognised lane,
-  // plus `other` for a lane string that resolves to nothing at all. The breakdown always sums to
-  // `total`, whatever lanes exist.
+  // The first line counts the Lane cells, so the breakdown always sums to `total` (plan 3341, key
+  // 17f5cf). `other` holds a row with an unreadable lane stamp or with no builder known: it still
+  // renders, and a header that hid it would contradict the table.
   const laneCounts = Object.fromEntries(
-    Object.keys(EXEC_LANE_TABLE).map((lane) => [lane, rows.filter((r) => r.lane === lane).length]),
+    LANE_NAMES.map((name) => [name, rows.filter((r) => r.builtBy === name).length]),
   );
   return {
     rows,
     footnotes,
+    policy,
+    mixedTrains,
     counts: {
-      // Review round 6 (key e04fe6): the fixed summary fields are written AFTER the spread, so a
-      // lane whose name collided with `total` / `other` / `takeable` could never shadow them —
-      // it would lose its own bucket rather than corrupt the summary, which is the safe direction
-      // to fail. Not guarded further: EXEC_LANE_TABLE is a hand-curated two-row literal in
-      // claim-plan-lib.mjs, so a lane literally named `total` is a typo a reviewer sees, not a
-      // runtime condition worth a check here.
+      // The fixed summary fields come AFTER the spread, so a lane named like one of them could never
+      // corrupt the summary.
       ...laneCounts,
       total: rows.length,
-      // plan 8131: rows in the local mail-request close-out group (counted in `total`, never takeable).
-      mailCloseout: rows.filter((r) => r.mailCloseout).length,
-      // plan 3341 review round 2 (finding D, key 17f5cf): the catch-all for a lane string that
-      // is none of the recognised ones — see the comment above this object.
-      other: rows.filter((r) => !KNOWN_LANES.has(r.lane)).length,
-      // "Takeable NOW" is the operator's actual question: eligible AND not already held.
-      // note 5: a member of a RUNNABLE train counts too — the drain's batch check must take that
-      // train, so the row is takeable this instant even though it is not in `eligible[]`. Leaving
-      // it out made the header under-report exactly the work a drain would pick up first.
-      takeable: rows.filter((r) => (r.eligible || r.viaTrain) && !r.claimed).length,
+      other: rows.filter((r) => !LANE_NAMES.includes(r.builtBy)).length,
+      // "Can be taken now" is the operator's actual question, and the same value as the cell.
+      takeable: rows.filter((r) => r.cloud === 'yes').length,
     },
   };
 }
@@ -735,26 +832,20 @@ function orderRowsByEpic(rows) {
   return [...epicRows, ...standaloneRows];
 }
 
-// CLAIMED takes precedence over an exclude code: once a session holds the plan, its cloud
-// verdict is moot — the answer to "can this be taken" is no, someone has it. The exclude code is
-// still reachable from the oracle for anyone asking why it was not drainable in the first place.
+// The three values of the Cloud column (operator, plan 9633). CHB = cloud hand-back: the cloud had the
+// plan, gave it back, and it must now be finished on the operator's own computer. Why a plan is not
+// a YES stands in its reason line, never in the cell.
+const CLOUD_CELL = { yes: '✅ YES', no: '❌ NO', chb: '❌ NO CHB' };
 export function cloudCell(row) {
-  // The repos tag stacks with either env tag: the axes are independent (a `cloudRepos` plan is
-  // usually Trusted-env), so a plan can legitimately show `✅ ELIGIBLE (full) (+hobby-main)`.
-  // `fullEnv`/`browserEnv` themselves never both fire on one row — a plan's `cloudEnv` stamp is
-  // one value, not a set — but each is still an independent `??`-free boolean check (note 2),
-  // not an `else`, so a future rung that legitimately sits on both axes is not silently dropped.
-  const tag =
-    (row.fullEnv ? ' (full)' : '') +
-    (row.browserEnv ? ' (browser)' : '') +
-    (row.repos ? ` (+${row.repos})` : '');
-  if (row.claimed) return `🔒 CLAIMED${tag}`;
-  // note 5: before ELIGIBLE only for readability — the two are mutually exclusive by
-  // construction (viaTrain is set only on a row the oracle EXCLUDED as `batch`, and an excluded
-  // row is never `eligible`), so the order cannot change any verdict.
-  if (row.viaTrain) return `🚃 via-train${tag}`;
-  if (row.eligible) return `✅ ELIGIBLE${tag}`;
-  return `⛔ ${row.code}${tag}`;
+  return CLOUD_CELL[row.cloud];
+}
+
+// An epic's name is cut to this many characters (operator, plan 9633). Sorting uses the full slug.
+const EPIC_CHARS = 5;
+function epicCell(r) {
+  if (r.epic == null) return '';
+  const name = r.epic.slice(0, EPIC_CHARS);
+  return r.epicStep == null ? name : `${name} · ${r.epicStep}`;
 }
 
 // Tier → glyph (plan 2582, spec-pass-pinned — do not invent another scheme). `medium` renders
@@ -788,41 +879,35 @@ export function priorityGlyphFor(priority) {
 // (box-table.mjs has no multi-line cell support), and never a fabricated figure: `null`/
 // `unknown` renders blank rather than guessing `$0`. `over` prefixes `>` on whichever axis it
 // is set for — the banner's own "at least this much" convention. No `~` (the parser never
-// retains it — `usd` is already a plain number) and no per-model breakdown beyond Cash/Claude
-// (the banner grammar carries no richer data than that).
-// A split banner with cash at exactly $0 leaves the cash part out (plan 8381); `>$0` still shows.
+// retains it — `usd` is already a plain number).
+//
+// Plan 9633: the model figure, then ` + $X API` when cash is above zero or "at least" zero. A figure
+// the banner does not split gets a `?`, because calling all of it either one would be a guess; an
+// unsplit $0 is $0 on both. The unknown case returns first: its `usd` is null, never tested falsy.
 function fig(c) {
   return `${c.over ? '>' : ''}$${c.usd}`;
 }
+const noCash = (cost) => cost.usd === 0 && !cost.over;
 export function costCell(cost) {
   if (cost == null || cost.unknown) return '';
-  if (cost.split) {
-    const claude = `Claude ${fig(cost.claude)}`;
-    return cost.usd === 0 && !cost.over ? claude : `Cash ${fig(cost)} · ${claude}`;
-  }
-  return fig(cost);
+  if (!cost.split) return noCash(cost) ? fig(cost) : `${fig(cost)} ?`;
+  return fig(cost.claude) + (noCash(cost) ? '' : ` + ${fig(cost)} API`);
 }
+const costIsUnsplit = (cost) => cost != null && !cost.unknown && !cost.split && !noCash(cost);
 
-export function renderReadyBoard(board) {
+export function renderReadyBoard(board, { availability = null } = {}) {
   const { rows, footnotes, counts } = board;
   const out = [];
   out.push(
     `Ready plans: ${counts.total} (` +
-      // Every recognised lane ALWAYS renders (even at 0), in EXEC_LANE_TABLE order —
-      // "claude N · sol N" since plan 4551 — and the list comes from the table rather than a
-      // hand-maintained sequence, so a future lane appears here with no edit (review round 5).
-      // `other` stays last: it is the not-a-lane-at-all catch-all, shown only when present.
-      Object.keys(EXEC_LANE_TABLE)
-        .map((lane) => `${lane} ${counts[lane]}`)
-        .join(' · ') +
+      // Every name ALWAYS renders, even at 0. `other` is last and shown only when present.
+      LANE_NAMES.map((name) => `${name} ${counts[name]}`).join(' · ') +
       (counts.other ? ` · other ${counts.other}` : '') +
-      `) — ${counts.takeable} takeable by a cloud drain now.` +
-      (counts.mailCloseout
-        ? ` ${counts.mailCloseout} more continue locally as mail-request close-outs (not buildable).`
-        : ''),
+      `), ${counts.takeable} can be taken by a cloud drain now.`,
   );
+  // Not "ready/ is empty": it may still hold mail close-outs, which the board leaves out.
   if (!rows.length) {
-    out.push('(ready/ is empty.)');
+    out.push('(no plan to build in ready/.)');
     return out.join('\n');
   }
 
@@ -830,69 +915,30 @@ export function renderReadyBoard(board) {
   const rowCells = (r) => [
     r.id,
     titleOf(r.slug),
-    // plan 3967: a `lane: fast` row carries a ⚡ suffix on the Lane cell — a DIFFERENT axis
-    // from the execModel lane laneLabelFor itself renders (claude/sol), appended rather
-    // than folded into laneLabelFor's own table so an unrecognized/future execModel lane
-    // still degrades exactly as laneLabelFor already documents.
-    laneLabelFor(r.lane) + (r.fastLane ? ' ⚡' : ''),
+    // plan 3967: a `lane: fast` row carries a ⚡ suffix on the Lane cell — a DIFFERENT axis from who
+    // builds it, appended rather than folded into laneLabelFor.
+    laneLabelFor(r.lane, r.builtBy) + (r.fastLane ? ' ⚡' : ''),
     priorityGlyphFor(r.priority),
-    r.epic == null ? '' : r.epicStep == null ? r.epic : `${r.epic} · ${r.epicStep}`,
+    epicCell(r),
     cloudCell(r),
     costCell(r.cost),
   ];
-  // plan 8131: close-out-only mail-request plans get their own labelled group, not a ⛔ row: they
-  // are delivered work continued locally, not blocked work. The drain decided; this only groups.
-  const buildRows = rows.filter((r) => !r.mailCloseout);
-  const closeoutRows = rows.filter((r) => r.mailCloseout);
-  if (buildRows.length) {
-    out.push(renderBox(headers, orderRowsByEpic(buildRows).map(rowCells), { centerCols: [0, 3] }));
-  }
-  if (closeoutRows.length) {
-    out.push('Mail-request close-out (delivered, continued locally, not buildable):');
-    out.push(
-      renderBox(
-        ['Plan', 'Title', 'State'],
-        closeoutRows.map((r) => [r.id, titleOf(r.slug), '📬 mail-closeout (local)']),
-        { centerCols: [0] },
-      ),
-    );
-    for (const r of closeoutRows) {
-      if (r.closeoutReason) out.push(`📬 mail-closeout (${r.id}) — ${r.closeoutReason}`);
-    }
-  }
+  out.push(renderBox(headers, orderRowsByEpic(rows).map(rowCells), { centerCols: [0, 3] }));
+  out.push(...renderBuilderLines(board, availability));
   // One block per DISTINCT CAUSE — the oracle's verbatim reason, with the plan ids that carry it.
   // Two plans blocked on two different upstreams get two blocks, each naming its own rows; plans
   // sharing one generic cause (cloudExec unset, a stub gate) still collapse to a single block.
-  // note 5: the glyph comes from the entry, not a hardcoded ⛔ — a via-train block is not a
-  // blocked block. Its reason is the oracle's VERBATIM hold text, which already carries the
-  // "take the whole train via `claim-plan.mjs batch`" instruction an operator needs to act on it.
-  for (const { glyph, label, reason, ids } of footnotes.values()) {
-    out.push(`${glyph} ${label} (${ids.join(', ')}) — ${reason}`);
+  // note 5: a 🚃 line is no NO. Its reason is the oracle's VERBATIM hold text, which already carries
+  // the "take the whole train via `claim-plan.mjs batch`" instruction an operator needs.
+  for (const { head, reason, ids } of footnotes.values()) {
+    out.push(`${head} (${ids.join(', ')}) — ${reason}`);
   }
-  if (rows.some((r) => r.fullEnv)) {
-    out.push('(full) = needs a Full-egress runner. Every live drain routine is one — not a block.');
-  }
-  if (rows.some((r) => r.browserEnv)) {
+  const unsplit = rows.filter((r) => costIsUnsplit(r.cost)).map((r) => r.id);
+  if (unsplit.length) {
+    const many = unsplit.length > 1;
     out.push(
-      // plan 3823 review (claude-data-grounding, keys eeb8bf/967848 on the twin rung literals):
-      // this line must NOT claim every live slot already RUNS a browser body. The registry marks
-      // them; the reconciler pushes them per account; which pushes have actually landed is live
-      // state a written note cannot answer reliably (round 3 finding D) — it can lag reality in
-      // EITHER direction (a slot synced after the note was written, or a slot the note still
-      // claims is synced but was since re-provisioned). The LIVE check is
-      // `sync-trigger-bodies.mjs --dry-run`, which reads each account's actual trigger body
-      // rather than a point-in-time note about it; read the routine live to answer
-      // "is this slot running browser right now".
-      '(browser) = needs verified live headless-Chromium egress. Every drain slot is marked ' +
-        '`browser` in the account registry since plan 3823 — that MARKS the slot, it does not ' +
-        'mean its live trigger already runs that body. Not a block on this board either way — ' +
-        'the live checks are the trigger-body sync tool in dry-run mode and a live read of the routine.',
-    );
-  }
-  if (rows.some((r) => r.repos)) {
-    out.push(
-      '(+repo) = the drain must clone that extra repo beside vetapp before working the plan. ' +
-        'Not a block while its credential is provisioned — a drain that lacks one skips the plan.',
+      `? = the cost ${many ? 'lines' : 'line'} of ${unsplit.join(', ')} ${many ? 'do' : 'does'} not say ` +
+        `how much of ${many ? 'each' : 'it'} is API cost.`,
     );
   }
   return out.join('\n');
@@ -1112,14 +1158,17 @@ export function loadBoardInputs({
     readHook: (path, body) => bodies.set(path, body),
   });
   const epics = {};
+  const facts = {};
   for (const [id, { path }] of Object.entries(stamps)) {
-    const { epic, epicStep } = readPlanRecord(bodies.get(path));
+    const body = bodies.get(path);
+    facts[id] = planFacts(body);
+    const { epic, epicStep } = readPlanRecord(body);
     epics[id] = {
       epic: epic !== EPIC_NONE && epicKeyProblem(epic) === null ? epic : null,
       epicStep,
     };
   }
-  return { stamps, snapshot, epics, claims: boardSources.claims ?? null };
+  return { stamps, snapshot, epics, facts, claims: boardSources.claims ?? null };
 }
 
 // plan 3816 fix round (review Fix 3): honest per-run snapshot provenance. Each oracle call
@@ -1425,6 +1474,9 @@ export async function main({
   getClaims = readClaims,
   print = console.log,
   gitEnv = gitRepoIsolatedEnv(),
+  // plan 9608: `async (builders) => ({ [builder]: { state, slots } })`, the project's read-only look
+  // at its live routines. Asked only when the builders are apart and a builder has plans waiting.
+  availability: readAvailability = null,
 } = {}) {
   if (process.argv.includes('--land-only')) {
     try {
@@ -1452,7 +1504,7 @@ export async function main({
     // (the one the `source:` line names; a differing browser sha is flagged there), so stamps and
     // rows describe one commit even though queue-drain fetched between a pre-read and its own.
     const mainRoot = findMain({ assertMaster: false });
-    const { stamps, snapshot, epics, claims } = loadInputs({
+    const { stamps, snapshot, epics, facts, claims } = loadInputs({
       sha: claude?.originSha ?? null,
       planSha: claude?.planSha ?? null,
       boardTips: boardTips ?? null,
@@ -1482,7 +1534,19 @@ export async function main({
     } catch {
       // a store that cannot be counted prints no warning
     }
-    print(renderReadyBoard(buildBoard({ claude, claudeBrowser, stamps, claimed, epics })));
+    const board = buildBoard({ claude, claudeBrowser, stamps, claimed, epics, facts });
+    const waiting = Object.keys(plansByBuilder(board));
+    let availability = null;
+    if (readAvailability && board.policy?.split && waiting.length) {
+      try {
+        availability = await readAvailability(waiting);
+      } catch (e) {
+        // Never a reason for no board: every builder then reads "could not be read".
+        const slots = [{ alias: '', state: 'unknown', why: String(e?.message ?? e) }];
+        availability = Object.fromEntries(waiting.map((b) => [b, { state: 'unknown', slots }]));
+      }
+    }
+    print(renderReadyBoard(board, { availability }));
     return 0;
   } catch (e) {
     // loadStamps and runOracle both fail LOUD by design; this is where that reaches the operator

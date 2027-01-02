@@ -21,6 +21,8 @@ import {
   cloudWontLand,
   cloudWontLandEdit,
   resetCloudLandState,
+  BUILDER_RETURN_FIELDS,
+  applyBuilderReturn,
   stampCloudWontLandOnConflict,
 } from './cloud-land-lib.mjs';
 import { applyFindReplace } from './edit-plan.mjs';
@@ -1037,4 +1039,23 @@ test('8457 D3: a new cycle starts at zero and measures from origin/master again'
     assert.equal(lastCloudHandbackTip(reset, BR), null);
     assert.equal(lastCloudHandbackReason(reset), null);
   }
+});
+
+// plan 9608: the return note itself; how a drain hands a plan back is in cloud-builder.test.mjs.
+test('applyBuilderReturn stamps the override once, keeps line endings, and refuses a half-named branch', () => {
+  const note = Object.fromEntries(BUILDER_RETURN_FIELDS.map(([key]) => [key, `text ${key}`]));
+  const input = '---\r\nstage: specced\r\n---\r\n\r\n# P\r\n';
+  const facts = { at: '2027-01-01T00:00:00Z', session: 's', note };
+  const out = applyBuilderReturn(input, facts);
+  assert.doesNotMatch(out, /[^\r]\n/, 'CRLF stays CRLF');
+  assert.equal(readFrontmatterScalar(out, 'cloudBuilder'), 'opus');
+  assert.match(out, /none pushed/);
+  assert.equal(applyBuilderReturn(out, { ...facts, at: 'later' }), out, 'a retry adds nothing');
+  const again = applyBuilderReturn(out, { ...facts, note: { ...note, next: 'other' } });
+  assert.equal(
+    again.match(/^## Cloud builder hand-back/gm).length,
+    2,
+    'a new return is a new note',
+  );
+  assert.throws(() => applyBuilderReturn(input, { ...facts, branch: 'b' }), /given together/);
 });

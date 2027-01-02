@@ -22,8 +22,10 @@
 // Module layout: a non-test `.mjs` under `scripts/`, so it imports nothing outside `scripts/`
 // (docs/coord/scripts-layout.md § Rule 1).
 
+import { createHash } from 'node:crypto';
 import {
   frontmatterEnd,
+  hasFrontmatterKey,
   sectionBounds,
   isHighPriorityTier,
   readFrontmatterScalar,
@@ -55,9 +57,17 @@ export const CLOUD_LAND_FIT_HEADING = '## Cloud-land fit check';
 // lane. Only the marker triggers that; a plain `cloudExec: false` is kept.
 // Plan 8457 D3: the hand-back count belongs to one cycle too. The key goes and its section becomes
 // history, so the next cycle starts at zero and its progress proof is measured from origin/master.
+// Plan 9608: so does a Sonnet drain's return to Opus. The override goes, its note stays as history.
 export function resetCloudLandState(content) {
   let out = restoreCloudExecAfterLocalLeg(content);
-  for (const key of [LAND_CLOUD_EXEC_KEY, 'adoptBranch', LAND_BOUNCES_KEY, CLOUD_HANDBACKS_KEY]) {
+  for (const key of [
+    LAND_CLOUD_EXEC_KEY,
+    'adoptBranch',
+    LAND_BOUNCES_KEY,
+    CLOUD_HANDBACKS_KEY,
+    CLOUD_BUILDER_KEY,
+    CLOUD_BUILDER_TRAIN_KEY,
+  ]) {
     let next = removeFrontmatterKey(out, key);
     while (next !== out) {
       out = next;
@@ -69,6 +79,7 @@ export function resetCloudLandState(content) {
     CLOUD_LAND_BOUNCE_HEADING,
     CLOUD_LAND_FIT_HEADING,
     CLOUD_HANDBACKS_HEADING,
+    CLOUD_BUILDER_RETURN_HEADING,
   ]) {
     out = out.replace(
       new RegExp(`^${heading}\\b`, 'gm'),
@@ -237,6 +248,121 @@ export function recordCloudHandback(
 
 export function resetCloudHandbacks(content) {
   return removeFrontmatterKey(content, CLOUD_HANDBACKS_KEY);
+}
+
+// ── A Sonnet drain's return to Opus (plan 9608) ─────────────────────────────────────────────
+//
+// `cloudBuilder: opus` says an Opus drain builds this plan for the rest of the cycle, whatever its
+// execution notes say. It is a third thing beside the hand-back count (how often the cloud gave the
+// plan back with nothing new) and `--local-leg` (only local work is left): none stands in for
+// another. `cloudBuilderTrain` is added when the members of a batch came back together on ONE shared
+// branch; they are then offered and claimed only together.
+
+export const CLOUD_BUILDER_KEY = 'cloudBuilder';
+export const CLOUD_BUILDER_TRAIN_KEY = 'cloudBuilderTrain';
+export const CLOUD_BUILDER_RETURN_HEADING = '## Cloud builder hand-back';
+
+// `<batch-slug> <id,id,…> <branch>@<tip>`: one line, so it survives as a frontmatter scalar.
+const BUILDER_TRAIN_RX = /^(batch-[\w.-]+) (\d+(?:,\d+)+) ([\w./-]+)@([0-9a-f]{40})$/;
+
+export function formatBuilderTrain({ slug, members, branch, tip }) {
+  const raw = `${slug} ${members.map(String).join(',')} ${branch}@${tip}`;
+  if (!BUILDER_TRAIN_RX.test(raw))
+    throw new Error(
+      `cloud-land-lib: cannot record the returned train "${raw}": it needs a batch-… slug, at ` +
+        'least two member ids, and the shared branch with its full 40-character tip',
+    );
+  return raw;
+}
+
+// null when the plan has no such line; `{ raw, invalid: true }` when the line is empty or cannot be
+// read (the plan is then held, never offered alone); else the parsed unit.
+export function readBuilderTrain(content) {
+  const text = String(content ?? '');
+  if (!hasFrontmatterKey(text, CLOUD_BUILDER_TRAIN_KEY)) return null;
+  const raw = readFrontmatterScalar(text, CLOUD_BUILDER_TRAIN_KEY) || '';
+  const m = BUILDER_TRAIN_RX.exec(raw);
+  if (!m) return { raw, invalid: true };
+  return { raw, slug: m[1], members: m[2].split(','), branch: m[3], tip: m[4] };
+}
+
+// Drop one member from the returned-train line, for a member derailed after the train was taken
+// again. The derailed plan itself, and a train left with one member, lose the line.
+export function dropFromBuilderTrain(content, memberId, selfId) {
+  const train = readBuilderTrain(content);
+  if (!train || train.invalid || !train.members.includes(String(memberId))) return content;
+  const members = train.members.filter((id) => id !== String(memberId));
+  if (String(selfId) === String(memberId) || members.length < 2)
+    return removeFrontmatterKey(content, CLOUD_BUILDER_TRAIN_KEY);
+  return upsertFrontmatterKey(
+    content,
+    CLOUD_BUILDER_TRAIN_KEY,
+    formatBuilderTrain({ ...train, members }),
+  );
+}
+
+// What a return must say, in the order the note prints it. Every field is required, so a receiver
+// never has to ask what was done.
+export const BUILDER_RETURN_FIELDS = Object.freeze([
+  ['reason', 'Why it goes to Opus'],
+  ['done', 'Done'],
+  ['decisions', 'Design decisions'],
+  ['tests', 'Tests'],
+  ['review', 'Review'],
+  ['next', 'Next step'],
+]);
+
+const oneLine = (value) =>
+  String(value ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+// The same return always gets the same id, so a retry after a half-finished run writes no second note.
+export function builderReturnId({ session, note, branch, tip, train }) {
+  const facts = [
+    oneLine(session),
+    ...BUILDER_RETURN_FIELDS.map(([key]) => oneLine(note?.[key])),
+    branch ?? '',
+    tip ?? '',
+    train ?? '',
+  ];
+  return createHash('sha256').update(JSON.stringify(facts)).digest('hex').slice(0, 12);
+}
+
+export function hasBuilderReturn(content, id) {
+  const text = String(content ?? '');
+  return (
+    readFrontmatterScalar(text, CLOUD_BUILDER_KEY) === 'opus' &&
+    text.includes(`- **Return id:** \`${id}\``)
+  );
+}
+
+// The plan text of a return: the override, the train line when there is one, and a dated note at
+// the end. `train` is formatBuilderTrain's line, already including this plan.
+export function applyBuilderReturn(content, { at, session, note, branch, tip, train = null }) {
+  const missing = BUILDER_RETURN_FIELDS.filter(([key]) => !oneLine(note?.[key])).map(([k]) => k);
+  if (missing.length)
+    throw new Error(`cloud-land-lib: the return note lacks ${missing.join(', ')}`);
+  if (Boolean(branch) !== Boolean(tip))
+    throw new Error('cloud-land-lib: a returned branch and its tip are given together');
+  const id = builderReturnId({ session, note, branch, tip, train });
+  const text = String(content ?? '');
+  if (hasBuilderReturn(text, id)) return text;
+  let out = upsertFrontmatterKey(text, CLOUD_BUILDER_KEY, 'opus');
+  out = train
+    ? upsertFrontmatterKey(out, CLOUD_BUILDER_TRAIN_KEY, train)
+    : removeFrontmatterKey(out, CLOUD_BUILDER_TRAIN_KEY);
+  const lines = [
+    `${CLOUD_BUILDER_RETURN_HEADING} ${oneLine(at)}`,
+    '',
+    ...BUILDER_RETURN_FIELDS.map(([key, label]) => `- **${label}:** ${oneLine(note[key])}`),
+    `- **Branch:** ${branch ? `\`${branch}\` at \`${tip}\`` : 'none pushed'}`,
+    ...(train ? [`- **Shared with the whole train:** \`${train}\`. Take it up together.`] : []),
+    `- **Session:** ${oneLine(session)}`,
+    `- **Return id:** \`${id}\``,
+  ];
+  const eol = out.includes('\r\n') ? '\r\n' : '\n';
+  return `${out.trimEnd()}${eol}${eol}${lines.join(eol)}${eol}`;
 }
 
 // plan 5282 (review e4618e): the AUTOMATIC writer of the flip cloudWontLand reads. Its only earlier

@@ -40,6 +40,12 @@ should have batched, or batching true duplicates).
      are eligible under the same composition test. Resolve the member lane first: Sol always
      rides a fresh pinned Opus car using `pickup-plan` § 8.7 Sol substitution; Claude follows
      its dispatch verdict (Sonnet for whole-plan-worker, Opus otherwise).
+   - **One cloud builder per train (plan 9608).** When every member is `cloudExec: true` and the
+     project has two cloud builders, all members must have the same one: all Sonnet, or all Opus (Sol and
+     members without execution notes are Opus). Read it from `cloudBuilder` in the
+     `queue-drain.mjs --cloud` output or the Lane column of the ready board, never by eye. Form two
+     trains instead of one mixed train, also while the switch is still off: a mixed train stops being
+     takeable the moment it is turned on. A train that is local because of any member is not bound by this.
    - No member stamped `loop: hitl` (plan 1668): a hitl plan resolves only through a live operator
      exchange — no slot for that on a mechanical train either. An absent `loop:` key is unconstrained
      (the stamp is forward-only from adoption, no backfill); only an explicit `hitl` excludes. This
@@ -91,7 +97,10 @@ explicitly. A single-plan claim must never dissolve a train implicitly — a mem
 `status: proposed`, `gate: null` batch is ineligible for solo claim (enforced in code by
 `claim-plan.mjs` since plan 2459 Task 2), with the explicit operator override logged in the claim
 commit and the plan body. Members of a GATED batch (`gate` non-null) stay individually claimable so
-a gate can never freeze them.
+a gate can never freeze them. A train the ready board or `skippedBatches` reports as spanning both
+cloud builders is regrouped here: rewrite its folder into one train per builder, and list a member left
+over under "Not batched, with reasons". A RETURNED train (`cloudBuilderTrain` on its members) is never
+regrouped: its work is on one branch.
 
 ## Cross-cutting pitfalls (apply to both batch and fold)
 

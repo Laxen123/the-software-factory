@@ -318,6 +318,15 @@ item:
 Under `/local-drain` the verdict picks only the helper's model, and the session builds nothing itself:
 [`local-drain-loop.md`](local-drain-loop.md) § Modification 2.
 
+**Two cloud builders (optional, plan 9608).** A project whose routine role table carries
+`cloudBuilderSplit` can run its cloud drains as two pools: a settled item (`whole-plan-worker`, a
+mutation banner that says NO, not handed back) is built by a drain whose own session is on the cheap
+tier, and everything else by a heavy drain. `decideCloudBuilder` in `scripts/coord/cloud-builder.mjs`
+is the one rule for the queue (`--cloud-builder`), the claim and the board. With the switch off the
+heavy selector still covers everything. The cheap drain makes no call the notes leave open: it hands
+the item back with `cloud-builder.mjs return`. A repo without the key has one pool, as described above,
+and local sessions always do.
+
 The orchestrator records its inline-versus-dispatch choice in the run notes. Spend the scarce top tier first on the
 judgment surfaces a human reads live (review passes, grilling sittings), never on unattended
 execution, where a silently worse call surfaces only at review, if then.
@@ -863,7 +872,9 @@ ids for ordinary trains (the claim primitive accepts 2–8), every member review
 in known batchable canonical lanes (`claude` or `sol`, mixed allowed), and homogeneous mutation
 banners (all "yes" or all "no"). Resolve the member lane first: Sol always rides a fresh pinned
 Opus car using `pickup-plan` § 8.7; Claude follows its dispatch verdict (Sonnet for whole-plan-worker,
-Opus otherwise). `--force` bypasses mutation-banner homogeneity only — never known/batchable validation, count,
+Opus otherwise). A cloud drain with two builders claims a train only when every member is its own
+(§ Executor lanes and model allocation), and members that came back on one shared branch are claimed
+only together. `--force` bypasses mutation-banner homogeneity only — never known/batchable validation, count,
 id resolution, or the reviewed check; a stub member needs `--stub-ok "<authorization note>"` instead,
 recorded in the claim.
 

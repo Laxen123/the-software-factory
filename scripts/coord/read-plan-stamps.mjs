@@ -123,9 +123,9 @@ export const DECORATED_EXECMODEL_VALUES_MEASURED = 44;
 // have. Never rename or remove a key either function already returns.
 //
 // `cloudEnv` is present even though plan 2423's body listed only {stage, execModel, cloudExec,
-// loop}: `/ready-plans` (and, before its 2525 retirement, `/cloud-eligibility`) tags rows
-// `(full-env)` from `cloudEnv:`, so without it the renderer would have had to keep a frontmatter
-// regex and the plan's whole acceptance criterion 2 would fail.
+// loop}: the board of the time tagged rows `(full-env)` from `cloudEnv:`, so without it the renderer
+// would have had to keep a frontmatter regex. Plan 9633 took the tags off the board, which reads
+// neither `cloudEnv` nor `cloudRepos` any more; both stay in the contract as routing axes.
 //
 // `priority` joined the contract at plan 2520 (the three-tier `{high, medium, low}` ruling closed
 // the same drift class on this axis that this reader closed for execModel/cloudEnv at 2423: FIVE
@@ -145,8 +145,8 @@ export const DECORATED_EXECMODEL_VALUES_MEASURED = 44;
 //
 // REMOVING A KEY IS A SILENT BREAK for `scripts/ready-board.mjs` (the `/ready-plans` renderer,
 // plan 2524), the sole consumer of this contract now that plan 2525 retired the out-of-repo
-// `/cloud-eligibility` skill master: `ready-board.mjs` does `s.cloudEnv === 'full'`, and a dropped
-// key makes that `undefined === 'full'` → every full-env plan quietly loses its tag, with no error
+// `/cloud-eligibility` skill master: `ready-board.mjs` does `s.lane === LANE_FAST`, and a dropped
+// key makes that `undefined === 'fast'` → every fast-lane plan quietly loses its ⚡, with no error
 // anywhere. So the CLI test (`read-plan-stamps.test.mjs`, 'CLI --json prints the id → stamps map
 // the skill consumes' — named for the retired skill, still binding for its in-repo successor)
 // deepEquals the WHOLE object including every key name — trimming this list goes RED there. Keep

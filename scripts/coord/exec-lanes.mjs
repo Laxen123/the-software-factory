@@ -97,3 +97,23 @@ export function execLaneEntry(lane) {
     ? EXEC_LANE_TABLE[lane]
     : undefined;
 }
+
+// plan 9608: who builds a claude-lane plan in the CLOUD. Not a lane: `execModel` still names
+// `claude` or `sol`, and a cloud drain's own session is either on the Opus or on the Sonnet line.
+// The rule that assigns a plan is cloud-builder.mjs; the names live in this leaf so the routine
+// generator and the role table can check them without that module's imports.
+export const CLOUD_BUILDERS = Object.freeze(['opus', 'sonnet']);
+
+/** What is wrong with the two builder keys of a routine role table, or null. `cloudBuilderSplit`
+ *  keeps the two pools apart, `cloudBuilderOpusCategories` names plan categories Opus always keeps. */
+export function cloudBuilderPolicyProblem(table) {
+  if (Object.hasOwn(table, 'cloudBuilderSplit') && typeof table.cloudBuilderSplit !== 'boolean')
+    return `cloudBuilderSplit must be true or false, not ${JSON.stringify(table.cloudBuilderSplit)}`;
+  const categories = table.cloudBuilderOpusCategories;
+  if (
+    categories !== undefined &&
+    (!Array.isArray(categories) || categories.some((c) => !/^[A-Za-z]+$/.test(String(c))))
+  )
+    return 'cloudBuilderOpusCategories must be a list of plan category names';
+  return null;
+}

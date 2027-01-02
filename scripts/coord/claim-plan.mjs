@@ -1,6 +1,19 @@
 #!/usr/bin/env node
 import { isCloudSession } from './session-env.mjs';
-import { resetCloudHandbacks } from './cloud-land-lib.mjs';
+import {
+  CLOUD_BUILDER_TRAIN_KEY,
+  dropFromBuilderTrain,
+  readBuilderTrain,
+  resetCloudHandbacks,
+} from './cloud-land-lib.mjs';
+// plan 9608: a cloud drain claims only the plans of its own builder.
+import {
+  NO_BUILDER_POLICY,
+  assertCloudBuilderClaim,
+  builderOfModel,
+  readCloudBuilderPolicyAt,
+  returnedTrainRefusal,
+} from './cloud-builder.mjs';
 import { CLOUD_EXEC_RESTORE_KEY } from './cloud-exec-banner.mjs';
 import { isOperatorYesOnly, readPlanRecord } from './plan-record.mjs';
 import { commitOnEmptyTree } from './coord-refs.mjs';
@@ -1075,6 +1088,10 @@ function publishClaimProjection(
         ambiguousSupport = true;
       }
     }
+    // plan 9608: the plan changed hands while its session entry was being published. The plan store
+    // was not touched, and resuming would refuse forever, so the caller releases the claim as for
+    // any failed projection. The entry stays as a record of the attempt.
+    if (e.cloudBuilderRefusal && !plansPublished) throw e;
     if (masterPublished || plansPublished || e.publishedSha || ambiguousSupport) {
       e.projectionPartial = true;
       e.masterPublishedSha = masterPublished?.sha ?? null;
@@ -1291,6 +1308,7 @@ export function projectClaim(
     overrideBatchSolo = null,
     modelId,
     dispatchMode,
+    builderPolicy = NO_BUILDER_POLICY,
     projectionReceipt = null,
     resumeEntryRel = null,
   },
@@ -1349,6 +1367,14 @@ export function projectClaim(
       // A takeover: the plan is ALREADY at dstRel, so there is no rename.
       const resumed = srcFolder === IN_PROGRESS_FOLDER;
       const rawBody = readRequired(io, srcRel);
+      // plan 9608: judged again on the text this claim publishes over.
+      assertCloudBuilderClaim({
+        cmd: 'acquire',
+        dispatchMode: provenance.dispatchMode,
+        modelId: provenance.modelId,
+        policy: builderPolicy,
+        plans: [{ id: planId, content: rawBody, basename: realBasename }],
+      });
       const srcBody = isCloudSession() ? rawBody : resetCloudHandbacks(rawBody);
 
       // Build + pre-validate the board "Plan / claim" cell BEFORE anything else — a cell with no
@@ -1521,6 +1547,7 @@ export function projectBatchClaim(
     blockedOk = null,
     modelId,
     dispatchMode,
+    builderPolicy = NO_BUILDER_POLICY,
     projectionReceipt = null,
     resumeEntryRel = null,
     resumeProjection = false,
@@ -1597,6 +1624,22 @@ export function projectBatchClaim(
           body,
         };
       });
+
+      // plan 9608: judged again on the texts this claim publishes over, a returned train included.
+      const memberPlans = memberInfos.map((m) => ({
+        id: m.planId,
+        content: m.body,
+        basename: m.realBasename,
+      }));
+      assertCloudBuilderClaim({
+        cmd: 'batch',
+        slug,
+        dispatchMode: provenance.dispatchMode,
+        modelId: provenance.modelId,
+        policy: builderPolicy,
+        plans: memberPlans,
+      });
+      assertReturnedTrain({ cmd: 'batch', slug, plans: memberPlans });
 
       // ONE session-entry stub for the whole batch — same first-FREE-candidate discipline as the
       // single-plan path (plan 871).
@@ -1760,6 +1803,16 @@ export function freshenOriginOnce(mainDir) {
   } catch {
     /* offline / no remote — the local ref is the best available view; try again next claim */
   }
+}
+
+// plan 9608: the members of a train that came back whole share one branch and are taken together.
+// A refusal here is the same class as the builder's: nothing may stay claimed.
+function assertReturnedTrain(claim) {
+  const refusal = returnedTrainRefusal(claim);
+  if (!refusal) return;
+  const error = new Error(refusal);
+  error.cloudBuilderRefusal = true;
+  throw error;
 }
 
 // plan 8131: the refusal an ordinary or batch pickup of a mail-closeout plan gets.
@@ -1935,11 +1988,22 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
     cmd: 'acquire',
     flag: 'override-batch-solo',
   });
+  // plan 2460 Phase 2: normalize the executor-provenance flags ONCE, before the ref is even
+  // acquired — a typo'd --dispatch-mode throws here (fail fast) rather than after winning the
+  // ref-CAS, which would otherwise need the same win-then-release-on-error dance as every
+  // other post-acquire failure below.
+  const { modelId, dispatchMode } = normalizeExecutorProvenance({
+    modelId: flags['model-id'],
+    dispatchMode: flags['dispatch-mode'],
+  });
   let gateContent = null;
   let gateSha = null;
   let gateSnapshot = null;
+  let gatePath = null;
+  let builderPolicy = NO_BUILDER_POLICY;
   try {
     const resolved = resolvePlanAtOrigin(mainDir, planId, { includeInProgress: resume });
+    gatePath = resolved.path;
     gateContent = resolved.content ?? readAtOrigin(mainDir, resolved.sha, resolved.path);
     gateSha = resolved.sha;
     gateSnapshot = resolved.snapshot;
@@ -1963,6 +2027,19 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
       pipelineFields: cfg.land.specReviewGatedFields,
     });
     if (!gate.ok) throw new Error(`claim-plan acquire: ${gate.reason}`);
+    // plan 9608: the queue's answer may be stale by now, so the selected builder is asked again of
+    // this text and this commit's policy. Only a cloud drain is judged.
+    if (dispatchMode === 'cloud-drain') builderPolicy = readCloudBuilderPolicyAt(mainDir, gateSha);
+    const plans = [{ id: planId, content: gateContent, basename: gatePath.split('/').pop() }];
+    assertCloudBuilderClaim({
+      cmd: 'acquire',
+      dispatchMode,
+      modelId,
+      policy: builderPolicy,
+      plans,
+    });
+    // No override: the work of every member is on one branch, so a solo claim would split it.
+    assertReturnedTrain({ cmd: 'acquire', plans });
   }
   // plan 2459 Task 2 (leak B guard): refuse a solo claim on a member of a RUNNABLE batch
   // (status: proposed, gate: null) unless the operator explicitly overrides. Read at the
@@ -2056,14 +2133,6 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
   // plan 2844 Task 1: validate BEFORE the ref is even acquired (fail fast, nothing to roll
   // back) — a malformed --date must never reach sessionEntryCandidates.
   assertSessionEntryDate(date, { cmd: 'acquire' });
-  // plan 2460 Phase 2: normalize the executor-provenance flags ONCE, before the ref is even
-  // acquired — a typo'd --dispatch-mode throws here (fail fast) rather than after winning the
-  // ref-CAS, which would otherwise need the same win-then-release-on-error dance as every
-  // other post-acquire failure below.
-  const { modelId, dispatchMode } = normalizeExecutorProvenance({
-    modelId: flags['model-id'],
-    dispatchMode: flags['dispatch-mode'],
-  });
   // The shared resolver exposes a stable Claude/Codex owner (and refuses conflicting nested
   // hosts). Reading it lets `status` compute deterministic `youAreHolder`. randomUUID
   // stays as the fallback for headless/cron runs
@@ -2119,6 +2188,8 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
     modelId,
     dispatchMode,
     ...(cloudNotice ? { cloudNotice } : {}),
+    // plan 9608: present only where builders exist, so the notice can speak to the right session.
+    ...(builderPolicy.configured ? { cloudBuilder: builderOfModel(modelId) } : {}),
   };
   if (flags['lock-only'] === true) {
     // ref + session number won; projection deferred (used by tests / the dogfood).
@@ -2138,6 +2209,7 @@ export function doAcquire(mainDir, idOrName, flags, deps = {}) {
     overrideBatchSolo: overrideBatchSolo || null,
     modelId,
     dispatchMode,
+    ...(builderPolicy.configured && { builderPolicy }),
   };
   const projectionReceipt = {
     owner: sessionUuid,
@@ -2366,6 +2438,25 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
     pipelineFields: cfg.land.specReviewGatedFields,
   });
   if (!elig.ok) throw new Error(`claim-plan batch: ${elig.reason}`);
+  // plan 9608: as in doAcquire, over every member. A returned train is checked in any session.
+  const builderPolicy =
+    dispatchMode === 'cloud-drain'
+      ? readCloudBuilderPolicyAt(mainDir, originSha)
+      : NO_BUILDER_POLICY;
+  const memberPlans = members.map((m) => ({
+    id: m.id,
+    content: m.content ?? '',
+    basename: m.path?.split('/').pop(),
+  }));
+  assertCloudBuilderClaim({
+    cmd: 'batch',
+    slug,
+    dispatchMode,
+    modelId,
+    policy: builderPolicy,
+    plans: memberPlans,
+  });
+  assertReturnedTrain({ cmd: 'batch', slug, plans: memberPlans });
 
   // plan 2891 review round 2 (CONFIRMED): every release here is COMPARE-AND-SWAP, pinned with
   // --force-with-lease to the exact claim sha we are entitled to delete. A bare
@@ -2463,6 +2554,7 @@ export function doAcquireBatch(mainDir, ids, flags, deps = {}) {
     blockedOk: blockedOk || null,
     modelId,
     dispatchMode,
+    ...(builderPolicy.configured && { builderPolicy }),
   };
   const projectionReceipt = {
     batch: true,
@@ -2542,7 +2634,7 @@ function derailTarget(mainDir, planId, deps = {}) {
   if (!slug) return null;
   const members = (deps.batchMembersFromClaims || batchMembersFromClaims)(mainDir, slug);
   const others = members.filter((m) => m !== String(planId));
-  return { slug, dissolves: others.length === 0 };
+  return { slug, dissolves: others.length === 0, members: [String(planId), ...others] };
 }
 
 // Project a derail into the coord docs as ONE atomic commit: remove the member's board row, and
@@ -2627,6 +2719,16 @@ export function projectDerail(mainDir, { planId }, deps = {}) {
           result.rowSlug = removed[0];
           changes[boardRel] = nextBoard;
         }
+      }
+      // plan 9608: a train that once came back whole lists its members on every member plan. Take
+      // this one off, or the rest would wait for it if they come back again.
+      for (const rel of io.list(PLANS_PREFIX, { recursive: true })) {
+        const selfId = /^(\d+)-/.exec(rel.split('/').pop())?.[1];
+        if (!selfId || !target.members.includes(selfId)) continue;
+        const text = io.read(rel);
+        if (!text?.includes(`${CLOUD_BUILDER_TRAIN_KEY}:`) || !readBuilderTrain(text)) continue;
+        const next = dropFromBuilderTrain(text, planId, selfId);
+        if (next !== text) changes[rel] = next;
       }
       result.changed = true;
       return changes;
@@ -2748,6 +2850,18 @@ export function claimDoctrineNotice(result) {
       // Hobby\coord\skills\ tree no longer exists) — plan 2694 corrected this
       // pointer, which had gone stale and named a dead directory.
       'coord/skills/batch-train/references/thin-orchestrator.md';
+    if (execLane.claimNotice === 'claude-doctrine' && result.cloudBuilder === 'sonnet') {
+      // plan 9608: this session IS the builder. The Opus doctrine below would tell it to dispatch.
+      return [
+        '',
+        'claim-plan: SONNET BUILDER - this session builds the plan itself, as its execution notes say.',
+        '  No Opus doctrine and no Sol writer applies here.',
+        '  A decision the notes do not settle, or a review finding outside them, is not yours to make:',
+        '  push, then hand the plan back with node scripts/coord/cloud-builder.mjs return.',
+        '  The same goes before any write of protected data, whatever the seed-write banner says.',
+        '  Rule: docs/coord/plan-lanes.md, section Executor lanes and model allocation.',
+      ].join('\n');
+    }
     if (execLane.claimNotice === 'claude-doctrine') {
       // plan 4551: the run-time dispatch verdict leads the block — it decides whether the
       // orchestrator may hand the whole plan to one Sonnet worker at all.

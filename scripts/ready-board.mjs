@@ -1,17 +1,20 @@
 #!/usr/bin/env node
 // scripts/ready-board.mjs — path-compat shim: the real module moved to
-// scripts/coord/ready-board.mjs (move-to-coord.mjs, vetapp plan 3962). Re-exports its entry
-// point so any hook, skill, runbook or allow-list still invoking this path by name keeps
-// working unchanged.
+// scripts/coord/ready-board.mjs (plan 3962); everything that invokes this path keeps working.
+// plan 9608: it also hands the generic board this project's read-only look at its live drains.
 import { main as main } from './coord/ready-board.mjs';
+import { importOptional } from './coord/optional-import.mjs';
+
+const project = await importOptional(
+  new URL('./project/drain-availability.mjs', import.meta.url),
+  () => import('./project/drain-availability.mjs'),
+);
+const availability = project?.readDrainAvailability ?? null;
 
 try {
-  // ASSIGN ONLY A NUMBER. Two entry-point contracts are live in this tree: a `main` that
-  // RETURNS its exit code, and one that sets `process.exitCode` itself and returns undefined.
-  // A bare `process.exitCode = await main(...)` silently RESETS the second kind to 0 - which
-  // turned compute-push-diff.mjs's `--drain-status-only` "no" into a "yes" and skipped the
-  // pre-push gate battery on a push carrying real code (plan 3962 Phase 2).
-  const code = await main(process.argv.slice(2));
+  // ASSIGN ONLY A NUMBER: `main` may return its exit code or set `process.exitCode` itself, and a
+  // bare assignment of `undefined` would reset the second kind to 0 (plan 3962 Phase 2).
+  const code = await main({ availability });
   if (typeof code === 'number') process.exitCode = code;
 } catch (e) {
   console.error('ready-board:', e?.message ?? e);

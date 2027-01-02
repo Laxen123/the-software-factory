@@ -51,6 +51,7 @@ the one above it exists.
 | **Layout**       | [`scripts-layout.md`](scripts-layout.md)       | Where may a tooling module import from, and what enforces it?     |
 | **Procedure**    | [`orchestrator-loop.md`](orchestrator-loop.md) | What exactly does `/orchestrate` do, step by step?                |
 | **Procedure**    | [`local-drain-loop.md`](local-drain-loop.md)   | How does `/local-drain` narrow that loop to local-only work?      |
+| **Procedure**    | [`ready-board.md`](ready-board.md)             | What can be taken now, who builds it, and why is the rest not?    |
 
 ## How the pieces fit
 
@@ -152,5 +153,6 @@ The layers are separable, and the ones with the best ratio of benefit to machine
 [`rule-tiers.md`](rule-tiers.md), [`wiki.md`](wiki.md) and [`bake-offs.md`](bake-offs.md) are
 orthogonal to the rest and can be adopted at any point, in any order.
 [`scripts-layout.md`](scripts-layout.md) applies from the moment you adopt any of the tooling.
-[`orchestrator-loop.md`](orchestrator-loop.md) and [`local-drain-loop.md`](local-drain-loop.md) are
-procedures rather than concepts: they assume every layer above is in place, and come last.
+[`orchestrator-loop.md`](orchestrator-loop.md), [`local-drain-loop.md`](local-drain-loop.md) and
+[`ready-board.md`](ready-board.md) are procedures rather than concepts: they assume every layer above
+is in place, and come last.

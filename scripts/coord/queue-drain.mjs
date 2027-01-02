@@ -46,7 +46,7 @@ import { blockerIdsOfLine } from './blocker-ids.mjs';
 //   exit 0:  { next: {slug,path,seedWrite,cost}, eligible: [ … ], runnableBatches: [ … ] }
 //   exit 1:  { reason: empty|all_blocked|all_need_operator|all_fable_or_stub|
 //             all_not_cloud_eligible|all_cloud_handbacks|all_batch_held|
-//             all_batch_held_none_runnable,
+//             all_batch_held_none_runnable|all_other_cloud_builder,
 //             excluded: [ … ], runnableBatches: [ … ], skippedBatches: [ … ] }
 //             (no SINGLE plan runnable right now)
 //
@@ -161,6 +161,18 @@ import { blockerIdsOfLine } from './blocker-ids.mjs';
 // probe-chromium-egress sibling). Split rule + evidence:
 // `docs/coord/cloud-drains.md` § The cloudEnv axis.
 //
+// `--cloud-builder opus|sonnet` (plan 9608): REQUIRES `--cloud`, independent of `--lane` and
+// `--env`. Which cloud drain asks: a plan whose calls were all settled at spec time is built by a
+// drain whose own session is on the Sonnet line, every other plan by an Opus drain. The rule is
+// cloud-builder.mjs, and it runs LAST, after every gate above and after the adoption choice. The
+// switch `cloudBuilderSplit`, read at the same commit as the rest of this run, decides how strict
+// the Opus selector is: off, it takes every plan as before; on, each selector takes only its own. A
+// plan left to the other drain reads `exclude: 'cloud-builder'`. A train goes to one drain whole: one
+// that spans both is withheld with the board-pass action in its reason. Members that came back from a
+// Sonnet drain on one shared branch (`cloudBuilderTrain`) are offered only together, with
+// `adoptBranch`. Without the flag nothing is filtered: every `--cloud` item just names its
+// `cloudBuilder`, which is what the ready board prints.
+//
 // Blocked-by / archive check (plan 1819): a Blocked-by line naming another plan is
 // trusted at face value UNLESS that named plan is archived — a landed-and-archived
 // blocker leaves a stale line an operator never gets around to hand-editing (the
@@ -260,7 +272,23 @@ import {
   NO_FRONTMATTER,
 } from './build-index-lib.mjs';
 // plan 4255: the land-phase axis a /cloud-land hand-off stamps (landCloudExec).
-import { isLandHandoff, cloudWontLand, missingHandoffParts } from './cloud-land-lib.mjs';
+import {
+  isLandHandoff,
+  cloudWontLand,
+  missingHandoffParts,
+  readBuilderTrain,
+} from './cloud-land-lib.mjs';
+// plan 9608: which cloud drain builds a plan, and the switch that keeps the two pools apart.
+import {
+  CLOUD_BUILDERS,
+  NO_BUILDER_POLICY,
+  builderEnforced,
+  builderTitle,
+  decideCloudBuilder,
+  mixedTrainAction,
+  readCloudBuilderPolicyAt,
+  trainBuilder,
+} from './cloud-builder.mjs';
 import {
   lazyBatchRoster,
   canonicalPlanId,
@@ -860,6 +888,8 @@ export function parseDrainMeta(
     // their own) — this module carries no project registry of its own. Default `[]` means
     // every cloudRepos token is unknown and gets dropped, the same as an unconfigured repo.
     validCloudRepoKeys = [],
+    // plan 9608: the project's cloud-builder policy, read by the caller at the snapshot's commit.
+    builderPolicy = NO_BUILDER_POLICY,
   } = {},
 ) {
   const base = filename.replace(/\.md$/, '');
@@ -1087,6 +1117,11 @@ export function parseDrainMeta(
   // Null for a non-claude lane (and for a malformed execModel, which is excluded anyway).
   const dispatch =
     execLaneInfo && execLaneInfo.dispatchVerdict ? claudeLaneDispatch({ body: content }) : null;
+  // plan 9608: which cloud drain builds it (cloud views only), and the train it came back with.
+  const cloudBuilder = cloudOnly
+    ? decideCloudBuilder({ content, basename: filename, policy: builderPolicy })
+    : null;
+  const builderTrain = readBuilderTrain(content);
   // plan 2577: the extra-repo axis — which registered repos beyond vetapp the drain must
   // clone to work this plan (`cloudRepos: hobby-main`). SURFACED, never GATED (decision
   // D4): the oracle cannot see which secrets a given drain environment holds, and a lane
@@ -1367,6 +1402,19 @@ export function parseDrainMeta(
     // from 'stub' (no spec-pass at all) — never reuse 'stub' for it (design 3).
     exclude = specGateCode === 'provenance' ? 'provenance' : 'stub';
     excludeReason = specGateMsg;
+  } else if (!landHandoff && builderTrain) {
+    // plan 9608: it came back from a Sonnet drain together with its train, on one shared branch.
+    // The same hold as a batch's, kept on the plan itself: never offered alone.
+    exclude = 'batch';
+    excludeReason = builderTrain.invalid
+      ? `names a returned train that cannot be read ("${builderTrain.raw}"); repair cloudBuilderTrain`
+      : `came back with the whole train ${builderTrain.slug} on their shared branch ` +
+        `${builderTrain.branch}; take the train via \`claim-plan.mjs batch ` +
+        `${builderTrain.members.join(' ')} --slug ${builderTrain.slug}\``;
+    batchHold = {
+      slug: builderTrain.invalid ? null : builderTrain.slug,
+      otherwise: blockedBy ? classifyBlockedBy().exclude : null,
+    };
   } else if (!landHandoff && batchHeldBy.has(canonicalPlanId(id))) {
     // plan 4255 (review r4 c35d3b): a complete land hand-off is past building — it is landed
     // alone as `landOnly`, never boarded onto a train that would re-execute it.
@@ -1420,6 +1468,8 @@ export function parseDrainMeta(
     lane: execLaneInfo ? execLaneInfo.lane : null,
     // plan 4551: the claude lane's dispatch verdict (null for any other lane) — see above.
     dispatch,
+    cloudBuilder,
+    builderTrain,
     stage,
     specReview,
     cloudExec,
@@ -1536,6 +1586,8 @@ function toItem(m) {
   };
   // plan 4551: `{ mode: 'whole-plan-worker' | 'orchestrator-held', reason }` — claude lane only.
   if (laneHasDispatchVerdict) item.dispatch = { mode: m.dispatch.mode, reason: m.dispatch.reason };
+  // plan 9608: cloud views only — `{ builder, code, reason }`.
+  if (m.cloudBuilder) item.cloudBuilder = m.cloudBuilder;
   // plan 1819: only present when the plan's Blocked-by line named an archived
   // (stale) blocker — the field a sweep/human greps the JSON for to know which
   // ready/ bodies need a Blocked-by cleanup.
@@ -1601,6 +1653,7 @@ function toExcluded(m) {
   };
   // plan 2446: surfaced for an excluded plan too — same rationale as toItem above.
   if (m.tailBlockedBySkipped) excluded.tailBlockedBySkipped = m.tailBlockedBySkipped;
+  if (m.cloudBuilder) excluded.cloudBuilder = m.cloudBuilder;
   return excluded;
 }
 
@@ -1642,9 +1695,27 @@ function planRank(seedy) {
   };
 }
 
-function computeRunnableBatches(metas, batchRoster, { seedLane, dissolvedBatches }) {
+// plan 9608: the trains that came back whole from a Sonnet drain, as roster entries. Their members
+// carry the train on their own text, because the batch folder says `claimed` from the first run on.
+function returnedTrains(metas) {
+  const bySlug = new Map();
+  for (const { builderTrain: t } of metas) {
+    if (t && !t.invalid && !bySlug.has(t.slug)) bySlug.set(t.slug, { ...t, returned: true });
+  }
+  return [...bySlug.values()];
+}
+
+function computeRunnableBatches(
+  metas,
+  roster,
+  { seedLane, dissolvedBatches, cloudBuilder = null, builderPolicy = NO_BUILDER_POLICY },
+) {
   const dissolvedSkips = dissolvedBatchSkips(dissolvedBatches);
-  if (!batchRoster || batchRoster.length === 0) {
+  const returned = returnedTrains(metas);
+  const returnedSlugs = new Set(returned.map((t) => t.slug));
+  const batchRoster = [...returned, ...(roster ?? []).filter((b) => !returnedSlugs.has(b.slug))];
+  const enforced = builderEnforced(cloudBuilder, builderPolicy);
+  if (batchRoster.length === 0) {
     return { runnable: [], skipped: sortSkipped(dissolvedSkips) };
   }
   const seedy = (m) => seedLane && isSeedWrite(m);
@@ -1685,6 +1756,8 @@ function computeRunnableBatches(metas, batchRoster, { seedLane, dissolvedBatches
           id: String(m.id),
           cause: `held-by-other-batch:${m.batchHold?.slug ?? 'unknown'}`,
         });
+      } else if (batch.returned && m.builderTrain?.raw !== batch.raw) {
+        blockers.push({ id: String(m.id), cause: 'names-another-returned-train' });
       } else if (m.batchHold.otherwise !== null) {
         // Something underneath the hold: the batch gate sits ABOVE Blocked-by, so this is
         // the only way to see a member that is blocked as well as batch-held.
@@ -1704,6 +1777,22 @@ function computeRunnableBatches(metas, batchRoster, { seedLane, dissolvedBatches
           `. All-or-nothing by ruling — never claim a train partially; if the cause is ` +
           `cloud-eligibility, leave it for a lane that can take every member.`,
         blockers,
+      });
+      continue;
+    }
+    // plan 9608: one builder for the whole train, judged last, like a single plan's.
+    const builders = members.map((m) => ({ id: m.id, builder: m.cloudBuilder?.builder ?? 'opus' }));
+    const builder = trainBuilder(builders.map((b) => b.builder));
+    if (enforced && builder !== cloudBuilder) {
+      skipped.push({
+        slug: batch.slug,
+        reason:
+          builder === 'mixed'
+            ? mixedTrainAction(batch.slug, builders)
+            : `built by the ${builderTitle(builder)} drains, not by this one`,
+        blockers: builders
+          .filter((b) => b.builder !== cloudBuilder)
+          .map((b) => ({ id: String(b.id), cause: `cloud-builder:${b.builder}` })),
       });
       continue;
     }
@@ -1728,6 +1817,13 @@ function computeRunnableBatches(metas, batchRoster, { seedLane, dissolvedBatches
       // "call the oracle, never grep plan frontmatter" rule exists to prevent (sonnet-review
       // finding, plan 2577). parseDrainMeta already computed this on this very scan.
       memberCloudRepos: members.map((m) => m.cloudRepos),
+      // plan 9608: cloud views only. `cloudBuilder` is `mixed` for a train that spans both drains.
+      ...(members[0].cloudBuilder && {
+        cloudBuilder: builder,
+        memberCloudBuilders: members.map((m) => m.cloudBuilder),
+      }),
+      // plan 9608: a returned train continues its shared branch, which carries every member's work.
+      ...(batch.returned && { returned: true, adoptBranch: batch.branch, adoptTip: batch.tip }),
       seedWrite: seedWrite ? 'yes' : 'no',
       // The member whose rank the train inherits — surfaced so a drain (or a human reading
       // the JSON) can see WHY a train sits where it does, rather than trusting the order.
@@ -2001,7 +2097,15 @@ function adoptTargetFor(stamped, branches) {
 // landing-mutex drop): an in-flight 🟥 land is the landing queue's business.
 export function selectEligible(
   metas,
-  { seedLane = true, batchRoster = null, dissolvedBatches = null, onOriginIds = null } = {},
+  {
+    seedLane = true,
+    batchRoster = null,
+    dissolvedBatches = null,
+    onOriginIds = null,
+    // plan 9608: `opus` | `sonnet` | null (no filter), and the policy that holds the switch.
+    cloudBuilder = null,
+    builderPolicy = NO_BUILDER_POLICY,
+  } = {},
 ) {
   if (metas.length === 0)
     return {
@@ -2014,7 +2118,7 @@ export function selectEligible(
   const { runnable: runnableBatches, skipped: skippedBatches } = computeRunnableBatches(
     metas,
     batchRoster,
-    { seedLane, dissolvedBatches },
+    { seedLane, dissolvedBatches, cloudBuilder, builderPolicy },
   );
 
   // plan 5741 R1 / S26 — a plan with execution branch(es) on origin is SELECTED, never excluded,
@@ -2077,8 +2181,21 @@ export function selectEligible(
       };
     return m;
   });
-  const excluded = landChecked.filter((m) => m.exclude);
-  const candidates = landChecked.filter((m) => !m.exclude);
+  // plan 9608: the builder is the last question, so no other gate's answer changes with the selector.
+  const enforced = builderEnforced(cloudBuilder, builderPolicy);
+  const routed = landChecked.map((m) => {
+    const builder = m.cloudBuilder?.builder ?? 'opus';
+    if (m.exclude || !enforced || builder === cloudBuilder) return m;
+    return {
+      ...m,
+      exclude: 'cloud-builder',
+      excludeReason:
+        `built by the ${builderTitle(builder)} drains` +
+        (m.cloudBuilder ? `: ${m.cloudBuilder.reason}` : ''),
+    };
+  });
+  const excluded = routed.filter((m) => m.exclude);
+  const candidates = routed.filter((m) => !m.exclude);
 
   // seedy(): treat a plan as seed-write only when the lane is active — a SORT key only.
   // seedLane off ⇒ nothing is seedy → the 🟩/🟥 split drops out of the sort.
@@ -2108,10 +2225,14 @@ export function selectEligible(
       reason = 'all_cloud_handbacks';
     else if (excluded.length > 0 && excluded.every((m) => m.exclude === 'batch'))
       reason = runnableBatches.length > 0 ? 'all_batch_held' : 'all_batch_held_none_runnable';
+    // plan 9608: work is there, for the other cloud drain.
+    else if (excluded.length > 0 && excluded.every((m) => m.exclude === 'cloud-builder'))
+      reason = 'all_other_cloud_builder';
     else if (
       excluded.length > 0 &&
       excluded.every(
         (m) =>
+          m.exclude === 'cloud-builder' ||
           m.exclude === 'other-lane' ||
           m.exclude === 'stub' ||
           // plan 4202: an undeclared-provenance refusal is the SAME "lifecycle, not blocked"
@@ -3076,6 +3197,8 @@ export function readReadyMetas(
     // plan 9479: the `--board` run's holder, so that the one fetch of this read also carries the
     // claims, the queue and the drain statuses (plan-store-ref.mjs § fetchBothOnce).
     boardSources = null,
+    // plan 9608: the cloud-builder policy, or a function that reads it at the commit this call pins.
+    builderPolicy = NO_BUILDER_POLICY,
   } = {},
 ) {
   let entries;
@@ -3264,8 +3387,10 @@ export function readReadyMetas(
       planRef: () => (authoritativeIo?.source === 'plans' ? authoritativeIo.sha : null),
       _exec,
     });
+  const policy = typeof builderPolicy === 'function' ? builderPolicy(snapshotSha) : builderPolicy;
   return files.map((f, i) =>
     parseDrainMeta(f, contents[i], {
+      builderPolicy: policy,
       category: entries[i].category,
       cloudOnly,
       requestedLane,
@@ -3543,7 +3668,7 @@ function runQueueDrain(argv) {
   );
   const { flags } = parseFlags(laneArgv, {
     label: 'queue-drain',
-    value: ['ready', 'lane', 'env'],
+    value: ['ready', 'lane', 'env', 'cloud-builder'],
     boolean: ['cloud', 'local', 'no-heal', 'board'],
     strict: {
       requireValues: true,
@@ -3554,6 +3679,7 @@ function runQueueDrain(argv) {
             .filter((e) => e.hasNativeRun)
             .map((e) => e.lane),
         },
+        'cloud-builder': { oneOf: [...CLOUD_BUILDERS] },
       },
       aliases: { lane: { sonnet: 'claude', fable: 'claude' } },
       usage:
@@ -3577,6 +3703,13 @@ function runQueueDrain(argv) {
     throw new Error(
       'queue-drain: --board requires --cloud and takes no --env (it evaluates the full and the ' +
         'browser view in one run)',
+    );
+  }
+  const cloudBuilder = flags['cloud-builder'] ?? null;
+  if (cloudBuilder && (!flags.cloud || flags.board)) {
+    throw new Error(
+      'queue-drain: --cloud-builder requires --cloud and is not combined with --board (the board ' +
+        'shows both builders)',
     );
   }
   const repoRoot = flags.ready ? null : resolveMain();
@@ -3625,8 +3758,15 @@ function runQueueDrain(argv) {
   // plan 9479: the claims and queue the board's own process needs, and the drain statuses this run
   // reads anyway, come in with the one fetch of the plan-store read.
   const boardSources = flags.board && repoRoot ? { statuses: true } : null;
+  // plan 9608: read once, at the commit the ready/ read pinned. Local views never ask.
+  let builderPolicy = NO_BUILDER_POLICY;
   const readView = (viewLane) =>
     readReadyMetas(readyDir, {
+      builderPolicy: (sha) => {
+        if (cloudOnly && repoRoot && builderPolicy === NO_BUILDER_POLICY)
+          builderPolicy = readCloudBuilderPolicyAt(repoRoot, sha);
+        return builderPolicy;
+      },
       cloudOnly,
       requestedLane,
       lane: viewLane,
@@ -3679,6 +3819,8 @@ function runQueueDrain(argv) {
       batchRoster: batchRoster.list(),
       dissolvedBatches: batchRoster.dissolved(),
       onOriginIds,
+      cloudBuilder,
+      builderPolicy,
     });
   const result = evaluate(metas);
   const provenance = () => ({
@@ -3687,6 +3829,13 @@ function runQueueDrain(argv) {
     planSource,
     originFetchFailed,
     originSkippedUnreadable,
+    ...(cloudOnly && {
+      cloudBuilderPolicy: {
+        configured: builderPolicy.configured,
+        split: builderPolicy.split,
+        selector: cloudBuilder,
+      },
+    }),
   });
   if (flags.board) {
     const out = boardViews({ ...result, ...provenance() }, () => ({
@@ -3718,13 +3867,7 @@ function runQueueDrain(argv) {
       );
     }
   }
-  console.log(
-    JSON.stringify(
-      { ...output, originSha, planSha, planSource, originFetchFailed, originSkippedUnreadable },
-      null,
-      2,
-    ),
-  );
+  console.log(JSON.stringify({ ...output, ...provenance() }, null, 2));
   return result.reason ? 1 : 0;
 }
 

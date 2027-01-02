@@ -8284,3 +8284,226 @@ test('queue-drain CLI (plan 9479): --board prints the listed tips beside two unc
     },
   );
 });
+
+// ─── plan 9608: the cloud builder ───────────────────────────────────────────
+
+const BUILDER_NOTES = '## Execution notes for the drain\n\n- E1. Do it.';
+const BUILDER_TIP = 'c'.repeat(40);
+const builderPolicyOf = (split) => ({ configured: true, split, opusCategories: ['DQ'] });
+const BUILDER_TRAIN = `cloudBuilderTrain: batch-back 9111,9112 worktree-batch-back@${BUILDER_TIP}`;
+
+// One pinned pool: every kind of ready/ plan the plan names, parsed by the real parser.
+const BUILDER_POOL = {
+  '9101-Infra-settled.md': [[], BUILDER_NOTES],
+  '9102-App-settled-cheap.md': [[], BUILDER_NOTES],
+  '9103-Infra-no-notes.md': [[], ''],
+  '9104-DQ-protected.md': [[], BUILDER_NOTES],
+  '9105-Pipe-data-pass.md': [['spendClass: data-pass'], BUILDER_NOTES],
+  '9106-Infra-sol.md': [['execModel: sol'], BUILDER_NOTES],
+  '9107-Infra-returned.md': [['cloudBuilder: opus'], BUILDER_NOTES],
+  '9108-Infra-land.md': [
+    ['landCloudExec: true', 'adoptBranch: worktree-9108-Infra-land'],
+    `${BUILDER_NOTES}\n\n## Cloud-land hand-off 2027`,
+  ],
+  '9109-Infra-local.md': [['cloudExec: false'], BUILDER_NOTES],
+  '9110-Infra-handed-back-twice.md': [['cloudHandbacks: 2'], BUILDER_NOTES],
+  '9111-Infra-back-a.md': [['cloudBuilder: opus', BUILDER_TRAIN], BUILDER_NOTES],
+  '9112-Infra-back-b.md': [['cloudBuilder: opus', BUILDER_TRAIN], ''],
+  '9113-Infra-adopt.md': [['adoptBranch: worktree-9113-Infra-adopt'], BUILDER_NOTES],
+  '9114-MAIL-closeout.md': [['phase: mail-closeout'], BUILDER_NOTES],
+  '9115-Infra-stub.md': [['stage: stub'], BUILDER_NOTES],
+  '9201-Infra-train-a.md': [[], BUILDER_NOTES],
+  '9202-Infra-train-b.md': [[], BUILDER_NOTES],
+  '9203-Infra-held-a.md': [[], ''],
+  '9204-Infra-held-b.md': [['execModel: sol'], ''],
+};
+const BUILDER_ROSTER = [
+  rosterEntry('batch-sonnet', [9201, 9202]),
+  rosterEntry('batch-opus', [9203, 9204]),
+];
+
+function builderRun(selector, split, { pool = BUILDER_POOL, roster = BUILDER_ROSTER } = {}) {
+  const builderPolicy = builderPolicyOf(split);
+  const batchHeldBy = new Map(roster.flatMap((b) => b.members.map((m) => [m, b.slug])));
+  const metas = Object.entries(pool).map(([name, [fm, extra]]) => {
+    const own = new Set(fm.map((l) => l.split(':')[0]));
+    const base = ['stage: specced', 'cloudExec: true', 'spendClass: code-change'].filter(
+      (l) => !own.has(l.split(':')[0]),
+    );
+    return parseDrainMeta(name, planFm([...base, ...fm], extra), {
+      cloudOnly: true,
+      lane: 'browser',
+      batchHeldBy,
+      builderPolicy,
+    });
+  });
+  const branches = originMap({
+    9108: ['worktree-9108-Infra-land'],
+    9113: ['worktree-9113-Infra-adopt'],
+  });
+  return selectEligible(metas, {
+    batchRoster: roster,
+    onOriginIds: branches,
+    cloudBuilder: selector,
+    builderPolicy,
+  });
+}
+// Every takeable unit, trains member by member.
+const unitsOf = (r) =>
+  [
+    ...(r.eligible ?? []).map((e) => e.slug.split('-')[0]),
+    ...r.runnableBatches.flatMap((b) => b.members),
+  ].sort();
+
+test('plan 9608: with the switch off, the Opus selector covers exactly the unfiltered pool', () => {
+  const all = builderRun(null, false);
+  const off = builderRun('opus', false);
+  assert.deepEqual(off, all);
+  assert.equal(unitsOf(all).length, 15);
+});
+
+test('plan 9608: a supervised Sonnet trial sees only Sonnet work while Opus still covers it all', () => {
+  const trial = builderRun('sonnet', false);
+  assert.deepEqual(unitsOf(trial), ['9101', '9102', '9113', '9201', '9202']);
+  assert.equal(
+    trial.eligible.find((e) => e.slug.startsWith('9113')).adoptBranch,
+    'worktree-9113-Infra-adopt',
+  );
+});
+
+test('plan 9608: with the switch on, the two pools share nothing and together hold every unit', () => {
+  const all = unitsOf(builderRun(null, true));
+  const opus = unitsOf(builderRun('opus', true));
+  const sonnet = unitsOf(builderRun('sonnet', true));
+  assert.deepEqual(
+    opus.filter((id) => sonnet.includes(id)),
+    [],
+  );
+  assert.deepEqual([...opus, ...sonnet].sort(), all);
+  assert.deepEqual(sonnet, ['9101', '9102', '9113', '9201', '9202']);
+  // Turning it off again gives the old coverage back.
+  assert.deepEqual(unitsOf(builderRun('opus', false)), all);
+});
+
+test('plan 9608: the builder is asked last, so every other reason reads the same for both selectors', () => {
+  const reasons = (r) =>
+    Object.fromEntries(
+      r.excluded.filter((e) => e.exclude !== 'cloud-builder').map((e) => [e.slug, e.reason]),
+    );
+  const opus = reasons(builderRun('opus', true));
+  assert.deepEqual(opus, reasons(builderRun('sonnet', true)));
+  assert.deepEqual(Object.keys(opus).filter((s) => /^91(09|10|14|15)/.test(s)).length, 4);
+  const other = builderRun('sonnet', true).excluded.find((e) => e.slug.startsWith('9104'));
+  assert.equal(other.exclude, 'cloud-builder');
+  assert.match(other.reason, /Opus drains: DQ plans are protected data work/);
+});
+
+test('plan 9608: ranking holds inside each pool, and the fallback list stays in the pool', () => {
+  const cost = (n) => `${BUILDER_NOTES}\n\n> 💰 **Cost forecast:** $${n}`;
+  const pool = {
+    '9301-Infra-dear.md': [[], cost(9)],
+    '9302-Infra-cheap.md': [[], cost(1)],
+    '9303-Infra-first.md': [['priority: high'], cost(50)],
+    '9304-Infra-held.md': [['priority: high'], '> 💰 **Cost forecast:** $0'],
+  };
+  const r = builderRun('sonnet', true, { pool, roster: [] });
+  assert.equal(r.next.slug, '9303-Infra-first');
+  assert.deepEqual(
+    r.eligible.map((e) => e.slug.slice(0, 4)),
+    ['9303', '9302', '9301'],
+  );
+});
+
+test('plan 9608: a train that spans both builders is withheld from both with the board-pass action, never split', () => {
+  const pool = {
+    '9201-Infra-a.md': [[], BUILDER_NOTES],
+    '9202-Infra-b.md': [[], ''],
+  };
+  const roster = [rosterEntry('batch-mixed', [9201, 9202])];
+  for (const selector of ['opus', 'sonnet']) {
+    const r = builderRun(selector, true, { pool, roster });
+    assert.deepEqual(unitsOf(r), []);
+    const [skip] = r.skippedBatches;
+    assert.equal(skip.slug, 'batch-mixed');
+    assert.match(skip.reason, /9201 Sonnet, 9202 Opus[\s\S]*board pass/);
+    assert.ok(r.excluded.every((e) => e.exclude === 'batch'));
+  }
+  const [train] = builderRun('opus', false, { pool, roster }).runnableBatches;
+  assert.equal(train.cloudBuilder, 'mixed');
+});
+
+test('plan 9608: a train another gate withholds keeps that reason, whatever its builders', () => {
+  const pool = {
+    '9201-Infra-a.md': [[], BUILDER_NOTES],
+    '9202-Infra-b.md': [['cloudExec: false'], ''],
+  };
+  const r = builderRun('sonnet', true, {
+    pool,
+    roster: [rosterEntry('batch-gated', [9201, 9202])],
+  });
+  assert.match(r.skippedBatches[0].reason, /9202 \(cloud\)/);
+});
+
+test('plan 9608: a returned train is one unit for Opus with its shared branch, and no member is offered alone', () => {
+  const r = builderRun('opus', true);
+  const train = r.runnableBatches.find((b) => b.slug === 'batch-back');
+  assert.deepEqual(
+    [train.members, train.returned, train.adoptBranch, train.adoptTip, train.cloudBuilder],
+    [['9111', '9112'], true, 'worktree-batch-back', BUILDER_TIP, 'opus'],
+  );
+  assert.ok(!r.eligible.some((e) => /^911[12]/.test(e.slug)));
+
+  const one = { '9111-Infra-back-a.md': BUILDER_POOL['9111-Infra-back-a.md'] };
+  const alone = builderRun('opus', true, { pool: one, roster: [] });
+  assert.deepEqual(unitsOf(alone), []);
+  assert.match(alone.skippedBatches[0].reason, /9112 \(not-in-ready-pool\)/);
+  const junk = { '9111-Infra-x.md': [['cloudBuilderTrain: junk'], ''] };
+  assert.match(builderRun('opus', true, { pool: junk, roster: [] }).excluded[0].reason, /repair/);
+});
+
+test('plan 9608: exit contract — only other-builder work is its own reason, and a train alone still exits 1', () => {
+  const pool = { '9103-Infra-no-notes.md': [[], ''] };
+  const r = builderRun('sonnet', true, { pool, roster: [] });
+  assert.equal(r.reason, 'all_other_cloud_builder');
+  const train = { '9201-Infra-a.md': [[], BUILDER_NOTES], '9202-Infra-b.md': [[], BUILDER_NOTES] };
+  const t = builderRun('sonnet', true, {
+    pool: train,
+    roster: [rosterEntry('batch-sonnet', [9201, 9202])],
+  });
+  assert.equal(t.reason, 'all_batch_held');
+  assert.equal(t.runnableBatches.length, 1);
+});
+
+test('plan 9608: local views name no builder and keep their items as they were', () => {
+  const m = parseDrainMeta('9101-Infra-x.md', planFm(['stage: specced'], BUILDER_NOTES));
+  assert.equal(m.cloudBuilder, null);
+  assert.ok(!('cloudBuilder' in selectEligible([m]).next));
+});
+
+test('plan 9608 CLI: --cloud-builder needs --cloud, refuses --board and an unknown name', () => {
+  withReadyDir((dir) => {
+    writeFileSync(join(dir, '9101-Infra-x.md'), cliPlanBody({ cloud: 'true' }));
+    const ok = runQueueDrain(dir, ['--cloud', '--cloud-builder', 'opus']);
+    assert.equal(ok.code, 0);
+    assert.deepEqual(ok.json.cloudBuilderPolicy, {
+      configured: false,
+      split: false,
+      selector: 'opus',
+    });
+    assert.equal(ok.json.next.cloudBuilder.builder, 'opus');
+    // The old lane names still mean the claude pool, and none of them picks a builder.
+    for (const lane of ['claude', 'sonnet', 'fable'])
+      assert.deepEqual(
+        runQueueDrain(dir, ['--cloud', '--cloud-builder', 'opus', '--lane', lane]).json,
+        ok.json,
+        lane,
+      );
+    for (const bad of [
+      ['--cloud-builder', 'opus'],
+      ['--cloud', '--board', '--cloud-builder', 'opus'],
+      ['--cloud', '--cloud-builder', 'haiku'],
+      ['--cloud', '--cloud-builder'],
+    ])
+      assert.equal(runQueueDrain(dir, bad).code, 2, bad.join(' '));
+  });
+});

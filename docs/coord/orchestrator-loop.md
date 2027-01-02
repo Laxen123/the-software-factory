@@ -59,7 +59,9 @@ drain` (the review pass front-loaded the decisions) and names no coord-spine pat
    whole to a cheap worker, whatever its notes say. Record your inline-versus-dispatch choice in the
    run's notes. A worker that DOES hit a judgment fork parks it back to you; report that event in
    the notes as mis-spec telemetry (the plan's notes missed a call), not as a reason to re-tier the
-   fleet. Workers never talk to each other. The heavy verifier for data-writing plans
+   fleet. This rule is for this loop, which runs on your own machine. A project can give cloud drains
+   two builders, and then the session itself is the cheap-tier worker
+   ([`plan-lanes.md`](plan-lanes.md) § Executor lanes and model allocation). Workers never talk to each other. The heavy verifier for data-writing plans
    (Step 4) is always a SEPARATE, independent heavy-model agent — verification is judgment, and it
    is never the worker that wrote the diff. Lane definitions: [`plan-lanes.md`](plan-lanes.md)
    § Executor lanes and model allocation.

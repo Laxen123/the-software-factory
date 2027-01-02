@@ -24,6 +24,10 @@ the drain's pick JSON and `claim-plan acquire`'s doctrine print both carry it.
   task by task, under every rule below.
 - **Under `/local-drain`** the verdict picks only the helper's model, and the session builds nothing
   itself: `docs/coord/local-drain-loop.md` § Modification 2.
+- **In a cloud drain with two builders (plan 9608)** a settled plan goes to a session that is itself the
+  Sonnet worker, so this file does not apply there. Once the split is on, an Opus cloud drain gets no
+  plan to hand whole: a `whole-plan-worker` verdict it still sees belongs to a plan kept for another
+  reason, and it is held like any other (`docs/coord/plan-lanes.md` § Executor lanes and model allocation).
 - **Coord-spine hard gate (plan 1704)** is this run-time refusal: a plan touching `COORD_SPINE_PATHS`
   (battery-lock, excl-lock, coord-edit) is never handed whole to a Sonnet helper,
   whatever its execution notes say. Spec-pass still never elects `sol` for a spine plan.

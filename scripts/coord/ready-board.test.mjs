@@ -22,6 +22,7 @@ import { makeIsolatedRepo, seedPlanStore } from '../test-helpers/isolated-plan-r
 import { dispWidth } from './box-table.mjs';
 import { scrubGitRepoSelectors } from './child-env.mjs';
 import { readPlanStamps } from './read-plan-stamps.mjs';
+import { stampLocalLeg } from './cloud-exec-banner.mjs';
 import { publishToRef } from './coord-git.mjs';
 import { buildClaimMessage } from './claim-plan-lib.mjs';
 import { writeDrainStatus } from './drain-status.mjs';
@@ -35,13 +36,12 @@ import {
   laneOf,
   shortCode,
   cloudCell,
-  buildBoard,
+  buildBoard as buildBoardFrom,
   renderReadyBoard,
   runOracle,
   readClaims,
   loadStamps,
   BOARD_RUN_LANE,
-  LANE_LABEL,
   laneLabelFor,
   priorityGlyphFor,
   priorityWeightFor,
@@ -57,9 +57,39 @@ import {
   landOnlyRows,
   renderLandOnly,
   loadLandOnlyPlans,
+  planFacts,
+  costCell,
 } from './ready-board.mjs';
 
 scrubGitRepoSelectors();
+
+// The queue puts a `cloudBuilder` on every row of a cloud view, and loadBoardInputs gives the facts
+// of every plan it read. Fixtures that are not about the builder get the common answer for both.
+const withBuilders = (res) =>
+  res && {
+    ...res,
+    ...Object.fromEntries(
+      ['eligible', 'excluded'].map((bucket) => [
+        bucket,
+        (res[bucket] ?? []).map((e) => ({
+          cloudBuilder: { builder: 'opus', code: 'orchestrator-held', reason: 'test' },
+          ...e,
+        })),
+      ]),
+    ),
+  };
+const buildBoard = ({ claude, claudeBrowser, facts = {}, ...rest }) => {
+  const ids = [...(claude?.eligible ?? []), ...(claude?.excluded ?? [])].map((e) => idOf(e.slug));
+  return buildBoardFrom({
+    claude: withBuilders(claude),
+    claudeBrowser: withBuilders(claudeBrowser),
+    facts: {
+      ...Object.fromEntries(ids.map((id) => [id, { localBuilder: 'opus', localLeg: null }])),
+      ...facts,
+    },
+    ...rest,
+  });
+};
 
 const stamp = (o = {}) => ({
   stage: 'specced',
@@ -128,19 +158,12 @@ test('laneOf: sol resolves to its own lane; a genuinely unrecognized value degra
   assert.equal(laneOf('103', stamps, 'claude'), 'bogus-lane');
 });
 
-// plan 3341 review (finding C, key ba580c): LANE_LABEL used to be typed here as its own literal,
-// independently of batches-view.mjs's own glyph map — same plan, two different colours depending
-// on which board rendered it. Both now derive from EXEC_LANE_TABLE (claim-plan-lib.mjs): since
-// plan 4551 that is 🟣 claude and 🔶 sol, and no legacy lane name is a label key.
-test('LANE_LABEL is sourced from EXEC_LANE_TABLE — 🟣 claude and 🔶 sol, matching batches-view.mjs', () => {
-  assert.deepEqual(LANE_LABEL, { claude: '🟣 claude', sol: '🔶 sol' });
+test('the board reads one oracle pool, the claude one', () => {
   assert.equal(BOARD_RUN_LANE, 'claude');
 });
 
-// plan 3341 delta-review follow-up (key 1d63e3): `LANE_LABEL[lane]` used to be a bare index
-// into a plain object literal (LANE_LABEL is built by Object.fromEntries, which always
-// returns an Object.prototype-having object) — the exact class of bug resolveExecLane
-// (claim-plan-lib.mjs) already closed one layer up, reopened one layer down. A row whose
+// plan 3341 delta-review follow-up (key 1d63e3): the Lane cell used to be a bare index into a
+// plain object literal — the exact class of bug resolveExecLane (claim-plan-lib.mjs) already closed one layer up, reopened one layer down. A row whose
 // `lane` is a JS-prototype property name resolved through the prototype chain to a truthy,
 // non-string "label" — the Object constructor FUNCTION itself — instead of falling through
 // to an honest "unknown" render. laneOf's own catch path (see the "genuinely unrecognized
@@ -148,10 +171,12 @@ test('LANE_LABEL is sourced from EXEC_LANE_TABLE — 🟣 claude and 🔶 sol, m
 // `execModel: constructor` is not a contrived input — resolveExecLane's own error message
 // echoes the raw execModel value straight through, and this board's laneOf catch does too.
 test('laneLabelFor: an own-property lane renders its label; a prototype-chain name renders as a clearly-marked unknown lane, never the inherited value', () => {
-  assert.equal(laneLabelFor('claude'), '🟣 claude');
-  assert.equal(laneLabelFor('sol'), '🔶 sol');
+  assert.equal(laneLabelFor('claude', 'opus'), 'opus');
+  assert.equal(laneLabelFor('claude', 'sonnet'), 'sonnet');
+  assert.equal(laneLabelFor('sol', 'sol'), 'sol');
+  assert.equal(laneLabelFor('claude', null), 'claude', 'nobody said who builds it: never a guess');
   for (const poison of ['constructor', 'toString', 'valueOf', 'hasOwnProperty', '__proto__']) {
-    const label = laneLabelFor(poison);
+    const label = laneLabelFor(poison, 'opus');
     assert.ok(
       typeof label === 'string' && label.includes(poison) && !/\[native code\]/.test(label),
       `laneLabelFor(${JSON.stringify(poison)}) leaked a prototype value: ${label}`,
@@ -197,7 +222,7 @@ test('renderReadyBoard: a row whose lane is a prototype-chain name never prints 
 // plan 3341 review round 2 (finding D, key 17f5cf): before this fix, a row whose `.lane` was a
 // genuinely-unresolvable execModel string (laneOf's catch path) was counted in NONE of the named
 // buckets, so `counts.total` could exceed their sum — the header could read "Ready plans: 1
-// (claude 0 · sol 0) — …" for a board holding exactly one such row, which contradicts itself.
+// (claude 0 · sol 0), …" for a board holding exactly one such row, which contradicts itself.
 // `counts.other` closes the gap; the breakdown must always sum to total.
 test('plan 3341 review round 2 (finding D, key 17f5cf): counts.other accounts for a malformed-lane row so the header never contradicts the total', () => {
   const stamps = { 200: stamp({ execModel: 'constructor' }) };
@@ -208,19 +233,19 @@ test('plan 3341 review round 2 (finding D, key 17f5cf): counts.other accounts fo
   assert.equal(board.counts.total, 1);
   assert.equal(board.counts.other, 1);
   assert.equal(
-    board.counts.claude + board.counts.sol + board.counts.other,
+    board.counts.sonnet + board.counts.opus + board.counts.sol + board.counts.other,
     board.counts.total,
     'the breakdown must always sum to the total',
   );
   const out = renderReadyBoard(board);
   assert.match(
     out,
-    /Ready plans: 1 \(claude 0 · sol 0 · other 1\) — 1 takeable by a cloud drain now\./,
+    /Ready plans: 1 \(sonnet 0 · opus 0 · sol 0 · other 1\), 1 can be taken by a cloud drain now\./,
   );
 });
 
 // plan 3341 delta-review follow-up: the sort comparator had the SAME bare-lookup shape as
-// LANE_LABEL/PRIORITY_GLYPH, on the same two hand/oracle-derived fields, just in the sort path.
+// the Lane cell and PRIORITY_GLYPH, on the same two hand/oracle-derived fields, just in the sort path.
 // `PRIORITY_SORT_WEIGHT[priority] ?? PRIORITY_SORT_WEIGHT[PRIORITY_DEFAULT]` looked safe for the
 // same reason PRIORITY_GLYPH's did: a prototype-chain name resolves to a truthy FUNCTION, so `??`
 // never fires and `weight - weight` becomes NaN instead of falling back to PRIORITY_DEFAULT's
@@ -313,15 +338,17 @@ test('shortCode passes an UNKNOWN oracle code through as itself, never a familia
 test('shortCode: an oracle "provenance" exclude renders as its own "undeclared-provenance" code, never "unspecced" or ELIGIBLE (plan 4202)', () => {
   assert.equal(shortCode({ exclude: 'provenance' }), 'undeclared-provenance');
   assert.notEqual(shortCode({ exclude: 'provenance' }), 'unspecced');
-  assert.equal(
-    cloudCell({ eligible: false, code: shortCode({ exclude: 'provenance' }) }),
-    '⛔ undeclared-provenance',
-  );
+  const board = buildBoard({
+    claude: { excluded: [{ slug: '10-A-a', exclude: 'provenance', reason: 'r' }] },
+    stamps: { 10: stamp() },
+  });
+  assert.equal(cloudCell(board.rows[0]), '❌ NO');
+  assert.match(renderReadyBoard(board), /^❌ NO · undeclared-provenance \(10\) — r$/m);
 });
 
 // ── note 1: lane attribution (the 2026-07-19 misreport) ───────────────────────
 
-test('note 1 (plan 4551): a claude plan blocked for cloudExec lands under CLAUDE, read from its stamp', () => {
+test('note 1 (plan 4551): a claude plan blocked for cloudExec counts under its builder, its lane read from its stamp', () => {
   // The regression shape: the lane is read from the plan's own stamp, never inferred from exclude
   // codes or the run.
   const excluded = [{ slug: '2370-FABLE-Pipe-x', exclude: 'cloud', cloudExec: 'unset' }];
@@ -331,10 +358,10 @@ test('note 1 (plan 4551): a claude plan blocked for cloudExec lands under CLAUDE
   });
   assert.equal(board.rows.length, 1);
   assert.equal(board.rows[0].lane, 'claude');
-  assert.equal(board.counts.claude, 1);
+  assert.equal(board.counts.opus, 1);
   assert.equal(board.counts.sol, 0);
   assert.equal('fable' in board.counts, false, 'no retired lane bucket');
-  assert.equal('sonnet' in board.counts, false, 'no retired lane bucket');
+  assert.equal('claude' in board.counts, false, 'the header counts builders, not the lane');
 });
 
 test('plan 5390: a retired sonnet stamp renders as an unknown lane and counts under other', () => {
@@ -344,12 +371,13 @@ test('plan 5390: a retired sonnet stamp renders as an unknown lane and counts un
   });
   assert.equal(board.rows[0].lane, 'sonnet');
   assert.equal(board.counts.total, 1);
-  assert.equal(board.counts.claude, 0);
+  assert.equal(board.counts.sonnet, 0, 'a retired lane stamp is not the Sonnet builder');
+  assert.equal(board.counts.opus, 0);
   assert.equal(board.counts.sol, 0);
   assert.equal(board.counts.other, 1);
   const out = renderReadyBoard(board);
   assert.ok(out.includes('❓ unknown lane (sonnet)'));
-  assert.match(out, /Ready plans: 1 \(claude 0 · sol 0 · other 1\)/);
+  assert.match(out, /Ready plans: 1 \(sonnet 0 · opus 0 · sol 0 · other 1\)/);
 });
 
 test('note 1: a lane-neutral other-lane exclude (plan 4551) renders as its own block, never dropped', () => {
@@ -363,7 +391,8 @@ test('note 1: a lane-neutral other-lane exclude (plan 4551) renders as its own b
     stamps: { 2402: stamp() },
   });
   assert.equal(board.rows.length, 1);
-  assert.equal(cloudCell(board.rows[0]), '⛔ other-lane');
+  assert.equal(cloudCell(board.rows[0]), '❌ NO');
+  assert.match(renderReadyBoard(board), /^❌ NO · other-lane \(2402\) — r$/m);
 });
 
 // ── plan 3341, reversed at the LANE axis by plan 3461: `sol` has no native oracle run (no
@@ -385,13 +414,16 @@ test('plan 3341/3461: a sol plan excluded on its own env axis renders exactly on
   assert.equal(board.rows.length, 1, 'rendered exactly once');
   assert.equal(board.rows[0].lane, 'sol');
   assert.equal(board.rows[0].code, 'sol-env-full-unproven');
-  assert.equal(cloudCell(board.rows[0]), '⛔ sol-env-full-unproven');
+  assert.equal(cloudCell(board.rows[0]), '❌ NO');
   assert.equal(board.counts.sol, 1);
   assert.equal(board.counts.takeable, 0, 'excluded — not takeable, but present and visible');
   // the footnote carries the oracle's reason in full — never shortened, matching every other
   // exclude code's footnote treatment.
   const out = renderReadyBoard(board);
-  assert.ok(out.includes(LONG_REASON), 'footnote must carry the full reason string, unshortened');
+  assert.ok(
+    out.includes(`❌ NO · sol-env-full-unproven (3341) — ${LONG_REASON}`),
+    'the line must carry the full reason string, unshortened',
+  );
 });
 
 // plan 3461 made `sol` drain-claimable and lane-agnostic: a `sol` plan rides the claude run on
@@ -405,22 +437,28 @@ test('plan 3461: an all-sol pool renders as fully takeable, not 0 takeable — s
   assert.equal(board.rows[0].lane, 'sol');
   assert.equal(board.rows[0].eligible, true);
   const out = renderReadyBoard(board);
-  assert.doesNotMatch(out, /ready\/ is empty/);
-  assert.match(out, /Ready plans: 1 \(claude 0 · sol 1\) — 1 takeable by a cloud drain now\./);
+  assert.doesNotMatch(out, /no plan to build/);
+  assert.match(
+    out,
+    /Ready plans: 1 \(sonnet 0 · opus 0 · sol 1\), 1 can be taken by a cloud drain now\./,
+  );
 });
 
 // A sol plan CAN still render as 0-takeable — when its own environment axis excludes it (trusted
 // cloud, permanent) — but that is an environment fact, not a lane refusal. The board must still
-// say "N ready, 0 takeable" plainly, never fall through to the "(ready/ is empty.)" message.
-test('plan 3341/3461: a sol pool excluded on its env axis (trusted cloud) still renders as N ready / 0 takeable, never as "ready/ is empty"', () => {
+// say "N ready, 0 takeable" plainly, never fall through to the "no plan to build" message.
+test('plan 3341/3461: a sol pool excluded on its env axis (trusted cloud) still renders as N ready / 0 takeable, never as an empty board', () => {
   const excluded = [{ slug: '3341-SOL-Infra-x', exclude: 'sol-env-trusted', reason: 'r' }];
   const board = buildBoard({
     claude: { eligible: [], excluded },
     stamps: { 3341: stamp({ execModel: 'sol' }) },
   });
   const out = renderReadyBoard(board);
-  assert.doesNotMatch(out, /ready\/ is empty/);
-  assert.match(out, /Ready plans: 1 \(claude 0 · sol 1\) — 0 takeable by a cloud drain now\./);
+  assert.doesNotMatch(out, /no plan to build/);
+  assert.match(
+    out,
+    /Ready plans: 1 \(sonnet 0 · opus 0 · sol 1\), 0 can be taken by a cloud drain now\./,
+  );
 });
 
 // Each of the oracle's sol-lane exclude codes (queue-drain.mjs, plan 3341) passes through
@@ -435,19 +473,20 @@ test('plan 3341: the sol-lane exclude codes render as written, no garbage/blank 
 
 // ── note 3: claims ────────────────────────────────────────────────────────────
 
-test('note 3: a claimed eligible plan renders CLAIMED and is NOT counted takeable', () => {
+test('note 3: a claimed eligible plan renders NO with the claim line and is NOT counted takeable', () => {
   const board = buildBoard({
     claude: { eligible: [{ slug: '2481-Infra-x' }, { slug: '2482-Infra-y' }], excluded: [] },
     stamps: { 2481: stamp(), 2482: stamp() },
     claimed: new Set(['2481']),
   });
   const claimedRow = board.rows.find((r) => r.id === '2481');
-  assert.equal(cloudCell(claimedRow), '🔒 CLAIMED');
-  assert.equal(cloudCell(board.rows.find((r) => r.id === '2482')), '✅ ELIGIBLE');
+  assert.equal(cloudCell(claimedRow), '❌ NO');
+  assert.equal(cloudCell(board.rows.find((r) => r.id === '2482')), '✅ YES');
+  assert.match(renderReadyBoard(board), /^❌ NO · claimed \(2481\) — a live session holds it$/m);
   assert.equal(board.counts.takeable, 1, 'claimed rows are not takeable now');
 });
 
-test('note 3: CLAIMED wins over an exclude code — a held plan’s cloud verdict is moot', () => {
+test('note 3: a claim wins over an exclude code — a held plan’s cloud verdict is moot', () => {
   const board = buildBoard({
     claude: {
       eligible: [],
@@ -456,7 +495,10 @@ test('note 3: CLAIMED wins over an exclude code — a held plan’s cloud verdic
     stamps: { 2468: stamp({ cloudExec: 'false' }) },
     claimed: new Set(['2468']),
   });
-  assert.equal(cloudCell(board.rows[0]), '🔒 CLAIMED');
+  assert.equal(cloudCell(board.rows[0]), '❌ NO');
+  const out = renderReadyBoard(board);
+  assert.match(out, /^❌ NO · claimed \(2468\) — /m);
+  assert.doesNotMatch(out, /cloud-false/, 'never the queue reason as well');
 });
 
 // ── note 5: batch holds — a runnable train is takeable, a withheld one is not (plan 2643) ────
@@ -468,8 +510,8 @@ const holdReason = (slug) =>
   `member of runnable batch "${slug}" (status: proposed, gate: null) — take the whole train ` +
   'via `claim-plan.mjs batch`, or override with --override-batch-solo "<note>"';
 
-test('note 5: (a) a member of a RUNNABLE batch renders 🚃 via-train and COUNTS as takeable', () => {
-  // The misreport: ⛔ everywhere else on this board means "a cloud drain cannot take this", but
+test('note 5: (a) a member of a RUNNABLE batch renders YES and COUNTS as takeable', () => {
+  // The misreport: NO everywhere else on this board means "a cloud drain cannot take this", but
   // the drain's batch check MUST take a runnable train — ahead of `.next`. Only the SOLO claim is
   // held, which is also why these ids are absent from `eligible[]` (the plan-2459 hold).
   const board = buildBoard({
@@ -483,13 +525,13 @@ test('note 5: (a) a member of a RUNNABLE batch renders 🚃 via-train and COUNTS
     },
     stamps: { 2634: stamp(), 2637: stamp() },
   });
-  assert.equal(cloudCell(board.rows.find((r) => r.id === '2634')), '🚃 via-train');
-  assert.equal(cloudCell(board.rows.find((r) => r.id === '2637')), '🚃 via-train');
+  assert.equal(cloudCell(board.rows.find((r) => r.id === '2634')), '✅ YES');
+  assert.equal(cloudCell(board.rows.find((r) => r.id === '2637')), '✅ YES');
   assert.equal(board.counts.takeable, 2, 'a runnable train’s members are takeable NOW');
   assert.equal(board.rows[0].viaTrain, 'batch-2026-07-30-tandvard', 'row names its train');
 });
 
-test('note 5: (b) a batch-held member whose train is NOT runnable keeps ⛔ batch and is not takeable', () => {
+test('note 5: (b) a batch-held member whose train is NOT runnable renders NO with its batch line and is not takeable', () => {
   // The train was withheld this run (a member not cloud-eligible here, blocked under the hold,
   // or held by another batch) — `runnableBatches` is empty, so the hold IS a real block.
   const board = buildBoard({
@@ -503,12 +545,13 @@ test('note 5: (b) a batch-held member whose train is NOT runnable keeps ⛔ batc
     },
     stamps: { 2634: stamp() },
   });
-  assert.equal(cloudCell(board.rows[0]), '⛔ batch');
+  assert.equal(cloudCell(board.rows[0]), '❌ NO');
+  assert.match(renderReadyBoard(board), /^❌ NO · batch \(2634\) — member of/m);
   assert.equal(board.rows[0].viaTrain, null);
   assert.equal(board.counts.takeable, 0, 'a withheld train is not on offer');
 });
 
-test('note 5: (c) a CLAIMED member of a runnable batch renders 🔒 — claim beats both verdicts', () => {
+test('note 5: (c) a claimed member of a runnable batch renders NO — claim beats both verdicts', () => {
   const board = buildBoard({
     claude: {
       eligible: [],
@@ -520,11 +563,13 @@ test('note 5: (c) a CLAIMED member of a runnable batch renders 🔒 — claim be
     stamps: { 2634: stamp() },
     claimed: new Set(['2634']),
   });
-  assert.equal(cloudCell(board.rows[0]), '🔒 CLAIMED');
+  assert.equal(cloudCell(board.rows[0]), '❌ NO');
+  assert.match(renderReadyBoard(board), /^❌ NO · claimed \(2634\) — /m);
+  assert.doesNotMatch(renderReadyBoard(board), /🚃/);
   assert.equal(board.counts.takeable, 0, 'someone already holds it');
 });
 
-test('note 5: the via-train footnote keeps the oracle’s verbatim reason under a 🚃, never a ⛔', () => {
+test('note 5: the via-train footnote keeps the oracle’s verbatim reason under a 🚃, never a NO', () => {
   // The "take the whole train via claim-plan.mjs batch" instruction is the actionable half of the
   // hold text — it must survive the re-glyphing, and must not be filed under a blocked marker.
   const board = buildBoard({
@@ -541,7 +586,11 @@ test('note 5: the via-train footnote keeps the oracle’s verbatim reason under 
   const out = renderReadyBoard(board);
   assert.match(out, /🚃 via-train \(2634, 2637\) — member of runnable batch/);
   assert.match(out, /take the whole train via `claim-plan\.mjs batch`/);
-  assert.doesNotMatch(out, /⛔ (batch|via-train) \(/, 'no blocked footnote block for these rows');
+  assert.doesNotMatch(
+    out,
+    /❌ NO · (batch|via-train) \(/,
+    'no blocked footnote block for these rows',
+  );
 });
 
 test('note 5: a runnable and a withheld train side by side get their own footnote blocks', () => {
@@ -561,11 +610,11 @@ test('note 5: a runnable and a withheld train side by side get their own footnot
   });
   const out = renderReadyBoard(board);
   assert.match(out, /🚃 via-train \(10\) — member of runnable batch "batch-runnable"/);
-  assert.match(out, /⛔ batch \(20\) — member of runnable batch "batch-withheld"/);
+  assert.match(out, /❌ NO · batch \(20\) — member of runnable batch "batch-withheld"/);
   assert.equal(board.counts.takeable, 1, 'only the runnable train counts');
 });
 
-test('note 5 (plan 4551): a train with two claude members is ONE claude-lane train, both via-train', () => {
+test('note 5 (plan 4551): a train with two claude members is ONE claude-lane train, both takeable', () => {
   // With one claude lane, any claude-lane plans may share a train; the run's own runnableBatches
   // is the only thing that makes a member via-train.
   const board = buildBoard({
@@ -579,8 +628,8 @@ test('note 5 (plan 4551): a train with two claude members is ONE claude-lane tra
     },
     stamps: { 10: stamp({ execModel: 'claude' }), 20: stamp({ execModel: 'claude' }) },
   });
-  assert.equal(cloudCell(board.rows.find((r) => r.id === '10')), '🚃 via-train');
-  assert.equal(cloudCell(board.rows.find((r) => r.id === '20')), '🚃 via-train');
+  assert.equal(cloudCell(board.rows.find((r) => r.id === '10')), '✅ YES');
+  assert.equal(cloudCell(board.rows.find((r) => r.id === '20')), '✅ YES');
   assert.deepEqual(
     board.rows.map((r) => r.lane),
     ['claude', 'claude'],
@@ -588,7 +637,7 @@ test('note 5 (plan 4551): a train with two claude members is ONE claude-lane tra
   assert.equal(board.counts.takeable, 2);
 });
 
-test('note 5: only the `batch` code can become 🚃 — another exclude in a runnable train stays ⛔', () => {
+test('note 5: only the `batch` code can become a train — another exclude in a runnable train stays NO', () => {
   // Defensive pin. A member excluded by a gate ABOVE the batch gate withholds its whole train, so
   // the oracle can never emit this combination today; the assertion keeps a future oracle change
   // from silently re-glyphing an unrelated block.
@@ -600,7 +649,8 @@ test('note 5: only the `batch` code can become 🚃 — another exclude in a run
     },
     stamps: { 10: stamp({ cloudExec: 'false' }) },
   });
-  assert.equal(cloudCell(board.rows[0]), '⛔ cloud-false');
+  assert.equal(cloudCell(board.rows[0]), '❌ NO');
+  assert.match(renderReadyBoard(board), /^❌ NO · cloud-false \(10\) — local-only$/m);
   assert.equal(board.counts.takeable, 0);
 });
 
@@ -610,11 +660,12 @@ test('note 5: an oracle payload with no runnableBatches key at all is handled, n
     claude: { eligible: [], excluded: [{ slug: '10-A-a', exclude: 'batch', reason: 'held' }] },
     stamps: { 10: stamp() },
   });
-  assert.equal(cloudCell(board.rows[0]), '⛔ batch');
+  assert.equal(cloudCell(board.rows[0]), '❌ NO');
+  assert.match(renderReadyBoard(board), /^❌ NO · batch \(10\) — held$/m);
   assert.equal(board.counts.takeable, 0);
 });
 
-test('note 5: box alignment holds with a 🚃 via-train cell present', () => {
+test('note 5: box alignment holds with a train member present', () => {
   const board = buildBoard({
     claude: {
       eligible: [{ slug: '20-B-b' }],
@@ -626,21 +677,21 @@ test('note 5: box alignment holds with a 🚃 via-train cell present', () => {
   const out = renderReadyBoard(board);
   const box = out.split('\n').filter((l) => /^[┌│├└]/.test(l));
   const widths = new Set(box.map((l) => dispWidth(l)));
-  assert.equal(widths.size, 1, `box not aligned with a 🚃 row present: widths ${[...widths]}`);
-  assert.match(out, /Ready plans: 2 \(claude 2 · sol 0\) — 2 takeable/);
+  assert.equal(widths.size, 1, `box not aligned with a train row present: widths ${[...widths]}`);
+  assert.match(out, /Ready plans: 2 \(sonnet 0 · opus 2 · sol 0\), 2 can be taken/);
 });
 
 // ── plan 4532: the drain-start seed mutex is gone, and with it the oracle's third bucket and the
 // board's `⏸` hold glyph. A 🟥 plan the oracle now reports ELIGIBLE while another 🟥 plan lands
 // renders as an ordinary takeable row, and nothing on the board ever renders the pause glyph. ──
 
-test('plan 4532: a 🟥 plan the oracle reports eligible during an in-flight land renders ✅ ELIGIBLE, and the board never prints the retired ⏸ hold', () => {
+test('plan 4532: a 🟥 plan the oracle reports eligible during an in-flight land renders ✅ YES, and the board never prints the retired ⏸ hold', () => {
   const board = buildBoard({
     claude: { eligible: [{ slug: '3397-DQ-dk-stage4-x' }], excluded: [] },
     stamps: { 3397: stamp() },
   });
   assert.equal(board.rows.length, 1);
-  assert.equal(cloudCell(board.rows[0]), '✅ ELIGIBLE');
+  assert.equal(cloudCell(board.rows[0]), '✅ YES');
   assert.equal(board.counts.takeable, 1);
   const out = renderReadyBoard(board);
   assert.doesNotMatch(out, /⏸/);
@@ -668,43 +719,49 @@ test('plan 3438: rendered row count equals the number of DISTINCT plan ids acros
   assert.deepEqual(board.rows.map((r) => r.id).sort(), [...distinctIds].sort());
 });
 
-// plan 4551: the header names every recognised lane, always — "claude N · sol N" — in
-// EXEC_LANE_TABLE order; `other` only when present. Pinned via renderReadyBoard's counts input
+// plan 9633: the header names every Lane cell there can be, always — "sonnet N · opus N · sol N" —
+// and `other` only when present. Pinned via renderReadyBoard's counts input
 // directly, exercising the render layer in isolation from buildBoard's ingest.
-test('plan 4551: renderReadyBoard header always reads "claude N · sol N"', () => {
+test('plan 9633: renderReadyBoard header always reads "sonnet N · opus N · sol N"', () => {
   const noSol = renderReadyBoard({
-    rows: [{ id: '1', slug: '1-A-a', lane: 'claude', priority: 'medium', eligible: true }],
+    rows: [
+      { id: '1', slug: '1-A-a', lane: 'claude', builtBy: 'opus', priority: 'medium', cloud: 'yes' },
+    ],
     footnotes: new Map(),
-    counts: { total: 1, claude: 1, sol: 0, other: 0, takeable: 1 },
+    counts: { total: 1, sonnet: 0, opus: 1, sol: 0, other: 0, takeable: 1 },
   });
-  assert.match(noSol, /Ready plans: 1 \(claude 1 · sol 0\) — 1 takeable/);
-  assert.match(noSol, /🟣 claude/);
+  assert.match(
+    noSol,
+    /Ready plans: 1 \(sonnet 0 · opus 1 · sol 0\), 1 can be taken by a cloud drain now\./,
+  );
+  assert.match(noSol, /│ opus │/);
 
   const withSol = renderReadyBoard({
-    rows: [{ id: '2', slug: '2-SOL-A-a', lane: 'sol', priority: 'medium', eligible: true }],
+    rows: [
+      { id: '2', slug: '2-SOL-A-a', lane: 'sol', builtBy: 'sol', priority: 'medium', cloud: 'yes' },
+    ],
     footnotes: new Map(),
-    counts: { total: 1, claude: 0, sol: 1, other: 0, takeable: 1 },
+    counts: { total: 1, sonnet: 0, opus: 0, sol: 1, other: 0, takeable: 1 },
   });
-  assert.match(withSol, /Ready plans: 1 \(claude 0 · sol 1\) — 1 takeable/);
-  assert.match(withSol, /🔶 sol/);
+  assert.match(withSol, /Ready plans: 1 \(sonnet 0 · opus 0 · sol 1\), 1 can be taken/);
+  assert.match(withSol, /│ sol +│/);
 });
 
-// ── note 2: the full-env tag ──────────────────────────────────────────────────
+// ── note 2: the full-env view ──────────────────────────────────────────────────
 
-test('note 2: a cloudEnv: full plan is TAGGED, not blocked', () => {
+test('note 2: a cloudEnv: full plan is takeable, with no tag', () => {
   const board = buildBoard({
     claude: { eligible: [{ slug: '2131-Infra-x' }], excluded: [] },
     stamps: { 2131: stamp({ cloudEnv: 'full' }) },
   });
-  assert.equal(cloudCell(board.rows[0]), '✅ ELIGIBLE (full)');
+  assert.equal(cloudCell(board.rows[0]), '✅ YES');
   assert.equal(board.counts.takeable, 1, 'full-env is provenance, not a block');
-  assert.match(renderReadyBoard(board), /Full-egress runner/);
+  assert.doesNotMatch(renderReadyBoard(board), /\(full\)|Full-egress runner/);
 });
 
 // ── note 2 (post-3823 revision): the browser-env fusion — a THIRD, lane-paired `--env browser`
 // tier admits a `cloudEnv: browser` row the two `--env full` runs excluded purely on the env
-// axis, tagged `(browser)` exactly like `(full)` (plan 3823 made the browser body the fleet
-// default rather than a single-account exception). `fuseBrowserTier` is the pure admission-layer
+// axis (plan 3823 made the browser body the fleet default rather than a single-account exception). `fuseBrowserTier` is the pure admission-layer
 // mechanism; the end-to-end `buildBoard` tests below pin it at the boundary an operator actually
 // reads (the rendered cell and footnote), matching this file's own stated testing philosophy.
 
@@ -915,7 +972,7 @@ test('fuseBrowserTier: a missing/failed browser run degrades to the full run’s
   assert.equal(fuseBrowserTier(fullRes, undefined), fullRes);
 });
 
-test('buildBoard/renderReadyBoard: a cloudEnv: browser plan excluded under --env full renders ✅ ELIGIBLE (browser) once claudeBrowser admits it, and leaves the browser-env footnote', () => {
+test('buildBoard/renderReadyBoard: a cloudEnv: browser plan excluded under --env full renders YES once claudeBrowser admits it, and leaves the browser-env line', () => {
   const excluded = [{ slug: '1443-Infra-x', exclude: 'browser-env', reason: 'needs Chromium' }];
   const board = buildBoard({
     claude: { eligible: [], excluded },
@@ -923,17 +980,17 @@ test('buildBoard/renderReadyBoard: a cloudEnv: browser plan excluded under --env
     stamps: { 1443: stamp({ cloudEnv: 'browser' }) },
   });
   assert.equal(board.rows.length, 1, 'rendered exactly once, not doubled');
-  assert.equal(cloudCell(board.rows[0]), '✅ ELIGIBLE (browser)');
+  assert.equal(cloudCell(board.rows[0]), '✅ YES');
   assert.equal(board.counts.takeable, 1, 'promoted — takeable now');
   const out = renderReadyBoard(board);
   assert.doesNotMatch(
     out,
-    /⛔ browser-env/,
+    /browser-env/,
     'the old blocked footnote must not survive the promotion',
   );
 });
 
-test('buildBoard/renderReadyBoard (plan 4551): a claude-stamped cloudEnv: browser plan is promoted from the one claudeBrowser run and renders under claude', () => {
+test('buildBoard/renderReadyBoard (plan 4551): a claude-stamped cloudEnv: browser plan is promoted from the one claudeBrowser run and keeps its builder', () => {
   const excluded = [{ slug: '3751-FABLE-DQ-x', exclude: 'browser-env', reason: 'needs Chromium' }];
   const board = buildBoard({
     claude: { eligible: [], excluded },
@@ -942,8 +999,8 @@ test('buildBoard/renderReadyBoard (plan 4551): a claude-stamped cloudEnv: browse
   });
   assert.equal(board.rows.length, 1);
   assert.equal(board.rows[0].lane, 'claude');
-  assert.equal(cloudCell(board.rows[0]), '✅ ELIGIBLE (browser)');
-  assert.equal(board.counts.claude, 1);
+  assert.equal(cloudCell(board.rows[0]), '✅ YES');
+  assert.equal(board.counts.opus, 1);
   assert.equal(board.counts.takeable, 1);
 });
 
@@ -951,16 +1008,16 @@ test('buildBoard/renderReadyBoard (plan 4551): a claude-stamped cloudEnv: browse
 // finds it blocked for a DIFFERENT reason (e.g. `blocked`) now adopts that reason instead of
 // staying under the stale `browser-env` label — see "adopts that reason, never the stale
 // browser-env label" further down, which replaces what this test used to pin.
-test('buildBoard/renderReadyBoard: a cloudEnv: browser plan the browser run does not report in ANY bucket stays under its original full-env verdict, still tagged (browser)', () => {
+test('buildBoard/renderReadyBoard: a cloudEnv: browser plan the browser run does not report in ANY bucket stays under its original full-env verdict', () => {
   const excluded = [{ slug: '9-Infra-x', exclude: 'browser-env', reason: 'needs Chromium' }];
   const board = buildBoard({
     claude: { eligible: [], excluded },
     claudeBrowser: { eligible: [], excluded: [] },
     stamps: { 9: stamp({ cloudEnv: 'browser' }) },
   });
-  assert.equal(cloudCell(board.rows[0]), '⛔ browser-env (browser)');
+  assert.equal(cloudCell(board.rows[0]), '❌ NO');
   assert.equal(board.counts.takeable, 0);
-  assert.match(renderReadyBoard(board), /⛔ browser-env \(9\) — needs Chromium/);
+  assert.match(renderReadyBoard(board), /^❌ NO · browser-env \(9\) — needs Chromium$/m);
 });
 
 // Review round 2, finding #3: the browser run can find a `browser-env` candidate blocked by ANY
@@ -976,18 +1033,14 @@ test('buildBoard/renderReadyBoard: a cloudEnv: browser plan the browser run excl
     },
     stamps: { 9: stamp({ cloudEnv: 'browser' }) },
   });
-  assert.equal(cloudCell(board.rows[0]), '⛔ blocked-by (browser)');
+  assert.equal(cloudCell(board.rows[0]), '❌ NO');
   assert.equal(board.counts.takeable, 0);
   const out = renderReadyBoard(board);
-  assert.match(out, /⛔ blocked-by \(9\) — blocked-by another plan: 5/);
-  assert.doesNotMatch(
-    out,
-    /⛔ browser-env/,
-    'the stale env-axis label must not survive the adoption',
-  );
+  assert.match(out, /❌ NO · blocked-by \(9\) — blocked-by another plan: 5/);
+  assert.doesNotMatch(out, /browser-env/, 'the stale env-axis label must not survive the adoption');
 });
 
-test('buildBoard/renderReadyBoard: a browser-env-excluded plan whose browser run puts it in a runnable batch renders 🚃 via-train (browser), never a plain block', () => {
+test('buildBoard/renderReadyBoard: a browser-env-excluded plan whose browser run puts it in a runnable batch renders YES with its 🚃 line, never a plain block', () => {
   const excluded = [{ slug: '10-Infra-a', exclude: 'browser-env', reason: 'needs Chromium' }];
   const board = buildBoard({
     claude: { eligible: [], excluded },
@@ -998,7 +1051,7 @@ test('buildBoard/renderReadyBoard: a browser-env-excluded plan whose browser run
     },
     stamps: { 10: stamp({ cloudEnv: 'browser' }) },
   });
-  assert.equal(cloudCell(board.rows[0]), '🚃 via-train (browser)');
+  assert.equal(cloudCell(board.rows[0]), '✅ YES');
   assert.equal(
     board.counts.takeable,
     1,
@@ -1020,43 +1073,6 @@ test('buildBoard: omitting claudeBrowser entirely (the pre-3823 caller shape) re
   });
   assert.deepEqual(withBrowserArgs.rows, withoutBrowserArgs.rows);
   assert.deepEqual(withBrowserArgs.counts, withoutBrowserArgs.counts);
-});
-
-test('renderReadyBoard: the (browser) legend line appears only when a row actually carries the tag', () => {
-  const withTag = buildBoard({
-    claude: { eligible: [{ slug: '1-Infra-a' }], excluded: [] },
-    stamps: { 1: stamp({ cloudEnv: 'browser' }) },
-  });
-  assert.match(renderReadyBoard(withTag), /headless-Chromium egress/);
-
-  const withoutTag = buildBoard({
-    claude: { eligible: [{ slug: '1-Infra-a' }], excluded: [] },
-    stamps: { 1: stamp() },
-  });
-  assert.doesNotMatch(renderReadyBoard(withoutTag), /headless-Chromium egress/);
-});
-
-// review round 2, finding D: the legend must point the operator at the LIVE check for "does this
-// slot actually run the browser body", not only at a dated log that can lag reality in either
-// direction — and it must not claim the registry marking a slot equals that slot's live trigger
-// already running it.
-test('renderReadyBoard (finding D): the (browser) legend names the live check and does not claim every marked slot is already live', () => {
-  const board = buildBoard({
-    claude: { eligible: [{ slug: '1-Infra-a' }], excluded: [] },
-    stamps: { 1: stamp({ cloudEnv: 'browser' }) },
-  });
-  const out = renderReadyBoard(board);
-  assert.match(out, /the trigger-body sync tool in dry-run mode/, 'names the LIVE check');
-  assert.match(
-    out,
-    /does not mean its live trigger already runs that body/,
-    'the registry MARKS the slot — that is not the same claim as "already running"',
-  );
-  assert.match(
-    out,
-    /the live checks are the trigger-body sync tool in dry-run mode and a live read of the routine/,
-    'the legend names only the live checks',
-  );
 });
 
 // ── priority (plan 2582: full three-tier, not a high/blank boolean) ──────────
@@ -1202,7 +1218,7 @@ test('7062: an unstamped row has all seven columns and a blank Epic cell', () =>
 test('7062: an empty board keeps its count and empty message', () => {
   assert.equal(
     renderReadyBoard(buildBoard({})),
-    'Ready plans: 0 (claude 0 · sol 0) — 0 takeable by a cloud drain now.\n(ready/ is empty.)',
+    'Ready plans: 0 (sonnet 0 · opus 0 · sol 0), 0 can be taken by a cloud drain now.\n(no plan to build in ready/.)',
   );
 });
 
@@ -1255,25 +1271,23 @@ test('7062: one box shows epic order, board counts, and footnotes', () => {
   );
   assert.deepEqual(
     rows.map((cells) => cells[5].trim()),
-    ['a-epic · 1', 'b-epic · 1', 'b-epic · 2', 'b-epic', '', '', ''],
+    ['a-epi · 1', 'b-epi · 1', 'b-epi · 2', 'b-epi', '', '', ''],
   );
   assert.deepEqual(
     lines.filter((line) => !/^[┌│├└]/.test(line)),
     [
-      'Ready plans: 7 (claude 6 · sol 1) — 6 takeable by a cloud drain now.',
-      '⛔ operator-gated (10) — one hold',
-      '(+repo) = the drain must clone that extra repo beside vetapp before working the plan. ' +
-        'Not a block while its credential is provisioned — a drain that lacks one skips the plan.',
+      'Ready plans: 7 (sonnet 0 · opus 6 · sol 1), 6 can be taken by a cloud drain now.',
+      '❌ NO · operator-gated (10) — one hold',
     ],
   );
   assert.match(lines[1], /^┌/);
-  assert.match(lines.at(-3), /^└/);
+  assert.match(lines.at(-2), /^└/);
   const box = lines.filter((line) => /^[┌│├└]/.test(line));
   assert.equal(new Set(box.map(dispWidth)).size, 1);
   assert.equal(lines.filter((line) => line.startsWith('┌')).length, 1);
 });
 
-test('7062: a long Epic cell aligns and a step without an epic sorts as stand-alone', () => {
+test('7062: a cut Epic cell aligns and a step without an epic sorts as stand-alone', () => {
   const board = buildBoard({
     claude: { eligible: ['10', '20', '30', '40', '50'].map((id) => ({ slug: id + '-DQ-a' })) },
     stamps: { 50: stamp({ priority: 'high' }) },
@@ -1291,9 +1305,9 @@ test('7062: a long Epic cell aligns and a step without an epic sorts as stand-al
   assert.deepEqual(
     rows.map((cells) => [cells[1].trim(), cells[5].trim()]),
     [
-      ['30', 'new-country-readiness · 12'],
-      ['50', 'new-country-readiness'],
-      ['20', 'new-country-readiness'],
+      ['30', 'new-c · 12'],
+      ['50', 'new-c'],
+      ['20', 'new-c'],
       ['10', ''],
       ['40', ''],
     ],
@@ -1326,7 +1340,7 @@ test('7062: loadBoardInputs reads epic keys in the stamp walk', () => {
       prefetch: () => {},
     }),
   });
-  assert.deepEqual(Object.keys(inputs), ['stamps', 'snapshot', 'epics', 'claims']);
+  assert.deepEqual(Object.keys(inputs), ['stamps', 'snapshot', 'epics', 'facts', 'claims']);
   assert.deepEqual(reads.sort(), [...bodies.keys()].sort());
   assert.deepEqual(inputs.epics, {
     7001: { epic: 'a-epic', epicStep: 2 },
@@ -1337,11 +1351,11 @@ test('7062: loadBoardInputs reads epic keys in the stamp walk', () => {
 });
 
 // plan 3955: /ready-plans grows a Cost column — the plan's own 💰 Cost forecast banner
-// (queue-drain.mjs's `parseCost`), split into the Cash/Claude axes plan 3748 already defined.
+// (queue-drain.mjs's `parseCost`), split into the cash and model axes plan 3748 already defined.
 // Cost is a property of the PLAN, not of its takeable-ness, so it rides eligible, excluded,
 // and browser-promoted rows alike.
 
-test('3955: a split-banner cost with no cash renders "Claude $Y" alone (plan 8381)', () => {
+test('3955: a split-banner cost with no cash renders the model figure alone (plans 8381, 9633)', () => {
   const board = buildBoard({
     claude: {
       eligible: [
@@ -1362,8 +1376,8 @@ test('3955: a split-banner cost with no cash renders "Claude $Y" alone (plan 838
   });
   assert.equal(board.rows.find((r) => r.id === '10').cost.split, true);
   const out = renderReadyBoard(board);
-  assert.match(out, /│ Claude \$5 +│/);
-  assert.doesNotMatch(out, /Cash/);
+  assert.match(out, /│ \$5 +│/);
+  assert.doesNotMatch(out, /Cash|Claude|API/);
 });
 
 test('plan 8381: a split cost keeps both figures when cash is above zero or "at least" zero', () => {
@@ -1385,8 +1399,9 @@ test('plan 8381: a split cost keeps both figures when cash is above zero or "at 
     stamps: { 11: stamp(), 12: stamp() },
   });
   const out = renderReadyBoard(board);
-  assert.match(out, /│ Cash \$5 · Claude \$55 +│/);
-  assert.match(out, /│ Cash >\$0 · Claude \$5 +│/);
+  assert.match(out, /│ \$55 \+ \$5 API +│/);
+  assert.match(out, /│ \$5 \+ >\$0 API +│/);
+  assert.doesNotMatch(out, /Cash|Claude/);
 });
 
 test('3955: a legacy (unsplit) cost renders one figure with the `>` "at least" prefix', () => {
@@ -1398,7 +1413,7 @@ test('3955: a legacy (unsplit) cost renders one figure with the `>` "at least" p
     stamps: { 20: stamp() },
   });
   const out = renderReadyBoard(board);
-  assert.match(out, />\$2/);
+  assert.match(out, /│ >\$2 \? +│/);
 });
 
 test('3955: an unknown cost and a row carrying no cost at all both render a BLANK Cost cell — never a fabricated $0', () => {
@@ -1443,7 +1458,7 @@ test('3955: an EXCLUDED row carrying cost renders it exactly like an eligible ro
   });
   assert.equal(board.rows.find((r) => r.id === '50').cost.usd, 3);
   const out = renderReadyBoard(board);
-  assert.match(out, /\$3/);
+  assert.match(out, /│ \$3 \? +│/);
 });
 
 test('3955: a browser-promoted row (via fuseBrowserTier) keeps its cost', () => {
@@ -1466,7 +1481,7 @@ test('3955: a browser-promoted row (via fuseBrowserTier) keeps its cost', () => 
   assert.equal(row.eligible, true, 'the browser run promoted it');
   assert.equal(row.cost.usd, 7, 'promotion carried the cost through, not just the slug');
   const out = renderReadyBoard(board);
-  assert.match(out, /\$7/);
+  assert.match(out, /│ \$7 \? +│/);
 });
 
 test('sort falls through priority → lane (claude first) → id ascending', () => {
@@ -1498,11 +1513,9 @@ test('rows sharing ONE generic cause collapse to a single footnote block naming 
     stamps: { 1: stamp(), 2: stamp(), 3: stamp() },
   });
   const out = renderReadyBoard(board);
-  // `⛔ <code>` also appears in the table CELLS, so count the footnote shape specifically —
-  // `⛔ <code> (<ids>)`, which only the footnote block emits.
-  assert.equal(out.match(/⛔ unstamped \(/g).length, 1, 'one block, not one per row');
-  assert.match(out, /⛔ unstamped \(1, 2\) — cloudExec unset/);
-  assert.match(out, /⛔ blocked-by \(3\) — blocked-by another plan: 2402/);
+  assert.equal(out.match(/❌ NO · unstamped \(/g).length, 1, 'one block, not one per row');
+  assert.match(out, /❌ NO · unstamped \(1, 2\) — cloudExec unset/);
+  assert.match(out, /❌ NO · blocked-by \(3\) — blocked-by another plan: 2402/);
 });
 
 test('two plans blocked on DIFFERENT upstreams get their own footnote — never one wrong blocker', () => {
@@ -1520,10 +1533,10 @@ test('two plans blocked on DIFFERENT upstreams get their own footnote — never 
     stamps: { 1: stamp(), 2: stamp() },
   });
   const out = renderReadyBoard(board);
-  assert.match(out, /⛔ blocked-by \(1\) — blocked-by another plan: 2401/);
-  assert.match(out, /⛔ blocked-by \(2\) — blocked-by another plan: 2555/);
+  assert.match(out, /❌ NO · blocked-by \(1\) — blocked-by another plan: 2401/);
+  assert.match(out, /❌ NO · blocked-by \(2\) — blocked-by another plan: 2555/);
   assert.equal(
-    out.match(/⛔ blocked-by \(/g).length,
+    out.match(/❌ NO · blocked-by \(/g).length,
     2,
     'one block per distinct CAUSE, not per code',
   );
@@ -1537,7 +1550,7 @@ test('an unknown exclude code still surfaces its reason rather than swallowing i
     },
     stamps: { 1: stamp() },
   });
-  assert.match(renderReadyBoard(board), /⛔ brand-new-gate \(1\) — some new rule fired/);
+  assert.match(renderReadyBoard(board), /❌ NO · brand-new-gate \(1\) — some new rule fired/);
 });
 
 test('a missing reason renders a placeholder, never "undefined"', () => {
@@ -1568,7 +1581,7 @@ test('renderReadyBoard: header counts, and every box line the same visual width'
     },
   });
   const lines = renderReadyBoard(board).split('\n');
-  assert.match(lines[0], /Ready plans: 3 \(claude 2 · sol 1\) — 1 takeable/);
+  assert.match(lines[0], /Ready plans: 3 \(sonnet 0 · opus 2 · sol 1\), 1 can be taken/);
 
   const box = lines.filter((l) => /^[┌│├└]/.test(l));
   assert.equal(box.length, 7); // top, header, sep, 3 rows, bottom
@@ -1579,8 +1592,8 @@ test('renderReadyBoard: header counts, and every box line the same visual width'
 test('renderReadyBoard: an empty ready/ says so instead of printing an empty box', () => {
   const board = buildBoard({ claude: {} });
   const out = renderReadyBoard(board);
-  assert.match(out, /Ready plans: 0 \(claude 0 · sol 0\) — 0 takeable/);
-  assert.match(out, /ready\/ is empty/);
+  assert.match(out, /Ready plans: 0 \(sonnet 0 · opus 0 · sol 0\), 0 can be taken/);
+  assert.match(out, /\(no plan to build in ready\/\.\)/);
   assert.doesNotMatch(out, /┌/);
 });
 
@@ -2418,8 +2431,8 @@ test('5529: header building guidance appears only with cloud hand-back rows', ()
   assert.ok(!renderLandOnly([]).includes(guidance));
 });
 
-// ── plan 8131: the board shows the drain's mail-closeout group, never re-decides ──
-test('plan 8131: board and drain agree on the mail-closeout group', async () => {
+// ── plan 8131, narrowed by 9633: what the drain calls a mail close-out is not on the board ──
+test('plan 9633: a mail close-out the drain names is neither printed nor counted', async () => {
   const { parseDrainMeta, selectEligible } = await import('./queue-drain.mjs');
   const body = (keys) =>
     `---\n${keys.join('\n')}\n---\n\n> 🟩 **SEED-WRITE: NO** — test.\n\n# T\n\nx\n`;
@@ -2439,18 +2452,25 @@ test('plan 8131: board and drain agree on the mail-closeout group', async () => 
   const row = (id) => board.rows.find((r) => r.id === id);
 
   // Same verdicts as the drain, row by row.
-  for (const id of ['4301', '4303']) assert.equal(row(id).eligible, true, id);
-  assert.equal(row('4305').mailCloseout, true);
-  assert.equal(row('4305').eligible, false);
-  assert.equal(board.counts.mailCloseout, 1);
+  assert.equal(drain.excluded.find((e) => idOf(e.slug) === '4305').exclude, 'mail-closeout');
+  for (const id of ['4301', '4303']) assert.equal(row(id).cloud, 'yes', id);
+  assert.equal(row('4305'), undefined);
+  assert.equal(board.counts.total, 2);
   assert.equal(board.counts.takeable, 2);
-  // The close-out row prints a ⛔ footnote for nothing: it has its own group.
-  assert.ok(![...board.footnotes.values()].some((f) => f.label === 'mail-closeout'));
-
   const text = renderReadyBoard(board);
-  assert.match(text, /Mail-request close-out \(delivered, continued locally, not buildable\)/);
-  assert.match(text, /mail-closeout \(4305\) — mail-closeout: delivered mail-request plan/);
-  assert.match(text, /1 more continue locally as mail-request close-outs \(not buildable\)/);
+  assert.match(text, /^Ready plans: 2 \(/);
+  assert.doesNotMatch(text, /4305|close-?out/i);
+});
+
+test('plan 9633: a board with nothing but mail close-outs says there is no plan to build', () => {
+  const board = buildBoard({
+    claude: { excluded: [{ slug: '4305-Mail-x', exclude: 'mail-closeout', reason: 'r' }] },
+  });
+  assert.equal(
+    renderReadyBoard(board),
+    'Ready plans: 0 (sonnet 0 · opus 0 · sol 0), 0 can be taken by a cloud drain now.\n' +
+      '(no plan to build in ready/.)',
+  );
 });
 
 // ── plan 9479: one fetch, one listing ─────────────────────────────────────────────────────────
@@ -2657,13 +2677,14 @@ test('plan 9479: a populated board makes one fetch, one listing and one history 
     const loads = startingWith(first.git, 'ls-tree').filter((c) => c.endsWith(' records/'));
     assert.equal(loads.length, 2, loads.join('\n'));
 
-    assert.match(rowOf(first.out, 7401), /ELIGIBLE/);
-    assert.match(rowOf(first.out, 7402), /claimed/i);
-    assert.match(rowOf(first.out, 7403), /ELIGIBLE \(browser\)/, 'a released claim is free');
+    assert.match(rowOf(first.out, 7401), /✅ YES/);
+    assert.match(rowOf(first.out, 7402), /❌ NO /);
+    assert.match(first.out, /^❌ NO · claimed \(7402\) — /m);
+    assert.match(rowOf(first.out, 7403), /✅ YES/, 'a released claim is free');
 
     // The stamps and epics come from the plan store through the real reader, and are the ones a
     // reader that lists every folder afresh gives.
-    assert.match(rowOf(first.out, 7404), /board-epic · 2/);
+    assert.match(rowOf(first.out, 7404), /│ board · 2 │/);
     const root = f.repo.dir;
     const cached = loadBoardInputs({ repoRoot: root });
     let listed = 0;
@@ -2704,8 +2725,8 @@ test('plan 9479: a populated board makes one fetch, one listing and one history 
     f.claim(7401);
     f.claim(7402, { released: true });
     const second = f.board();
-    assert.match(rowOf(second.out, 7401), /claimed/i);
-    assert.match(rowOf(second.out, 7402), /ELIGIBLE/);
+    assert.match(second.out, /^❌ NO · claimed \(7401\) — /m);
+    assert.match(rowOf(second.out, 7402), /✅ YES/);
     assert.equal(startingWith(second.git, 'fetch').length, 1);
 
     // A combined fetch that cannot succeed (no queue on origin) falls back to the separate reads.
@@ -2717,4 +2738,478 @@ test('plan 9479: a populated board makes one fetch, one listing and one history 
   } finally {
     f.cleanup();
   }
+});
+
+// ─── plan 9608: the cloud builder ───────────────────────────────────────────
+
+const byBuilder = (builder, code = 'settled') => ({ builder, code, reason: 'test' });
+const builderBoard = (split, { claimed = new Set(), extra = {} } = {}) =>
+  buildBoard({
+    claude: {
+      cloudBuilderPolicy: { configured: true, split },
+      eligible: [
+        { slug: '9101-Infra-a', cloudBuilder: byBuilder('sonnet') },
+        { slug: '9102-Infra-b', cloudBuilder: byBuilder('opus', 'orchestrator-held') },
+        { slug: '9103-Infra-c', cloudBuilder: byBuilder('opus', 'returned') },
+        { slug: '9104-Infra-d', cloudBuilder: byBuilder('opus', 'land-only'), landOnly: true },
+      ],
+      excluded: [
+        {
+          slug: '9201-Infra-e',
+          exclude: 'batch',
+          reason: 'train',
+          cloudBuilder: byBuilder('sonnet'),
+        },
+        {
+          slug: '9202-Infra-f',
+          exclude: 'batch',
+          reason: 'train',
+          cloudBuilder: byBuilder('opus'),
+        },
+        {
+          slug: '9301-Infra-g',
+          exclude: 'cloud',
+          reason: 'local',
+          cloudBuilder: byBuilder('opus'),
+        },
+      ],
+      runnableBatches: [
+        {
+          slug: 'batch-mixed',
+          members: ['9201', '9202'],
+          cloudBuilder: 'mixed',
+          memberCloudBuilders: [byBuilder('sonnet'), byBuilder('opus')],
+        },
+      ],
+      ...extra,
+    },
+    claimed,
+  });
+const slots = (state, why) => ({ state, slots: [{ alias: 'x/claude-sonnet-full', state, why }] });
+const NO_SLOT = { state: 'no-slot', slots: [] };
+const linesFor = (sonnet, opts) =>
+  renderReadyBoard(builderBoard(true, opts), { availability: { sonnet, opus: slots('enabled') } });
+
+test('plan 9608: the Lane cell names each row builder, and returned and land-only plans get a line', () => {
+  const board = builderBoard(false);
+  const text = renderReadyBoard(board);
+  const cell = (id) => rowOf(text, id).split('│')[3].trim();
+  assert.deepEqual(['9101', '9102', '9103', '9104', '9201', '9202', '9301'].map(cell), [
+    'sonnet',
+    'opus',
+    'opus',
+    'opus',
+    'sonnet',
+    'opus',
+    'opus',
+  ]);
+  assert.doesNotMatch(text, /│ +Builder +│/);
+  assert.match(text, /^↩ Handed back by a Sonnet drain, so Opus builds it this cycle: 9103\.$/m);
+  assert.match(text, /^Built already, only the land is left: 9104\.$/m);
+  assert.match(text, /Opus drains take every cloud plan, 1 marked Sonnet among them/);
+  assert.match(text, /train batch-mixed spans both[^\n]*9201 Sonnet, 9202 Opus[^\n]*board pass/);
+});
+
+test('plan 9608: a board without the policy has no builder lines', () => {
+  const text = renderReadyBoard(buildBoard({ claude: { eligible: [{ slug: '9101-Infra-a' }] } }));
+  assert.doesNotMatch(text, /Cloud builders|Handed back|Built already/);
+});
+
+test('plan 9608: with the builders apart, a mixed train is not counted as takeable', () => {
+  assert.equal(builderBoard(false).counts.takeable, 6);
+  assert.equal(builderBoard(true).counts.takeable, 4);
+});
+
+test('plan 9608: no slot, all paused, on and unreadable are four different answers, each with the plans', () => {
+  assert.match(linesFor(NO_SLOT), /⚠ No Sonnet drain is registered, so nothing takes plan 9101/);
+  assert.match(linesFor(slots('paused')), /⚠ Every Sonnet drain is paused[^\n]*by hand/);
+  assert.match(
+    linesFor(slots('enabled')),
+    /Sonnet drains: on schedule at x\/claude-sonnet-full, for plan 9101/,
+  );
+  const unread = linesFor(slots('unknown', 'no open tab'));
+  assert.match(unread, /⚠ Whether any Sonnet drain is on could not be read \(no open tab\)/);
+  assert.doesNotMatch(unread, /Every Sonnet drain is paused|Sonnet drains: on schedule/);
+  // Nobody asked: still "could not be read", never a guess.
+  assert.match(
+    renderReadyBoard(builderBoard(true)),
+    /Whether any Sonnet drain is on could not be read/,
+  );
+});
+
+test('plan 9608: a claimed plan asks for no drain', () => {
+  const text = linesFor(NO_SLOT, { claimed: new Set(['9101']) });
+  assert.doesNotMatch(text, /No Sonnet drain/);
+});
+
+test('plan 9608: a browser-tier promotion keeps the builder', () => {
+  const fused = fuseBrowserTier(
+    {
+      eligible: [],
+      excluded: [
+        { slug: '9101-Infra-a', exclude: 'browser-env', cloudBuilder: byBuilder('sonnet') },
+      ],
+    },
+    { eligible: [{ slug: '9101-Infra-a' }] },
+  );
+  assert.equal(fused.eligible[0].cloudBuilder.builder, 'sonnet');
+});
+
+test('plan 9608: main asks for availability only when the builders are apart, and a failed look never costs the board', async () => {
+  const run = async (split, availability) => {
+    const out = [];
+    const code = await main({
+      gather: async () => ({
+        claude: {
+          cloudBuilderPolicy: { configured: true, split },
+          eligible: [{ slug: '9101-Infra-a', cloudBuilder: byBuilder('sonnet') }],
+          excluded: [],
+        },
+        browserTierStatus: 'ok',
+      }),
+      findMain: () => '/nonexistent',
+      loadInputs: () => ({ stamps: {}, snapshot: null, epics: {}, claims: null }),
+      getClaims: () => new Set(),
+      print: (l) => out.push(l),
+      availability,
+    });
+    return { code, text: out.join('\n') };
+  };
+  const asked = [];
+  const ask = async (builders) => {
+    asked.push(builders);
+    return { sonnet: NO_SLOT };
+  };
+  assert.equal((await run(false, ask)).code, 0);
+  assert.deepEqual(asked, []);
+  assert.match((await run(true, ask)).text, /No Sonnet drain is registered/);
+  assert.deepEqual(asked, [['sonnet']]);
+  const broken = await run(true, async () => {
+    throw new Error('boom');
+  });
+  assert.equal(broken.code, 0);
+  assert.match(broken.text, /could not be read \(boom\)/);
+});
+
+// ─── plan 9633: shorter cells, and who builds each plan ─────────────────────────
+
+const CLOUD_CELLS = ['✅ YES', '❌ NO', '❌ NO CHB'];
+const cellsOf = (out) =>
+  out
+    .split('\n')
+    .filter((l) => /^│\s+\d+\s+│/.test(l))
+    .map((l) =>
+      l
+        .split('│')
+        .slice(1, -1)
+        .map((c) => c.trim()),
+    );
+const reasonLinesOf = (out, id) =>
+  out
+    .split('\n')
+    .filter((l) => /^(❌|🚃|⚠)/u.test(l) && new RegExp(`(^|[^\\d])${id}([^\\d]|$)`).test(l));
+// Every Cloud cell is one of the three values, the header counts the YES rows, every other plan is
+// named in exactly one reason line.
+function assertCloudColumn(board, expected) {
+  const out = renderReadyBoard(board);
+  const cells = Object.fromEntries(cellsOf(out).map((c) => [c[0], c[5]]));
+  assert.deepEqual(cells, expected);
+  for (const [id, cell] of Object.entries(cells)) {
+    assert.ok(CLOUD_CELLS.includes(cell), `${id}: ${cell}`);
+    if (cell !== '✅ YES')
+      assert.equal(reasonLinesOf(out, id).length, 1, `${id} in one line:\n${out}`);
+  }
+  const yes = Object.values(cells).filter((c) => c === '✅ YES').length;
+  assert.match(out, new RegExp(`\\), ${yes} can be taken by a cloud drain now\\.`));
+  return out;
+}
+
+const mixedTrainBoard = (split) =>
+  buildBoard({
+    claude: {
+      cloudBuilderPolicy: { configured: true, split },
+      eligible: [{ slug: '9001-Infra-a' }],
+      excluded: ['9011', '9012'].map((id, i) => ({
+        slug: `${id}-Infra-t`,
+        exclude: 'batch',
+        reason: 'member of runnable batch "batch-mixed"',
+        cloudBuilder: { builder: i ? 'opus' : 'sonnet', code: 'x', reason: 'r' },
+      })),
+      runnableBatches: [
+        {
+          slug: 'batch-mixed',
+          members: ['9011', '9012'],
+          cloudBuilder: 'mixed',
+          memberCloudBuilders: [{ builder: 'sonnet' }, { builder: 'opus' }],
+        },
+      ],
+    },
+  });
+
+test('9633 A2: eligible, a runnable train, blocked, claimed and an unknown code give YES or NO, each NO in one line', () => {
+  const board = buildBoard({
+    claude: {
+      eligible: [{ slug: '9001-Infra-a' }, { slug: '9002-Infra-held' }],
+      excluded: [
+        { slug: '9003-Infra-train', exclude: 'batch', reason: 'member of runnable batch "b"' },
+        { slug: '9004-Infra-blocked', exclude: 'blocked', reason: 'waits' },
+        { slug: '9005-Infra-new', exclude: 'brand-new-gate', reason: 'new rule' },
+        // A live claim wins over a hand-back mark.
+        { slug: '9006-Infra-held', exclude: 'cloud-handbacks', reason: 'two hand-backs' },
+      ],
+      runnableBatches: [{ slug: 'b', members: ['9003'] }],
+    },
+    claimed: new Set(['9002', '9006']),
+  });
+  const out = assertCloudColumn(board, {
+    9001: '✅ YES',
+    9002: '❌ NO',
+    9003: '✅ YES',
+    9004: '❌ NO',
+    9005: '❌ NO',
+    9006: '❌ NO',
+  });
+  assert.match(out, /^❌ NO · claimed \(9002, 9006\) — a live session holds it$/m);
+  assert.match(out, /^🚃 via-train \(9003\) — /m);
+  assert.doesNotMatch(out, /two hand-backs/);
+});
+
+test('9633 A2: a train that spans both builders is YES while the switch is off, NO when it is on', () => {
+  const off = assertCloudColumn(mixedTrainBoard(false), {
+    9001: '✅ YES',
+    9011: '✅ YES',
+    9012: '✅ YES',
+  });
+  assert.match(off, /^🚃 via-train \(9011, 9012\) — /m);
+  const on = assertCloudColumn(mixedTrainBoard(true), {
+    9001: '✅ YES',
+    9011: '❌ NO',
+    9012: '❌ NO',
+  });
+  assert.doesNotMatch(on, /🚃/, 'the ⚠ train line names the plans and the reason');
+  assert.match(on, /^⚠ train batch-mixed .*9011 Sonnet, 9012 Opus/m);
+});
+
+test('9633 A3: two hand-backs and a built branch the cloud will not land are NO CHB, with the queue reason', () => {
+  const board = buildBoard({
+    claude: {
+      excluded: [
+        { slug: '9101-Infra-a', exclude: 'cloud-handbacks', reason: 'handed back twice' },
+        { slug: '9102-Infra-b', exclude: 'land-local-only', reason: 'land it here' },
+      ],
+    },
+  });
+  const out = assertCloudColumn(board, { 9101: '❌ NO CHB', 9102: '❌ NO CHB' });
+  assert.match(out, /^❌ NO CHB · cloud-handbacks \(9101\) — handed back twice$/m);
+  assert.match(out, /^❌ NO CHB · land-local-only \(9102\) — land it here$/m);
+});
+
+const cloudFalse = (extra = [], body = '') =>
+  ['---', 'execModel: claude', 'cloudExec: false', ...extra, '---', '', '# T', '', body].join('\n');
+const HAND_BACK = '## Cloud hand-backs\n\n- 2027-01-01 cloud ready/ — sign in to the shop\n';
+const boardOfText = (id, text) =>
+  buildBoard({
+    claude: {
+      excluded: [
+        { slug: `${id}-Infra-a`, exclude: 'cloud', cloudExec: 'false', reason: 'local only' },
+      ],
+    },
+    facts: { [id]: planFacts(text) },
+  });
+
+test('9633 A3: the restore mark beside cloudExec false is NO CHB, with the text of the hand-back', () => {
+  // Written by the one writer of the mark, over an older hand-back line that must not be quoted: a
+  // session on the operator's computer adds no line of its own to that section.
+  const older = HAND_BACK.replace('sign in to the shop', 'an older hand-back');
+  const text = stampLocalLeg(
+    cloudFalse([], older).replace('cloudExec: false', 'cloudExec: true'),
+    'sign in to the shop — then pay',
+  );
+  const out = assertCloudColumn(boardOfText(9253, text), { 9253: '❌ NO CHB' });
+  assert.match(
+    out,
+    /^❌ NO CHB · local-leg \(9253\) — the cloud part is done, left for the operator's computer: sign in to the shop — then pay$/m,
+  );
+  assert.doesNotMatch(out, /local only|older/);
+  // The mark alone, with no banner to quote.
+  const bare = boardOfText(9253, cloudFalse(['cloudExecRestore: true']));
+  assert.match(renderReadyBoard(bare), /computer: its hand-back names nothing$/m);
+});
+
+test('9633 A3: a plan with only the hand-back section is a plain NO, and YES when the queue offers it', () => {
+  const out = assertCloudColumn(boardOfText(9529, cloudFalse([], HAND_BACK)), { 9529: '❌ NO' });
+  assert.match(out, /^❌ NO · cloud-false \(9529\) — local only$/m);
+  const offered = buildBoard({
+    claude: { eligible: [{ slug: '9529-Infra-a' }] },
+    facts: { 9529: planFacts(cloudFalse(['cloudExecRestore: true'], HAND_BACK)) },
+  });
+  assertCloudColumn(offered, { 9529: '✅ YES' });
+});
+
+test('9633 A4: the Lane cell is the queue builder for a cloud plan and the local rule for a local one', () => {
+  const notes = '## Execution notes for the drain\n\nAll settled.\n';
+  const builder = (name, code) => ({ builder: name, code, reason: 'r' });
+  const board = buildBoard({
+    claude: {
+      cloudBuilderPolicy: { configured: true, split: false },
+      eligible: [
+        { slug: '9201-Infra-a', cloudBuilder: builder('sonnet', 'settled') },
+        { slug: '9202-Infra-b', cloudBuilder: builder('opus', 'orchestrator-held') },
+        { slug: '9203-Infra-c', cloudBuilder: builder('opus', 'other-lane') },
+        { slug: '9204-Infra-d', cloudBuilder: builder('opus', 'returned') },
+        { slug: '9205-Infra-e', cloudBuilder: builder('opus', 'land-only') },
+        { slug: '9206-Infra-f', cloudBuilder: builder('opus', 'lane-unreadable') },
+      ],
+      excluded: [
+        // Execution notes and a YES banner: the cloud rule says Opus, the local drain says Sonnet.
+        ...['9207', '9208'].map((id) => ({
+          slug: `${id}-Infra-g`,
+          exclude: 'cloud',
+          cloudExec: 'false',
+          reason: 'local only',
+          cloudBuilder: builder('opus', 'protected-data'),
+        })),
+        // Blocked today, but the cloud builds it.
+        {
+          slug: '9209-Infra-h',
+          exclude: 'blocked',
+          reason: 'waits',
+          cloudBuilder: builder('sonnet', 'settled'),
+        },
+      ],
+    },
+    stamps: {
+      9203: stamp({ execModel: 'sol' }),
+      9205: stamp({ lane: 'fast' }),
+      9206: stamp({ execModel: 'sonnet' }),
+    },
+    facts: {
+      9207: planFacts(cloudFalse([], `> 🟥 **SEED-WRITE: YES**\n\n${notes}`)),
+      9208: planFacts(cloudFalse()),
+    },
+  });
+  const out = renderReadyBoard(board);
+  assert.deepEqual(Object.fromEntries(cellsOf(out).map((c) => [c[0], c[2]])), {
+    9201: 'sonnet',
+    9202: 'opus',
+    9203: 'sol',
+    9204: 'opus',
+    9205: 'opus ⚡',
+    9206: '❓ unknown lane (sonnet)',
+    9207: 'sonnet',
+    9208: 'opus',
+    9209: 'sonnet',
+  });
+  assert.match(out, /^Ready plans: 9 \(sonnet 3 · opus 4 · sol 1 · other 1\), 6 can be taken/);
+  assert.match(
+    out,
+    /every cloud plan, 1 marked Sonnet among them\./,
+    'a local plan is not counted',
+  );
+});
+
+test('9633 A4: where the cloud drains are not told apart, the dispatch rule names the builder', () => {
+  // The queue hands out its cloud answer with no policy too, but no drain follows it there: the one
+  // drain hands a plan with execution notes to a Sonnet helper, protected data or not.
+  const lane = (cloudBuilderPolicy) => {
+    const board = buildBoard({
+      claude: {
+        cloudBuilderPolicy,
+        eligible: [
+          {
+            slug: '9211-Infra-a',
+            cloudBuilder: { builder: 'opus', code: 'protected-data', reason: 'r' },
+          },
+        ],
+      },
+      facts: { 9211: { localBuilder: 'sonnet', localLeg: null } },
+    });
+    return cellsOf(renderReadyBoard(board))[0][2];
+  };
+  assert.equal(lane(undefined), 'sonnet');
+  assert.equal(lane({ configured: false, split: false }), 'sonnet');
+  assert.equal(lane({ configured: true, split: false }), 'opus');
+});
+
+test('9633 A4: a claude plan nobody names a builder for keeps its lane name and counts under other', () => {
+  const board = buildBoardFrom({ claude: { eligible: [{ slug: '9301-Infra-a' }] } });
+  const out = renderReadyBoard(board);
+  assert.equal(cellsOf(out)[0][2], 'claude');
+  assert.match(out, /^Ready plans: 1 \(sonnet 0 · opus 0 · sol 0 · other 1\)/);
+});
+
+test('9633 A5: the Cost cell shows the model figure, then API cost, and marks a figure that is not split', () => {
+  const split = (usd, over, model) => ({
+    split: true,
+    usd,
+    over,
+    unknown: false,
+    claude: { usd: model, over: false },
+  });
+  const whole = (usd, over = false) => ({ split: false, usd, over, unknown: false });
+  const costs = {
+    9401: [split(0, false, 5), '$5'],
+    9402: [split(5, false, 55), '$55 + $5 API'],
+    9403: [split(0, true, 5), '$5 + >$0 API'],
+    9404: [whole(0), '$0'],
+    9405: [whole(2, true), '>$2 ?'],
+    9406: [{ split: false, usd: null, over: false, unknown: true }, ''],
+  };
+  for (const [cost, text] of Object.values(costs)) assert.equal(costCell(cost), text);
+  const render = (ids) =>
+    renderReadyBoard(
+      buildBoard({
+        claude: { eligible: ids.map((id) => ({ slug: `${id}-Infra-a`, cost: costs[id][0] })) },
+      }),
+    );
+  const out = render(Object.keys(costs));
+  assert.deepEqual(
+    cellsOf(out).map((c) => c[6]),
+    Object.values(costs).map(([, text]) => text),
+  );
+  assert.doesNotMatch(out, /Claude|Cash/);
+  assert.match(
+    out,
+    /^\? = the cost line of 9405 does not say how much of it is API cost\.$/m,
+    'one line, for the unsplit figure only',
+  );
+  assert.doesNotMatch(render(['9401', '9404', '9406']), /^\? = /m);
+});
+
+test('9633 A6: an epic is cut to five characters and still sorts by its full name', () => {
+  const board = buildBoard({
+    claude: { eligible: ['9501', '9502', '9503'].map((id) => ({ slug: `${id}-Infra-a` })) },
+    epics: {
+      9501: { epic: 'de-market-two', epicStep: 1 },
+      9502: { epic: 'de-market-entry', epicStep: 29 },
+      9503: { epic: 'uk', epicStep: null },
+    },
+  });
+  assert.deepEqual(
+    cellsOf(renderReadyBoard(board)).map((c) => [c[0], c[4]]),
+    [
+      ['9502', 'de-ma · 29'],
+      ['9501', 'de-ma · 1'],
+      ['9503', 'uk'],
+    ],
+  );
+});
+
+test('9633 A8: a box with all three Cloud values has one width', () => {
+  const board = buildBoard({
+    claude: {
+      eligible: [{ slug: '9601-Infra-a' }],
+      excluded: [
+        { slug: '9602-Infra-b', exclude: 'blocked', reason: 'r' },
+        { slug: '9603-Infra-c', exclude: 'cloud-handbacks', reason: 'r' },
+      ],
+    },
+  });
+  const out = renderReadyBoard(board);
+  assert.deepEqual(
+    cellsOf(out).map((c) => c[5]),
+    CLOUD_CELLS,
+  );
+  const box = out.split('\n').filter((l) => /^[┌│├└]/.test(l));
+  assert.equal(new Set(box.map(dispWidth)).size, 1);
 });

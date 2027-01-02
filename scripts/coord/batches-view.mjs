@@ -300,11 +300,10 @@ export function parseProposedMd(text) {
 // new status folders (e.g. plan 1371's `pending-approval/`) need no update
 // here: statusOf just reads whatever segment follows PLANS_PREFIX.
 // plan 3341 review (finding C, key ba580c): this used to be this module's OWN icon literal,
-// independently typed from ready-board.mjs's LANE_LABEL — which is how the two boards ended up
-// disagreeing on one lane's glyph. Both now derive their glyph from EXEC_LANE_TABLE's `icon`
-// field (claim-plan-lib.mjs; 🟣 claude / 🔶 sol since plan 4551)
-// — the one place a lane's glyph is spelled out — so a third display can never introduce a
-// fourth spelling, and adding a lane there is the only edit either board needs.
+// independently typed from the ready board's, and the two disagreed on one lane's glyph. It is now
+// derived from EXEC_LANE_TABLE's `icon` field (claim-plan-lib.mjs; 🟣 claude / 🔶 sol since plan
+// 4551), the one place a lane's glyph is spelled out. The ready board shows no lane glyph since plan
+// 9633: its Lane cell says who builds the plan.
 const LANE_ICON = Object.fromEntries(
   Object.entries(EXEC_LANE_TABLE).map(([lane, { icon }]) => [lane, icon]),
 );

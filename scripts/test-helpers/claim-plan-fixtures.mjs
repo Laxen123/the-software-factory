@@ -358,6 +358,7 @@ function makeRepoWithPlans(planSpecs) {
       basename,
       stage = 'specced',
       execModel = 'claude',
+      spendClass = null,
       seedWrite = 'NO',
       // plan 2426: a Blocked-by line to gate on, and an archive/ ✅ COMPLETED stamp so a
       // blocker can be made genuinely SHIPPED (archive presence alone never clears one).
@@ -374,6 +375,7 @@ function makeRepoWithPlans(planSpecs) {
         `summary: "${basename} summary"`,
         `stage: ${stage}`,
         `execModel: ${execModel}`,
+        ...(spendClass ? [`spendClass: ${spendClass}`] : []),
         '---',
         '',
         `# ${basename}`,

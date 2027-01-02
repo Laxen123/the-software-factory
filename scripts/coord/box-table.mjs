@@ -34,7 +34,8 @@
 // ⚠ (U+26A0) and ❓ (U+2753) were unioned in from batches-view's set (⛔ was already shared).
 // BMP ONLY — an astral glyph here would be dead weight, already covered by the range check
 // below (🔒 U+1F512 was listed here and removed for exactly that reason).
-const WIDE_BMP = new Set(['⚡', '✅', '⛔', '⚠', '❓']);
+// ❌ (U+274C) joined with the ready board's NO cells (plan 9633).
+const WIDE_BMP = new Set(['⚡', '✅', '❌', '⛔', '⚠', '❓']);
 
 export function dispWidth(s) {
   let w = 0;

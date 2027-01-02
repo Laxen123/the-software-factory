@@ -28,11 +28,12 @@ test('dispWidth: the BMP emoji-presentation set counts as 2 despite String.lengt
   // These are the ones String.length gets WRONG in the other direction — 1 unit, 2 cells.
   // Kept in step with WIDE_BMP: every BMP glyph any of the three boards renders (⚠/❓ folded
   // in from batches-view.mjs by plan 2526), and nothing speculative.
-  for (const ch of ['⚡', '✅', '⛔', '⚠', '❓']) {
+  for (const ch of ['⚡', '✅', '❌', '⛔', '⚠', '❓']) {
     assert.equal(ch.length, 1, `${ch} must be BMP — an astral glyph belongs to the range check`);
     assert.equal(dispWidth(ch), 2, `${ch} should measure 2 cells`);
   }
-  assert.equal(dispWidth('✅ ELIGIBLE'), 11); // 2 + 1 + 8
+  assert.equal(dispWidth('✅ YES'), 6); // 2 + 1 + 3
+  assert.equal(dispWidth('❌ NO CHB'), 9); // 2 + 1 + 6
   // 🔒 is astral (U+1F512): covered by the range check, so listing it in WIDE_BMP would be dead.
   assert.equal('🔒'.length, 2);
   assert.equal(dispWidth('🔒 CLAIMED'), 10); // 2 + 1 + 7

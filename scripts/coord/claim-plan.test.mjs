@@ -45,6 +45,8 @@ import { releaseClaim } from './release-claim.mjs';
 import { ioFromDir } from './tree-io.mjs';
 import { git } from './coord-git.mjs';
 import { seedPlanStore } from '../test-helpers/isolated-plan-repo.mjs';
+// front-door-ok: fixture activation uses the documented public import
+import { importPlanStore, planStoreWrite } from './plan-store-ref.mjs';
 
 import {
   mkdtempSync,
@@ -2473,3 +2475,194 @@ for (const mode of ['normal', 'lock-only', 'batch']) {
     assert.equal(git(repo.dir, ['ls-remote', 'origin', coordRef('session-counter')]).trim(), '');
   });
 }
+
+// ─── plan 9608: a cloud drain claims only the plans of its own builder ───────
+
+const BUILDER_NOTES = '## Execution notes for the drain\n\n- E1. Do it.';
+const OPUS = { 'model-id': 'claude-opus-5-6', 'dispatch-mode': 'cloud-drain' };
+const SONNET = { 'model-id': 'claude-sonnet-5-6', 'dispatch-mode': 'cloud-drain' };
+
+// 9501 and 9502 are Sonnet plans, 9503 is an Opus one. `push(path, edit)` changes a file on origin.
+function builderRepo(split = true) {
+  const r = makeRepoWithPlans([
+    { basename: '9501-Infra-a.md', spendClass: 'code-change', bodyExtra: BUILDER_NOTES },
+    { basename: '9502-Infra-b.md', spendClass: 'code-change', bodyExtra: BUILDER_NOTES },
+    { basename: '9503-Infra-c.md' },
+  ]);
+  const push = (path, edit) => {
+    const abs = join(r.dir, ...path.split('/'));
+    mkdirSync(join(abs, '..'), { recursive: true });
+    writeFileSync(abs, edit(existsSync(abs) ? readFileSync(abs, 'utf8') : ''));
+    r.g('add', '--', path);
+    r.g('commit', '-qm', `edit ${path}`);
+    r.g('push', '-q', 'origin', 'HEAD:master');
+  };
+  push('scripts/routine-master.json', () => JSON.stringify({ cloudBuilderSplit: split }));
+  const onOrigin = (path) => {
+    r.g('fetch', '-q', 'origin', 'master');
+    return r.g('ls-tree', '-r', '--name-only', 'origin/master').split('\n').includes(path);
+  };
+  return { ...r, push, onOrigin };
+}
+const readyPath = (name) => `docs/superpowers/plans/ready/${name}.md`;
+const dropNotes = (text) => text.replace(BUILDER_NOTES, '');
+const acquire = (r, name, flags, deps) => doAcquire(r.dir, name, { slug: name, ...flags }, deps);
+const held = (r, id) => planStatus(r.dir, id).held;
+
+test('plan 9608: with the switch on, the wrong cloud drain is refused before any claim, the right one wins', () => {
+  const r = builderRepo();
+  try {
+    assert.throws(() => acquire(r, '9501-Infra-a', OPUS), /built by the Sonnet drains/);
+    assert.throws(() => acquire(r, '9503-Infra-c', SONNET), /built by the Opus drains/);
+    assert.throws(
+      () => acquire(r, '9501-Infra-a', { 'dispatch-mode': 'cloud-drain' }),
+      /names neither an Opus nor a Sonnet model/,
+    );
+    assert.equal(held(r, '9501') || held(r, '9503'), false);
+
+    const won = acquire(r, '9501-Infra-a', SONNET);
+    assert.equal(won.projected, true);
+    const notice = claimDoctrineNotice(won);
+    assert.match(notice, /SONNET BUILDER/);
+    assert.doesNotMatch(notice, /an Opus session decides|hand the whole plan/);
+    assert.match(claimDoctrineNotice(acquire(r, '9503-Infra-c', OPUS)), /CLAUDE lane/);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('plan 9608: local claims, and every claim before the switch, keep their contract', () => {
+  const on = builderRepo();
+  try {
+    const won = acquire(on, '9501-Infra-a', {});
+    assert.equal(won.won, true);
+    assert.match(claimDoctrineNotice(won), /CLAUDE lane/);
+  } finally {
+    on.cleanup();
+  }
+  const off = builderRepo(false);
+  try {
+    assert.equal(acquire(off, '9501-Infra-a', OPUS).won, true);
+    assert.throws(() => acquire(off, '9503-Infra-c', SONNET), /built by the Opus drains/);
+  } finally {
+    off.cleanup();
+  }
+});
+
+test('plan 9608: a plan that changes hands between the check and the claim is refused and released', () => {
+  const r = builderRepo();
+  try {
+    const mintSession = (dir) => {
+      r.push(readyPath('9501-Infra-a'), dropNotes);
+      return mintSessionNumber(dir);
+    };
+    assert.throws(
+      () => acquire(r, '9501-Infra-a', SONNET, { mintSessionNumber: mintSession }),
+      /built by the Opus drains/,
+    );
+    assert.equal(held(r, '9501'), false, 'no claim is left behind');
+    assert.ok(r.onOrigin(readyPath('9501-Infra-a')), 'the plan is still in ready/');
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('plan 9608: the same change after the session entry went out still releases the claim', () => {
+  const r = builderRepo();
+  try {
+    importPlanStore(r.dir, {
+      ready: true,
+      codeLandSha: r.g('rev-parse', 'HEAD').trim(),
+      owner: 'fixture-builder-owner',
+    });
+    const plans = 'refs/heads/coord/plans';
+    const tip = () => execFileSync('git', ['-C', r.origin, 'rev-parse', plans]).toString().trim();
+    const before = tip();
+    planStoreWrite(r.dir, {
+      tool: 'fixture',
+      message: 'drop the notes',
+      mutate: (reader) => ({
+        [readyPath('9501-Infra-a')]: dropNotes(reader.read(readyPath('9501-Infra-a'))),
+      }),
+    });
+    const changed = tip();
+    const move = (to) => execFileSync('git', ['-C', r.origin, 'update-ref', plans, to]);
+    move(before);
+    // Origin takes the session entry, and only then does the plan change.
+    writeFileSync(
+      join(r.origin, 'hooks', 'post-receive'),
+      `#!/bin/sh\nwhile read old new ref; do\nif [ "$ref" = "refs/heads/master" ]; then git update-ref ${plans} ${changed}; fi\ndone\n`,
+      { mode: 0o755 },
+    );
+    withCoordIdentityEnv({ COORD_SESSION_ID: 'fixture-builder-owner' }, () => {
+      assert.throws(
+        () => acquire(r, '9501-Infra-a', SONNET),
+        (e) => /built by the Opus drains/.test(e.message) && !e.projectionPartial,
+      );
+    });
+    assert.equal(tip(), changed, 'the plan store was not written');
+    assert.equal(held(r, '9501'), false);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('plan 9608: a train is claimed only when every member has the session builder, and never in part', () => {
+  const r = builderRepo();
+  const slug = 'batch-2027-01-01-x';
+  const batch = (ids, flags, deps) => doAcquireBatch(r.dir, ids, { slug, ...flags }, deps);
+  const none = () => assert.ok(!['9501', '9502', '9503'].some((id) => held(r, id)));
+  try {
+    assert.throws(() => batch(['9501', '9503'], OPUS), /spans both[\s\S]*9501 Sonnet, 9503 Opus/);
+    assert.throws(() => batch(['9501', '9502'], OPUS), /built by the Sonnet drains/);
+    none();
+    const mintSession = (dir) => {
+      r.push(readyPath('9502-Infra-b'), dropNotes);
+      return mintSessionNumber(dir);
+    };
+    assert.throws(
+      () => batch(['9501', '9502'], SONNET, { mintSessionNumber: mintSession }),
+      /spans both/,
+    );
+    none();
+    assert.ok(r.onOrigin(readyPath('9501-Infra-a')));
+    r.push(readyPath('9502-Infra-b'), (t) => `${t}\n${BUILDER_NOTES}\n`);
+    assert.equal(batch(['9501', '9502'], SONNET).projected, true);
+  } finally {
+    r.cleanup();
+  }
+});
+
+test('plan 9608: a returned train is taken up whole by Opus, and a later derail takes the member off the others', () => {
+  const r = builderRepo();
+  const slug = 'batch-2027-01-01-back';
+  const line = (ids) => `cloudBuilderTrain: ${slug} ${ids} worktree-${slug}@${'d'.repeat(40)}`;
+  const stamp = (ids) => (t) =>
+    t.replace('stage: specced', `stage: specced\ncloudBuilder: opus\n${line(ids)}`);
+  const ids = ['9501', '9502', '9503'];
+  try {
+    for (const name of ['9501-Infra-a', '9502-Infra-b', '9503-Infra-c'])
+      r.push(readyPath(name), stamp(ids.join()));
+    const batch = (members, flags = OPUS) => doAcquireBatch(r.dir, members, { slug, ...flags });
+    assert.throws(() => acquire(r, '9501-Infra-a', OPUS), /came back with the whole train/);
+    for (const flags of [{}, { 'override-batch-solo': 'the operator said so' }])
+      assert.throws(() => acquire(r, '9501-Infra-a', flags), /came back with the whole train/);
+    assert.throws(() => batch(['9501', '9502']), /whole or not at all/);
+    assert.throws(() => batch(ids, SONNET), /built by the Opus drains/);
+    assert.ok(!ids.some((id) => held(r, id)));
+
+    withCoordIdentityEnv({ COORD_SESSION_ID: 'fixture-builder-owner' }, () => {
+      assert.equal(batch(ids).projected, true);
+      assert.equal(doDerail(r.dir, '9503').released.released, true);
+    });
+    r.g('fetch', '-q', 'origin', 'master');
+    const text = (name) =>
+      r.g('show', `origin/master:docs/superpowers/plans/in-progress/${name}.md`);
+    for (const name of ['9501-Infra-a', '9502-Infra-b'])
+      assert.ok(text(name).includes(line('9501,9502')), name);
+    assert.doesNotMatch(text('9503-Infra-c'), /cloudBuilderTrain/);
+    assert.match(text('9503-Infra-c'), /cloudBuilder: opus/);
+  } finally {
+    r.cleanup();
+  }
+});
